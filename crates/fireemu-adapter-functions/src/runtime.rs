@@ -394,6 +394,7 @@ impl std::fmt::Debug for FunctionsConfig {
         f.debug_struct("FunctionsConfig")
             .field("project", &self.project)
             .field("default_bucket", &self.default_bucket)
+            .field("extra_default_buckets", &self.extra_default_buckets)
             .field("location", &self.location)
             .field("session", &self.session)
             .field("max_running", &self.max_running)
@@ -607,11 +608,6 @@ impl RecordLog {
             .records
             .front()
             .map_or_else(|| self.last.saturating_add(1), |r| r.sequence);
-    }
-
-    fn clear(&mut self) {
-        self.records.clear();
-        self.oldest = self.last.saturating_add(1);
     }
 
     fn window(&self) -> Vec<InvocationRecord> {
@@ -3509,16 +3505,17 @@ impl FunctionsRuntime {
             .map_err(|_| SourceEventAdmissionError::Unavailable)?;
         let mut drafts: Vec<DeliveryDraft> = Vec::new();
         let mut draft_bytes = 0usize;
-        let mut default_buckets: Vec<&str> = Vec::with_capacity(1 + self.config.extra_default_buckets.len());
+        let mut default_buckets: Vec<&str> =
+            Vec::with_capacity(1 + self.config.extra_default_buckets.len());
         default_buckets.push(self.config.default_bucket.as_str());
         for extra in &self.config.extra_default_buckets {
             if extra != &self.config.default_bucket {
                 default_buckets.push(extra.as_str());
             }
         }
-        for f in
-            self.manifest
-                .storage_matches_any(object.bucket.as_str(), &default_buckets, kind)
+        for f in self
+            .manifest
+            .storage_matches_any(object.bucket.as_str(), &default_buckets, kind)
         {
             let next = inner
                 .next_event
@@ -5696,8 +5693,6 @@ impl FunctionsRuntime {
                 }
                 inner.outbox.discard_stale(epoch);
                 inner.causality.reset();
-                inner.history.clear();
-                inner.dead_letters.clear();
                 inner.trigger_burst.clear();
                 inner.admission_refusals.clear();
                 inner.pending_auth.clear();

@@ -933,6 +933,7 @@ export const en = {
   "palette.clockPlus1h": "Advance virtual clock by +1 hour",
   "palette.clockPlus1d": "Advance virtual clock by +1 day",
   "overview.pubsub": "Pub/Sub (gRPC + REST)",
+  "overview.database": "Realtime Database",
   "overview.pubsubNone": "not running (include pubsub in --only)",
 
   // Code editor toolbar

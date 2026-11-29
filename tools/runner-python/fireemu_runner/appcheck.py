@@ -180,6 +180,15 @@ class LoopbackKeyClient:
             return self._keys[kid]
 
 
+_ACTIVE_RUNTIME_CLOCK = None
+
+
+def set_runtime_clock(runtime_clock) -> None:
+    """Register the runner's emulator clock so App Check token lifetime matches session time."""
+    global _ACTIVE_RUNTIME_CLOCK
+    _ACTIVE_RUNTIME_CLOCK = runtime_clock
+
+
 def _emulator_service(stock, url: str, runtime_clock=None):
     """The Admin SDK's App Check service, keyed to `url` and without credentials or a way to reach Google.
 
@@ -189,7 +198,6 @@ def _emulator_service(stock, url: str, runtime_clock=None):
     the keys fetched by `LoopbackKeyClient`, consumption refused, and two claim checks the emulator always satisfies.
     The audience rule stays the stock SDK's (`projects/<projectId>`).
     """
-    import time as _time_mod
     import jwt as _jwt
     from firebase_admin import exceptions
 
@@ -210,13 +218,10 @@ def _emulator_service(stock, url: str, runtime_clock=None):
             self._http_client = None
 
         def _decode_and_verify(self, token, signing_key):
-            try:
-                payload = super()._decode_and_verify(token, signing_key)
-            except _jwt.ImmatureSignatureError:
-                if self._RUNTIME_CLOCK is None:
-                    raise
-                emulator_now = self._RUNTIME_CLOCK.current_instant_nanos() / 1_000_000_000
-                # Re-verify signature and standard claims while checking iat/exp against the emulator clock.
+            clock = self._RUNTIME_CLOCK if self._RUNTIME_CLOCK is not None else _ACTIVE_RUNTIME_CLOCK
+            if clock is not None:
+                # Verify signature and audience via PyJWT, then enforce iat/exp strictly against
+                # the emulator session clock (matches crates/fireemu-core-app-check/src/verify.rs).
                 payload = _jwt.decode(
                     token,
                     signing_key.key,
@@ -224,31 +229,22 @@ def _emulator_service(stock, url: str, runtime_clock=None):
                     audience=self._scoped_project_id,
                     options={"verify_iat": False, "verify_exp": False, "verify_nbf": False},
                 )
+                emulator_now = clock.current_instant_nanos() / 1_000_000_000
                 iat = payload.get("iat")
                 exp = payload.get("exp")
-                if isinstance(iat, (int, float)) and not isinstance(iat, bool) and iat > emulator_now + 60:
-                    raise
-                if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp < emulator_now - 60:
+                if isinstance(iat, bool) or not isinstance(iat, (int, float)):
+                    raise ValueError('The provided App Check token has no "iat" (issued at) claim.')
+                if iat > emulator_now:
+                    raise _jwt.ImmatureSignatureError("The token is not yet valid (iat)")
+                if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+                    raise ValueError('The provided App Check token has no "exp" (expiration) claim.')
+                if exp <= emulator_now:
                     raise _jwt.ExpiredSignatureError("Signature has expired")
-            except _jwt.ExpiredSignatureError:
-                if self._RUNTIME_CLOCK is None:
-                    raise
-                emulator_now = self._RUNTIME_CLOCK.current_instant_nanos() / 1_000_000_000
-                if emulator_now >= _time_mod.time():
-                    raise
-                payload = _jwt.decode(
-                    token,
-                    signing_key.key,
-                    algorithms=["RS256"],
-                    audience=self._scoped_project_id,
-                    options={"verify_iat": False, "verify_exp": False, "verify_nbf": False},
-                )
+            else:
+                payload = super()._decode_and_verify(token, signing_key)
                 exp = payload.get("exp")
-                if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp < emulator_now - 60:
-                    raise
-            exp = payload.get("exp")
-            if isinstance(exp, bool) or not isinstance(exp, (int, float)):
-                raise ValueError('The provided App Check token has no "exp" (expiration) claim.')
+                if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+                    raise ValueError('The provided App Check token has no "exp" (expiration) claim.')
             issuer = payload.get("iss")
             match = _ISSUER.fullmatch(issuer) if isinstance(issuer, str) else None
             if match is None:
@@ -287,7 +283,7 @@ def install_jwks_hook(url: str, runtime_clock=None) -> bool:
     return True
 
 
-def install_from_environment(environ, runtime_clock=None) -> bool:
+def install_from_environment(environ) -> bool:
     """Installs the hook when the daemon named a loopback JWKS URL; True when the SDK now verifies against it."""
     url = jwks_url(environ)
-    return url is not None and install_jwks_hook(url, runtime_clock=runtime_clock)
+    return url is not None and install_jwks_hook(url)

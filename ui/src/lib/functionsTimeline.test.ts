@@ -133,3 +133,14 @@ it("preserves a synthetic diagnostic selection by its real sequence when the ret
   const after = buildTimeline("demo", [], [record("9"), synthetic], [], codebases);
   expect(before[0]?.key).toBe(after[1]?.key);
 });
+
+it("sorts positive event IDs chronologically regardless of causal/outcome arrival order", () => {
+  const rows = buildTimeline(
+    "demo",
+    [event("8", "consume"), event("4", "consume")],
+    [record("2", 1, 1), record("1", 1, 2), record("0", 0, 3)],
+    [],
+    codebases,
+  );
+  expect(rows.map((r) => r.eventId)).toEqual(["1", "2", "4", "8", "0"]);
+});

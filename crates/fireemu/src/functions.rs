@@ -2517,7 +2517,8 @@ pub(crate) fn primary_storage_default_bucket(
     profile: CompatibilityProfile,
 ) -> String {
     use fireemu_adapter_http::storage::DefaultBuckets;
-    if profile == CompatibilityProfile::Strict && default_bucket == DefaultBuckets::FirebaseStorageApp
+    if profile == CompatibilityProfile::Strict
+        && default_bucket == DefaultBuckets::FirebaseStorageApp
     {
         format!("{project}.firebasestorage.app")
     } else {

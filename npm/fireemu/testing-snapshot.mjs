@@ -318,7 +318,6 @@ export async function snapshotInputs(options, root, signal=options.signal) {
   };
   const omitted=new Set();
   const SYMLINK_DEP_DIRS=new Set(['node_modules','.venv','venv']);
-  const ALWAYS_SYMLINK_DIRS=new Set(['.venv','venv']);
   const captureTree=async(source,destination,excludes=[],{symlinkDeps=false}={})=>{
     try{
       const canonical=await checked(signal,()=>realpath(source));
@@ -329,7 +328,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
         if(excludes.includes(path)){omitted.add(path);return false;}
         const name=basename(path);
         if(['.git','.worktree'].includes(name))return false;
-        if((symlinkDeps?SYMLINK_DEP_DIRS.has(name):ALWAYS_SYMLINK_DIRS.has(name))&&path!==canonical&&(info.isDirectory()||info.isSymbolicLink())){
+        if(symlinkDeps&&path!==canonical&&SYMLINK_DEP_DIRS.has(name)&&(info.isDirectory()||info.isSymbolicLink())){
           externalDepLinks.push([path,join(destination,relative(canonical,path))]);
           return false;
         }

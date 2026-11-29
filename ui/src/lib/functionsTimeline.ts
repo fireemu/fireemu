@@ -69,15 +69,16 @@ export function buildTimeline(
       return null;
     }
   };
-  return [...rows.values()].sort((a, b) => {
-    const aTime = a.causal?.phases[0]?.at ?? null;
-    const bTime = b.causal?.phases[0]?.at ?? null;
-    if (aTime && bTime && aTime !== bTime) return aTime < bTime ? -1 : 1;
-    const aNum = positiveEventId(a.eventId);
-    const bNum = positiveEventId(b.eventId);
-    if (aNum !== null && bNum !== null && aNum !== bNum) return aNum < bNum ? -1 : 1;
-    return 0;
-  });
+  const list = [...rows.values()];
+  const positive = list
+    .filter((r) => positiveEventId(r.eventId) !== null)
+    .sort((a, b) => {
+      const aNum = positiveEventId(a.eventId)!;
+      const bNum = positiveEventId(b.eventId)!;
+      return aNum < bNum ? -1 : aNum > bNum ? 1 : 0;
+    });
+  let pi = 0;
+  return list.map((r) => (positiveEventId(r.eventId) !== null ? positive[pi++]! : r));
 }
 
 /** Retain bounded, attributed history through reconnects without replaying duplicate cursors. */

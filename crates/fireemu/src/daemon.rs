@@ -1698,7 +1698,9 @@ async fn serve_suite(
         Ok(guard) => (guard, None),
         Err(error) => (None, Some(error)),
     };
-    if publication_error.is_none() && exec.is_none() {
+    let owner_closed = super::owner_input_closed(owner_stdin);
+    tokio::pin!(owner_closed);
+    if publication_error.is_none() {
         if let Some(seed_cmd) = &seed_command {
             if !quiet {
                 outln!("  running seed command: {seed_cmd}");
@@ -1706,21 +1708,60 @@ async fn serve_suite(
             let seed_plan = super::ExecPlan {
                 command: super::ExecCommand::Shell(seed_cmd.clone()),
             };
-            let mut seed_child = spawn_child(&seed_plan, &environment)?;
-            match seed_child.wait().await {
-                Ok(status) if status.success() => {
-                    if !quiet {
-                        outln!("  seed command completed");
-                    }
-                }
-                Ok(status) => {
-                    publication_error = Some(format!(
-                        "seed command exited with status {}",
-                        exit_code(status)
-                    ));
-                }
+            match spawn_child(&seed_plan, &environment) {
                 Err(error) => {
-                    publication_error = Some(format!("waiting for seed command: {error}"));
+                    publication_error = Some(format!("cannot start seed command: {error}"));
+                }
+                Ok(mut seed_child) => {
+                    let seed_pid = super::child_id(&seed_child);
+                    tokio::select! {
+                        () = &mut owner_closed => {
+                            if let Some(pid) = seed_pid {
+                                let _ = super::stop_child(&mut seed_child, pid, "SIGTERM").await;
+                            }
+                            publication_error = Some("seed interrupted: owner stdin closed".to_owned());
+                        }
+                        () = interrupt.recv() => {
+                            if !quiet {
+                                outln!("shutting down");
+                            }
+                            if let Some(pid) = seed_pid {
+                                let _ = super::stop_child(&mut seed_child, pid, "SIGINT").await;
+                            }
+                            publication_error = Some("seed interrupted by signal".to_owned());
+                        }
+                        result = servers.join_next() => {
+                            if let Some(pid) = seed_pid {
+                                let _ = super::stop_child(&mut seed_child, pid, "SIGTERM").await;
+                            }
+                            publication_error = Some(match result {
+                                Some(Ok((name, result))) => format!("{name} server stopped: {result}"),
+                                Some(Err(error)) => format!("server task stopped: {error}"),
+                                None => "all server tasks stopped".to_owned(),
+                            });
+                        }
+                        status = seed_child.wait() => {
+                            if let Some(pid) = seed_pid {
+                                super::sweep_child_tree(&mut seed_child, pid);
+                            }
+                            match status {
+                                Ok(status) if status.success() => {
+                                    if !quiet {
+                                        outln!("  seed command completed");
+                                    }
+                                }
+                                Ok(status) => {
+                                    publication_error = Some(format!(
+                                        "seed command exited with status {}",
+                                        exit_code(status)
+                                    ));
+                                }
+                                Err(error) => {
+                                    publication_error = Some(format!("waiting for seed command: {error}"));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1744,12 +1785,11 @@ async fn serve_suite(
     };
     let child_pid = child.as_ref().and_then(super::child_id);
     let mut terminated = false;
-    let owner_closed = super::owner_input_closed(owner_stdin);
     let outcome = if let Some(error) = publication_error {
         Err(error)
     } else {
         tokio::select! {
-            () = owner_closed => Ok(None),
+            () = &mut owner_closed => Ok(None),
             result = servers.join_next() => match result {
                 Some(Ok((name, result))) => Err(format!("{name} server stopped: {result}")),
                 Some(Err(error)) => Err(format!("server task stopped: {error}")),
@@ -1977,7 +2017,10 @@ fn merge_missing_indexes_file(
             .or_insert_with(|| serde_json::Value::Array(Vec::new()))
             .as_array_mut()
             .ok_or_else(|| {
-                format!("{}: \"fieldOverrides\" must be a JSON array", path.display())
+                format!(
+                    "{}: \"fieldOverrides\" must be a JSON array",
+                    path.display()
+                )
             })?;
 
         for parsed in override_fragments {

@@ -1089,10 +1089,7 @@ fn a_python_codebase_is_refused_the_app_check_trust_only_when_the_run_enables_it
     );
     let explicit = json_plan(&dir, &["up", "--plan", "--json", "--hub-port", "0"], &[]);
     let error = explicit["functions"][0]["error"].as_str().unwrap();
-    assert!(
-        error.contains("Missing virtual environment"),
-        "{error}"
-    );
+    assert!(error.contains("Missing virtual environment"), "{error}");
     assert_eq!(explicit["functions"][0]["language"], "python");
 }
 

@@ -307,6 +307,12 @@ const CAPABILITIES_OPTIONS: &[OptionSpec] = &[
         exec_only: false,
     },
     OptionSpec {
+        flags: &["--no-config-discovery"],
+        value: Value::None,
+        text: "Do not auto-discover fireemu.toml, fireemu.json or firebase.json in the current directory",
+        exec_only: false,
+    },
+    OptionSpec {
         flags: &["-P", "--project"],
         value: Value::Required("<id|alias>"),
         text: "Project ID or .firebaserc alias",

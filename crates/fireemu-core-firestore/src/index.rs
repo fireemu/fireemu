@@ -186,8 +186,10 @@ impl IndexDefinition {
         if !rest_is_implied_name {
             return None;
         }
+        // A fieldOverride replaces the built-in COLLECTION modes for that field, so preserve
+        // COLLECTION ASCENDING/DESCENDING/CONTAINS alongside the needed COLLECTION_GROUP mode.
         Some(format!(
-            "{{\n  \"collectionGroup\": {},\n  \"fieldPath\": {},\n  \"indexes\": [\n    {{\"queryScope\": \"COLLECTION_GROUP\", {}}}\n  ]\n}}",
+            "{{\n  \"collectionGroup\": {},\n  \"fieldPath\": {},\n  \"indexes\": [\n    {{\"queryScope\": \"COLLECTION\", \"order\": \"ASCENDING\"}},\n    {{\"queryScope\": \"COLLECTION\", \"order\": \"DESCENDING\"}},\n    {{\"queryScope\": \"COLLECTION\", \"arrayConfig\": \"CONTAINS\"}},\n    {{\"queryScope\": \"COLLECTION_GROUP\", {}}}\n  ]\n}}",
             index_json_string(self.collection_group.as_str()),
             index_json_string(&first.path.canonical()),
             first.mode.json()

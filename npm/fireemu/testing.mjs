@@ -272,11 +272,8 @@ export async function createTestWorld(options={}){
   },Error('test world call cancelled: the world state was reset'));
   const rebaseline=(opts={})=>queue.exclusive(async()=>{
     check();
-    try{
-      await requestFor(current,'DELETE',`/v1/sessions/default/snapshots/${encodeURIComponent(BASELINE_SNAPSHOT)}`);
-    }catch(err){
-      if(err?.status!==404)throw err;
-    }
+    // Control API replaces an existing snapshot atomically only after capture succeeds, so a 409
+    // or budget failure preserves the previous baseline intact.
     await requestFor(current,'POST','/v1/sessions/default/snapshots',checkpointBody(BASELINE_SNAPSHOT,opts));
     current.hasBaseline=true;
     current.baselineError=undefined;
@@ -380,21 +377,56 @@ export async function createTestWorld(options={}){
     let rounds=0;
     while(rounds<maxRounds){
       rounds++;
-      await awaitIdle({scope:'runnable',timeoutSeconds});
-      const status=await control('GET','/v1/sessions/default/functions');
-      const retryWaiting=Number(status?.retryWaiting??0);
-      const tasks=status?.tasks;
-      const waiting=Array.isArray(tasks?.waiting)?tasks.waiting:[];
-      const futureCount=Number(tasks?.future??0);
-      if(retryWaiting===0&&futureCount===0&&waiting.length===0){
-        const idle=await awaitIdle({scope:'all',timeoutSeconds});
+      // First probe whether all work is already idle without blocking on delayed tasks/retries.
+      let details;
+      try{
+        const idle=await awaitIdle({scope:'all',timeoutSeconds:0});
         return {rounds,advancedMs,idle};
+      }catch(err){
+        if(err?.status!==504||!err.details)throw err;
+        details=err.details;
       }
-      let nextStepMs=1000;
+      // If runnable work exists right now, let it settle before advancing the clock.
+      const runnableNow=Number(details.running??0)+Number(details.pending??0)+Number(details.tasksInFlight??0)+Number(details.tasks?.runnable??0);
+      if(runnableNow>0){
+        try{
+          await awaitIdle({scope:'runnable',timeoutSeconds});
+        }catch(err){
+          if(err?.status!==504||!err.details)throw err;
+          details=err.details;
+        }
+        try{
+          const idle=await awaitIdle({scope:'all',timeoutSeconds:0});
+          return {rounds,advancedMs,idle};
+        }catch(err){
+          if(err?.status!==504||!err.details)throw err;
+          details=err.details;
+        }
+      }
+      const waiting=Array.isArray(details.tasks?.waiting)?details.tasks.waiting:[];
       const waitCandidates=waiting.map(w=>Number(w?.waitMillis)).filter(n=>Number.isFinite(n)&&n>0);
+      let nextStepMs=1000;
       if(waitCandidates.length>0){
         nextStepMs=Math.max(1000,Math.min(...waitCandidates)+100);
-      }else if(retryWaiting>0){
+      }else if(Number(details.tasks?.future??0)>0){
+        // scheduleTime-held tasks have waitMillis=null; compute exact delta from pendingTasks.scheduleTime.
+        const [sessionRes,fnRes]=await Promise.all([
+          control('GET','/v1/sessions/default'),
+          control('GET','/v1/sessions/default/functions'),
+        ]);
+        const nowMs=Date.parse(sessionRes?.clock?.clock??'');
+        const deltas=[];
+        if(Number.isFinite(nowMs)&&Array.isArray(fnRes?.functions)){
+          for(const fn of fnRes.functions){
+            if(!Array.isArray(fn?.pendingTasks))continue;
+            for(const task of fn.pendingTasks){
+              const ts=Date.parse(task?.scheduleTime??'');
+              if(Number.isFinite(ts)&&ts>nowMs)deltas.push(ts-nowMs);
+            }
+          }
+        }
+        nextStepMs=deltas.length>0?Math.max(1000,Math.min(...deltas)+100):5000;
+      }else if(Number(details.retryWaiting??0)>0){
         nextStepMs=5000;
       }
       if(advancedMs+nextStepMs>maxMs){

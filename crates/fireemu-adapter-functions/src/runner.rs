@@ -1471,10 +1471,8 @@ impl Runner {
             kill_process_group(pid);
             let _ = tokio::time::timeout(Duration::from_secs(2), wait_child(&mut child)).await;
         }
-        if !self.unstarted {
-            if !fireemu_adapter_support::term::quiet_enabled() {
+        if !self.unstarted && !fireemu_adapter_support::term::quiet_enabled() {
             eprintln_at!(Level::Info, "{} stopped", self.label);
-        }
         }
         remove_credential_sandbox(&self.credential_sandbox);
     }

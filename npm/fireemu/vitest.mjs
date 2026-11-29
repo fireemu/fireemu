@@ -1,5 +1,4 @@
 // Official Vitest lifecycle integration for fireemu Test Worlds.
-import { createRequire } from 'node:module';
 import { createTestWorld } from './testing.mjs';
 
 const VALID_RESET_MODES = new Set(['state', 'restart', 'none']);
@@ -15,22 +14,6 @@ function resolveHooks(explicitHooks) {
       ...(typeof g.afterEach === 'function' ? { afterEach: g.afterEach } : {}),
     };
   }
-  try {
-    const req = createRequire(import.meta.url);
-    const vitest = req('vitest');
-    if (
-      typeof vitest?.beforeAll === 'function' &&
-      typeof vitest?.beforeEach === 'function' &&
-      typeof vitest?.afterAll === 'function'
-    ) {
-      return {
-        beforeAll: vitest.beforeAll,
-        beforeEach: vitest.beforeEach,
-        afterAll: vitest.afterAll,
-        ...(typeof vitest.afterEach === 'function' ? { afterEach: vitest.afterEach } : {}),
-      };
-    }
-  } catch {}
   throw Error(
     'fireemu/vitest requires Vitest lifecycle hooks (enable `test.globals: true` or pass `{ beforeAll, beforeEach, afterAll }` as the second argument)',
   );
@@ -62,6 +45,18 @@ export function useTestWorld(options = {}, hooks) {
   let instance;
   let needsReset = false;
   let restoreEnv;
+  let diagDeadLetterOffset = 0;
+  let diagLogOffset = 0;
+
+  const captureDiagnosticOffsets = async () => {
+    if (!dumpDiagnosticsOnFailure || !instance) return;
+    const [history, logData] = await Promise.all([
+      instance.functions.invocations().catch(() => null),
+      instance.logs().catch(() => null),
+    ]);
+    diagDeadLetterOffset = Array.isArray(history?.deadLetters) ? history.deadLetters.length : 0;
+    diagLogOffset = Array.isArray(logData?.lines) ? logData.lines.length : 0;
+  };
 
   lifecycle.beforeAll(async () => {
     instance = await createTestWorld({
@@ -82,6 +77,7 @@ export function useTestWorld(options = {}, hooks) {
       if (!instance) return;
       if (!needsReset) {
         needsReset = true;
+        await captureDiagnosticOffsets();
         return;
       }
       if (resetMode === 'state') {
@@ -89,6 +85,7 @@ export function useTestWorld(options = {}, hooks) {
       } else {
         await instance.reset({ mode: 'restart' });
       }
+      await captureDiagnosticOffsets();
     }, Math.max(startupTimeoutMs ?? 60_000, worldOptions.requestTimeoutMs ?? 80_000));
   }
 
@@ -100,8 +97,10 @@ export function useTestWorld(options = {}, hooks) {
           instance.functions.invocations().catch(() => null),
           instance.logs().catch(() => null),
         ]);
-        const deadLetters = Array.isArray(history?.deadLetters) ? history.deadLetters : [];
-        const lines = Array.isArray(logData?.lines) ? logData.lines.slice(-20) : [];
+        const allDeadLetters = Array.isArray(history?.deadLetters) ? history.deadLetters : [];
+        const allLines = Array.isArray(logData?.lines) ? logData.lines : [];
+        const deadLetters = allDeadLetters.slice(diagDeadLetterOffset);
+        const lines = allLines.slice(diagLogOffset).slice(-20);
         if (deadLetters.length > 0 || lines.length > 0) {
           console.error(
             `[fireemu/vitest] diagnostics for failed test "${task?.name ?? 'unknown'}":`,

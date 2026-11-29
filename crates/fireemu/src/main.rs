@@ -305,6 +305,7 @@ fn runtime_thread_counts(
     Ok((workers, blocking))
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A plan and JSON are read by tools: nothing this process prints, diagnostics included, is
@@ -1099,12 +1100,44 @@ fn request_loopback_json(
 }
 
 fn load_running_locator(project: Option<String>) -> Result<(String, serde_json::Value), CliError> {
-    let project = if let Some(project) = project {
-        project
+    let project_dir = discovered_project_dir();
+    let rc = discovered_firebaserc(&project_dir)?;
+    let project = if let Some(explicit) = project {
+        resolve_project(rc.as_ref(), Some(&explicit))?.unwrap_or(explicit)
+    } else if let Some(from_rc) = resolve_project(rc.as_ref(), None)? {
+        from_rc
     } else {
-        let rc = discovered_firebaserc(&discovered_project_dir())?;
-        resolve_project(rc.as_ref(), None)?
-            .unwrap_or_else(|| config::RuntimeConfig::default().auth_project)
+        // Also respect daemon.authProject from a local fireemu.toml / fireemu.json if present.
+        let mut from_config = None;
+        for name in ["fireemu.toml", "fireemu.json"] {
+            let candidate = project_dir.join(name);
+            if candidate.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&candidate) {
+                    let parsed = if name == "fireemu.toml" {
+                        toml::from_str::<toml::Value>(&raw).ok().and_then(|v| {
+                            v.get("daemon")
+                                .and_then(|d| d.get("authProject"))
+                                .and_then(toml::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                    } else {
+                        serde_json::from_str::<serde_json::Value>(&raw)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("daemon")
+                                    .and_then(|d| d.get("authProject"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                    };
+                    if parsed.is_some() {
+                        from_config = parsed;
+                        break;
+                    }
+                }
+            }
+        }
+        from_config.unwrap_or_else(|| config::RuntimeConfig::default().auth_project)
     };
     let locator = hub::Locator::path_for(&project);
     if std::fs::symlink_metadata(&locator).is_err() {
@@ -1117,19 +1150,41 @@ fn load_running_locator(project: Option<String>) -> Result<(String, serde_json::
     Ok((project, document))
 }
 
+fn is_allowed_locator_env_key(key: &str) -> bool {
+    plan::EMULATOR_ENV.iter().any(|(name, _, _)| *name == key)
+        || matches!(
+            key,
+            "FIREBASE_CONFIG"
+                | "GOOGLE_CLOUD_PROJECT"
+                | "GCLOUD_PROJECT"
+                | "GOOGLE_CLOUD_QUOTA_PROJECT"
+                | "FIREEMU_CONTROL_URL"
+                | "FIREEMU_CONTROL_TOKEN"
+                | "FIREEMU_FUNCTIONS_HOST"
+                | "FIREEMU_HOSTING_HOST"
+                | "FIREEMU_APP_CHECK_EMULATOR_HOST"
+                | "FIREEMU_APP_CHECK_JWKS_URL"
+                | "FIREBASE_STORAGE_EMULATOR_ADMIN_CAPABILITY"
+                | "STORAGE_EMULATOR_HOST"
+                | "FIREBASE_FIRESTORE_EMULATOR_ADDRESS"
+        )
+}
+
 fn locator_environment(document: &serde_json::Value) -> Result<Vec<(String, String)>, CliError> {
     let map = document
         .get("fireemuEnvironment")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| {
             CliError::refused(
-                "the running suite locator does not carry fireemuEnvironment (start the suite with fireemu >= 0.72.0)",
+                "the running suite locator does not carry fireemuEnvironment (start the suite with a current fireemu build)",
             )
         })?;
     let mut out = Vec::with_capacity(map.len());
     for (k, v) in map {
-        if let Some(s) = v.as_str() {
-            out.push((k.clone(), s.to_owned()));
+        if is_allowed_locator_env_key(k) {
+            if let Some(s) = v.as_str() {
+                out.push((k.clone(), s.to_owned()));
+            }
         }
     }
     Ok(out)
@@ -1215,6 +1270,12 @@ fn exec_attach_command(args: &[String]) -> ExitCode {
         while i < flags.len() {
             match flags[i].as_str() {
                 "--attach" => i += 1,
+                "--help" | "-h" => {
+                    term::write_stdout_line(
+                        "usage: fireemu exec --attach [--project <id>] \"shell script\"\n       fireemu exec --attach [--project <id>] -- <command...>\nRun a command against an already-running fireemu suite.",
+                    );
+                    return Ok(0);
+                }
                 "--project" | "-P" => {
                     project = Some(
                         flags
@@ -1240,7 +1301,9 @@ fn exec_attach_command(args: &[String]) -> ExitCode {
         }
         let plan = match (argv_after, positional) {
             (Some(cmd), None) if !cmd.is_empty() => ExecCommand::Argv(cmd.to_vec()),
-            (Some(_), None) => return Err(CliError::usage("exec --attach needs a command after --")),
+            (Some(_), None) => {
+                return Err(CliError::usage("exec --attach needs a command after --"))
+            }
             (Some(_), Some(_)) => {
                 return Err(CliError::usage(
                     "exec --attach cannot combine a shell script with `-- <command...>`",
@@ -1268,9 +1331,9 @@ fn exec_attach_command(args: &[String]) -> ExitCode {
                 c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
                 c
             }
-            ExecCommand::Argv(argv) => {
-                let mut c = std::process::Command::new(&argv[0]);
-                c.args(&argv[1..]);
+            ExecCommand::Argv(cmd_argv) => {
+                let mut c = std::process::Command::new(&cmd_argv[0]);
+                c.args(&cmd_argv[1..]);
                 c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
                 c
             }
@@ -1326,6 +1389,7 @@ fn parse_clock_duration_body(raw: &str) -> Result<serde_json::Value, CliError> {
 
 fn clock_command(args: &[String]) -> Result<(), CliError> {
     let mut project = None;
+    let mut allow_backwards = false;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1338,9 +1402,13 @@ fn clock_command(args: &[String]) -> Result<(), CliError> {
                 );
                 i += 2;
             }
+            "--allow-backwards" => {
+                allow_backwards = true;
+                i += 1;
+            }
             "--help" | "-h" => {
                 term::write_stdout_line(
-                    "usage: fireemu clock [--project <id>] <get | advance <duration> | freeze | resume | set <iso-instant>>\nControl the virtual clock of a running fireemu suite.",
+                    "usage: fireemu clock [--project <id>] <get | advance <duration> | freeze | resume | set <iso-instant> [--allow-backwards]>\nControl the virtual clock of a running fireemu suite.",
                 );
                 return Ok(());
             }
@@ -1354,22 +1422,38 @@ fn clock_command(args: &[String]) -> Result<(), CliError> {
     let (address, token) = locator_control_target(&document)?;
     let (method, path, body) = match rest.first().map(String::as_str) {
         None | Some("get") => ("GET", "/v1/sessions/default", None),
-        Some("freeze") => ("POST", "/v1/sessions/default/clock:freeze", Some("{}".to_owned())),
-        Some("resume") => ("POST", "/v1/sessions/default/clock:resume", Some("{}".to_owned())),
+        Some("freeze") => (
+            "POST",
+            "/v1/sessions/default/clock:freeze",
+            Some("{}".to_owned()),
+        ),
+        Some("resume") => (
+            "POST",
+            "/v1/sessions/default/clock:resume",
+            Some("{}".to_owned()),
+        ),
         Some("advance") => {
-            let dur = rest
-                .get(1)
-                .ok_or_else(|| CliError::usage("clock advance needs a duration (e.g. 5m, 30s, PT5M)"))?;
+            let dur = rest.get(1).ok_or_else(|| {
+                CliError::usage("clock advance needs a duration (e.g. 5m, 30s, PT5M)")
+            })?;
             let payload = parse_clock_duration_body(dur)?;
-            ("POST", "/v1/sessions/default/clock:advance", Some(payload.to_string()))
+            (
+                "POST",
+                "/v1/sessions/default/clock:advance",
+                Some(payload.to_string()),
+            )
         }
         Some("set") => {
             let instant = rest
                 .get(1)
                 .ok_or_else(|| CliError::usage("clock set needs an ISO-8601 instant"))?;
-            let allow_backwards = rest.iter().any(|a| a == "--allow-backwards");
-            let payload = serde_json::json!({ "instant": instant, "allowBackwards": allow_backwards });
-            ("POST", "/v1/sessions/default/clock:set", Some(payload.to_string()))
+            let payload =
+                serde_json::json!({ "instant": instant, "allowBackwards": allow_backwards });
+            (
+                "POST",
+                "/v1/sessions/default/clock:set",
+                Some(payload.to_string()),
+            )
         }
         Some(other) => {
             return Err(CliError::usage(format!(
@@ -1377,9 +1461,8 @@ fn clock_command(args: &[String]) -> Result<(), CliError> {
             )));
         }
     };
-    let (status, response) =
-        request_loopback_json(method, &address, path, body.as_deref(), &token)
-            .map_err(CliError::refused)?;
+    let (status, response) = request_loopback_json(method, &address, path, body.as_deref(), &token)
+        .map_err(CliError::refused)?;
     if !(200..300).contains(&status) {
         return Err(CliError::refused(format!(
             "control API {method} {path} returned HTTP {status}: {}",
@@ -1421,11 +1504,13 @@ fn ctl_command(args: &[String]) -> Result<(), CliError> {
         .ok_or_else(|| CliError::usage("ctl needs an HTTP method (GET, POST, PUT, PATCH, DELETE)"))?
         .to_ascii_uppercase();
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
-        return Err(CliError::usage(format!("unsupported HTTP method {method:?}")));
+        return Err(CliError::usage(format!(
+            "unsupported HTTP method {method:?}"
+        )));
     }
-    let path = rest
-        .get(1)
-        .ok_or_else(|| CliError::usage("ctl needs a Control API path (e.g. /v1/sessions/default)"))?;
+    let path = rest.get(1).ok_or_else(|| {
+        CliError::usage("ctl needs a Control API path (e.g. /v1/sessions/default)")
+    })?;
     if !path.starts_with('/') {
         return Err(CliError::usage("ctl path must start with '/'"));
     }
@@ -4004,10 +4089,7 @@ async fn bind_service_listener(
     tokio::net::TcpListener::bind(addr).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::AddrInUse {
             let locator_path = hub::Locator::path_for(project);
-            if let Some(pid) = hub::read_locator(&locator_path)
-                .ok()
-                .and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64))
-            {
+            if let Some(pid) = hub::live_fireemu_pid(&locator_path) {
                 return format!(
                     "bind {addr} ({service}): {error} — another fireemu suite for project {project:?} is already running (pid {pid}); stop it, pass a different port, or run `fireemu env` / `fireemu exec --attach`"
                 );
@@ -4913,10 +4995,7 @@ fn app_check_state(
     if !quiet {
         let notified = Arc::new(Mutex::new(std::collections::BTreeSet::<&'static str>::new()));
         registry.set_denial_notice(Arc::new(move |obs| {
-            let first = notified
-                .lock()
-                .map(|mut set| set.insert(obs.service))
-                .unwrap_or(false);
+            let first = notified.lock().is_ok_and(|mut set| set.insert(obs.service));
             if first {
                 errln!(
                     "note: {}: App Check rejected {} ({}; appCheck.services.{} = \"enforced\")",

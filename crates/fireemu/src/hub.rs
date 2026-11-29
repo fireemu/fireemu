@@ -350,8 +350,17 @@ pub const MAX_LOCATOR_BYTES: u64 = 64 * 1024;
 /// it is a regular file (never a symlink) that this user owns, that no one else can write, and
 /// that is small. A refusal names the file, never its contents.
 pub fn read_locator(path: &std::path::Path) -> Result<Value, String> {
+    use std::io::Read as _;
     let refusal = |what: &str| format!("{}: {what}", path.display());
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| refusal(&e.to_string()))?;
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts.open(path).map_err(|e| refusal(&e.to_string()))?;
+    let metadata = file.metadata().map_err(|e| refusal(&e.to_string()))?;
     if !metadata.file_type().is_file() {
         return Err(refusal("is not a regular file"));
     }
@@ -369,7 +378,14 @@ pub fn read_locator(path: &std::path::Path) -> Result<Value, String> {
             return Err(refusal("is writable by another user"));
         }
     }
-    let text = std::fs::read_to_string(path).map_err(|e| refusal(&e.to_string()))?;
+    let mut text = String::new();
+    let mut limited = file.take(MAX_LOCATOR_BYTES + 1);
+    limited
+        .read_to_string(&mut text)
+        .map_err(|e| refusal(&e.to_string()))?;
+    if text.len() as u64 > MAX_LOCATOR_BYTES {
+        return Err(refusal("is larger than a locator document"));
+    }
     serde_json::from_str(&text).map_err(|e| refusal(&format!("does not parse: {e}")))
 }
 
@@ -400,6 +416,19 @@ fn existing_pid(path: &std::path::Path) -> Option<u32> {
         .get("pid")
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok())
+}
+
+/// The `pid` of a live Fireemu locator file (must belong to a running process and carry
+/// `fireemuControlToken`), for port-conflict diagnostics.
+#[must_use]
+pub fn live_fireemu_pid(path: &std::path::Path) -> Option<u32> {
+    let doc = read_locator(path).ok()?;
+    doc.get("fireemuControlToken").and_then(Value::as_str)?;
+    let pid = doc
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())?;
+    process_is_alive(pid).then_some(pid)
 }
 
 /// The `pid` of a locator file whose process still exists.
