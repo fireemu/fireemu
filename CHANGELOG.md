@@ -8,6 +8,20 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.71.1] - 2026-11-29
+
+### Changed
+
+- Emulator UI Missing-index diagnostics displays the effective missing-index mode (`Strict (refuse)`, `Strict (report)`, or `Emulator (assume)`) with mode-accurate guidance, puts the local index definition and a copyable `--write-missing-indexes` merge command before the collapsible production-shaped SDK error, and scopes named-database merge guidance to an explicit per-database file path.
+- Control API `GET /v1/sessions/default/rules/requests` includes an RFC 3339 `recordedAt` timestamp on each entry and records Storage trace paths with their bucket (`b/<bucket>/o/...`); Emulator UI Rules Requests shows the `Time` column, links Firestore documents and Storage folders directly to the browser, and focuses the first evaluated expression when opening a trace.
+
+### Fixed
+
+- Emulator UI Overview Web SDK snippet, Storage default bucket selection, and `GET /ui/api/storage/buckets` respect `storage.defaultBucket` (including `firebasestorage.app`-only configurations) and filter session bucket lookups to the active project so uploads and snippets never target an undeclared `.appspot.com` bucket.
+- Emulator UI Overview services card and connection snippets (`.env`, Shell, Web SDK, Admin SDK) reflect `--only` service selection instead of advertising disabled Firestore, Auth, or Storage listeners at the control port.
+- Control API `GET /v1/sessions/default/rules/requests` merges Firestore and Storage request traces in true reverse chronological order using a shared monotonic counter rather than appending Storage traces after Firestore traces.
+- Emulator UI Firestore document JSON editor `<textarea>` has an accessible name (`Document JSON`) and `aria-describedby` linkage to its editing instructions.
+
 ## [0.71.0] - 2026-11-29
 
 ### Added
@@ -1651,7 +1665,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.71.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.71.1...HEAD
+[0.71.1]: https://github.com/fireemu/fireemu/compare/v0.71.0...v0.71.1
 [0.71.0]: https://github.com/fireemu/fireemu/compare/v0.70.0...v0.71.0
 [0.70.0]: https://github.com/fireemu/fireemu/compare/v0.69.0...v0.70.0
 [0.69.0]: https://github.com/fireemu/fireemu/compare/v0.68.0...v0.69.0
