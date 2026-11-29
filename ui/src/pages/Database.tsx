@@ -442,81 +442,81 @@ const Scope: Component<{ session: string; project: string; initialPath: string }
         empty={instances.data()?.instances.length === 0}
         emptyMessage={t("database.noInstances")}
       >
-      <div class="card mb-4 space-y-3">
-        <div class="grid gap-3 md:grid-cols-2">
-          <div>
-            <label class="label" for="database-instance">
-              {t("database.instance")}
-            </label>
-            <select
-              id="database-instance"
-              class="input"
-              value={namespace()}
-              onChange={(event) => {
-                const next = event.currentTarget.value;
-                event.currentTarget.value = namespace();
-                requestScopeChange(() => setNamespace(next));
+        <div class="card mb-4 space-y-3">
+          <div class="grid gap-3 md:grid-cols-2">
+            <div>
+              <label class="label" for="database-instance">
+                {t("database.instance")}
+              </label>
+              <select
+                id="database-instance"
+                class="input"
+                value={namespace()}
+                onChange={(event) => {
+                  const next = event.currentTarget.value;
+                  event.currentTarget.value = namespace();
+                  requestScopeChange(() => setNamespace(next));
+                }}
+              >
+                <For each={instances.data()?.instances ?? []}>
+                  {(instance) => <option value={instance.name}>{instance.name}</option>}
+                </For>
+              </select>
+            </div>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                requestScopeChange(() => setPath(pathDraft()));
               }}
             >
-              <For each={instances.data()?.instances ?? []}>
-                {(instance) => <option value={instance.name}>{instance.name}</option>}
-              </For>
-            </select>
-          </div>
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              requestScopeChange(() => setPath(pathDraft()));
-            }}
-          >
-            <label class="label" for="database-path">
-              {t("database.path")}
-            </label>
-            <div class="flex gap-2">
-              <input
-                id="database-path"
-                class="input mono flex-1"
-                value={pathDraft()}
-                onInput={(event) => setPathDraft(event.currentTarget.value)}
-              />
-              <button type="submit" class="btn">
-                {t("database.open")}
-              </button>
-            </div>
-          </form>
-        </div>
-        <nav
-          class="mono flex flex-wrap items-center gap-1 text-sm"
-          aria-label={t("database.tree")}
-          data-testid="database-breadcrumbs"
-        >
-          <For each={rtdbBreadcrumbs(path(), t("database.treeRoot"))}>
-            {(crumb, i) => (
-              <>
-                <Show when={i() > 0}>
-                  <span class="text-muted">/</span>
-                </Show>
-                <button type="button" class="link" onClick={() => navigateToPath(crumb.path)}>
-                  {crumb.label}
+              <label class="label" for="database-path">
+                {t("database.path")}
+              </label>
+              <div class="flex gap-2">
+                <input
+                  id="database-path"
+                  class="input mono flex-1"
+                  value={pathDraft()}
+                  onInput={(event) => setPathDraft(event.currentTarget.value)}
+                />
+                <button type="submit" class="btn">
+                  {t("database.open")}
                 </button>
-              </>
-            )}
-          </For>
-        </nav>
-      </div>
-      <Show when={namespace() && JSON.stringify([namespace(), path()])} keyed>
-        {(target) => {
-          const [selected, location] = JSON.parse(target) as [string, string];
-          return (
-            <Editor
-              scope={{ session: props.session, project: props.project, namespace: selected }}
-              path={location}
-              onNavigatePath={navigateToPath}
-            />
-          );
-        }}
-      </Show>
-    </FetchState>
+              </div>
+            </form>
+          </div>
+          <nav
+            class="mono flex flex-wrap items-center gap-1 text-sm"
+            aria-label={t("database.tree")}
+            data-testid="database-breadcrumbs"
+          >
+            <For each={rtdbBreadcrumbs(path(), t("database.treeRoot"))}>
+              {(crumb, i) => (
+                <>
+                  <Show when={i() > 0}>
+                    <span class="text-muted">/</span>
+                  </Show>
+                  <button type="button" class="link" onClick={() => navigateToPath(crumb.path)}>
+                    {crumb.label}
+                  </button>
+                </>
+              )}
+            </For>
+          </nav>
+        </div>
+        <Show when={namespace() && JSON.stringify([namespace(), path()])} keyed>
+          {(target) => {
+            const [selected, location] = JSON.parse(target) as [string, string];
+            return (
+              <Editor
+                scope={{ session: props.session, project: props.project, namespace: selected }}
+                path={location}
+                onNavigatePath={navigateToPath}
+              />
+            );
+          }}
+        </Show>
+      </FetchState>
     </Show>
   );
 };

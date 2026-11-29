@@ -113,3 +113,14 @@ it("ignores a clear-plan failure that arrives after switching to another session
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(ui.queryByText("clear failed")).toBeNull();
 });
+
+it("renders brand header as a link to root with version info", () => {
+  appState.setConfig({
+    ...appState.config(),
+    version: "0.71.2",
+  });
+  const ui = render(() => <Router root={App}>{routes}</Router>);
+  const brandLink = ui.getByTestId("brand-home-link") as HTMLAnchorElement;
+  expect(brandLink.getAttribute("href")).toBe("/");
+  expect(ui.getByTestId("brand-version").textContent).toBe("v0.71.2");
+});

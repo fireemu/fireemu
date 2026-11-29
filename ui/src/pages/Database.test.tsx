@@ -231,3 +231,35 @@ it("preserves a newer Rules draft after native save completion", async () => {
   await h.findByText("Database Rules saved");
   expect((editor as HTMLTextAreaElement).value).toBe('// newer\n{"rules":{".read":false}}');
 });
+
+it("shows a disabled-service empty state without Retry when Realtime Database is disabled", async () => {
+  appState.setConfig({ ...appState.config(), databaseEnabled: false });
+  const h = mount();
+  const callout = await h.findByTestId("database-unavailable");
+  expect(callout.textContent).toContain("--only");
+  expect(callout.textContent).toContain("emulators.database");
+  expect(h.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(api.databaseInstances).not.toHaveBeenCalled();
+});
+
+it("shows a disabled-service empty state without Retry when instances returns 503", async () => {
+  appState.setConfig({ ...appState.config(), databaseEnabled: true });
+  vi.mocked(api.databaseInstances).mockImplementation(() =>
+    errAsync({ status: 503, message: "Realtime Database is not enabled" }),
+  );
+  const h = mount();
+  const callout = await h.findByTestId("database-unavailable");
+  expect(callout.textContent).toContain("--only");
+  expect(h.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("keeps Retry available on non-503 server errors when Realtime Database is enabled", async () => {
+  appState.setConfig({ ...appState.config(), databaseEnabled: true });
+  vi.mocked(api.databaseInstances).mockImplementation(() =>
+    errAsync({ status: 500, message: "internal failure" }),
+  );
+  const h = mount();
+  await h.findByText(/internal failure/);
+  expect(h.queryByTestId("database-unavailable")).toBeNull();
+  expect(h.getByRole("button", { name: "Retry" })).toBeTruthy();
+});

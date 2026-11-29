@@ -659,3 +659,92 @@ it("opens a synthetic invocation after selecting a linked event", async () => {
     expect(ui.getByTestId("timeline-detail").textContent).toContain("0 / synthetic"),
   );
 });
+
+it("surfaces the last reload failure with original source path while previous generation stays active", async () => {
+  mocks.overview.mockReturnValue(
+    okAsync({
+      ...owner,
+      status: {
+        ...owner.status,
+        codebases: [
+          {
+            codebase: "default",
+            functions: ["notebookStatus"],
+            runnerAlive: true,
+            generation: 3,
+            lastReload: {
+              status: "failed",
+              activeGeneration: 3,
+              error:
+                "functions/index.cjs:42\nconst secondInvalidEdit = ;\nSyntaxError: Unexpected token ';'",
+              awaitingSourceChange: true,
+              at: "2026-11-29T02:00:00Z",
+            },
+          },
+        ],
+      },
+    }),
+  );
+  const ui = render(() => (
+    <Router>
+      <Route path="*" component={Functions} />
+    </Router>
+  ));
+  const statusRow = await ui.findByTestId("codebase-status-default");
+  expect(statusRow.textContent).toContain("gen 3");
+  const errBox = await ui.findByTestId("codebase-reload-error-default");
+  expect(errBox.textContent).toContain("keeping generation 3 active");
+  expect(errBox.textContent).toContain("Paused until source files change.");
+  expect(errBox.textContent).toContain("functions/index.cjs:42");
+  expect(errBox.textContent).toContain("SyntaxError: Unexpected token ';'");
+});
+
+it("hides reload error banner when lastReload succeeded and shows backoff notice for transient failures", async () => {
+  mocks.overview.mockReturnValue(
+    okAsync({
+      ...owner,
+      status: {
+        ...owner.status,
+        codebases: [
+          {
+            codebase: "healthy",
+            functions: ["okFn"],
+            runnerAlive: true,
+            generation: 2,
+            lastReload: {
+              status: "ok",
+              activeGeneration: 2,
+              error: null,
+              awaitingSourceChange: false,
+              at: "2026-11-29T02:01:00Z",
+            },
+          },
+          {
+            codebase: "flaky",
+            functions: ["retryFn"],
+            runnerAlive: true,
+            generation: 1,
+            lastReload: {
+              status: "failed",
+              activeGeneration: 1,
+              error: "runner start timed out after 10s",
+              awaitingSourceChange: false,
+              at: "2026-11-29T02:02:00Z",
+            },
+          },
+        ],
+      },
+    }),
+  );
+  const ui = render(() => (
+    <Router>
+      <Route path="*" component={Functions} />
+    </Router>
+  ));
+  await ui.findByTestId("codebase-status-healthy");
+  expect(ui.queryByTestId("codebase-reload-error-healthy")).toBeNull();
+  const flakyErr = await ui.findByTestId("codebase-reload-error-flaky");
+  expect(flakyErr.textContent).toContain("keeping generation 1 active");
+  expect(flakyErr.textContent).toContain("Retrying with backoff.");
+  expect(flakyErr.textContent).toContain("runner start timed out after 10s");
+});

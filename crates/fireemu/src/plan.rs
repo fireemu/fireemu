@@ -651,16 +651,15 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
             error: None,
         });
     }
-    let mut single =
-        |setting: &str, value: &Option<String>, pointer: &str, check: Option<&str>| {
-            if let Some(value) = value {
-                let mut row = path_row(setting, value, Some(pointer), facts);
-                if let Some(label) = check {
-                    row.error = validate_readable_file(label, value);
-                }
-                rows.push(row);
+    let mut single = |setting: &str, value: &Option<String>, pointer: &str, check: Option<&str>| {
+        if let Some(value) = value {
+            let mut row = path_row(setting, value, Some(pointer), facts);
+            if let Some(label) = check {
+                row.error = validate_readable_file(label, value);
             }
-        };
+            rows.push(row);
+        }
+    };
     single(
         "rules.source",
         &cfg.rules_file,

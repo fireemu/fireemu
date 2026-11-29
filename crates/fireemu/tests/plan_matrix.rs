@@ -218,8 +218,12 @@ fn run_row(index: usize, row: (&str, &str, &str, &str, &str, &str)) {
                 "firebase.json",
                 r#"{"firestore": {"rules": "fb.rules"}}"#,
             );
+            write(&dir, "fb.rules", "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if false; } } }\n");
         }
-        _ => toml.push_str("[rules]\nsource = \"c.rules\"\n"),
+        _ => {
+            toml.push_str("[rules]\nsource = \"c.rules\"\n");
+            write(&dir, "c.rules", "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if false; } } }\n");
+        }
     }
     write(&dir, &format!("{toml_dir}fireemu.toml"), &toml);
     if matches!(project, "flag-alias" | "rc-default") {

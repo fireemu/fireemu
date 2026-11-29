@@ -5401,3 +5401,74 @@ fn rules_requests_merges_firestore_and_storage_in_chronological_order_with_times
         );
     }
 }
+
+#[test]
+fn rules_requests_includes_named_firestore_databases_with_database_scope() {
+    use fireemu_core_rules::coverage::{Coverage, RequestTrace};
+    use fireemu_core_rules::runtime::LoadedRules;
+
+    let mut s = state(Arc::new(AtomicUsize::new(0)));
+    let default_rules = LoadedRules::from_source(
+        "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{d=**} { allow read: if false; } } }\n",
+    )
+    .unwrap();
+    let named_rules = LoadedRules::from_source(
+        "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /reviews/{id} { allow read: if false; } } }\n",
+    )
+    .unwrap();
+    s.rules.replace_loaded(default_rules).unwrap();
+    let named_slot = Arc::new(fireemu_core_rules::runtime::RulesetSlot::new(named_rules));
+    s.database_rules
+        .insert("review-notes".to_owned(), named_slot.clone());
+
+    let initial = handle(&s, "GET", "/v1/sessions/default/rules/requests", &json!({}));
+    assert_eq!(initial.status, 200);
+    let dbs = initial.body["databases"].as_array().unwrap();
+    assert_eq!(dbs.len(), 2);
+    assert_eq!(dbs[0]["database"], "(default)");
+    assert_eq!(dbs[0]["loaded"], true);
+    assert_eq!(dbs[1]["database"], "review-notes");
+    assert_eq!(dbs[1]["loaded"], true);
+
+    {
+        let snap = s.rules.snapshot().unwrap();
+        let mut diag = snap.diagnostics.lock().unwrap();
+        diag.push(&Coverage::default(), |sequence| RequestTrace {
+            sequence,
+            method: "get",
+            path: "databases/(default)/documents/notes/default-denial-2".to_owned(),
+            allowed: false,
+            reason: "denied".to_owned(),
+            uid: None,
+            expressions: Vec::new(),
+        });
+    }
+    {
+        let snap = named_slot.snapshot().unwrap();
+        let mut diag = snap.diagnostics.lock().unwrap();
+        diag.push(&Coverage::default(), |sequence| RequestTrace {
+            sequence,
+            method: "get",
+            path: "databases/review-notes/documents/reviews/named-denial-2".to_owned(),
+            allowed: false,
+            reason: "denied".to_owned(),
+            uid: None,
+            expressions: Vec::new(),
+        });
+    }
+
+    let res = handle(&s, "GET", "/v1/sessions/default/rules/requests", &json!({}));
+    assert_eq!(res.status, 200);
+    let requests = res.body["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["database"], "review-notes");
+    assert!(requests[0]["path"]
+        .as_str()
+        .unwrap()
+        .contains("named-denial-2"));
+    assert_eq!(requests[1]["database"], "(default)");
+    assert!(requests[1]["path"]
+        .as_str()
+        .unwrap()
+        .contains("default-denial-2"));
+}

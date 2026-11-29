@@ -713,4 +713,116 @@ describe("rules request chronology, resource links, and expression focus", () =>
     const exprBtn = await h.findByTestId("rules-request-expression-0");
     expect(exprBtn.getAttribute("aria-pressed")).toBe("true");
   });
+
+  it("shows named Firestore database denials with scope and database filter", async () => {
+    const defaultSource =
+      "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /{document=**} { allow read: if false; }\n  }\n}\n";
+    const namedSource =
+      "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /reviews/{id} { allow read: if request.auth != null; }\n  }\n}\n";
+    const exprOffset = namedSource.indexOf("request.auth != null");
+    vi.mocked(api.rulesRequests).mockImplementation(() =>
+      okAsync({
+        capacity: 100,
+        loaded: true,
+        source: defaultSource,
+        databases: [
+          { database: "(default)", loaded: true, source: defaultSource },
+          { database: "review-notes", loaded: true, source: namedSource },
+        ],
+        storageLoaded: false,
+        storageSource: null,
+        generation: "3",
+        requests: [
+          {
+            sequence: 1,
+            service: "firestore",
+            database: "review-notes",
+            recordedAt: "2026-11-29T02:00:02.000Z",
+            method: "get",
+            path: "databases/review-notes/documents/reviews/named-denial-2",
+            allowed: false,
+            reason: "denied",
+            uid: null,
+            expressions: [
+              {
+                line: 4,
+                column: 41,
+                currentOffset: exprOffset,
+                endOffset: exprOffset + "request.auth != null".length,
+                values: [{ value: { kind: "bool", bool: false }, count: 1 }],
+              },
+            ],
+          },
+          {
+            sequence: 1,
+            service: "firestore",
+            database: "(default)",
+            recordedAt: "2026-11-29T02:00:01.000Z",
+            method: "get",
+            path: "databases/(default)/documents/notes/default-denial-2",
+            allowed: false,
+            reason: "denied",
+            uid: null,
+            expressions: [],
+          },
+        ],
+      }),
+    );
+    const h = mount();
+    const table = await h.findByTestId("rules-requests");
+    expect(h.getByTestId("rules-requests-scope").textContent).toContain("(default), review-notes");
+    expect(table.textContent).toContain("named-denial-2");
+    expect(table.textContent).toContain("default-denial-2");
+    expect(table.textContent).toContain("firestore · review-notes");
+    expect(table.textContent).not.toContain("firestore · (default)");
+
+    const dbFilter = h.getByTestId("rules-filter-database") as HTMLSelectElement;
+    fireEvent.change(dbFilter, { target: { value: "review-notes" } });
+    expect(table.textContent).toContain("named-denial-2");
+    expect(table.textContent).not.toContain("default-denial-2");
+
+    fireEvent.click(h.getByTestId("rules-request-trace-1"));
+    const exprBtn = await h.findByTestId("rules-request-expression-0");
+    expect(exprBtn.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("renders requests when only a named Firestore database has rules loaded", async () => {
+    vi.mocked(api.rulesRequests).mockImplementation(() =>
+      okAsync({
+        capacity: 100,
+        loaded: false,
+        source: null,
+        databases: [
+          { database: "(default)", loaded: false, source: null },
+          {
+            database: "review-notes",
+            loaded: true,
+            source: "rules_version = '2'; service cloud.firestore {}",
+          },
+        ],
+        storageLoaded: false,
+        storageSource: null,
+        generation: "1",
+        requests: [
+          {
+            sequence: 1,
+            service: "firestore",
+            database: "review-notes",
+            recordedAt: "2026-11-29T02:00:02.000Z",
+            method: "get",
+            path: "databases/review-notes/documents/reviews/only-named",
+            allowed: false,
+            reason: "denied",
+            uid: null,
+            expressions: [],
+          },
+        ],
+      }),
+    );
+    const h = mount();
+    const table = await h.findByTestId("rules-requests");
+    expect(table.textContent).toContain("only-named");
+    expect(h.getByTestId("rules-requests-scope").textContent).toContain("review-notes");
+    expect(h.queryByTestId("rules-filter-database")).toBeNull();
+  });
 });

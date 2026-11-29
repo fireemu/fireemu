@@ -101,6 +101,12 @@ const FIREBASE_JSON: &str = r#"{
 fn up_plan_reports_the_project_services_and_ports_without_starting_anything() {
     let dir = project("basic");
     write(&dir, "firebase.json", FIREBASE_JSON);
+    write(&dir, "firestore.rules", "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read, write: if false; } } }\n");
+    write(
+        &dir,
+        "firestore.indexes.json",
+        r#"{"indexes":[],"fieldOverrides":[]}"#,
+    );
     write(
         &dir,
         ".firebaserc",
@@ -1100,6 +1106,11 @@ fn the_text_plan_reports_inherited_variables_paths_defaults_and_ineffective_sett
     );
     write(
         &dir,
+        "fs.rules",
+        "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read, write: if false; } } }\n",
+    );
+    write(
+        &dir,
         "fireemu.toml",
         "schemaVersion = 1\nprofile = \"strict\"\nproductionExact = true\nfirebaseJson = \"firebase.json\"\n[trace]\nenabled = true\n",
     );
@@ -1759,5 +1770,142 @@ fn plan_omits_best_effort_note_for_explicit_ui_and_logging_ports_and_warns_on_no
     assert!(
         warnings.contains("prod-like-project") && warnings.contains("requireDemoPrefix"),
         "expected non-demo project warning in plan: {warnings}"
+    );
+}
+
+#[test]
+fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
+    let dir = project("preflight-inputs");
+    write(
+        &dir,
+        "missing-firestore.firebase.json",
+        r#"{"firestore":{"rules":"does-not-exist.rules"}}"#,
+    );
+
+    // Selected service (firestore) with missing rules file must fail --plan and print error next to path.
+    let bad_fs = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--firebase-json",
+            "missing-firestore.firebase.json",
+            "--only",
+            "firestore",
+        ],
+        &[],
+    );
+    assert!(
+        !bad_fs.status.success(),
+        "missing firestore rules must fail --plan"
+    );
+    let text = stdout(&bad_fs);
+    assert!(text.contains("does-not-exist.rules"), "{text}");
+    assert!(text.contains("error: rules source"), "{text}");
+
+    // Unselected service (only storage) with missing firestore rules file must still succeed.
+    let unselected = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--firebase-json",
+            "missing-firestore.firebase.json",
+            "--only",
+            "storage",
+        ],
+        &[],
+    );
+    assert!(
+        unselected.status.success(),
+        "unselected firestore missing rules should not fail --only storage: {}",
+        stderr(&unselected)
+    );
+
+    // Named Firestore database with missing rules file must fail --plan when firestore is selected.
+    write(
+        &dir,
+        "valid.rules",
+        "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{d=**} { allow read: if false; } } }\n",
+    );
+    write(
+        &dir,
+        "named-missing.firebase.json",
+        r#"{"firestore":[{"database":"(default)","rules":"valid.rules"},{"database":"review-notes","rules":"missing-named.rules"}]}"#,
+    );
+    let bad_named = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--json",
+            "--firebase-json",
+            "named-missing.firebase.json",
+            "--only",
+            "firestore",
+        ],
+        &[],
+    );
+    assert!(!bad_named.status.success());
+    let named_plan: Value = serde_json::from_str(&stdout(&bad_named)).unwrap();
+    let named_row = named_plan["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["setting"] == "firestore[review-notes].rules")
+        .expect("named rules path row");
+    assert!(
+        named_row["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("missing-named.rules")),
+        "{named_row}"
+    );
+
+    // Import directory containing a regular file but no firebase-export-metadata.json must fail --plan.
+    write(&dir, "wrong-import/notes.txt", "not an export");
+    let bad_import = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--only",
+            "firestore",
+            "--import",
+            "wrong-import",
+        ],
+        &[],
+    );
+    assert!(
+        !bad_import.status.success(),
+        "non-export directory must fail --plan"
+    );
+    assert!(
+        stdout(&bad_import).contains("firebase-export-metadata.json"),
+        "{}",
+        stdout(&bad_import)
+    );
+
+    // Valid export directory passes --plan.
+    write(
+        &dir,
+        "good-import/firebase-export-metadata.json",
+        r#"{"version":"15.28.2","firestore":{"version":"1.19.0","path":"firestore_export","metadata_file":"firestore_export/firestore_export.overall_export_metadata"}}"#,
+    );
+    let good_import = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--only",
+            "firestore",
+            "--import",
+            "good-import",
+        ],
+        &[],
+    );
+    assert!(
+        good_import.status.success(),
+        "valid export metadata should pass --plan: {}",
+        stderr(&good_import)
     );
 }

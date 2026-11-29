@@ -152,4 +152,14 @@ describe("Firestore page dogfood fixes", () => {
       text.indexOf("Production-shaped SDK error"),
     );
   });
+
+  it("explains single-database replay scope in named database missing-index merge hint", async () => {
+    const view = mountAt("/firestore?db=review-notes");
+    const panel = await view.findByTestId("firestore-missing-indexes-panel");
+    fireEvent.click(panel.querySelector("summary")!);
+    const mergeBox = await view.findByTestId("firestore-missing-indexes-merge");
+    expect(mergeBox.textContent).toContain("run queries only against review-notes");
+    expect(mergeBox.textContent).toContain("multiple databases refuses to write");
+    expect(mergeBox.textContent).toContain("review-notes.indexes.json");
+  });
 });

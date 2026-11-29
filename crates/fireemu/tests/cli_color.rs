@@ -107,11 +107,11 @@ fn a_force_variable_colours_the_banner_and_only_adds_escape_sequences() {
     let plain = text(&exec(&dir, &[]).stdout);
     for variable in ["CLICOLOR_FORCE", "FORCE_COLOR"] {
         let coloured = text(&exec(&dir, &[(variable, "1")]).stdout);
-        let expected_coloured = format!("\x1b[1mfireemu exec (v{})\x1b[0m\n", env!("CARGO_PKG_VERSION"));
-        assert!(
-            coloured.starts_with(&expected_coloured),
-            "{coloured}"
+        let expected_coloured = format!(
+            "\x1b[1mfireemu exec (v{})\x1b[0m\n",
+            env!("CARGO_PKG_VERSION")
         );
+        assert!(coloured.starts_with(&expected_coloured), "{coloured}");
         assert!(
             coloured.contains("\x1b[36mfirestore (gRPC + REST)\x1b[0m:"),
             "{coloured}"
@@ -387,7 +387,10 @@ mod mixed_streams {
         let dir = scratch::Scratch::new("cli-color", "mixed-b");
         let err = dir.join("stderr.txt");
         let tty = under_pty(&format!("{} 2> '{}'", run_args(), err.display())).unwrap();
-        let expected_tty = format!("\x1b[1mfireemu exec (v{})\x1b[0m", env!("CARGO_PKG_VERSION"));
+        let expected_tty = format!(
+            "\x1b[1mfireemu exec (v{})\x1b[0m",
+            env!("CARGO_PKG_VERSION")
+        );
         assert!(tty.contains(&expected_tty), "{tty:?}");
         assert!(!std::fs::read_to_string(&err).unwrap().contains(ESC));
         let tty = under_pty(&format!("'{BIN}' exec --bogus 2> '{}'", err.display())).unwrap();

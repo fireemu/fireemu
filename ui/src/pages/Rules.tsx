@@ -475,9 +475,7 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
                   onChange={(e) => setDatabaseFilter(e.currentTarget.value)}
                 >
                   <option value="">{t("rules.filterAllDatabases")}</option>
-                  <For each={availableDatabases()}>
-                    {(db) => <option value={db}>{db}</option>}
-                  </For>
+                  <For each={availableDatabases()}>{(db) => <option value={db}>{db}</option>}</For>
                 </select>
               </Show>
               <input

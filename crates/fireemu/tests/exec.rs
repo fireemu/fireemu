@@ -244,7 +244,9 @@ fn the_command_gets_the_emulator_hosts_and_the_services_stop_with_it() {
     let expected_heading = format!("fireemu exec (v{})\n", env!("CARGO_PKG_VERSION"));
     assert!(stdout.starts_with(&expected_heading), "{stdout}");
     assert!(
-        stdout.contains("emulator hub:     disabled (emulators.hub / daemon.hubPort / --hub-port set to 0)"),
+        stdout.contains(
+            "emulator hub:     disabled (emulators.hub / daemon.hubPort / --hub-port set to 0)"
+        ),
         "{stdout}"
     );
     assert!(

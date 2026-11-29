@@ -20107,4 +20107,55 @@ throw new Error('intentional sibling startup failure');
             RunScheduleError::Refused("busy".to_owned())
         );
     }
+
+    #[test]
+    fn reload_failure_classification_and_backoff_distinguish_syntax_from_transient() {
+        use super::{
+            classify_reload_failure, next_transient_reload_delay, rewrite_reload_error_paths,
+            ReloadFailureKind,
+        };
+        assert_eq!(
+            classify_reload_failure(
+                "/tmp/snap/index.cjs:12\nconst x = ;\nSyntaxError: Unexpected token ';'"
+            ),
+            ReloadFailureKind::Deterministic
+        );
+        assert_eq!(
+            classify_reload_failure("Error: Cannot find module './missing'"),
+            ReloadFailureKind::Deterministic
+        );
+        assert_eq!(
+            classify_reload_failure("runner start timed out after 10s"),
+            ReloadFailureKind::Transient
+        );
+        assert_eq!(
+            classify_reload_failure("cannot bind 127.0.0.1:9229: Address already in use"),
+            ReloadFailureKind::Transient
+        );
+        assert_eq!(
+            classify_reload_failure("os error 11: resource temporarily unavailable (EAGAIN)"),
+            ReloadFailureKind::Transient
+        );
+
+        let d1 = next_transient_reload_delay(Duration::from_millis(750));
+        assert_eq!(d1, Duration::from_millis(1500));
+        let d2 = next_transient_reload_delay(d1);
+        assert_eq!(d2, Duration::from_secs(3));
+        let d_cap = next_transient_reload_delay(Duration::from_secs(20));
+        assert_eq!(d_cap, Duration::from_secs(30));
+
+        let rewritten = rewrite_reload_error_paths(
+            "/tmp/fireemu-reload-123/index.cjs:42\nSyntaxError: Unexpected token ';'",
+            std::path::Path::new("/tmp/fireemu-reload-123"),
+            std::path::Path::new("/work/app/functions"),
+        );
+        assert!(
+            rewritten.contains("/work/app/functions/index.cjs:42"),
+            "{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("/tmp/fireemu-reload-123"),
+            "{rewritten}"
+        );
+    }
 }
