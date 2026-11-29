@@ -143,15 +143,15 @@ exports.hello = onRequest((req, res) => {
             "{stderr}"
         );
         assert!(
-            stderr.contains(&format!("[functions:node] info {USER_COLOUR}\n")),
+            stderr.contains(&format!("[functions:node] info hello {USER_COLOUR}\n")),
             "{stderr}"
         );
         assert!(
-            stderr.contains("[functions:node] warning logger warn line\n"),
+            stderr.contains("[functions:node] warning hello logger warn line\n"),
             "{stderr}"
         );
         assert!(
-            stderr.contains("[functions:node] error Error: logger error line"),
+            stderr.contains("[functions:node] error hello Error: logger error line"),
             "{stderr}"
         );
 

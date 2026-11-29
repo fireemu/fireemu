@@ -8,6 +8,7 @@ without the environment variable the SDK's emulator behavior is unchanged.
 import contextvars
 import importlib.metadata
 import json
+import os
 
 ENVIRONMENT_VARIABLE = "FIREEMU_AUTH_BLOCKING_JWKS"
 NOTE_VERSION = "0.6.0"
