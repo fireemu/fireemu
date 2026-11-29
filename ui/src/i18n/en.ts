@@ -828,7 +828,9 @@ export const en = {
   "firestore.queryIndexLocalFix": "Local index definition",
   "firestore.queryIndexMergeCommand": "Merge locally on exit",
   "firestore.queryIndexMergeHint":
-    "Preserves existing indexes and field overrides in {file} when the emulator exits:",
+    "Restart with this flag and re-run queries (switches to report mode and preserves existing indexes and field overrides in {file} on exit):",
+  "firestore.queryIndexMergeNamedHint":
+    "For named database {database}, restart with an explicit per-database file path and re-run queries (switches to report mode and merges on exit):",
   "firestore.queryIndexProdError": "Production-shaped SDK error",
   "firestore.queryIndexEmpty": "No recorded reports for this database.",
   "firestore.queryIndexUnavailable": "Index reports are unavailable: {message}",

@@ -1108,6 +1108,10 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
                 i128::from(recorded_at_ms) * 1_000_000,
             )
             .to_rfc3339()
+            .map(|s| {
+                s.strip_suffix("000000Z")
+                    .map_or_else(|| s.clone(), |prefix| format!("{prefix}Z"))
+            })
             .unwrap_or_default();
             json!({
                 "sequence": trace.sequence,

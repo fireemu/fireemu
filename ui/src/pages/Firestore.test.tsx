@@ -141,7 +141,10 @@ describe("Firestore page dogfood fixes", () => {
       "only in strict report mode",
     );
     expect(view.getByTestId("firestore-missing-indexes-merge").textContent).toContain(
-      "fireemu up --write-missing-indexes=firestore.indexes.json",
+      "fireemu up --write-missing-indexes",
+    );
+    expect(view.getByTestId("firestore-missing-indexes-merge").textContent).toContain(
+      "firestore.indexes.json",
     );
     const text = panel.textContent ?? "";
     expect(text.indexOf('"collectionGroup": "notes"')).toBeGreaterThan(-1);

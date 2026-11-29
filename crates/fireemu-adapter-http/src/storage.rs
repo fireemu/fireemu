@@ -2903,7 +2903,11 @@ impl StorageState {
         if let Ok(mut sink) = rules.diagnostics.lock() {
             if traces_enabled {
                 let expressions = coverage.trace_entries();
-                let path = object_path.to_owned();
+                let path = if object_path.is_empty() {
+                    format!("b/{}/o", bucket.as_str())
+                } else {
+                    format!("b/{}/o/{object_path}", bucket.as_str())
+                };
                 let uid = ctx.auth.as_ref().map(|auth| auth.uid.clone());
                 let reason = denial_reason.clone().unwrap_or_default();
                 let method_str = storage_method_name(method);

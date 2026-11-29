@@ -289,11 +289,10 @@ const ruleResourceHref = (service: string, method: string, path: string): string
   const trimmed = path.replace(/^\/+/, "");
   if (!trimmed) return null;
   if (service === "firestore") {
-    const segments = trimmed
-      .split("/")
-      .filter((seg) => seg && seg !== "fireemu-placeholder" && seg !== "fireemu-any-prefix");
+    // Collection-group queries match across subcollections rather than one concrete resource.
+    if (trimmed.includes("fireemu-any-prefix")) return null;
+    const segments = trimmed.split("/").filter((seg) => seg && seg !== "fireemu-placeholder");
     if (segments.length === 0) return null;
-    // Strip synthetic list wildcards while keeping the collection or document prefix.
     const clean = method === "list" ? segments.join("/") : trimmed;
     return appHref(firestoreHref(clean, "(default)"));
   }
@@ -302,6 +301,9 @@ const ruleResourceHref = (service: string, method: string, path: string): string
     if (!match) return null;
     const bucket = match[1]!;
     const objectPath = (match[2] ?? "").replace(/^\/+/, "");
+    if (method === "list") {
+      return appHref(storageHref(objectPath.replace(/\/+$/, ""), bucket));
+    }
     const slash = objectPath.lastIndexOf("/");
     const folder = slash > 0 ? objectPath.slice(0, slash) : "";
     return appHref(storageHref(folder, bucket));
@@ -358,7 +360,14 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
     });
   });
   const identity = (r: RulesRequest) =>
-    JSON.stringify([props.scope, r.service, list.data()?.generation ?? null, r.sequence]);
+    JSON.stringify([
+      props.scope,
+      r.service,
+      list.data()?.generation ?? null,
+      r.sequence,
+      r.recordedAt ?? "",
+      r.path,
+    ]);
   const current = () => requests().find((r) => identity(r) === selected());
   const traceSource = () => {
     const req = current();

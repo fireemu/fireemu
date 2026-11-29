@@ -328,7 +328,7 @@ const Storage: Component = () => {
   );
   const bucketList = () => buckets()?.unwrapOr({ buckets: [] }).buckets ?? [];
   const defaultBucket = () =>
-    bucketList().find((entry) => entry.default)?.name ||
+    bucketList().find((entry) => entry.project === appState.project() && entry.default)?.name ||
     (appState.config().storageDefaultBucket === "firebasestorage.app"
       ? `${appState.project()}.firebasestorage.app`
       : `${appState.project()}.appspot.com`);

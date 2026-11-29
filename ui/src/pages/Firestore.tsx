@@ -1738,11 +1738,13 @@ const PageMissingIndexes: Component<{ session: string; root: string }> = (props)
         return t("firestore.queryIndexHintAssume");
     }
   };
+  const databaseId = () => props.root.match(/\/databases\/([^/]+)\/documents$/)?.[1] ?? "(default)";
+  const isDefaultDatabase = () => databaseId() === "(default)";
   const indexesFile = () => appState.config().firestoreIndexesFile || "firestore.indexes.json";
   const mergeCommand = () =>
-    appState.config().firestoreIndexesFile
-      ? `fireemu up --write-missing-indexes=${appState.config().firestoreIndexesFile}`
-      : "fireemu up --write-missing-indexes";
+    isDefaultDatabase()
+      ? "fireemu up --write-missing-indexes"
+      : `fireemu up --write-missing-indexes='${databaseId().replace(/'/g, "'\\''")}.indexes.json'`;
 
   return (
     <details class="card mt-4" data-testid="firestore-missing-indexes-panel">
@@ -1776,7 +1778,9 @@ const PageMissingIndexes: Component<{ session: string; root: string }> = (props)
           data-testid="firestore-missing-indexes-merge"
         >
           <p class="mb-1 text-secondary">
-            {t("firestore.queryIndexMergeHint", { file: indexesFile() })}
+            {isDefaultDatabase()
+              ? t("firestore.queryIndexMergeHint", { file: indexesFile() })
+              : t("firestore.queryIndexMergeNamedHint", { database: databaseId() })}
           </p>
           <div class="flex flex-wrap items-center gap-2">
             <code class="mono">{mergeCommand()}</code>

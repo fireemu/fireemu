@@ -2223,11 +2223,19 @@ fn rules_request_trace_matches_all_seeded_pict_combinations() {
         .iter()
         .find(|request| request["path"] == "notes/pict-0")
         .unwrap();
+    let recorded_at = small["recordedAt"]
+        .as_str()
+        .expect("recordedAt string on small trace");
+    assert!(
+        recorded_at.ends_with('Z') && recorded_at.contains('T'),
+        "unexpected recordedAt: {recorded_at:?}"
+    );
     assert_eq!(
         small,
         &json!({
             "sequence": 1,
             "service": "firestore",
+            "recordedAt": recorded_at,
             "method": "get",
             "path": "notes/pict-0",
             "allowed": true,
@@ -2245,7 +2253,9 @@ fn rules_request_trace_matches_all_seeded_pict_combinations() {
     );
     assert_eq!(
         small.to_string(),
-        r#"{"allowed":true,"expressions":[{"column":2,"currentOffset":10,"endOffset":11,"line":1,"values":[{"count":1,"value":{"kind":"string","string":"ordinary"}}]}],"method":"get","path":"notes/pict-0","reason":"","sequence":1,"service":"firestore","uid":null}"#,
+        format!(
+            r#"{{"allowed":true,"expressions":[{{"column":2,"currentOffset":10,"endOffset":11,"line":1,"values":[{{"count":1,"value":{{"kind":"string","string":"ordinary"}}}}]}}],"method":"get","path":"notes/pict-0","reason":"","recordedAt":"{recorded_at}","sequence":1,"service":"firestore","uid":null}}"#
+        ),
         "the serialized small trace remains byte-identical"
     );
 }

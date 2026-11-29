@@ -668,6 +668,28 @@ describe("rules request chronology, resource links, and expression focus", () =>
             uid: "u1",
             expressions: [],
           },
+          {
+            sequence: 3,
+            service: "firestore",
+            recordedAt: "2026-11-29T01:02:00.000Z",
+            method: "list",
+            path: "fireemu-any-prefix/notes/fireemu-placeholder",
+            allowed: false,
+            reason: "denied",
+            uid: "u1",
+            expressions: [],
+          },
+          {
+            sequence: 4,
+            service: "storage",
+            recordedAt: "2026-11-29T01:01:59.000Z",
+            method: "list",
+            path: "b/demo-app.firebasestorage.app/o/uploads/",
+            allowed: true,
+            reason: "",
+            uid: "u1",
+            expressions: [],
+          },
         ],
       }),
     );
@@ -681,6 +703,11 @@ describe("rules request chronology, resource links, and expression focus", () =>
     );
     const fsLink = h.getByTestId("rules-request-resource-firestore-1") as HTMLAnchorElement;
     expect(fsLink.getAttribute("href")).toBe("/ui/firestore/notes/n1?db=(default)");
+    expect(h.queryByTestId("rules-request-resource-firestore-3")).toBeNull();
+    const stListLink = h.getByTestId("rules-request-resource-storage-4") as HTMLAnchorElement;
+    expect(stListLink.getAttribute("href")).toBe(
+      "/ui/storage/uploads?bucket=demo-app.firebasestorage.app",
+    );
 
     fireEvent.click(h.getByTestId("rules-request-trace-2"));
     const exprBtn = await h.findByTestId("rules-request-expression-0");
