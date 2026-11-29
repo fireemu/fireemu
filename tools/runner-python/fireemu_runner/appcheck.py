@@ -224,7 +224,7 @@ def _emulator_service(stock, url: str, runtime_clock=None):
                 # the emulator session clock (matches crates/fireemu-core-app-check/src/verify.rs).
                 payload = _jwt.decode(
                     token,
-                    signing_key.key,
+                    getattr(signing_key, "key", signing_key),
                     algorithms=["RS256"],
                     audience=self._scoped_project_id,
                     options={"verify_iat": False, "verify_exp": False, "verify_nbf": False},
