@@ -157,6 +157,7 @@ fn state_full(
             firestore_missing_indexes_mode: "refuse".to_owned(),
             firestore_indexes_file: None,
             pubsub_addr: None,
+            database_addr: None,
             functions_addr: None,
             functions_source: None,
             ui_addr: "127.0.0.1:4000".to_owned(),

@@ -188,6 +188,11 @@ pub const DAEMON_OPTIONS: &[OptionSpec] = &[
         "Publish endpoint discovery, including a control capability, to this private file once every listener is bound, and remove it on graceful shutdown. For tooling such as fireemu/testing. Default: none.",
     ),
     opt(
+        &["--seed"],
+        Value::Required("<command>"),
+        "Run a one-shot shell command once all emulators are bound (with emulator host variables set), then keep serving. Fails startup if the seed command exits non-zero. Default: none.",
+    ),
+    opt(
         &["--owner-stdin"],
         Value::None,
         "Shut down when standard input is closed. For tooling such as fireemu/testing. Default: off.",
@@ -288,6 +293,27 @@ pub const TOPICS: [Topic; 7] = [
     Topic::Config,
 ];
 
+const CAPABILITIES_OPTIONS: &[OptionSpec] = &[
+    OptionSpec {
+        flags: &["--config"],
+        value: Value::Required("<path>"),
+        text: "Path to fireemu.toml or fireemu.json (determines the profile)",
+        exec_only: false,
+    },
+    OptionSpec {
+        flags: &["--firebase-json"],
+        value: Value::Required("<path>"),
+        text: "Path to firebase.json",
+        exec_only: false,
+    },
+    OptionSpec {
+        flags: &["-P", "--project"],
+        value: Value::Required("<id|alias>"),
+        text: "Project ID or .firebaserc alias",
+        exec_only: false,
+    },
+];
+
 impl Topic {
     /// The topic a command name (or alias) selects.
     pub fn for_command(name: &str) -> Option<Self> {
@@ -334,7 +360,8 @@ impl Topic {
         match self {
             Self::Init => INIT_OPTIONS,
             Self::Config => CONFIG_OPTIONS,
-            Self::Up | Self::Exec | Self::Capabilities => DAEMON_OPTIONS,
+            Self::Up | Self::Exec => DAEMON_OPTIONS,
+            Self::Capabilities => CAPABILITIES_OPTIONS,
             Self::Export => EXPORT_OPTIONS,
             Self::Doctor => DOCTOR_OPTIONS,
         }

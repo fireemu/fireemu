@@ -181,6 +181,7 @@ export const en = {
   "functions.triggerEventarc": "Eventarc: {event}; channel: {channel}; filters: {filters}",
   "functions.defaultChannel": "default channel",
   "functions.triggerBlockingAuth": "Blocking Auth: {event}",
+  "functions.triggerDatabase": "Realtime Database {event} on {reference}",
   "functions.triggerUnknown": "Unknown trigger: {kind}",
   "functions.triggerDetails": "Trigger details",
   "nav.overview": "Overview",

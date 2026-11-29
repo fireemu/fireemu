@@ -2485,6 +2485,7 @@ fn runner_debug_features(
 /// key turns a codebase with one v1 Realtime Database trigger into a runner that dies with a
 /// stack trace instead of a codebase whose unserved trigger is named.
 #[cfg(test)]
+#[allow(dead_code)]
 #[must_use]
 pub fn firebase_config(project: &str) -> String {
     firebase_config_for(
@@ -5193,6 +5194,10 @@ pub(crate) fn plan_codebase(
                     "firebase-functions".to_owned(),
                     environment.sdk_version.clone(),
                 );
+                if let Some(admin_version) = &environment.admin_sdk_version {
+                    plan.sdk
+                        .insert("firebase-admin".to_owned(), admin_version.clone());
+                }
             }
             plan.runner = Some(selection);
         }
@@ -5204,8 +5209,36 @@ pub(crate) fn plan_codebase(
                 plan.sdk.insert(package.to_owned(), version);
             }
         }
+        if plan.error.is_none() {
+            if let Some(missing) = missing_node_declared_main(Path::new(&source)) {
+                plan.error = Some(missing);
+            }
+        }
     }
     plan
+}
+
+fn missing_node_declared_main(source: &Path) -> Option<String> {
+    let pkg_path = source.join("package.json");
+    let raw = std::fs::read_to_string(&pkg_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let main = parsed.get("main")?.as_str()?.trim();
+    if main.is_empty() {
+        return None;
+    }
+    let entry = source.join(main);
+    if entry.exists() {
+        return None;
+    }
+    let hint = if source.join("tsconfig.json").exists() {
+        " (tsconfig.json found; run `npm run build` or `tsc --watch` first)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "functions entry point {} (from package.json \"main\": {main:?}) does not exist{hint}",
+        entry.display()
+    ))
 }
 
 /// Starts one codebase's runner, reads its environment and validates what it discovered.
@@ -5227,8 +5260,10 @@ async fn start_codebase(
     let python = crate::python_functions::codebase_language(codebase) == RuntimeLanguage::Python;
     let codebase_trusted = !python && callable_trusted_protocol;
     let selection = select_runner(cfg, codebase, &source, python, node_probe_cache).await?;
-    for note in selection.node.iter().flat_map(|node| &node.notes) {
-        errln!("{note}");
+    if !fireemu_adapter_support::term::quiet_enabled() {
+        for note in selection.node.iter().flat_map(|node| &node.notes) {
+            errln!("{note}");
+        }
     }
     let python_environment = selection.python_environment;
     let mut command = selection.command;
@@ -5254,11 +5289,16 @@ async fn start_codebase(
         cfg.functions_project_alias.as_deref(),
     )
     .map_err(|e| format!("the Functions codebase {label:?}: {e}"))?;
-    if !user_env.files.is_empty() {
-        errln!(
-            "note: functions[{label}]: loaded environment variables from {}",
-            user_env.files.join(", ")
-        );
+    if !fireemu_adapter_support::term::quiet_enabled() {
+        if !user_env.files.is_empty() {
+            errln!(
+                "note: functions[{label}]: loaded environment variables from {}",
+                user_env.files.join(", ")
+            );
+        }
+        if !user_env.secrets.is_empty() {
+            errln!("note: functions[{label}]: loaded local secrets from .secret.local");
+        }
     }
     // The official Functions emulator inherits the Firebase CLI process environment before
     // applying dotenv, system and emulator values. The emulator profile preserves that

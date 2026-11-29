@@ -477,7 +477,13 @@ async function loadCodebase() {
     }
   }
   const entry = resolve(sourceDir, main);
-  if (!existsSync(entry)) throw new Error(`functions entry point ${entry} does not exist`);
+  if (!existsSync(entry)) {
+    const hasTsConfig = existsSync(resolve(sourceDir, "tsconfig.json"));
+    const hint = hasTsConfig
+      ? ` (tsconfig.json found; build the codebase first, e.g. \`npm run build\` or \`tsc --watch\`)`
+      : "";
+    throw new Error(`functions entry point ${entry} does not exist${hint}`);
+  }
   startupTrace('user module import start');
   const mod = await import(pathToFileURL(entry).href);
   startupTrace('user module import end');

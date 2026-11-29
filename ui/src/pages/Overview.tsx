@@ -345,6 +345,9 @@ const Overview: Component = () => {
           <Show when={config().hostingAddr}>
             {(addr) => <Address label={t("overview.hosting")} value={`http://${addr()}/`} />}
           </Show>
+          <Show when={config().databaseEnabled === true && config().databaseAddr}>
+            {(addr) => <Address label="Realtime Database" value={addr()} />}
+          </Show>
           <Show when={config().pubsubEnabled !== false && config().pubsubAddr}>
             {(addr) => <Address label={t("overview.pubsub")} value={addr()} />}
           </Show>

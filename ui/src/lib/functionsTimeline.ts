@@ -62,7 +62,22 @@ export function buildTimeline(
     seen.add(cursor);
     row.logs.push(log);
   }
-  return [...rows.values()];
+  const positiveEventId = (id: string): bigint | null => {
+    try {
+      return /^[1-9][0-9]*$/.test(id) ? BigInt(id) : null;
+    } catch {
+      return null;
+    }
+  };
+  return [...rows.values()].sort((a, b) => {
+    const aTime = a.causal?.phases[0]?.at ?? null;
+    const bTime = b.causal?.phases[0]?.at ?? null;
+    if (aTime && bTime && aTime !== bTime) return aTime < bTime ? -1 : 1;
+    const aNum = positiveEventId(a.eventId);
+    const bNum = positiveEventId(b.eventId);
+    if (aNum !== null && bNum !== null && aNum !== bNum) return aNum < bNum ? -1 : 1;
+    return 0;
+  });
 }
 
 /** Retain bounded, attributed history through reconnects without replaying duplicate cursors. */

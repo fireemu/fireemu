@@ -29,6 +29,7 @@ export type RuntimeConfig = {
   firestoreMissingIndexesMode?: MissingIndexesMode;
   firestoreIndexesFile?: string | null;
   pubsubAddr: string | null;
+  databaseAddr?: string | null;
   functionsAddr: string | null;
   functionsSource: string | null;
   functionsClockDate?: "real" | "virtual";
@@ -106,6 +107,7 @@ export const initialConfig = (): RuntimeConfig => {
       ? { firestoreIndexesFile: c.firestoreIndexesFile }
       : {}),
     pubsubAddr: c.pubsubAddr ?? null,
+    databaseAddr: c.databaseAddr ?? null,
     functionsAddr: c.functionsAddr ?? null,
     functionsSource: c.functionsSource ?? null,
     functionsClockDate: c.functionsClockDate === "virtual" ? "virtual" : "real",

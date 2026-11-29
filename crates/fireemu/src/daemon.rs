@@ -1122,6 +1122,15 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
             );
         }),
     )?;
+    let locator_env = child_environment(
+        &cfg,
+        &only,
+        &addrs,
+        &control_token,
+        &storage_admin_capability,
+    )
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>();
     let hub_state = Arc::new(hub::HubState {
         project: cfg.auth_project.clone(),
         addr: hub_addr.unwrap_or(http_addr),
@@ -1129,6 +1138,8 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
         functions: functions_runtime.clone(),
         export: Some(exporter.clone() as Arc<dyn hub::ExportRunner>),
         control_token: control_token.clone(),
+        control_url: format!("http://{}", addrs.control),
+        environment: locator_env,
     });
     let locator = hub_addr.map(|_| {
         let (locator, note) = hub::Locator::write(&hub_state);
@@ -1312,6 +1323,7 @@ async fn serve_suite(
     exec: Option<ExecPlan>,
     signals: ShutdownSignals,
     ready_file: Option<PathBuf>,
+    seed_command: Option<String>,
     owner_stdin: bool,
 ) -> Result<i32, String> {
     let ShutdownSignals {
@@ -1682,10 +1694,37 @@ async fn serve_suite(
         .as_deref()
         .map(|path| super::readiness::ReadyFile::publish(path, &descriptor))
         .transpose();
-    let (ready_guard, publication_error) = match publication {
+    let (ready_guard, mut publication_error) = match publication {
         Ok(guard) => (guard, None),
         Err(error) => (None, Some(error)),
     };
+    if publication_error.is_none() && exec.is_none() {
+        if let Some(seed_cmd) = &seed_command {
+            if !quiet {
+                outln!("  running seed command: {seed_cmd}");
+            }
+            let seed_plan = super::ExecPlan {
+                command: super::ExecCommand::Shell(seed_cmd.clone()),
+            };
+            let mut seed_child = spawn_child(&seed_plan, &environment)?;
+            match seed_child.wait().await {
+                Ok(status) if status.success() => {
+                    if !quiet {
+                        outln!("  seed command completed");
+                    }
+                }
+                Ok(status) => {
+                    publication_error = Some(format!(
+                        "seed command exited with status {}",
+                        exit_code(status)
+                    ));
+                }
+                Err(error) => {
+                    publication_error = Some(format!("waiting for seed command: {error}"));
+                }
+            }
+        }
+    }
     // Every listener is now served, so an exec child can safely use all advertised endpoints.
     let mut child = match &exec {
         Some(plan) => {
@@ -2320,6 +2359,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         export_on_exit,
         write_missing_indexes,
         ready_file,
+        seed_command,
         owner_stdin,
         config_origin,
         inherited_env,
@@ -2327,6 +2367,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
     } = options;
     let quiet = verbosity == Verbosity::Quiet;
     fireemu_adapter_support::term::set_debug_enabled(verbosity == Verbosity::Debug);
+    fireemu_adapter_support::term::set_quiet_enabled(quiet);
     // The wall-clock reading an unpinned clock start was taken at, so that a clock that follows
     // real time does not lag by the time the daemon takes to build its runtime. A pinned start
     // begins to run when the clock is made.
@@ -2805,7 +2846,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
                 blocking_signer,
             })?;
         let ready = assemble_suite(assembly, exec.is_some())?;
-        serve_suite(ready, exec, signals, ready_file, owner_stdin).await
+        serve_suite(ready, exec, signals, ready_file, seed_command, owner_stdin).await
     });
     stop_runtime(runtime);
     match result {

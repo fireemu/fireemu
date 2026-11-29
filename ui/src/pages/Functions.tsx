@@ -105,6 +105,11 @@ const describeTrigger = (trigger: TriggerInfo): string => {
         event: trigger.event.split(".").at(-1) ?? trigger.event,
         bucket: trigger.bucket ?? t("functions.defaultBucket"),
       });
+    case "database": {
+      const event = trigger.event.split(".").at(-1) ?? trigger.event;
+      const base = t("functions.triggerDatabase", { event, reference: trigger.reference });
+      return trigger.instance ? `${base} (${trigger.instance})` : base;
+    }
     case "schedule":
       return t("functions.triggerSchedule", {
         schedule: trigger.schedule,

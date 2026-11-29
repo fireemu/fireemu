@@ -265,6 +265,7 @@ struct Options {
     write_missing_indexes: Option<MissingIndexesOutput>,
     /// Private endpoint descriptor for a supervised test world.
     ready_file: Option<PathBuf>,
+    seed_command: Option<String>,
     owner_stdin: bool,
     /// Which configuration files were loaded, for the start banner.
     config_origin: String,
@@ -357,8 +358,30 @@ fn main() -> ExitCode {
         },
         #[cfg(windows)]
         Some("__test-world-command") => supervise_world_command(&args[1..]),
-        Some("exec" | "emulators:exec") => match parse_exec(&args[1..]) {
-            Ok((options, exec)) => run_or_plan(options, Some(exec), "exec"),
+        Some("exec" | "emulators:exec") => {
+            let before_sep = args[1..]
+                .iter()
+                .position(|a| a == "--")
+                .map_or(&args[1..], |idx| &args[1..=idx]);
+            if before_sep.iter().any(|a| a == "--attach") {
+                exec_attach_command(&args[1..])
+            } else {
+                match parse_exec(&args[1..]) {
+                    Ok((options, exec)) => run_or_plan(options, Some(exec), "exec"),
+                    Err(e) => fail_for(command, &e),
+                }
+            }
+        }
+        Some("env") => match env_command(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail_for(command, &e),
+        },
+        Some("clock") => match clock_command(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail_for(command, &e),
+        },
+        Some("ctl") => match ctl_command(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail_for(command, &e),
         },
         Some("emulators:export") => match export_command(&args[1..]) {
@@ -1026,6 +1049,16 @@ fn post_json(
     body: &str,
     control_token: &str,
 ) -> Result<(u16, String), String> {
+    request_loopback_json("POST", address, path, Some(body), control_token)
+}
+
+fn request_loopback_json(
+    method: &str,
+    address: &str,
+    path: &str,
+    body: Option<&str>,
+    control_token: &str,
+) -> Result<(u16, String), String> {
     use std::io::{Read as _, Write as _};
     let mut stream = std::net::TcpStream::connect(address).map_err(|e| e.to_string())?;
     // `loopback_authority` has already refused every origin but a loopback one, and it accepts
@@ -1038,12 +1071,20 @@ fn post_json(
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(120)))
         .map_err(|e| e.to_string())?;
-    write!(
-        stream,
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {control_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .map_err(|e| e.to_string())?;
+    if let Some(body) = body {
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {control_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {control_token}\r\nConnection: close\r\n\r\n"
+        )
+        .map_err(|e| e.to_string())?;
+    }
     stream.flush().map_err(|e| e.to_string())?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
@@ -1055,6 +1096,352 @@ fn post_json(
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
     Ok((status, body.to_owned()))
+}
+
+fn load_running_locator(project: Option<String>) -> Result<(String, serde_json::Value), CliError> {
+    let project = if let Some(project) = project {
+        project
+    } else {
+        let rc = discovered_firebaserc(&discovered_project_dir())?;
+        resolve_project(rc.as_ref(), None)?
+            .unwrap_or_else(|| config::RuntimeConfig::default().auth_project)
+    };
+    let locator = hub::Locator::path_for(&project);
+    if std::fs::symlink_metadata(&locator).is_err() {
+        return Err(CliError::refused(format!(
+            "no running fireemu suite for {project} was found: {} does not exist. Start one with `fireemu up --project {project}`, or name the project with --project.",
+            locator.display()
+        )));
+    }
+    let document = hub::read_locator(&locator).map_err(CliError::refused)?;
+    Ok((project, document))
+}
+
+fn locator_environment(document: &serde_json::Value) -> Result<Vec<(String, String)>, CliError> {
+    let map = document
+        .get("fireemuEnvironment")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            CliError::refused(
+                "the running suite locator does not carry fireemuEnvironment (start the suite with fireemu >= 0.72.0)",
+            )
+        })?;
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        if let Some(s) = v.as_str() {
+            out.push((k.clone(), s.to_owned()));
+        }
+    }
+    Ok(out)
+}
+
+fn locator_control_target(document: &serde_json::Value) -> Result<(String, String), CliError> {
+    let control_url = document
+        .get("fireemuControlUrl")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            CliError::refused(
+                "the running suite locator does not carry fireemuControlUrl (start the suite with fireemu >= 0.72.0)",
+            )
+        })?;
+    let address = hub::loopback_authority(control_url).map_err(CliError::refused)?;
+    let token = document
+        .get("fireemuControlToken")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| CliError::refused("the running suite locator carries no control token"))?;
+    Ok((address, token.to_owned()))
+}
+
+fn env_command(args: &[String]) -> Result<(), CliError> {
+    let mut project = None;
+    let mut as_json = false;
+    let mut as_shell = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" | "-P" => {
+                project = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| CliError::usage("--project needs a value"))?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--shell" | "--export" => {
+                as_shell = true;
+                i += 1;
+            }
+            "--help" | "-h" => {
+                term::write_stdout_line(
+                    "usage: fireemu env [--project <id>] [--json | --shell]\nPrint the emulator environment variables of a running fireemu suite.",
+                );
+                return Ok(());
+            }
+            other => return Err(CliError::usage(format!("unknown argument {other}"))),
+        }
+    }
+    let (_, document) = load_running_locator(project)?;
+    let env = locator_environment(&document)?;
+    if as_json {
+        let map: std::collections::BTreeMap<String, String> = env.into_iter().collect();
+        term::write_stdout_line(&serde_json::to_string_pretty(&map).unwrap_or_default());
+    } else {
+        for (k, v) in env {
+            if as_shell {
+                let escaped = v.replace('\'', "'\\''");
+                term::write_stdout_line(&format!("export {k}='{escaped}'"));
+            } else {
+                term::write_stdout_line(&format!("{k}={v}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_attach_command(args: &[String]) -> ExitCode {
+    let run = || -> Result<u8, CliError> {
+        let mut project = None;
+        let split = args.iter().position(|a| a == "--");
+        let (flags, argv_after) = match split {
+            Some(idx) => (&args[..idx], Some(&args[idx + 1..])),
+            None => (args, None),
+        };
+        let mut positional = None;
+        let mut i = 0;
+        while i < flags.len() {
+            match flags[i].as_str() {
+                "--attach" => i += 1,
+                "--project" | "-P" => {
+                    project = Some(
+                        flags
+                            .get(i + 1)
+                            .ok_or_else(|| CliError::usage("--project needs a value"))?
+                            .clone(),
+                    );
+                    i += 2;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::usage(format!(
+                        "exec --attach does not accept {other} (only --project / -P and --attach)"
+                    )));
+                }
+                other => {
+                    if positional.is_some() {
+                        return Err(CliError::usage("exec --attach takes one shell command"));
+                    }
+                    positional = Some(other.to_owned());
+                    i += 1;
+                }
+            }
+        }
+        let plan = match (argv_after, positional) {
+            (Some(cmd), None) if !cmd.is_empty() => ExecCommand::Argv(cmd.to_vec()),
+            (Some(_), None) => return Err(CliError::usage("exec --attach needs a command after --")),
+            (Some(_), Some(_)) => {
+                return Err(CliError::usage(
+                    "exec --attach cannot combine a shell script with `-- <command...>`",
+                ));
+            }
+            (None, Some(script)) => ExecCommand::Shell(script),
+            (None, None) => return Err(CliError::usage("exec --attach needs a command")),
+        };
+        let (_, document) = load_running_locator(project)?;
+        let env = locator_environment(&document)?;
+        let mut command = match &plan {
+            ExecCommand::Shell(script) => {
+                #[cfg(windows)]
+                let mut c = {
+                    let mut c = std::process::Command::new("cmd");
+                    c.args(["/C", script]);
+                    c
+                };
+                #[cfg(not(windows))]
+                let mut c = {
+                    let mut c = std::process::Command::new("sh");
+                    c.args(["-c", script]);
+                    c
+                };
+                c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                c
+            }
+            ExecCommand::Argv(argv) => {
+                let mut c = std::process::Command::new(&argv[0]);
+                c.args(&argv[1..]);
+                c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                c
+            }
+        };
+        let status = command
+            .status()
+            .map_err(|e| CliError::refused(format!("cannot run command: {e}")))?;
+        Ok(u8::try_from(exit_code(status)).unwrap_or(1))
+    };
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => fail_for("exec", &e),
+    }
+}
+
+fn parse_clock_duration_body(raw: &str) -> Result<serde_json::Value, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('P') || trimmed.starts_with("-P") {
+        return Ok(serde_json::json!({ "duration": trimmed }));
+    }
+    // Support ergonomic shorthands like 5m, 30s, 2h, 500ms
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        let n: i64 = ms
+            .parse()
+            .map_err(|_| CliError::usage(format!("invalid duration {raw:?}")))?;
+        return Ok(serde_json::json!({ "millis": n }));
+    }
+    if let Some(s) = trimmed.strip_suffix('s') {
+        let n: i64 = s
+            .parse()
+            .map_err(|_| CliError::usage(format!("invalid duration {raw:?}")))?;
+        return Ok(serde_json::json!({ "seconds": n }));
+    }
+    if let Some(m) = trimmed.strip_suffix('m') {
+        let n: i64 = m
+            .parse()
+            .map_err(|_| CliError::usage(format!("invalid duration {raw:?}")))?;
+        return Ok(serde_json::json!({ "seconds": n.saturating_mul(60) }));
+    }
+    if let Some(h) = trimmed.strip_suffix('h') {
+        let n: i64 = h
+            .parse()
+            .map_err(|_| CliError::usage(format!("invalid duration {raw:?}")))?;
+        return Ok(serde_json::json!({ "seconds": n.saturating_mul(3600) }));
+    }
+    if let Ok(seconds) = trimmed.parse::<i64>() {
+        return Ok(serde_json::json!({ "seconds": seconds }));
+    }
+    Err(CliError::usage(format!(
+        "invalid duration {raw:?}; use e.g. 30s, 5m, 2h, 500ms, or ISO 8601 (PT5M)"
+    )))
+}
+
+fn clock_command(args: &[String]) -> Result<(), CliError> {
+    let mut project = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" | "-P" => {
+                project = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| CliError::usage("--project needs a value"))?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--help" | "-h" => {
+                term::write_stdout_line(
+                    "usage: fireemu clock [--project <id>] <get | advance <duration> | freeze | resume | set <iso-instant>>\nControl the virtual clock of a running fireemu suite.",
+                );
+                return Ok(());
+            }
+            other => {
+                rest.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    let (_, document) = load_running_locator(project)?;
+    let (address, token) = locator_control_target(&document)?;
+    let (method, path, body) = match rest.first().map(String::as_str) {
+        None | Some("get") => ("GET", "/v1/sessions/default", None),
+        Some("freeze") => ("POST", "/v1/sessions/default/clock:freeze", Some("{}".to_owned())),
+        Some("resume") => ("POST", "/v1/sessions/default/clock:resume", Some("{}".to_owned())),
+        Some("advance") => {
+            let dur = rest
+                .get(1)
+                .ok_or_else(|| CliError::usage("clock advance needs a duration (e.g. 5m, 30s, PT5M)"))?;
+            let payload = parse_clock_duration_body(dur)?;
+            ("POST", "/v1/sessions/default/clock:advance", Some(payload.to_string()))
+        }
+        Some("set") => {
+            let instant = rest
+                .get(1)
+                .ok_or_else(|| CliError::usage("clock set needs an ISO-8601 instant"))?;
+            let allow_backwards = rest.iter().any(|a| a == "--allow-backwards");
+            let payload = serde_json::json!({ "instant": instant, "allowBackwards": allow_backwards });
+            ("POST", "/v1/sessions/default/clock:set", Some(payload.to_string()))
+        }
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "unknown clock action {other:?} (expected get, advance, freeze, resume, or set)"
+            )));
+        }
+    };
+    let (status, response) =
+        request_loopback_json(method, &address, path, body.as_deref(), &token)
+            .map_err(CliError::refused)?;
+    if !(200..300).contains(&status) {
+        return Err(CliError::refused(format!(
+            "control API {method} {path} returned HTTP {status}: {}",
+            response.trim()
+        )));
+    }
+    term::write_stdout_line(response.trim());
+    Ok(())
+}
+
+fn ctl_command(args: &[String]) -> Result<(), CliError> {
+    let mut project = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" | "-P" => {
+                project = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| CliError::usage("--project needs a value"))?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--help" | "-h" => {
+                term::write_stdout_line(
+                    "usage: fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]\nSend an authenticated request to the running suite's Control API.",
+                );
+                return Ok(());
+            }
+            other => {
+                rest.push(other.to_owned());
+                i += 1;
+            }
+        }
+    }
+    let method = rest
+        .first()
+        .ok_or_else(|| CliError::usage("ctl needs an HTTP method (GET, POST, PUT, PATCH, DELETE)"))?
+        .to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return Err(CliError::usage(format!("unsupported HTTP method {method:?}")));
+    }
+    let path = rest
+        .get(1)
+        .ok_or_else(|| CliError::usage("ctl needs a Control API path (e.g. /v1/sessions/default)"))?;
+    if !path.starts_with('/') {
+        return Err(CliError::usage("ctl path must start with '/'"));
+    }
+    let body = rest.get(2).map(String::as_str);
+    let (_, document) = load_running_locator(project)?;
+    let (address, token) = locator_control_target(&document)?;
+    let (status, response) =
+        request_loopback_json(&method, &address, path, body, &token).map_err(CliError::refused)?;
+    if !(200..300).contains(&status) {
+        return Err(CliError::refused(format!(
+            "control API {method} {path} returned HTTP {status}: {}",
+            response.trim()
+        )));
+    }
+    term::write_stdout_line(response.trim());
+    Ok(())
 }
 
 /// `exec [options] <script>` or `exec [options] -- <command...>`.
@@ -1128,6 +1515,7 @@ struct RawOptions {
     positional_script: Option<String>,
     config_path: Option<PathBuf>,
     ready_file: Option<PathBuf>,
+    seed_command: Option<String>,
     owner_stdin: bool,
     test_world_hosting_roots: Option<PathBuf>,
     firebase_json: Option<PathBuf>,
@@ -1262,6 +1650,14 @@ fn parse_raw_options(args: &[String], context: OptionContext) -> Result<RawOptio
                     Some(PathBuf::from(args.get(i + 1).ok_or_else(|| {
                         CliError::usage("--ready-file needs a value")
                     })?));
+                i += 2;
+            }
+            "--seed" => {
+                raw.seed_command = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| CliError::usage("--seed needs a command"))?
+                        .clone(),
+                );
                 i += 2;
             }
             "--config" => {
@@ -2223,6 +2619,7 @@ fn parse_options(
             export_on_exit,
             write_missing_indexes,
             ready_file: raw.ready_file,
+            seed_command: raw.seed_command,
             owner_stdin: raw.owner_stdin,
             config_origin,
             plan: plan_format,
@@ -3599,6 +3996,30 @@ async fn bind_listener(addr: &str) -> Result<tokio::net::TcpListener, String> {
         .map_err(|error| format!("bind {addr}: {error}"))
 }
 
+async fn bind_service_listener(
+    service: &str,
+    addr: &str,
+    project: &str,
+) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(addr).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            let locator_path = hub::Locator::path_for(project);
+            if let Some(pid) = hub::read_locator(&locator_path)
+                .ok()
+                .and_then(|v| v.get("pid").and_then(serde_json::Value::as_u64))
+            {
+                return format!(
+                    "bind {addr} ({service}): {error} — another fireemu suite for project {project:?} is already running (pid {pid}); stop it, pass a different port, or run `fireemu env` / `fireemu exec --attach`"
+                );
+            }
+            return format!(
+                "bind {addr} ({service}): {error} — port is already in use by another process"
+            );
+        }
+        format!("bind {addr}: {error}")
+    })
+}
+
 /// The ports every configured address names, whether or not the product is selected.
 fn configured_ports(cfg: &RuntimeConfig) -> Vec<u16> {
     [
@@ -3827,24 +4248,24 @@ async fn bind_listeners_with(
         None
     };
     let firestore = if starts.firestore {
-        Some(bind_listener(&cfg.firestore_addr).await?)
+        Some(bind_service_listener("firestore", &cfg.firestore_addr, &cfg.auth_project).await?)
     } else {
         None
     };
     let control = if starts.auth {
-        bind_listener(&cfg.http_addr).await?
+        bind_service_listener("auth", &cfg.http_addr, &cfg.auth_project).await?
     } else {
         // Loopback, ephemeral: the configured Auth port belongs to whoever wants it.
         bind_ephemeral_avoiding("127.0.0.1:0", &configured, pick)?
     };
     let storage = if starts.storage {
-        Some(bind_listener(&cfg.storage_addr).await?)
+        Some(bind_service_listener("storage", &cfg.storage_addr, &cfg.auth_project).await?)
     } else {
         None
     };
     let hosting = bind_hosting(cfg, only).await?;
     let functions = if starts.functions {
-        Some(bind_listener(&cfg.functions_addr).await?)
+        Some(bind_service_listener("functions", &cfg.functions_addr, &cfg.auth_project).await?)
     } else {
         None
     };
@@ -3880,13 +4301,13 @@ async fn bind_listeners_with(
     // Like the official suite, Pub/Sub starts only when it was configured or explicitly asked
     // for, rather than binding port 8085 on every run.
     let pubsub = if starts.pubsub {
-        Some(bind_listener(&cfg.pubsub_addr).await?)
+        Some(bind_service_listener("pubsub", &cfg.pubsub_addr, &cfg.auth_project).await?)
     } else {
         None
     };
     // The Realtime Database follows the same rule as Pub/Sub: configured or asked for.
     let database = if starts.database {
-        Some(bind_listener(&cfg.database_addr).await?)
+        Some(bind_service_listener("database", &cfg.database_addr, &cfg.auth_project).await?)
     } else {
         None
     };

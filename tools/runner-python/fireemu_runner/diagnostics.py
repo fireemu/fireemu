@@ -6,17 +6,27 @@ failing invocation still holds its place in the secret gate, and a failure to ma
 """
 
 import inspect
+import os
 import traceback
+
+
+def rewrite_snapshot_paths(text: str) -> str:
+    """Replace temporary snapshot directory paths with the original user source path when known."""
+    snapshot = os.environ.get("FIREEMU_SNAPSHOT_SOURCE")
+    original = os.environ.get("FIREEMU_ORIGINAL_SOURCE")
+    if snapshot and original and snapshot != original:
+        return text.replace(snapshot, original)
+    return text
 
 
 def describe(error: BaseException) -> tuple[str, str]:
     """`(traceback text, short text)` of `error`; never raises, whatever the error's methods do."""
     try:
-        diagnostic = "".join(traceback.format_exception(error))
+        diagnostic = rewrite_snapshot_paths("".join(traceback.format_exception(error)))
     except BaseException:
         diagnostic = f"{type(error).__name__}: (the error could not be formatted)\n"
     try:
-        text = str(error) or type(error).__name__
+        text = rewrite_snapshot_paths(str(error) or type(error).__name__)
     except BaseException:
         text = type(error).__name__
     return diagnostic, text

@@ -109,6 +109,11 @@ pub struct HubState {
     pub export: Option<Arc<dyn ExportRunner>>,
     /// The per-run capability required by every state-changing Hub route.
     pub control_token: String,
+    /// Loopback Control API base URL (`http://127.0.0.1:<port>`), written only to the 0600 locator.
+    pub control_url: String,
+    /// Resolved emulator environment variables for `fireemu env` / `fireemu exec --attach`, written
+    /// only to the 0600 locator.
+    pub environment: std::collections::BTreeMap<String, String>,
 }
 
 impl HubState {
@@ -131,6 +136,12 @@ impl HubState {
         let mut locator = self.locator();
         if let Some(object) = locator.as_object_mut() {
             object.insert("fireemuControlToken".to_owned(), json!(self.control_token));
+            if !self.control_url.is_empty() {
+                object.insert("fireemuControlUrl".to_owned(), json!(self.control_url));
+            }
+            if !self.environment.is_empty() {
+                object.insert("fireemuEnvironment".to_owned(), json!(self.environment));
+            }
         }
         locator
     }
@@ -876,6 +887,8 @@ mod tests {
             functions: None,
             export: None,
             control_token: "unit-test-token".to_owned(),
+            control_url: "http://127.0.0.1:9099".to_owned(),
+            environment: std::collections::BTreeMap::new(),
         }
     }
 

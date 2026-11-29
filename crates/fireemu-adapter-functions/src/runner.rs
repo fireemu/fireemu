@@ -237,11 +237,25 @@ impl RunnerLog {
             |id| format!("{} {id} {}", self.level, self.message),
         );
         if built == self.display {
+            let formatted_id = match (self.function.as_deref(), self.invocation_id.as_deref()) {
+                (Some(func), Some(id)) => Some(format!("{func}[{id}]")),
+                (Some(func), None) => Some(func.to_owned()),
+                (None, Some(id)) => Some(id.to_owned()),
+                (None, None) => None,
+            };
+            let formatted_msg = if self.fields.is_empty() {
+                self.message.clone()
+            } else {
+                match serde_json::to_string(&self.fields) {
+                    Ok(json) => format!("{} {json}", self.message),
+                    Err(_) => self.message.clone(),
+                }
+            };
             fireemu_adapter_support::term::log_line(
                 label,
                 &self.level,
-                self.invocation_id.as_deref(),
-                &self.message,
+                formatted_id.as_deref(),
+                &formatted_msg,
             )
         } else {
             format!("{label} {}", self.display)
@@ -1098,8 +1112,19 @@ impl Runner {
                     })
                     .unwrap_or_default();
                 let stdout_saw_byte = !stdout.is_empty();
+                if fireemu_adapter_support::term::debug_enabled() {
+                    return Err(format!(
+                        "{reason}; exit status: {status}; captured stderr: {stderr:?}; last stdout bytes: {stdout:?}; elapsed since spawn: {elapsed:?}; child pid: {child_pid:?}; stdout saw any byte: {stdout_saw_byte}"
+                    ));
+                }
+                let detail = stderr.trim();
+                if detail.is_empty() {
+                    return Err(format!(
+                        "{reason}; exit status: {status} (re-run with --log-verbosity debug for runner protocol details)"
+                    ));
+                }
                 return Err(format!(
-                    "{reason}; exit status: {status}; captured stderr: {stderr:?}; last stdout bytes: {stdout:?}; elapsed since spawn: {elapsed:?}; child pid: {child_pid:?}; stdout saw any byte: {stdout_saw_byte}"
+                    "{reason}: {detail} (exit status: {status}; re-run with --log-verbosity debug for runner protocol details)"
                 ));
             }
         };
@@ -1448,7 +1473,9 @@ impl Runner {
             let _ = tokio::time::timeout(Duration::from_secs(2), wait_child(&mut child)).await;
         }
         if !self.unstarted {
+            if !fireemu_adapter_support::term::quiet_enabled() {
             eprintln_at!(Level::Info, "{} stopped", self.label);
+        }
         }
         remove_credential_sandbox(&self.credential_sandbox);
     }

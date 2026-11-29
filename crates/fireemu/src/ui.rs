@@ -144,6 +144,7 @@ pub fn state(parts: Parts<'_>) -> Arc<UiState> {
         .collect(),
     });
     let pubsub_addr = parts.pubsub.as_ref().map(|p| p.address.to_string());
+    let database_addr = parts.database.as_ref().map(|d| d.address.to_string());
     Arc::new(UiState {
         database: parts.database,
         pubsub: parts.pubsub,
@@ -162,6 +163,7 @@ pub fn state(parts: Parts<'_>) -> Arc<UiState> {
             firestore_missing_indexes_mode,
             firestore_indexes_file,
             pubsub_addr,
+            database_addr,
             functions_addr: functions.map(|a| a.to_string()),
             functions_source: parts.cfg.functions_source.clone(),
             ui_addr: ui.to_string(),

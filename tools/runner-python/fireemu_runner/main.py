@@ -6,7 +6,7 @@ import platform
 import sys
 import traceback
 
-from . import appcheck, blocking, credentials
+from . import appcheck, blocking, credentials, diagnostics
 from .clock import RuntimeClock, from_environment as clock_from_environment
 from .dispatch import Dispatcher
 from .environment import EnvironmentGate, load_local_secrets
@@ -172,7 +172,7 @@ def run(argv) -> int:
     try:
         functions = load_codebase(args.source)
     except BaseException:  # a failing import in user code is reported with its traceback
-        traceback.print_exc()
+        sys.stderr.write(diagnostics.rewrite_snapshot_paths(traceback.format_exc()))
         return 1
     # A dedicated runner (`--function`) names its function; otherwise the call is the one the daemon has always seen.
     options: dict = {"runtime_clock": runtime_clock, "inspector_port": inspector_port}

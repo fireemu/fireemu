@@ -26,8 +26,12 @@ const PROBE: &str = "import sys\n\
 print('%d.%d' % sys.version_info[:2])\n\
 sys.stdout.flush()\n\
 import firebase_functions, functions_framework\n\
-from importlib.metadata import version\n\
-print(version('firebase-functions'))\n";
+from importlib.metadata import version, PackageNotFoundError\n\
+print(version('firebase-functions'))\n\
+try:\n\
+    print(version('firebase-admin'))\n\
+except PackageNotFoundError:\n\
+    print('')\n";
 
 /// The loader a codebase uses: the declared `runtime` when there is one; otherwise `package.json`
 /// means Node, a `requirements.txt` without one means Python, and anything else stays Node (so
@@ -62,6 +66,8 @@ pub struct PythonEnvironment {
     pub python: String,
     /// The installed `firebase-functions` version.
     pub sdk_version: String,
+    /// The installed `firebase-admin` version, if present.
+    pub admin_sdk_version: Option<String>,
 }
 
 /// `python3.12` for `python312`, `python3` when the codebase declares no runtime: the command a
@@ -138,6 +144,10 @@ pub async fn preflight(source: &Path, runtime: Option<&str>) -> Result<PythonEnv
         }
     }
     let sdk_version = lines.next().unwrap_or_default().trim().to_owned();
+    let admin_sdk_version = lines
+        .next()
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty());
     if !output.status.success() || python.is_empty() || sdk_version.is_empty() {
         let detail = String::from_utf8_lossy(&output.stderr)
             .lines()
@@ -156,6 +166,7 @@ pub async fn preflight(source: &Path, runtime: Option<&str>) -> Result<PythonEnv
         interpreter,
         python,
         sdk_version,
+        admin_sdk_version,
     })
 }
 
@@ -525,6 +536,7 @@ mod tests {
             interpreter: PathBuf::from("/code/venv/bin/python"),
             python: "3.12".to_owned(),
             sdk_version: "0.6.0".to_owned(),
+            admin_sdk_version: None,
         };
         let launch = launch_environment(&environment, Some(std::ffi::OsStr::new("/usr/bin:/bin")));
         let get = |name: &str| {

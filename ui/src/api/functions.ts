@@ -22,6 +22,7 @@ export type TriggerInfo =
   | { kind: "pubsub"; topic: string }
   | { kind: "auth"; event: string }
   | { kind: "storage"; event: string; bucket: string | null }
+  | { kind: "database"; event: string; reference: string; instance?: string | null }
   | { kind: "schedule"; schedule: string; timeZone: string | null };
 
 /** The loader that runs a codebase and the `runtime` its `firebase.json` declared, if any. */

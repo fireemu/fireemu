@@ -4422,6 +4422,7 @@ impl FunctionsRuntime {
     async fn invoke_task_http(
         self: &Arc<Self>,
         dispatch: &crate::task_scheduler::Dispatch,
+        attempt: u32,
         target: &HttpTarget,
         path: &str,
         headers: &[(String, String)],
@@ -4483,7 +4484,7 @@ impl FunctionsRuntime {
             &headers,
             body,
             FunctionsHttpProfile::Emulator,
-            Some(dispatch),
+            Some((dispatch, attempt)),
         )
         .await
     }
@@ -4569,7 +4570,7 @@ impl FunctionsRuntime {
             let attempt_started = self.task_now();
             let outcome = tokio::time::timeout(
                 Duration::from_secs(task.dispatch_deadline_seconds),
-                self.invoke_task_http(dispatch, &target, &path, &headers, &body),
+                self.invoke_task_http(dispatch, attempt, &target, &path, &headers, &body),
             )
             .await;
             if let Ok(Ok(response)) = &outcome {
@@ -7278,7 +7279,7 @@ impl FunctionsRuntime {
         headers: &[(String, String)],
         body: &[u8],
         profile: FunctionsHttpProfile,
-        task_dispatch: Option<&crate::task_scheduler::Dispatch>,
+        task_dispatch: Option<(&crate::task_scheduler::Dispatch, u32)>,
     ) -> Result<ProxiedResponse, HttpInvokeError> {
         if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(HttpInvokeError::Message(
@@ -7295,7 +7296,7 @@ impl FunctionsRuntime {
         // error answers instead of the handler, a delay moves the clock first, a crash
         // takes the runner down.
         if let Some(faulted) = self.http_faults(&target.function) {
-            if let Some(dispatch) = task_dispatch {
+            if let Some((dispatch, _)) = task_dispatch {
                 self.record_task_attempt_start(dispatch);
             }
             if let Ok(mut inner) = self.inner.lock() {
@@ -7305,7 +7306,7 @@ impl FunctionsRuntime {
                     inner.record_invocation(InvocationRecord {
                         event_id: u128::from(event_id),
                         function: target.function.clone(),
-                        attempt: task_dispatch.map_or(1, |d| d.attempt),
+                        attempt: task_dispatch.map_or(1, |(_, a)| a),
                         outcome: match &faulted {
                             Ok(r) => format!("fault plan: http {}", r.status),
                             Err(e) => format!("failed: {e}"),
@@ -7348,7 +7349,7 @@ impl FunctionsRuntime {
             runtime: self.clone(),
             key,
         };
-        if let Some(dispatch) = task_dispatch {
+        if let Some((dispatch, _)) = task_dispatch {
             self.record_task_attempt_start(dispatch);
         }
         let addr = match self
@@ -7384,7 +7385,7 @@ impl FunctionsRuntime {
             epoch,
             id,
             target.function.clone(),
-            task_dispatch.map_or(1, |d| d.attempt),
+            task_dispatch.map_or(1, |(_, a)| a),
             outcome,
             Some(method.to_owned()),
         );

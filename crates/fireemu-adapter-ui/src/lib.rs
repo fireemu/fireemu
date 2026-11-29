@@ -131,6 +131,8 @@ pub struct RuntimeInfo {
     pub firestore_indexes_file: Option<String>,
     /// Pub/Sub listener, when Pub/Sub runs.
     pub pubsub_addr: Option<String>,
+    /// Realtime Database address, when started.
+    pub database_addr: Option<String>,
     /// Functions listener, when a codebase is loaded.
     pub functions_addr: Option<String>,
     /// Functions source directory.
@@ -359,6 +361,7 @@ pub fn config_json(state: &UiState) -> Value {
         "firestoreMissingIndexesMode": if info.firestore_missing_indexes_mode.is_empty() { "assume" } else { info.firestore_missing_indexes_mode.as_str() },
         "firestoreIndexesFile": info.firestore_indexes_file,
         "pubsubAddr": info.pubsub_addr,
+        "databaseAddr": info.database_addr,
         "functionsAddr": info.functions_addr,
         "functionsSource": info.functions_source,
         "functionsClockDate": if info.functions_clock_date.is_empty() { "real" } else { info.functions_clock_date.as_str() },

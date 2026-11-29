@@ -12,6 +12,10 @@ export type SnippetTarget = {
   storageAddr: string | null;
   storageEnabled?: boolean;
   storageDefaultBucket?: StorageDefaultBucket;
+  databaseAddr?: string | null;
+  databaseEnabled?: boolean;
+  pubsubAddr?: string | null;
+  pubsubEnabled?: boolean;
   functionsAddr: string | null;
   hostingAddr?: string | null;
 };
@@ -40,6 +44,12 @@ export const dotenvSnippet = (target: SnippetTarget): string =>
           `FIREBASE_STORAGE_EMULATOR_HOST=${target.storageAddr}`,
           `STORAGE_EMULATOR_HOST=http://${target.storageAddr}`,
         ]
+      : []),
+    ...(target.databaseEnabled !== false && target.databaseAddr
+      ? [`FIREBASE_DATABASE_EMULATOR_HOST=${target.databaseAddr}`]
+      : []),
+    ...(target.pubsubEnabled !== false && target.pubsubAddr
+      ? [`PUBSUB_EMULATOR_HOST=${target.pubsubAddr}`]
       : []),
     ...(target.functionsAddr ? [`FIREEMU_FUNCTIONS_HOST=${target.functionsAddr}`] : []),
     ...(target.hostingAddr ? [`FIREEMU_HOSTING_HOST=${target.hostingAddr}`] : []),
