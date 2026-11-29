@@ -540,7 +540,13 @@ const FirestoreQuery: Component<{ root: string; collection: string; db: string }
           aria-label={t("firestore.queryIndexes")}
         >
           <h4 class="font-semibold">{t("firestore.queryIndexes")}</h4>
-          <p class="my-2 text-xs text-muted">{t("firestore.queryIndexHint")}</p>
+          <p class="my-2 text-xs text-muted">
+            {appState.config().firestoreMissingIndexesMode === "refuse"
+              ? t("firestore.queryIndexHintRefuse")
+              : appState.config().firestoreMissingIndexesMode === "report"
+                ? t("firestore.queryIndexHintReport")
+                : t("firestore.queryIndexHintAssume")}
+          </p>
           <div class="mb-2 flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -578,11 +584,19 @@ const FirestoreQuery: Component<{ root: string; collection: string; db: string }
                 </Show>
                 <For each={value().missingIndexes}>
                   {(entry) => (
-                    <div class="my-2">
-                      <p class="text-sm">{entry.message}</p>
+                    <div class="my-2 rounded-control border border-line-subtle p-2">
+                      <p class="mb-1 text-xs font-semibold text-secondary">
+                        {t("firestore.queryIndexLocalFix")}
+                      </p>
                       <pre class="mono max-h-48 overflow-auto text-xs">
                         {JSON.stringify(entry.index, null, 2)}
                       </pre>
+                      <details class="mt-2">
+                        <summary class="cursor-pointer text-xs text-muted">
+                          {t("firestore.queryIndexProdError")}
+                        </summary>
+                        <p class="mt-1 break-all text-xs text-muted">{entry.message}</p>
+                      </details>
                     </div>
                   )}
                 </For>

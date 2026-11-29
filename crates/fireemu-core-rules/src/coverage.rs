@@ -14,6 +14,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::{Allow, Expr, Item, Ruleset, Span};
 use crate::value::RulesValue;
@@ -553,13 +555,24 @@ pub struct RequestTrace {
     pub expressions: Vec<CoverageTraceEntry>,
 }
 
+/// Process-wide monotonic counter so request traces from Firestore and Storage rulesets
+/// can be merged into one deterministic chronological order.
+static GLOBAL_REQUEST_ORDER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    trace: RequestTrace,
+    order: u64,
+    recorded_at_ms: u64,
+}
+
 /// Rules diagnostics for one session: coverage accumulated over every request, and the last
 /// [`REQUEST_TRACE_CAPACITY`] requests with their traces.
 #[derive(Debug, Default)]
 pub struct RulesDiagnostics {
     interval_epoch: u64,
     coverage: Coverage,
-    requests: VecDeque<RequestTrace>,
+    requests: VecDeque<RecordedRequest>,
     next_sequence: u64,
     request_traces_enabled: bool,
 }
@@ -613,7 +626,21 @@ impl RulesDiagnostics {
     /// The recorded requests, newest first.
     #[must_use]
     pub fn requests(&self) -> Vec<&RequestTrace> {
-        self.requests.iter().rev().collect()
+        self.requests
+            .iter()
+            .rev()
+            .map(|entry| &entry.trace)
+            .collect()
+    }
+
+    /// The recorded requests, newest first, paired with `(global_order, recorded_at_ms)`.
+    #[must_use]
+    pub fn requests_with_meta(&self) -> Vec<(&RequestTrace, u64, u64)> {
+        self.requests
+            .iter()
+            .rev()
+            .map(|entry| (&entry.trace, entry.order, entry.recorded_at_ms))
+            .collect()
     }
 
     /// Enables the fireemu-specific request trace ring for subsequent decisions.
@@ -642,10 +669,18 @@ impl RulesDiagnostics {
         }
         self.next_sequence += 1;
         let sequence = self.next_sequence;
+        let order = GLOBAL_REQUEST_ORDER.fetch_add(1, Ordering::Relaxed);
+        let recorded_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         if self.requests.len() >= REQUEST_TRACE_CAPACITY {
             self.requests.pop_front();
         }
-        self.requests.push_back(trace(sequence));
+        self.requests.push_back(RecordedRequest {
+            trace: trace(sequence),
+            order,
+            recorded_at_ms,
+        });
     }
 
     /// Folds coverage without constructing a fireemu-specific request trace.

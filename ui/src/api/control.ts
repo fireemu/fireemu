@@ -300,6 +300,7 @@ export type RulesExpression = {
 export type RulesRequest = {
   sequence: number;
   service: string;
+  recordedAt?: string;
   method: string;
   path: string;
   allowed: boolean;

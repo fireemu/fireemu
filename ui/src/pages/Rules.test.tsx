@@ -626,3 +626,64 @@ describe("previous interval payload lifetime", () => {
     expect(interval.previous()).toBeUndefined();
   });
 });
+
+describe("rules request chronology, resource links, and expression focus", () => {
+  it("displays recordedAt timestamps, links to Firestore/Storage resources, and focuses the first expression on trace open", async () => {
+    vi.mocked(api.rulesRequests).mockReturnValue(
+      okAsync({
+        capacity: 100,
+        loaded: true,
+        source: "rules_version = '2';\nservice cloud.firestore { allow read: if false; }",
+        storageLoaded: true,
+        storageSource: "rules_version = '2';\nservice firebase.storage { allow read: if false; }",
+        generation: "1",
+        requests: [
+          {
+            sequence: 2,
+            service: "storage",
+            recordedAt: "2026-11-29T01:02:03.456Z",
+            method: "get",
+            path: "b/demo-app.firebasestorage.app/o/notes/att.txt",
+            allowed: false,
+            reason: "denied",
+            uid: "u1",
+            expressions: [
+              {
+                line: 2,
+                column: 40,
+                currentOffset: 45,
+                endOffset: 50,
+                values: [{ value: { kind: "bool", bool: false }, count: 1 }],
+              },
+            ],
+          },
+          {
+            sequence: 1,
+            service: "firestore",
+            recordedAt: "2026-11-29T01:02:01.123Z",
+            method: "get",
+            path: "notes/n1",
+            allowed: false,
+            reason: "denied",
+            uid: "u1",
+            expressions: [],
+          },
+        ],
+      }),
+    );
+    const h = mount();
+    const table = await h.findByTestId("rules-requests");
+    expect(table.textContent).toContain("01:02:03.456Z");
+    expect(table.textContent).toContain("01:02:01.123Z");
+    const stLink = h.getByTestId("rules-request-resource-storage-2") as HTMLAnchorElement;
+    expect(stLink.getAttribute("href")).toBe(
+      "/ui/storage/notes?bucket=demo-app.firebasestorage.app",
+    );
+    const fsLink = h.getByTestId("rules-request-resource-firestore-1") as HTMLAnchorElement;
+    expect(fsLink.getAttribute("href")).toBe("/ui/firestore/notes/n1?db=(default)");
+
+    fireEvent.click(h.getByTestId("rules-request-trace-2"));
+    const exprBtn = await h.findByTestId("rules-request-expression-0");
+    expect(exprBtn.getAttribute("aria-pressed")).toBe("true");
+  });
+});

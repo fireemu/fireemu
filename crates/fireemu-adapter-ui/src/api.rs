@@ -342,8 +342,18 @@ fn buckets(state: &UiState, req: &UiRequest) -> UiResponse {
         );
     }
     let mut list = Vec::new();
-    for suffix in ["appspot.com", "firebasestorage.app"] {
-        list.push(json!({"name": format!("{project}.{suffix}"), "project": project, "default": suffix == "appspot.com"}));
+    let default_suffixes: &[&str] = match state.info.storage_default_bucket.as_str() {
+        "appspot.com" => &["appspot.com"],
+        "firebasestorage.app" => &["firebasestorage.app"],
+        _ => &["appspot.com", "firebasestorage.app"],
+    };
+    let primary_suffix = default_suffixes[0];
+    for suffix in default_suffixes {
+        list.push(json!({
+            "name": format!("{project}.{suffix}"),
+            "project": project,
+            "default": *suffix == primary_suffix,
+        }));
     }
     let declared = state
         .control

@@ -10,6 +10,7 @@ import {
   untrack,
 } from "solid-js";
 import { t } from "../i18n";
+import { appHref, firestoreHref, storageHref } from "../lib/hrefs";
 import { appState } from "../state";
 import {
   AsyncButton,
@@ -278,6 +279,36 @@ const formatRulePath = (method: string, path: string): string => {
     .join("/");
 };
 
+const formatRuleTime = (recordedAt?: string): string => {
+  if (!recordedAt) return "—";
+  const match = recordedAt.match(/T(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/);
+  return match ? `${match[1]}Z` : recordedAt;
+};
+
+const ruleResourceHref = (service: string, method: string, path: string): string | null => {
+  const trimmed = path.replace(/^\/+/, "");
+  if (!trimmed) return null;
+  if (service === "firestore") {
+    const segments = trimmed
+      .split("/")
+      .filter((seg) => seg && seg !== "fireemu-placeholder" && seg !== "fireemu-any-prefix");
+    if (segments.length === 0) return null;
+    // Strip synthetic list wildcards while keeping the collection or document prefix.
+    const clean = method === "list" ? segments.join("/") : trimmed;
+    return appHref(firestoreHref(clean, "(default)"));
+  }
+  if (service === "storage") {
+    const match = trimmed.match(/^b\/([^/]+)\/o(?:\/(.*))?$/);
+    if (!match) return null;
+    const bucket = match[1]!;
+    const objectPath = (match[2] ?? "").replace(/^\/+/, "");
+    const slash = objectPath.lastIndexOf("/");
+    const folder = slash > 0 ? objectPath.slice(0, slash) : "";
+    return appHref(storageHref(folder, bucket));
+  }
+  return null;
+};
+
 const expressionSnippet = (
   content: string | null | undefined,
   currentOffset: number,
@@ -398,6 +429,7 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
             <table class="table" data-testid="rules-requests">
               <thead>
                 <tr>
+                  <th>{t("rules.time")}</th>
                   <th>{t("rules.method")}</th>
                   <th>{t("rules.path")}</th>
                   <th>{t("rules.uid")}</th>
@@ -407,36 +439,53 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
               </thead>
               <tbody>
                 <For each={filteredRequests()}>
-                  {(r) => (
-                    <tr>
-                      <td class="mono">
-                        {r.method} ({r.service})
-                      </td>
-                      <td class="mono" title={r.path}>
-                        {formatRulePath(r.method, r.path)}
-                      </td>
-                      <td class="mono">{r.uid ?? "-"}</td>
-                      <td>
-                        <StatusBadge tone={r.allowed ? "success" : "danger"}>
-                          {r.allowed ? t("rules.allowed") : t("rules.denied")}
-                        </StatusBadge>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          class="btn"
-                          aria-expanded={selected() === identity(r)}
-                          data-testid={`rules-request-trace-${r.sequence}`}
-                          onClick={() => {
-                            setSelected(selected() === identity(r) ? null : identity(r));
-                            setPosition(null);
-                          }}
-                        >
-                          {t("rules.trace")}
-                        </button>
-                      </td>
-                    </tr>
-                  )}
+                  {(r) => {
+                    const resourceHref = () => ruleResourceHref(r.service, r.method, r.path);
+                    return (
+                      <tr>
+                        <td class="mono whitespace-nowrap" title={r.recordedAt ?? ""}>
+                          {formatRuleTime(r.recordedAt)}
+                        </td>
+                        <td class="mono">
+                          {r.method} ({r.service})
+                        </td>
+                        <td class="mono" title={r.path}>
+                          <Show when={resourceHref()} fallback={formatRulePath(r.method, r.path)}>
+                            {(href) => (
+                              <a
+                                class="link"
+                                href={href()}
+                                data-testid={`rules-request-resource-${r.service}-${r.sequence}`}
+                              >
+                                {formatRulePath(r.method, r.path)}
+                              </a>
+                            )}
+                          </Show>
+                        </td>
+                        <td class="mono">{r.uid ?? "-"}</td>
+                        <td>
+                          <StatusBadge tone={r.allowed ? "success" : "danger"}>
+                            {r.allowed ? t("rules.allowed") : t("rules.denied")}
+                          </StatusBadge>
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            class="btn"
+                            aria-expanded={selected() === identity(r)}
+                            data-testid={`rules-request-trace-${r.sequence}`}
+                            onClick={() => {
+                              const opening = selected() !== identity(r);
+                              setSelected(opening ? identity(r) : null);
+                              setPosition(opening ? (r.expressions[0] ?? null) : null);
+                            }}
+                          >
+                            {t("rules.trace")}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  }}
                 </For>
               </tbody>
             </table>

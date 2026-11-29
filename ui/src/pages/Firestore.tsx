@@ -1043,11 +1043,15 @@ const DocumentView: Component<{
             when={editMode() === "json"}
             fallback={<FieldsEditor fields={fields} setFields={setFields} disabled={editBusy()} />}
           >
-            <p class="mb-2 text-xs text-muted">{t("firestore.jsonEditorHint")}</p>
+            <p id="document-json-editor-hint" class="mb-2 text-xs text-muted">
+              {t("firestore.jsonEditorHint")}
+            </p>
             <CodeEditorToolbar value={jsonDraft()} onFormat={setJsonDraft} />
             <textarea
               class="input mono h-64"
               data-testid="document-json-editor"
+              aria-label={t("firestore.jsonEditorLabel")}
+              aria-describedby="document-json-editor-hint"
               spellcheck={false}
               disabled={editBusy()}
               value={jsonDraft()}
@@ -1713,6 +1717,33 @@ const PageMissingIndexes: Component<{ session: string; root: string }> = (props)
     return JSON.stringify(payload, null, 2);
   };
 
+  const mode = () => appState.config().firestoreMissingIndexesMode ?? "assume";
+  const modeLabel = () => {
+    switch (mode()) {
+      case "refuse":
+        return t("firestore.queryIndexModeRefuse");
+      case "report":
+        return t("firestore.queryIndexModeReport");
+      default:
+        return t("firestore.queryIndexModeAssume");
+    }
+  };
+  const modeHint = () => {
+    switch (mode()) {
+      case "refuse":
+        return t("firestore.queryIndexHintRefuse");
+      case "report":
+        return t("firestore.queryIndexHintReport");
+      default:
+        return t("firestore.queryIndexHintAssume");
+    }
+  };
+  const indexesFile = () => appState.config().firestoreIndexesFile || "firestore.indexes.json";
+  const mergeCommand = () =>
+    appState.config().firestoreIndexesFile
+      ? `fireemu up --write-missing-indexes=${appState.config().firestoreIndexesFile}`
+      : "fireemu up --write-missing-indexes";
+
   return (
     <details class="card mt-4" data-testid="firestore-missing-indexes-panel">
       <summary
@@ -1727,7 +1758,36 @@ const PageMissingIndexes: Component<{ session: string; root: string }> = (props)
           ({reports()!.missingIndexes.length})
         </Show>
       </summary>
-      <p class="my-2 text-xs text-muted">{t("firestore.queryIndexHint")}</p>
+      <div class="my-2 flex flex-wrap items-center gap-2 text-xs">
+        <span class="font-medium text-secondary">{t("firestore.queryIndexModeLabel")}:</span>
+        <span
+          class="rounded-control border border-line-subtle bg-sunken px-1.5 py-0.5 font-mono"
+          data-testid="firestore-missing-indexes-mode"
+        >
+          {modeLabel()}
+        </span>
+      </div>
+      <p class="my-2 text-xs text-muted" data-testid="firestore-missing-indexes-hint">
+        {modeHint()}
+      </p>
+      <Show when={mode() !== "assume"}>
+        <div
+          class="my-2 rounded-control border border-line-subtle bg-sunken p-2 text-xs"
+          data-testid="firestore-missing-indexes-merge"
+        >
+          <p class="mb-1 text-secondary">
+            {t("firestore.queryIndexMergeHint", { file: indexesFile() })}
+          </p>
+          <div class="flex flex-wrap items-center gap-2">
+            <code class="mono">{mergeCommand()}</code>
+            <CopyButton
+              value={mergeCommand()}
+              subject={t("firestore.queryIndexMergeCommand")}
+              testId="firestore-copy-merge-command"
+            />
+          </div>
+        </div>
+      </Show>
       <div class="mb-2 flex flex-wrap items-center gap-2">
         <button type="button" class="btn btn-sm" disabled={loading()} onClick={() => void load()}>
           {t("firestore.queryLoadIndexes")}
@@ -1760,11 +1820,19 @@ const PageMissingIndexes: Component<{ session: string; root: string }> = (props)
             </Show>
             <For each={value().missingIndexes}>
               {(entry) => (
-                <div class="my-2">
-                  <p class="text-sm">{entry.message}</p>
+                <div class="my-2 rounded-control border border-line-subtle p-2">
+                  <p class="mb-1 text-xs font-semibold text-secondary">
+                    {t("firestore.queryIndexLocalFix")}
+                  </p>
                   <pre class="mono max-h-48 overflow-auto rounded-control border border-line-subtle bg-sunken p-2 text-xs">
                     {JSON.stringify(entry.index, null, 2)}
                   </pre>
+                  <details class="mt-2">
+                    <summary class="cursor-pointer text-xs text-muted">
+                      {t("firestore.queryIndexProdError")}
+                    </summary>
+                    <p class="mt-1 break-all text-xs text-muted">{entry.message}</p>
+                  </details>
                 </div>
               )}
             </For>

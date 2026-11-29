@@ -106,6 +106,7 @@ pub struct HostingInfo {
 }
 
 /// What the UI shows about this runtime (fixed at start).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeInfo {
     /// Crate version.
@@ -114,12 +115,20 @@ pub struct RuntimeInfo {
     pub project: String,
     /// `standard` / `enterprise`.
     pub edition: String,
-    /// Firestore listener (gRPC + REST).
-    pub firestore_addr: String,
+    /// Firestore listener (gRPC + REST), absent when Firestore is disabled by `--only`.
+    pub firestore_addr: Option<String>,
     /// Auth + control listener.
     pub http_addr: String,
-    /// Storage listener.
-    pub storage_addr: String,
+    /// Whether Auth is enabled (`--only`).
+    pub auth_enabled: bool,
+    /// Storage listener, absent when Storage is disabled by `--only`.
+    pub storage_addr: Option<String>,
+    /// Effective `storage.defaultBucket` setting (`both`, `appspot.com`, `firebasestorage.app`).
+    pub storage_default_bucket: String,
+    /// Effective Firestore missing-index mode (`assume`, `refuse`, `report`).
+    pub firestore_missing_indexes_mode: String,
+    /// Effective `firestore.indexes.json` path configured for the default database, if any.
+    pub firestore_indexes_file: Option<String>,
     /// Pub/Sub listener, when Pub/Sub runs.
     pub pubsub_addr: Option<String>,
     /// Functions listener, when a codebase is loaded.
@@ -341,8 +350,14 @@ pub fn config_json(state: &UiState) -> Value {
         "project": info.project,
         "edition": info.edition,
         "firestoreAddr": info.firestore_addr,
+        "firestoreEnabled": info.firestore_addr.is_some(),
         "httpAddr": info.http_addr,
+        "authEnabled": info.auth_enabled,
         "storageAddr": info.storage_addr,
+        "storageEnabled": info.storage_addr.is_some(),
+        "storageDefaultBucket": if info.storage_default_bucket.is_empty() { "both" } else { info.storage_default_bucket.as_str() },
+        "firestoreMissingIndexesMode": if info.firestore_missing_indexes_mode.is_empty() { "assume" } else { info.firestore_missing_indexes_mode.as_str() },
+        "firestoreIndexesFile": info.firestore_indexes_file,
         "pubsubAddr": info.pubsub_addr,
         "functionsAddr": info.functions_addr,
         "functionsSource": info.functions_source,

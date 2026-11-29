@@ -214,11 +214,15 @@ const ObjectDetail: Component<{
       <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h3 class="mono font-semibold break-all">{props.name}</h3>
         <div class="flex flex-wrap gap-2">
-          <CopyButton
-            value={objectDownloadUrl(appState.config().storageAddr, props.bucket, props.name)}
-            subject={t("storage.copyUrl")}
-            testId="object-copy-url"
-          />
+          <Show when={appState.config().storageAddr}>
+            {(addr) => (
+              <CopyButton
+                value={objectDownloadUrl(addr(), props.bucket, props.name)}
+                subject={t("storage.copyUrl")}
+                testId="object-copy-url"
+              />
+            )}
+          </Show>
           <AsyncButton class="btn" onClick={download} testId="object-download">
             {t("storage.download")}
           </AsyncButton>
@@ -323,8 +327,12 @@ const Storage: Component = () => {
     (project) => settle(listBuckets(project)),
   );
   const bucketList = () => buckets()?.unwrapOr({ buckets: [] }).buckets ?? [];
-  const bucket = () =>
-    (typeof search.bucket === "string" && search.bucket) || `${appState.project()}.appspot.com`;
+  const defaultBucket = () =>
+    bucketList().find((entry) => entry.default)?.name ||
+    (appState.config().storageDefaultBucket === "firebasestorage.app"
+      ? `${appState.project()}.firebasestorage.app`
+      : `${appState.project()}.appspot.com`);
+  const bucket = () => (typeof search.bucket === "string" && search.bucket) || defaultBucket();
   const prefix = () => {
     const p = decodeSplat(params.path).join("/");
     return p ? `${p}/` : "";

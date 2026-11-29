@@ -1,0 +1,152 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, waitFor } from "@solidjs/testing-library";
+import { Route, Router } from "@solidjs/router";
+import { okAsync } from "neverthrow";
+import Firestore from "./Firestore";
+import * as firestoreApi from "../api/firestore";
+import * as firestoreQueryApi from "../api/firestoreQuery";
+import * as controlApi from "../api/control";
+import { appState } from "../state";
+
+vi.mock("../api/firestore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/firestore")>();
+  return {
+    ...actual,
+    listCollectionIds: vi.fn(),
+    listDocuments: vi.fn(),
+    getDocument: vi.fn(),
+    listDatabases: vi.fn(),
+  };
+});
+
+vi.mock("../api/firestoreQuery", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/firestoreQuery")>();
+  return {
+    ...actual,
+    loadMissingIndexes: vi.fn(),
+    clearMissingIndexes: vi.fn(),
+  };
+});
+
+vi.mock("../api/control", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/control")>();
+  return {
+    ...actual,
+    sweepFirestoreTtl: vi.fn(),
+    expireFirestoreListeners: vi.fn(),
+  };
+});
+
+vi.mock("../api/events", () => ({
+  subscribe: vi.fn(() => () => {}),
+}));
+
+const mountAt = (path: string) => {
+  window.history.replaceState(null, "", path);
+  return render(() => (
+    <Router>
+      <Route path="/firestore/*path" component={Firestore} />
+    </Router>
+  ));
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  appState.setSession("default");
+  appState.setSessions([{ name: "default", project: "demo-app" }]);
+  appState.setConfig({
+    ...appState.config(),
+    project: "demo-app",
+    firestoreMissingIndexesMode: "refuse",
+    firestoreIndexesFile: "firestore.indexes.json",
+  });
+  vi.mocked(firestoreApi.listDatabases).mockReturnValue(okAsync(["(default)"]));
+  vi.mocked(firestoreApi.listCollectionIds).mockReturnValue(okAsync({ collectionIds: ["notes"] }));
+  vi.mocked(firestoreApi.listDocuments).mockReturnValue(okAsync({ documents: [] }));
+  vi.mocked(firestoreApi.getDocument).mockReturnValue(
+    okAsync({
+      name: "projects/demo-app/databases/(default)/documents/notes/n1",
+      fields: { title: { stringValue: "Hello" } },
+      createTime: "2026-11-29T00:00:00Z",
+      updateTime: "2026-11-29T00:00:00Z",
+    }),
+  );
+  vi.mocked(firestoreQueryApi.loadMissingIndexes).mockReturnValue(
+    okAsync({
+      dropped: 0,
+      truncated: false,
+      missingIndexes: [
+        {
+          project: "demo-app",
+          database: "(default)",
+          name: "projects/demo-app/databases/(default)",
+          message:
+            "The query requires an index. You can create it here: https://console.firebase.google.com/v1/r/project/demo-app/firestore/indexes?create_composite=abc",
+          index: {
+            collectionGroup: "notes",
+            queryScope: "COLLECTION",
+            fields: [
+              { fieldPath: "status", order: "ASCENDING" },
+              { fieldPath: "createdAt", order: "DESCENDING" },
+            ],
+          },
+        },
+      ],
+      indexesJson: {
+        "projects/demo-app/databases/(default)": {
+          indexes: [
+            {
+              collectionGroup: "notes",
+              queryScope: "COLLECTION",
+              fields: [
+                { fieldPath: "status", order: "ASCENDING" },
+                { fieldPath: "createdAt", order: "DESCENDING" },
+              ],
+            },
+          ],
+          fieldOverrides: [],
+        },
+      },
+    }),
+  );
+  vi.mocked(controlApi.sweepFirestoreTtl).mockReturnValue(okAsync({ deletedDocumentCount: 0 }));
+  vi.mocked(controlApi.expireFirestoreListeners).mockReturnValue(okAsync({ expired: 0 }));
+});
+
+describe("Firestore page dogfood fixes", () => {
+  it("gives the document JSON editor an accessible name and links its editing hint", async () => {
+    const view = mountAt("/firestore/notes/n1");
+    await view.findByText(/Hello/);
+    const editBtn = await view.findByTestId("document-edit");
+    fireEvent.click(editBtn);
+    const jsonModeBtn = await view.findByTestId("doc-edit-mode-json");
+    fireEvent.click(jsonModeBtn);
+    const editor = await view.findByRole("textbox", { name: "Document JSON" });
+    expect(editor.getAttribute("aria-describedby")).toBe("document-json-editor-hint");
+    expect(view.container.querySelector("#document-json-editor-hint")?.textContent).toBeTruthy();
+  });
+
+  it("shows the effective strict refuse mode, merge command, and puts local index JSON before the production error", async () => {
+    const view = mountAt("/firestore");
+    const panel = await view.findByTestId("firestore-missing-indexes-panel");
+    const summary = panel.querySelector("summary")!;
+    fireEvent.click(summary);
+    await waitFor(() =>
+      expect(view.getByTestId("firestore-missing-indexes-mode").textContent).toBe(
+        "Strict (refuse)",
+      ),
+    );
+    await view.findByText(/collectionGroup/);
+    expect(view.getByTestId("firestore-missing-indexes-hint").textContent).not.toContain(
+      "only in strict report mode",
+    );
+    expect(view.getByTestId("firestore-missing-indexes-merge").textContent).toContain(
+      "fireemu up --write-missing-indexes=firestore.indexes.json",
+    );
+    const text = panel.textContent ?? "";
+    expect(text.indexOf('"collectionGroup": "notes"')).toBeGreaterThan(-1);
+    expect(text.indexOf('"collectionGroup": "notes"')).toBeLessThan(
+      text.indexOf("Production-shaped SDK error"),
+    );
+  });
+});

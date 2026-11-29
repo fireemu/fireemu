@@ -1102,39 +1102,48 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
             "truncated": true,
         }),
     };
-    let format_trace = |service: &str, trace: &fireemu_core_rules::coverage::RequestTrace| {
-        json!({
-            "sequence": trace.sequence,
-            "service": service,
-            "method": trace.method,
-            "path": trace.path,
-            "allowed": trace.allowed,
-            "reason": trace.reason,
-            "uid": trace.uid,
-            "expressions": trace.expressions.iter().map(|e| {
-                let mut expression = json!({
-                    "line": e.span.line,
-                    "column": e.span.column,
-                    "currentOffset": e.span.offset,
-                    "endOffset": e.end,
-                    "values": e.values.iter().map(|(v, count)| json!({
-                        "value": value(v),
-                        "count": count,
-                    })).collect::<Vec<_>>(),
-                });
-                if e.omitted > 0 {
-                    expression["valuesOmitted"] = json!(e.omitted);
-                    expression["valuesCountMayBeLower"] = json!(true);
-                }
-                expression
-            }).collect::<Vec<_>>(),
-        })
-    };
-    let mut requests: Vec<Value> = diagnostics
-        .requests()
+    let format_trace =
+        |service: &str, trace: &fireemu_core_rules::coverage::RequestTrace, recorded_at_ms: u64| {
+            let recorded_at = fireemu_core_types::time::LogicalInstant::from_nanos(
+                i128::from(recorded_at_ms) * 1_000_000,
+            )
+            .to_rfc3339()
+            .unwrap_or_default();
+            json!({
+                "sequence": trace.sequence,
+                "service": service,
+                "recordedAt": recorded_at,
+                "method": trace.method,
+                "path": trace.path,
+                "allowed": trace.allowed,
+                "reason": trace.reason,
+                "uid": trace.uid,
+                "expressions": trace.expressions.iter().map(|e| {
+                    let mut expression = json!({
+                        "line": e.span.line,
+                        "column": e.span.column,
+                        "currentOffset": e.span.offset,
+                        "endOffset": e.end,
+                        "values": e.values.iter().map(|(v, count)| json!({
+                            "value": value(v),
+                            "count": count,
+                        })).collect::<Vec<_>>(),
+                    });
+                    if e.omitted > 0 {
+                        expression["valuesOmitted"] = json!(e.omitted);
+                        expression["valuesCountMayBeLower"] = json!(true);
+                    }
+                    expression
+                }).collect::<Vec<_>>(),
+            })
+        };
+    let mut ordered: Vec<(u64, Value)> = diagnostics
+        .requests_with_meta()
         .into_iter()
         .take(REQUEST_TRACE_CAPACITY)
-        .map(|trace| format_trace("firestore", trace))
+        .map(|(trace, order, recorded_at_ms)| {
+            (order, format_trace("firestore", trace, recorded_at_ms))
+        })
         .collect();
     let mut storage_loaded = false;
     let mut storage_source: Option<String> = None;
@@ -1149,15 +1158,19 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
             }
             if let Ok(mut sdiag) = sr.diagnostics.lock() {
                 sdiag.enable_request_traces();
-                for trace in sdiag.requests().into_iter().take(REQUEST_TRACE_CAPACITY) {
-                    requests.push(format_trace("storage", trace));
+                for (trace, order, recorded_at_ms) in sdiag
+                    .requests_with_meta()
+                    .into_iter()
+                    .take(REQUEST_TRACE_CAPACITY)
+                {
+                    ordered.push((order, format_trace("storage", trace, recorded_at_ms)));
                 }
             }
         }
     }
-    if requests.len() > REQUEST_TRACE_CAPACITY {
-        requests.truncate(REQUEST_TRACE_CAPACITY);
-    }
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.0));
+    ordered.truncate(REQUEST_TRACE_CAPACITY);
+    let requests: Vec<Value> = ordered.into_iter().map(|(_, entry)| entry).collect();
     ok(json!({
         "capacity": REQUEST_TRACE_CAPACITY,
         "loaded": rules.is_loaded(),

@@ -154,3 +154,65 @@ test("snippetFor selects by kind", () => {
   expect(snippetFor("web", TARGET)).toBe(webSdkSnippet(TARGET));
   expect(snippetFor("admin", TARGET)).toBe(adminSdkSnippet(TARGET));
 });
+
+test("uses firebasestorage.app bucket when storageDefaultBucket is firebasestorage.app", () => {
+  const text = webSdkSnippet({ ...TARGET, storageDefaultBucket: "firebasestorage.app" });
+  expect(text).toContain('storageBucket: "demo-app.firebasestorage.app"');
+  expect(text).not.toContain(".appspot.com");
+});
+
+test("omits disabled services from dotenv, shell, web, and admin snippets (PICT matrix)", () => {
+  const selections = [
+    { name: "all", fs: true, auth: true, st: true },
+    { name: "auth_storage", fs: false, auth: true, st: true },
+    { name: "firestore_only", fs: true, auth: false, st: false },
+    { name: "storage_only", fs: false, auth: false, st: true },
+  ] as const;
+  const buckets = ["both", "appspot.com", "firebasestorage.app"] as const;
+
+  for (const sel of selections) {
+    for (const bucket of buckets) {
+      const target: SnippetTarget = {
+        project: "demo-app",
+        firestoreAddr: sel.fs ? "127.0.0.1:8080" : null,
+        firestoreEnabled: sel.fs,
+        httpAddr: "127.0.0.1:9099",
+        authEnabled: sel.auth,
+        storageAddr: sel.st ? "127.0.0.1:9199" : null,
+        storageEnabled: sel.st,
+        storageDefaultBucket: bucket,
+        functionsAddr: null,
+      };
+      const dotenv = dotenvSnippet(target);
+      expect(dotenv.includes("FIRESTORE_EMULATOR_HOST="), `${sel.name}/${bucket}`).toBe(sel.fs);
+      expect(dotenv.includes("FIREBASE_AUTH_EMULATOR_HOST="), `${sel.name}/${bucket}`).toBe(
+        sel.auth,
+      );
+      expect(dotenv.includes("FIREBASE_STORAGE_EMULATOR_HOST="), `${sel.name}/${bucket}`).toBe(
+        sel.st,
+      );
+
+      const web = webSdkSnippet(target);
+      expect(web.includes("connectFirestoreEmulator"), `${sel.name}/${bucket}`).toBe(sel.fs);
+      expect(web.includes("connectAuthEmulator"), `${sel.name}/${bucket}`).toBe(sel.auth);
+      expect(web.includes("connectStorageEmulator"), `${sel.name}/${bucket}`).toBe(sel.st);
+      if (sel.st) {
+        const expectedSuffix =
+          bucket === "firebasestorage.app" ? "firebasestorage.app" : "appspot.com";
+        expect(web, `${sel.name}/${bucket}`).toContain(
+          `storageBucket: "demo-app.${expectedSuffix}"`,
+        );
+      } else {
+        expect(web, `${sel.name}/${bucket}`).not.toContain("storageBucket");
+      }
+
+      const admin = adminSdkSnippet(target);
+      expect(admin.includes("FIRESTORE_EMULATOR_HOST"), `${sel.name}/${bucket}`).toBe(sel.fs);
+      expect(admin.includes("getFirestore"), `${sel.name}/${bucket}`).toBe(sel.fs);
+      expect(admin.includes("FIREBASE_AUTH_EMULATOR_HOST"), `${sel.name}/${bucket}`).toBe(sel.auth);
+      expect(admin.includes("FIREBASE_STORAGE_EMULATOR_HOST"), `${sel.name}/${bucket}`).toBe(
+        sel.st,
+      );
+    }
+  }
+});

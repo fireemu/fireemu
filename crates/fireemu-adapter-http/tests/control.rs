@@ -5298,3 +5298,95 @@ async fn the_realtime_route_is_a_post_of_the_default_project_on_a_local_host_onl
     server.abort();
     let _ = server.await;
 }
+
+#[test]
+fn rules_requests_merges_firestore_and_storage_in_chronological_order_with_timestamps() {
+    use fireemu_core_rules::coverage::{Coverage, RequestTrace};
+
+    let s = state(Arc::new(AtomicUsize::new(0)));
+    let fs_source =
+        "rules_version = '2'; service cloud.firestore { match /databases/{d}/documents/{doc=**} { allow read: if false; } }";
+    let st_source =
+        "rules_version = '2'; service firebase.storage { match /b/{b}/o/{path=**} { allow read: if false; } }";
+    assert_eq!(
+        handle(&s, "PUT", "/v1/rules", &json!({"source": fs_source})).status,
+        200
+    );
+    assert_eq!(
+        handle(
+            &s,
+            "PUT",
+            "/v1/storage/rules",
+            &json!({"source": st_source})
+        )
+        .status,
+        200
+    );
+    // Enable trace recording on both rulesets via initial GET.
+    let initial = handle(&s, "GET", "/v1/sessions/default/rules/requests", &json!({}));
+    assert_eq!(initial.status, 200);
+
+    let push_fs = |path: &str| {
+        s.rules
+            .snapshot()
+            .unwrap()
+            .diagnostics
+            .lock()
+            .unwrap()
+            .push(&Coverage::default(), |sequence| RequestTrace {
+                sequence,
+                method: "get",
+                path: path.to_owned(),
+                allowed: false,
+                reason: "denied".to_owned(),
+                uid: Some("u1".to_owned()),
+                expressions: Vec::new(),
+            });
+    };
+    let push_st = |path: &str| {
+        let slot = s.storage_rules.all_slots().into_iter().next().unwrap();
+        slot.snapshot().unwrap().diagnostics.lock().unwrap().push(
+            &Coverage::default(),
+            |sequence| RequestTrace {
+                sequence,
+                method: "get",
+                path: path.to_owned(),
+                allowed: false,
+                reason: "denied".to_owned(),
+                uid: Some("u1".to_owned()),
+                expressions: Vec::new(),
+            },
+        );
+    };
+
+    // Interleave: Firestore -> Storage -> Firestore -> Storage
+    push_fs("notes/first");
+    push_st("b/demo-app.firebasestorage.app/o/second.txt");
+    push_fs("notes/third");
+    push_st("b/demo-app.firebasestorage.app/o/fourth.txt");
+
+    let res = handle(&s, "GET", "/v1/sessions/default/rules/requests", &json!({}));
+    assert_eq!(res.status, 200);
+    let requests = res.body["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 4);
+    let order: Vec<(&str, &str)> = requests
+        .iter()
+        .map(|r| (r["service"].as_str().unwrap(), r["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("storage", "b/demo-app.firebasestorage.app/o/fourth.txt"),
+            ("firestore", "notes/third"),
+            ("storage", "b/demo-app.firebasestorage.app/o/second.txt"),
+            ("firestore", "notes/first"),
+        ]
+    );
+    for entry in requests {
+        let recorded_at = entry["recordedAt"].as_str().expect("recordedAt string");
+        assert!(
+            recorded_at.ends_with('Z') && recorded_at.contains('T'),
+            "expected RFC3339 UTC timestamp, got {recorded_at:?}"
+        );
+    }
+}

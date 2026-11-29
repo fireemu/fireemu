@@ -147,9 +147,13 @@ fn state_full(
             version: "test".to_owned(),
             project: "demo-app".to_owned(),
             edition: "standard".to_owned(),
-            firestore_addr: "127.0.0.1:8080".to_owned(),
+            firestore_addr: Some("127.0.0.1:8080".to_owned()),
             http_addr: "127.0.0.1:9099".to_owned(),
-            storage_addr: "127.0.0.1:9199".to_owned(),
+            auth_enabled: true,
+            storage_addr: Some("127.0.0.1:9199".to_owned()),
+            storage_default_bucket: "both".to_owned(),
+            firestore_missing_indexes_mode: "refuse".to_owned(),
+            firestore_indexes_file: None,
             pubsub_addr: None,
             functions_addr: None,
             functions_source: None,
@@ -2993,4 +2997,60 @@ fn remote_config_front_commits_wait_for_a_reset_but_reads_and_validation_do_not(
         .expect("the publish completes after the reset");
     assert_eq!(published, 200);
     assert!(rollback.recv_timeout(Duration::from_secs(10)).is_ok());
+}
+
+#[tokio::test]
+async fn storage_buckets_and_config_reflect_default_bucket_and_disabled_services() {
+    let mut base = Arc::try_unwrap(state()).ok().expect("unique ui state");
+    base.info.firestore_addr = None;
+    base.info.auth_enabled = true;
+    base.info.storage_addr = Some("127.0.0.1:9199".to_owned());
+    base.info.storage_default_bucket = "firebasestorage.app".to_owned();
+    base.info.firestore_missing_indexes_mode = "refuse".to_owned();
+    base.info.firestore_indexes_file = Some("firestore.indexes.json".to_owned());
+    let ui = Arc::new(base);
+
+    let (status, cfg) = call(&ui, request("GET", "/ui/api/config", &Value::Null)).await;
+    assert_eq!(status, 200);
+    assert_eq!(cfg["firestoreAddr"], Value::Null);
+    assert_eq!(cfg["firestoreEnabled"], false);
+    assert_eq!(cfg["authEnabled"], true);
+    assert_eq!(cfg["storageAddr"], "127.0.0.1:9199");
+    assert_eq!(cfg["storageEnabled"], true);
+    assert_eq!(cfg["storageDefaultBucket"], "firebasestorage.app");
+    assert_eq!(cfg["firestoreMissingIndexesMode"], "refuse");
+    assert_eq!(cfg["firestoreIndexesFile"], "firestore.indexes.json");
+
+    let (status, buckets) = call(
+        &ui,
+        request(
+            "GET",
+            "/ui/api/storage/buckets?project=demo-app",
+            &Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let list = buckets["buckets"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["name"], "demo-app.firebasestorage.app");
+    assert_eq!(list[0]["default"], true);
+
+    let mut appspot_only = Arc::try_unwrap(state()).ok().expect("unique ui state");
+    appspot_only.info.storage_default_bucket = "appspot.com".to_owned();
+    let appspot_ui = Arc::new(appspot_only);
+    let (status, appspot_buckets) = call(
+        &appspot_ui,
+        request(
+            "GET",
+            "/ui/api/storage/buckets?project=demo-app",
+            &Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let appspot_list = appspot_buckets["buckets"].as_array().unwrap();
+    assert_eq!(appspot_list.len(), 1);
+    assert_eq!(appspot_list[0]["name"], "demo-app.appspot.com");
+    assert_eq!(appspot_list[0]["default"], true);
 }

@@ -310,9 +310,26 @@ const Overview: Component = () => {
       </Section>
       <div class="grid gap-x-4 md:grid-cols-2">
         <Section title={t("overview.services")}>
-          <Address label={t("overview.firestore")} value={config().firestoreAddr} />
-          <Address label={t("overview.auth")} value={config().httpAddr} />
-          <Address label={t("overview.storage")} value={config().storageAddr} />
+          <Show
+            when={config().firestoreEnabled !== false && config().firestoreAddr}
+            fallback={
+              <Field label={t("overview.firestore")}>{t("overview.serviceDisabled")}</Field>
+            }
+          >
+            {(addr) => <Address label={t("overview.firestore")} value={addr()} />}
+          </Show>
+          <Show
+            when={config().authEnabled !== false && config().httpAddr}
+            fallback={<Field label={t("overview.auth")}>{t("overview.serviceDisabled")}</Field>}
+          >
+            <Address label={t("overview.auth")} value={config().httpAddr} />
+          </Show>
+          <Show
+            when={config().storageEnabled !== false && config().storageAddr}
+            fallback={<Field label={t("overview.storage")}>{t("overview.serviceDisabled")}</Field>}
+          >
+            {(addr) => <Address label={t("overview.storage")} value={addr()} />}
+          </Show>
           <Show
             when={config().functionsAddr}
             fallback={<Field label={t("overview.functions")}>{t("overview.functionsNone")}</Field>}

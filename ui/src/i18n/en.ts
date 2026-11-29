@@ -214,6 +214,7 @@ export const en = {
   "overview.firestore": "Firestore (gRPC + REST)",
   "overview.auth": "Auth (Identity Toolkit REST)",
   "overview.storage": "Storage (HTTP)",
+  "overview.serviceDisabled": "not running (excluded by --only)",
   "overview.functions": "Functions (HTTP)",
   "overview.functionsNone": "not configured (functions.source or --functions <dir>)",
   "overview.ui": "UI",
@@ -515,6 +516,7 @@ export const en = {
   "rules.coverageReached": "{reached} of {total} expressions were evaluated.",
   "rules.requestsNone": "No request has been decided against the loaded rules yet.",
   "rules.refresh": "Refresh",
+  "rules.time": "Time",
   "rules.method": "Method",
   "rules.path": "Path",
   "rules.uid": "UID",
@@ -522,6 +524,7 @@ export const en = {
   "rules.allowed": "Allowed",
   "rules.denied": "Denied",
   "rules.trace": "Trace",
+  "rules.openResource": "Open in browser",
   "rules.position": "Position",
   "rules.values": "Values",
 
@@ -811,7 +814,22 @@ export const en = {
   "firestore.queryIndexes": "Missing-index diagnostics",
   "firestore.queryLoadIndexes": "Load index reports",
   "firestore.queryIndexHint":
-    "Reports are available only in strict report mode. Emulator mode assumes indexes; strict refuse mode rejects unsupported queries. An empty report does not prove production index completeness.",
+    "Under strict profile, both refuse and report modes record missing composite indexes here. Emulator mode assumes all indexes.",
+  "firestore.queryIndexModeLabel": "Effective mode",
+  "firestore.queryIndexModeRefuse": "Strict (refuse)",
+  "firestore.queryIndexModeReport": "Strict (report)",
+  "firestore.queryIndexModeAssume": "Emulator (assume)",
+  "firestore.queryIndexHintRefuse":
+    "Strict refuse mode rejects queries missing a composite index and records their definitions here. Copy the JSON or merge locally with --write-missing-indexes.",
+  "firestore.queryIndexHintReport":
+    "Strict report mode serves queries missing a composite index with a warning and records their definitions here. An empty report does not prove production index completeness.",
+  "firestore.queryIndexHintAssume":
+    "Emulator mode assumes all composite indexes and does not record missing-index reports. Switch to the strict profile to check composite indexes.",
+  "firestore.queryIndexLocalFix": "Local index definition",
+  "firestore.queryIndexMergeCommand": "Merge locally on exit",
+  "firestore.queryIndexMergeHint":
+    "Preserves existing indexes and field overrides in {file} when the emulator exits:",
+  "firestore.queryIndexProdError": "Production-shaped SDK error",
   "firestore.queryIndexEmpty": "No recorded reports for this database.",
   "firestore.queryIndexUnavailable": "Index reports are unavailable: {message}",
   "firestore.queryIndexTruncated": "Reports were truncated; {count} reports were dropped.",
@@ -1009,6 +1027,7 @@ export const en = {
 
   // Firestore UX enhancements
   "firestore.jsonEditor": "JSON editor",
+  "firestore.jsonEditorLabel": "Document JSON",
   "firestore.fieldsEditor": "Fields editor",
   "firestore.jsonEditorHint":
     "Edit document fields as plain JSON (strings, numbers, booleans, arrays, objects, null) or paste a fixture object.",

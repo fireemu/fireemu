@@ -318,3 +318,23 @@ it("offers keyboard-selectable manual text when clipboard and selection APIs are
   );
   selection.mockRestore();
 });
+
+it("labels disabled Firestore and uses firebasestorage.app bucket when configured", async () => {
+  appState.setConfig({
+    ...appState.config(),
+    firestoreAddr: null,
+    firestoreEnabled: false,
+    authEnabled: true,
+    storageAddr: "127.0.0.1:9199",
+    storageEnabled: true,
+    storageDefaultBucket: "firebasestorage.app",
+  });
+  const view = render(() => <Overview />);
+  expect(view.container.textContent).toContain("not running (excluded by --only)");
+  expect(view.getByTestId("env-dotenv").textContent).not.toContain("FIRESTORE_EMULATOR_HOST");
+  fireEvent.click(view.getByTestId("env-web-tab"));
+  const web = await view.findByTestId("env-web");
+  expect(web.textContent).toContain('storageBucket: "demo-a.firebasestorage.app"');
+  expect(web.textContent).not.toContain("connectFirestoreEmulator");
+  expect(web.textContent).not.toContain(".appspot.com");
+});

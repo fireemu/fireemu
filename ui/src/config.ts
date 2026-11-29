@@ -12,13 +12,22 @@ export type HostNames = {
 
 export type Session = { name: string; project: string };
 
+export type StorageDefaultBucket = "both" | "appspot.com" | "firebasestorage.app";
+export type MissingIndexesMode = "assume" | "refuse" | "report";
+
 export type RuntimeConfig = {
   version: string;
   project: string;
   edition: string;
-  firestoreAddr: string;
+  firestoreAddr: string | null;
+  firestoreEnabled?: boolean;
   httpAddr: string;
-  storageAddr: string;
+  authEnabled?: boolean;
+  storageAddr: string | null;
+  storageEnabled?: boolean;
+  storageDefaultBucket?: StorageDefaultBucket;
+  firestoreMissingIndexesMode?: MissingIndexesMode;
+  firestoreIndexesFile?: string | null;
   pubsubAddr: string | null;
   functionsAddr: string | null;
   functionsSource: string | null;
@@ -81,9 +90,21 @@ export const initialConfig = (): RuntimeConfig => {
     version: c.version ?? "",
     project: c.project ?? "",
     edition: c.edition ?? "standard",
-    firestoreAddr: c.firestoreAddr ?? "",
+    firestoreAddr: c.firestoreAddr === undefined ? "" : c.firestoreAddr,
+    ...(c.firestoreEnabled !== undefined ? { firestoreEnabled: c.firestoreEnabled } : {}),
     httpAddr: c.httpAddr ?? "",
-    storageAddr: c.storageAddr ?? "",
+    ...(c.authEnabled !== undefined ? { authEnabled: c.authEnabled } : {}),
+    storageAddr: c.storageAddr === undefined ? "" : c.storageAddr,
+    ...(c.storageEnabled !== undefined ? { storageEnabled: c.storageEnabled } : {}),
+    ...(c.storageDefaultBucket !== undefined
+      ? { storageDefaultBucket: c.storageDefaultBucket }
+      : {}),
+    ...(c.firestoreMissingIndexesMode !== undefined
+      ? { firestoreMissingIndexesMode: c.firestoreMissingIndexesMode }
+      : {}),
+    ...(c.firestoreIndexesFile !== undefined
+      ? { firestoreIndexesFile: c.firestoreIndexesFile }
+      : {}),
     pubsubAddr: c.pubsubAddr ?? null,
     functionsAddr: c.functionsAddr ?? null,
     functionsSource: c.functionsSource ?? null,

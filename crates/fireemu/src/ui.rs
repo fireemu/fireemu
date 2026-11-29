@@ -91,11 +91,12 @@ pub struct Parts<'a> {
     pub hosting: Option<HostingInfo>,
     /// App Check, when enabled: the UI fronts its privileged debug-token management.
     pub app_check: Option<Arc<fireemu_adapter_http::app_check::AppCheckState>>,
-    /// Bound addresses: Firestore, HTTP (Auth + control), Storage, Functions, UI.
+    /// Bound addresses: Firestore (when enabled), HTTP (Auth + control), Storage (when enabled),
+    /// Functions (when enabled), UI.
     pub addrs: (
+        Option<std::net::SocketAddr>,
         std::net::SocketAddr,
-        std::net::SocketAddr,
-        std::net::SocketAddr,
+        Option<std::net::SocketAddr>,
         Option<std::net::SocketAddr>,
         std::net::SocketAddr,
     ),
@@ -104,6 +105,25 @@ pub struct Parts<'a> {
 /// The shared UI state.
 pub fn state(parts: Parts<'_>) -> Arc<UiState> {
     let (firestore, http, storage, functions, ui) = parts.addrs;
+    let storage_default_bucket = match parts.cfg.storage_default_bucket {
+        fireemu_adapter_http::storage::DefaultBuckets::Both => "both",
+        fireemu_adapter_http::storage::DefaultBuckets::AppspotCom => "appspot.com",
+        fireemu_adapter_http::storage::DefaultBuckets::FirebaseStorageApp => "firebasestorage.app",
+    }
+    .to_owned();
+    let firestore_missing_indexes_mode = match parts.cfg.index_policy() {
+        fireemu_core_firestore::index::IndexValidationPolicy::Emulator => "assume",
+        fireemu_core_firestore::index::IndexValidationPolicy::Production => "refuse",
+        fireemu_core_firestore::index::IndexValidationPolicy::ProductionReport => "report",
+    }
+    .to_owned();
+    let firestore_indexes_file = parts
+        .cfg
+        .firestore_databases
+        .get(fireemu_core_types::ids::DatabaseId::DEFAULT)
+        .and_then(|files| files.indexes.as_deref())
+        .or(parts.cfg.index_file.as_deref())
+        .map(str::to_owned);
     let app_check_info = parts.app_check.as_ref().map(|_| AppCheckInfo {
         modes: [
             ("auth", AppCheckService::Auth),
@@ -134,9 +154,13 @@ pub fn state(parts: Parts<'_>) -> Arc<UiState> {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             project: parts.cfg.auth_project.clone(),
             edition: parts.cfg.edition.as_config_str().to_owned(),
-            firestore_addr: firestore.to_string(),
+            firestore_addr: firestore.map(|a| a.to_string()),
             http_addr: http.to_string(),
-            storage_addr: storage.to_string(),
+            auth_enabled: parts.only.auth,
+            storage_addr: storage.map(|a| a.to_string()),
+            storage_default_bucket,
+            firestore_missing_indexes_mode,
+            firestore_indexes_file,
             pubsub_addr,
             functions_addr: functions.map(|a| a.to_string()),
             functions_source: parts.cfg.functions_source.clone(),

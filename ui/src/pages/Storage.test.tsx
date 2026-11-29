@@ -418,3 +418,25 @@ it("a new upload clears the failure message of the previous one", async () => {
   );
   expect(ui.queryByRole("alert")).toBeNull();
 });
+
+it("selects the firebasestorage.app default bucket when configured and no query param is set", async () => {
+  window.history.replaceState(null, "", "/storage");
+  appState.setConfig({
+    ...appState.config(),
+    storageDefaultBucket: "firebasestorage.app",
+  });
+  vi.mocked(storage.listBuckets).mockReturnValue(
+    okAsync({
+      buckets: [{ name: "demo-a.firebasestorage.app", project: "demo-a", default: true }],
+    }),
+  );
+  mount();
+  await waitFor(() =>
+    expect(storage.listObjects).toHaveBeenCalledWith("demo-a.firebasestorage.app", "", undefined),
+  );
+  expect(storage.listObjects).not.toHaveBeenCalledWith(
+    "demo-a.appspot.com",
+    expect.anything(),
+    expect.anything(),
+  );
+});

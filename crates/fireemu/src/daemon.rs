@@ -1647,9 +1647,9 @@ async fn serve_suite(
             hosting: hosting_info,
             app_check,
             addrs: (
-                addrs.firestore.unwrap_or(addrs.control),
+                addrs.firestore,
                 addrs.control,
-                addrs.storage.unwrap_or(addrs.control),
+                addrs.storage,
                 addrs.functions,
                 addr,
             ),
