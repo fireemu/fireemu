@@ -1698,8 +1698,7 @@ async fn serve_suite(
         Ok(guard) => (guard, None),
         Err(error) => (None, Some(error)),
     };
-    let owner_closed = super::owner_input_closed(owner_stdin);
-    tokio::pin!(owner_closed);
+    let mut owner_closed = Box::pin(super::owner_input_closed(owner_stdin));
     if publication_error.is_none() {
         if let Some(seed_cmd) = &seed_command {
             if !quiet {
@@ -1740,9 +1739,12 @@ async fn serve_suite(
                                 None => "all server tasks stopped".to_owned(),
                             });
                         }
-                        status = seed_child.wait() => {
+                        status = wait_child(Some(&mut seed_child)) => {
                             if let Some(pid) = seed_pid {
+                                #[cfg(not(windows))]
                                 super::sweep_child_tree(&mut seed_child, pid);
+                                #[cfg(windows)]
+                                super::sweep_child_tree(&mut seed_child, pid).await;
                             }
                             match status {
                                 Ok(status) if status.success() => {
