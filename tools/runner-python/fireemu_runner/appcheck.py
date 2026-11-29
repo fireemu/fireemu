@@ -180,7 +180,7 @@ class LoopbackKeyClient:
             return self._keys[kid]
 
 
-def _emulator_service(stock, url: str):
+def _emulator_service(stock, url: str, runtime_clock=None):
     """The Admin SDK's App Check service, keyed to `url` and without credentials or a way to reach Google.
 
     The stock service builds an authorised HTTP client in its constructor (`app.credential.get_credential()`), which
@@ -189,10 +189,13 @@ def _emulator_service(stock, url: str):
     the keys fetched by `LoopbackKeyClient`, consumption refused, and two claim checks the emulator always satisfies.
     The audience rule stays the stock SDK's (`projects/<projectId>`).
     """
+    import time as _time_mod
+    import jwt as _jwt
     from firebase_admin import exceptions
 
     class EmulatorAppCheckService(stock):
         _JWKS_URL = url
+        _RUNTIME_CLOCK = runtime_clock
 
         def __init__(self, app):
             project_id = app.project_id
@@ -207,7 +210,42 @@ def _emulator_service(stock, url: str):
             self._http_client = None
 
         def _decode_and_verify(self, token, signing_key):
-            payload = super()._decode_and_verify(token, signing_key)
+            try:
+                payload = super()._decode_and_verify(token, signing_key)
+            except _jwt.ImmatureSignatureError:
+                if self._RUNTIME_CLOCK is None:
+                    raise
+                emulator_now = self._RUNTIME_CLOCK.current_instant_nanos() / 1_000_000_000
+                # Re-verify signature and standard claims while checking iat/exp against the emulator clock.
+                payload = _jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["RS256"],
+                    audience=self._scoped_project_id,
+                    options={"verify_iat": False, "verify_exp": False, "verify_nbf": False},
+                )
+                iat = payload.get("iat")
+                exp = payload.get("exp")
+                if isinstance(iat, (int, float)) and not isinstance(iat, bool) and iat > emulator_now + 60:
+                    raise
+                if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp < emulator_now - 60:
+                    raise _jwt.ExpiredSignatureError("Signature has expired")
+            except _jwt.ExpiredSignatureError:
+                if self._RUNTIME_CLOCK is None:
+                    raise
+                emulator_now = self._RUNTIME_CLOCK.current_instant_nanos() / 1_000_000_000
+                if emulator_now >= _time_mod.time():
+                    raise
+                payload = _jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["RS256"],
+                    audience=self._scoped_project_id,
+                    options={"verify_iat": False, "verify_exp": False, "verify_nbf": False},
+                )
+                exp = payload.get("exp")
+                if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp < emulator_now - 60:
+                    raise
             exp = payload.get("exp")
             if isinstance(exp, bool) or not isinstance(exp, (int, float)):
                 raise ValueError('The provided App Check token has no "exp" (expiration) claim.')
@@ -234,7 +272,7 @@ def _emulator_service(stock, url: str):
     return EmulatorAppCheckService
 
 
-def install_jwks_hook(url: str) -> bool:
+def install_jwks_hook(url: str, runtime_clock=None) -> bool:
     """Replaces the Admin SDK's App Check service with one keyed to `url`. False when this SDK is not the one that
     replacement was written for, or PyJWT is older than the tested floor (the runner then announces nothing, and the
     daemon keeps removing the header)."""
@@ -245,11 +283,11 @@ def install_jwks_hook(url: str) -> bool:
         return False
     if not all(hasattr(stock, name) for name in _REQUIRED_ATTRIBUTES) or not _pyjwt_supported():
         return False
-    app_check._AppCheckService = _emulator_service(stock, url)
+    app_check._AppCheckService = _emulator_service(stock, url, runtime_clock=runtime_clock)
     return True
 
 
-def install_from_environment(environ) -> bool:
+def install_from_environment(environ, runtime_clock=None) -> bool:
     """Installs the hook when the daemon named a loopback JWKS URL; True when the SDK now verifies against it."""
     url = jwks_url(environ)
-    return url is not None and install_jwks_hook(url)
+    return url is not None and install_jwks_hook(url, runtime_clock=runtime_clock)

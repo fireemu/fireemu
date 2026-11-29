@@ -6,7 +6,7 @@ import platform
 import sys
 import traceback
 
-from . import appcheck, blocking
+from . import appcheck, blocking, credentials
 from .clock import RuntimeClock, from_environment as clock_from_environment
 from .dispatch import Dispatcher
 from .environment import EnvironmentGate, load_local_secrets
@@ -161,8 +161,9 @@ def run(argv) -> int:
         sys.stderr.write(f"[functions] {error}\n")
         return 1
     inspector_port = _start_debugpy_from_environment(os.environ)
+    credentials.install_from_environment(os.environ)
     # Before any user code runs, so the Admin SDK's App Check service is built against the emulator's keys.
-    app_check_verified = appcheck.install_from_environment(os.environ)
+    app_check_verified = appcheck.install_from_environment(os.environ, runtime_clock=runtime_clock)
     try:
         blocking_verified = blocking.install_from_environment(os.environ)
     except blocking.VerificationUnavailable as error:

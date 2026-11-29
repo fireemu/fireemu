@@ -1,4 +1,5 @@
 // Official Vitest lifecycle integration for fireemu Test Worlds.
+import { createRequire } from 'node:module';
 import { createTestWorld } from './testing.mjs';
 
 const VALID_RESET_MODES = new Set(['state', 'restart', 'none']);
@@ -14,6 +15,22 @@ function resolveHooks(explicitHooks) {
       ...(typeof g.afterEach === 'function' ? { afterEach: g.afterEach } : {}),
     };
   }
+  try {
+    const req = createRequire(import.meta.url);
+    const vitest = req('vitest');
+    if (
+      typeof vitest?.beforeAll === 'function' &&
+      typeof vitest?.beforeEach === 'function' &&
+      typeof vitest?.afterAll === 'function'
+    ) {
+      return {
+        beforeAll: vitest.beforeAll,
+        beforeEach: vitest.beforeEach,
+        afterAll: vitest.afterAll,
+        ...(typeof vitest.afterEach === 'function' ? { afterEach: vitest.afterEach } : {}),
+      };
+    }
+  } catch {}
   throw Error(
     'fireemu/vitest requires Vitest lifecycle hooks (enable `test.globals: true` or pass `{ beforeAll, beforeEach, afterAll }` as the second argument)',
   );
@@ -119,6 +136,7 @@ export function useTestWorld(options = {}, hooks) {
     get sdkConfig() { return requireWorld().sdkConfig; },
     awaitIdle: idleOptions => requireWorld().awaitIdle(idleOptions),
     resetState: () => requireWorld().resetState(),
+    rebaseline: checkpointOptions => requireWorld().rebaseline(checkpointOptions),
     reset: resetOptions => requireWorld().reset(resetOptions),
     checkpoint: (name, checkpointOptions) => requireWorld().checkpoint(name, checkpointOptions),
     restore: name => requireWorld().restore(name),

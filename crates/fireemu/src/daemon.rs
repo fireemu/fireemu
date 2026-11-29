@@ -1897,38 +1897,89 @@ fn merge_missing_indexes_file(
         obj
     };
 
-    let indexes = root
-        .entry("indexes".to_owned())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-        .as_array_mut()
-        .ok_or_else(|| format!("{}: \"indexes\" must be a JSON array", path.display()))?;
-
-    let mut seen: std::collections::BTreeSet<String> = indexes
-        .iter()
-        .filter_map(|v| serde_json::to_string(v).ok())
-        .collect();
-
-    let mut added = 0usize;
+    let mut composite_fragments = Vec::new();
+    let mut override_fragments = Vec::new();
     for report in reports {
         let parsed: serde_json::Value = serde_json::from_str(&report.fragment)
             .map_err(|e| format!("invalid missing-index fragment: {e}"))?;
-        if let Ok(key) = serde_json::to_string(&parsed) {
-            if seen.insert(key) {
-                indexes.push(parsed);
-                added += 1;
+        if parsed.get("fieldPath").is_some() {
+            override_fragments.push(parsed);
+        } else {
+            composite_fragments.push(parsed);
+        }
+    }
+
+    let mut added = 0usize;
+    {
+        let indexes = root
+            .entry("indexes".to_owned())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| format!("{}: \"indexes\" must be a JSON array", path.display()))?;
+
+        let mut seen: std::collections::BTreeSet<String> = indexes
+            .iter()
+            .filter_map(|v| serde_json::to_string(v).ok())
+            .collect();
+
+        for parsed in composite_fragments {
+            if let Ok(key) = serde_json::to_string(&parsed) {
+                if seen.insert(key) {
+                    indexes.push(parsed);
+                    added += 1;
+                }
             }
+        }
+    }
+
+    {
+        let overrides = root
+            .entry("fieldOverrides".to_owned())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| {
+                format!("{}: \"fieldOverrides\" must be a JSON array", path.display())
+            })?;
+
+        for parsed in override_fragments {
+            let cg = parsed.get("collectionGroup").and_then(|v| v.as_str());
+            let fp = parsed.get("fieldPath").and_then(|v| v.as_str());
+            let new_entries = parsed
+                .get("indexes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if let (Some(cg), Some(fp)) = (cg, fp) {
+                if let Some(existing) = overrides.iter_mut().find(|entry| {
+                    entry.get("collectionGroup").and_then(|v| v.as_str()) == Some(cg)
+                        && entry.get("fieldPath").and_then(|v| v.as_str()) == Some(fp)
+                }) {
+                    if let Some(existing_indexes) =
+                        existing.get_mut("indexes").and_then(|v| v.as_array_mut())
+                    {
+                        let mut seen_modes: std::collections::BTreeSet<String> = existing_indexes
+                            .iter()
+                            .filter_map(|v| serde_json::to_string(v).ok())
+                            .collect();
+                        for mode in new_entries {
+                            if let Ok(key) = serde_json::to_string(&mode) {
+                                if seen_modes.insert(key) {
+                                    existing_indexes.push(mode);
+                                    added += 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            overrides.push(parsed);
+            added += 1;
         }
     }
 
     if added == 0 && path.exists() {
         return Ok(0);
-    }
-
-    if !root.contains_key("fieldOverrides") {
-        root.insert(
-            "fieldOverrides".to_owned(),
-            serde_json::Value::Array(Vec::new()),
-        );
     }
 
     if let Some(parent) = path.parent() {
@@ -2602,6 +2653,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
                 &barrier,
                 &control_token,
                 signer,
+                quiet,
             )?),
             None => None,
         };
@@ -2615,21 +2667,35 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         // the `skipTokenVerification` debug feature at all.
         // The development default serves it only where the instrumentation can read the SDK;
         // an App Check the configuration asks for does not get that grace and refuses to start.
+        let has_node_codebase = cfg.functions_to_load().iter().any(|codebase| {
+            crate::python_functions::codebase_language(codebase)
+                != crate::config::RuntimeLanguage::Python
+        });
         let callable_trusted_protocol = app_check_gate.is_some()
             && functions_listener.is_some()
+            && has_node_codebase
             && (!cfg.app_check.implicit()
-                || cfg.functions_to_load().iter().all(|codebase| {
-                    match functions::codebase_callable_trust(codebase) {
-                        Ok(()) => true,
-                        Err(why) => {
-                            errln!(
-                                "note: functions[{}]: callable App Check is not available ({why}); an enforceAppCheck callable keeps the SDK's own check",
-                                codebase.codebase
-                            );
-                            false
+                || cfg
+                    .functions_to_load()
+                    .iter()
+                    .filter(|codebase| {
+                        crate::python_functions::codebase_language(codebase)
+                            != crate::config::RuntimeLanguage::Python
+                    })
+                    .all(|codebase| {
+                        match functions::codebase_callable_trust(codebase) {
+                            Ok(()) => true,
+                            Err(why) => {
+                                if !quiet {
+                                    errln!(
+                                        "note: functions[{}]: callable App Check is not available ({why}); an enforceAppCheck callable keeps the SDK's own check",
+                                        codebase.codebase
+                                    );
+                                }
+                                false
+                            }
                         }
-                    }
-                }));
+                    }));
         // The runner's functions see exactly the services this run selected: an unselected
         // one leaves its variable unset there too, so a handler cannot reach a product the
         // suite is not running.
@@ -2659,6 +2725,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
                         tasks: tasks_addr.map(|a| a.to_string()),
                         logging: logging_addr.map(|a| a.to_string()),
                         pubsub: pubsub_addr.map(|a| a.to_string()),
+                        database: addrs.database.map(|a| a.to_string()),
                         hub: hub_addr.map(|a| a.to_string()),
                         admin_app_check: admin_app_check_verifier(
                             &cfg,

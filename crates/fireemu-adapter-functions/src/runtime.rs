@@ -310,6 +310,8 @@ pub struct FunctionsConfig {
     pub project: String,
     /// Default bucket (Storage triggers without a bucket).
     pub default_bucket: String,
+    /// Additional default buckets (for `storage.defaultBucket = "both"` under `strict`).
+    pub extra_default_buckets: Vec<String>,
     /// Location reported in Firestore events (`nam5` for multi-region defaults).
     pub location: String,
     /// Session ID reported to the runner.
@@ -363,6 +365,7 @@ impl FunctionsConfig {
         Self {
             project: "demo-app".to_owned(),
             default_bucket: "demo-app.appspot.com".to_owned(),
+            extra_default_buckets: Vec::new(),
             location: "nam5".to_owned(),
             session: SessionId::new(7),
             max_running: 4,
@@ -604,6 +607,11 @@ impl RecordLog {
             .records
             .front()
             .map_or_else(|| self.last.saturating_add(1), |r| r.sequence);
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+        self.oldest = self.last.saturating_add(1);
     }
 
     fn window(&self) -> Vec<InvocationRecord> {
@@ -851,6 +859,9 @@ struct Inner {
     delayed: BTreeMap<EventId, Held>,
     /// Bounded causal phases of registered events (`await-idle` diagnostics).
     causality: CausalityLog,
+    /// Per-function rapid trigger firing burst tracker `(window_start, count, warned)` for
+    /// infinite-loop warnings.
+    trigger_burst: BTreeMap<String, (std::time::Instant, u32, bool)>,
 }
 
 /// A user lifecycle event waiting for room in the event queue: the delivery plan decided when
@@ -1833,6 +1844,7 @@ impl FunctionsRuntime {
                 pending_auth: VecDeque::new(),
                 delayed: BTreeMap::new(),
                 causality: CausalityLog::new(MAX_CAUSALITY_ENTRIES),
+                trigger_burst: BTreeMap::new(),
             }),
             task_attempts: Mutex::new(tokio::task::JoinSet::new()),
             wake: Notify::new(),
@@ -1985,7 +1997,7 @@ impl FunctionsRuntime {
     }
 
     async fn sync_runner_clock(&self, runner: &Runner) -> Result<(), String> {
-        if self.config.clock_policy.date_virtual {
+        if self.config.clock_policy.date_virtual || runner.hello().runner == "python" {
             let (snapshot, following) = self.clock_state();
             runner.sync_clock(snapshot, following).await?;
         }
@@ -2035,7 +2047,11 @@ impl FunctionsRuntime {
     /// its admitted work, still owes this pass an answer within its 5 s frame deadline; if it
     /// does not give one, the settlement fails with that error before the re-check could skip it.
     pub async fn sync_clock(&self) -> Result<(), String> {
-        if !self.config.clock_policy.date_virtual {
+        let has_python = self
+            .codebases
+            .iter()
+            .any(|c| c.generation().runner.hello().runner == "python");
+        if !self.config.clock_policy.date_virtual && !has_python {
             return Ok(());
         }
         let target = self.clock_state().0.revision;
@@ -2054,7 +2070,9 @@ impl FunctionsRuntime {
                 })
                 .collect();
             for (_, runner) in &runners {
-                runner.sync_clock(snapshot, following).await?;
+                if self.config.clock_policy.date_virtual || runner.hello().runner == "python" {
+                    runner.sync_clock(snapshot, following).await?;
+                }
             }
             // A later publication (a tick, another move) wakes the clock observer, which sends
             // it in turn; this call only owes the runners the revision it started from.
@@ -3491,9 +3509,16 @@ impl FunctionsRuntime {
             .map_err(|_| SourceEventAdmissionError::Unavailable)?;
         let mut drafts: Vec<DeliveryDraft> = Vec::new();
         let mut draft_bytes = 0usize;
+        let mut default_buckets: Vec<&str> = Vec::with_capacity(1 + self.config.extra_default_buckets.len());
+        default_buckets.push(self.config.default_bucket.as_str());
+        for extra in &self.config.extra_default_buckets {
+            if extra != &self.config.default_bucket {
+                default_buckets.push(extra.as_str());
+            }
+        }
         for f in
             self.manifest
-                .storage_matches(object.bucket.as_str(), &self.config.default_bucket, kind)
+                .storage_matches_any(object.bucket.as_str(), &default_buckets, kind)
         {
             let next = inner
                 .next_event
@@ -5670,6 +5695,9 @@ impl FunctionsRuntime {
                 }
                 inner.outbox.discard_stale(epoch);
                 inner.causality.reset();
+                inner.history.clear();
+                inner.dead_letters.clear();
+                inner.trigger_burst.clear();
                 inner.admission_refusals.clear();
                 inner.pending_auth.clear();
                 inner.payloads.clear();
@@ -6050,10 +6078,11 @@ impl FunctionsRuntime {
                     epoch,
                     id,
                     target.function.clone(),
+                    1,
                     "timeout".to_owned(),
                     None,
                 );
-                log_http_timeout(timeout);
+                log_http_timeout(&target.function, timeout);
                 Err(Ok(http_timeout_response(profile)))
             }
             Err(StreamStartError::Upstream(error)) => {
@@ -6061,6 +6090,7 @@ impl FunctionsRuntime {
                     epoch,
                     id,
                     target.function.clone(),
+                    1,
                     format!("failed: {error}"),
                     None,
                 );
@@ -7017,6 +7047,7 @@ impl FunctionsRuntime {
         epoch: Epoch,
         id: EventId,
         function: String,
+        attempt: u32,
         outcome: String,
         http_method: Option<String>,
     ) {
@@ -7025,7 +7056,7 @@ impl FunctionsRuntime {
                 inner.record_invocation(InvocationRecord {
                     event_id: id.value(),
                     function,
-                    attempt: 1,
+                    attempt: attempt.max(1),
                     outcome,
                     http_method,
                 });
@@ -7074,9 +7105,16 @@ impl FunctionsRuntime {
                 StreamCompletion::Upstream(error) => format!("failed: {error}"),
             };
             if matches!(completion, StreamCompletion::TimedOut) {
-                log_http_timeout(timeout);
+                log_http_timeout(&function, timeout);
             }
-            runtime.record_http_invocation(epoch, id, function, outcome, Some("POST".to_owned()));
+            runtime.record_http_invocation(
+                epoch,
+                id,
+                function,
+                1,
+                outcome,
+                Some("POST".to_owned()),
+            );
             drop(admission);
         });
     }
@@ -7208,10 +7246,11 @@ impl FunctionsRuntime {
                     epoch,
                     id,
                     target.function.clone(),
+                    1,
                     "timeout".to_owned(),
                     Some(method.to_owned()),
                 );
-                log_http_timeout(timeout);
+                log_http_timeout(&target.function, timeout);
                 drop(admission);
                 Ok(HttpStreamStart::Buffered(http_timeout_response(profile)))
             }
@@ -7220,6 +7259,7 @@ impl FunctionsRuntime {
                     epoch,
                     id,
                     target.function.clone(),
+                    1,
                     format!("failed: {error}"),
                     Some(method.to_owned()),
                 );
@@ -7265,7 +7305,7 @@ impl FunctionsRuntime {
                     inner.record_invocation(InvocationRecord {
                         event_id: u128::from(event_id),
                         function: target.function.clone(),
-                        attempt: 1,
+                        attempt: task_dispatch.map_or(1, |d| d.attempt),
                         outcome: match &faulted {
                             Ok(r) => format!("fault plan: http {}", r.status),
                             Err(e) => format!("failed: {e}"),
@@ -7344,6 +7384,7 @@ impl FunctionsRuntime {
             epoch,
             id,
             target.function.clone(),
+            task_dispatch.map_or(1, |d| d.attempt),
             outcome,
             Some(method.to_owned()),
         );
@@ -7358,7 +7399,7 @@ impl FunctionsRuntime {
             // emulator runs one runtime process per trigger, so killing it costs that
             // function's warm start. One fireemu runner serves a whole codebase, and taking
             // it down would abort every other function's in-flight work.
-            log_http_timeout(timeout);
+            log_http_timeout(&target.function, timeout);
             // `{"code":"ECONNRESET"}` with no content-type is literally what the official
             // emulator answers: `proxy.destroy()` makes Node raise a socket hang-up on the
             // request, and the handler writes `JSON.stringify(err)` after a bare
@@ -7712,6 +7753,28 @@ impl FunctionsRuntime {
                 .running_runners
                 .insert(key.clone(), runner.diagnostic_id());
             *running_counts.entry(function_name.clone()).or_default() += 1;
+            {
+                const LOOP_WARN_THRESHOLD: u32 = 100;
+                const LOOP_WINDOW: Duration = Duration::from_secs(5);
+                let wall = std::time::Instant::now();
+                let entry = inner
+                    .trigger_burst
+                    .entry(function_name.clone())
+                    .or_insert((wall, 0, false));
+                if wall.saturating_duration_since(entry.0) > LOOP_WINDOW {
+                    *entry = (wall, 1, false);
+                } else {
+                    entry.1 = entry.1.saturating_add(1);
+                    if entry.1 >= LOOP_WARN_THRESHOLD && !entry.2 {
+                        entry.2 = true;
+                        eprintln_at!(
+                            Level::Warn,
+                            "[functions] warning: trigger {function_name:?} fired {} times within 5s; possible infinite trigger loop",
+                            entry.1
+                        );
+                    }
+                }
+            }
             let runner = runner.clone();
             let timeout = Duration::from_secs(u64::from(spec.timeout_seconds));
             inner
@@ -8203,9 +8266,9 @@ enum HttpInvokeError {
     Message(String),
 }
 
-fn log_http_timeout(timeout: u64) {
+fn log_http_timeout(function: &str, timeout: u64) {
     eprintln_at!(Level::Warn,
-        "[functions] Your function timed out after ~{timeout}s. To configure this timeout, see\n      https://firebase.google.com/docs/functions/manage-functions#set_timeout_and_memory_allocation."
+        "[functions] Your function {function:?} timed out after ~{timeout}s. To configure this timeout, see\n      https://firebase.google.com/docs/functions/manage-functions#set_timeout_and_memory_allocation."
     );
 }
 

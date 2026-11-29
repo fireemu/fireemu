@@ -49,12 +49,43 @@ export function createControlClient(options = {}) {
       catch {
         if (response.ok) throw controlError(response.status, 'invalid JSON response');
       }
-      if (!response.ok) throw controlError(response.status, value?.error?.message ?? (value === undefined ? response.statusText : JSON.stringify(value)));
+      if (!response.ok) throw controlError(response.status, value?.error?.message ?? (value === undefined ? response.statusText : JSON.stringify(value)), value?.error?.status);
       return value;
     },
   });
 }
 
-function controlError(status, message) {
-  return Object.assign(new Error(`control ${status}: ${message}`), {code:'FIREEMU_CONTROL_HTTP', status});
+function summarizeDeadlineStatus(details) {
+  if (!details || typeof details !== 'object') return '';
+  const parts = [];
+  if (Number(details.running) > 0) parts.push(`running=${details.running}`);
+  if (Number(details.pending) > 0) parts.push(`pending=${details.pending}`);
+  if (Number(details.retryWaiting) > 0) parts.push(`retryWaiting=${details.retryWaiting}`);
+  if (Number(details.tasksInFlight) > 0) parts.push(`tasksInFlight=${details.tasksInFlight}`);
+  const tasks = details.tasks;
+  if (tasks && typeof tasks === 'object') {
+    if (Number(tasks.runnable) > 0) parts.push(`tasks.runnable=${tasks.runnable}`);
+    if (Number(tasks.future) > 0) parts.push(`tasks.future=${tasks.future}`);
+    if (Array.isArray(tasks.waiting) && tasks.waiting.length > 0) {
+      const sample = tasks.waiting[0];
+      const waitMs = Number(sample?.waitMillis);
+      const reason = typeof sample?.reason === 'string' ? sample.reason : 'waiting';
+      parts.push(
+        Number.isFinite(waitMs)
+          ? `nextTask=${reason} in ${Math.ceil(waitMs / 1000)}s (advance the clock to run it)`
+          : `nextTask=${reason}`,
+      );
+    }
+  }
+  return parts.length > 0 ? ` [${parts.join(', ')}]` : '';
+}
+
+function controlError(status, message, details) {
+  const suffix = status === 504 ? summarizeDeadlineStatus(details) : '';
+  const err = new Error(`control ${status}: ${message}${suffix}`);
+  return Object.assign(err, {
+    code: 'FIREEMU_CONTROL_HTTP',
+    status,
+    ...(details !== undefined ? { details } : {}),
+  });
 }

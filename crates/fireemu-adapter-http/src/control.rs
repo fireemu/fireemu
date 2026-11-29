@@ -634,12 +634,46 @@ fn missing_indexes_json(entries: &[MissingIndexEntry]) -> Value {
                 .strip_prefix("projects/")
                 .and_then(|rest| rest.split_once("/databases/"))
                 .unwrap_or(("", entry.database.as_str()));
-            grouped
+            let entry_doc = grouped
                 .entry(entry.database.clone())
-                .or_insert_with(|| json!({"indexes": []}))["indexes"]
-                .as_array_mut()
-                .expect("created as an array")
-                .push(index.clone());
+                .or_insert_with(|| json!({"indexes": []}));
+            if index.get("fieldPath").is_some() {
+                let cg = index.get("collectionGroup").and_then(|v| v.as_str());
+                let fp = index.get("fieldPath").and_then(|v| v.as_str());
+                let overrides = entry_doc
+                    .as_object_mut()
+                    .expect("created as an object")
+                    .entry("fieldOverrides".to_owned())
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .expect("created as an array");
+                if let (Some(cg), Some(fp)) = (cg, fp) {
+                    if let Some(existing) = overrides.iter_mut().find(|e| {
+                        e.get("collectionGroup").and_then(|v| v.as_str()) == Some(cg)
+                            && e.get("fieldPath").and_then(|v| v.as_str()) == Some(fp)
+                    }) {
+                        if let (Some(existing_indexes), Some(new_indexes)) = (
+                            existing.get_mut("indexes").and_then(|v| v.as_array_mut()),
+                            index.get("indexes").and_then(|v| v.as_array()),
+                        ) {
+                            for mode in new_indexes {
+                                if !existing_indexes.contains(mode) {
+                                    existing_indexes.push(mode.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        overrides.push(index.clone());
+                    }
+                } else {
+                    overrides.push(index.clone());
+                }
+            } else {
+                entry_doc["indexes"]
+                    .as_array_mut()
+                    .expect("created as an array")
+                    .push(index.clone());
+            }
             json!({
                 "project": project,
                 "database": database,

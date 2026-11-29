@@ -2661,7 +2661,11 @@ fn child_environment(
     if std::env::var_os("FIREBASE_CONFIG").is_none() {
         env.push((
             "FIREBASE_CONFIG".to_owned(),
-            functions::firebase_config(&cfg.auth_project),
+            functions::firebase_config_for(
+                &cfg.auth_project,
+                cfg.storage_default_bucket,
+                cfg.profile,
+            ),
         ));
     }
     env
@@ -4480,10 +4484,29 @@ fn app_check_state(
     barrier: &Arc<fireemu_core_session::barrier::AdmissionBarrier>,
     control_token: &str,
     signer: Arc<fireemu_adapter_http::signing::AppCheckRsaSigner>,
+    quiet: bool,
 ) -> Result<Arc<fireemu_adapter_http::app_check::AppCheckState>, String> {
     let mut registry =
         fireemu_core_app_check::AppCheckRegistry::new(cfg.app_check.token_ttl_seconds)
             .map_err(|e| format!("appCheck.tokenTtlSeconds: {e}"))?;
+    if !quiet {
+        let notified = Arc::new(Mutex::new(std::collections::BTreeSet::<&'static str>::new()));
+        registry.set_denial_notice(Arc::new(move |obs| {
+            let first = notified
+                .lock()
+                .map(|mut set| set.insert(obs.service))
+                .unwrap_or(false);
+            if first {
+                errln!(
+                    "note: {}: App Check rejected {} ({}; appCheck.services.{} = \"enforced\")",
+                    obs.service,
+                    obs.operation,
+                    obs.category,
+                    obs.service
+                );
+            }
+        }));
+    }
     for registration in cfg.app_check.registrations().map_err(|e| e.to_string())? {
         registry
             .register_app(registration)

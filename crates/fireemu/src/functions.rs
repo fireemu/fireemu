@@ -2484,14 +2484,57 @@ fn runner_debug_features(
 /// `Missing expected firebase config value databaseURL` when it is absent, so omitting the
 /// key turns a codebase with one v1 Realtime Database trigger into a runner that dies with a
 /// stack trace instead of a codebase whose unserved trigger is named.
+#[cfg(test)]
 #[must_use]
 pub fn firebase_config(project: &str) -> String {
+    firebase_config_for(
+        project,
+        fireemu_adapter_http::storage::DefaultBuckets::Both,
+        CompatibilityProfile::Emulator,
+    )
+}
+
+/// Builds `FIREBASE_CONFIG` using the configured Storage default bucket under `strict`.
+#[must_use]
+pub fn firebase_config_for(
+    project: &str,
+    default_bucket: fireemu_adapter_http::storage::DefaultBuckets,
+    profile: CompatibilityProfile,
+) -> String {
+    let storage_bucket = primary_storage_default_bucket(project, default_bucket, profile);
     serde_json::json!({
-        "storageBucket": format!("{project}.appspot.com"),
+        "storageBucket": storage_bucket,
         "databaseURL": format!("https://{project}.firebaseio.com"),
         "projectId": project,
     })
     .to_string()
+}
+
+pub(crate) fn primary_storage_default_bucket(
+    project: &str,
+    default_bucket: fireemu_adapter_http::storage::DefaultBuckets,
+    profile: CompatibilityProfile,
+) -> String {
+    use fireemu_adapter_http::storage::DefaultBuckets;
+    if profile == CompatibilityProfile::Strict && default_bucket == DefaultBuckets::FirebaseStorageApp
+    {
+        format!("{project}.firebasestorage.app")
+    } else {
+        format!("{project}.appspot.com")
+    }
+}
+
+pub(crate) fn extra_storage_default_buckets(
+    project: &str,
+    default_bucket: fireemu_adapter_http::storage::DefaultBuckets,
+    profile: CompatibilityProfile,
+) -> Vec<String> {
+    use fireemu_adapter_http::storage::DefaultBuckets;
+    if profile == CompatibilityProfile::Strict && default_bucket == DefaultBuckets::Both {
+        vec![format!("{project}.firebasestorage.app")]
+    } else {
+        Vec::new()
+    }
 }
 
 /// The user environment of one codebase: the dotenv chain, invocation-scoped local secrets
@@ -2920,6 +2963,8 @@ pub struct EmulatorHosts {
     pub logging: Option<String>,
     /// Pub/Sub listener, exported as a bare host and port.
     pub pubsub: Option<String>,
+    /// Realtime Database listener (`FIREBASE_DATABASE_EMULATOR_HOST`), a bare host:port.
+    pub database: Option<String>,
     /// Emulator Hub listener, exported as a bare host and port.
     pub hub: Option<String>,
     /// Answers the Admin SDK App Check questions of every runner, when App Check is enabled.
@@ -4071,7 +4116,16 @@ fn functions_config(
 ) -> FunctionsConfig {
     FunctionsConfig {
         project: cfg.auth_project.clone(),
-        default_bucket: format!("{}.appspot.com", cfg.auth_project),
+        default_bucket: primary_storage_default_bucket(
+            &cfg.auth_project,
+            cfg.storage_default_bucket,
+            cfg.profile,
+        ),
+        extra_default_buckets: extra_storage_default_buckets(
+            &cfg.auth_project,
+            cfg.storage_default_bucket,
+            cfg.profile,
+        ),
         location: match cfg.profile {
             CompatibilityProfile::Strict => cfg.firestore_location.clone(),
             CompatibilityProfile::Emulator => "nam5".to_owned(),
@@ -5118,10 +5172,7 @@ pub(crate) fn plan_codebase(
         }
     };
     plan.source = Some(source.clone());
-    if python && callable_trusted_protocol {
-        plan.error = Some(python_callable_refusal(&codebase.codebase));
-        return plan;
-    }
+    let _ = callable_trusted_protocol;
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -5157,16 +5208,6 @@ pub(crate) fn plan_codebase(
     plan
 }
 
-/// The refusal for a Python codebase when the run enables App Check, which Python callables
-/// cannot honour yet.
-fn python_callable_refusal(label: &str) -> String {
-    format!(
-        "the Functions codebase {label:?}: App Check for Python callables is not available yet, \
-         and this run enables it; load the Python codebase on its own (--only \
-         functions:{label}) or remove the App Check configuration"
-    )
-}
-
 /// Starts one codebase's runner, reads its environment and validates what it discovered.
 ///
 /// Every codebase gets its own process, its own dotenv chain (the files live next to its
@@ -5184,9 +5225,7 @@ async fn start_codebase(
     let label = &codebase.codebase;
     let source = canonical_codebase_source(codebase)?;
     let python = crate::python_functions::codebase_language(codebase) == RuntimeLanguage::Python;
-    if python && callable_trusted_protocol {
-        return Err(python_callable_refusal(label));
-    }
+    let codebase_trusted = !python && callable_trusted_protocol;
     let selection = select_runner(cfg, codebase, &source, python, node_probe_cache).await?;
     for note in selection.node.iter().flat_map(|node| &node.notes) {
         errln!("{note}");
@@ -5286,7 +5325,7 @@ async fn start_codebase(
         ("FUNCTIONS_EMULATOR".to_owned(), "true".to_owned()),
         (
             "FIREBASE_CONFIG".to_owned(),
-            firebase_config(&cfg.auth_project),
+            firebase_config_for(&cfg.auth_project, cfg.storage_default_bucket, cfg.profile),
         ),
         // The official emulator's process-wide Cloud Run identity fields
         // (`functionsEmulator.js:980-987`). `FUNCTION_TARGET`, `FUNCTION_SIGNATURE_TYPE` and
@@ -5332,6 +5371,9 @@ async fn start_codebase(
     if let Some(host) = &hosts.pubsub {
         env.push(("PUBSUB_EMULATOR_HOST".to_owned(), host.clone()));
     }
+    if let Some(host) = &hosts.database {
+        env.push(("FIREBASE_DATABASE_EMULATOR_HOST".to_owned(), host.clone()));
+    }
     if let Some(host) = &hosts.hub {
         env.push(("FIREBASE_EMULATOR_HUB".to_owned(), host.clone()));
     }
@@ -5341,7 +5383,7 @@ async fn start_codebase(
     // The emulator profile follows the official runtime's CORS feature. The trusted callable
     // protocol separately enables token skipping only after daemon-side credential checks.
     // The runner allowlist excludes these names and `SpawnSpec::env` is applied last.
-    let debug_features = runner_debug_features(cfg.profile, callable_trusted_protocol);
+    let debug_features = runner_debug_features(cfg.profile, codebase_trusted);
     if let Some(debug_features) = debug_features {
         env.push(("FIREBASE_DEBUG_MODE".to_owned(), "true".to_owned()));
         env.push((
@@ -5445,7 +5487,7 @@ async fn start_codebase(
             // daemon's Bearer check for a task sent to such a queue (`mark_strict_callable_ingress`).
             // firebase-tools does not compare a configured manifest with the code at all, so the
             // emulator profile must not refuse it (see `runner_debug_features`).
-            if callable_trusted_protocol {
+            if codebase_trusted {
                 check_manifest_agrees_on_callables(&manifest, &discovered)?;
                 clear_on_request_consumption(&mut manifest);
             } else {
@@ -5478,10 +5520,12 @@ async fn start_codebase(
         check_callable_app_check(
             &manifest,
             runner.hello().app_check.as_ref(),
-            callable_trusted_protocol,
+            codebase_trusted,
         )?;
-        if let Some(note) = consume_app_check_note(&manifest, callable_trusted_protocol) {
-            errln!("note: {note}");
+        if !python {
+            if let Some(note) = consume_app_check_note(&manifest, codebase_trusted) {
+                errln!("note: {note}");
+            }
         }
         Ok(fireemu_adapter_functions::runtime::CodebaseSpec {
             function: None,
@@ -10949,6 +10993,7 @@ root	unchanged	small	firstGen";
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };
@@ -11058,6 +11103,7 @@ root	unchanged	small	firstGen";
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };
@@ -11152,6 +11198,7 @@ root	unchanged	small	firstGen";
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };
@@ -11258,6 +11305,7 @@ root	unchanged	small	firstGen";
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };
@@ -11389,6 +11437,7 @@ exports.add = onCall({{}}, observe("add"));
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };
@@ -13342,6 +13391,7 @@ exports.add = onCall({{}}, observe("add"));
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };
@@ -13424,6 +13474,7 @@ exports.add = onCall({{}}, observe("add"));
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         }
@@ -13546,17 +13597,17 @@ exports.add = onCall({{}}, observe("add"));
                 .await
                 .err()
                 .unwrap();
-        assert!(trusted.starts_with("the Functions codebase \"py\": App Check for Python callables is not available yet"), "{trusted}");
-        let untrusted =
-            super::start_codebase(&cfg, &codebase, &no_hosts(), "s", false, &cache, snapshot)
-                .await
-                .err()
-                .unwrap();
         let expected = if cfg!(windows) {
             "not supported on Windows"
         } else {
             "Missing virtual environment at venv directory"
         };
+        assert!(trusted.contains(expected), "{trusted}");
+        let untrusted =
+            super::start_codebase(&cfg, &codebase, &no_hosts(), "s", false, &cache, snapshot)
+                .await
+                .err()
+                .unwrap();
         assert!(untrusted.contains(expected), "{untrusted}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13810,6 +13861,7 @@ sys.stdin.buffer.read()
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };
@@ -17731,6 +17783,7 @@ exit 0
             FunctionsConfig {
                 project: "demo-app".to_owned(),
                 default_bucket: "demo-app.appspot.com".to_owned(),
+                extra_default_buckets: Vec::new(),
                 location: "nam5".to_owned(),
                 session: SessionId::new(7),
                 max_running: 4,

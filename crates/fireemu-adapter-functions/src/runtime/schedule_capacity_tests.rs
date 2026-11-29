@@ -1942,6 +1942,7 @@ async fn a_second_generation_schedule_publishes_nothing() {
         FunctionsConfig {
             project: "demo-app".to_owned(),
             default_bucket: "demo-app.appspot.com".to_owned(),
+            extra_default_buckets: Vec::new(),
             location: "nam5".to_owned(),
             session: SessionId::new(7),
             max_running: 4,

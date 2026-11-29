@@ -356,7 +356,7 @@ impl Gateway {
             .iter()
             .map(|requirement| MissingIndexReport {
                 database: database.to_owned(),
-                fragment: requirement.indexes_json_fragment(),
+                fragment: requirement.indexes_or_override_json_fragment(),
                 message: message(requirement, accepted.query.inequality_fields().len() > 1),
             })
             .collect();
@@ -426,7 +426,7 @@ impl Gateway {
         }
         let report = MissingIndexReport {
             database: database.to_owned(),
-            fragment: requirement.indexes_json_fragment(),
+            fragment: requirement.indexes_or_override_json_fragment(),
             message,
         };
         if let Ok(mut ledger) = MISSING_INDEXES.lock() {

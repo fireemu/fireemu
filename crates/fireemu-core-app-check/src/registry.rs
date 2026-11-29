@@ -7,7 +7,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use fireemu_core_types::time::{LogicalDuration, LogicalInstant};
 
@@ -448,7 +448,9 @@ struct ObservationLog {
 ///
 /// Apps come only from canonical configuration in the initial delivery; dynamic debug tokens
 /// come from the privileged management routes.
-#[derive(Debug)]
+type DenialNotice = Arc<dyn Fn(&Observation) + Send + Sync>;
+
+/// The project-scoped App Check registry (specification sections 7.1, 8, 9 and 14).
 pub struct AppCheckRegistry {
     apps: BTreeMap<(String, String), RegisteredApp>,
     number_of_project: BTreeMap<String, String>,
@@ -458,6 +460,16 @@ pub struct AppCheckRegistry {
     token_ttl_seconds: i64,
     next_debug_token_seq: AtomicU64,
     observations: RwLock<ObservationLog>,
+    denial_notice: Option<DenialNotice>,
+}
+
+impl fmt::Debug for AppCheckRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppCheckRegistry")
+            .field("apps", &self.apps)
+            .field("token_ttl_seconds", &self.token_ttl_seconds)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppCheckRegistry {
@@ -475,7 +487,14 @@ impl AppCheckRegistry {
             token_ttl_seconds,
             next_debug_token_seq: AtomicU64::new(1),
             observations: RwLock::new(ObservationLog::default()),
+            denial_notice: None,
         })
+    }
+
+    /// Registers a diagnostic callback invoked whenever an enforced App Check admission rejects
+    /// a request.
+    pub fn set_denial_notice(&mut self, notice: Arc<dyn Fn(&Observation) + Send + Sync>) {
+        self.denial_notice = Some(notice);
     }
 
     /// The configured session-token lifetime in seconds.
@@ -778,6 +797,11 @@ impl AppCheckRegistry {
     /// least recently used ring of one it does not, so unregistered traffic cannot crowd the
     /// real sessions out of the table.
     pub fn record_observation(&self, observation: Observation) {
+        if !observation.admitted {
+            if let Some(notice) = &self.denial_notice {
+                notice(&observation);
+            }
+        }
         let project = observation.project_id.as_str();
         if project.is_empty() || project.len() > MAX_OBSERVED_PROJECT_ID_BYTES {
             return;

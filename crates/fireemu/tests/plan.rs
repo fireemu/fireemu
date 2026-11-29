@@ -1081,7 +1081,7 @@ fn a_python_codebase_is_refused_the_app_check_trust_only_when_the_run_enables_it
     assert!(error.contains("Missing virtual environment"), "{error}");
     assert_eq!(implicit["functions"][0]["language"], "python");
 
-    // An App Check the configuration asks for is refused for Python before anything runs.
+    // Explicit App Check does not block Python codebases: Python callables verify via the local JWKS.
     write(
         &dir,
         "fireemu.toml",
@@ -1090,10 +1090,10 @@ fn a_python_codebase_is_refused_the_app_check_trust_only_when_the_run_enables_it
     let explicit = json_plan(&dir, &["up", "--plan", "--json", "--hub-port", "0"], &[]);
     let error = explicit["functions"][0]["error"].as_str().unwrap();
     assert!(
-        error.contains("App Check for Python callables is not available yet"),
+        error.contains("Missing virtual environment"),
         "{error}"
     );
-    assert!(explicit["functions"][0]["runner"]["command"].is_null());
+    assert_eq!(explicit["functions"][0]["language"], "python");
 }
 
 #[test]

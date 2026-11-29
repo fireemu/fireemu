@@ -924,10 +924,19 @@ fn build(
     if starts.functions {
         let want_app_check = options.only.app_check_available(&cfg.app_check);
         let codebases = cfg.functions_to_load();
+        let has_node_codebase = codebases.iter().any(|codebase| {
+            crate::python_functions::codebase_language(codebase)
+                != crate::config::RuntimeLanguage::Python
+        });
         let trusted = want_app_check
+            && has_node_codebase
             && (!cfg.app_check.implicit()
                 || codebases
                     .iter()
+                    .filter(|codebase| {
+                        crate::python_functions::codebase_language(codebase)
+                            != crate::config::RuntimeLanguage::Python
+                    })
                     .all(|codebase| crate::functions::codebase_callable_trust(codebase).is_ok()));
         for codebase in &codebases {
             let value = codebase_json(cfg, codebase, trusted);

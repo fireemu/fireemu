@@ -162,6 +162,46 @@ impl IndexDefinition {
         Ok(())
     }
 
+    /// `firestore.indexes.json` `fieldOverrides` fragment when this requirement is a
+    /// single-field `COLLECTION_GROUP` exemption (one non-`__name__` ordered or array-contains
+    /// field followed only by the implied `__name__` tiebreak).
+    #[must_use]
+    pub fn field_override_json_fragment(&self) -> Option<String> {
+        if self.query_scope != IndexQueryScope::CollectionGroup {
+            return None;
+        }
+        let first = self.fields.first()?;
+        if first.path.is_document_name() || matches!(first.mode, IndexFieldMode::Vector { .. }) {
+            return None;
+        }
+        let implied = match first.mode {
+            IndexFieldMode::Descending => IndexFieldMode::Descending,
+            _ => IndexFieldMode::Ascending,
+        };
+        let rest_is_implied_name = match &self.fields[1..] {
+            [] => true,
+            [name] => name.path.is_document_name() && name.mode == implied,
+            _ => false,
+        };
+        if !rest_is_implied_name {
+            return None;
+        }
+        Some(format!(
+            "{{\n  \"collectionGroup\": {},\n  \"fieldPath\": {},\n  \"indexes\": [\n    {{\"queryScope\": \"COLLECTION_GROUP\", {}}}\n  ]\n}}",
+            index_json_string(self.collection_group.as_str()),
+            index_json_string(&first.path.canonical()),
+            first.mode.json()
+        ))
+    }
+
+    /// `firestore.indexes.json` fragment: a `fieldOverrides` entry for single-field
+    /// `COLLECTION_GROUP` exemptions, or a composite `indexes` entry otherwise.
+    #[must_use]
+    pub fn indexes_or_override_json_fragment(&self) -> String {
+        self.field_override_json_fragment()
+            .unwrap_or_else(|| self.indexes_json_fragment())
+    }
+
     /// `firestore.indexes.json` fragment.
     #[must_use]
     pub fn indexes_json_fragment(&self) -> String {

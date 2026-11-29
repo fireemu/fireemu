@@ -1269,13 +1269,31 @@ impl FunctionManifest {
         default_bucket: &str,
         event: ObjectEvent,
     ) -> Vec<&FunctionSpec> {
+        self.storage_matches_any(bucket, &[default_bucket], event)
+    }
+
+    /// Functions whose Storage trigger fires for `event` on `bucket`, matching any of
+    /// `default_buckets` when the trigger did not declare an explicit bucket.
+    #[must_use]
+    pub fn storage_matches_any<S: AsRef<str>>(
+        &self,
+        bucket: &str,
+        default_buckets: &[S],
+        event: ObjectEvent,
+    ) -> Vec<&FunctionSpec> {
         self.functions
             .iter()
             .filter(|f| match &f.trigger {
                 Trigger::Storage {
                     event: e,
                     bucket: b,
-                } => *e == event && b.as_deref().unwrap_or(default_bucket) == bucket,
+                } => {
+                    *e == event
+                        && match b.as_deref() {
+                            Some(declared) => declared == bucket,
+                            None => default_buckets.iter().any(|d| d.as_ref() == bucket),
+                        }
+                }
                 _ => false,
             })
             .collect()

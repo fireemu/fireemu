@@ -136,6 +136,8 @@ export interface ClockMoveOptions {
 
 export interface TestWorldClock {
   readonly get: () => Promise<ClockSession>;
+  /** Returns the emulator virtual clock's current instant as a `Date`. */
+  readonly now: () => Promise<Date>;
   readonly set: (instant: string, options?: { readonly allowBackwards?: boolean }) => Promise<ClockState>;
   /**
    * A number is milliseconds; `{ seconds }` / `{ millis }` move by exact time as before. An ISO 8601
@@ -158,6 +160,20 @@ export interface TestWorldClock {
     duration: ClockDuration,
     options?: AwaitIdleOptions & ClockMoveOptions & { readonly failOnFunctionError?: boolean },
   ) => Promise<AdvanceAndSettleResult>;
+  /**
+   * Repeatedly settles runnable work and advances the clock to the next delayed task or retry
+   * until all work drains (or `max` / `maxRounds` is exceeded).
+   */
+  readonly drain: (options?: {
+    readonly max?: number | string;
+    readonly timeoutSeconds?: number;
+    readonly failOnFunctionError?: boolean;
+    readonly maxRounds?: number;
+  }) => Promise<{
+    readonly rounds: number;
+    readonly advancedMs: number;
+    readonly idle: { readonly idle: boolean; readonly scope?: 'all' | 'runnable'; readonly [key: string]: unknown };
+  }>;
 }
 
 /** Cost of one input snapshot or generation copy. */
@@ -347,6 +363,8 @@ export interface TestWorld {
   readonly deleteCheckpoint: (name: string) => Promise<void>;
   /** Rewind in-memory service state and virtual clock to the startup baseline snapshot. */
   readonly resetState: () => Promise<TestWorld>;
+  /** Recapture the startup baseline snapshot from the current emulator state (e.g. after `beforeAll` seeding or Rules setup). */
+  readonly rebaseline: (options?: CheckpointOptions) => Promise<TestWorld>;
   readonly snapshotStats: TestWorldSnapshotStats;
   readonly control: (method: string, path: string, body?: unknown) => Promise<unknown>;
   readonly run: (command: string, args?: readonly string[], options?: RunOptions) => Promise<RunResult>;

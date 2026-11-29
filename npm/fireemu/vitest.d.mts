@@ -40,6 +40,8 @@ export interface VitestTestWorldHandle {
     readonly [key: string]: unknown;
   }>;
   readonly resetState: () => Promise<TestWorld>;
+  /** Recapture the startup baseline snapshot from the current emulator state. */
+  readonly rebaseline: (options?: CheckpointOptions) => Promise<TestWorld>;
   readonly reset: (options?: ResetOptions) => Promise<TestWorld>;
   readonly checkpoint: (name?: string, options?: CheckpointOptions) => Promise<string>;
   readonly restore: (name: string) => Promise<TestWorld>;

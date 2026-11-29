@@ -283,6 +283,7 @@ mod tests {
             tasks: None,
             logging: None,
             pubsub: None,
+            database: None,
             hub: None,
             admin_app_check: None,
         };

@@ -1,0 +1,85 @@
+"""Unit tests for fireemu_runner.credentials anonymous fallback."""
+
+from __future__ import annotations
+
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+from fireemu_runner import credentials
+
+
+class _FakeAnonymousCredentials:
+    pass
+
+
+class _FakeDefaultCredentialsError(Exception):
+    pass
+
+
+class CredentialsFallbackTest(unittest.TestCase):
+    def test_should_install_only_for_missing_sandbox_file_with_emulator_host(self):
+        self.assertTrue(
+            credentials._should_install(
+                {
+                    "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/nonexistent-fireemu-dir/no-credentials.json",
+                    "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                }
+            )
+        )
+        # Missing emulator host -> do not install
+        self.assertFalse(
+            credentials._should_install(
+                {
+                    "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/nonexistent-fireemu-dir/no-credentials.json",
+                }
+            )
+        )
+        # Non-sentinel filename -> do not install
+        self.assertFalse(
+            credentials._should_install(
+                {
+                    "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/nonexistent-fireemu-dir/real.json",
+                    "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                }
+            )
+        )
+
+    def test_install_patches_google_auth_default_to_return_anonymous_credentials(self):
+        fake_auth = types.ModuleType("google.auth")
+        fake_creds = types.ModuleType("google.auth.credentials")
+        fake_exc = types.ModuleType("google.auth.exceptions")
+        fake_creds.AnonymousCredentials = _FakeAnonymousCredentials
+        fake_exc.DefaultCredentialsError = _FakeDefaultCredentialsError
+
+        def _failing_default(*args, **kwargs):
+            raise _FakeDefaultCredentialsError("no-credentials.json not found")
+
+        fake_auth.default = _failing_default
+        fake_google = types.ModuleType("google")
+        fake_google.auth = fake_auth
+
+        env = {
+            "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/fireemu-runner-test/no-credentials.json",
+            "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+            "GOOGLE_CLOUD_PROJECT": "demo-app",
+        }
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "google": fake_google,
+                "google.auth": fake_auth,
+                "google.auth.credentials": fake_creds,
+                "google.auth.exceptions": fake_exc,
+            },
+        ), mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(credentials.install_from_environment(os.environ))
+            creds, project = fake_auth.default()
+            self.assertIsInstance(creds, _FakeAnonymousCredentials)
+            self.assertEqual(project, "demo-app")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -270,6 +270,18 @@ export async function createTestWorld(options={}){
     await restoreSnapshot(BASELINE_SNAPSHOT);
     return world;
   },Error('test world call cancelled: the world state was reset'));
+  const rebaseline=(opts={})=>queue.exclusive(async()=>{
+    check();
+    try{
+      await requestFor(current,'DELETE',`/v1/sessions/default/snapshots/${encodeURIComponent(BASELINE_SNAPSHOT)}`);
+    }catch(err){
+      if(err?.status!==404)throw err;
+    }
+    await requestFor(current,'POST','/v1/sessions/default/snapshots',checkpointBody(BASELINE_SNAPSHOT,opts));
+    current.hasBaseline=true;
+    current.baselineError=undefined;
+    return world;
+  },Error('test world call cancelled: the world baseline was recaptured'));
   const normalizeOrigin=value=>typeof value==='string'?value.replace(/\/+$/,''):undefined;
   const checkpointBody=(name,opts={})=>{
     const body={name};
@@ -348,6 +360,51 @@ export async function createTestWorld(options={}){
     }
     return restoreEnv;
   };
+  const parseDrainMaxMs=max=>{
+    if(typeof max==='number'){
+      if(!Number.isFinite(max)||max<0)throw TypeError('max must be a non-negative finite number of milliseconds or an ISO 8601 duration');
+      return max;
+    }
+    if(typeof max==='string'){
+      const m=/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i.exec(max.trim());
+      if(m&&(m[1]||m[2]||m[3]||m[4])){
+        return (((Number(m[1]??0)*24+Number(m[2]??0))*60+Number(m[3]??0))*60+Number(m[4]??0))*1000;
+      }
+    }
+    throw TypeError('max must be a non-negative number of milliseconds or an ISO 8601 duration (e.g. "PT1H")');
+  };
+  const drainClock=async(settings={})=>{
+    const {max='PT1H',timeoutSeconds=20,failOnFunctionError=false,maxRounds=100}=settings;
+    const maxMs=parseDrainMaxMs(max);
+    let advancedMs=0;
+    let rounds=0;
+    while(rounds<maxRounds){
+      rounds++;
+      await awaitIdle({scope:'runnable',timeoutSeconds});
+      const status=await control('GET','/v1/sessions/default/functions');
+      const retryWaiting=Number(status?.retryWaiting??0);
+      const tasks=status?.tasks;
+      const waiting=Array.isArray(tasks?.waiting)?tasks.waiting:[];
+      const futureCount=Number(tasks?.future??0);
+      if(retryWaiting===0&&futureCount===0&&waiting.length===0){
+        const idle=await awaitIdle({scope:'all',timeoutSeconds});
+        return {rounds,advancedMs,idle};
+      }
+      let nextStepMs=1000;
+      const waitCandidates=waiting.map(w=>Number(w?.waitMillis)).filter(n=>Number.isFinite(n)&&n>0);
+      if(waitCandidates.length>0){
+        nextStepMs=Math.max(1000,Math.min(...waitCandidates)+100);
+      }else if(retryWaiting>0){
+        nextStepMs=5000;
+      }
+      if(advancedMs+nextStepMs>maxMs){
+        throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+      }
+      await advanceAndSettle(nextStepMs,{scope:'runnable',timeoutSeconds,failOnFunctionError});
+      advancedMs+=nextStepMs;
+    }
+    throw Error(`clock.drain exceeded maxRounds (${maxRounds}) while work remained outstanding`);
+  };
   const world={
     get generation(){return generation;},
     get uiUrl(){check();return current.descriptor.uiUrl??undefined;},
@@ -369,12 +426,17 @@ export async function createTestWorld(options={}){
     control,
     clock:Object.freeze({
       get:()=>control('GET','/v1/sessions/default'),
+      now:async()=>{
+        const res=await control('GET','/v1/sessions/default');
+        return new Date(res.clock.clock);
+      },
       set:(instant,{allowBackwards=false}={})=>control('POST','/v1/sessions/default/clock:set',{instant,allowBackwards}),
       advance:async(duration,options)=>control('POST','/v1/sessions/default/clock:advance',advanceBody(duration,options)),
       to:async(anchor,options)=>control('POST','/v1/sessions/default/clock:set',toBody(anchor,options)),
       advanceTo:instant=>control('POST','/v1/sessions/default/clock:advanceTo',{instant}),
       runDue:(budget=1000)=>control('POST','/v1/sessions/default/clock:runDue',{budget}),
       advanceAndSettle,
+      drain:drainClock,
     }),
     snapshots:Object.freeze({
       list:async()=>{
@@ -403,6 +465,7 @@ export async function createTestWorld(options={}){
     restore,
     deleteCheckpoint,
     resetState,
+    rebaseline,
     get snapshotStats(){return Object.freeze({initial:snapshotLog.initial,generations:Object.freeze([...snapshotLog.generations])});},
     reset:(resetOptions={})=>{
       const mode=resetOptions?.mode??'restart';
