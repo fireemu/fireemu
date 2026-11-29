@@ -2159,7 +2159,7 @@
     },
     "crates/fireemu/src/daemon.rs": {
       "kind": "sha256",
-      "value": "aa6b60559665fbb07b75e421cbbd414702c0b31b70fbffa8ce704f443f0ad8fa"
+      "value": "747bea625c83baa94a85a22440938c962a19bfd3e3fa3145c3140fe2a8a0b51d"
     },
     "crates/fireemu/src/daemon/auth_startup.rs": {
       "kind": "sha256",
