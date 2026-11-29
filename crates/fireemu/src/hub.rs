@@ -359,7 +359,13 @@ pub fn read_locator(path: &std::path::Path) -> Result<Value, String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         open_opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = open_opts.open(path).map_err(|e| refusal(&e.to_string()))?;
+    let file = open_opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return refusal("is not a regular file");
+        }
+        refusal(&e.to_string())
+    })?;
     let metadata = file.metadata().map_err(|e| refusal(&e.to_string()))?;
     if !metadata.file_type().is_file() {
         return Err(refusal("is not a regular file"));

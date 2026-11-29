@@ -22,16 +22,18 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The probe the interpreter runs: first its `major.minor`, then the SDK's version. The version
 /// line comes first so that a wrong interpreter is reported as such even when the SDK is missing
 /// from it.
-const PROBE: &str = "import sys\n\
-print('%d.%d' % sys.version_info[:2])\n\
-sys.stdout.flush()\n\
-import firebase_functions, functions_framework\n\
-from importlib.metadata import version, PackageNotFoundError\n\
-print(version('firebase-functions'))\n\
-try:\n\
-    print(version('firebase-admin'))\n\
-except PackageNotFoundError:\n\
-    print('')\n";
+const PROBE: &str = concat!(
+    "import sys\n",
+    "print('%d.%d' % sys.version_info[:2])\n",
+    "sys.stdout.flush()\n",
+    "import firebase_functions, functions_framework\n",
+    "from importlib.metadata import version, PackageNotFoundError\n",
+    "print(version('firebase-functions'))\n",
+    "try:\n",
+    "    print(version('firebase-admin'))\n",
+    "except PackageNotFoundError:\n",
+    "    print('')\n",
+);
 
 /// The loader a codebase uses: the declared `runtime` when there is one; otherwise `package.json`
 /// means Node, a `requirements.txt` without one means Python, and anything else stays Node (so
