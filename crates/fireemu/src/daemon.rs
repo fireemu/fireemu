@@ -4917,6 +4917,40 @@ mod tests {
         let written: serde_json::Value = serde_json::from_str(&raw_written).unwrap();
         assert_eq!(written["indexes"].as_array().unwrap().len(), 2);
         assert_eq!(written["fieldOverrides"].as_array().unwrap().len(), 1);
+
+        // Single-field COLLECTION_GROUP exemption routes to fieldOverrides and deduplicates/merges.
+        let cg_override = r#"{"collectionGroup":"comments","fieldPath":"authorUid","indexes":[{"queryScope":"COLLECTION_GROUP","order":"ASCENDING"}]}"#;
+        let cg_override_desc = r#"{"collectionGroup":"comments","fieldPath":"authorUid","indexes":[{"queryScope":"COLLECTION_GROUP","order":"DESCENDING"}]}"#;
+        let override_reports = vec![
+            fireemu_adapter_grpc::gateway::MissingIndexReport {
+                database: "projects/demo/databases/(default)".to_owned(),
+                fragment: cg_override.to_owned(),
+                message: "exemption".to_owned(),
+            },
+            fireemu_adapter_grpc::gateway::MissingIndexReport {
+                database: "projects/demo/databases/(default)".to_owned(),
+                fragment: cg_override_desc.to_owned(),
+                message: "exemption".to_owned(),
+            },
+            fireemu_adapter_grpc::gateway::MissingIndexReport {
+                database: "projects/demo/databases/(default)".to_owned(),
+                fragment: cg_override.to_owned(),
+                message: "exemption".to_owned(),
+            },
+        ];
+        let added_overrides = super::merge_missing_indexes_file(&path, &override_reports).unwrap();
+        assert_eq!(added_overrides, 2);
+        let written2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written2["indexes"].as_array().unwrap().len(), 2);
+        assert_eq!(written2["fieldOverrides"].as_array().unwrap().len(), 2);
+        let merged = written2["fieldOverrides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["collectionGroup"] == "comments" && e["fieldPath"] == "authorUid")
+            .expect("merged comments.authorUid override");
+        assert_eq!(merged["indexes"].as_array().unwrap().len(), 2);
         assert_eq!(
             super::merge_missing_indexes_file(&path, &reports).unwrap(),
             0

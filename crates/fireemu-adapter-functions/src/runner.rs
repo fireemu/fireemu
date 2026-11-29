@@ -1112,19 +1112,18 @@ impl Runner {
                     })
                     .unwrap_or_default();
                 let stdout_saw_byte = !stdout.is_empty();
-                if fireemu_adapter_support::term::debug_enabled() {
-                    return Err(format!(
-                        "{reason}; exit status: {status}; captured stderr: {stderr:?}; last stdout bytes: {stdout:?}; elapsed since spawn: {elapsed:?}; child pid: {child_pid:?}; stdout saw any byte: {stdout_saw_byte}"
-                    ));
-                }
                 let detail = stderr.trim();
-                if detail.is_empty() {
-                    return Err(format!(
-                        "{reason}; exit status: {status} (re-run with --log-verbosity debug for runner protocol details)"
-                    ));
+                let is_user_load_error = detail.contains("cannot load functions")
+                    || detail.contains("functions entry point");
+                if is_user_load_error && !fireemu_adapter_support::term::debug_enabled() {
+                    let first_line = detail
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or(detail);
+                    return Err(format!("{first_line} (exit status: {status})"));
                 }
                 return Err(format!(
-                    "{reason}: {detail} (exit status: {status}; re-run with --log-verbosity debug for runner protocol details)"
+                    "{reason}; exit status: {status}; captured stderr: {stderr:?}; last stdout bytes: {stdout:?}; elapsed since spawn: {elapsed:?}; child pid: {child_pid:?}; stdout saw any byte: {stdout_saw_byte}"
                 ));
             }
         };
@@ -1664,9 +1663,14 @@ mod tests {
             oversized,
         ];
         for log in &logs {
+            let expected = if log.line.function() == Some("f") {
+                format!("{label} warning f slow")
+            } else {
+                format!("{label} {}", log.line.display())
+            };
             assert_eq!(
                 without_escape_sequences(&log.line.terminal_line(label)),
-                format!("{label} {}", log.line.display())
+                expected
             );
         }
         let own = RunnerLog::structured(

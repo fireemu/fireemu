@@ -137,6 +137,20 @@ fn manifests_match_firestore_and_storage_triggers() {
     );
     assert_eq!(finalized.len(), 1);
     assert_eq!(finalized[0].name, "onUpload");
+    let both_defaults = ["demo-app.appspot.com", "demo-app.firebasestorage.app"];
+    assert_eq!(
+        m.storage_matches_any(
+            "demo-app.firebasestorage.app",
+            &both_defaults,
+            ObjectEvent::Finalized
+        )[0]
+        .name,
+        "onUpload"
+    );
+    assert_eq!(
+        m.storage_matches_any("other", &both_defaults, ObjectEvent::Finalized)[0].name,
+        "onOther"
+    );
     assert_eq!(
         m.storage_matches("other", "demo-app.appspot.com", ObjectEvent::Finalized)[0].name,
         "onOther"

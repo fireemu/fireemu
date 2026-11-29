@@ -98,6 +98,39 @@ test('HTTP errors preserve status and daemon diagnostics, including non-JSON fai
   assert.equal(await client.request('DELETE','empty'),undefined);
 });
 
+test('504 DEADLINE_EXCEEDED surfaces outstanding task diagnostics in error message and details', async t => {
+  const statusBody = {
+    running: 0,
+    pending: 0,
+    retryWaiting: 1,
+    tasks: {
+      runnable: 0,
+      future: 1,
+      waiting: [{ reason: 'retry-backoff', waitMillis: 5000 }],
+    },
+  };
+  const origin = await server(t, (_req, res) => {
+    res.writeHead(504, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        error: {
+          message: 'DEADLINE_EXCEEDED : work is still outstanding',
+          status: statusBody,
+        },
+      }),
+    );
+  });
+  const client = createControlClient({ origin, token: 'tok' });
+  await assert.rejects(client.request('POST', 'sessions/default:awaitIdle', { scope: 'all' }), error => {
+    assert.equal(error.status, 504);
+    assert.deepEqual(error.details, statusBody);
+    assert.match(error.message, /DEADLINE_EXCEEDED : work is still outstanding/);
+    assert.match(error.message, /retryWaiting=1/);
+    assert.match(error.message, /nextTask=retry-backoff in 5s/);
+    return true;
+  });
+});
+
 test('timeout and caller cancellation abort requests', {timeout:3000}, async t => {
   const origin = await server(t, () => {});
   const client = createControlClient({origin,token:'test',requestTimeoutMs:25});
