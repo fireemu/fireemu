@@ -108,6 +108,7 @@ fn state_full(
         capabilities: json!({"schemaVersion": 1}).into(),
         rules,
         database_rules: std::collections::BTreeMap::new(),
+        runtime_database_rules: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
         storage_rules,
         reset_hooks: Vec::new(),
         functions,

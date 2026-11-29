@@ -222,6 +222,7 @@ fn request_trace_payloads_are_lazy_until_a_client_enables_the_ring() {
         called.set(called.get() + 1);
         RequestTrace {
             sequence,
+            database: None,
             method: "get",
             path: "notes/one".to_owned(),
             allowed: true,
@@ -248,6 +249,7 @@ fn request_trace_payloads_are_lazy_until_a_client_enables_the_ring() {
     for index in 0..REQUEST_TRACE_CAPACITY {
         diagnostics.push(&coverage, |sequence| RequestTrace {
             sequence,
+            database: None,
             method: "get",
             path: format!("notes/{index}"),
             allowed: true,

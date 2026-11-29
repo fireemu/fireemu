@@ -466,6 +466,10 @@ pub struct ControlState {
     pub rules: Arc<RulesetSlot>,
     /// Loaded Firestore Security Rules for named databases (keyed by database ID).
     pub database_rules: std::collections::BTreeMap<String, Arc<RulesetSlot>>,
+    /// Runtime-registered Firestore Security Rules for named databases created/updated via
+    /// `:securityRules` after startup (shared with `RulesEnforcer`).
+    pub runtime_database_rules:
+        Arc<std::sync::RwLock<std::collections::BTreeMap<String, Arc<RulesetSlot>>>>,
     /// Loaded Storage Security Rules (shared with the Storage adapter).
     pub storage_rules: Arc<crate::storage::StorageRulesRegistry>,
     /// Hooks run by a reset of the default session after its scope is wiped (the shared
@@ -1150,25 +1154,15 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
         entry
     };
     let default_database = fireemu_core_types::ids::DatabaseId::DEFAULT;
-    let trace_database = |fallback: &str, path: &str| -> String {
-        if let Some(rest) = path.strip_prefix("databases/") {
-            if let Some((db, _)) = rest.split_once('/') {
-                if !db.is_empty() {
-                    return db.to_owned();
-                }
-            }
-        }
-        fallback.to_owned()
-    };
     let mut ordered: Vec<(u64, Value)> = diagnostics
         .requests_with_meta()
         .into_iter()
         .take(REQUEST_TRACE_CAPACITY)
         .map(|(trace, order, recorded_at_ms)| {
-            let db = trace_database(default_database, &trace.path);
+            let db = trace.database.as_deref().unwrap_or(default_database);
             (
                 order,
-                format_trace("firestore", Some(&db), trace, recorded_at_ms),
+                format_trace("firestore", Some(db), trace, recorded_at_ms),
             )
         })
         .collect();
@@ -1178,7 +1172,16 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
         "source": rules.source,
         "generation": rules.generation().to_string(),
     })];
-    for (database, slot) in &state.database_rules {
+    let mut named_slots: std::collections::BTreeMap<String, Arc<RulesetSlot>> =
+        state.database_rules.clone();
+    if let Ok(runtime_slots) = state.runtime_database_rules.read() {
+        for (database, slot) in runtime_slots.iter() {
+            named_slots
+                .entry(database.clone())
+                .or_insert_with(|| Arc::clone(slot));
+        }
+    }
+    for (database, slot) in &named_slots {
         if database == default_database {
             continue;
         }
@@ -1196,10 +1199,10 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
                     .into_iter()
                     .take(REQUEST_TRACE_CAPACITY)
                 {
-                    let db = trace_database(database, &trace.path);
+                    let db = trace.database.as_deref().unwrap_or(database.as_str());
                     ordered.push((
                         order,
-                        format_trace("firestore", Some(&db), trace, recorded_at_ms),
+                        format_trace("firestore", Some(db), trace, recorded_at_ms),
                     ));
                 }
             }
@@ -3839,6 +3842,9 @@ mod capability_manifest_tests {
             capabilities: json!({"schemaVersion": 1}).into(),
             rules: Arc::new(RulesetSlot::default()),
             database_rules: std::collections::BTreeMap::new(),
+            runtime_database_rules: Arc::new(std::sync::RwLock::new(
+                std::collections::BTreeMap::new(),
+            )),
             storage_rules: Arc::new(crate::storage::StorageRulesRegistry::default()),
             reset_hooks: Vec::new(),
             functions: None,

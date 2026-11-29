@@ -409,7 +409,7 @@ const Scope: Component<{ session: string; project: string; initialPath: string }
         () => setDisabledByServer(false),
         (err) =>
           setDisabledByServer(
-            err.status === 503 && err.message.toLowerCase().includes("not enabled"),
+            err.status === 503 && err.message === "Realtime Database is not enabled",
           ),
       );
       return result;

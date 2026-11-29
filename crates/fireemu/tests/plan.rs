@@ -1774,6 +1774,7 @@ fn plan_omits_best_effort_note_for_explicit_ui_and_logging_ports_and_warns_on_no
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
     let dir = project("preflight-inputs");
     write(
@@ -1822,13 +1823,13 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
         "missing firestore rules fails startup even with --only storage, so --plan must fail too"
     );
 
-    // Unselected service (only storage) with missing firestore indexes file must still succeed.
+    // Startup also reads configured Firestore indexes regardless of --only, so --plan fails too.
     write(
         &dir,
         "missing-index.firebase.json",
         r#"{"firestore":{"indexes":"does-not-exist.indexes.json"}}"#,
     );
-    let unselected_index = run(
+    let missing_index_with_storage = run(
         &dir,
         &[
             "up",
@@ -1841,9 +1842,32 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
         &[],
     );
     assert!(
-        unselected_index.status.success(),
-        "unselected firestore missing indexes should not fail --only storage: {}",
-        stderr(&unselected_index)
+        !missing_index_with_storage.status.success(),
+        "missing firestore indexes fails startup even with --only storage, so --plan must fail too"
+    );
+
+    // Unselected Realtime Database rules are only loaded when database starts, so --only storage passes.
+    write(
+        &dir,
+        "missing-rtdb-rules.firebase.json",
+        r#"{"database":{"rules":"does-not-exist.database.rules.json"}}"#,
+    );
+    let unselected_rtdb = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--firebase-json",
+            "missing-rtdb-rules.firebase.json",
+            "--only",
+            "storage",
+        ],
+        &[],
+    );
+    assert!(
+        unselected_rtdb.status.success(),
+        "unselected database rules should not fail --only storage: {}",
+        stderr(&unselected_rtdb)
     );
 
     // Named Firestore database with missing rules file must fail --plan when firestore is selected.

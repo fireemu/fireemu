@@ -6169,8 +6169,8 @@ impl FunctionsRuntime {
         })
     }
 
-    /// Records a successful hot reload for `codebase`.
-    pub fn record_codebase_reload_success(&self, codebase: &str) {
+    /// Records a successful hot reload for `codebase` and returns its codebase-specific revision.
+    pub fn record_codebase_reload_success(&self, codebase: &str) -> u64 {
         let active_generation = self.codebase_generation(codebase);
         let at = self
             .clock
@@ -6189,6 +6189,7 @@ impl FunctionsRuntime {
                 },
             );
         }
+        active_generation
     }
 
     /// Records a failed hot reload for `codebase` while the previous generation stays active.

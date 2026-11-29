@@ -4654,6 +4654,7 @@ fn control_state(
         }),
         rules: rules.clone(),
         database_rules: database_rules.clone(),
+        runtime_database_rules: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
         storage_rules: storage_rules.clone(),
         reset_hooks,
         snapshot_hooks,

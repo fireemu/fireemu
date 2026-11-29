@@ -20,6 +20,7 @@ fn recording(value: u16) -> Coverage {
 fn trace(sequence: u64) -> RequestTrace {
     RequestTrace {
         sequence,
+        database: None,
         method: "get",
         path: "/one".into(),
         allowed: true,

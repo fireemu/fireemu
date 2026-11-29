@@ -540,6 +540,9 @@ pub const REQUEST_TRACE_CAPACITY: usize = 100;
 pub struct RequestTrace {
     /// Monotonic sequence number within the session; the newest request has the largest.
     pub sequence: u64,
+    /// Target database ID for Firestore evaluations (e.g. `"(default)"`, `"review-notes"`), or
+    /// `None` for Storage / service-level traces.
+    pub database: Option<String>,
     /// `get`, `list`, `create`, `update` or `delete`.
     pub method: &'static str,
     /// Document or collection the request named, relative to the database.

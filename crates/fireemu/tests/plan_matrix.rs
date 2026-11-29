@@ -209,21 +209,18 @@ fn run_row(index: usize, row: (&str, &str, &str, &str, &str, &str)) {
     if project == "config-key" {
         toml.push_str("[daemon]\nauthProject = \"cfg-p\"\n");
     }
-    match layout {
-        "firebase-json" => {
-            toml = format!("firebaseJson = \"firebase.json\"\n{toml}");
-            // The reference key belongs above any table.
-            write(
-                &dir,
-                "firebase.json",
-                r#"{"firestore": {"rules": "fb.rules"}}"#,
-            );
-            write(&dir, "fb.rules", "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if false; } } }\n");
-        }
-        _ => {
-            toml.push_str("[rules]\nsource = \"c.rules\"\n");
-            write(&dir, "c.rules", "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if false; } } }\n");
-        }
+    if layout == "firebase-json" {
+        toml = format!("firebaseJson = \"firebase.json\"\n{toml}");
+        // The reference key belongs above any table.
+        write(
+            &dir,
+            "firebase.json",
+            r#"{"firestore": {"rules": "fb.rules"}}"#,
+        );
+        write(&dir, "fb.rules", "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if false; } } }\n");
+    } else {
+        toml.push_str("[rules]\nsource = \"c.rules\"\n");
+        write(&dir, "c.rules", "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if false; } } }\n");
     }
     write(&dir, &format!("{toml_dir}fireemu.toml"), &toml);
     if matches!(project, "flag-alias" | "rc-default") {

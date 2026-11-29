@@ -2098,12 +2098,18 @@ const RELOAD_BASE_POLL_DELAY: Duration = Duration::from_millis(750);
 const RELOAD_MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(30);
 
 pub(crate) fn classify_reload_failure(reason: &str) -> ReloadFailureKind {
+    // Strip the `the Functions codebase "<name>": ` prefix before inspecting the runner/transport
+    // header so a codebase named e.g. `timeout-worker` cannot turn a syntax error into Transient.
+    let without_codebase = reason
+        .strip_prefix("the Functions codebase ")
+        .and_then(|rest| rest.split_once(": "))
+        .map_or(reason, |(_, tail)| tail);
     // Inspect only the runner/transport diagnostic header before the first `;` or newline so a
     // filename like `timeout.js` inside captured stderr cannot turn a syntax error into Transient.
-    let header = reason
+    let header = without_codebase
         .split([';', '\n'])
         .next()
-        .unwrap_or(reason)
+        .unwrap_or(without_codebase)
         .to_ascii_lowercase();
     let transient = header.contains("sent no hello within")
         || header.contains("timed out")
@@ -2206,11 +2212,11 @@ fn report_reload_install(
     last_start_error: &mut bool,
 ) {
     match result {
-        Ok(generation) => {
+        Ok(_trigger_generation) => {
             *observed_stamp = Some(stable_stamp);
             *retry_delay = RELOAD_BASE_POLL_DELAY;
             *last_start_error = false;
-            runtime.record_codebase_reload_success(codebase);
+            let generation = runtime.record_codebase_reload_success(codebase);
             errln!("note: functions[{codebase}]: reloaded generation {generation}");
         }
         Err(reason) if fixed_inspector => {
@@ -2382,6 +2388,12 @@ async fn supervise_codebase_reloads(
             match prepare_fixed_inspector_reload(&runtime, &codebase.codebase, port).await {
                 Ok(guard) => Some(guard),
                 Err(reason) => {
+                    start_retry_delay = next_transient_reload_delay(start_retry_delay);
+                    runtime.record_codebase_reload_failure(
+                        &codebase.codebase,
+                        reason.clone(),
+                        false,
+                    );
                     warn_reload_once(&mut last_start_error, &codebase.codebase, "start", &reason);
                     discard_reload_snapshot(snapshot, &codebase.codebase).await;
                     continue;
@@ -20131,7 +20143,7 @@ throw new Error('intentional sibling startup failure');
         };
         assert_eq!(
             classify_reload_failure(
-                "functions runner exited before its hello; exit status: 1; captured stderr: \"/tmp/snap/timeout.js:12\\nconst x = ;\\nSyntaxError: Unexpected token ';'\""
+                "the Functions codebase \"timeout-worker\": functions runner exited before its hello; exit status: 1; captured stderr: \"/tmp/snap/timeout.js:12\\nconst x = ;\\nSyntaxError: Unexpected token ';'\""
             ),
             ReloadFailureKind::Deterministic
         );

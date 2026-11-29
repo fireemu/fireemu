@@ -1216,7 +1216,8 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
             // first request rather than from the page's first read.
             .with_request_traces(addrs.ui.is_some())
             .with_registry(registry.clone())
-            .with_database_rules(database_rules.clone());
+            .with_database_rules(database_rules.clone())
+            .with_runtime_database_rules(control.runtime_database_rules.clone());
         // The client only sees production's denial, which does not say that nothing is loaded
         // or which rule refused.
         Arc::new(if quiet {

@@ -27,6 +27,7 @@ fn state(counter: Arc<AtomicUsize>) -> ControlState {
         capabilities: json!({"schemaVersion": 1}).into(),
         rules: Arc::new(RulesetSlot::default()),
         database_rules: std::collections::BTreeMap::new(),
+        runtime_database_rules: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: vec![Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -1969,6 +1970,7 @@ fn the_rules_request_trace_lists_decided_requests_newest_first_with_their_expres
             .unwrap()
             .push(&coverage, |sequence| RequestTrace {
                 sequence,
+                database: None,
                 method: "get",
                 path: format!("notes/{id}"),
                 allowed,
@@ -2085,6 +2087,7 @@ fn rules_request_trace_keeps_omitted_counts_and_truncation_markers() {
     diagnostics.enable_request_traces();
     diagnostics.push(&coverage, |sequence| RequestTrace {
         sequence,
+        database: None,
         method: "get",
         path: "notes/synthetic".to_owned(),
         allowed: true,
@@ -2172,6 +2175,7 @@ fn rules_request_trace_matches_all_seeded_pict_combinations() {
         let path = format!("notes/pict-{index}");
         diagnostics.push(&coverage, |sequence| RequestTrace {
             sequence,
+            database: None,
             method: "get",
             path,
             allowed,
@@ -3355,6 +3359,7 @@ fn request_trace_metadata_is_bound_to_the_snapshot_across_reload_and_clear() {
     assert_eq!(first.body["generation"], a.generation().to_string());
     let trace = |sequence| RequestTrace {
         sequence,
+        database: None,
         method: "get",
         path: "notes/a".into(),
         allowed: true,
@@ -3565,6 +3570,7 @@ fn diagnostics_clear_releases_coverage_and_ring_without_reloading_or_disabling_t
             .unwrap()
             .push(&coverage, |sequence| RequestTrace {
                 sequence,
+                database: None,
                 method: "get",
                 path: "a/b".to_owned(),
                 allowed: true,
@@ -5346,6 +5352,7 @@ fn rules_requests_merges_firestore_and_storage_in_chronological_order_with_times
             .unwrap()
             .push(&Coverage::default(), |sequence| RequestTrace {
                 sequence,
+                database: None,
                 method: "get",
                 path: path.to_owned(),
                 allowed: false,
@@ -5360,6 +5367,7 @@ fn rules_requests_merges_firestore_and_storage_in_chronological_order_with_times
             &Coverage::default(),
             |sequence| RequestTrace {
                 sequence,
+                database: None,
                 method: "get",
                 path: path.to_owned(),
                 allowed: false,
@@ -5423,22 +5431,35 @@ fn rules_requests_includes_named_firestore_databases_with_database_scope() {
     s.database_rules
         .insert("review-notes".to_owned(), named_slot.clone());
 
+    let runtime_rules = LoadedRules::from_source(
+        "rules_version = '2';\nservice cloud.firestore { match /databases/{database}/documents { match /dyn/{id} { allow read: if false; } } }\n",
+    )
+    .unwrap();
+    let runtime_slot = Arc::new(fireemu_core_rules::runtime::RulesetSlot::new(runtime_rules));
+    s.runtime_database_rules
+        .write()
+        .unwrap()
+        .insert("dynamic-db".to_owned(), runtime_slot.clone());
+
     let initial = handle(&s, "GET", "/v1/sessions/default/rules/requests", &json!({}));
     assert_eq!(initial.status, 200);
     let dbs = initial.body["databases"].as_array().unwrap();
-    assert_eq!(dbs.len(), 2);
+    assert_eq!(dbs.len(), 3);
     assert_eq!(dbs[0]["database"], "(default)");
     assert_eq!(dbs[0]["loaded"], true);
-    assert_eq!(dbs[1]["database"], "review-notes");
+    assert_eq!(dbs[1]["database"], "dynamic-db");
     assert_eq!(dbs[1]["loaded"], true);
+    assert_eq!(dbs[2]["database"], "review-notes");
+    assert_eq!(dbs[2]["loaded"], true);
 
     {
         let snap = s.rules.snapshot().unwrap();
         let mut diag = snap.diagnostics.lock().unwrap();
         diag.push(&Coverage::default(), |sequence| RequestTrace {
             sequence,
+            database: Some("(default)".to_owned()),
             method: "get",
-            path: "databases/(default)/documents/notes/default-denial-2".to_owned(),
+            path: "databases/team/documents/default-denial-2".to_owned(),
             allowed: false,
             reason: "denied".to_owned(),
             uid: None,
@@ -5450,8 +5471,23 @@ fn rules_requests_includes_named_firestore_databases_with_database_scope() {
         let mut diag = snap.diagnostics.lock().unwrap();
         diag.push(&Coverage::default(), |sequence| RequestTrace {
             sequence,
+            database: Some("review-notes".to_owned()),
             method: "get",
-            path: "databases/review-notes/documents/reviews/named-denial-2".to_owned(),
+            path: "reviews/named-denial-2".to_owned(),
+            allowed: false,
+            reason: "denied".to_owned(),
+            uid: None,
+            expressions: Vec::new(),
+        });
+    }
+    {
+        let snap = runtime_slot.snapshot().unwrap();
+        let mut diag = snap.diagnostics.lock().unwrap();
+        diag.push(&Coverage::default(), |sequence| RequestTrace {
+            sequence,
+            database: Some("dynamic-db".to_owned()),
+            method: "get",
+            path: "dyn/runtime-denial-3".to_owned(),
             allowed: false,
             reason: "denied".to_owned(),
             uid: None,
@@ -5462,15 +5498,14 @@ fn rules_requests_includes_named_firestore_databases_with_database_scope() {
     let res = handle(&s, "GET", "/v1/sessions/default/rules/requests", &json!({}));
     assert_eq!(res.status, 200);
     let requests = res.body["requests"].as_array().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["database"], "review-notes");
-    assert!(requests[0]["path"]
-        .as_str()
-        .unwrap()
-        .contains("named-denial-2"));
-    assert_eq!(requests[1]["database"], "(default)");
-    assert!(requests[1]["path"]
-        .as_str()
-        .unwrap()
-        .contains("default-denial-2"));
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["database"], "dynamic-db");
+    assert_eq!(requests[0]["path"], "dyn/runtime-denial-3");
+    assert_eq!(requests[1]["database"], "review-notes");
+    assert_eq!(requests[1]["path"], "reviews/named-denial-2");
+    assert_eq!(requests[2]["database"], "(default)");
+    assert_eq!(
+        requests[2]["path"],
+        "databases/team/documents/default-denial-2"
+    );
 }

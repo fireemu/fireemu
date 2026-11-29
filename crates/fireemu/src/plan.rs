@@ -634,6 +634,7 @@ fn path_row(setting: &str, value: &str, canonical_pointer: Option<&str>, facts: 
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<PathRow> {
     let cfg = &options.cfg;
     let mut rows = Vec::new();
@@ -667,8 +668,9 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
             rows.push(row);
         }
     };
-    // `prepare_auth_rules` loads configured Firestore and Storage rules unconditionally at startup,
-    // regardless of `--only`, so `--plan` validates them under the exact same condition.
+    // `prepare_auth_rules` and startup index loading read configured Firestore rules/indexes and
+    // Storage rules unconditionally at startup, regardless of `--only`, so `--plan` validates
+    // them under the exact same condition.
     single(
         "rules.source",
         &cfg.rules_file,
@@ -679,13 +681,13 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
         "firestore.indexFile",
         &cfg.index_file,
         "/firestore/indexFile",
-        starts.firestore.then_some("index file"),
+        Some("index file"),
     );
     single(
         "firestore.textIndexDefinitionFile",
         &cfg.text_index_file,
         "/firestore/textIndexDefinitionFile",
-        starts.firestore.then_some("text index file"),
+        Some("text index file"),
     );
     single(
         "storage.rules",
@@ -712,9 +714,7 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
             }
             if let Some(file) = file {
                 let mut row = path_row(&format!("firestore[{database}].{kind}"), file, None, facts);
-                if kind == "rules" || starts.firestore {
-                    row.error = validate_readable_file(label, file);
-                }
+                row.error = validate_readable_file(label, file);
                 rows.push(row);
             }
         }

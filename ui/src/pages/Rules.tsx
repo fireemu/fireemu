@@ -296,13 +296,10 @@ const ruleResourceHref = (
   if (service === "firestore") {
     // Collection-group queries match across subcollections rather than one concrete resource.
     if (trimmed.includes("fireemu-any-prefix")) return null;
-    const dbMatch = trimmed.match(/^databases\/([^/]+)\/documents\/(.*)$/);
-    const effectiveDb = database || dbMatch?.[1] || "(default)";
-    const docPart = dbMatch ? dbMatch[2]! : trimmed;
-    const segments = docPart.split("/").filter((seg) => seg && seg !== "fireemu-placeholder");
+    const segments = trimmed.split("/").filter((seg) => seg && seg !== "fireemu-placeholder");
     if (segments.length === 0) return null;
-    const clean = method === "list" ? segments.join("/") : docPart;
-    return appHref(firestoreHref(clean, effectiveDb));
+    const clean = method === "list" ? segments.join("/") : trimmed;
+    return appHref(firestoreHref(clean, database || "(default)"));
   }
   if (service === "storage") {
     const match = trimmed.match(/^b\/([^/]+)\/o(?:\/(.*))?$/);

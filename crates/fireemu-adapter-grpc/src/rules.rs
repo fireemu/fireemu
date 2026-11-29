@@ -447,7 +447,7 @@ pub struct RulesEnforcer {
     database_rules: BTreeMap<String, Arc<RulesetSlot>>,
     /// The rulesets loaded at run time for databases nothing declared, such as one created
     /// through the Admin API (see [`Self::replace_database_source`]).
-    runtime_database_rules: RwLock<BTreeMap<String, Arc<RulesetSlot>>>,
+    runtime_database_rules: Arc<RwLock<BTreeMap<String, Arc<RulesetSlot>>>>,
     /// The ruleset of a database that has none: empty, so every client request is refused.
     unruled: Arc<RulesetSlot>,
     auth: Arc<Mutex<AuthStore>>,
@@ -512,7 +512,7 @@ impl RulesEnforcer {
         Self {
             rules,
             database_rules: BTreeMap::new(),
-            runtime_database_rules: RwLock::new(BTreeMap::new()),
+            runtime_database_rules: Arc::new(RwLock::new(BTreeMap::new())),
             unruled: Arc::new(RulesetSlot::default()),
             auth,
             clock,
@@ -741,6 +741,16 @@ impl RulesEnforcer {
     #[must_use]
     pub fn with_database_rules(mut self, rules: BTreeMap<String, Arc<RulesetSlot>>) -> Self {
         self.database_rules = rules;
+        self
+    }
+
+    /// Shares the runtime-created named database rulesets map with the control API diagnostics.
+    #[must_use]
+    pub fn with_runtime_database_rules(
+        mut self,
+        rules: Arc<RwLock<BTreeMap<String, Arc<RulesetSlot>>>>,
+    ) -> Self {
+        self.runtime_database_rules = rules;
         self
     }
 
@@ -1575,17 +1585,19 @@ fn decide(
     }
     if let Some(sink) = sink {
         let trace_enabled = sink.traces();
+        let database = sink.database.to_owned();
         let sink = sink.diagnostics;
         let trace = trace_enabled.then(|| {
             let expressions = coverage.trace_entries();
             let path = path.relative();
             let reason = denial.clone().unwrap_or_default();
-            (expressions, path, uid, reason)
+            (expressions, path, uid, reason, database)
         });
         if let Ok(mut sink) = sink.lock() {
-            if let Some((expressions, path, uid, reason)) = trace {
+            if let Some((expressions, path, uid, reason, database)) = trace {
                 sink.push(&coverage, move |sequence| RequestTrace {
                     sequence,
+                    database: Some(database),
                     method: method_name(method),
                     path,
                     allowed: reason.is_empty(),
@@ -1698,8 +1710,10 @@ fn denied_quietly(
             Principal::User(auth) => Some(auth.uid.clone()),
             _ => None,
         };
+        let database = sink.database.to_owned();
         diagnostics.push(&Coverage::default(), move |sequence| RequestTrace {
             sequence,
+            database: Some(database),
             method: method_name(method),
             path,
             allowed: false,
