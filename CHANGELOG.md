@@ -8,6 +8,32 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.72.0] - 2026-11-30
+
+### Added
+
+- CLI commands to interact with an already-running suite via its private Hub locator: `fireemu env [--project <id>] [--json | --shell]`, `fireemu exec --attach [--project <id>] -- <command...>`, `fireemu clock <get|advance|freeze|resume|set>`, and `fireemu ctl <METHOD> <PATH> [JSON_BODY]`.
+- `fireemu up --seed <command>` (and `exec --seed <command>`) to run a one-shot seed script once all emulators are bound, forwarding signals and cleaning up child trees on interruption.
+- `fireemu/testing` and `fireemu/vitest` add `rebaseline()` (atomically recapturing the baseline snapshot), `clock.now()` (returning a `Date`), and `clock.drain()` (advancing through delayed tasks and retry backoffs), while `fireemu/control` attaches `error.details` and summarizes outstanding tasks on `504 DEADLINE_EXCEEDED`.
+- Console diagnostics for enforced App Check denials (once per service when not `--log-verbosity quiet`) and rapid background trigger bursts (possible infinite loop warning after 100 firings within 5 seconds).
+
+### Changed
+
+- `fireemu capabilities --help` lists only options relevant to profile resolution (`--config`, `--firebase-json`, `--no-config-discovery`, `-P/--project`).
+- Port-conflict errors name the conflicting service and, when a live Fireemu suite holds the project locator, report its PID and suggest `fireemu env` / `fireemu exec --attach`.
+- Functions terminal log lines include function names and structured JSON fields, timeout warnings name the function, `.secret.local` loading is reported at default verbosity, and `--log-verbosity quiet` suppresses startup/stop notes.
+- `fireemu up --plan` checks that a Node codebase's declared `package.json` `main` entry exists (hinting to build when `tsconfig.json` is present) and reports the installed `firebase-admin` version for Python codebases.
+
+### Fixed
+
+- Pass `FIREBASE_DATABASE_EMULATOR_HOST` to Node.js and Python Functions runners when Realtime Database is selected so Admin SDK database calls reach the local emulator instead of hanging or failing against production.
+- Align `FIREBASE_CONFIG.storageBucket` and bucket-less Storage triggers with `storage.defaultBucket` under `strict` (`firebasestorage.app` binds to `<project>.firebasestorage.app`; `both` fires on both `.appspot.com` and `.firebasestorage.app`).
+- Python Functions runners install an `AnonymousCredentials` fallback on `DefaultCredentialsError` inside the no-ADC sandbox when emulator host variables are set, allowing `firebase_admin.firestore.client()` and other emulator SDK clients to work without weakening the no-ADC guarantee.
+- Evaluate the callable trusted App Check protocol per codebase so Node.js and Python codebases can coexist without disabling Node callable App Check or refusing startup under `[appCheck] enabled = true`; Python App Check token verification enforces `iat`/`exp` against the emulator session clock.
+- `--write-missing-indexes` and `GET /v1/.../firestore/missingIndexes` emit single-field `COLLECTION_GROUP` exemptions under `fieldOverrides` (preserving built-in `COLLECTION` modes) instead of composite `indexes`.
+- Record accurate 1-based attempt numbers on retried Cloud Tasks invocations, isolate `fireemu/vitest` `dumpDiagnosticsOnFailure` output per test, and harden Hub locator reads against symlink/TOCTOU races.
+- Emulator UI renders Realtime Database triggers (`trigger.ref`) instead of `Unknown trigger: database`, sorts Functions Event Timeline entries chronologically, and exposes Realtime Database and Pub/Sub endpoints in Overview services and `.env` snippets when enabled.
+
 ## [0.71.2] - 2026-11-29
 
 ### Changed
@@ -1680,7 +1706,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.71.2...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.72.0...HEAD
+[0.72.0]: https://github.com/fireemu/fireemu/compare/v0.71.2...v0.72.0
 [0.71.2]: https://github.com/fireemu/fireemu/compare/v0.71.1...v0.71.2
 [0.71.1]: https://github.com/fireemu/fireemu/compare/v0.71.0...v0.71.1
 [0.71.0]: https://github.com/fireemu/fireemu/compare/v0.70.0...v0.71.0

@@ -826,6 +826,7 @@ fn build_functions_runtime(executor: &tokio::runtime::Runtime) -> Arc<FunctionsR
                 fireemu_adapter_functions::application_clock::ApplicationClockPolicy::default(),
             project: "quint-connect".to_owned(),
             default_bucket: "quint-connect.appspot.com".to_owned(),
+            extra_default_buckets: Vec::new(),
             location: "nam5".to_owned(),
             honour_task_schedule_time: false,
             task_name_reuse: fireemu_adapter_functions::tasks_production::NameReuse::Retained,

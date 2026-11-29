@@ -136,7 +136,7 @@
     },
     "crates/fireemu-core-firestore/src/index.rs": {
       "kind": "sha256",
-      "value": "11c780528def0d05cedfec2a9bfe5e390674ba34a4502182a47c91ccd4cca305"
+      "value": "fe58e593028ed0455560a89d1adbcb5002ebb62cc486f5b3310fb0d86612e6b0"
     },
     "crates/fireemu-core-firestore/src/index_usage.rs": {
       "kind": "sha256",
