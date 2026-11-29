@@ -1528,6 +1528,23 @@ pub struct FunctionsRuntime {
     /// published or cancelled it. The dispatcher remains alive during that handoff so a
     /// successful source write can never publish into an already stopped runtime.
     dispatch_stopping: std::sync::atomic::AtomicBool,
+    /// Most recent reload outcome per codebase name, surfaced in `status().codebases`.
+    reload_status: Mutex<BTreeMap<String, CodebaseReloadStatus>>,
+}
+
+/// Last source-reload result recorded for a Functions codebase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodebaseReloadStatus {
+    /// `"ok"` or `"failed"`.
+    pub status: &'static str,
+    /// Generation currently serving requests (the previous generation when `status == "failed"`).
+    pub active_generation: u64,
+    /// Failure diagnostic when `status == "failed"`.
+    pub error: Option<String>,
+    /// True when retries are paused until the source changes (deterministic compile/syntax error).
+    pub awaiting_source_change: bool,
+    /// RFC 3339 timestamp when the reload attempt settled.
+    pub at: Option<String>,
 }
 
 /// Generation-tagged cleanup for one active task dispatch. Dropping the future because of a
@@ -1831,6 +1848,7 @@ impl FunctionsRuntime {
             trigger_generation: std::sync::atomic::AtomicU64::new(0),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             dispatch_stopping: std::sync::atomic::AtomicBool::new(false),
+            reload_status: Mutex::new(BTreeMap::new()),
         });
         runtime.start_clock_observer(receiver);
         runtime
@@ -6151,6 +6169,62 @@ impl FunctionsRuntime {
         })
     }
 
+    /// Records a successful hot reload for `codebase`.
+    pub fn record_codebase_reload_success(&self, codebase: &str, generation: u64) {
+        let at = self
+            .clock
+            .lock()
+            .ok()
+            .and_then(|clock| clock.now().to_rfc3339().ok());
+        if let Ok(mut map) = self.reload_status.lock() {
+            map.insert(
+                codebase.to_owned(),
+                CodebaseReloadStatus {
+                    status: "ok",
+                    active_generation: generation,
+                    error: None,
+                    awaiting_source_change: false,
+                    at,
+                },
+            );
+        }
+    }
+
+    /// Records a failed hot reload for `codebase` while the previous generation stays active.
+    pub fn record_codebase_reload_failure(
+        &self,
+        codebase: &str,
+        error: String,
+        awaiting_source_change: bool,
+    ) {
+        let active_generation = self.codebase_generation(codebase);
+        let at = self
+            .clock
+            .lock()
+            .ok()
+            .and_then(|clock| clock.now().to_rfc3339().ok());
+        if let Ok(mut map) = self.reload_status.lock() {
+            map.insert(
+                codebase.to_owned(),
+                CodebaseReloadStatus {
+                    status: "failed",
+                    active_generation,
+                    error: Some(error),
+                    awaiting_source_change,
+                    at,
+                },
+            );
+        }
+    }
+
+    fn codebase_generation(&self, codebase: &str) -> u64 {
+        self.codebases
+            .iter()
+            .find(|entry| entry.name == codebase)
+            .and_then(|entry| entry.generation.read().ok().map(|guard| guard.revision))
+            .unwrap_or_else(|| self.trigger_generation())
+    }
+
     /// Outstanding work, for `await-idle` timeouts and status output.
     #[must_use]
     pub fn status(&self) -> Value {
@@ -6193,15 +6267,32 @@ impl FunctionsRuntime {
             // is down and which functions went with it.
             "codebases": (0..self.codebases.len()).map(|i| {
                 let runner = self.runner_at(i);
+                let generation = self.codebases[i]
+                    .generation
+                    .read()
+                    .ok()
+                    .map_or(0, |guard| guard.revision);
                 let mut entry = json!({
                     "codebase": self.codebases[i].name,
                     "runnerAlive": runner.is_alive() || runner.never_started(),
+                    "generation": generation,
                     "functions": self.codebases[i].manifest.functions.iter()
                         .map(|f| f.name.clone()).collect::<Vec<_>>(),
                 });
                 if let Some(function) = &self.codebases[i].function {
                     entry["function"] = json!(function);
                     entry["started"] = json!(!runner.never_started());
+                }
+                if let Ok(map) = self.reload_status.lock() {
+                    if let Some(reload) = map.get(&self.codebases[i].name) {
+                        entry["lastReload"] = json!({
+                            "status": reload.status,
+                            "activeGeneration": reload.active_generation,
+                            "error": reload.error,
+                            "awaitingSourceChange": reload.awaiting_source_change,
+                            "at": reload.at,
+                        });
+                    }
                 }
                 entry
             }).collect::<Vec<_>>(),

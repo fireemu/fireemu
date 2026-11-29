@@ -26,6 +26,7 @@ fn state(counter: Arc<AtomicUsize>) -> ControlState {
         edition: FirestoreEdition::Standard,
         capabilities: json!({"schemaVersion": 1}).into(),
         rules: Arc::new(RulesetSlot::default()),
+        database_rules: std::collections::BTreeMap::new(),
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: vec![Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);

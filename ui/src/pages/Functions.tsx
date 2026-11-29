@@ -1524,20 +1524,58 @@ const Functions: Component = () => {
                         </div>
                       </Show>
                       <Show when={(st().codebases?.length ?? 0) > 0}>
-                        <ul class="mt-3 text-sm" data-testid="codebase-list">
+                        <ul class="mt-3 space-y-2 text-sm" data-testid="codebase-list">
                           <For each={st().codebases}>
                             {(codebase) => {
                               const runtime = () =>
                                 o()?.codebases?.find((c) => c.codebase === codebase.codebase);
                               return (
                                 <li data-testid={`codebase-status-${codebase.codebase}`}>
-                                  {codebase.codebase}{" "}
-                                  <Show when={runtime()}>
-                                    {(value) => <>{runtimeLabel(value())} </>}
+                                  <div>
+                                    {codebase.codebase}{" "}
+                                    <Show when={runtime()}>
+                                      {(value) => <>{runtimeLabel(value())} </>}
+                                    </Show>
+                                    {codebase.runnerAlive
+                                      ? t("functions.codebaseRunning")
+                                      : t("functions.codebaseStopped")}
+                                    <Show when={codebase.generation !== undefined}>
+                                      {" · "}
+                                      <span class="mono text-xs text-muted">
+                                        {t("functions.codebaseGeneration", {
+                                          generation: codebase.generation!,
+                                        })}
+                                      </span>
+                                    </Show>
+                                  </div>
+                                  <Show when={codebase.lastReload?.status === "failed"}>
+                                    <div
+                                      class="callout callout-warning mt-1.5 text-xs"
+                                      role="alert"
+                                      data-testid={`codebase-reload-error-${codebase.codebase}`}
+                                    >
+                                      <div class="font-semibold">
+                                        {t("functions.reloadFailed", {
+                                          generation:
+                                            codebase.lastReload?.activeGeneration ??
+                                            codebase.generation ??
+                                            0,
+                                        })}
+                                      </div>
+                                      <p class="mt-0.5 text-muted">
+                                        {codebase.lastReload?.awaitingSourceChange
+                                          ? t("functions.reloadWaitingForChange")
+                                          : t("functions.reloadRetrying")}
+                                      </p>
+                                      <Show when={codebase.lastReload?.error}>
+                                        {(err) => (
+                                          <pre class="mono mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-all console p-2">
+                                            {err()}
+                                          </pre>
+                                        )}
+                                      </Show>
+                                    </div>
                                   </Show>
-                                  {codebase.runnerAlive
-                                    ? t("functions.codebaseRunning")
-                                    : t("functions.codebaseStopped")}
                                 </li>
                               );
                             }}

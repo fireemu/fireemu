@@ -400,9 +400,17 @@ const Editor: Component<{
 };
 
 const Scope: Component<{ session: string; project: string; initialPath: string }> = (props) => {
+  const [disabledByServer, setDisabledByServer] = createSignal(false);
   const instances = createScopedFetch(
     () => JSON.stringify([props.session, props.project]),
-    () => settle(databaseInstances(props.session, props.project)),
+    async () => {
+      const result = await settle(databaseInstances(props.session, props.project));
+      result.match(
+        () => setDisabledByServer(false),
+        (err) => setDisabledByServer(err.status === 503),
+      );
+      return result;
+    },
   );
   const [namespace, setNamespace] = createSignal("");
   const [path, setPath] = createSignal(props.initialPath || "/");
@@ -417,14 +425,23 @@ const Scope: Component<{ session: string; project: string; initialPath: string }
     const names = instances.data()?.instances ?? [];
     if (!names.some((item) => item.name === namespace())) setNamespace(names[0]?.name ?? "");
   });
+  const unavailable = () => appState.config().databaseEnabled === false || disabledByServer();
   return (
-    <FetchState
-      loading={instances.loading() && instances.data() === undefined}
-      error={instances.error()}
-      onRetry={instances.refetch}
-      empty={instances.data()?.instances.length === 0}
-      emptyMessage={t("database.noInstances")}
+    <Show
+      when={!unavailable()}
+      fallback={
+        <div class="callout callout-warning" data-testid="database-unavailable">
+          {t("database.notRunning")}
+        </div>
+      }
     >
+      <FetchState
+        loading={instances.loading() && instances.data() === undefined}
+        error={instances.error()}
+        onRetry={instances.refetch}
+        empty={instances.data()?.instances.length === 0}
+        emptyMessage={t("database.noInstances")}
+      >
       <div class="card mb-4 space-y-3">
         <div class="grid gap-3 md:grid-cols-2">
           <div>
@@ -500,6 +517,7 @@ const Scope: Component<{ session: string; project: string; initialPath: string }
         }}
       </Show>
     </FetchState>
+    </Show>
   );
 };
 const Database: Component = () => {
@@ -515,11 +533,20 @@ const Database: Component = () => {
   return (
     <div>
       <h1 class="page-title mb-4">{t("database.title")}</h1>
-      <Show when={scope()} keyed fallback={<p role="alert">{t("database.sessionMissing")}</p>}>
-        {(key) => {
-          const [session, project, initialPath] = JSON.parse(key) as [string, string, string];
-          return <Scope session={session} project={project} initialPath={initialPath} />;
-        }}
+      <Show
+        when={appState.config().databaseEnabled !== false}
+        fallback={
+          <div class="callout callout-warning" data-testid="database-unavailable">
+            {t("database.notRunning")}
+          </div>
+        }
+      >
+        <Show when={scope()} keyed fallback={<p role="alert">{t("database.sessionMissing")}</p>}>
+          {(key) => {
+            const [session, project, initialPath] = JSON.parse(key) as [string, string, string];
+            return <Scope session={session} project={project} initialPath={initialPath} />;
+          }}
+        </Show>
       </Show>
     </div>
   );

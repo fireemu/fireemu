@@ -55,7 +55,7 @@ pub(crate) fn paint_always(text: &str) -> String {
 fn patterns() -> &'static Patterns {
     static PATTERNS: OnceLock<Patterns> = OnceLock::new();
     PATTERNS.get_or_init(|| Patterns {
-        heading: Regex::new(r"^fireemu (up|exec)$").expect("heading pattern"),
+        heading: Regex::new(r"^fireemu (up|exec)(?: \(v[^)]+\))?$").expect("heading pattern"),
         tag: Regex::new(r"^\[[A-Za-z0-9:_.-]+\]").expect("tag pattern"),
         prefixed: Regex::new(r"^(\s*)(error|warning|note):(.*)$").expect("prefix pattern"),
         row: Regex::new(r"^ {2}([A-Za-z][A-Za-z0-9 .\[\]_-]*?(?: \([^)]*\))?):( +)(.*)$")

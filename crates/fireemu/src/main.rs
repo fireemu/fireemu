@@ -4061,6 +4061,16 @@ fn print_database_lines(cfg: &RuntimeConfig, addrs: &BoundAddrs) {
     }
 }
 
+pub(crate) fn hub_disabled_by_config(cfg: &RuntimeConfig) -> bool {
+    cfg.hub_addr_explicit
+        && !cfg.hub_auto_port
+        && cfg
+            .hub_addr
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            == Some(0)
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn print_banner(
     cfg: &RuntimeConfig,
@@ -4072,7 +4082,7 @@ fn print_banner(
     write_missing_indexes: Option<&MissingIndexesOutput>,
     functions_runtime: Option<&fireemu_adapter_functions::runtime::FunctionsRuntime>,
 ) {
-    outln!("fireemu {verb}");
+    outln!("fireemu {verb} (v{})", env!("CARGO_PKG_VERSION"));
     outln!("  config:           {config_origin}");
     if let Some(sites) = &cfg.hosting {
         for (site, addr) in sites.iter().zip(&addrs.hosting_sites) {
@@ -4192,6 +4202,9 @@ fn print_banner(
     match addrs.hub {
         Some(a) => outln!(
             "  emulator hub:     {a}   FIREBASE_EMULATOR_HUB={a}   (GET /emulators discovers the suite)"
+        ),
+        None if hub_disabled_by_config(cfg) => outln!(
+            "  emulator hub:     disabled (emulators.hub / daemon.hubPort / --hub-port set to 0)"
         ),
         None => outln!(
             "  emulator hub:     disabled (cannot bind {}; choose one with --hub-port <n>)",
@@ -4640,6 +4653,7 @@ fn control_state(
             move || control::capabilities_manifest(profile, production_exact, &development_defaults)
         }),
         rules: rules.clone(),
+        database_rules: database_rules.clone(),
         storage_rules: storage_rules.clone(),
         reset_hooks,
         snapshot_hooks,

@@ -238,7 +238,7 @@ fn service_rows(
         note: app_check.then_some("shares the Auth or control listener"),
         auxiliary: false,
     });
-    let hub_off = cfg.hub_addr_explicit && !cfg.hub_auto_port && port_of(&cfg.hub_addr) == Some(0);
+    let hub_off = crate::hub_disabled_by_config(cfg);
     rows.push(ServiceRow {
         name: "hub",
         start: !hub_off,
@@ -563,6 +563,14 @@ struct PathRow {
     base_directory: Option<String>,
     /// The canonical configuration file that wrote it, when it did.
     canonical_file: Option<PathBuf>,
+    /// Preflight error for a selected service input that cannot be read at startup.
+    error: Option<String>,
+}
+
+fn validate_readable_file(label: &str, path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .err()
+        .map(|error| format!("{label} {path}: {error}"))
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -589,6 +597,7 @@ fn path_row(setting: &str, value: &str, canonical_pointer: Option<&str>, facts: 
                 .as_ref()
                 .map(|dir| dir.display().to_string()),
             canonical_file: facts.canonical.clone(),
+            error: None,
         };
     }
     if facts.firebase.is_some() {
@@ -600,6 +609,7 @@ fn path_row(setting: &str, value: &str, canonical_pointer: Option<&str>, facts: 
                 base: "firebase.json directory",
                 base_directory: Some(absolute(&facts.project_root).display().to_string()),
                 canonical_file: None,
+                error: None,
             };
         }
     }
@@ -613,10 +623,12 @@ fn path_row(setting: &str, value: &str, canonical_pointer: Option<&str>, facts: 
             .as_ref()
             .map(|dir| dir.display().to_string()),
         canonical_file: None,
+        error: None,
     }
 }
 
-fn path_rows(cfg: &RuntimeConfig, facts: &Facts, starts: &ServiceStarts) -> Vec<PathRow> {
+fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<PathRow> {
+    let cfg = &options.cfg;
     let mut rows = Vec::new();
     if let Some((path, true, _)) = &facts.firebase {
         let written = facts
@@ -636,54 +648,76 @@ fn path_rows(cfg: &RuntimeConfig, facts: &Facts, starts: &ServiceStarts) -> Vec<
             base: "configuration file directory",
             base_directory: directory.map(|dir| dir.display().to_string()),
             canonical_file: None,
+            error: None,
         });
     }
-    let mut single = |setting: &str, value: &Option<String>, pointer: &str| {
-        if let Some(value) = value {
-            rows.push(path_row(setting, value, Some(pointer), facts));
-        }
-    };
-    single("rules.source", &cfg.rules_file, "/rules/source");
+    let mut single =
+        |setting: &str, value: &Option<String>, pointer: &str, check: Option<&str>| {
+            if let Some(value) = value {
+                let mut row = path_row(setting, value, Some(pointer), facts);
+                if let Some(label) = check {
+                    row.error = validate_readable_file(label, value);
+                }
+                rows.push(row);
+            }
+        };
+    single(
+        "rules.source",
+        &cfg.rules_file,
+        "/rules/source",
+        starts.firestore.then_some("rules source"),
+    );
     single(
         "firestore.indexFile",
         &cfg.index_file,
         "/firestore/indexFile",
+        starts.firestore.then_some("index file"),
     );
     single(
         "firestore.textIndexDefinitionFile",
         &cfg.text_index_file,
         "/firestore/textIndexDefinitionFile",
+        starts.firestore.then_some("text index file"),
     );
-    single("storage.rules", &cfg.storage_rules_file, "/storage/rules");
+    single(
+        "storage.rules",
+        &cfg.storage_rules_file,
+        "/storage/rules",
+        starts.storage.then_some("storage rules source"),
+    );
     if cfg.functions_loaded.is_empty() {
         single(
             "functions.source",
             &cfg.functions_source,
             "/functions/source",
+            None,
         );
     }
     for (database, files) in &cfg.firestore_databases {
-        for (kind, file, top_level) in [
-            ("rules", &files.rules, &cfg.rules_file),
-            ("indexes", &files.indexes, &cfg.index_file),
+        for (kind, label, file, top_level) in [
+            ("rules", "rules source", &files.rules, &cfg.rules_file),
+            ("indexes", "index file", &files.indexes, &cfg.index_file),
         ] {
             // The default database's files are the top-level rules and index settings above.
             if database == fireemu_core_types::ids::DatabaseId::DEFAULT && file == top_level {
                 continue;
             }
             if let Some(file) = file {
-                rows.push(path_row(
-                    &format!("firestore[{database}].{kind}"),
-                    file,
-                    None,
-                    facts,
-                ));
+                let mut row = path_row(&format!("firestore[{database}].{kind}"), file, None, facts);
+                if starts.firestore {
+                    row.error = validate_readable_file(label, file);
+                }
+                rows.push(row);
             }
         }
     }
     for (target, file) in &cfg.storage_rules_by_target {
         let setting = format!("storage[{target}].rules");
-        rows.push(path_row(&setting, file, None, facts));
+        let mut row = path_row(&setting, file, None, facts);
+        if starts.storage {
+            row.error = validate_readable_file("storage rules source", file);
+        }
+        rows.push(row);
     }
     for entry in &cfg.database_rules {
         let scope = match &entry.scope {
@@ -691,7 +725,11 @@ fn path_rows(cfg: &RuntimeConfig, facts: &Facts, starts: &ServiceStarts) -> Vec<
             crate::config::DatabaseRulesScope::Instance(name)
             | crate::config::DatabaseRulesScope::Target(name) => format!("database[{name}].rules"),
         };
-        rows.push(path_row(&scope, &entry.file, None, facts));
+        let mut row = path_row(&scope, &entry.file, None, facts);
+        if starts.database {
+            row.error = validate_readable_file("database rules source", &entry.file);
+        }
+        rows.push(row);
     }
     if starts.functions {
         for codebase in &cfg.functions_loaded {
@@ -713,6 +751,16 @@ fn path_rows(cfg: &RuntimeConfig, facts: &Facts, starts: &ServiceStarts) -> Vec<
             let public = site.public().to_string_lossy();
             rows.push(path_row(&setting, &public, None, facts));
         }
+    }
+    if let Some(import_dir) = &options.import {
+        let raw = import_dir.display().to_string();
+        let mut row = path_row("import", &raw, None, facts);
+        row.error = crate::import_export::validate_import_manifest(
+            import_dir,
+            options.export_on_exit.as_deref(),
+        )
+        .err();
+        rows.push(row);
     }
     rows
 }
@@ -856,8 +904,9 @@ fn build(
         errors.push(denial(&refused));
     }
 
-    let path_rows = path_rows(cfg, facts, &starts);
+    let path_rows = path_rows(options, facts, &starts);
     warnings.extend(path_rows.iter().filter_map(|row| cwd_warning(row, facts)));
+    errors.extend(path_rows.iter().filter_map(|row| row.error.clone()));
     if cfg.require_demo_prefix && !cfg.auth_project.starts_with("demo-") {
         warnings.push(format!(
             "project {:?} does not start with \"demo-\" while projects.requireDemoPrefix is true; new control API sessions require the \"demo-\" prefix unless projects.requireDemoPrefix = false",
@@ -944,6 +993,7 @@ fn build(
             "resolved": row.resolved,
             "base": row.base,
             "baseDirectory": row.base_directory,
+            "error": row.error,
         })).collect::<Vec<_>>(),
         "functions": functions,
         "developmentDefaults": development_defaults,
@@ -1068,6 +1118,9 @@ fn text(plan: &Value) -> String {
                     .as_str()
                     .map_or_else(String::new, |dir| format!(" {}", diagnostic_text(dir)))
             );
+            if let Some(error) = row["error"].as_str() {
+                let _ = writeln!(out, "      error: {}", diagnostic_text(error));
+            }
         }
     }
     if !plan["functions"].as_array().is_none_or(Vec::is_empty) {

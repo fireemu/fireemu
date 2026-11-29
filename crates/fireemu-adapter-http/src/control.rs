@@ -464,6 +464,8 @@ pub struct ControlState {
     pub capabilities: CapabilityManifest,
     /// Loaded Firestore Security Rules (shared with the gRPC adapter).
     pub rules: Arc<RulesetSlot>,
+    /// Loaded Firestore Security Rules for named databases (keyed by database ID).
+    pub database_rules: std::collections::BTreeMap<String, Arc<RulesetSlot>>,
     /// Loaded Storage Security Rules (shared with the Storage adapter).
     pub storage_rules: Arc<crate::storage::StorageRulesRegistry>,
     /// Hooks run by a reset of the default session after its scope is wiped (the shared
@@ -1102,53 +1104,93 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
             "truncated": true,
         }),
     };
-    let format_trace =
-        |service: &str, trace: &fireemu_core_rules::coverage::RequestTrace, recorded_at_ms: u64| {
-            let recorded_at = fireemu_core_types::time::LogicalInstant::from_nanos(
-                i128::from(recorded_at_ms) * 1_000_000,
-            )
-            .to_rfc3339()
-            .map(|s| {
-                s.strip_suffix("000000Z")
-                    .map_or_else(|| s.clone(), |prefix| format!("{prefix}Z"))
-            })
-            .unwrap_or_default();
-            json!({
-                "sequence": trace.sequence,
-                "service": service,
-                "recordedAt": recorded_at,
-                "method": trace.method,
-                "path": trace.path,
-                "allowed": trace.allowed,
-                "reason": trace.reason,
-                "uid": trace.uid,
-                "expressions": trace.expressions.iter().map(|e| {
-                    let mut expression = json!({
-                        "line": e.span.line,
-                        "column": e.span.column,
-                        "currentOffset": e.span.offset,
-                        "endOffset": e.end,
-                        "values": e.values.iter().map(|(v, count)| json!({
-                            "value": value(v),
-                            "count": count,
-                        })).collect::<Vec<_>>(),
-                    });
-                    if e.omitted > 0 {
-                        expression["valuesOmitted"] = json!(e.omitted);
-                        expression["valuesCountMayBeLower"] = json!(true);
-                    }
-                    expression
-                }).collect::<Vec<_>>(),
-            })
-        };
+    let format_trace = |service: &str,
+                        database: Option<&str>,
+                        trace: &fireemu_core_rules::coverage::RequestTrace,
+                        recorded_at_ms: u64| {
+        let recorded_at = fireemu_core_types::time::LogicalInstant::from_nanos(
+            i128::from(recorded_at_ms) * 1_000_000,
+        )
+        .to_rfc3339()
+        .map(|s| {
+            s.strip_suffix("000000Z")
+                .map_or_else(|| s.clone(), |prefix| format!("{prefix}Z"))
+        })
+        .unwrap_or_default();
+        let mut entry = json!({
+            "sequence": trace.sequence,
+            "service": service,
+            "recordedAt": recorded_at,
+            "method": trace.method,
+            "path": trace.path,
+            "allowed": trace.allowed,
+            "reason": trace.reason,
+            "uid": trace.uid,
+            "expressions": trace.expressions.iter().map(|e| {
+                let mut expression = json!({
+                    "line": e.span.line,
+                    "column": e.span.column,
+                    "currentOffset": e.span.offset,
+                    "endOffset": e.end,
+                    "values": e.values.iter().map(|(v, count)| json!({
+                        "value": value(v),
+                        "count": count,
+                    })).collect::<Vec<_>>(),
+                });
+                if e.omitted > 0 {
+                    expression["valuesOmitted"] = json!(e.omitted);
+                    expression["valuesCountMayBeLower"] = json!(true);
+                }
+                expression
+            }).collect::<Vec<_>>(),
+        });
+        if let Some(database) = database {
+            entry["database"] = json!(database);
+        }
+        entry
+    };
+    let default_database = fireemu_core_types::ids::DatabaseId::DEFAULT;
     let mut ordered: Vec<(u64, Value)> = diagnostics
         .requests_with_meta()
         .into_iter()
         .take(REQUEST_TRACE_CAPACITY)
         .map(|(trace, order, recorded_at_ms)| {
-            (order, format_trace("firestore", trace, recorded_at_ms))
+            (
+                order,
+                format_trace("firestore", Some(default_database), trace, recorded_at_ms),
+            )
         })
         .collect();
+    let mut databases = vec![json!({
+        "database": default_database,
+        "loaded": rules.is_loaded(),
+        "source": rules.source,
+    })];
+    for (database, slot) in &state.database_rules {
+        if database == default_database {
+            continue;
+        }
+        if let Ok(named_rules) = slot.snapshot() {
+            databases.push(json!({
+                "database": database,
+                "loaded": named_rules.is_loaded(),
+                "source": named_rules.source,
+            }));
+            if let Ok(mut named_diag) = named_rules.diagnostics.lock() {
+                named_diag.enable_request_traces();
+                for (trace, order, recorded_at_ms) in named_diag
+                    .requests_with_meta()
+                    .into_iter()
+                    .take(REQUEST_TRACE_CAPACITY)
+                {
+                    ordered.push((
+                        order,
+                        format_trace("firestore", Some(database), trace, recorded_at_ms),
+                    ));
+                }
+            }
+        }
+    }
     let mut storage_loaded = false;
     let mut storage_source: Option<String> = None;
     state.storage_rules.set_request_traces(true);
@@ -1167,7 +1209,7 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
                     .into_iter()
                     .take(REQUEST_TRACE_CAPACITY)
                 {
-                    ordered.push((order, format_trace("storage", trace, recorded_at_ms)));
+                    ordered.push((order, format_trace("storage", None, trace, recorded_at_ms)));
                 }
             }
         }
@@ -1179,6 +1221,7 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
         "capacity": REQUEST_TRACE_CAPACITY,
         "loaded": rules.is_loaded(),
         "source": rules.source,
+        "databases": databases,
         "storageLoaded": storage_loaded,
         "storageSource": storage_source,
         "generation": rules.generation().to_string(),
@@ -3781,6 +3824,7 @@ mod capability_manifest_tests {
             edition: FirestoreEdition::Standard,
             capabilities: json!({"schemaVersion": 1}).into(),
             rules: Arc::new(RulesetSlot::default()),
+            database_rules: std::collections::BTreeMap::new(),
             storage_rules: Arc::new(crate::storage::StorageRulesRegistry::default()),
             reset_hooks: Vec::new(),
             functions: None,

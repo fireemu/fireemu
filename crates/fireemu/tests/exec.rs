@@ -241,7 +241,16 @@ fn the_command_gets_the_emulator_hosts_and_the_services_stop_with_it() {
     }
     assert!(!env.contains_key("FIREEMU_FUNCTIONS_HOST"));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.starts_with("fireemu exec\n"), "{stdout}");
+    let expected_heading = format!("fireemu exec (v{})\n", env!("CARGO_PKG_VERSION"));
+    assert!(stdout.starts_with(&expected_heading), "{stdout}");
+    assert!(
+        stdout.contains("emulator hub:     disabled (emulators.hub / daemon.hubPort / --hub-port set to 0)"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("cannot bind 127.0.0.1:0"),
+        "port 0 hub disable should not look like a bind failure: {stdout}"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let token = &env["FIREEMU_CONTROL_TOKEN"];
     assert!(

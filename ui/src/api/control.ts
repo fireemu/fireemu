@@ -300,6 +300,7 @@ export type RulesExpression = {
 export type RulesRequest = {
   sequence: number;
   service: string;
+  database?: string | null;
   recordedAt?: string;
   method: string;
   path: string;
@@ -309,11 +310,18 @@ export type RulesRequest = {
   expressions: RulesExpression[];
 };
 
+export type RulesDatabaseInfo = {
+  database: string;
+  loaded: boolean;
+  source: string | null;
+};
+
 export type RulesRequests = {
   capacity: number;
   loaded: boolean;
   /** Same-response snapshot metadata; absent on older daemons. Never join a later editor fetch. */
   source?: string | null;
+  databases?: RulesDatabaseInfo[];
   storageLoaded?: boolean;
   storageSource?: string | null;
   generation?: string;

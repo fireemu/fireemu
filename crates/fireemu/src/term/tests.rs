@@ -31,6 +31,14 @@ fn the_heading_is_bold() {
         paint_line("fireemu exec"),
         format!("\x1b[1mfireemu exec{RESET}")
     );
+    assert_eq!(
+        paint_line("fireemu up (v0.71.2)"),
+        format!("\x1b[1mfireemu up (v0.71.2){RESET}")
+    );
+    assert_eq!(
+        paint_line("fireemu exec (v0.71.2)"),
+        format!("\x1b[1mfireemu exec (v0.71.2){RESET}")
+    );
 }
 
 #[test]

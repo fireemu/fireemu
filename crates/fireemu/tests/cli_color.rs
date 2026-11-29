@@ -95,7 +95,8 @@ fn output_to_a_pipe_has_no_escape_sequences() {
     let out = exec(&dir, &[]);
     assert!(out.status.success(), "{out:?}");
     let stdout = text(&out.stdout);
-    assert!(stdout.starts_with("fireemu exec\n"), "{stdout}");
+    let expected_heading = format!("fireemu exec (v{})\n", env!("CARGO_PKG_VERSION"));
+    assert!(stdout.starts_with(&expected_heading), "{stdout}");
     assert!(stdout.contains("\n  running command\n"), "{stdout}");
     assert!(!stdout.contains('\x1b') && !text(&out.stderr).contains('\x1b'));
 }
@@ -106,8 +107,9 @@ fn a_force_variable_colours_the_banner_and_only_adds_escape_sequences() {
     let plain = text(&exec(&dir, &[]).stdout);
     for variable in ["CLICOLOR_FORCE", "FORCE_COLOR"] {
         let coloured = text(&exec(&dir, &[(variable, "1")]).stdout);
+        let expected_coloured = format!("\x1b[1mfireemu exec (v{})\x1b[0m\n", env!("CARGO_PKG_VERSION"));
         assert!(
-            coloured.starts_with("\x1b[1mfireemu exec\x1b[0m\n"),
+            coloured.starts_with(&expected_coloured),
             "{coloured}"
         );
         assert!(
@@ -370,7 +372,8 @@ mod mixed_streams {
         assert!(!std::fs::read_to_string(&out).unwrap().contains(ESC));
         let tty = under_pty(&format!("{} > '{}'", run_args(), out.display())).unwrap();
         let file = std::fs::read_to_string(&out).unwrap();
-        assert!(file.starts_with("fireemu exec\n"), "{file}");
+        let expected_heading = format!("fireemu exec (v{})\n", env!("CARGO_PKG_VERSION"));
+        assert!(file.starts_with(&expected_heading), "{file}");
         assert!(!file.contains(ESC), "{file}");
         assert!(!tty.contains("fireemu exec"), "{tty:?}");
     }
@@ -384,7 +387,8 @@ mod mixed_streams {
         let dir = scratch::Scratch::new("cli-color", "mixed-b");
         let err = dir.join("stderr.txt");
         let tty = under_pty(&format!("{} 2> '{}'", run_args(), err.display())).unwrap();
-        assert!(tty.contains("\x1b[1mfireemu exec\x1b[0m"), "{tty:?}");
+        let expected_tty = format!("\x1b[1mfireemu exec (v{})\x1b[0m", env!("CARGO_PKG_VERSION"));
+        assert!(tty.contains(&expected_tty), "{tty:?}");
         assert!(!std::fs::read_to_string(&err).unwrap().contains(ESC));
         let tty = under_pty(&format!("'{BIN}' exec --bogus 2> '{}'", err.display())).unwrap();
         let file = std::fs::read_to_string(&err).unwrap();

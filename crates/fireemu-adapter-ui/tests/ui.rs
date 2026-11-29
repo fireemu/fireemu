@@ -107,6 +107,7 @@ fn state_full(
         edition: FirestoreEdition::Standard,
         capabilities: json!({"schemaVersion": 1}).into(),
         rules,
+        database_rules: std::collections::BTreeMap::new(),
         storage_rules,
         reset_hooks: Vec::new(),
         functions,

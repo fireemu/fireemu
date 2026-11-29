@@ -85,6 +85,7 @@ fn set_clock(state: &AuthState, seconds: i64) {
         edition: fireemu_core_types::edition::FirestoreEdition::Standard,
         capabilities: json!({"schemaVersion": 1}).into(),
         rules: Arc::new(fireemu_core_rules::runtime::RulesetSlot::default()),
+        database_rules: std::collections::BTreeMap::new(),
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: Vec::new(),
         functions: None,

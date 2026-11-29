@@ -143,6 +143,8 @@ export const en = {
   "database.requestBody": "Request JSON body",
   "database.run": "Run anonymous request",
   "database.noInstances": "No database instance belongs to this project.",
+  "database.notRunning":
+    "Realtime Database is not running in this daemon. Start Fireemu with database included in --only, or configure emulators.database / --database-port.",
   "database.sessionMissing": "The selected session no longer exists. Select an available session.",
   "app.title": "fireemu",
   "app.subtitle": "Emulator UI",
@@ -412,6 +414,10 @@ export const en = {
   "functions.catchUpPending": "Catch-up pending",
   "functions.overlapRejected": "Schedule overlaps rejected",
   "functions.codebaseRunning": "running",
+  "functions.codebaseGeneration": "gen {generation}",
+  "functions.reloadFailed": "Reload failed — keeping generation {generation} active",
+  "functions.reloadWaitingForChange": "Paused until source files change.",
+  "functions.reloadRetrying": "Retrying with backoff.",
   "functions.codebaseStopped": "stopped",
   "functions.ignoredExports": "Exports the runner could not serve",
   "functions.trigger": "Trigger",
@@ -830,7 +836,7 @@ export const en = {
   "firestore.queryIndexMergeHint":
     "Restart with this flag and re-run queries (switches to report mode and preserves existing indexes and field overrides in {file} on exit):",
   "firestore.queryIndexMergeNamedHint":
-    "For named database {database}, restart with an explicit per-database file path and re-run queries (switches to report mode and merges on exit):",
+    "For named database {database}, restart with an explicit per-database file path and run queries only against {database} (a run with reports from multiple databases refuses to write; switches to report mode and merges on exit):",
   "firestore.queryIndexProdError": "Production-shaped SDK error",
   "firestore.queryIndexEmpty": "No recorded reports for this database.",
   "firestore.queryIndexUnavailable": "Index reports are unavailable: {message}",
@@ -1078,6 +1084,9 @@ export const en = {
   "rules.viewCoverage": "Coverage",
   "rules.filterDeniedOnly": "Denied only",
   "rules.filterPath": "Filter by path, method or UID",
+  "rules.filterDatabase": "Filter by database",
+  "rules.filterAllDatabases": "All databases",
+  "rules.scopeLabel": "Scope: {scope}",
   "rules.heatmapTitle": "Source coverage overview",
   "rules.heatmapLegend":
     "Line coverage: green = evaluated both true/false or hit, amber = single branch only, red = unreached.",

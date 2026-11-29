@@ -235,12 +235,27 @@ export const App: Component<RouteSectionProps> = (props) => {
         id="console-navigation"
         class={`${navigationOpen() ? "flex" : "hidden"} shrink-0 flex-col border-r border-line-subtle bg-sidebar p-3 md:sticky md:top-0 md:flex md:h-screen md:w-48 md:overflow-y-auto lg:w-56 `}
       >
-        <div class="mb-3 flex items-baseline gap-2 px-3">
+        <A
+          href="/"
+          end
+          class="mb-3 flex items-baseline gap-2 rounded-control px-3 py-1 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          data-testid="brand-home-link"
+          onClick={() => setNavigationOpen(false)}
+        >
           <div class="text-lg font-bold tracking-tight">
             <span class="text-accent">fire</span>emu
           </div>
-          <div class="text-xs text-muted">{t("app.subtitle")}</div>
-        </div>
+          <Show
+            when={appState.config().version}
+            fallback={<div class="text-xs text-muted">{t("app.subtitle")}</div>}
+          >
+            {(version) => (
+              <span class="mono text-xs text-muted" data-testid="brand-version">
+                v{version()}
+              </span>
+            )}
+          </Show>
+        </A>
         <button
           type="button"
           class="input mb-3 flex items-center gap-2 text-left text-muted [&>svg]:size-4 [&>svg]:shrink-0"

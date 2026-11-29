@@ -92,6 +92,7 @@ fn control(runtime: Arc<FunctionsRuntime>, clock: Arc<Mutex<VirtualClock>>) -> C
         edition: FirestoreEdition::Standard,
         capabilities: json!({"schemaVersion": 1}).into(),
         rules: Arc::new(RulesetSlot::default()),
+        database_rules: std::collections::BTreeMap::new(),
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: vec![],
         functions: Some(Arc::new(Hook(runtime))),

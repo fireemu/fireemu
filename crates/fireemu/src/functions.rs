@@ -2086,22 +2086,129 @@ async fn prepare_fixed_inspector_reload(
     Ok(restart_guard)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadFailureKind {
+    /// Syntax, module-load, or manifest errors that repeat identically until the source changes.
+    Deterministic,
+    /// Transient startup failures (timeouts, port contention, OS pressure) that should back off.
+    Transient,
+}
+
+const RELOAD_BASE_POLL_DELAY: Duration = Duration::from_millis(750);
+const RELOAD_MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(30);
+
+pub(crate) fn classify_reload_failure(reason: &str) -> ReloadFailureKind {
+    let lower = reason.to_ascii_lowercase();
+    let transient = lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("address already in use")
+        || lower.contains("eaddrinuse")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("eagain")
+        || lower.contains("too many open files")
+        || lower.contains("cannot bind");
+    if transient {
+        ReloadFailureKind::Transient
+    } else {
+        ReloadFailureKind::Deterministic
+    }
+}
+
+pub(crate) fn next_transient_reload_delay(current: Duration) -> Duration {
+    current
+        .saturating_mul(2)
+        .clamp(RELOAD_BASE_POLL_DELAY, RELOAD_MAX_TRANSIENT_BACKOFF)
+}
+
+/// Replaces temporary reload-snapshot directory paths in runner diagnostics with the original
+/// codebase source directory so errors point to the files the developer edits.
+pub(crate) fn rewrite_reload_error_paths(
+    reason: &str,
+    snapshot_root: &Path,
+    original_root: &Path,
+) -> String {
+    let original = original_root.to_string_lossy();
+    let mut rewritten = reason.to_owned();
+    let raw_snapshot = snapshot_root.to_string_lossy();
+    if !raw_snapshot.is_empty() {
+        rewritten = rewritten.replace(raw_snapshot.as_ref(), original.as_ref());
+    }
+    if let Ok(canonical) = std::fs::canonicalize(snapshot_root) {
+        let canonical_str = canonical.to_string_lossy();
+        if !canonical_str.is_empty() && canonical_str != raw_snapshot {
+            rewritten = rewritten.replace(canonical_str.as_ref(), original.as_ref());
+        }
+    }
+    rewritten
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_reload_failure(
+    runtime: &FunctionsRuntime,
+    codebase: &str,
+    reason: &str,
+    snapshot_root: &Path,
+    original_root: &Path,
+    stable_stamp: FunctionsSourceStamp,
+    observed_stamp: &mut Option<FunctionsSourceStamp>,
+    retry_delay: &mut Duration,
+    last_start_error: &mut bool,
+    fixed_inspector: bool,
+) {
+    let cleaned = rewrite_reload_error_paths(reason, snapshot_root, original_root);
+    let kind = classify_reload_failure(&cleaned);
+    let awaiting_source_change = kind == ReloadFailureKind::Deterministic;
+    if awaiting_source_change {
+        *observed_stamp = Some(stable_stamp);
+        *retry_delay = RELOAD_BASE_POLL_DELAY;
+        *last_start_error = false;
+        errln!(
+            "warning: functions[{codebase}]: reload failed; keeping the last-known-good generation (waiting for source changes): {cleaned}"
+        );
+    } else {
+        *retry_delay = next_transient_reload_delay(*retry_delay);
+        if fixed_inspector {
+            warn_reload_once(
+                last_start_error,
+                codebase,
+                "start after stopping the previous runner",
+                &cleaned,
+            );
+        } else {
+            warn_reload_once(
+                last_start_error,
+                codebase,
+                "start (keeping the last-known-good generation)",
+                &cleaned,
+            );
+        }
+    }
+    runtime.record_codebase_reload_failure(codebase, cleaned, awaiting_source_change);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn report_reload_install(
+    runtime: &FunctionsRuntime,
     result: Result<u64, String>,
     fixed_inspector: bool,
     codebase: &str,
     stable_stamp: FunctionsSourceStamp,
     observed_stamp: &mut Option<FunctionsSourceStamp>,
+    retry_delay: &mut Duration,
     last_start_error: &mut bool,
 ) {
     match result {
         Ok(generation) => {
             *observed_stamp = Some(stable_stamp);
+            *retry_delay = RELOAD_BASE_POLL_DELAY;
             *last_start_error = false;
+            runtime.record_codebase_reload_success(codebase, generation);
             errln!("note: functions[{codebase}]: reloaded generation {generation}");
         }
         Err(reason) if fixed_inspector => {
             *observed_stamp = Some(stable_stamp);
+            *retry_delay = RELOAD_BASE_POLL_DELAY;
+            runtime.record_codebase_reload_failure(codebase, reason.clone(), true);
             warn_reload_once(
                 last_start_error,
                 codebase,
@@ -2109,7 +2216,13 @@ fn report_reload_install(
                 &reason,
             );
         }
-        Err(reason) => errln!("warning: functions[{codebase}]: reload rejected: {reason}"),
+        Err(reason) => {
+            *observed_stamp = Some(stable_stamp);
+            *retry_delay = RELOAD_BASE_POLL_DELAY;
+            *last_start_error = false;
+            runtime.record_codebase_reload_failure(codebase, reason.clone(), true);
+            errln!("warning: functions[{codebase}]: reload rejected: {reason}");
+        }
     }
 }
 
@@ -2234,9 +2347,17 @@ async fn supervise_codebase_reloads(
             {
                 Ok(candidate) => candidate.runner.shutdown().await,
                 Err(reason) => {
-                    errln!(
-                        "warning: functions[{}]: reload failed; keeping the last-known-good generation: {reason}",
-                        codebase.codebase
+                    record_reload_failure(
+                        &runtime,
+                        &codebase.codebase,
+                        &reason,
+                        &snapshot,
+                        &root,
+                        stable_stamp,
+                        &mut observed_stamp,
+                        &mut retry_delay,
+                        &mut last_start_error,
+                        false,
                     );
                     discard_reload_snapshot(snapshot, &codebase.codebase).await;
                     continue;
@@ -2272,28 +2393,29 @@ async fn supervise_codebase_reloads(
                     spec.cleanup_dir = Some(snapshot_path.clone());
                 }
                 report_reload_install(
+                    &runtime,
                     runtime.reload_codebase_units(specs),
                     fixed_inspector,
                     &codebase.codebase,
                     stable_stamp,
                     &mut observed_stamp,
+                    &mut retry_delay,
                     &mut last_start_error,
                 );
             }
             Err(reason) => {
-                if fixed_inspector {
-                    warn_reload_once(
-                        &mut last_start_error,
-                        &codebase.codebase,
-                        "start after stopping the previous runner",
-                        &reason,
-                    );
-                } else {
-                    errln!(
-                        "warning: functions[{}]: reload failed; keeping the last-known-good generation: {reason}",
-                        codebase.codebase
-                    );
-                }
+                record_reload_failure(
+                    &runtime,
+                    &codebase.codebase,
+                    &reason,
+                    &snapshot,
+                    &root,
+                    stable_stamp,
+                    &mut observed_stamp,
+                    &mut retry_delay,
+                    &mut last_start_error,
+                    fixed_inspector,
+                );
                 discard_reload_snapshot(snapshot, &codebase.codebase).await;
             }
         }

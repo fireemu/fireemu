@@ -102,7 +102,20 @@ export type FunctionsCausality = {
   truncated: boolean;
   events: CausalEvent[];
 };
-export type FunctionCodebase = { codebase: string; functions: string[]; runnerAlive: boolean };
+export type CodebaseLastReload = {
+  status: "ok" | "failed";
+  activeGeneration: number;
+  error: string | null;
+  awaitingSourceChange: boolean;
+  at: string | null;
+};
+export type FunctionCodebase = {
+  codebase: string;
+  functions: string[];
+  runnerAlive: boolean;
+  generation?: number;
+  lastReload?: CodebaseLastReload;
+};
 export type FunctionLog = {
   project: string;
   codebase: string;

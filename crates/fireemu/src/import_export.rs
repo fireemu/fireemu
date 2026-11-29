@@ -447,6 +447,33 @@ fn directory_is_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+/// Validates that `dir` is either an allowed empty/first-run `--import` target or contains a
+/// readable, supported `firebase-export-metadata.json` manifest, without loading product data.
+pub fn validate_import_manifest(dir: &Path, export_on_exit: Option<&Path>) -> Result<(), String> {
+    if nothing_to_import(dir, export_on_exit).is_some() {
+        return Ok(());
+    }
+    ensure_directory_inside(dir, dir)
+        .map_err(|e| ArtifactError::new("import", dir, e).to_string())?;
+    let manifest_path = dir.join(METADATA_FILE_NAME);
+    let text = read_text_inside_limited(dir, &manifest_path, IMPORT_MANIFEST_BYTES_LIMIT)
+        .map_err(|e| ArtifactError::new("import", &manifest_path, e).to_string())?;
+    let manifest = ExportMetadata::parse(&text)
+        .map_err(|e| ArtifactError::new("import", &manifest_path, e.to_string()).to_string())?;
+    if let Some(product) = manifest.deferred().first().copied() {
+        return Err(ArtifactError::new(
+            "import",
+            &manifest_path,
+            format!(
+                "the export carries a {} section, which fireemu cannot import (SQL Connect is deferred), so importing the rest would start a suite holding less state than the artifact records",
+                product.cli_name()
+            ),
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 /// Reads and stages every section of the selected products. Nothing is installed.
 ///
 /// A section of a product `--only` did not select is skipped with a notice rather than an

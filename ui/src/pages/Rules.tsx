@@ -334,6 +334,7 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
   const [position, setPosition] = createSignal<Position | null>(null);
   const [deniedOnly, setDeniedOnly] = createSignal(false);
   const [filterQuery, setFilterQuery] = createSignal("");
+  const [databaseFilter, setDatabaseFilter] = createSignal("");
   const interval = createPreviousInterval(list.data);
   createEffect(() => {
     const revision = props.revision;
@@ -346,15 +347,45 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
       });
   });
   const requests = () => list.data()?.requests ?? [];
+  const availableDatabases = createMemo(() => {
+    const names = new Set<string>();
+    for (const db of list.data()?.databases ?? []) {
+      if (db.loaded) names.add(db.database);
+    }
+    for (const r of requests()) {
+      if (r.service === "firestore" && r.database) names.add(r.database);
+    }
+    return [...names];
+  });
+  const diagnosticScope = createMemo(() => {
+    const parts: string[] = [];
+    const dbs = availableDatabases();
+    if (dbs.length > 0) {
+      parts.push(`Firestore (${dbs.join(", ")})`);
+    } else if (list.data()?.loaded) {
+      parts.push("Firestore ((default))");
+    }
+    if (list.data()?.storageLoaded) {
+      parts.push("Storage");
+    }
+    return parts.join(" · ");
+  });
+  const anyLoaded = () =>
+    Boolean(list.data()?.loaded) ||
+    Boolean(list.data()?.storageLoaded) ||
+    (list.data()?.databases?.some((db) => db.loaded) ?? false);
   const filteredRequests = createMemo(() => {
     const q = filterQuery().trim().toLowerCase();
+    const db = databaseFilter();
     return requests().filter((r) => {
       if (deniedOnly() && r.allowed) return false;
+      if (db && (r.service !== "firestore" || (r.database ?? "(default)") !== db)) return false;
       if (!q) return true;
       return (
         r.path.toLowerCase().includes(q) ||
         r.method.toLowerCase().includes(q) ||
         r.service.toLowerCase().includes(q) ||
+        (r.database?.toLowerCase().includes(q) ?? false) ||
         (r.uid?.toLowerCase().includes(q) ?? false)
       );
     });
@@ -363,6 +394,7 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
     JSON.stringify([
       props.scope,
       r.service,
+      r.database ?? "",
       list.data()?.generation ?? null,
       r.sequence,
       r.recordedAt ?? "",
@@ -376,6 +408,10 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
       return typeof list.data()?.storageSource === "string" ? list.data()!.storageSource! : null;
     }
     if (req.service === "firestore") {
+      if (req.database) {
+        const entry = list.data()?.databases?.find((d) => d.database === req.database);
+        if (entry && typeof entry.source === "string") return entry.source;
+      }
       return typeof list.data()?.source === "string" ? list.data()!.source! : null;
     }
     return null;
@@ -411,10 +447,14 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
         <Show when={list.loading()}>
           <p role="status">{t("rules.refreshing")}</p>
         </Show>
-        <Show
-          when={list.data()?.loaded || list.data()?.storageLoaded}
-          fallback={<p>{t("rules.notLoaded")}</p>}
-        >
+        <Show when={anyLoaded()} fallback={<p>{t("rules.notLoaded")}</p>}>
+          <Show when={diagnosticScope()}>
+            {(scope) => (
+              <p class="mb-2 text-xs text-muted" data-testid="rules-requests-scope">
+                {t("rules.scopeLabel", { scope: scope() })}
+              </p>
+            )}
+          </Show>
           <Show when={requests().length > 0} fallback={<p>{t("rules.requestsNone")}</p>}>
             <div class="mb-3 flex flex-wrap items-center gap-3">
               <label class="flex items-center gap-1.5 text-sm">
@@ -426,6 +466,20 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
                 />
                 {t("rules.filterDeniedOnly")}
               </label>
+              <Show when={availableDatabases().length > 1}>
+                <select
+                  class="input w-auto"
+                  data-testid="rules-filter-database"
+                  aria-label={t("rules.filterDatabase")}
+                  value={databaseFilter()}
+                  onChange={(e) => setDatabaseFilter(e.currentTarget.value)}
+                >
+                  <option value="">{t("rules.filterAllDatabases")}</option>
+                  <For each={availableDatabases()}>
+                    {(db) => <option value={db}>{db}</option>}
+                  </For>
+                </select>
+              </Show>
               <input
                 class="input w-64 max-w-full"
                 data-testid="rules-filter-query"
@@ -450,13 +504,17 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
                 <For each={filteredRequests()}>
                   {(r) => {
                     const resourceHref = () => ruleResourceHref(r.service, r.method, r.path);
+                    const serviceLabel = () =>
+                      r.service === "firestore" && r.database && r.database !== "(default)"
+                        ? `${r.service} · ${r.database}`
+                        : r.service;
                     return (
                       <tr>
                         <td class="mono whitespace-nowrap" title={r.recordedAt ?? ""}>
                           {formatRuleTime(r.recordedAt)}
                         </td>
                         <td class="mono">
-                          {r.method} ({r.service})
+                          {r.method} ({serviceLabel()})
                         </td>
                         <td class="mono" title={r.path}>
                           <Show when={resourceHref()} fallback={formatRulePath(r.method, r.path)}>

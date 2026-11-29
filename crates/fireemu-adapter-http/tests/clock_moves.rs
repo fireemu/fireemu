@@ -25,6 +25,7 @@ fn state_at(clock: VirtualClock, zones: Option<CalendarZones>) -> ControlState {
         edition: FirestoreEdition::Standard,
         capabilities: json!({"schemaVersion": 1}).into(),
         rules: Arc::new(RulesetSlot::default()),
+        database_rules: std::collections::BTreeMap::new(),
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: Vec::new(),
         functions: None,
