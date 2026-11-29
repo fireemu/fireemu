@@ -101,12 +101,8 @@ def default_note(functions_version) -> str | None:
     return '[functions] note: firebase-functions (Python) 0.6.0 accepts only a "run.app" audience in an Auth blocking token, while firebase-tools 15.28.2 registers the function\'s cloudfunctions.net address, so in production every Auth blocking function written with it fails with 503 "Error code: 47"; fireemu skips that check by default and runs it, so this function passes here (functions.authBlockingToken: "production", set by productionExact, reproduces the production failure)'
 
 
-_ANNOUNCED_DEFAULT_NOTE = False
-
-
 def announce_default_note(stderr):
-    global _ANNOUNCED_DEFAULT_NOTE
-    if _ANNOUNCED_DEFAULT_NOTE or os.environ.get("FIREEMU_SUPPRESS_BLOCKING_NOTE") == "1":
+    if os.environ.get("FIREEMU_SUPPRESS_BLOCKING_NOTE") == "1":
         return
     try:
         version = importlib.metadata.version("firebase-functions")
@@ -114,5 +110,4 @@ def announce_default_note(stderr):
         version = None
     note = default_note(version)
     if note is not None:
-        _ANNOUNCED_DEFAULT_NOTE = True
         stderr.write(note + "\n")
