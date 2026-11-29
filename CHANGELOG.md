@@ -8,6 +8,21 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.71.2] - 2026-11-29
+
+### Changed
+
+- CLI startup banners include the Fireemu version in the heading (`fireemu up (v0.71.2)` / `fireemu exec (v0.71.2)`), and the Emulator UI displays the version beside the top-left `fireemu` brand while turning the brand header into a link to `/` (Overview).
+- Emulator UI named-database missing-index guidance notes that only queries against that database should be run when collecting into a per-database file with `--write-missing-indexes`.
+
+### Fixed
+
+- `fireemu up --plan` and `fireemu exec --plan` validate configured rules files, Firestore index files, and `--import` directory export metadata (`firebase-export-metadata.json`), printing errors next to resolved paths and exiting non-zero before startup.
+- Disabling the Emulator Hub with port `0` (`--hub-port 0`, `emulators.hub.port`, or `daemon.hubPort`) reports `disabled (emulators.hub / daemon.hubPort / --hub-port set to 0)` in the startup banner instead of a port binding failure.
+- Control API `GET /v1/sessions/default/rules/requests` records the target Firestore database on each trace and includes declared and runtime-registered named Firestore databases alongside `(default)` and Storage; Emulator UI Rules Requests shows diagnostic scope, database labels, a database filter, and database-scoped document links and rule source/generation.
+- Emulator UI Realtime Database page renders a disabled-service empty state with enablement options (without a misleading `Retry` button) when Realtime Database is disabled, while keeping `Retry` for unexpected server errors.
+- Functions source hot-reload stops repeatedly restarting candidates on unchanged deterministic syntax/module errors while keeping the previous generation active, applies exponential backoff to transient runner startup failures (including hello timeouts), and surfaces codebase generation and last reload failure diagnostics (with original source paths) in the authenticated Emulator UI.
+
 ## [0.71.1] - 2026-11-29
 
 ### Changed
@@ -1665,7 +1680,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.71.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.71.2...HEAD
+[0.71.2]: https://github.com/fireemu/fireemu/compare/v0.71.1...v0.71.2
 [0.71.1]: https://github.com/fireemu/fireemu/compare/v0.71.0...v0.71.1
 [0.71.0]: https://github.com/fireemu/fireemu/compare/v0.70.0...v0.71.0
 [0.70.0]: https://github.com/fireemu/fireemu/compare/v0.69.0...v0.70.0
