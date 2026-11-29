@@ -820,11 +820,11 @@ export const en = {
   "firestore.queryIndexModeReport": "Strict (report)",
   "firestore.queryIndexModeAssume": "Emulator (assume)",
   "firestore.queryIndexHintRefuse":
-    "Strict refuse mode rejects queries missing a composite index and records their definitions here. Copy the JSON or merge locally with --write-missing-indexes.",
+    "Strict refuse mode rejects queries missing a composite index and records their definitions here. Copy the JSON or merge locally with --write-missing-indexes. An empty report does not prove production index completeness.",
   "firestore.queryIndexHintReport":
     "Strict report mode serves queries missing a composite index with a warning and records their definitions here. An empty report does not prove production index completeness.",
   "firestore.queryIndexHintAssume":
-    "Emulator mode assumes all composite indexes and does not record missing-index reports. Switch to the strict profile to check composite indexes.",
+    "Emulator mode assumes all composite indexes and does not record missing-index reports. Switch to the strict profile to check composite indexes. An empty report does not prove production index completeness.",
   "firestore.queryIndexLocalFix": "Local index definition",
   "firestore.queryIndexMergeCommand": "Merge locally on exit",
   "firestore.queryIndexMergeHint":
