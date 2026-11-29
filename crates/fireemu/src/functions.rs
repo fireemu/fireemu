@@ -2098,15 +2098,23 @@ const RELOAD_BASE_POLL_DELAY: Duration = Duration::from_millis(750);
 const RELOAD_MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(30);
 
 pub(crate) fn classify_reload_failure(reason: &str) -> ReloadFailureKind {
-    let lower = reason.to_ascii_lowercase();
-    let transient = lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("address already in use")
-        || lower.contains("eaddrinuse")
-        || lower.contains("temporarily unavailable")
-        || lower.contains("eagain")
-        || lower.contains("too many open files")
-        || lower.contains("cannot bind");
+    // Inspect only the runner/transport diagnostic header before the first `;` or newline so a
+    // filename like `timeout.js` inside captured stderr cannot turn a syntax error into Transient.
+    let header = reason
+        .split([';', '\n'])
+        .next()
+        .unwrap_or(reason)
+        .to_ascii_lowercase();
+    let transient = header.contains("sent no hello within")
+        || header.contains("timed out")
+        || header.contains("timeout")
+        || header.contains("address already in use")
+        || header.contains("eaddrinuse")
+        || header.contains("temporarily unavailable")
+        || header.contains("eagain")
+        || header.contains("too many open files")
+        || header.contains("cannot bind")
+        || header.contains("spawn functions runner");
     if transient {
         ReloadFailureKind::Transient
     } else {
@@ -2202,7 +2210,7 @@ fn report_reload_install(
             *observed_stamp = Some(stable_stamp);
             *retry_delay = RELOAD_BASE_POLL_DELAY;
             *last_start_error = false;
-            runtime.record_codebase_reload_success(codebase, generation);
+            runtime.record_codebase_reload_success(codebase);
             errln!("note: functions[{codebase}]: reloaded generation {generation}");
         }
         Err(reason) if fixed_inspector => {
@@ -2277,18 +2285,20 @@ async fn supervise_codebase_reloads(
 ) {
     let root = PathBuf::from(&codebase.source);
     let mut observed_stamp = initial_stamp.as_ref().ok().copied();
+    let mut last_failed_stamp: Option<FunctionsSourceStamp> = None;
     let mut last_scan_error = false;
     let mut last_snapshot_error = false;
     let mut last_start_error = false;
-    let mut retry_delay = source_scan_retry_delay(
-        Duration::from_millis(750),
+    let mut scan_delay = source_scan_retry_delay(
+        RELOAD_BASE_POLL_DELAY,
         initial_stamp.as_ref().err().map(String::as_str),
     );
+    let mut start_retry_delay = RELOAD_BASE_POLL_DELAY;
     if let Err(reason) = initial_stamp {
         warn_reload_once(&mut last_scan_error, &codebase.codebase, "scan", &reason);
     }
     loop {
-        tokio::time::sleep(retry_delay).await;
+        tokio::time::sleep(scan_delay.max(start_retry_delay)).await;
         let Some(runtime) = weak_runtime.upgrade() else {
             return;
         };
@@ -2298,19 +2308,23 @@ async fn supervise_codebase_reloads(
             &resources.scan_budget,
             &mut observed_stamp,
             &mut last_scan_error,
-            &mut retry_delay,
+            &mut scan_delay,
         )
         .await
         else {
             continue;
         };
+        if last_failed_stamp != Some(stable_stamp) {
+            start_retry_delay = RELOAD_BASE_POLL_DELAY;
+            last_failed_stamp = Some(stable_stamp);
+        }
         let stable = stable_stamp.content_signature;
         let Some(snapshot) = snapshot_consistent_reload_source(
             &root,
             &codebase,
             &resources.scan_budget,
             stable,
-            &mut retry_delay,
+            &mut scan_delay,
             &mut last_snapshot_error,
         )
         .await
@@ -2355,7 +2369,7 @@ async fn supervise_codebase_reloads(
                         &root,
                         stable_stamp,
                         &mut observed_stamp,
-                        &mut retry_delay,
+                        &mut start_retry_delay,
                         &mut last_start_error,
                         false,
                     );
@@ -2399,9 +2413,10 @@ async fn supervise_codebase_reloads(
                     &codebase.codebase,
                     stable_stamp,
                     &mut observed_stamp,
-                    &mut retry_delay,
+                    &mut start_retry_delay,
                     &mut last_start_error,
                 );
+                last_failed_stamp = None;
             }
             Err(reason) => {
                 record_reload_failure(
@@ -2412,7 +2427,7 @@ async fn supervise_codebase_reloads(
                     &root,
                     stable_stamp,
                     &mut observed_stamp,
-                    &mut retry_delay,
+                    &mut start_retry_delay,
                     &mut last_start_error,
                     fixed_inspector,
                 );
@@ -20116,7 +20131,7 @@ throw new Error('intentional sibling startup failure');
         };
         assert_eq!(
             classify_reload_failure(
-                "/tmp/snap/index.cjs:12\nconst x = ;\nSyntaxError: Unexpected token ';'"
+                "functions runner exited before its hello; exit status: 1; captured stderr: \"/tmp/snap/timeout.js:12\\nconst x = ;\\nSyntaxError: Unexpected token ';'\""
             ),
             ReloadFailureKind::Deterministic
         );
@@ -20124,18 +20139,24 @@ throw new Error('intentional sibling startup failure');
             classify_reload_failure("Error: Cannot find module './missing'"),
             ReloadFailureKind::Deterministic
         );
-        assert_eq!(
-            classify_reload_failure("runner start timed out after 10s"),
-            ReloadFailureKind::Transient
-        );
-        assert_eq!(
-            classify_reload_failure("cannot bind 127.0.0.1:9229: Address already in use"),
-            ReloadFailureKind::Transient
-        );
-        assert_eq!(
-            classify_reload_failure("os error 11: resource temporarily unavailable (EAGAIN)"),
-            ReloadFailureKind::Transient
-        );
+        for transient_msg in [
+            "functions runner sent no hello within 60s; exit status: still running",
+            "runner start timed out after 10s",
+            "startup timeout reached",
+            "Address already in use",
+            "listen EADDRINUSE",
+            "resource temporarily unavailable",
+            "os error 11: EAGAIN",
+            "too many open files",
+            "cannot bind 127.0.0.1:9229",
+            "spawn functions runner: os error 11",
+        ] {
+            assert_eq!(
+                classify_reload_failure(transient_msg),
+                ReloadFailureKind::Transient,
+                "expected Transient for {transient_msg:?}"
+            );
+        }
 
         let d1 = next_transient_reload_delay(Duration::from_millis(750));
         assert_eq!(d1, Duration::from_millis(1500));
@@ -20145,12 +20166,15 @@ throw new Error('intentional sibling startup failure');
         assert_eq!(d_cap, Duration::from_secs(30));
 
         let rewritten = rewrite_reload_error_paths(
-            "/tmp/fireemu-reload-123/index.cjs:42\nSyntaxError: Unexpected token ';'",
+            "/tmp/fireemu-reload-123/index.cjs:42\n  at Object.<anonymous> (/tmp/fireemu-reload-123/index.cjs:42:7)\nSyntaxError: Unexpected token ';'",
             std::path::Path::new("/tmp/fireemu-reload-123"),
             std::path::Path::new("/work/app/functions"),
         );
-        assert!(
-            rewritten.contains("/work/app/functions/index.cjs:42"),
+        assert_eq!(
+            rewritten
+                .matches("/work/app/functions/index.cjs:42")
+                .count(),
+            2,
             "{rewritten}"
         );
         assert!(

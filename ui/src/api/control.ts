@@ -314,6 +314,7 @@ export type RulesDatabaseInfo = {
   database: string;
   loaded: boolean;
   source: string | null;
+  generation?: string;
 };
 
 export type RulesRequests = {

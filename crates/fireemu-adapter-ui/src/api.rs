@@ -678,7 +678,7 @@ fn functions(state: &UiState) -> UiResponse {
             "functionsAddr": state.info.functions_addr,
             "functions": functions,
             "codebases": codebases_json(state),
-            "status": runtime.status(),
+            "status": runtime.status_with_reload_errors(),
             "history": runtime.history().iter().map(record_json).collect::<Vec<_>>(),
             "deadLetters": runtime.dead_letters().iter().map(record_json).collect::<Vec<_>>(),
             "logs": logs.lines,

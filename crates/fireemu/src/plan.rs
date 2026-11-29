@@ -568,7 +568,14 @@ struct PathRow {
 }
 
 fn validate_readable_file(label: &str, path: &str) -> Option<String> {
-    std::fs::read_to_string(path)
+    let metadata = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => return Some(format!("{label} {path}: {error}")),
+    };
+    if !metadata.is_file() {
+        return Some(format!("{label} {path}: not a regular file"));
+    }
+    std::fs::File::open(path)
         .err()
         .map(|error| format!("{label} {path}: {error}"))
 }
@@ -660,11 +667,13 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
             rows.push(row);
         }
     };
+    // `prepare_auth_rules` loads configured Firestore and Storage rules unconditionally at startup,
+    // regardless of `--only`, so `--plan` validates them under the exact same condition.
     single(
         "rules.source",
         &cfg.rules_file,
         "/rules/source",
-        starts.firestore.then_some("rules source"),
+        Some("rules source"),
     );
     single(
         "firestore.indexFile",
@@ -682,7 +691,7 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
         "storage.rules",
         &cfg.storage_rules_file,
         "/storage/rules",
-        starts.storage.then_some("storage rules source"),
+        Some("storage rules source"),
     );
     if cfg.functions_loaded.is_empty() {
         single(
@@ -703,7 +712,7 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
             }
             if let Some(file) = file {
                 let mut row = path_row(&format!("firestore[{database}].{kind}"), file, None, facts);
-                if starts.firestore {
+                if kind == "rules" || starts.firestore {
                     row.error = validate_readable_file(label, file);
                 }
                 rows.push(row);
@@ -713,9 +722,7 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
     for (target, file) in &cfg.storage_rules_by_target {
         let setting = format!("storage[{target}].rules");
         let mut row = path_row(&setting, file, None, facts);
-        if starts.storage {
-            row.error = validate_readable_file("storage rules source", file);
-        }
+        row.error = validate_readable_file("storage rules source", file);
         rows.push(row);
     }
     for entry in &cfg.database_rules {

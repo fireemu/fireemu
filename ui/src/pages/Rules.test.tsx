@@ -726,8 +726,8 @@ describe("rules request chronology, resource links, and expression focus", () =>
         loaded: true,
         source: defaultSource,
         databases: [
-          { database: "(default)", loaded: true, source: defaultSource },
-          { database: "review-notes", loaded: true, source: namedSource },
+          { database: "(default)", loaded: true, source: defaultSource, generation: "3" },
+          { database: "review-notes", loaded: true, source: namedSource, generation: "7" },
         ],
         storageLoaded: false,
         storageSource: null,
@@ -780,6 +780,10 @@ describe("rules request chronology, resource links, and expression focus", () =>
     fireEvent.change(dbFilter, { target: { value: "review-notes" } });
     expect(table.textContent).toContain("named-denial-2");
     expect(table.textContent).not.toContain("default-denial-2");
+    const namedLink = h.getByTestId("rules-request-resource-firestore-1") as HTMLAnchorElement;
+    expect(namedLink.getAttribute("href")).toBe(
+      "/ui/firestore/reviews/named-denial-2?db=review-notes",
+    );
 
     fireEvent.click(h.getByTestId("rules-request-trace-1"));
     const exprBtn = await h.findByTestId("rules-request-expression-0");

@@ -5419,6 +5419,8 @@ fn rules_requests_includes_named_firestore_databases_with_database_scope() {
     s.rules.replace_loaded(default_rules).unwrap();
     let named_slot = Arc::new(fireemu_core_rules::runtime::RulesetSlot::new(named_rules));
     s.database_rules
+        .insert("(default)".to_owned(), s.rules.clone());
+    s.database_rules
         .insert("review-notes".to_owned(), named_slot.clone());
 
     let initial = handle(&s, "GET", "/v1/sessions/default/rules/requests", &json!({}));

@@ -1803,8 +1803,9 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
     assert!(text.contains("does-not-exist.rules"), "{text}");
     assert!(text.contains("error: rules source"), "{text}");
 
-    // Unselected service (only storage) with missing firestore rules file must still succeed.
-    let unselected = run(
+    // Because daemon startup loads configured Firestore rules unconditionally, --only storage
+    // with a missing Firestore rules file must fail --plan just like startup does.
+    let missing_rules_with_storage = run(
         &dir,
         &[
             "up",
@@ -1817,9 +1818,32 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
         &[],
     );
     assert!(
-        unselected.status.success(),
-        "unselected firestore missing rules should not fail --only storage: {}",
-        stderr(&unselected)
+        !missing_rules_with_storage.status.success(),
+        "missing firestore rules fails startup even with --only storage, so --plan must fail too"
+    );
+
+    // Unselected service (only storage) with missing firestore indexes file must still succeed.
+    write(
+        &dir,
+        "missing-index.firebase.json",
+        r#"{"firestore":{"indexes":"does-not-exist.indexes.json"}}"#,
+    );
+    let unselected_index = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--firebase-json",
+            "missing-index.firebase.json",
+            "--only",
+            "storage",
+        ],
+        &[],
+    );
+    assert!(
+        unselected_index.status.success(),
+        "unselected firestore missing indexes should not fail --only storage: {}",
+        stderr(&unselected_index)
     );
 
     // Named Firestore database with missing rules file must fail --plan when firestore is selected.

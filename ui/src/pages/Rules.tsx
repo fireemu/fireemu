@@ -285,16 +285,24 @@ const formatRuleTime = (recordedAt?: string): string => {
   return match ? `${match[1]}Z` : recordedAt;
 };
 
-const ruleResourceHref = (service: string, method: string, path: string): string | null => {
+const ruleResourceHref = (
+  service: string,
+  method: string,
+  path: string,
+  database?: string | null,
+): string | null => {
   const trimmed = path.replace(/^\/+/, "");
   if (!trimmed) return null;
   if (service === "firestore") {
     // Collection-group queries match across subcollections rather than one concrete resource.
     if (trimmed.includes("fireemu-any-prefix")) return null;
-    const segments = trimmed.split("/").filter((seg) => seg && seg !== "fireemu-placeholder");
+    const dbMatch = trimmed.match(/^databases\/([^/]+)\/documents\/(.*)$/);
+    const effectiveDb = database || dbMatch?.[1] || "(default)";
+    const docPart = dbMatch ? dbMatch[2]! : trimmed;
+    const segments = docPart.split("/").filter((seg) => seg && seg !== "fireemu-placeholder");
     if (segments.length === 0) return null;
-    const clean = method === "list" ? segments.join("/") : trimmed;
-    return appHref(firestoreHref(clean, "(default)"));
+    const clean = method === "list" ? segments.join("/") : docPart;
+    return appHref(firestoreHref(clean, effectiveDb));
   }
   if (service === "storage") {
     const match = trimmed.match(/^b\/([^/]+)\/o(?:\/(.*))?$/);
@@ -390,12 +398,19 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
       );
     });
   });
+  const generationFor = (r: RulesRequest): string | null => {
+    if (r.service === "firestore" && r.database) {
+      const entry = list.data()?.databases?.find((d) => d.database === r.database);
+      if (entry?.generation) return entry.generation;
+    }
+    return list.data()?.generation ?? null;
+  };
   const identity = (r: RulesRequest) =>
     JSON.stringify([
       props.scope,
       r.service,
       r.database ?? "",
-      list.data()?.generation ?? null,
+      generationFor(r),
       r.sequence,
       r.recordedAt ?? "",
       r.path,
@@ -416,10 +431,11 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
     }
     return null;
   };
-  const sourceAvailable = () =>
-    traceSource() !== null &&
-    typeof list.data()?.generation === "string" &&
-    /^\d+$/.test(list.data()!.generation!);
+  const sourceAvailable = () => {
+    const req = current();
+    const gen = req ? generationFor(req) : (list.data()?.generation ?? null);
+    return traceSource() !== null && typeof gen === "string" && /^\d+$/.test(gen);
+  };
   createEffect(() => {
     if (!current()) {
       setSelected(null);
@@ -501,7 +517,8 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
               <tbody>
                 <For each={filteredRequests()}>
                   {(r) => {
-                    const resourceHref = () => ruleResourceHref(r.service, r.method, r.path);
+                    const resourceHref = () =>
+                      ruleResourceHref(r.service, r.method, r.path, r.database);
                     const serviceLabel = () =>
                       r.service === "firestore" && r.database && r.database !== "(default)"
                         ? `${r.service} · ${r.database}`
@@ -613,7 +630,7 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
                     testId="rules-request"
                     identity={t("rules.traceIdentity", {
                       service: r().service,
-                      generation: list.data()?.generation ?? "?",
+                      generation: generationFor(r()) ?? "?",
                       sequence: r().sequence,
                     })}
                   />

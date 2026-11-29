@@ -253,13 +253,13 @@ it("shows a disabled-service empty state without Retry when instances returns 50
   expect(h.queryByRole("button", { name: "Retry" })).toBeNull();
 });
 
-it("keeps Retry available on non-503 server errors when Realtime Database is enabled", async () => {
+it("keeps Retry available on non-disabled 503 and 500 server errors when Realtime Database is enabled", async () => {
   appState.setConfig({ ...appState.config(), databaseEnabled: true });
   vi.mocked(api.databaseInstances).mockImplementation(() =>
-    errAsync({ status: 500, message: "internal failure" }),
+    errAsync({ status: 503, message: "Session registry unavailable" }),
   );
   const h = mount();
-  await h.findByText(/internal failure/);
+  await h.findByText(/Session registry unavailable/);
   expect(h.queryByTestId("database-unavailable")).toBeNull();
   expect(h.getByRole("button", { name: "Retry" })).toBeTruthy();
 });

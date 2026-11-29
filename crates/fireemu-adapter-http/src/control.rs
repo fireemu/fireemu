@@ -1150,14 +1150,25 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
         entry
     };
     let default_database = fireemu_core_types::ids::DatabaseId::DEFAULT;
+    let trace_database = |fallback: &str, path: &str| -> String {
+        if let Some(rest) = path.strip_prefix("databases/") {
+            if let Some((db, _)) = rest.split_once('/') {
+                if !db.is_empty() {
+                    return db.to_owned();
+                }
+            }
+        }
+        fallback.to_owned()
+    };
     let mut ordered: Vec<(u64, Value)> = diagnostics
         .requests_with_meta()
         .into_iter()
         .take(REQUEST_TRACE_CAPACITY)
         .map(|(trace, order, recorded_at_ms)| {
+            let db = trace_database(default_database, &trace.path);
             (
                 order,
-                format_trace("firestore", Some(default_database), trace, recorded_at_ms),
+                format_trace("firestore", Some(&db), trace, recorded_at_ms),
             )
         })
         .collect();
@@ -1165,6 +1176,7 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
         "database": default_database,
         "loaded": rules.is_loaded(),
         "source": rules.source,
+        "generation": rules.generation().to_string(),
     })];
     for (database, slot) in &state.database_rules {
         if database == default_database {
@@ -1175,6 +1187,7 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
                 "database": database,
                 "loaded": named_rules.is_loaded(),
                 "source": named_rules.source,
+                "generation": named_rules.generation().to_string(),
             }));
             if let Ok(mut named_diag) = named_rules.diagnostics.lock() {
                 named_diag.enable_request_traces();
@@ -1183,9 +1196,10 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
                     .into_iter()
                     .take(REQUEST_TRACE_CAPACITY)
                 {
+                    let db = trace_database(database, &trace.path);
                     ordered.push((
                         order,
-                        format_trace("firestore", Some(database), trace, recorded_at_ms),
+                        format_trace("firestore", Some(&db), trace, recorded_at_ms),
                     ));
                 }
             }

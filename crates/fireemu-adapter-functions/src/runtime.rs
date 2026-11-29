@@ -6170,7 +6170,8 @@ impl FunctionsRuntime {
     }
 
     /// Records a successful hot reload for `codebase`.
-    pub fn record_codebase_reload_success(&self, codebase: &str, generation: u64) {
+    pub fn record_codebase_reload_success(&self, codebase: &str) {
+        let active_generation = self.codebase_generation(codebase);
         let at = self
             .clock
             .lock()
@@ -6181,7 +6182,7 @@ impl FunctionsRuntime {
                 codebase.to_owned(),
                 CodebaseReloadStatus {
                     status: "ok",
-                    active_generation: generation,
+                    active_generation,
                     error: None,
                     awaiting_source_change: false,
                     at,
@@ -6226,8 +6227,22 @@ impl FunctionsRuntime {
     }
 
     /// Outstanding work, for `await-idle` timeouts and status output.
+    ///
+    /// Omits raw runner stderr/stdout from `lastReload` so unauthenticated browser reads of
+    /// `GET /v1/sessions/default/functions` cannot bypass the diagnostics guard on runner logs.
     #[must_use]
     pub fn status(&self) -> Value {
+        self.status_inner(false)
+    }
+
+    /// Same as [`Self::status`], including `lastReload.error` diagnostics for authenticated UI /
+    /// privileged diagnostics endpoints.
+    #[must_use]
+    pub fn status_with_reload_errors(&self) -> Value {
+        self.status_inner(true)
+    }
+
+    fn status_inner(&self, include_reload_errors: bool) -> Value {
         let Ok(inner) = self.inner.lock() else {
             return json!({});
         };
@@ -6285,13 +6300,16 @@ impl FunctionsRuntime {
                 }
                 if let Ok(map) = self.reload_status.lock() {
                     if let Some(reload) = map.get(&self.codebases[i].name) {
-                        entry["lastReload"] = json!({
+                        let mut reload_json = json!({
                             "status": reload.status,
                             "activeGeneration": reload.active_generation,
-                            "error": reload.error,
                             "awaitingSourceChange": reload.awaiting_source_change,
                             "at": reload.at,
                         });
+                        if include_reload_errors {
+                            reload_json["error"] = json!(reload.error);
+                        }
+                        entry["lastReload"] = reload_json;
                     }
                 }
                 entry

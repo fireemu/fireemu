@@ -407,7 +407,10 @@ const Scope: Component<{ session: string; project: string; initialPath: string }
       const result = await settle(databaseInstances(props.session, props.project));
       result.match(
         () => setDisabledByServer(false),
-        (err) => setDisabledByServer(err.status === 503),
+        (err) =>
+          setDisabledByServer(
+            err.status === 503 && err.message.toLowerCase().includes("not enabled"),
+          ),
       );
       return result;
     },
