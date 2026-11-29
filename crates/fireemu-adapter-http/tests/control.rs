@@ -2240,6 +2240,7 @@ fn rules_request_trace_matches_all_seeded_pict_combinations() {
         &json!({
             "sequence": 1,
             "service": "firestore",
+            "database": "(default)",
             "recordedAt": recorded_at,
             "method": "get",
             "path": "notes/pict-0",
@@ -2259,7 +2260,7 @@ fn rules_request_trace_matches_all_seeded_pict_combinations() {
     assert_eq!(
         small.to_string(),
         format!(
-            r#"{{"allowed":true,"expressions":[{{"column":2,"currentOffset":10,"endOffset":11,"line":1,"values":[{{"count":1,"value":{{"kind":"string","string":"ordinary"}}}}]}}],"method":"get","path":"notes/pict-0","reason":"","recordedAt":"{recorded_at}","sequence":1,"service":"firestore","uid":null}}"#
+            r#"{{"allowed":true,"database":"(default)","expressions":[{{"column":2,"currentOffset":10,"endOffset":11,"line":1,"values":[{{"count":1,"value":{{"kind":"string","string":"ordinary"}}}}]}}],"method":"get","path":"notes/pict-0","reason":"","recordedAt":"{recorded_at}","sequence":1,"service":"firestore","uid":null}}"#
         ),
         "the serialized small trace remains byte-identical"
     );
