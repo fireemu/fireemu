@@ -8,6 +8,24 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.73.0] - 2026-11-30
+
+### Changed
+
+- `fireemu/testing` `createTestWorld()` now auto-discovers `fireemu.toml`, `fireemu.json`, or `firebase.json` in `cwd` when both `config` and `firebaseJson` are omitted (pass `config: false` to keep the previous empty-config behavior without ambient Rules or indexes).
+- `FIREBASE_CONFIG.databaseURL` passed to Functions runners and `exec` now points to `https://<project>-default-rtdb.firebaseio.com` so Admin SDK Realtime Database writes target the same `<project>-default-rtdb` default namespace used by clients and Security Rules.
+- `fireemu/testing` default `functionsSnapshotMode: 'copy'` symlinks top-level `venv` / `.venv` directories inside Python codebases (`requirements.txt` / `pyproject.toml`) so Python virtual environments are not broken by relocation, while leaving non-Python codebases untouched.
+- `fireemu/vitest` `useTestWorld()` automatically resolves ESM `vitest` lifecycle hooks without requiring `test.globals: true` or passing hooks explicitly as a second argument.
+- Security Rules denial logs (`rules.denialLog`) append the first failing sub-expression for `&&` conjunctions (`(failed at line L:C \`...\` was ...)`) across Firestore and Storage.
+- Functions startup notes distinguish "no discovered Node matches `package.json` `engines.node` (set `FIREEMU_NODE`...)" from a genuine loader-capable fallback, and the startup banner distinguishes unconfigured Hosting (`not configured`) from `--only` exclusion (`not selected by --only`).
+
+### Fixed
+
+- Bucket-less Storage triggers under `storage.defaultBucket = "both"` (the default under `strict`) now fire for both `<project>.appspot.com` and `<project>.firebasestorage.app` even when the Firebase Functions SDK expands an omitted `bucket` option to `FIREBASE_CONFIG.storageBucket`.
+- `fireemu --help` and `fireemu help <command>` now include `env`, `clock`, and `ctl` (and document `exec --attach`), and `fireemu exec --attach` accepts and validates `--log-verbosity`.
+- `FunctionsRuntime::reset_at()` clears invocation history (`functions.invocations()`), dead letters, and completion counters on state rewind while preserving sequence cursor monotonicity.
+- Suppress repeated infinite-trigger-loop warnings within the same session, remove duplicate function names in Node.js and Python runner error logs, and omit nonexistent `appCheck.services.<service> = "enforced"` keys from non-enforced App Check rejection notes (such as token exchange refusals).
+
 ## [0.72.0] - 2026-11-30
 
 ### Added
@@ -1706,7 +1724,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.72.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.73.0...HEAD
+[0.73.0]: https://github.com/fireemu/fireemu/compare/v0.72.0...v0.73.0
 [0.72.0]: https://github.com/fireemu/fireemu/compare/v0.71.2...v0.72.0
 [0.71.2]: https://github.com/fireemu/fireemu/compare/v0.71.1...v0.71.2
 [0.71.1]: https://github.com/fireemu/fireemu/compare/v0.71.0...v0.71.1
