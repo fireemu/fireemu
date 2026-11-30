@@ -35,8 +35,12 @@ export interface TestWorldOptions {
   readonly import?: string;
   readonly projectId?: string;
   readonly clockStart?: string;
-  /** A path or extensible configuration object; backend validation remains authoritative. */
-  readonly config?: string | Readonly<Record<string, unknown>>;
+  /**
+   * A path, extensible configuration object, or `false` to disable automatic discovery of
+   * `fireemu.toml`, `fireemu.json`, or `firebase.json` in `cwd`. Backend validation remains
+   * authoritative.
+   */
+  readonly config?: string | false | Readonly<Record<string, unknown>>;
   readonly services?: readonly [TestWorldService, ...TestWorldService[]];
   readonly hub?: boolean;
   readonly ui?: boolean;

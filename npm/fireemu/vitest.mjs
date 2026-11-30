@@ -1,7 +1,69 @@
 // Official Vitest lifecycle integration for fireemu Test Worlds.
+import { readFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createTestWorld } from './testing.mjs';
 
 const VALID_RESET_MODES = new Set(['state', 'restart', 'none']);
+
+function extractHooks(mod) {
+  if (
+    mod
+    && typeof mod.beforeAll === 'function'
+    && typeof mod.beforeEach === 'function'
+    && typeof mod.afterAll === 'function'
+  ) {
+    return {
+      beforeAll: mod.beforeAll,
+      beforeEach: mod.beforeEach,
+      afterAll: mod.afterAll,
+      ...(typeof mod.afterEach === 'function' ? { afterEach: mod.afterEach } : {}),
+    };
+  }
+  return undefined;
+}
+
+function resolveVitestEntry(pkg) {
+  const rootExport = pkg?.exports?.['.'] ?? pkg?.exports;
+  if (typeof rootExport === 'string') return rootExport;
+  if (rootExport && typeof rootExport === 'object') {
+    for (const key of ['import', 'node', 'default']) {
+      const target = rootExport[key];
+      if (typeof target === 'string') return target;
+      if (target && typeof target === 'object' && typeof target.default === 'string') {
+        return target.default;
+      }
+    }
+  }
+  return pkg?.module ?? pkg?.main;
+}
+
+async function loadVitestFromCwd() {
+  let dir = resolve(process.cwd());
+  for (;;) {
+    const pkgDir = join(dir, 'node_modules', 'vitest');
+    try {
+      const pkg = JSON.parse(await readFile(join(pkgDir, 'package.json'), 'utf8'));
+      const entry = resolveVitestEntry(pkg);
+      if (typeof entry === 'string') {
+        const mod = await import(pathToFileURL(resolve(pkgDir, entry)).href);
+        const hooks = extractHooks(mod);
+        if (hooks) return hooks;
+      }
+    } catch {}
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+let cachedVitestHooks;
+try {
+  cachedVitestHooks = extractHooks(await import('vitest'));
+} catch {}
+if (!cachedVitestHooks) {
+  cachedVitestHooks = await loadVitestFromCwd();
+}
 
 function resolveHooks(explicitHooks) {
   if (explicitHooks) return explicitHooks;
@@ -14,8 +76,9 @@ function resolveHooks(explicitHooks) {
       ...(typeof g.afterEach === 'function' ? { afterEach: g.afterEach } : {}),
     };
   }
+  if (cachedVitestHooks) return cachedVitestHooks;
   throw Error(
-    'fireemu/vitest requires Vitest lifecycle hooks (enable `test.globals: true` or pass `{ beforeAll, beforeEach, afterAll }` as the second argument)',
+    'fireemu/vitest requires Vitest lifecycle hooks (install `vitest`, enable `test.globals: true`, or pass `{ beforeAll, beforeEach, afterAll }` as the second argument)',
   );
 }
 

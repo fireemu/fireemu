@@ -206,3 +206,60 @@ test('vitest injectEnv, clock, and sdkConfig helpers inject and cleanly restore 
     if (prevAuth !== undefined) process.env.FIREBASE_AUTH_EMULATOR_HOST = prevAuth;
   }
 });
+
+test('world.rebaseline recaptures the baseline snapshot so resetState preserves post-setup state', async () => {
+  if (!hasBinary) return;
+  const world = await createTestWorld({
+    binaryPath,
+    services: ['firestore'],
+    clockStart: '2026-01-01T00:00:00Z',
+  });
+  try {
+    await world.clock.advance(120_000);
+    const rebaselinedClock = (await world.clock.get()).clock.clock;
+    await world.rebaseline();
+
+    await world.clock.advance(60_000);
+    assert.notEqual((await world.clock.get()).clock.clock, rebaselinedClock);
+
+    await world.resetState();
+    assert.equal((await world.clock.get()).clock.clock, rebaselinedClock);
+  } finally {
+    await world.dispose();
+  }
+});
+
+test('fireemu/vitest auto-resolves ESM-only vitest hooks without globals: true', async t => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { mkdtemp, mkdir, writeFile, rm, symlink } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { pathToFileURL } = await import('node:url');
+
+  const execFileAsync = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), 'fireemu-vitest-esm-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await mkdir(join(root, 'node_modules', 'vitest'), { recursive: true });
+  await writeFile(
+    join(root, 'node_modules', 'vitest', 'package.json'),
+    JSON.stringify({ name: 'vitest', type: 'module', exports: { '.': { import: './index.mjs' } } }),
+  );
+  await writeFile(
+    join(root, 'node_modules', 'vitest', 'index.mjs'),
+    'export const calls = []; export function beforeAll(fn){calls.push("beforeAll");} export function beforeEach(fn){calls.push("beforeEach");} export function afterAll(fn){calls.push("afterAll");}\n',
+  );
+  await symlink(join(repoRoot, 'npm', 'fireemu'), join(root, 'node_modules', 'fireemu'), 'dir');
+
+  const script = join(root, 'check.mjs');
+  await writeFile(
+    script,
+    `import { calls } from 'vitest';
+import { useTestWorld } from 'fireemu/vitest';
+useTestWorld({});
+console.log(JSON.stringify(calls));
+`,
+  );
+  const { stdout } = await execFileAsync(process.execPath, [script], { cwd: root });
+  assert.deepEqual(JSON.parse(stdout.trim()), ['beforeAll', 'beforeEach', 'afterAll']);
+});

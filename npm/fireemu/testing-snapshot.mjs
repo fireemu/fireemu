@@ -318,9 +318,20 @@ export async function snapshotInputs(options, root, signal=options.signal) {
   };
   const omitted=new Set();
   const SYMLINK_DEP_DIRS=new Set(['node_modules','.venv','venv']);
+  const PYTHON_VENV_DIRS=new Set(['.venv','venv']);
+  const isPythonCodebaseRoot=async dir=>{
+    for(const marker of ['requirements.txt','pyproject.toml']){
+      try{
+        const info=await checked(signal,()=>lstat(join(dir,marker)));
+        if(info.isFile()||info.isSymbolicLink())return true;
+      }catch(error){if(error.code!=='ENOENT')throw error;}
+    }
+    return false;
+  };
   const captureTree=async(source,destination,excludes=[],{symlinkDeps=false}={})=>{
     try{
       const canonical=await checked(signal,()=>realpath(source));
+      const pythonRoot=!symlinkDeps&&await isPythonCodebaseRoot(canonical);
       graph.set(canonical,destination);
       const links=[];
       const externalDepLinks=[];
@@ -328,7 +339,13 @@ export async function snapshotInputs(options, root, signal=options.signal) {
         if(excludes.includes(path)){omitted.add(path);return false;}
         const name=basename(path);
         if(['.git','.worktree'].includes(name))return false;
-        if(symlinkDeps&&path!==canonical&&SYMLINK_DEP_DIRS.has(name)&&(info.isDirectory()||info.isSymbolicLink())){
+        // Python virtual environments embed absolute interpreter paths and symlinks that break
+        // when relocated, so always link top-level venv/.venv inside a Python codebase even in
+        // default copy mode (while leaving non-Python codebases untouched).
+        const linkThisDep=symlinkDeps
+          ?SYMLINK_DEP_DIRS.has(name)
+          :(pythonRoot&&dirname(path)===canonical&&PYTHON_VENV_DIRS.has(name));
+        if(linkThisDep&&path!==canonical&&(info.isDirectory()||info.isSymbolicLink())){
           externalDepLinks.push([path,join(destination,relative(canonical,path))]);
           return false;
         }
@@ -463,7 +480,20 @@ export async function snapshotInputs(options, root, signal=options.signal) {
     try{await copyInputTree(join(base,'.firebaserc'),join(baseline,'.firebaserc'),{signal,directoryModes,stats});}catch(error){if(error.code!=='ENOENT')throw error;}
     return path;
   };
-  let input=options.config??{schemaVersion:1};
+  const discoverConfig=async dir=>{
+    for(const name of ['fireemu.toml','fireemu.json','firebase.json']){
+      const candidate=join(dir,name);
+      try{
+        const info=await checked(signal,()=>lstat(candidate));
+        if(info.isFile()||info.isSymbolicLink())return candidate;
+      }catch(error){if(error.code!=='ENOENT')throw error;}
+    }
+  };
+  let input;
+  if(options.config===false)input={schemaVersion:1};
+  else if(options.config!==undefined)input=options.config;
+  else if(options.firebaseJson!==undefined)input={schemaVersion:1};
+  else input=(await discoverConfig(cwd))??{schemaVersion:1};
   let configBase=cwd;
   if(typeof input==='string'){const path=resolve(cwd,input);input=await readConfiguration(path,options,signal);configBase=dirname(path);}
   let config;

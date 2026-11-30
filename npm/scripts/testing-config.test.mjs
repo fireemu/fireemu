@@ -91,3 +91,94 @@ test('TOML parser timeout retires its native child', { skip: process.platform ==
   const pid = Number(await readFile(pidFile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
+
+test('snapshotInputs auto-discovers fireemu.toml/fireemu.json/firebase.json unless config: false, and links Python venv in copy mode (PICT matrix)', async t => {
+  const { readlink, realpath } = await import('node:fs/promises');
+  // PICT-generated 15 cases covering config_option x ambient_file x snapshot_mode x codebase_kind
+  const cases = [
+    ['omitted', 'fireemu_toml', 'copy', 'none'],
+    ['omitted', 'firebase_json', 'copy', 'none'],
+    ['omitted', 'none', 'copy', 'python_venv'],
+    ['disabled_false', 'fireemu_toml', 'copy', 'none'],
+    ['omitted', 'none', 'copy', 'none'],
+    ['explicit_toml', 'none', 'copy', 'node'],
+    ['explicit_object', 'fireemu_toml', 'in_place', 'node'],
+    ['explicit_toml', 'fireemu_toml', 'symlink_deps', 'python_venv'],
+    ['disabled_false', 'firebase_json', 'symlink_deps', 'node'],
+    ['omitted', 'none', 'symlink_deps', 'node'],
+    ['explicit_object', 'firebase_json', 'copy', 'python_venv'],
+    ['explicit_object', 'none', 'symlink_deps', 'none'],
+    ['disabled_false', 'none', 'in_place', 'python_venv'],
+    ['omitted', 'firebase_json', 'in_place', 'none'],
+    ['explicit_toml', 'firebase_json', 'in_place', 'none'],
+  ];
+
+  for (const [index, [configOption, ambientFile, snapshotMode, codebaseKind]] of cases.entries()) {
+    const needsToml = (configOption === 'explicit_toml') || (configOption === 'omitted' && ambientFile === 'fireemu_toml');
+    if (needsToml && !binaryPath) continue;
+
+    const { cwd, world } = await fixture(t);
+    await writeFile(join(cwd, 'firestore.rules'), 'rules_version = "2";');
+    if (ambientFile === 'fireemu_toml') {
+      await writeFile(join(cwd, 'fireemu.toml'), 'schemaVersion = 1\nprofile = "strict"\n[rules]\nsource = "firestore.rules"\n');
+    } else if (ambientFile === 'firebase_json') {
+      await writeFile(join(cwd, 'firebase.json'), JSON.stringify({ firestore: { rules: 'firestore.rules' } }));
+    }
+
+    let functionsSource;
+    if (codebaseKind === 'node') {
+      functionsSource = join(cwd, 'fn-node');
+      await mkdir(join(functionsSource, 'node_modules', 'pkg'), { recursive: true });
+      await writeFile(join(functionsSource, 'index.js'), 'export const ok = 1;');
+      await writeFile(join(functionsSource, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;');
+    } else if (codebaseKind === 'python_venv') {
+      functionsSource = join(cwd, 'fn-py');
+      await mkdir(join(functionsSource, 'venv', 'bin'), { recursive: true });
+      await writeFile(join(functionsSource, 'requirements.txt'), 'firebase-functions\n');
+      await writeFile(join(functionsSource, 'main.py'), 'def ok(): pass\n');
+      await writeFile(join(functionsSource, 'venv', 'pyvenv.cfg'), 'home = /usr/bin\n');
+      await writeFile(join(functionsSource, 'venv', 'bin', 'python'), '#!/bin/sh\n');
+    }
+
+    const normalizedSnapshotMode = snapshotMode.replace('_', '-');
+    const opts = {
+      cwd,
+      binaryPath,
+      functionsSnapshotMode: normalizedSnapshotMode,
+      env: { NODE_PATH: '' },
+      ...(functionsSource ? { functionsSource } : {}),
+    };
+    if (configOption === 'explicit_toml') {
+      const explicitPath = join(cwd, 'explicit.toml');
+      await writeFile(explicitPath, 'schemaVersion = 1\nprofile = "emulator"\n');
+      opts.config = explicitPath;
+    } else if (configOption === 'explicit_object') {
+      opts.config = { schemaVersion: 1, profile: 'emulator' };
+    } else if (configOption === 'disabled_false') {
+      opts.config = false;
+    }
+
+    const snap = await snapshotInputs(opts, world);
+    const tag = `case#${index} ${configOption}/${ambientFile}/${snapshotMode}/${codebaseKind}`;
+
+    if (configOption === 'omitted' && ambientFile === 'fireemu_toml') {
+      assert.equal(snap.config.profile, 'strict', tag);
+      assert.ok(snap.config.rules?.source, tag);
+    } else if (configOption === 'omitted' && ambientFile === 'firebase_json') {
+      assert.ok(snap.config.firebaseJson, tag);
+    } else if (configOption === 'disabled_false') {
+      assert.equal(snap.config.firebaseJson, undefined, tag);
+      assert.equal(snap.config.rules, undefined, tag);
+    } else if (configOption === 'explicit_toml' || configOption === 'explicit_object') {
+      assert.equal(snap.config.profile, 'emulator', tag);
+    }
+
+    if (codebaseKind === 'python_venv' && snapshotMode !== 'in_place') {
+      assert.equal(
+        await readlink(join(snap.config.functions.source, 'venv')),
+        await realpath(join(functionsSource, 'venv')),
+        `${tag}: Python venv must be symlinked even in copy mode`,
+      );
+    }
+  }
+});
