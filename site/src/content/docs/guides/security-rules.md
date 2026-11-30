@@ -64,6 +64,8 @@ These bounds affect diagnostics only, not allow/deny decisions.
 
 `@firebase/rules-unit-testing`'s `authenticatedContext()` and the client SDKs' `mockUserToken` option send an unsigned mock ID token. Fireemu accepts it by default, also under `strict`, and builds `request.auth` from its claims as the official emulator does. Under `strict` only that exact token shape is accepted; every other token is verified, expiry included.
 
+When combining `@firebase/rules-unit-testing` (`initializeTestEnvironment()`, which uploads Rules at runtime) with `fireemu/testing` or `fireemu/vitest` state resets (`resetMode: 'state'`), call `await world.rebaseline()` (or `await fx.rebaseline()`) at the end of `beforeAll` after `initializeTestEnvironment()` completes. Otherwise `resetState()` rewinds to the pre-`beforeAll` snapshot and clears the runtime-loaded Rules.
+
 To test production's refusal of unsigned tokens, set `auth.allowUnsignedIdTokens` to `false` or set [`productionExact`](../profiles/).
 
 ## Rules language details

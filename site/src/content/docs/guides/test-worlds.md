@@ -50,7 +50,7 @@ try {
 }
 ```
 
-Checkpoints use the session snapshot count and byte budgets. The startup baseline occupies one slot. Wait for idle work before capturing a checkpoint. State restore restarts Functions runners and waits for previously started runners to become ready. If the baseline could not be captured, `resetState()` reports the capture error. Use restart mode for a new generation.
+Checkpoints use the session snapshot count and byte budgets. The startup baseline occupies one slot. Wait for idle work before capturing a checkpoint. If your suite loads Security Rules or seeds data after startup (for example, via `@firebase/rules-unit-testing`'s `initializeTestEnvironment()` in `beforeAll`), call `await world.rebaseline()` (or `await fx.rebaseline()` in `fireemu/vitest`) at the end of `beforeAll` so later `resetState()` calls keep those rules and seed state. State restore restarts Functions runners and waits for previously started runners to become ready. If the baseline could not be captured, `resetState()` reports the capture error. Use restart mode for a new generation.
 
 ## Start a world
 

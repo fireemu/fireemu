@@ -37,7 +37,7 @@ description: fireemu/testingヘルパーを使い、それぞれが独自のク�
 
 ### 再起動せずに状態を戻す
 
-v0.69.0以降、`world.resetState()`はエンドポイントを保持したまま起動時の状態を復元します。`world.checkpoint()`、`world.restore()`、`world.deleteCheckpoint()`で名前付きの復元点を管理できます。
+v0.69.0以降、`world.resetState()`はエンドポイントを保持したまま起動時の状態を復元します。`world.checkpoint()`、`world.restore()`、`world.deleteCheckpoint()`で名前付きの復元点を管理できます。起動後に`@firebase/rules-unit-testing`の`initializeTestEnvironment()`などでRulesの投入や初期シードを行った場合は、`beforeAll`の最後で`await world.rebaseline()`（`fireemu/vitest`では`await fx.rebaseline()`）を呼ぶことで、以降の`resetState()`でRulesやシード済み状態が消えずに維持されます。
 
 ## ワールドを起動する
 
