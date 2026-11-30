@@ -1403,7 +1403,7 @@ mod functions {
         let notes = plan_notes("notes-fallback", None, Some("18"), true);
         assert_eq!(
             notes,
-            ["note: functions[default]: selected Node v22.11.0 as a loader-capable local fallback; package.json engines.node \"18\" does not include it"]
+            ["note: functions[default]: selected local Node v22.11.0 because no discovered Node matches package.json engines.node \"18\" (set FIREEMU_NODE to choose a specific binary)"]
         );
         let notes = plan_notes("notes-runtime", Some("nodejs18"), None, true);
         assert_eq!(
@@ -1488,7 +1488,11 @@ mod functions {
             text.contains("\n      firebase-admin 13.0.1\n      firebase-functions 6.1.0\n"),
             "{text}"
         );
-        assert!(text.contains("\n      note: functions[default]: selected Node v22.11.0 as a loader-capable local fallback;") || text.contains("selected Node v22.11.0 for package.json engines.node"), "{text}");
+        assert!(
+            text.contains("\n      note: functions[default]: selected local Node v22.11.0 because no discovered Node matches package.json engines.node")
+                || text.contains("selected Node v22.11.0 for package.json engines.node"),
+            "{text}"
+        );
 
         write(&dir, "fireemu.toml", "schemaVersion = 1\nfirebaseJson = \"firebase.json\"\n[functions]\nrunner = [\"/bin/echo\", \"x\"]\n");
         let overridden = run(&dir, &["up", "--plan", "--hub-port", "0"], &[]);

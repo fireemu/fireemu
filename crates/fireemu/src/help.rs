@@ -197,6 +197,12 @@ pub const DAEMON_OPTIONS: &[OptionSpec] = &[
         Value::None,
         "Shut down when standard input is closed. For tooling such as fireemu/testing. Default: off.",
     ),
+    OptionSpec {
+        flags: &["--attach"],
+        value: Value::None,
+        text: "Run the command against an already-running fireemu suite (discovered via the Emulator Hub locator) instead of starting a new suite.",
+        exec_only: true,
+    },
 ];
 
 const HELP_OPTION: &str = "  -h, --help\n        Print this help and exit.\n";
@@ -276,6 +282,9 @@ pub enum Topic {
     Init,
     Up,
     Exec,
+    Env,
+    Clock,
+    Ctl,
     Export,
     Doctor,
     Capabilities,
@@ -283,15 +292,55 @@ pub enum Topic {
 }
 
 /// Every topic, in the order the overall help lists them.
-pub const TOPICS: [Topic; 7] = [
+pub const TOPICS: [Topic; 10] = [
     Topic::Init,
     Topic::Up,
     Topic::Exec,
+    Topic::Env,
+    Topic::Clock,
+    Topic::Ctl,
     Topic::Export,
     Topic::Doctor,
     Topic::Capabilities,
     Topic::Config,
 ];
+
+const ENV_OPTIONS: &[OptionSpec] = &[
+    opt(
+        &["-P", "--project"],
+        Value::Required("<id>"),
+        "Project ID of the running suite to read environment variables from. Default: the sole running suite.",
+    ),
+    opt(
+        &["--json"],
+        Value::None,
+        "Print the environment variables as a JSON object.",
+    ),
+    opt(
+        &["--shell", "--export"],
+        Value::None,
+        "Print POSIX shell `export KEY='value'` lines suitable for eval.",
+    ),
+];
+
+const CLOCK_OPTIONS: &[OptionSpec] = &[
+    opt(
+        &["-P", "--project"],
+        Value::Required("<id>"),
+        "Project ID of the running suite whose virtual clock to control. Default: the sole running suite.",
+    ),
+    opt(
+        &["--allow-backwards"],
+        Value::None,
+        "Allow `clock set` to move the virtual clock backwards in time.",
+    ),
+];
+
+const CTL_OPTIONS: &[OptionSpec] = &[opt(
+    &["-P", "--project"],
+    Value::Required("<id>"),
+    "Project ID of the running suite to send the Control API request to. Default: the sole running suite.",
+)];
 
 const CAPABILITIES_OPTIONS: &[OptionSpec] = &[
     OptionSpec {
@@ -328,6 +377,9 @@ impl Topic {
             "config" => Some(Self::Config),
             "up" | "emulators:start" => Some(Self::Up),
             "exec" | "emulators:exec" => Some(Self::Exec),
+            "env" => Some(Self::Env),
+            "clock" => Some(Self::Clock),
+            "ctl" => Some(Self::Ctl),
             "emulators:export" => Some(Self::Export),
             "doctor" => Some(Self::Doctor),
             "capabilities" => Some(Self::Capabilities),
@@ -342,6 +394,9 @@ impl Topic {
             Self::Config => "config",
             Self::Up => "up",
             Self::Exec => "exec",
+            Self::Env => "env",
+            Self::Clock => "clock",
+            Self::Ctl => "ctl",
             Self::Export => "emulators:export",
             Self::Doctor => "doctor",
             Self::Capabilities => "capabilities",
@@ -356,6 +411,9 @@ impl Topic {
                 "start the emulators and keep them running until Ctrl-C (alias: emulators:start)"
             }
             Self::Exec => "start the emulators, run a command, stop them (alias: emulators:exec)",
+            Self::Env => "print the emulator environment variables of a running suite",
+            Self::Clock => "inspect or control the virtual clock of a running suite",
+            Self::Ctl => "send an authenticated request to a running suite's Control API",
             Self::Export => "export the state of a running suite to a directory",
             Self::Doctor => "check the installation: binary, UI, Functions runner, Node.js",
             Self::Capabilities => "print the capability manifest of the resolved profile as JSON",
@@ -367,6 +425,9 @@ impl Topic {
             Self::Init => INIT_OPTIONS,
             Self::Config => CONFIG_OPTIONS,
             Self::Up | Self::Exec => DAEMON_OPTIONS,
+            Self::Env => ENV_OPTIONS,
+            Self::Clock => CLOCK_OPTIONS,
+            Self::Ctl => CTL_OPTIONS,
             Self::Capabilities => CAPABILITIES_OPTIONS,
             Self::Export => EXPORT_OPTIONS,
             Self::Doctor => DOCTOR_OPTIONS,
@@ -378,7 +439,10 @@ impl Topic {
             Self::Init => "  fireemu init [options]\n",
             Self::Config => "  fireemu config show [--config <path>] [--firebase-json <path>] [--only <services>] [--changed|--explicit] [--json]\n  fireemu config lint [--config <path>] [--firebase-json <path>] [--json] [--deny-ineffective] [--allow <key>]... [--allow-file <path>]\n  fireemu config schema [--out <path>]\n",
             Self::Up => "  fireemu up [options]\n  fireemu up --plan [--json] [options]\n  fireemu emulators:start [options]\n",
-            Self::Exec => "  fireemu exec [options] \"shell script\"\n  fireemu exec [options] -- <command...>\n  fireemu exec --plan [--json] [options] -- <command...>\n  fireemu emulators:exec [options] \"shell script\"\n  fireemu emulators:exec [options] -- <command...>\n",
+            Self::Exec => "  fireemu exec [options] \"shell script\"\n  fireemu exec [options] -- <command...>\n  fireemu exec --attach [--project <id>] [--log-verbosity <level>] -- <command...>\n  fireemu exec --plan [--json] [options] -- <command...>\n  fireemu emulators:exec [options] \"shell script\"\n  fireemu emulators:exec [options] -- <command...>\n",
+            Self::Env => "  fireemu env [--project <id>] [--json | --shell]\n",
+            Self::Clock => "  fireemu clock [--project <id>] <get | advance <duration> | freeze | resume | set <iso-instant> [--allow-backwards]>\n",
+            Self::Ctl => "  fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]\n",
             Self::Export => "  fireemu emulators:export <dir> [options]\n",
             Self::Doctor => "  fireemu doctor [--connect <control url> | --export-dir <path>]\n",
             Self::Capabilities => "  fireemu capabilities [options]\n",
@@ -390,7 +454,10 @@ impl Topic {
             Self::Config => "Loads the configuration files and defaults as up does, without the command-line overrides of up (--project, --only, the port flags), and without starting the emulators. Prints every schema leaf in schema order. Missing values are (unset), or null in JSON with source unset; values unavailable from the runtime use explicit file values or defaults marked default (schema).\n\n`config lint` loads the configuration the same way (a configuration the daemon refuses fails with the same message) and lists the keys it sets that the daemon accepts but does not read, with the note `up` prints for each. With --deny-ineffective it exits 1 when any such key is not covered by --allow or --allow-file, so a CI job can fail on a setting that does nothing. Allowed keys are listed and do not fail.\n\n`config schema` prints the JSON Schema this binary validates configuration with, byte for byte, offline, for an editor or a tool that must see the schema of the installed version. `fireemu init` of a released binary writes the schema URL of its release into the files it generates (a build from source writes the main location).",
             Self::Init => "Creates fireemu.toml in the current directory and prints the command to start with it. It never overwrites an existing file unless --force is given. An existing fireemu.json must be removed before creating fireemu.toml.",
             Self::Up => "Serves the selected emulators (Firestore, Auth, Storage and App Check; Functions when a codebase is configured, and with it Eventarc and Cloud Tasks; Pub/Sub when configured; the Realtime Database when configured) plus the control API, the Emulator Hub and the UI on loopback until Ctrl-C.",
-            Self::Exec => "Starts the same emulators as `up`, runs the command with the emulator host environment variables (FIRESTORE_EMULATOR_HOST, FIREBASE_AUTH_EMULATOR_HOST, and so on) once every listener is bound, stops everything when the command exits, and exits with the command's status. On Unix, a command ended by signal n gives 128 + n, and SIGINT and SIGTERM are forwarded to it.\n\nLike the official emulators:exec, the command inherits the parent environment, and this run's values replace the variables of the services it starts. An emulator variable for a service it does not start stays as it is (and is warned about); --deny-inherited-emulator-env refuses such a run instead, and --allow-inherited-emulator-env keeps a variable on purpose. --plan shows the environment without starting anything.\n\nWith \"shell script\" (the official form) the script is run by the system shell. With `--` the command is run as exactly that program and argv, without a shell. Everything after `--` belongs to the command, including --help; a `--help` inside the script text is script text.",
+            Self::Exec => "Starts the same emulators as `up`, runs the command with the emulator host environment variables (FIRESTORE_EMULATOR_HOST, FIREBASE_AUTH_EMULATOR_HOST, and so on) once every listener is bound, stops everything when the command exits, and exits with the command's status. On Unix, a command ended by signal n gives 128 + n, and SIGINT and SIGTERM are forwarded to it.\n\nLike the official emulators:exec, the command inherits the parent environment, and this run's values replace the variables of the services it starts. An emulator variable for a service it does not start stays as it is (and is warned about); --deny-inherited-emulator-env refuses such a run instead, and --allow-inherited-emulator-env keeps a variable on purpose. --plan shows the environment without starting anything. With --attach, the command runs against an already-running suite instead of starting a new one.\n\nWith \"shell script\" (the official form) the script is run by the system shell. With `--` the command is run as exactly that program and argv, without a shell. Everything after `--` belongs to the command, including --help; a `--help` inside the script text is script text.",
+            Self::Env => "Reads the Emulator Hub locator of an already-running fireemu suite and prints its emulator environment variables (`FIRESTORE_EMULATOR_HOST`, `FIREBASE_AUTH_EMULATOR_HOST`, `FIREBASE_DATABASE_EMULATOR_HOST`, etc.) as `KEY=value`, POSIX shell exports (`--shell`), or JSON (`--json`).",
+            Self::Clock => "Controls the virtual clock of an already-running fireemu suite via its Control API. Supports `get` (default), `advance <duration>` (e.g. `5m`, `30s`, `PT61S`), `freeze`, `resume`, and `set <iso-instant>`.",
+            Self::Ctl => "Sends an authenticated HTTP request (using the running suite's control token from the Emulator Hub locator) to the Control API and prints the JSON response.",
             Self::Export => "Asks the suite that is already running for the project (found through its Emulator Hub locator file) to write its state to <dir>, in the format --import reads. Not available on Windows.",
             Self::Doctor => "Reports the Fireemu binary, UI, Functions runner and the Node.js that Functions would run on (FIREEMU_NODE, else the first node on PATH or in VOLTA_HOME, chosen by the code Functions start-up uses, not the node a shell finds), and suggests a remedy for each problem. A codebase's runtime or engines.node can select another installed Node; `fireemu up --plan` shows the one each codebase gets.",
             Self::Capabilities => "Prints the capability manifest for the profile the options resolve to. It accepts the same options as `up` and validates them the same way, but only --config (the profile it names) changes the result.",

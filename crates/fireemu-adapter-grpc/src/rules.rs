@@ -1576,10 +1576,13 @@ fn decide(
                 path: path.relative(),
                 uid: uid.clone(),
                 reason: fireemu_core_rules::denial::deny_reason_summary(reason),
-                conditions: decided_conditions(ruleset, &coverage)
-                    .iter()
-                    .map(|entry| DeniedCondition::from_entry(entry, sink.source))
-                    .collect(),
+                conditions: fireemu_core_rules::coverage::decided_conditions_with_causes(
+                    ruleset,
+                    &coverage,
+                )
+                .iter()
+                .map(|decided| DeniedCondition::from_decided(decided, sink.source))
+                .collect(),
             });
         }
     }

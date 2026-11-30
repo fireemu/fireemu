@@ -1392,6 +1392,34 @@ fn banner_distinguishes_only_excluded_functions_and_reports_storage_rules_and_mi
     );
 }
 
+#[test]
+fn exec_attach_accepts_log_verbosity_and_rejects_invalid_values() {
+    for args in [
+        &["exec", "--attach", "--log-verbosity", "quiet", "--", "true"][..],
+        &["exec", "--attach", "--log-verbosity=silent", "--", "true"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_fireemu"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("exec --attach does not accept"),
+            "unexpected flag rejection for {args:?}: {stderr}"
+        );
+    }
+    let bad = Command::new(env!("CARGO_BIN_EXE_fireemu"))
+        .args(["exec", "--attach", "--log-verbosity", "bogus", "--", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("is not one of quiet, silent, info, debug")
+    );
+}
+
 /// The owner evidence names the process holding a listener. The socket stays open for the
 /// whole check, so its owner is this test process.
 #[cfg(target_os = "linux")]

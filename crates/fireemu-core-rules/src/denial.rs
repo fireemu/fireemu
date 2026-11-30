@@ -48,6 +48,8 @@ pub struct DeniedCondition {
     pub excerpt: Option<String>,
     /// What it evaluated to, in words (`false`, `an error: ...`).
     pub outcome: String,
+    /// When the condition is a conjunction (`&&`), the first sub-expression that failed.
+    pub failed_subexpression: Option<Box<DeniedCondition>>,
 }
 
 impl DeniedCondition {
@@ -66,7 +68,22 @@ impl DeniedCondition {
                 .map(|(value, _)| outcome(value))
                 .collect::<Vec<_>>()
                 .join(", then "),
+            failed_subexpression: None,
         }
+    }
+
+    /// A decided condition with its optional first failing sub-expression.
+    #[must_use]
+    pub fn from_decided(
+        decided: &crate::coverage::DecidedCondition,
+        source: Option<&str>,
+    ) -> Self {
+        let mut condition = Self::from_entry(&decided.entry, source);
+        condition.failed_subexpression = decided
+            .failed_subexpression
+            .as_ref()
+            .map(|sub| Box::new(Self::from_entry(sub, source)));
+        condition
     }
 }
 
@@ -161,6 +178,13 @@ impl RulesDenial {
                 let _ = write!(line, " `{excerpt}`");
             }
             let _ = write!(line, " was {}", condition.outcome);
+            if let Some(sub) = &condition.failed_subexpression {
+                let _ = write!(line, " (failed at line {}:{}", sub.line, sub.column);
+                if let Some(excerpt) = &sub.excerpt {
+                    let _ = write!(line, " `{excerpt}`");
+                }
+                let _ = write!(line, " was {})", sub.outcome);
+            }
         }
         line
     }
@@ -298,5 +322,40 @@ mod tests {
         assert!(short.ends_with('…'));
         let exact = "y".repeat(EXCERPT_MAX_CHARS);
         assert_eq!(excerpt(&exact), exact);
+    }
+
+    #[test]
+    fn from_decided_formats_first_failing_subexpression() {
+        let source = "allow read: if request.auth != null && request.auth.uid == resource.data.owner;";
+        let top = entry(
+            source,
+            "request.auth != null && request.auth.uid == resource.data.owner",
+            vec![(ExprValue::Bool(false), 1)],
+        );
+        let sub = entry(
+            source,
+            "request.auth.uid == resource.data.owner",
+            vec![(ExprValue::Bool(false), 1)],
+        );
+        let decided = crate::coverage::DecidedCondition {
+            entry: top,
+            failed_subexpression: Some(sub),
+        };
+        let denial = RulesDenial {
+            service: "firestore",
+            location: "database (default)".to_owned(),
+            method: "get",
+            path: "notes/n1".to_owned(),
+            uid: Some("u1".to_owned()),
+            reason: "no allow statement evaluated to true".to_owned(),
+            conditions: vec![DeniedCondition::from_decided(&decided, Some(source))],
+        };
+        let summary = denial.summary();
+        assert!(
+            summary.contains(
+                "`request.auth != null && request.auth.uid == resource.data.owner` was false (failed at line 3:21 `request.auth.uid == resource.data.owner` was false)"
+            ),
+            "{summary}"
+        );
     }
 }

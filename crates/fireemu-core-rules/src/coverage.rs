@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::ast::{Allow, Expr, Item, Ruleset, Span};
+use crate::ast::{Allow, BinaryOp, Expr, ExprKind, Item, Ruleset, Span};
 use crate::value::RulesValue;
 
 /// Distinct values one expression keeps. A later new value is only counted (see
@@ -487,11 +487,68 @@ pub fn report(ruleset: &Ruleset, coverage: &Coverage) -> Vec<CoverageNode> {
     roots.iter().map(|e| node(e, coverage)).collect()
 }
 
-/// The `allow` conditions `coverage` (one request's) evaluated, in source order, with the values
-/// each took: the conditions a denial diagnostic names. A function body is not among them; the
-/// condition that called it is.
+/// A decided top-level `allow` condition together with the first failing sub-expression when
+/// the condition is a conjunction (`&&`) whose failure can be narrowed down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecidedCondition {
+    /// The top-level `allow` condition entry.
+    pub entry: CoverageEntry,
+    /// The narrowest evaluated sub-expression that failed (`false`, non-boolean, or error),
+    /// when different from `entry`.
+    pub failed_subexpression: Option<CoverageEntry>,
+}
+
+fn is_failing(values: &[(ExprValue, u64)]) -> bool {
+    !values.is_empty() && values.iter().any(|(v, _)| !matches!(v, ExprValue::Bool(true)))
+}
+
+fn collect_and_operands<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let ExprKind::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+    } = &*expr.kind
+    {
+        collect_and_operands(left, out);
+        collect_and_operands(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn first_failing_subexpr(expr: &Expr, coverage: &Coverage) -> Option<CoverageEntry> {
+    if !matches!(
+        &*expr.kind,
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    collect_and_operands(expr, &mut operands);
+    for operand in operands {
+        if let Some(values) = coverage.values_at(operand.span, operand.end) {
+            if is_failing(values) {
+                return Some(CoverageEntry {
+                    span: operand.span,
+                    end: operand.end,
+                    values: values.to_vec(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The `allow` conditions `coverage` (one request's) evaluated, in source order, paired with
+/// the first failing sub-expression for conjunction (`&&`) conditions.
 #[must_use]
-pub fn decided_conditions(ruleset: &Ruleset, coverage: &Coverage) -> Vec<CoverageEntry> {
+pub fn decided_conditions_with_causes(
+    ruleset: &Ruleset,
+    coverage: &Coverage,
+) -> Vec<DecidedCondition> {
     let mut decided = Vec::new();
     let mut items: Vec<&Item> = ruleset.services.iter().flat_map(|s| &s.items).collect();
     while let Some(item) = items.pop() {
@@ -499,17 +556,36 @@ pub fn decided_conditions(ruleset: &Ruleset, coverage: &Coverage) -> Vec<Coverag
             items.extend(&m.items);
             for condition in m.allows.iter().filter_map(|a: &Allow| a.condition.as_ref()) {
                 if let Some(values) = coverage.values_at(condition.span, condition.end) {
-                    decided.push(CoverageEntry {
-                        span: condition.span,
-                        end: condition.end,
-                        values: values.to_vec(),
+                    let failed_subexpression = if is_failing(values) {
+                        first_failing_subexpr(condition, coverage)
+                    } else {
+                        None
+                    };
+                    decided.push(DecidedCondition {
+                        entry: CoverageEntry {
+                            span: condition.span,
+                            end: condition.end,
+                            values: values.to_vec(),
+                        },
+                        failed_subexpression,
                     });
                 }
             }
         }
     }
-    decided.sort_by_key(|entry| (entry.span.offset, entry.end));
+    decided.sort_by_key(|d| (d.entry.span.offset, d.entry.end));
     decided
+}
+
+/// The `allow` conditions `coverage` (one request's) evaluated, in source order, with the values
+/// each took: the conditions a denial diagnostic names. A function body is not among them; the
+/// condition that called it is.
+#[must_use]
+pub fn decided_conditions(ruleset: &Ruleset, coverage: &Coverage) -> Vec<CoverageEntry> {
+    decided_conditions_with_causes(ruleset, coverage)
+        .into_iter()
+        .map(|d| d.entry)
+        .collect()
 }
 
 fn node(expr: &Expr, coverage: &Coverage) -> CoverageNode {
@@ -1341,5 +1417,60 @@ mod bound_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod decided_cause_tests {
+    use super::*;
+    use crate::eval::{evaluate_request_traced, Method, RequestContext, RulesService};
+    use crate::parse::parse_ruleset;
+    use crate::value::{AuthContext, RulesValue};
+
+    #[test]
+    fn three_term_and_chain_identifies_first_failing_conjunct() {
+        let source = "rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow read: if request.auth != null && request.auth.uid == 'u1' && resource.data.open == true;
+    }
+  }
+}
+";
+        let ruleset = parse_ruleset(source).expect("valid rules");
+
+        let run = |uid: Option<&str>, open: bool| {
+            let mut data = BTreeMap::new();
+            data.insert("open".to_owned(), RulesValue::Bool(open));
+            let mut resource = BTreeMap::new();
+            resource.insert("data".to_owned(), RulesValue::Map(data));
+            let ctx = RequestContext {
+                service: RulesService::Firestore,
+                method: Method::Get,
+                path: "/databases/(default)/documents/items/1".to_owned(),
+                auth: uid.map(|u| AuthContext {
+                    uid: u.to_owned(),
+                    token: BTreeMap::new(),
+                }),
+                resource: Some(RulesValue::Map(resource)),
+                request_resource: None,
+                time_unix_nanos: 0,
+                abstract_path: false,
+                request_query: None,
+            };
+            let (_, coverage) = evaluate_request_traced(&ruleset, &ctx, None);
+            let decided = decided_conditions_with_causes(&ruleset, &coverage);
+            assert_eq!(decided.len(), 1);
+            let sub = decided[0]
+                .failed_subexpression
+                .as_ref()
+                .expect("failing sub-expression");
+            source[sub.span.offset..sub.end].to_owned()
+        };
+
+        assert_eq!(run(None, true), "request.auth != null");
+        assert_eq!(run(Some("u2"), true), "request.auth.uid == 'u1'");
+        assert_eq!(run(Some("u1"), false), "resource.data.open == true");
     }
 }

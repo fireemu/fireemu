@@ -216,6 +216,10 @@ fn a_denied_request_is_printed_with_the_condition_that_refused_it() {
         ),
         "{line}"
     );
+    assert!(
+        line.contains("(failed at line 5:") && line.contains("`request.auth != null` was false)"),
+        "expected first failing sub-expression in denial log: {line}"
+    );
 }
 
 #[test]

@@ -2939,10 +2939,13 @@ impl StorageState {
                 path: object_path.to_owned(),
                 uid: ctx.auth.as_ref().map(|auth| auth.uid.clone()),
                 reason,
-                conditions: fireemu_core_rules::coverage::decided_conditions(ruleset, &coverage)
-                    .iter()
-                    .map(|entry| DeniedCondition::from_entry(entry, rules.source.as_deref()))
-                    .collect(),
+                conditions: fireemu_core_rules::coverage::decided_conditions_with_causes(
+                    ruleset,
+                    &coverage,
+                )
+                .iter()
+                .map(|decided| DeniedCondition::from_decided(decided, rules.source.as_deref()))
+                .collect(),
             });
         }
         Err(fb_denied(self.is_strict(), method))

@@ -37,10 +37,13 @@ fn assert_help(out: &Output, label: &str) -> String {
     text
 }
 
-const COMMANDS: [&str; 7] = [
+const COMMANDS: [&str; 10] = [
     "init",
     "up",
     "exec",
+    "env",
+    "clock",
+    "ctl",
     "emulators:export",
     "doctor",
     "capabilities",
@@ -48,12 +51,15 @@ const COMMANDS: [&str; 7] = [
 ];
 
 /// Every spelling of a command and the canonical command whose help it must print.
-const SPELLINGS: [(&str, &str); 9] = [
+const SPELLINGS: [(&str, &str); 12] = [
     ("init", "init"),
     ("up", "up"),
     ("emulators:start", "up"),
     ("exec", "exec"),
     ("emulators:exec", "exec"),
+    ("env", "env"),
+    ("clock", "clock"),
+    ("ctl", "ctl"),
     ("emulators:export", "emulators:export"),
     ("doctor", "doctor"),
     ("capabilities", "capabilities"),

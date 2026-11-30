@@ -1482,10 +1482,10 @@ async function makeHttpServer(functions, manifest) {
             failure.message === "An unexpected error occurred."
           );
         if (expectedHttpsError) {
-          log("warn", `${spec.name}: ${failure.canonicalName}: ${failure.message}`, undefined, spec.name);
+          log("warn", `${failure.canonicalName}: ${failure.message}`, undefined, spec.name);
         } else {
           const diagnostic = blocking ? invocationFailure(error).diagnostic : failure.diagnostic;
-          log("error", `${spec.name}: ${diagnostic}`, undefined, spec.name);
+          log("error", diagnostic, undefined, spec.name);
         }
       } catch {
         // Diagnostics cannot suppress the already classified response.
@@ -1786,7 +1786,7 @@ async function main() {
         .catch((error) => {
           const failure = invocationFailure(error);
           try {
-            log("error", `${msg.function}: ${failure.diagnostic}`, msg.invocationId, msg.function);
+            log("error", failure.diagnostic, msg.invocationId, msg.function);
           } catch {
             // Diagnostic output cannot suppress the invocation's failure result.
           }

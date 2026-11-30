@@ -128,7 +128,7 @@ class Dispatcher:
                 result = {"type": "result", "invocationId": invocation, "ok": True}
             else:
                 diagnostic, text = failure
-                self._send_log("error", f"{message['function']}: {diagnostic}", invocation, message["function"])
+                self._send_log("error", diagnostic, invocation, message["function"])
                 result = {"type": "result", "invocationId": invocation, "ok": False, "error": _bound(text, _MAX_ERROR_CHARS)}
             self._writer.write(result)
         finally:

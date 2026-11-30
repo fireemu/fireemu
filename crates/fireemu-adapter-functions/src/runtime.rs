@@ -600,6 +600,11 @@ impl RecordLog {
         self.trim();
     }
 
+    fn clear(&mut self) {
+        self.records.clear();
+        self.oldest = self.last.saturating_add(1);
+    }
+
     fn trim(&mut self) {
         while self.records.len() > self.retention {
             self.records.pop_front();
@@ -5694,6 +5699,10 @@ impl FunctionsRuntime {
                 inner.outbox.discard_stale(epoch);
                 inner.causality.reset();
                 inner.trigger_burst.clear();
+                inner.history.clear();
+                inner.dead_letters.clear();
+                inner.succeeded_total = 0;
+                inner.dead_lettered_total = 0;
                 inner.admission_refusals.clear();
                 inner.pending_auth.clear();
                 inner.payloads.clear();
@@ -7757,17 +7766,19 @@ impl FunctionsRuntime {
                     .trigger_burst
                     .entry(function_name.clone())
                     .or_insert((wall, 0, false));
-                if wall.saturating_duration_since(entry.0) > LOOP_WINDOW {
-                    *entry = (wall, 1, false);
-                } else {
-                    entry.1 = entry.1.saturating_add(1);
-                    if entry.1 >= LOOP_WARN_THRESHOLD && !entry.2 {
-                        entry.2 = true;
-                        eprintln_at!(
-                            Level::Warn,
-                            "[functions] warning: trigger {function_name:?} fired {} times within 5s; possible infinite trigger loop",
-                            entry.1
-                        );
+                if !entry.2 {
+                    if wall.saturating_duration_since(entry.0) > LOOP_WINDOW {
+                        *entry = (wall, 1, false);
+                    } else {
+                        entry.1 = entry.1.saturating_add(1);
+                        if entry.1 >= LOOP_WARN_THRESHOLD {
+                            entry.2 = true;
+                            eprintln_at!(
+                                Level::Warn,
+                                "[functions] warning: trigger {function_name:?} fired {} times within 5s; possible infinite trigger loop",
+                                entry.1
+                            );
+                        }
                     }
                 }
             }
@@ -8387,3 +8398,32 @@ mod storage_event_instant_tests;
 
 #[cfg(test)]
 mod event_frame_member_tests;
+
+#[cfg(test)]
+mod record_log_clear_tests {
+    use super::*;
+
+    #[test]
+    fn clear_empties_records_and_keeps_sequence_cursor_monotonic() {
+        let mut log = RecordLog::new(16);
+        let record = InvocationRecord {
+            event_id: 1,
+            function: "sendMail".to_owned(),
+            attempt: 1,
+            outcome: "ok".to_owned(),
+            http_method: None,
+        };
+        log.push(1, record.clone());
+        log.push(2, record.clone());
+        assert_eq!(log.window().len(), 2);
+
+        log.clear();
+        assert!(log.window().is_empty());
+        assert_eq!(log.since(2).unwrap().len(), 0);
+        assert!(log.since(1).is_none());
+
+        log.push(3, record);
+        assert_eq!(log.window().len(), 1);
+        assert_eq!(log.since(2).unwrap().len(), 1);
+    }
+}

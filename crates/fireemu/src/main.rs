@@ -1231,9 +1231,7 @@ fn env_command(args: &[String]) -> Result<(), CliError> {
                 i += 1;
             }
             "--help" | "-h" => {
-                term::write_stdout_line(
-                    "usage: fireemu env [--project <id>] [--json | --shell]\nPrint the emulator environment variables of a running fireemu suite.",
-                );
+                term::write_stdout(&help::command_help(help::Topic::Env));
                 return Ok(());
             }
             other => return Err(CliError::usage(format!("unknown argument {other}"))),
@@ -1257,6 +1255,15 @@ fn env_command(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+fn validate_log_verbosity(value: &str) -> Result<(), CliError> {
+    if Verbosity::parse(value).is_none() {
+        return Err(CliError::usage(format!(
+            "--log-verbosity {value:?} is not one of quiet, silent, info, debug"
+        )));
+    }
+    Ok(())
+}
+
 fn exec_attach_command(args: &[String]) -> ExitCode {
     let run = || -> Result<u8, CliError> {
         let mut project = None;
@@ -1272,7 +1279,7 @@ fn exec_attach_command(args: &[String]) -> ExitCode {
                 "--attach" => i += 1,
                 "--help" | "-h" => {
                     term::write_stdout_line(
-                        "usage: fireemu exec --attach [--project <id>] \"shell script\"\n       fireemu exec --attach [--project <id>] -- <command...>\nRun a command against an already-running fireemu suite.",
+                        "usage: fireemu exec --attach [--project <id>] [--log-verbosity <level>] \"shell script\"\n       fireemu exec --attach [--project <id>] [--log-verbosity <level>] -- <command...>\nRun a command against an already-running fireemu suite.",
                     );
                     return Ok(0);
                 }
@@ -1285,9 +1292,20 @@ fn exec_attach_command(args: &[String]) -> ExitCode {
                     );
                     i += 2;
                 }
+                "--log-verbosity" => {
+                    let value = flags
+                        .get(i + 1)
+                        .ok_or_else(|| CliError::usage("--log-verbosity needs a value"))?;
+                    validate_log_verbosity(value)?;
+                    i += 2;
+                }
+                other if other.starts_with("--log-verbosity=") => {
+                    validate_log_verbosity(&other["--log-verbosity=".len()..])?;
+                    i += 1;
+                }
                 other if other.starts_with('-') => {
                     return Err(CliError::usage(format!(
-                        "exec --attach does not accept {other} (only --project / -P and --attach)"
+                        "exec --attach does not accept {other} (only --project / -P, --log-verbosity, and --attach)"
                     )));
                 }
                 other => {
@@ -1407,9 +1425,7 @@ fn clock_command(args: &[String]) -> Result<(), CliError> {
                 i += 1;
             }
             "--help" | "-h" => {
-                term::write_stdout_line(
-                    "usage: fireemu clock [--project <id>] <get | advance <duration> | freeze | resume | set <iso-instant> [--allow-backwards]>\nControl the virtual clock of a running fireemu suite.",
-                );
+                term::write_stdout(&help::command_help(help::Topic::Clock));
                 return Ok(());
             }
             other => {
@@ -1488,9 +1504,7 @@ fn ctl_command(args: &[String]) -> Result<(), CliError> {
                 i += 2;
             }
             "--help" | "-h" => {
-                term::write_stdout_line(
-                    "usage: fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]\nSend an authenticated request to the running suite's Control API.",
-                );
+                term::write_stdout(&help::command_help(help::Topic::Ctl));
                 return Ok(());
             }
             other => {
@@ -4591,7 +4605,9 @@ fn print_banner(
 ) {
     outln!("fireemu {verb} (v{})", env!("CARGO_PKG_VERSION"));
     outln!("  config:           {config_origin}");
-    if let Some(sites) = &cfg.hosting {
+    if !only.hosting {
+        outln!("  hosting:          not selected by --only (nothing is bound)");
+    } else if let Some(sites) = &cfg.hosting {
         for (site, addr) in sites.iter().zip(&addrs.hosting_sites) {
             let name = site
                 .site()
@@ -4599,7 +4615,7 @@ fn print_banner(
             outln!("  {name} (HTTP):     http://{addr}/");
         }
     } else {
-        outln!("  hosting:          not selected by --only (nothing is bound)");
+        outln!("  hosting:          not configured (hosting.public in firebase.json)");
     }
     match addrs.firestore {
         Some(a) => outln!("  firestore (gRPC + REST): {a}   FIRESTORE_EMULATOR_HOST={a}"),
@@ -4997,13 +5013,22 @@ fn app_check_state(
         registry.set_denial_notice(Arc::new(move |obs| {
             let first = notified.lock().is_ok_and(|mut set| set.insert(obs.service));
             if first {
-                errln!(
-                    "note: {}: App Check rejected {} ({}; appCheck.services.{} = \"enforced\")",
-                    obs.service,
-                    obs.operation,
-                    obs.category,
-                    obs.service
-                );
+                if obs.mode == fireemu_core_app_check::BaselineMode::Enforced {
+                    errln!(
+                        "note: {}: App Check rejected {} ({}; appCheck.services.{} = \"enforced\")",
+                        obs.service,
+                        obs.operation,
+                        obs.category,
+                        obs.service
+                    );
+                } else {
+                    errln!(
+                        "note: {}: App Check rejected {} ({})",
+                        obs.service,
+                        obs.operation,
+                        obs.category
+                    );
+                }
             }
         }));
     }
