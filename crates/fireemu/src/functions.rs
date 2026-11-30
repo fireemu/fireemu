@@ -3829,11 +3829,8 @@ fn select_probed_node(
             ));
         } else {
             let any_matches_engine = installations.iter().any(|candidate| {
-                node_engine_matches(
-                    engines,
-                    (candidate.major, candidate.minor, candidate.patch),
-                )
-                .unwrap_or(false)
+                node_engine_matches(engines, (candidate.major, candidate.minor, candidate.patch))
+                    .unwrap_or(false)
             });
             if any_matches_engine {
                 notes.push(format!(

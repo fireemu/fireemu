@@ -499,7 +499,10 @@ pub struct DecidedCondition {
 }
 
 fn is_failing(values: &[(ExprValue, u64)]) -> bool {
-    !values.is_empty() && values.iter().any(|(v, _)| !matches!(v, ExprValue::Bool(true)))
+    !values.is_empty()
+        && values
+            .iter()
+            .any(|(v, _)| !matches!(v, ExprValue::Bool(true)))
 }
 
 fn collect_and_operands<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {

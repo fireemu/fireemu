@@ -324,7 +324,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
       try{
         const info=await checked(signal,()=>lstat(join(dir,marker)));
         if(info.isFile()||info.isSymbolicLink())return true;
-      }catch(error){if(error.code!=='ENOENT')throw error;}
+      }catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
     }
     return false;
   };
@@ -486,7 +486,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
       try{
         const info=await checked(signal,()=>lstat(candidate));
         if(info.isFile()||info.isSymbolicLink())return candidate;
-      }catch(error){if(error.code!=='ENOENT')throw error;}
+      }catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
     }
   };
   let input;

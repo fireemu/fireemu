@@ -1577,8 +1577,7 @@ fn decide(
                 uid: uid.clone(),
                 reason: fireemu_core_rules::denial::deny_reason_summary(reason),
                 conditions: fireemu_core_rules::coverage::decided_conditions_with_causes(
-                    ruleset,
-                    &coverage,
+                    ruleset, &coverage,
                 )
                 .iter()
                 .map(|decided| DeniedCondition::from_decided(decided, sink.source))

@@ -1352,11 +1352,23 @@ fn storage_matches_any_pict_matrix() {
         ("firebasestorage_app", "strict", Some(FSAPP), APPSPOT, false),
         ("firebasestorage_app", "emulator", None, CUSTOM, false),
         ("appspot_com", "strict", Some(CUSTOM), CUSTOM, true),
-        ("firebasestorage_app", "emulator", Some(APPSPOT), CUSTOM, false),
+        (
+            "firebasestorage_app",
+            "emulator",
+            Some(APPSPOT),
+            CUSTOM,
+            false,
+        ),
         ("appspot_com", "emulator", Some(FSAPP), APPSPOT, false),
         ("appspot_com", "emulator", Some(APPSPOT), FSAPP, false),
         ("both", "strict", None, APPSPOT, true),
-        ("firebasestorage_app", "emulator", Some(CUSTOM), FSAPP, false),
+        (
+            "firebasestorage_app",
+            "emulator",
+            Some(CUSTOM),
+            FSAPP,
+            false,
+        ),
         ("both", "emulator", None, FSAPP, false),
         ("appspot_com", "emulator", None, CUSTOM, false),
         ("both", "emulator", Some(FSAPP), CUSTOM, false),
@@ -1378,10 +1390,9 @@ fn storage_matches_any_pict_matrix() {
             )],
             ignored: Vec::new(),
         };
-        let matched =
-            !manifest
-                .storage_matches_any(write_bucket, &default_buckets, ObjectEvent::Finalized)
-                .is_empty();
+        let matched = !manifest
+            .storage_matches_any(write_bucket, &default_buckets, ObjectEvent::Finalized)
+            .is_empty();
         assert_eq!(
             matched, expected,
             "mode={mode} profile={profile} declared={declared:?} write_bucket={write_bucket}"

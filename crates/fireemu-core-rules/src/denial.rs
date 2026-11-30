@@ -74,10 +74,7 @@ impl DeniedCondition {
 
     /// A decided condition with its optional first failing sub-expression.
     #[must_use]
-    pub fn from_decided(
-        decided: &crate::coverage::DecidedCondition,
-        source: Option<&str>,
-    ) -> Self {
+    pub fn from_decided(decided: &crate::coverage::DecidedCondition, source: Option<&str>) -> Self {
         let mut condition = Self::from_entry(&decided.entry, source);
         condition.failed_subexpression = decided
             .failed_subexpression
@@ -326,7 +323,8 @@ mod tests {
 
     #[test]
     fn from_decided_formats_first_failing_subexpression() {
-        let source = "allow read: if request.auth != null && request.auth.uid == resource.data.owner;";
+        let source =
+            "allow read: if request.auth != null && request.auth.uid == resource.data.owner;";
         let top = entry(
             source,
             "request.auth != null && request.auth.uid == resource.data.owner",

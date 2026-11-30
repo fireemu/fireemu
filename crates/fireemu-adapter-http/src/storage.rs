@@ -2940,8 +2940,7 @@ impl StorageState {
                 uid: ctx.auth.as_ref().map(|auth| auth.uid.clone()),
                 reason,
                 conditions: fireemu_core_rules::coverage::decided_conditions_with_causes(
-                    ruleset,
-                    &coverage,
+                    ruleset, &coverage,
                 )
                 .iter()
                 .map(|decided| DeniedCondition::from_decided(decided, rules.source.as_deref()))
