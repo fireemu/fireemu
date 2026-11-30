@@ -23,7 +23,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 - Bucket-less Storage triggers under `storage.defaultBucket = "both"` (the default under `strict`) now fire for both `<project>.appspot.com` and `<project>.firebasestorage.app` even when the Firebase Functions SDK expands an omitted `bucket` option to `FIREBASE_CONFIG.storageBucket`.
 - `fireemu --help` and `fireemu help <command>` now include `env`, `clock`, and `ctl` (and document `exec --attach`), and `fireemu exec --attach` accepts and validates `--log-verbosity`.
-- `FunctionsRuntime::reset_at()` clears invocation history (`functions.invocations()`), dead letters, and completion counters on state rewind while preserving sequence cursor monotonicity.
+- Session snapshot restore (`world.resetState()` / `restore()`) clears invocation history (`functions.invocations()`), dead letters, and completion counters while preserving sequence cursor monotonicity (interactive `session:reset` retains prior-epoch history for the UI timeline).
 - Suppress repeated infinite-trigger-loop warnings within the same session, remove duplicate function names in Node.js and Python runner error logs, and omit nonexistent `appCheck.services.<service> = "enforced"` keys from non-enforced App Check rejection notes (such as token exchange refusals).
 
 ## [0.72.0] - 2026-11-30

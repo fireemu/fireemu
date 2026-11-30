@@ -197,12 +197,6 @@ pub const DAEMON_OPTIONS: &[OptionSpec] = &[
         Value::None,
         "Shut down when standard input is closed. For tooling such as fireemu/testing. Default: off.",
     ),
-    OptionSpec {
-        flags: &["--attach"],
-        value: Value::None,
-        text: "Run the command against an already-running fireemu suite (discovered via the Emulator Hub locator) instead of starting a new suite.",
-        exec_only: true,
-    },
 ];
 
 const HELP_OPTION: &str = "  -h, --help\n        Print this help and exit.\n";

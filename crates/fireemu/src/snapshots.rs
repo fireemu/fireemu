@@ -830,10 +830,11 @@ impl SnapshotHook for Functions {
             .publication_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match part.downcast_ref::<fireemu_core_types::time::LogicalInstant>() {
-            Some(at) => self.runtime.reset_at(*at),
-            None => self.runtime.reset(),
-        }
+        let at = part
+            .downcast_ref::<fireemu_core_types::time::LogicalInstant>()
+            .copied()
+            .unwrap_or_else(|| self.runtime.now());
+        self.runtime.reset_for_snapshot_restore(at);
         Ok(())
     }
 }

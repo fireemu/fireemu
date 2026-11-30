@@ -116,7 +116,7 @@ def test_a_raising_handler_is_a_failed_result_and_a_log_frame_with_the_traceback
     assert writer.result("i-1") == {"type": "result", "invocationId": "i-1", "ok": False, "error": "handler broke"}
     log = writer.wait_for(lambda f: f["type"] == "log")
     assert log["level"] == "error" and log["invocationId"] == "i-1" and log["functionName"] == "f" and log["user"] is False
-    assert log["message"].startswith("f: Traceback") and "RuntimeError: handler broke" in log["message"]
+    assert log["message"].startswith("Traceback") and "RuntimeError: handler broke" in log["message"]
 
 
 def test_a_handler_that_exits_still_answers_the_daemon():
@@ -306,7 +306,8 @@ def test_a_failed_scheduled_attempt_logs_its_one_line_not_a_runner_traceback():
 
     writer = run_schedule(lambda request: Answer())
     log = writer.wait_for(lambda f: f["type"] == "log" and f["invocationId"] == "s-1")
-    assert log["message"] == "f: the scheduled function answered 500: it broke"
+    assert log["message"] == "the scheduled function answered 500: it broke"
+    assert log["functionName"] == "f"
     assert log["level"] == "error"
 
 

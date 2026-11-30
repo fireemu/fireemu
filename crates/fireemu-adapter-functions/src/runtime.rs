@@ -5667,7 +5667,20 @@ impl FunctionsRuntime {
 
     /// [`Self::reset`] with the schedules restarting from `now` instead of the clock's current
     /// time, for a restore that must not depend on whether the clock was put back first.
+    /// Resets the runtime to `now`, preserving diagnostic invocation history (used by
+    /// `POST /v1/sessions/default:reset` so the Emulator UI event timeline retains prior epochs).
     pub fn reset_at(self: &Arc<Self>, now: LogicalInstant) {
+        self.reset_at_impl(now, false);
+    }
+
+    /// Resets the runtime to `now` for a session snapshot restore (e.g. `world.resetState()`),
+    /// clearing invocation history and dead-letter logs so prior tests do not leak into
+    /// `functions.invocations()`.
+    pub fn reset_for_snapshot_restore(self: &Arc<Self>, now: LogicalInstant) {
+        self.reset_at_impl(now, true);
+    }
+
+    fn reset_at_impl(self: &Arc<Self>, now: LogicalInstant, clear_history: bool) {
         if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -5699,10 +5712,12 @@ impl FunctionsRuntime {
                 inner.outbox.discard_stale(epoch);
                 inner.causality.reset();
                 inner.trigger_burst.clear();
-                inner.history.clear();
-                inner.dead_letters.clear();
-                inner.succeeded_total = 0;
-                inner.dead_lettered_total = 0;
+                if clear_history {
+                    inner.history.clear();
+                    inner.dead_letters.clear();
+                    inner.succeeded_total = 0;
+                    inner.dead_lettered_total = 0;
+                }
                 inner.admission_refusals.clear();
                 inner.pending_auth.clear();
                 inner.payloads.clear();
