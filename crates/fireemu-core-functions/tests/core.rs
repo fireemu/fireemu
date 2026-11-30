@@ -1334,3 +1334,57 @@ fn the_work_counter_is_deterministic() {
         "a window ending in the repeated hour starts its walk at the right height"
     );
 }
+
+#[test]
+fn storage_matches_any_pict_matrix() {
+    const APPSPOT: &str = "demo-app.appspot.com";
+    const FSAPP: &str = "demo-app.firebasestorage.app";
+    const CUSTOM: &str = "custom-bucket";
+
+    // PICT-generated 16 cases (including all 6 required seed rows):
+    // (default_bucket_mode, profile, trigger_declared, write_bucket, expected_match)
+    let cases = [
+        ("both", "strict", Some(APPSPOT), FSAPP, true),
+        ("both", "strict", Some(APPSPOT), APPSPOT, true),
+        ("both", "strict", Some(FSAPP), APPSPOT, false),
+        ("both", "strict", Some(CUSTOM), APPSPOT, false),
+        ("firebasestorage_app", "strict", Some(FSAPP), FSAPP, true),
+        ("firebasestorage_app", "strict", Some(FSAPP), APPSPOT, false),
+        ("firebasestorage_app", "emulator", None, CUSTOM, false),
+        ("appspot_com", "strict", Some(CUSTOM), CUSTOM, true),
+        ("firebasestorage_app", "emulator", Some(APPSPOT), CUSTOM, false),
+        ("appspot_com", "emulator", Some(FSAPP), APPSPOT, false),
+        ("appspot_com", "emulator", Some(APPSPOT), FSAPP, false),
+        ("both", "strict", None, APPSPOT, true),
+        ("firebasestorage_app", "emulator", Some(CUSTOM), FSAPP, false),
+        ("both", "emulator", None, FSAPP, false),
+        ("appspot_com", "emulator", None, CUSTOM, false),
+        ("both", "emulator", Some(FSAPP), CUSTOM, false),
+    ];
+
+    for (mode, profile, declared, write_bucket, expected) in cases {
+        let default_buckets: Vec<&str> = match (profile, mode) {
+            ("strict", "both") => vec![APPSPOT, FSAPP],
+            ("strict", "firebasestorage_app") => vec![FSAPP],
+            _ => vec![APPSPOT],
+        };
+        let manifest = FunctionManifest {
+            functions: vec![function(
+                "onUpload",
+                Trigger::Storage {
+                    event: ObjectEvent::Finalized,
+                    bucket: declared.map(str::to_owned),
+                },
+            )],
+            ignored: Vec::new(),
+        };
+        let matched =
+            !manifest
+                .storage_matches_any(write_bucket, &default_buckets, ObjectEvent::Finalized)
+                .is_empty();
+        assert_eq!(
+            matched, expected,
+            "mode={mode} profile={profile} declared={declared:?} write_bucket={write_bucket}"
+        );
+    }
+}

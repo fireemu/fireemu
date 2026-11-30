@@ -2477,13 +2477,10 @@ fn runner_debug_features(
 /// (`functionsEmulator.js:1010-1026` with `constructDefaultAdminSdkConfig`,
 /// `adminSdkConfig.js:13`).
 ///
-/// `databaseURL` is present even though fireemu serves no Realtime Database, and points where
-/// the official emulator points it when no Database emulator is running:
-/// `https://<project>.firebaseio.com`. It is not decoration. `firebase-functions/v1`
-/// `database.ref(...)` reads it while the endpoint is being described and throws
-/// `Missing expected firebase config value databaseURL` when it is absent, so omitting the
-/// key turns a codebase with one v1 Realtime Database trigger into a runner that dies with a
-/// stack trace instead of a codebase whose unserved trigger is named.
+/// `databaseURL` points at the project's default Realtime Database instance
+/// (`https://<project>-default-rtdb.firebaseio.com`), matching the `<project>-default-rtdb`
+/// namespace that clients, Rules, and the Realtime Database emulator use by default.
+/// `firebase-functions/v1` `database.ref(...)` also reads it while endpoints are discovered.
 #[cfg(test)]
 #[allow(dead_code)]
 #[must_use]
@@ -2505,7 +2502,7 @@ pub fn firebase_config_for(
     let storage_bucket = primary_storage_default_bucket(project, default_bucket, profile);
     serde_json::json!({
         "storageBucket": storage_bucket,
-        "databaseURL": format!("https://{project}.firebaseio.com"),
+        "databaseURL": format!("https://{project}-default-rtdb.firebaseio.com"),
         "projectId": project,
     })
     .to_string()
@@ -3831,14 +3828,32 @@ fn select_probed_node(
                     ))
             ));
         } else {
-            notes.push(format!(
-                "note: {label}: selected Node v{} as a loader-capable local fallback; package.json engines.node {:?}{} does not include it",
-                installation.version,
-                engines,
-                runtime_major.map_or_else(String::new, |major| format!(
-                    " and firebase runtime nodejs{major}"
-                ))
-            ));
+            let any_matches_engine = installations.iter().any(|candidate| {
+                node_engine_matches(
+                    engines,
+                    (candidate.major, candidate.minor, candidate.patch),
+                )
+                .unwrap_or(false)
+            });
+            if any_matches_engine {
+                notes.push(format!(
+                    "note: {label}: selected Node v{} as a loader-capable local fallback; package.json engines.node {:?}{} does not include it",
+                    installation.version,
+                    engines,
+                    runtime_major.map_or_else(String::new, |major| format!(
+                        " and firebase runtime nodejs{major}"
+                    ))
+                ));
+            } else {
+                notes.push(format!(
+                    "note: {label}: selected local Node v{} because no discovered Node matches package.json engines.node {:?}{} (set FIREEMU_NODE to choose a specific binary)",
+                    installation.version,
+                    engines,
+                    runtime_major.map_or_else(String::new, |major| format!(
+                        " and firebase runtime nodejs{major}"
+                    ))
+                ));
+            }
         }
     } else if let Some(major) = runtime_major {
         if major != installation.major {
@@ -20287,5 +20302,52 @@ throw new Error('intentional sibling startup failure');
             !rewritten.contains("/tmp/fireemu-reload-123"),
             "{rewritten}"
         );
+    }
+
+    #[test]
+    fn firebase_config_uses_default_rtdb_instance_and_storage_buckets() {
+        use super::{extra_storage_default_buckets, firebase_config_for};
+        use fireemu_adapter_http::storage::DefaultBuckets;
+
+        let both: serde_json::Value = serde_json::from_str(&firebase_config_for(
+            "helpdesk-prod-1234",
+            DefaultBuckets::Both,
+            CompatibilityProfile::Strict,
+        ))
+        .unwrap();
+        assert_eq!(
+            both["databaseURL"],
+            "https://helpdesk-prod-1234-default-rtdb.firebaseio.com"
+        );
+        assert_eq!(both["storageBucket"], "helpdesk-prod-1234.appspot.com");
+        assert_eq!(
+            extra_storage_default_buckets(
+                "helpdesk-prod-1234",
+                DefaultBuckets::Both,
+                CompatibilityProfile::Strict,
+            ),
+            vec!["helpdesk-prod-1234.firebasestorage.app"]
+        );
+
+        let fsapp: serde_json::Value = serde_json::from_str(&firebase_config_for(
+            "helpdesk-prod-1234",
+            DefaultBuckets::FirebaseStorageApp,
+            CompatibilityProfile::Strict,
+        ))
+        .unwrap();
+        assert_eq!(
+            fsapp["databaseURL"],
+            "https://helpdesk-prod-1234-default-rtdb.firebaseio.com"
+        );
+        assert_eq!(
+            fsapp["storageBucket"],
+            "helpdesk-prod-1234.firebasestorage.app"
+        );
+        assert!(extra_storage_default_buckets(
+            "helpdesk-prod-1234",
+            DefaultBuckets::FirebaseStorageApp,
+            CompatibilityProfile::Strict,
+        )
+        .is_empty());
     }
 }

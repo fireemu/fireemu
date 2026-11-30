@@ -1273,7 +1273,9 @@ impl FunctionManifest {
     }
 
     /// Functions whose Storage trigger fires for `event` on `bucket`, matching any of
-    /// `default_buckets` when the trigger did not declare an explicit bucket.
+    /// `default_buckets` when the trigger did not declare an explicit bucket or when it
+    /// resolved to the primary default bucket (`default_buckets[0]`, as the Firebase
+    /// Functions SDKs expand `FIREBASE_CONFIG.storageBucket` when `bucket` is omitted).
     #[must_use]
     pub fn storage_matches_any<S: AsRef<str>>(
         &self,
@@ -1281,6 +1283,7 @@ impl FunctionManifest {
         default_buckets: &[S],
         event: ObjectEvent,
     ) -> Vec<&FunctionSpec> {
+        let primary_default = default_buckets.first().map(AsRef::as_ref);
         self.functions
             .iter()
             .filter(|f| match &f.trigger {
@@ -1290,7 +1293,11 @@ impl FunctionManifest {
                 } => {
                     *e == event
                         && match b.as_deref() {
-                            Some(declared) => declared == bucket,
+                            Some(declared) => {
+                                declared == bucket
+                                    || (primary_default == Some(declared)
+                                        && default_buckets.iter().any(|d| d.as_ref() == bucket))
+                            }
                             None => default_buckets.iter().any(|d| d.as_ref() == bucket),
                         }
                 }
