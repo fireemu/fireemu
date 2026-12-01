@@ -464,102 +464,72 @@
 	margin-top: 1.25rem;
 }
 
-/* ---- Compact performance benchmark strip inside Hero ---- */
+/* ---- Compact uv-style tabbed benchmark bar inside Hero ---- */
 
 .lp-perf-strip {
+	--lp-perf-bar-height: 1.5rem;
+	--lp-perf-fill-fireemu: var(--fe-accent);
+	--lp-perf-fill-official: color-mix(in oklch, var(--fe-border-control) 50%, var(--fe-border));
 	grid-column: 1 / -1;
 	border-top: 1px solid var(--fe-border);
-	padding-top: 1.75rem;
+	padding-top: 1.5rem;
 	scroll-margin-top: calc(var(--sl-nav-height) + 1.5rem);
 }
-.lp-perf-grid {
-	display: grid;
-	grid-template-columns: repeat(3, minmax(0, 1fr));
-	gap: 0;
-}
-.lp-perf-card {
-	--lp-perf-bar-height: 0.375rem;
-	--lp-perf-track: color-mix(in oklch, var(--fe-border) 40%, transparent);
-	--lp-perf-fill-fireemu: var(--fe-accent);
-	--lp-perf-fill-official: color-mix(in oklch, var(--fe-border-control) 45%, var(--fe-border));
-	min-width: 0;
-	display: flex;
-	flex-direction: column;
-	gap: 0.75rem;
-	padding-inline: 1.5rem;
-	border-inline-start: 1px solid var(--fe-border);
-}
-.lp-perf-card:first-child {
-	padding-inline-start: 0;
-	border-inline-start: 0;
-}
-.lp-perf-card:last-child {
-	padding-inline-end: 0;
-}
-/* Cards in the same grid row share their row tracks, so the bars line up even when one
-   heading wraps to more lines than its neighbours (long German or Spanish labels). */
-@supports (grid-template-rows: subgrid) {
-	.lp-perf-card {
-		display: grid;
-		grid-row: span 2;
-		grid-template-rows: subgrid;
-		row-gap: 0.75rem;
-	}
-}
-.lp-perf-head {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: baseline;
-	justify-content: space-between;
-	gap: 0.25rem 0.75rem;
-}
-.lp-perf-head h2 {
-	font-size: 0.9375rem;
-	font-weight: 600;
-	letter-spacing: -0.01em;
-	line-height: 1.35;
-	color: var(--fe-fg-secondary);
+.lp-perf-strip starlight-tabs {
 	margin: 0;
-	overflow-wrap: break-word;
-	hyphens: auto;
 }
-.lp-perf-badge {
-	font-size: var(--fe-text-min);
-	font-weight: 600;
-	color: var(--fe-accent);
-	white-space: nowrap;
-}
-.lp-perf-values {
-	margin: 0;
+.lp-perf-chart {
+	margin: 1rem 0 0;
 	display: grid;
 	gap: 0.625rem;
 }
-/* Label and value on the first line, the bar across the full width below them. */
 .lp-perf-row {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto;
-	align-items: baseline;
-	gap: 0.25rem 0.75rem;
+	grid-template-columns: 11rem minmax(0, 1fr);
+	align-items: center;
+	gap: 0.75rem 1.25rem;
 }
-.lp-perf-values dt {
+.lp-perf-row dt {
 	min-width: 0;
 	font-size: var(--fe-text-min);
 	line-height: 1.35;
 	color: var(--fe-fg-muted);
+	text-align: end;
 	overflow-wrap: break-word;
 }
-.lp-perf-values dd {
+.lp-perf-row-fireemu dt {
+	font-weight: 600;
+	color: var(--fe-fg);
+}
+.lp-perf-track {
 	margin: 0;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
 	font-variant-numeric: tabular-nums;
+}
+.lp-perf-bar {
+	display: block;
+	flex: 0 0 auto;
+	width: calc((100% - 6.5rem) * var(--lp-perf-bar-ratio, 0));
+	min-width: 8px;
+	max-width: calc(100% - 6.5rem);
+	height: var(--lp-perf-bar-height);
+	background: var(--lp-perf-fill-official);
+	border-radius: 2px;
+}
+.lp-perf-row-fireemu .lp-perf-bar {
+	background: var(--lp-perf-fill-fireemu);
 }
 .lp-perf-primary,
 .lp-perf-baseline {
+	flex: 0 0 auto;
 	line-height: 1.2;
-	text-align: end;
 	white-space: nowrap;
 }
 .lp-perf-primary {
-	font-size: 1.0625rem;
+	font-size: 1rem;
 	font-weight: 600;
 	color: var(--fe-fg);
 }
@@ -567,57 +537,39 @@
 	font-size: var(--fe-text-min);
 	color: var(--fe-fg-muted);
 }
-.lp-perf-values .lp-perf-bar {
-	grid-column: 1 / -1;
-	align-self: stretch;
-	height: var(--lp-perf-bar-height);
-	background: var(--lp-perf-track);
-}
-.lp-perf-bar > span {
-	display: block;
-	width: var(--lp-perf-bar-width, 0%);
-	/* barWidths() never goes below 2%, but 2% of a narrow card is under a pixel. */
-	min-width: 6px;
-	max-width: 100%;
-	height: 100%;
-	background: var(--lp-perf-fill-official);
-}
-.lp-perf-row-fireemu .lp-perf-bar > span {
-	background: var(--lp-perf-fill-fireemu);
+.lp-perf-badge {
+	flex: 0 1 auto;
+	font-size: var(--fe-text-min);
+	font-weight: 600;
+	color: var(--fe-accent);
+	white-space: nowrap;
 }
 @media (forced-colors: active) {
-	.lp-perf-values .lp-perf-bar {
+	.lp-perf-bar {
 		forced-color-adjust: none;
-		background: Canvas;
+		background: GrayText;
 		outline: 1px solid CanvasText;
 	}
-	.lp-perf-bar > span {
-		background: GrayText;
-	}
-	.lp-perf-row-fireemu .lp-perf-bar > span {
+	.lp-perf-row-fireemu .lp-perf-bar {
 		background: Highlight;
 	}
 }
 .lp-perf-caption {
-	margin: 1.125rem 0 0;
+	margin: 1rem 0 0;
 	color: var(--fe-fg-muted);
 	font-size: var(--fe-text-min);
 	line-height: 1.6;
 }
 @media (max-width: 50rem) {
-	.lp-perf-grid {
+	.lp-perf-row {
 		grid-template-columns: 1fr;
-		gap: 0;
+		gap: 0.25rem;
 	}
-	.lp-perf-card {
-		padding-inline: 0;
-		padding-top: 1.125rem;
-		border-inline-start: 0;
-		border-top: 1px solid var(--fe-border);
+	.lp-perf-row dt {
+		text-align: start;
 	}
-	.lp-perf-card:first-child {
-		padding-top: 0;
-		border-top: 0;
+	.lp-perf-bar {
+		height: 1.25rem;
 	}
 }
 
