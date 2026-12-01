@@ -263,7 +263,7 @@ JavaScript / TypeScript向けの`fireemu/testing`に加え、インストール�
 |---|---|---|
 | **Python** | [`sdks/python/fireemu_testing`](https://github.com/fireemu/fireemu/tree/main/sdks/python/fireemu_testing) | `pip install fireemu-testing`（`[pytest]` extra対応） |
 | **Go** | [`sdks/go/fireemu`](https://github.com/fireemu/fireemu/tree/main/sdks/go/fireemu) | `go get github.com/fireemu/fireemu/sdks/go/fireemu` |
-| **JVM（Java / Kotlin）** | [`sdks/jvm`](https://github.com/fireemu/fireemu/tree/main/sdks/jvm) | Gradle / Maven（`io.fireemu:fireemu-testing`、JUnit 5 `FireemuExtension`同梱） |
+| **JVM（Java / Kotlin）** | [`sdks/jvm`](https://github.com/fireemu/fireemu/tree/main/sdks/jvm) | Gradle / Maven（`io.github.fireemu:fireemu-testing`、JUnit 5 `FireemuExtension`同梱） |
 | **Swift** | [`sdks/swift`](https://github.com/fireemu/fireemu/tree/main/sdks/swift) | Swift Package Manager（`FireemuTesting`、`Foundation`のみ） |
 | **Dart / Flutter** | [`sdks/dart`](https://github.com/fireemu/fireemu/tree/main/sdks/dart) | `fireemu_testing`（`dart:io`のみ） |
 

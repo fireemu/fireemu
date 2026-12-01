@@ -10,7 +10,7 @@ Install the standalone `fireemu` binary (via Homebrew, Shell installer, Nix, or 
 
 ```kotlin
 dependencies {
-    testImplementation("io.fireemu:fireemu-testing:0.1.0")
+    testImplementation("io.github.fireemu:fireemu-testing:0.1.0")
 }
 ```
 

@@ -3,6 +3,12 @@ description: Lightweight, zero-dependency Dart & Flutter Test World wrapper for 
 version: 0.1.0
 homepage: https://fireemu.github.io/fireemu/
 repository: https://github.com/fireemu/fireemu/tree/main/sdks/dart
+issue_tracker: https://github.com/fireemu/fireemu/issues
+topics:
+  - firebase
+  - emulator
+  - firestore
+  - testing
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
