@@ -289,6 +289,14 @@ const resources = [
 				</div>
 			</aside>
 			<div class="lp-perf-strip" id="performance" aria-label={t('landing.perfHeading')}>
+				<div class="lp-perf-bar-head">
+					<p class="lp-perf-eyebrow">
+						<strong>{t('landing.perf.fireemu')}</strong> vs {t('landing.perf.official')}
+					</p>
+					<a class="lp-perf-more" href={to('compatibility/performance/')}>
+						{t('landing.perf.link')} <span aria-hidden="true">→</span>
+					</a>
+				</div>
 				<dl class="lp-perf-cards">
 					{
 						perfCards.map((card) => (
@@ -314,8 +322,7 @@ const resources = [
 					}
 				</dl>
 				<p class="lp-perf-caption">
-					<Fragment set:html={perfCaption} />{' '}
-					<a href={to('compatibility/performance/')}>{t('landing.perf.link')}</a>
+					<Fragment set:html={perfCaption} />
 				</p>
 			</div>
 		</section>

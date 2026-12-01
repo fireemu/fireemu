@@ -470,6 +470,27 @@
 	grid-column: 1 / -1;
 	scroll-margin-top: calc(var(--sl-nav-height) + 1.5rem);
 }
+.lp-perf-bar-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.5rem 1.25rem;
+	margin-bottom: 0.75rem;
+}
+.lp-perf-eyebrow {
+	margin: 0;
+	font-size: var(--fe-text-min);
+	color: var(--fe-fg-muted);
+}
+.lp-perf-eyebrow strong {
+	font-weight: 600;
+	color: var(--fe-fg);
+}
+.lp-perf-more {
+	font-size: var(--fe-text-min);
+	white-space: nowrap;
+}
 .lp-perf-cards {
 	margin: 0;
 	display: grid;
