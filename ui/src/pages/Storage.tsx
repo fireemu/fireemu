@@ -380,6 +380,16 @@ const Storage: Component = () => {
 
   createEffect(
     on(
+      () => appState.project(),
+      () => {
+        setSelectedSignal(null);
+        setSearch({ bucket: undefined, object: undefined });
+      },
+      { defer: true },
+    ),
+  );
+  createEffect(
+    on(
       () => [bucket(), prefix()] as const,
       () => void list.load(),
     ),

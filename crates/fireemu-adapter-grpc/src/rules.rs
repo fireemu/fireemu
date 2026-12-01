@@ -1591,14 +1591,16 @@ fn decide(
         let sink = sink.diagnostics;
         let trace = trace_enabled.then(|| {
             let expressions = coverage.trace_entries();
+            let project = path.project().as_str().to_owned();
             let path = path.relative();
             let reason = denial.clone().unwrap_or_default();
-            (expressions, path, uid, reason, database)
+            (expressions, project, path, uid, reason, database)
         });
         if let Ok(mut sink) = sink.lock() {
-            if let Some((expressions, path, uid, reason, database)) = trace {
+            if let Some((expressions, project, path, uid, reason, database)) = trace {
                 sink.push(&coverage, move |sequence| RequestTrace {
                     sequence,
+                    project: Some(project),
                     database: Some(database),
                     method: method_name(method),
                     path,
@@ -1632,7 +1634,11 @@ pub struct ReplayDocumentGetOutcome {
 
 /// Evaluates Firestore Security Rules for a single document `get` without recording diagnostics,
 /// coverage, or mutations, using a single consistent read snapshot of the target database.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an internal error string if the database catalog or database lock is poisoned/detached
+/// instead of silently evaluating against an empty database.
 pub fn replay_document_get(
     ruleset: &Ruleset,
     backend: &Arc<crate::local::LocalBackend>,
@@ -1640,7 +1646,7 @@ pub fn replay_document_get(
     path: &DocumentPath,
     auth: Option<&AuthContext>,
     now: LogicalInstant,
-) -> ReplayDocumentGetOutcome {
+) -> Result<ReplayDocumentGetOutcome, &'static str> {
     struct EmptyDatabaseReader<'a> {
         parent: &'a Parent,
     }
@@ -1694,7 +1700,7 @@ pub fn replay_document_get(
     };
 
     backend
-        .read_unadmitted(parent, |db| {
+        .read_unadmitted_checked(parent, |db| {
             let resource = dependencies
                 .existing_resource()
                 .then(|| db.get(path).map(resource_value))
@@ -1706,7 +1712,7 @@ pub fn replay_document_get(
             };
             eval_with(resource, &reader)
         })
-        .unwrap_or_else(|| eval_with(None, &EmptyDatabaseReader { parent }))
+        .map(|opt| opt.unwrap_or_else(|| eval_with(None, &EmptyDatabaseReader { parent })))
 }
 
 /// Where one ruleset snapshot's decisions go: its diagnostics (coverage and request traces),
@@ -1806,6 +1812,7 @@ fn denied_quietly(
         let database = sink.database.to_owned();
         diagnostics.push(&Coverage::default(), move |sequence| RequestTrace {
             sequence,
+            project: None,
             database: Some(database),
             method: method_name(method),
             path,

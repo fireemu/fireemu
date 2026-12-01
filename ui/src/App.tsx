@@ -131,6 +131,7 @@ const OFFICIAL_NAV: NavItem[] = [
     key: "nav.alerts",
     icon: IconAlerts,
     keywords: "crashlytics eventarc",
+    active: () => appState.config().functionsConfigured,
   },
   {
     href: "/rules",

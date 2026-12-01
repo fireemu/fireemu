@@ -306,6 +306,9 @@ pub struct RulesReplay {
             >,
         >,
     >,
+    /// Whether named databases without an explicit ruleset fall back to the default database
+    /// ruleset (`true` under the `emulator` profile, `false` under `strict`).
+    pub fallback_default_database_rules: bool,
 }
 
 impl RulesReplay {
@@ -319,10 +322,16 @@ impl RulesReplay {
         if let Some(slot) = self.database_rules.get(database) {
             return Some(slot.clone());
         }
-        self.runtime_database_rules
+        if let Some(slot) = self
+            .runtime_database_rules
             .read()
             .ok()
             .and_then(|map| map.get(database).cloned())
+        {
+            return Some(slot);
+        }
+        self.fallback_default_database_rules
+            .then(|| self.rules.clone())
     }
 }
 
@@ -473,7 +482,8 @@ impl fireemu_adapter_http::control::RulesReplayHook for RulesReplay {
             &doc_path,
             auth.as_ref(),
             now,
-        );
+        )
+        .map_err(|e| RulesReplayError::Internal(e.to_owned()))?;
         Ok(RulesReplayOutcome {
             database: request.database.clone(),
             path: doc_path.relative(),
@@ -2580,6 +2590,7 @@ service cloud.firestore {
             rules: rules.clone(),
             database_rules: BTreeMap::new(),
             runtime_database_rules: Arc::new(RwLock::new(BTreeMap::new())),
+            fallback_default_database_rules: false,
         };
 
         let req = |path: &str, uid: Option<String>| RulesReplayRequest {

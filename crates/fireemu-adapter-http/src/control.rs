@@ -1424,6 +1424,9 @@ fn rules_requests_route(state: &ControlState, method: &str, is_default: bool) ->
                 expression
             }).collect::<Vec<_>>(),
         });
+        if let Some(project) = &trace.project {
+            entry["project"] = json!(project);
+        }
         if let Some(database) = database {
             entry["database"] = json!(database);
         }
@@ -1917,9 +1920,6 @@ fn session_route(state: &ControlState, method: &str, path: &str, body: &Value) -
     if action == "rules/requests" {
         return rules_requests_route(state, method, is_default);
     }
-    if action == "rules/replay" {
-        return rules_replay_route(state, method, is_default, &project, body);
-    }
     if action == "firestore/missingIndexes" {
         return missing_indexes_route(state, method, Some(&project));
     }
@@ -1964,6 +1964,9 @@ fn session_route(state: &ControlState, method: &str, path: &str, body: &Value) -
         return response;
     }
     let _admitted = state.barrier.as_ref().map(|b| b.admit());
+    if action == "rules/replay" {
+        return rules_replay_route(state, method, is_default, &project, body);
+    }
     if action == "resources" || action == "resources:assertQuiescent" {
         return resources_route(state, session, &project, method, action, body);
     }

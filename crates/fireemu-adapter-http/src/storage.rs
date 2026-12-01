@@ -2914,6 +2914,7 @@ impl StorageState {
                 sink.push(&coverage, move |sequence| {
                     fireemu_core_rules::coverage::RequestTrace {
                         sequence,
+                        project: None,
                         database: None,
                         method: method_str,
                         path,

@@ -5602,12 +5602,31 @@ impl LocalBackend {
         parent: &Parent,
         f: impl FnOnce(&FirestoreState) -> T,
     ) -> Option<T> {
+        self.read_unadmitted_checked(parent, f).ok().flatten()
+    }
+
+    /// Like [`Self::read_unadmitted`], but distinguishes an uncreated database (`Ok(None)`)
+    /// from an internal read failure (`Err(...)`, such as a poisoned lock or detached handle).
+    pub fn read_unadmitted_checked<T>(
+        &self,
+        parent: &Parent,
+        f: impl FnOnce(&FirestoreState) -> T,
+    ) -> Result<Option<T>, &'static str> {
         // The catalog lock is dropped before the database's own lock is taken.
         let handle = {
-            let dbs = self.databases.lock().ok()?;
-            DatabaseHandle(dbs.get(&database_key(parent))?.clone())
+            let dbs = self
+                .databases
+                .lock()
+                .map_err(|_| "firestore database catalog lock poisoned")?;
+            let Some(db) = dbs.get(&database_key(parent)) else {
+                return Ok(None);
+            };
+            DatabaseHandle(db.clone())
         };
-        handle.read(f)
+        handle
+            .read(f)
+            .map(Some)
+            .ok_or("firestore database lock poisoned or detached")
     }
 
     /// The handle of one database for a request that did not create it. Its entry is created

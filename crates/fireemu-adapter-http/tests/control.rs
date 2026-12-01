@@ -1970,6 +1970,7 @@ fn the_rules_request_trace_lists_decided_requests_newest_first_with_their_expres
             .lock()
             .unwrap()
             .push(&coverage, |sequence| RequestTrace {
+                project: None,
                 sequence,
                 database: None,
                 method: "get",
@@ -2087,6 +2088,7 @@ fn rules_request_trace_keeps_omitted_counts_and_truncation_markers() {
     let mut diagnostics = active.diagnostics.lock().unwrap();
     diagnostics.enable_request_traces();
     diagnostics.push(&coverage, |sequence| RequestTrace {
+        project: None,
         sequence,
         database: None,
         method: "get",
@@ -2175,6 +2177,7 @@ fn rules_request_trace_matches_all_seeded_pict_combinations() {
         }
         let path = format!("notes/pict-{index}");
         diagnostics.push(&coverage, |sequence| RequestTrace {
+            project: None,
             sequence,
             database: None,
             method: "get",
@@ -3360,6 +3363,7 @@ fn request_trace_metadata_is_bound_to_the_snapshot_across_reload_and_clear() {
 
     assert_eq!(first.body["generation"], a.generation().to_string());
     let trace = |sequence| RequestTrace {
+        project: None,
         sequence,
         database: None,
         method: "get",
@@ -3571,6 +3575,7 @@ fn diagnostics_clear_releases_coverage_and_ring_without_reloading_or_disabling_t
             .lock()
             .unwrap()
             .push(&coverage, |sequence| RequestTrace {
+                project: None,
                 sequence,
                 database: None,
                 method: "get",
@@ -5353,6 +5358,7 @@ fn rules_requests_merges_firestore_and_storage_in_chronological_order_with_times
             .lock()
             .unwrap()
             .push(&Coverage::default(), |sequence| RequestTrace {
+                project: None,
                 sequence,
                 database: None,
                 method: "get",
@@ -5368,6 +5374,7 @@ fn rules_requests_merges_firestore_and_storage_in_chronological_order_with_times
         slot.snapshot().unwrap().diagnostics.lock().unwrap().push(
             &Coverage::default(),
             |sequence| RequestTrace {
+                project: None,
                 sequence,
                 database: None,
                 method: "get",
@@ -5458,6 +5465,7 @@ fn rules_requests_includes_named_firestore_databases_with_database_scope() {
         let snap = s.rules.snapshot().unwrap();
         let mut diag = snap.diagnostics.lock().unwrap();
         diag.push(&Coverage::default(), |sequence| RequestTrace {
+            project: None,
             sequence,
             database: Some("(default)".to_owned()),
             method: "get",
@@ -5472,6 +5480,7 @@ fn rules_requests_includes_named_firestore_databases_with_database_scope() {
         let snap = named_slot.snapshot().unwrap();
         let mut diag = snap.diagnostics.lock().unwrap();
         diag.push(&Coverage::default(), |sequence| RequestTrace {
+            project: None,
             sequence,
             database: Some("review-notes".to_owned()),
             method: "get",
@@ -5486,6 +5495,7 @@ fn rules_requests_includes_named_firestore_databases_with_database_scope() {
         let snap = runtime_slot.snapshot().unwrap();
         let mut diag = snap.diagnostics.lock().unwrap();
         diag.push(&Coverage::default(), |sequence| RequestTrace {
+            project: None,
             sequence,
             database: Some("dynamic-db".to_owned()),
             method: "get",

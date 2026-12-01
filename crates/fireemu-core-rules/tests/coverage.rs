@@ -221,6 +221,7 @@ fn request_trace_payloads_are_lazy_until_a_client_enables_the_ring() {
     let trace = |sequence| {
         called.set(called.get() + 1);
         RequestTrace {
+            project: None,
             sequence,
             database: None,
             method: "get",
@@ -248,6 +249,7 @@ fn request_trace_payloads_are_lazy_until_a_client_enables_the_ring() {
 
     for index in 0..REQUEST_TRACE_CAPACITY {
         diagnostics.push(&coverage, |sequence| RequestTrace {
+            project: None,
             sequence,
             database: None,
             method: "get",

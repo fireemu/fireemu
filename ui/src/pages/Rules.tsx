@@ -130,6 +130,9 @@ const RulesReplayPanel: Component<{
     !r.generation || !props.generation || r.generation === props.generation;
   const replaySource = (r: RulesReplayResult) =>
     typeof r.source === "string" ? r.source : sameGeneration(r) ? props.source : null;
+  const replayJumpExpr = (r: RulesReplayResult) =>
+    (r.evaluatedLine != null ? r.expressions.find((e) => e.line === r.evaluatedLine) : undefined) ??
+    r.expressions[0];
 
   return (
     <div class="card mt-3" data-testid="rules-replay-panel">
@@ -238,15 +241,15 @@ const RulesReplayPanel: Component<{
                       ? t("rules.replayLine", { line: replayed().evaluatedLine! })
                       : t("rules.replayNoLine")}
                   </span>
-                  <Show when={sameGeneration(replayed()) && replayed().expressions[0]}>
-                    {(firstExpr) => (
+                  <Show when={sameGeneration(replayed()) ? replayJumpExpr(replayed()) : undefined}>
+                    {(jumpExpr) => (
                       <button
                         type="button"
                         class="link text-xs"
                         data-testid="rules-replay-inspect-line"
-                        onClick={() => props.onHighlight(firstExpr())}
+                        onClick={() => props.onHighlight(jumpExpr())}
                       >
-                        {t("rules.replayJumpToLine", { line: firstExpr().line })}
+                        {t("rules.replayJumpToLine", { line: jumpExpr().line })}
                       </button>
                     )}
                   </Show>
@@ -805,7 +808,13 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
                     {t("rules.decision")}: {r().allowed ? t("rules.allowed") : t("rules.denied")} —{" "}
                     {r().reason || t("rules.noReason")}
                   </p>
-                  <Show when={r().service === "firestore" && r().method === "get"}>
+                  <Show
+                    when={
+                      r().service === "firestore" &&
+                      r().method === "get" &&
+                      r().project === appState.project()
+                    }
+                  >
                     <RulesReplayPanel
                       session={appState.session()}
                       project={appState.project()}

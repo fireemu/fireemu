@@ -5190,6 +5190,7 @@ fn control_state(
     if let Some(runtime) = functions {
         resource_hooks.push(Arc::new(resources::Functions(runtime.clone())));
     }
+    let firestore_running = listen_expiry.is_some();
     let runtime_database_rules =
         Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new()));
     fireemu_adapter_http::control::ControlState {
@@ -5281,14 +5282,18 @@ fn control_state(
         firestore_missing_indexes: Some(Arc::new(control::MissingIndexReports {
             enabled: missing_indexes_reported,
         })),
-        rules_replay: Some(Arc::new(control::RulesReplay {
-            backend: backend.clone(),
-            registry: registry.clone(),
-            clock: clock.clone(),
-            rules: rules.clone(),
-            database_rules: database_rules.clone(),
-            runtime_database_rules,
-        })),
+        rules_replay: firestore_running.then(|| {
+            Arc::new(control::RulesReplay {
+                backend: backend.clone(),
+                registry: registry.clone(),
+                clock: clock.clone(),
+                rules: rules.clone(),
+                database_rules: database_rules.clone(),
+                runtime_database_rules,
+                fallback_default_database_rules: cfg.profile
+                    != config::CompatibilityProfile::Strict,
+            }) as Arc<dyn fireemu_adapter_http::control::RulesReplayHook>
+        }),
     }
 }
 

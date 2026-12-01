@@ -34,6 +34,7 @@ const trace = (generation = "1", recorded = source) => ({
     {
       sequence: 1,
       service: "firestore",
+      project: "demo-a",
       method: "get",
       path: "notes/a",
       uid: null,

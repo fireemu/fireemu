@@ -19,6 +19,7 @@ fn recording(value: u16) -> Coverage {
 
 fn trace(sequence: u64) -> RequestTrace {
     RequestTrace {
+        project: None,
         sequence,
         database: None,
         method: "get",
