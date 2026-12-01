@@ -32,6 +32,37 @@ npm install --save-dev fireemu
 ```
 
 </TabItem>
+<TabItem label="Homebrew">
+
+Install the prebuilt standalone `fireemu` binary (with the bundled Emulator UI and Functions runners) on macOS or Linux via the official tap:
+
+```sh
+brew install fireemu/tap/fireemu
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+Install the standalone binary directly from GitHub Releases with automatic `SHA256SUMS` verification (no Node.js required unless you run Node.js Functions):
+
+```sh
+# macOS / Linux
+curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+
+# Pin a version and verify GitHub Build Provenance attestation (requires gh CLI)
+FIREEMU_VERSION=0.74.0 FIREEMU_VERIFY_ATTESTATION=1 \
+  sh -c "$(curl -fsSL https://fireemu.github.io/fireemu/install.sh)"
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://fireemu.github.io/fireemu/install.ps1 | iex
+```
+
+You can also pin and verify release archives declaratively with `mise` / `aqua` using the registry definition in [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml), or download archives and `SHA256SUMS` directly from [GitHub Releases](https://github.com/fireemu/fireemu/releases).
+
+</TabItem>
 <TabItem label="Nix (Flakes)">
 
 Install the standalone `fireemu` CLI binary (with the bundled Emulator UI and Functions runners) via Nix flakes:
@@ -46,7 +77,7 @@ nix run github:fireemu/fireemu -- --version
 
 In a project `flake.nix`, add `fireemu.url = "github:fireemu/fireemu";` and include `inputs.fireemu.packages.${system}.default` in your `devShell`.
 
-> **Note:** Nix provides the `fireemu` CLI binary. If your test suite imports `fireemu/testing`, `fireemu/vitest`, or `fireemu/playwright`, install the `fireemu` npm package as well (you can point it at the Nix binary with `FIREEMU_BINARY_PATH=$(which fireemu)`).
+> **Note:** Standalone installs (Homebrew, Shell, Nix) provide the `fireemu` CLI binary. If your test suite imports `fireemu/testing`, `fireemu/vitest`, or `fireemu/playwright`, install the `fireemu` npm package as well (you can point it at an external binary with `FIREEMU_BINARY_PATH=$(which fireemu)`).
 
 </TabItem>
 </Tabs>

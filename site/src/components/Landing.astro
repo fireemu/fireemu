@@ -17,6 +17,14 @@ const startCommands = `npm install --save-dev fireemu
 npx fireemu init
 npx fireemu up`;
 
+const startCommandsBrew = `brew install fireemu/tap/fireemu
+fireemu init
+fireemu up`;
+
+const startCommandsShell = `curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+fireemu init
+fireemu up`;
+
 const startCommandsNix = `nix profile install github:fireemu/fireemu
 fireemu init
 fireemu up`;
@@ -133,6 +141,12 @@ const resources = [
 				<Tabs syncKey="install-method">
 					<TabItem label="npm">
 						<Code code={startCommands} lang="sh" title={t('landing.startLocally')} />
+					</TabItem>
+					<TabItem label="Homebrew">
+						<Code code={startCommandsBrew} lang="sh" title={t('landing.startLocally')} />
+					</TabItem>
+					<TabItem label="Shell">
+						<Code code={startCommandsShell} lang="sh" title={t('landing.startLocally')} />
 					</TabItem>
 					<TabItem label="Nix (Flakes)">
 						<Code code={startCommandsNix} lang="sh" title={t('landing.startLocally')} />
