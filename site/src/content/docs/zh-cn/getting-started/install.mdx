@@ -32,6 +32,13 @@ npm install --save-dev fireemu
 ```
 
 </TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+nix profile install github:fireemu/fireemu
+```
+
+</TabItem>
 <TabItem label="Homebrew">
 
 通过官方 tap 在 macOS 或 Linux 上安装预构建的独立 `fireemu` 二进制文件（内含 Emulator UI 与 Functions 运行器）：
@@ -57,13 +64,6 @@ irm https://fireemu.github.io/fireemu/install.ps1 | iex
 ```
 
 也可以使用 [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml) 配合 `mise` / `aqua` 声明式固定版本并校验来源。
-
-</TabItem>
-<TabItem label="Nix (Flakes)">
-
-```sh
-nix profile install github:fireemu/fireemu
-```
 
 </TabItem>
 </Tabs>

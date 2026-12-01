@@ -6,7 +6,7 @@
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { Code, Tabs, TabItem } from '@astrojs/starlight/components';
 import { loadRepositoryData, verifiedAreaCount } from '../data/compat.mjs';
-import { formatMetricValue, formatRatioBadge, loadLatestBenchmark } from '../data/benchmarks.mjs';
+import { barWidths, formatMetricValue, formatRatioBadge, loadLatestBenchmark } from '../data/benchmarks.mjs';
 import { pageLocale } from '../i18n/ui.mjs';
 import '../styles/landing.css';
 
@@ -14,11 +14,14 @@ const { to, t } = pageLocale(Astro.url, import.meta.env.BASE_URL);
 
 const verifiedAreas = verifiedAreaCount((await loadRepositoryData()).closures);
 const bench = loadLatestBenchmark();
+// Each card's <dl> pairs a label (dt) with its value (dd). The comparison bar is an extra dd with
+// aria-hidden, so screen readers hear only the numbers; barWidths() scales the bars.
 const perfCards = [
 	{
 		label: t('landing.perf.startup.label'),
 		fireemu: formatMetricValue(bench.headline.startupMs.fireemuMedian, bench.headline.startupMs.displayUnit),
 		official: formatMetricValue(bench.headline.startupMs.officialMedian, bench.headline.startupMs.displayUnit),
+		widths: barWidths(bench.headline.startupMs),
 		badge: (() => {
 			const r = formatRatioBadge(bench.headline.startupMs, 'faster');
 			return r ? t('landing.perf.faster', { ratio: r }) : null;
@@ -28,6 +31,7 @@ const perfCards = [
 		label: t('landing.perf.idleMemory.label'),
 		fireemu: formatMetricValue(bench.headline.idleMemoryMiB.fireemuMedian, bench.headline.idleMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.idleMemoryMiB.officialMedian, bench.headline.idleMemoryMiB.displayUnit),
+		widths: barWidths(bench.headline.idleMemoryMiB),
 		badge: (() => {
 			const r = formatRatioBadge(bench.headline.idleMemoryMiB, 'less');
 			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
@@ -37,6 +41,7 @@ const perfCards = [
 		label: t('landing.perf.peakMemory.label'),
 		fireemu: formatMetricValue(bench.headline.peakMemoryMiB.fireemuMedian, bench.headline.peakMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.peakMemoryMiB.officialMedian, bench.headline.peakMemoryMiB.displayUnit),
+		widths: barWidths(bench.headline.peakMemoryMiB),
 		badge: (() => {
 			const r = formatRatioBadge(bench.headline.peakMemoryMiB, 'less');
 			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
@@ -71,7 +76,11 @@ const testCommand = `npx fireemu exec -- npm test`;
 const missingIndexOutput = `FirebaseError: [code=failed-precondition]: The query requires an index.
 You can create it here: https://console.firebase.google.com/...`;
 
-const worldsExample = `import { withTestWorld } from 'fireemu/testing';
+const worldsExamples = [
+	{
+		label: 'JavaScript',
+		lang: 'js',
+		code: `import { withTestWorld } from 'fireemu/testing';
 
 const tests = ['./signup.test.mjs', './account.test.mjs'];
 
@@ -87,7 +96,97 @@ await Promise.all(tests.map((testFile) =>
       await world.run(process.execPath, [testFile]);
     },
   ),
-));`;
+));`,
+	},
+	{
+		label: 'Python',
+		lang: 'py',
+		code: `from fireemu_testing import create_test_world
+
+with create_test_world(
+    project_id="demo-app",
+    services=("auth", "firestore"),
+    clock_start="2026-01-31T23:59:00Z",
+) as world:
+    with world.apply_env():
+        world.clock.advance(60_000)
+        # Connect Firebase Admin SDK to world.endpoints["firestore"]
+        world.reset_state()`,
+	},
+	{
+		label: 'Go',
+		lang: 'go',
+		code: `func TestAccountFlow(t *testing.T) {
+    t.Parallel()
+    world := fireemu.Start(t, fireemu.Options{
+        ProjectID:  "demo-app",
+        Services:   []string{"auth", "firestore"},
+        ClockStart: "2026-01-31T23:59:00Z",
+    })
+    if _, err := world.ClockAdvance(time.Minute); err != nil {
+        t.Fatal(err)
+    }
+    fs := world.Endpoints["firestore"]
+    // Connect Firestore client to fs.Host and fs.Port
+    _ = fs
+}`,
+	},
+	{
+		label: 'Java',
+		lang: 'java',
+		code: `class AccountFlowTest {
+    @RegisterExtension
+    static final FireemuExtension fireemu = FireemuExtension.of(
+        TestWorldOptions.builder()
+            .projectId("demo-app")
+            .services("auth", "firestore")
+            .clockStart("2026-01-31T23:59:00Z")
+            .build()
+    );
+
+    @Test
+    void advancesClock() throws Exception {
+        Endpoint fs = fireemu.world().endpoints().get("firestore");
+        fireemu.world().clockAdvance(Duration.ofMinutes(1));
+    }
+}`,
+	},
+	{
+		label: 'Swift',
+		lang: 'swift',
+		code: `import FireemuTesting
+
+try await withTestWorld(
+    options: TestWorldOptions(
+        projectId: "demo-app",
+        services: ["auth", "firestore"],
+        clockStart: "2026-01-31T23:59:00Z"
+    )
+) { world in
+    let fs = world.endpoints["firestore"]!
+    _ = try await world.clockAdvance(milliseconds: 60_000)
+    try await world.resetState()
+}`,
+	},
+	{
+		label: 'Dart',
+		lang: 'dart',
+		code: `import 'package:fireemu_testing/fireemu_testing.dart';
+
+await withTestWorld(
+  (world) async {
+    final fs = world.endpoints['firestore']!;
+    await world.clockAdvance(const Duration(minutes: 1));
+    await world.resetState();
+  },
+  options: const TestWorldOptions(
+    projectId: 'demo-app',
+    services: ['auth', 'firestore'],
+    clockStart: '2026-01-31T23:59:00Z',
+  ),
+);`,
+	},
+] as const;
 
 const features = [
 	{ key: 'index', href: to('products/firestore/#composite-indexes'), output: missingIndexOutput },
@@ -179,14 +278,14 @@ const resources = [
 					<TabItem label="npm">
 						<Code code={startCommands} lang="sh" title={t('landing.startLocally')} />
 					</TabItem>
+					<TabItem label="Nix (Flakes)">
+						<Code code={startCommandsNix} lang="sh" title={t('landing.startLocally')} />
+					</TabItem>
 					<TabItem label="Homebrew">
 						<Code code={startCommandsBrew} lang="sh" title={t('landing.startLocally')} />
 					</TabItem>
 					<TabItem label="Shell">
 						<Code code={startCommandsShell} lang="sh" title={t('landing.startLocally')} />
-					</TabItem>
-					<TabItem label="Nix (Flakes)">
-						<Code code={startCommandsNix} lang="sh" title={t('landing.startLocally')} />
 					</TabItem>
 				</Tabs>
 				<p class="lp-meta">{t('landing.platforms')}</p>
@@ -210,13 +309,19 @@ const resources = [
 							<article class="lp-perf-card">
 								<h3>{card.label}</h3>
 								<dl class="lp-perf-values">
-									<div>
+									<div class="lp-perf-row lp-perf-row-fireemu">
 										<dt>{t('landing.perf.fireemu')}</dt>
 										<dd class="lp-perf-primary">{card.fireemu}</dd>
+										<dd class="lp-perf-bar" aria-hidden="true">
+											<span style={`--lp-perf-bar-width: ${card.widths.fireemu}%`}></span>
+										</dd>
 									</div>
-									<div>
+									<div class="lp-perf-row lp-perf-row-official">
 										<dt>{t('landing.perf.official')}</dt>
 										<dd class="lp-perf-baseline">{card.official}</dd>
+										<dd class="lp-perf-bar" aria-hidden="true">
+											<span style={`--lp-perf-bar-width: ${card.widths.official}%`}></span>
+										</dd>
 									</div>
 								</dl>
 								{card.badge && <p class="lp-perf-badge">{card.badge}</p>}
@@ -276,7 +381,15 @@ const resources = [
 						<a href={to('guides/test-worlds/')}>{t('landing.worlds.link')}</a>
 					</article>
 				</div>
-				<Code code={worldsExample} lang="js" title={t('landing.worlds.codeTitle')} />
+				<Tabs syncKey="world-lang">
+					{
+						worldsExamples.map((example) => (
+							<TabItem label={example.label}>
+								<Code code={example.code} lang={example.lang} title={t('landing.worlds.codeTitle')} />
+							</TabItem>
+						))
+					}
+				</Tabs>
 				<p class="lp-boundary">
 					<Fragment set:html={t('landing.worlds.boundary')} />{' '}
 					<a href={to('guides/test-worlds/#what-a-clock-move-reaches')}>{t('landing.worlds.boundaryLink')}</a>

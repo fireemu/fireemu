@@ -1,7 +1,91 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { formatMetricValue, formatRatioBadge, loadLatestBenchmark } from './benchmarks.mjs';
+import {
+	BAR_MIN_PERCENT,
+	barWidths,
+	formatMetricValue,
+	formatRatioBadge,
+	loadLatestBenchmark,
+} from './benchmarks.mjs';
+
+test('barWidths gives the larger median the full width and scales the smaller one', () => {
+	assert.deepEqual(barWidths({ officialMedian: 2000, fireemuMedian: 500 }), { official: 100, fireemu: 25 });
+	assert.deepEqual(barWidths({ officialMedian: 400, fireemuMedian: 1000 }), { official: 40, fireemu: 100 });
+	assert.deepEqual(barWidths({ officialMedian: 250, fireemuMedian: 250 }), { official: 100, fireemu: 100 });
+});
+
+test('barWidths rounds to two decimals', () => {
+	assert.deepEqual(barWidths({ officialMedian: 2263.96, fireemuMedian: 103.11 }), {
+		official: 100,
+		fireemu: 4.55,
+	});
+});
+
+test('barWidths keeps a tiny value visible with the minimum width', () => {
+	assert.equal(BAR_MIN_PERCENT, 2);
+	assert.deepEqual(barWidths({ officialMedian: 10_000, fireemuMedian: 1 }), {
+		official: 100,
+		fireemu: BAR_MIN_PERCENT,
+	});
+	assert.deepEqual(barWidths({ officialMedian: 1, fireemuMedian: 10_000 }), {
+		official: BAR_MIN_PERCENT,
+		fireemu: 100,
+	});
+	// Exactly at the floor is not raised; just above it is kept as measured.
+	assert.deepEqual(barWidths({ officialMedian: 100, fireemuMedian: 2 }), { official: 100, fireemu: 2 });
+	assert.deepEqual(barWidths({ officialMedian: 100, fireemuMedian: 2.5 }), { official: 100, fireemu: 2.5 });
+});
+
+test('barWidths rejects medians that cannot be drawn', () => {
+	for (const metric of [
+		null,
+		{},
+		{ officialMedian: 0, fireemuMedian: 1 },
+		{ officialMedian: 1, fireemuMedian: 0 },
+		{ officialMedian: -5, fireemuMedian: 1 },
+		{ officialMedian: Number.NaN, fireemuMedian: 1 },
+		{ officialMedian: 1, fireemuMedian: Number.POSITIVE_INFINITY },
+		{ officialMedian: '100', fireemuMedian: 1 },
+	]) {
+		assert.throws(() => barWidths(metric), RangeError, JSON.stringify(metric));
+	}
+});
+
+test('barWidths stays within [minimum, 100] and preserves order for many inputs', () => {
+	let seed = 0x2f6b_1d3;
+	const next = () => {
+		seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+		return seed / 2 ** 32;
+	};
+	for (let i = 0; i < 2_000; i += 1) {
+		const officialMedian = 10 ** (next() * 6 - 2);
+		const fireemuMedian = 10 ** (next() * 6 - 2);
+		const widths = barWidths({ officialMedian, fireemuMedian });
+		for (const w of [widths.official, widths.fireemu]) {
+			assert.ok(w >= BAR_MIN_PERCENT && w <= 100, `${w} out of range`);
+		}
+		assert.equal(Math.max(widths.official, widths.fireemu), 100);
+		if (officialMedian > fireemuMedian) {
+			assert.ok(widths.official >= widths.fireemu);
+		} else if (fireemuMedian > officialMedian) {
+			assert.ok(widths.fireemu >= widths.official);
+		}
+	}
+});
+
+test('barWidths draws the committed headline with the official emulator as the full-width baseline', () => {
+	const data = loadLatestBenchmark();
+	for (const key of ['startupMs', 'idleMemoryMiB', 'peakMemoryMiB']) {
+		const m = data.headline[key];
+		const widths = barWidths(m);
+		const larger = Math.max(m.officialMedian, m.fireemuMedian);
+		assert.equal(widths[m.officialMedian >= m.fireemuMedian ? 'official' : 'fireemu'], 100, key);
+		const smaller = Math.min(m.officialMedian, m.fireemuMedian);
+		const expected = Math.max(BAR_MIN_PERCENT, Math.round((smaller / larger) * 10_000) / 100);
+		assert.equal(Math.min(widths.official, widths.fireemu), expected, key);
+	}
+});
 
 test('loadLatestBenchmark reads and validates the committed snapshot', () => {
 	const data = loadLatestBenchmark();

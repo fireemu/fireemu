@@ -32,6 +32,13 @@ npm install --save-dev fireemu
 ```
 
 </TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+nix profile install github:fireemu/fireemu
+```
+
+</TabItem>
 <TabItem label="Homebrew">
 
 공식 tap을 통해 macOS 또는 Linux에 사전 빌드된 독립형 `fireemu` 바이너리(Emulator UI 및 Functions 러너 포함)를 설치합니다.
@@ -57,13 +64,6 @@ irm https://fireemu.github.io/fireemu/install.ps1 | iex
 ```
 
 [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml)을 통해 `mise` / `aqua`로 버전을 선언적으로 고정하고 검증할 수도 있습니다.
-
-</TabItem>
-<TabItem label="Nix (Flakes)">
-
-```sh
-nix profile install github:fireemu/fireemu
-```
 
 </TabItem>
 </Tabs>

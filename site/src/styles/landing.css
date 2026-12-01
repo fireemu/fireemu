@@ -477,36 +477,63 @@
 	margin: 1.5rem 0 1.25rem;
 }
 .lp-perf-card {
+	--lp-perf-bar-height: 0.5rem;
+	--lp-perf-track: color-mix(in oklch, var(--fe-border) 40%, transparent);
+	--lp-perf-fill-fireemu: var(--fe-accent);
+	--lp-perf-fill-official: color-mix(in oklch, var(--fe-border-control) 45%, var(--fe-border));
+	min-width: 0;
 	border: 1px solid var(--fe-border);
 	padding: 1.25rem;
 	display: flex;
 	flex-direction: column;
-	gap: 0.75rem;
+	gap: 0.875rem;
+}
+/* Cards in the same grid row share their row tracks, so the bars line up even when one
+   heading wraps to more lines than its neighbours (long German or Spanish labels). */
+@supports (grid-template-rows: subgrid) {
+	.lp-perf-card {
+		display: grid;
+		grid-row: span 3;
+		grid-template-rows: subgrid;
+		row-gap: 0.875rem;
+	}
 }
 .lp-perf-card h3 {
 	font-size: 0.9375rem;
 	font-weight: 600;
 	color: var(--fe-fg-secondary);
 	margin: 0;
+	overflow-wrap: break-word;
+	hyphens: auto;
 }
 .lp-perf-values {
 	margin: 0;
 	display: grid;
-	gap: 0.375rem;
+	gap: 0.875rem;
 }
-.lp-perf-values > div {
-	display: flex;
-	justify-content: space-between;
+/* Label and value on the first line, the bar across the full width below them. */
+.lp-perf-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
 	align-items: baseline;
-	gap: 0.75rem;
+	gap: 0.375rem 0.75rem;
 }
 .lp-perf-values dt {
+	min-width: 0;
 	font-size: var(--fe-text-min);
+	line-height: 1.4;
 	color: var(--fe-fg-muted);
+	overflow-wrap: break-word;
 }
 .lp-perf-values dd {
 	margin: 0;
 	font-variant-numeric: tabular-nums;
+}
+.lp-perf-primary,
+.lp-perf-baseline {
+	line-height: 1.2;
+	text-align: end;
+	white-space: nowrap;
 }
 .lp-perf-primary {
 	font-size: 1.375rem;
@@ -516,6 +543,37 @@
 .lp-perf-baseline {
 	font-size: 0.9375rem;
 	color: var(--fe-fg-muted);
+}
+.lp-perf-values .lp-perf-bar {
+	grid-column: 1 / -1;
+	align-self: stretch;
+	height: var(--lp-perf-bar-height);
+	background: var(--lp-perf-track);
+}
+.lp-perf-bar > span {
+	display: block;
+	width: var(--lp-perf-bar-width, 0%);
+	/* barWidths() never goes below 2%, but 2% of a narrow card is under a pixel. */
+	min-width: 6px;
+	max-width: 100%;
+	height: 100%;
+	background: var(--lp-perf-fill-official);
+}
+.lp-perf-row-fireemu .lp-perf-bar > span {
+	background: var(--lp-perf-fill-fireemu);
+}
+@media (forced-colors: active) {
+	.lp-perf-values .lp-perf-bar {
+		forced-color-adjust: none;
+		background: Canvas;
+		outline: 1px solid CanvasText;
+	}
+	.lp-perf-bar > span {
+		background: GrayText;
+	}
+	.lp-perf-row-fireemu .lp-perf-bar > span {
+		background: Highlight;
+	}
 }
 .lp-perf-badge {
 	margin: auto 0 0;

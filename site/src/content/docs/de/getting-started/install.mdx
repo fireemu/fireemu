@@ -32,6 +32,13 @@ npm install --save-dev fireemu
 ```
 
 </TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+nix profile install github:fireemu/fireemu
+```
+
+</TabItem>
 <TabItem label="Homebrew">
 
 Installieren Sie das vorgefertigte eigenständige `fireemu`-Binary (inklusive Emulator UI und Functions-Runnern) unter macOS oder Linux über den offiziellen Tap:
@@ -57,13 +64,6 @@ irm https://fireemu.github.io/fireemu/install.ps1 | iex
 ```
 
 Mit [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml) lassen sich Releases auch deklarativ über `mise` / `aqua` pinnen und prüfen.
-
-</TabItem>
-<TabItem label="Nix (Flakes)">
-
-```sh
-nix profile install github:fireemu/fireemu
-```
 
 </TabItem>
 </Tabs>
