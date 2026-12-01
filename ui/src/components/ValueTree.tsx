@@ -58,8 +58,8 @@ const Row: Component<RowProps> = (props) => {
   return (
     <li>
       <div
-        class="group flex items-baseline gap-2 rounded px-1 py-1 hover:bg-hover"
-        style={{ "padding-left": `${props.depth * 1.25 + 0.25}rem` }}
+        class="group flex flex-wrap items-baseline gap-x-2 gap-y-1 rounded px-1 py-1 hover:bg-hover"
+        style={{ "padding-left": `${Math.min(props.depth, 6) * 1.25 + 0.25}rem` }}
       >
         <Show when={container() && props.node.size > 0} fallback={<span class="w-4 shrink-0" />}>
           <button
@@ -75,7 +75,10 @@ const Row: Component<RowProps> = (props) => {
             <IconChevron />
           </button>
         </Show>
-        <span class="mono shrink-0 font-medium" classList={{ "text-muted": props.indexed }}>
+        <span
+          class="mono min-w-0 break-all font-medium"
+          classList={{ "text-muted": props.indexed }}
+        >
           {props.node.key}
         </span>
         <span class="type-chip shrink-0">{typeText()}</span>
@@ -109,7 +112,7 @@ const Row: Component<RowProps> = (props) => {
         <Show
           when={props.showCopyActions || (props.onFilterValue && !container() && !props.indexed)}
         >
-          <span class="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          <span class="ml-auto flex max-w-full flex-wrap items-center gap-1 sm:opacity-0 sm:transition-opacity sm:group-hover:opacity-100 sm:focus-within:opacity-100">
             <Show when={props.showCopyActions}>
               <button
                 type="button"

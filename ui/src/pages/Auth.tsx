@@ -503,6 +503,8 @@ const AuthScope: Component<{ project: string }> = (props) => {
         (e) => setError(e.message),
       );
     });
+  const [appliedQuery, setAppliedQuery] = createSignal("");
+  let searchInput: HTMLInputElement | undefined;
   const [nextToken, setNextToken] = createSignal<string | undefined>(undefined);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -548,6 +550,7 @@ const AuthScope: Component<{ project: string }> = (props) => {
     setLoading(false);
     r.match(
       (page) => {
+        setAppliedQuery(token ? "" : q);
         const updated = page.users?.find((user) => user.localId === selected());
         if (updated) setSelectedRecord(updated);
         setUsers(token ? [...users(), ...(page.users ?? [])] : (page.users ?? []));
@@ -555,6 +558,7 @@ const AuthScope: Component<{ project: string }> = (props) => {
       },
       (e) => {
         if (e.status === 400 && e.message.startsWith("USER_NOT_FOUND")) {
+          setAppliedQuery(q);
           setUsers([]);
           setNextToken(undefined);
         } else {
@@ -579,9 +583,13 @@ const AuthScope: Component<{ project: string }> = (props) => {
         actions={
           <>
             <input
+              ref={(el) => {
+                searchInput = el;
+              }}
               class="input min-w-0 w-full sm:w-64"
               data-testid="user-search"
               placeholder={t("auth.search")}
+              aria-label={t("auth.search")}
               value={query()}
               onInput={(e) => setQuery(e.currentTarget.value)}
               onKeyDown={(e) => {
@@ -647,7 +655,32 @@ const AuthScope: Component<{ project: string }> = (props) => {
         <Show when={!loading() || users().length > 0} fallback={<Spinner />}>
           <Show
             when={users().length > 0}
-            fallback={<p class="text-sm text-muted">{t("auth.noUsers")}</p>}
+            fallback={
+              <Show
+                when={appliedQuery().length > 0}
+                fallback={<p class="text-sm text-muted">{t("auth.noUsers")}</p>}
+              >
+                <div
+                  class="flex flex-wrap items-center gap-2 text-sm text-muted"
+                  role="status"
+                  data-testid="auth-search-empty"
+                >
+                  <span>{t("auth.noMatchingUser", { query: appliedQuery() })}</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    data-testid="clear-user-search"
+                    onClick={() => {
+                      setQuery("");
+                      searchInput?.focus();
+                      void load();
+                    }}
+                  >
+                    {t("auth.clearSearch")}
+                  </button>
+                </div>
+              </Show>
+            }
           >
             <div class="mb-3 flex flex-wrap items-center gap-2">
               <input

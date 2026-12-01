@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { errAsync, okAsync, ResultAsync } from "neverthrow";
 import { MemoryRouter, Route } from "@solidjs/router";
 import Auth, { CODE_POLL_MS } from "./Auth";
@@ -9,6 +9,7 @@ import type { OobCodeInfo } from "../api/auth";
 vi.mock("../api/auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/auth")>()),
   listUsers: vi.fn(),
+  lookupUser: vi.fn(),
   listOobCodes: vi.fn(),
   listVerificationCodes: vi.fn(),
   listTotpCodes: vi.fn(),
@@ -31,6 +32,9 @@ const verify: OobCodeInfo = {
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.mocked(auth.listUsers)
+    .mockReset()
+    .mockReturnValue(okAsync({ users: [] }));
+  vi.mocked(auth.lookupUser)
     .mockReset()
     .mockReturnValue(okAsync({ users: [] }));
   vi.mocked(auth.listOobCodes)
@@ -190,5 +194,59 @@ describe("Auth codes", () => {
     await vi.advanceTimersByTimeAsync(CODE_POLL_MS);
     expect(vi.mocked(auth.listOobCodes).mock.calls.length).toBe(before + 1);
     ui.unmount();
+  });
+});
+
+describe("Auth user lookup", () => {
+  it("distinguishes an empty lookup result from an empty project and clears back to the list", async () => {
+    const birder = { localId: "uid-1", email: "birder@example.test" };
+    vi.mocked(auth.listUsers).mockReturnValue(okAsync({ users: [birder] }));
+    vi.mocked(auth.lookupUser).mockReturnValue(
+      errAsync({ status: 400, message: "USER_NOT_FOUND" }),
+    );
+    const ui = mount();
+    await waitFor(() => expect(ui.getByTestId("user-row-uid-1")).toBeTruthy());
+
+    const search = ui.getByTestId("user-search") as HTMLInputElement;
+    expect(search.placeholder).toContain("exact");
+    fireEvent.input(search, { target: { value: "birder" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+
+    await waitFor(() => expect(ui.getByTestId("auth-search-empty")).toBeTruthy());
+    expect(ui.getByTestId("auth-search-empty").getAttribute("role")).toBe("status");
+    expect(ui.getByTestId("auth-search-empty").textContent).toContain(
+      'No matching user for "birder"',
+    );
+    expect(ui.queryByText("No users")).toBeNull();
+
+    fireEvent.click(ui.getByTestId("clear-user-search"));
+    await waitFor(() => expect(ui.getByTestId("user-row-uid-1")).toBeTruthy());
+    expect(search.value).toBe("");
+    expect(document.activeElement).toBe(search);
+    expect(ui.queryByTestId("auth-search-empty")).toBeNull();
+  });
+
+  it("shows the empty lookup state when lookup succeeds with zero users", async () => {
+    const birder = { localId: "uid-1", email: "birder@example.test" };
+    vi.mocked(auth.listUsers).mockReturnValue(okAsync({ users: [birder] }));
+    vi.mocked(auth.lookupUser).mockReturnValue(okAsync({ users: [] }));
+    const ui = mount();
+    await waitFor(() => expect(ui.getByTestId("user-row-uid-1")).toBeTruthy());
+
+    const search = ui.getByTestId("user-search") as HTMLInputElement;
+    fireEvent.input(search, { target: { value: "nobody@example.test" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+
+    await waitFor(() => expect(ui.getByTestId("auth-search-empty")).toBeTruthy());
+    expect(ui.getByTestId("auth-search-empty").textContent).toContain(
+      'No matching user for "nobody@example.test"',
+    );
+  });
+
+  it("shows No users without a clear button when the project has no users", async () => {
+    const ui = mount();
+    await waitFor(() => expect(ui.getByText("No users")).toBeTruthy());
+    expect(ui.queryByTestId("auth-search-empty")).toBeNull();
+    expect(ui.queryByTestId("clear-user-search")).toBeNull();
   });
 });

@@ -136,3 +136,31 @@ it("renders hostile names and values as text", () => {
   expect(ui.getByTestId("tree").textContent).toContain("<img src=x onerror=alert(1)>");
   expect(ui.getByTestId("tree").textContent).toContain("<script>alert(2)</script>");
 });
+
+it("allows field rows and action toolbars to wrap on narrow viewports", () => {
+  const ui = render(() => (
+    <Router>
+      <Route
+        path="*"
+        component={() => (
+          <ValueTree
+            nodes={buildValueTree({ observed: { stringValue: "2026-12-01" } }, DEFAULT_LIMITS)}
+            typeLabel={(type) => type}
+            showCopyActions
+            onFilterValue={() => {}}
+            testId="tree"
+          />
+        )}
+      />
+    </Router>
+  ));
+  const row = ui.getByTestId("tree").querySelector("li > div");
+  expect(row?.className).toContain("flex-wrap");
+  const keySpan = ui.getByText("observed");
+  expect(keySpan.className).toContain("break-all");
+  expect(keySpan.className).not.toContain("shrink-0");
+  const queryButton = ui.getByLabelText("Query observed");
+  expect(queryButton.parentElement?.className).toContain("flex-wrap");
+  expect(queryButton.parentElement?.className).toContain("sm:opacity-0");
+  expect(queryButton.parentElement?.className).not.toContain("shrink-0");
+});
