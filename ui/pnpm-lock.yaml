@@ -48,8 +48,8 @@ importers:
         specifier: ^4.3.3
         version: 4.3.3
       targeted-mutation:
-        specifier: 0.10.3
-        version: 0.10.3
+        specifier: 0.11.1
+        version: 0.11.1
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
@@ -692,30 +692,30 @@ packages:
     peerDependencies:
       vite: ^5.2.0 || ^6 || ^7 || ^8
 
-  '@targeted-mutation/tmt-darwin-arm64@0.10.3':
-    resolution: {integrity: sha512-yP0CcFGw0rIRS3ydvqoqxfZcZ/1X3XdEyb9KHZifOycYNpp++im+zoH1k2m0AH1KxpkUwC+NIeI+XGz4xVP6hg==}
+  '@targeted-mutation/tmt-darwin-arm64@0.11.1':
+    resolution: {integrity: sha512-CEvExNpeCRcEuH4m6NNK8adVnQmj/dTjpHcXX88WKCQMwVFLj9ybHNCh1viAk2Y/z4FTQ3joWGWN8wQJf+aPhQ==}
     cpu: [arm64]
     os: [darwin]
 
-  '@targeted-mutation/tmt-darwin-x64@0.10.3':
-    resolution: {integrity: sha512-/gFf6FNxaTfYHbW5ORQ02sVrN23TQQjZ9iw8oab5DHPCEYDk2GefeEn/G46fbE7EwAZfXJLT3m1F8c6t9hkL7w==}
+  '@targeted-mutation/tmt-darwin-x64@0.11.1':
+    resolution: {integrity: sha512-1UAl1XOsEF/LWyc8XIPlhGh24XAz5PuX0edoU1I22NpoN/9z77xEbsheWwTR+39t6BFHyp1OfjGkJozgkfXXMw==}
     cpu: [x64]
     os: [darwin]
 
-  '@targeted-mutation/tmt-linux-arm64@0.10.3':
-    resolution: {integrity: sha512-wCnBFrD8ATZQzQKDLw2GW6O2+ogQVpCvlccsj4rt/sdn2UfnrGw5GeWOxOOBE9Ewij4w8WEFg2CM8TWwvAUNzA==}
+  '@targeted-mutation/tmt-linux-arm64@0.11.1':
+    resolution: {integrity: sha512-sPd6me+1CBRG/0zpOHICMu4DvhpDUDAPnlY/PqALjI91zW8OD7BcqRz+vsimXLQCeabOhhOfl3mST776pn+rtw==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@targeted-mutation/tmt-linux-x64@0.10.3':
-    resolution: {integrity: sha512-2ZhoigUETv3YKdV9r1o1qOoX43H5v7bzEqrBncTQIqbIdhHgwAdyVMc5sif65tnGszQijHboJV1aDWWFVx1KOg==}
+  '@targeted-mutation/tmt-linux-x64@0.11.1':
+    resolution: {integrity: sha512-NKe95lBSSauqk0ACTUon7UNgl1x/rQMGmT+qhiWGl/XPMn+6cukqOextIsnKLkf7O8iQPm09fQmWsH6yuTJ03g==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@targeted-mutation/tmt-win32-x64@0.10.3':
-    resolution: {integrity: sha512-wGR6Hke25I67xstG3LysG+MbfWo1kX+ddLblBX/i16nT04MK7+47W7d0r3sPFyw60V5OqSDh/uT3W7DjOU4GOg==}
+  '@targeted-mutation/tmt-win32-x64@0.11.1':
+    resolution: {integrity: sha512-SzYRDwSqV3ElsmVp1pK+AlPx4RRRV+2ExPTPipDVNA1zTZDrfk9YSFBILDETb9bW7+4jgMtELd80Mqkl0xyiXg==}
     cpu: [x64]
     os: [win32]
 
@@ -1394,8 +1394,8 @@ packages:
     resolution: {integrity: sha512-uxc/zpqFg6x7C8vOE7lh6Lbda8eEL9zmVm/PLeTPBRhh1xCgdWaQ+J1CUieGpIfm2HdtsUpRv+HshiasBMcc6A==}
     engines: {node: '>=6'}
 
-  targeted-mutation@0.10.3:
-    resolution: {integrity: sha512-rAx93aVnORNOY55lX+tPNDHNiH6lex5KwjfHNsui7ZtoKSRjnNNEqIz7G+IgM07vmJi9mKFuvdVCU6kmY72rpQ==}
+  targeted-mutation@0.11.1:
+    resolution: {integrity: sha512-LOZM6+RKIbW6f3TMjhonmyCjbufTxcuE8lpnFWSR2f5hyOoHVARn3QmXmnYTtMR6U9TgiHYd4xC0biPSqXvYxw==}
     engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
 
@@ -2023,19 +2023,19 @@ snapshots:
       tailwindcss: 4.3.3
       vite: 8.3.5(@types/node@26.4.0)(jiti@2.7.0)
 
-  '@targeted-mutation/tmt-darwin-arm64@0.10.3':
+  '@targeted-mutation/tmt-darwin-arm64@0.11.1':
     optional: true
 
-  '@targeted-mutation/tmt-darwin-x64@0.10.3':
+  '@targeted-mutation/tmt-darwin-x64@0.11.1':
     optional: true
 
-  '@targeted-mutation/tmt-linux-arm64@0.10.3':
+  '@targeted-mutation/tmt-linux-arm64@0.11.1':
     optional: true
 
-  '@targeted-mutation/tmt-linux-x64@0.10.3':
+  '@targeted-mutation/tmt-linux-x64@0.11.1':
     optional: true
 
-  '@targeted-mutation/tmt-win32-x64@0.10.3':
+  '@targeted-mutation/tmt-win32-x64@0.11.1':
     optional: true
 
   '@testing-library/dom@10.4.1':
@@ -2615,15 +2615,15 @@ snapshots:
 
   tapable@2.3.3: {}
 
-  targeted-mutation@0.10.3:
+  targeted-mutation@0.11.1:
     dependencies:
       typescript: 6.0.3
     optionalDependencies:
-      '@targeted-mutation/tmt-darwin-arm64': 0.10.3
-      '@targeted-mutation/tmt-darwin-x64': 0.10.3
-      '@targeted-mutation/tmt-linux-arm64': 0.10.3
-      '@targeted-mutation/tmt-linux-x64': 0.10.3
-      '@targeted-mutation/tmt-win32-x64': 0.10.3
+      '@targeted-mutation/tmt-darwin-arm64': 0.11.1
+      '@targeted-mutation/tmt-darwin-x64': 0.11.1
+      '@targeted-mutation/tmt-linux-arm64': 0.11.1
+      '@targeted-mutation/tmt-linux-x64': 0.11.1
+      '@targeted-mutation/tmt-win32-x64': 0.11.1
 
   tinybench@2.9.0: {}
 
