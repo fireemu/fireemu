@@ -1,0 +1,129 @@
+name: sdks-ci
+
+# Verifies all non-JS TestWorld SDKs (Python, Go, JVM, Swift, Dart) on SDK changes
+# and provides a manual/tag PyPI Trusted Publishing job for fireemu-testing.
+on:
+  pull_request:
+    paths:
+      - 'sdks/**'
+      - '.github/workflows/sdks-ci.yml'
+  push:
+    branches: [main]
+    tags: ['sdk-python-v*']
+    paths:
+      - 'sdks/**'
+      - '.github/workflows/sdks-ci.yml'
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        type: boolean
+        default: false
+        description: Publish sdks/python/fireemu_testing to PyPI via Trusted Publishing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdks-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Run Python SDK tests
+        run: |
+          PYTHONPATH=sdks/python/fireemu_testing python3 -m unittest discover -s sdks/python/fireemu_testing/tests -v
+      - name: Build sdist and wheel
+        run: |
+          python3 -m pip install --upgrade build
+          python3 -m build sdks/python/fireemu_testing --outdir dist-python
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdk-python-dist
+          path: dist-python/
+          retention-days: 1
+          if-no-files-found: error
+
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5.4.0
+        with:
+          go-version: '1.23'
+      - name: Run Go SDK tests
+        working-directory: sdks/go/fireemu
+        run: go test -v ./...
+
+  jvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21.0.8+9.0.LTS'
+      - name: Run JVM SDK tests
+        working-directory: sdks/jvm
+        run: gradle test --no-daemon
+
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run Swift SDK tests
+        working-directory: sdks/swift
+        run: swift test
+
+  dart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@v1.7.1
+        with:
+          sdk: stable
+      - name: Run Dart SDK tests
+        working-directory: sdks/dart
+        run: |
+          dart pub get
+          dart test
+
+  publish-pypi:
+    needs: [python]
+    if: >-
+      github.repository == 'fireemu/fireemu' &&
+      (startsWith(github.ref, 'refs/tags/sdk-python-v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: pypi-release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: sdk-python-dist
+          path: dist-python
+      - uses: pypa/gh-action-pypi-publish@v1.12.4
+        with:
+          packages-dir: dist-python/

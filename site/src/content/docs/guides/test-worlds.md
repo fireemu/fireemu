@@ -291,15 +291,23 @@ export const test = base.extend<{ db: Firestore }, { world: TestWorld }>({
 
 Clients that read their emulator host from the environment, such as Admin Auth, cannot be pointed at a world through a named app: run that code with `world.run()`, which passes `world.environment` to the child process.
 
-## Python and Go
+## Other languages (Python, Go, JVM, Swift, Dart)
 
-Starting in Fireemu v0.69.0, the repository ships small standard-library wrappers that launch an installed Fireemu binary. Check out the corresponding Fireemu tag to use the Python package from source:
+In addition to `fireemu/testing` for JavaScript and TypeScript, Fireemu ships lightweight, zero-dependency Test World wrappers that launch an installed `fireemu` binary (resolved from `FIREEMU_BINARY_PATH` or `PATH`) and expose `resetState`, `rebaseline`, checkpoints, virtual clock controls, and `awaitIdle`:
+
+| Language | Package / Directory | Distribution |
+|---|---|---|
+| **Python** | [`sdks/python/fireemu_testing`](https://github.com/fireemu/fireemu/tree/main/sdks/python/fireemu_testing) | `pip install fireemu-testing` (optional `[pytest]` extra) |
+| **Go** | [`sdks/go/fireemu`](https://github.com/fireemu/fireemu/tree/main/sdks/go/fireemu) | `go get github.com/fireemu/fireemu/sdks/go/fireemu` |
+| **JVM (Java / Kotlin)** | [`sdks/jvm`](https://github.com/fireemu/fireemu/tree/main/sdks/jvm) | Gradle / Maven (`io.fireemu:fireemu-testing`, includes JUnit 5 `FireemuExtension`) |
+| **Swift** | [`sdks/swift`](https://github.com/fireemu/fireemu/tree/main/sdks/swift) | Swift Package Manager (`FireemuTesting`, `Foundation` only) |
+| **Dart / Flutter** | [`sdks/dart`](https://github.com/fireemu/fireemu/tree/main/sdks/dart) | `fireemu_testing` (`dart:io` only) |
+
+To install the Python package from a source checkout before a release:
 
 ```sh
 python -m pip install ./sdks/python/fireemu_testing
 ```
-
-The package exports `TestWorld` as a context manager. Install the `pytest` extra and enable `fireemu_testing.pytest_plugin` for fixtures. For Go, use the [Fireemu Go module](https://github.com/fireemu/fireemu/tree/v0.69.0/sdks/go/fireemu) in the source checkout. `fireemu.Start(t, opts)` registers test cleanup and gives the test the world endpoints. Both wrappers offer state reset and named checkpoints.
 
 ## TypeScript
 
