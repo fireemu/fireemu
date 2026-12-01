@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "status": "measured",
+  "measuredAt": "2026-11-01T00:00:00Z",
+  "fireemu": {
+    "version": "f3b942c",
+    "commit": "f3b942c",
+    "binarySha256": "",
+    "profile": "emulator",
+    "defaultProfile": "strict"
+  },
+  "official": {
+    "firebaseToolsVersion": "15.28.2",
+    "javaVersion": "21.0.8+9.0.LTS",
+    "jars": {}
+  },
+  "environment": {
+    "runner": "ubuntu-24.04",
+    "tier": "standard",
+    "runnerCount": 1,
+    "pairsPerRunner": 5,
+    "supervisor": "systemd",
+    "workflowRunUrl": "https://github.com/fireemu/fireemu/actions/workflows/benchmark-latest.yml"
+  },
+  "headline": {
+    "startupMs": {
+      "metric": "startup/sdk-usable-ms",
+      "displayUnit": "ms",
+      "direction": "lower-is-better",
+      "officialMedian": 3043,
+      "fireemuMedian": 140,
+      "ratioMedian": 21.6,
+      "ratioRange": [21.6, 21.6],
+      "runnerIntervals": [
+        { "ratio": 21.6, "ci95Low": 21.4, "ci95High": 21.8 }
+      ],
+      "advantageClaimAllowed": true
+    },
+    "idleMemoryMiB": {
+      "metric": "memory/idle-empty-pss-bytes",
+      "displayUnit": "MiB",
+      "direction": "lower-is-better",
+      "officialMedian": 390,
+      "fireemuMedian": 11,
+      "ratioMedian": 34.0,
+      "ratioRange": [34.0, 34.0],
+      "runnerIntervals": [
+        { "ratio": 34.0, "ci95Low": 33.0, "ci95High": 35.0 }
+      ],
+      "advantageClaimAllowed": true
+    },
+    "peakMemoryMiB": {
+      "metric": "memory/trial-peak-cgroup-bytes",
+      "displayUnit": "MiB",
+      "direction": "lower-is-better",
+      "officialMedian": 849,
+      "fireemuMedian": 79,
+      "ratioMedian": 10.7,
+      "ratioRange": [10.7, 10.7],
+      "runnerIntervals": [
+        { "ratio": 10.7, "ci95Low": 10.2, "ci95High": 11.1 }
+      ],
+      "advantageClaimAllowed": true
+    },
+    "throughput": {
+      "workloadCount": 22,
+      "ratioMin": 1.1,
+      "ratioMax": 5.2,
+      "advantageClaimAllowed": true
+    }
+  },
+  "workloads": []
+}

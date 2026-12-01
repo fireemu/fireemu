@@ -6,12 +6,49 @@
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { Code, Tabs, TabItem } from '@astrojs/starlight/components';
 import { loadRepositoryData, verifiedAreaCount } from '../data/compat.mjs';
+import { formatMetricValue, formatRatioBadge, loadLatestBenchmark } from '../data/benchmarks.mjs';
 import { pageLocale } from '../i18n/ui.mjs';
 import '../styles/landing.css';
 
 const { to, t } = pageLocale(Astro.url, import.meta.env.BASE_URL);
 
 const verifiedAreas = verifiedAreaCount((await loadRepositoryData()).closures);
+const bench = loadLatestBenchmark();
+const perfCards = [
+	{
+		label: t('landing.perf.startup.label'),
+		fireemu: formatMetricValue(bench.headline.startupMs.fireemuMedian, bench.headline.startupMs.displayUnit),
+		official: formatMetricValue(bench.headline.startupMs.officialMedian, bench.headline.startupMs.displayUnit),
+		badge: (() => {
+			const r = formatRatioBadge(bench.headline.startupMs, 'faster');
+			return r ? t('landing.perf.faster', { ratio: r }) : null;
+		})(),
+	},
+	{
+		label: t('landing.perf.idleMemory.label'),
+		fireemu: formatMetricValue(bench.headline.idleMemoryMiB.fireemuMedian, bench.headline.idleMemoryMiB.displayUnit),
+		official: formatMetricValue(bench.headline.idleMemoryMiB.officialMedian, bench.headline.idleMemoryMiB.displayUnit),
+		badge: (() => {
+			const r = formatRatioBadge(bench.headline.idleMemoryMiB, 'less');
+			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
+		})(),
+	},
+	{
+		label: t('landing.perf.peakMemory.label'),
+		fireemu: formatMetricValue(bench.headline.peakMemoryMiB.fireemuMedian, bench.headline.peakMemoryMiB.displayUnit),
+		official: formatMetricValue(bench.headline.peakMemoryMiB.officialMedian, bench.headline.peakMemoryMiB.displayUnit),
+		badge: (() => {
+			const r = formatRatioBadge(bench.headline.peakMemoryMiB, 'less');
+			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
+		})(),
+	},
+];
+const perfCaption = t('landing.perf.caption', {
+	runner: bench.environment.runner,
+	runners: String(bench.environment.runnerCount),
+	pairs: String(bench.environment.pairsPerRunner),
+	officialVersion: bench.official.firebaseToolsVersion,
+});
 
 const startCommands = `npm install --save-dev fireemu
 npx fireemu init
@@ -161,6 +198,37 @@ const resources = [
 					</p>
 				</div>
 			</aside>
+		</section>
+
+		<section class="lp-section" id="performance">
+			<div class="lp-label"><h2>{t('landing.perfHeading')}</h2></div>
+			<div>
+				<p class="lp-intro">{t('landing.perf.intro')}</p>
+				<div class="lp-perf-grid">
+					{
+						perfCards.map((card) => (
+							<article class="lp-perf-card">
+								<h3>{card.label}</h3>
+								<dl class="lp-perf-values">
+									<div>
+										<dt>{t('landing.perf.fireemu')}</dt>
+										<dd class="lp-perf-primary">{card.fireemu}</dd>
+									</div>
+									<div>
+										<dt>{t('landing.perf.official')}</dt>
+										<dd class="lp-perf-baseline">{card.official}</dd>
+									</div>
+								</dl>
+								{card.badge && <p class="lp-perf-badge">{card.badge}</p>}
+							</article>
+						))
+					}
+				</div>
+				<p class="lp-boundary">
+					<Fragment set:html={perfCaption} />{' '}
+					<a href={to('compatibility/performance/')}>{t('landing.perf.link')}</a>
+				</p>
+			</div>
 		</section>
 
 		<section class="lp-section" id="production">
