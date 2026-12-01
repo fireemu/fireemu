@@ -144,7 +144,7 @@ firestore.apiMode = "native"
 firestore.edition = "standard"
 ```
 
-Keep Fireemu-specific options in `fireemu.toml` and point it at your existing `firebase.json` with `npx fireemu init --firebase-json firebase.json`. Rules, indexes, Functions codebases, and ports are read from `firebase.json` on each start.
+Keep Fireemu-specific options in `fireemu.toml` and point it at your existing `firebase.json` with `npx fireemu init --firebase-json firebase.json`. If `fireemu.toml` already exists, set top-level `firebaseJson = "firebase.json"` before any `[table]` header (or replace an existing `firebaseJson` entry) and verify with `npx fireemu up --plan` instead of overwriting the file with `--force`. Rules, indexes, Functions codebases, and ports are read from `firebase.json` on each start.
 
 In a released binary, the `#:schema` line names the schema of that release (`v0.64.0` above is an example), so the editor checks against what the installed version accepts. A build from source writes the `main` location.
 

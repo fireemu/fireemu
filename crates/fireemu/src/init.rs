@@ -66,7 +66,7 @@ pub fn run(args: &[String]) -> Result<PathBuf, CliError> {
             "fireemu.reference.jsonc"
         });
         let document = reference_document(is_toml);
-        write_config(&destination, document.as_bytes(), options.force)?;
+        write_config(&destination, document.as_bytes(), options.force, None)?;
         return Ok(destination);
     }
     match std::fs::symlink_metadata(cwd.join("fireemu.json")) {
@@ -102,12 +102,42 @@ pub fn run(args: &[String]) -> Result<PathBuf, CliError> {
         "profile": options.profile.unwrap_or(Profile::Strict).as_str(),
         "firestore": { "edition": "standard", "apiMode": "native" }
     });
-    if let Some(firebase_json) = options.firebase_json {
+    let firebase_json_value = if let Some(firebase_json) = options.firebase_json {
         let firebase_json = firebase_json.to_str().ok_or_else(|| {
             CliError::refused("the Firebase configuration path is not UTF-8".to_owned())
         })?;
         document["firebaseJson"] = firebase_json.into();
+        Some(firebase_json.to_owned())
+    } else {
+        None
+    };
+    let bytes = render_initial_toml(&document).into_bytes();
+    let reference = cwd.join("fireemu.reference.toml");
+    // Both destinations are checked before either is written, so a refusal leaves nothing behind.
+    check_destination(&destination, options.force, firebase_json_value.as_deref())?;
+    if options.reference {
+        check_destination(&reference, options.force, None)?;
     }
+    write_config(
+        &destination,
+        &bytes,
+        options.force,
+        firebase_json_value.as_deref(),
+    )?;
+    if options.reference {
+        write_config(
+            &reference,
+            reference_document(true).as_bytes(),
+            options.force,
+            None,
+        )?;
+        writeln!(output, "created {}", crate::diagnostic_path(&reference))
+            .map_err(|error| output_error(&error))?;
+    }
+    Ok(destination)
+}
+
+fn render_initial_toml(document: &serde_json::Value) -> String {
     let mut output_document = format!(
         "#:schema {}\nschemaVersion = 1\nprofile = {}\n",
         installed_schema_url(),
@@ -137,24 +167,7 @@ pub fn run(args: &[String]) -> Result<PathBuf, CliError> {
             );
         }
     }
-    let bytes = output_document.into_bytes();
-    let reference = cwd.join("fireemu.reference.toml");
-    // Both destinations are checked before either is written, so a refusal leaves nothing behind.
-    check_destination(&destination, options.force)?;
-    if options.reference {
-        check_destination(&reference, options.force)?;
-    }
-    write_config(&destination, &bytes, options.force)?;
-    if options.reference {
-        write_config(
-            &reference,
-            reference_document(true).as_bytes(),
-            options.force,
-        )?;
-        writeln!(output, "created {}", crate::diagnostic_path(&reference))
-            .map_err(|error| output_error(&error))?;
-    }
-    Ok(destination)
+    output_document
 }
 
 /// The reference is documentation; commented settings must never become implicit defaults.
@@ -482,19 +495,37 @@ fn output_error(error: &std::io::Error) -> CliError {
     CliError::refused(format!("cannot write wizard output: {error}"))
 }
 
+fn already_exists_error(path: &Path, firebase_json: Option<&str>) -> CliError {
+    let base = format!(
+        "cannot create {}: already exists",
+        crate::diagnostic_path(path)
+    );
+    match firebase_json {
+        Some(firebase_json) => {
+            let quoted = toml::Value::String(firebase_json.to_owned());
+            CliError::refused(format!(
+                "{base}; to link it without overwriting custom settings, set top-level `firebaseJson = {quoted}` before any [table] header (or replace an existing `firebaseJson` entry) in {} and verify with `fireemu up --plan` (or pass --force to overwrite)",
+                crate::diagnostic_path(path)
+            ))
+        }
+        None => CliError::refused(base),
+    }
+}
+
 /// Refuses, without writing, what [`write_config`] would refuse: an existing path unless
 /// `force`, and with `force` a symbolic link or anything that is not a regular file.
-fn check_destination(path: &Path, force: bool) -> Result<(), CliError> {
+fn check_destination(
+    path: &Path,
+    force: bool,
+    firebase_json: Option<&str>,
+) -> Result<(), CliError> {
     match std::fs::symlink_metadata(path) {
         Err(error) if destination_is_missing(error.kind()) => Ok(()),
         Err(error) => Err(CliError::refused(format!(
             "cannot inspect {}: {error}",
             crate::diagnostic_path(path)
         ))),
-        Ok(_) if !force => Err(CliError::refused(format!(
-            "cannot create {}: already exists",
-            crate::diagnostic_path(path)
-        ))),
+        Ok(_) if !force => Err(already_exists_error(path, firebase_json)),
         Ok(metadata) if metadata.file_type().is_symlink() => Err(CliError::refused(format!(
             "{} is a symbolic link and will not be replaced",
             crate::diagnostic_path(path)
@@ -507,22 +538,26 @@ fn check_destination(path: &Path, force: bool) -> Result<(), CliError> {
     }
 }
 
-fn write_config(path: &Path, bytes: &[u8], force: bool) -> Result<(), CliError> {
+fn write_config(
+    path: &Path,
+    bytes: &[u8],
+    force: bool,
+    firebase_json: Option<&str>,
+) -> Result<(), CliError> {
     if force {
         return replace_config(path, bytes);
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     let mut file = options.open(path).map_err(|e| {
-        let detail = if e.kind() == std::io::ErrorKind::AlreadyExists {
-            "already exists".to_owned()
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            already_exists_error(path, firebase_json)
         } else {
-            e.to_string()
-        };
-        CliError::refused(format!(
-            "cannot create {}: {detail}",
-            crate::diagnostic_path(path)
-        ))
+            CliError::refused(format!(
+                "cannot create {}: {e}",
+                crate::diagnostic_path(path)
+            ))
+        }
     })?;
     file.write_all(bytes).map_err(|e| {
         CliError::refused(format!(
@@ -960,7 +995,7 @@ mod tests {
         // /dev/null is not a directory, so its child fails with ENOTDIR rather than ENOENT.
         let path = std::path::Path::new("/dev/null/fireemu.reference.toml");
         for force in [false, true] {
-            let error = super::check_destination(path, force).unwrap_err();
+            let error = super::check_destination(path, force, None).unwrap_err();
             assert!(
                 error.message.contains("cannot inspect"),
                 "{}",

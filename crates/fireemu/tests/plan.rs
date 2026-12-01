@@ -1958,3 +1958,63 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
         stderr(&good_import)
     );
 }
+
+#[test]
+fn storage_plan_separates_bare_host_and_http_url_variables() {
+    let dir = project("storage-plan-env");
+    let args = [
+        "exec",
+        "--plan",
+        "--only",
+        "storage",
+        "--storage-port",
+        "18361",
+        "--hub-port",
+        "0",
+        "--logging-port",
+        "0",
+        "--",
+        "true",
+    ];
+    let text = run(&dir, &args, &[]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let out = stdout(&text);
+    assert!(
+        out.contains("  sets FIREBASE_STORAGE_EMULATOR_HOST = 127.0.0.1:18361\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  sets STORAGE_EMULATOR_HOST = http://127.0.0.1:18361\n"),
+        "{out}"
+    );
+
+    let json_args = [
+        "exec",
+        "--plan",
+        "--json",
+        "--only",
+        "storage",
+        "--storage-port",
+        "18361",
+        "--hub-port",
+        "0",
+        "--logging-port",
+        "0",
+        "--",
+        "true",
+    ];
+    let plan = json_plan(&dir, &json_args, &[]);
+    let set = plan["environment"]["set"].as_array().unwrap();
+    assert_eq!(
+        set,
+        &vec![serde_json::json!({
+            "service": "storage",
+            "names": ["FIREBASE_STORAGE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST"],
+            "address": "127.0.0.1:18361",
+            "variables": {
+                "FIREBASE_STORAGE_EMULATOR_HOST": "127.0.0.1:18361",
+                "STORAGE_EMULATOR_HOST": "http://127.0.0.1:18361",
+            },
+        })]
+    );
+}

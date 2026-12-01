@@ -819,7 +819,34 @@ fn services_json(rows: &[ServiceRow]) -> Value {
     )
 }
 
-fn environment_set(rows: &[ServiceRow]) -> Vec<Value> {
+/// Formats a listener address the way `child_environment` exports it for `name`.
+fn format_env_value(name: &str, address: &str, storage_uses_capability: bool) -> String {
+    match name {
+        "STORAGE_EMULATOR_HOST" => {
+            if storage_uses_capability {
+                format!("http://fireemu:<per-run-capability>@{address}")
+            } else {
+                format!("http://{address}")
+            }
+        }
+        "CLOUD_EVENTARC_EMULATOR_HOST" => format!("http://{address}"),
+        "FIREEMU_APP_CHECK_JWKS_URL" => {
+            if address.contains(' ') {
+                "http://<control-listener>/v1/jwks (port chosen at start)".to_owned()
+            } else {
+                format!("http://{address}/v1/jwks")
+            }
+        }
+        _ => address.to_owned(),
+    }
+}
+
+fn environment_set(rows: &[ServiceRow], cfg: &RuntimeConfig, only: &Selection) -> Vec<Value> {
+    let storage_uses_capability = only
+        .app_check_mode(&cfg.app_check, crate::config::AppCheckService::Storage)
+        == fireemu_core_app_check::verify::BaselineMode::Enforced
+        && cfg.app_check.storage_server_requests
+            == fireemu_adapter_http::storage::StorageServerRequests::Capability;
     let mut out = Vec::new();
     for row in rows.iter().filter(|row| row.start) {
         let names: Vec<&str> = EMULATOR_ENV
@@ -830,10 +857,18 @@ fn environment_set(rows: &[ServiceRow]) -> Vec<Value> {
         if names.is_empty() {
             continue;
         }
+        let mut variables = serde_json::Map::new();
+        for name in &names {
+            let value = row.address.as_deref().map_or(Value::Null, |address| {
+                Value::String(format_env_value(name, address, storage_uses_capability))
+            });
+            variables.insert((*name).to_owned(), value);
+        }
         out.push(json!({
             "service": row.name,
             "names": names,
             "address": row.address,
+            "variables": variables,
         }));
     }
     out
@@ -993,7 +1028,7 @@ fn build(
         "environment": {
             "policy": if options.inherited_env.deny { "deny" } else { "warn" },
             "allowed": options.inherited_env.allow,
-            "set": environment_set(&rows),
+            "set": environment_set(&rows, cfg, &options.only),
             "inherited": inherited.iter().map(|entry| json!({
                 "name": entry.name,
                 "service": entry.service,
@@ -1090,12 +1125,21 @@ fn text(plan: &Value) -> String {
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        let _ = writeln!(
-            out,
-            "  sets {} = {}",
-            names.join(", "),
-            s(&entry["address"])
-        );
+        let variables = entry["variables"].as_object();
+        let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+        for name in names {
+            let value = variables
+                .and_then(|map| map.get(name))
+                .map_or_else(|| s(&entry["address"]), s);
+            if let Some((_, grouped)) = groups.iter_mut().find(|(existing, _)| existing == &value) {
+                grouped.push(name);
+            } else {
+                groups.push((value, vec![name]));
+            }
+        }
+        for (value, grouped) in groups {
+            let _ = writeln!(out, "  sets {} = {value}", grouped.join(", "));
+        }
     }
     for entry in plan["environment"]["inherited"]
         .as_array()
@@ -1586,6 +1630,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn environment_set_emits_resolved_values_per_variable() {
+        let rows = vec![
+            ServiceRow {
+                name: "firestore",
+                start: true,
+                address: Some("127.0.0.1:8080".to_owned()),
+                reason: None,
+                note: None,
+                auxiliary: false,
+            },
+            ServiceRow {
+                name: "storage",
+                start: true,
+                address: Some("127.0.0.1:18361".to_owned()),
+                reason: None,
+                note: None,
+                auxiliary: false,
+            },
+            ServiceRow {
+                name: "eventarc",
+                start: true,
+                address: Some("127.0.0.1:9299".to_owned()),
+                reason: None,
+                note: None,
+                auxiliary: false,
+            },
+            ServiceRow {
+                name: "appcheck",
+                start: true,
+                address: Some("127.0.0.1 (the control listener, a free port)".to_owned()),
+                reason: None,
+                note: None,
+                auxiliary: false,
+            },
+        ];
+        let cfg = RuntimeConfig::default();
+        let only = Selection::default();
+        let set = environment_set(&rows, &cfg, &only);
+        assert_eq!(
+            set,
+            vec![
+                json!({
+                    "service": "firestore",
+                    "names": ["FIRESTORE_EMULATOR_HOST", "FIREBASE_FIRESTORE_EMULATOR_ADDRESS"],
+                    "address": "127.0.0.1:8080",
+                    "variables": {
+                        "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                        "FIREBASE_FIRESTORE_EMULATOR_ADDRESS": "127.0.0.1:8080",
+                    },
+                }),
+                json!({
+                    "service": "storage",
+                    "names": ["FIREBASE_STORAGE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST"],
+                    "address": "127.0.0.1:18361",
+                    "variables": {
+                        "FIREBASE_STORAGE_EMULATOR_HOST": "127.0.0.1:18361",
+                        "STORAGE_EMULATOR_HOST": "http://127.0.0.1:18361",
+                    },
+                }),
+                json!({
+                    "service": "eventarc",
+                    "names": ["CLOUD_EVENTARC_EMULATOR_HOST"],
+                    "address": "127.0.0.1:9299",
+                    "variables": {
+                        "CLOUD_EVENTARC_EMULATOR_HOST": "http://127.0.0.1:9299",
+                    },
+                }),
+                json!({
+                    "service": "appcheck",
+                    "names": ["FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL"],
+                    "address": "127.0.0.1 (the control listener, a free port)",
+                    "variables": {
+                        "FIREEMU_APP_CHECK_EMULATOR_HOST": "127.0.0.1 (the control listener, a free port)",
+                        "FIREEMU_APP_CHECK_JWKS_URL": "http://<control-listener>/v1/jwks (port chosen at start)",
+                    },
+                }),
+            ]
+        );
     }
 
     fn sample_selection(picks: &[bool], explicit: bool) -> Selection {

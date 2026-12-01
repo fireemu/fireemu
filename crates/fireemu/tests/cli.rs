@@ -1214,6 +1214,22 @@ fn init_noninteractive_defaults_to_strict_and_detects_firebase_json() {
     let out = run_in(&dir, &["init", "--yes"], None);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("already exists"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // Retrying with --firebase-json against an existing fireemu.toml explains the safe one-line edit.
+    let linked = run_in(&dir, &["init", "--firebase-json", "firebase.json"], None);
+    assert_eq!(linked.status.code(), Some(1));
+    let linked_err = stderr(&linked);
+    assert!(linked_err.contains("already exists"), "{linked_err}");
+    assert!(
+        linked_err.contains(r#"firebaseJson = "firebase.json""#),
+        "{linked_err}"
+    );
+    assert!(
+        linked_err.contains("before any [table] header"),
+        "{linked_err}"
+    );
+    assert!(linked_err.contains("fireemu up --plan"), "{linked_err}");
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
