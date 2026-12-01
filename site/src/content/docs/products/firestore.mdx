@@ -98,7 +98,7 @@ An OR query can require a separate composite index for each branch. Supplementar
 
 ### Fail a CI job on a missing index
 
-The report on standard error is easy to miss in a CI log. Under `strict` (in **both** `"refuse"` and `"report"` modes), the control API lists every missing composite index seen during the run via `GET /v1/firestore/missingIndexes`.
+The report on standard error is easy to miss in a CI log. Under `strict` (in **both** `"refuse"` and `"report"` modes), the control API lists recorded missing composite indexes via `GET /v1/firestore/missingIndexes`.
 
 Choose one of two CI workflows depending on whether you want strict enforcement or bulk index generation:
 

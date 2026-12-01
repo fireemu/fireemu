@@ -831,7 +831,7 @@ fn format_env_value(name: &str, address: &str, storage_uses_capability: bool) ->
         }
         "CLOUD_EVENTARC_EMULATOR_HOST" => format!("http://{address}"),
         "FIREEMU_APP_CHECK_JWKS_URL" => {
-            if address.contains(' ') {
+            if address.contains(' ') || address.ends_with(":0") {
                 "http://<control-listener>/v1/jwks (port chosen at start)".to_owned()
             } else {
                 format!("http://{address}/v1/jwks")
@@ -1710,6 +1710,14 @@ mod tests {
                     },
                 }),
             ]
+        );
+        assert_eq!(
+            format_env_value("FIREEMU_APP_CHECK_JWKS_URL", "127.0.0.1:0", false),
+            "http://<control-listener>/v1/jwks (port chosen at start)"
+        );
+        assert_eq!(
+            format_env_value("FIREEMU_APP_CHECK_JWKS_URL", "127.0.0.1:9099", false),
+            "http://127.0.0.1:9099/v1/jwks"
         );
     }
 
