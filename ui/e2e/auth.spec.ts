@@ -77,6 +77,8 @@ test.describe("Authentication", () => {
     await expect(page.getByTestId("user-table")).toContainText("bob@example.com");
     await page.getByTestId("user-search").fill("nobody@example.com");
     await page.getByTestId("user-search").press("Enter");
-    await expect(page.getByText("No users")).toBeVisible();
+    await expect(page.getByTestId("auth-search-empty")).toContainText(
+      'No matching user for "nobody@example.com"',
+    );
   });
 });
