@@ -93,12 +93,15 @@ apiMode = "native"
 
 OR 쿼리는 각 분기마다 별도의 복합 인덱스가 필요할 수 있습니다. 보조 진단은 서로 다른 누락 분기 인덱스를 한 번에 모두 나열합니다.
 
-- `strict`에서 `refuse`를 사용하는 경우, SDK는 기존과 같은 `FAILED_PRECONDITION` 응답과 첫 번째 생성 링크를 받습니다. 추가 분기 정의는 표준 오류에 출력됩니다.
-- `report`에서는 컨트롤 API 보고서도 서로 다른 누락 정의를 수집합니다.
+- `strict`에서 `refuse`를 사용하는 경우, SDK는 기존과 같은 `FAILED_PRECONDITION` 응답과 첫 번째 생성 링크를 받으며, 거부된 해당 인덱스가 컨트롤 API에도 기록됩니다. 추가 분기 정의는 표준 오류에 출력됩니다.
+- `strict`에서 `report`를 사용하는 경우, 쿼리가 실행되며 컨트롤 API 보고서가 한 번의 시도에서 서로 다른 모든 누락 분기 정의를 수집합니다.
 
 ### 누락된 인덱스에서 CI 작업 실패시키기
 
-표준 오류의 보고는 CI 로그에서 놓치기 쉽습니다. `strict`에서 `"report"`를 사용하면 컨트롤 API도 누락된 모든 인덱스를 나열하므로, 목록이 비어 있지 않으면 작업을 실패시킬 수 있습니다. 보고를 켭니다.
+표준 오류의 보고는 CI 로그에서 놓치기 쉽습니다. `strict`에서는 기본값인 `"refuse"`와 `"report"` **모두** `GET /v1/firestore/missingIndexes`를 통해 누락된 복합 인덱스를 나열합니다.
+
+- **인덱스를 강제하면서 진단 수집하기(기본값: `strict` + `"refuse"`):** 기본 설정인 `firestore.missingIndexes = "refuse"`를 유지해 프로덕션과 동일하게 `FAILED_PRECONDITION`으로 거부하면서, 테스트 종료 후 `GET /v1/firestore/missingIndexes`를 읽어 정책을 완화하지 않고 누락된 인덱스 정의를 확보할 수 있습니다.
+- **일시적으로 쿼리를 허용해 누락된 인덱스를 한 번에 수집·생성하기(`"report"` 또는 `--write-missing-indexes`):** 첫 번째 `FAILED_PRECONDITION`에서 테스트가 중단되는 것을 피해 한 번의 실행으로 모든 누락 인덱스를 찾으려면 `--write-missing-indexes`를 사용하거나 `firestore.missingIndexes = "report"`를 설정하십시오(`"report"`는 프로덕션이 거부할 쿼리를 실행한다는 점에 유의하십시오).
 
 <Tabs syncKey="config-format">
 <TabItem label="TOML">
@@ -189,7 +192,7 @@ npx fireemu exec -- sh -c '
 #### 제한과 거부
 
 - 목록에는 최대 1,000개의 항목이 담깁니다. 이를 넘으면 `truncated`가 `true`가 되고, `dropped`는 인덱스가 목록에 없는 상태로 처리된 쿼리의 수를 셉니다. 모든 인덱스가 누락된 프로젝트는 빈 목록이 아니라 목록이 가득 찼다는 메시지와 함께 `409`로 응답하므로, `count` 검사가 불완전한 목록을 통과시킬 수 없습니다. 목록을 지우고 다시 실행하십시오.
-- 아무것도 보고되지 않는 경우(`emulator` 프로필, `strict`와 `"refuse"`의 조합, 또는 Firestore가 선택되지 않은 경우) `GET`은 `FAILED_PRECONDITION`과 함께 `409`로 응답하므로, 목록에 의존하는 검사가 빈 응답으로 통과할 수 없습니다. `DELETE`는 그래도 `{"cleared": 0}`로 응답합니다.
+- 아무것도 보고되지 않는 경우(`emulator` 프로필 또는 Firestore가 선택되지 않은 경우) `GET`은 `FAILED_PRECONDITION`과 함께 `409`로 응답하므로, 목록에 의존하는 검사가 빈 응답으로 통과할 수 없습니다. `strict`에서는 `"refuse"`(기본값)와 `"report"` 모두 기록된 누락 인덱스 목록과 함께 `200`을 반환합니다. `DELETE`는 그래도 `{"cleared": 0}`로 응답합니다.
 - 브라우저에서 여는 페이지는, 항목에 쿼리가 필터링하고 정렬하는 필드 이름이 들어 있으므로 리소스 보고서와 마찬가지로 두 메서드 모두 `Authorization: Bearer <control token>`이 필요합니다.
 
 ### 종료할 때 발견된 인덱스 쓰기

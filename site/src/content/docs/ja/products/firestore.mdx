@@ -93,12 +93,29 @@ apiMode = "native"
 
 ORクエリでは、ブランチごとに別々の複合インデックスが必要になることがあります。補足的な診断では、不足しているすべてのブランチのインデックスを1回の試行でまとめて一覧表示します。
 
-- `strict`で`refuse`の場合、SDKは従来どおりの`FAILED_PRECONDITION`レスポンスと最初の作成リンクを受け取ります。追加のブランチ定義は標準エラーに出力されます。
-- `report`の場合、control APIのレポートも、重複のない不足定義を収集します。
+- `strict`で`refuse`の場合、SDKは従来どおりの`FAILED_PRECONDITION`レスポンスと最初の作成リンクを受け取り、その拒否されたインデックスがcontrol APIにも記録されます。追加のブランチ定義は標準エラーに出力されます。
+- `strict`で`report`の場合、クエリは実行され、不足しているすべてのブランチ定義が重複なく1回の試行でcontrol APIのレポートに収集されます。
 
 ### 不足インデックスでCIジョブを失敗させる
 
-標準エラーへのレポートは、CIログの中では見落としやすいものです。`strict`で`"report"`を指定すると、control APIは不足していたすべてのインデックスも一覧で返すため、一覧が空でないときにジョブを失敗させることができます。レポートを有効にします。
+標準エラーへのレポートは、CIログの中では見落としやすいものです。`strict`では`"refuse"`（デフォルト）と`"report"`の**どちらでも**、control APIの`GET /v1/firestore/missingIndexes`が実行中に検出された不足複合インデックスを一覧で返します。
+
+厳格な拒否を維持するか、1回の実行で一括収集・生成するかに応じて、次の2つのCIレシピから選べます。
+
+1. **インデックスを強制しつつ診断を収集する（デフォルト: `strict` + `"refuse"`）。** デフォルトの`firestore.missingIndexes = "refuse"`のまま本番同様にクエリを`FAILED_PRECONDITION`で拒否しつつ、テスト終了後に`GET /v1/firestore/missingIndexes`を読み取れば、ポリシーを緩めずに`firestore.indexes.json`用の定義を回収できます。
+
+```sh
+npx fireemu exec -- sh -c '
+  npm test
+  status=$?
+  curl -fsS -H "Authorization: Bearer $FIREEMU_CONTROL_TOKEN" \
+    "${FIREEMU_CONTROL_URL}firestore/missingIndexes" > missing-indexes.json || exit 1
+  [ "$(jq .count missing-indexes.json)" = 0 ] || { jq .indexesJson missing-indexes.json; exit 1; }
+  exit $status
+'
+```
+
+2. **一時的にクエリを許可して不足インデックスを一括収集・生成する（`"report"`または`--write-missing-indexes`）。** 最初の`FAILED_PRECONDITION`でテストが止まるのを避け、1回の実行で不足インデックスをまとめて収集・生成したい場合は、`--write-missing-indexes`（その実行だけ`"report"`に切り替えて終了時にファイルへマージ）を使うか、設定で`firestore.missingIndexes = "report"`を指定します。`"report"`は本番では拒否されるクエリを実行してしまうため、インデックス生成用途に限定するか、上記のcontrol APIチェックと併用して`count`が0でないときにCIを失敗させてください。
 
 <Tabs syncKey="config-format">
 <TabItem label="TOML">
@@ -109,8 +126,8 @@ schemaVersion = 1
 profile = "strict"
 
 [firestore]
-# "refuse" (the default): refuse the query with FAILED_PRECONDITION
-# "report": run the query, and list each missing index
+# "refuse" (the default): refuse the query with FAILED_PRECONDITION and record it for the control API
+# "report": run the query, and record each missing index for stderr and the control API
 missingIndexes = "report"
 ```
 
@@ -130,20 +147,7 @@ missingIndexes = "report"
 </TabItem>
 </Tabs>
 
-`fireemu exec`は、コマンドに`FIREEMU_CONTROL_URL`（末尾は`/v1/`）と`FIREEMU_CONTROL_TOKEN`を渡すので、テストを実行するスクリプトは、テスト終了後にこの一覧を確認できます。
-
-```sh
-npx fireemu exec -- sh -c '
-  npm test
-  status=$?
-  curl -fsS -H "Authorization: Bearer $FIREEMU_CONTROL_TOKEN" \
-    "${FIREEMU_CONTROL_URL}firestore/missingIndexes" > missing-indexes.json || exit 1
-  [ "$(jq .count missing-indexes.json)" = 0 ] || { jq .indexesJson missing-indexes.json; exit 1; }
-  exit $status
-'
-```
-
-`GET /v1/firestore/missingIndexes`は次のように応答します。
+`fireemu exec`は、コマンドに`FIREEMU_CONTROL_URL`（末尾は`/v1/`）と`FIREEMU_CONTROL_TOKEN`を渡します。`GET /v1/firestore/missingIndexes`は次のように応答します。
 
 ```json
 {
@@ -189,7 +193,7 @@ npx fireemu exec -- sh -c '
 #### 制限と拒否
 
 - 一覧が保持するエントリは最大1,000件です。それを超えると`truncated`が`true`になり、`dropped`は、処理済みで一覧にインデックスが載っていないクエリの数を数えます。すべてのインデックスが破棄されたプロジェクトには、空の一覧ではなく、一覧がいっぱいであるというメッセージ付きの`409`が返ります。そのため、`count`に対するチェックが不完全な一覧で通ってしまうことはありません。一覧をクリアして、もう一度実行してください。
-- 何も報告されない場合（`emulator`プロファイル、`strict`で`"refuse"`、またはFirestoreを選択していない場合）、`GET`は`FAILED_PRECONDITION`の`409`を返すため、一覧に依存するチェックが空の応答で通ってしまうことはありません。`DELETE`は引き続き`{"cleared": 0}`を返します。
+- 何も報告されない場合（`emulator`プロファイル、またはFirestoreを選択していない場合）、`GET`は`FAILED_PRECONDITION`の`409`を返すため、一覧に依存するチェックが空の応答で通ってしまうことはありません。`strict`では`"refuse"`（デフォルト）でも`"report"`でも`200`で記録された不足インデックス一覧を返します。`DELETE`は引き続き`{"cleared": 0}`を返します。
 - ブラウザのページからは、リソースレポートと同様に、どちらのメソッドでも`Authorization: Bearer <control token>`が必要です。エントリには、クエリがフィルタや並べ替えに使うフィールド名が含まれるためです。
 
 ### 終了時に不足インデックスを書き込む

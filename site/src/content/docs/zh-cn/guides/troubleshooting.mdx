@@ -58,10 +58,10 @@ The query requires an index. You can create it here: https://console.firebase.go
 控制 API 在两种情况下返回 `409`，这样对列表的检查就不会因为一个什么也证明不了的响应而通过：
 
 ```text
-FAILED_PRECONDITION : missing composite indexes are reported only under the strict profile with firestore.missingIndexes set to "report" and Firestore selected; ...
+FAILED_PRECONDITION : missing composite indexes (firestore.missingIndexes) are reported only under the strict profile with Firestore selected; ...
 ```
 
-当前没有在报告任何内容：本次运行使用的是 `emulator` profile，或者是带 `"refuse"` 的 `strict`，或者没有选择 Firestore。请设置 `profile = "strict"` 和 `firestore.missingIndexes = "report"`。
+当前没有在报告任何内容：本次运行使用的是 `emulator` profile，或者没有选择 Firestore。请确保已选择 Firestore 并使用 `profile = "strict"`（`"refuse"` 和 `"report"` 都会记录缺失索引）。
 
 ```text
 FAILED_PRECONDITION : <n> quer(y|ies) of this project were served with a missing composite index that is not listed, because the list is full; the list is incomplete, not empty. DELETE it and run again

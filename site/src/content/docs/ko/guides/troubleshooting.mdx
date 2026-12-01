@@ -58,10 +58,10 @@ The query requires an index. You can create it here: https://console.firebase.go
 제어 API는 두 가지 경우에 `409`로 응답하므로, 아무것도 증명하지 못하는 응답으로 목록 확인이 통과할 수는 없습니다.
 
 ```text
-FAILED_PRECONDITION : missing composite indexes are reported only under the strict profile with firestore.missingIndexes set to "report" and Firestore selected; ...
+FAILED_PRECONDITION : missing composite indexes (firestore.missingIndexes) are reported only under the strict profile with Firestore selected; ...
 ```
 
-아무것도 보고되지 않는 상태입니다. 실행이 `emulator` 프로필이거나, `"refuse"`인 `strict`이거나, Firestore가 선택되지 않았습니다. `profile = "strict"`와 `firestore.missingIndexes = "report"`로 설정하십시오.
+아무것도 보고되지 않는 상태입니다. 실행이 `emulator` 프로필이거나 Firestore가 선택되지 않았습니다. Firestore를 선택한 상태에서 `profile = "strict"`(`"refuse"`와 `"report"` 모두 누락된 인덱스를 기록합니다)를 사용하십시오.
 
 ```text
 FAILED_PRECONDITION : <n> quer(y|ies) of this project were served with a missing composite index that is not listed, because the list is full; the list is incomplete, not empty. DELETE it and run again

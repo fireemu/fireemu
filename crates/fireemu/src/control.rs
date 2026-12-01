@@ -252,8 +252,8 @@ fn add_text_definition(
 
 /// The Firestore gateway's missing-index reports, served by `/v1/firestore/missingIndexes`.
 pub struct MissingIndexReports {
-    /// Whether this run reports at all: the strict profile with `firestore.missingIndexes` set
-    /// to `"report"`, and Firestore selected.
+    /// Whether this run records missing indexes at all: the strict profile (both `"refuse"` and
+    /// `"report"` modes) with Firestore selected.
     pub enabled: bool,
 }
 

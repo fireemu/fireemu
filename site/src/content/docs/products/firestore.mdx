@@ -93,12 +93,29 @@ The `emulator` profile always runs the query, as the official emulator does, and
 
 An OR query can require a separate composite index for each branch. Supplementary diagnostics list all distinct missing branch indexes in one attempt:
 
-- Under `strict` with `refuse`, the SDK still receives its existing `FAILED_PRECONDITION` response and first creation link. The additional branch definitions are on standard error.
-- Under `report`, the control API report also collects the distinct missing definitions.
+- Under `strict` with `refuse`, the SDK still receives its existing `FAILED_PRECONDITION` response and first creation link, and the control API records that refused index. Additional missing branch definitions are printed on standard error.
+- Under `strict` with `report`, the query runs and the control API report collects all distinct missing branch definitions in one attempt.
 
 ### Fail a CI job on a missing index
 
-The report on standard error is easy to miss in a CI log. Under `strict` with `"report"`, the control API also lists every index that was missing, so a job can fail on a non-empty list. Turn the report on:
+The report on standard error is easy to miss in a CI log. Under `strict` (in **both** `"refuse"` and `"report"` modes), the control API lists every missing composite index seen during the run via `GET /v1/firestore/missingIndexes`.
+
+Choose one of two CI workflows depending on whether you want strict enforcement or bulk index generation:
+
+1. **Enforce indexes while collecting diagnostics (default: `strict` + `"refuse"`).** Keep the default `firestore.missingIndexes = "refuse"` so queries fail with `FAILED_PRECONDITION` just like production, and read `GET /v1/firestore/missingIndexes` after the test run to capture the exact `firestore.indexes.json` fragments without relaxing enforcement:
+
+```sh
+npx fireemu exec -- sh -c '
+  npm test
+  status=$?
+  curl -fsS -H "Authorization: Bearer $FIREEMU_CONTROL_TOKEN" \
+    "${FIREEMU_CONTROL_URL}firestore/missingIndexes" > missing-indexes.json || exit 1
+  [ "$(jq .count missing-indexes.json)" = 0 ] || { jq .indexesJson missing-indexes.json; exit 1; }
+  exit $status
+'
+```
+
+2. **Temporarily allow queries to collect or generate every missing index in one pass (`"report"` or `--write-missing-indexes`).** If your suite stops at the first `FAILED_PRECONDITION` and you want to discover all missing indexes in a single run, pass `--write-missing-indexes` (which switches `firestore.missingIndexes` to `"report"` for that run and merges discoveries on exit) or set `firestore.missingIndexes = "report"` in configuration. Because `"report"` runs queries that production would refuse, use it for discovery or pair it with the control API check above so CI still fails when `count` is non-zero:
 
 <Tabs syncKey="config-format">
 <TabItem label="TOML">
@@ -109,8 +126,8 @@ schemaVersion = 1
 profile = "strict"
 
 [firestore]
-# "refuse" (the default): refuse the query with FAILED_PRECONDITION
-# "report": run the query, and list each missing index
+# "refuse" (the default): refuse the query with FAILED_PRECONDITION and record it for the control API
+# "report": run the query, and record each missing index for stderr and the control API
 missingIndexes = "report"
 ```
 
@@ -130,20 +147,7 @@ missingIndexes = "report"
 </TabItem>
 </Tabs>
 
-`fireemu exec` gives its command `FIREEMU_CONTROL_URL` (ending in `/v1/`) and `FIREEMU_CONTROL_TOKEN`, so the script that runs your tests can check the list when they are done:
-
-```sh
-npx fireemu exec -- sh -c '
-  npm test
-  status=$?
-  curl -fsS -H "Authorization: Bearer $FIREEMU_CONTROL_TOKEN" \
-    "${FIREEMU_CONTROL_URL}firestore/missingIndexes" > missing-indexes.json || exit 1
-  [ "$(jq .count missing-indexes.json)" = 0 ] || { jq .indexesJson missing-indexes.json; exit 1; }
-  exit $status
-'
-```
-
-`GET /v1/firestore/missingIndexes` answers:
+`fireemu exec` gives its command `FIREEMU_CONTROL_URL` (ending in `/v1/`) and `FIREEMU_CONTROL_TOKEN`. `GET /v1/firestore/missingIndexes` answers:
 
 ```json
 {
@@ -189,7 +193,7 @@ npx fireemu exec -- sh -c '
 #### Limits and refusals
 
 - The list holds at most 1,000 entries. Past that, `truncated` is `true` and `dropped` counts the queries served whose index is not listed. A project whose every index was dropped is answered with `409` and a message that the list is full, never with an empty list, so a check on `count` cannot pass on an incomplete list. Clear the list and run again.
-- Where nothing is reported (the `emulator` profile, `strict` with `"refuse"`, or Firestore not selected), `GET` answers `409` with `FAILED_PRECONDITION`, so a check that depends on the list cannot pass on an empty answer. `DELETE` still answers `{"cleared": 0}`.
+- Where nothing is reported (the `emulator` profile or Firestore not selected), `GET` answers `409` with `FAILED_PRECONDITION`, so a check that depends on the list cannot pass on an empty answer. Under `strict`, both `"refuse"` (the default) and `"report"` return `200` with the recorded missing indexes. `DELETE` always answers `{"cleared": <count>}` (`0` where nothing is reported).
 - A page in a browser needs `Authorization: Bearer <control token>` for both methods, as for the resource report, because the entries name the fields your queries filter and order on.
 
 ### Write reported indexes on exit

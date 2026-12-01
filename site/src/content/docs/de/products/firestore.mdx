@@ -93,12 +93,15 @@ Das Profil `emulator` führt die Abfrage immer aus, wie es der offizielle Emulat
 
 Eine OR-Abfrage kann für jeden Zweig einen eigenen zusammengesetzten Index erfordern. Zusätzliche Diagnosen listen alle verschiedenen fehlenden Zweig-Indizes in einem Versuch auf:
 
-- Unter `strict` mit `refuse` erhält das SDK weiterhin seine bestehende Antwort `FAILED_PRECONDITION` und den ersten Link zur Erstellung. Die zusätzlichen Zweigdefinitionen stehen auf der Standardfehlerausgabe.
-- Unter `report` sammelt auch der Bericht der Steuer-API die verschiedenen fehlenden Definitionen.
+- Unter `strict` mit `refuse` erhält das SDK weiterhin seine bestehende Antwort `FAILED_PRECONDITION` und den ersten Link zur Erstellung, und die Steuer-API zeichnet diesen abgelehnten Index auf. Die zusätzlichen Zweigdefinitionen stehen auf der Standardfehlerausgabe.
+- Unter `strict` mit `report` läuft die Abfrage, und der Bericht der Steuer-API sammelt alle verschiedenen fehlenden Zweigdefinitionen in einem Durchlauf.
 
 ### Einen CI-Job bei einem fehlenden Index scheitern lassen
 
-Der Bericht auf der Standardfehlerausgabe geht in einem CI-Log leicht unter. Unter `strict` mit `"report"` listet die Steuer-API außerdem jeden Index auf, der gefehlt hat, sodass ein Job an einer nicht leeren Liste scheitern kann. Schalten Sie den Bericht ein:
+Der Bericht auf der Standardfehlerausgabe geht in einem CI-Log leicht unter. Unter `strict` (sowohl im Standardmodus `"refuse"` als auch in `"report"`) listet die Steuer-API jeden fehlenden zusammengesetzten Index über `GET /v1/firestore/missingIndexes` auf.
+
+- **Indizes erzwingen und Diagnosen sammeln (Standard: `strict` + `"refuse"`):** Behalten Sie `firestore.missingIndexes = "refuse"` bei, damit Abfragen wie in der Produktion mit `FAILED_PRECONDITION` fehlschlagen, und lesen Sie nach dem Testlauf `GET /v1/firestore/missingIndexes`, ohne die Erzwingung zu lockern.
+- **Abfragen vorübergehend zulassen, um alle fehlenden Indizes in einem Lauf zu sammeln (`"report"` oder `--write-missing-indexes`):** Wenn die Suite beim ersten `FAILED_PRECONDITION` anhält, verwenden Sie `--write-missing-indexes` oder setzen Sie `firestore.missingIndexes = "report"`, um alle fehlenden Indizes in einem Lauf einzusammeln (beachten Sie, dass `"report"` Abfragen ausführt, die die Produktion ablehnen würde):
 
 <Tabs syncKey="config-format">
 <TabItem label="TOML">
@@ -189,7 +192,7 @@ npx fireemu exec -- sh -c '
 #### Grenzen und Ablehnungen
 
 - Die Liste fasst höchstens 1.000 Einträge. Darüber hinaus ist `truncated` `true`, und `dropped` zählt die bedienten Abfragen, deren Index nicht aufgeführt ist. Ein Projekt, bei dem jeder Index verworfen wurde, wird mit `409` und einer Meldung beantwortet, dass die Liste voll ist, nie mit einer leeren Liste, sodass eine Prüfung von `count` nicht auf einer unvollständigen Liste bestehen kann. Löschen Sie die Liste und starten Sie den Lauf erneut.
-- Wo nichts gemeldet wird (das Profil `emulator`, `strict` mit `"refuse"` oder Firestore nicht ausgewählt), antwortet `GET` mit `409` mit `FAILED_PRECONDITION`, sodass eine Prüfung, die von der Liste abhängt, nicht auf einer leeren Antwort bestehen kann. `DELETE` antwortet weiterhin mit `{"cleared": 0}`.
+- Wo nichts gemeldet wird (das Profil `emulator` oder Firestore nicht ausgewählt), antwortet `GET` mit `409` mit `FAILED_PRECONDITION`, sodass eine Prüfung, die von der Liste abhängt, nicht auf einer leeren Antwort bestehen kann. Unter `strict` antworten sowohl `"refuse"` (Standard) als auch `"report"` mit `200` und den aufgezeichneten fehlenden Indizes. `DELETE` antwortet weiterhin mit `{"cleared": 0}`.
 - Eine Seite in einem Browser braucht für beide Methoden `Authorization: Bearer <control token>`, wie beim Ressourcenbericht, weil die Einträge die Felder nennen, nach denen Ihre Abfragen filtern und sortieren.
 
 ### Zusammengesetzte Indizes beim Beenden schreiben

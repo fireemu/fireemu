@@ -93,12 +93,15 @@ apiMode = "native"
 
 OR 查询可能需要为每个分支单独的复合索引。补充诊断会在一次尝试中列出所有不同的缺失分支索引：
 
-- 在使用 `refuse` 的 `strict` 下，SDK 仍会收到其现有的 `FAILED_PRECONDITION` 响应和第一个创建链接。其他分支定义位于标准错误上。
-- 在 `report` 下，控制 API 报告也会收集这些不同的缺失定义。
+- 在使用 `refuse` 的 `strict` 下，SDK 仍会收到其现有的 `FAILED_PRECONDITION` 响应和第一个创建链接，并且控制 API 会记录该被拒绝的索引。其他缺失分支定义会输出到标准错误。
+- 在使用 `report` 的 `strict` 下，查询会执行，且控制 API 报告会在一次尝试中收集所有不同的缺失分支定义。
 
 ### 缺少索引时让 CI 作业失败
 
-标准错误上的报告在 CI 日志中很容易被忽略。在使用 `"report"` 的 `strict` 下，控制 API 还会列出每个缺失的索引，因此作业可以在列表非空时失败。开启报告：
+标准错误上的报告在 CI 日志中很容易被忽略。在 `strict` 下（无论是默认的 `"refuse"` 还是 `"report"`），控制 API 都会通过 `GET /v1/firestore/missingIndexes` 列出检测到的缺失复合索引。
+
+- **在强制校验索引的同时收集诊断信息（默认：`strict` + `"refuse"`）：** 保持默认的 `firestore.missingIndexes = "refuse"`，让查询像生产环境一样因 `FAILED_PRECONDITION` 失败，并在测试结束后读取 `GET /v1/firestore/missingIndexes`，无需放宽策略即可获得缺失索引定义。
+- **临时允许查询以在单次运行中批量收集或生成所有缺失索引（`"report"` 或 `--write-missing-indexes`）：** 如果测试套件会在第一个 `FAILED_PRECONDITION` 处停止，而你希望一次运行收集全部缺失索引，请使用 `--write-missing-indexes` 或配置 `firestore.missingIndexes = "report"`（注意 `"report"` 会执行生产环境将拒绝的查询）：
 
 <Tabs syncKey="config-format">
 <TabItem label="TOML">
@@ -189,7 +192,7 @@ npx fireemu exec -- sh -c '
 #### 限制与拒绝
 
 - 该列表最多保存 1,000 个条目。超过之后，`truncated` 为 `true`，`dropped` 计数其索引未被列出的已服务查询。如果某个项目的所有索引都被丢弃，则以 `409` 和列表已满的消息应答，绝不会返回空列表，因此对 `count` 的检查不会在不完整的列表上通过。请清除列表后再次运行。
-- 在不报告任何内容的情况下（`emulator` profile、使用 `"refuse"` 的 `strict`，或未选择 Firestore），`GET` 以 `409` 和 `FAILED_PRECONDITION` 应答，因此依赖该列表的检查不会在空应答上通过。`DELETE` 仍应答 `{"cleared": 0}`。
+- 在不报告任何内容的情况下（`emulator` profile 或未选择 Firestore），`GET` 以 `409` 和 `FAILED_PRECONDITION` 应答，因此依赖该列表的检查不会在空应答上通过。在 `strict` 下，`"refuse"`（默认）和 `"report"` 都会返回 `200` 及已记录的缺失索引列表。`DELETE` 仍应答 `{"cleared": 0}`。
 - 浏览器中的页面对这两种方法都需要 `Authorization: Bearer <control token>`，与资源报告相同，因为条目会指明你的查询进行筛选和排序的字段。
 
 ### 退出时写入发现的索引

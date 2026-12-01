@@ -93,12 +93,15 @@ El perfil `emulator` siempre ejecuta la consulta, como hace el emulador oficial,
 
 Una consulta OR puede requerir un índice compuesto independiente para cada rama. Los diagnósticos complementarios enumeran en un solo intento todos los índices de rama faltantes distintos:
 
-- Con `strict` y `refuse`, el SDK sigue recibiendo su respuesta `FAILED_PRECONDITION` existente y el primer enlace de creación. Las definiciones de rama adicionales se escriben en la salida de error estándar.
-- Con `report`, el informe de la API de control también reúne las definiciones faltantes distintas.
+- Con `strict` y `refuse`, el SDK sigue recibiendo su respuesta `FAILED_PRECONDITION` existente y el primer enlace de creación, y la API de control registra ese índice rechazado. Las definiciones de rama adicionales se escriben en la salida de error estándar.
+- Con `strict` y `report`, la consulta se ejecuta y el informe de la API de control reúne todas las definiciones de rama faltantes distintas en un solo intento.
 
 ### Hacer fallar un trabajo de CI por un índice faltante
 
-El informe en la salida de error estándar es fácil de pasar por alto en el log de CI. Con `strict` y `"report"`, la API de control también enumera cada índice que faltaba, de modo que un trabajo puede fallar si la lista no está vacía. Activa el informe:
+El informe en la salida de error estándar es fácil de pasar por alto en el log de CI. Con `strict` (tanto en el modo predeterminado `"refuse"` como en `"report"`), la API de control enumera cada índice compuesto faltante mediante `GET /v1/firestore/missingIndexes`.
+
+- **Exigir índices mientras recopilas diagnósticos (predeterminado: `strict` + `"refuse"`):** Mantén `firestore.missingIndexes = "refuse"` para que las consultas fallen con `FAILED_PRECONDITION` igual que en producción y consulta `GET /v1/firestore/missingIndexes` tras las pruebas sin relajar la política.
+- **Permitir consultas temporalmente para recopilar o generar todos los índices faltantes de una vez (`"report"` o `--write-missing-indexes`):** Si tu suite se detiene en el primer `FAILED_PRECONDITION`, usa `--write-missing-indexes` o configura `firestore.missingIndexes = "report"` para descubrir todos los índices faltantes en una sola ejecución (ten en cuenta que `"report"` ejecuta consultas que producción rechazaría):
 
 <Tabs syncKey="config-format">
 <TabItem label="TOML">
@@ -189,7 +192,7 @@ npx fireemu exec -- sh -c '
 #### Límites y rechazos
 
 - La lista contiene como máximo 1.000 entradas. Pasado ese punto, `truncated` es `true` y `dropped` cuenta las consultas atendidas cuyo índice no figura en la lista. Un proyecto cuyos índices se han descartado todos recibe `409` y un mensaje que indica que la lista está llena, nunca una lista vacía, de modo que una comprobación sobre `count` no puede pasar con una lista incompleta. Limpia la lista y vuelve a ejecutar.
-- Cuando no se informa de nada (el perfil `emulator`, `strict` con `"refuse"`, o Firestore no seleccionado), `GET` responde `409` con `FAILED_PRECONDITION`, de modo que una comprobación que depende de la lista no puede pasar con una respuesta vacía. `DELETE` sigue respondiendo `{"cleared": 0}`.
+- Cuando no se informa de nada (el perfil `emulator` o Firestore no seleccionado), `GET` responde `409` con `FAILED_PRECONDITION`, de modo que una comprobación que depende de la lista no puede pasar con una respuesta vacía. Con `strict`, tanto `"refuse"` (valor predeterminado) como `"report"` responden `200` con los índices faltantes registrados. `DELETE` sigue respondiendo `{"cleared": 0}`.
 - Una página en un navegador necesita `Authorization: Bearer <control token>` para ambos métodos, igual que para el informe de recursos, porque las entradas nombran los campos por los que tus consultas filtran y ordenan.
 
 ### Escribir los índices detectados al salir

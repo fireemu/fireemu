@@ -421,8 +421,8 @@ pub struct Snapshot {
     pub parts: Vec<Option<SnapshotPart>>,
 }
 
-/// One composite index the strict profile served without being defined
-/// (`firestore.missingIndexes: "report"`).
+/// One composite index recorded as missing under the strict profile (in both `"refuse"` and
+/// `"report"` modes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingIndexEntry {
     /// `projects/<p>/databases/<d>`.
@@ -436,8 +436,8 @@ pub struct MissingIndexEntry {
 /// The missing-index reports of the Firestore gateway, which the control API serves and clears
 /// without depending on the gRPC adapter.
 pub trait MissingIndexHook: Send + Sync {
-    /// Whether the daemon reports missing indexes at all: the strict profile with
-    /// `firestore.missingIndexes` set to `"report"`. Elsewhere an empty list says nothing.
+    /// Whether the daemon records missing indexes at all: the strict profile (both `"refuse"` and
+    /// `"report"` modes) with Firestore selected. Elsewhere an empty list says nothing.
     fn enabled(&self) -> bool;
 
     /// Every report, in the order first seen.
@@ -569,8 +569,9 @@ const MISSING_INDEXES_PATH: &str = "/v1/firestore/missingIndexes";
 /// `GET`/`DELETE /v1/firestore/missingIndexes` (every project) and
 /// `/v1/sessions/{s}/firestore/missingIndexes` (the session's project).
 ///
-/// `GET` lists the composite indexes the strict profile served under `firestore.missingIndexes:
-/// "report"`, each with production's refusal text and the entry to add, and `indexesJson` groups
+/// `GET` lists the composite indexes recorded as missing under the strict profile (both
+/// `"refuse"` and `"report"` modes), each with production's refusal text and the entry to add,
+/// and `indexesJson` groups
 /// the entries per database as `firestore.indexes.json` holds them. The list is bounded: when
 /// queries were served whose index did not fit, the answer says `truncated` and how many were
 /// `dropped`, and a project that lost every one of its indexes is refused (409) instead of

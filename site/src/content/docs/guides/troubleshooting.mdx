@@ -58,10 +58,10 @@ Add the index to `firestore.indexes.json` (referenced from `firebase.json`) and 
 The control API answers `409` in two cases, so a check on the list cannot pass on an answer that proves nothing:
 
 ```text
-FAILED_PRECONDITION : missing composite indexes are reported only under the strict profile with firestore.missingIndexes set to "report" and Firestore selected; ...
+FAILED_PRECONDITION : missing composite indexes (firestore.missingIndexes) are reported only under the strict profile with Firestore selected; ...
 ```
 
-Nothing is being reported: the run uses the `emulator` profile, or `strict` with `"refuse"`, or Firestore is not selected. Set `profile = "strict"` and `firestore.missingIndexes = "report"`.
+Nothing is being reported: the run uses the `emulator` profile, or Firestore is not selected. Use `profile = "strict"` (both `"refuse"` and `"report"` record missing indexes) with Firestore selected.
 
 ```text
 FAILED_PRECONDITION : <n> quer(y|ies) of this project were served with a missing composite index that is not listed, because the list is full; the list is incomplete, not empty. DELETE it and run again
