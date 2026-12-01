@@ -1,5 +1,7 @@
 import latestBenchmark from './benchmarks/latest.json' with { type: 'json' };
 
+const SAFE_LABEL_RE = /^[A-Za-z0-9._+-]+$/;
+
 /**
  * Validates and returns the published latest benchmark snapshot.
  * @param {any} [data]
@@ -7,6 +9,12 @@ import latestBenchmark from './benchmarks/latest.json' with { type: 'json' };
 export function loadLatestBenchmark(data = latestBenchmark) {
 	if (data?.schemaVersion !== 1 || !data.headline) {
 		throw new Error('Invalid benchmark snapshot schema');
+	}
+	if (!SAFE_LABEL_RE.test(String(data.environment?.runner ?? ''))) {
+		throw new Error('Invalid benchmark runner label');
+	}
+	if (!SAFE_LABEL_RE.test(String(data.official?.firebaseToolsVersion ?? ''))) {
+		throw new Error('Invalid benchmark official firebaseToolsVersion');
 	}
 	for (const key of ['startupMs', 'idleMemoryMiB', 'peakMemoryMiB']) {
 		const m = data.headline[key];

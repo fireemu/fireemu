@@ -160,7 +160,7 @@
 	"landing.perf.idleMemory.label": "Memoria en reposo, BD vacía (PSS)",
 	"landing.perf.peakMemory.label": "Memoria pico, carga de 10k docs (cgroup)",
 	"landing.perf.fireemu": "Fireemu",
-	"landing.perf.official": "Oficial",
+	"landing.perf.official": "Emulador oficial",
 	"landing.perf.faster": "{ratio} más rápido",
 	"landing.perf.lessMemory": "{ratio} de memoria",
 	"landing.perf.caption": "Medido en {runner} ({runners} runner × {pairs} pruebas emparejadas, perfil <code>emulator</code>; el valor por defecto es <code>strict</code>) frente a <code>firebase-tools</code> {officialVersion}. Recursos predescargados y proceso nuevo por prueba; no equivale al ahorro total del trabajo de CI.",
