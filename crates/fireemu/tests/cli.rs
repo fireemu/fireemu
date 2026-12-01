@@ -82,7 +82,15 @@ fn toml_and_json_configs_have_identical_effective_values() {
         for path in ["foo.toml", "foo.json", "foo.conf"] {
             let out = run_in(&dir, &["config", "show", "--json", "--config", path], None);
             assert!(out.status.success(), "{path}: {}", stderr(&out));
-            outputs.push(out.stdout);
+            let mut rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            for row in rows.as_array_mut().unwrap() {
+                if let Some(obj) = row.as_object_mut() {
+                    if let Some(file) = obj.remove("file") {
+                        assert_eq!(file, path);
+                    }
+                }
+            }
+            outputs.push(rows);
         }
         assert_eq!(outputs[0], outputs[1]);
         assert_eq!(outputs[1], outputs[2]);

@@ -322,7 +322,7 @@ fireemu_world, fireemu = make_pytest_fixtures(
 )
 ```
 
-### Clock defaults across wrappers
+**Clock defaults across wrappers**
 
 | Wrapper | Default clock | Pin a custom instant | Follow real time |
 | --- | --- | --- | --- |
