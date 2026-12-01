@@ -149,7 +149,8 @@ await Promise.all([
 await world.control('POST', 'sessions/default:awaitIdle', { scope: 'runnable' });
 ```
 
-- The `runnable` scope excludes future task schedules and future retry backoff from the wait. The default scope still waits for all work.
+- The `runnable` scope excludes future **Cloud Tasks** schedules and future **Cloud Tasks** retry backoff from the wait. The default `all` scope waits for all work.
+- Background-event retries (such as Eventarc, Pub/Sub, and Firestore triggers) still block `awaitIdle` even under `scope: 'runnable'`. Inspect `retryWaiting` via `GET /v1/sessions/default/functions` and advance the virtual clock past the backoff deadline to release them.
 - Due tasks blocked by rate or concurrency limits and active HTTP requests remain pending. Advance the applicable clock or wait for the active work; diagnostics identify the waiting phase and deadline.
 - It does not wait for arbitrary user-created JavaScript timers.
 
@@ -309,6 +310,27 @@ To install the Python package from a source checkout before a release:
 python -m pip install ./sdks/python/fireemu_testing
 ```
 
+The Python package exports `TestWorld` as a context manager. Install the `pytest` extra and pass `-p fireemu_testing.pytest_plugin` to use the built-in `fireemu_world` (session) and `fireemu` (per-test state rewind) fixtures immediately, or customize options in `conftest.py`:
+
+```python
+# conftest.py
+from fireemu_testing.pytest_plugin import make_pytest_fixtures
+
+fireemu_world, fireemu = make_pytest_fixtures(
+    services=("auth", "firestore", "storage"),
+    clock_start="2026-03-01T08:31:00Z",
+)
+```
+
+### Clock defaults across wrappers
+
+| Wrapper | Default clock | Pin a custom instant | Follow real time |
+| --- | --- | --- | --- |
+| JavaScript (`fireemu/testing`) | Pinned at `2026-01-01T00:00:00Z` | `clockStart: '2026-03-01T08:31:00Z'` | `config: { schemaVersion: 1, daemon: { clock: 'realtime' } }` |
+| Python (`fireemu_testing`) | Pinned at `2026-01-01T00:00:00Z` | `clock_start="2026-03-01T08:31:00Z"` | `clock_start=None` |
+| Go (`sdks/go/fireemu`) | Pinned at `2026-01-01T00:00:00Z` | `ClockStart: "2026-03-01T08:31:00Z"` | `RealtimeClock: true` |
+
+When `--config` is passed through `extra_args` / `ExtraArgs` without an explicit `clock_start` / `ClockStart`, Python and Go defer to the configuration file's clock settings.
 ## TypeScript
 
 `fireemu/testing` and `fireemu/control` ship type declarations for strict `NodeNext` and bundler module resolution; import the subpaths directly, with no separate types package.
@@ -364,7 +386,7 @@ const { initial, generations } = world.snapshotStats;
 console.log(initial.functions, initial.files, initial.elapsedMs, generations.at(-1).method);
 ```
 
-Generation copies use copy-on-write where the platform supports it (macOS `cp -c` on APFS; reflinks on Linux file systems that allow them) and a plain copy otherwise; each generation owns its bytes either way. See [what a snapshot copies](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#what-a-snapshot-copies-and-what-it-costs).
+Generation copies use copy-on-write where the platform supports it (macOS `cp -c` on APFS; reflinks on Linux file systems that allow them) and a plain copy otherwise; each generation owns its bytes either way. For large Functions dependency trees (`node_modules`, `venv`, `.venv`), pass `functionsSnapshotMode: 'symlink-deps'` to copy Functions source files while symlinking dependency directories instead of duplicating them; dependencies are then shared with your workspace and must remain installed while the world runs. See [what a snapshot copies](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#what-a-snapshot-copies-and-what-it-costs).
 
 ## Snapshots and timeouts
 

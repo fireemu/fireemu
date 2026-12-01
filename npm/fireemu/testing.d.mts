@@ -8,7 +8,7 @@ export type TestWorldService = 'auth' | 'firestore' | 'storage' | 'functions' | 
 
 /**
  * How Functions source trees and dependencies are prepared for a TestWorld:
- * - `'copy'`: copy Functions source and dependencies into the world snapshot for strict filesystem isolation (default).
+ * - `'copy'`: copy Functions source and Node dependencies into the world snapshot for filesystem isolation (default; Python `venv`/`.venv` directories are symlinked because Python virtual environments embed non-relocatable absolute interpreter paths).
  * - `'symlink-deps'`: copy Functions source files into the snapshot, but symlink `node_modules`, `.venv`, and `venv` directories to avoid duplicating large dependency trees.
  * - `'in-place'`: reference Functions source directories in place without copying.
  */
@@ -228,6 +228,13 @@ export interface RunResult {
   signal: string | null;
   stdout: string;
   stderr: string;
+}
+
+export interface RunCommandError extends Error {
+  readonly code: number | null;
+  readonly signal: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
 }
 
 export interface TestWorldHostingSite {

@@ -118,8 +118,6 @@ class PythonTestWorldUnitTests(unittest.TestCase):
 
                 recorded = world.control("GET", "/v1/calls")["calls"]
                 paths = [c["path"] for c in recorded]
-                self.assertIn("/v1/sessions/default/clock:freeze", paths)
-                self.assertIn("/v1/sessions/default/clock:set", paths)
                 self.assertIn("/v1/sessions/default/clock:runDue", paths)
                 self.assertIn("/v1/sessions/default/functions:awaitIdle", paths)
 

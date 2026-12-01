@@ -22,6 +22,15 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 _BASELINE_SNAPSHOT = "__fireemu_baseline__"
+DEFAULT_CLOCK_START = "2026-01-01T00:00:00Z"
+_UNSET = object()
+
+
+def _has_config_flag(extra_args: Sequence[str]) -> bool:
+    for arg in extra_args:
+        if arg in ("--config", "-c") or arg.startswith("--config="):
+            return True
+    return False
 
 _ENDPOINT_ENV_MAP = {
     "firestore": "FIRESTORE_EMULATOR_HOST",
@@ -134,7 +143,7 @@ class TestWorld:
         firebase_json: str | Path | None = None,
         no_config_discovery: bool = False,
         import_dir: str | Path | None = None,
-        clock_start: str | None = None,
+        clock_start: str | None | object = _UNSET,
         ui: bool = False,
         startup_timeout_s: float = 30.0,
         request_timeout_s: float = 80.0,
@@ -157,7 +166,13 @@ class TestWorld:
         self._firebase_json = str(firebase_json) if firebase_json is not None else None
         self._no_config_discovery = no_config_discovery
         self._import_dir = str(import_dir) if import_dir is not None else None
-        self._clock_start = clock_start
+        self._clock_start_explicit = clock_start is not _UNSET
+        if clock_start is _UNSET:
+            self._clock_start: str | None = DEFAULT_CLOCK_START
+        elif clock_start is None or clock_start == "":
+            self._clock_start = None
+        else:
+            self._clock_start = str(clock_start)
         self._ui = ui
         self._startup_timeout_s = startup_timeout_s
         self._request_timeout_s = request_timeout_s
@@ -224,6 +239,9 @@ class TestWorld:
             args.append("--no-config-discovery")
         if self._import_dir is not None:
             args.extend(["--import", self._import_dir])
+        has_user_config = self._config_path is not None or _has_config_flag(self._extra_args)
+        if self._clock_start is not None and (not has_user_config or self._clock_start_explicit):
+            args.extend(["--clock-start", self._clock_start])
         if "hosting" in self._services:
             args.extend(["--hosting-port", "0"])
         args.extend(self._extra_args)
@@ -253,9 +271,6 @@ class TestWorld:
                         self.descriptor = data
                         self._populate_endpoints()
                         self.control("GET", "/health/ready")
-                        if self._clock_start is not None:
-                            self.clock.freeze()
-                            self.clock.set(self._clock_start, allow_backwards=True)
                         self._capture_baseline()
                         return
                 time.sleep(0.01)

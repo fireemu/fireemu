@@ -2018,3 +2018,49 @@ fn storage_plan_separates_bare_host_and_http_url_variables() {
         })]
     );
 }
+
+#[test]
+fn plan_reports_structured_missing_import_error() {
+    let dir = project("missing-import-plan");
+    let missing_import = run(
+        &dir,
+        &[
+            "exec",
+            "--plan",
+            "--json",
+            "--only",
+            "storage",
+            "--import",
+            "missing-snapshot",
+            "--",
+            "true",
+        ],
+        &[],
+    );
+    assert!(
+        !missing_import.status.success(),
+        "missing import directory must fail --plan --json"
+    );
+    let missing_json: Value = serde_json::from_slice(&missing_import.stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected structured JSON plan on stdout, got error {e}; stdout={:?} stderr={:?}",
+            stdout(&missing_import),
+            stderr(&missing_import)
+        )
+    });
+    assert!(
+        missing_json["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().is_some_and(|s| s.contains("missing-snapshot"))),
+        "{missing_json}"
+    );
+    let import_row = missing_json["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["setting"] == "import")
+        .expect("import path row");
+    assert!(import_row["error"].is_string(), "{import_row}");
+}

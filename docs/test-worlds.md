@@ -151,7 +151,7 @@ const { clock, timers, idle } = await world.clock.advanceAndSettle({ seconds: 60
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `scope` | `'runnable'` | The `awaitIdle` scope. `'all'` also waits for tasks scheduled beyond the move, which only finish if the clock reaches them. |
+| `scope` | `'runnable'` | The `awaitIdle` scope. `'runnable'` excludes future Cloud Tasks schedules and future Cloud Tasks retry backoff; background-event retries (Eventarc, Pub/Sub, Firestore triggers) still block until settled (`retryWaiting` in `GET /v1/sessions/default/functions`). `'all'` also waits for future Cloud Tasks. |
 | `timeoutSeconds` | `20` | The daemon-side wait budget, 0 through 600. The request itself is allowed this long plus five seconds. |
 | `runTimers` | `true` when Functions is selected and `functions.clock.timers` is `virtual`, otherwise `false` | Run due virtual timers after the move. The daemon refuses `runDue` when timers are real, so passing `true` there rejects. |
 
@@ -209,7 +209,7 @@ Each world owns one daemon, OS-assigned service ports, a control token, private 
 
 `config` accepts a configuration object or a path to `fireemu.toml`, `fireemu.json` or `firebase.json`. TOML is parsed by the same native loader as the CLI (including case-insensitive `.toml` extensions); keep the npm helper and native binary at the same version. Canonical resource paths remain relative to `cwd`, while `firebaseJson` is relative to the configuration file and its resource paths are relative to that Firebase file. You can reuse `fireemu init` output directly: `createTestWorld({ cwd: process.cwd(), config: 'fireemu.toml' })`. In v0.23.0 the helper accepts only JSON files or objects; when staying on that release, keep JSON as the single configuration source and pass its path explicitly rather than maintaining a TOML copy.
 
-`firebaseJson`, `functionsSource`, `cwd`, `import`, `projectId`, `clockStart`, `seed`, `services` and `clock` select the initial inputs. `binaryPath` can select a development binary. Input files and linked Functions dependencies are copied before readiness; later caller changes do not affect reset. This has an upfront disk/time cost for large dependency graphs. Do not put a world's temporary directory inside its Functions source.
+`firebaseJson`, `functionsSource`, `cwd`, `import`, `projectId`, `clockStart`, `seed`, `services` and `clock` select the initial inputs. `binaryPath` can select a development binary. Input files and linked Functions dependencies are copied before readiness; later caller changes do not affect reset. This has an upfront disk/time cost for large dependency graphs. Pass `functionsSnapshotMode: 'symlink-deps'` to copy Functions sources while symlinking `node_modules`, `venv`, and `.venv` instead of duplicating them; dependencies are then shared with your workspace and must remain installed while the world runs. Do not put a world's temporary directory inside its Functions source.
 
 ### In-memory reset and checkpoints
 
@@ -217,7 +217,7 @@ Fireemu v0.69.0 adds `world.resetState()` and `world.reset({ mode: 'state' })`. 
 
 The Fireemu package provides `fireemu/vitest` and `fireemu/playwright`. The Vitest integration uses a suite-level world and requires sequential tests when automatic resets are enabled. The Playwright integration exposes a worker world and a test fixture that resets it. Both integrations default to state reset. The [test worlds guide](https://fireemu.github.io/fireemu/guides/test-worlds/#fixtures-for-vitest-and-playwright) includes example setup.
 
-Python and Go wrappers live in [the Python SDK directory](../sdks/python/fireemu_testing/) and [the Go module](../sdks/go/fireemu/). They launch a local Fireemu binary and expose in-memory reset and checkpoint helpers. See the SDK links and setup in the [test worlds guide](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+Python and Go wrappers live in [the Python SDK directory](../sdks/python/fireemu_testing/) and [the Go module](../sdks/go/fireemu/). They launch a local Fireemu binary, pin `daemon.clockStart` to `2026-01-01T00:00:00Z` by default (matching JavaScript; override with `clock_start` / `ClockStart` or opt into real time with `clock_start=None` in Python / `RealtimeClock: true` in Go), and expose in-memory reset and checkpoint helpers. See the SDK links and setup in the [test worlds guide](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
 
 ## What a snapshot copies, and what it costs
 
@@ -257,7 +257,7 @@ const world = await createTestWorld({
 
 Snapshot failures identify the original `NODE_PATH` entry, resolved copy root, traversed dependency links, and underlying filesystem error, retained through `error.cause`. Repair the reported input, narrow `env.NODE_PATH`, or explicitly exclude an unused global package; nested copy failures are not silently ignored. Nonexistent `NODE_PATH` roots continue to be ignored. Worlds without configured Functions do not copy these roots and clear this extra search path. The helper supplies its own `FIREBASE_CONFIG` and emulator routes, including to SDK default-app initialization; inherited configuration and child environment overrides cannot redirect them to another world.
 
-`world.environment` is the immutable environment for SDK children. `world.run(command, argv, options)` launches a tracked child with the world's project and emulator hosts, without changing `process.env` in the test runner. It returns `{code, signal, stdout, stderr}` and rejects on failure, cancellation or retirement of its generation. SDK instances in the parent process must use named apps and explicitly connect to `world.endpoints`; they remain caller-owned. The helper cannot redirect a parent's cached default Admin SDK app.
+`world.environment` is the immutable environment for SDK children. `world.run(command, argv, options)` launches a tracked child with the world's project and emulator hosts, without changing `process.env` in the test runner. It returns `{code, signal, stdout, stderr}` and rejects on failure, cancellation or retirement of its generation; on nonzero exit the thrown error includes bounded `stderr` and `stdout` in its message and exposes structured `code`, `signal`, `stdout`, and `stderr` properties. SDK instances in the parent process must use named apps and explicitly connect to `world.endpoints`; they remain caller-owned. The helper cannot redirect a parent's cached default Admin SDK app.
 
 `world.reset()` stops the old daemon and tracked command trees, discards all generation state and starts from the creation snapshot. It returns after readiness, with new `generation`, `endpoints`, `uiUrl` and `environment`. Clients using old endpoints must reconnect. Do not cache these getters across reset. A plain session reset has the existing narrower behavior and does not recreate a world.
 

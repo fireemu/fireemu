@@ -240,3 +240,134 @@ fn relative_paths_in_a_canonical_file_are_read_from_the_working_directory() {
     assert_eq!(shown(&output, "rules.source"), "firestore.rules");
     assert_eq!(shown(&output, "storage.rules"), "storage.rules");
 }
+
+#[test]
+fn config_show_reports_winning_file_origin_key_and_shadowed_canonical_setting() {
+    let dir = Scratch::new("config-strict", "shadowed-port");
+    std::fs::create_dir_all(dir.join("deploy")).unwrap();
+    std::fs::write(
+        dir.join("deploy").join("firebase.json"),
+        r#"{"emulators":{"database":{"port":0}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("deploy").join(".firebaserc"),
+        r#"{"projects":{"default":"demo-cli-warehouse","ci":"demo-cli-nightshift"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fireemu.toml"),
+        "schemaVersion = 1\nfirebaseJson = \"./deploy/firebase.json\"\n[daemon]\ndatabasePort = 19001\n",
+    )
+    .unwrap();
+
+    let output = fireemu(&dir, &["config", "show", "--explicit", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let db_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "daemon.databasePort")
+        .expect("daemon.databasePort row");
+    assert_eq!(db_row["value"], 0);
+    assert_eq!(db_row["source"], "explicit");
+    assert!(
+        db_row["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("deploy/firebase.json")),
+        "{db_row}"
+    );
+    assert_eq!(db_row["originKey"], "emulators.database.port");
+    let shadowed = db_row["shadowed"].as_array().expect("shadowed array");
+    assert_eq!(shadowed.len(), 1);
+    assert!(
+        shadowed[0]["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("fireemu.toml")),
+        "{shadowed:?}"
+    );
+    assert_eq!(shadowed[0]["key"], "daemon.databasePort");
+    assert_eq!(shadowed[0]["value"], 19001);
+
+    // Linked manifest project & alias resolution in `env`, `emulators:export`, `clock`, `ctl`.
+    for (args, expected_project) in [
+        (&["env", "--json"][..], "demo-cli-warehouse"),
+        (
+            &["env", "--project", "ci", "--json"][..],
+            "demo-cli-nightshift",
+        ),
+        (&["emulators:export", "out-auto"][..], "demo-cli-warehouse"),
+        (
+            &["emulators:export", "out-ci", "--project", "ci"][..],
+            "demo-cli-nightshift",
+        ),
+        (
+            &["clock", "get", "--project", "ci"][..],
+            "demo-cli-nightshift",
+        ),
+        (
+            &["ctl", "GET", "/v1/sessions/default"][..],
+            "demo-cli-warehouse",
+        ),
+    ] {
+        let out = fireemu(&dir, args);
+        assert!(!out.status.success(), "no suite is running for {args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains(expected_project),
+            "expected resolved project {expected_project} for {args:?}, got: {err}"
+        );
+        assert!(
+            err.contains(".firebaserc"),
+            "expected config/.firebaserc context for {args:?}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn config_show_partial_firebase_json_does_not_claim_canonical_rules() {
+    let dir2 = Scratch::new("config-strict", "partial-firestore-firebase-json");
+    std::fs::create_dir_all(dir2.join("deploy")).unwrap();
+    std::fs::write(
+        dir2.join("deploy").join("firebase.json"),
+        r#"{"firestore":{"indexes":"firestore.indexes.json"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir2.join("fireemu.toml"),
+        "schemaVersion = 1\nfirebaseJson = \"./deploy/firebase.json\"\n[rules]\nsource = \"local.rules\"\n",
+    )
+    .unwrap();
+    let out2 = fireemu(&dir2, &["config", "show", "--explicit", "--json"]);
+    assert!(out2.status.success(), "{}", stderr(&out2));
+    let rows2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let rules_row = rows2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "rules.source")
+        .expect("rules.source row");
+    assert_eq!(rules_row["value"], "local.rules");
+    assert!(
+        rules_row["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("fireemu.toml")),
+        "{rules_row}"
+    );
+    assert!(rules_row.get("shadowed").is_none(), "{rules_row}");
+}
+
+#[test]
+fn ambiguous_config_refuses_running_suite_lookup() {
+    let dir3 = Scratch::new("config-strict", "ambiguous-env");
+    std::fs::write(dir3.join("fireemu.toml"), "schemaVersion = 1\n").unwrap();
+    std::fs::write(dir3.join("fireemu.json"), r#"{"schemaVersion":1}"#).unwrap();
+    let out3 = fireemu(&dir3, &["env", "--json"]);
+    assert!(!out3.status.success());
+    let err3 = stderr(&out3);
+    assert!(
+        err3.contains("fireemu.toml") && err3.contains("fireemu.json"),
+        "expected ambiguous config refusal, got: {err3}"
+    );
+}

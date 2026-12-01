@@ -27,3 +27,12 @@ def make_pytest_fixtures(**world_kwargs: Any):
         return fireemu_world
 
     return fireemu_world, fireemu
+
+
+try:
+    import pytest as _pytest  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    _pytest = None
+
+if _pytest is not None:
+    fireemu_world, fireemu = make_pytest_fixtures()

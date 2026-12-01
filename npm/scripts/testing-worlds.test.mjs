@@ -1484,3 +1484,31 @@ test('Remote Config admin serves server templates to the Admin SDK', native, asy
     );
   });
 });
+
+test('world.run retains structured code, signal, stdout and stderr on nonzero exit', native, async () => {
+  await withTestWorld({ ...options, services: ['firestore'] }, async world => {
+    await assert.rejects(
+      world.run(process.execPath, ['-e', 'console.log(JSON.stringify({ status: 412, ok: false })); process.exit(23);']),
+      error => {
+        assert.equal(error.code, 23);
+        assert.equal(error.signal, null);
+        assert.match(error.stdout, /"status":412/);
+        assert.equal(error.stderr, '');
+        assert.match(error.message, /test world command exited 23:.*"status":412/s);
+        return true;
+      },
+    );
+    await assert.rejects(
+      world.run(process.execPath, ['-e', 'console.log("route-out"); console.error("boom-err"); process.exit(2);']),
+      error => {
+        assert.equal(error.code, 2);
+        assert.equal(error.signal, null);
+        assert.match(error.stdout, /route-out/);
+        assert.match(error.stderr, /boom-err/);
+        assert.match(error.message, /boom-err/);
+        assert.match(error.message, /route-out/);
+        return true;
+      },
+    );
+  });
+});

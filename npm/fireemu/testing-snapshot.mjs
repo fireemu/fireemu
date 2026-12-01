@@ -320,6 +320,11 @@ export async function snapshotInputs(options, root, signal=options.signal) {
   const SYMLINK_DEP_DIRS=new Set(['node_modules','.venv','venv']);
   const PYTHON_VENV_DIRS=new Set(['.venv','venv']);
   const isPythonCodebaseRoot=async dir=>{
+    // Match native codebase_language(): package.json takes precedence over Python markers.
+    try{
+      const pkg=await checked(signal,()=>lstat(join(dir,'package.json')));
+      if(pkg.isFile()||pkg.isSymbolicLink())return false;
+    }catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
     for(const marker of ['requirements.txt','pyproject.toml']){
       try{
         const info=await checked(signal,()=>lstat(join(dir,marker)));
@@ -328,10 +333,10 @@ export async function snapshotInputs(options, root, signal=options.signal) {
     }
     return false;
   };
-  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false}={})=>{
+  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false,isFunctionsRoot=false}={})=>{
     try{
       const canonical=await checked(signal,()=>realpath(source));
-      const pythonRoot=!symlinkDeps&&await isPythonCodebaseRoot(canonical);
+      const pythonRoot=isFunctionsRoot&&!symlinkDeps&&await isPythonCodebaseRoot(canonical);
       graph.set(canonical,destination);
       const links=[];
       const externalDepLinks=[];
@@ -410,7 +415,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
     const container=join(baseline,`functions-${sequence++}`);
     const depth=dependencies.at(-1)?.level??0;
     const destination=join(container,...Array(depth).fill('source'));
-    await captureTree(source,destination,[],{symlinkDeps});
+    await captureTree(source,destination,[],{symlinkDeps,isFunctionsRoot:true});
     for(const {modules,level} of dependencies){
       let ancestor=destination;for(let count=0;count<level;count++)ancestor=dirname(ancestor);
       const target=join(ancestor,'node_modules'),canonical=await checked(signal,()=>realpath(modules));
@@ -481,11 +486,28 @@ export async function snapshotInputs(options, root, signal=options.signal) {
     return path;
   };
   const discoverConfig=async dir=>{
+    const unix=process.platform!=='win32';
+    let euid,sudoUid;
+    if(unix){
+      // Match CLI config_discovery.rs: never auto-discover from a world-writable working directory,
+      // and only trust files owned by euid, root, or SUDO_UID (when euid===0) and not world-writable.
+      try{
+        const dirInfo=await checked(signal,()=>stat(dir));
+        if((dirInfo.mode&0o002)!==0)return undefined;
+      }catch(error){if(error.code==='ENOENT'||error.code==='EACCES')return undefined;throw error;}
+      euid=typeof process.geteuid==='function'?process.geteuid():undefined;
+      sudoUid=euid===0&&/^\d+$/.test(process.env.SUDO_UID??'')?Number(process.env.SUDO_UID):undefined;
+    }
     for(const name of ['fireemu.toml','fireemu.json','firebase.json']){
       const candidate=join(dir,name);
       try{
-        const info=await checked(signal,()=>lstat(candidate));
-        if(info.isFile()||info.isSymbolicLink())return candidate;
+        const info=await checked(signal,()=>stat(candidate));
+        if(!info.isFile())continue;
+        if(unix){
+          const trustedOwner=euid===undefined||info.uid===euid||info.uid===0||(sudoUid!==undefined&&info.uid===sudoUid);
+          if(!trustedOwner||(info.mode&0o002)!==0)return undefined;
+        }
+        return candidate;
       }catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
     }
   };

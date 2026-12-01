@@ -533,7 +533,18 @@ export async function createTestWorld(options={}){
         if(current!==active||closing)throw Error('test world command was retired with its generation');
         runOptions.signal?.throwIfAborted();
         if(result.error)throw result.error;
-        if(result.code!==0)throw Error(`test world command exited ${result.code??result.signal}: ${client.errorOutput()}`);
+        if(result.code!==0){
+          const stdout=client.output(),stderr=client.errorOutput();
+          const parts=[];
+          if(stderr.trim())parts.push(stderr.trim());
+          if(stdout.trim())parts.push(parts.length?`stdout:\n${stdout.trim()}`:stdout.trim());
+          const error=Error(`test world command exited ${result.code??result.signal}: ${parts.join('\n')}`);
+          error.code=result.code??null;
+          error.signal=result.signal??null;
+          error.stdout=stdout;
+          error.stderr=stderr;
+          throw error;
+        }
         return {...result,stdout:client.output(),stderr:client.errorOutput()};
       }finally{clients.delete(client);runOptions.signal?.removeEventListener('abort',aborted);}
     },

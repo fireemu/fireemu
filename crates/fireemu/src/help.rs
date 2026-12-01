@@ -193,6 +193,11 @@ pub const DAEMON_OPTIONS: &[OptionSpec] = &[
         "Run a one-shot shell command once all emulators are bound (with emulator host variables set), then keep serving. Fails startup if the seed command exits non-zero. Default: none.",
     ),
     opt(
+        &["--clock-start"],
+        Value::Required("<rfc3339>"),
+        "Pin the daemon virtual clock start instant (RFC 3339, e.g. 2026-01-01T00:00:00Z) and start frozen, overriding daemon.clockStart. Default: wall clock (or daemon.clockStart from configuration).",
+    ),
+    opt(
         &["--owner-stdin"],
         Value::None,
         "Shut down when standard input is closed. For tooling such as fireemu/testing. Default: off.",
@@ -251,7 +256,7 @@ const EXPORT_OPTIONS: &[OptionSpec] = &[
     opt(
         &["-P", "--project"],
         Value::Required("<id>"),
-        "Project of the running suite. Default: the .firebaserc default in the current directory, else demo-app.",
+        "Project ID or .firebaserc alias of the running suite. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.",
     ),
     opt(
         &["-f", "--force"],
@@ -303,7 +308,7 @@ const ENV_OPTIONS: &[OptionSpec] = &[
     opt(
         &["-P", "--project"],
         Value::Required("<id>"),
-        "Project ID of the running suite to read environment variables from. Default: the sole running suite.",
+        "Project ID or .firebaserc alias of the running suite. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.",
     ),
     opt(
         &["--json"],
@@ -321,7 +326,7 @@ const CLOCK_OPTIONS: &[OptionSpec] = &[
     opt(
         &["-P", "--project"],
         Value::Required("<id>"),
-        "Project ID of the running suite whose virtual clock to control. Default: the sole running suite.",
+        "Project ID or .firebaserc alias of the running suite whose virtual clock to control. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.",
     ),
     opt(
         &["--allow-backwards"],
@@ -333,7 +338,7 @@ const CLOCK_OPTIONS: &[OptionSpec] = &[
 const CTL_OPTIONS: &[OptionSpec] = &[opt(
     &["-P", "--project"],
     Value::Required("<id>"),
-    "Project ID of the running suite to send the Control API request to. Default: the sole running suite.",
+    "Project ID or .firebaserc alias of the running suite to send the Control API request to. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.",
 )];
 
 const CAPABILITIES_OPTIONS: &[OptionSpec] = &[
@@ -553,6 +558,7 @@ mod tests {
     fn sample(flag: &str) -> &'static str {
         match flag {
             "--only" => "auth",
+            "--clock-start" => "2026-01-01T00:00:00Z",
             "--log-verbosity" => "info",
             "--inspect-functions" => "9229",
             f if f.ends_with("-port") => "1",

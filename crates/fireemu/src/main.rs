@@ -624,26 +624,40 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
         .as_ref()
         .map(|(path, _)| read_firebase_json(path).map(|(document, _)| document))
         .transpose()?;
+    let canonical_file = sources
+        .canonical
+        .as_deref()
+        .map(|path| diagnostic_path(path).to_string());
+    let firebase_file = sources
+        .firebase
+        .as_ref()
+        .map(|(path, _)| diagnostic_path(path).to_string());
     let mut rows = cfg.config_show_for(&input, &selection);
     for row in &mut rows {
-        let key = row["key"].as_str().expect("key");
-        let firebase_path = match key {
-            "daemon.firestorePort" => "/emulators/firestore/port",
-            "daemon.httpPort" => "/emulators/auth/port",
-            "daemon.storagePort" => "/emulators/storage/port",
-            "daemon.functionsPort" => "/emulators/functions/port",
-            "daemon.eventarcPort" => "/emulators/eventarc/port",
-            "daemon.tasksPort" => "/emulators/tasks/port",
-            "daemon.pubsubPort" => "/emulators/pubsub/port",
-            "daemon.databasePort" => "/emulators/database/port",
-            "daemon.hostingPort" => "/emulators/hosting/port",
-            "daemon.hubPort" => "/emulators/hub/port",
-            "daemon.uiPort" => "/emulators/ui/port",
-            "daemon.loggingPort" => "/emulators/logging/port",
-            "rules.source" | "firestore.indexFile" => "/firestore",
-            "storage.rules" => "/storage",
-            "functions.source" => "/functions",
-            _ => "",
+        let key = row["key"].as_str().expect("key").to_owned();
+        let canonical_explicit = row["source"].as_str() == Some("explicit");
+        let canonical_pointer = format!("/{}", key.replace('.', "/"));
+        let canonical_value = canonical_explicit
+            .then(|| input.pointer(&canonical_pointer).cloned())
+            .flatten();
+        let (firebase_path, firebase_key) = match key.as_str() {
+            "daemon.firestorePort" => ("/emulators/firestore/port", "emulators.firestore.port"),
+            "daemon.httpPort" => ("/emulators/auth/port", "emulators.auth.port"),
+            "daemon.storagePort" => ("/emulators/storage/port", "emulators.storage.port"),
+            "daemon.functionsPort" => ("/emulators/functions/port", "emulators.functions.port"),
+            "daemon.eventarcPort" => ("/emulators/eventarc/port", "emulators.eventarc.port"),
+            "daemon.tasksPort" => ("/emulators/tasks/port", "emulators.tasks.port"),
+            "daemon.pubsubPort" => ("/emulators/pubsub/port", "emulators.pubsub.port"),
+            "daemon.databasePort" => ("/emulators/database/port", "emulators.database.port"),
+            "daemon.hostingPort" => ("/emulators/hosting/port", "emulators.hosting.port"),
+            "daemon.hubPort" => ("/emulators/hub/port", "emulators.hub.port"),
+            "daemon.uiPort" => ("/emulators/ui/port", "emulators.ui.port"),
+            "daemon.loggingPort" => ("/emulators/logging/port", "emulators.logging.port"),
+            "rules.source" => ("/firestore", "firestore.rules"),
+            "firestore.indexFile" => ("/firestore", "firestore.indexes"),
+            "storage.rules" => ("/storage", "storage.rules"),
+            "functions.source" => ("/functions", "functions"),
+            _ => ("", ""),
         };
         if key == "firebaseJson" {
             // The file the daemon would actually read, not only the entry the canonical
@@ -661,6 +675,12 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
                     FirebaseJsonVia::FirebaseJsonFlag => "explicit (--firebase-json)",
                 }
                 .into();
+                if matches!(via, FirebaseJsonVia::Reference) {
+                    if let Some(file) = &canonical_file {
+                        row["file"] = file.clone().into();
+                        row["originKey"] = "firebaseJson".into();
+                    }
+                }
             } else {
                 row["value"] = serde_json::Value::Null;
                 row["source"] = "unset".into();
@@ -668,10 +688,21 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
         } else if key == "daemon.authProject" && project.is_some() {
             // The project resolved from .firebaserc replaces whatever the configuration said.
             row["source"] = ".firebaserc".into();
+            row["file"] = diagnostic_path(&project_root.join(".firebaserc"))
+                .to_string()
+                .into();
+            row["originKey"] = "projects.default".into();
+            if let (Some(file), Some(value)) = (&canonical_file, canonical_value) {
+                row["shadowed"] = serde_json::json!([{
+                    "file": file,
+                    "key": key,
+                    "value": value,
+                }]);
+            }
         } else if !firebase_path.is_empty()
             && firebase
                 .as_ref()
-                .is_some_and(|f| f.pointer(firebase_path).is_some())
+                .is_some_and(|f| firebase_json_sets_key(f, &key, firebase_path))
         {
             row["source"] = if row["value"].is_null() {
                 "unset"
@@ -679,6 +710,24 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
                 "explicit"
             }
             .into();
+            if !row["value"].is_null() {
+                if let Some(file) = &firebase_file {
+                    row["file"] = file.clone().into();
+                    row["originKey"] = firebase_key.into();
+                }
+                if let (Some(file), Some(value)) = (&canonical_file, canonical_value) {
+                    row["shadowed"] = serde_json::json!([{
+                        "file": file,
+                        "key": key,
+                        "value": value,
+                    }]);
+                }
+            }
+        } else if canonical_explicit {
+            if let Some(file) = &canonical_file {
+                row["file"] = file.clone().into();
+                row["originKey"] = key.into();
+            }
         }
     }
     if explicit_only {
@@ -709,7 +758,30 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
                 } else {
                     row["value"].to_string()
                 };
-                term::write_stdout_line(&format!("{key} = {value} ({source})"));
+                let mut origin_note = source.to_owned();
+                if let (Some(file), Some(origin_key)) =
+                    (row["file"].as_str(), row["originKey"].as_str())
+                {
+                    if origin_key != key || row["shadowed"].is_array() {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut origin_note,
+                            format_args!(", {file} {origin_key}"),
+                        );
+                    }
+                }
+                if let Some(shadowed) = row["shadowed"].as_array() {
+                    for entry in shadowed {
+                        if let (Some(file), Some(shadow_key)) =
+                            (entry["file"].as_str(), entry["key"].as_str())
+                        {
+                            let _ = std::fmt::Write::write_fmt(
+                                &mut origin_note,
+                                format_args!("; shadows {file} {shadow_key} = {}", entry["value"]),
+                            );
+                        }
+                    }
+                }
+                term::write_stdout_line(&format!("{key} = {value} ({origin_note})"));
             }
             if let Some(effective) = row["effective"].as_object() {
                 let surfaces: Vec<String> = effective
@@ -730,7 +802,63 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The checks `config show` makes after loading, which `up` also makes: the `.firebaserc`,
+/// Whether `firebase.json` actually defines the target setting (not merely its parent section).
+fn firebase_json_sets_key(firebase: &serde_json::Value, key: &str, pointer: &str) -> bool {
+    match key {
+        "rules.source" | "firestore.indexFile" => {
+            let field = if key == "rules.source" {
+                "rules"
+            } else {
+                "indexes"
+            };
+            match firebase.get("firestore") {
+                Some(serde_json::Value::Object(map)) => {
+                    map.get(field).and_then(serde_json::Value::as_str).is_some()
+                }
+                Some(serde_json::Value::Array(list)) => list.iter().any(|entry| {
+                    let is_default = entry
+                        .get("database")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|db| db == "(default)");
+                    is_default
+                        && entry
+                            .get(field)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                }),
+                _ => false,
+            }
+        }
+        "storage.rules" => match firebase.get("storage") {
+            Some(serde_json::Value::Object(map)) => map
+                .get("rules")
+                .and_then(serde_json::Value::as_str)
+                .is_some(),
+            Some(serde_json::Value::Array(list)) => list.iter().any(|entry| {
+                entry.get("target").is_none()
+                    && entry
+                        .get("rules")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+            }),
+            _ => false,
+        },
+        "functions.source" => match firebase.get("functions") {
+            Some(serde_json::Value::Object(map)) => map
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .is_some(),
+            Some(serde_json::Value::Array(list)) => list.iter().any(|entry| {
+                entry
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+            }),
+            _ => false,
+        },
+        _ => !pointer.is_empty() && firebase.pointer(pointer).is_some(),
+    }
+}
 /// the project it names, the Storage rules targets and the Database rules instances. Returns
 /// the project the `.firebaserc` resolves, if any.
 fn resolve_project_dependent_config(
@@ -956,15 +1084,8 @@ fn export_command(args: &[String]) -> Result<(), CliError> {
     let absolute = std::path::absolute(&path)
         .map_err(|e| CliError::refused(format!("{}: {e}", path.display())))?;
 
-    let project = if let Some(project) = project {
-        project
-    } else {
-        // The project `up` and `exec` would take from here, so a suite started from the same
-        // directory is found.
-        let rc = discovered_firebaserc(&discovered_project_dir())?;
-        resolve_project(rc.as_ref(), None)?
-            .unwrap_or_else(|| config::RuntimeConfig::default().auth_project)
-    };
+    let resolved = resolve_running_suite_project(project.as_deref())?;
+    let project = resolved.project;
     let locator = hub::Locator::path_for(&project);
     // "Not there at all" is the ordinary case and says how to start a suite. Anything else the
     // locator might be -- a symlink, another user's file, a file anyone can write, a document
@@ -972,7 +1093,8 @@ fn export_command(args: &[String]) -> Result<(), CliError> {
     // origin this file names means presenting the run's control capability.
     if std::fs::symlink_metadata(&locator).is_err() {
         return Err(CliError::refused(format!(
-            "no running fireemu suite for {project} was found: {} does not exist. Start one with `fireemu up --project {project}`, or name the project with --project.",
+            "no running fireemu suite for {project} ({}) was found: {} does not exist. Start one with `fireemu up --project {project}`, or name the project with --project.",
+            resolved.origin,
             locator.display()
         )));
     }
@@ -1099,50 +1221,69 @@ fn request_loopback_json(
     Ok((status, body.to_owned()))
 }
 
-fn load_running_locator(project: Option<String>) -> Result<(String, serde_json::Value), CliError> {
-    let project_dir = discovered_project_dir();
-    let rc = discovered_firebaserc(&project_dir)?;
-    let project = if let Some(explicit) = project {
-        resolve_project(rc.as_ref(), Some(&explicit))?.unwrap_or(explicit)
-    } else if let Some(from_rc) = resolve_project(rc.as_ref(), None)? {
-        from_rc
-    } else {
-        // Also respect daemon.authProject from a local fireemu.toml / fireemu.json if present.
-        let mut from_config = None;
-        for name in ["fireemu.toml", "fireemu.json"] {
-            let candidate = project_dir.join(name);
-            if candidate.is_file() {
-                if let Ok(raw) = std::fs::read_to_string(&candidate) {
-                    let parsed = if name == "fireemu.toml" {
-                        toml::from_str::<toml::Value>(&raw).ok().and_then(|v| {
-                            v.get("daemon")
-                                .and_then(|d| d.get("authProject"))
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                    } else {
-                        serde_json::from_str::<serde_json::Value>(&raw)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("daemon")
-                                    .and_then(|d| d.get("authProject"))
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                    };
-                    if parsed.is_some() {
-                        from_config = parsed;
-                        break;
-                    }
-                }
-            }
-        }
-        from_config.unwrap_or_else(|| config::RuntimeConfig::default().auth_project)
+struct ResolvedSuiteProject {
+    project: String,
+    origin: String,
+}
+
+/// Resolves the project ID of a running suite using the same configuration discovery, linked
+/// `firebaseJson` project root, and `.firebaserc` alias rules that `up` and `exec` use.
+fn resolve_running_suite_project(explicit: Option<&str>) -> Result<ResolvedSuiteProject, CliError> {
+    let mut raw = RawOptions {
+        context: OptionContext::Inspect,
+        verbosity: Verbosity::Quiet,
+        ..RawOptions::default()
     };
+    let origin = discover_project_config(&mut raw)?;
+    let (cfg, project_root, sources) =
+        load_project_config(&raw, &Selection::default()).map_err(note_discovered(&origin))?;
+    let config_project = if sources.canonical.is_some()
+        && cfg.auth_project != config::RuntimeConfig::default().auth_project
+    {
+        Some(cfg.auth_project)
+    } else {
+        None
+    };
+    let summary = config_origin_line(&origin, &sources);
+    let config_note = (summary != "none (defaults)").then_some(summary);
+    let rc_path = project_root.join(".firebaserc");
+    let rc = discovered_firebaserc(&project_root)?;
+    let (project, mut detail) = if let Some(requested) = explicit {
+        match resolve_project(rc.as_ref(), Some(requested))? {
+            Some(resolved) if resolved != requested => (
+                resolved,
+                format!("alias {requested:?} in {}", diagnostic_path(&rc_path)),
+            ),
+            Some(resolved) => (resolved, "--project".to_owned()),
+            None => (requested.to_owned(), "--project".to_owned()),
+        }
+    } else if let Some(from_rc) = resolve_project(rc.as_ref(), None)? {
+        (from_rc, format!("default in {}", diagnostic_path(&rc_path)))
+    } else if let Some(from_cfg) = config_project {
+        (from_cfg, "daemon.authProject".to_owned())
+    } else {
+        (
+            config::RuntimeConfig::default().auth_project,
+            "default".to_owned(),
+        )
+    };
+    if let Some(note) = config_note {
+        let _ = std::fmt::Write::write_fmt(&mut detail, format_args!("; config: {note}"));
+    }
+    Ok(ResolvedSuiteProject {
+        project,
+        origin: detail,
+    })
+}
+
+fn load_running_locator(project: Option<&str>) -> Result<(String, serde_json::Value), CliError> {
+    let resolved = resolve_running_suite_project(project)?;
+    let project = resolved.project;
     let locator = hub::Locator::path_for(&project);
     if std::fs::symlink_metadata(&locator).is_err() {
         return Err(CliError::refused(format!(
-            "no running fireemu suite for {project} was found: {} does not exist. Start one with `fireemu up --project {project}`, or name the project with --project.",
+            "no running fireemu suite for {project} ({}) was found: {} does not exist. Start one with `fireemu up --project {project}`, or name the project with --project.",
+            resolved.origin,
             locator.display()
         )));
     }
@@ -1237,7 +1378,7 @@ fn env_command(args: &[String]) -> Result<(), CliError> {
             other => return Err(CliError::usage(format!("unknown argument {other}"))),
         }
     }
-    let (_, document) = load_running_locator(project)?;
+    let (_, document) = load_running_locator(project.as_deref())?;
     let env = locator_environment(&document)?;
     if as_json {
         let map: std::collections::BTreeMap<String, String> = env.into_iter().collect();
@@ -1330,7 +1471,7 @@ fn exec_attach_command(args: &[String]) -> ExitCode {
             (None, Some(script)) => ExecCommand::Shell(script),
             (None, None) => return Err(CliError::usage("exec --attach needs a command")),
         };
-        let (_, document) = load_running_locator(project)?;
+        let (_, document) = load_running_locator(project.as_deref())?;
         let env = locator_environment(&document)?;
         let mut command = match &plan {
             ExecCommand::Shell(script) => {
@@ -1434,7 +1575,7 @@ fn clock_command(args: &[String]) -> Result<(), CliError> {
             }
         }
     }
-    let (_, document) = load_running_locator(project)?;
+    let (_, document) = load_running_locator(project.as_deref())?;
     let (address, token) = locator_control_target(&document)?;
     let (method, path, body) = match rest.first().map(String::as_str) {
         None | Some("get") => ("GET", "/v1/sessions/default", None),
@@ -1529,7 +1670,7 @@ fn ctl_command(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::usage("ctl path must start with '/'"));
     }
     let body = rest.get(2).map(String::as_str);
-    let (_, document) = load_running_locator(project)?;
+    let (_, document) = load_running_locator(project.as_deref())?;
     let (address, token) = locator_control_target(&document)?;
     let (status, response) =
         request_loopback_json(&method, &address, path, body, &token).map_err(CliError::refused)?;
@@ -1616,6 +1757,7 @@ struct RawOptions {
     ready_file: Option<PathBuf>,
     seed_command: Option<String>,
     owner_stdin: bool,
+    clock_start: Option<String>,
     test_world_hosting_roots: Option<PathBuf>,
     firebase_json: Option<PathBuf>,
     /// Whether the working directory is searched when neither `--config` nor `--firebase-json`
@@ -1721,6 +1863,14 @@ fn parse_raw_options(args: &[String], context: OptionContext) -> Result<RawOptio
             "--owner-stdin" => {
                 raw.owner_stdin = true;
                 i += 1;
+            }
+            "--clock-start" => {
+                raw.clock_start = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| CliError::usage("--clock-start needs an RFC 3339 instant"))?
+                        .clone(),
+                );
+                i += 2;
             }
             "--plan" => {
                 raw.plan = true;
@@ -2113,25 +2263,6 @@ fn read_firebaserc(dir: &Path) -> Result<Option<serde_json::Value>, CliError> {
 fn parse_firebaserc(rc_path: &Path, text: &str) -> Result<serde_json::Value, CliError> {
     serde_json::from_str(text)
         .map_err(|e| CliError::refused(format!("{} does not parse: {e}", diagnostic_path(rc_path))))
-}
-
-/// The project directory `up` and `exec` would find from the working directory: the directory
-/// of the discovered `firebase.json`, else the working directory (firebase-tools' `loadRC` reads
-/// the `.firebaserc` beside the `firebase.json` it finds).
-fn discovered_project_dir() -> PathBuf {
-    let found = std::env::current_dir().ok().map(|cwd| {
-        config_discovery::discover(
-            &cwd,
-            &config_discovery::current_trust(),
-            config_discovery::stat,
-            config_discovery::open,
-        )
-        .found
-    });
-    match found {
-        Some(config_discovery::Discovered::FirebaseJson(path, _)) => project_dir(&path),
-        _ => PathBuf::from("."),
-    }
 }
 
 /// Reads the `.firebaserc` of a directory the search reached, unless any user can write it (see
@@ -2620,6 +2751,11 @@ fn parse_options(
         cfg.functions_source = None;
         cfg.functions_loaded.clear();
     }
+    if let Some(start) = &raw.clock_start {
+        cfg.clock_start = fireemu_core_types::time::LogicalInstant::parse_rfc3339(start)
+            .map_err(|e| CliError::usage(format!("--clock-start: {e}")))?;
+        cfg.clock_start_pinned = true;
+    }
     apply_port_overrides(&mut cfg, &raw);
     // The official `emulators:exec` does not start the UI unless `--ui` is present. An
     // explicit fireemu `--ui-port` remains a stronger local override, including port zero.
@@ -2690,15 +2826,17 @@ fn parse_options(
     } else {
         None
     };
-    if let Some(dir) = &raw.import {
-        // A missing directory that `--export-on-exit` writes is the first run of a persisted
-        // directory: the daemon starts it with no data (`import_export::nothing_to_import`).
-        let first_run = import_export::is_export_on_exit(dir, export_on_exit.as_deref());
-        if !dir.is_dir() && (!first_run || dir.exists()) {
-            return Err(CliError::refused(format!(
-                "--import {}: no such directory",
-                dir.display()
-            )));
+    if plan_format.is_none() {
+        if let Some(dir) = &raw.import {
+            // A missing directory that `--export-on-exit` writes is the first run of a persisted
+            // directory: the daemon starts it with no data (`import_export::nothing_to_import`).
+            let first_run = import_export::is_export_on_exit(dir, export_on_exit.as_deref());
+            if !dir.is_dir() && (!first_run || dir.exists()) {
+                return Err(CliError::refused(format!(
+                    "--import {}: no such directory",
+                    dir.display()
+                )));
+            }
         }
     }
     plan::check_allowed_names(&raw.allow_inherited_env).map_err(CliError::usage)?;

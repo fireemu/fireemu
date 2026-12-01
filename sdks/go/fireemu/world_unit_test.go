@@ -89,6 +89,9 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	if !strings.Contains(string(rawArgs), "auth,firestore,storage") {
 		t.Fatalf("expected default services auth,firestore,storage, got:\n%s", string(rawArgs))
 	}
+	if !strings.Contains(string(rawArgs), "--clock-start\n2026-01-01T00:00:00Z") {
+		t.Fatalf("expected default pinned --clock-start, got:\n%s", string(rawArgs))
+	}
 	_ = wDefault.Close()
 
 	// 2. Explicit services, ClockStart, Rebaseline, Run, SetEnv, and boundary values
@@ -107,6 +110,9 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	rawExplicit, _ := os.ReadFile(argsExplicit)
 	if strings.Contains(string(rawExplicit), "auth,firestore,storage") {
 		t.Fatalf("explicit services should not be overwritten by defaults:\n%s", string(rawExplicit))
+	}
+	if !strings.Contains(string(rawExplicit), "--clock-start\n2026-01-31T23:59:00Z") {
+		t.Fatalf("expected explicit --clock-start, got:\n%s", string(rawExplicit))
 	}
 
 	world.SetEnv(t)
@@ -178,8 +184,6 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	joined := strings.Join(paths, "\n")
 	mu.Unlock()
 	for _, want := range []string{
-		"POST /v1/sessions/default/clock:freeze",
-		"POST /v1/sessions/default/clock:set",
 		"POST /v1/sessions/default/clock:runDue",
 		"POST /v1/sessions/default/functions:awaitIdle",
 	} {

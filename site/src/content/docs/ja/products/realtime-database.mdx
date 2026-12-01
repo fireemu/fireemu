@@ -59,7 +59,7 @@ npx fireemu exec --only database -- npm test
 
 `fireemu exec`は、実行するコマンドに対して`FIREBASE_DATABASE_EMULATOR_HOST`を設定し、Admin SDKがそれを読み取ります（[環境変数](../../reference/environment-variables/)を参照）。
 
-`exec`は、firebase-toolsと同様に、`databaseURL`を`https://<project>.firebaseio.com`とした`FIREBASE_CONFIG`も設定します。そのため、オプションなしで初期化されたAdmin SDKアプリは、`<project>-default-rtdb`ではなくインスタンス`<project>`を読み書きします。`<project>-default-rtdb`は、単一形式のルールと、下のクライアントの例が使うものです。クライアントとインスタンスを共有するには、`initializeApp`に`databaseURL: 'https://<project>-default-rtdb.firebaseio.com'`を渡してください。
+`exec`は、`databaseURL`を`https://<project>-default-rtdb.firebaseio.com`とした`FIREBASE_CONFIG`も設定します。これは単一形式のルールおよび下のクライアント例が使う既定インスタンス`<project>-default-rtdb`と一致するため、オプションなしで初期化されたAdmin SDKアプリもクライアントと既定インスタンスを共有します。旧名前空間`<project>`のデータを扱う場合は、`initializeApp`に`databaseURL: 'https://<project>.firebaseio.com'`を明示的に渡してください。
 
 Webとモバイルのクライアントは、明示的に接続します。
 

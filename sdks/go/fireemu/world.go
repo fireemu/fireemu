@@ -25,7 +25,19 @@ import (
 	"time"
 )
 
-const baselineSnapshot = "__fireemu_baseline__"
+const (
+	baselineSnapshot  = "__fireemu_baseline__"
+	defaultClockStart = "2026-01-01T00:00:00Z"
+)
+
+func hasConfigFlag(extraArgs []string) bool {
+	for _, arg := range extraArgs {
+		if arg == "--config" || arg == "-c" || strings.HasPrefix(arg, "--config=") {
+			return true
+		}
+	}
+	return false
+}
 
 // Endpoint describes a bound service address.
 type Endpoint struct {
@@ -44,6 +56,7 @@ type Options struct {
 	NoConfigDiscovery bool
 	ImportDir         string
 	ClockStart        string
+	RealtimeClock     bool
 	UI                bool
 	StartupTimeout    time.Duration
 	RequestTimeout    time.Duration
@@ -184,6 +197,16 @@ func New(opts Options) (*World, error) {
 	if opts.ImportDir != "" {
 		args = append(args, "--import", opts.ImportDir)
 	}
+	if !opts.RealtimeClock {
+		userHasConfig := opts.ConfigPath != "" || hasConfigFlag(opts.ExtraArgs)
+		resolvedClockStart := opts.ClockStart
+		if resolvedClockStart == "" && !userHasConfig {
+			resolvedClockStart = defaultClockStart
+		}
+		if resolvedClockStart != "" {
+			args = append(args, "--clock-start", resolvedClockStart)
+		}
+	}
 	for _, s := range services {
 		if s == "hosting" {
 			args = append(args, "--hosting-port", "0")
@@ -246,16 +269,6 @@ func New(opts Options) (*World, error) {
 				if _, err := w.Control("GET", "/health/ready", nil); err != nil {
 					_ = w.Close()
 					return nil, err
-				}
-				if opts.ClockStart != "" {
-					if _, err := w.ClockFreeze(); err != nil {
-						_ = w.Close()
-						return nil, err
-					}
-					if _, err := w.ClockSet(opts.ClockStart, true); err != nil {
-						_ = w.Close()
-						return nil, err
-					}
 				}
 				if _, err := w.Control("POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err == nil {
 					w.hasBaseline = true

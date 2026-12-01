@@ -2142,16 +2142,30 @@ pub(crate) fn rewrite_reload_error_paths(
     original_root: &Path,
 ) -> String {
     let original = original_root.to_string_lossy();
-    let mut rewritten = reason.to_owned();
-    let raw_snapshot = snapshot_root.to_string_lossy();
+    let mut candidates: Vec<String> = Vec::new();
+    let raw_snapshot = snapshot_root.to_string_lossy().into_owned();
     if !raw_snapshot.is_empty() {
-        rewritten = rewritten.replace(raw_snapshot.as_ref(), original.as_ref());
+        candidates.push(raw_snapshot);
     }
     if let Ok(canonical) = std::fs::canonicalize(snapshot_root) {
-        let canonical_str = canonical.to_string_lossy();
-        if !canonical_str.is_empty() && canonical_str != raw_snapshot {
-            rewritten = rewritten.replace(canonical_str.as_ref(), original.as_ref());
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        if !canonical_str.is_empty() && !candidates.contains(&canonical_str) {
+            candidates.push(canonical_str);
         }
+    } else if let (Some(parent), Some(name)) = (snapshot_root.parent(), snapshot_root.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            let canonical_str = canonical_parent.join(name).to_string_lossy().into_owned();
+            if !canonical_str.is_empty() && !candidates.contains(&canonical_str) {
+                candidates.push(canonical_str);
+            }
+        }
+    }
+    // Replace longer prefixes first so macOS `/private/var/...` is replaced completely before
+    // `/var/...` can match its suffix and leave `/private./functions/...`.
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let mut rewritten = reason.to_owned();
+    for prefix in &candidates {
+        rewritten = rewritten.replace(prefix.as_str(), original.as_ref());
     }
     rewritten
 }
@@ -4342,7 +4356,11 @@ pub async fn start(
         }
     }
     let outcomes = join_codebase_starts(launches).await;
-    if let Some(error) = outcomes.iter().find_map(|outcome| outcome.as_ref().err()) {
+    if let Some((codebase, error)) = codebases
+        .iter()
+        .zip(outcomes.iter())
+        .find_map(|(codebase, outcome)| outcome.as_ref().err().map(|err| (codebase, err)))
+    {
         for spec in outcomes
             .iter()
             .filter_map(|outcome| outcome.as_ref().ok())
@@ -4350,7 +4368,17 @@ pub async fn start(
         {
             spec.runner.kill_now();
         }
-        return Err(error.clone());
+        let cleaned = initial_snapshots.get(&codebase.codebase).map_or_else(
+            || error.clone(),
+            |snapshot| {
+                rewrite_reload_error_paths(
+                    error,
+                    &snapshot.source_path,
+                    Path::new(&codebase.source),
+                )
+            },
+        );
+        return Err(cleaned);
     }
     let mut started: Vec<fireemu_adapter_functions::runtime::CodebaseSpec> = outcomes
         .into_iter()
@@ -5084,7 +5112,14 @@ async fn select_runner(
         Some(
             crate::python_functions::preflight(Path::new(source), codebase.runtime.as_deref())
                 .await
-                .map_err(|error| format!("the Functions codebase {label:?}: {error}"))?,
+                .map_err(|error| {
+                    let cleaned = rewrite_reload_error_paths(
+                        &error,
+                        Path::new(source),
+                        Path::new(&codebase.source),
+                    );
+                    format!("the Functions codebase {label:?}: {cleaned}")
+                })?,
         )
     } else {
         None
@@ -20298,6 +20333,28 @@ throw new Error('intentional sibling startup failure');
         assert!(
             !rewritten.contains("/tmp/fireemu-reload-123"),
             "{rewritten}"
+        );
+
+        // On macOS, /var/... canonicalizes to /private/var/...; replacing the longer canonical
+        // prefix first must not leave `/private./functions/main.py`.
+        let temp_dir =
+            std::env::temp_dir().join(format!("fireemu-rewrite-path-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let canonical = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
+        let reason = format!(
+            "File \"{}/main.py\", line 29\nSyntaxError: '(' was never closed",
+            canonical.display()
+        );
+        let rewritten_canon =
+            rewrite_reload_error_paths(&reason, &temp_dir, std::path::Path::new("./functions"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(
+            rewritten_canon.contains("File \"./functions/main.py\", line 29"),
+            "{rewritten_canon}"
+        );
+        assert!(
+            !rewritten_canon.contains("/private./functions"),
+            "{rewritten_canon}"
         );
     }
 
