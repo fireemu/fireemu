@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Publish gate and multi-runner aggregator for Fireemu latest benchmarks.
 
-Validates one or more independent runner benchmark outputs (`manifest.json` +
-`summary.json`) against strict publication rules and writes a compact JSON
-document for the documentation site (`site/src/data/benchmarks/latest.json`).
+Validates one or more independent runner benchmark outputs (`manifest.json`,
+`summary.json`, and `run-status.json`) against strict publication rules and
+writes a compact JSON document for the documentation site
+(`site/src/data/benchmarks/latest.json`).
 """
 from __future__ import annotations
 
@@ -17,8 +18,8 @@ from typing import Any
 
 HEADLINE_METRICS = (
     "startup/sdk-usable-ms",
-    "memory/idle-empty-pss-bytes",
-    "memory/trial-peak-cgroup-bytes",
+    "idle-empty/pss_bytes",
+    "runtime/cgroup-memory-peak-through-prestop",
 )
 
 PUBLISH_SCHEMA_VERSION = 1
@@ -74,11 +75,11 @@ def _validate_runner(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         row = rows_by_metric.get(metric)
         if row is None:
             raise ValueError(f"{root}: missing required headline metric {metric!r}")
-        if row.get("status") != "ok":
-            raise ValueError(f"{root}: headline metric {metric!r} status is {row.get('status')!r}, expected 'ok'")
-        if row.get("pairs") != expected_pairs:
-            raise ValueError(f"{root}: headline metric {metric!r} pairs={row.get('pairs')} != expected_pairs={expected_pairs}")
-        for field in ("official_median", "fireemu_median", "benefit_ratio", "benefit_ci95_low", "benefit_ci95_high"):
+        if row.get("status") != "paired":
+            raise ValueError(f"{root}: headline metric {metric!r} status is {row.get('status')!r}, expected 'paired'")
+        if row.get("n_pairs") != expected_pairs:
+            raise ValueError(f"{root}: headline metric {metric!r} n_pairs={row.get('n_pairs')} != expected_pairs={expected_pairs}")
+        for field in ("official_median", "fireemu_median", "benefit_ratio", "ci95_low", "ci95_high"):
             if not _finite_pos(row.get(field)):
                 raise ValueError(f"{root}: headline metric {metric!r} has invalid {field}={row.get(field)!r}")
 
@@ -94,8 +95,8 @@ def _summarize_metric(metric: str, runner_rows: list[dict[str, Any]]) -> dict[st
     official_medians = [r["official_median"] * scale for r in runner_rows]
     fireemu_medians = [r["fireemu_median"] * scale for r in runner_rows]
     ratios = [r["benefit_ratio"] for r in runner_rows]
-    ci_lows = [r["benefit_ci95_low"] for r in runner_rows]
-    ci_highs = [r["benefit_ci95_high"] for r in runner_rows]
+    ci_lows = [r["ci95_low"] for r in runner_rows]
+    ci_highs = [r["ci95_high"] for r in runner_rows]
 
     advantage_allowed = all(r > 1.0 and lo > 1.0 for r, lo in zip(ratios, ci_lows))
 
@@ -161,18 +162,16 @@ def aggregate(
         for metric in HEADLINE_METRICS
     }
 
-    # Include all throughput workloads that are present and valid across every runner.
     common_workloads = sorted(
         k
         for k in runner_row_maps[0]
-        if k.startswith("workload/")
-        and k.endswith("/throughput-req-s")
+        if k.endswith("/throughput_rps")
         and all(
             k in m
-            and m[k].get("status") == "ok"
+            and m[k].get("status") == "paired"
             and _finite_pos(m[k].get("benefit_ratio"))
-            and _finite_pos(m[k].get("benefit_ci95_low"))
-            and _finite_pos(m[k].get("benefit_ci95_high"))
+            and _finite_pos(m[k].get("ci95_low"))
+            and _finite_pos(m[k].get("ci95_high"))
             for m in runner_row_maps
         )
     )
@@ -197,7 +196,7 @@ def aggregate(
         "measuredAt": measured_at or ref_manifest.get("timestamp_utc") or "",
         "fireemu": {
             "version": fireemu_version or ref_manifest.get("fireemu_version") or "",
-            "commit": fireemu_commit or ref_manifest.get("git_commit") or "",
+            "commit": fireemu_commit or ref_manifest.get("commit") or "",
             "binarySha256": ref_manifest.get("binary_sha256") or "",
             "profile": ref_manifest.get("profile") or "emulator",
             "defaultProfile": "strict",
@@ -217,8 +216,8 @@ def aggregate(
         },
         "headline": {
             "startupMs": headline["startup/sdk-usable-ms"],
-            "idleMemoryMiB": headline["memory/idle-empty-pss-bytes"],
-            "peakMemoryMiB": headline["memory/trial-peak-cgroup-bytes"],
+            "idleMemoryMiB": headline["idle-empty/pss_bytes"],
+            "peakMemoryMiB": headline["runtime/cgroup-memory-peak-through-prestop"],
             "throughput": throughput_summary,
         },
         "workloads": workloads,
