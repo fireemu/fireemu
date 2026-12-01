@@ -71,8 +71,9 @@
 .lp-hero {
 	display: grid;
 	grid-template-columns: 1.2fr 1fr;
-	gap: 3.5rem;
-	padding: 3.5rem 0 3.25rem;
+	gap: 2.5rem 3.5rem;
+	padding: 3.5rem 0 2.75rem;
+	border-bottom: 1px solid var(--fe-border);
 }
 .lp-hero > * {
 	min-width: 0;
@@ -155,13 +156,11 @@
 	margin-top: 1.125rem;
 }
 .lp-intro {
-	max-width: 41.25rem;
 	margin-bottom: 1.5rem;
 	color: var(--fe-fg-secondary);
 	line-height: 1.8;
 }
 .lp-boundary {
-	max-width: 45rem;
 	margin: 1.5rem 0 0;
 }
 .lp-links {
@@ -180,7 +179,6 @@
 	padding-top: 0;
 }
 .lp-feature p {
-	max-width: 39.5rem;
 	margin-bottom: 0.5rem;
 	color: var(--fe-fg-secondary);
 }
@@ -189,7 +187,6 @@
 	font-size: var(--fe-text-min);
 }
 .lp-feature .expressive-code {
-	max-width: 39.5rem;
 	margin: 1rem 0 0.875rem;
 }
 .lp-more {
@@ -288,7 +285,7 @@
 	margin-bottom: 0.875rem;
 }
 .lp-differs p {
-	max-width: 40.625rem;
+	margin-bottom: 1rem;
 }
 
 .lp-services {
@@ -355,7 +352,6 @@
 	font-size: 1.125rem;
 }
 .lp-workflow p {
-	max-width: 37rem;
 	margin: 0;
 	color: var(--fe-fg-secondary);
 }
@@ -468,60 +464,87 @@
 	margin-top: 1.25rem;
 }
 
-/* ---- Performance benchmark cards ---- */
+/* ---- Compact performance benchmark strip inside Hero ---- */
 
+.lp-perf-strip {
+	grid-column: 1 / -1;
+	border-top: 1px solid var(--fe-border);
+	padding-top: 1.75rem;
+	scroll-margin-top: calc(var(--sl-nav-height) + 1.5rem);
+}
 .lp-perf-grid {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(12.5rem, 1fr));
-	gap: 1.25rem;
-	margin: 1.5rem 0 1.25rem;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 0;
 }
 .lp-perf-card {
-	--lp-perf-bar-height: 0.5rem;
+	--lp-perf-bar-height: 0.375rem;
 	--lp-perf-track: color-mix(in oklch, var(--fe-border) 40%, transparent);
 	--lp-perf-fill-fireemu: var(--fe-accent);
 	--lp-perf-fill-official: color-mix(in oklch, var(--fe-border-control) 45%, var(--fe-border));
 	min-width: 0;
-	border: 1px solid var(--fe-border);
-	padding: 1.25rem;
 	display: flex;
 	flex-direction: column;
-	gap: 0.875rem;
+	gap: 0.75rem;
+	padding-inline: 1.5rem;
+	border-inline-start: 1px solid var(--fe-border);
+}
+.lp-perf-card:first-child {
+	padding-inline-start: 0;
+	border-inline-start: 0;
+}
+.lp-perf-card:last-child {
+	padding-inline-end: 0;
 }
 /* Cards in the same grid row share their row tracks, so the bars line up even when one
    heading wraps to more lines than its neighbours (long German or Spanish labels). */
 @supports (grid-template-rows: subgrid) {
 	.lp-perf-card {
 		display: grid;
-		grid-row: span 3;
+		grid-row: span 2;
 		grid-template-rows: subgrid;
-		row-gap: 0.875rem;
+		row-gap: 0.75rem;
 	}
 }
-.lp-perf-card h3 {
+.lp-perf-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.25rem 0.75rem;
+}
+.lp-perf-head h2 {
 	font-size: 0.9375rem;
 	font-weight: 600;
+	letter-spacing: -0.01em;
+	line-height: 1.35;
 	color: var(--fe-fg-secondary);
 	margin: 0;
 	overflow-wrap: break-word;
 	hyphens: auto;
 }
+.lp-perf-badge {
+	font-size: var(--fe-text-min);
+	font-weight: 600;
+	color: var(--fe-accent);
+	white-space: nowrap;
+}
 .lp-perf-values {
 	margin: 0;
 	display: grid;
-	gap: 0.875rem;
+	gap: 0.625rem;
 }
 /* Label and value on the first line, the bar across the full width below them. */
 .lp-perf-row {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr) auto;
 	align-items: baseline;
-	gap: 0.375rem 0.75rem;
+	gap: 0.25rem 0.75rem;
 }
 .lp-perf-values dt {
 	min-width: 0;
 	font-size: var(--fe-text-min);
-	line-height: 1.4;
+	line-height: 1.35;
 	color: var(--fe-fg-muted);
 	overflow-wrap: break-word;
 }
@@ -536,12 +559,12 @@
 	white-space: nowrap;
 }
 .lp-perf-primary {
-	font-size: 1.375rem;
+	font-size: 1.0625rem;
 	font-weight: 600;
 	color: var(--fe-fg);
 }
 .lp-perf-baseline {
-	font-size: 0.9375rem;
+	font-size: var(--fe-text-min);
 	color: var(--fe-fg-muted);
 }
 .lp-perf-values .lp-perf-bar {
@@ -575,13 +598,27 @@
 		background: Highlight;
 	}
 }
-.lp-perf-badge {
-	margin: auto 0 0;
-	padding-top: 0.5rem;
-	border-top: 1px solid var(--fe-border);
+.lp-perf-caption {
+	margin: 1.125rem 0 0;
+	color: var(--fe-fg-muted);
 	font-size: var(--fe-text-min);
-	font-weight: 600;
-	color: var(--fe-accent);
+	line-height: 1.6;
+}
+@media (max-width: 50rem) {
+	.lp-perf-grid {
+		grid-template-columns: 1fr;
+		gap: 0;
+	}
+	.lp-perf-card {
+		padding-inline: 0;
+		padding-top: 1.125rem;
+		border-inline-start: 0;
+		border-top: 1px solid var(--fe-border);
+	}
+	.lp-perf-card:first-child {
+		padding-top: 0;
+		border-top: 0;
+	}
 }
 
 /* ---- Wide screens ---- */
