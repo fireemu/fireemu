@@ -442,6 +442,7 @@ def main():
     p.add_argument('--mixed-services',action='store_true',help='Bounded Storage/Auth/Hub/Firestore isolated and overlapping workloads')
     p.add_argument('--fixture-shape',choices=['default','tiny','wide-map'],default='default')
     p.add_argument('--pairs',type=int);p.add_argument('--offered-rate',type=int,default=0)
+    p.add_argument('--strict-cache',action='store_true',help='Require an isolated cache containing exactly one JAR per required emulator')
     args=p.parse_args()
     if platform.system()!='Linux':p.error('Linux only: do not compare different memory metrics across platforms')
     if os.geteuid()==0:p.error('Run as the ordinary runner user; sudo is scoped to systemd operations')
@@ -467,11 +468,16 @@ def main():
     cache=Path(os.environ.get('FIREBASE_EMULATORS_PATH',str(Path.home()/'.cache/firebase/emulators'))).resolve()
     jars=[] if args.baseline_fireemu else sorted(cache.glob('*firestore*.jar'))
     if not args.baseline_fireemu and not jars:p.error('Pre-download the pinned Firestore emulator with setup:emulators:firestore')
+    if args.strict_cache and not args.baseline_fireemu and len(jars)!=1:
+        p.error(f'--strict-cache requires exactly 1 Firestore JAR in {cache}, found {len(jars)}')
     if args.mixed_services and not args.baseline_fireemu:
         storage_jars=sorted(cache.glob('*storage*.jar'))
         if not storage_jars:p.error('Pre-download the pinned Storage emulator with setup:emulators:storage')
+        if args.strict_cache and len(storage_jars)!=1:
+            p.error(f'--strict-cache requires exactly 1 Storage JAR in {cache}, found {len(storage_jars)}')
         jars+=storage_jars
-    meta=metadata(args,c);meta['jars']={p.name:sha(p) for p in jars};dump(out/'manifest.json',meta)
+    all_cache_jars_before={} if args.baseline_fireemu else {p.name:sha(p) for p in sorted(cache.glob('*.jar'))}
+    meta=metadata(args,c);meta['jars']={p.name:sha(p) for p in jars};meta['cache_jars']=all_cache_jars_before;dump(out/'manifest.json',meta)
     failures=0
     roles=('baseline-fireemu','candidate-fireemu') if args.baseline_fireemu else ('official','fireemu')
     for block,discard,order in paired_orders(c['pairs'],c['discardPairs'],plan['seed'],roles):
@@ -489,9 +495,11 @@ def main():
                 raise RuntimeError('Engine cleanup failed; refusing further measurements')
             time.sleep(1)
     after={p.name:sha(p) for p in jars}
+    all_cache_jars_after={} if args.baseline_fireemu else {p.name:sha(p) for p in sorted(cache.glob('*.jar'))}
     binaries_unchanged=sha(args.fireemu)==meta['binary_sha256'] and all(sha(identity['path'])==identity['sha256'] for identity in meta.get('binaries',{}).values())
-    if after!=meta['jars'] or not binaries_unchanged:failures+=1
-    dump(out/'run-status.json',{'failures':failures,'asset_hashes_unchanged':after==meta['jars'] and binaries_unchanged})
+    cache_unchanged=after==meta['jars'] and all_cache_jars_after==all_cache_jars_before
+    if not cache_unchanged or not binaries_unchanged:failures+=1
+    dump(out/'run-status.json',{'failures':failures,'asset_hashes_unchanged':cache_unchanged and binaries_unchanged})
     return int(failures>0)
 
 

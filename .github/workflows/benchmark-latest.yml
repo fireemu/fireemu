@@ -1,0 +1,272 @@
+name: benchmark-latest
+
+# Published latest-vs-latest paired benchmark (separate from manual benchmark.yml).
+# Measures the latest stable Fireemu Linux x64 release binary against the latest
+# published firebase-tools CLI across independent runners and opens a data-only PR
+# updating site/src/data/benchmarks/latest.json when every publication gate passes.
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_run:
+    workflows: ['release']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      fireemu_version:
+        type: string
+        default: ''
+        description: Optional Fireemu stable release version (without leading v); empty resolves latest stable release
+      firebase_tools_version:
+        type: string
+        default: ''
+        description: Optional firebase-tools version; empty resolves latest on npm
+      pairs:
+        type: string
+        default: '6'
+        description: Measured pairs per runner (3..20, default 6)
+      open_pr:
+        type: boolean
+        default: true
+        description: Open or update the data-only PR with aggregated results
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-latest
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24.16.0'
+  PNPM_VERSION: '10.32.1'
+
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'fireemu/fireemu' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      fireemu_version: ${{ steps.versions.outputs.fireemu_version }}
+      fireemu_commit: ${{ steps.versions.outputs.fireemu_commit }}
+      firebase_tools_version: ${{ steps.versions.outputs.firebase_tools_version }}
+      measured_at: ${{ steps.versions.outputs.measured_at }}
+      pairs: ${{ steps.versions.outputs.pairs }}
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - id: versions
+        name: Resolve stable Fireemu release and latest firebase-tools once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_FIREEMU_VERSION: ${{ inputs.fireemu_version || '' }}
+          INPUT_FIREBASE_TOOLS_VERSION: ${{ inputs.firebase_tools_version || '' }}
+          INPUT_PAIRS: ${{ inputs.pairs || '6' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$INPUT_PAIRS" =~ ^[0-9]+$ ]] || [ "$INPUT_PAIRS" -lt 3 ] || [ "$INPUT_PAIRS" -gt 20 ]; then
+            echo "pairs must be an integer between 3 and 20" >&2
+            exit 1
+          fi
+
+          if [ -n "$INPUT_FIREEMU_VERSION" ]; then
+            fe_ver="${INPUT_FIREEMU_VERSION#v}"
+            fe_tag="v${fe_ver}"
+          else
+            fe_tag="$(gh release view --repo fireemu/fireemu --json tagName,isPrerelease --jq 'if .isPrerelease then "" else .tagName end')"
+            if [ -z "$fe_tag" ]; then
+              echo "latest release is a prerelease or missing; aborting" >&2
+              exit 1
+            fi
+            fe_ver="${fe_tag#v}"
+          fi
+          fe_commit="$(gh api "repos/fireemu/fireemu/git/ref/tags/${fe_tag}" --jq .object.sha)"
+          fe_obj_type="$(gh api "repos/fireemu/fireemu/git/ref/tags/${fe_tag}" --jq .object.type)"
+          if [ "$fe_obj_type" = "tag" ]; then
+            fe_commit="$(gh api "repos/fireemu/fireemu/git/tags/${fe_commit}" --jq .object.sha)"
+          fi
+
+          mkdir -p resolved-bundle/fireemu resolved-bundle/official-cli
+          archive="fireemu-${fe_ver}-linux-x64.tar.gz"
+          gh release download "$fe_tag" --repo fireemu/fireemu --pattern "$archive" --pattern SHA256SUMS --dir resolved-bundle/fireemu
+          (cd resolved-bundle/fireemu && grep -F "  ${archive}" SHA256SUMS | sha256sum -c -)
+          tar -xzf "resolved-bundle/fireemu/${archive}" -C resolved-bundle/fireemu
+          test -x resolved-bundle/fireemu/linux-x64/bin/fireemu
+
+          if [ -n "$INPUT_FIREBASE_TOOLS_VERSION" ]; then
+            ft_ver="$INPUT_FIREBASE_TOOLS_VERSION"
+          else
+            ft_ver="$(npm view firebase-tools dist-tags.latest)"
+          fi
+          (
+            cd resolved-bundle/official-cli
+            npm init -y >/dev/null
+            npm install --no-audit --no-fund --save-exact "firebase-tools@${ft_ver}"
+          )
+
+          measured_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "fireemu_version=${fe_ver}"
+            echo "fireemu_commit=${fe_commit}"
+            echo "firebase_tools_version=${ft_ver}"
+            echo "measured_at=${measured_at}"
+            echo "pairs=${INPUT_PAIRS}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: benchmark-latest-resolved
+          path: resolved-bundle/
+          retention-days: 1
+          if-no-files-found: error
+
+  measure:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: benchmark-latest-resolved
+          path: resolved-bundle
+      - uses: pnpm/action-setup@v4.3.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: conformance/pnpm-lock.yaml
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21.0.8+9.0.LTS'
+      - name: Prepare isolated emulator cache and fixed SDKs (never timed)
+        run: |
+          set -euo pipefail
+          chmod +x resolved-bundle/fireemu/linux-x64/bin/fireemu
+          pnpm -C conformance install --frozen-lockfile
+          rm -rf "$PWD/.isolated-emulator-cache"
+          mkdir -p "$PWD/.isolated-emulator-cache"
+          FIREBASE_EMULATORS_PATH="$PWD/.isolated-emulator-cache" \
+            node "$PWD/resolved-bundle/official-cli/node_modules/firebase-tools/lib/bin/firebase.js" \
+            setup:emulators:firestore
+          resolved-bundle/fireemu/linux-x64/bin/fireemu doctor
+          test -d /run/systemd/system
+          test -f /sys/fs/cgroup/cgroup.controllers
+          sudo -n true
+      - name: Harness self-tests
+        run: |
+          python3 -m unittest discover -s tools/bench -p 'test_*.py' -v
+          node --test tools/bench/client.test.mjs
+      - name: Run paired standard benchmark
+        env:
+          PAIRS: ${{ needs.resolve.outputs.pairs }}
+        run: |
+          FIREBASE_EMULATORS_PATH="$PWD/.isolated-emulator-cache" \
+            python3 tools/bench/bench.py \
+              --fireemu "$PWD/resolved-bundle/fireemu/linux-x64/bin/fireemu" \
+              --firebase-cli "$PWD/resolved-bundle/official-cli/node_modules/firebase-tools/lib/bin/firebase.js" \
+              --sdk-root "$PWD/conformance" \
+              --tier standard \
+              --pairs "$PAIRS" \
+              --profile emulator \
+              --supervisor systemd \
+              --strict-cache \
+              --out "$PWD/.bench-output"
+      - name: Render runner report
+        if: always()
+        run: |
+          python3 tools/bench/report.py .bench-output \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: benchmark-latest-runner-${{ matrix.runner }}
+          path: |
+            .bench-output/manifest.json
+            .bench-output/run-status.json
+            .bench-output/summary.*
+          retention-days: 3
+          if-no-files-found: warn
+
+  publish-pr:
+    needs: [resolve, measure]
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      needs.measure.result == 'success' &&
+      (github.event_name != 'workflow_dispatch' || inputs.open_pr == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: benchmark-latest-runner-*
+          path: runner-results
+      - name: Validate and aggregate multi-runner results
+        env:
+          FIREEMU_VERSION: ${{ needs.resolve.outputs.fireemu_version }}
+          FIREEMU_COMMIT: ${{ needs.resolve.outputs.fireemu_commit }}
+          FIREBASE_TOOLS_VERSION: ${{ needs.resolve.outputs.firebase_tools_version }}
+          MEASURED_AT: ${{ needs.resolve.outputs.measured_at }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          inputs=()
+          for dir in runner-results/benchmark-latest-runner-*; do
+            [ -d "$dir" ] && inputs+=(--input "$dir")
+          done
+          python3 tools/bench/publish_aggregate.py \
+            "${inputs[@]}" \
+            --fireemu-version "$FIREEMU_VERSION" \
+            --fireemu-commit "$FIREEMU_COMMIT" \
+            --firebase-tools-version "$FIREBASE_TOOLS_VERSION" \
+            --measured-at "$MEASURED_AT" \
+            --workflow-run-url "$WORKFLOW_RUN_URL" \
+            --out site/src/data/benchmarks/latest.json
+      - name: Open or update data-only PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIREEMU_VERSION: ${{ needs.resolve.outputs.fireemu_version }}
+          FIREBASE_TOOLS_VERSION: ${{ needs.resolve.outputs.firebase_tools_version }}
+          MEASURED_AT: ${{ needs.resolve.outputs.measured_at }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- site/src/data/benchmarks/latest.json; then
+            echo "No benchmark data change."
+            exit 0
+          fi
+          branch="chore/benchmark-latest"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add site/src/data/benchmarks/latest.json
+          git commit -m "chore(bench): update latest benchmark (fireemu ${FIREEMU_VERSION} vs firebase-tools ${FIREBASE_TOOLS_VERSION})"
+          git push --force-with-lease origin "HEAD:${branch}"
+          if ! gh pr view "$branch" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$branch" \
+              --title "chore(bench): update latest benchmark (${FIREEMU_VERSION} vs ${FIREBASE_TOOLS_VERSION})" \
+              --body "Automated latest-vs-latest paired benchmark update measured at ${MEASURED_AT}.\n\nWorkflow run: ${WORKFLOW_RUN_URL}"
+          fi
