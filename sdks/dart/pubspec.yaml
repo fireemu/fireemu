@@ -1,0 +1,13 @@
+name: fireemu_testing
+description: Lightweight, zero-dependency Dart & Flutter Test World wrapper for Fireemu.
+version: 0.1.0
+homepage: https://fireemu.github.io/fireemu/
+repository: https://github.com/fireemu/fireemu/tree/main/sdks/dart
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies: {}
+
+dev_dependencies:
+  test: ^1.25.0

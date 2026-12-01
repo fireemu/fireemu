@@ -153,5 +153,16 @@
 	"landing.resource.rules": "Security Rules",
 	"landing.resource.ui": "Emulator UI",
 	"landing.resource.data": "Export & import",
-	"landing.resource.troubleshooting": "Troubleshooting"
+	"landing.resource.troubleshooting": "Troubleshooting",
+	"landing.perfHeading": "Fast startup, small memory footprint",
+	"landing.perf.intro": "A single native binary with no Java runtime required. Paired measurements against the official Firestore emulator on the same GitHub Actions Linux runner:",
+	"landing.perf.startup.label": "SDK-ready startup (Firestore)",
+	"landing.perf.idleMemory.label": "Idle memory, empty DB (PSS)",
+	"landing.perf.peakMemory.label": "Peak memory, 10k-doc workload (cgroup)",
+	"landing.perf.fireemu": "Fireemu",
+	"landing.perf.official": "Official emulator",
+	"landing.perf.faster": "{ratio} faster",
+	"landing.perf.lessMemory": "{ratio} the memory",
+	"landing.perf.caption": "Measured on {runner} ({runners} runner × {pairs} paired trials, <code>emulator</code> profile; product default is <code>strict</code>) against <code>firebase-tools</code> {officialVersion}. Pre-downloaded assets, fresh process per trial; does not claim whole-job CI savings.",
+	"landing.perf.link": "Full benchmark method and results"
 }

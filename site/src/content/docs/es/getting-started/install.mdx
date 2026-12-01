@@ -22,11 +22,51 @@ Para ejecutar Cloud Functions también necesitas `firebase-functions` v6 o v7 en
 
 ## Instalación
 
-Añade Fireemu como dependencia de desarrollo de tu proyecto.
+<Tabs syncKey="install-method">
+<TabItem label="npm">
+
+Añade Fireemu como dependencia de desarrollo de tu proyecto (incluye la CLI además de `fireemu/testing`, `fireemu/vitest`, `fireemu/playwright` y `fireemu/control`).
 
 ```sh
 npm install --save-dev fireemu
 ```
+
+</TabItem>
+<TabItem label="Homebrew">
+
+Instala el binario independiente precompilado de `fireemu` (con Emulator UI y los runners de Functions incluidos) en macOS o Linux mediante el tap oficial:
+
+```sh
+brew install fireemu/tap/fireemu
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+Instala el binario independiente directamente desde GitHub Releases con verificación automática de `SHA256SUMS` (no requiere Node.js salvo que ejecutes Functions en Node.js):
+
+```sh
+# macOS / Linux
+curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+```
+
+En Windows (PowerShell):
+
+```powershell
+irm https://fireemu.github.io/fireemu/install.ps1 | iex
+```
+
+También puedes fijar y verificar versiones de forma declarativa con `mise` / `aqua` mediante [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml).
+
+</TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+nix profile install github:fireemu/fireemu
+```
+
+</TabItem>
+</Tabs>
 
 ## Crea `fireemu.toml`
 

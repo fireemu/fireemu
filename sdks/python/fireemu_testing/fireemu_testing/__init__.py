@@ -6,6 +6,7 @@ using only the Python standard library.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -18,7 +19,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 _BASELINE_SNAPSHOT = "__fireemu_baseline__"
 
@@ -69,6 +70,12 @@ class TestWorldClock:
     def get(self) -> dict[str, Any]:
         return self._world.control("GET", "/v1/sessions/default")
 
+    def freeze(self) -> dict[str, Any]:
+        return self._world.control("POST", "/v1/sessions/default/clock:freeze", {})
+
+    def resume(self) -> dict[str, Any]:
+        return self._world.control("POST", "/v1/sessions/default/clock:resume", {})
+
     def set(self, instant: str, *, allow_backwards: bool = False) -> dict[str, Any]:
         return self._world.control(
             "POST",
@@ -90,6 +97,29 @@ class TestWorldClock:
             {"instant": instant},
         )
 
+    def run_due(self, budget: int = 1000) -> dict[str, Any]:
+        if not isinstance(budget, int) or isinstance(budget, bool) or not (1 <= budget <= 10000):
+            raise ValueError("budget must be an integer between 1 and 10000")
+        return self._world.control(
+            "POST",
+            "/v1/sessions/default/clock:runDue",
+            {"budget": budget},
+        )
+
+    def advance_and_settle(
+        self,
+        milliseconds: int,
+        *,
+        scope: str = "runnable",
+        timeout_seconds: int = 20,
+        run_timers: bool = False,
+        timer_budget: int = 1000,
+    ) -> dict[str, Any]:
+        clock = self.advance(milliseconds)
+        timers = self.run_due(timer_budget) if run_timers else None
+        idle = self._world.await_idle(scope=scope, timeout_seconds=timeout_seconds)
+        return {"clock": clock, "timers": timers, "idle": idle}
+
 
 class TestWorld:
     """Isolated fireemu daemon managed via `--ready-file` and `--owner-stdin`."""
@@ -100,19 +130,35 @@ class TestWorld:
         binary_path: str | Path | None = None,
         project_id: str = "demo-fireemu",
         services: Sequence[str] = ("auth", "firestore", "storage"),
+        config_path: str | Path | None = None,
+        firebase_json: str | Path | None = None,
+        no_config_discovery: bool = False,
+        import_dir: str | Path | None = None,
+        clock_start: str | None = None,
+        ui: bool = False,
         startup_timeout_s: float = 30.0,
         request_timeout_s: float = 80.0,
         extra_args: Sequence[str] = (),
         cwd: str | Path | None = None,
     ) -> None:
-        resolved_bin = str(binary_path) if binary_path is not None else shutil.which("fireemu")
-        if not resolved_bin or not Path(resolved_bin).is_file():
+        candidate = (
+            str(binary_path)
+            if binary_path is not None
+            else (os.environ.get("FIREEMU_BINARY_PATH") or shutil.which("fireemu"))
+        )
+        if not candidate or not Path(candidate).is_file():
             raise FileNotFoundError(
-                "fireemu binary not found; pass binary_path=... or ensure `fireemu` is on PATH"
+                "fireemu binary not found; pass binary_path=..., set FIREEMU_BINARY_PATH, or ensure `fireemu` is on PATH"
             )
-        self._binary = resolved_bin
+        self._binary = candidate
         self.project_id = project_id
         self._services = tuple(services)
+        self._config_path = str(config_path) if config_path is not None else None
+        self._firebase_json = str(firebase_json) if firebase_json is not None else None
+        self._no_config_discovery = no_config_discovery
+        self._import_dir = str(import_dir) if import_dir is not None else None
+        self._clock_start = clock_start
+        self._ui = ui
         self._startup_timeout_s = startup_timeout_s
         self._request_timeout_s = request_timeout_s
         self._extra_args = tuple(extra_args)
@@ -128,6 +174,8 @@ class TestWorld:
         self.descriptor: dict[str, Any] = {}
         self.endpoints: dict[str, Endpoint] = {}
         self.environment: dict[str, str] = {}
+        self.ui_url: str | None = None
+        self.hosting_url: str | None = None
         self.clock = TestWorldClock(self)
         self._start()
 
@@ -166,11 +214,20 @@ class TestWorld:
             "--hub-port",
             "0",
             "--ui-port",
-            "0",
-            *self._extra_args,
+            "auto" if self._ui else "0",
         ]
+        if self._config_path is not None:
+            args.extend(["--config", self._config_path])
+        if self._firebase_json is not None:
+            args.extend(["--firebase-json", self._firebase_json])
+        if self._no_config_discovery:
+            args.append("--no-config-discovery")
+        if self._import_dir is not None:
+            args.extend(["--import", self._import_dir])
         if "hosting" in self._services:
             args.extend(["--hosting-port", "0"])
+        args.extend(self._extra_args)
+
         try:
             self._stderr_file = open(self._stderr_path, "wb")
             self._proc = subprocess.Popen(
@@ -196,16 +253,10 @@ class TestWorld:
                         self.descriptor = data
                         self._populate_endpoints()
                         self.control("GET", "/health/ready")
-                        try:
-                            self.control(
-                                "POST",
-                                "/v1/sessions/default/snapshots",
-                                {"name": _BASELINE_SNAPSHOT},
-                            )
-                            self._has_baseline = True
-                        except Exception as err:
-                            self._has_baseline = False
-                            self._baseline_error = err
+                        if self._clock_start is not None:
+                            self.clock.freeze()
+                            self.clock.set(self._clock_start, allow_backwards=True)
+                        self._capture_baseline()
                         return
                 time.sleep(0.01)
             raise TimeoutError("fireemu test world startup timed out")
@@ -213,17 +264,32 @@ class TestWorld:
             self.dispose()
             raise
 
+    def _capture_baseline(self) -> None:
+        try:
+            self.control(
+                "POST",
+                "/v1/sessions/default/snapshots",
+                {"name": _BASELINE_SNAPSHOT},
+            )
+            self._has_baseline = True
+            self._baseline_error = None
+        except Exception as err:
+            self._has_baseline = False
+            self._baseline_error = err
+
     def _populate_endpoints(self) -> None:
         env = dict(self.descriptor.get("environment") or {})
         self.environment = env
+        self.ui_url = self.descriptor.get("uiUrl") or None
+        self.hosting_url = self.descriptor.get("hostingUrl") or None
         eps: dict[str, Endpoint] = {
             "control": _parse_endpoint(self.descriptor["controlUrl"]),
         }
         for svc, var in _ENDPOINT_ENV_MAP.items():
             if var in env and env[var]:
                 eps[svc] = _parse_endpoint(env[var])
-        if self.descriptor.get("hostingUrl"):
-            eps["hosting"] = _parse_endpoint(self.descriptor["hostingUrl"])
+        if self.hosting_url:
+            eps["hosting"] = _parse_endpoint(self.hosting_url)
         self.endpoints = eps
 
     def control(self, method: str, path: str, body: Any = None) -> Any:
@@ -250,6 +316,17 @@ class TestWorld:
             payload = err.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"fireemu control {method} {path} failed ({err.code}): {payload}") from err
 
+    def await_idle(self, *, scope: str = "runnable", timeout_seconds: int = 20) -> dict[str, Any]:
+        if scope not in ("runnable", "all"):
+            raise ValueError(f"scope must be 'runnable' or 'all', got {scope!r}")
+        if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not (0 <= timeout_seconds <= 600):
+            raise ValueError("timeout_seconds must be an integer between 0 and 600")
+        return self.control(
+            "POST",
+            "/v1/sessions/default/functions:awaitIdle",
+            {"scope": scope, "timeoutSeconds": timeout_seconds},
+        )
+
     def reset_state(self) -> TestWorld:
         if not self._has_baseline:
             detail = f" ({self._baseline_error})" if self._baseline_error is not None else ""
@@ -258,6 +335,13 @@ class TestWorld:
             ) from self._baseline_error
         encoded = urllib.parse.quote(_BASELINE_SNAPSHOT, safe="")
         self.control("POST", f"/v1/sessions/default/snapshots/{encoded}:restore", {"waitForFunctions": True})
+        return self
+
+    def rebaseline(self) -> TestWorld:
+        """Atomically recapture the startup baseline snapshot after suite-level setup."""
+        self.control("POST", "/v1/sessions/default/snapshots", {"name": _BASELINE_SNAPSHOT})
+        self._has_baseline = True
+        self._baseline_error = None
         return self
 
     def checkpoint(self, name: str | None = None) -> str:
@@ -283,6 +367,46 @@ class TestWorld:
             raise ValueError("checkpoint name must be a non-empty non-reserved string")
         encoded = urllib.parse.quote(name, safe="")
         self.control("DELETE", f"/v1/sessions/default/snapshots/{encoded}")
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
+        check: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a subprocess routed to this TestWorld's emulator endpoints."""
+        if self._disposed:
+            raise RuntimeError("TestWorld is disposed")
+        merged_env = dict(os.environ)
+        merged_env.update(self.environment)
+        if env:
+            merged_env.update(env)
+        return subprocess.run(
+            list(argv),
+            cwd=str(cwd) if cwd is not None else self._cwd,
+            env=merged_env,
+            text=True,
+            capture_output=True,
+            check=check,
+            timeout=timeout,
+        )
+
+    @contextlib.contextmanager
+    def apply_env(self) -> Iterator[dict[str, str]]:
+        """Temporarily apply this world's emulator environment variables to os.environ."""
+        previous = {k: os.environ.get(k) for k in self.environment}
+        os.environ.update(self.environment)
+        try:
+            yield dict(self.environment)
+        finally:
+            for k, old in previous.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
 
     def dispose(self) -> None:
         if self._disposed:

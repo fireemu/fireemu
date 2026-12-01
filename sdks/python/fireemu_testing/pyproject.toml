@@ -4,14 +4,35 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fireemu-testing"
-version = "0.1.0"
-description = "Lightweight Python & pytest Test World wrapper for fireemu"
+version = "0.2.0"
+description = "Lightweight Python & pytest Test World wrapper for Fireemu"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
+authors = [{ name = "Fireemu contributors" }]
+keywords = ["firebase", "emulator", "testing", "firestore", "pytest", "fireemu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = []
 
 [project.optional-dependencies]
 pytest = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://fireemu.github.io/fireemu/"
+Documentation = "https://fireemu.github.io/fireemu/guides/test-worlds/"
+Repository = "https://github.com/fireemu/fireemu"
+Issues = "https://github.com/fireemu/fireemu/issues"
 
 [tool.setuptools.packages.find]
 include = ["fireemu_testing*"]

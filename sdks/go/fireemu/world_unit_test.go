@@ -1,0 +1,190 @@
+package fireemu_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fireemu/fireemu/sdks/go/fireemu"
+)
+
+func buildMockDaemon(t *testing.T, controlURL string, argsLog string) string {
+	t.Helper()
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("requires POSIX shell for mock daemon")
+	}
+	dir := t.TempDir()
+	mockBin := filepath.Join(dir, "fireemu")
+	descTemplate, _ := json.Marshal(map[string]any{
+		"schemaVersion": 1,
+		"pid":           0,
+		"projectId":     "demo-mock",
+		"controlUrl":    controlURL,
+		"controlToken":  "mock-token",
+		"environment": map[string]string{
+			"FIRESTORE_EMULATOR_HOST": "127.0.0.1:18081",
+			"GCLOUD_PROJECT":          "demo-mock",
+		},
+	})
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > '" + argsLog + "'\n" +
+		"ready=\"\"\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"--ready-file\" ]; then ready=\"$2\"; shift 2; continue; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"printf '%s' '" + strings.ReplaceAll(string(descTemplate), `"pid":0`, `"pid":'$$'`) + "' > \"$ready\"\n" +
+		"cat >/dev/null\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return mockBin
+}
+
+func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/status/") {
+			code, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/status/"))
+			w.WriteHeader(code)
+			if code == 204 {
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":` + strconv.Itoa(code) + `}`))
+			return
+		}
+		if r.URL.Path == "/empty" {
+			w.WriteHeader(200)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"idle":true}`))
+	}))
+	defer srv.Close()
+
+	// 1. Default services (nil) and explicit positive timeouts
+	argsDefault := filepath.Join(t.TempDir(), "args-default.txt")
+	mockBinDefault := buildMockDaemon(t, srv.URL, argsDefault)
+	wDefault := fireemu.Start(t, fireemu.Options{
+		BinaryPath:     mockBinDefault,
+		StartupTimeout: 5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	rawArgs, err := os.ReadFile(argsDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawArgs), "auth,firestore,storage") {
+		t.Fatalf("expected default services auth,firestore,storage, got:\n%s", string(rawArgs))
+	}
+	_ = wDefault.Close()
+
+	// 2. Explicit services, ClockStart, Rebaseline, Run, SetEnv, and boundary values
+	argsExplicit := filepath.Join(t.TempDir(), "args-explicit.txt")
+	mockBin := buildMockDaemon(t, srv.URL, argsExplicit)
+	world := fireemu.Start(t, fireemu.Options{
+		BinaryPath:        mockBin,
+		ProjectID:         "demo-mock",
+		Services:          []string{"firestore"},
+		ClockStart:        "2026-01-31T23:59:00Z",
+		NoConfigDiscovery: true,
+	})
+	if world.Endpoints["firestore"].Port != 18081 {
+		t.Fatalf("expected firestore port 18081, got %d", world.Endpoints["firestore"].Port)
+	}
+	rawExplicit, _ := os.ReadFile(argsExplicit)
+	if strings.Contains(string(rawExplicit), "auth,firestore,storage") {
+		t.Fatalf("explicit services should not be overwritten by defaults:\n%s", string(rawExplicit))
+	}
+
+	world.SetEnv(t)
+	if got := os.Getenv("FIRESTORE_EMULATOR_HOST"); got != "127.0.0.1:18081" {
+		t.Fatalf("SetEnv did not apply FIRESTORE_EMULATOR_HOST: got %q", got)
+	}
+
+	if err := world.Rebaseline(); err != nil {
+		t.Fatalf("Rebaseline: %v", err)
+	}
+
+	// HTTP status code boundaries: 200 (ok), 204/empty (nil), 299 (ok), 300 (err)
+	if res, err := world.Control("GET", "/status/200", nil); err != nil || res["code"] != float64(200) {
+		t.Fatalf("expected HTTP 200 decoded body, got res=%v err=%v", res, err)
+	}
+	if res, err := world.Control("GET", "/empty", nil); err != nil || res != nil {
+		t.Fatalf("expected nil map for empty 200 body, got res=%v err=%v", res, err)
+	}
+	if res, err := world.Control("GET", "/status/299", nil); err != nil || res["code"] != float64(299) {
+		t.Fatalf("expected HTTP 299 decoded body, got res=%v err=%v", res, err)
+	}
+	if _, err := world.Control("GET", "/status/300", nil); err == nil {
+		t.Fatalf("expected error for HTTP 300")
+	}
+
+	// ClockRunDue boundaries: 0 (err), 1 (ok), 10000 (ok), 10001 (err)
+	if _, err := world.ClockRunDue(0); err == nil {
+		t.Fatalf("expected error for budget=0")
+	}
+	if res, err := world.ClockRunDue(1); err != nil || res["ok"] != true {
+		t.Fatalf("ClockRunDue(1): res=%v err=%v", res, err)
+	}
+	if res, err := world.ClockRunDue(10000); err != nil || res["ok"] != true {
+		t.Fatalf("ClockRunDue(10000): res=%v err=%v", res, err)
+	}
+	if _, err := world.ClockRunDue(10001); err == nil {
+		t.Fatalf("expected error for budget=10001")
+	}
+
+	// AwaitIdle boundaries: -1 (err), 0 (ok), 600 (ok), 601 (err), invalid scope (err)
+	if _, err := world.AwaitIdle("runnable", -1); err == nil {
+		t.Fatalf("expected error for timeoutSeconds=-1")
+	}
+	if res, err := world.AwaitIdle("runnable", 0); err != nil || res["idle"] != true {
+		t.Fatalf("AwaitIdle(0): res=%v err=%v", res, err)
+	}
+	if res, err := world.AwaitIdle("all", 600); err != nil || res["idle"] != true {
+		t.Fatalf("AwaitIdle(600): res=%v err=%v", res, err)
+	}
+	if _, err := world.AwaitIdle("runnable", 601); err == nil {
+		t.Fatalf("expected error for timeoutSeconds=601")
+	}
+	if _, err := world.AwaitIdle("bad", 10); err == nil {
+		t.Fatalf("expected error for invalid scope")
+	}
+
+	if _, err := world.ClockAdvance(5 * time.Second); err != nil {
+		t.Fatalf("ClockAdvance: %v", err)
+	}
+	out, err := world.Run(context.Background(), "/bin/sh", "-c", "printf '%s' \"$FIRESTORE_EMULATOR_HOST\"")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if string(out) != "127.0.0.1:18081" {
+		t.Fatalf("Run env mismatch: got %q", string(out))
+	}
+
+	mu.Lock()
+	joined := strings.Join(paths, "\n")
+	mu.Unlock()
+	for _, want := range []string{
+		"POST /v1/sessions/default/clock:freeze",
+		"POST /v1/sessions/default/clock:set",
+		"POST /v1/sessions/default/clock:runDue",
+		"POST /v1/sessions/default/functions:awaitIdle",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected control call %q in:\n%s", want, joined)
+		}
+	}
+}

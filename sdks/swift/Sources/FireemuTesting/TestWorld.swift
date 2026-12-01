@@ -1,0 +1,447 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public struct Endpoint: Sendable, Equatable {
+    public let host: String
+    public let port: Int
+    public let url: String
+
+    public init(host: String, port: Int, url: String) {
+        self.host = host
+        self.port = port
+        self.url = url
+    }
+}
+
+public struct TestWorldOptions: Sendable {
+    public var binaryPath: String?
+    public var projectId: String
+    public var services: [String]
+    public var configPath: String?
+    public var firebaseJson: String?
+    public var noConfigDiscovery: Bool
+    public var importDir: String?
+    public var clockStart: String?
+    public var ui: Bool
+    public var startupTimeoutSeconds: TimeInterval
+    public var requestTimeoutSeconds: TimeInterval
+    public var extraArgs: [String]
+    public var workDir: String?
+
+    public init(
+        binaryPath: String? = nil,
+        projectId: String = "demo-fireemu",
+        services: [String] = ["auth", "firestore", "storage"],
+        configPath: String? = nil,
+        firebaseJson: String? = nil,
+        noConfigDiscovery: Bool = false,
+        importDir: String? = nil,
+        clockStart: String? = nil,
+        ui: Bool = false,
+        startupTimeoutSeconds: TimeInterval = 30,
+        requestTimeoutSeconds: TimeInterval = 80,
+        extraArgs: [String] = [],
+        workDir: String? = nil
+    ) {
+        self.binaryPath = binaryPath
+        self.projectId = projectId
+        self.services = services
+        self.configPath = configPath
+        self.firebaseJson = firebaseJson
+        self.noConfigDiscovery = noConfigDiscovery
+        self.importDir = importDir
+        self.clockStart = clockStart
+        self.ui = ui
+        self.startupTimeoutSeconds = startupTimeoutSeconds
+        self.requestTimeoutSeconds = requestTimeoutSeconds
+        self.extraArgs = extraArgs
+        self.workDir = workDir
+    }
+}
+
+public enum TestWorldError: Error, LocalizedError {
+    case binaryNotFound(String)
+    case startupFailed(String)
+    case startupTimedOut
+    case disposed
+    case invalidArgument(String)
+    case controlFailed(Int, String)
+    case baselineUnavailable(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .binaryNotFound(let msg): return msg
+        case .startupFailed(let msg): return msg
+        case .startupTimedOut: return "fireemu test world startup timed out"
+        case .disposed: return "TestWorld is disposed"
+        case .invalidArgument(let msg): return msg
+        case .controlFailed(let code, let body): return "fireemu control failed (\(code)): \(body)"
+        case .baselineUnavailable(let msg): return msg
+        }
+    }
+}
+
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// Isolated Fireemu daemon managed via `--ready-file` and `--owner-stdin`.
+public final class TestWorld {
+    private static let baselineSnapshot = "__fireemu_baseline__"
+    private static let endpointEnvMap: [String: String] = [
+        "firestore": "FIRESTORE_EMULATOR_HOST",
+        "auth": "FIREBASE_AUTH_EMULATOR_HOST",
+        "storage": "FIREBASE_STORAGE_EMULATOR_HOST",
+        "functions": "FIREEMU_FUNCTIONS_HOST",
+        "eventarc": "CLOUD_EVENTARC_EMULATOR_HOST",
+        "tasks": "CLOUD_TASKS_EMULATOR_HOST",
+        "pubsub": "PUBSUB_EMULATOR_HOST",
+        "database": "FIREBASE_DATABASE_EMULATOR_HOST",
+        "appcheck": "FIREEMU_APP_CHECK_EMULATOR_HOST",
+        "hub": "FIREBASE_EMULATOR_HUB",
+        "logging": "FIREBASE_LOGGING_EMULATOR_HOST",
+    ]
+
+    public let projectId: String
+    public private(set) var endpoints: [String: Endpoint] = [:]
+    public private(set) var environment: [String: String] = [:]
+    public private(set) var uiUrl: String?
+    public private(set) var hostingUrl: String?
+
+    private let tempDir: URL
+    private let process: Process
+    private let stdinPipe: Pipe
+    private let session: URLSession
+    private let requestTimeout: TimeInterval
+    private var controlBaseURL: URL
+    private var controlToken: String
+    private var closed = false
+    private var hasBaseline = false
+    private var baselineError: Error?
+    private var checkpointSeq = 0
+
+    public init(options: TestWorldOptions = TestWorldOptions()) async throws {
+        let binPath = try Self.resolveBinary(options.binaryPath)
+        self.projectId = options.projectId
+        self.requestTimeout = options.requestTimeoutSeconds
+        self.tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fireemu-swift-world-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let readyFile = tempDir.appendingPathComponent("ready.json")
+        let stderrFile = tempDir.appendingPathComponent("daemon.stderr.log")
+        FileManager.default.createFile(atPath: stderrFile.path, contents: nil)
+        let stderrHandle = try FileHandle(forWritingTo: stderrFile)
+
+        var args = [
+            "up",
+            "--project", options.projectId,
+            "--only", options.services.joined(separator: ","),
+            "--ready-file", readyFile.path,
+            "--owner-stdin",
+            "--log-verbosity", "quiet",
+            "--firestore-port", "0",
+            "--http-port", "0",
+            "--storage-port", "0",
+            "--functions-port", "0",
+            "--eventarc-port", "0",
+            "--tasks-port", "0",
+            "--pubsub-port", "0",
+            "--database-port", "0",
+            "--logging-port", "0",
+            "--hub-port", "0",
+            "--ui-port", options.ui ? "auto" : "0",
+        ]
+        if let cfg = options.configPath { args.append(contentsOf: ["--config", cfg]) }
+        if let fb = options.firebaseJson { args.append(contentsOf: ["--firebase-json", fb]) }
+        if options.noConfigDiscovery { args.append("--no-config-discovery") }
+        if let imp = options.importDir { args.append(contentsOf: ["--import", imp]) }
+        if options.services.contains("hosting") { args.append(contentsOf: ["--hosting-port", "0"]) }
+        args.append(contentsOf: options.extraArgs)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: binPath)
+        proc.arguments = args
+        if let wd = options.workDir {
+            proc.currentDirectoryURL = URL(fileURLWithPath: wd)
+        }
+        let pipe = Pipe()
+        proc.standardInput = pipe
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = stderrHandle
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = options.requestTimeoutSeconds
+        self.session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        self.process = proc
+        self.stdinPipe = pipe
+        self.controlBaseURL = URL(string: "http://127.0.0.1")!
+        self.controlToken = ""
+
+        do {
+            try proc.run()
+            let desc = try Self.waitForReady(
+                process: proc,
+                readyFile: readyFile,
+                stderrFile: stderrFile,
+                timeout: options.startupTimeoutSeconds
+            )
+            guard let controlUrlStr = desc["controlUrl"] as? String,
+                  let parsedControl = URL(string: controlUrlStr.trimmingCharacters(in: CharacterSet(charactersIn: "/"))),
+                  let token = desc["controlToken"] as? String else {
+                throw TestWorldError.startupFailed("invalid readiness descriptor")
+            }
+            self.controlBaseURL = parsedControl
+            self.controlToken = token
+            self.uiUrl = desc["uiUrl"] as? String
+            self.hostingUrl = desc["hostingUrl"] as? String
+            self.environment = (desc["environment"] as? [String: String]) ?? [:]
+            self.endpoints = Self.decodeEndpoints(controlUrl: controlUrlStr, hostingUrl: self.hostingUrl, env: self.environment)
+
+            _ = try await control(method: "GET", path: "/health/ready")
+            if let cs = options.clockStart, !cs.isEmpty {
+                _ = try await clockFreeze()
+                _ = try await clockSet(instant: cs, allowBackwards: true)
+            }
+            do {
+                _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots", body: ["name": Self.baselineSnapshot])
+                self.hasBaseline = true
+            } catch {
+                self.hasBaseline = false
+                self.baselineError = error
+            }
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    deinit {
+        dispose()
+    }
+
+    private static func resolveBinary(_ explicit: String?) throws -> String {
+        if let explicit, !explicit.isEmpty {
+            guard FileManager.default.isExecutableFile(atPath: explicit) else {
+                throw TestWorldError.binaryNotFound("fireemu binary not found or not executable: \(explicit)")
+            }
+            return explicit
+        }
+        if let envBin = ProcessInfo.processInfo.environment["FIREEMU_BINARY_PATH"], !envBin.isEmpty,
+           FileManager.default.isExecutableFile(atPath: envBin) {
+            return envBin
+        }
+        let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        for dir in pathEnv.split(separator: ":") {
+            let candidate = "\(dir)/fireemu"
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        throw TestWorldError.binaryNotFound("fireemu binary not found on PATH or FIREEMU_BINARY_PATH")
+    }
+
+    private static func waitForReady(
+        process: Process,
+        readyFile: URL,
+        stderrFile: URL,
+        timeout: TimeInterval
+    ) throws -> [String: Any] {
+        let deadline = Date().addingTimeInterval(timeout)
+        let pid = Int(process.processIdentifier)
+        while Date() < deadline {
+            if !process.isRunning {
+                let stderr = (try? String(contentsOf: stderrFile, encoding: .utf8)) ?? ""
+                throw TestWorldError.startupFailed("fireemu exited before ready (\(process.terminationStatus)): \(stderr)")
+            }
+            if let data = try? Data(contentsOf: readyFile),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let sv = obj["schemaVersion"] as? Int, sv == 1,
+               let dp = obj["pid"] as? Int, dp == pid {
+                return obj
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        throw TestWorldError.startupTimedOut
+    }
+
+    private static func parseEndpoint(_ raw: String) -> Endpoint {
+        let target = raw.contains("://") ? raw : "http://\(raw)"
+        guard let comps = URLComponents(string: target) else {
+            return Endpoint(host: "127.0.0.1", port: 0, url: raw)
+        }
+        let scheme = comps.scheme ?? "http"
+        let host = comps.host ?? "127.0.0.1"
+        let port = comps.port ?? (scheme == "https" ? 443 : 80)
+        return Endpoint(host: host, port: port, url: "\(scheme)://\(host):\(port)")
+    }
+
+    private static func decodeEndpoints(controlUrl: String, hostingUrl: String?, env: [String: String]) -> [String: Endpoint] {
+        var out: [String: Endpoint] = ["control": parseEndpoint(controlUrl)]
+        for (svc, key) in endpointEnvMap {
+            if let val = env[key], !val.isEmpty {
+                out[svc] = parseEndpoint(val)
+            }
+        }
+        if let hostingUrl, !hostingUrl.isEmpty {
+            out["hosting"] = parseEndpoint(hostingUrl)
+        }
+        return out
+    }
+
+    @discardableResult
+    public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        if closed { throw TestWorldError.disposed }
+        guard path.hasPrefix("/"), !path.hasPrefix("//") else {
+            throw TestWorldError.invalidArgument("control path must start with '/': \(path)")
+        }
+        guard let target = URL(string: path, relativeTo: controlBaseURL)?.absoluteURL,
+              target.scheme == controlBaseURL.scheme,
+              target.host == controlBaseURL.host,
+              target.port == controlBaseURL.port else {
+            throw TestWorldError.invalidArgument("control path resolves outside control origin: \(path)")
+        }
+        var req = URLRequest(url: target, timeoutInterval: requestTimeout)
+        req.httpMethod = method.uppercased()
+        req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw TestWorldError.controlFailed(0, "non-HTTP response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw TestWorldError.controlFailed(http.statusCode, text)
+        }
+        if data.isEmpty { return [:] }
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+    }
+
+    public func resetState() async throws {
+        guard hasBaseline else {
+            throw TestWorldError.baselineUnavailable("startup baseline snapshot was not captured: \(String(describing: baselineError))")
+        }
+        let encoded = Self.baselineSnapshot.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? Self.baselineSnapshot
+        _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots/\(encoded):restore", body: ["waitForFunctions": true])
+    }
+
+    public func rebaseline() async throws {
+        _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots", body: ["name": Self.baselineSnapshot])
+        hasBaseline = true
+        baselineError = nil
+    }
+
+    public func checkpoint(name: String? = nil) async throws -> String {
+        let resolved: String
+        if let name, !name.isEmpty {
+            resolved = name
+        } else {
+            checkpointSeq += 1
+            resolved = "cp-\(checkpointSeq)-\(UUID().uuidString.prefix(8).lowercased())"
+        }
+        guard resolved != Self.baselineSnapshot else {
+            throw TestWorldError.invalidArgument("checkpoint name is reserved")
+        }
+        _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots", body: ["name": resolved])
+        return resolved
+    }
+
+    public func restore(_ name: String) async throws {
+        guard !name.isEmpty else { throw TestWorldError.invalidArgument("checkpoint name must be non-empty") }
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots/\(encoded):restore", body: ["waitForFunctions": true])
+    }
+
+    public func deleteCheckpoint(_ name: String) async throws {
+        guard !name.isEmpty, name != Self.baselineSnapshot else {
+            throw TestWorldError.invalidArgument("checkpoint name must be non-empty and non-reserved")
+        }
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        _ = try await control(method: "DELETE", path: "/v1/sessions/default/snapshots/\(encoded)")
+    }
+
+    public func clockGet() async throws -> [String: Any] {
+        try await control(method: "GET", path: "/v1/sessions/default")
+    }
+
+    public func clockFreeze() async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:freeze", body: [:])
+    }
+
+    public func clockResume() async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:resume", body: [:])
+    }
+
+    public func clockSet(instant: String, allowBackwards: Bool = false) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:set", body: ["instant": instant, "allowBackwards": allowBackwards])
+    }
+
+    public func clockAdvance(milliseconds: Int64) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:advance", body: ["millis": milliseconds])
+    }
+
+    public func clockAdvanceTo(instant: String) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:advanceTo", body: ["instant": instant])
+    }
+
+    public func clockRunDue(budget: Int = 1000) async throws -> [String: Any] {
+        guard (1...10000).contains(budget) else {
+            throw TestWorldError.invalidArgument("budget must be between 1 and 10000")
+        }
+        return try await control(method: "POST", path: "/v1/sessions/default/clock:runDue", body: ["budget": budget])
+    }
+
+    public func awaitIdle(scope: String = "runnable", timeoutSeconds: Int = 20) async throws -> [String: Any] {
+        guard scope == "runnable" || scope == "all" else {
+            throw TestWorldError.invalidArgument("scope must be 'runnable' or 'all'")
+        }
+        guard (0...600).contains(timeoutSeconds) else {
+            throw TestWorldError.invalidArgument("timeoutSeconds must be between 0 and 600")
+        }
+        return try await control(
+            method: "POST",
+            path: "/v1/sessions/default/functions:awaitIdle",
+            body: ["scope": scope, "timeoutSeconds": timeoutSeconds]
+        )
+    }
+
+    public func dispose() {
+        if closed { return }
+        closed = true
+        try? stdinPipe.fileHandleForWriting.close()
+        if process.isRunning {
+            process.terminate()
+            let deadline = Date().addingTimeInterval(5)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        session.invalidateAndCancel()
+        try? FileManager.default.removeItem(at: tempDir)
+    }
+}
+
+public func withTestWorld<T>(
+    options: TestWorldOptions = TestWorldOptions(),
+    _ body: (TestWorld) async throws -> T
+) async throws -> T {
+    let world = try await TestWorld(options: options)
+    defer { world.dispose() }
+    return try await body(world)
+}

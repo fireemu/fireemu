@@ -153,5 +153,16 @@
 	"landing.resource.rules": "Security Rules",
 	"landing.resource.ui": "Emulator UI",
 	"landing.resource.data": "导出和导入",
-	"landing.resource.troubleshooting": "问题排查"
+	"landing.resource.troubleshooting": "问题排查",
+	"landing.perfHeading": "快速启动，更低内存占用",
+	"landing.perf.intro": "无需 Java 运行时的单一原生二进制文件。在同一 GitHub Actions Linux 运行器上与官方 Firestore 模拟器配对实测结果：",
+	"landing.perf.startup.label": "Firestore SDK 就绪启动时间",
+	"landing.perf.idleMemory.label": "空数据库空闲内存（PSS）",
+	"landing.perf.peakMemory.label": "1 万文档负载峰值内存（cgroup）",
+	"landing.perf.fireemu": "Fireemu",
+	"landing.perf.official": "官方模拟器",
+	"landing.perf.faster": "快 {ratio}",
+	"landing.perf.lessMemory": "内存 {ratio}",
+	"landing.perf.caption": "在 {runner} 上测得（{runners} 台运行器 × {pairs} 组配对试验，使用 <code>emulator</code> 配置；产品默认为 <code>strict</code>），对比 <code>firebase-tools</code> {officialVersion}。资产已预先下载，每次试验新启进程；不代表整个 CI 任务总耗时。",
+	"landing.perf.link": "查看完整基准测试方法与结果"
 }

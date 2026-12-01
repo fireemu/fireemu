@@ -32,6 +32,37 @@ npm install --save-dev fireemu
 ```
 
 </TabItem>
+<TabItem label="Homebrew">
+
+公式tapからmacOS・Linux向けの単体`fireemu`バイナリ（Emulator UIとFunctionsランナー同梱）をインストールできます。
+
+```sh
+brew install fireemu/tap/fireemu
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+GitHub Releasesから単体バイナリを取得し、`SHA256SUMS`を自動検証してインストールします（Node.js Functionsを使わない場合はNode.js不要です）。
+
+```sh
+# macOS / Linux
+curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+
+# バージョン固定とGitHub Build Provenance検証を有効化（gh CLIが必要）
+FIREEMU_VERSION=0.74.0 FIREEMU_VERIFY_ATTESTATION=1 \
+  sh -c "$(curl -fsSL https://fireemu.github.io/fireemu/install.sh)"
+```
+
+Windows（PowerShell）の場合:
+
+```powershell
+irm https://fireemu.github.io/fireemu/install.ps1 | iex
+```
+
+`mise`や`aqua`で宣言的にバージョン固定・検証したい場合は[`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml)を利用できます。[GitHub Releases](https://github.com/fireemu/fireemu/releases)からアーカイブと`SHA256SUMS`を直接取得することも可能です。
+
+</TabItem>
 <TabItem label="Nix (Flakes)">
 
 Nix flakesを使って単体の`fireemu` CLIバイナリ（Emulator UIとFunctionsランナー同梱）をインストールできます。
@@ -46,7 +77,7 @@ nix run github:fireemu/fireemu -- --version
 
 プロジェクトの`flake.nix`では`fireemu.url = "github:fireemu/fireemu";`を追加し、`devShell`に`inputs.fireemu.packages.${system}.default`を含めてください。
 
-> **Note:** Nixが提供するのは`fireemu` CLIバイナリです。`fireemu/testing`・`fireemu/vitest`・`fireemu/playwright`を使う場合はnpmパッケージも併用してください（`FIREEMU_BINARY_PATH=$(which fireemu)`でNixバイナリを指定できます）。
+> **Note:** Homebrew・Shell・Nixなどの単体インストールが提供するのは`fireemu` CLIバイナリです。`fireemu/testing`・`fireemu/vitest`・`fireemu/playwright`を使う場合はnpmパッケージも併用してください（`FIREEMU_BINARY_PATH=$(which fireemu)`で外部バイナリを指定できます）。
 
 </TabItem>
 </Tabs>

@@ -22,11 +22,51 @@ Cloud Functions를 실행하려면 코드베이스에 `firebase-functions` v6 �
 
 ## 설치
 
-Fireemu를 프로젝트의 개발 의존성으로 추가합니다.
+<Tabs syncKey="install-method">
+<TabItem label="npm">
+
+Fireemu를 프로젝트의 개발 의존성으로 추가합니다(CLI 및 `fireemu/testing`, `fireemu/vitest`, `fireemu/playwright`, `fireemu/control` 포함).
 
 ```sh
 npm install --save-dev fireemu
 ```
+
+</TabItem>
+<TabItem label="Homebrew">
+
+공식 tap을 통해 macOS 또는 Linux에 사전 빌드된 독립형 `fireemu` 바이너리(Emulator UI 및 Functions 러너 포함)를 설치합니다.
+
+```sh
+brew install fireemu/tap/fireemu
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+GitHub Releases에서 독립형 바이너리를 내려받고 `SHA256SUMS`를 자동 검증하여 설치합니다(Node.js Functions를 사용하지 않으면 Node.js가 필요하지 않습니다).
+
+```sh
+# macOS / Linux
+curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+```
+
+Windows(PowerShell):
+
+```powershell
+irm https://fireemu.github.io/fireemu/install.ps1 | iex
+```
+
+[`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml)을 통해 `mise` / `aqua`로 버전을 선언적으로 고정하고 검증할 수도 있습니다.
+
+</TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+nix profile install github:fireemu/fireemu
+```
+
+</TabItem>
+</Tabs>
 
 ## `fireemu.toml` 만들기
 

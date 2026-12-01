@@ -6,6 +6,7 @@ package fireemu
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -35,13 +36,19 @@ type Endpoint struct {
 
 // Options configures a fireemu Test World.
 type Options struct {
-	BinaryPath     string
-	ProjectID      string
-	Services       []string
-	StartupTimeout time.Duration
-	RequestTimeout time.Duration
-	ExtraArgs      []string
-	WorkDir        string
+	BinaryPath        string
+	ProjectID         string
+	Services          []string
+	ConfigPath        string
+	FirebaseJSON      string
+	NoConfigDiscovery bool
+	ImportDir         string
+	ClockStart        string
+	UI                bool
+	StartupTimeout    time.Duration
+	RequestTimeout    time.Duration
+	ExtraArgs         []string
+	WorkDir           string
 }
 
 type readyDescriptor struct {
@@ -50,6 +57,7 @@ type readyDescriptor struct {
 	ProjectID     string            `json:"projectId"`
 	ControlURL    string            `json:"controlUrl"`
 	ControlToken  string            `json:"controlToken"`
+	UIURL         string            `json:"uiUrl"`
 	HostingURL    string            `json:"hostingUrl"`
 	Environment   map[string]string `json:"environment"`
 }
@@ -59,6 +67,8 @@ type World struct {
 	ProjectID   string
 	Endpoints   map[string]Endpoint
 	Environment map[string]string
+	UIURL       string
+	HostingURL  string
 
 	controlURL    string
 	controlToken  string
@@ -67,6 +77,7 @@ type World struct {
 	stdin         io.WriteCloser
 	exited        chan error
 	dir           string
+	workDir       string
 	hasBaseline   bool
 	baselineError error
 
@@ -106,11 +117,15 @@ func Start(tb testing.TB, opts Options) *World {
 func New(opts Options) (*World, error) {
 	bin := opts.BinaryPath
 	if bin == "" {
-		found, err := exec.LookPath("fireemu")
-		if err != nil {
-			return nil, fmt.Errorf("fireemu binary not found on PATH: %w", err)
+		if envBin := os.Getenv("FIREEMU_BINARY_PATH"); envBin != "" {
+			bin = envBin
+		} else {
+			found, err := exec.LookPath("fireemu")
+			if err != nil {
+				return nil, fmt.Errorf("fireemu binary not found on PATH or FIREEMU_BINARY_PATH: %w", err)
+			}
+			bin = found
 		}
-		bin = found
 	}
 	projectID := opts.ProjectID
 	if projectID == "" {
@@ -134,6 +149,10 @@ func New(opts Options) (*World, error) {
 		return nil, err
 	}
 	readyFile := filepath.Join(dir, "ready.json")
+	uiPort := "0"
+	if opts.UI {
+		uiPort = "auto"
+	}
 	args := []string{
 		"up",
 		"--project", projectID,
@@ -151,7 +170,19 @@ func New(opts Options) (*World, error) {
 		"--database-port", "0",
 		"--logging-port", "0",
 		"--hub-port", "0",
-		"--ui-port", "0",
+		"--ui-port", uiPort,
+	}
+	if opts.ConfigPath != "" {
+		args = append(args, "--config", opts.ConfigPath)
+	}
+	if opts.FirebaseJSON != "" {
+		args = append(args, "--firebase-json", opts.FirebaseJSON)
+	}
+	if opts.NoConfigDiscovery {
+		args = append(args, "--no-config-discovery")
+	}
+	if opts.ImportDir != "" {
+		args = append(args, "--import", opts.ImportDir)
 	}
 	for _, s := range services {
 		if s == "hosting" {
@@ -185,10 +216,11 @@ func New(opts Options) (*World, error) {
 				return errors.New("redirects are refused for control requests")
 			},
 		},
-		cmd:    cmd,
-		stdin:  stdin,
-		exited: exited,
-		dir:    dir,
+		cmd:     cmd,
+		stdin:   stdin,
+		exited:  exited,
+		dir:     dir,
+		workDir: opts.WorkDir,
 	}
 
 	go func() { exited <- cmd.Wait() }()
@@ -208,10 +240,22 @@ func New(opts Options) (*World, error) {
 				w.controlURL = strings.TrimRight(desc.ControlURL, "/")
 				w.controlToken = desc.ControlToken
 				w.Environment = desc.Environment
+				w.UIURL = desc.UIURL
+				w.HostingURL = desc.HostingURL
 				w.Endpoints = decodeEndpoints(&desc)
 				if _, err := w.Control("GET", "/health/ready", nil); err != nil {
 					_ = w.Close()
 					return nil, err
+				}
+				if opts.ClockStart != "" {
+					if _, err := w.ClockFreeze(); err != nil {
+						_ = w.Close()
+						return nil, err
+					}
+					if _, err := w.ClockSet(opts.ClockStart, true); err != nil {
+						_ = w.Close()
+						return nil, err
+					}
 				}
 				if _, err := w.Control("POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err == nil {
 					w.hasBaseline = true
@@ -313,6 +357,49 @@ func (w *World) Control(method, path string, body any) (map[string]any, error) {
 	return out, nil
 }
 
+// SetEnv applies this world's emulator environment variables to tb using tb.Setenv.
+func (w *World) SetEnv(tb testing.TB) {
+	tb.Helper()
+	for k, v := range w.Environment {
+		tb.Setenv(k, v)
+	}
+}
+
+// Run executes a subprocess with this world's emulator environment variables injected.
+func (w *World) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	if closed {
+		return nil, errors.New("fireemu world is closed")
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = w.workDir
+	env := os.Environ()
+	for k, v := range w.Environment {
+		env = append(env, k+"="+v)
+	}
+	cmd.Env = env
+	return cmd.CombinedOutput()
+}
+
+// AwaitIdle waits until scheduled/background Functions work settles.
+func (w *World) AwaitIdle(scope string, timeoutSeconds int) (map[string]any, error) {
+	if scope == "" {
+		scope = "runnable"
+	}
+	if scope != "runnable" && scope != "all" {
+		return nil, fmt.Errorf("scope must be 'runnable' or 'all', got %q", scope)
+	}
+	if timeoutSeconds < 0 || timeoutSeconds > 600 {
+		return nil, fmt.Errorf("timeoutSeconds must be between 0 and 600, got %d", timeoutSeconds)
+	}
+	return w.Control("POST", "/v1/sessions/default/functions:awaitIdle", map[string]any{
+		"scope":          scope,
+		"timeoutSeconds": timeoutSeconds,
+	})
+}
+
 // ResetState rewinds in-memory emulator state and virtual clock to the startup baseline.
 func (w *World) ResetState() error {
 	if !w.hasBaseline {
@@ -323,6 +410,16 @@ func (w *World) ResetState() error {
 	}
 	_, err := w.Control("POST", "/v1/sessions/default/snapshots/"+url.PathEscape(baselineSnapshot)+":restore", map[string]any{"waitForFunctions": true})
 	return err
+}
+
+// Rebaseline atomically recaptures the startup baseline snapshot after suite-level setup.
+func (w *World) Rebaseline() error {
+	if _, err := w.Control("POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err != nil {
+		return err
+	}
+	w.hasBaseline = true
+	w.baselineError = nil
+	return nil
 }
 
 // Checkpoint captures a named in-memory snapshot (auto-named when empty) and returns its name.
@@ -367,9 +464,40 @@ func (w *World) ClockGet() (map[string]any, error) {
 	return w.Control("GET", "/v1/sessions/default", nil)
 }
 
+// ClockFreeze freezes the virtual clock.
+func (w *World) ClockFreeze() (map[string]any, error) {
+	return w.Control("POST", "/v1/sessions/default/clock:freeze", map[string]any{})
+}
+
+// ClockResume resumes the virtual clock.
+func (w *World) ClockResume() (map[string]any, error) {
+	return w.Control("POST", "/v1/sessions/default/clock:resume", map[string]any{})
+}
+
+// ClockSet sets the virtual clock to an RFC3339 instant.
+func (w *World) ClockSet(instant string, allowBackwards bool) (map[string]any, error) {
+	return w.Control("POST", "/v1/sessions/default/clock:set", map[string]any{
+		"instant":        instant,
+		"allowBackwards": allowBackwards,
+	})
+}
+
 // ClockAdvance advances the virtual clock by d.
 func (w *World) ClockAdvance(d time.Duration) (map[string]any, error) {
 	return w.Control("POST", "/v1/sessions/default/clock:advance", map[string]any{"millis": d.Milliseconds()})
+}
+
+// ClockAdvanceTo advances the virtual clock forward to an RFC3339 instant.
+func (w *World) ClockAdvanceTo(instant string) (map[string]any, error) {
+	return w.Control("POST", "/v1/sessions/default/clock:advanceTo", map[string]any{"instant": instant})
+}
+
+// ClockRunDue runs up to budget due virtual timers in the Functions runner (1..10000).
+func (w *World) ClockRunDue(budget int) (map[string]any, error) {
+	if budget < 1 || budget > 10000 {
+		return nil, fmt.Errorf("budget must be between 1 and 10000, got %d", budget)
+	}
+	return w.Control("POST", "/v1/sessions/default/clock:runDue", map[string]any{"budget": budget})
 }
 
 // Close shuts down the fireemu daemon and deletes its temporary directory.

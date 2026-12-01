@@ -22,11 +22,51 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## 安装
 
-将 Fireemu 添加为项目的开发依赖。
+<Tabs syncKey="install-method">
+<TabItem label="npm">
+
+将 Fireemu 添加为项目的开发依赖（包含 CLI 以及 `fireemu/testing`、`fireemu/vitest`、`fireemu/playwright` 和 `fireemu/control`）。
 
 ```sh
 npm install --save-dev fireemu
 ```
+
+</TabItem>
+<TabItem label="Homebrew">
+
+通过官方 tap 在 macOS 或 Linux 上安装预构建的独立 `fireemu` 二进制文件（内含 Emulator UI 与 Functions 运行器）：
+
+```sh
+brew install fireemu/tap/fireemu
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+直接从 GitHub Releases 下载独立二进制文件，并自动校验 `SHA256SUMS`（如果不运行 Node.js Functions 则无需安装 Node.js）：
+
+```sh
+# macOS / Linux
+curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+```
+
+Windows（PowerShell）：
+
+```powershell
+irm https://fireemu.github.io/fireemu/install.ps1 | iex
+```
+
+也可以使用 [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml) 配合 `mise` / `aqua` 声明式固定版本并校验来源。
+
+</TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+nix profile install github:fireemu/fireemu
+```
+
+</TabItem>
+</Tabs>
 
 ## 创建 `fireemu.toml`
 

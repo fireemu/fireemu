@@ -20,7 +20,7 @@ What you get out of the box:
 
 ## Quick start
 
-Install Fireemu via npm or Nix, generate a config file, and start the emulators:
+Install Fireemu via npm, Homebrew, the verified shell installer, or Nix, generate a config file, and start the emulators:
 
 ```sh
 # npm (includes CLI + fireemu/testing, fireemu/vitest, fireemu/playwright)
@@ -31,18 +31,23 @@ npx fireemu init
 npx fireemu up
 ```
 
-Or with Nix flakes (installs the standalone `fireemu` CLI binary with bundled Emulator UI and Functions runners; no Java or global npm install required):
+Or install the standalone `fireemu` binary (bundled with the Emulator UI and Functions runners; no Java or npm required):
 
 ```sh
-# Run directly
-nix run github:fireemu/fireemu -- init
-nix run github:fireemu/fireemu -- up
+# Homebrew (macOS / Linux)
+brew install fireemu/tap/fireemu
 
-# Or install into your profile
+# Verified shell installer (macOS / Linux; verifies SHA256SUMS)
+curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+
+# Windows (PowerShell)
+irm https://fireemu.github.io/fireemu/install.ps1 | iex
+
+# Nix flakes
 nix profile install github:fireemu/fireemu
 ```
 
-If you use `fireemu/testing`, `fireemu/vitest`, or `fireemu/playwright`, install the `fireemu` npm package as well (you can point it at a Nix-built binary with `FIREEMU_BINARY_PATH=$(which fireemu)`).
+If you use `fireemu/testing`, `fireemu/vitest`, or `fireemu/playwright`, install the `fireemu` npm package as well (you can point it at a standalone binary with `FIREEMU_BINARY_PATH=$(which fireemu)`).
 
 Press `Ctrl+C` to stop. For test runs and CI, use `exec` to start Fireemu, inject the Firebase emulator environment variables, run your command, and shut down with its exit code:
 

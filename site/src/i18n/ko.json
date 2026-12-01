@@ -153,5 +153,16 @@
 	"landing.resource.rules": "Security Rules",
 	"landing.resource.ui": "Emulator UI",
 	"landing.resource.data": "내보내기 및 가져오기",
-	"landing.resource.troubleshooting": "문제 해결"
+	"landing.resource.troubleshooting": "문제 해결",
+	"landing.perfHeading": "빠른 시작과 낮은 메모리 사용량",
+	"landing.perf.intro": "Java 런타임이 필요 없는 단일 네이티브 바이너리입니다. 동일한 GitHub Actions Linux 러너에서 공식 Firestore 에뮬레이터와 교차 측정한 결과입니다.",
+	"landing.perf.startup.label": "Firestore SDK 준비까지 시작 시간",
+	"landing.perf.idleMemory.label": "빈 DB 대기 메모리(PSS)",
+	"landing.perf.peakMemory.label": "1만 문서 부하 최대 메모리(cgroup)",
+	"landing.perf.fireemu": "Fireemu",
+	"landing.perf.official": "공식 에뮬레이터",
+	"landing.perf.faster": "{ratio} 빠름",
+	"landing.perf.lessMemory": "메모리 {ratio}",
+	"landing.perf.caption": "{runner}에서 측정({runners}대 러너 × {pairs}쌍 시행, <code>emulator</code> 프로필 측정·제품 기본값은 <code>strict</code>), 비교 대상 <code>firebase-tools</code> {officialVersion}. 사전 다운로드 자산 및 매 시행 새 프로세스 기준이며 전체 CI 작업 시간 단축과는 별개입니다.",
+	"landing.perf.link": "전체 벤치마크 방법과 결과 보기"
 }

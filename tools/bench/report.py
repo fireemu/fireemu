@@ -407,9 +407,21 @@ def render(root: Path) -> bool:
     def digest(trial):
         return next((p["data"].get("dataset_sha256") for p in trial.get("phases", [])
                      if p["name"] == "seed-and-verify"), None)
+    has_seed_phase = any(
+        p.get("name") == "seed-and-verify"
+        for t, _ in trials
+        for p in t.get("phases", [])
+    )
+    require_dataset_digest = meta.get("startup_only") is not True and has_seed_phase
     for index, block in blocks.items():
         if set(block) != {"official", "fireemu"}: continue
-        if digest(block["official"][0]) != digest(block["fireemu"][0]): dataset_mismatch.append(index)
+        d_off = digest(block["official"][0])
+        d_fe = digest(block["fireemu"][0])
+        if require_dataset_digest:
+            if not (isinstance(d_off, str) and d_off and isinstance(d_fe, str) and d_fe and d_off == d_fe):
+                dataset_mismatch.append(index)
+        elif d_off != d_fe:
+            dataset_mismatch.append(index)
     if dataset_mismatch: reasons.append("Dataset mismatch in blocks: " + ", ".join(map(str, dataset_mismatch)))
     eligible = not reasons
     names = sorted(set().union(*(m.keys() for _, m in used))) if used else []

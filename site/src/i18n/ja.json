@@ -153,5 +153,16 @@
 	"landing.resource.rules": "Security Rules",
 	"landing.resource.ui": "Emulator UI",
 	"landing.resource.data": "エクスポートとインポート",
-	"landing.resource.troubleshooting": "トラブルシューティング"
+	"landing.resource.troubleshooting": "トラブルシューティング",
+	"landing.perfHeading": "高速な起動と省メモリ",
+	"landing.perf.intro": "Javaランタイム不要の単一ネイティブバイナリ。同じGitHub Actions Linuxランナー上で公式Firestoreエミュレータと交互計測した結果です。",
+	"landing.perf.startup.label": "FirestoreがSDKから使えるまで",
+	"landing.perf.idleMemory.label": "空DBでの待機メモリ（PSS）",
+	"landing.perf.peakMemory.label": "1万件負荷中のピークメモリ（cgroup）",
+	"landing.perf.fireemu": "Fireemu",
+	"landing.perf.official": "公式エミュレータ",
+	"landing.perf.faster": "{ratio}高速",
+	"landing.perf.lessMemory": "メモリ{ratio}",
+	"landing.perf.caption": "{runner}上で計測（{runners}台×{pairs}ペア試行、<code>emulator</code>プロファイルで測定・製品既定は<code>strict</code>、比較対象: <code>firebase-tools</code> {officialVersion}）。資材取得済み・毎試行新規プロセス起動。CIジョブ全体の短縮は別途計測が必要です。",
+	"landing.perf.link": "計測方法と全ワークロード結果を見る"
 }

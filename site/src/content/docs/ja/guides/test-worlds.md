@@ -255,9 +255,17 @@ export const test = base.extend<{ db: Firestore }, { world: TestWorld }>({
 
 Admin Authのように、エミュレーターのホストを環境から読み取るクライアントは、名前付きアプリ経由ではワールドに向けられません。そのコードは`world.run()`で実行してください。`world.run()`は`world.environment`を子プロセスに渡します。
 
-## Python / Go
+## 他言語SDK（Python・Go・JVM・Swift・Dart）
 
-参照 [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+JavaScript / TypeScript向けの`fireemu/testing`に加え、インストール済みの`fireemu`バイナリ（`FIREEMU_BINARY_PATH`または`PATH`から解決）を起動して`resetState`・`rebaseline`・チェックポイント・仮想時計・`awaitIdle`を扱える軽量・ゼロ依存のTest Worldラッパーを提供しています。
+
+| 言語 | パッケージ / ディレクトリ | 導入方法 |
+|---|---|---|
+| **Python** | [`sdks/python/fireemu_testing`](https://github.com/fireemu/fireemu/tree/main/sdks/python/fireemu_testing) | `pip install fireemu-testing`（`[pytest]` extra対応） |
+| **Go** | [`sdks/go/fireemu`](https://github.com/fireemu/fireemu/tree/main/sdks/go/fireemu) | `go get github.com/fireemu/fireemu/sdks/go/fireemu` |
+| **JVM（Java / Kotlin）** | [`sdks/jvm`](https://github.com/fireemu/fireemu/tree/main/sdks/jvm) | Gradle / Maven（`io.fireemu:fireemu-testing`、JUnit 5 `FireemuExtension`同梱） |
+| **Swift** | [`sdks/swift`](https://github.com/fireemu/fireemu/tree/main/sdks/swift) | Swift Package Manager（`FireemuTesting`、`Foundation`のみ） |
+| **Dart / Flutter** | [`sdks/dart`](https://github.com/fireemu/fireemu/tree/main/sdks/dart) | `fireemu_testing`（`dart:io`のみ） |
 
 ## TypeScript
 
