@@ -8,6 +8,24 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.74.0] - 2026-12-01
+
+### Added
+
+- Side-effect-free Firestore document `get` Security Rules replay (`POST /v1/sessions/default/rules/replay`) with Bearer control-token enforcement, shared session barrier admission, and an Emulator UI comparison panel on recorded Firestore `get` traces to compare decisions and evaluated rule lines across Auth identities.
+- Shareable Storage object inspector URLs (`?bucket=...&object=...`) in the Emulator UI that restore the inspected object on reload or shared navigation and reset on session/project switches.
+- Running-services sidebar status indicators (`Off` badges for inactive services, including Firestore, Auth, Storage, and Alerts) and a `Running only` filter toggle in the Emulator UI.
+
+### Changed
+
+- `fireemu up --plan` and `fireemu exec --plan` (text and `--json`) emit per-variable resolved endpoints under `environment.set[].variables` (preserving `names` and bare `address`), separating bare `FIREBASE_STORAGE_EMULATOR_HOST` from scheme-bearing `STORAGE_EMULATOR_HOST` / `CLOUD_EVENTARC_EMULATOR_HOST` and marking dynamic/unassigned App Check JWKS ports and capability-bearing Storage endpoints as runtime-determined.
+- `fireemu init --firebase-json <path>` against an existing `fireemu.toml` guides setting top-level `firebaseJson` before any `[table]` header (or replacing an existing entry) and verifying with `fireemu up --plan` instead of only reporting `already exists`.
+- Emulator UI Auth lookup clarifies exact-match lookup (`Look up exact email, phone or UID`), distinguishes an empty lookup from an empty project with a `Clear lookup` action, and shows a clear-filters notice when an active status/local filter hides loaded matches.
+
+### Fixed
+
+- Emulator UI Firestore `ValueTree` rows, long field names, and field action toolbars wrap cleanly on narrow viewports without causing horizontal overflow.
+
 ## [0.73.0] - 2026-11-30
 
 ### Changed
@@ -1724,7 +1742,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.73.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.74.0...HEAD
+[0.74.0]: https://github.com/fireemu/fireemu/compare/v0.73.0...v0.74.0
 [0.73.0]: https://github.com/fireemu/fireemu/compare/v0.72.0...v0.73.0
 [0.72.0]: https://github.com/fireemu/fireemu/compare/v0.71.2...v0.72.0
 [0.71.2]: https://github.com/fireemu/fireemu/compare/v0.71.1...v0.71.2

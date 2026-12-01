@@ -146,7 +146,7 @@
     },
     "crates/fireemu-core-rules/src/coverage.rs": {
       "kind": "sha256",
-      "value": "14f84327f792c9749f75cd239dc7718a911aa62fe88aef4f2f9ad830211069d6"
+      "value": "0c10514e76e6808f1e4784dec69b9c9a66d8a1c6b8693d170b55bcd6be00ee24"
     },
     "crates/fireemu-core-rules/src/denial.rs": {
       "kind": "sha256",
