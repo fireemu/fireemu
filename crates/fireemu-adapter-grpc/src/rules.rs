@@ -1618,6 +1618,97 @@ fn decide(
     }
 }
 
+/// Result of a side-effect-free Firestore document `get` Security Rules replay.
+pub struct ReplayDocumentGetOutcome {
+    /// Whether the ruleset allowed the read.
+    pub allowed: bool,
+    /// Empty when allowed, otherwise the denial reason text.
+    pub reason: String,
+    /// Source line of the evaluated rule condition, if any.
+    pub evaluated_line: Option<u32>,
+    /// Evaluated expressions in the same shape as request traces.
+    pub expressions: Vec<fireemu_core_rules::coverage::CoverageTraceEntry>,
+}
+
+/// Evaluates Firestore Security Rules for a single document `get` without recording diagnostics,
+/// coverage, or mutations, using a single consistent read snapshot of the target database.
+#[must_use]
+pub fn replay_document_get(
+    ruleset: &Ruleset,
+    backend: &Arc<crate::local::LocalBackend>,
+    parent: &Parent,
+    path: &DocumentPath,
+    auth: Option<&AuthContext>,
+    now: LogicalInstant,
+) -> ReplayDocumentGetOutcome {
+    struct EmptyDatabaseReader<'a> {
+        parent: &'a Parent,
+    }
+    impl DocumentAccess for EmptyDatabaseReader<'_> {
+        fn get(&self, _segments: &[String]) -> Option<RulesValue> {
+            None
+        }
+        fn is_document_path(&self, segments: &[String]) -> bool {
+            document_segments(self.parent, segments).is_some()
+        }
+    }
+
+    let dependencies = ruleset.value_dependencies();
+    let eval_with = |resource: Option<RulesValue>, reader: &dyn DocumentAccess| {
+        let ctx = RequestContext {
+            service: RulesService::Firestore,
+            method: Method::Get,
+            path: rules_path(path),
+            auth: auth.cloned(),
+            resource,
+            request_resource: None,
+            time_unix_nanos: now.as_nanos(),
+            abstract_path: false,
+            request_query: None,
+        };
+        let (report, coverage) = evaluate_request_traced_owned(ruleset, ctx, Some(reader));
+        let expressions = coverage.trace_entries();
+        let decided =
+            fireemu_core_rules::coverage::decided_conditions_with_causes(ruleset, &coverage);
+        let evaluated_line = decided
+            .first()
+            .map(|d| d.entry.span.line)
+            .or_else(|| expressions.first().map(|e| e.span.line));
+        let (allowed, reason) = match &report.decision {
+            Decision::Allow => (true, String::new()),
+            Decision::Deny(reason) => (
+                false,
+                format!(
+                    "get on {} denied by Security Rules: {}",
+                    path.relative(),
+                    deny_text(reason)
+                ),
+            ),
+        };
+        ReplayDocumentGetOutcome {
+            allowed,
+            reason,
+            evaluated_line,
+            expressions,
+        }
+    };
+
+    backend
+        .read_unadmitted(parent, |db| {
+            let resource = dependencies
+                .existing_resource()
+                .then(|| db.get(path).map(resource_value))
+                .flatten();
+            let reader = StateReader {
+                db,
+                parent,
+                version: None,
+            };
+            eval_with(resource, &reader)
+        })
+        .unwrap_or_else(|| eval_with(None, &EmptyDatabaseReader { parent }))
+}
+
 /// Where one ruleset snapshot's decisions go: its diagnostics (coverage and request traces),
 /// and the enforcer's denial log with the source the conditions are quoted from.
 struct DecisionSink<'a> {

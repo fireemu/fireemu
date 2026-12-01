@@ -38,6 +38,7 @@ fn state(counter: Arc<AtomicUsize>) -> ControlState {
         app_check: None,
         firestore_listen_expiry: None,
         firestore_missing_indexes: None,
+        rules_replay: None,
         require_control_token: false,
         remote_config: fireemu_adapter_http::remote_config::RemoteConfigSettings::default(),
         calendar_zones: None,

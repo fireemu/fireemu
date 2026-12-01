@@ -282,6 +282,192 @@ impl fireemu_adapter_http::control::MissingIndexHook for MissingIndexReports {
     }
 }
 
+/// Side-effect-free Firestore document `get` Security Rules replay for the control API.
+pub struct RulesReplay {
+    /// Local Firestore backend storing the current documents.
+    pub backend: std::sync::Arc<fireemu_adapter_grpc::local::LocalBackend>,
+    /// Auth registry for building `request.auth` from an existing UID.
+    pub registry: std::sync::Arc<fireemu_core_auth::store::AuthRegistry>,
+    /// Shared virtual clock for `request.time` and ID token timestamps.
+    pub clock: std::sync::Arc<std::sync::Mutex<fireemu_core_session::clock::VirtualClock>>,
+    /// Default database Firestore Security Rules slot.
+    pub rules: std::sync::Arc<fireemu_core_rules::runtime::RulesetSlot>,
+    /// Statically configured named database Firestore Security Rules slots.
+    pub database_rules: std::collections::BTreeMap<
+        String,
+        std::sync::Arc<fireemu_core_rules::runtime::RulesetSlot>,
+    >,
+    /// Runtime-registered named database Firestore Security Rules slots.
+    pub runtime_database_rules: std::sync::Arc<
+        std::sync::RwLock<
+            std::collections::BTreeMap<
+                String,
+                std::sync::Arc<fireemu_core_rules::runtime::RulesetSlot>,
+            >,
+        >,
+    >,
+}
+
+impl RulesReplay {
+    fn rules_slot(
+        &self,
+        database: &str,
+    ) -> Option<std::sync::Arc<fireemu_core_rules::runtime::RulesetSlot>> {
+        if database == fireemu_core_types::ids::DatabaseId::DEFAULT {
+            return Some(self.rules.clone());
+        }
+        if let Some(slot) = self.database_rules.get(database) {
+            return Some(slot.clone());
+        }
+        self.runtime_database_rules
+            .read()
+            .ok()
+            .and_then(|map| map.get(database).cloned())
+    }
+}
+
+fn normalize_replay_document_path<'a>(
+    raw: &'a str,
+    expected_project: &str,
+    expected_database: &str,
+) -> Result<&'a str, String> {
+    let stripped = raw.strip_prefix('/').unwrap_or(raw);
+    if let Some(after_projects) = stripped.strip_prefix("projects/") {
+        let Some((project, rest)) = after_projects.split_once("/databases/") else {
+            return Err(format!("invalid resource path {raw:?}"));
+        };
+        if project != expected_project {
+            return Err(format!(
+                "path project {project:?} does not match session project {expected_project:?}"
+            ));
+        }
+        let Some((database, rel)) = rest.split_once("/documents/") else {
+            return Err(format!("invalid resource path {raw:?}"));
+        };
+        if database != expected_database {
+            return Err(format!(
+                "path database {database:?} does not match target database {expected_database:?}"
+            ));
+        }
+        return Ok(rel);
+    }
+    if let Some(after_databases) = stripped.strip_prefix("databases/") {
+        let Some((database, rel)) = after_databases.split_once("/documents/") else {
+            return Err(format!("invalid database document path {raw:?}"));
+        };
+        if database != expected_database {
+            return Err(format!(
+                "path database {database:?} does not match target database {expected_database:?}"
+            ));
+        }
+        return Ok(rel);
+    }
+    Ok(stripped)
+}
+
+impl fireemu_adapter_http::control::RulesReplayHook for RulesReplay {
+    fn replay_document_get(
+        &self,
+        request: &fireemu_adapter_http::control::RulesReplayRequest,
+    ) -> Result<
+        fireemu_adapter_http::control::RulesReplayOutcome,
+        fireemu_adapter_http::control::RulesReplayError,
+    > {
+        use fireemu_adapter_http::control::{RulesReplayError, RulesReplayOutcome};
+        use fireemu_core_firestore::path::DocumentPath;
+        use fireemu_core_types::determinism::Clock;
+        use fireemu_core_types::ids::{DatabaseId, ProjectId};
+
+        let project_id = ProjectId::try_new(request.project.clone())
+            .map_err(|e| RulesReplayError::InvalidArgument(format!("invalid project id: {e}")))?;
+        let database_id = DatabaseId::try_new(request.database.clone())
+            .map_err(|e| RulesReplayError::InvalidArgument(format!("invalid database id: {e}")))?;
+        let relative =
+            normalize_replay_document_path(&request.path, &request.project, &request.database)
+                .map_err(RulesReplayError::InvalidArgument)?;
+        let doc_path = DocumentPath::parse(&project_id, &database_id, relative).map_err(|e| {
+            RulesReplayError::InvalidArgument(format!("invalid document path {relative:?}: {e}"))
+        })?;
+
+        let slot = self.rules_slot(&request.database).ok_or_else(|| {
+            RulesReplayError::RulesNotLoaded(format!(
+                "no Firestore ruleset is loaded for database {}",
+                request.database
+            ))
+        })?;
+        let snapshot = slot
+            .snapshot()
+            .map_err(|_| RulesReplayError::Internal("rules lock poisoned".to_owned()))?;
+        let ruleset = snapshot.ruleset.as_ref().ok_or_else(|| {
+            RulesReplayError::RulesNotLoaded(format!(
+                "no Firestore ruleset is loaded for database {}",
+                request.database
+            ))
+        })?;
+
+        let now = self
+            .clock
+            .lock()
+            .map_err(|_| RulesReplayError::Internal("clock lock poisoned".to_owned()))?
+            .now();
+
+        let (auth, email) = match request.uid.as_deref() {
+            None => (None, None),
+            Some(uid) => {
+                let store = self.registry.store_for(&request.project).ok_or_else(|| {
+                    RulesReplayError::UserNotFound(format!("user {uid:?} not found"))
+                })?;
+                let guard = store.lock().map_err(|_| {
+                    RulesReplayError::Internal("auth store lock poisoned".to_owned())
+                })?;
+                let local_id = guard
+                    .user_by_id(uid)
+                    .ok_or_else(|| {
+                        RulesReplayError::UserNotFound(format!("user {uid:?} not found"))
+                    })?
+                    .local_id
+                    .clone();
+                let claims = guard.id_token_claims(&local_id, None, now).map_err(|_| {
+                    RulesReplayError::UserNotFound(format!("user {uid:?} not found"))
+                })?;
+                let email = claims.email.clone();
+                let payload = claims.canonical_json();
+                let ctx = fireemu_core_rules::value::AuthContext::from_id_token_json(&payload)
+                    .map_err(|e| {
+                        RulesReplayError::Internal(format!("could not build auth context: {e}"))
+                    })?;
+                (Some(ctx), email)
+            }
+        };
+
+        let parent = fireemu_adapter_grpc::decode::Parent {
+            project: project_id,
+            database: database_id,
+            document: None,
+        };
+        let outcome = fireemu_adapter_grpc::rules::replay_document_get(
+            ruleset,
+            &self.backend,
+            &parent,
+            &doc_path,
+            auth.as_ref(),
+            now,
+        );
+        Ok(RulesReplayOutcome {
+            database: request.database.clone(),
+            path: doc_path.relative(),
+            uid: request.uid.clone(),
+            email,
+            allowed: outcome.allowed,
+            reason: outcome.reason,
+            evaluated_line: outcome.evaluated_line,
+            generation: snapshot.generation().to_string(),
+            source: snapshot.source.clone(),
+            expressions: outcome.expressions,
+        })
+    }
+}
+
 /// Which refusals of `firebase deploy` an index file is checked against when it loads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexFileChecks {
@@ -2293,5 +2479,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn rules_replay_evaluates_document_get_across_identities_without_recording_diagnostics() {
+        use fireemu_adapter_grpc::gateway::Gateway;
+        use fireemu_adapter_http::control::{
+            RulesReplayError, RulesReplayHook, RulesReplayRequest,
+        };
+        use fireemu_core_auth::{
+            mfa::TotpPolicy,
+            store::{AuthRegistry, AuthStore, NewUser},
+        };
+        use fireemu_core_firestore::index::{IndexSet, IndexValidationPolicy, PlanningContext};
+        use fireemu_core_rules::runtime::{LoadedRules, RulesetSlot};
+        use fireemu_core_session::clock::VirtualClock;
+        use fireemu_core_types::{
+            determinism::{Clock, SplitMix64},
+            edition::{FirestoreApiMode, FirestoreEdition},
+        };
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex, RwLock};
+
+        let project = "demo-replay";
+        let clock = Arc::new(Mutex::new(VirtualClock::new(
+            fireemu_core_types::time::LogicalInstant::from_nanos(1_700_000_000_000_000_000),
+        )));
+        let now = clock.lock().unwrap().now();
+        let gateway = Gateway {
+            enforce_limits: true,
+            ctx: PlanningContext {
+                edition: FirestoreEdition::Standard,
+                api_mode: FirestoreApiMode::Native,
+                policy: IndexValidationPolicy::Production,
+            },
+            indexes: IndexSet::default(),
+        };
+        let backend = Arc::new(fireemu_adapter_grpc::local::LocalBackend::new(
+            gateway,
+            clock.clone(),
+            7,
+        ));
+
+        let auth_store = Arc::new(Mutex::new(AuthStore::new(
+            project,
+            SplitMix64::new(3),
+            TotpPolicy::default(),
+        )));
+        let birder_uid = {
+            let mut store = auth_store.lock().unwrap();
+            let local_id = store
+                .create_user(NewUser::email("birder@example.test"), now)
+                .unwrap();
+            local_id.as_str().to_owned()
+        };
+        let registry = Arc::new(AuthRegistry::new(project, auth_store));
+
+        let rules_source = r"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /sightings/{id} {
+      allow get: if request.auth != null && request.auth.token.email == 'birder@example.test';
+    }
+  }
+}";
+        let rules = Arc::new(RulesetSlot::new(
+            LoadedRules::from_source(rules_source).unwrap(),
+        ));
+        {
+            let snap = rules.snapshot().unwrap();
+            snap.diagnostics.lock().unwrap().enable_request_traces();
+        }
+
+        let replay = RulesReplay {
+            backend,
+            registry,
+            clock,
+            rules: rules.clone(),
+            database_rules: BTreeMap::new(),
+            runtime_database_rules: Arc::new(RwLock::new(BTreeMap::new())),
+        };
+
+        let req = |path: &str, uid: Option<String>| RulesReplayRequest {
+            project: project.to_owned(),
+            database: "(default)".to_owned(),
+            path: path.to_owned(),
+            uid,
+        };
+        // Anonymous replay is denied on line 5.
+        let anon = replay
+            .replay_document_get(&req("sightings/estuary", None))
+            .unwrap();
+        assert!(!anon.allowed);
+        assert_eq!(anon.evaluated_line, Some(5));
+        assert_eq!(anon.uid, None);
+
+        // Authenticated user replay is allowed on line 5 with the user's email claim.
+        let authed = replay
+            .replay_document_get(&req(
+                "/databases/(default)/documents/sightings/estuary",
+                Some(birder_uid.clone()),
+            ))
+            .unwrap();
+        assert!(authed.allowed);
+        assert_eq!(authed.evaluated_line, Some(5));
+        assert_eq!(authed.uid.as_deref(), Some(birder_uid.as_str()));
+        assert_eq!(authed.email.as_deref(), Some("birder@example.test"));
+        assert_eq!(authed.path, "sightings/estuary");
+
+        // Unknown UID returns UserNotFound.
+        let missing = replay.replay_document_get(&req(
+            "sightings/estuary",
+            Some("uid-does-not-exist".to_owned()),
+        ));
+        assert!(matches!(missing, Err(RulesReplayError::UserNotFound(_))));
+
+        // Replays never record traces or mutate coverage diagnostics.
+        let snap = rules.snapshot().unwrap();
+        let diagnostics = snap.diagnostics.lock().unwrap();
+        assert!(diagnostics.requests_with_meta().is_empty());
     }
 }

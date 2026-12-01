@@ -452,6 +452,66 @@ pub trait MissingIndexHook: Send + Sync {
     fn clear(&self, project: Option<&str>) -> usize;
 }
 
+/// Request parameters for a side-effect-free Security Rules replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulesReplayRequest {
+    /// Target project ID (from the routed session).
+    pub project: String,
+    /// Firestore database ID (defaults to `"(default)"`).
+    pub database: String,
+    /// Relative document path (for example `"sightings/estuary"`).
+    pub path: String,
+    /// Optional Auth UID to replay as (`None` replays as unauthenticated).
+    pub uid: Option<String>,
+}
+
+/// Result of a side-effect-free Firestore document `get` Security Rules replay.
+#[derive(Debug, Clone)]
+pub struct RulesReplayOutcome {
+    /// Target database ID.
+    pub database: String,
+    /// Canonical relative document path.
+    pub path: String,
+    /// UID replayed as (`None` when unauthenticated).
+    pub uid: Option<String>,
+    /// Email of the Auth user when present.
+    pub email: Option<String>,
+    /// Whether the ruleset allowed the read.
+    pub allowed: bool,
+    /// Empty when allowed, otherwise the denial reason text.
+    pub reason: String,
+    /// Source line of the evaluated rule condition, if any.
+    pub evaluated_line: Option<u32>,
+    /// Ruleset generation that evaluated this replay.
+    pub generation: String,
+    /// Ruleset source that evaluated this replay, if available.
+    pub source: Option<String>,
+    /// Evaluated expressions in the same shape as request traces.
+    pub expressions: Vec<fireemu_core_rules::coverage::CoverageTraceEntry>,
+}
+
+/// Refusals returned by [`RulesReplayHook::replay_document_get`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesReplayError {
+    /// Malformed request parameters (HTTP 400).
+    InvalidArgument(String),
+    /// Requested Auth UID does not exist in the project (HTTP 404).
+    UserNotFound(String),
+    /// No Firestore ruleset is loaded for the target database (HTTP 409).
+    RulesNotLoaded(String),
+    /// Internal evaluation failure (HTTP 500).
+    Internal(String),
+}
+
+/// Evaluates Firestore document `get` Security Rules without recording diagnostics or mutating state.
+pub trait RulesReplayHook: Send + Sync {
+    /// Replays a single Firestore document `get` for `request`.
+    fn replay_document_get(
+        &self,
+        request: &RulesReplayRequest,
+    ) -> Result<RulesReplayOutcome, RulesReplayError>;
+}
+
 /// Shared control-plane state.
 pub struct ControlState {
     /// The virtual clock shared by every adapter.
@@ -521,6 +581,8 @@ pub struct ControlState {
     /// The Firestore gateway's missing-index reports (`GET`/`DELETE
     /// /v1/firestore/missingIndexes`). `None` when no Firestore gateway runs.
     pub firestore_missing_indexes: Option<Arc<dyn MissingIndexHook>>,
+    /// Side-effect-free Firestore Security Rules replay (`POST /v1/sessions/{s}/rules/replay`).
+    pub rules_replay: Option<Arc<dyn RulesReplayHook>>,
     /// Every control request needs the control token, from a process as from a page, except
     /// the health checks: set with `network.allowNonLoopbackHosts`, where a forwarder in the
     /// listener's network namespace (`kubectl port-forward`, a sidecar proxy) delivers another
@@ -706,6 +768,9 @@ pub const RESOURCES_ASSERT_SUFFIX: &str = "/resources:assertQuiescent";
 /// daemon decided.
 pub const RULES_REQUESTS_SUFFIX: &str = "/rules/requests";
 
+/// Side-effect-free Security Rules replay route (`POST /v1/sessions/{s}/rules/replay`).
+pub const RULES_REPLAY_SUFFIX: &str = "/rules/replay";
+
 /// Whether a response to `path` must carry `Cache-Control: no-store`.
 #[must_use]
 pub fn is_no_store_path(path: &str) -> bool {
@@ -714,6 +779,7 @@ pub fn is_no_store_path(path: &str) -> bool {
         && (path.ends_with(APP_CHECK_OBSERVATIONS_SUFFIX)
             || is_resources_path(path)
             || is_rules_requests_path(path)
+            || is_rules_replay_path(path)
             || is_rules_diagnostics_path(path)
             || is_missing_indexes_path(path)
             || is_functions_diagnostics_path(path))
@@ -734,6 +800,8 @@ fn diagnostics_guard(
         "CONTROL_TOKEN_REQUIRED : Security Rules collection diagnostics need Authorization: Bearer <control token> on every method"
     } else if is_rules_requests_path(path) {
         "CONTROL_TOKEN_REQUIRED : the Security Rules request trace needs Authorization: Bearer <control token> on every method"
+    } else if is_rules_replay_path(path) {
+        "CONTROL_TOKEN_REQUIRED : Security Rules replay needs Authorization: Bearer <control token>"
     } else if is_missing_indexes_path(path) {
         "CONTROL_TOKEN_REQUIRED : the missing-index reports need Authorization: Bearer <control token> on every method"
     } else if is_functions_diagnostics_path(path) {
@@ -741,7 +809,11 @@ fn diagnostics_guard(
     } else {
         return None;
     };
-    if !(is_rules_diagnostics_path(path) || headers.browser_metadata || headers.origin.is_some()) {
+    if !(is_rules_diagnostics_path(path)
+        || is_rules_replay_path(path)
+        || headers.browser_metadata
+        || headers.origin.is_some())
+    {
         return None;
     }
     let presented = headers
@@ -767,6 +839,11 @@ fn is_missing_indexes_path(path: &str) -> bool {
 /// Whether a query-stripped path is the Security Rules request trace route.
 fn is_rules_requests_path(path: &str) -> bool {
     path.starts_with("/v1/sessions/") && path.ends_with(RULES_REQUESTS_SUFFIX)
+}
+
+/// Whether a query-stripped path is the Security Rules replay route.
+fn is_rules_replay_path(path: &str) -> bool {
+    path.starts_with("/v1/sessions/") && path.ends_with(RULES_REPLAY_SUFFIX)
 }
 
 /// Fireemu-specific diagnostic collection controls, separate from standard coverage.
@@ -1073,6 +1150,170 @@ fn ttl_sweep_route(state: &ControlState, method: &str, project: &str) -> JsonRes
     JsonResponse {
         status: 200,
         body: json!({ "deletedDocumentCount": deleted }),
+    }
+}
+
+fn expr_value_to_json(v: &fireemu_core_rules::coverage::ExprValue) -> Value {
+    use fireemu_core_rules::coverage::ExprValue;
+    match v {
+        ExprValue::Null => json!({"kind": "null"}),
+        ExprValue::Bool(b) => json!({"kind": "bool", "bool": b}),
+        ExprValue::Int(i) => json!({"kind": "int", "int": i.to_string()}),
+        ExprValue::Float(f) => json!({"kind": "float", "float": f}),
+        ExprValue::String(s) => json!({"kind": "string", "string": s}),
+        ExprValue::TruncatedString(s) => {
+            json!({"kind": "string", "string": s, "truncated": true})
+        }
+        ExprValue::Composite(t) => json!({"kind": "composite", "type": t}),
+        ExprValue::Undefined(cause) => json!({
+            "kind": "undefined",
+            "cause": {
+                "line": cause.span.line,
+                "column": cause.span.column,
+                "currentOffset": cause.span.offset,
+                "endOffset": cause.end,
+                "message": cause.message,
+            },
+        }),
+        ExprValue::TruncatedUndefined(cause) => json!({
+            "kind": "undefined",
+            "cause": {
+                "line": cause.span.line,
+                "column": cause.span.column,
+                "currentOffset": cause.span.offset,
+                "endOffset": cause.end,
+                "message": cause.message,
+            },
+            "truncated": true,
+        }),
+    }
+}
+
+fn trace_expressions_to_json(
+    expressions: &[fireemu_core_rules::coverage::CoverageTraceEntry],
+) -> Vec<Value> {
+    expressions
+        .iter()
+        .map(|e| {
+            let mut expression = json!({
+                "line": e.span.line,
+                "column": e.span.column,
+                "currentOffset": e.span.offset,
+                "endOffset": e.end,
+                "values": e.values.iter().map(|(v, count)| json!({
+                    "value": expr_value_to_json(v),
+                    "count": count,
+                })).collect::<Vec<_>>(),
+            });
+            if e.omitted > 0 {
+                expression["valuesOmitted"] = json!(e.omitted);
+                expression["valuesCountMayBeLower"] = json!(true);
+            }
+            expression
+        })
+        .collect()
+}
+
+/// `POST /v1/sessions/{s}/rules/replay`: side-effect-free Firestore document `get` Security
+/// Rules replay for comparing decisions across identities.
+fn rules_replay_route(
+    state: &ControlState,
+    method: &str,
+    is_default: bool,
+    project: &str,
+    body: &Value,
+) -> JsonResponse {
+    if method != "POST" {
+        return error(400, "INVALID_ARGUMENT : Security Rules replay uses POST");
+    }
+    if !is_default {
+        return error(
+            400,
+            "FAILED_PRECONDITION : the ruleset belongs to the default session; use /v1/sessions/default/rules/replay",
+        );
+    }
+    let Some(hook) = state.rules_replay.as_ref() else {
+        return error(
+            409,
+            "FAILED_PRECONDITION : Security Rules replay is unavailable when Firestore is not running",
+        );
+    };
+    if !body.is_object() {
+        return error(400, "INVALID_ARGUMENT : body must be a JSON object");
+    }
+    let parsed = body;
+    let service = match parsed.get("service") {
+        None | Some(Value::Null) => "firestore",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return error(400, "INVALID_ARGUMENT : service must be a string"),
+    };
+    if service != "firestore" {
+        return error(
+            400,
+            "INVALID_ARGUMENT : only Firestore Security Rules replay is supported",
+        );
+    }
+    let replay_method = match parsed.get("method") {
+        None | Some(Value::Null) => "get",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return error(400, "INVALID_ARGUMENT : method must be a string"),
+    };
+    if !replay_method.eq_ignore_ascii_case("get") {
+        return error(
+            400,
+            "INVALID_ARGUMENT : only read-only document get replay is supported",
+        );
+    }
+    let database = match parsed.get("database") {
+        None | Some(Value::Null) => fireemu_core_types::ids::DatabaseId::DEFAULT.to_owned(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                fireemu_core_types::ids::DatabaseId::DEFAULT.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Some(_) => return error(400, "INVALID_ARGUMENT : database must be a string"),
+    };
+    let path = match parsed.get("path") {
+        Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+        _ => return error(400, "INVALID_ARGUMENT : path is required"),
+    };
+    let uid = match parsed.get("uid") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.is_empty()).then(|| s.clone()),
+        Some(_) => return error(400, "INVALID_ARGUMENT : uid must be a string or null"),
+    };
+    let request = RulesReplayRequest {
+        project: project.to_owned(),
+        database,
+        path: path.to_owned(),
+        uid,
+    };
+    match hook.replay_document_get(&request) {
+        Ok(outcome) => ok(json!({
+            "service": "firestore",
+            "database": outcome.database,
+            "method": "get",
+            "path": outcome.path,
+            "uid": outcome.uid,
+            "email": outcome.email,
+            "allowed": outcome.allowed,
+            "reason": outcome.reason,
+            "evaluatedLine": outcome.evaluated_line,
+            "generation": outcome.generation,
+            "source": outcome.source,
+            "expressions": trace_expressions_to_json(&outcome.expressions),
+        })),
+        Err(RulesReplayError::InvalidArgument(msg)) => {
+            error(400, &format!("INVALID_ARGUMENT : {msg}"))
+        }
+        Err(RulesReplayError::UserNotFound(msg)) => error(404, &format!("NOT_FOUND : {msg}")),
+        Err(RulesReplayError::RulesNotLoaded(msg)) => {
+            error(409, &format!("FAILED_PRECONDITION : {msg}"))
+        }
+        Err(RulesReplayError::Internal(msg)) => error(500, &format!("INTERNAL : {msg}")),
     }
 }
 
@@ -1675,6 +1916,9 @@ fn session_route(state: &ControlState, method: &str, path: &str, body: &Value) -
     }
     if action == "rules/requests" {
         return rules_requests_route(state, method, is_default);
+    }
+    if action == "rules/replay" {
+        return rules_replay_route(state, method, is_default, &project, body);
     }
     if action == "firestore/missingIndexes" {
         return missing_indexes_route(state, method, Some(&project));
@@ -3887,6 +4131,7 @@ mod capability_manifest_tests {
             app_check: None,
             firestore_listen_expiry: None,
             firestore_missing_indexes: None,
+            rules_replay: None,
             require_control_token: false,
             remote_config: crate::remote_config::RemoteConfigSettings::default(),
             calendar_zones: None,

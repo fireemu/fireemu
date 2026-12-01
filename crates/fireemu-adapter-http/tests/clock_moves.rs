@@ -34,6 +34,7 @@ fn state_at(clock: VirtualClock, zones: Option<CalendarZones>) -> ControlState {
         app_check: None,
         firestore_listen_expiry: None,
         firestore_missing_indexes: None,
+        rules_replay: None,
         require_control_token: false,
         remote_config: fireemu_adapter_http::remote_config::RemoteConfigSettings::default(),
         barrier: None,
