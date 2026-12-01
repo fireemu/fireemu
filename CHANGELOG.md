@@ -8,6 +8,27 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.75.0] - 2026-12-02
+
+### Added
+
+- `fireemu up --clock-start <rfc3339>` and `fireemu exec --clock-start <rfc3339>` to pin and freeze the daemon virtual clock from startup without requiring a separate configuration file.
+- Default `fireemu_world` (session-scoped) and `fireemu` (per-test state rewind) fixtures in `fireemu_testing.pytest_plugin` so `pytest -p fireemu_testing.pytest_plugin` works out of the box alongside `make_pytest_fixtures(...)`.
+- Verified binary installer scripts, Homebrew formula generator, and aqua registry support (`dist/`), plus Test World SDKs for JVM, Swift, and Dart alongside feature-parity Python and Go wrappers.
+
+### Changed
+
+- Python (`fireemu_testing`) and Go (`sdks/go/fireemu`) Test World wrappers now pin the virtual clock to `2026-01-01T00:00:00Z` by default via `--clock-start` (matching JavaScript), with `clock_start` / `ClockStart` overrides and `clock_start=None` / `RealtimeClock: true` opt-outs for real-time clocks.
+- `fireemu/testing` `world.run()` rejects nonzero child exits with a structured error (`code`, `signal`, `stdout`, `stderr`) and includes bounded `stdout` alongside `stderr` in the error message.
+- `fireemu config show` includes provenance (`file`, `originKey`) and `shadowed` entries when a linked `firebase.json` or `.firebaserc` overrides a canonical configuration setting.
+
+### Fixed
+
+- `fireemu env`, `fireemu emulators:export`, `fireemu clock`, and `fireemu ctl` reuse startup's configuration discovery, linked `firebaseJson` project root, and `.firebaserc` alias resolver (including resolved project and config provenance in not-found errors, and refusing ambiguous configurations instead of falling back to `demo-app`).
+- `fireemu up --plan --json` and `fireemu exec --plan --json` report a missing `--import` directory as a structured JSON plan error (exit 1) instead of exiting with empty stdout.
+- Python Functions startup and reload diagnostics normalize canonicalized macOS `/private/var/...` snapshot paths back to the authored codebase source path (fixing `/private./functions/main.py` and snapshot `venv` remedies).
+- `fireemu/testing` `createTestWorld()` auto-discovery applies Unix directory/file ownership and world-writable trust checks matching the CLI, and skips Python venv symlinking when `package.json` is present or when traversing linked files.
+
 ## [0.74.0] - 2026-12-01
 
 ### Added
@@ -1742,7 +1763,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.74.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.75.0...HEAD
+[0.75.0]: https://github.com/fireemu/fireemu/compare/v0.74.0...v0.75.0
 [0.74.0]: https://github.com/fireemu/fireemu/compare/v0.73.0...v0.74.0
 [0.73.0]: https://github.com/fireemu/fireemu/compare/v0.72.0...v0.73.0
 [0.72.0]: https://github.com/fireemu/fireemu/compare/v0.71.2...v0.72.0
