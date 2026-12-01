@@ -181,7 +181,7 @@ jobs:
               --sdk-root "$PWD/conformance" \
               --tier standard \
               --pairs "$PAIRS" \
-              --profile emulator \
+              --profile strict \
               --supervisor systemd \
               --strict-cache \
               --out "$PWD/.bench-output"

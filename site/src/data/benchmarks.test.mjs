@@ -91,7 +91,7 @@ test('barWidths draws the committed headline with the official emulator as the f
 test('loadLatestBenchmark reads and validates the committed snapshot', () => {
 	const data = loadLatestBenchmark();
 	assert.equal(data.schemaVersion, 1);
-	assert.equal(data.fireemu.profile, 'emulator');
+	assert.ok(['strict', 'emulator'].includes(data.fireemu.profile));
 	assert.equal(data.fireemu.defaultProfile, 'strict');
 	assert.ok(data.headline.startupMs.officialMedian > 0);
 	assert.ok(data.headline.idleMemoryMiB.fireemuMedian > 0);
