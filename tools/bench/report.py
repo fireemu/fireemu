@@ -407,7 +407,12 @@ def render(root: Path) -> bool:
     def digest(trial):
         return next((p["data"].get("dataset_sha256") for p in trial.get("phases", [])
                      if p["name"] == "seed-and-verify"), None)
-    require_dataset_digest = meta.get("startup_only") is not True
+    has_seed_phase = any(
+        p.get("name") == "seed-and-verify"
+        for t, _ in trials
+        for p in t.get("phases", [])
+    )
+    require_dataset_digest = meta.get("startup_only") is not True and has_seed_phase
     for index, block in blocks.items():
         if set(block) != {"official", "fireemu"}: continue
         d_off = digest(block["official"][0])

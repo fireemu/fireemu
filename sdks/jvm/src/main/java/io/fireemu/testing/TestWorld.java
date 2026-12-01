@@ -292,13 +292,6 @@ public final class TestWorld implements AutoCloseable {
     }
 
     public void rebaseline() throws IOException, InterruptedException {
-        String encoded = URLEncoder.encode(BASELINE_SNAPSHOT, StandardCharsets.UTF_8);
-        if (hasBaseline) {
-            try {
-                control("DELETE", "/v1/sessions/default/snapshots/" + encoded, null);
-            } catch (IOException ignored) {
-            }
-        }
         control("POST", "/v1/sessions/default/snapshots", Map.of("name", BASELINE_SNAPSHOT));
         this.hasBaseline = true;
         this.baselineError = null;
@@ -357,7 +350,7 @@ public final class TestWorld implements AutoCloseable {
         if (budget < 1 || budget > 10000) {
             throw new IllegalArgumentException("budget must be between 1 and 10000");
         }
-        return control("POST", "/v1/sessions/default/functions:runDueTimers", Map.of("budget", budget));
+        return control("POST", "/v1/sessions/default/clock:runDue", Map.of("budget", budget));
     }
 
     public Map<String, Object> awaitIdle(String scope, int timeoutSeconds) throws IOException, InterruptedException {

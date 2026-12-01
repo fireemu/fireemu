@@ -77,7 +77,7 @@ class TestWorldTest {
 
             assertTrue(calls.contains("POST /v1/sessions/default/clock:freeze"));
             assertTrue(calls.contains("POST /v1/sessions/default/clock:set"));
-            assertTrue(calls.contains("POST /v1/sessions/default/functions:runDueTimers"));
+            assertTrue(calls.contains("POST /v1/sessions/default/clock:runDue"));
             assertTrue(calls.contains("POST /v1/sessions/default/functions:awaitIdle"));
         } finally {
             server.stop(0);

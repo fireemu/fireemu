@@ -35,13 +35,19 @@ def _load_json(path: Path) -> dict[str, Any]:
 def _validate_runner(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     manifest_path = root / "manifest.json"
     summary_path = root / "summary.json"
+    status_path = root / "run-status.json"
     if not manifest_path.is_file():
         raise ValueError(f"{root}: missing manifest.json")
     if not summary_path.is_file():
         raise ValueError(f"{root}: missing summary.json")
+    if not status_path.is_file():
+        raise ValueError(f"{root}: missing run-status.json")
 
     manifest = _load_json(manifest_path)
     summary = _load_json(summary_path)
+    status = _load_json(status_path)
+    if status.get("failures") != 0 or status.get("asset_hashes_unchanged") is not True:
+        raise ValueError(f"{root}: run-status.json reports failures or changed asset hashes: {status}")
 
     if summary.get("schema_version") != 2:
         raise ValueError(f"{root}: expected official-vs-fireemu schema_version=2, got {summary.get('schema_version')!r}")
@@ -116,6 +122,7 @@ def _summarize_metric(metric: str, runner_rows: list[dict[str, Any]]) -> dict[st
 def aggregate(
     inputs: list[Path],
     *,
+    min_runners: int = 1,
     fireemu_version: str | None = None,
     fireemu_commit: str | None = None,
     firebase_tools_version: str | None = None,
@@ -124,6 +131,11 @@ def aggregate(
 ) -> dict[str, Any]:
     if not inputs:
         raise ValueError("at least one benchmark input directory is required")
+    if len(inputs) < min_runners:
+        raise ValueError(f"expected at least {min_runners} runners, got {len(inputs)}")
+    resolved_paths = [p.resolve() for p in inputs]
+    if len(set(resolved_paths)) != len(resolved_paths):
+        raise ValueError("duplicate runner input directories are not allowed")
 
     loaded = [_validate_runner(p) for p in inputs]
     ref_manifest, ref_summary = loaded[0]
@@ -216,6 +228,7 @@ def aggregate(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", action="append", required=True, help="Runner benchmark directory (repeatable)")
+    parser.add_argument("--min-runners", type=int, default=1, help="Minimum distinct runner outputs required")
     parser.add_argument("--out", required=True, help="Output JSON path (e.g. site/src/data/benchmarks/latest.json)")
     parser.add_argument("--fireemu-version")
     parser.add_argument("--fireemu-commit")
@@ -227,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         doc = aggregate(
             [Path(p) for p in args.input],
+            min_runners=args.min_runners,
             fireemu_version=args.fireemu_version,
             fireemu_commit=args.fireemu_commit,
             firebase_tools_version=args.firebase_tools_version,

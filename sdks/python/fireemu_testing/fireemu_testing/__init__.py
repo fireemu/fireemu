@@ -102,7 +102,7 @@ class TestWorldClock:
             raise ValueError("budget must be an integer between 1 and 10000")
         return self._world.control(
             "POST",
-            "/v1/sessions/default/functions:runDueTimers",
+            "/v1/sessions/default/clock:runDue",
             {"budget": budget},
         )
 
@@ -338,13 +338,7 @@ class TestWorld:
         return self
 
     def rebaseline(self) -> TestWorld:
-        """Recapture the startup baseline snapshot after suite-level setup (e.g. Rules upload or seed data)."""
-        encoded = urllib.parse.quote(_BASELINE_SNAPSHOT, safe="")
-        if self._has_baseline:
-            try:
-                self.control("DELETE", f"/v1/sessions/default/snapshots/{encoded}")
-            except RuntimeError:
-                pass
+        """Atomically recapture the startup baseline snapshot after suite-level setup."""
         self.control("POST", "/v1/sessions/default/snapshots", {"name": _BASELINE_SNAPSHOT})
         self._has_baseline = True
         self._baseline_error = None

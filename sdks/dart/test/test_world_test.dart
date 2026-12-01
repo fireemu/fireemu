@@ -64,7 +64,7 @@ void main() {
 
       expect(calls, contains('POST /v1/sessions/default/clock:freeze'));
       expect(calls, contains('POST /v1/sessions/default/clock:set'));
-      expect(calls, contains('POST /v1/sessions/default/functions:runDueTimers'));
+      expect(calls, contains('POST /v1/sessions/default/clock:runDue'));
       expect(calls, contains('POST /v1/sessions/default/functions:awaitIdle'));
     } finally {
       await server.close(force: true);

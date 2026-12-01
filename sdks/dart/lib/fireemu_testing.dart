@@ -376,12 +376,6 @@ class TestWorld {
   }
 
   Future<void> rebaseline() async {
-    final encoded = Uri.encodeComponent(_baselineSnapshot);
-    if (_hasBaseline) {
-      try {
-        await control('DELETE', '/v1/sessions/default/snapshots/$encoded');
-      } catch (_) {}
-    }
     await control(
       'POST',
       '/v1/sessions/default/snapshots',
@@ -438,7 +432,7 @@ class TestWorld {
     if (budget < 1 || budget > 10000) {
       throw ArgumentError('budget must be between 1 and 10000');
     }
-    return control('POST', '/v1/sessions/default/functions:runDueTimers', body: {'budget': budget});
+    return control('POST', '/v1/sessions/default/clock:runDue', body: {'budget': budget});
   }
 
   Future<Map<String, dynamic>> awaitIdle({

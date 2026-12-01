@@ -106,7 +106,7 @@ func TestWorldMockDaemonParity(t *testing.T) {
 	for _, want := range []string{
 		"POST /v1/sessions/default/clock:freeze",
 		"POST /v1/sessions/default/clock:set",
-		"POST /v1/sessions/default/functions:runDueTimers",
+		"POST /v1/sessions/default/clock:runDue",
 		"POST /v1/sessions/default/functions:awaitIdle",
 	} {
 		if !strings.Contains(joined, want) {

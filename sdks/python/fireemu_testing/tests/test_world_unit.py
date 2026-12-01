@@ -120,7 +120,7 @@ class PythonTestWorldUnitTests(unittest.TestCase):
                 paths = [c["path"] for c in recorded]
                 self.assertIn("/v1/sessions/default/clock:freeze", paths)
                 self.assertIn("/v1/sessions/default/clock:set", paths)
-                self.assertIn("/v1/sessions/default/functions:runDueTimers", paths)
+                self.assertIn("/v1/sessions/default/clock:runDue", paths)
                 self.assertIn("/v1/sessions/default/functions:awaitIdle", paths)
 
     def test_validation_guards(self):

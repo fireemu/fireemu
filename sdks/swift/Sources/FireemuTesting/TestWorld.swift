@@ -339,10 +339,6 @@ public final class TestWorld {
     }
 
     public func rebaseline() async throws {
-        let encoded = Self.baselineSnapshot.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? Self.baselineSnapshot
-        if hasBaseline {
-            _ = try? await control(method: "DELETE", path: "/v1/sessions/default/snapshots/\(encoded)")
-        }
         _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots", body: ["name": Self.baselineSnapshot])
         hasBaseline = true
         baselineError = nil
@@ -405,7 +401,7 @@ public final class TestWorld {
         guard (1...10000).contains(budget) else {
             throw TestWorldError.invalidArgument("budget must be between 1 and 10000")
         }
-        return try await control(method: "POST", path: "/v1/sessions/default/functions:runDueTimers", body: ["budget": budget])
+        return try await control(method: "POST", path: "/v1/sessions/default/clock:runDue", body: ["budget": budget])
     }
 
     public func awaitIdle(scope: String = "runnable", timeoutSeconds: Int = 20) async throws -> [String: Any] {

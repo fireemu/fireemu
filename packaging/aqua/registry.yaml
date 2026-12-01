@@ -20,6 +20,11 @@ packages:
       type: github_release
       asset: SHA256SUMS
       algorithm: sha256
+      file_format: regexp
+      pattern:
+        checksum: ^([A-Fa-f0-9]{64})
+        file: "^[A-Fa-f0-9]{64}  \\*?(.+)$"
+      enabled: true
     github_artifact_attestations:
       signer_workflow: fireemu/fireemu/.github/workflows/release.yml
     supported_envs:

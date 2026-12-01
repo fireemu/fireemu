@@ -194,12 +194,13 @@ jobs:
         if: always()
         with:
           name: benchmark-latest-runner-${{ matrix.runner }}
+          include-hidden-files: true
           path: |
             .bench-output/manifest.json
             .bench-output/run-status.json
             .bench-output/summary.*
           retention-days: 3
-          if-no-files-found: warn
+          if-no-files-found: error
 
   publish-pr:
     needs: [resolve, measure]
@@ -236,6 +237,7 @@ jobs:
           done
           python3 tools/bench/publish_aggregate.py \
             "${inputs[@]}" \
+            --min-runners 3 \
             --fireemu-version "$FIREEMU_VERSION" \
             --fireemu-commit "$FIREEMU_COMMIT" \
             --firebase-tools-version "$FIREBASE_TOOLS_VERSION" \

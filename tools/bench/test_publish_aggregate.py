@@ -102,6 +102,7 @@ def _make_runner_dir(
     }
     (d / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (d / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (d / "run-status.json").write_text(json.dumps({"failures": 0, "asset_hashes_unchanged": True}), encoding="utf-8")
     return d
 
 

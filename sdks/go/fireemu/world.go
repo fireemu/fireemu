@@ -412,14 +412,9 @@ func (w *World) ResetState() error {
 	return err
 }
 
-// Rebaseline recaptures the startup baseline snapshot after suite-level setup.
+// Rebaseline atomically recaptures the startup baseline snapshot after suite-level setup.
 func (w *World) Rebaseline() error {
-	if w.hasBaseline {
-		_, _ = w.Control("DELETE", "/v1/sessions/default/snapshots/"+url.PathEscape(baselineSnapshot), nil)
-	}
 	if _, err := w.Control("POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err != nil {
-		w.hasBaseline = false
-		w.baselineError = err
 		return err
 	}
 	w.hasBaseline = true
@@ -502,7 +497,7 @@ func (w *World) ClockRunDue(budget int) (map[string]any, error) {
 	if budget < 1 || budget > 10000 {
 		return nil, fmt.Errorf("budget must be between 1 and 10000, got %d", budget)
 	}
-	return w.Control("POST", "/v1/sessions/default/functions:runDueTimers", map[string]any{"budget": budget})
+	return w.Control("POST", "/v1/sessions/default/clock:runDue", map[string]any{"budget": budget})
 }
 
 // Close shuts down the fireemu daemon and deletes its temporary directory.
