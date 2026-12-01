@@ -6,6 +6,7 @@ import {
 	barWidths,
 	formatMetricValue,
 	formatRatioBadge,
+	formatReductionPercent,
 	loadLatestBenchmark,
 } from './benchmarks.mjs';
 
@@ -119,4 +120,23 @@ test('formatRatioBadge suppresses advantage labels when advantageClaimAllowed is
 test('formatMetricValue formats ms and MiB readably', () => {
 	assert.equal(formatMetricValue(3043, 'ms'), '3,043 ms');
 	assert.equal(formatMetricValue(11, 'MiB'), '11 MiB');
+});
+
+test('formatReductionPercent formats memory savings and respects advantageClaimAllowed', () => {
+	assert.equal(
+		formatReductionPercent({ officialMedian: 388.2, fireemuMedian: 15.4, advantageClaimAllowed: true }),
+		'−96%',
+	);
+	assert.equal(
+		formatReductionPercent({ officialMedian: 826.9, fireemuMedian: 67.1, advantageClaimAllowed: true }),
+		'−92%',
+	);
+	assert.equal(
+		formatReductionPercent({ officialMedian: 388.2, fireemuMedian: 15.4, advantageClaimAllowed: false }),
+		null,
+	);
+	assert.equal(
+		formatReductionPercent({ officialMedian: 100, fireemuMedian: 120, advantageClaimAllowed: true }),
+		null,
+	);
 });

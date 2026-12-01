@@ -6,7 +6,12 @@
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { Code, Tabs, TabItem } from '@astrojs/starlight/components';
 import { loadRepositoryData, verifiedAreaCount } from '../data/compat.mjs';
-import { formatMetricValue, formatRatioBadge, loadLatestBenchmark } from '../data/benchmarks.mjs';
+import {
+	formatMetricValue,
+	formatRatioBadge,
+	formatReductionPercent,
+	loadLatestBenchmark,
+} from '../data/benchmarks.mjs';
 import { pageLocale } from '../i18n/ui.mjs';
 import '../styles/landing.css';
 
@@ -19,31 +24,19 @@ const perfCards = [
 		label: t('landing.perf.startup.label'),
 		fireemu: formatMetricValue(bench.headline.startupMs.fireemuMedian, bench.headline.startupMs.displayUnit),
 		official: formatMetricValue(bench.headline.startupMs.officialMedian, bench.headline.startupMs.displayUnit),
-		ratio: formatRatioBadge(bench.headline.startupMs, 'faster'),
-		badge: (() => {
-			const r = formatRatioBadge(bench.headline.startupMs, 'faster');
-			return r ? t('landing.perf.faster', { ratio: r }) : null;
-		})(),
+		figure: formatRatioBadge(bench.headline.startupMs, 'faster'),
 	},
 	{
 		label: t('landing.perf.idleMemory.label'),
 		fireemu: formatMetricValue(bench.headline.idleMemoryMiB.fireemuMedian, bench.headline.idleMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.idleMemoryMiB.officialMedian, bench.headline.idleMemoryMiB.displayUnit),
-		ratio: formatRatioBadge(bench.headline.idleMemoryMiB, 'less'),
-		badge: (() => {
-			const r = formatRatioBadge(bench.headline.idleMemoryMiB, 'less');
-			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
-		})(),
+		figure: formatReductionPercent(bench.headline.idleMemoryMiB),
 	},
 	{
 		label: t('landing.perf.peakMemory.label'),
 		fireemu: formatMetricValue(bench.headline.peakMemoryMiB.fireemuMedian, bench.headline.peakMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.peakMemoryMiB.officialMedian, bench.headline.peakMemoryMiB.displayUnit),
-		ratio: formatRatioBadge(bench.headline.peakMemoryMiB, 'less'),
-		badge: (() => {
-			const r = formatRatioBadge(bench.headline.peakMemoryMiB, 'less');
-			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
-		})(),
+		figure: formatReductionPercent(bench.headline.peakMemoryMiB),
 	},
 ];
 const perfCaption = t('landing.perf.caption', {
@@ -302,9 +295,9 @@ const resources = [
 							<div class="lp-perf-card">
 								<dt class="lp-perf-label">{card.label}</dt>
 								<dd class="lp-perf-stat">
-									<span class="lp-perf-figure">{card.ratio ?? card.fireemu}</span>
+									<span class="lp-perf-figure">{card.figure ?? card.fireemu}</span>
 									<span class="lp-perf-detail">
-										{card.badge ? (
+										{card.figure ? (
 											<>
 												<strong class="lp-perf-fireemu">{card.fireemu}</strong>
 												{' '}vs {card.official}

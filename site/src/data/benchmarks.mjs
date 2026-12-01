@@ -86,3 +86,25 @@ export function formatRatioBadge(metric, kind) {
 	}
 	return `1/${ratio}`;
 }
+
+/**
+ * Formats a paired reduction percentage (e.g. "−96%"), returning null when an advantage claim is not permitted.
+ * @param {{ officialMedian: number, fireemuMedian: number, advantageClaimAllowed?: boolean }} metric
+ */
+export function formatReductionPercent(metric) {
+	if (
+		!metric?.advantageClaimAllowed ||
+		!Number.isFinite(metric.officialMedian) ||
+		!Number.isFinite(metric.fireemuMedian) ||
+		metric.officialMedian <= 0 ||
+		metric.fireemuMedian <= 0 ||
+		metric.fireemuMedian >= metric.officialMedian
+	) {
+		return null;
+	}
+	const pct = Math.round((1 - metric.fireemuMedian / metric.officialMedian) * 100);
+	if (pct <= 0) {
+		return null;
+	}
+	return `−${pct}%`;
+}
