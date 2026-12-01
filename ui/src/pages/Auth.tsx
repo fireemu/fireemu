@@ -706,107 +706,131 @@ const AuthScope: Component<{ project: string }> = (props) => {
                 <option value="mfa">{t("auth.filterMfa")}</option>
               </select>
             </div>
-            <div
-              class="max-w-full overflow-x-auto"
-              role="region"
-              aria-label={t("auth.users")}
-              tabindex="0"
+            <Show
+              when={filteredUsers().length > 0}
+              fallback={
+                <div
+                  class="flex flex-wrap items-center gap-2 text-sm text-muted"
+                  role="status"
+                  data-testid="auth-filter-empty"
+                >
+                  <span>{t("auth.filteredOut", { count: users().length })}</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    data-testid="clear-user-filters"
+                    onClick={() => {
+                      setLocalFilter("");
+                      setStatusFilter("all");
+                    }}
+                  >
+                    {t("auth.clearFilters")}
+                  </button>
+                </div>
+              }
             >
-              <table class="table" data-testid="user-table">
-                <thead>
-                  <tr>
-                    <th>{t("auth.uid")}</th>
-                    <th>{t("auth.email")}</th>
-                    <th>{t("auth.phone")}</th>
-                    <th>{t("auth.displayName")}</th>
-                    <th>{t("auth.providers")}</th>
-                    <th>{t("auth.mfa")}</th>
-                    <th>{t("auth.created")}</th>
-                    <th>{t("auth.lastSignIn")}</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={filteredUsers()}>
-                    {(u) => (
-                      <tr
-                        class={u.disabled ? "opacity-60" : ""}
-                        data-testid={`user-row-${u.localId}`}
-                      >
-                        <td class="mono max-w-[10rem] truncate" title={u.localId}>
-                          <button
-                            type="button"
-                            class="link truncate max-w-full"
-                            onClick={() => select(u.localId)}
-                          >
-                            {u.localId}
-                          </button>
-                        </td>
-                        <td>
-                          <div>
-                            {u.email}
-                            <Show when={u.emailVerified}>
-                              <span class="ml-1 text-xs text-success">
-                                ({t("auth.emailVerified")})
-                              </span>
-                            </Show>
-                          </div>
-                          <Show when={u.customAttributes && u.customAttributes !== "{}"}>
-                            <div
-                              class="mono mt-0.5 max-w-xs truncate text-xs text-muted"
-                              title={u.customAttributes}
-                              data-testid={`user-claims-${u.localId}`}
+              <div
+                class="max-w-full overflow-x-auto"
+                role="region"
+                aria-label={t("auth.users")}
+                tabindex="0"
+              >
+                <table class="table" data-testid="user-table">
+                  <thead>
+                    <tr>
+                      <th>{t("auth.uid")}</th>
+                      <th>{t("auth.email")}</th>
+                      <th>{t("auth.phone")}</th>
+                      <th>{t("auth.displayName")}</th>
+                      <th>{t("auth.providers")}</th>
+                      <th>{t("auth.mfa")}</th>
+                      <th>{t("auth.created")}</th>
+                      <th>{t("auth.lastSignIn")}</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={filteredUsers()}>
+                      {(u) => (
+                        <tr
+                          class={u.disabled ? "opacity-60" : ""}
+                          data-testid={`user-row-${u.localId}`}
+                        >
+                          <td class="mono max-w-[10rem] truncate" title={u.localId}>
+                            <button
+                              type="button"
+                              class="link truncate max-w-full"
+                              onClick={() => select(u.localId)}
                             >
-                              {u.customAttributes}
+                              {u.localId}
+                            </button>
+                          </td>
+                          <td>
+                            <div>
+                              {u.email}
+                              <Show when={u.emailVerified}>
+                                <span class="ml-1 text-xs text-success">
+                                  ({t("auth.emailVerified")})
+                                </span>
+                              </Show>
                             </div>
-                          </Show>
-                        </td>
-                        <td class="mono">{u.phoneNumber}</td>
-                        <td>{u.displayName}</td>
-                        <td class="text-xs">
-                          {(u.providerUserInfo ?? []).map((p) => p.providerId).join(", ")}
-                        </td>
-                        <td class="text-xs">
-                          <MfaSummary enrollments={u.mfaInfo} />
-                        </td>
-                        <td class="mono text-xs">
-                          <div class="flex flex-col">
-                            <span class="whitespace-nowrap">{formatMillis(u.createdAt)}</span>
-                            <RelativeTime value={formatMillis(u.createdAt)} />
-                          </div>
-                        </td>
-                        <td class="mono text-xs">
-                          <div class="flex flex-col">
-                            <span class="whitespace-nowrap">{formatMillis(u.lastLoginAt)}</span>
-                            <RelativeTime value={formatMillis(u.lastLoginAt)} />
-                          </div>
-                        </td>
-                        <td class="text-right">
-                          <Show when={u.disabled}>
-                            <StatusBadge tone="neutral">{t("auth.disabled")}</StatusBadge>
-                          </Show>
-                          <ConfirmButton
-                            label={t("app.delete")}
-                            question={t("auth.deleteUserConfirm", { uid: u.localId })}
-                            testId={`delete-user-${u.localId}`}
-                            onConfirm={async () => {
-                              const r = await deleteUser(project(), u.localId);
-                              r.match(
-                                () => {
-                                  if (selected() === u.localId) setSelected(null);
-                                  void refreshAll();
-                                },
-                                (e) => setError(e.message),
-                              );
-                            }}
-                          />
-                        </td>
-                      </tr>
-                    )}
-                  </For>
-                </tbody>
-              </table>
-            </div>
+                            <Show when={u.customAttributes && u.customAttributes !== "{}"}>
+                              <div
+                                class="mono mt-0.5 max-w-xs truncate text-xs text-muted"
+                                title={u.customAttributes}
+                                data-testid={`user-claims-${u.localId}`}
+                              >
+                                {u.customAttributes}
+                              </div>
+                            </Show>
+                          </td>
+                          <td class="mono">{u.phoneNumber}</td>
+                          <td>{u.displayName}</td>
+                          <td class="text-xs">
+                            {(u.providerUserInfo ?? []).map((p) => p.providerId).join(", ")}
+                          </td>
+                          <td class="text-xs">
+                            <MfaSummary enrollments={u.mfaInfo} />
+                          </td>
+                          <td class="mono text-xs">
+                            <div class="flex flex-col">
+                              <span class="whitespace-nowrap">{formatMillis(u.createdAt)}</span>
+                              <RelativeTime value={formatMillis(u.createdAt)} />
+                            </div>
+                          </td>
+                          <td class="mono text-xs">
+                            <div class="flex flex-col">
+                              <span class="whitespace-nowrap">{formatMillis(u.lastLoginAt)}</span>
+                              <RelativeTime value={formatMillis(u.lastLoginAt)} />
+                            </div>
+                          </td>
+                          <td class="text-right">
+                            <Show when={u.disabled}>
+                              <StatusBadge tone="neutral">{t("auth.disabled")}</StatusBadge>
+                            </Show>
+                            <ConfirmButton
+                              label={t("app.delete")}
+                              question={t("auth.deleteUserConfirm", { uid: u.localId })}
+                              testId={`delete-user-${u.localId}`}
+                              onConfirm={async () => {
+                                const r = await deleteUser(project(), u.localId);
+                                r.match(
+                                  () => {
+                                    if (selected() === u.localId) setSelected(null);
+                                    void refreshAll();
+                                  },
+                                  (e) => setError(e.message),
+                                );
+                              }}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              </div>
+            </Show>
           </Show>
           <Show when={nextToken()}>
             <AsyncButton class="btn mt-2" onClick={() => load(nextToken())}>

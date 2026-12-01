@@ -319,7 +319,7 @@ const ObjectDetail: Component<{
 
 const Storage: Component = () => {
   const params = useParams<{ path?: string }>();
-  const [search, setSearch] = useSearchParams<{ bucket?: string }>();
+  const [search, setSearch] = useSearchParams<{ bucket?: string; object?: string }>();
   const navigate = useNavigate();
   // The buckets of the selected session's project; the default one first.
   const [buckets] = createResource(
@@ -352,7 +352,19 @@ const Storage: Component = () => {
   const objects = () => list.items().flatMap((e) => (e.kind === "object" ? [e.object] : []));
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
-  const [selected, setSelected] = createSignal<string | null>(null);
+  const queryObject = () =>
+    typeof search.object === "string" && search.object ? search.object : null;
+  const [selected, setSelectedSignal] = createSignal<string | null>(queryObject());
+  createEffect(() => {
+    setSelectedSignal(queryObject());
+  });
+  const setSelected = (name: string | null) => {
+    setSelectedSignal(name);
+    setSearch({
+      bucket: name ? bucket() : search.bucket,
+      object: name ?? undefined,
+    });
+  };
   const [fileInput, setFileInput] = createSignal<HTMLInputElement>();
   const [selectedFileCount, setSelectedFileCount] = createSignal(0);
   const [uploadSubpath, setUploadSubpath] = createSignal("");
@@ -444,7 +456,7 @@ const Storage: Component = () => {
             data-testid="bucket-select"
             value={bucket()}
             onChange={(e) => {
-              setSearch({ bucket: e.currentTarget.value });
+              setSearch({ bucket: e.currentTarget.value, object: undefined });
               navigate(storageHref("", e.currentTarget.value));
             }}
           >
@@ -551,11 +563,11 @@ const Storage: Component = () => {
         </div>
         <ErrorBanner message={error()} />
         <Notice message={notice()} />
-        <Show when={selected()}>
-          {(name) => (
+        <Show when={selected() ? `${bucket()}\0${selected()}` : null} keyed>
+          {(_key) => (
             <ObjectDetail
               bucket={bucket()}
-              name={name()}
+              name={selected()!}
               onClose={() => setSelected(null)}
               onDeleted={() => {
                 setSelected(null);

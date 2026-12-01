@@ -243,6 +243,26 @@ describe("Auth user lookup", () => {
     );
   });
 
+  it("explains when a loaded lookup match is hidden by an active status filter and lets the user clear filters", async () => {
+    const birder = { localId: "uid-1", email: "birder@example.test", disabled: false };
+    vi.mocked(auth.listUsers).mockReturnValue(okAsync({ users: [birder] }));
+    vi.mocked(auth.lookupUser).mockReturnValue(okAsync({ users: [birder] }));
+    const ui = mount();
+    await waitFor(() => expect(ui.getByTestId("user-row-uid-1")).toBeTruthy());
+
+    fireEvent.change(ui.getByTestId("user-status-filter"), { target: { value: "disabled" } });
+    const search = ui.getByTestId("user-search") as HTMLInputElement;
+    fireEvent.input(search, { target: { value: "birder@example.test" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+
+    await waitFor(() => expect(ui.getByTestId("auth-filter-empty")).toBeTruthy());
+    expect(ui.getByTestId("auth-filter-empty").getAttribute("role")).toBe("status");
+    expect(ui.queryByTestId("user-table")).toBeNull();
+
+    fireEvent.click(ui.getByTestId("clear-user-filters"));
+    await waitFor(() => expect(ui.getByTestId("user-row-uid-1")).toBeTruthy());
+  });
+
   it("shows No users without a clear button when the project has no users", async () => {
     const ui = mount();
     await waitFor(() => expect(ui.getByText("No users")).toBeTruthy());

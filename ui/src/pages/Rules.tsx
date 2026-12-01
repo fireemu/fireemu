@@ -26,19 +26,249 @@ import {
   dropRules,
   getRules,
   putRules,
+  replayRulesDecision,
   ruleCoverage,
   rulesRequests,
   rulesDiagnostics,
   clearRulesDiagnostics,
+  type RulesExpression,
   type RulesExprValue,
+  type RulesReplayResult,
   type RulesRequest,
   type RuleCoverage,
 } from "../api/control";
+import { listUsers, type UserInfo } from "../api/auth";
 import { coverageRows, coverageSummary, sourceRange } from "../lib/coverage";
 import { buildCoverageHeatmap } from "../lib/rulesCoverageHeatmap";
 import { createLeaveGuard, LeavePrompt } from "../lib/unsaved";
 import { settle } from "../api/client";
 import { createScopedFetch } from "../lib/rules-state";
+
+const lineTextAt = (source: string | null, line: number | null | undefined): string | null => {
+  if (!source || !line || line < 1) return null;
+  const lines = source.split("\n");
+  const text = lines[line - 1]?.trim();
+  return text || null;
+};
+
+/** Side-effect-free Firestore document `get` replay comparing the recorded decision with another identity. */
+const RulesReplayPanel: Component<{
+  session: string;
+  project: string;
+  request: RulesRequest;
+  generation: string | null;
+  source: string | null;
+  onHighlight: (expr: RulesExpression) => void;
+}> = (props) => {
+  const [users, setUsers] = createSignal<UserInfo[]>([]);
+  const [usersError, setUsersError] = createSignal<string | null>(null);
+  const [uid, setUid] = createSignal<string>("");
+  const [customUid, setCustomUid] = createSignal<string>("");
+  const [result, setResult] = createSignal<RulesReplayResult | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  let requestEpoch = 0;
+
+  createEffect(() => {
+    const project = props.project;
+    let active = true;
+    setUsersError(null);
+    void listUsers(project).then((r) => {
+      if (!active) return;
+      r.match(
+        (page) => {
+          setUsers(page.users ?? []);
+          setUsersError(null);
+        },
+        (e) => {
+          setUsers([]);
+          setUsersError(e.message);
+        },
+      );
+    });
+    onCleanup(() => {
+      active = false;
+    });
+  });
+
+  createEffect(() => {
+    void props.request.sequence;
+    void props.request.path;
+    void props.request.database;
+    requestEpoch++;
+    setResult(null);
+    setError(null);
+  });
+
+  const runReplay = async () => {
+    const mine = ++requestEpoch;
+    setError(null);
+    const chosen = customUid().trim() || uid();
+    const r = await replayRulesDecision(props.session, {
+      service: "firestore",
+      method: "get",
+      database: props.request.database ?? "(default)",
+      path: props.request.path,
+      uid: chosen || null,
+    });
+    if (mine !== requestEpoch) return;
+    r.match(
+      (outcome) => setResult(outcome),
+      (e) => {
+        setResult(null);
+        setError(e.message);
+      },
+    );
+  };
+
+  const originalLine = () => props.request.expressions[0]?.line ?? null;
+  const originalIdentity = () => props.request.uid ?? t("rules.replayAnonymous");
+  const replayIdentity = (r: RulesReplayResult) => {
+    if (!r.uid) return t("rules.replayAnonymous");
+    return r.email ? `${r.email} (${r.uid})` : r.uid;
+  };
+  const sameGeneration = (r: RulesReplayResult) =>
+    !r.generation || !props.generation || r.generation === props.generation;
+  const replaySource = (r: RulesReplayResult) =>
+    typeof r.source === "string" ? r.source : sameGeneration(r) ? props.source : null;
+
+  return (
+    <div class="card mt-3" data-testid="rules-replay-panel">
+      <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="text-sm font-semibold">{t("rules.replayTitle")}</h3>
+          <p class="text-xs text-muted">{t("rules.replayHint")}</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="flex items-center gap-1.5 text-sm">
+            <span class="label">{t("rules.replayIdentity")}</span>
+            <select
+              class="input w-auto max-w-xs"
+              data-testid="rules-replay-identity"
+              value={uid()}
+              onChange={(e) => {
+                setUid(e.currentTarget.value);
+                setCustomUid("");
+              }}
+            >
+              <option value="">{t("rules.replayAnonymous")}</option>
+              <For each={users()}>
+                {(u) => (
+                  <option value={u.localId}>
+                    {u.email ? `${u.email} (${u.localId})` : u.localId}
+                  </option>
+                )}
+              </For>
+            </select>
+          </label>
+          <input
+            class="input mono w-40 max-w-full text-sm"
+            data-testid="rules-replay-custom-uid"
+            placeholder={t("rules.replayCustomUid")}
+            aria-label={t("rules.replayCustomUid")}
+            value={customUid()}
+            onInput={(e) => setCustomUid(e.currentTarget.value)}
+          />
+          <AsyncButton class="btn btn-primary" onClick={runReplay} testId="rules-replay-run">
+            {t("rules.replayRun")}
+          </AsyncButton>
+        </div>
+      </div>
+      <Show when={usersError()}>
+        {(msg) => (
+          <p class="mb-2 text-xs text-muted" data-testid="rules-replay-users-error">
+            {t("rules.replayUsersError", { message: msg() })}
+          </p>
+        )}
+      </Show>
+      <ErrorBanner message={error()} />
+      <Show when={result()}>
+        {(replayed) => (
+          <>
+            <Show when={!sameGeneration(replayed())}>
+              <p class="mt-2 text-xs text-muted" role="status" data-testid="rules-replay-stale-gen">
+                {t("rules.replayDifferentGeneration")}
+              </p>
+            </Show>
+            <div class="mt-3 grid gap-3 md:grid-cols-2" data-testid="rules-replay-comparison">
+              <div
+                class="rounded border border-line-subtle bg-sunken p-3"
+                data-testid="rules-replay-original"
+              >
+                <div class="mb-1 flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-muted uppercase">
+                    {t("rules.replayOriginal")}
+                  </span>
+                  <StatusBadge tone={props.request.allowed ? "success" : "danger"}>
+                    {props.request.allowed ? t("rules.allowed") : t("rules.denied")}
+                  </StatusBadge>
+                </div>
+                <div class="mono text-xs">{originalIdentity()}</div>
+                <div class="mt-1 text-xs text-secondary">
+                  {originalLine()
+                    ? t("rules.replayLine", { line: originalLine()! })
+                    : t("rules.replayNoLine")}
+                </div>
+                <Show when={!props.request.allowed && props.request.reason}>
+                  <p class="mt-1 text-xs text-muted">{props.request.reason}</p>
+                </Show>
+                <Show when={lineTextAt(props.source, originalLine())}>
+                  {(line) => (
+                    <pre class="mono mt-1 overflow-x-auto rounded bg-surface px-2 py-1 text-xs">
+                      {line()}
+                    </pre>
+                  )}
+                </Show>
+              </div>
+              <div
+                class="rounded border border-line-subtle bg-sunken p-3"
+                data-testid="rules-replay-outcome"
+              >
+                <div class="mb-1 flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-muted uppercase">
+                    {t("rules.replayResult")}
+                  </span>
+                  <StatusBadge tone={replayed().allowed ? "success" : "danger"}>
+                    {replayed().allowed ? t("rules.allowed") : t("rules.denied")}
+                  </StatusBadge>
+                </div>
+                <div class="mono text-xs">{replayIdentity(replayed())}</div>
+                <div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-secondary">
+                  <span>
+                    {replayed().evaluatedLine
+                      ? t("rules.replayLine", { line: replayed().evaluatedLine! })
+                      : t("rules.replayNoLine")}
+                  </span>
+                  <Show when={sameGeneration(replayed()) && replayed().expressions[0]}>
+                    {(firstExpr) => (
+                      <button
+                        type="button"
+                        class="link text-xs"
+                        data-testid="rules-replay-inspect-line"
+                        onClick={() => props.onHighlight(firstExpr())}
+                      >
+                        {t("rules.replayJumpToLine", { line: firstExpr().line })}
+                      </button>
+                    )}
+                  </Show>
+                </div>
+                <Show when={!replayed().allowed && replayed().reason}>
+                  <p class="mt-1 text-xs text-muted">{replayed().reason}</p>
+                </Show>
+                <Show when={lineTextAt(replaySource(replayed()), replayed().evaluatedLine)}>
+                  {(line) => (
+                    <pre class="mono mt-1 overflow-x-auto rounded bg-surface px-2 py-1 text-xs">
+                      {line()}
+                    </pre>
+                  )}
+                </Show>
+              </div>
+            </div>
+          </>
+        )}
+      </Show>
+    </div>
+  );
+};
 
 /** The editor is daemon-shared; scope remounts still discard session-owned drafts and callbacks. */
 const RulesEditor: Component<{ which: "firestore" | "storage"; title: string; scope: string }> = (
@@ -575,6 +805,16 @@ const RulesRequestsPanel: Component<{ scope: string; session: string; revision: 
                     {t("rules.decision")}: {r().allowed ? t("rules.allowed") : t("rules.denied")} —{" "}
                     {r().reason || t("rules.noReason")}
                   </p>
+                  <Show when={r().service === "firestore" && r().method === "get"}>
+                    <RulesReplayPanel
+                      session={appState.session()}
+                      project={appState.project()}
+                      request={r()}
+                      generation={generationFor(r())}
+                      source={traceSource()}
+                      onHighlight={(expr) => setPosition(expr)}
+                    />
+                  </Show>
                   <table class="table mt-3" data-testid="rules-request-expressions">
                     <thead>
                       <tr>

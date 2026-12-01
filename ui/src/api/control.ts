@@ -332,6 +332,33 @@ export type RulesRequests = {
 export const rulesRequests = (session: string): ResultAsync<RulesRequests, ApiError> =>
   request<RulesRequests>("GET", `${base(session)}/rules/requests`);
 
+export type RulesReplayResult = {
+  service: "firestore";
+  database: string;
+  method: "get";
+  path: string;
+  uid: string | null;
+  email: string | null;
+  allowed: boolean;
+  reason: string;
+  evaluatedLine: number | null;
+  generation?: string;
+  source?: string | null;
+  expressions: RulesExpression[];
+};
+
+export const replayRulesDecision = (
+  session: string,
+  body: {
+    service?: "firestore";
+    method?: "get";
+    database?: string;
+    path: string;
+    uid: string | null;
+  },
+): ResultAsync<RulesReplayResult, ApiError> =>
+  request<RulesReplayResult>("POST", `${base(session)}/rules/replay`, body);
+
 /** One value a coverage expression took, in the official :ruleCoverage encoding. */
 export type CoverageValue = {
   boolValue?: boolean;

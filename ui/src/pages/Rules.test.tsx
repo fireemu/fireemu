@@ -7,15 +7,21 @@ import { createRoot, createSignal } from "solid-js";
 import Overview from "./Overview";
 import { appState } from "../state";
 import * as api from "../api/control";
+import * as authApi from "../api/auth";
 vi.mock("../api/control", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/control")>()),
   getRules: vi.fn(),
   putRules: vi.fn(),
   dropRules: vi.fn(),
   rulesRequests: vi.fn(),
+  replayRulesDecision: vi.fn(),
   ruleCoverage: vi.fn(),
   rulesDiagnostics: vi.fn(),
   clearRulesDiagnostics: vi.fn(),
+}));
+vi.mock("../api/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/auth")>()),
+  listUsers: vi.fn(),
 }));
 const source = "// 日😀\r\nallow get: if false;";
 const start = new TextEncoder().encode(source.slice(0, source.indexOf("false"))).length;
@@ -73,6 +79,21 @@ beforeEach(() => {
     okAsync({ loaded: true, source: "current loaded source" }),
   );
   vi.mocked(api.rulesRequests).mockImplementation(() => okAsync(trace()));
+  vi.mocked(api.replayRulesDecision).mockImplementation(() =>
+    okAsync({
+      service: "firestore",
+      database: "(default)",
+      method: "get",
+      path: "notes/a",
+      uid: null,
+      email: null,
+      allowed: false,
+      reason: "denied",
+      evaluatedLine: 2,
+      expressions: [],
+    }),
+  );
+  vi.mocked(authApi.listUsers).mockImplementation(() => okAsync({ users: [] }));
   vi.mocked(api.ruleCoverage).mockImplementation(() => okAsync(coverage));
   vi.mocked(api.putRules).mockImplementation(() => okAsync({}));
   vi.mocked(api.dropRules).mockImplementation(() => okAsync({}));
@@ -240,6 +261,21 @@ describe("rules diagnostic state and provenance", () => {
     expect(h.getByTestId("rules-request-highlight").textContent).toBe("false");
     expect(h.getByTestId("rules-coverage-highlight").textContent).toBe("false");
     vi.mocked(api.rulesRequests).mockImplementation(() => okAsync(trace()));
+    vi.mocked(api.replayRulesDecision).mockImplementation(() =>
+      okAsync({
+        service: "firestore",
+        database: "(default)",
+        method: "get",
+        path: "notes/a",
+        uid: null,
+        email: null,
+        allowed: false,
+        reason: "denied",
+        evaluatedLine: 2,
+        expressions: [],
+      }),
+    );
+    vi.mocked(authApi.listUsers).mockImplementation(() => okAsync({ users: [] }));
     vi.mocked(api.ruleCoverage).mockImplementation(() => okAsync(coverage));
     for (const b of h.getAllByText("Retry")) fireEvent.click(b);
     await waitFor(() => expect(h.queryByTestId("fetch-stale")).toBeNull());
@@ -828,5 +864,62 @@ describe("rules request chronology, resource links, and expression focus", () =>
     expect(table.textContent).toContain("only-named");
     expect(h.getByTestId("rules-requests-scope").textContent).toContain("review-notes");
     expect(h.queryByTestId("rules-filter-database")).toBeNull();
+  });
+
+  it("replays a recorded Firestore get decision as another Auth user and compares both decisions", async () => {
+    vi.mocked(authApi.listUsers).mockReturnValue(
+      okAsync({ users: [{ localId: "uid-birder", email: "birder@example.test" }] }),
+    );
+    vi.mocked(api.replayRulesDecision).mockReturnValue(
+      okAsync({
+        service: "firestore",
+        database: "(default)",
+        method: "get",
+        path: "notes/a",
+        uid: "uid-birder",
+        email: "birder@example.test",
+        allowed: true,
+        reason: "",
+        evaluatedLine: 2,
+        expressions: [
+          {
+            line: 2,
+            column: 15,
+            currentOffset: start,
+            endOffset: start + 5,
+            values: [{ value: { kind: "bool", bool: true }, count: 1 }],
+          },
+        ],
+      }),
+    );
+
+    const h = mount();
+    const traceBtn = await h.findByTestId("rules-request-trace-1");
+    fireEvent.click(traceBtn);
+
+    const panel = await h.findByTestId("rules-replay-panel");
+    const select = panel.querySelector(
+      '[data-testid="rules-replay-identity"]',
+    ) as HTMLSelectElement;
+    await waitFor(() => expect(select.options.length).toBe(2));
+    fireEvent.change(select, { target: { value: "uid-birder" } });
+    fireEvent.click(h.getByTestId("rules-replay-run"));
+
+    await waitFor(() => expect(h.getByTestId("rules-replay-comparison")).toBeTruthy());
+    expect(api.replayRulesDecision).toHaveBeenCalledWith("default", {
+      service: "firestore",
+      method: "get",
+      database: "(default)",
+      path: "notes/a",
+      uid: "uid-birder",
+    });
+    expect(h.getByTestId("rules-replay-original").textContent).toContain("Unauthenticated");
+    expect(h.getByTestId("rules-replay-original").textContent).toContain("Denied");
+    expect(h.getByTestId("rules-replay-original").textContent).toContain("Line 2");
+    expect(h.getByTestId("rules-replay-outcome").textContent).toContain(
+      "birder@example.test (uid-birder)",
+    );
+    expect(h.getByTestId("rules-replay-outcome").textContent).toContain("Allowed");
+    expect(h.getByTestId("rules-replay-outcome").textContent).toContain("Line 2");
   });
 });

@@ -67,6 +67,7 @@ const OFFICIAL_NAV: NavItem[] = [
     key: "nav.firestore",
     icon: IconFirestore,
     keywords: "documents collections query ttl indexes",
+    active: () => appState.config().firestoreEnabled !== false,
   },
   {
     href: "/database",
@@ -76,13 +77,21 @@ const OFFICIAL_NAV: NavItem[] = [
     keywords: "rtdb realtime tree",
     active: () => appState.config().databaseEnabled !== false,
   },
-  { href: "/auth", go: "a", key: "nav.auth", icon: IconAuth, keywords: "users sign-in codes mfa" },
+  {
+    href: "/auth",
+    go: "a",
+    key: "nav.auth",
+    icon: IconAuth,
+    keywords: "users sign-in codes mfa",
+    active: () => appState.config().authEnabled !== false,
+  },
   {
     href: "/storage",
     go: "s",
     key: "nav.storage",
     icon: IconStorage,
     keywords: "bucket objects files upload",
+    active: () => appState.config().storageEnabled !== false,
   },
   {
     href: "/functions",
@@ -152,7 +161,14 @@ const RUNTIME_NAV: NavItem[] = [
 /** The frame: sidebar navigation, a status bar with the clock, the routed page. */
 export const App: Component<RouteSectionProps> = (props) => {
   const [navigationOpen, setNavigationOpen] = createSignal(false);
+  const [runningOnly, setRunningOnly] = createSignal(false);
   const [faultError, setFaultError] = createSignal<string | null>(null);
+  const hasInactiveServices = () =>
+    OFFICIAL_NAV.some((item) => item.active !== undefined && !item.active());
+  const visibleOfficialNav = () =>
+    runningOnly()
+      ? OFFICIAL_NAV.filter((item) => item.active === undefined || item.active())
+      : OFFICIAL_NAV;
   createEffect(() => {
     void appState.session();
     if (appState.faultSummary().rules === 0) setFaultError(null);
@@ -266,15 +282,38 @@ export const App: Component<RouteSectionProps> = (props) => {
           <span class="flex-1 truncate">{t("palette.open")}</span>
           <span class="kbd">{shortcut}</span>
         </button>
+        <Show when={hasInactiveServices()}>
+          <div class="mb-1.5 flex items-center justify-between px-3">
+            <span class="text-xs font-semibold tracking-wide text-muted uppercase">
+              {t("nav.sectionOfficial")}
+            </span>
+            <button
+              type="button"
+              class="rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors"
+              classList={{
+                "bg-accent/15 text-accent": runningOnly(),
+                "text-muted hover:bg-surface-hover": !runningOnly(),
+              }}
+              data-testid="nav-running-only"
+              aria-pressed={runningOnly()}
+              onClick={() => setRunningOnly((v) => !v)}
+            >
+              {t("nav.runningOnly")}
+            </button>
+          </div>
+        </Show>
         <nav class="space-y-0.5" aria-label={t("nav.sectionOfficial")}>
-          <For each={OFFICIAL_NAV}>
+          <For each={visibleOfficialNav()}>
             {(item) => {
               const inactive = () => item.active !== undefined && !item.active();
               return (
                 <A
                   href={item.href}
                   class="nav-link"
-                  classList={{ "opacity-75": inactive() }}
+                  classList={{ "opacity-60": inactive() }}
+                  data-service-state={
+                    item.active === undefined ? undefined : inactive() ? "off" : "running"
+                  }
                   title={inactive() ? `${t(item.key)} (${t("app.inactive")})` : undefined}
                   aria-description={inactive() ? t("app.inactive") : undefined}
                   onClick={() => setNavigationOpen(false)}
@@ -283,14 +322,20 @@ export const App: Component<RouteSectionProps> = (props) => {
                   <item.icon />
                   <span class="flex-1 truncate">{t(item.key)}</span>
                   <Show when={item.active !== undefined}>
-                    <span
-                      aria-hidden="true"
-                      class="size-1.5 shrink-0 rounded-full"
-                      classList={{
-                        "bg-emerald-500": !inactive(),
-                        "bg-muted/40": inactive(),
-                      }}
-                    />
+                    <Show
+                      when={inactive()}
+                      fallback={
+                        <span
+                          aria-hidden="true"
+                          class="size-1.5 shrink-0 rounded-full bg-emerald-500"
+                        />
+                      }
+                    >
+                      <span
+                        aria-hidden="true"
+                        class="shrink-0 rounded bg-surface-hover px-1 text-[10px] font-medium text-muted after:content-['Off']"
+                      />
+                    </Show>
                   </Show>
                 </A>
               );

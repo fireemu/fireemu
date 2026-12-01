@@ -440,3 +440,31 @@ it("selects the firebasestorage.app default bucket when configured and no query 
     expect.anything(),
   );
 });
+
+it("keeps the inspected object in the URL and restores it on navigation", async () => {
+  const note = info("docs/note.txt");
+  vi.mocked(storage.listObjects).mockReturnValue(okAsync({ items: [note], prefixes: [] }));
+  vi.mocked(storage.getObject).mockReturnValue(okAsync(note));
+  vi.mocked(storage.downloadObject).mockReturnValue(
+    okAsync({ blob: new Blob(["hello"], { type: "text/plain" }), contentType: "text/plain" }),
+  );
+
+  const ui = mount();
+  const rowButton = await ui.findByText("note.txt");
+  fireEvent.click(rowButton);
+
+  await waitFor(() => expect(ui.getByTestId("object-detail")).toBeTruthy());
+  await waitFor(() =>
+    expect(new URLSearchParams(window.location.search).get("object")).toBe("docs/note.txt"),
+  );
+
+  // Remounting with the same URL (as on reload or a shared link) reopens the inspector.
+  cleanup();
+  const reloaded = mount();
+  await waitFor(() => expect(reloaded.getByTestId("object-detail")).toBeTruthy());
+  expect(storage.getObject).toHaveBeenCalledWith("demo-a.appspot.com", "docs/note.txt");
+
+  fireEvent.click(reloaded.getByText("Close"));
+  await waitFor(() => expect(reloaded.queryByTestId("object-detail")).toBeNull());
+  await waitFor(() => expect(new URLSearchParams(window.location.search).get("object")).toBeNull());
+});

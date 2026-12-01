@@ -124,3 +124,39 @@ it("renders brand header as a link to root with version info", () => {
   expect(brandLink.getAttribute("href")).toBe("/");
   expect(ui.getByTestId("brand-version").textContent).toBe("v0.71.2");
 });
+
+it("marks running and off services in the sidebar and filters to running services on toggle", () => {
+  appState.setConfig({
+    ...appState.config(),
+    firestoreEnabled: true,
+    authEnabled: true,
+    storageEnabled: true,
+    pubsubEnabled: false,
+    databaseEnabled: false,
+    functionsConfigured: false,
+    hostingServed: false,
+    remoteConfigEnabled: false,
+    appCheckEnabled: false,
+  });
+  const ui = render(() => <Router root={App}>{routes}</Router>);
+  const nav = ui.getByLabelText("Emulator products");
+  const linkByHref = (href: string) => nav.querySelector(`a[href="${href}"]`);
+  expect(linkByHref("/firestore")?.getAttribute("data-service-state")).toBe("running");
+  expect(linkByHref("/auth")?.getAttribute("data-service-state")).toBe("running");
+  expect(linkByHref("/storage")?.getAttribute("data-service-state")).toBe("running");
+  expect(linkByHref("/pubsub")?.getAttribute("data-service-state")).toBe("off");
+  expect(linkByHref("/database")?.getAttribute("data-service-state")).toBe("off");
+
+  const toggle = ui.getByTestId("nav-running-only");
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(linkByHref("/firestore")).toBeTruthy();
+  expect(linkByHref("/auth")).toBeTruthy();
+  expect(linkByHref("/storage")).toBeTruthy();
+  expect(linkByHref("/pubsub")).toBeNull();
+  expect(linkByHref("/database")).toBeNull();
+
+  fireEvent.click(toggle);
+  expect(linkByHref("/pubsub")).toBeTruthy();
+});

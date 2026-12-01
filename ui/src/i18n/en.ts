@@ -321,6 +321,8 @@ export const en = {
   "auth.noUsers": "No users",
   "auth.noMatchingUser": 'No matching user for "{query}". Look up an exact email, phone or UID.',
   "auth.clearSearch": "Clear lookup",
+  "auth.filteredOut": "{count} loaded user(s) hidden by the current filter.",
+  "auth.clearFilters": "Clear filters",
   "auth.search": "Look up exact email, phone or UID",
   "auth.addUser": "Add user",
   "auth.editUser": "Edit user",
@@ -735,6 +737,8 @@ export const en = {
 
   "nav.sectionOfficial": "Emulator products",
   "nav.sectionRuntime": "fireemu runtime",
+  "nav.runningOnly": "Running only",
+  "nav.showAll": "Show all",
 
   "alerts.title": "Firebase alerts",
   "alerts.intro":
@@ -1143,6 +1147,21 @@ export const en = {
   "rules.covCovered": "covered",
   "rules.covPartial": "partial branch coverage",
   "rules.covUnreached": "not reached",
+  "rules.replayTitle": "Read-only replay",
+  "rules.replayHint":
+    "Re-evaluate this document read as another identity without mutating data or diagnostics.",
+  "rules.replayIdentity": "Replay as",
+  "rules.replayAnonymous": "Unauthenticated",
+  "rules.replayRun": "Replay",
+  "rules.replayOriginal": "Recorded decision",
+  "rules.replayResult": "Replayed decision (read-only)",
+  "rules.replayLine": "Line {line}",
+  "rules.replayNoLine": "No evaluated rule line",
+  "rules.replayJumpToLine": "Inspect line {line}",
+  "rules.replayCustomUid": "Or enter UID",
+  "rules.replayUsersError": "Could not load Auth users: {message}",
+  "rules.replayDifferentGeneration":
+    "Evaluated against a newer ruleset generation than the recorded decision.",
 } as const;
 
 export type MessageKey = keyof typeof en;
