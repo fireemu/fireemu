@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import FireemuTesting
 
@@ -6,5 +7,109 @@ final class TestWorldTests: XCTestCase {
         let opts = TestWorldOptions()
         XCTAssertEqual(opts.projectId, "demo-fireemu")
         XCTAssertEqual(opts.services, ["auth", "firestore", "storage"])
+    }
+
+    func testLifecycleCheckpointsClockAndValidationGuards() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Spin up a tiny Python stdlib HTTP server as mock control plane
+        let serverScript = tmpDir.appendingPathComponent("mock_fireemu.py")
+        let py = """
+        import http.server, json, os, sys, threading
+        from pathlib import Path
+        args = sys.argv[1:]
+        ready_file = Path(args[args.index("--ready-file") + 1])
+        calls = []
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _h(self, m):
+                n = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(n) if n else b""
+                calls.append(f"{m} {self.path}")
+                out = {"calls": calls} if self.path == "/v1/calls" else {"ok": True, "idle": True}
+                b = json.dumps(out).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            def do_GET(self): self._h("GET")
+            def do_POST(self): self._h("POST")
+            def do_DELETE(self): self._h("DELETE")
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        port = s.server_address[1]
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        ready_file.write_text(json.dumps({
+            "schemaVersion": 1,
+            "pid": os.getpid(),
+            "projectId": "demo-swift",
+            "controlUrl": f"http://127.0.0.1:{port}",
+            "controlToken": "mock-token",
+            "environment": {"FIRESTORE_EMULATOR_HOST": "127.0.0.1:18084"},
+            "hostingUrl": "https://127.0.0.1:18085",
+        }))
+        sys.stdin.read()
+        s.shutdown()
+        """
+        try py.write(to: serverScript, atomically: true, encoding: .utf8)
+
+        let mockBin = tmpDir.appendingPathComponent("fireemu")
+        let wrapper = "#!/bin/sh\nexec /usr/bin/python3 \"\(serverScript.path)\" \"$@\"\n"
+        try wrapper.write(to: mockBin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+        try await withTestWorld(
+            options: TestWorldOptions(
+                binaryPath: mockBin.path,
+                projectId: "demo-swift",
+                services: ["firestore"],
+                noConfigDiscovery: true,
+                clockStart: "2026-01-31T23:59:00Z"
+            )
+        ) { world in
+            XCTAssertEqual(world.endpoints["firestore"]?.port, 18084)
+            XCTAssertEqual(world.endpoints["hosting"]?.port, 18085)
+
+            try await world.rebaseline()
+            let cp = try await world.checkpoint(name: "snap-1")
+            XCTAssertEqual(cp, "snap-1")
+            try await world.restore(cp)
+            try await world.deleteCheckpoint(cp)
+            try await world.resetState()
+
+            _ = try await world.clockAdvance(milliseconds: 5000)
+            _ = try await world.clockRunDue(budget: 1)
+            _ = try await world.clockRunDue(budget: 10000)
+            _ = try await world.awaitIdle(scope: "runnable", timeoutSeconds: 0)
+            _ = try await world.awaitIdle(scope: "all", timeoutSeconds: 600)
+
+            do {
+                _ = try await world.checkpoint(name: "__fireemu_baseline__")
+                XCTFail("expected reserved checkpoint error")
+            } catch {}
+
+            do {
+                try await world.deleteCheckpoint("__fireemu_baseline__")
+                XCTFail("expected reserved deleteCheckpoint error")
+            } catch {}
+
+            do {
+                _ = try await world.clockRunDue(budget: 0)
+                XCTFail("expected budget=0 error")
+            } catch {}
+
+            do {
+                _ = try await world.awaitIdle(scope: "invalid", timeoutSeconds: 10)
+                XCTFail("expected invalid scope error")
+            } catch {}
+
+            do {
+                _ = try await world.control(method: "GET", path: "http://evil.example/x")
+                XCTFail("expected outside origin error")
+            } catch {}
+        }
     }
 }

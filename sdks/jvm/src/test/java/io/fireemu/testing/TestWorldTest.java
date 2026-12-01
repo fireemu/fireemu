@@ -64,13 +64,20 @@ class TestWorldTest {
                 String cp = world.checkpoint("before");
                 assertEquals("before", cp);
                 world.clockAdvance(Duration.ofSeconds(30));
-                world.clockRunDue(10);
-                world.awaitIdle("runnable", 15);
+                world.clockRunDue(1);
+                world.clockRunDue(10000);
+                world.awaitIdle("runnable", 0);
+                world.awaitIdle("all", 600);
                 world.restore(cp);
                 world.deleteCheckpoint(cp);
                 world.resetState();
 
+                assertThrows(IllegalArgumentException.class, () -> world.checkpoint("__fireemu_baseline__"));
+                assertThrows(IllegalArgumentException.class, () -> world.deleteCheckpoint("__fireemu_baseline__"));
                 assertThrows(IllegalArgumentException.class, () -> world.clockRunDue(0));
+                assertThrows(IllegalArgumentException.class, () -> world.clockRunDue(10001));
+                assertThrows(IllegalArgumentException.class, () -> world.awaitIdle("runnable", -1));
+                assertThrows(IllegalArgumentException.class, () -> world.awaitIdle("runnable", 601));
                 assertThrows(IllegalArgumentException.class, () -> world.awaitIdle("invalid", 5));
                 assertThrows(IllegalArgumentException.class, () -> world.control("GET", "http://evil.example/x", null));
             }

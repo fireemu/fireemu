@@ -123,14 +123,38 @@ class PythonTestWorldUnitTests(unittest.TestCase):
                 self.assertIn("/v1/sessions/default/clock:runDue", paths)
                 self.assertIn("/v1/sessions/default/functions:awaitIdle", paths)
 
-    def test_validation_guards(self):
+    def test_validation_guards_and_boundaries(self):
+        from fireemu_testing import _parse_endpoint
+
+        self.assertEqual(_parse_endpoint("https://example.com").port, 443)
+        self.assertEqual(_parse_endpoint("http://example.com").port, 80)
+
         with tempfile.TemporaryDirectory() as tmpdir:
             mock_bin = _write_mock_binary(Path(tmpdir))
             with create_test_world(binary_path=mock_bin) as world:
+                cp = world.checkpoint("snap-1")
+                self.assertEqual(cp, "snap-1")
+                world.restore(cp)
+                world.delete_checkpoint(cp)
+
+                with self.assertRaises(ValueError):
+                    world.checkpoint("__fireemu_baseline__")
+                with self.assertRaises(ValueError):
+                    world.delete_checkpoint("__fireemu_baseline__")
                 with self.assertRaises(ValueError):
                     world.clock.run_due(0)
+                world.clock.run_due(1)
+                world.clock.run_due(10000)
+                with self.assertRaises(ValueError):
+                    world.clock.run_due(10001)
                 with self.assertRaises(ValueError):
                     world.await_idle(scope="invalid")
+                with self.assertRaises(ValueError):
+                    world.await_idle(timeout_seconds=-1)
+                world.await_idle(timeout_seconds=0)
+                world.await_idle(timeout_seconds=600)
+                with self.assertRaises(ValueError):
+                    world.await_idle(timeout_seconds=601)
                 with self.assertRaises(ValueError):
                     world.control("GET", "http://evil.example/x")
 
