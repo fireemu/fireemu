@@ -27,11 +27,11 @@ def _make_runner_dir(
     manifest = {
         "timestamp_utc": "2026-12-01T00:00:00Z",
         "fireemu_version": "0.74.0",
-        "git_commit": "eebf2f86c",
+        "commit": "eebf2f86c",
         "binary_sha256": binary_sha,
-        "firebase_tools_version": "15.28.2",
+        "firebase_tools_version": "15.37.0",
         "java_version": "21.0.8",
-        "jars": {"cloud-firestore-emulator-v1.19.8.jar": "b" * 64},
+        "jars": {"cloud-firestore-emulator-v1.20.2.jar": "b" * 64},
         "profile": "emulator",
         "tier": tier,
         "supervisor": "systemd",
@@ -51,52 +51,52 @@ def _make_runner_dir(
                 "unit": "ms",
                 "display_unit": "ms",
                 "direction": "lower-is-better",
-                "status": "ok",
-                "pairs": pairs,
-                "official_median": 3000.0,
-                "fireemu_median": 150.0,
+                "status": "paired",
+                "n_pairs": pairs,
+                "official_median": 2263.96,
+                "fireemu_median": 103.11,
                 "benefit_ratio": startup_ratio,
-                "benefit_ci95_low": startup_ci_low,
-                "benefit_ci95_high": startup_ci_high,
+                "ci95_low": startup_ci_low,
+                "ci95_high": startup_ci_high,
             },
             {
-                "metric": "memory/idle-empty-pss-bytes",
+                "metric": "idle-empty/pss_bytes",
                 "unit": "bytes",
                 "display_unit": "MiB",
                 "direction": "lower-is-better",
-                "status": "ok",
-                "pairs": pairs,
-                "official_median": 390.0 * 1024 * 1024,
-                "fireemu_median": 11.0 * 1024 * 1024,
-                "benefit_ratio": 35.4,
-                "benefit_ci95_low": 34.0,
-                "benefit_ci95_high": 36.8,
+                "status": "paired",
+                "n_pairs": pairs,
+                "official_median": 388.21 * 1024 * 1024,
+                "fireemu_median": 15.40 * 1024 * 1024,
+                "benefit_ratio": 25.22,
+                "ci95_low": 25.0,
+                "ci95_high": 25.5,
             },
             {
-                "metric": "memory/trial-peak-cgroup-bytes",
+                "metric": "runtime/cgroup-memory-peak-through-prestop",
                 "unit": "bytes",
                 "display_unit": "MiB",
                 "direction": "lower-is-better",
-                "status": "ok",
-                "pairs": pairs,
-                "official_median": 849.0 * 1024 * 1024,
-                "fireemu_median": 79.0 * 1024 * 1024,
-                "benefit_ratio": 10.7,
-                "benefit_ci95_low": 10.2,
-                "benefit_ci95_high": 11.1,
+                "status": "paired",
+                "n_pairs": pairs,
+                "official_median": 826.86 * 1024 * 1024,
+                "fireemu_median": 67.11 * 1024 * 1024,
+                "benefit_ratio": 12.26,
+                "ci95_low": 11.55,
+                "ci95_high": 13.05,
             },
             {
-                "metric": "workload/get-c1/throughput-req-s",
+                "metric": "get-c1/throughput_rps",
                 "unit": "req/s",
                 "display_unit": "req/s",
                 "direction": "higher-is-better",
-                "status": "ok",
-                "pairs": pairs,
+                "status": "paired",
+                "n_pairs": pairs,
                 "official_median": 400.0,
                 "fireemu_median": 1200.0,
                 "benefit_ratio": 3.0,
-                "benefit_ci95_low": 2.8,
-                "benefit_ci95_high": 3.2,
+                "ci95_low": 2.8,
+                "ci95_high": 3.2,
             },
         ],
     }
@@ -114,7 +114,7 @@ class PublishAggregateTests(unittest.TestCase):
             r2 = _make_runner_dir(base, "r2", startup_ratio=21.0, startup_ci_low=20.0, startup_ci_high=22.0)
             r3 = _make_runner_dir(base, "r3", startup_ratio=22.5, startup_ci_low=21.5, startup_ci_high=23.5)
 
-            doc = aggregate([r1, r2, r3])
+            doc = aggregate([r1, r2, r3], min_runners=3)
             self.assertEqual(doc["environment"]["runnerCount"], 3)
             self.assertEqual(doc["environment"]["pairsPerRunner"], 6)
             startup = doc["headline"]["startupMs"]
@@ -122,8 +122,9 @@ class PublishAggregateTests(unittest.TestCase):
             self.assertEqual(startup["ratioRange"], [19.5, 22.5])
             self.assertEqual(len(startup["runnerIntervals"]), 3)
             self.assertTrue(startup["advantageClaimAllowed"])
-            self.assertEqual(doc["headline"]["idleMemoryMiB"]["officialMedian"], 390.0)
-            self.assertEqual(doc["headline"]["idleMemoryMiB"]["fireemuMedian"], 11.0)
+            self.assertEqual(doc["headline"]["idleMemoryMiB"]["officialMedian"], 388.21)
+            self.assertEqual(doc["headline"]["idleMemoryMiB"]["fireemuMedian"], 15.4)
+            self.assertEqual(doc["headline"]["throughput"]["workloadCount"], 1)
 
     def test_ci_crossing_one_disables_advantage_claim(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -141,6 +142,8 @@ class PublishAggregateTests(unittest.TestCase):
                 aggregate([_make_runner_dir(base, "synth", synthetic=True)])
             with self.assertRaises(ValueError):
                 aggregate([_make_runner_dir(base, "smoke", tier="smoke")])
+            with self.assertRaises(ValueError):
+                aggregate([_make_runner_dir(base, "only1")], min_runners=3)
 
             r1 = _make_runner_dir(base, "m1", binary_sha="a" * 64)
             r2 = _make_runner_dir(base, "m2", binary_sha="c" * 64)

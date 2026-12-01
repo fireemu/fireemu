@@ -43,6 +43,34 @@ export function formatMetricValue(value, unit) {
 	return `${rounded} ${unit}`;
 }
 
+/** Smallest bar width, in percent, so a much shorter bar still shows up next to the longer one. */
+export const BAR_MIN_PERCENT = 2;
+
+/**
+ * Bar widths, in percent of the track, for the horizontal comparison chart. The larger median
+ * fills the track and the smaller one is drawn to scale, rounded to two decimals and never
+ * narrower than BAR_MIN_PERCENT.
+ * @param {{ officialMedian: number, fireemuMedian: number }} metric
+ * @returns {{ official: number, fireemu: number }}
+ */
+export function barWidths(metric) {
+	const official = metric?.officialMedian;
+	const fireemu = metric?.fireemuMedian;
+	if (
+		typeof official !== 'number' ||
+		typeof fireemu !== 'number' ||
+		!Number.isFinite(official) ||
+		!Number.isFinite(fireemu) ||
+		official <= 0 ||
+		fireemu <= 0
+	) {
+		throw new RangeError('Bar widths need two finite, positive medians');
+	}
+	const larger = Math.max(official, fireemu);
+	const scale = (value) => Math.max(BAR_MIN_PERCENT, Math.round((value / larger) * 10_000) / 100);
+	return { official: scale(official), fireemu: scale(fireemu) };
+}
+
 /**
  * Formats a paired ratio badge, returning null when an advantage claim is not permitted.
  * @param {{ ratioMedian: number, ratioRange?: [number, number], advantageClaimAllowed?: boolean }} metric
@@ -57,4 +85,26 @@ export function formatRatioBadge(metric, kind) {
 		return `${ratio}×`;
 	}
 	return `1/${ratio}`;
+}
+
+/**
+ * Formats a paired reduction percentage (e.g. "−96%"), returning null when an advantage claim is not permitted.
+ * @param {{ officialMedian: number, fireemuMedian: number, advantageClaimAllowed?: boolean }} metric
+ */
+export function formatReductionPercent(metric) {
+	if (
+		!metric?.advantageClaimAllowed ||
+		!Number.isFinite(metric.officialMedian) ||
+		!Number.isFinite(metric.fireemuMedian) ||
+		metric.officialMedian <= 0 ||
+		metric.fireemuMedian <= 0 ||
+		metric.fireemuMedian >= metric.officialMedian
+	) {
+		return null;
+	}
+	const pct = Math.round((1 - metric.fireemuMedian / metric.officialMedian) * 100);
+	if (pct <= 0) {
+		return null;
+	}
+	return `−${pct}%`;
 }

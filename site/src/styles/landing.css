@@ -71,8 +71,9 @@
 .lp-hero {
 	display: grid;
 	grid-template-columns: 1.2fr 1fr;
-	gap: 3.5rem;
-	padding: 3.5rem 0 3.25rem;
+	gap: 2.5rem 3.5rem;
+	padding: 3.5rem 0 2.75rem;
+	border-bottom: 1px solid var(--fe-border);
 }
 .lp-hero > * {
 	min-width: 0;
@@ -155,13 +156,11 @@
 	margin-top: 1.125rem;
 }
 .lp-intro {
-	max-width: 41.25rem;
 	margin-bottom: 1.5rem;
 	color: var(--fe-fg-secondary);
 	line-height: 1.8;
 }
 .lp-boundary {
-	max-width: 45rem;
 	margin: 1.5rem 0 0;
 }
 .lp-links {
@@ -180,7 +179,6 @@
 	padding-top: 0;
 }
 .lp-feature p {
-	max-width: 39.5rem;
 	margin-bottom: 0.5rem;
 	color: var(--fe-fg-secondary);
 }
@@ -189,7 +187,6 @@
 	font-size: var(--fe-text-min);
 }
 .lp-feature .expressive-code {
-	max-width: 39.5rem;
 	margin: 1rem 0 0.875rem;
 }
 .lp-more {
@@ -288,7 +285,7 @@
 	margin-bottom: 0.875rem;
 }
 .lp-differs p {
-	max-width: 40.625rem;
+	margin-bottom: 1rem;
 }
 
 .lp-services {
@@ -355,7 +352,6 @@
 	font-size: 1.125rem;
 }
 .lp-workflow p {
-	max-width: 37rem;
 	margin: 0;
 	color: var(--fe-fg-secondary);
 }
@@ -468,62 +464,97 @@
 	margin-top: 1.25rem;
 }
 
-/* ---- Performance benchmark cards ---- */
+/* ---- Compact 3-card benchmark strip inside Hero ---- */
 
-.lp-perf-grid {
-	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(12.5rem, 1fr));
-	gap: 1.25rem;
-	margin: 1.5rem 0 1.25rem;
+.lp-perf-strip {
+	grid-column: 1 / -1;
+	scroll-margin-top: calc(var(--sl-nav-height) + 1.5rem);
 }
-.lp-perf-card {
-	border: 1px solid var(--fe-border);
-	padding: 1.25rem;
+.lp-perf-bar-head {
 	display: flex;
-	flex-direction: column;
-	gap: 0.75rem;
-}
-.lp-perf-card h3 {
-	font-size: 0.9375rem;
-	font-weight: 600;
-	color: var(--fe-fg-secondary);
-	margin: 0;
-}
-.lp-perf-values {
-	margin: 0;
-	display: grid;
-	gap: 0.375rem;
-}
-.lp-perf-values > div {
-	display: flex;
-	justify-content: space-between;
+	flex-wrap: wrap;
 	align-items: baseline;
-	gap: 0.75rem;
+	justify-content: space-between;
+	gap: 0.5rem 1.25rem;
+	margin-bottom: 0.75rem;
 }
-.lp-perf-values dt {
+.lp-perf-eyebrow {
+	margin: 0;
 	font-size: var(--fe-text-min);
 	color: var(--fe-fg-muted);
 }
-.lp-perf-values dd {
-	margin: 0;
-	font-variant-numeric: tabular-nums;
-}
-.lp-perf-primary {
-	font-size: 1.375rem;
+.lp-perf-eyebrow strong {
 	font-weight: 600;
 	color: var(--fe-fg);
 }
-.lp-perf-baseline {
-	font-size: 0.9375rem;
-	color: var(--fe-fg-muted);
-}
-.lp-perf-badge {
-	margin: auto 0 0;
-	padding-top: 0.5rem;
-	border-top: 1px solid var(--fe-border);
+.lp-perf-more {
 	font-size: var(--fe-text-min);
+	white-space: nowrap;
+}
+.lp-perf-cards {
+	margin: 0;
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 1px;
+	background: var(--fe-border);
+	border: 1px solid var(--fe-border);
+}
+.lp-perf-card {
+	background: var(--fe-bg);
+	padding: 1.375rem 1.5rem;
+	display: flex;
+	flex-direction: column;
+	gap: 0.375rem;
+	min-width: 0;
+}
+.lp-perf-label {
+	order: 2;
+	font-size: 0.9375rem;
+	font-weight: 500;
+	line-height: 1.4;
+	color: var(--fe-fg-secondary);
+}
+.lp-perf-stat {
+	order: 1;
+	margin: 0;
+	display: contents;
+}
+.lp-perf-figure {
+	order: 1;
+	display: block;
+	font-size: clamp(2rem, 3vw, 2.625rem);
 	font-weight: 600;
+	letter-spacing: -0.03em;
+	line-height: 1.05;
 	color: var(--fe-accent);
+	font-variant-numeric: tabular-nums;
+	margin-bottom: 0.375rem;
+}
+.lp-perf-detail {
+	order: 3;
+	display: block;
+	font-size: var(--fe-text-min);
+	line-height: 1.5;
+	color: var(--fe-fg-muted);
+	font-variant-numeric: tabular-nums;
+}
+.lp-perf-fireemu {
+	font-weight: 600;
+	color: var(--fe-fg);
+}
+.lp-perf-caption {
+	margin: 1rem 0 0;
+	color: var(--fe-fg-muted);
+	font-size: var(--fe-text-min);
+	line-height: 1.6;
+}
+@media (max-width: 50rem) {
+	.lp-perf-cards {
+		grid-template-columns: 1fr;
+	}
+	.lp-perf-card {
+		padding: 1.125rem 1.25rem;
+	}
 }
 
 /* ---- Wide screens ---- */

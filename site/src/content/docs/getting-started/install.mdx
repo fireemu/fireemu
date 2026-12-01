@@ -32,6 +32,23 @@ npm install --save-dev fireemu
 ```
 
 </TabItem>
+<TabItem label="Nix (Flakes)">
+
+Install the standalone `fireemu` CLI binary (with the bundled Emulator UI and Functions runners) via Nix flakes:
+
+```sh
+# Install into your profile
+nix profile install github:fireemu/fireemu
+
+# Or run directly without installing
+nix run github:fireemu/fireemu -- --version
+```
+
+In a project `flake.nix`, add `fireemu.url = "github:fireemu/fireemu";` and include `inputs.fireemu.packages.${system}.default` in your `devShell`.
+
+> **Note:** Standalone installs (Homebrew, Shell, Nix) provide the `fireemu` CLI binary. If your test suite imports `fireemu/testing`, `fireemu/vitest`, or `fireemu/playwright`, install the `fireemu` npm package as well (you can point it at an external binary with `FIREEMU_BINARY_PATH=$(which fireemu)`).
+
+</TabItem>
 <TabItem label="Homebrew">
 
 Install the prebuilt standalone `fireemu` binary (with the bundled Emulator UI and Functions runners) on macOS or Linux via the official tap:
@@ -61,23 +78,6 @@ irm https://fireemu.github.io/fireemu/install.ps1 | iex
 ```
 
 You can also pin and verify release archives declaratively with `mise` / `aqua` using the registry definition in [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml), or download archives and `SHA256SUMS` directly from [GitHub Releases](https://github.com/fireemu/fireemu/releases).
-
-</TabItem>
-<TabItem label="Nix (Flakes)">
-
-Install the standalone `fireemu` CLI binary (with the bundled Emulator UI and Functions runners) via Nix flakes:
-
-```sh
-# Install into your profile
-nix profile install github:fireemu/fireemu
-
-# Or run directly without installing
-nix run github:fireemu/fireemu -- --version
-```
-
-In a project `flake.nix`, add `fireemu.url = "github:fireemu/fireemu";` and include `inputs.fireemu.packages.${system}.default` in your `devShell`.
-
-> **Note:** Standalone installs (Homebrew, Shell, Nix) provide the `fireemu` CLI binary. If your test suite imports `fireemu/testing`, `fireemu/vitest`, or `fireemu/playwright`, install the `fireemu` npm package as well (you can point it at an external binary with `FIREEMU_BINARY_PATH=$(which fireemu)`).
 
 </TabItem>
 </Tabs>

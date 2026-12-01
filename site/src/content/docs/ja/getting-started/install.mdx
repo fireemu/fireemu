@@ -32,6 +32,23 @@ npm install --save-dev fireemu
 ```
 
 </TabItem>
+<TabItem label="Nix (Flakes)">
+
+Nix flakesを使って単体の`fireemu` CLIバイナリ（Emulator UIとFunctionsランナー同梱）をインストールできます。
+
+```sh
+# プロファイルにインストール
+nix profile install github:fireemu/fireemu
+
+# インストールせずに直接実行
+nix run github:fireemu/fireemu -- --version
+```
+
+プロジェクトの`flake.nix`では`fireemu.url = "github:fireemu/fireemu";`を追加し、`devShell`に`inputs.fireemu.packages.${system}.default`を含めてください。
+
+> **Note:** Homebrew・Shell・Nixなどの単体インストールが提供するのは`fireemu` CLIバイナリです。`fireemu/testing`・`fireemu/vitest`・`fireemu/playwright`を使う場合はnpmパッケージも併用してください（`FIREEMU_BINARY_PATH=$(which fireemu)`で外部バイナリを指定できます）。
+
+</TabItem>
 <TabItem label="Homebrew">
 
 公式tapからmacOS・Linux向けの単体`fireemu`バイナリ（Emulator UIとFunctionsランナー同梱）をインストールできます。
@@ -61,23 +78,6 @@ irm https://fireemu.github.io/fireemu/install.ps1 | iex
 ```
 
 `mise`や`aqua`で宣言的にバージョン固定・検証したい場合は[`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml)を利用できます。[GitHub Releases](https://github.com/fireemu/fireemu/releases)からアーカイブと`SHA256SUMS`を直接取得することも可能です。
-
-</TabItem>
-<TabItem label="Nix (Flakes)">
-
-Nix flakesを使って単体の`fireemu` CLIバイナリ（Emulator UIとFunctionsランナー同梱）をインストールできます。
-
-```sh
-# プロファイルにインストール
-nix profile install github:fireemu/fireemu
-
-# インストールせずに直接実行
-nix run github:fireemu/fireemu -- --version
-```
-
-プロジェクトの`flake.nix`では`fireemu.url = "github:fireemu/fireemu";`を追加し、`devShell`に`inputs.fireemu.packages.${system}.default`を含めてください。
-
-> **Note:** Homebrew・Shell・Nixなどの単体インストールが提供するのは`fireemu` CLIバイナリです。`fireemu/testing`・`fireemu/vitest`・`fireemu/playwright`を使う場合はnpmパッケージも併用してください（`FIREEMU_BINARY_PATH=$(which fireemu)`で外部バイナリを指定できます）。
 
 </TabItem>
 </Tabs>
