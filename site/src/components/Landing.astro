@@ -6,7 +6,7 @@
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { Code, Tabs, TabItem } from '@astrojs/starlight/components';
 import { loadRepositoryData, verifiedAreaCount } from '../data/compat.mjs';
-import { barWidths, formatMetricValue, formatRatioBadge, loadLatestBenchmark } from '../data/benchmarks.mjs';
+import { formatMetricValue, formatRatioBadge, loadLatestBenchmark } from '../data/benchmarks.mjs';
 import { pageLocale } from '../i18n/ui.mjs';
 import '../styles/landing.css';
 
@@ -14,14 +14,12 @@ const { to, t } = pageLocale(Astro.url, import.meta.env.BASE_URL);
 
 const verifiedAreas = verifiedAreaCount((await loadRepositoryData()).closures);
 const bench = loadLatestBenchmark();
-// Each card's <dl> pairs a label (dt) with its value (dd). The comparison bar is an extra dd with
-// aria-hidden, so screen readers hear only the numbers; barWidths() scales the bars.
 const perfCards = [
 	{
 		label: t('landing.perf.startup.label'),
 		fireemu: formatMetricValue(bench.headline.startupMs.fireemuMedian, bench.headline.startupMs.displayUnit),
 		official: formatMetricValue(bench.headline.startupMs.officialMedian, bench.headline.startupMs.displayUnit),
-		widths: barWidths(bench.headline.startupMs),
+		ratio: formatRatioBadge(bench.headline.startupMs, 'faster'),
 		badge: (() => {
 			const r = formatRatioBadge(bench.headline.startupMs, 'faster');
 			return r ? t('landing.perf.faster', { ratio: r }) : null;
@@ -31,7 +29,7 @@ const perfCards = [
 		label: t('landing.perf.idleMemory.label'),
 		fireemu: formatMetricValue(bench.headline.idleMemoryMiB.fireemuMedian, bench.headline.idleMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.idleMemoryMiB.officialMedian, bench.headline.idleMemoryMiB.displayUnit),
-		widths: barWidths(bench.headline.idleMemoryMiB),
+		ratio: formatRatioBadge(bench.headline.idleMemoryMiB, 'less'),
 		badge: (() => {
 			const r = formatRatioBadge(bench.headline.idleMemoryMiB, 'less');
 			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
@@ -41,7 +39,7 @@ const perfCards = [
 		label: t('landing.perf.peakMemory.label'),
 		fireemu: formatMetricValue(bench.headline.peakMemoryMiB.fireemuMedian, bench.headline.peakMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.peakMemoryMiB.officialMedian, bench.headline.peakMemoryMiB.displayUnit),
-		widths: barWidths(bench.headline.peakMemoryMiB),
+		ratio: formatRatioBadge(bench.headline.peakMemoryMiB, 'less'),
 		badge: (() => {
 			const r = formatRatioBadge(bench.headline.peakMemoryMiB, 'less');
 			return r ? t('landing.perf.lessMemory', { ratio: r }) : null;
@@ -298,39 +296,30 @@ const resources = [
 				</div>
 			</aside>
 			<div class="lp-perf-strip" id="performance" aria-label={t('landing.perfHeading')}>
-				<Tabs syncKey="perf-metric">
+				<dl class="lp-perf-cards">
 					{
 						perfCards.map((card) => (
-							<TabItem label={card.label}>
-								<dl class="lp-perf-chart">
-									<div class="lp-perf-row lp-perf-row-fireemu">
-										<dt>{t('landing.perf.fireemu')}</dt>
-										<dd class="lp-perf-track">
-											<span
-												class="lp-perf-bar"
-												style={`--lp-perf-bar-ratio: ${(card.widths.fireemu / 100).toFixed(4)}`}
-												aria-hidden="true"
-											/>
-											<span class="lp-perf-primary">{card.fireemu}</span>
-											{card.badge && <span class="lp-perf-badge">{card.badge}</span>}
-										</dd>
-									</div>
-									<div class="lp-perf-row lp-perf-row-official">
-										<dt>{t('landing.perf.official')}</dt>
-										<dd class="lp-perf-track">
-											<span
-												class="lp-perf-bar"
-												style={`--lp-perf-bar-ratio: ${(card.widths.official / 100).toFixed(4)}`}
-												aria-hidden="true"
-											/>
-											<span class="lp-perf-baseline">{card.official}</span>
-										</dd>
-									</div>
-								</dl>
-							</TabItem>
+							<div class="lp-perf-card">
+								<dt class="lp-perf-label">{card.label}</dt>
+								<dd class="lp-perf-stat">
+									<span class="lp-perf-figure">{card.ratio ?? card.fireemu}</span>
+									<span class="lp-perf-detail">
+										{card.badge ? (
+											<>
+												<strong class="lp-perf-fireemu">{card.fireemu}</strong>
+												{' '}vs {card.official}
+											</>
+										) : (
+											<>
+												{t('landing.perf.official')}: {card.official}
+											</>
+										)}
+									</span>
+								</dd>
+							</div>
 						))
 					}
-				</Tabs>
+				</dl>
 				<p class="lp-perf-caption">
 					<Fragment set:html={perfCaption} />{' '}
 					<a href={to('compatibility/performance/')}>{t('landing.perf.link')}</a>
