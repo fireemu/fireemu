@@ -4,7 +4,7 @@ plugins {
     signing
 }
 
-group = "io.fireemu"
+group = "io.github.fireemu"
 version = "0.1.0"
 
 java {
@@ -44,6 +44,13 @@ publishing {
                         url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
                     }
                 }
+                developers {
+                    developer {
+                        id.set("fireemu")
+                        name.set("Fireemu contributors")
+                        url.set("https://github.com/fireemu")
+                    }
+                }
                 scm {
                     connection.set("scm:git:git://github.com/fireemu/fireemu.git")
                     developerConnection.set("scm:git:ssh://github.com/fireemu/fireemu.git")
@@ -51,5 +58,21 @@ publishing {
                 }
             }
         }
+    }
+    repositories {
+        maven {
+            name = "staging"
+            url = uri(layout.buildDirectory.dir("staging-deploy"))
+        }
+    }
+}
+
+signing {
+    val signingKey: String? by project
+    val signingPassword: String? by project
+    isRequired = !signingKey.isNullOrBlank()
+    if (!signingKey.isNullOrBlank()) {
+        useInMemoryPgpKeys(signingKey, signingPassword ?: "")
+        sign(publishing.publications["mavenJava"])
     }
 }

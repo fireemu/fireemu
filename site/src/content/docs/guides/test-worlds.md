@@ -299,7 +299,7 @@ In addition to `fireemu/testing` for JavaScript and TypeScript, Fireemu ships li
 |---|---|---|
 | **Python** | [`sdks/python/fireemu_testing`](https://github.com/fireemu/fireemu/tree/main/sdks/python/fireemu_testing) | `pip install fireemu-testing` (optional `[pytest]` extra) |
 | **Go** | [`sdks/go/fireemu`](https://github.com/fireemu/fireemu/tree/main/sdks/go/fireemu) | `go get github.com/fireemu/fireemu/sdks/go/fireemu` |
-| **JVM (Java / Kotlin)** | [`sdks/jvm`](https://github.com/fireemu/fireemu/tree/main/sdks/jvm) | Gradle / Maven (`io.fireemu:fireemu-testing`, includes JUnit 5 `FireemuExtension`) |
+| **JVM (Java / Kotlin)** | [`sdks/jvm`](https://github.com/fireemu/fireemu/tree/main/sdks/jvm) | Gradle / Maven (`io.github.fireemu:fireemu-testing`, includes JUnit 5 `FireemuExtension`) |
 | **Swift** | [`sdks/swift`](https://github.com/fireemu/fireemu/tree/main/sdks/swift) | Swift Package Manager (`FireemuTesting`, `Foundation` only) |
 | **Dart / Flutter** | [`sdks/dart`](https://github.com/fireemu/fireemu/tree/main/sdks/dart) | `fireemu_testing` (`dart:io` only) |
 

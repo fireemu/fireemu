@@ -1,7 +1,7 @@
 name: sdks-ci
 
 # Verifies all non-JS TestWorld SDKs (Python, Go, JVM, Swift, Dart) on SDK changes
-# and provides a manual/tag PyPI Trusted Publishing job for fireemu-testing.
+# and provides manual/tag publishing jobs for PyPI, Maven Central, and pub.dev.
 on:
   pull_request:
     paths:
@@ -9,7 +9,10 @@ on:
       - '.github/workflows/sdks-ci.yml'
   push:
     branches: [main]
-    tags: ['sdk-python-v*']
+    tags:
+      - 'sdk-python-v*'
+      - 'sdk-jvm-v*'
+      - 'sdk-dart-v*'
     paths:
       - 'sdks/**'
       - '.github/workflows/sdks-ci.yml'
@@ -19,6 +22,14 @@ on:
         type: boolean
         default: false
         description: Publish sdks/python/fireemu_testing to PyPI via Trusted Publishing
+      publish_maven_central:
+        type: boolean
+        default: false
+        description: Publish sdks/jvm (io.github.fireemu:fireemu-testing) to Maven Central Portal
+      publish_pubdev:
+        type: boolean
+        default: false
+        description: Publish sdks/dart (fireemu_testing) to pub.dev via OIDC
 
 permissions:
   contents: read
@@ -102,11 +113,12 @@ jobs:
       - uses: dart-lang/setup-dart@v1.7.1
         with:
           sdk: stable
-      - name: Run Dart SDK tests
+      - name: Run Dart SDK tests and dry-run publish check
         working-directory: sdks/dart
         run: |
           dart pub get
           dart test
+          dart pub publish --dry-run
 
   publish-pypi:
     needs: [python]
@@ -127,3 +139,73 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@v1.12.4
         with:
           packages-dir: dist-python/
+
+  publish-maven-central:
+    needs: [jvm]
+    if: >-
+      github.repository == 'fireemu/fireemu' &&
+      (startsWith(github.ref, 'refs/tags/sdk-jvm-v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_maven_central == true))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: maven-central-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21.0.8+9.0.LTS'
+      - name: Stage and sign Maven Central bundle
+        working-directory: sdks/jvm
+        env:
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          test -n "$ORG_GRADLE_PROJECT_signingKey" || { echo "MAVEN_GPG_PRIVATE_KEY secret is required" >&2; exit 1; }
+          gradle clean publishAllPublicationsToStagingRepository --no-daemon
+          (cd build/staging-deploy && zip -r "$GITHUB_WORKSPACE/sdks/jvm/build/central-bundle.zip" .)
+      - name: Upload bundle to Sonatype Central Portal
+        working-directory: sdks/jvm
+        env:
+          CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          test -n "$CENTRAL_USERNAME" && test -n "$CENTRAL_PASSWORD" || {
+            echo "MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_PASSWORD secrets are required" >&2
+            exit 1
+          }
+          token="$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w 0)"
+          curl -fsS --retry 3 --retry-delay 5 \
+            -X POST \
+            -H "Authorization: Bearer ${token}" \
+            -F "bundle=@build/central-bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC"
+
+  publish-pubdev:
+    needs: [dart]
+    if: >-
+      github.repository == 'fireemu/fireemu' &&
+      (startsWith(github.ref, 'refs/tags/sdk-dart-v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_pubdev == true))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: pubdev-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@v1.7.1
+        with:
+          sdk: stable
+      - name: Publish fireemu_testing to pub.dev
+        working-directory: sdks/dart
+        run: |
+          dart pub get
+          dart pub publish --force
