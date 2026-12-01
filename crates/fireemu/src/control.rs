@@ -332,35 +332,40 @@ fn normalize_replay_document_path<'a>(
     expected_database: &str,
 ) -> Result<&'a str, String> {
     let stripped = raw.strip_prefix('/').unwrap_or(raw);
+    // Only treat `raw` as a qualified resource name when its leading segments match
+    // `projects/{p}/databases/{db}/documents/{rel}` or `databases/{db}/documents/{rel}`.
+    // Ordinary relative document paths whose collection happens to be named `projects` or
+    // `databases` (for example `projects/birding` or `databases/site`) stay intact.
     if let Some(after_projects) = stripped.strip_prefix("projects/") {
-        let Some((project, rest)) = after_projects.split_once("/databases/") else {
-            return Err(format!("invalid resource path {raw:?}"));
-        };
-        if project != expected_project {
-            return Err(format!(
-                "path project {project:?} does not match session project {expected_project:?}"
-            ));
+        if let Some((project, rest)) = after_projects.split_once("/databases/") {
+            if let Some((database, rel)) = rest.split_once("/documents/") {
+                if !project.contains('/') && !database.contains('/') {
+                    if project != expected_project {
+                        return Err(format!(
+                            "path project {project:?} does not match session project {expected_project:?}"
+                        ));
+                    }
+                    if database != expected_database {
+                        return Err(format!(
+                            "path database {database:?} does not match target database {expected_database:?}"
+                        ));
+                    }
+                    return Ok(rel);
+                }
+            }
         }
-        let Some((database, rel)) = rest.split_once("/documents/") else {
-            return Err(format!("invalid resource path {raw:?}"));
-        };
-        if database != expected_database {
-            return Err(format!(
-                "path database {database:?} does not match target database {expected_database:?}"
-            ));
-        }
-        return Ok(rel);
     }
     if let Some(after_databases) = stripped.strip_prefix("databases/") {
-        let Some((database, rel)) = after_databases.split_once("/documents/") else {
-            return Err(format!("invalid database document path {raw:?}"));
-        };
-        if database != expected_database {
-            return Err(format!(
-                "path database {database:?} does not match target database {expected_database:?}"
-            ));
+        if let Some((database, rel)) = after_databases.split_once("/documents/") {
+            if !database.contains('/') {
+                if database != expected_database {
+                    return Err(format!(
+                        "path database {database:?} does not match target database {expected_database:?}"
+                    ));
+                }
+                return Ok(rel);
+            }
         }
-        return Ok(rel);
     }
     Ok(stripped)
 }
@@ -2594,6 +2599,26 @@ service cloud.firestore {
             Some("uid-does-not-exist".to_owned()),
         ));
         assert!(matches!(missing, Err(RulesReplayError::UserNotFound(_))));
+
+        // Relative paths whose collection is named `projects` or `databases` are accepted intact.
+        for rel in ["projects/birding", "databases/site", "groups/a/documents/b"] {
+            let res = replay.replay_document_get(&req(rel, None)).unwrap();
+            assert_eq!(res.path, rel);
+        }
+
+        // Qualified paths targeting a different project or database are refused.
+        assert!(matches!(
+            replay.replay_document_get(&req(
+                "projects/other-project/databases/(default)/documents/sightings/estuary",
+                None,
+            )),
+            Err(RulesReplayError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            replay
+                .replay_document_get(&req("databases/other-db/documents/sightings/estuary", None)),
+            Err(RulesReplayError::InvalidArgument(_))
+        ));
 
         // Replays never record traces or mutate coverage diagnostics.
         let snap = rules.snapshot().unwrap();

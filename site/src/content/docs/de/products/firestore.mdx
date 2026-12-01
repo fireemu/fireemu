@@ -98,7 +98,7 @@ Eine OR-Abfrage kann für jeden Zweig einen eigenen zusammengesetzten Index erfo
 
 ### Einen CI-Job bei einem fehlenden Index scheitern lassen
 
-Der Bericht auf der Standardfehlerausgabe geht in einem CI-Log leicht unter. Unter `strict` (sowohl im Standardmodus `"refuse"` als auch in `"report"`) listet die Steuer-API jeden fehlenden zusammengesetzten Index über `GET /v1/firestore/missingIndexes` auf.
+Der Bericht auf der Standardfehlerausgabe geht in einem CI-Log leicht unter. Unter `strict` (sowohl im Standardmodus `"refuse"` als auch in `"report"`) listet die Steuer-API die aufgezeichneten fehlenden zusammengesetzten Indizes über `GET /v1/firestore/missingIndexes` auf.
 
 - **Indizes erzwingen und Diagnosen sammeln (Standard: `strict` + `"refuse"`):** Behalten Sie `firestore.missingIndexes = "refuse"` bei, damit Abfragen wie in der Produktion mit `FAILED_PRECONDITION` fehlschlagen, und lesen Sie nach dem Testlauf `GET /v1/firestore/missingIndexes`, ohne die Erzwingung zu lockern.
 - **Abfragen vorübergehend zulassen, um alle fehlenden Indizes in einem Lauf zu sammeln (`"report"` oder `--write-missing-indexes`):** Wenn die Suite beim ersten `FAILED_PRECONDITION` anhält, verwenden Sie `--write-missing-indexes` oder setzen Sie `firestore.missingIndexes = "report"`, um alle fehlenden Indizes in einem Lauf einzusammeln (beachten Sie, dass `"report"` Abfragen ausführt, die die Produktion ablehnen würde):

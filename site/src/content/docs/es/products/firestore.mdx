@@ -98,7 +98,7 @@ Una consulta OR puede requerir un índice compuesto independiente para cada rama
 
 ### Hacer fallar un trabajo de CI por un índice faltante
 
-El informe en la salida de error estándar es fácil de pasar por alto en el log de CI. Con `strict` (tanto en el modo predeterminado `"refuse"` como en `"report"`), la API de control enumera cada índice compuesto faltante mediante `GET /v1/firestore/missingIndexes`.
+El informe en la salida de error estándar es fácil de pasar por alto en el log de CI. Con `strict` (tanto en el modo predeterminado `"refuse"` como en `"report"`), la API de control enumera los índices compuestos faltantes registrados mediante `GET /v1/firestore/missingIndexes`.
 
 - **Exigir índices mientras recopilas diagnósticos (predeterminado: `strict` + `"refuse"`):** Mantén `firestore.missingIndexes = "refuse"` para que las consultas fallen con `FAILED_PRECONDITION` igual que en producción y consulta `GET /v1/firestore/missingIndexes` tras las pruebas sin relajar la política.
 - **Permitir consultas temporalmente para recopilar o generar todos los índices faltantes de una vez (`"report"` o `--write-missing-indexes`):** Si tu suite se detiene en el primer `FAILED_PRECONDITION`, usa `--write-missing-indexes` o configura `firestore.missingIndexes = "report"` para descubrir todos los índices faltantes en una sola ejecución (ten en cuenta que `"report"` ejecuta consultas que producción rechazaría):
