@@ -326,20 +326,36 @@ impl RulesReplay {
     }
 }
 
+fn is_even_relative_document_path(path: &str) -> bool {
+    let mut count = 0usize;
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2 && count % 2 == 0
+}
+
 fn normalize_replay_document_path<'a>(
     raw: &'a str,
     expected_project: &str,
     expected_database: &str,
 ) -> Result<&'a str, String> {
     let stripped = raw.strip_prefix('/').unwrap_or(raw);
-    // Only treat `raw` as a qualified resource name when its leading segments match
-    // `projects/{p}/databases/{db}/documents/{rel}` or `databases/{db}/documents/{rel}`.
-    // Ordinary relative document paths whose collection happens to be named `projects` or
-    // `databases` (for example `projects/birding` or `databases/site`) stay intact.
+    // Relative document paths always have an even number of segments (`col/doc/...`), whereas
+    // qualified resource names (`projects/{p}/databases/{db}/documents/{rel}` = 5 + even,
+    // `databases/{db}/documents/{rel}` = 3 + even) always have an odd total segment count.
+    // Check qualified forms only when the trailing `rel` itself has an even segment count so
+    // valid relative paths such as `projects/demo/databases/(default)/documents/record` (6
+    // segments) or `databases/(default)/documents/record` (4 segments) stay intact.
     if let Some(after_projects) = stripped.strip_prefix("projects/") {
         if let Some((project, rest)) = after_projects.split_once("/databases/") {
             if let Some((database, rel)) = rest.split_once("/documents/") {
-                if !project.contains('/') && !database.contains('/') {
+                if !project.contains('/')
+                    && !database.contains('/')
+                    && is_even_relative_document_path(rel)
+                {
                     if project != expected_project {
                         return Err(format!(
                             "path project {project:?} does not match session project {expected_project:?}"
@@ -357,7 +373,7 @@ fn normalize_replay_document_path<'a>(
     }
     if let Some(after_databases) = stripped.strip_prefix("databases/") {
         if let Some((database, rel)) = after_databases.split_once("/documents/") {
-            if !database.contains('/') {
+            if !database.contains('/') && is_even_relative_document_path(rel) {
                 if database != expected_database {
                     return Err(format!(
                         "path database {database:?} does not match target database {expected_database:?}"
@@ -2600,8 +2616,15 @@ service cloud.firestore {
         ));
         assert!(matches!(missing, Err(RulesReplayError::UserNotFound(_))));
 
-        // Relative paths whose collection is named `projects` or `databases` are accepted intact.
-        for rel in ["projects/birding", "databases/site", "groups/a/documents/b"] {
+        // Relative paths whose collection is named `projects` or `databases` (including 4- and
+        // 6-segment paths resembling resource prefixes) are accepted intact.
+        for rel in [
+            "projects/birding",
+            "databases/site",
+            "groups/a/documents/b",
+            "projects/demo-replay/databases/(default)/documents/record",
+            "databases/(default)/documents/record",
+        ] {
             let res = replay.replay_document_get(&req(rel, None)).unwrap();
             assert_eq!(res.path, rel);
         }
