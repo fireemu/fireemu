@@ -5389,7 +5389,11 @@ async fn streaming_pull_oversized_aggregate_keeps_the_original_codec_failure_and
 
 #[tokio::test]
 async fn streaming_pull_stays_live_across_minimum_and_maximum_raw_clock_replacement() {
-    let h = start().await;
+    // Use the emulator profile so no default 7-day retention window expires the message when
+    // jumping the clock to `LogicalInstant::MAX`; this test specifically verifies stream liveness
+    // and lease redelivery across extreme clock replacements.
+    let h =
+        start_with_bridge_and_policy(None, fireemu_adapter_pubsub::PagingPolicy::Emulator).await;
     let (subscription, published) = setup_stream_credit(&h, "extreme-clock", 1).await;
     let (tx, mut responses) = open_credit_stream(&h, &subscription).await;
     let first = next_credit_delivery(&mut responses, &published).await;
