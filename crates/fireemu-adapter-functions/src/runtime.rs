@@ -41,7 +41,7 @@ use crate::events::{
 };
 use crate::http::{
     forward, forward_stream_body, FunctionsHttpProfile, ProxiedResponse, ProxiedStreamResponse,
-    StreamCompletion, StreamStartError,
+    StreamCompletion, StreamResponsePolicy, StreamStartError,
 };
 use crate::runner::{Invocation, InvokeOutcome, Runner, SpawnSpec};
 use crate::task_scheduler::ActivePhase;
@@ -7180,10 +7180,12 @@ impl FunctionsRuntime {
             headers,
             || hyper::body::Bytes::copy_from_slice(body),
             profile,
+            StreamResponsePolicy::StrictStream,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn invoke_http_stream_body(
         self: &Arc<Self>,
         target: &HttpTarget,
@@ -7192,6 +7194,7 @@ impl FunctionsRuntime {
         headers: &[(String, String)],
         body: impl FnOnce() -> hyper::body::Bytes,
         profile: FunctionsHttpProfile,
+        stream_policy: StreamResponsePolicy,
     ) -> Result<HttpStreamStart, String> {
         if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("the Functions runtime is shutting down".to_owned());
@@ -7246,6 +7249,7 @@ impl FunctionsRuntime {
             body,
             deadline,
             crate::http::MAX_STREAMING_FUNCTION_RESPONSE_BYTES,
+            stream_policy,
         )
         .await
         {

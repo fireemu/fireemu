@@ -743,6 +743,17 @@ pub async fn forward_stream(
     .await
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StreamResponsePolicy {
+    /// Callable streaming: refuse non-identity `Content-Encoding` on any streamed response and
+    /// enforce the caller's exact `response_limit`.
+    StrictStream,
+    /// Progressive 2nd-gen HTTP SSE: enforce strict streaming rules for `text/event-stream`
+    /// responses, while letting non-SSE responses keep their `Content-Encoding` and buffered HTTP
+    /// size ceiling (`MAX_FUNCTION_RESPONSE_BYTES`).
+    ProgressiveSse,
+}
+
 async fn forward_stream_with_limit(
     addr: &str,
     method: &str,
@@ -760,11 +771,12 @@ async fn forward_stream_with_limit(
         || Bytes::copy_from_slice(body),
         deadline,
         response_limit,
+        StreamResponsePolicy::StrictStream,
     )
     .await
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn forward_stream_body(
     addr: &str,
     method: &str,
@@ -773,6 +785,7 @@ pub(crate) async fn forward_stream_body(
     body: impl FnOnce() -> Bytes,
     deadline: Option<tokio::time::Instant>,
     response_limit: u64,
+    policy: StreamResponsePolicy,
 ) -> Result<StartedStream, StreamStartError> {
     let request = streaming_request(addr, method, path_and_query, headers, body)
         .map_err(StreamStartError::Upstream)?;
@@ -804,16 +817,19 @@ pub(crate) async fn forward_stream_body(
             return Err(error);
         }
     };
-    let is_event_stream = response
-        .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|ct| {
-            ct.split(';')
-                .next()
-                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
-    let encoded = is_event_stream
+    let strict_stream_checks = match policy {
+        StreamResponsePolicy::StrictStream => true,
+        StreamResponsePolicy::ProgressiveSse => response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+            }),
+    };
+    let encoded = strict_stream_checks
         && response
             .headers()
             .get_all(hyper::header::CONTENT_ENCODING)
@@ -830,7 +846,7 @@ pub(crate) async fn forward_stream_body(
             "refusing a streamed response with a non-identity content encoding".to_owned(),
         ));
     }
-    let effective_limit = if is_event_stream {
+    let effective_limit = if strict_stream_checks {
         response_limit
     } else {
         response_limit.max(MAX_FUNCTION_RESPONSE_BYTES)
@@ -1897,7 +1913,7 @@ fn strict_default_content_type(
 
 struct HttpIngressMode {
     profile: FunctionsHttpProfile,
-    streaming: bool,
+    stream_policy: Option<StreamResponsePolicy>,
 }
 
 async fn invoke_runner(
@@ -1909,7 +1925,7 @@ async fn invoke_runner(
     body: Bytes,
     mode: HttpIngressMode,
 ) -> Result<Response<OutBody>, std::io::Error> {
-    if mode.streaming {
+    if let Some(stream_policy) = mode.stream_policy {
         return match runtime
             .invoke_http_stream_body(
                 target,
@@ -1918,6 +1934,7 @@ async fn invoke_runner(
                 headers,
                 || body,
                 mode.profile,
+                stream_policy,
             )
             .await
         {
@@ -2056,8 +2073,13 @@ async fn respond(
     let origin = function_origin(req.headers(), callable_preflight);
     let callable_streaming =
         !callable_preflight && streaming_callable && accepts_callable_stream(req.headers());
-    let streaming =
-        callable_streaming || (second_gen_plain_http && accepts_event_stream(req.headers()));
+    let stream_policy = if callable_streaming {
+        Some(StreamResponsePolicy::StrictStream)
+    } else if second_gen_plain_http && accepts_event_stream(req.headers()) {
+        Some(StreamResponsePolicy::ProgressiveSse)
+    } else {
+        None
+    };
     // An entry the daemon marked (a code-level callable that a configured manifest serves as an
     // `onRequest` function, strict profile, no App Check) runs the callable's wrapper too, so
     // its requests pass the same Bearer check. A preflight is the SDK's CORS handling and
@@ -2128,7 +2150,10 @@ async fn respond(
         &query.map_or_else(|| path.clone(), |q| format!("{path}?{q}")),
         &headers,
         body,
-        HttpIngressMode { profile, streaming },
+        HttpIngressMode {
+            profile,
+            stream_policy,
+        },
     )
     .await
 }

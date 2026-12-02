@@ -184,9 +184,14 @@ describe("Firestore page dogfood fixes", () => {
 
     const rows = view.getByTestId("new-document").querySelectorAll("tbody tr");
     const rowControls = (idx: number) => {
-      const inputs = rows[idx].querySelectorAll<HTMLInputElement>("input");
-      const select = rows[idx].querySelector<HTMLSelectElement>("select")!;
-      return { name: inputs[0], type: select, value: inputs[1] };
+      const row = rows[idx];
+      if (!row) throw new Error(`missing field row ${idx}`);
+      const inputs = row.querySelectorAll<HTMLInputElement>("input");
+      const name = inputs[0];
+      const value = inputs[1];
+      const select = row.querySelector<HTMLSelectElement>("select");
+      if (!name || !value || !select) throw new Error(`missing controls in field row ${idx}`);
+      return { name, type: select, value };
     };
 
     fireEvent.input(rowControls(0).name, { target: { value: "createdAt" } });
@@ -219,7 +224,9 @@ describe("Firestore page dogfood fixes", () => {
     fireEvent.click(view.getByTestId("new-document-save"));
     await waitFor(() => expect(firestoreApi.createDocument).toHaveBeenCalledTimes(1));
 
-    const [, , , submittedFields] = vi.mocked(firestoreApi.createDocument).mock.calls[0];
+    const firstCall = vi.mocked(firestoreApi.createDocument).mock.calls[0];
+    expect(firstCall).toBeDefined();
+    const [, , , submittedFields] = firstCall!;
     expect(submittedFields.createdAt).toEqual({ timestampValue: "2026-01-31T23:59:00Z" });
     expect(submittedFields.author).toEqual({
       referenceValue: "projects/demo-app/databases/(default)/documents/users/u1",
