@@ -6093,12 +6093,13 @@
       "preSha256": "e63cfe55acdff8a9bc891b596efcb9d8a8815f155d0eaf5ba2ae0f436d0058b9"
     },
     "tools/sdk-smoke/README.md": {
+      "editedAfterCascade": true,
       "maskedOccurrences": 2,
       "maskedOffsets": [
         19575,
         20801
       ],
-      "postSha256": "90dcde8293ffb784b7a517bd8b14b664461a8f90bdb27c4bc1da3eb8bd78cd2e",
+      "postSha256": "7016471ff482ff580e93b694232e8f16bab8b7a205e39eb0a11457a720a807fd",
       "preSha256": "48bb16c28ec77eeedea1c08212d93e9bcb868ee58133276a5d9c907d51be19cc"
     },
     "tools/sdk-smoke/index-merge-oracle.mjs": {
@@ -6178,6 +6179,7 @@
     "tools/compat-broad/batch_local.py": "The daemon configuration uses LOCAL_NUMBER.",
     "tools/compat-broad/campaign_explain.py": "Imports LOCAL_NUMBER and uses it in the expected daemon configuration.",
     "tools/compat-broad/campaign_explain_shadow.py": "The daemon configuration uses LOCAL_NUMBER.",
+    "tools/sdk-smoke/README.md": "Updated the App Check and Auth configuration smoke commands for strict-profile narrow rules and projectConfigManager().",
     "tools/sdk-smoke/index-merge-oracle.mjs": "The hard-coded expected number became a check that PRODUCTION_ORACLE_EXPECTED_PROJECT_NUMBER is set to a 10 to 13 digit number; the project id check (fireemu-35fe6) stays.",
     "tools/sdk-smoke/large-query.mjs": "Same as index-merge-oracle.mjs.",
     "tools/sdk-smoke/query-completion.mjs": "Same as index-merge-oracle.mjs.",
