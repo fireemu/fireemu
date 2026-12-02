@@ -6557,8 +6557,10 @@ mod config_reload_tests {
             ),
             watched: Vec::new(),
         };
+        let starts = plan::ServiceStarts::resolve(&cfg, &Selection::default()).unwrap();
         start_firestore_config_reload_supervisors(
             &cfg,
+            &starts,
             &backend,
             &rules,
             &std::collections::BTreeMap::new(),
@@ -6606,8 +6608,10 @@ mod config_reload_tests {
             ),
             watched: Vec::new(),
         };
+        let starts = plan::ServiceStarts::resolve(&cfg, &Selection::default()).unwrap();
         start_firestore_config_reload_supervisors(
             &cfg,
+            &starts,
             &backend,
             &rules,
             &std::collections::BTreeMap::new(),
@@ -6660,8 +6664,11 @@ mod config_reload_tests {
             ],
         };
         let barrier = Arc::new(fireemu_core_session::barrier::AdmissionBarrier::new());
+        let default_cfg = RuntimeConfig::default();
+        let starts = plan::ServiceStarts::resolve(&default_cfg, &Selection::default()).unwrap();
         start_firestore_config_reload_supervisors(
-            &RuntimeConfig::default(),
+            &default_cfg,
+            &starts,
             &Arc::new(LocalBackend::new(
                 Gateway {
                     enforce_limits: true,
@@ -6757,8 +6764,10 @@ mod config_reload_tests {
             watched: Vec::new(),
         };
         let barrier = Arc::new(fireemu_core_session::barrier::AdmissionBarrier::new());
+        let starts = plan::ServiceStarts::resolve(&cfg, &Selection::default()).unwrap();
         start_firestore_config_reload_supervisors(
             &cfg,
+            &starts,
             &backend,
             &default_rules,
             &database_rules,

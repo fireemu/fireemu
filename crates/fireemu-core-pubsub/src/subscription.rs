@@ -797,9 +797,9 @@ impl SubscriptionState {
     pub fn expire_deadlines(&mut self, now: impl Into<DeliveryTimes>) {
         let times = now.into();
         let mut any_acked = false;
-        if !self
+        if self
             .uniform_lease_deadline
-            .is_some_and(|stamp| !stamp.due(times))
+            .is_none_or(|stamp| stamp.due(times))
         {
             let expired: Vec<String> = self
                 .outstanding
