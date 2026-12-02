@@ -2566,7 +2566,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         let text_indexes = Arc::new(Mutex::new(if starts.firestore {
             control::load_text_indexes(&cfg)?
         } else {
-            Default::default()
+            fireemu_core_firestore::text_index::TextIndexCatalog::default()
         }));
         backend.set_text_indexes(text_indexes.clone(), cfg.production_exact).map_err(|error| error.to_string())?;
         // The sessions' fault plans (spec 18), shared by every adapter; empty until PUT.

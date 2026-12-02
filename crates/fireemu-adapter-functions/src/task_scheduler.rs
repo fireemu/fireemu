@@ -1159,11 +1159,6 @@ impl TaskScheduler {
     /// Describes task waits for bounded diagnostics. Due work remains
     /// included even before the dispatch coroutine observes its wakeup.
     pub(crate) fn idle_projection(&self, now: TaskTime, epoch: Option<i128>) -> Value {
-        let mut runnable = 0usize;
-        let mut excluded = 0usize;
-        let mut waiting = Vec::new();
-        let mut reasons = BTreeMap::<String, usize>::new();
-        let mut next_eligible_millis: Option<u128> = None;
         fn observe_wait(slot: &mut Option<u128>, wait: Duration) {
             let nanos = wait.as_nanos();
             if nanos == 0 {
@@ -1172,6 +1167,11 @@ impl TaskScheduler {
             let millis = nanos.div_ceil(1_000_000);
             *slot = Some(slot.map_or(millis, |cur| cur.min(millis)));
         }
+        let mut runnable = 0usize;
+        let mut excluded = 0usize;
+        let mut waiting = Vec::new();
+        let mut reasons = BTreeMap::<String, usize>::new();
+        let mut next_eligible_millis: Option<u128> = None;
         if let Some(ep) = epoch {
             for queue in self.queues.values() {
                 if let Some(wait) = queue.next_schedule_in(ep) {

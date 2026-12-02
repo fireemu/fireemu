@@ -4936,21 +4936,18 @@ fn send_file_bytes(
     if let Some(style) = strict_range {
         production_media_headers(&mut headers, meta, style);
     }
-    match (strict_range, &range) {
-        // Unsatisfiable strict ranges already returned 416 before reading payload bytes.
-        // A nonzero suffix of an empty object is satisfied by an empty 206 (JSON API only).
-        (Some(RangeStyle::Gcs), ParsedRange::EmptySuffix) => {
-            headers.push(("content-range".to_owned(), "bytes 0-0/0".to_owned()));
-            // Only the checksum of no bytes (recorded: the empty 206 carries `crc32c` alone).
-            headers.retain(|(name, _)| name != "x-goog-hash");
-            headers.push(("x-goog-hash".to_owned(), "crc32c=AAAAAA==".to_owned()));
-            return Ok(StorageResponse {
-                status: 206,
-                headers,
-                body: bytes::Bytes::new(),
-            });
-        }
-        _ => {}
+    // Unsatisfiable strict ranges already returned 416 before reading payload bytes.
+    // A nonzero suffix of an empty object is satisfied by an empty 206 (JSON API only).
+    if let (Some(RangeStyle::Gcs), ParsedRange::EmptySuffix) = (strict_range, &range) {
+        headers.push(("content-range".to_owned(), "bytes 0-0/0".to_owned()));
+        // Only the checksum of no bytes (recorded: the empty 206 carries `crc32c` alone).
+        headers.retain(|(name, _)| name != "x-goog-hash");
+        headers.push(("x-goog-hash".to_owned(), "crc32c=AAAAAA==".to_owned()));
+        return Ok(StorageResponse {
+            status: 206,
+            headers,
+            body: bytes::Bytes::new(),
+        });
     }
     if let ParsedRange::Satisfiable(start, end) = range {
         // The JSON API's partial answers carry no checksum of the whole object (recorded: every

@@ -907,6 +907,7 @@ fn resolve_project_dependent_config(
 /// `fireemu config lint`: loads the configuration as `up` does (so a configuration the daemon
 /// refuses fails here with the same message) and reports the settings it accepts and never
 /// reads. With `--deny-ineffective` a setting the allow list does not cover fails the command.
+#[allow(clippy::too_many_lines)]
 fn config_lint(flags: &[String], json: bool, options: &LintOptions) -> Result<(), CliError> {
     config::check_allow_entries(&options.allow)
         .map_err(|e| CliError::usage(format!("--allow: {e}")))?;

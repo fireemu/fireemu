@@ -764,6 +764,7 @@ async fn forward_stream_with_limit(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn forward_stream_body(
     addr: &str,
     method: &str,
@@ -2013,6 +2014,7 @@ fn add_strict_forwarding_headers(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn respond(
     runtime: Arc<FunctionsRuntime>,
     channels: Arc<crate::eventarc_channels::ChannelStore>,
