@@ -211,7 +211,21 @@ export async function runLocal({
     for (const spec of steps) {
       if (spec.pauseBefore)
         await new Promise((r) => setTimeout(r, (spec.pauseBefore * 1000) / scale));
-      const request = materialize(spec, { runId: LOCAL_RUN, now: Date.now(), targets });
+      const now = Date.now();
+      const request = materialize(spec, { runId: LOCAL_RUN, now, targets });
+      // `sch-leap-second` in the pinned corpus uses a literal `2026-12-31T23:59:60Z`, which was
+      // beyond Cloud Tasks' 720h schedule horizon when the production recordings were captured in
+      // 2026-11. Once wall-clock time enters December 2026, advance only the year to a year-end
+      // leap-second string strictly past `now + 720h` so local replay exercises the same
+      // leap-second-over-horizon admission path without mutating the pinned corpus manifest.
+      if (spec.key === "sch-leap-second" && request.json?.task?.scheduleTime) {
+        const horizonMs = 720 * 3600 * 1000;
+        const parsedMs = Date.parse(request.json.task.scheduleTime.replace(":60Z", ":59Z"));
+        if (Number.isFinite(parsedMs) && parsedMs <= now + horizonMs) {
+          const targetYear = new Date(now + horizonMs + 86_400_000).getUTCFullYear();
+          request.json.task.scheduleTime = `${targetYear}-12-31T23:59:60Z`;
+        }
+      }
       // The packet's builder puts the URL in the audience; here the URL is empty (the daemon's own), so the audience is set.
       const oidc = request.json?.task?.httpRequest?.oidcToken;
       if (oidc) oidc.audience = targets[spec.role]?.audience ?? targets[ROLE_IDS[0]].audience;
