@@ -46,6 +46,21 @@ _ENDPOINT_ENV_MAP = {
     "logging": "FIREBASE_LOGGING_EMULATOR_HOST",
 }
 
+_MANAGED_ENV_VARS = frozenset(
+    {
+        *_ENDPOINT_ENV_MAP.values(),
+        "FIREEMU_HOSTING_HOST",
+        "FIREBASE_CONFIG",
+        "NODE_PATH",
+        "FIREBASE_FIRESTORE_EMULATOR_ADDRESS",
+        "STORAGE_EMULATOR_HOST",
+        "FIREEMU_CONTROL_TOKEN",
+        "FIREEMU_CONTROL_URL",
+        "FIREEMU_APP_CHECK_JWKS_URL",
+        "FIREEMU_APP_CHECK_DEBUG_TOKEN_URL",
+    }
+)
+
 
 @dataclass(frozen=True)
 class Endpoint:
@@ -267,7 +282,19 @@ class TestWorld:
                     except (OSError, json.JSONDecodeError):
                         time.sleep(0.01)
                         continue
-                    if data.get("schemaVersion") == 1 and data.get("pid") == self._proc.pid:
+                    pid = data.get("pid")
+                    control_url = data.get("controlUrl")
+                    control_token = data.get("controlToken")
+                    if (
+                        data.get("schemaVersion") == 1
+                        and isinstance(pid, int)
+                        and not isinstance(pid, bool)
+                        and pid > 0
+                        and isinstance(control_url, str)
+                        and control_url
+                        and isinstance(control_token, str)
+                        and control_token
+                    ):
                         self.descriptor = data
                         self._populate_endpoints()
                         self.control("GET", "/health/ready")
@@ -395,10 +422,12 @@ class TestWorld:
         """Run a subprocess routed to this TestWorld's emulator endpoints."""
         if self._disposed:
             raise RuntimeError("TestWorld is disposed")
-        merged_env = dict(os.environ)
-        merged_env.update(self.environment)
+        merged_env = {k: v for k, v in os.environ.items() if k not in _MANAGED_ENV_VARS}
         if env:
-            merged_env.update(env)
+            for k, v in env.items():
+                if k not in _MANAGED_ENV_VARS:
+                    merged_env[k] = v
+        merged_env.update(self.environment)
         return subprocess.run(
             list(argv),
             cwd=str(cwd) if cwd is not None else self._cwd,
@@ -412,7 +441,11 @@ class TestWorld:
     @contextlib.contextmanager
     def apply_env(self) -> Iterator[dict[str, str]]:
         """Temporarily apply this world's emulator environment variables to os.environ."""
-        previous = {k: os.environ.get(k) for k in self.environment}
+        managed_keys = _MANAGED_ENV_VARS | set(self.environment.keys())
+        previous = {k: os.environ.get(k) for k in managed_keys}
+        for k in managed_keys:
+            if k not in self.environment:
+                os.environ.pop(k, None)
         os.environ.update(self.environment)
         try:
             yield dict(self.environment)

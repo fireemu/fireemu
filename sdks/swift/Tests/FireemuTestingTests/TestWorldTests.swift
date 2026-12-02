@@ -17,10 +17,12 @@ final class TestWorldTests: XCTestCase {
 
         // Spin up a tiny Python stdlib HTTP server as mock control plane
         let serverScript = tmpDir.appendingPathComponent("mock_fireemu.py")
+        let argsFile = tmpDir.appendingPathComponent("args.txt")
         let py = """
         import http.server, json, os, sys, threading
         from pathlib import Path
         args = sys.argv[1:]
+        Path(\(String(reflecting: argsFile.path))).write_text("\\n".join(args))
         ready_file = Path(args[args.index("--ready-file") + 1])
         calls = []
         class H(http.server.BaseHTTPRequestHandler):
@@ -57,7 +59,8 @@ final class TestWorldTests: XCTestCase {
         try py.write(to: serverScript, atomically: true, encoding: .utf8)
 
         let mockBin = tmpDir.appendingPathComponent("fireemu")
-        let wrapper = "#!/bin/sh\nexec /usr/bin/python3 \"\(serverScript.path)\" \"$@\"\n"
+        // Non-exec wrapper simulates npm launcher where launcher PID != daemon PID
+        let wrapper = "#!/bin/sh\n/usr/bin/python3 \"\(serverScript.path)\" \"$@\"\n"
         try wrapper.write(to: mockBin, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
 
@@ -111,5 +114,7 @@ final class TestWorldTests: XCTestCase {
                 XCTFail("expected outside origin error")
             } catch {}
         }
+        let passedArgs = try String(contentsOf: argsFile, encoding: .utf8)
+        XCTAssertTrue(passedArgs.contains("--clock-start\n2026-01-31T23:59:00Z"))
     }
 }

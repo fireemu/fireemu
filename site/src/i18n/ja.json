@@ -163,6 +163,6 @@
 	"landing.perf.official": "公式エミュレータ",
 	"landing.perf.faster": "{ratio}高速",
 	"landing.perf.lessMemory": "メモリ{ratio}",
-	"landing.perf.caption": "{runner}上で計測（{runners}台×{pairs}ペア試行、<code>emulator</code>プロファイルで測定・製品既定は<code>strict</code>、比較対象: <code>firebase-tools</code> {officialVersion}）。資材取得済み・毎試行新規プロセス起動。CIジョブ全体の短縮は別途計測が必要です。",
+	"landing.perf.caption": "{runner}上で計測（{runners}台×{pairs}ペア試行、Fireemu {fireemuVersion}・<code>{profile}</code>プロファイルで測定・製品既定は<code>{defaultProfile}</code>、比較対象: <code>firebase-tools</code> {officialVersion}）。資材取得済み・毎試行新規プロセス起動。CIジョブ全体の短縮は別途計測が必要です。",
 	"landing.perf.link": "計測方法と全ワークロード結果を見る"
 }

@@ -35,12 +35,14 @@ class TestWorldTest {
 
         try {
             Path mockBin = tempDir.resolve("fireemu");
-            String descJson = "{\"schemaVersion\":1,\"pid\":'$$',\"projectId\":\"demo-jvm\","
+            Path argsFile = tempDir.resolve("args.txt");
+            String descJson = "{\"schemaVersion\":1,\"pid\":999999,\"projectId\":\"demo-jvm\","
                 + "\"controlUrl\":\"http://127.0.0.1:" + port + "\","
                 + "\"controlToken\":\"mock-token\","
                 + "\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:18082\"}}";
             String script = "#!/bin/sh\n"
                 + "ready=\"\"\n"
+                + "printf '%s\\n' \"$@\" > '" + argsFile + "'\n"
                 + "while [ $# -gt 0 ]; do\n"
                 + "  if [ \"$1\" = \"--ready-file\" ]; then ready=\"$2\"; shift 2; continue; fi\n"
                 + "  shift\n"
@@ -82,8 +84,10 @@ class TestWorldTest {
                 assertThrows(IllegalArgumentException.class, () -> world.control("GET", "http://evil.example/x", null));
             }
 
-            assertTrue(calls.contains("POST /v1/sessions/default/clock:freeze"));
-            assertTrue(calls.contains("POST /v1/sessions/default/clock:set"));
+            String passedArgs = Files.readString(argsFile);
+            assertTrue(passedArgs.contains("--clock-start\n2026-01-31T23:59:00Z"));
+            assertTrue(!calls.contains("POST /v1/sessions/default/clock:freeze"));
+            assertTrue(!calls.contains("POST /v1/sessions/default/clock:set"));
             assertTrue(calls.contains("POST /v1/sessions/default/clock:runDue"));
             assertTrue(calls.contains("POST /v1/sessions/default/functions:awaitIdle"));
         } finally {

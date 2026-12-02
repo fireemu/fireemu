@@ -1163,6 +1163,22 @@ impl TaskScheduler {
         let mut excluded = 0usize;
         let mut waiting = Vec::new();
         let mut reasons = BTreeMap::<String, usize>::new();
+        let mut next_eligible_millis: Option<u128> = None;
+        fn observe_wait(slot: &mut Option<u128>, wait: Duration) {
+            let nanos = wait.as_nanos();
+            if nanos == 0 {
+                return;
+            }
+            let millis = nanos.div_ceil(1_000_000);
+            *slot = Some(slot.map_or(millis, |cur| cur.min(millis)));
+        }
+        if let Some(ep) = epoch {
+            for queue in self.queues.values() {
+                if let Some(wait) = queue.next_schedule_in(ep) {
+                    observe_wait(&mut next_eligible_millis, wait);
+                }
+            }
+        }
         let mut record = |function: &str,
                           reason: &str,
                           future: bool,
@@ -1173,6 +1189,9 @@ impl TaskScheduler {
                 excluded += 1;
             } else {
                 runnable += 1;
+            }
+            if let Some(d) = deadline {
+                observe_wait(&mut next_eligible_millis, d.saturating_duration_since(now));
             }
             if waiting.len() < 32 {
                 waiting.push(json!({
@@ -1233,6 +1252,7 @@ impl TaskScheduler {
             "runnable": runnable, "excluded": excluded,
             "omitted": (runnable + excluded).saturating_sub(waiting.len()),
             "waiting": waiting, "reasons": reasons, "failedTotal": self.failed_total,
+            "nextEligibleMillis": next_eligible_millis.map(|ms| ms.to_string()),
             "clock": match now { TaskTime::Real(_) => "real", TaskTime::Virtual(_) => "tasks" },
         })
     }

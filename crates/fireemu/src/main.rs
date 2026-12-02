@@ -457,7 +457,9 @@ const CONFIG_USAGE: &str = "usage: fireemu config show [--config <path>] [--fire
 #[derive(Default)]
 struct LintOptions {
     deny: bool,
+    deny_skipped_services: bool,
     allow: Vec<String>,
+    only: Option<String>,
 }
 
 /// Reads an allow-list file (UTF-8, LF or CRLF line endings, optional byte order mark): one key or `prefix.*` per line; blank lines and `#` comments
@@ -568,15 +570,23 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
                 flags.extend([args[index].clone(), value.clone()]);
                 index += 2;
             }
-            "--only" if !lint => {
+            "--only" => {
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| CliError::usage("--only needs a value"))?;
-                only = Some(value.clone());
+                if lint {
+                    lint_options.only = Some(value.clone());
+                } else {
+                    only = Some(value.clone());
+                }
                 index += 2;
             }
             "--deny-ineffective" if lint => {
                 lint_options.deny = true;
+                index += 1;
+            }
+            "--deny-skipped-services" if lint => {
+                lint_options.deny_skipped_services = true;
                 index += 1;
             }
             "--allow" if lint => {
@@ -903,9 +913,15 @@ fn config_lint(flags: &[String], json: bool, options: &LintOptions) -> Result<()
     let mut raw = parse_raw_options(flags, OptionContext::Start)?;
     // The report below carries the notes; the loader would print each one a second time.
     raw.verbosity = Verbosity::Quiet;
+    let selection = match &options.only {
+        Some(services) => {
+            Selection::parse(services).map_err(|e| CliError::usage(format!("--only: {}", e.0)))?
+        }
+        None => Selection::default(),
+    };
     let origin = discover_project_config(&mut raw)?;
     let (mut cfg, project_root, sources) =
-        load_project_config(&raw, &Selection::default()).map_err(note_discovered(&origin))?;
+        load_project_config(&raw, &selection).map_err(note_discovered(&origin))?;
     resolve_project_dependent_config(&mut cfg, &origin, &project_root)?;
     let (path, settings) = match &sources.canonical {
         Some(path) => {
@@ -924,6 +940,17 @@ fn config_lint(flags: &[String], json: bool, options: &LintOptions) -> Result<()
         .filter(|setting| !setting.allowed)
         .map(|setting| setting.key)
         .collect();
+    let skipped_json: Vec<serde_json::Value> = cfg
+        .skipped_services
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "service": entry.service,
+                "path": entry.path.as_ref().map(|p| diagnostic_path(p).to_string()),
+                "reason": entry.reason,
+            })
+        })
+        .collect();
     if json {
         let report = serde_json::json!({
             "config": path,
@@ -932,22 +959,36 @@ fn config_lint(flags: &[String], json: bool, options: &LintOptions) -> Result<()
                 .map(|s| serde_json::json!({"key": s.key, "note": s.note, "allowed": s.allowed}))
                 .collect::<Vec<_>>(),
             "denied": denied,
+            "skippedServices": skipped_json,
         });
         term::write_stdout_line(&serde_json::to_string_pretty(&report).expect("lint report"));
-    } else if let Some(path) = &path {
-        if settings.is_empty() {
-            term::write_stdout_line(&format!("{path}: no ineffective settings"));
-        }
-        for setting in &settings {
-            let label = if setting.allowed {
-                "allowed"
-            } else {
-                "ineffective"
-            };
-            term::write_stdout_line(&format!("{label}: {} ({path})", setting.note));
-        }
     } else {
-        term::write_stdout_line("no fireemu.toml or fireemu.json to lint; nothing is checked");
+        if let Some(path) = &path {
+            if settings.is_empty() {
+                term::write_stdout_line(&format!("{path}: no ineffective settings"));
+            }
+            for setting in &settings {
+                let label = if setting.allowed {
+                    "allowed"
+                } else {
+                    "ineffective"
+                };
+                term::write_stdout_line(&format!("{label}: {} ({path})", setting.note));
+            }
+        } else if cfg.skipped_services.is_empty() {
+            term::write_stdout_line("no fireemu.toml or fireemu.json to lint; nothing is checked");
+        }
+        for entry in &cfg.skipped_services {
+            let where_note = entry
+                .path
+                .as_ref()
+                .map(|p| format!(" ({})", diagnostic_path(p)))
+                .unwrap_or_default();
+            term::write_stdout_line(&format!(
+                "skipped: {}: {}{where_note}",
+                entry.service, entry.reason
+            ));
+        }
     }
     if options.deny && !denied.is_empty() {
         return Err(CliError::refused(format!(
@@ -959,6 +1000,18 @@ fn config_lint(flags: &[String], json: bool, options: &LintOptions) -> Result<()
             denied.join(", "),
             if denied.len() == 1 { "it" } else { "them" },
             if denied.len() == 1 { "it" } else { "them" },
+        )));
+    }
+    if options.deny_skipped_services && !cfg.skipped_services.is_empty() {
+        let names: Vec<&str> = cfg
+            .skipped_services
+            .iter()
+            .map(|entry| entry.service.as_str())
+            .collect();
+        return Err(CliError::refused(format!(
+            "configured {} skipped due to configuration errors ({}); fix the configuration or exclude with --only",
+            if names.len() == 1 { "service was" } else { "services were" },
+            names.join(", "),
         )));
     }
     Ok(())
@@ -2650,6 +2703,11 @@ fn load_project_config(
         sources.firebase_document = Some(json.clone());
         project_root = project_dir(path);
         let report = cfg.apply_firebase_json(json, &project_root, only)?;
+        for skipped in &mut cfg.skipped_services {
+            if skipped.path.is_none() {
+                skipped.path = Some(path.clone());
+            }
+        }
         if raw.verbosity > Verbosity::Quiet {
             for notice in &report.notices {
                 errln!("note: {}: {notice}", diagnostic_path(path));

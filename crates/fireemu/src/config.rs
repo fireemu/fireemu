@@ -1249,6 +1249,8 @@ pub struct RuntimeConfig {
     pub hosting_addr_explicit: bool,
     /// The site configuration loaded from firebase.json.
     pub hosting: Option<Vec<crate::hosting::Config>>,
+    /// Configured services that were skipped due to unsupported or malformed configuration.
+    pub skipped_services: Vec<SkippedService>,
     /// Eventarc HTTP bind address. The pinned official suite starts this dependency only
     /// when a Functions codebase is loaded; its default port is 9299.
     pub eventarc_addr: String,
@@ -2119,6 +2121,7 @@ impl Default for RuntimeConfig {
             hosting_addr: "127.0.0.1:5000".to_owned(),
             hosting_addr_explicit: false,
             hosting: None,
+            skipped_services: Vec::new(),
             eventarc_addr: "127.0.0.1:9299".to_owned(),
             eventarc_enabled: false,
             eventarc_addr_explicit: false,
@@ -3197,6 +3200,15 @@ pub const MAX_STORAGE_RULE_BUCKETS: usize = 1024;
 /// What applying a `firebase.json` produced besides the effective configuration: the
 /// notices to print once, in file order. Anything fireemu cannot honour is either an error
 /// (a selected product it does not serve) or exactly one of these lines; nothing is silent.
+/// A service that was configured in `firebase.json` but skipped because its configuration was
+/// unsupported or malformed when the service was not explicitly named in `--only`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedService {
+    pub service: String,
+    pub path: Option<std::path::PathBuf>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FirebaseJsonReport {
     /// One line per configuration fragment that was not applied in full.
@@ -4138,6 +4150,11 @@ impl RuntimeConfig {
         }
         if let Some(error) = hosting_unsupported {
             self.hosting = None;
+            self.skipped_services.push(SkippedService {
+                service: "hosting".to_owned(),
+                path: None,
+                reason: error.clone(),
+            });
             report.notices.push(format!(
                 "hosting: {error}; Hosting is not started (name it in --only to make this an error)"
             ));

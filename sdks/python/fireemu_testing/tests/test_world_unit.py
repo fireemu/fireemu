@@ -111,15 +111,62 @@ class PythonTestWorldUnitTests(unittest.TestCase):
                 proc = world.run([sys.executable, "-c", "import os; print(os.environ['FIRESTORE_EMULATOR_HOST'])"])
                 self.assertEqual(proc.stdout.strip(), "127.0.0.1:18080")
 
-                before = os.environ.get("FIRESTORE_EMULATOR_HOST")
-                with world.apply_env():
-                    self.assertEqual(os.environ.get("FIRESTORE_EMULATOR_HOST"), "127.0.0.1:18080")
-                self.assertEqual(os.environ.get("FIRESTORE_EMULATOR_HOST"), before)
+                # FF-2: outer emulator routes are scrubbed from child & apply_env, ordinary vars preserved
+                old_auth = os.environ.get("FIREBASE_AUTH_EMULATOR_HOST")
+                old_app = os.environ.get("APP_CUSTOM_SETTING")
+                os.environ["FIREBASE_AUTH_EMULATOR_HOST"] = "127.0.0.1:19099"
+                os.environ["APP_CUSTOM_SETTING"] = "keep-me"
+                try:
+                    # Passing full os.environ copy with stale FIRESTORE_EMULATOR_HOST must not override world route
+                    caller_env = dict(os.environ)
+                    caller_env["FIRESTORE_EMULATOR_HOST"] = "127.0.0.1:19999"
+                    caller_env["CALLER_EXTRA"] = "yes"
+                    proc2 = world.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import json, os; print(json.dumps({k: os.environ.get(k) for k in ('FIRESTORE_EMULATOR_HOST','FIREBASE_AUTH_EMULATOR_HOST','APP_CUSTOM_SETTING','CALLER_EXTRA')}))",
+                        ],
+                        env=caller_env,
+                    )
+                    seen = json.loads(proc2.stdout)
+                    self.assertEqual(seen["FIRESTORE_EMULATOR_HOST"], "127.0.0.1:18080")
+                    self.assertIsNone(seen["FIREBASE_AUTH_EMULATOR_HOST"])
+                    self.assertEqual(seen["APP_CUSTOM_SETTING"], "keep-me")
+                    self.assertEqual(seen["CALLER_EXTRA"], "yes")
+
+                    before = os.environ.get("FIRESTORE_EMULATOR_HOST")
+                    with world.apply_env():
+                        self.assertEqual(os.environ.get("FIRESTORE_EMULATOR_HOST"), "127.0.0.1:18080")
+                        self.assertIsNone(os.environ.get("FIREBASE_AUTH_EMULATOR_HOST"))
+                        self.assertEqual(os.environ.get("APP_CUSTOM_SETTING"), "keep-me")
+                    self.assertEqual(os.environ.get("FIRESTORE_EMULATOR_HOST"), before)
+                    self.assertEqual(os.environ.get("FIREBASE_AUTH_EMULATOR_HOST"), "127.0.0.1:19099")
+                finally:
+                    if old_auth is None:
+                        os.environ.pop("FIREBASE_AUTH_EMULATOR_HOST", None)
+                    else:
+                        os.environ["FIREBASE_AUTH_EMULATOR_HOST"] = old_auth
+                    if old_app is None:
+                        os.environ.pop("APP_CUSTOM_SETTING", None)
+                    else:
+                        os.environ["APP_CUSTOM_SETTING"] = old_app
 
                 recorded = world.control("GET", "/v1/calls")["calls"]
                 paths = [c["path"] for c in recorded]
                 self.assertIn("/v1/sessions/default/clock:runDue", paths)
                 self.assertIn("/v1/sessions/default/functions:awaitIdle", paths)
+
+    def test_launcher_child_pid_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            mock_bin = _write_mock_binary(tmp)
+            launcher = tmp / "launcher"
+            # Non-exec wrapper mimics npm launcher where launcher PID != daemon PID
+            launcher.write_text(f"#!/bin/sh\n{mock_bin} \"$@\"\n", encoding="utf-8")
+            launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR)
+            with create_test_world(binary_path=launcher, services=("firestore",)) as world:
+                self.assertEqual(world.endpoints["firestore"].port, 18080)
 
     def test_validation_guards_and_boundaries(self):
         from fireemu_testing import _parse_endpoint

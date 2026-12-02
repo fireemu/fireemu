@@ -166,6 +166,7 @@ public final class TestWorld {
         if let fb = options.firebaseJson { args.append(contentsOf: ["--firebase-json", fb]) }
         if options.noConfigDiscovery { args.append("--no-config-discovery") }
         if let imp = options.importDir { args.append(contentsOf: ["--import", imp]) }
+        if let cs = options.clockStart, !cs.isEmpty { args.append(contentsOf: ["--clock-start", cs]) }
         if options.services.contains("hosting") { args.append(contentsOf: ["--hosting-port", "0"]) }
         args.append(contentsOf: options.extraArgs)
 
@@ -209,10 +210,6 @@ public final class TestWorld {
             self.endpoints = Self.decodeEndpoints(controlUrl: controlUrlStr, hostingUrl: self.hostingUrl, env: self.environment)
 
             _ = try await control(method: "GET", path: "/health/ready")
-            if let cs = options.clockStart, !cs.isEmpty {
-                _ = try await clockFreeze()
-                _ = try await clockSet(instant: cs, allowBackwards: true)
-            }
             do {
                 _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots", body: ["name": Self.baselineSnapshot])
                 self.hasBaseline = true
@@ -258,7 +255,6 @@ public final class TestWorld {
         timeout: TimeInterval
     ) throws -> [String: Any] {
         let deadline = Date().addingTimeInterval(timeout)
-        let pid = Int(process.processIdentifier)
         while Date() < deadline {
             if !process.isRunning {
                 let stderr = (try? String(contentsOf: stderrFile, encoding: .utf8)) ?? ""
@@ -267,7 +263,9 @@ public final class TestWorld {
             if let data = try? Data(contentsOf: readyFile),
                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                let sv = obj["schemaVersion"] as? Int, sv == 1,
-               let dp = obj["pid"] as? Int, dp == pid {
+               let dp = obj["pid"] as? Int, dp > 0,
+               let cu = obj["controlUrl"] as? String, !cu.isEmpty,
+               let ct = obj["controlToken"] as? String, !ct.isEmpty {
                 return obj
             }
             Thread.sleep(forTimeInterval: 0.01)

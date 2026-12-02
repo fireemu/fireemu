@@ -247,6 +247,7 @@ const CONFIG_OPTIONS: &[OptionSpec] = &[
     opt(&["--changed"], Value::None, "show only: omit default and unset keys, printing only explicit, discovered, profile-derived, and productionExact-changed settings."),
     opt(&["--explicit"], Value::None, "show only: print only settings explicitly provided by configuration files, flags, or .firebaserc."),
     opt(&["--deny-ineffective"], Value::None, "lint only: exit 1 when the configuration sets a key that is accepted but has no effect and no --allow entry covers it. Default: the report is informational and the exit code is 0."),
+    opt(&["--deny-skipped-services"], Value::None, "lint only: exit 1 when a configured service (such as Hosting) is skipped due to a configuration error. Use --only to intentionally exclude a service."),
     opt(&["--allow"], Value::Required("<key>"), "lint only: a key (or prefix.* for every key below prefix) that may be set although it has no effect, for example a key kept for a later release. May be repeated. Default: none."),
     opt(&["--allow-file"], Value::Required("<path>"), "lint only: read --allow entries from a UTF-8 file (a byte order mark and CRLF line endings are accepted), one per line; blank lines and # comments are ignored."),
     opt(&["--out"], Value::Required("<path>"), "`config schema` only: write the schema to this file, replacing a regular file atomically; a symbolic link is refused. Default: print it to standard output."),
@@ -436,7 +437,7 @@ impl Topic {
     const fn synopsis(self) -> &'static str {
         match self {
             Self::Init => "  fireemu init [options]\n",
-            Self::Config => "  fireemu config show [--config <path>] [--firebase-json <path>] [--only <services>] [--changed|--explicit] [--json]\n  fireemu config lint [--config <path>] [--firebase-json <path>] [--json] [--deny-ineffective] [--allow <key>]... [--allow-file <path>]\n  fireemu config schema [--out <path>]\n",
+            Self::Config => "  fireemu config show [--config <path>] [--firebase-json <path>] [--only <services>] [--changed|--explicit] [--json]\n  fireemu config lint [--config <path>] [--firebase-json <path>] [--only <services>] [--json] [--deny-ineffective] [--deny-skipped-services] [--allow <key>]... [--allow-file <path>]\n  fireemu config schema [--out <path>]\n",
             Self::Up => "  fireemu up [options]\n  fireemu up --plan [--json] [options]\n  fireemu emulators:start [options]\n",
             Self::Exec => "  fireemu exec [options] \"shell script\"\n  fireemu exec [options] -- <command...>\n  fireemu exec --attach [--project <id>] [--log-verbosity <level>] -- <command...>\n  fireemu exec --plan [--json] [options] -- <command...>\n  fireemu emulators:exec [options] \"shell script\"\n  fireemu emulators:exec [options] -- <command...>\n",
             Self::Env => "  fireemu env [--project <id>] [--json | --shell]\n",

@@ -404,36 +404,51 @@ export async function createTestWorld(options={}){
         }
       }
       const waiting=Array.isArray(details.tasks?.waiting)?details.tasks.waiting:[];
-      const waitCandidates=waiting.map(w=>Number(w?.waitMillis)).filter(n=>Number.isFinite(n)&&n>0);
-      let nextStepMs=1000;
-      if(waitCandidates.length>0){
-        nextStepMs=Math.max(1000,Math.min(...waitCandidates)+100);
-      }else if(Number(details.tasks?.future??0)>0){
-        // scheduleTime-held tasks have waitMillis=null; compute exact delta from pendingTasks.scheduleTime.
-        const [sessionRes,fnRes]=await Promise.all([
-          control('GET','/v1/sessions/default'),
-          control('GET','/v1/sessions/default/functions'),
-        ]);
+      const eligibleRaw=Number(details.tasks?.nextEligibleMillis);
+      let exactWaitMs=Number.isFinite(eligibleRaw)&&eligibleRaw>0?eligibleRaw:null;
+      if(exactWaitMs===null){
+        const waitCandidates=waiting.map(w=>Number(w?.waitMillis)).filter(n=>Number.isFinite(n)&&n>0);
+        if(waitCandidates.length>0)exactWaitMs=Math.min(...waitCandidates);
+      }
+      if(exactWaitMs===null&&(Number(details.tasks?.excluded??details.tasks?.future??0)>0||waiting.some(w=>typeof w?.scheduleTime==='string'))){
+        const sessionRes=await control('GET','/v1/sessions/default');
         const nowMs=Date.parse(sessionRes?.clock?.clock??'');
         const deltas=[];
-        if(Number.isFinite(nowMs)&&Array.isArray(fnRes?.functions)){
-          for(const fn of fnRes.functions){
-            if(!Array.isArray(fn?.pendingTasks))continue;
-            for(const task of fn.pendingTasks){
-              const ts=Date.parse(task?.scheduleTime??'');
-              if(Number.isFinite(ts)&&ts>nowMs)deltas.push(ts-nowMs);
-            }
+        if(Number.isFinite(nowMs)){
+          for(const w of waiting){
+            const ts=Date.parse(w?.scheduleTime??'');
+            if(Number.isFinite(ts)&&ts>nowMs)deltas.push(ts-nowMs);
           }
         }
-        nextStepMs=deltas.length>0?Math.max(1000,Math.min(...deltas)+100):5000;
-      }else if(Number(details.retryWaiting??0)>0){
-        nextStepMs=5000;
+        if(deltas.length>0)exactWaitMs=Math.min(...deltas);
       }
-      if(advancedMs+nextStepMs>maxMs){
-        throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+      const remainingMs=maxMs-advancedMs;
+      let nextStepMs;
+      if(exactWaitMs!==null){
+        if(exactWaitMs>remainingMs){
+          throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+        }
+        nextStepMs=Math.min(remainingMs,Math.max(1,exactWaitMs));
+      }else{
+        if(remainingMs<=0){
+          throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+        }
+        const fallback=Number(details.retryWaiting??0)>0?5000:1000;
+        nextStepMs=Math.min(remainingMs,fallback);
       }
       await advanceAndSettle(nextStepMs,{scope:'runnable',timeoutSeconds,failOnFunctionError});
       advancedMs+=nextStepMs;
+      if(advancedMs>=maxMs||rounds>=maxRounds){
+        try{
+          const idle=await awaitIdle({scope:'all',timeoutSeconds:0});
+          return {rounds,advancedMs,idle};
+        }catch(err){
+          if(err?.status!==504||!err.details)throw err;
+        }
+        if(advancedMs>=maxMs){
+          throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+        }
+      }
     }
     throw Error(`clock.drain exceeded maxRounds (${maxRounds}) while work remained outstanding`);
   };

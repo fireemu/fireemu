@@ -15,6 +15,7 @@ vi.mock("../api/firestore", async (importOriginal) => {
     listCollectionIds: vi.fn(),
     listDocuments: vi.fn(),
     getDocument: vi.fn(),
+    createDocument: vi.fn(),
     listDatabases: vi.fn(),
   };
 });
@@ -161,5 +162,69 @@ describe("Firestore page dogfood fixes", () => {
     expect(mergeBox.textContent).toContain("run queries only against review-notes");
     expect(mergeBox.textContent).toContain("multiple databases refuses to write");
     expect(mergeBox.textContent).toContain("review-notes.indexes.json");
+  });
+
+  it("preserves timestamp, reference, and large integer types across NewDocumentForm Fields->JSON switch and blocks switching on invalid input", async () => {
+    vi.mocked(firestoreApi.createDocument).mockReturnValue(
+      okAsync({
+        name: "projects/demo-app/databases/(default)/documents/notes/doc-1",
+        fields: {},
+      }),
+    );
+    const view = mountAt("/firestore/notes");
+    const addBtn = await view.findByTestId("add-document");
+    fireEvent.click(addBtn);
+    await view.findByTestId("new-document");
+
+    // Enter an invalid timestamp first and verify switching to JSON stays in Fields mode with an error
+    const addFieldBtn = view.getByTestId("add-field");
+    fireEvent.click(addFieldBtn);
+    fireEvent.click(addFieldBtn);
+    fireEvent.click(addFieldBtn);
+
+    const rows = view.getByTestId("new-document").querySelectorAll("tbody tr");
+    const rowControls = (idx: number) => {
+      const inputs = rows[idx].querySelectorAll<HTMLInputElement>("input");
+      const select = rows[idx].querySelector<HTMLSelectElement>("select")!;
+      return { name: inputs[0], type: select, value: inputs[1] };
+    };
+
+    fireEvent.input(rowControls(0).name, { target: { value: "createdAt" } });
+    fireEvent.change(rowControls(0).type, { target: { value: "timestamp" } });
+    fireEvent.input(rowControls(0).value, { target: { value: "not-a-timestamp" } });
+
+    fireEvent.click(view.getByTestId("new-doc-mode-json"));
+    expect(view.queryByTestId("new-doc-json")).toBeNull();
+    expect(view.getByTestId("new-document").textContent).toContain("createdAt");
+
+    // Fix timestamp and populate reference, large integer, and a text field
+    fireEvent.input(rowControls(0).value, { target: { value: "2026-01-31T23:59:00Z" } });
+    fireEvent.input(rowControls(1).name, { target: { value: "author" } });
+    fireEvent.change(rowControls(1).type, { target: { value: "reference" } });
+    fireEvent.input(rowControls(1).value, { target: { value: "users/u1" } });
+
+    fireEvent.input(rowControls(2).name, { target: { value: "bigId" } });
+    fireEvent.change(rowControls(2).type, { target: { value: "number" } });
+    fireEvent.input(rowControls(2).value, { target: { value: "9007199254740993" } });
+
+    fireEvent.input(rowControls(3).name, { target: { value: "note" } });
+    fireEvent.input(rowControls(3).value, { target: { value: "before" } });
+
+    fireEvent.click(view.getByTestId("new-doc-mode-json"));
+    const jsonArea = (await view.findByTestId("new-doc-json")) as HTMLTextAreaElement;
+    const edited = JSON.parse(jsonArea.value);
+    edited.note = "after";
+    fireEvent.input(jsonArea, { target: { value: JSON.stringify(edited, null, 2) } });
+
+    fireEvent.click(view.getByTestId("new-document-save"));
+    await waitFor(() => expect(firestoreApi.createDocument).toHaveBeenCalledTimes(1));
+
+    const [, , , submittedFields] = vi.mocked(firestoreApi.createDocument).mock.calls[0];
+    expect(submittedFields.createdAt).toEqual({ timestampValue: "2026-01-31T23:59:00Z" });
+    expect(submittedFields.author).toEqual({
+      referenceValue: "projects/demo-app/databases/(default)/documents/users/u1",
+    });
+    expect(submittedFields.bigId).toEqual({ integerValue: "9007199254740993" });
+    expect(submittedFields.note).toEqual({ stringValue: "after" });
   });
 });

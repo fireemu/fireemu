@@ -172,12 +172,49 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	if _, err := world.ClockAdvance(5 * time.Second); err != nil {
 		t.Fatalf("ClockAdvance: %v", err)
 	}
-	out, err := world.Run(context.Background(), "/bin/sh", "-c", "printf '%s' \"$FIRESTORE_EMULATOR_HOST\"")
+	// FF-2: outer Auth route must be scrubbed by SetEnv and Run while ordinary vars remain
+	t.Setenv("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:19099")
+	t.Setenv("APP_CUSTOM_SETTING", "keep-go")
+
+	out, err := world.Run(context.Background(), "/bin/sh", "-c", "printf '%s|%s|%s' \"$FIRESTORE_EMULATOR_HOST\" \"${FIREBASE_AUTH_EMULATOR_HOST:-UNSET}\" \"$APP_CUSTOM_SETTING\"")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if string(out) != "127.0.0.1:18081" {
+	if string(out) != "127.0.0.1:18081|UNSET|keep-go" {
 		t.Fatalf("Run env mismatch: got %q", string(out))
+	}
+
+	t.Run("SetEnvScrubsAndRestores", func(t *testing.T) {
+		world.SetEnv(t)
+		if got := os.Getenv("FIRESTORE_EMULATOR_HOST"); got != "127.0.0.1:18081" {
+			t.Fatalf("SetEnv did not apply FIRESTORE_EMULATOR_HOST: got %q", got)
+		}
+		if _, exists := os.LookupEnv("FIREBASE_AUTH_EMULATOR_HOST"); exists {
+			t.Fatalf("SetEnv should scrub unselected FIREBASE_AUTH_EMULATOR_HOST")
+		}
+		if got := os.Getenv("APP_CUSTOM_SETTING"); got != "keep-go" {
+			t.Fatalf("SetEnv should preserve APP_CUSTOM_SETTING: got %q", got)
+		}
+	})
+	if got := os.Getenv("FIREBASE_AUTH_EMULATOR_HOST"); got != "127.0.0.1:19099" {
+		t.Fatalf("SetEnv cleanup did not restore FIREBASE_AUTH_EMULATOR_HOST: got %q", got)
+	}
+
+	// FF-1: launcher wrapper whose child daemon writes a different PID must be accepted
+	launcherPath := filepath.Join(t.TempDir(), "launcher-fireemu")
+	if err := os.WriteFile(launcherPath, []byte("#!/bin/sh\n\""+mockBin+"\" \"$@\"\n"), 0o755); err != nil {
+		t.Fatalf("write launcher: %v", err)
+	}
+	wLauncher, err := fireemu.New(fireemu.Options{
+		BinaryPath: launcherPath,
+		ProjectID:  "demo-launcher",
+		Services:   []string{"firestore"},
+	})
+	if err != nil {
+		t.Fatalf("New via launcher wrapper: %v", err)
+	}
+	if err := wLauncher.Close(); err != nil {
+		t.Fatalf("Close launcher world: %v", err)
 	}
 
 	mu.Lock()

@@ -393,6 +393,7 @@ const NewDocumentForm: Component<{
   const [fields, setFields] = createFieldsStore([{ name: "", type: "string", text: "" }]);
   const [mode, setMode] = createSignal<"fields" | "json">("fields");
   const [jsonText, setJsonText] = createSignal("{\n  \n}");
+  const [jsonBaseline, setJsonBaseline] = createSignal<Record<string, FsValue>>({});
   const [error, setError] = createSignal<string | null>(null);
   const switchMode = (next: "fields" | "json") => {
     setError(null);
@@ -402,12 +403,17 @@ const NewDocumentForm: Component<{
         fields.filter((f) => f.name || f.text),
         props.root,
       );
-      if (parsed.isOk()) {
-        setJsonText(JSON.stringify(fsFieldsToPlainJson(parsed.value), null, 2));
+      if (parsed.isErr()) {
+        setError(
+          t("firestore.invalidValue", { field: parsed.error.field, message: parsed.error.message }),
+        );
+        return;
       }
+      setJsonBaseline(parsed.value);
+      setJsonText(JSON.stringify(fsFieldsToPlainJson(parsed.value), null, 2));
       setMode("json");
     } else {
-      const parsed = plainJsonToFsFields(jsonText());
+      const parsed = plainJsonToFsFields(jsonText(), jsonBaseline());
       if (parsed.isErr()) {
         setError(parsed.error);
         return;
@@ -421,7 +427,7 @@ const NewDocumentForm: Component<{
     setError(null);
     let body: Record<string, FsValue>;
     if (mode() === "json") {
-      const parsed = plainJsonToFsFields(jsonText());
+      const parsed = plainJsonToFsFields(jsonText(), jsonBaseline());
       if (parsed.isErr()) {
         setError(parsed.error);
         return;

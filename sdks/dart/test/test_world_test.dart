@@ -20,13 +20,15 @@ void main() {
     final tmpDir = await Directory.systemTemp.createTemp('fireemu-dart-test-');
     try {
       final mockBin = File('${tmpDir.path}/fireemu');
-      final descJson = '{"schemaVersion":1,"pid":\'\$\$\',"projectId":"demo-dart",'
+      final argsFile = File('${tmpDir.path}/args.txt');
+      final descJson = '{"schemaVersion":1,"pid":999999,"projectId":"demo-dart",'
           '"controlUrl":"http://127.0.0.1:${server.port}",'
           '"controlToken":"mock-token",'
           '"environment":{"FIRESTORE_EMULATOR_HOST":"127.0.0.1:18083"}}';
       await mockBin.writeAsString(
         '#!/bin/sh\n'
         'ready=""\n'
+        'printf \'%s\\n\' "\$@" > "${argsFile.path}"\n'
         'while [ \$# -gt 0 ]; do\n'
         '  if [ "\$1" = "--ready-file" ]; then ready="\$2"; shift 2; continue; fi\n'
         '  shift\n'
@@ -62,8 +64,10 @@ void main() {
         ),
       );
 
-      expect(calls, contains('POST /v1/sessions/default/clock:freeze'));
-      expect(calls, contains('POST /v1/sessions/default/clock:set'));
+      final passedArgs = await argsFile.readAsString();
+      expect(passedArgs, contains('--clock-start\n2026-01-31T23:59:00Z'));
+      expect(calls, isNot(contains('POST /v1/sessions/default/clock:freeze')));
+      expect(calls, isNot(contains('POST /v1/sessions/default/clock:set')));
       expect(calls, contains('POST /v1/sessions/default/clock:runDue'));
       expect(calls, contains('POST /v1/sessions/default/functions:awaitIdle'));
     } finally {

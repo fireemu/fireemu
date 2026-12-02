@@ -2064,3 +2064,92 @@ fn plan_reports_structured_missing_import_error() {
         .expect("import path row");
     assert!(import_row["error"].is_string(), "{import_row}");
 }
+
+#[test]
+fn plan_and_config_lint_surface_skipped_hosting_and_support_deny_policy() {
+    let dir = project("malformed-hosting-rewrite");
+    std::fs::create_dir_all(dir.join("public")).unwrap();
+    std::fs::write(
+        dir.join("firebase.json"),
+        r#"{
+  "hosting": {
+    "public": "public",
+    "rewrites": [
+      { "regex": "(", "destination": "/" }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 1. up --plan --json surfaces skippedServices, warnings, and exact hosting reason
+    let plan = json_plan(&dir, &["up", "--plan", "--json"], &[]);
+    let hosting_row = plan["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "hosting")
+        .expect("hosting row");
+    assert_eq!(hosting_row["start"], false);
+    assert!(
+        hosting_row["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("skipped due to configuration error")),
+        "{hosting_row}"
+    );
+    let skipped = plan["skippedServices"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{plan}");
+    assert_eq!(skipped[0]["service"], "hosting");
+    assert!(skipped[0]["path"].as_str().is_some_and(|p| p.contains("firebase.json")));
+    assert!(skipped[0]["reason"].as_str().is_some_and(|r| !r.is_empty()));
+
+    // 2. config lint --json includes skippedServices
+    let lint_json_out = run(&dir, &["config", "lint", "--json"], &[]);
+    assert!(lint_json_out.status.success(), "{}", stderr(&lint_json_out));
+    let lint_json: Value = serde_json::from_slice(&lint_json_out.stdout).unwrap();
+    assert_eq!(lint_json["skippedServices"].as_array().unwrap().len(), 1);
+    assert_eq!(lint_json["skippedServices"][0]["service"], "hosting");
+
+    // 3. config lint --deny-skipped-services fails when Hosting is intended
+    let deny_out = run(&dir, &["config", "lint", "--deny-skipped-services"], &[]);
+    assert!(
+        !deny_out.status.success(),
+        "expected --deny-skipped-services to fail for malformed hosting"
+    );
+
+    // 4. config lint --only auth --deny-skipped-services succeeds (deliberate exclusion)
+    let only_auth_out = run(
+        &dir,
+        &["config", "lint", "--only", "auth", "--deny-skipped-services"],
+        &[],
+    );
+    assert!(
+        only_auth_out.status.success(),
+        "deliberate --only auth must not fail --deny-skipped-services: {}",
+        stderr(&only_auth_out)
+    );
+
+    // 5. Valid Hosting passes --deny-skipped-services
+    let valid_dir = project("valid-hosting-rewrite");
+    std::fs::create_dir_all(valid_dir.join("public")).unwrap();
+    std::fs::write(
+        valid_dir.join("firebase.json"),
+        r#"{
+  "hosting": {
+    "public": "public",
+    "rewrites": [
+      { "source": "**", "destination": "/index.html" }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+    let valid_out = run(&valid_dir, &["config", "lint", "--deny-skipped-services"], &[]);
+    assert!(valid_out.status.success(), "{}", stderr(&valid_out));
+
+    // 6. Absent Hosting passes --deny-skipped-services
+    let absent_dir = project("absent-hosting");
+    std::fs::write(absent_dir.join("firebase.json"), "{}").unwrap();
+    let absent_out = run(&absent_dir, &["config", "lint", "--deny-skipped-services"], &[]);
+    assert!(absent_out.status.success(), "{}", stderr(&absent_out));
+}

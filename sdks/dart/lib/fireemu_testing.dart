@@ -166,6 +166,9 @@ class TestWorld {
     if (options.importDir != null) {
       args.addAll(['--import', options.importDir!]);
     }
+    if (options.clockStart != null && options.clockStart!.isNotEmpty) {
+      args.addAll(['--clock-start', options.clockStart!]);
+    }
     if (options.services.contains('hosting')) {
       args.addAll(['--hosting-port', '0']);
     }
@@ -239,10 +242,6 @@ class TestWorld {
       );
 
       await world.control('GET', '/health/ready');
-      if (options.clockStart != null && options.clockStart!.isNotEmpty) {
-        await world.clockFreeze();
-        await world.clockSet(options.clockStart!, allowBackwards: true);
-      }
       try {
         await world.control(
           'POST',
@@ -308,7 +307,12 @@ class TestWorld {
           final parsed = jsonDecode(await readyFile.readAsString());
           if (parsed is Map<String, dynamic> &&
               parsed['schemaVersion'] == 1 &&
-              parsed['pid'] == process.pid) {
+              parsed['pid'] is int &&
+              (parsed['pid'] as int) > 0 &&
+              parsed['controlUrl'] is String &&
+              (parsed['controlUrl'] as String).isNotEmpty &&
+              parsed['controlToken'] is String &&
+              (parsed['controlToken'] as String).isNotEmpty) {
             return parsed;
           }
         } catch (_) {}

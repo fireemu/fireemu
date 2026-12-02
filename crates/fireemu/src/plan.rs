@@ -183,8 +183,13 @@ fn service_rows(
             "hosting",
             starts.hosting,
             &cfg.hosting_addr,
-            not_in_only(only.hosting)
-                .or_else(|| Some("firebase.json has no hosting.public".to_owned())),
+            not_in_only(only.hosting).or_else(|| {
+                cfg.skipped_services
+                    .iter()
+                    .find(|entry| entry.service == "hosting")
+                    .map(|entry| format!("skipped due to configuration error: {}", entry.reason))
+                    .or_else(|| Some("firebase.json has no hosting.public".to_owned()))
+            }),
             !cfg.hosting_addr_explicit,
         ),
         row(
@@ -928,6 +933,17 @@ fn build(
     let rows = service_rows(cfg, &options.only, &starts, facts.ui);
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
+    for entry in &cfg.skipped_services {
+        let where_note = entry
+            .path
+            .as_ref()
+            .map(|p| format!(" ({})", crate::diagnostic_path(p)))
+            .unwrap_or_default();
+        warnings.push(format!(
+            "{}{where_note}: {}; service is not started (name it in --only to make this an error)",
+            entry.service, entry.reason
+        ));
+    }
 
     let inherited = classify_inherited(
         parent,
@@ -1048,6 +1064,11 @@ fn build(
         "functions": functions,
         "developmentDefaults": development_defaults,
         "ineffective": ineffective,
+        "skippedServices": cfg.skipped_services.iter().map(|entry| json!({
+            "service": entry.service,
+            "path": entry.path.as_ref().map(|p| crate::diagnostic_path(p).to_string()),
+            "reason": entry.reason,
+        })).collect::<Vec<_>>(),
         "warnings": warnings,
         "errors": errors,
     });

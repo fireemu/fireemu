@@ -113,6 +113,29 @@ var endpointEnvVars = map[string]string{
 	"logging":   "FIREBASE_LOGGING_EMULATOR_HOST",
 }
 
+var managedEnvVars = map[string]struct{}{
+	"FIRESTORE_EMULATOR_HOST":             {},
+	"FIREBASE_AUTH_EMULATOR_HOST":         {},
+	"FIREBASE_STORAGE_EMULATOR_HOST":      {},
+	"FIREEMU_FUNCTIONS_HOST":              {},
+	"FIREEMU_HOSTING_HOST":                {},
+	"CLOUD_EVENTARC_EMULATOR_HOST":        {},
+	"CLOUD_TASKS_EMULATOR_HOST":           {},
+	"PUBSUB_EMULATOR_HOST":                {},
+	"FIREBASE_DATABASE_EMULATOR_HOST":     {},
+	"FIREEMU_APP_CHECK_EMULATOR_HOST":     {},
+	"FIREBASE_EMULATOR_HUB":               {},
+	"FIREBASE_LOGGING_EMULATOR_HOST":      {},
+	"FIREBASE_CONFIG":                     {},
+	"NODE_PATH":                           {},
+	"FIREBASE_FIRESTORE_EMULATOR_ADDRESS": {},
+	"STORAGE_EMULATOR_HOST":               {},
+	"FIREEMU_CONTROL_TOKEN":               {},
+	"FIREEMU_CONTROL_URL":                 {},
+	"FIREEMU_APP_CHECK_JWKS_URL":          {},
+	"FIREEMU_APP_CHECK_DEBUG_TOKEN_URL":   {},
+}
+
 // Start launches a new fireemu Test World and registers automatic cleanup on tb.
 func Start(tb testing.TB, opts Options) *World {
 	tb.Helper()
@@ -259,7 +282,7 @@ func New(opts Options) (*World, error) {
 		raw, err := os.ReadFile(readyFile)
 		if err == nil {
 			var desc readyDescriptor
-			if json.Unmarshal(raw, &desc) == nil && desc.SchemaVersion == 1 && desc.PID == cmd.Process.Pid {
+			if json.Unmarshal(raw, &desc) == nil && desc.SchemaVersion == 1 && desc.PID > 0 && desc.ControlURL != "" && desc.ControlToken != "" {
 				w.controlURL = strings.TrimRight(desc.ControlURL, "/")
 				w.controlToken = desc.ControlToken
 				w.Environment = desc.Environment
@@ -370,15 +393,45 @@ func (w *World) Control(method, path string, body any) (map[string]any, error) {
 	return out, nil
 }
 
-// SetEnv applies this world's emulator environment variables to tb using tb.Setenv.
+// SetEnv applies this world's emulator environment variables to tb, clearing managed
+// routing variables for unselected services and restoring the prior environment on cleanup.
 func (w *World) SetEnv(tb testing.TB) {
 	tb.Helper()
-	for k, v := range w.Environment {
-		tb.Setenv(k, v)
+	type savedVar struct {
+		key    string
+		value  string
+		existed bool
 	}
+	var saved []savedVar
+	seen := make(map[string]struct{}, len(managedEnvVars)+len(w.Environment))
+	for k := range managedEnvVars {
+		seen[k] = struct{}{}
+	}
+	for k := range w.Environment {
+		seen[k] = struct{}{}
+	}
+	for k := range seen {
+		val, ok := os.LookupEnv(k)
+		saved = append(saved, savedVar{key: k, value: val, existed: ok})
+		if next, inWorld := w.Environment[k]; inWorld {
+			_ = os.Setenv(k, next)
+		} else if ok {
+			_ = os.Unsetenv(k)
+		}
+	}
+	tb.Cleanup(func() {
+		for _, s := range saved {
+			if s.existed {
+				_ = os.Setenv(s.key, s.value)
+			} else {
+				_ = os.Unsetenv(s.key)
+			}
+		}
+	})
 }
 
-// Run executes a subprocess with this world's emulator environment variables injected.
+// Run executes a subprocess with this world's emulator environment variables injected,
+// scrubbing inherited emulator routing variables for unselected services.
 func (w *World) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	w.mu.Lock()
 	closed := w.closed
@@ -388,7 +441,18 @@ func (w *World) Run(ctx context.Context, name string, args ...string) ([]byte, e
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = w.workDir
-	env := os.Environ()
+	ambient := os.Environ()
+	env := make([]string, 0, len(ambient)+len(w.Environment))
+	for _, entry := range ambient {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, managed := managedEnvVars[key]; managed {
+			continue
+		}
+		if _, inWorld := w.Environment[key]; inWorld {
+			continue
+		}
+		env = append(env, entry)
+	}
 	for k, v := range w.Environment {
 		env = append(env, k+"="+v)
 	}

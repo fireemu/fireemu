@@ -84,21 +84,50 @@ You can also pin and verify release archives declaratively with `mise` / `aqua` 
 
 ## Create `fireemu.toml`
 
+<Tabs syncKey="install-method">
+<TabItem label="npm">
+
 ```sh
 npx fireemu init
-```
-
-`init` writes `fireemu.toml` in the current directory. In interactive mode it asks which [compatibility profile](../../guides/profiles/) to use (`strict` is the default and recommended) and whether to reference an existing `firebase.json`. Referencing `firebase.json` does not copy it: Security Rules, indexes, Functions codebases, and ports are read straight from `firebase.json` on every start.
-
-For scripts and CI, skip the prompts:
-
-```sh
+# Or non-interactive for scripts and CI:
 npx fireemu init --yes
 ```
 
+</TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+fireemu init
+# Or non-interactive for scripts and CI:
+fireemu init --yes
+```
+
+</TabItem>
+<TabItem label="Homebrew">
+
+```sh
+fireemu init
+# Or non-interactive for scripts and CI:
+fireemu init --yes
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+```sh
+fireemu init
+# Or non-interactive for scripts and CI:
+fireemu init --yes
+```
+
+</TabItem>
+</Tabs>
+
+`init` writes `fireemu.toml` in the current directory. In interactive mode it asks which [compatibility profile](../../guides/profiles/) to use (`strict` is the default and recommended) and whether to reference an existing `firebase.json`. Referencing `firebase.json` does not copy it: Security Rules, indexes, Functions codebases, and ports are read straight from `firebase.json` on every start.
+
 An existing `fireemu.toml` is left alone unless you pass `--force`. If a `fireemu.json` already exists, remove it before creating `fireemu.toml`.
 
-`npx fireemu init --yes` generates this file (comments added here to explain each line):
+`fireemu init --yes` (or `npx fireemu init --yes`) generates this file (comments added here to explain each line):
 
 <Tabs syncKey="config-format">
 <TabItem label="TOML">
@@ -144,9 +173,36 @@ See the [configuration schema](../../reference/configuration/) for every availab
 
 ## Start the emulators
 
+<Tabs syncKey="install-method">
+<TabItem label="npm">
+
 ```sh
 npx fireemu up
 ```
+
+</TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+fireemu up
+```
+
+</TabItem>
+<TabItem label="Homebrew">
+
+```sh
+fireemu up
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+```sh
+fireemu up
+```
+
+</TabItem>
+</Tabs>
 
 `up` keeps the emulators running until you press `Ctrl+C`. Open the [Emulator UI](../../guides/ui/) at `http://127.0.0.1:4000/ui/` to browse data, check logs, and control the clock.
 
@@ -156,9 +212,36 @@ The startup banner prints which configuration files were loaded and whether Fire
 
 Use `exec` when you want Fireemu to run only for the lifetime of a command, such as a test suite:
 
+<Tabs syncKey="install-method">
+<TabItem label="npm">
+
 ```sh
 npx fireemu exec -- npm test
 ```
+
+</TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+fireemu exec -- python -m pytest
+```
+
+</TabItem>
+<TabItem label="Homebrew">
+
+```sh
+fireemu exec -- python -m pytest
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+```sh
+fireemu exec -- python -m pytest
+```
+
+</TabItem>
+</Tabs>
 
 `exec` handles the full lifecycle:
 
@@ -218,14 +301,48 @@ Fireemu uses the same default ports as the Firebase Local Emulator Suite. Ports 
 
 ## Get help
 
-Every subcommand prints its full flag reference with `--help`:
+Every subcommand prints its full flag reference with `--help`, and `doctor` checks the installation you selected:
+
+<Tabs syncKey="install-method">
+<TabItem label="npm">
 
 ```sh
+npx fireemu --version
 npx fireemu --help
-npx fireemu exec --help
+npx fireemu doctor
 ```
 
-If startup fails, run `npx fireemu doctor` and see [Troubleshooting](../../guides/troubleshooting/).
+</TabItem>
+<TabItem label="Nix (Flakes)">
+
+```sh
+fireemu --version
+fireemu --help
+fireemu doctor
+```
+
+</TabItem>
+<TabItem label="Homebrew">
+
+```sh
+fireemu --version
+fireemu --help
+fireemu doctor
+```
+
+</TabItem>
+<TabItem label="Shell">
+
+```sh
+fireemu --version
+fireemu --help
+fireemu doctor
+```
+
+</TabItem>
+</Tabs>
+
+If startup fails, run `doctor` with the same invocation you installed above and see [Troubleshooting](../../guides/troubleshooting/).
 
 ## Related
 

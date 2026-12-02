@@ -97,6 +97,9 @@ public final class TestWorld implements AutoCloseable {
         if (options.importDir() != null) {
             cmd.add("--import"); cmd.add(options.importDir().toString());
         }
+        if (options.clockStart() != null && !options.clockStart().isEmpty()) {
+            cmd.add("--clock-start"); cmd.add(options.clockStart());
+        }
         if (options.services().contains("hosting")) {
             cmd.add("--hosting-port"); cmd.add("0");
         }
@@ -149,10 +152,6 @@ public final class TestWorld implements AutoCloseable {
             this.endpoints = Collections.unmodifiableMap(eps);
 
             control("GET", "/health/ready", null);
-            if (options.clockStart() != null && !options.clockStart().isEmpty()) {
-                clockFreeze();
-                clockSet(options.clockStart(), true);
-            }
             try {
                 control("POST", "/v1/sessions/default/snapshots", Map.of("name", BASELINE_SNAPSHOT));
                 this.hasBaseline = true;
@@ -208,7 +207,6 @@ public final class TestWorld implements AutoCloseable {
     private Map<String, Object> waitForReady(Path readyFile, Path stderrFile, Duration timeout)
             throws IOException, InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
-        long pid = process.pid();
         while (System.nanoTime() < deadline) {
             if (!process.isAlive()) {
                 String stderr = Files.exists(stderrFile) ? Files.readString(stderrFile) : "";
@@ -221,8 +219,12 @@ public final class TestWorld implements AutoCloseable {
                         Map<String, Object> desc = (Map<String, Object>) parsed;
                         Object sv = desc.get("schemaVersion");
                         Object dp = desc.get("pid");
+                        Object cu = desc.get("controlUrl");
+                        Object ct = desc.get("controlToken");
                         if (sv instanceof Number && ((Number) sv).intValue() == 1
-                                && dp instanceof Number && ((Number) dp).longValue() == pid) {
+                                && dp instanceof Number && ((Number) dp).longValue() > 0
+                                && cu instanceof String && !((String) cu).isEmpty()
+                                && ct instanceof String && !((String) ct).isEmpty()) {
                             return desc;
                         }
                     }
