@@ -6107,10 +6107,11 @@ impl FirestoreState {
         version: Option<CommitVersion>,
     ) -> Result<(Vec<DocumentPath>, QueryStats), FirestoreError> {
         if query.find_nearest.is_some() {
-            let (documents, stats) = self.run_find_nearest_with_stats(query, version)?;
-            let paths = documents
+            let (candidates, stats) = self.select_nearest_candidates(query, version)?;
+            let paths = candidates
+                .into_sorted_vec()
                 .into_iter()
-                .map(|document| document.path)
+                .map(|candidate| candidate.document.path.clone())
                 .collect();
             return Ok((paths, stats));
         }

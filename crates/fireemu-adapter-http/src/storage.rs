@@ -4870,6 +4870,20 @@ fn send_file_bytes(
     // Emulator mode preserves the official emulator's whole-object fallback; strict answers as
     // production does (recorded, lean-v4 and lean-v5, both dialects).
     let range = parse_range(req.header("range"), len);
+    match (strict_range, &range) {
+        // The JSON API: the sentence as `text/html` and the unsatisfied range of the object.
+        (Some(RangeStyle::Gcs), ParsedRange::Unsatisfiable) => {
+            drop(store);
+            return Ok(html_text(416, "Request range not satisfiable")
+                .with_header("content-range", format!("bytes */{len}")));
+        }
+        // The Firebase dialect: an XML error naming the range that was asked for.
+        (Some(RangeStyle::Firebase), ParsedRange::Unsatisfiable) => {
+            drop(store);
+            return Ok(firebase_range_not_satisfiable(meta, req));
+        }
+        _ => {}
+    }
     let interval = match range {
         ParsedRange::Satisfiable(start, end) => start..end,
         _ => 0..len,
@@ -4923,15 +4937,7 @@ fn send_file_bytes(
         production_media_headers(&mut headers, meta, style);
     }
     match (strict_range, &range) {
-        // The JSON API: the sentence as `text/html` and the unsatisfied range of the object.
-        (Some(RangeStyle::Gcs), ParsedRange::Unsatisfiable) => {
-            return Ok(html_text(416, "Request range not satisfiable")
-                .with_header("content-range", format!("bytes */{len}")));
-        }
-        // The Firebase dialect: an XML error naming the range that was asked for.
-        (Some(RangeStyle::Firebase), ParsedRange::Unsatisfiable) => {
-            return Ok(firebase_range_not_satisfiable(meta, req));
-        }
+        // Unsatisfiable strict ranges already returned 416 before reading payload bytes.
         // A nonzero suffix of an empty object is satisfied by an empty 206 (JSON API only).
         (Some(RangeStyle::Gcs), ParsedRange::EmptySuffix) => {
             headers.push(("content-range".to_owned(), "bytes 0-0/0".to_owned()));
@@ -8549,6 +8555,82 @@ fn a_partial_spill_read_holds_the_store_lock_until_the_body_is_read() {
         .unwrap();
     assert_eq!(bytes.as_ref(), b"old");
     drop(guard);
+    drop(store);
+    drop(process);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn strict_416_returns_without_reading_spilled_payload_bytes() {
+    let root = std::env::temp_dir().join(format!(
+        "storage-strict-416-zero-read-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let process = fireemu_core_storage::spill::ProcessSpill::create(&root).unwrap();
+    let store = Mutex::new(ObjectStore::new(1));
+    let bucket = BucketName::try_new("example.test").unwrap();
+    let name = ObjectName::try_new("spilled.bin").unwrap();
+    let meta = {
+        let mut guard = StoreGuard {
+            guard: store.lock().unwrap(),
+            sink: None,
+        };
+        guard.set_spill(Some((process.spill_dir(), 0)));
+        guard
+            .put(
+                &bucket,
+                &name,
+                b"0123456789".to_vec(),
+                NewMetadata::default(),
+                Precondition::default(),
+                LogicalInstant::UNIX_EPOCH,
+            )
+            .unwrap()
+    };
+    // Delete the backing spill file: any payload read would fail with SpillFailed (500).
+    for entry in std::fs::read_dir(process.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("spill-"))
+        {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let req = StorageRequest {
+        method: "GET".to_owned(),
+        path: "/v0/b/example.test/o/spilled.bin".to_owned(),
+        query: "alt=media".to_owned(),
+        headers: std::collections::BTreeMap::from([(
+            "range".to_owned(),
+            "bytes=10-".to_owned(),
+        )]),
+        body: Vec::new(),
+        host: Some("127.0.0.1:9199".to_owned()),
+        app_check: Vec::new(),
+        remote_peer: false,
+    };
+    for style in [RangeStyle::Gcs, RangeStyle::Firebase] {
+        let guard = StoreGuard {
+            guard: store.lock().unwrap(),
+            sink: None,
+        };
+        let resp = send_file_bytes(guard, &meta, &req, Some(style))
+            .expect("strict 416 must not read spilled payload bytes");
+        assert_eq!(resp.status, 416);
+        if matches!(style, RangeStyle::Gcs) {
+            assert!(resp
+                .headers
+                .iter()
+                .any(|(k, v)| k == "content-range" && v == "bytes */10"));
+        } else {
+            assert!(std::str::from_utf8(&resp.body)
+                .unwrap()
+                .contains("<Code>InvalidRange</Code>"));
+        }
+    }
     drop(store);
     drop(process);
     std::fs::remove_dir_all(root).unwrap();

@@ -877,6 +877,49 @@ fn ordered_path_selection_uses_document_name_to_break_value_ties() {
 }
 
 #[test]
+fn find_nearest_path_selection_clones_zero_documents_and_matches_full_execution() {
+    use fireemu_core_firestore::query::{DistanceMeasure, FindNearest};
+    let mut db = FirestoreState::new();
+    let payload = "x".repeat(32 * 1024);
+    let mut writes = Vec::new();
+    for i in 0..64u32 {
+        let mut fields = BTreeMap::new();
+        fields.insert("body".to_owned(), Value::String(payload.clone()));
+        fields.insert(
+            "embedding".to_owned(),
+            Value::Vector(vec![f64::from(i) / 64.0, 1.0 - f64::from(i) / 64.0]),
+        );
+        writes.push(set(&format!("docs/d{i:03}"), fields));
+    }
+    db.commit(&writes, None, LogicalInstant::from_unix_seconds(1_788_000_000))
+        .unwrap();
+
+    let mut query = Query::new(QueryScope::collection(None, collection("docs")));
+    query.find_nearest = Some(FindNearest {
+        vector_field: fp("embedding"),
+        query_vector: vec![0.0, 1.0],
+        distance_measure: DistanceMeasure::Euclidean,
+        limit: 40,
+        distance_result_field: Some(fp("dist")),
+        distance_threshold: None,
+    });
+
+    let (paths, selection_stats) = db.run_query_paths_with_stats(&query, None).unwrap();
+    assert_eq!(paths.len(), 40);
+    assert_eq!(selection_stats.cloned_documents, 0);
+    assert_eq!(selection_stats.cloned_field_bytes, 0);
+
+    let (full_docs, _) = db.run_query_with_stats(&query, None).unwrap();
+    let (page_docs, page_stats) = db.documents_at_query_paths_with_stats(&query, &paths[..32], None);
+    assert_eq!(page_stats.cloned_documents, 32);
+    assert_eq!(page_docs.len(), 32);
+    for (a, b) in page_docs.iter().zip(full_docs.iter().take(32)) {
+        assert_eq!(a.path, b.path);
+        assert_eq!(a.fields.get("dist"), b.fields.get("dist"));
+    }
+}
+
+#[test]
 fn collection_scope_and_name_limit_visit_only_the_requested_rows() {
     let mut db = FirestoreState::new();
     let now = LogicalInstant::from_unix_seconds(1_788_000_000);

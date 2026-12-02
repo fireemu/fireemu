@@ -115,16 +115,19 @@ impl Listen {
         frame("d", &self.path, view, self.tag())
     }
 
-    /// The messages a write sends this listen; `fresh` is the view after it.
-    pub fn changes(&self, tree: &Tree, change: &Change, fresh: &Json) -> Vec<String> {
+    /// The messages a write sends this listen, updating cached view state only for windowed queries.
+    pub fn apply_change(&mut self, tree: &Tree, change: &Change) -> Vec<String> {
         if self.window.is_some() {
-            self.window_changes(tree, change, fresh)
+            let fresh = self.view(tree);
+            let frames = self.window_changes(tree, change, &fresh);
+            self.last = fresh;
+            frames
         } else {
-            self.plain_changes(tree, change, fresh)
+            self.plain_changes(tree, change)
         }
     }
 
-    fn plain_changes(&self, tree: &Tree, change: &Change, fresh: &Json) -> Vec<String> {
+    fn plain_changes(&self, tree: &Tree, change: &Change) -> Vec<String> {
         let location = &self.path;
         match change {
             Change::Put {
@@ -134,7 +137,8 @@ impl Listen {
                 if location.contains(path) {
                     vec![frame("d", path, &value_at(tree, path), None)]
                 } else if path.contains(location) {
-                    vec![frame("d", location, fresh, None)]
+                    let view = self.view(tree);
+                    vec![frame("d", location, &view, None)]
                 } else {
                     Vec::new()
                 }
@@ -147,7 +151,8 @@ impl Listen {
                     return message("m", base, &data, None);
                 }
                 if written.iter().any(|path| path.contains(location)) {
-                    return vec![frame("d", location, fresh, None)];
+                    let view = self.view(tree);
+                    return vec![frame("d", location, &view, None)];
                 }
                 let below: Vec<Path> = written
                     .into_iter()
@@ -505,5 +510,66 @@ mod tests {
             owned.get("key").unwrap()
         ));
         assert!(as_map(&Json::Null).is_empty());
+    }
+
+    #[test]
+    fn plain_listener_leaf_update_builds_zero_full_views() {
+        use fireemu_core_database::{Limits, ServerValueContext};
+        let limits = Limits::default();
+        let ctx = ServerValueContext { now_millis: 0 };
+        let mut tree = Tree::default();
+        let root = Path::parse("/rooms/42/messages", &limits).unwrap();
+        let mut children = BTreeMap::new();
+        for i in 0..1_000 {
+            children.insert(format!("m{i:04}"), Json::String(format!("payload-{i}")));
+        }
+        tree.set(&root, &Json::Object(children), ctx).unwrap();
+
+        let mut listeners: Vec<Listen> = (0..10)
+            .map(|client| Listen {
+                client,
+                namespace: "default".to_owned(),
+                path: root.clone(),
+                tag: None,
+                window: None,
+                query: None,
+                last: Json::Null,
+            })
+            .collect();
+
+        // Leaf update below the watched subtree: zero full-view reconstructions across 10 listeners.
+        let leaf = Path::parse("/rooms/42/messages/m0500", &limits).unwrap();
+        tree.set(&leaf, &Json::String("updated".to_owned()), ctx)
+            .unwrap();
+        let change = Change::Put {
+            path: leaf.clone(),
+            effective: true,
+        };
+        let before = views_built();
+        for listen in &mut listeners {
+            let frames = listen.apply_change(&tree, &change);
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].contains("rooms/42/messages/m0500"));
+            assert!(frames[0].contains("updated"));
+        }
+        assert_eq!(
+            views_built() - before,
+            0,
+            "leaf update on plain listeners must not materialize full subtree views"
+        );
+
+        // Ancestor replacement still materializes the full view for each listener.
+        let ancestor = Path::parse("/rooms/42", &limits).unwrap();
+        let replace = Change::Put {
+            path: ancestor,
+            effective: true,
+        };
+        let before_ancestor = views_built();
+        for listen in &mut listeners {
+            let frames = listen.apply_change(&tree, &replace);
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].contains("rooms/42/messages"));
+        }
+        assert_eq!(views_built() - before_ancestor, 10);
     }
 }

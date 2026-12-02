@@ -1818,6 +1818,9 @@ fn refresh_target_delta(
             }
         }
         TargetKind::Query(query) => {
+            if changed_paths.iter().all(|path| !query.scope.contains(path)) {
+                return Ok(Some(0));
+            }
             let Some(matched) = db
                 .run_incremental_query_shared(query, changed_paths)
                 .map_err(|error| crate::encode::status_from_error(&error))?
@@ -4519,6 +4522,46 @@ mod refresh_tests {
         assert!(complete_delta_paths(&input, CommitVersion::from_value(1)).is_some());
         assert!(complete_delta_paths(&input, CommitVersion::from_value(2)).is_none());
         assert!(complete_delta_paths(&RefreshInput::Full, CommitVersion::from_value(1)).is_none());
+    }
+
+    #[test]
+    fn limited_query_skips_full_refresh_when_complete_delta_misses_scope() {
+        let mut database = FirestoreState::new();
+        database
+            .commit(&[set("posts/p1"), set("posts/p2")], None, LogicalInstant::UNIX_EPOCH)
+            .unwrap();
+        let parent = database_parent("projects/demo-app/databases/(default)").unwrap();
+        let mut query = Query::new(fireemu_core_firestore::query::QueryScope::collection(
+            None,
+            CollectionId::try_new("posts").unwrap(),
+        ));
+        query.limit = Some(25);
+        let read_time = prost_types::Timestamp::default();
+        let mut target = TargetState {
+            target_hash: target_hash(&TargetKind::Query(Box::new(query.clone()))),
+            kind: TargetKind::Query(Box::new(query.clone())),
+            parent,
+            known: KnownDocuments::default(),
+            resume: None,
+            once: false,
+            assigned: false,
+            resume_answer: ResumeAnswer::Exact,
+            current: true,
+            pending: Vec::new(),
+        };
+        let unrelated = BTreeSet::from([path("presence/u1"), path("presence/u2")]);
+        let before = FULL_TARGET_REFRESHES.with(std::cell::Cell::get);
+        let examined =
+            refresh_target_delta(&database, 1, &mut target, read_time, &unrelated).unwrap();
+        assert_eq!(examined, Some(0));
+        assert_eq!(FULL_TARGET_REFRESHES.with(std::cell::Cell::get) - before, 0);
+        assert!(target.pending.is_empty());
+
+        // A change inside the watched collection still falls back to full refresh for limited queries.
+        let matching = BTreeSet::from([path("posts/p3")]);
+        let fallback =
+            refresh_target_delta(&database, 1, &mut target, read_time, &matching).unwrap();
+        assert_eq!(fallback, None);
     }
 
     #[test]

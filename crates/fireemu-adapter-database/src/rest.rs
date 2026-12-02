@@ -1461,9 +1461,7 @@ impl Database {
             if listen.namespace != namespace || !change.touches(&listen.path) {
                 continue;
             }
-            let fresh = listen.view(&ns.tree);
-            let frames = listen.changes(&ns.tree, change, &fresh);
-            listen.last = fresh;
+            let frames = listen.apply_change(&ns.tree, change);
             self.pushes
                 .extend(frames.into_iter().map(|frame| (listen.client, frame)));
         }
@@ -1525,7 +1523,9 @@ impl Database {
         if current_hash != hash {
             self.pushes.push((listen.client, listen.snapshot(&view)));
         }
-        listen.last = view;
+        if listen.window.is_some() {
+            listen.last = view;
+        }
         self.listens.insert(self.next_listen, listen);
         self.next_listen += 1;
     }
