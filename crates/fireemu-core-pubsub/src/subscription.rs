@@ -354,6 +354,8 @@ struct Entry {
     state: Delivery,
     /// How many times this message has been handed to a subscriber.
     delivery_attempt: u32,
+    /// Restored via a valid snapshot seek; exempt from subscription retention expiry.
+    retention_exempt: bool,
 }
 
 /// A message returned by a pull.
@@ -668,6 +670,7 @@ impl SubscriptionState {
                 available_at: Stamp::now(now.into()),
             },
             delivery_attempt: 0,
+            retention_exempt: false,
         });
         self.retained_bytes += message_bytes;
         Ok(())
@@ -771,7 +774,9 @@ impl SubscriptionState {
     }
 
     fn is_retention_expired(&self, entry: &Entry, now: LogicalInstant) -> bool {
-        if self.config.enable_message_ordering || !self.config.push_config.push_endpoint.is_empty()
+        if entry.retention_exempt
+            || self.config.enable_message_ordering
+            || !self.config.push_config.push_endpoint.is_empty()
         {
             return false;
         }
@@ -844,7 +849,8 @@ impl SubscriptionState {
         let now_nanos = now.as_nanos();
         let mut any_acked = false;
         for entry in &mut self.entries[self.first_unacked..] {
-            if matches!(entry.state, Delivery::Available { .. })
+            if !entry.retention_exempt
+                && matches!(entry.state, Delivery::Available { .. })
                 && now_nanos.saturating_sub(entry.stored.publish_time.as_nanos()) >= retention_nanos
             {
                 entry.state = Delivery::Acked;
@@ -900,7 +906,6 @@ impl SubscriptionState {
         admit: impl FnOnce(&[&StoredMessage]) -> bool,
     ) -> PullOutcome {
         let times = now.into();
-        self.expire_retained_available(times.logical);
         if !forwarding_authorized && std::mem::take(&mut self.may_have_pending_forwards) {
             for entry in &mut self.entries[self.first_unacked..] {
                 if entry.state == Delivery::ForwardPending {
@@ -910,6 +915,7 @@ impl SubscriptionState {
                 }
             }
         }
+        self.expire_retained_available(times.logical);
         let mut out = PullOutcome::default();
         if max == 0 {
             return out;
@@ -1333,6 +1339,7 @@ impl SubscriptionState {
                     available_at: Stamp::now(times),
                 },
                 delivery_attempt: 0,
+                retention_exempt: true,
             }),
         );
         for entry in &mut self.entries {
@@ -1344,6 +1351,9 @@ impl SubscriptionState {
                     available_at: Stamp::now(times),
                 };
                 entry.delivery_attempt = 0;
+                if unacknowledged_message_ids.contains(&entry.stored.message_id) {
+                    entry.retention_exempt = true;
+                }
             } else {
                 entry.state = Delivery::Acked;
             }
@@ -1684,6 +1694,7 @@ mod tests {
                 stored: Arc::clone(&shared),
                 state: Delivery::Acked,
                 delivery_attempt: 1,
+                retention_exempt: false,
             })
             .collect();
         s.rebuild_indexes();
@@ -1701,6 +1712,7 @@ mod tests {
             stored: Arc::new(stored("acked", b"a", 100)),
             state: Delivery::Acked,
             delivery_attempt: 1,
+            retention_exempt: false,
         });
         s.rebuild_indexes();
         s.retained_bytes = MAX_RETAINED_BYTES_PER_SUB;

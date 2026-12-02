@@ -318,9 +318,11 @@ export async function createTestWorld(options={}){
     await control('DELETE',`/v1/sessions/default/snapshots/${encodeURIComponent(resolved)}`);
   };
   const ownedEnvTargets=new Set();
+  let lastAppliedEnv={};
   const injectEnv=(target=process.env)=>{
     check();
     const env=current.environment;
+    lastAppliedEnv=env;
     const keys=new Set([...emulatorVariables,...Object.keys(env)]);
     for(const skip of nonInjectableEnv)keys.delete(skip);
     let stack=globalEnvInjectionStacks.get(target);
@@ -338,7 +340,7 @@ export async function createTestWorld(options={}){
         }
       }
     }
-    const entry={world,getEnv:()=>current.environment};
+    const entry={world,getEnv:()=>current?.environment??lastAppliedEnv};
     stack.entries.push(entry);
     ownedEnvTargets.add(target);
     applyEnvInjection(target,env);
@@ -349,8 +351,11 @@ export async function createTestWorld(options={}){
       const currentStack=globalEnvInjectionStacks.get(target);
       if(!currentStack)return;
       const idx=currentStack.entries.indexOf(entry);
-      if(idx!==-1)currentStack.entries.splice(idx,1);
+      if(idx===-1)return;
+      const wasTop=idx===currentStack.entries.length-1;
+      currentStack.entries.splice(idx,1);
       if(!currentStack.entries.some(e=>e.world===world))ownedEnvTargets.delete(target);
+      if(!wasTop)return;
       if(currentStack.entries.length>0){
         const top=currentStack.entries[currentStack.entries.length-1];
         applyEnvInjection(target,top.getEnv());
@@ -546,6 +551,7 @@ export async function createTestWorld(options={}){
         catch(error){const failure=snapshotFailure(error,budget.signal);if(prepared)try{await removeSnapshotTree(generationDirectory);}catch(cleanupError){retainCleanupError(failure,cleanupError);}throw failure;}
         finally{budget.close();}
         await start(prepared,generationDirectory);
+        lastAppliedEnv=current.environment;
         for(const target of ownedEnvTargets){
           const stack=globalEnvInjectionStacks.get(target);
           if(stack&&stack.entries.length>0&&stack.entries[stack.entries.length-1].world===world){

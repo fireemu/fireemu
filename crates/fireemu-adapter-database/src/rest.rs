@@ -2969,25 +2969,34 @@ mod tests {
             );
         }
         assert_eq!(crate::listen::views_built(), before);
-        session.receive(
+        let frames = session.receive(
             &mut db,
             r#"{"t":"d","d":{"r":20,"a":"p","b":{"p":"/big/k1","d":7}}}"#,
             0,
         );
-        assert_eq!(crate::listen::views_built(), before + 1);
+        // Plain listeners emit the leaf update directly without rebuilding the full subtree view.
+        assert_eq!(crate::listen::views_built(), before);
+        assert!(
+            frames
+                .replies
+                .iter()
+                .any(|frame| frame.contains("big/k1") && frame.contains("\"d\":7")),
+            "expected leaf push frame for /big/k1, got {:?}",
+            frames.replies
+        );
         // A write of what is stored changes nothing, so it rebuilds nothing either.
         session.receive(
             &mut db,
             r#"{"t":"d","d":{"r":21,"a":"p","b":{"p":"/big/k1","d":7.0}}}"#,
             0,
         );
-        assert_eq!(crate::listen::views_built(), before + 1);
+        assert_eq!(crate::listen::views_built(), before);
         // Neither does a merge whose only entry there changes nothing.
         session.receive(
             &mut db,
             r#"{"t":"d","d":{"r":22,"a":"m","b":{"p":"/","d":{"other":99,"big/k1":7}}}}"#,
             0,
         );
-        assert_eq!(crate::listen::views_built(), before + 1);
+        assert_eq!(crate::listen::views_built(), before);
     }
 }

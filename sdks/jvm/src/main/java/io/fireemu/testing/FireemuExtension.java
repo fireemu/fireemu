@@ -5,6 +5,9 @@ import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.BeforeAllCallback;
 import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.extension.ParameterContext;
+import org.junit.jupiter.api.extension.ParameterResolutionException;
+import org.junit.jupiter.api.extension.ParameterResolver;
 
 /**
  * JUnit 5 extension managing a {@link TestWorld}.
@@ -12,11 +15,19 @@ import org.junit.jupiter.api.extension.ExtensionContext;
  * <p>By default ({@link #of(TestWorldOptions)} / {@link #defaults()}), one suite-scoped world is
  * shared across sequential test methods and automatically rewound before each method. Concurrent
  * method execution on a suite-scoped extension is detected and rejected to prevent one test from
- * rewinding another test's writes. For parallel JUnit classes, use
- * {@link #perMethod(TestWorldOptions)} to isolate each test method in its own world.
+ * rewinding another test's writes.
+ *
+ * <p>For parallel JUnit classes, use {@link #perMethod(TestWorldOptions)} to isolate each test
+ * method in its own world. In per-method mode, inject {@code TestWorld} as a test method parameter
+ * (recommended, works across threads including {@code @Timeout(threadMode = SEPARATE_THREAD)}), or
+ * call {@link #world()} on the test setup thread.
  */
 public final class FireemuExtension
-        implements BeforeAllCallback, BeforeEachCallback, AfterEachCallback, AfterAllCallback {
+        implements BeforeAllCallback, BeforeEachCallback, AfterEachCallback, AfterAllCallback, ParameterResolver {
+    private static final ExtensionContext.Namespace NS =
+            ExtensionContext.Namespace.create(FireemuExtension.class);
+    private static final String WORLD_KEY = "world";
+
     private final TestWorldOptions options;
     private final boolean perMethod;
     private final Object lock = new Object();
@@ -42,11 +53,20 @@ public final class FireemuExtension
         return new FireemuExtension(options, true);
     }
 
+    /**
+     * Returns the active {@link TestWorld}. In {@link #perMethod} mode this reads the current
+     * thread's world; for separate-thread test execution modes (such as JUnit's
+     * {@code @Timeout(threadMode = SEPARATE_THREAD)}), accept {@code TestWorld} as a test method
+     * parameter instead.
+     */
     public TestWorld world() {
         if (perMethod) {
             TestWorld w = methodWorld.get();
             if (w == null) {
-                throw new IllegalStateException("FireemuExtension (per-method) has not been initialized for this test");
+                throw new IllegalStateException(
+                    "FireemuExtension (per-method) has no world on this thread; "
+                    + "accept TestWorld as a test method parameter when running in a separate thread."
+                );
             }
             return w;
         }
@@ -56,6 +76,24 @@ public final class FireemuExtension
             }
             return sharedWorld;
         }
+    }
+
+    @Override
+    public boolean supportsParameter(ParameterContext parameterContext, ExtensionContext extensionContext)
+            throws ParameterResolutionException {
+        return parameterContext.getParameter().getType().equals(TestWorld.class);
+    }
+
+    @Override
+    public Object resolveParameter(ParameterContext parameterContext, ExtensionContext extensionContext)
+            throws ParameterResolutionException {
+        if (perMethod && extensionContext != null) {
+            TestWorld stored = extensionContext.getStore(NS).get(WORLD_KEY, TestWorld.class);
+            if (stored != null) {
+                return stored;
+            }
+        }
+        return world();
     }
 
     @Override
@@ -71,7 +109,11 @@ public final class FireemuExtension
     @Override
     public void beforeEach(ExtensionContext context) throws Exception {
         if (perMethod) {
-            methodWorld.set(TestWorld.start(options));
+            TestWorld w = TestWorld.start(options);
+            methodWorld.set(w);
+            if (context != null) {
+                context.getStore(NS).put(WORLD_KEY, w);
+            }
             return;
         }
         String testId = context != null ? context.getUniqueId() : Thread.currentThread().getName();
@@ -111,10 +153,12 @@ public final class FireemuExtension
     @Override
     public void afterEach(ExtensionContext context) {
         if (perMethod) {
-            TestWorld w = methodWorld.get();
+            TestWorld w = context != null ? context.getStore(NS).remove(WORLD_KEY, TestWorld.class) : null;
+            TestWorld tl = methodWorld.get();
             methodWorld.remove();
-            if (w != null) {
-                w.close();
+            TestWorld toClose = w != null ? w : tl;
+            if (toClose != null) {
+                toClose.close();
             }
             return;
         }

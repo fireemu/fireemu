@@ -2664,6 +2664,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         } = prepared;
         start_firestore_config_reload_supervisors(
             &cfg,
+            &starts,
             &backend,
             &rules,
             &database_rules,

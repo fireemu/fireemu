@@ -4122,54 +4122,59 @@ fn reload_file_text_indexes(
 
 fn start_firestore_config_reload_supervisors(
     cfg: &RuntimeConfig,
+    starts: &plan::ServiceStarts,
     backend: &Arc<LocalBackend>,
     rules: &Arc<RulesetSlot>,
     database_rules: &std::collections::BTreeMap<String, Arc<RulesetSlot>>,
     storage_rules: &LoadedStorageRules,
     barrier: &Arc<fireemu_core_session::barrier::AdmissionBarrier>,
 ) {
-    for (database, files) in &cfg.firestore_databases {
-        if let Some(path) = &files.rules {
-            let slot = if database == fireemu_core_types::ids::DatabaseId::DEFAULT {
-                Some(rules)
-            } else {
-                database_rules.get(database)
-            };
-            if let Some(slot) = slot {
-                start_rules_reload_supervisor(path.clone(), "Firestore rules", slot, barrier);
+    if starts.firestore {
+        for (database, files) in &cfg.firestore_databases {
+            if let Some(path) = &files.rules {
+                let slot = if database == fireemu_core_types::ids::DatabaseId::DEFAULT {
+                    Some(rules)
+                } else {
+                    database_rules.get(database)
+                };
+                if let Some(slot) = slot {
+                    start_rules_reload_supervisor(path.clone(), "Firestore rules", slot, barrier);
+                }
             }
         }
-    }
-    if cfg.firestore_databases.is_empty() {
-        if let Some(path) = &cfg.rules_file {
-            start_rules_reload_supervisor(path.clone(), "Firestore rules", rules, barrier);
+        if cfg.firestore_databases.is_empty() {
+            if let Some(path) = &cfg.rules_file {
+                start_rules_reload_supervisor(path.clone(), "Firestore rules", rules, barrier);
+            }
         }
     }
     for (path, slot) in &storage_rules.watched {
         start_rules_reload_supervisor(path.clone(), "Storage rules", slot, barrier);
     }
-    let checks = cfg.index_file_checks();
-    let text = file_text_reload(cfg);
-    for (database, files) in &cfg.firestore_databases {
-        if let Some(path) = &files.indexes {
-            start_index_reload_supervisor(
-                path.clone(),
-                database.clone(),
-                backend,
-                checks,
-                text.clone(),
-            );
+    if starts.firestore {
+        let checks = cfg.index_file_checks();
+        let text = file_text_reload(cfg);
+        for (database, files) in &cfg.firestore_databases {
+            if let Some(path) = &files.indexes {
+                start_index_reload_supervisor(
+                    path.clone(),
+                    database.clone(),
+                    backend,
+                    checks,
+                    text.clone(),
+                );
+            }
         }
-    }
-    if cfg.firestore_databases.is_empty() {
-        if let Some(path) = &cfg.index_file {
-            start_index_reload_supervisor(
-                path.clone(),
-                fireemu_core_types::ids::DatabaseId::DEFAULT.to_owned(),
-                backend,
-                checks,
-                text,
-            );
+        if cfg.firestore_databases.is_empty() {
+            if let Some(path) = &cfg.index_file {
+                start_index_reload_supervisor(
+                    path.clone(),
+                    fireemu_core_types::ids::DatabaseId::DEFAULT.to_owned(),
+                    backend,
+                    checks,
+                    text,
+                );
+            }
         }
     }
 }

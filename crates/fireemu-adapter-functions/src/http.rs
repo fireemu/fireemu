@@ -290,9 +290,25 @@ fn accepts_event_stream(headers: &hyper::HeaderMap) -> bool {
     headers.get_all(hyper::header::ACCEPT).iter().any(|value| {
         value.to_str().is_ok_and(|raw| {
             raw.split(',').any(|part| {
-                part.split(';')
-                    .next()
-                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+                let mut params = part.split(';');
+                let Some(media) = params.next() else {
+                    return false;
+                };
+                if !media.trim().eq_ignore_ascii_case("text/event-stream") {
+                    return false;
+                }
+                for param in params {
+                    if let Some((k, v)) = param.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("q") {
+                            if let Ok(q) = v.trim().parse::<f64>() {
+                                if q <= 0.0 {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                true
             })
         })
     })
@@ -787,15 +803,25 @@ pub(crate) async fn forward_stream_body(
             return Err(error);
         }
     };
-    let encoded = response
+    let is_event_stream = response
         .headers()
-        .get_all(hyper::header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| {
-            value
-                .to_str()
-                .map_or(true, |value| !value.eq_ignore_ascii_case("identity"))
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
         });
+    let encoded = is_event_stream
+        && response
+            .headers()
+            .get_all(hyper::header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| {
+                value
+                    .to_str()
+                    .map_or(true, |value| !value.eq_ignore_ascii_case("identity"))
+            });
     if encoded {
         connection.abort();
         let _ = connection.await;
@@ -803,6 +829,11 @@ pub(crate) async fn forward_stream_body(
             "refusing a streamed response with a non-identity content encoding".to_owned(),
         ));
     }
+    let effective_limit = if is_event_stream {
+        response_limit
+    } else {
+        response_limit.max(MAX_FUNCTION_RESPONSE_BYTES)
+    };
     let status = response.status().as_u16();
     let connection_named = match header_map_connection_tokens(response.headers()) {
         Ok(tokens) => tokens,
@@ -836,7 +867,7 @@ pub(crate) async fn forward_stream_body(
         completion_tx,
         connection,
         deadline,
-        response_limit,
+        effective_limit,
     ));
     Ok(StartedStream {
         response: ProxiedStreamResponse {

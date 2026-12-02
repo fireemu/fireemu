@@ -4,6 +4,9 @@ This example demonstrates running the real Firebase Web Remote Config SDK (`fire
 
 ## What is handled where
 
+- **Local test HTTP server (`127.0.0.1:<port>`)** serves:
+  - The test page (`/`)
+  - The locally installed `firebase` ESM bundles (`/sdk/firebase-app.js`, `/sdk/firebase-remote-config.js`, `/sdk/firebase-installations.js`) directly from `node_modules/firebase`
 - **Fireemu control endpoint (`127.0.0.1:<control-port>`)** handles:
   - Client template publishing (`PUT /v1/projects/<project>/remoteConfig`)
   - Web SDK `fetchAndActivate` (`POST /v1/projects/<project>/namespaces/firebase:fetch`)
@@ -16,8 +19,8 @@ This example demonstrates running the real Firebase Web Remote Config SDK (`fire
 
 ## Running
 
-Install `playwright` and `firebase`, point `FIREEMU_BINARY_PATH` (or put `fireemu` on `PATH`), and run:
+Install `playwright`, `firebase`, and `fireemu` (or set `FIREEMU_BINARY_PATH` to a local `fireemu` binary), then run:
 
 ```sh
-node examples/remote-config-web-offline/example.spec.mjs
+FIREEMU_BINARY_PATH=/path/to/fireemu node examples/remote-config-web-offline/example.spec.mjs
 ```
