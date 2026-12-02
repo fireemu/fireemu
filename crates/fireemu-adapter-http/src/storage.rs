@@ -8603,10 +8603,7 @@ fn strict_416_returns_without_reading_spilled_payload_bytes() {
         method: "GET".to_owned(),
         path: "/v0/b/example.test/o/spilled.bin".to_owned(),
         query: "alt=media".to_owned(),
-        headers: std::collections::BTreeMap::from([(
-            "range".to_owned(),
-            "bytes=10-".to_owned(),
-        )]),
+        headers: std::collections::BTreeMap::from([("range".to_owned(), "bytes=10-".to_owned())]),
         body: Vec::new(),
         host: Some("127.0.0.1:9199".to_owned()),
         app_check: Vec::new(),

@@ -8,6 +8,29 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.76.0] - 2026-12-02
+
+### Added
+
+- Progressive Server-Sent Events (`text/event-stream`) forwarding for second-generation HTTP `onRequest` Functions so clients receive the first event before the handler closes, while keeping ordinary non-SSE response encoding and byte limits unchanged.
+- `fireemu config lint --deny-skipped-services` and `--only <services>` support, plus structured `skippedServices` entries in both `config lint --json` and `up/exec --plan --json` so CI gates detect when a configured service such as Hosting was skipped due to a configuration error.
+- Explicit Pub/Sub subscription `messageRetentionDuration` expiry on the virtual clock for unordered pull subscriptions (preserving active in-flight leases and snapshot-seeked backlog entries).
+- Concurrent-method detection and `FireemuExtension.perMethod(options)` (with JUnit `ParameterResolver` support) in the JVM Test World SDK.
+
+### Changed
+
+- Focused CI service shards (`--only auth`, `--only storage`) no longer require or watch unrelated Firestore Rules, composite indexes, or text index files during startup, planning, or hot-reload supervision.
+- JVM, Swift, and Dart Test World SDKs now pass `clockStart` via `--clock-start` before service initialization instead of calling `clock:freeze` + `clock:set` after readiness.
+- Performance improvements across RTDB plain listeners (zero full-subtree rebuilds on descendant leaf updates), Firestore limited query listeners (skip full refreshes on complete out-of-scope deltas), Storage strict 416 responses (zero spilled payload bytes read), and Firestore streamed `findNearest` vector queries (zero document clones during path selection).
+
+### Fixed
+
+- All five native Test World SDKs (Python, Go, JVM, Swift, Dart) now accept ready descriptors written by a supervised daemon child process (such as the npm `fireemu` launcher) instead of timing out on launcher-vs-daemon PID mismatch.
+- Python (`fireemu_testing`) and Go (`sdks/go/fireemu`) Test World helpers scrub inherited emulator routing variables (while preserving `NODE_PATH` and application settings) when starting daemons, spawning child processes, and applying/restoring in-process environments (`tb.Setenv` parallel safety preserved in Go).
+- Emulator UI Firestore `NewDocumentForm` preserves typed baselines (`timestamp`, `reference`, large `integer`) across Fields ↔ JSON switches and stays in Fields mode with an error on invalid field input.
+- JavaScript `world.clock.drain()` reads scheduler-reported `nextEligibleMillis` (including beyond the 32-row diagnostic sample) so ordinary 15-minute tasks drain in one step within the default budget.
+- JavaScript `world.injectEnv()` tracks target ownership across worlds in a shared stack so out-of-order restores and lower-world restarts never clobber an active world or leave retired endpoints installed.
+
 ## [0.75.0] - 2026-12-02
 
 ### Added
@@ -1763,7 +1786,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.75.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.76.0...HEAD
+[0.76.0]: https://github.com/fireemu/fireemu/compare/v0.75.0...v0.76.0
 [0.75.0]: https://github.com/fireemu/fireemu/compare/v0.74.0...v0.75.0
 [0.74.0]: https://github.com/fireemu/fireemu/compare/v0.73.0...v0.74.0
 [0.73.0]: https://github.com/fireemu/fireemu/compare/v0.72.0...v0.73.0

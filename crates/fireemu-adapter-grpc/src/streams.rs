@@ -4528,7 +4528,11 @@ mod refresh_tests {
     fn limited_query_skips_full_refresh_when_complete_delta_misses_scope() {
         let mut database = FirestoreState::new();
         database
-            .commit(&[set("posts/p1"), set("posts/p2")], None, LogicalInstant::UNIX_EPOCH)
+            .commit(
+                &[set("posts/p1"), set("posts/p2")],
+                None,
+                LogicalInstant::UNIX_EPOCH,
+            )
             .unwrap();
         let parent = database_parent("projects/demo-app/databases/(default)").unwrap();
         let mut query = Query::new(fireemu_core_firestore::query::QueryScope::collection(

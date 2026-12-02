@@ -2135,7 +2135,9 @@ fn plan_and_config_lint_surface_skipped_hosting_and_support_deny_policy() {
     let skipped = plan["skippedServices"].as_array().unwrap();
     assert_eq!(skipped.len(), 1, "{plan}");
     assert_eq!(skipped[0]["service"], "hosting");
-    assert!(skipped[0]["path"].as_str().is_some_and(|p| p.contains("firebase.json")));
+    assert!(skipped[0]["path"]
+        .as_str()
+        .is_some_and(|p| p.contains("firebase.json")));
     assert!(skipped[0]["reason"].as_str().is_some_and(|r| !r.is_empty()));
 
     // 2. config lint --json includes skippedServices
@@ -2155,7 +2157,13 @@ fn plan_and_config_lint_surface_skipped_hosting_and_support_deny_policy() {
     // 4. config lint --only auth --deny-skipped-services succeeds (deliberate exclusion)
     let only_auth_out = run(
         &dir,
-        &["config", "lint", "--only", "auth", "--deny-skipped-services"],
+        &[
+            "config",
+            "lint",
+            "--only",
+            "auth",
+            "--deny-skipped-services",
+        ],
         &[],
     );
     assert!(
@@ -2179,12 +2187,20 @@ fn plan_and_config_lint_surface_skipped_hosting_and_support_deny_policy() {
 }"#,
     )
     .unwrap();
-    let valid_out = run(&valid_dir, &["config", "lint", "--deny-skipped-services"], &[]);
+    let valid_out = run(
+        &valid_dir,
+        &["config", "lint", "--deny-skipped-services"],
+        &[],
+    );
     assert!(valid_out.status.success(), "{}", stderr(&valid_out));
 
     // 6. Absent Hosting passes --deny-skipped-services
     let absent_dir = project("absent-hosting");
     std::fs::write(absent_dir.join("firebase.json"), "{}").unwrap();
-    let absent_out = run(&absent_dir, &["config", "lint", "--deny-skipped-services"], &[]);
+    let absent_out = run(
+        &absent_dir,
+        &["config", "lint", "--deny-skipped-services"],
+        &[],
+    );
     assert!(absent_out.status.success(), "{}", stderr(&absent_out));
 }

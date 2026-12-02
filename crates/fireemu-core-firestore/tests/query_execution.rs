@@ -891,8 +891,12 @@ fn find_nearest_path_selection_clones_zero_documents_and_matches_full_execution(
         );
         writes.push(set(&format!("docs/d{i:03}"), fields));
     }
-    db.commit(&writes, None, LogicalInstant::from_unix_seconds(1_788_000_000))
-        .unwrap();
+    db.commit(
+        &writes,
+        None,
+        LogicalInstant::from_unix_seconds(1_788_000_000),
+    )
+    .unwrap();
 
     let mut query = Query::new(QueryScope::collection(None, collection("docs")));
     query.find_nearest = Some(FindNearest {
@@ -910,7 +914,8 @@ fn find_nearest_path_selection_clones_zero_documents_and_matches_full_execution(
     assert_eq!(selection_stats.cloned_field_bytes, 0);
 
     let (full_docs, _) = db.run_query_with_stats(&query, None).unwrap();
-    let (page_docs, page_stats) = db.documents_at_query_paths_with_stats(&query, &paths[..32], None);
+    let (page_docs, page_stats) =
+        db.documents_at_query_paths_with_stats(&query, &paths[..32], None);
     assert_eq!(page_stats.cloned_documents, 32);
     assert_eq!(page_docs.len(), 32);
     for (a, b) in page_docs.iter().zip(full_docs.iter().take(32)) {

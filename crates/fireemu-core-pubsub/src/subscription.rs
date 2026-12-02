@@ -2846,8 +2846,8 @@ mod tests {
     }
 
     #[test]
-    fn explicit_retention_expires_unacked_messages_on_unordered_pull_while_preserving_active_leases()
-    {
+    fn explicit_retention_expires_unacked_messages_on_unordered_pull_while_preserving_active_leases(
+    ) {
         let mut config = cfg();
         config.message_retention_duration = Some(LogicalDuration::from_seconds(600));
         let mut s = SubscriptionState::new(config);
