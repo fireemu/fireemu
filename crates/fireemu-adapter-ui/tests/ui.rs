@@ -1862,6 +1862,68 @@ async fn the_functions_log_stream_sends_deltas_and_resyncs_an_expired_cursor() {
     runtime.runner().shutdown().await;
 }
 
+#[tokio::test]
+async fn the_functions_log_stream_emits_status_when_runner_recovers_after_reset() {
+    use fireemu_adapter_functions::runner::{Runner, SpawnSpec};
+    use fireemu_adapter_functions::runtime::FunctionsConfig;
+    let spec = SpawnSpec {
+        command: vec![
+            "python3".to_owned(),
+            "-c".to_owned(),
+            INLINE_RUNNER.to_owned(),
+        ],
+        cwd: None,
+        env: Vec::new(),
+        hello_timeout: std::time::Duration::from_secs(60),
+    };
+    let runner = Runner::spawn_spec(&spec).await.unwrap();
+    let manifest = fireemu_adapter_functions::manifest_json::parse_manifest(
+        runner.hello().manifest.as_ref().unwrap(),
+    )
+    .unwrap();
+    let clock = Arc::new(Mutex::new(VirtualClock::new(
+        LogicalInstant::from_unix_seconds(1_788_004_860),
+    )));
+    let runtime = fireemu_adapter_functions::runtime::FunctionsRuntime::new(
+        manifest,
+        FunctionsConfig {
+            ..FunctionsConfig::for_tests(1000, "s".into())
+        },
+        clock,
+        Arc::new(runner),
+        Some(spec),
+    );
+    tokio::spawn(runtime.clone().dispatch_loop());
+    let mut s = Arc::try_unwrap(state())
+        .ok()
+        .expect("the state is unshared");
+    s.functions = Some(runtime.clone());
+    let s = Arc::new(s);
+
+    let mut stream = open_log_stream(&s).await;
+    let (name, _data) = next_sse(&mut stream).await;
+    assert_eq!(name, "snapshot");
+
+    // Reset kills the runner synchronously and respawns it asynchronously. The stream must
+    // deliver a status event once the respawned runner becomes alive again so the UI never
+    // stays stuck on the transient "stopped" state captured right after resync.
+    runtime.reset();
+
+    let mut saw_running_status = false;
+    for _ in 0..8 {
+        let (name, data) = next_sse(&mut stream).await;
+        if name == "status" && data["status"]["runnerAlive"].as_bool() == Some(true) {
+            saw_running_status = true;
+            break;
+        }
+    }
+    assert!(
+        saw_running_status,
+        "expected SSE status event with runnerAlive=true after reset recovery"
+    );
+    runtime.runner().shutdown().await;
+}
+
 // --- App Check (specification sections 9 and 15) -----------------------------------------
 
 /// The registered app of the App Check fixture, and its static debug secret.

@@ -308,6 +308,13 @@ pub fn functions_logs(state: &Arc<UiState>, req: &UiRequest) -> UiResponse {
         let logs = function_logs_since(&runtime, &mut log_cursors);
         let snapshot = runtime.history_since(None);
         let mut cursor = snapshot.cursor;
+        let status_lifecycle = |s: &Value| {
+            json!({
+                "runnerAlive": s.get("runnerAlive"),
+                "codebases": s.get("codebases"),
+            })
+        };
+        let mut last_status_lifecycle = status_lifecycle(&runtime.status_with_reload_errors());
         if tx
             .send(event(
                 "snapshot",
@@ -327,6 +334,22 @@ pub fn functions_logs(state: &Arc<UiState>, req: &UiRequest) -> UiResponse {
             let slice = runtime.history_since(Some(cursor));
             cursor = slice.cursor;
             let mut sent_something = false;
+            let current_status = runtime.status_with_reload_errors();
+            let current_lifecycle = status_lifecycle(&current_status);
+            if current_lifecycle != last_status_lifecycle {
+                last_status_lifecycle = current_lifecycle;
+                sent_something = true;
+                if tx
+                    .send(event(
+                        "status",
+                        &json!({"project": runtime.project(), "status": current_status}),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
             if logs.changed_scope {
                 sent_something = true;
                 if tx

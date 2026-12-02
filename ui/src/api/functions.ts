@@ -189,7 +189,9 @@ export type LogEvent =
       invocations: InvocationInfo[];
       logRecords: FunctionLog[];
       logScopes: FunctionLogScope[];
+      status?: FunctionsStatus | undefined;
     }
+  | { kind: "status"; project?: string | undefined; status: FunctionsStatus }
   | { kind: "log"; project?: string | undefined; line: string; record?: FunctionLog | undefined }
   | { kind: "logState"; project?: string | undefined; logScopes: FunctionLogScope[] }
   | { kind: "invocation"; project?: string | undefined; record: InvocationInfo }
@@ -212,6 +214,14 @@ const parse = (event: SseEvent): LogEvent | null => {
         generation: Number(data.generation ?? 0),
         logs: (data.logs as string[]) ?? [],
         invocations: (data.invocations as InvocationInfo[]) ?? [],
+        status: data.status as FunctionsStatus | undefined,
+      };
+    }
+    if (event.event === "status" && data.status && typeof data.status === "object") {
+      return {
+        kind: "status",
+        project: typeof data.project === "string" ? data.project : undefined,
+        status: data.status as FunctionsStatus,
       };
     }
     if (event.event === "log") {

@@ -1136,6 +1136,8 @@ const Functions: Component = () => {
           }
           setLines((l) => [...l, e.line].slice(-MAX_LINES));
           if (!following()) setUnseen((n) => n + 1);
+        } else if (e.kind === "status") {
+          void refetchStatus();
         } else if (e.kind === "resync") {
           // The server could not answer this connection's cursor (a reset, or records that
           // fell out of its retention window): replace the list rather than append a gap.
