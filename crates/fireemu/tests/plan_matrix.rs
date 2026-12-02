@@ -372,10 +372,22 @@ fn run_row(index: usize, row: (&str, &str, &str, &str, &str, &str)) {
         Some(i32::from(!denied.is_empty())),
         "{label}"
     );
-    // A warning names exactly the variables that stay stale and are not denied-as-error only.
+    // A warning names stale variables when they are kept; under --deny-inherited-emulator-env
+    // they are reported as errors instead of contradictory kept-value warnings.
     let warned = plan["warnings"].to_string();
-    for name in &expected.stale {
-        assert!(warned.contains(name), "{label}: no warning for {name}");
+    let errored = plan["errors"].to_string();
+    if denied.is_empty() {
+        for name in &expected.stale {
+            assert!(warned.contains(name), "{label}: no warning for {name}");
+        }
+    } else {
+        for name in &denied {
+            assert!(errored.contains(name), "{label}: no error for {name}");
+            assert!(
+                !warned.contains(name),
+                "{label}: unexpected kept-value warning for denied {name}"
+            );
+        }
     }
     for name in expected.allowed.iter().chain(&expected.overridden) {
         assert!(
