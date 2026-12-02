@@ -4,17 +4,18 @@
 
 **Test against Firebase as it behaves in production.**
 
-Fireemu is a single-binary, unofficial local Firebase emulator for automated tests and CI. Its default `strict` profile targets production Firebase behavior within the documented scope, so more problems show up in your test suite before deployment.
+Fireemu is a fast, single-binary Firebase emulator with no JVM. Test against production-like validation — plus services and features missing from the official emulator, from Remote Config and App Check to TOTP MFA and a virtual clock.
 
 Fireemu is an independent open-source project and is not affiliated with Google or Firebase.
 
 What you get out of the box:
 
 - **Composite index checks**: under the default `strict` settings, Firestore queries that need a composite index missing from `firestore.indexes.json` fail with `FAILED_PRECONDITION`, as in production.
+- **Remote Config & App Check**: test services missing from the official emulator, including Remote Config template management and real-time updates, plus configurable App Check enforcement across Auth, Firestore, Storage, and callable functions.
 - **Identity Platform & Auth flows**: test TOTP and SMS MFA, multi-tenancy, sign-up and sign-in blocking functions (and, under `strict`, `beforeEmailSent` for password-reset and email sign-in messages), and account policies through the standard Firebase SDKs.
 - **Virtual clock**: freeze, set, or advance emulator time to test token expiry, TTL, and scheduled Node.js functions without waiting.
 - **Isolated test worlds**: run integration tests in parallel with `fireemu/testing`, each with its own ports, data, Security Rules, Functions, and clock.
-- **Fast native binary**: installed via npm with no Java runtime required.
+- **Fast native binary**: single native binary with no JVM required, installable via npm, Homebrew, Nix, or a standalone shell installer.
 
 **Documentation:** <https://fireemu.github.io/fireemu/>
 
