@@ -24,10 +24,10 @@ _STORAGE_EVENTS = frozenset(
     "google.cloud.storage.object.v1." + kind for kind in ("finalized", "deleted", "archived", "metadataUpdated")
 )
 _DATABASE_EVENTS = frozenset("google.firebase.database.ref.v1." + kind for kind in ("created", "updated", "deleted", "written"))
+_REMOTE_CONFIG_EVENT = "google.firebase.remoteconfig.remoteConfig.v1.updated"
 # Products the official emulator has a trigger service for and fireemu does not serve, matched on a substring of
 # the event type as the Node runner does (`DEFERRED_TRIGGER_PRODUCTS` in `tools/runner-node/index.mjs`).
 _UNSERVED_PRODUCTS = (
-    ("remoteconfig", "remoteConfig", "deferred", "deferred: Remote Config has no emulator in the active supported surface"),
     ("dataconnect", "dataconnect", "deferred", "deferred: the Data Connect emulator is not in the active supported surface"),
     ("ailogic", "ai", "notPlanned", "not planned: Firebase AI Logic blocking triggers have no local emulator"),
     ("analytics", "analytics", "notPlanned", "not planned: Google Analytics triggers have no local emulator"),
@@ -217,6 +217,8 @@ def _event_trigger(event_trigger: dict) -> dict:
         return _database_trigger(event_trigger, event_type)
     # `onCustomEventPublished` is the only SDK trigger that names a channel.
     channel = _text(event_trigger, "channel", "eventTrigger.channel", "eventarc")
+    if event_type == _REMOTE_CONFIG_EVENT and channel is None:
+        return {"type": "remoteConfig"}
     if channel is not None:
         return _eventarc_trigger(event_trigger, event_type, channel)
     for fragment, trigger_type, scope, reason in _UNSERVED_PRODUCTS:

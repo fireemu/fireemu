@@ -348,9 +348,9 @@ fn a_python_trigger_family_that_is_deferred_fails_discovery_naming_the_function(
     std::fs::write(
         source.join("main.py"),
         "from firebase_admin import initialize_app\n\
-         from firebase_functions import remote_config_fn\n\
+         from firebase_functions import dataconnect_fn\n\
          initialize_app()\n\
-         @remote_config_fn.on_config_updated()\n\
+         @dataconnect_fn.on_mutation_executed()\n\
          def later(event):\n    pass\n",
     )
     .unwrap();
@@ -358,9 +358,66 @@ fn a_python_trigger_family_that_is_deferred_fails_discovery_naming_the_function(
     let out = exec(&firebase, &[], &["true"]);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(err.contains("later (remoteConfig)"), "{err}");
+    assert!(err.contains("later (dataconnect)"), "{err}");
     assert!(err.contains("deferred"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires the fixture virtual environment; CI creates it"]
+fn a_python_remote_config_trigger_receives_template_updates() {
+    let dir = scratch("remote-config");
+    let source = dir.join("code");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("requirements.txt"), "firebase-functions\n").unwrap();
+    std::os::unix::fs::symlink(fixture().join("venv"), source.join("venv")).unwrap();
+    let marker = dir.join("received.json");
+    std::fs::write(
+        source.join("main.py"),
+        format!(
+            "import json\nfrom firebase_admin import initialize_app\nfrom firebase_functions import remote_config_fn\ninitialize_app()\n@remote_config_fn.on_config_updated()\ndef on_rc_update(event):\n    with open({marker:?}, 'w', encoding='utf-8') as f:\n        json.dump({{'version': event.data.version_number, 'description': event.data.description}}, f)\n",
+            marker = marker.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let firebase = firebase_json(&dir, &source, None);
+    let script = format!(
+        r#"import json, os, urllib.request
+ctl = os.environ['FIREEMU_CONTROL_URL']
+tok = os.environ['FIREEMU_CONTROL_TOKEN']
+req = urllib.request.Request(
+    ctl + 'projects/demo-py/remoteConfig',
+    data=json.dumps({{'parameters': {{'flag': {{'defaultValue': {{'value': 'on'}}}}}}, 'version': {{'description': 'py-trigger'}}}}).encode(),
+    method='PUT',
+    headers={{'Authorization': 'Bearer ' + tok, 'If-Match': '*', 'Content-Type': 'application/json'}},
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    assert resp.status == 200
+idle_req = urllib.request.Request(
+    ctl + 'sessions/default:awaitIdle',
+    data=b'{{"timeoutSeconds":10}}',
+    headers={{'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}},
+)
+with urllib.request.urlopen(idle_req, timeout=15) as resp:
+    assert resp.status == 200
+with open({marker:?}, encoding='utf-8') as f:
+    got = json.load(f)
+assert str(got['version']) == '1', got
+assert got['description'] == 'py-trigger', got
+"#,
+        marker = marker.display().to_string(),
+    );
+    let out = exec(
+        &firebase,
+        &[],
+        &[interpreter().to_str().unwrap(), "-c", &script],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

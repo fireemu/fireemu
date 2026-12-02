@@ -162,6 +162,39 @@ def database_request(event: dict, raw_data: str | None = None) -> Delivery:
     return _json_delivery(event, raw_data)
 
 
+def _pad_whole_second(value: str) -> str:
+    match = _WHOLE_SECOND_TIME.match(value)
+    return value if match is None else f"{match.group(1)}.000{match.group(2)}"
+
+
+def remote_config_request(event: dict, raw_data: str | None = None) -> Delivery:
+    """The delivery of a Remote Config update event (`google.firebase.remoteconfig.remoteConfig.v1.updated`).
+
+    `firebase_functions.remote_config_fn._config_handler` parses both CloudEvent `time` and
+    `data.updateTime` with `%Y-%m-%dT%H:%M:%S.%f%z`, and indexes `data.description` and
+    `data.updateUser.{name,email,imageUrl}` directly without defaults. Normalize whole-second
+    timestamps and absent optional string fields so local Remote Config publishes succeed.
+    """
+    adjusted = dict(event)
+    if isinstance(adjusted.get("time"), str):
+        adjusted["time"] = _pad_whole_second(adjusted["time"])
+    data = adjusted.get("data")
+    if isinstance(data, dict):
+        normalized = dict(data)
+        if isinstance(normalized.get("updateTime"), str):
+            normalized["updateTime"] = _pad_whole_second(normalized["updateTime"])
+        user = dict(normalized["updateUser"]) if isinstance(normalized.get("updateUser"), dict) else {}
+        user.setdefault("name", "")
+        user.setdefault("email", "")
+        user.setdefault("imageUrl", "")
+        normalized["updateUser"] = user
+        normalized.setdefault("description", "")
+        normalized.setdefault("updateOrigin", "REMOTE_CONFIG_UPDATE_ORIGIN_UNSPECIFIED")
+        normalized.setdefault("updateType", "REMOTE_CONFIG_UPDATE_TYPE_UNSPECIFIED")
+        adjusted["data"] = normalized
+    return _json_delivery(adjusted, raw_data)
+
+
 def firestore_request(event: dict, raw_data: str | None = None) -> Delivery:
     """The delivery of a Firestore event frame (`created`, `updated`, `deleted`, `written`): a protobuf body."""
     headers = _attribute_headers(event)
@@ -202,6 +235,12 @@ def eventarc_cloud_event(event: dict):
 def database_cloud_event(event: dict):
     """The `CloudEvent` for a Realtime Database event."""
     delivery = database_request(event)
+    return from_http(delivery.headers, delivery.event_body)
+
+
+def remote_config_cloud_event(event: dict):
+    """The `CloudEvent` for a Remote Config update event."""
+    delivery = remote_config_request(event)
     return from_http(delivery.headers, delivery.event_body)
 
 

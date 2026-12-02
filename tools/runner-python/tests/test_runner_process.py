@@ -107,22 +107,43 @@ def test_a_missing_main_py_says_so(tmp_path):
     assert "main.py" in process.stderr
 
 
-def test_families_fireemu_does_not_serve_are_reported_never_dropped(tmp_path):
+def test_remote_config_trigger_is_served_and_invoked_end_to_end(tmp_path):
     (tmp_path / "main.py").write_text(
         "from firebase_admin import initialize_app\n"
         "from firebase_functions import remote_config_fn, firestore_fn\n"
         "initialize_app()\n"
         "@remote_config_fn.on_config_updated()\n"
-        "def later_config(event):\n    pass\n"
+        "def on_rc_update(event):\n"
+        "    print(f'rc-version:{event.data.version_number}')\n"
         "@firestore_fn.on_document_created(document='a/{id}')\n"
         "def served(event):\n    pass\n"
     )
     process = Runner(source=tmp_path)
     manifest = process.hello()["manifest"]
-    assert [entry["name"] for entry in manifest["functions"]] == ["served"]
-    (entry,) = manifest["ignored"]
-    assert (entry["name"], entry["triggerType"], entry["scope"], entry["region"]) == ("later_config", "remoteConfig", "deferred", "us-central1")
-    assert "Remote Config" in entry["reason"]
+    names = {entry["name"]: entry["trigger"] for entry in manifest["functions"]}
+    assert names["on_rc_update"] == {"type": "remoteConfig"}
+    assert "served" in names
+    assert manifest.get("ignored", []) == []
+    result = process.invoke(
+        "inv-rc-1",
+        "on_rc_update",
+        "remoteConfig",
+        {
+            "specversion": "1.0",
+            "id": "rc-1",
+            "source": "//firebaseremoteconfig.googleapis.com/projects/demo-app",
+            "type": "google.firebase.remoteconfig.remoteConfig.v1.updated",
+            "time": "2026-01-01T00:00:01Z",
+            "data": {
+                "versionNumber": 7,
+                "updateTime": "2026-01-01T00:00:01Z",
+                "updateUser": {"email": "dev@example.test"},
+                "updateOrigin": "CONSOLE",
+                "updateType": "INCREMENTAL_UPDATE",
+            },
+        },
+    )
+    assert result["ok"] is True, result
     assert process.close() == 0
 
 

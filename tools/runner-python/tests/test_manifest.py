@@ -242,16 +242,16 @@ def test_a_retrying_firestore_trigger_says_so():
 
 
 def test_the_ignored_entry_takes_the_declared_region_or_the_default():
-    unserved = sdk_manifest.ManifestEndpoint(entryPoint="f", region=["europe-west1"], eventTrigger=sdk_manifest.EventTrigger(eventType="google.firebase.remoteconfig.update", retry=False))
+    unserved = sdk_manifest.ManifestEndpoint(entryPoint="f", region=["europe-west1"], eventTrigger=sdk_manifest.EventTrigger(eventType="google.firebase.dataconnect.connector.v1.mutationExecuted", retry=False))
     entry = build_manifest({"f": _wrapped(unserved)})["ignored"][0]
     assert entry == {
         "name": "f",
         "region": "europe-west1",
-        "triggerType": "remoteConfig",
+        "triggerType": "dataconnect",
         "scope": "deferred",
-        "reason": "deferred: Remote Config has no emulator in the active supported surface",
+        "reason": "deferred: the Data Connect emulator is not in the active supported surface",
     }
-    broken = sdk_manifest.ManifestEndpoint(entryPoint="f", region=[3], eventTrigger=sdk_manifest.EventTrigger(eventType="google.firebase.remoteconfig.update", retry=False))
+    broken = sdk_manifest.ManifestEndpoint(entryPoint="f", region=[3], eventTrigger=sdk_manifest.EventTrigger(eventType="google.firebase.dataconnect.connector.v1.mutationExecuted", retry=False))
     assert build_manifest({"f": _wrapped(broken)})["ignored"][0]["region"] == "us-central1"
 
 
@@ -455,7 +455,6 @@ def test_an_eventarc_trigger_keeps_its_filters_as_strings_and_refuses_other_valu
 @pytest.mark.parametrize(
     "event_type, trigger_type, scope",
     [
-        ("google.firebase.remoteconfig.update", "remoteConfig", "deferred"),
         ("google.firebase.dataconnect.connector.v1.mutationExecuted", "dataconnect", "deferred"),
         ("google.firebase.analytics.log.v1.written", "analytics", "notPlanned"),
         ("google.firebase.ailogic.v1.something", "ai", "notPlanned"),
@@ -531,9 +530,6 @@ def _unserved_endpoint(endpoint_value):
 
 
 def test_the_unserved_products_carry_the_node_runners_exact_reasons():
-    assert _unserved(_event("google.firebase.remoteconfig.update")) == (
-        "remoteConfig", "deferred", "deferred: Remote Config has no emulator in the active supported surface"
-    )
     assert _unserved(_event("google.firebase.dataconnect.x")) == (
         "dataconnect", "deferred", "deferred: the Data Connect emulator is not in the active supported surface"
     )
@@ -546,6 +542,12 @@ def test_the_unserved_products_carry_the_node_runners_exact_reasons():
     assert _unserved(_event("google.firebase.testing.x")) == (
         "testLab", "notPlanned", "not planned: Test Lab triggers have no local emulator"
     )
+
+
+def test_remote_config_v2_update_trigger_is_served():
+    described = describe_endpoint("on_rc", _event("google.firebase.remoteconfig.remoteConfig.v1.updated"))
+    assert described["trigger"] == {"type": "remoteConfig"}
+    assert described["generation"] == 2
 
 
 # --- slice 2b: schedule, task queue and blocking Auth triggers ----------------------------------------
