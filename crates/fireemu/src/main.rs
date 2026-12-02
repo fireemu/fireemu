@@ -2961,7 +2961,7 @@ fn parse_options(
         return Err(CliError::usage("--seed-ready-file requires --seed"));
     }
     if let (Some(ready), Some(seed_ready)) = (&raw.ready_file, &raw.seed_ready_file) {
-        if ready == seed_ready {
+        if resolved_output_file(ready) == resolved_output_file(seed_ready) {
             return Err(CliError::usage(
                 "--seed-ready-file must be a different path from --ready-file",
             ));
@@ -5502,21 +5502,52 @@ fn print_rules_status(cfg: &RuntimeConfig, loaded: bool) {
     }
 }
 
+fn resolved_output_file(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = std::fs::canonicalize(&absolute) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 const MAX_BROKER_IDLE_SUBSCRIPTIONS: usize = 32;
 
 struct PubSubBrokerIdle(fireemu_adapter_pubsub::PubSubHandle);
 
 impl fireemu_adapter_http::control::BrokerIdleHook for PubSubBrokerIdle {
-    fn is_idle(&self, include_deferred: bool) -> bool {
-        self.0.push_is_idle(include_deferred)
+    fn is_idle(&self, project: &str, include_deferred: bool) -> bool {
+        self.0.push_is_idle(Some(project), include_deferred)
     }
 
     fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
         self.0.push_idle_notify()
     }
 
-    fn idle_diagnostics(&self) -> serde_json::Value {
-        let snap = self.0.push_settle_snapshot(MAX_BROKER_IDLE_SUBSCRIPTIONS);
+    fn idle_diagnostics(&self, project: &str) -> serde_json::Value {
+        let snap = self
+            .0
+            .push_settle_snapshot(Some(project), MAX_BROKER_IDLE_SUBSCRIPTIONS);
         let subscriptions: Vec<serde_json::Value> = snap
             .subscriptions
             .into_iter()

@@ -112,6 +112,7 @@ fn state_full(
         storage_rules,
         reset_hooks: Vec::new(),
         functions,
+        broker: None,
         control_token: TOKEN.to_owned(),
         app_check: app_check.as_ref().map(|s| s.gate()),
         firestore_listen_expiry: None,
@@ -218,7 +219,6 @@ fn state_full(
         storage,
         control,
         functions: None,
-        broker: None,
         app_check,
     })
 }

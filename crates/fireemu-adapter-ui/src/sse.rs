@@ -308,13 +308,19 @@ pub fn functions_logs(state: &Arc<UiState>, req: &UiRequest) -> UiResponse {
         let logs = function_logs_since(&runtime, &mut log_cursors);
         let snapshot = runtime.history_since(None);
         let mut cursor = snapshot.cursor;
-        let status_lifecycle = |s: &Value| {
-            json!({
-                "runnerAlive": s.get("runnerAlive"),
-                "codebases": s.get("codebases"),
-            })
+        let runner_status_fingerprint = || -> Vec<(String, u64, bool)> {
+            runtime
+                .current_runner_units()
+                .into_iter()
+                .map(|unit| {
+                    let key = unit.key();
+                    let id = unit.runner.diagnostic_id();
+                    let alive = unit.runner.is_alive();
+                    (key, id, alive)
+                })
+                .collect()
         };
-        let mut last_status_lifecycle = status_lifecycle(&runtime.status_with_reload_errors());
+        let mut last_status_fingerprint = runner_status_fingerprint();
         if tx
             .send(event(
                 "snapshot",
@@ -334,11 +340,11 @@ pub fn functions_logs(state: &Arc<UiState>, req: &UiRequest) -> UiResponse {
             let slice = runtime.history_since(Some(cursor));
             cursor = slice.cursor;
             let mut sent_something = false;
-            let current_status = runtime.status_with_reload_errors();
-            let current_lifecycle = status_lifecycle(&current_status);
-            if current_lifecycle != last_status_lifecycle {
-                last_status_lifecycle = current_lifecycle;
+            let current_fingerprint = runner_status_fingerprint();
+            if current_fingerprint != last_status_fingerprint {
+                last_status_fingerprint = current_fingerprint;
                 sent_something = true;
+                let current_status = runtime.status_with_reload_errors();
                 if tx
                     .send(event(
                         "status",

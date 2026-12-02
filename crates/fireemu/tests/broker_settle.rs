@@ -137,6 +137,7 @@ fn pubsub_push_retry_state_is_visible_in_await_idle_and_settles_after_clock_adva
         .unwrap()
         .trim_end_matches('/');
     let control_token = desc["controlToken"].as_str().unwrap();
+    let project = desc["projectId"].as_str().unwrap();
     let pubsub_addr = desc["environment"]["PUBSUB_EMULATOR_HOST"]
         .as_str()
         .unwrap();
@@ -147,14 +148,14 @@ fn pubsub_push_retry_state_is_visible_in_await_idle_and_settles_after_clock_adva
     let (status, _) = http_json(
         pubsub_addr,
         "PUT",
-        "/v1/projects/demo-fireemu/topics/orders",
+        &format!("/v1/projects/{project}/topics/orders"),
         &[],
         Some("{}"),
     );
     assert_eq!(status, 200);
 
     let sub_body = serde_json::json!({
-        "topic": "projects/demo-fireemu/topics/orders",
+        "topic": format!("projects/{project}/topics/orders"),
         "pushConfig": {
             "pushEndpoint": format!("http://{push_addr}/push")
         }
@@ -163,7 +164,7 @@ fn pubsub_push_retry_state_is_visible_in_await_idle_and_settles_after_clock_adva
     let (status, _) = http_json(
         pubsub_addr,
         "PUT",
-        "/v1/projects/demo-fireemu/subscriptions/orders-push",
+        &format!("/v1/projects/{project}/subscriptions/orders-push"),
         &[],
         Some(&sub_body),
     );
@@ -173,7 +174,7 @@ fn pubsub_push_retry_state_is_visible_in_await_idle_and_settles_after_clock_adva
     let (status, _) = http_json(
         pubsub_addr,
         "POST",
-        "/v1/projects/demo-fireemu/topics/orders:publish",
+        &format!("/v1/projects/{project}/topics/orders:publish"),
         &[],
         Some(r#"{"messages":[{"data":"aGVsbG8="}]}"#),
     );
@@ -267,6 +268,150 @@ fn pubsub_push_retry_state_is_visible_in_await_idle_and_settles_after_clock_adva
     assert_eq!(settled_body["broker"]["deferred"], 0);
     assert!(settled_body["broker"]["nextEligibleRetryAt"].is_null());
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    drop(daemon.stdin.take());
+    let _ = daemon.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deleting_the_last_deferred_push_subscription_wakes_await_idle_all() {
+    let dir = scratch("delete-deferred");
+    let ready = dir.join("ready.json");
+
+    let push_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let push_addr = push_listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut conn, _)) = push_listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let resp =
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = conn.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut daemon = Command::new(bin())
+        .args([
+            "up",
+            "--no-config-discovery",
+            "--only",
+            "pubsub",
+            "--pubsub-port",
+            "0",
+            "--http-port",
+            "0",
+            "--ui-port",
+            "0",
+            "--hub-port",
+            "0",
+            "--logging-port",
+            "0",
+            "--clock-start",
+            "2026-01-01T00:00:00Z",
+            "--owner-stdin",
+            "--ready-file",
+        ])
+        .arg(&ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ready.exists(), "daemon ready file was not published");
+
+    let desc: serde_json::Value = serde_json::from_slice(&std::fs::read(&ready).unwrap()).unwrap();
+    let control_addr = desc["controlUrl"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/')
+        .to_owned();
+    let control_token = desc["controlToken"].as_str().unwrap().to_owned();
+    let project = desc["projectId"].as_str().unwrap().to_owned();
+    let pubsub_addr = desc["environment"]["PUBSUB_EMULATOR_HOST"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let auth_header = format!("Bearer {control_token}");
+
+    let (status, _) = http_json(
+        &pubsub_addr,
+        "PUT",
+        &format!("/v1/projects/{project}/topics/orders"),
+        &[],
+        Some("{}"),
+    );
+    assert_eq!(status, 200);
+    let sub_body = serde_json::json!({
+        "topic": format!("projects/{project}/topics/orders"),
+        "pushConfig": {"pushEndpoint": format!("http://{push_addr}/push")}
+    })
+    .to_string();
+    let (status, _) = http_json(
+        &pubsub_addr,
+        "PUT",
+        &format!("/v1/projects/{project}/subscriptions/orders-del"),
+        &[],
+        Some(&sub_body),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = http_json(
+        &pubsub_addr,
+        "POST",
+        &format!("/v1/projects/{project}/topics/orders:publish"),
+        &[],
+        Some(r#"{"messages":[{"data":"aGVsbG8="}]}"#),
+    );
+    assert_eq!(status, 200);
+
+    // Wait until the first 503 attempt finishes and is deferred.
+    let (status, body) = http_json(
+        &control_addr,
+        "POST",
+        "/v1/sessions/default:awaitIdle",
+        &[("Authorization", auth_header.as_str())],
+        Some(r#"{"scope":"runnable","includeBroker":true,"timeoutSeconds":10}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["broker"]["deferred"], 1);
+
+    // Start awaitIdle(scope=all, includeBroker=true) in a background thread, then delete the
+    // subscription; the waiter must wake and return 200 promptly instead of timing out with 504.
+    let ctl_addr_bg = control_addr.clone();
+    let auth_bg = auth_header.clone();
+    let waiter = std::thread::spawn(move || {
+        http_json(
+            &ctl_addr_bg,
+            "POST",
+            "/v1/sessions/default:awaitIdle",
+            &[("Authorization", auth_bg.as_str())],
+            Some(r#"{"scope":"all","includeBroker":true,"compact":true,"timeoutSeconds":10}"#),
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(100));
+    let (del_status, _) = http_json(
+        &pubsub_addr,
+        "DELETE",
+        &format!("/v1/projects/{project}/subscriptions/orders-del"),
+        &[],
+        None,
+    );
+    assert_eq!(del_status, 200);
+
+    let (wait_status, wait_body) = waiter.join().unwrap();
+    assert_eq!(
+        wait_status, 200,
+        "deleting last deferred subscription must wake awaitIdle(all): {wait_body}"
+    );
+    assert_eq!(wait_body["broker"]["deferred"], 0);
 
     drop(daemon.stdin.take());
     let _ = daemon.wait();

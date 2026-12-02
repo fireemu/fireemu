@@ -119,13 +119,13 @@ impl RemoteConfigPublication for () {
 
 /// Pub/Sub push broker settle state as seen by `awaitIdle` when `includeBroker: true`.
 pub trait BrokerIdleHook: Send + Sync {
-    /// Whether the push broker has no outstanding work. When `include_deferred` is false,
-    /// subscriptions waiting on backoff or retry delay are excluded.
-    fn is_idle(&self, include_deferred: bool) -> bool;
+    /// Whether the push broker has no outstanding work for `project`. When `include_deferred`
+    /// is false, subscriptions whose next retry is still in the future are excluded.
+    fn is_idle(&self, project: &str, include_deferred: bool) -> bool;
     /// Notified whenever a push delivery completes, defers, or is invalidated.
     fn idle_notify(&self) -> Arc<tokio::sync::Notify>;
-    /// Bounded JSON projection of active, queued, and deferred push subscriptions.
-    fn idle_diagnostics(&self) -> Value;
+    /// Bounded JSON projection of active, queued, and deferred push subscriptions for `project`.
+    fn idle_diagnostics(&self, project: &str) -> Value;
 }
 
 /// The functions runtime as the control API sees it (spec 10.5 `await-idle`, 11.2 clock
@@ -3671,10 +3671,39 @@ fn task_idle_diagnostics(functions: &dyn FunctionsHook, scope: IdleScope) -> Val
     tasks
 }
 
-/// `POST /v1/sessions/{s}:awaitIdle`: waits until the functions runtime (and, when
-/// `includeBroker: true`, the Pub/Sub push broker) has no outstanding work, or `timeoutSeconds`
-/// (default 30) elapses.
+/// `POST /v1/sessions/{s}:awaitIdle` for the default session.
 pub async fn await_idle(state: &ControlState, body: &Value) -> JsonResponse {
+    await_idle_for_session(state, "default", body).await
+}
+
+/// `POST /v1/sessions/{s}:awaitIdle` routed by request path, validating that `{s}` exists.
+pub async fn await_idle_for_path(state: &ControlState, path: &str, body: &Value) -> JsonResponse {
+    let path = path.split('?').next().unwrap_or(path);
+    let Some(session) = path
+        .strip_prefix("/v1/sessions/")
+        .and_then(|rest| rest.strip_suffix(":awaitIdle"))
+        .filter(|session| !session.is_empty() && !session.contains('/'))
+    else {
+        return error(404, "NOT_FOUND : unknown session");
+    };
+    await_idle_for_session(state, session, body).await
+}
+
+/// `POST /v1/sessions/{s}:awaitIdle`: waits until the functions runtime (and, when
+/// `includeBroker: true`, the session's Pub/Sub push broker) has no outstanding work, or
+/// `timeoutSeconds` (default 30) elapses.
+pub async fn await_idle_for_session(
+    state: &ControlState,
+    session: &str,
+    body: &Value,
+) -> JsonResponse {
+    let project = match state.sessions.lock() {
+        Ok(sessions) => match sessions.get(session) {
+            Some(project) => project.clone(),
+            None => return error(404, &format!("NOT_FOUND : unknown session {session:?}")),
+        },
+        Err(_) => return error(500, "INTERNAL"),
+    };
     let scope = match body.get("scope") {
         None => IdleScope::All,
         Some(Value::String(value)) if value == "all" => IdleScope::All,
@@ -3697,7 +3726,11 @@ pub async fn await_idle(state: &ControlState, body: &Value) -> JsonResponse {
         .unwrap_or(30.0)
         .clamp(0.0, 600.0);
     let include_deferred = matches!(scope, IdleScope::All);
-    let functions = state.functions.as_deref();
+    let functions = if session == "default" {
+        state.functions.as_deref()
+    } else {
+        None
+    };
     let broker = if include_broker {
         state.broker.as_deref()
     } else {
@@ -3724,16 +3757,25 @@ pub async fn await_idle(state: &ControlState, body: &Value) -> JsonResponse {
             resp["note"] = json!("no functions runtime is configured");
         }
         if include_broker {
-            resp["broker"] = broker.map_or_else(empty_broker, BrokerIdleHook::idle_diagnostics);
+            resp["broker"] = broker.map_or_else(empty_broker, |b| b.idle_diagnostics(&project));
         }
         ok(resp)
     };
     if functions.is_none() && broker.is_none() {
         return build_idle_ok();
     }
+    // Check functions -> broker -> functions so a push delivery that enqueues functions work
+    // right before acknowledging 204 cannot slip between two independent checks.
     let is_settled = || {
+        let fn_ok = functions.is_none_or(|f| f.is_idle_with_scope(scope));
+        if !fn_ok {
+            return false;
+        }
+        let broker_ok = broker.is_none_or(|b| b.is_idle(&project, include_deferred));
+        if !broker_ok {
+            return false;
+        }
         functions.is_none_or(|f| f.is_idle_with_scope(scope))
-            && broker.is_none_or(|b| b.is_idle(include_deferred))
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(timeout);
     loop {
@@ -3786,7 +3828,7 @@ pub async fn await_idle(state: &ControlState, body: &Value) -> JsonResponse {
             }
             if include_broker {
                 status["broker"] =
-                    broker.map_or_else(empty_broker, BrokerIdleHook::idle_diagnostics);
+                    broker.map_or_else(empty_broker, |b| b.idle_diagnostics(&project));
             }
             return JsonResponse {
                 status: 504,

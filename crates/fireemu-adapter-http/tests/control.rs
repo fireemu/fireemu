@@ -3332,6 +3332,182 @@ async fn await_idle_scope_keeps_default_and_wakes_on_future_retry_transition() {
     let response =
         fireemu_adapter_http::control::await_idle(&state, &json!({"timeoutSeconds": 0})).await;
     assert_eq!(response.status, 504);
+
+    // Compact mode omits full functions status on 200, while preserving it on 504 timeout.
+    let compact_ok = fireemu_adapter_http::control::await_idle(
+        &state,
+        &json!({"scope": "runnable", "compact": true, "timeoutSeconds": 1}),
+    )
+    .await;
+    assert_eq!(compact_ok.status, 200);
+    assert!(compact_ok.body.get("status").is_none());
+    assert_eq!(compact_ok.body["tasks"]["excluded"], 1);
+
+    let compact_timeout = fireemu_adapter_http::control::await_idle(
+        &state,
+        &json!({"scope": "all", "compact": true, "timeoutSeconds": 0}),
+    )
+    .await;
+    assert_eq!(compact_timeout.status, 504);
+    assert!(compact_timeout.body.to_string().contains("failedTotal"));
+}
+
+#[tokio::test]
+async fn await_idle_scopes_broker_by_session_and_rejects_unknown_sessions() {
+    struct ProjectScopedBroker {
+        busy_project: String,
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl fireemu_adapter_http::control::BrokerIdleHook for ProjectScopedBroker {
+        fn is_idle(&self, project: &str, include_deferred: bool) -> bool {
+            !(include_deferred && project == self.busy_project)
+        }
+        fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
+            self.notify.clone()
+        }
+        fn idle_diagnostics(&self, project: &str) -> Value {
+            if project == self.busy_project {
+                json!({
+                    "inFlight": 0,
+                    "ready": 0,
+                    "deferred": 1,
+                    "nextEligibleRetryAt": "2026-01-01T00:00:05Z",
+                    "subscriptions": [{"subscription": format!("projects/{project}/subscriptions/s1"), "state": "deferred"}],
+                    "truncated": 0,
+                })
+            } else {
+                json!({
+                    "inFlight": 0,
+                    "ready": 0,
+                    "deferred": 0,
+                    "nextEligibleRetryAt": Value::Null,
+                    "subscriptions": [],
+                    "truncated": 0,
+                })
+            }
+        }
+    }
+
+    let mut s = state(Arc::new(AtomicUsize::new(0)));
+    s.sessions
+        .lock()
+        .unwrap()
+        .insert("other".to_owned(), "demo-other".to_owned());
+    s.broker = Some(Arc::new(ProjectScopedBroker {
+        busy_project: "demo-other".to_owned(),
+        notify: Arc::new(tokio::sync::Notify::new()),
+    }));
+
+    let missing = fireemu_adapter_http::control::await_idle_for_path(
+        &s,
+        "/v1/sessions/nonexistent:awaitIdle",
+        &json!({"includeBroker": true}),
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+
+    // Default session (demo-project) must not wait on or see demo-other's deferred subscription.
+    let default_ok = fireemu_adapter_http::control::await_idle_for_path(
+        &s,
+        "/v1/sessions/default:awaitIdle",
+        &json!({"scope": "all", "includeBroker": true, "timeoutSeconds": 0.05}),
+    )
+    .await;
+    assert_eq!(default_ok.status, 200);
+    assert_eq!(default_ok.body["broker"]["deferred"], 0);
+    assert_eq!(default_ok.body["broker"]["subscriptions"], json!([]));
+
+    // The other session (demo-other) sees its own deferred subscription and times out in scope=all.
+    let other_timeout = fireemu_adapter_http::control::await_idle_for_path(
+        &s,
+        "/v1/sessions/other:awaitIdle",
+        &json!({"scope": "all", "includeBroker": true, "timeoutSeconds": 0.02}),
+    )
+    .await;
+    assert_eq!(other_timeout.status, 504);
+    assert_eq!(
+        other_timeout.body["error"]["status"]["broker"]["deferred"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn await_idle_rechecks_functions_when_broker_transitions_work_into_functions() {
+    struct HandoffFunctions {
+        busy: std::sync::atomic::AtomicBool,
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl fireemu_adapter_http::control::FunctionsHook for HandoffFunctions {
+        fn on_clock_changed(&self) {}
+        fn run_schedule(
+            &self,
+            _: &str,
+        ) -> Result<(), fireemu_adapter_http::control::RunScheduleError> {
+            Ok(())
+        }
+        fn is_idle(&self) -> bool {
+            !self.busy.load(Ordering::SeqCst)
+        }
+        fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
+            self.notify.clone()
+        }
+        fn status(&self) -> Value {
+            json!({"busy": self.busy.load(Ordering::SeqCst)})
+        }
+        fn publish(
+            &self,
+            _: &str,
+            _: &[Value],
+        ) -> Result<Vec<String>, fireemu_adapter_http::control::PublishMessagesError> {
+            Ok(vec![])
+        }
+        fn project(&self) -> String {
+            "demo-project".into()
+        }
+    }
+    struct HandoffBroker {
+        functions: Arc<HandoffFunctions>,
+        handed_off: std::sync::atomic::AtomicBool,
+        notify: Arc<tokio::sync::Notify>,
+    }
+    impl fireemu_adapter_http::control::BrokerIdleHook for HandoffBroker {
+        fn is_idle(&self, _: &str, _: bool) -> bool {
+            // Simulate a push delivery handing off new work to Functions just before reporting idle.
+            if !self.handed_off.swap(true, Ordering::SeqCst) {
+                self.functions.busy.store(true, Ordering::SeqCst);
+            }
+            true
+        }
+        fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
+            self.notify.clone()
+        }
+        fn idle_diagnostics(&self, _: &str) -> Value {
+            json!({"inFlight": 0, "ready": 0, "deferred": 0, "nextEligibleRetryAt": Value::Null, "subscriptions": [], "truncated": 0})
+        }
+    }
+
+    let mut s = state(Arc::new(AtomicUsize::new(0)));
+    let functions = Arc::new(HandoffFunctions {
+        busy: std::sync::atomic::AtomicBool::new(false),
+        notify: Arc::new(tokio::sync::Notify::new()),
+    });
+    let broker = Arc::new(HandoffBroker {
+        functions: functions.clone(),
+        handed_off: std::sync::atomic::AtomicBool::new(false),
+        notify: Arc::new(tokio::sync::Notify::new()),
+    });
+    s.functions = Some(functions.clone());
+    s.broker = Some(broker);
+
+    let timeout = fireemu_adapter_http::control::await_idle(
+        &s,
+        &json!({"scope": "all", "includeBroker": true, "timeoutSeconds": 0.02}),
+    )
+    .await;
+    assert_eq!(
+        timeout.status, 504,
+        "must not report 200 when broker handed work to functions between checks"
+    );
 }
 
 #[test]

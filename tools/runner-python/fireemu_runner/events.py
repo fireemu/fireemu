@@ -162,27 +162,38 @@ def database_request(event: dict, raw_data: str | None = None) -> Delivery:
     return _json_delivery(event, raw_data)
 
 
-def _pad_whole_second(value: str) -> str:
-    match = _WHOLE_SECOND_TIME.match(value)
-    return value if match is None else f"{match.group(1)}.000{match.group(2)}"
+_RFC3339_FRACTION = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$")
+
+
+def _normalize_rfc3339_microseconds(value: str) -> str:
+    match = _RFC3339_FRACTION.match(value)
+    if match is None:
+        return value
+    stem, fraction, offset = match.groups()
+    if fraction is None:
+        return f"{stem}.000000{offset}"
+    if len(fraction) > 6:
+        return f"{stem}.{fraction[:6]}{offset}"
+    return value
 
 
 def remote_config_request(event: dict, raw_data: str | None = None) -> Delivery:
     """The delivery of a Remote Config update event (`google.firebase.remoteconfig.remoteConfig.v1.updated`).
 
     `firebase_functions.remote_config_fn._config_handler` parses both CloudEvent `time` and
-    `data.updateTime` with `%Y-%m-%dT%H:%M:%S.%f%z`, and indexes `data.description` and
-    `data.updateUser.{name,email,imageUrl}` directly without defaults. Normalize whole-second
-    timestamps and absent optional string fields so local Remote Config publishes succeed.
+    `data.updateTime` with `%Y-%m-%dT%H:%M:%S.%f%z`, which requires a fractional second of at
+    most 6 digits, and indexes `data.description` and `data.updateUser.{name,email,imageUrl}`
+    directly without defaults. Normalize timestamps to microsecond precision and populate
+    absent optional string fields so both local publishes and nanosecond injected events succeed.
     """
     adjusted = dict(event)
     if isinstance(adjusted.get("time"), str):
-        adjusted["time"] = _pad_whole_second(adjusted["time"])
+        adjusted["time"] = _normalize_rfc3339_microseconds(adjusted["time"])
     data = adjusted.get("data")
     if isinstance(data, dict):
         normalized = dict(data)
         if isinstance(normalized.get("updateTime"), str):
-            normalized["updateTime"] = _pad_whole_second(normalized["updateTime"])
+            normalized["updateTime"] = _normalize_rfc3339_microseconds(normalized["updateTime"])
         user = dict(normalized["updateUser"]) if isinstance(normalized.get("updateUser"), dict) else {}
         user.setdefault("name", "")
         user.setdefault("email", "")

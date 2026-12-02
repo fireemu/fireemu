@@ -60,6 +60,46 @@ fn seed_ready_file_requires_seed_and_distinct_path() {
     let err = String::from_utf8_lossy(&same_path.stderr);
     assert!(err.contains("different path"), "unexpected stderr: {err}");
 
+    let marker = dir.join("must-not-run");
+    let rel_vs_abs = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "up",
+            "--seed",
+            &format!("touch '{}'", marker.display()),
+            "--ready-file",
+            "ready.json",
+            "--seed-ready-file",
+        ])
+        .arg(&ready)
+        .output()
+        .unwrap();
+    assert_eq!(rel_vs_abs.status.code(), Some(2));
+    assert!(!marker.exists(), "seed must not run when paths alias");
+
+    #[cfg(unix)]
+    {
+        let alias_dir = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias_dir).unwrap();
+        let via_symlink = Command::new(bin())
+            .args([
+                "up",
+                "--seed",
+                &format!("touch '{}'", marker.display()),
+                "--ready-file",
+            ])
+            .arg(&ready)
+            .arg("--seed-ready-file")
+            .arg(alias_dir.join("ready.json"))
+            .output()
+            .unwrap();
+        assert_eq!(via_symlink.status.code(), Some(2));
+        assert!(
+            !marker.exists(),
+            "seed must not run when symlink aliases ready-file"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -120,6 +120,14 @@ fn plan_with_deny_inherited_env_refuses_without_contradictory_kept_warning() {
         !combined.contains("Pass --deny-inherited-emulator-env"),
         "must not recommend --deny-inherited-emulator-env when already set:\n{combined}"
     );
+    assert!(
+        combined.contains("inherited, denied: this run does not start the service"),
+        "expected denied disposition in plan text:\n{combined}"
+    );
+    assert!(
+        !combined.contains("inherited, kept: this run does not start the service"),
+        "must not label denied variable as kept in plan text:\n{combined}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

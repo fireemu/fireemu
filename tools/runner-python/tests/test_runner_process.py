@@ -144,6 +144,35 @@ def test_remote_config_trigger_is_served_and_invoked_end_to_end(tmp_path):
         },
     )
     assert result["ok"] is True, result
+    # Nanosecond RFC 3339 timestamps (9 fractional digits) must also succeed with the real SDK.
+    for idx, (ev_time, upd_time) in enumerate(
+        (
+            ("2026-01-01T00:00:02.123456789Z", "2026-01-01T00:00:02Z"),
+            ("2026-01-01T00:00:03Z", "2026-01-01T00:00:03.987654321Z"),
+            ("2026-01-01T00:00:04.111222333Z", "2026-01-01T00:00:04.444555666Z"),
+        ),
+        start=2,
+    ):
+        nano = process.invoke(
+            f"inv-rc-{idx}",
+            "on_rc_update",
+            "remoteConfig",
+            {
+                "specversion": "1.0",
+                "id": f"rc-{idx}",
+                "source": "//firebaseremoteconfig.googleapis.com/projects/demo-app",
+                "type": "google.firebase.remoteconfig.remoteConfig.v1.updated",
+                "time": ev_time,
+                "data": {
+                    "versionNumber": 7 + idx,
+                    "updateTime": upd_time,
+                    "updateUser": {"email": "dev@example.test"},
+                    "updateOrigin": "CONSOLE",
+                    "updateType": "INCREMENTAL_UPDATE",
+                },
+            },
+        )
+        assert nano["ok"] is True, nano
     assert process.close() == 0
 
 

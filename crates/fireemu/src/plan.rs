@@ -1167,22 +1167,27 @@ fn text(plan: &Value) -> String {
             let _ = writeln!(out, "  sets {} = {value}", grouped.join(", "));
         }
     }
+    let denied_names: BTreeSet<&str> = plan["environment"]["denied"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
     for entry in plan["environment"]["inherited"]
         .as_array()
         .into_iter()
         .flatten()
     {
+        let name = s(&entry["name"]);
         let what = match entry["disposition"].as_str() {
             Some("overridden") => "inherited, replaced by this run's value",
             Some("kept-allowed") => "inherited, kept (allowed)",
+            _ if denied_names.contains(name.as_str()) => {
+                "inherited, denied: this run does not start the service"
+            }
             _ => "inherited, kept: this run does not start the service",
         };
-        let _ = writeln!(
-            out,
-            "  {}={} ({what})",
-            s(&entry["name"]),
-            s(&entry["value"])
-        );
+        let _ = writeln!(out, "  {name}={} ({what})", s(&entry["value"]));
     }
     let _ = writeln!(
         out,

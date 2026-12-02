@@ -1354,6 +1354,7 @@ impl PubSubHandle {
             .invalidate(&key);
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
+        self.push_idle_notify.notify_waiters();
     }
 
     /// Invalidates all known workers before a project or session reset.
@@ -1680,14 +1681,41 @@ impl PubSubHandle {
         self.push_backoff_for_key(&subscription.to_full())
     }
 
-    /// Whether the push broker has no outstanding work. When `include_deferred` is false,
-    /// subscriptions waiting on backoff or retry delay are excluded.
+    fn subscription_matches_project(key: &str, project: Option<&str>) -> bool {
+        let Some(project) = project else {
+            return true;
+        };
+        key.strip_prefix("projects/")
+            .and_then(|rest| rest.strip_prefix(project))
+            .is_some_and(|rest| rest.starts_with("/subscriptions/"))
+    }
+
+    /// Whether the push broker has no outstanding work for `project` (or any project when
+    /// `None`). When `include_deferred` is false, subscriptions whose next retry is still in
+    /// the future are excluded, while retries already due at the current virtual clock instant
+    /// still count as runnable work.
     #[must_use]
-    pub fn push_is_idle(&self, include_deferred: bool) -> bool {
+    pub fn push_is_idle(&self, project: Option<&str>, include_deferred: bool) -> bool {
+        let now = self.now();
         let dispatch = self.push_dispatch.lock().expect("push dispatch lock");
-        dispatch.active.is_empty()
-            && dispatch.ready.is_empty()
-            && (!include_deferred || dispatch.deferred.is_empty())
+        let has_active = dispatch
+            .active
+            .keys()
+            .any(|key| Self::subscription_matches_project(key, project));
+        if has_active {
+            return false;
+        }
+        let has_ready = dispatch
+            .ready
+            .iter()
+            .any(|work| Self::subscription_matches_project(&work.subscription.to_full(), project));
+        if has_ready {
+            return false;
+        }
+        !dispatch.deferred.iter().any(|(key, (_, eligible_at))| {
+            Self::subscription_matches_project(key, project)
+                && (include_deferred || *eligible_at <= now)
+        })
     }
 
     /// Notified whenever a push delivery completes, defers, or is invalidated.
@@ -1696,69 +1724,96 @@ impl PubSubHandle {
         self.push_idle_notify.clone()
     }
 
-    /// Returns a bounded snapshot of active, queued, and deferred push subscriptions.
+    /// Returns a bounded snapshot of active, queued, and deferred push subscriptions for
+    /// `project` (or any project when `None`), allocating at most `max_entries` detail rows.
     #[must_use]
-    pub fn push_settle_snapshot(&self, max_entries: usize) -> PushSettleSnapshot {
+    pub fn push_settle_snapshot(
+        &self,
+        project: Option<&str>,
+        max_entries: usize,
+    ) -> PushSettleSnapshot {
         let dispatch = self.push_dispatch.lock().expect("push dispatch lock");
-        let in_flight = dispatch.active.len();
-        let ready = dispatch.ready.len();
-        let deferred = dispatch.deferred.len();
-        let next_eligible_retry_at = dispatch
-            .deferred
-            .values()
-            .map(|(_, eligible_at)| *eligible_at)
-            .min();
+        let mut in_flight = 0usize;
+        let mut ready = 0usize;
+        let mut deferred = 0usize;
+        let mut next_eligible_retry_at: Option<LogicalInstant> = None;
+        let mut subscriptions = Vec::with_capacity(max_entries.min(32));
+        let mut truncated = 0usize;
 
-        let mut all_entries: Vec<PushSubscriptionSettle> = Vec::new();
         for key in dispatch.active.keys() {
-            let consecutive_failures = dispatch
-                .backoff
-                .get(key)
-                .map_or(0, |backoff| backoff.consecutive_failures);
-            all_entries.push(PushSubscriptionSettle {
-                subscription: key.clone(),
-                state: "in_flight",
-                consecutive_failures,
-                next_retry_at: None,
-            });
+            if !Self::subscription_matches_project(key, project) {
+                continue;
+            }
+            in_flight += 1;
+            if subscriptions.len() < max_entries {
+                let consecutive_failures = dispatch
+                    .backoff
+                    .get(key)
+                    .map_or(0, |backoff| backoff.consecutive_failures);
+                subscriptions.push(PushSubscriptionSettle {
+                    subscription: key.clone(),
+                    state: "in_flight",
+                    consecutive_failures,
+                    next_retry_at: None,
+                });
+            } else {
+                truncated += 1;
+            }
         }
         for work in &dispatch.ready {
             let key = work.subscription.to_full();
+            if !Self::subscription_matches_project(&key, project) {
+                continue;
+            }
+            ready += 1;
             if dispatch.active.contains_key(&key) {
                 continue;
             }
-            let consecutive_failures = dispatch
-                .backoff
-                .get(&key)
-                .map_or(0, |backoff| backoff.consecutive_failures);
-            all_entries.push(PushSubscriptionSettle {
-                subscription: key,
-                state: "ready",
-                consecutive_failures,
-                next_retry_at: None,
-            });
+            if subscriptions.len() < max_entries {
+                let consecutive_failures = dispatch
+                    .backoff
+                    .get(&key)
+                    .map_or(0, |backoff| backoff.consecutive_failures);
+                subscriptions.push(PushSubscriptionSettle {
+                    subscription: key,
+                    state: "ready",
+                    consecutive_failures,
+                    next_retry_at: None,
+                });
+            } else {
+                truncated += 1;
+            }
         }
         for (key, (_, eligible_at)) in &dispatch.deferred {
-            let consecutive_failures = dispatch
-                .backoff
-                .get(key)
-                .map_or(0, |backoff| backoff.consecutive_failures);
-            all_entries.push(PushSubscriptionSettle {
-                subscription: key.clone(),
-                state: "deferred",
-                consecutive_failures,
-                next_retry_at: Some(*eligible_at),
+            if !Self::subscription_matches_project(key, project) {
+                continue;
+            }
+            deferred += 1;
+            next_eligible_retry_at = Some(match next_eligible_retry_at {
+                Some(current) => current.min(*eligible_at),
+                None => *eligible_at,
             });
+            if subscriptions.len() < max_entries {
+                let consecutive_failures = dispatch
+                    .backoff
+                    .get(key)
+                    .map_or(0, |backoff| backoff.consecutive_failures);
+                subscriptions.push(PushSubscriptionSettle {
+                    subscription: key.clone(),
+                    state: "deferred",
+                    consecutive_failures,
+                    next_retry_at: Some(*eligible_at),
+                });
+            } else {
+                truncated += 1;
+            }
         }
-        let total = all_entries.len();
-        let truncated = total.saturating_sub(max_entries);
-        all_entries.truncate(max_entries);
         PushSettleSnapshot {
             in_flight,
             ready,
             deferred,
             next_eligible_retry_at,
-            subscriptions: all_entries,
+            subscriptions,
             truncated,
         }
     }

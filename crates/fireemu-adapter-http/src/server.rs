@@ -349,7 +349,7 @@ async fn respond(
                         Some(c) if method == "POST" && control::is_await_idle_path(&path) => {
                             match control::browser_guard(c, method, &path, &headers) {
                                 Some(refusal) => refusal,
-                                None => control::await_idle(c, &json).await,
+                                None => control::await_idle_for_path(c, &path, &json).await,
                             }
                         }
                         Some(c) if control::is_control_path(&path) => {
