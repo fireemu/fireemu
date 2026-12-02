@@ -127,7 +127,6 @@ var managedEnvVars = map[string]struct{}{
 	"FIREBASE_EMULATOR_HUB":               {},
 	"FIREBASE_LOGGING_EMULATOR_HOST":      {},
 	"FIREBASE_CONFIG":                     {},
-	"NODE_PATH":                           {},
 	"FIREBASE_FIRESTORE_EMULATOR_ADDRESS": {},
 	"STORAGE_EMULATOR_HOST":               {},
 	"FIREEMU_CONTROL_TOKEN":               {},
@@ -240,6 +239,7 @@ func New(opts Options) (*World, error) {
 
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = opts.WorkDir
+	cmd.Env = scrubbedAmbientEnv(nil)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdin, err := cmd.StdinPipe()
@@ -393,16 +393,32 @@ func (w *World) Control(method, path string, body any) (map[string]any, error) {
 	return out, nil
 }
 
-// SetEnv applies this world's emulator environment variables to tb, clearing managed
-// routing variables for unselected services and restoring the prior environment on cleanup.
+// scrubbedAmbientEnv returns os.Environ() with managed emulator variables (and any keys
+// present in overrides) removed, then appends overrides.
+func scrubbedAmbientEnv(overrides map[string]string) []string {
+	ambient := os.Environ()
+	env := make([]string, 0, len(ambient)+len(overrides))
+	for _, entry := range ambient {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, managed := managedEnvVars[key]; managed {
+			continue
+		}
+		if _, inOverride := overrides[key]; inOverride {
+			continue
+		}
+		env = append(env, entry)
+	}
+	for k, v := range overrides {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+// SetEnv applies this world's emulator environment variables to tb using tb.Setenv (preserving
+// Go's parallel test guard and automatic restoration), clearing managed routing variables for
+// unselected services.
 func (w *World) SetEnv(tb testing.TB) {
 	tb.Helper()
-	type savedVar struct {
-		key    string
-		value  string
-		existed bool
-	}
-	var saved []savedVar
 	seen := make(map[string]struct{}, len(managedEnvVars)+len(w.Environment))
 	for k := range managedEnvVars {
 		seen[k] = struct{}{}
@@ -411,23 +427,14 @@ func (w *World) SetEnv(tb testing.TB) {
 		seen[k] = struct{}{}
 	}
 	for k := range seen {
-		val, ok := os.LookupEnv(k)
-		saved = append(saved, savedVar{key: k, value: val, existed: ok})
 		if next, inWorld := w.Environment[k]; inWorld {
-			_ = os.Setenv(k, next)
-		} else if ok {
+			tb.Setenv(k, next)
+		} else if _, ok := os.LookupEnv(k); ok {
+			// Register key with tb.Setenv first to enforce t.Parallel() checks and restore on cleanup.
+			tb.Setenv(k, "")
 			_ = os.Unsetenv(k)
 		}
 	}
-	tb.Cleanup(func() {
-		for _, s := range saved {
-			if s.existed {
-				_ = os.Setenv(s.key, s.value)
-			} else {
-				_ = os.Unsetenv(s.key)
-			}
-		}
-	})
 }
 
 // Run executes a subprocess with this world's emulator environment variables injected,
@@ -441,22 +448,7 @@ func (w *World) Run(ctx context.Context, name string, args ...string) ([]byte, e
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = w.workDir
-	ambient := os.Environ()
-	env := make([]string, 0, len(ambient)+len(w.Environment))
-	for _, entry := range ambient {
-		key, _, _ := strings.Cut(entry, "=")
-		if _, managed := managedEnvVars[key]; managed {
-			continue
-		}
-		if _, inWorld := w.Environment[key]; inWorld {
-			continue
-		}
-		env = append(env, entry)
-	}
-	for k, v := range w.Environment {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
+	cmd.Env = scrubbedAmbientEnv(w.Environment)
 	return cmd.CombinedOutput()
 }
 

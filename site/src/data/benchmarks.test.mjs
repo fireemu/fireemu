@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
 	BAR_MIN_PERCENT,
@@ -139,4 +141,16 @@ test('formatReductionPercent formats memory savings and respects advantageClaimA
 		formatReductionPercent({ officialMedian: 100, fireemuMedian: 120, advantageClaimAllowed: true }),
 		null,
 	);
+});
+
+test('performance.md latest comparison stays synchronized with latest.json', () => {
+	const data = loadLatestBenchmark();
+	const perfPath = fileURLToPath(new URL('../content/docs/compatibility/performance.md', import.meta.url));
+	const doc = readFileSync(perfPath, 'utf8');
+	assert.ok(doc.includes(data.fireemu.version), 'missing fireemu version');
+	assert.ok(doc.includes(data.fireemu.profile), 'missing fireemu profile');
+	assert.ok(doc.includes(data.official.firebaseToolsVersion), 'missing official version');
+	assert.ok(doc.includes(data.environment.workflowRunUrl), 'missing workflowRunUrl');
+	assert.ok(doc.includes(String(data.headline.startupMs.fireemuMedian)), 'missing startup fireemuMedian');
+	assert.ok(doc.includes(String(data.headline.idleMemoryMiB.fireemuMedian)), 'missing idleMemory fireemuMedian');
 });

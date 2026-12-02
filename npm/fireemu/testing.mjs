@@ -406,29 +406,38 @@ export async function createTestWorld(options={}){
       const waiting=Array.isArray(details.tasks?.waiting)?details.tasks.waiting:[];
       const eligibleRaw=Number(details.tasks?.nextEligibleMillis);
       let exactWaitMs=Number.isFinite(eligibleRaw)&&eligibleRaw>0?eligibleRaw:null;
+      let partialSample=false;
       if(exactWaitMs===null){
-        const waitCandidates=waiting.map(w=>Number(w?.waitMillis)).filter(n=>Number.isFinite(n)&&n>0);
-        if(waitCandidates.length>0)exactWaitMs=Math.min(...waitCandidates);
-      }
-      if(exactWaitMs===null&&(Number(details.tasks?.excluded??details.tasks?.future??0)>0||waiting.some(w=>typeof w?.scheduleTime==='string'))){
-        const sessionRes=await control('GET','/v1/sessions/default');
-        const nowMs=Date.parse(sessionRes?.clock?.clock??'');
-        const deltas=[];
-        if(Number.isFinite(nowMs)){
-          for(const w of waiting){
-            const ts=Date.parse(w?.scheduleTime??'');
-            if(Number.isFinite(ts)&&ts>nowMs)deltas.push(ts-nowMs);
+        const candidates=waiting.map(w=>Number(w?.waitMillis)).filter(n=>Number.isFinite(n)&&n>0);
+        if(Number(details.tasks?.excluded??details.tasks?.future??0)>0||waiting.some(w=>typeof w?.scheduleTime==='string')){
+          const sessionRes=await control('GET','/v1/sessions/default');
+          const nowMs=Date.parse(sessionRes?.clock?.clock??'');
+          if(Number.isFinite(nowMs)){
+            for(const w of waiting){
+              const ts=Date.parse(w?.scheduleTime??'');
+              if(Number.isFinite(ts)&&ts>nowMs)candidates.push(ts-nowMs);
+            }
           }
         }
-        if(deltas.length>0)exactWaitMs=Math.min(...deltas);
+        if(candidates.length>0){
+          exactWaitMs=Math.min(...candidates);
+          partialSample=Number(details.tasks?.omitted??0)>0;
+        }
       }
       const remainingMs=maxMs-advancedMs;
       let nextStepMs;
       if(exactWaitMs!==null){
         if(exactWaitMs>remainingMs){
-          throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+          if(!partialSample){
+            throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+          }
+          if(remainingMs<=0){
+            throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);
+          }
+          nextStepMs=Math.min(remainingMs,5000);
+        }else{
+          nextStepMs=Math.min(remainingMs,Math.max(1,exactWaitMs));
         }
-        nextStepMs=Math.min(remainingMs,Math.max(1,exactWaitMs));
       }else{
         if(remainingMs<=0){
           throw Error(`clock.drain exceeded max budget (${maxMs}ms) while work remained outstanding`);

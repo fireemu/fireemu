@@ -986,7 +986,8 @@ fn config_lint(flags: &[String], json: bool, options: &LintOptions) -> Result<()
                 .unwrap_or_default();
             term::write_stdout_line(&format!(
                 "skipped: {}: {}{where_note}",
-                entry.service, entry.reason
+                diagnostic_text(&entry.service),
+                diagnostic_text(&entry.reason)
             ));
         }
     }

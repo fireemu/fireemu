@@ -461,6 +461,7 @@ const NewDocumentForm: Component<{
             type="button"
             class="btn btn-sm"
             classList={{ "btn-primary": mode() === "fields" }}
+            aria-pressed={mode() === "fields"}
             data-testid="new-doc-mode-fields"
             onClick={() => switchMode("fields")}
           >
@@ -470,6 +471,7 @@ const NewDocumentForm: Component<{
             type="button"
             class="btn btn-sm"
             classList={{ "btn-primary": mode() === "json" }}
+            aria-pressed={mode() === "json"}
             data-testid="new-doc-mode-json"
             onClick={() => switchMode("json")}
           >

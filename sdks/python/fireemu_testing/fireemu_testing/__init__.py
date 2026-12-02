@@ -51,7 +51,6 @@ _MANAGED_ENV_VARS = frozenset(
         *_ENDPOINT_ENV_MAP.values(),
         "FIREEMU_HOSTING_HOST",
         "FIREBASE_CONFIG",
-        "NODE_PATH",
         "FIREBASE_FIRESTORE_EMULATOR_ADDRESS",
         "STORAGE_EMULATOR_HOST",
         "FIREEMU_CONTROL_TOKEN",
@@ -263,12 +262,14 @@ class TestWorld:
 
         try:
             self._stderr_file = open(self._stderr_path, "wb")
+            daemon_env = {k: v for k, v in os.environ.items() if k not in _MANAGED_ENV_VARS}
             self._proc = subprocess.Popen(
                 args,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=self._stderr_file,
                 cwd=self._cwd,
+                env=daemon_env,
             )
             deadline = time.monotonic() + self._startup_timeout_s
             while time.monotonic() < deadline:
