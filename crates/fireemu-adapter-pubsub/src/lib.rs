@@ -454,6 +454,7 @@ pub struct PubSubHandle {
     push_dispatcher: Arc<Mutex<PushDispatcherLifecycle>>,
     dead_letter_dispatcher: Arc<Mutex<DeadLetterDispatcherLifecycle>>,
     push_ready_notify: Arc<Notify>,
+    push_idle_notify: Arc<Notify>,
     push_cancel_notify: Arc<Notify>,
     push_clock_notify: Arc<Notify>,
     dead_letter_cancel_notify: Arc<Notify>,
@@ -472,6 +473,36 @@ pub struct PubSubHandle {
     /// Pins delivery and pull scheduling to the same wall instant in clock tests.
     #[cfg(test)]
     freeze_wall_at_origin: bool,
+}
+
+/// Bounded summary of a single Pub/Sub push subscription's settle state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushSubscriptionSettle {
+    /// Full subscription resource name (`projects/{p}/subscriptions/{s}`).
+    pub subscription: String,
+    /// Current dispatch state: `"in_flight"`, `"ready"`, or `"deferred"`.
+    pub state: &'static str,
+    /// Consecutive failed push attempts recorded in the subscription's backoff state.
+    pub consecutive_failures: u32,
+    /// Virtual-clock instant when the next push retry becomes eligible, when deferred.
+    pub next_retry_at: Option<LogicalInstant>,
+}
+
+/// Bounded projection of the Pub/Sub push broker's settle state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushSettleSnapshot {
+    /// Push deliveries currently executing against an endpoint.
+    pub in_flight: usize,
+    /// Push subscriptions queued for immediate dispatch.
+    pub ready: usize,
+    /// Push subscriptions waiting on backoff or retry delay.
+    pub deferred: usize,
+    /// Earliest virtual-clock instant when any deferred push becomes eligible to retry.
+    pub next_eligible_retry_at: Option<LogicalInstant>,
+    /// Bounded list of active, ready, and deferred push subscriptions.
+    pub subscriptions: Vec<PushSubscriptionSettle>,
+    /// Number of subscriptions omitted because `subscriptions` hit the caller's bound.
+    pub truncated: usize,
 }
 
 /// Effective per-attempt push delivery configuration read from the current subscription.
@@ -546,6 +577,7 @@ impl PubSubHandle {
             push_dispatcher: Arc::new(Mutex::new(PushDispatcherLifecycle::default())),
             dead_letter_dispatcher: Arc::new(Mutex::new(DeadLetterDispatcherLifecycle::default())),
             push_ready_notify: Arc::new(Notify::new()),
+            push_idle_notify: Arc::new(Notify::new()),
             push_cancel_notify: Arc::new(Notify::new()),
             push_clock_notify: Arc::new(Notify::new()),
             dead_letter_cancel_notify: Arc::new(Notify::new()),
@@ -1332,6 +1364,7 @@ impl PubSubHandle {
             .invalidate_all();
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
+        self.push_idle_notify.notify_waiters();
     }
 
     /// Invalidates queued and active push work owned by matching subscription projects.
@@ -1345,6 +1378,7 @@ impl PubSubHandle {
             .invalidate_projects_where(matches);
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
+        self.push_idle_notify.notify_waiters();
         Ok(())
     }
 
@@ -1379,6 +1413,7 @@ impl PubSubHandle {
         drop(dispatch);
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
+        self.push_idle_notify.notify_waiters();
         Ok(())
     }
 
@@ -1439,6 +1474,8 @@ impl PubSubHandle {
                 dispatch.deferred.clear();
                 dispatch.ready.clear();
                 dispatch.queued.clear();
+                drop(dispatch);
+                self.push_idle_notify.notify_waiters();
                 return;
             }
             while workers.len() < MAX_PUSH_WORKERS {
@@ -1489,6 +1526,8 @@ impl PubSubHandle {
                                     dispatch.defer(work, eligible_at, now);
                                 }
                             }
+                            drop(dispatch);
+                            self.push_idle_notify.notify_waiters();
                         }
                         Some(Err(error)) => {
                             if let Some(work) = work_by_task.remove(&error.id()) {
@@ -1496,6 +1535,7 @@ impl PubSubHandle {
                                     .lock()
                                     .expect("push dispatch lock")
                                     .complete(&work, false);
+                                self.push_idle_notify.notify_waiters();
                             }
                         }
                         None => {}
@@ -1638,6 +1678,89 @@ impl PubSubHandle {
         subscription: &fireemu_core_pubsub::SubscriptionName,
     ) -> Option<LogicalInstant> {
         self.push_backoff_for_key(&subscription.to_full())
+    }
+
+    /// Whether the push broker has no outstanding work. When `include_deferred` is false,
+    /// subscriptions waiting on backoff or retry delay are excluded.
+    #[must_use]
+    pub fn push_is_idle(&self, include_deferred: bool) -> bool {
+        let dispatch = self.push_dispatch.lock().expect("push dispatch lock");
+        dispatch.active.is_empty()
+            && dispatch.ready.is_empty()
+            && (!include_deferred || dispatch.deferred.is_empty())
+    }
+
+    /// Notified whenever a push delivery completes, defers, or is invalidated.
+    #[must_use]
+    pub fn push_idle_notify(&self) -> Arc<Notify> {
+        self.push_idle_notify.clone()
+    }
+
+    /// Returns a bounded snapshot of active, queued, and deferred push subscriptions.
+    #[must_use]
+    pub fn push_settle_snapshot(&self, max_entries: usize) -> PushSettleSnapshot {
+        let dispatch = self.push_dispatch.lock().expect("push dispatch lock");
+        let in_flight = dispatch.active.len();
+        let ready = dispatch.ready.len();
+        let deferred = dispatch.deferred.len();
+        let next_eligible_retry_at = dispatch
+            .deferred
+            .values()
+            .map(|(_, eligible_at)| *eligible_at)
+            .min();
+
+        let mut all_entries: Vec<PushSubscriptionSettle> = Vec::new();
+        for key in dispatch.active.keys() {
+            let consecutive_failures = dispatch
+                .backoff
+                .get(key)
+                .map_or(0, |backoff| backoff.consecutive_failures);
+            all_entries.push(PushSubscriptionSettle {
+                subscription: key.clone(),
+                state: "in_flight",
+                consecutive_failures,
+                next_retry_at: None,
+            });
+        }
+        for work in &dispatch.ready {
+            let key = work.subscription.to_full();
+            if dispatch.active.contains_key(&key) {
+                continue;
+            }
+            let consecutive_failures = dispatch
+                .backoff
+                .get(&key)
+                .map_or(0, |backoff| backoff.consecutive_failures);
+            all_entries.push(PushSubscriptionSettle {
+                subscription: key,
+                state: "ready",
+                consecutive_failures,
+                next_retry_at: None,
+            });
+        }
+        for (key, (_, eligible_at)) in &dispatch.deferred {
+            let consecutive_failures = dispatch
+                .backoff
+                .get(key)
+                .map_or(0, |backoff| backoff.consecutive_failures);
+            all_entries.push(PushSubscriptionSettle {
+                subscription: key.clone(),
+                state: "deferred",
+                consecutive_failures,
+                next_retry_at: Some(*eligible_at),
+            });
+        }
+        let total = all_entries.len();
+        let truncated = total.saturating_sub(max_entries);
+        all_entries.truncate(max_entries);
+        PushSettleSnapshot {
+            in_flight,
+            ready,
+            deferred,
+            next_eligible_retry_at,
+            subscriptions: all_entries,
+            truncated,
+        }
     }
 
     /// Records a failed push attempt on the virtual clock and returns when delivery may resume,

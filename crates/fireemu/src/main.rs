@@ -5454,6 +5454,44 @@ fn print_rules_status(cfg: &RuntimeConfig, loaded: bool) {
     }
 }
 
+const MAX_BROKER_IDLE_SUBSCRIPTIONS: usize = 32;
+
+struct PubSubBrokerIdle(fireemu_adapter_pubsub::PubSubHandle);
+
+impl fireemu_adapter_http::control::BrokerIdleHook for PubSubBrokerIdle {
+    fn is_idle(&self, include_deferred: bool) -> bool {
+        self.0.push_is_idle(include_deferred)
+    }
+
+    fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.0.push_idle_notify()
+    }
+
+    fn idle_diagnostics(&self) -> serde_json::Value {
+        let snap = self.0.push_settle_snapshot(MAX_BROKER_IDLE_SUBSCRIPTIONS);
+        let subscriptions: Vec<serde_json::Value> = snap
+            .subscriptions
+            .into_iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "subscription": entry.subscription,
+                    "state": entry.state,
+                    "consecutiveFailures": entry.consecutive_failures,
+                    "nextRetryAt": entry.next_retry_at.and_then(|t| t.to_rfc3339().ok()),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "inFlight": snap.in_flight,
+            "ready": snap.ready,
+            "deferred": snap.deferred,
+            "nextEligibleRetryAt": snap.next_eligible_retry_at.and_then(|t| t.to_rfc3339().ok()),
+            "subscriptions": subscriptions,
+            "truncated": snap.truncated,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn control_state(
     cfg: &RuntimeConfig,
@@ -5586,6 +5624,8 @@ fn control_state(
             Arc::new(functions::Hook(r.clone()))
                 as Arc<dyn fireemu_adapter_http::control::FunctionsHook>
         }),
+        broker: Some(Arc::new(PubSubBrokerIdle(pubsub_handle.clone()))
+            as Arc<dyn fireemu_adapter_http::control::BrokerIdleHook>),
         control_token,
         barrier: Some(backend.barrier()),
         app_check,

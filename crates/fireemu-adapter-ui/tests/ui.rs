@@ -218,6 +218,7 @@ fn state_full(
         storage,
         control,
         functions: None,
+        broker: None,
         app_check,
     })
 }

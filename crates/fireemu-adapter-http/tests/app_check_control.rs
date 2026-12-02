@@ -36,6 +36,7 @@ fn state(app_check: Option<fireemu_core_app_check::AppCheckGate>) -> ControlStat
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: Vec::new(),
         functions: None,
+        broker: None,
         control_token: TOKEN.to_owned(),
         app_check,
         firestore_listen_expiry: None,

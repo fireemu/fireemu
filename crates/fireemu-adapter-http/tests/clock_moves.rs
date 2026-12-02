@@ -30,6 +30,7 @@ fn state_at(clock: VirtualClock, zones: Option<CalendarZones>) -> ControlState {
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: Vec::new(),
         functions: None,
+        broker: None,
         control_token: "test-token".to_owned(),
         app_check: None,
         firestore_listen_expiry: None,

@@ -97,6 +97,7 @@ fn control(runtime: Arc<FunctionsRuntime>, clock: Arc<Mutex<VirtualClock>>) -> C
         storage_rules: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
         reset_hooks: vec![],
         functions: Some(Arc::new(Hook(runtime))),
+        broker: None,
         control_token: "fixture-capability".into(),
         app_check: None,
         firestore_listen_expiry: None,

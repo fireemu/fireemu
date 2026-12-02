@@ -117,6 +117,17 @@ impl RemoteConfigPublication for () {
     fn publish(self: Box<Self>) {}
 }
 
+/// Pub/Sub push broker settle state as seen by `awaitIdle` when `includeBroker: true`.
+pub trait BrokerIdleHook: Send + Sync {
+    /// Whether the push broker has no outstanding work. When `include_deferred` is false,
+    /// subscriptions waiting on backoff or retry delay are excluded.
+    fn is_idle(&self, include_deferred: bool) -> bool;
+    /// Notified whenever a push delivery completes, defers, or is invalidated.
+    fn idle_notify(&self) -> Arc<tokio::sync::Notify>;
+    /// Bounded JSON projection of active, queued, and deferred push subscriptions.
+    fn idle_diagnostics(&self) -> Value;
+}
+
 /// The functions runtime as the control API sees it (spec 10.5 `await-idle`, 11.2 clock
 /// operations, manual schedule runs).
 pub trait FunctionsHook: Send + Sync {
@@ -561,6 +572,8 @@ pub struct ControlState {
     pub project_hooks: Option<Arc<dyn ProjectHooks>>,
     /// Functions runtime, when configured.
     pub functions: Option<Arc<dyn FunctionsHook>>,
+    /// Pub/Sub push broker settle diagnostics, when attached.
+    pub broker: Option<Arc<dyn BrokerIdleHook>>,
     /// Resource diagnostics, one hook per service; the snapshot store reports itself.
     pub resource_hooks: Vec<Arc<dyn ResourceHook>>,
     /// Session admission barrier: a reset holds it exclusively across every hook, so no
@@ -3658,8 +3671,9 @@ fn task_idle_diagnostics(functions: &dyn FunctionsHook, scope: IdleScope) -> Val
     tasks
 }
 
-/// `POST /v1/sessions/{s}:awaitIdle`: waits until the functions runtime has no outstanding
-/// work (or `timeoutSeconds`, default 30, elapses).
+/// `POST /v1/sessions/{s}:awaitIdle`: waits until the functions runtime (and, when
+/// `includeBroker: true`, the Pub/Sub push broker) has no outstanding work, or `timeoutSeconds`
+/// (default 30) elapses.
 pub async fn await_idle(state: &ControlState, body: &Value) -> JsonResponse {
     let scope = match body.get("scope") {
         None => IdleScope::All,
@@ -3667,37 +3681,113 @@ pub async fn await_idle(state: &ControlState, body: &Value) -> JsonResponse {
         Some(Value::String(value)) if value == "runnable" => IdleScope::Runnable,
         _ => return error(400, "INVALID_ARGUMENT : scope must be all or runnable"),
     };
+    let include_broker = match body.get("includeBroker") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return error(400, "INVALID_ARGUMENT : includeBroker must be a boolean"),
+    };
+    let compact = match body.get("compact") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return error(400, "INVALID_ARGUMENT : compact must be a boolean"),
+    };
     let timeout = body
         .get("timeoutSeconds")
         .and_then(Value::as_f64)
         .unwrap_or(30.0)
         .clamp(0.0, 600.0);
-    let Some(functions) = &state.functions else {
-        return ok(
-            json!({"idle": true, "scope": scope.as_str(), "note": "no functions runtime is configured"}),
-        );
+    let include_deferred = matches!(scope, IdleScope::All);
+    let functions = state.functions.as_deref();
+    let broker = if include_broker {
+        state.broker.as_deref()
+    } else {
+        None
+    };
+    let empty_broker = || {
+        json!({
+            "inFlight": 0,
+            "ready": 0,
+            "deferred": 0,
+            "nextEligibleRetryAt": Value::Null,
+            "subscriptions": [],
+            "truncated": 0,
+        })
+    };
+    let build_idle_ok = || {
+        let mut resp = json!({"idle": true, "scope": scope.as_str()});
+        if let Some(functions) = functions {
+            resp["tasks"] = task_idle_diagnostics(functions, scope);
+            if !compact {
+                resp["status"] = functions.status();
+            }
+        } else {
+            resp["note"] = json!("no functions runtime is configured");
+        }
+        if include_broker {
+            resp["broker"] = broker.map_or_else(empty_broker, BrokerIdleHook::idle_diagnostics);
+        }
+        ok(resp)
+    };
+    if functions.is_none() && broker.is_none() {
+        return build_idle_ok();
+    }
+    let is_settled = || {
+        functions.is_none_or(|f| f.is_idle_with_scope(scope))
+            && broker.is_none_or(|b| b.is_idle(include_deferred))
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(timeout);
     loop {
-        if functions.is_idle_with_scope(scope) {
-            return ok(
-                json!({"idle": true, "scope": scope.as_str(), "tasks": task_idle_diagnostics(functions.as_ref(), scope), "status": functions.status()}),
-            );
+        if is_settled() {
+            return build_idle_ok();
         }
-        let notify = functions.idle_notify();
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if functions.is_idle_with_scope(scope) {
-            return ok(
-                json!({"idle": true, "scope": scope.as_str(), "tasks": task_idle_diagnostics(functions.as_ref(), scope), "status": functions.status()}),
-            );
+        let fn_notify = functions.map(FunctionsHook::idle_notify);
+        let broker_notify = broker.map(BrokerIdleHook::idle_notify);
+        let fn_notified = fn_notify.as_ref().map(|n| n.notified());
+        let broker_notified = broker_notify.as_ref().map(|n| n.notified());
+        tokio::pin!(fn_notified);
+        tokio::pin!(broker_notified);
+        if let Some(n) = fn_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        if let Some(n) = broker_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        if is_settled() {
+            return build_idle_ok();
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-            let mut status = functions.status();
+        let woken = if remaining.is_zero() {
+            false
+        } else {
+            tokio::time::timeout(remaining, async {
+                tokio::select! {
+                    () = async {
+                        match fn_notified.as_pin_mut() {
+                            Some(n) => n.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {},
+                    () = async {
+                        match broker_notified.as_pin_mut() {
+                            Some(n) => n.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {},
+                }
+            })
+            .await
+            .is_ok()
+        };
+        if !woken {
+            let mut status = functions.map_or_else(|| json!({}), FunctionsHook::status);
             status["scope"] = json!(scope.as_str());
-            status["tasks"] = task_idle_diagnostics(functions.as_ref(), scope);
+            if let Some(functions) = functions {
+                status["tasks"] = task_idle_diagnostics(functions, scope);
+            }
+            if include_broker {
+                status["broker"] =
+                    broker.map_or_else(empty_broker, BrokerIdleHook::idle_diagnostics);
+            }
             return JsonResponse {
                 status: 504,
                 body: fireemu_adapter_support::api_error::control_deadline(
@@ -4130,6 +4220,7 @@ mod capability_manifest_tests {
             storage_rules: Arc::new(crate::storage::StorageRulesRegistry::default()),
             reset_hooks: Vec::new(),
             functions: None,
+            broker: None,
             control_token: "secret-token".to_owned(),
             app_check: None,
             firestore_listen_expiry: None,

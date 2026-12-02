@@ -34,6 +34,7 @@ fn state(counter: Arc<AtomicUsize>) -> ControlState {
             Ok(())
         })],
         functions: None,
+        broker: None,
         control_token: "test-token".to_owned(),
         app_check: None,
         firestore_listen_expiry: None,
