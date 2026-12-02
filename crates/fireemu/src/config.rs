@@ -3090,6 +3090,12 @@ impl Selection {
                 "database" => sel.database = true,
                 "appcheck" => sel.appcheck = true,
                 other => {
+                    if matches!(other, "remoteconfig" | "remote-config" | "remote_config") {
+                        return Err(ConfigError(format!(
+                            "--only: {other:?} is not a standalone service listener; fireemu always serves Remote Config on the control listener (/v1/projects/<project>/remoteConfig) alongside any selected service ({})",
+                            SERVED_SERVICES.join(", ")
+                        )));
+                    }
                     if let Some(why) = unserved_official_service(other) {
                         return Err(ConfigError(format!(
                             "--only: {other:?} is an official Local Emulator Suite service that fireemu does not serve ({why}); fireemu serves {}",

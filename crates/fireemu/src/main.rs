@@ -741,6 +741,51 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
             }
         }
     }
+    if !cfg.database_rules.is_empty() {
+        let value = if cfg.database_rules.len() == 1
+            && matches!(
+                cfg.database_rules[0].scope,
+                config::DatabaseRulesScope::Default
+            ) {
+            serde_json::Value::String(
+                diagnostic_path(Path::new(&cfg.database_rules[0].file)).to_string(),
+            )
+        } else {
+            serde_json::Value::Array(
+                cfg.database_rules
+                    .iter()
+                    .map(|entry| {
+                        let mut obj = serde_json::Map::new();
+                        match &entry.scope {
+                            config::DatabaseRulesScope::Default => {}
+                            config::DatabaseRulesScope::Instance(instance) => {
+                                obj.insert("instance".to_owned(), serde_json::json!(instance));
+                            }
+                            config::DatabaseRulesScope::Target(target) => {
+                                obj.insert("target".to_owned(), serde_json::json!(target));
+                            }
+                        }
+                        obj.insert(
+                            "rules".to_owned(),
+                            serde_json::json!(diagnostic_path(Path::new(&entry.file)).to_string()),
+                        );
+                        serde_json::Value::Object(obj)
+                    })
+                    .collect(),
+            )
+        };
+        let mut row = serde_json::json!({
+            "key": "database.rules",
+            "value": value,
+            "source": "explicit",
+            "description": "Realtime Database security rules file(s) configured in firebase.json.",
+        });
+        if let Some(file) = &firebase_file {
+            row["file"] = file.clone().into();
+            row["originKey"] = "database.rules".into();
+        }
+        rows.push(row);
+    }
     if explicit_only {
         rows.retain(|row| {
             let source = row["source"].as_str().unwrap_or("");
@@ -773,7 +818,10 @@ fn config_command(args: &[String]) -> Result<(), CliError> {
                 if let (Some(file), Some(origin_key)) =
                     (row["file"].as_str(), row["originKey"].as_str())
                 {
-                    if origin_key != key || row["shadowed"].is_array() {
+                    if origin_key != key
+                        || row["shadowed"].is_array()
+                        || Some(file) != canonical_file.as_deref()
+                    {
                         let _ = std::fmt::Write::write_fmt(
                             &mut origin_note,
                             format_args!(", {file} {origin_key}"),
