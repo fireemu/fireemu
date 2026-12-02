@@ -406,30 +406,40 @@ fn execute_at_snapshot(
                 "FS_TEXT_INDEX: a READY collection text index is required",
             ));
         }
+        let collection_version = if version.is_none() {
+            crate::decode::parse_parent(&compiled.input.parent)
+                .ok()
+                .zip(fireemu_core_types::ids::CollectionId::try_new(collection.clone()).ok())
+                .map(|(input_parent, id)| db.collection_version(input_parent.document.as_ref(), &id))
+        } else {
+            None
+        };
         *captured
             .lock()
-            .map_err(|_| Status::internal("text index capture is poisoned"))? = Some(definitions);
+            .map_err(|_| Status::internal("text index capture is poisoned"))? =
+            Some((definitions, collection_version));
         Ok(())
     };
     let barrier = local.barrier();
     let epoch = barrier.epoch();
     let (responses, snapshot) = local.run_text_search_source(&compiled.input, &capture)?;
+    let (definitions, collection_version) = captured
+        .into_inner()
+        .map_err(|_| Status::internal("text index capture is poisoned"))?
+        .ok_or_else(|| Status::internal("text index catalog was not captured"))?;
     let source = snapshot
         .source_identity()
+        .zip(collection_version)
         .filter(|_| {
             (32..=4_096).contains(&responses.len()) && is_complete_collection_input(&compiled.input)
         })
-        .map(|(database, version)| SearchSource {
+        .map(|((database, _db_version), version)| SearchSource {
             parent: &compiled.input.parent,
             database,
             version,
             epoch,
             cache: &config.search_cache,
         });
-    let definitions = captured
-        .into_inner()
-        .map_err(|_| Status::internal("text index capture is poisoned"))?
-        .ok_or_else(|| Status::internal("text index catalog was not captured"))?;
     after_snapshot();
     let execution_time = responses.iter().find_map(|response| response.read_time);
     let (originals, hits) = search_snapshot(&responses, definitions, plan, source.as_ref())?;
@@ -1178,5 +1188,104 @@ mod snapshot_tests {
         .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(error.message().contains("reset"));
+    }
+
+    #[test]
+    fn unrelated_collection_writes_preserve_warm_cache_while_target_edits_and_deletes_refresh() {
+        let (local, _, parent) = fixture();
+        for i in 1..40 {
+            seed_named(&local, &format!("d{i:02}"), "catalog widget", "body");
+        }
+        let search_term = |term: &str| {
+            let mut plan = compiled(&parent);
+            plan.search.as_mut().unwrap().query =
+                SearchQuery::parse(term, fireemu_adapter_support::lexical::tokenize_query).unwrap();
+            execute(
+                &local,
+                &parent,
+                plan,
+                &allow_all_reads,
+                Unrecorded::OfficialEmulator,
+            )
+            .unwrap()
+        };
+        let cached = || {
+            local
+                .text_search_configuration()
+                .unwrap()
+                .unwrap()
+                .search_cache
+                .lock()
+                .unwrap()
+                .entry
+                .as_ref()
+                .and_then(|(_, index)| index.clone())
+        };
+        let write_doc = |doc_path: &str, title: &str| {
+            local
+                .commit(&pb::CommitRequest {
+                    database: DB.into(),
+                    writes: vec![pb::Write {
+                        operation: Some(pb::write::Operation::Update(pb::Document {
+                            name: format!("{DB}/documents/{doc_path}"),
+                            fields: [(
+                                "title".into(),
+                                pb::Value {
+                                    value_type: Some(pb::value::ValueType::StringValue(
+                                        title.into(),
+                                    )),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+
+        // First call records the key; second call builds and retains the warm index.
+        assert_eq!(search_term("before")[0].results.len(), 1);
+        assert_eq!(search_term("before")[0].results.len(), 1);
+        let warm = cached().expect("second identical search should retain cache");
+
+        // Unrelated top-level and subcollection writes must preserve the warm root catalog cache.
+        for i in 0..5 {
+            write_doc(&format!("checkout-events/ev-{i}"), "before");
+            write_doc(&format!("shops/s1/products/p-{i}"), "before");
+            let hits = search_term("before");
+            assert_eq!(hits[0].results.len(), 1);
+            let current = cached().expect("warm cache must survive unrelated writes");
+            assert!(
+                Arc::ptr_eq(&warm, &current),
+                "unrelated writes must reuse the exact cached SearchIndex"
+            );
+        }
+
+        // Editing a document in the target collection must refresh results immediately.
+        seed_named(&local, "d01", "before updated", "body");
+        assert_eq!(search_term("before")[0].results.len(), 2);
+        assert!(cached().is_none(), "first search after target edit only records new key");
+        assert_eq!(search_term("before")[0].results.len(), 2);
+        let after_edit = cached().expect("second search after edit retains refreshed index");
+        assert!(!Arc::ptr_eq(&warm, &after_edit));
+
+        // Deleting a document in the target collection must refresh results immediately.
+        local
+            .commit(&pb::CommitRequest {
+                database: DB.into(),
+                writes: vec![pb::Write {
+                    operation: Some(pb::write::Operation::Delete(format!(
+                        "{DB}/documents/products/d01"
+                    ))),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search_term("before")[0].results.len(), 1);
     }
 }

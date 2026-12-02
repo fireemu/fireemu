@@ -1500,6 +1500,8 @@ pub struct FirestoreState {
     /// Retained and live path projections used by scope queries and listing.
     path_indexes: PathIndexes,
     ttl_expiry_indexes: BTreeMap<CollectionId, TtlExpiryIndex>,
+    /// Last commit version that mutated a document directly under `(parent_document, collection_id)`.
+    collection_versions: BTreeMap<(Option<DocumentPath>, CollectionId), CommitVersion>,
     /// Which limits commits refuse.
     limit_scope: LimitScope,
     /// The RPC the next commit arrived through, which prices a delete's transaction.
@@ -1566,6 +1568,7 @@ impl Default for FirestoreState {
             history: BTreeMap::new(),
             path_indexes: PathIndexes::default(),
             ttl_expiry_indexes: BTreeMap::new(),
+            collection_versions: BTreeMap::new(),
             limit_scope: LimitScope::default(),
             write_route: crate::index_usage::WriteRoute::default(),
             version: CommitVersion::default(),
@@ -2038,6 +2041,27 @@ impl FirestoreState {
     #[must_use]
     pub const fn limit_scope(&self) -> LimitScope {
         self.limit_scope
+    }
+
+    /// The last commit version that modified a document directly under `(parent, collection)`,
+    /// or [`CommitVersion::ZERO`] if that collection has never been written in this database.
+    #[must_use]
+    pub fn collection_version(
+        &self,
+        parent: Option<&DocumentPath>,
+        collection: &CollectionId,
+    ) -> CommitVersion {
+        self.collection_versions
+            .get(&(parent.cloned(), collection.clone()))
+            .copied()
+            .unwrap_or(CommitVersion(0))
+    }
+
+    fn record_collection_version(&mut self, path: &DocumentPath, version: CommitVersion) {
+        self.collection_versions.insert(
+            (path.parent_document(), path.collection_id().clone()),
+            version,
+        );
     }
 
     /// Latest commit version.
@@ -2794,6 +2818,7 @@ impl FirestoreState {
             candidate_normalization_cache: OnceLock::new(),
             history,
             ttl_expiry_indexes: BTreeMap::new(),
+            collection_versions: BTreeMap::new(),
             path_indexes,
             limit_scope: self.limit_scope,
             write_route: self.write_route,
@@ -2908,6 +2933,7 @@ impl FirestoreState {
             if became_live {
                 self.insert_live_scope_path(&path);
             }
+            self.record_collection_version(&path, next_version);
             self.update_ttl_expiry(
                 &path,
                 before.as_ref().map(|r| r.document.as_ref()),
@@ -4911,6 +4937,7 @@ impl FirestoreState {
                 } else if became_missing {
                     self.remove_live_scope_path(&path);
                 }
+                self.record_collection_version(&path, next_version);
                 self.update_ttl_expiry(
                     &path,
                     before.as_ref().map(|r| r.document.as_ref()),
