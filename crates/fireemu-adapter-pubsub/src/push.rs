@@ -14,8 +14,35 @@ use fireemu_core_types::time::LogicalDuration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::lookup_host;
 
-const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_INFORMATIONAL_RESPONSES: usize = 8;
+
+/// Which completed HTTP status codes count as a push acknowledgment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushAckPolicy {
+    /// Official emulator compatibility: any 2xx response acknowledges.
+    Any2xx,
+    /// Documented Cloud Pub/Sub push contract: only 102, 200, 201, 202 and 204 acknowledge.
+    StrictDocumented,
+}
+
+impl PushAckPolicy {
+    pub(crate) fn is_ack(self, status: u16) -> bool {
+        match self {
+            Self::Any2xx => (200..300).contains(&status),
+            Self::StrictDocumented => matches!(status, 102 | 200 | 201 | 202 | 204),
+        }
+    }
+}
+
+/// Failure classification for a single push delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PushDeliveryError {
+    /// The endpoint completed a valid HTTP response whose status is not an acknowledgment.
+    NegativeAck { status: u16 },
+    /// The delivery did not complete a valid HTTP response (lookup, connect, timeout, framing, size).
+    Transport(String),
+}
 
 /// Shortest wait the push backoff imposes on a subscription after one failed push attempt.
 ///
@@ -120,20 +147,24 @@ pub(crate) fn validate_endpoint(value: &str) -> Result<(), String> {
     parse_endpoint(value).map(|_| ())
 }
 
-/// Delivers one message to a push endpoint. `report_delivery_attempt` carries the attempt count
-/// in the payload, which the service does only for a subscription with a dead-letter policy.
+/// Delivers one message to a push endpoint within `timeout`. `report_delivery_attempt` carries
+/// the attempt count in the payload, which the service does only for a subscription with a
+/// dead-letter policy.
 pub(crate) async fn deliver(
     endpoint: &str,
     subscription: &SubscriptionName,
     received: &ReceivedMessage,
     report_delivery_attempt: bool,
-) -> Result<(), String> {
+    timeout: Duration,
+    ack_policy: PushAckPolicy,
+) -> Result<(), PushDeliveryError> {
     deliver_with_timeout(
         endpoint,
         subscription,
         received,
         report_delivery_attempt,
-        PUSH_TIMEOUT,
+        timeout,
+        ack_policy,
     )
     .await
 }
@@ -144,23 +175,79 @@ async fn deliver_with_timeout(
     received: &ReceivedMessage,
     report_delivery_attempt: bool,
     timeout: Duration,
-) -> Result<(), String> {
-    let endpoint = parse_endpoint(endpoint)?;
+    ack_policy: PushAckPolicy,
+) -> Result<(), PushDeliveryError> {
+    let endpoint = parse_endpoint(endpoint).map_err(PushDeliveryError::Transport)?;
     let body = push_body(subscription, received, report_delivery_attempt);
-    tokio::time::timeout(timeout, deliver_async(&endpoint, &body))
+    tokio::time::timeout(timeout, deliver_async(&endpoint, &body, ack_policy))
         .await
-        .map_err(|_| "push endpoint deadline exceeded".to_owned())?
+        .map_err(|_| PushDeliveryError::Transport("push endpoint deadline exceeded".to_owned()))?
 }
 
-async fn deliver_async(endpoint: &Endpoint, body: &str) -> Result<(), String> {
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn parse_status_line(line: &[u8]) -> Result<u16, String> {
+    let line = std::str::from_utf8(line)
+        .map_err(|_| "push endpoint returned a non-UTF-8 status line".to_owned())?;
+    let rest = line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| line.strip_prefix("HTTP/1.0 "))
+        .ok_or_else(|| "push endpoint returned an invalid HTTP status line".to_owned())?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3
+        || !bytes[..3].iter().all(u8::is_ascii_digit)
+        || (bytes.len() > 3 && bytes[3] != b' ')
+    {
+        return Err("push endpoint returned an invalid status".to_owned());
+    }
+    rest[..3]
+        .parse::<u16>()
+        .map_err(|_| "push endpoint returned an invalid status".to_owned())
+}
+
+fn parse_response_status(response: &[u8]) -> Result<u16, String> {
+    let mut remaining = response;
+    for _ in 0..=MAX_INFORMATIONAL_RESPONSES {
+        let header_end = find_header_end(remaining)
+            .ok_or_else(|| "push endpoint returned an incomplete HTTP response".to_owned())?;
+        let header_block = &remaining[..header_end];
+        let line_end = header_block
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .unwrap_or(header_block.len());
+        let status = parse_status_line(&header_block[..line_end])?;
+        if !(100..200).contains(&status) {
+            return Ok(status);
+        }
+        let next = &remaining[header_end + 4..];
+        if next.is_empty() {
+            if status == 102 {
+                return Ok(102);
+            }
+            return Err("push endpoint closed after an informational response".to_owned());
+        }
+        remaining = next;
+    }
+    Err("push endpoint sent too many informational responses".to_owned())
+}
+
+async fn deliver_async(
+    endpoint: &Endpoint,
+    body: &str,
+    ack_policy: PushAckPolicy,
+) -> Result<(), PushDeliveryError> {
     let address = lookup_host((endpoint.host.as_str(), endpoint.port))
         .await
-        .map_err(|error| format!("push endpoint lookup failed: {error}"))?
+        .map_err(|error| PushDeliveryError::Transport(format!("push endpoint lookup failed: {error}")))?
         .find(|address| address.ip().is_loopback())
-        .ok_or_else(|| "push endpoint has no loopback address".to_owned())?;
-    let mut stream = tokio::net::TcpStream::connect(address)
-        .await
-        .map_err(|error| format!("push endpoint connection failed: {error}"))?;
+        .ok_or_else(|| {
+            PushDeliveryError::Transport("push endpoint has no loopback address".to_owned())
+        })?;
+    let mut stream = tokio::net::TcpStream::connect(address).await.map_err(|error| {
+        PushDeliveryError::Transport(format!("push endpoint connection failed: {error}"))
+    })?;
     // Keep small messages in one write. A large already formatted JSON payload can be sent from
     // its original buffer without allocating another copy of the complete HTTP request.
     let inline_body = body.len() < 64 * 1024;
@@ -184,36 +271,30 @@ async fn deliver_async(endpoint: &Endpoint, body: &str) -> Result<(), String> {
         }
         Ok::<(), std::io::Error>(())
     };
-    write
-        .await
-        .map_err(|error| format!("push endpoint write failed: {error}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|error| format!("push endpoint write failed: {error}"))?;
+    write.await.map_err(|error| {
+        PushDeliveryError::Transport(format!("push endpoint write failed: {error}"))
+    })?;
+    stream.flush().await.map_err(|error| {
+        PushDeliveryError::Transport(format!("push endpoint write failed: {error}"))
+    })?;
     let mut response = Vec::new();
     stream
         .take((MAX_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut response)
         .await
-        .map_err(|error| format!("push endpoint read failed: {error}"))?;
+        .map_err(|error| {
+            PushDeliveryError::Transport(format!("push endpoint read failed: {error}"))
+        })?;
     if response.len() > MAX_RESPONSE_BYTES {
-        return Err("push endpoint response is too large".to_owned());
+        return Err(PushDeliveryError::Transport(
+            "push endpoint response is too large".to_owned(),
+        ));
     }
-    let line = response
-        .split(|byte| *byte == b'\n')
-        .next()
-        .and_then(|line| std::str::from_utf8(line).ok())
-        .ok_or_else(|| "push endpoint returned an invalid response".to_owned())?;
-    let status = line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .ok_or_else(|| "push endpoint returned an invalid status".to_owned())?;
-    if (200..300).contains(&status) {
+    let status = parse_response_status(&response).map_err(PushDeliveryError::Transport)?;
+    if ack_policy.is_ack(status) {
         Ok(())
     } else {
-        Err(format!("push endpoint returned HTTP {status}"))
+        Err(PushDeliveryError::NegativeAck { status })
     }
 }
 
@@ -303,7 +384,10 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, deliver_with_timeout, parse_endpoint, push_body};
+    use super::{
+        base64, deliver_with_timeout, parse_endpoint, parse_response_status, push_body,
+        PushAckPolicy, PushDeliveryError,
+    };
     use fireemu_core_pubsub::{PubsubMessage, ReceivedMessage, StoredMessage, SubscriptionName};
     use fireemu_core_types::time::LogicalInstant;
     use std::io::{Read, Write};
@@ -363,9 +447,10 @@ mod tests {
             &received(),
             false,
             Duration::from_millis(250),
+            PushAckPolicy::StrictDocumented,
         )
         .await;
-        assert!(outcome.is_err());
+        assert!(matches!(outcome, Err(PushDeliveryError::Transport(_))));
         assert!(started.elapsed() < Duration::from_secs(1));
         worker.join().unwrap();
     }
@@ -394,11 +479,15 @@ mod tests {
             &received(),
             false,
             Duration::from_secs(1),
+            PushAckPolicy::StrictDocumented,
         )
         .await
         .expect_err("an oversized response must be refused");
-        assert!(error.contains("too large"));
-        assert!(!error.contains('x'));
+        let PushDeliveryError::Transport(message) = error else {
+            panic!("expected transport error, got {error:?}");
+        };
+        assert!(message.contains("too large"));
+        assert!(!message.contains('x'));
         worker.join().unwrap();
     }
 
@@ -464,6 +553,7 @@ mod tests {
             &received,
             true,
             Duration::from_secs(3),
+            PushAckPolicy::StrictDocumented,
         )
         .await;
         worker.await.unwrap();
@@ -478,6 +568,127 @@ mod tests {
         let body = push_body(&subscription, &received, true);
         assert!(body.contains("\"deliveryAttempt\":4"), "{body}");
         assert!(body.ends_with('}'), "{body}");
+    }
+
+    #[test]
+    fn ack_policy_matches_strict_documented_and_emulator_sets() {
+        for status in [102, 200, 201, 202, 204] {
+            assert!(
+                PushAckPolicy::StrictDocumented.is_ack(status),
+                "strict must ack HTTP {status}"
+            );
+        }
+        for status in [100, 103, 203, 205, 206, 207, 208, 226, 301, 400, 404, 429, 500, 503] {
+            assert!(
+                !PushAckPolicy::StrictDocumented.is_ack(status),
+                "strict must nack HTTP {status}"
+            );
+        }
+        assert!(PushAckPolicy::Any2xx.is_ack(207));
+        assert!(!PushAckPolicy::Any2xx.is_ack(102));
+        assert!(!PushAckPolicy::Any2xx.is_ack(503));
+    }
+
+    #[test]
+    fn response_status_parser_handles_informational_framing_and_errors() {
+        assert_eq!(
+            parse_response_status(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"),
+            Ok(204)
+        );
+        assert_eq!(
+            parse_response_status(b"HTTP/1.0 200 OK\r\n\r\n"),
+            Ok(200)
+        );
+        assert_eq!(
+            parse_response_status(b"HTTP/1.1 102 Processing\r\n\r\n"),
+            Ok(102)
+        );
+        assert_eq!(
+            parse_response_status(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+            ),
+            Ok(204)
+        );
+        assert_eq!(
+            parse_response_status(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\nHTTP/1.1 207 Multi-Status\r\n\r\n"
+            ),
+            Ok(207)
+        );
+        assert!(parse_response_status(b"HTTP/1.1 100 Continue\r\n\r\n").is_err());
+        assert!(parse_response_status(b"HTTP/1.1 204 No Content\r\n").is_err());
+        assert!(parse_response_status(b"GARBAGE 200 OK\r\n\r\n").is_err());
+        assert!(parse_response_status(b"HTTP/1.1 2000 OK\r\n\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn deliver_distinguishes_negative_ack_from_transport_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let subscription = SubscriptionName::new("demo-app", "push").unwrap();
+        let endpoint = format!("http://{address}/push");
+
+        let server = tokio::spawn(async move {
+            for response in [
+                &b"HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\n\r\n"[..],
+                &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"[..],
+                &b"HTTP/1.1 102 Processing\r\n\r\n"[..],
+                &b"HTTP/1.1 100 Continue\r\n\r\n"[..],
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                stream.write_all(response).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let nack = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_secs(2),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert_eq!(nack, Err(PushDeliveryError::NegativeAck { status: 207 }));
+
+        let ack_after_100 = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_secs(2),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert_eq!(ack_after_100, Ok(()));
+
+        let ack_102 = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_secs(2),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert_eq!(ack_102, Ok(()));
+
+        let truncated_100 = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_secs(2),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert!(matches!(truncated_100, Err(PushDeliveryError::Transport(_))));
+
+        server.await.unwrap();
     }
 }
 

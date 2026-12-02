@@ -474,6 +474,13 @@ pub struct PubSubHandle {
     freeze_wall_at_origin: bool,
 }
 
+/// Effective per-attempt push delivery configuration read from the current subscription.
+struct PushDeliveryTarget {
+    endpoint: String,
+    report_delivery_attempt: bool,
+    ack_deadline: std::time::Duration,
+}
+
 impl PubSubHandle {
     /// Builds a handle over shared state, the clock and an optional Functions bridge.
     #[must_use]
@@ -1674,14 +1681,14 @@ impl PubSubHandle {
         }
     }
 
-    /// Returns the current push endpoint and whether the subscription has a dead-letter policy,
-    /// which decides whether the payload reports the delivery attempt.
-    fn push_endpoint_if_current(
+    /// Returns the current push endpoint, whether the subscription has a dead-letter policy,
+    /// and the effective acknowledgment deadline for this delivery attempt.
+    fn push_target_if_current(
         &self,
         subscription: &fireemu_core_pubsub::SubscriptionName,
         key: &str,
         generation: u64,
-    ) -> Option<(String, bool)> {
+    ) -> Option<PushDeliveryTarget> {
         let dispatch = self.push_dispatch.lock().expect("push dispatch lock");
         if dispatch.shutting_down || dispatch.generations.get(key).copied() != Some(generation) {
             return None;
@@ -1691,10 +1698,16 @@ impl PubSubHandle {
             .ok()
             .filter(|config| config.is_push())
             .map(|config| {
-                (
-                    config.push_config.push_endpoint.clone(),
-                    config.dead_letter_policy.is_some(),
-                )
+                let deadline_seconds = if config.ack_deadline_seconds == 0 {
+                    fireemu_core_pubsub::subscription::DEFAULT_ACK_DEADLINE_SECONDS
+                } else {
+                    config.ack_deadline_seconds
+                };
+                PushDeliveryTarget {
+                    endpoint: config.push_config.push_endpoint.clone(),
+                    report_delivery_attempt: config.dead_letter_policy.is_some(),
+                    ack_deadline: std::time::Duration::from_secs(u64::from(deadline_seconds)),
+                }
             })
     }
 
@@ -1760,13 +1773,23 @@ impl PubSubHandle {
             // One request per delivery attempt: a failed push is nacked rather than retried inside
             // the worker, so the attempt the endpoint sees, the attempt the retry policy schedules
             // and the attempt the dead-letter budget counts are the same attempt.
-            let Some((endpoint, report_delivery_attempt)) =
-                self.push_endpoint_if_current(subscription, key, generation)
-            else {
+            let Some(target) = self.push_target_if_current(subscription, key, generation) else {
                 return PushAttemptOutcome::Invalidated;
             };
+            let ack_policy = if self.paging_policy == crate::PagingPolicy::Strict {
+                push::PushAckPolicy::StrictDocumented
+            } else {
+                push::PushAckPolicy::Any2xx
+            };
             let delivered = tokio::select! {
-                result = push::deliver(&endpoint, subscription, message, report_delivery_attempt) => {
+                result = push::deliver(
+                    &target.endpoint,
+                    subscription,
+                    message,
+                    target.report_delivery_attempt,
+                    target.ack_deadline,
+                    ack_policy,
+                ) => {
                     result.is_ok()
                 }
                 () = self.wait_until_push_invalidated(key, generation) => {
@@ -4419,5 +4442,335 @@ mod grpc_error_header_tests {
             let value=encoded["grpc-message"].to_str().unwrap();
             prop_assert_eq!(canonical_recorded_grpc_message(value),value);
         }
+    }
+}
+
+#[cfg(test)]
+mod strict_push_deadline_and_status_tests {
+    use super::*;
+    use fireemu_core_pubsub::{
+        Filter, PubSubState, PubsubMessage, PushConfig, SubscriptionConfig, SubscriptionName,
+        SubscriptionUpdate, TopicName,
+    };
+    use fireemu_core_session::clock::VirtualClock;
+    use fireemu_core_types::time::{LogicalDuration, LogicalInstant};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn make_handle(
+        policy: PagingPolicy,
+        endpoint: String,
+        ack_deadline_seconds: u32,
+    ) -> (PubSubHandle, Arc<Mutex<VirtualClock>>, TopicName, SubscriptionName) {
+        let topic = TopicName::new("demo-project", "orders").unwrap();
+        let subscription = SubscriptionName::new("demo-project", "fulfilment").unwrap();
+        let clock = Arc::new(Mutex::new(VirtualClock::new(
+            LogicalInstant::from_unix_seconds(1_700_000_000),
+        )));
+        let state = Arc::new(Mutex::new(PubSubState::new(42)));
+        {
+            let mut locked = state.lock().unwrap();
+            locked.create_topic(topic.clone(), BTreeMap::new()).unwrap();
+            locked
+                .create_subscription(SubscriptionConfig {
+                    labels: BTreeMap::new(),
+                    expiration_policy: None,
+                    retain_acked_messages: false,
+                    message_retention_duration: None,
+                    name: subscription.clone(),
+                    topic: topic.clone(),
+                    ack_deadline_seconds,
+                    enable_message_ordering: false,
+                    filter: Filter::always(),
+                    dead_letter_policy: None,
+                    retry_policy: None,
+                    push_config: PushConfig {
+                        attributes: BTreeMap::new(),
+                        push_endpoint: endpoint,
+                    },
+                })
+                .unwrap();
+        }
+        let handle = PubSubHandle::new(state, clock.clone(), None).with_paging_policy(policy);
+        (handle, clock, topic, subscription)
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut buf = [0_u8; 4096];
+        let mut received = Vec::new();
+        while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        received
+    }
+
+    #[tokio::test]
+    async fn strict_push_honors_subscription_ack_deadline_between_five_and_twenty_seconds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_server = attempts.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            attempts_server.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(6_100)).await;
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let (handle, _clock, topic, subscription) = make_handle(
+            PagingPolicy::Strict,
+            format!("http://{address}/webhook"),
+            20,
+        );
+        handle.start_push_dispatcher();
+        handle
+            .publish(
+                &topic,
+                vec![PubsubMessage {
+                    data: b"print-order-1".to_vec(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(15), server)
+            .await
+            .expect("slow push within 20s deadline should complete")
+            .unwrap();
+
+        // Give the dispatcher time to acknowledge the message.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(handle.push_backoff_resume_at(&subscription).is_none());
+        assert_eq!(
+            handle
+                .pull(&subscription, 10)
+                .unwrap()
+                .len(),
+            0
+        );
+        handle.shutdown_push_dispatcher().await;
+    }
+
+    #[tokio::test]
+    async fn strict_push_timeout_follows_backoff_and_applies_updated_ack_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_server = attempts.clone();
+        let first_attempt_started = Arc::new(tokio::sync::Notify::new());
+        let first_notify = first_attempt_started.clone();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: hold past the 10s subscription ack deadline so the push times out.
+            let (mut first_stream, _) = listener.accept().await.unwrap();
+            attempts_server.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut first_stream).await;
+            first_notify.notify_one();
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            drop(first_stream);
+
+            // Attempt 2: after the deadline is raised to 20s, a 6.1s response succeeds once.
+            let (mut second_stream, _) = listener.accept().await.unwrap();
+            attempts_server.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut second_stream).await;
+            tokio::time::sleep(Duration::from_millis(6_100)).await;
+            let _ = second_stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            let _ = second_stream.shutdown().await;
+        });
+
+        let (handle, clock, topic, subscription) = make_handle(
+            PagingPolicy::Strict,
+            format!("http://{address}/webhook"),
+            10,
+        );
+        handle.start_push_dispatcher();
+        handle
+            .publish(
+                &topic,
+                vec![PubsubMessage {
+                    data: b"slow-order".to_vec(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        first_attempt_started.notified().await;
+        let mut backoff = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            backoff = handle.push_backoff_resume_at(&subscription);
+            if backoff.is_some() {
+                break;
+            }
+        }
+        assert!(
+            backoff.is_some(),
+            "over-deadline push attempt must trigger push backoff"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Increase the subscription ack deadline to 20s and advance the virtual clock past backoff.
+        {
+            let mut state = handle.state();
+            state
+                .update_subscription_configuration(
+                    &subscription,
+                    SubscriptionUpdate {
+                        ack_deadline_seconds: Some(20),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .unwrap();
+        }
+        clock
+            .lock()
+            .unwrap()
+            .advance(LogicalDuration::from_seconds(2))
+            .unwrap();
+        handle.on_clock_changed();
+
+        tokio::time::timeout(Duration::from_secs(15), server)
+            .await
+            .expect("second attempt with updated 20s deadline should succeed")
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(handle.push_backoff_resume_at(&subscription).is_none());
+        handle.shutdown_push_dispatcher().await;
+    }
+
+    #[tokio::test]
+    async fn strict_push_nacks_207_and_acks_204_with_identical_payload_and_pinned_time() {
+        for (status_line, expect_ack) in [
+            ("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", true),
+            ("HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\n\r\n", false),
+            ("HTTP/1.1 102 Processing\r\n\r\n", true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_server = attempts.clone();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                attempts_server.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream).await;
+                stream.write_all(status_line.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            });
+
+            let (handle, _clock, topic, subscription) = make_handle(
+                PagingPolicy::Strict,
+                format!("http://{address}/status"),
+                20,
+            );
+            handle.start_push_dispatcher();
+            handle
+                .publish(
+                    &topic,
+                    vec![PubsubMessage {
+                        data: b"same-payload".to_vec(),
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            if expect_ack {
+                assert!(
+                    handle.push_backoff_resume_at(&subscription).is_none(),
+                    "status {status_line:?} should ack without backoff"
+                );
+            } else {
+                assert!(
+                    handle.push_backoff_resume_at(&subscription).is_some(),
+                    "status {status_line:?} should nack into push backoff"
+                );
+            }
+            handle.shutdown_push_dispatcher().await;
+
+            // Switch to pull and verify whether the message remains queued.
+            {
+                let mut state = handle.state();
+                state
+                    .update_push_config(&subscription, PushConfig::default())
+                    .unwrap();
+            }
+            let remaining = handle.pull(&subscription, 10).unwrap();
+            if expect_ack {
+                assert!(
+                    remaining.is_empty(),
+                    "acknowledged message must not remain for pull"
+                );
+            } else {
+                assert_eq!(
+                    remaining.len(),
+                    1,
+                    "207 nack must leave the message deliverable after switching to pull"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_long_deadline_push_request_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connected = Arc::new(tokio::sync::Notify::new());
+        let connected_server = connected.clone();
+
+        let _server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            connected_server.notify_one();
+            // Never respond until the client cancels.
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        });
+
+        let (handle, _clock, topic, _subscription) = make_handle(
+            PagingPolicy::Strict,
+            format!("http://{address}/hang"),
+            60,
+        );
+        handle.start_push_dispatcher();
+        handle
+            .publish(
+                &topic,
+                vec![PubsubMessage {
+                    data: b"cancel-me".to_vec(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+
+        connected.notified().await;
+        tokio::time::timeout(Duration::from_secs(1), handle.shutdown_push_dispatcher())
+            .await
+            .expect("shutdown must cancel a 60s in-flight push immediately");
     }
 }
