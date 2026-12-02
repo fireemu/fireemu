@@ -21,14 +21,31 @@ const SDK_FILES = new Set([
   'firebase-remote-config.js',
   'firebase-installations.js',
 ]);
+const GSTATIC_IMPORT_RE = /https:\/\/www\.gstatic\.com\/firebasejs\/[^'"\s)]+\/([a-z0-9-]+\.js)/g;
 
 function loadLocalFirebaseBundles() {
-  const firebaseDir = dirname(require.resolve('firebase/package.json'));
+  const pkgPath = require.resolve('firebase/package.json');
+  const firebaseDir = dirname(pkgPath);
+  const { version } = JSON.parse(readFileSync(pkgPath, 'utf8'));
   const bundles = new Map();
+  const imports = {};
   for (const file of SDK_FILES) {
-    bundles.set(`/sdk/${file}`, readFileSync(join(firebaseDir, file)));
+    const content = readFileSync(join(firebaseDir, file));
+    bundles.set(`/sdk/${file}`, content);
+    imports[`https://www.gstatic.com/firebasejs/${version}/${file}`] = `/sdk/${file}`;
   }
-  return bundles;
+  for (const [route, content] of bundles) {
+    const text = content.toString('utf8');
+    for (const match of text.matchAll(GSTATIC_IMPORT_RE)) {
+      const [specifier, targetFile] = match;
+      assert.ok(
+        SDK_FILES.has(targetFile),
+        `${route} imports ${specifier} which is not served locally`,
+      );
+      imports[specifier] = `/sdk/${targetFile}`;
+    }
+  }
+  return { bundles, importMap: { imports } };
 }
 
 function attachOfflineInstallationsFixture(page, log) {
@@ -111,11 +128,11 @@ async function publishTemplate(world, etag, welcomeBanner) {
 }
 
 async function main() {
-  const bundles = loadLocalFirebaseBundles();
+  const { bundles, importMap } = loadLocalFirebaseBundles();
   await withTestWorld({ projectId: 'demo-rc-offline', services: ['firestore'] }, async world => {
     const etag1 = await publishTemplate(world, '*', 'Hello offline v1');
 
-    const pageHtml = `<!doctype html><html><body><script type="module">
+    const pageHtml = `<!doctype html><html><head><script type="importmap">${JSON.stringify(importMap)}</script></head><body><script type="module">
       window.FIREBASE_REMOTE_CONFIG_URL_BASE = ${JSON.stringify(world.endpoints.control.url)};
       import { initializeApp } from '/sdk/firebase-app.js';
       import { getRemoteConfig, fetchAndActivate, getValue, onConfigUpdate, activate } from '/sdk/firebase-remote-config.js';
@@ -156,6 +173,7 @@ async function main() {
         window.__awaitUpdate = () => updatedPromise;
         return initial;
       };
+      window.__moduleReady = true;
     </script></body></html>`;
 
     const server = http.createServer((req, res) => {
@@ -180,9 +198,31 @@ async function main() {
     try {
       browser = await chromium.launch();
       const page = await browser.newPage();
-      const log = { installations: [], fireemu: [], blocked: [] };
+      const log = { installations: [], fireemu: [], blocked: [], pageErrors: [], consoleErrors: [] };
+      page.on('pageerror', err => log.pageErrors.push(err.message));
+      page.on('console', msg => {
+        if (msg.type() === 'error') {
+          log.consoleErrors.push(msg.text());
+        }
+      });
       await attachOfflineInstallationsFixture(page, log);
-      await page.goto(`http://127.0.0.1:${port}/`);
+      await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(
+        () => window.__moduleReady === true && typeof window.__runFlow === 'function',
+        null,
+        { timeout: 10_000 },
+      );
+      assert.deepEqual(log.pageErrors, [], `unexpected page errors: ${log.pageErrors.join('; ')}`);
+      assert.deepEqual(
+        log.consoleErrors,
+        [],
+        `unexpected console errors: ${log.consoleErrors.join('; ')}`,
+      );
+      assert.deepEqual(
+        log.blocked,
+        [],
+        `unexpected outbound requests during module load: ${log.blocked.join(', ')}`,
+      );
 
       const initial = await page.evaluate(() => window.__runFlow());
       assert.equal(initial, 'Hello offline v1');

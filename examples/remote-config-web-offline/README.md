@@ -5,7 +5,7 @@ This example demonstrates running the real Firebase Web Remote Config SDK (`fire
 ## What is handled where
 
 - **Local test HTTP server (`127.0.0.1:<port>`)** serves:
-  - The test page (`/`)
+  - The test page (`/`) with an inline `<script type="importmap">` mapping Firebase's `gstatic.com` ESM imports to local `/sdk/*` routes
   - The locally installed `firebase` ESM bundles (`/sdk/firebase-app.js`, `/sdk/firebase-remote-config.js`, `/sdk/firebase-installations.js`) directly from `node_modules/firebase`
 - **Fireemu control endpoint (`127.0.0.1:<control-port>`)** handles:
   - Client template publishing (`PUT /v1/projects/<project>/remoteConfig`)

@@ -37,10 +37,10 @@ const readUnknownReset = async () => {
 
 let original;
 try {
-  original = await admin.getProjectConfig();
+  original = await admin.projectConfigManager().getProjectConfig();
   result.initial = { improvedEmailPrivacy: privacyEnabled(original) };
 
-  const enabled = await admin.updateProjectConfig({
+  const enabled = await admin.projectConfigManager().updateProjectConfig({
     emailPrivacyConfig: { enableImprovedEmailPrivacy: true },
   });
   result.enabled = {
@@ -50,7 +50,7 @@ try {
   assert.equal(result.enabled.improvedEmailPrivacy, true);
   assert.deepEqual(result.enabled.client, { outcome: "silent-success" });
 
-  const disabled = await admin.updateProjectConfig({
+  const disabled = await admin.projectConfigManager().updateProjectConfig({
     emailPrivacyConfig: { enableImprovedEmailPrivacy: false },
   });
   result.disabled = {
@@ -63,6 +63,7 @@ try {
 } finally {
   if (original) {
     await admin
+      .projectConfigManager()
       .updateProjectConfig({
         emailPrivacyConfig: { enableImprovedEmailPrivacy: privacyEnabled(original) },
       })

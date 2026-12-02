@@ -788,3 +788,55 @@ fn the_manifest_publishes_effective_development_defaults() {
         ])
     );
 }
+
+#[test]
+fn capabilities_reconcile_signed_federation_and_firestore_admin_lifecycle() {
+    let manifest = manifest();
+
+    let federation = &manifest["capabilities"]["AUTH-FEDERATION-ASSERTION-LOCAL"];
+    let fed_implemented = federation["implemented"]
+        .as_array()
+        .expect("AUTH-FEDERATION-ASSERTION-LOCAL.implemented")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fed_unsupported = federation["unsupported"]
+        .as_array()
+        .expect("AUTH-FEDERATION-ASSERTION-LOCAL.unsupported")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        fed_implemented.contains("auth.idpSigners") && fed_implemented.contains("XMLDSig"),
+        "signed OIDC/SAML daemon support must be listed as implemented: {fed_implemented}"
+    );
+    assert!(
+        !fed_unsupported.contains("Daemon trust configuration")
+            && !fed_unsupported.contains("SAML XMLDSig"),
+        "already-implemented daemon trust and SAML XMLDSig must not be listed as unsupported: {fed_unsupported}"
+    );
+
+    let admin_text = text_of(&manifest["capabilities"]["FS-ADMIN-INVENTORY-1"]);
+    assert!(
+        admin_text.contains("databases.create")
+            && admin_text.contains("deleteProtectionState")
+            && admin_text.contains("databases.delete"),
+        "FS-ADMIN-INVENTORY-1 must describe database create, delete protection and delete: {admin_text}"
+    );
+    assert!(
+        !admin_text.contains("create/update/delete, indexes, backups"),
+        "FS-ADMIN-INVENTORY-1 must not claim create/update/delete are outside this capability: {admin_text}"
+    );
+
+    let ttl_text = text_of(&manifest["capabilities"]["FS-FIELD-CONFIG-1"]);
+    assert!(
+        ttl_text.contains("INITIALIZING"),
+        "FS-FIELD-CONFIG-1 must describe the local INITIALIZING pending period: {ttl_text}"
+    );
+    assert!(
+        !ttl_text.contains("returns an operation that is already done"),
+        "FS-FIELD-CONFIG-1 must not claim TTL patch operations return already done: {ttl_text}"
+    );
+}

@@ -52,10 +52,10 @@ suite) needs, and what leaves the other smokes working without attaching a token
   `fireemu exec --config tools/sdk-smoke/fireemu.pubsub.json --only firestore,functions,pubsub --functions tools/sdk-smoke/functions-project --functions-port 5001 --pubsub-port 8085 -- node tools/sdk-smoke/pubsub.mjs`.
 - `appcheck.mjs`: `firebase/app-check` `initializeAppCheck` with a `CustomProvider` that
   exchanges a registered local debug secret, then Firestore, Storage, Auth and an
-  `enforceAppCheck` callable with the token attached; start the daemon with
-  `--config tools/sdk-smoke/fireemu.appcheck.json --functions tools/sdk-smoke/functions-project --functions-port 5001`
-  (that config registers the same app as the smoke config but puts Firestore and Storage in
-  `enforced`, which is what the refusal checks need) and set `FIREEMU_FUNCTIONS_HOST`.
+  `enforceAppCheck` callable with the token attached; run it with
+  `fireemu exec --config tools/sdk-smoke/fireemu.appcheck.json --firebase-json tools/sdk-smoke/appcheck.firebase.json --functions tools/sdk-smoke/functions-project --functions-port 5001 -- node tools/sdk-smoke/appcheck.mjs`
+  (`fireemu.appcheck.json` registers the app and puts Firestore and Storage in `enforced`, and
+  `appcheck.firebase.json` loads narrow Firestore and Storage rules scoped to `appcheck/*`).
   `FIREEMU_APP_CHECK_EMULATOR_HOST` is exported by `fireemu exec`; it defaults to the Auth
   port. No browser shims are needed: `CustomProvider` touches no browser global, and the SDK
   guards its `indexedDB` token cache. The SDK never dials the local exchange endpoint itself
@@ -87,10 +87,11 @@ suite) needs, and what leaves the other smokes working without attaching a token
   former listener to terminate on the B reconnect without changing A's document, and verifies
   no callbacks occur during sign-out or after unsubscribe. Run it with
   `fireemu exec --project demo-app --firestore-port 8080 --http-port 9099 -- sh -c 'cd tools/sdk-smoke && node pending-switch.mjs'`.
-- `auth-config-sdk.mjs`: the client Auth SDK and Admin Auth SDK share a local emulator project
+- `auth-config-sdk.mjs`: the client Auth SDK and Admin Auth SDK (`projectConfigManager()`) share a local emulator project
   while the Admin path toggles email privacy and the client path checks unknown-email password
   reset behavior. It restores the original setting before exiting; run it with
-  `FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 GOOGLE_CLOUD_PROJECT=demo-app npm run smoke:auth-config`.
+  `fireemu exec --project demo-app --only auth -- node tools/sdk-smoke/auth-config-sdk.mjs`
+  (or `FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 GOOGLE_CLOUD_PROJECT=demo-app npm run smoke:auth-config` against a running suite).
 - `web/listen-reconnect.html`: the pinned browser SDK (12.18.0) uses WebChannel with long
   polling, records initial, pending and acknowledged snapshots across a network reconnect, then
   checks unsubscribe and Auth sign-out denial. Serve `web/` from a local emulator and open the

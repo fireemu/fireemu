@@ -242,18 +242,18 @@
     "status": "partial",
     "precision": "exact-for-local-semantics",
     "implemented": [
-      "Opt-in Rust adapter handler configuration, handle_with_oidc_trust, preserves the standard accounts:signInWithIdp REST request and injects one caller-pinned public RS256 JWK; no new client HTTP API or network traffic",
-      "Enabled provider and project/tenant/provider/issuer/client trust binding; real compact RS256 signature verification; issuer, subject, audience/authorized-party, expiry, issued-at, not-before and SDK raw-nonce SHA-256 checks before account mutation; nonempty accompanying access_token or refresh_token is refused before response or blocking credential forwarding",
+      "Daemon configuration via auth.idpSigners (local public JWK sets for signed OIDC ID tokens) and auth.idpAssertions / configured X.509 certificates (XML-signed SAMLResponse verification via XMLDSig), as well as opt-in Rust adapter handle_with_oidc_trust; no external network traffic",
+      "Enabled provider and project/tenant/provider/issuer/client trust binding; real compact RS256 OIDC signature verification and XML-signed SAML assertion verification; issuer, subject, audience/authorized-party, expiry, issued-at, not-before and SDK raw-nonce SHA-256 checks before account mutation; nonempty accompanying access_token or refresh_token is refused before response or blocking credential forwarding",
       "Signed assertion account creation, repeated sign-in, explicit account linking, cross-account identity collision refusal, unverified-email confirmation without tokens, tenant routing/pin isolation and populated refusal-state preservation"
     ],
     "notes": [
-      "Local evidence: crates/fireemu-adapter-http/tests/auth_oidc_assertions.rs; public contract and remaining limits: docs/compatibility/auth-federation-assertion-local.md",
-      "The default daemon, handle and handle_with remain emulator fixture mode. This entry is not a claim that provider-config CRUD enables signed assertion verification in the shipped daemon",
-      "Finite local policy: single pinned key, RS256 only, required matching kid, 2048-8192-bit RSA, 64 KiB token bound, integer timestamps with no clock skew; exact production error precedence and boundary policies remain unmeasured"
+      "Local evidence: crates/fireemu-adapter-http/tests/auth_oidc_assertions.rs and strict SAML verification tests; public contract and remaining limits: docs/compatibility/auth-federation-assertion-local.md",
+      "Without configured local trust (auth.idpSigners / auth.idpAssertions), accounts:signInWithIdp remains in fixture IdP mode",
+      "Finite local policy: locally configured static JWK sets and certificates only, no remote JWKS fetch or rotation; exact production error precedence and boundary policies remain unmeasured"
     ],
     "unsupported": [
-      "Daemon trust configuration, discovery/JWKS retrieval and rotation, hosted redirects, authorization-code exchange, external IdP traffic and SDK end-to-end execution",
-      "SAML XMLDSig, assertion replay consumption and production parity; a repeated valid bearer ID token may sign in again"
+      "Remote OIDC discovery/JWKS retrieval and automatic key rotation, hosted IdP redirects, authorization-code exchange and external IdP network traffic",
+      "Assertion replay consumption and production parity; a repeated valid bearer ID token may sign in again"
     ]
   },
   "AUTH-OAUTH-0": {
@@ -598,13 +598,13 @@
   },
   "FS-ADMIN-INVENTORY-1": {
     "implemented": [
-      "read-only Firestore Admin REST GET projects/{project}/databases and projects/{project}/databases/{database} for locally registered Standard/Native databases",
+      "Firestore Admin REST and gRPC database lifecycle for locally registered databases: GET/LIST projects/{project}/databases, POST databases.create, PATCH databases.patch (including deleteProtectionState), and DELETE databases.delete (honoring delete protection)",
       "exact project/name validation, owner credential authorization before catalog lookup, deterministic name ordering, Discovery-compatible showDeleted validation, stable documented database projection and healthy unreachable: []",
-      "unknown databases return NOT_FOUND and catalog reads never create, mutate or detach database state"
+      "unknown databases return NOT_FOUND and read-only catalog requests never create, mutate or detach database state"
     ],
     "notes": [
       "local-only bounded adapter surface; it does not claim production parity",
-      "Enterprise databases, create/update/delete, indexes, backups, import/export and long-running operations are outside this capability; the time-to-live field configuration is FS-FIELD-CONFIG-1",
+      "backups, managed cloud quota/IAM enforcement, and billing fields are outside this capability; time-to-live field configuration is FS-FIELD-CONFIG-1",
       "database metadata projection is the stable local field subset documented in docs/compatibility/firestore-admin-inventory.md; unsupported identity and billing fields are omitted",
       "conformance input: spec/compatibility/upstream/2026-09-09-retry/discovery.json and the historical database projection v2 reference"
     ],
@@ -627,7 +627,7 @@
     ],
     "notes": [
       "local-only bounded adapter surface; it does not claim production parity, and no production observation of these methods has been made",
-      "production applies a field configuration through a long-running operation, so the intermediate CREATING and the NEEDS_REPAIR states exist in the shape but are never observable locally: the patch returns an operation that is already done",
+      "field-configuration patches return a long-running operation that starts in the local INITIALIZING pending state and transitions to done after a short local pending period (about 1.5 s), while NEEDS_REPAIR is never entered locally",
       "patching indexConfig is refused with UNIMPLEMENTED; single-field exemptions are taken from the project's index configuration and have no runtime transition",
       "the official Firestore emulator serves no field-configuration surface and performs no expiry sweep at all, so this capability diverges from it in the direction of production",
       "the expiry sweep runs when the shared virtual clock moves and on the control route POST /v1/sessions/{session}/firestore/ttl:sweep, which a test or a campaign uses to observe the post-expiry state without advancing a day",

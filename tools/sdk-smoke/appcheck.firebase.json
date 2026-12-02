@@ -1,0 +1,8 @@
+{
+  "firestore": {
+    "rules": "appcheck.firestore.rules"
+  },
+  "storage": {
+    "rules": "appcheck.storage.rules"
+  }
+}
