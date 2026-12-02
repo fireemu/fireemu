@@ -100,12 +100,15 @@ See the [full export and import guide](https://github.com/fireemu/fireemu/blob/m
 
 ## What an export preserves
 
+Portable CLI exports (`emulators:export` and `--export-on-exit`) follow the official Firebase export layout for Firestore, Auth, Storage (live objects), and Realtime Database. When an export omits running services (such as Pub/Sub) or non-portable Storage state, Fireemu prints bounded `warning:` lines and includes structured `exportedServices`, `omittedServices`, and `storageOmitted` fields in the `POST /_admin/export` JSON response. Use [Test World checkpoints](../test-worlds/) when a fixture needs to save and restore Pub/Sub broker state or Storage version history, bucket settings, and `publicRead` ACLs.
+
 | Preserved | Not preserved |
 | --- | --- |
 | Auth users and password credentials | App Check state |
-| Firestore documents | Virtual clocks |
-| Storage bytes and metadata | Functions process memory |
-| Realtime Database data | The validity of previously issued tokens |
+| Firestore documents and TTL field config | Virtual clocks |
+| Storage live object bytes, custom metadata, and `uniformBucketLevelAccess` | Storage noncurrent generations, bucket labels/versioning settings, and `publicRead` ACLs |
+| Realtime Database data | Pub/Sub topics/subscriptions, Cloud Tasks, Eventarc, and Functions process memory |
+| | The validity of previously issued tokens |
 
 ## Related
 

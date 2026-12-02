@@ -3722,3 +3722,131 @@ fn an_empty_working_directory_imported_as_dot_starts_with_no_data() {
         assert!(log.contains("starts with no data"), "{spelling}: {log}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn export_reports_omitted_storage_fidelity_and_pubsub_service_scope() {
+    let dir = scratch("export-omissions-scope");
+    let out = dir.join("out");
+    let resp_file = dir.join("export-response.json");
+    let script = format!(
+        r#"set -eu
+bucket="demo-export.appspot.com"
+curl -fsS -X PATCH -H "Authorization: Bearer owner" -H "Content-Type: application/json" \
+  -d '{{"versioning":{{"enabled":true}},"labels":{{"env":"strict"}}}}' \
+  "http://$FIREBASE_STORAGE_EMULATOR_HOST/storage/v1/b/$bucket" >/dev/null
+curl -fsS -X POST -H "Authorization: Bearer owner" -H "Content-Type: text/plain" \
+  --data-binary "v1" \
+  "http://$FIREBASE_STORAGE_EMULATOR_HOST/upload/storage/v1/b/$bucket/o?uploadType=media&name=doc.txt" >/dev/null
+curl -fsS -X POST -H "Authorization: Bearer owner" -H "Content-Type: text/plain" \
+  --data-binary "v2" \
+  "http://$FIREBASE_STORAGE_EMULATOR_HOST/upload/storage/v1/b/$bucket/o?uploadType=media&name=doc.txt&predefinedAcl=publicRead" >/dev/null
+curl -fsS -X PUT -H "Content-Type: application/json" -d '{{}}' \
+  "http://$PUBSUB_EMULATOR_HOST/v1/projects/demo-export/topics/bookings" >/dev/null
+curl -fsS -X POST \
+  -H "Authorization: Bearer $FIREEMU_CONTROL_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{{"path":"{}","initiatedBy":"test"}}' \
+  -o "{}" \
+  "http://$FIREBASE_EMULATOR_HUB/_admin/export"
+"#,
+        out.display(),
+        resp_file.display()
+    );
+
+    let output = exec()
+        .args([
+            "--only",
+            "firestore,storage,database,pubsub",
+            "--database-port",
+            "0",
+            "--pubsub-port",
+            "0",
+            "--hub-port",
+            "auto",
+            "--export-on-exit",
+        ])
+        .arg(dir.join("out-exit"))
+        .args(["--", "/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    let log = text(&output);
+    assert!(output.status.success(), "{log}");
+
+    let raw = std::fs::read_to_string(&resp_file).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["message"], "OK");
+    assert_eq!(parsed["storageOmitted"]["noncurrentGenerations"], 1);
+    assert_eq!(parsed["storageOmitted"]["versionedBuckets"], 1);
+    assert_eq!(parsed["storageOmitted"]["labeledBuckets"], 1);
+    assert_eq!(parsed["storageOmitted"]["publicReadObjects"], 1);
+
+    let omitted = parsed["omittedServices"]
+        .as_array()
+        .expect("omittedServices array");
+    let pubsub = omitted
+        .iter()
+        .find(|entry| entry["service"] == "pubsub")
+        .expect("pubsub should appear in omittedServices");
+    assert!(
+        pubsub["details"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("1 topic(s)"),
+        "{pubsub}"
+    );
+    assert!(
+        pubsub["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Test World checkpoints"),
+        "{pubsub}"
+    );
+
+    let warnings = parsed["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|s| {
+            s.contains("storage export preserves live objects") && s.contains("publicRead")
+        })),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.as_str().is_some_and(|s| {
+            s.contains("pubsub is running") && s.contains("Test World checkpoints")
+        })),
+        "{warnings:?}"
+    );
+    // `--export-on-exit` also prints the human-readable warnings.
+    assert!(
+        log.contains("warning: storage export preserves live objects"),
+        "{log}"
+    );
+    assert!(log.contains("warning: pubsub is running"), "{log}");
+}
+
+#[cfg(unix)]
+#[test]
+fn export_without_pubsub_or_storage_omissions_emits_no_omission_warning() {
+    let dir = scratch("export-no-omissions");
+    let out = dir.join("out");
+    let script = r#"set -eu
+bucket="demo-export.appspot.com"
+curl -fsS -X POST -H "Authorization: Bearer owner" -H "Content-Type: text/plain" \
+  --data-binary "plain" \
+  "http://$FIREBASE_STORAGE_EMULATOR_HOST/upload/storage/v1/b/$bucket/o?uploadType=media&name=plain.txt" >/dev/null
+"#;
+
+    let output = exec()
+        .args(["--only", "firestore,storage", "--export-on-exit"])
+        .arg(&out)
+        .args(["--", "/bin/sh", "-c", script])
+        .output()
+        .unwrap();
+    let log = text(&output);
+    assert!(output.status.success(), "{log}");
+    assert!(!log.contains("warning: pubsub"), "{log}");
+    assert!(
+        !log.contains("warning: storage export preserves live objects"),
+        "{log}"
+    );
+}

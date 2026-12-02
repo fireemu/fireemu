@@ -1047,6 +1047,13 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
     // the file, so a clean exit on either signal path leaves no stale discovery behind.
     // The export seam: one object that owns everything an export reads, shared by the
     // Hub's route, `emulators:export` and `--export-on-exit`.
+    let mut omitted_running_services = Vec::new();
+    if addrs.tasks.is_some() {
+        omitted_running_services.push("tasks".to_owned());
+    }
+    if addrs.eventarc.is_some() {
+        omitted_running_services.push("eventarc".to_owned());
+    }
     let exporter = Arc::new(Exporter {
         backend: backend.clone(),
         auth: registry.clone(),
@@ -1061,6 +1068,8 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
         blocking: auth.blocking.clone(),
         auth_operation_gate,
         database: realtime_database.clone(),
+        pubsub: addrs.pubsub.is_some().then(|| pubsub.clone()),
+        omitted_running_services,
     });
     // The import happens before the command starts and before the banner claims the
     // suite is ready: a run that cannot install its fixture must not run at all.
@@ -1878,8 +1887,11 @@ async fn serve_suite(
     if let Some(dir) = &export_on_exit {
         use hub::ExportRunner as _;
         match exporter.export(dir, "exit") {
-            Ok(_) => {
+            Ok(report) => {
                 if !quiet {
+                    for warning in &report.warnings {
+                        errln!("warning: {warning}");
+                    }
                     outln!("exported to {}", dir.display());
                 }
             }

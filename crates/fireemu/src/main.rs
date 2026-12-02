@@ -5015,6 +5015,11 @@ struct Exporter {
     auth_operation_gate: Arc<Mutex<()>>,
     /// The Realtime Database namespaces.
     database: Arc<Mutex<fireemu_adapter_database::rest::Database>>,
+    /// Present when the Pub/Sub emulator is running in this suite so export reports can describe
+    /// omitted broker state.
+    pubsub: Option<fireemu_adapter_pubsub::PubSubHandle>,
+    /// Other running services whose state is not included in portable CLI exports.
+    omitted_running_services: Vec<String>,
 }
 
 impl Exporter {
@@ -5030,15 +5035,111 @@ impl Exporter {
             auth_operation_gate: Some(&self.auth_operation_gate),
         }
     }
+
+    fn build_report(
+        &self,
+        storage_omissions: fireemu_core_storage::store::StorageExportOmissions,
+    ) -> hub::ExportReport {
+        let mut exported_services = Vec::new();
+        if self.products.firestore {
+            exported_services.push("firestore".to_owned());
+        }
+        if self.products.auth {
+            exported_services.push("auth".to_owned());
+        }
+        if self.products.storage {
+            exported_services.push("storage".to_owned());
+        }
+        if self.products.database {
+            exported_services.push("database".to_owned());
+        }
+
+        let mut warnings = Vec::new();
+        let storage_omitted = if self.products.storage && !storage_omissions.is_empty() {
+            let mut parts = Vec::new();
+            if storage_omissions.noncurrent_generations > 0 {
+                parts.push(format!(
+                    "{} noncurrent generation(s)",
+                    storage_omissions.noncurrent_generations
+                ));
+            }
+            if storage_omissions.versioned_buckets > 0 {
+                parts.push(format!(
+                    "{} versioned bucket(s)",
+                    storage_omissions.versioned_buckets
+                ));
+            }
+            if storage_omissions.labeled_buckets > 0 {
+                parts.push(format!(
+                    "{} labeled bucket(s)",
+                    storage_omissions.labeled_buckets
+                ));
+            }
+            if storage_omissions.public_read_objects > 0 {
+                parts.push(format!(
+                    "{} publicRead object(s)",
+                    storage_omissions.public_read_objects
+                ));
+            }
+            warnings.push(format!(
+                "storage export preserves live objects and uniformBucketLevelAccess only; omitted {} (use Test World checkpoints to preserve historical generations, bucket settings, and publicRead ACLs)",
+                parts.join(", ")
+            ));
+            Some(hub::StorageExportOmissionsReport {
+                noncurrent_generations: storage_omissions.noncurrent_generations,
+                versioned_buckets: storage_omissions.versioned_buckets,
+                labeled_buckets: storage_omissions.labeled_buckets,
+                public_read_objects: storage_omissions.public_read_objects,
+            })
+        } else {
+            None
+        };
+
+        let mut omitted_services = Vec::new();
+        if let Some(pubsub) = &self.pubsub {
+            let (topics, subscriptions) = pubsub.resource_counts(&self.project);
+            let details = format!("{topics} topic(s), {subscriptions} subscription(s)");
+            let reason = "CLI export does not include Pub/Sub broker state; use Test World checkpoints to save and restore topics and subscriptions".to_owned();
+            warnings.push(format!(
+                "pubsub is running ({details}) and is not included in CLI exports; use Test World checkpoints to preserve local broker state"
+            ));
+            omitted_services.push(hub::OmittedExportService {
+                service: "pubsub".to_owned(),
+                reason,
+                details: Some(details),
+            });
+        }
+        for service in &self.omitted_running_services {
+            let reason = format!(
+                "CLI export does not include {service} state; use Test World checkpoints for full local session state"
+            );
+            warnings.push(format!(
+                "{service} is running and is not included in CLI exports; use Test World checkpoints for full local session state"
+            ));
+            omitted_services.push(hub::OmittedExportService {
+                service: service.clone(),
+                reason,
+                details: None,
+            });
+        }
+
+        hub::ExportReport {
+            warnings,
+            exported_services,
+            omitted_services,
+            storage_omitted,
+        }
+    }
 }
 
 impl hub::ExportRunner for Exporter {
-    fn export(&self, path: &Path, initiated_by: &str) -> Result<Vec<String>, String> {
+    fn export(&self, path: &Path, initiated_by: &str) -> Result<hub::ExportReport, String> {
         // The overwrite policy runs inside the export, on the resolved target, after its owner
         // and mode were checked.
-        import_export::export(path, self.products, &self.endpoints(), initiated_by)
-            .map_err(|e| e.to_string())?;
-        Ok(Vec::new())
+        let storage_omissions =
+            import_export::export(path, self.products, &self.endpoints(), initiated_by)
+                .map_err(|e| e.to_string())?;
+        Ok(self.build_report(storage_omissions))
     }
 }
 

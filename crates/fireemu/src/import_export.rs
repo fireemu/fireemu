@@ -3279,7 +3279,7 @@ pub fn export(
     products: Products,
     endpoints: &Endpoints,
     initiated_by: &str,
-) -> Result<(), ArtifactError> {
+) -> Result<fireemu_core_storage::store::StorageExportOmissions, ArtifactError> {
     let staged = PublicationStage::create(dir, may_overwrite_target)
         .map_err(|e| ArtifactError::new("export", dir, e))?;
     // The tree is written through the stage's held descriptors, and the entries the export does
@@ -3299,11 +3299,12 @@ pub fn export(
         copy_unmanaged_entries(staged.target(), staged.root())
             .map_err(|e| ArtifactError::new("export", dir, e))?;
     }
-    write_export_tree(&root, products, endpoints, initiated_by)?;
+    let storage_omissions = write_export_tree(&root, products, endpoints, initiated_by)?;
     staged
         .complete()
         .publish()
-        .map_err(|e| ArtifactError::new("export", dir, e))
+        .map_err(|e| ArtifactError::new("export", dir, e))?;
+    Ok(storage_omissions)
 }
 
 /// A path inside the export stage. On Unix every directory and file under it is made through
@@ -3395,11 +3396,12 @@ fn write_export_tree(
     products: Products,
     endpoints: &Endpoints,
     initiated_by: &str,
-) -> Result<(), ArtifactError> {
+) -> Result<fireemu_core_storage::store::StorageExportOmissions, ArtifactError> {
     let _ = initiated_by;
     dir.create_dir()
         .map_err(|e| ArtifactError::new("export", dir, e))?;
     let mut manifest = ExportMetadata::new(COMPATIBLE_CLI_VERSION);
+    let mut storage_omissions = fireemu_core_storage::store::StorageExportOmissions::default();
 
     if products.firestore {
         export_firestore(dir, endpoints, &mut manifest)?;
@@ -3408,7 +3410,7 @@ fn write_export_tree(
         export_auth(dir, endpoints, &mut manifest)?;
     }
     if products.storage {
-        export_storage(dir, endpoints, &mut manifest)?;
+        storage_omissions = export_storage(dir, endpoints, &mut manifest)?;
     }
     if products.database {
         export_database(dir, endpoints, &mut manifest)?;
@@ -3416,7 +3418,7 @@ fn write_export_tree(
     dir.join(METADATA_FILE_NAME)
         .write(manifest.to_json().as_bytes())
         .map_err(|e| ArtifactError::new("export", &dir.join(METADATA_FILE_NAME), e))?;
-    Ok(())
+    Ok(storage_omissions)
 }
 
 /// One session's Firestore time-to-live catalogs, keyed by project and database.
@@ -4267,17 +4269,25 @@ fn export_database(
     Ok(())
 }
 
-/// A copy of the committed objects for the export.
+/// A copy of the committed live objects and bounded omission counts for the export.
 fn capture_storage(
     endpoints: &Endpoints,
     section_dir: &ExportPath,
-) -> Result<fireemu_core_storage::store::StorageState, ArtifactError> {
-    Ok(endpoints
+) -> Result<
+    (
+        fireemu_core_storage::store::StorageState,
+        fireemu_core_storage::store::StorageExportOmissions,
+    ),
+    ArtifactError,
+> {
+    let guard = endpoints
         .storage
         .store
         .lock()
-        .map_err(|_| ArtifactError::new("storage", section_dir, "the object store is poisoned"))?
-        .capture_live_bucket_objects(|_| true))
+        .map_err(|_| ArtifactError::new("storage", section_dir, "the object store is poisoned"))?;
+    let omissions = guard.export_omissions();
+    let captured = guard.capture_live_bucket_objects(|_| true);
+    Ok((captured, omissions))
 }
 
 fn write_storage_blob<W: std::io::Write>(
@@ -4301,7 +4311,7 @@ fn export_storage(
     dir: &ExportPath,
     endpoints: &Endpoints,
     manifest: &mut ExportMetadata,
-) -> Result<(), ArtifactError> {
+) -> Result<fireemu_core_storage::store::StorageExportOmissions, ArtifactError> {
     let section_dir = dir.join(STORAGE_PATH);
     let blobs_dir = section_dir.join(BLOBS_DIR);
     let metadata_dir = section_dir.join(METADATA_DIR);
@@ -4312,7 +4322,7 @@ fn export_storage(
         .create_dir()
         .map_err(|e| ArtifactError::new("storage", &metadata_dir, e))?;
 
-    let store = capture_storage(endpoints, &section_dir)?;
+    let (store, omissions) = capture_storage(endpoints, &section_dir)?;
     let mut buckets: Vec<String> = store
         .buckets()
         .iter()
@@ -4402,7 +4412,7 @@ fn export_storage(
             metadata_file: None,
         },
     );
-    Ok(())
+    Ok(omissions)
 }
 
 // ---------------------------------------------------------------------------------------

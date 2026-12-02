@@ -102,7 +102,7 @@ options:
   --import <dir>
         Import an export directory (from --export-on-exit or emulators:export) at start; it must exist. Default: start empty.
   --export-on-exit [dir]
-        Export all state to this directory when the emulators stop; without a directory, the --import directory. Refused for the working directory or a parent of it, and unavailable on Windows. Default: no export.
+        Export Firestore, Auth, Storage (live objects), and Realtime Database state to this directory when the emulators stop; without a directory, the --import directory. Refused for the working directory or a parent of it, and unavailable on Windows. Use Test World checkpoints for Pub/Sub or versioned Storage history. Default: no export.
   --write-missing-indexes[=<file>]
         With `exec` in the strict profile, report and merge missing Firestore composite indexes on exit. Defaults to the configured indexes for `(default)` or `firestore.indexes.json`. Give an explicit path to capture indexes for one named database.
   --plan

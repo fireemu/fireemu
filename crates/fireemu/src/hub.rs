@@ -87,12 +87,61 @@ impl EmulatorInfo {
     }
 }
 
+/// Structured description of a running service whose state is not included in a CLI export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmittedExportService {
+    pub service: String,
+    pub reason: String,
+    pub details: Option<String>,
+}
+
+impl OmittedExportService {
+    fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("service".to_owned(), json!(self.service));
+        map.insert("reason".to_owned(), json!(self.reason));
+        if let Some(details) = &self.details {
+            map.insert("details".to_owned(), json!(details));
+        }
+        Value::Object(map)
+    }
+}
+
+/// Bounded counts of Storage state omitted by the portable CLI export format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageExportOmissionsReport {
+    pub noncurrent_generations: usize,
+    pub versioned_buckets: usize,
+    pub labeled_buckets: usize,
+    pub public_read_objects: usize,
+}
+
+impl StorageExportOmissionsReport {
+    fn to_json(self) -> Value {
+        json!({
+            "noncurrentGenerations": self.noncurrent_generations,
+            "versionedBuckets": self.versioned_buckets,
+            "labeledBuckets": self.labeled_buckets,
+            "publicReadObjects": self.public_read_objects,
+        })
+    }
+}
+
+/// Human- and machine-readable summary returned by [`ExportRunner::export`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportReport {
+    pub warnings: Vec<String>,
+    pub exported_services: Vec<String>,
+    pub omitted_services: Vec<OmittedExportService>,
+    pub storage_omitted: Option<StorageExportOmissionsReport>,
+}
+
 /// Writes an export directory from the live state. `main` implements it; the Hub only knows
 /// that `POST /_admin/export` calls it.
 pub trait ExportRunner: Send + Sync {
-    /// Writes the export at `path`, attributing it to `initiated_by`; returns the warnings the
-    /// export carries (data it left out), which the Hub's answer passes on to the caller.
-    fn export(&self, path: &std::path::Path, initiated_by: &str) -> Result<Vec<String>, String>;
+    /// Writes the export at `path`, attributing it to `initiated_by`; returns the warnings and
+    /// structured coverage summary, which the Hub's answer passes on to the caller.
+    fn export(&self, path: &std::path::Path, initiated_by: &str) -> Result<ExportReport, String>;
 }
 
 /// Everything the Hub answers from.
@@ -801,16 +850,41 @@ async fn run_export(
     let runner = Arc::clone(runner);
     let result = tokio::task::spawn_blocking(move || runner.export(&path, &initiated_by)).await;
     match result {
-        // The official body is `{"message": "OK"}`; `warnings` is fireemu's, for what the
-        // export left out, so the command that asked can print it.
-        Ok(Ok(warnings)) if warnings.is_empty() => {
+        // The official body is `{"message": "OK"}`; when the portable export omits running
+        // services or non-portable Storage state, fireemu adds `warnings` and structured
+        // coverage fields (`exportedServices`, `omittedServices`, `storageOmitted`).
+        Ok(Ok(report))
+            if report.warnings.is_empty()
+                && report.omitted_services.is_empty()
+                && report.storage_omitted.is_none() =>
+        {
             json_response(StatusCode::OK, &json!({"message": "OK"}), origin)
         }
-        Ok(Ok(warnings)) => json_response(
-            StatusCode::OK,
-            &json!({"message": "OK", "warnings": warnings}),
-            origin,
-        ),
+        Ok(Ok(report)) => {
+            let mut body = serde_json::Map::new();
+            body.insert("message".to_owned(), json!("OK"));
+            body.insert(
+                "exportedServices".to_owned(),
+                json!(report.exported_services),
+            );
+            body.insert(
+                "omittedServices".to_owned(),
+                Value::Array(
+                    report
+                        .omitted_services
+                        .iter()
+                        .map(OmittedExportService::to_json)
+                        .collect(),
+                ),
+            );
+            if let Some(storage_omitted) = report.storage_omitted {
+                body.insert("storageOmitted".to_owned(), storage_omitted.to_json());
+            }
+            if !report.warnings.is_empty() {
+                body.insert("warnings".to_owned(), json!(report.warnings));
+            }
+            json_response(StatusCode::OK, &Value::Object(body), origin)
+        }
         Ok(Err(message)) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "message": message }),

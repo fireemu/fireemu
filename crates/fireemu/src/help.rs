@@ -155,7 +155,7 @@ pub const DAEMON_OPTIONS: &[OptionSpec] = &[
     opt(
         &["--export-on-exit"],
         Value::Optional("[dir]"),
-        "Export all state to this directory when the emulators stop; without a directory, the --import directory. Refused for the working directory or a parent of it, and unavailable on Windows. Default: no export.",
+        "Export Firestore, Auth, Storage (live objects), and Realtime Database state to this directory when the emulators stop; without a directory, the --import directory. Refused for the working directory or a parent of it, and unavailable on Windows. Use Test World checkpoints for Pub/Sub or versioned Storage history. Default: no export.",
     ),
     opt(
         &["--write-missing-indexes"],

@@ -1057,6 +1057,30 @@ struct ListMode {
     trailing_item: bool,
 }
 
+/// Bounded counts of Storage state that a portable CLI export does not preserve.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageExportOmissions {
+    /// Noncurrent (archived) object generations present across buckets.
+    pub noncurrent_generations: usize,
+    /// Buckets with object versioning enabled.
+    pub versioned_buckets: usize,
+    /// Buckets carrying at least one bucket label.
+    pub labeled_buckets: usize,
+    /// Object generations granted anonymous `publicRead` ACL access.
+    pub public_read_objects: usize,
+}
+
+impl StorageExportOmissions {
+    /// Whether any Storage state would be omitted by a live-objects-only portable export.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.noncurrent_generations == 0
+            && self.versioned_buckets == 0
+            && self.labeled_buckets == 0
+            && self.public_read_objects == 0
+    }
+}
+
 /// What a patch changed on a bucket: its labels and how many times its metadata was patched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BucketMetadata {
@@ -1526,6 +1550,21 @@ impl StorageState {
     #[must_use]
     pub fn capture_live_bucket_objects(&self, owned: impl Fn(&str) -> bool) -> Self {
         self.capture_objects(owned, false)
+    }
+
+    /// Counts Storage state omitted by a portable live-objects-only export.
+    #[must_use]
+    pub fn export_omissions(&self) -> StorageExportOmissions {
+        StorageExportOmissions {
+            noncurrent_generations: self.noncurrent.len(),
+            versioned_buckets: self.versioning.values().filter(|enabled| **enabled).count(),
+            labeled_buckets: self
+                .bucket_metadata
+                .values()
+                .filter(|metadata| !metadata.labels.is_empty())
+                .count(),
+            public_read_objects: self.public_read.len(),
+        }
     }
 
     fn capture_objects(&self, owned: impl Fn(&str) -> bool, include_archived: bool) -> Self {

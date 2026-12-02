@@ -658,6 +658,16 @@ impl PubSubHandle {
     }
 
     /// Locks the core state.
+    /// Returns `(topic_count, subscription_count)` for `project`.
+    #[must_use]
+    pub fn resource_counts(&self, project: &str) -> (usize, usize) {
+        let state = self.state();
+        (
+            state.list_topics(project).len(),
+            state.list_subscriptions(project).len(),
+        )
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, PubSubState> {
         self.state.lock().expect("pubsub state lock")
     }
