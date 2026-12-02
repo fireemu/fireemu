@@ -9,3 +9,10 @@ The response identifies the scope and includes bounded task diagnostics. `future
 Retry and rate deadlines use elapsed time; schedule deadlines use the task clock's epoch. Clock rollback therefore does not rewind elapsed retry backoff. A task at its deadline is due and prevents runnable idle, even before its coroutine wakes up. Clock changes notify waiting callers, including a backward move that turns due work into future-only work. Reset supersedes old task generations so a late phase update cannot change new work.
 
 Calls on a world helper do not block each other: a pending `awaitIdle` does not hold up a later clock call, so `Promise.all([world.control('POST', 'sessions/default:awaitIdle'), world.clock.advance(1000)])` completes. The default scope waits for future schedules, so it finishes only if the clock reaches them. `world.clock.advanceAndSettle(duration)` advances, runs due virtual timers and waits in the `runnable` scope in one call; see [test worlds](test-worlds.md#advance-the-clock-and-wait-for-work).
+
+## Opt-in Pub/Sub broker settle diagnostics and compact success output
+
+`POST /v1/sessions/{s}:awaitIdle` also accepts two opt-in booleans (both default to `false`, preserving existing behavior when omitted):
+
+- `includeBroker: true`: includes the session's Pub/Sub push broker state under `broker` (`inFlight`, `ready`, `deferred`, `nextEligibleRetryAt`, bounded `subscriptions`, `truncated`) and waits for the broker alongside Functions. Under `scope: "runnable"`, future push backoff retries do not block idle (retries already due at the current virtual clock instant still block) while `broker.deferred` and `broker.nextEligibleRetryAt` report when the next retry becomes eligible. Under `scope: "all"`, deferred push retries also block until settled or deleted.
+- `compact: true`: omits the full `status` payload from HTTP `200` idle responses for frequent polling while keeping full `status`, `tasks`, and `broker` diagnostics on HTTP `504` timeout responses.

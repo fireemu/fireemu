@@ -113,6 +113,10 @@ options:
         Keep this inherited emulator variable on purpose (for example PUBSUB_EMULATOR_HOST when one suite deliberately uses another's Pub/Sub): no warning and no refusal for it. May be repeated. A name that is no emulator variable is a usage error. Default: none.
   --ready-file <file>
         Publish endpoint discovery, including a control capability, to this private file once every listener is bound, and remove it on graceful shutdown. For tooling such as fireemu/testing. Default: none.
+  --seed <command>
+        Run a one-shot shell command once all emulators are bound (with emulator host variables set), then keep serving. Fails startup if the seed command exits non-zero. Default: none.
+  --seed-ready-file <file>
+        Publish endpoint discovery (with seed.status = "completed") to this private file only after --seed exits 0, and remove it on graceful shutdown. Never published if --seed fails or is interrupted. Requires --seed and a different path from --ready-file. Default: none.
   --owner-stdin
         Shut down when standard input is closed. For tooling such as fireemu/testing. Default: off.
   -h, --help
