@@ -3349,7 +3349,13 @@ async fn await_idle_scope_keeps_default_and_wakes_on_future_retry_transition() {
     )
     .await;
     assert_eq!(compact_timeout.status, 504);
-    assert!(compact_timeout.body.to_string().contains("failedTotal"));
+    assert!(
+        compact_timeout.body["error"]["status"]
+            .get("tasksInFlight")
+            .is_some(),
+        "compact 504 must retain full functions status: {}",
+        compact_timeout.body
+    );
 }
 
 #[tokio::test]
@@ -3359,20 +3365,27 @@ async fn await_idle_scopes_broker_by_session_and_rejects_unknown_sessions() {
         notify: Arc<tokio::sync::Notify>,
     }
     impl fireemu_adapter_http::control::BrokerIdleHook for ProjectScopedBroker {
-        fn is_idle(&self, project: &str, include_deferred: bool) -> bool {
-            !(include_deferred && project == self.busy_project)
+        fn is_idle(
+            &self,
+            scope: &fireemu_core_session::tenancy::Scope,
+            include_deferred: bool,
+        ) -> bool {
+            !(include_deferred && scope.owns_project(&self.busy_project))
+        }
+        fn state_version(&self) -> u64 {
+            1
         }
         fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
             self.notify.clone()
         }
-        fn idle_diagnostics(&self, project: &str) -> Value {
-            if project == self.busy_project {
+        fn idle_diagnostics(&self, scope: &fireemu_core_session::tenancy::Scope) -> Value {
+            if scope.owns_project(&self.busy_project) {
                 json!({
                     "inFlight": 0,
                     "ready": 0,
                     "deferred": 1,
                     "nextEligibleRetryAt": "2026-01-01T00:00:05Z",
-                    "subscriptions": [{"subscription": format!("projects/{project}/subscriptions/s1"), "state": "deferred"}],
+                    "subscriptions": [{"subscription": format!("projects/{}/subscriptions/s1", self.busy_project), "state": "deferred"}],
                     "truncated": 0,
                 })
             } else {
@@ -3389,6 +3402,11 @@ async fn await_idle_scopes_broker_by_session_and_rejects_unknown_sessions() {
     }
 
     let mut s = state(Arc::new(AtomicUsize::new(0)));
+    s.tenancy
+        .write()
+        .unwrap()
+        .register("demo-other", &[], &[])
+        .unwrap();
     s.sessions
         .lock()
         .unwrap()
@@ -3468,20 +3486,25 @@ async fn await_idle_rechecks_functions_when_broker_transitions_work_into_functio
     struct HandoffBroker {
         functions: Arc<HandoffFunctions>,
         handed_off: std::sync::atomic::AtomicBool,
+        version: AtomicUsize,
         notify: Arc<tokio::sync::Notify>,
     }
     impl fireemu_adapter_http::control::BrokerIdleHook for HandoffBroker {
-        fn is_idle(&self, _: &str, _: bool) -> bool {
+        fn is_idle(&self, _: &fireemu_core_session::tenancy::Scope, _: bool) -> bool {
             // Simulate a push delivery handing off new work to Functions just before reporting idle.
             if !self.handed_off.swap(true, Ordering::SeqCst) {
                 self.functions.busy.store(true, Ordering::SeqCst);
+                self.version.fetch_add(1, Ordering::SeqCst);
             }
             true
+        }
+        fn state_version(&self) -> u64 {
+            self.version.load(Ordering::SeqCst) as u64
         }
         fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
             self.notify.clone()
         }
-        fn idle_diagnostics(&self, _: &str) -> Value {
+        fn idle_diagnostics(&self, _: &fireemu_core_session::tenancy::Scope) -> Value {
             json!({"inFlight": 0, "ready": 0, "deferred": 0, "nextEligibleRetryAt": Value::Null, "subscriptions": [], "truncated": 0})
         }
     }
@@ -3494,6 +3517,7 @@ async fn await_idle_rechecks_functions_when_broker_transitions_work_into_functio
     let broker = Arc::new(HandoffBroker {
         functions: functions.clone(),
         handed_off: std::sync::atomic::AtomicBool::new(false),
+        version: AtomicUsize::new(0),
         notify: Arc::new(tokio::sync::Notify::new()),
     });
     s.functions = Some(functions.clone());

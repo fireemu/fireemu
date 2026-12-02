@@ -5536,18 +5536,28 @@ const MAX_BROKER_IDLE_SUBSCRIPTIONS: usize = 32;
 struct PubSubBrokerIdle(fireemu_adapter_pubsub::PubSubHandle);
 
 impl fireemu_adapter_http::control::BrokerIdleHook for PubSubBrokerIdle {
-    fn is_idle(&self, project: &str, include_deferred: bool) -> bool {
-        self.0.push_is_idle(Some(project), include_deferred)
+    fn is_idle(
+        &self,
+        scope: &fireemu_core_session::tenancy::Scope,
+        include_deferred: bool,
+    ) -> bool {
+        self.0
+            .push_is_idle_where(|project| scope.owns_project(project), include_deferred)
+    }
+
+    fn state_version(&self) -> u64 {
+        self.0.push_state_version()
     }
 
     fn idle_notify(&self) -> Arc<tokio::sync::Notify> {
         self.0.push_idle_notify()
     }
 
-    fn idle_diagnostics(&self, project: &str) -> serde_json::Value {
-        let snap = self
-            .0
-            .push_settle_snapshot(Some(project), MAX_BROKER_IDLE_SUBSCRIPTIONS);
+    fn idle_diagnostics(&self, scope: &fireemu_core_session::tenancy::Scope) -> serde_json::Value {
+        let snap = self.0.push_settle_snapshot_where(
+            |project| scope.owns_project(project),
+            MAX_BROKER_IDLE_SUBSCRIPTIONS,
+        );
         let subscriptions: Vec<serde_json::Value> = snap
             .subscriptions
             .into_iter()

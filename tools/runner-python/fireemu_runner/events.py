@@ -162,19 +162,22 @@ def database_request(event: dict, raw_data: str | None = None) -> Delivery:
     return _json_delivery(event, raw_data)
 
 
-_RFC3339_FRACTION = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$")
+_RFC3339_FRACTION = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$"
+)
 
 
 def _normalize_rfc3339_microseconds(value: str) -> str:
     match = _RFC3339_FRACTION.match(value)
     if match is None:
         return value
-    stem, fraction, offset = match.groups()
+    date_part, time_part, fraction, offset = match.groups()
+    offset = "Z" if offset in ("z", "Z") else offset
     if fraction is None:
-        return f"{stem}.000000{offset}"
+        return f"{date_part}T{time_part}.000000{offset}"
     if len(fraction) > 6:
-        return f"{stem}.{fraction[:6]}{offset}"
-    return value
+        return f"{date_part}T{time_part}.{fraction[:6]}{offset}"
+    return f"{date_part}T{time_part}.{fraction}{offset}"
 
 
 def remote_config_request(event: dict, raw_data: str | None = None) -> Delivery:

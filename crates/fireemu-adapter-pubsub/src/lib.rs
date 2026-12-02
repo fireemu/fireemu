@@ -455,6 +455,7 @@ pub struct PubSubHandle {
     dead_letter_dispatcher: Arc<Mutex<DeadLetterDispatcherLifecycle>>,
     push_ready_notify: Arc<Notify>,
     push_idle_notify: Arc<Notify>,
+    push_state_version: Arc<AtomicU64>,
     push_cancel_notify: Arc<Notify>,
     push_clock_notify: Arc<Notify>,
     dead_letter_cancel_notify: Arc<Notify>,
@@ -578,6 +579,7 @@ impl PubSubHandle {
             dead_letter_dispatcher: Arc::new(Mutex::new(DeadLetterDispatcherLifecycle::default())),
             push_ready_notify: Arc::new(Notify::new()),
             push_idle_notify: Arc::new(Notify::new()),
+            push_state_version: Arc::new(AtomicU64::new(0)),
             push_cancel_notify: Arc::new(Notify::new()),
             push_clock_notify: Arc::new(Notify::new()),
             dead_letter_cancel_notify: Arc::new(Notify::new()),
@@ -746,8 +748,10 @@ impl PubSubHandle {
     /// before this is called so a deadline-based redelivery is visible to the next pull.
     pub fn on_clock_changed(&self) {
         (self.delivery_observer)();
+        self.push_state_version.fetch_add(1, Ordering::AcqRel);
         self.push_clock_notify.notify_waiters();
         self.push_ready_notify.notify_one();
+        self.push_idle_notify.notify_waiters();
     }
 
     fn start_dead_letter_dispatcher(&self) {
@@ -1352,6 +1356,7 @@ impl PubSubHandle {
             .lock()
             .expect("push dispatch lock")
             .invalidate(&key);
+        self.push_state_version.fetch_add(1, Ordering::AcqRel);
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
         self.push_idle_notify.notify_waiters();
@@ -1363,6 +1368,7 @@ impl PubSubHandle {
             .lock()
             .expect("push dispatch lock")
             .invalidate_all();
+        self.push_state_version.fetch_add(1, Ordering::AcqRel);
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
         self.push_idle_notify.notify_waiters();
@@ -1377,6 +1383,7 @@ impl PubSubHandle {
             .lock()
             .map_err(|_| "the Pub/Sub push dispatcher is poisoned".to_owned())?
             .invalidate_projects_where(matches);
+        self.push_state_version.fetch_add(1, Ordering::AcqRel);
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
         self.push_idle_notify.notify_waiters();
@@ -1412,6 +1419,7 @@ impl PubSubHandle {
         }
         drop(state);
         drop(dispatch);
+        self.push_state_version.fetch_add(1, Ordering::AcqRel);
         self.push_cancel_notify.notify_waiters();
         self.push_ready_notify.notify_one();
         self.push_idle_notify.notify_waiters();
@@ -1430,6 +1438,7 @@ impl PubSubHandle {
             }
         }
         drop(dispatch);
+        self.push_state_version.fetch_add(1, Ordering::AcqRel);
         self.push_ready_notify.notify_one();
     }
 
@@ -1476,6 +1485,7 @@ impl PubSubHandle {
                 dispatch.ready.clear();
                 dispatch.queued.clear();
                 drop(dispatch);
+                self.push_state_version.fetch_add(1, Ordering::AcqRel);
                 self.push_idle_notify.notify_waiters();
                 return;
             }
@@ -1528,6 +1538,7 @@ impl PubSubHandle {
                                 }
                             }
                             drop(dispatch);
+                            self.push_state_version.fetch_add(1, Ordering::AcqRel);
                             self.push_idle_notify.notify_waiters();
                         }
                         Some(Err(error)) => {
@@ -1536,6 +1547,7 @@ impl PubSubHandle {
                                     .lock()
                                     .expect("push dispatch lock")
                                     .complete(&work, false);
+                                self.push_state_version.fetch_add(1, Ordering::AcqRel);
                                 self.push_idle_notify.notify_waiters();
                             }
                         }
@@ -1681,40 +1693,43 @@ impl PubSubHandle {
         self.push_backoff_for_key(&subscription.to_full())
     }
 
-    fn subscription_matches_project(key: &str, project: Option<&str>) -> bool {
-        let Some(project) = project else {
-            return true;
-        };
-        key.strip_prefix("projects/")
-            .and_then(|rest| rest.strip_prefix(project))
-            .is_some_and(|rest| rest.starts_with("/subscriptions/"))
+    fn subscription_project(key: &str) -> Option<&str> {
+        let rest = key.strip_prefix("projects/")?;
+        let (project, tail) = rest.split_once("/subscriptions/")?;
+        (!project.is_empty() && !tail.is_empty()).then_some(project)
     }
 
-    /// Whether the push broker has no outstanding work for `project` (or any project when
-    /// `None`). When `include_deferred` is false, subscriptions whose next retry is still in
-    /// the future are excluded, while retries already due at the current virtual clock instant
-    /// still count as runnable work.
+    /// Monotonically increasing counter incremented on every push broker state transition.
     #[must_use]
-    pub fn push_is_idle(&self, project: Option<&str>, include_deferred: bool) -> bool {
+    pub fn push_state_version(&self) -> u64 {
+        self.push_state_version.load(Ordering::Acquire)
+    }
+
+    /// Whether the push broker has no outstanding work for subscriptions whose project
+    /// satisfies `matches_project`. When `include_deferred` is false, subscriptions whose next
+    /// retry is still in the future are excluded, while retries already due at the current
+    /// virtual clock instant still count as runnable work.
+    #[must_use]
+    pub fn push_is_idle_where(
+        &self,
+        matches_project: impl Fn(&str) -> bool,
+        include_deferred: bool,
+    ) -> bool {
         let now = self.now();
         let dispatch = self.push_dispatch.lock().expect("push dispatch lock");
-        let has_active = dispatch
-            .active
-            .keys()
-            .any(|key| Self::subscription_matches_project(key, project));
-        if has_active {
+        let matches = |key: &str| Self::subscription_project(key).is_some_and(&matches_project);
+        if dispatch.active.keys().any(|key| matches(key)) {
             return false;
         }
-        let has_ready = dispatch
+        if dispatch
             .ready
             .iter()
-            .any(|work| Self::subscription_matches_project(&work.subscription.to_full(), project));
-        if has_ready {
+            .any(|work| matches(&work.subscription.to_full()))
+        {
             return false;
         }
         !dispatch.deferred.iter().any(|(key, (_, eligible_at))| {
-            Self::subscription_matches_project(key, project)
-                && (include_deferred || *eligible_at <= now)
+            matches(key) && (include_deferred || *eligible_at <= now)
         })
     }
 
@@ -1724,15 +1739,16 @@ impl PubSubHandle {
         self.push_idle_notify.clone()
     }
 
-    /// Returns a bounded snapshot of active, queued, and deferred push subscriptions for
-    /// `project` (or any project when `None`), allocating at most `max_entries` detail rows.
+    /// Returns a bounded snapshot of active, queued, and deferred push subscriptions whose
+    /// project satisfies `matches_project`, allocating at most `max_entries` detail rows.
     #[must_use]
-    pub fn push_settle_snapshot(
+    pub fn push_settle_snapshot_where(
         &self,
-        project: Option<&str>,
+        matches_project: impl Fn(&str) -> bool,
         max_entries: usize,
     ) -> PushSettleSnapshot {
         let dispatch = self.push_dispatch.lock().expect("push dispatch lock");
+        let matches = |key: &str| Self::subscription_project(key).is_some_and(&matches_project);
         let mut in_flight = 0usize;
         let mut ready = 0usize;
         let mut deferred = 0usize;
@@ -1741,7 +1757,7 @@ impl PubSubHandle {
         let mut truncated = 0usize;
 
         for key in dispatch.active.keys() {
-            if !Self::subscription_matches_project(key, project) {
+            if !matches(key) {
                 continue;
             }
             in_flight += 1;
@@ -1762,7 +1778,7 @@ impl PubSubHandle {
         }
         for work in &dispatch.ready {
             let key = work.subscription.to_full();
-            if !Self::subscription_matches_project(&key, project) {
+            if !matches(&key) {
                 continue;
             }
             ready += 1;
@@ -1785,7 +1801,7 @@ impl PubSubHandle {
             }
         }
         for (key, (_, eligible_at)) in &dispatch.deferred {
-            if !Self::subscription_matches_project(key, project) {
+            if !matches(key) {
                 continue;
             }
             deferred += 1;

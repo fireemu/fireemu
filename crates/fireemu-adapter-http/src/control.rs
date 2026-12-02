@@ -119,13 +119,16 @@ impl RemoteConfigPublication for () {
 
 /// Pub/Sub push broker settle state as seen by `awaitIdle` when `includeBroker: true`.
 pub trait BrokerIdleHook: Send + Sync {
-    /// Whether the push broker has no outstanding work for `project`. When `include_deferred`
+    /// Whether the push broker has no outstanding work for `scope`. When `include_deferred`
     /// is false, subscriptions whose next retry is still in the future are excluded.
-    fn is_idle(&self, project: &str, include_deferred: bool) -> bool;
+    fn is_idle(&self, scope: &Scope, include_deferred: bool) -> bool;
+    /// Monotonically increasing version counter changed on every broker state transition, used
+    /// to detect concurrent handoffs while observing Functions and the broker together.
+    fn state_version(&self) -> u64;
     /// Notified whenever a push delivery completes, defers, or is invalidated.
     fn idle_notify(&self) -> Arc<tokio::sync::Notify>;
-    /// Bounded JSON projection of active, queued, and deferred push subscriptions for `project`.
-    fn idle_diagnostics(&self, project: &str) -> Value;
+    /// Bounded JSON projection of active, queued, and deferred push subscriptions for `scope`.
+    fn idle_diagnostics(&self, scope: &Scope) -> Value;
 }
 
 /// The functions runtime as the control API sees it (spec 10.5 `await-idle`, 11.2 clock
@@ -3704,6 +3707,16 @@ pub async fn await_idle_for_session(
         },
         Err(_) => return error(500, "INTERNAL"),
     };
+    let tenant_scope = match state.tenancy.read() {
+        Ok(tenancy) => {
+            if session == "default" {
+                tenancy.default_scope()
+            } else {
+                tenancy.scope_of(&project)
+            }
+        }
+        Err(_) => return error(500, "INTERNAL"),
+    };
     let scope = match body.get("scope") {
         None => IdleScope::All,
         Some(Value::String(value)) if value == "all" => IdleScope::All,
@@ -3757,25 +3770,29 @@ pub async fn await_idle_for_session(
             resp["note"] = json!("no functions runtime is configured");
         }
         if include_broker {
-            resp["broker"] = broker.map_or_else(empty_broker, |b| b.idle_diagnostics(&project));
+            resp["broker"] =
+                broker.map_or_else(empty_broker, |b| b.idle_diagnostics(&tenant_scope));
         }
         ok(resp)
     };
     if functions.is_none() && broker.is_none() {
         return build_idle_ok();
     }
-    // Check functions -> broker -> functions so a push delivery that enqueues functions work
-    // right before acknowledging 204 cannot slip between two independent checks.
+    // Bracket the combined check with the broker's monotonic state version so a concurrent
+    // push A -> Functions -> push B handoff cannot report 200 while B is still pending.
     let is_settled = || {
-        let fn_ok = functions.is_none_or(|f| f.is_idle_with_scope(scope));
-        if !fn_ok {
+        let v1 = broker.map(BrokerIdleHook::state_version);
+        if !functions.is_none_or(|f| f.is_idle_with_scope(scope)) {
             return false;
         }
-        let broker_ok = broker.is_none_or(|b| b.is_idle(&project, include_deferred));
-        if !broker_ok {
+        if !broker.is_none_or(|b| b.is_idle(&tenant_scope, include_deferred)) {
             return false;
         }
-        functions.is_none_or(|f| f.is_idle_with_scope(scope))
+        if !functions.is_none_or(|f| f.is_idle_with_scope(scope)) {
+            return false;
+        }
+        let v2 = broker.map(BrokerIdleHook::state_version);
+        v1 == v2
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(timeout);
     loop {
@@ -3828,7 +3845,7 @@ pub async fn await_idle_for_session(
             }
             if include_broker {
                 status["broker"] =
-                    broker.map_or_else(empty_broker, |b| b.idle_diagnostics(&project));
+                    broker.map_or_else(empty_broker, |b| b.idle_diagnostics(&tenant_scope));
             }
             return JsonResponse {
                 status: 504,

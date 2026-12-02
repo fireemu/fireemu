@@ -995,7 +995,7 @@ async fn control(state: &UiState, path: &str, req: &UiRequest) -> UiResponse {
     };
     let response =
         if req.method == "POST" && fireemu_adapter_http::control::is_await_idle_path(&full) {
-            fireemu_adapter_http::control::await_idle(&state.control, &body).await
+            fireemu_adapter_http::control::await_idle_for_path(&state.control, &full, &body).await
         } else {
             // The settling path, as the control API itself: a clock move answers only once the
             // Functions runners have it (503 CLOCK_NOT_SETTLED when one does not answer).

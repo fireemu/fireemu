@@ -308,8 +308,8 @@ pub fn functions_logs(state: &Arc<UiState>, req: &UiRequest) -> UiResponse {
         let logs = function_logs_since(&runtime, &mut log_cursors);
         let snapshot = runtime.history_since(None);
         let mut cursor = snapshot.cursor;
-        let runner_status_fingerprint = || -> Vec<(String, u64, bool)> {
-            runtime
+        let runner_status_fingerprint = || {
+            let runners: Vec<(String, u64, bool)> = runtime
                 .current_runner_units()
                 .into_iter()
                 .map(|unit| {
@@ -318,7 +318,8 @@ pub fn functions_logs(state: &Arc<UiState>, req: &UiRequest) -> UiResponse {
                     let alive = unit.runner.is_alive();
                     (key, id, alive)
                 })
-                .collect()
+                .collect();
+            (runners, runtime.reload_status_fingerprint())
         };
         let mut last_status_fingerprint = runner_status_fingerprint();
         if tx

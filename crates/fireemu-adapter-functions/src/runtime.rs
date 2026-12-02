@@ -6242,6 +6242,28 @@ impl FunctionsRuntime {
         active_generation
     }
 
+    /// Lightweight fingerprint of per-codebase reload status for SSE change detection without
+    /// building the full status JSON payload.
+    #[must_use]
+    pub fn reload_status_fingerprint(
+        &self,
+    ) -> Vec<(String, &'static str, u64, Option<String>, Option<String>)> {
+        let Ok(map) = self.reload_status.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .map(|(codebase, s)| {
+                (
+                    codebase.clone(),
+                    s.status,
+                    s.active_generation,
+                    s.error.clone(),
+                    s.at.clone(),
+                )
+            })
+            .collect()
+    }
+
     /// Records a failed hot reload for `codebase` while the previous generation stays active.
     pub fn record_codebase_reload_failure(
         &self,

@@ -1715,6 +1715,16 @@ async fn serve_suite(
         Ok(guard) => (guard, None),
         Err(error) => (None, Some(error)),
     };
+    if publication_error.is_none()
+        && seed_ready_file
+            .as_deref()
+            .is_some_and(std::path::Path::exists)
+    {
+        publication_error = Some(
+            "seed ready file already exists or aliases --ready-file; refusing to run seed"
+                .to_owned(),
+        );
+    }
     let mut seed_ready_guard = None;
     let mut owner_closed = Box::pin(super::owner_input_closed(owner_stdin));
     if publication_error.is_none() {
