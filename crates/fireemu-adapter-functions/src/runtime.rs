@@ -6244,6 +6244,7 @@ impl FunctionsRuntime {
 
     /// Lightweight fingerprint of per-codebase reload status for SSE change detection without
     /// building the full status JSON payload.
+    #[allow(clippy::type_complexity)]
     #[must_use]
     pub fn reload_status_fingerprint(
         &self,

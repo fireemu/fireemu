@@ -1,5 +1,6 @@
 //! Integration tests for Pub/Sub push broker settle diagnostics and compact `awaitIdle` output.
 
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -44,7 +45,7 @@ fn http_json(
         req.push_str("Content-Type: application/json\r\n");
     }
     for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(req, "{k}: {v}\r\n");
     }
     req.push_str("\r\n");
     req.push_str(payload);
@@ -72,6 +73,7 @@ fn http_json(
     (status, parsed)
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn pubsub_push_retry_state_is_visible_in_await_idle_and_settles_after_clock_advance() {
     let dir = scratch("push-retry");
@@ -274,6 +276,7 @@ fn pubsub_push_retry_state_is_visible_in_await_idle_and_settles_after_clock_adva
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn deleting_the_last_deferred_push_subscription_wakes_await_idle_all() {
     let dir = scratch("delete-deferred");

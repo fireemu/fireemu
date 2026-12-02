@@ -3695,6 +3695,7 @@ pub async fn await_idle_for_path(state: &ControlState, path: &str, body: &Value)
 /// `POST /v1/sessions/{s}:awaitIdle`: waits until the functions runtime (and, when
 /// `includeBroker: true`, the session's Pub/Sub push broker) has no outstanding work, or
 /// `timeoutSeconds` (default 30) elapses.
+#[allow(clippy::too_many_lines)]
 pub async fn await_idle_for_session(
     state: &ControlState,
     session: &str,

@@ -955,15 +955,15 @@ fn build(
         &options.inherited_env.allow,
     );
     let refused = denied(&inherited, &options.inherited_env);
-    if !refused.is_empty() {
-        errors.push(denial(&refused));
-    } else {
+    if refused.is_empty() {
         for entry in inherited
             .iter()
             .filter(|entry| entry.disposition == Disposition::KeptServiceNotStarted)
         {
             warnings.push(stale_warning(entry));
         }
+    } else {
+        errors.push(denial(&refused));
     }
 
     let path_rows = path_rows(options, facts, &starts);

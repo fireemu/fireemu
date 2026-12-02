@@ -290,6 +290,7 @@ fn function_snapshot_json(
 /// whole history every poll. When the cursor can no longer be honoured — the runtime reset
 /// (a new generation) or the records the client is missing fell out of the retention window —
 /// a `resync` event carries the current window and the client replaces what it holds.
+#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn functions_logs(state: &Arc<UiState>, req: &UiRequest) -> UiResponse {
     if req.method != "GET" {
