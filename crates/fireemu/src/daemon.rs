@@ -1340,6 +1340,7 @@ async fn serve_suite(
     signals: ShutdownSignals,
     ready_file: Option<PathBuf>,
     seed_command: Option<String>,
+    seed_ready_file: Option<PathBuf>,
     owner_stdin: bool,
 ) -> Result<i32, String> {
     let ShutdownSignals {
@@ -1714,6 +1715,7 @@ async fn serve_suite(
         Ok(guard) => (guard, None),
         Err(error) => (None, Some(error)),
     };
+    let mut seed_ready_guard = None;
     let mut owner_closed = Box::pin(super::owner_input_closed(owner_stdin));
     if publication_error.is_none() {
         if let Some(seed_cmd) = &seed_command {
@@ -1732,7 +1734,7 @@ async fn serve_suite(
                     tokio::select! {
                         () = &mut owner_closed => {
                             if let Some(pid) = seed_pid {
-                                let _ = super::stop_child(&mut seed_child, pid, "SIGTERM").await;
+                                let _ = super::stop_child(&mut seed_child, pid, "-TERM").await;
                             }
                             publication_error = Some("seed interrupted: owner stdin closed".to_owned());
                         }
@@ -1741,13 +1743,22 @@ async fn serve_suite(
                                 outln!("shutting down");
                             }
                             if let Some(pid) = seed_pid {
-                                let _ = super::stop_child(&mut seed_child, pid, "SIGINT").await;
+                                let _ = super::stop_child(&mut seed_child, pid, "-INT").await;
                             }
                             publication_error = Some("seed interrupted by signal".to_owned());
                         }
+                        () = terminate.recv() => {
+                            if !quiet {
+                                outln!("shutting down (SIGTERM)");
+                            }
+                            if let Some(pid) = seed_pid {
+                                let _ = super::stop_child(&mut seed_child, pid, "-TERM").await;
+                            }
+                            publication_error = Some("seed interrupted by SIGTERM".to_owned());
+                        }
                         result = servers.join_next() => {
                             if let Some(pid) = seed_pid {
-                                let _ = super::stop_child(&mut seed_child, pid, "SIGTERM").await;
+                                let _ = super::stop_child(&mut seed_child, pid, "-TERM").await;
                             }
                             publication_error = Some(match result {
                                 Some(Ok((name, result))) => format!("{name} server stopped: {result}"),
@@ -1767,6 +1778,19 @@ async fn serve_suite(
                                     if !quiet {
                                         outln!("  seed command completed");
                                     }
+                                    if let Some(path) = seed_ready_file.as_deref() {
+                                        let mut seed_descriptor = descriptor.clone();
+                                        if let Some(obj) = seed_descriptor.as_object_mut() {
+                                            obj.insert(
+                                                "seed".to_owned(),
+                                                serde_json::json!({"status": "completed"}),
+                                            );
+                                        }
+                                        match super::readiness::ReadyFile::publish(path, &seed_descriptor) {
+                                            Ok(guard) => seed_ready_guard = Some(guard),
+                                            Err(error) => publication_error = Some(error),
+                                        }
+                                    }
                                 }
                                 Ok(status) => {
                                     publication_error = Some(format!(
@@ -1785,21 +1809,25 @@ async fn serve_suite(
         }
     }
     // Every listener is now served, so an exec child can safely use all advertised endpoints.
-    let mut child = match &exec {
-        Some(plan) => {
-            let env = child_environment(
-                &cfg,
-                &only,
-                &addrs,
-                &control_token,
-                &storage_admin_capability,
-            );
-            if !quiet {
-                outln!("  running command");
+    let mut child = if publication_error.is_none() {
+        match &exec {
+            Some(plan) => {
+                let env = child_environment(
+                    &cfg,
+                    &only,
+                    &addrs,
+                    &control_token,
+                    &storage_admin_capability,
+                );
+                if !quiet {
+                    outln!("  running command");
+                }
+                Some(spawn_child(plan, &env)?)
             }
-            Some(spawn_child(plan, &env)?)
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
     let child_pid = child.as_ref().and_then(super::child_id);
     let mut terminated = false;
@@ -1832,6 +1860,7 @@ async fn serve_suite(
             }
         }
     };
+    drop(seed_ready_guard);
     drop(ready_guard);
     // Keep services and the Hub locator alive through child cleanup, export, and Functions
     // shutdown. Every remaining server is then aborted and joined before its listener can leave
@@ -2439,6 +2468,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         write_missing_indexes,
         ready_file,
         seed_command,
+        seed_ready_file,
         owner_stdin,
         config_origin,
         inherited_env,
@@ -2939,7 +2969,16 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
                 blocking_signer,
             })?;
         let ready = assemble_suite(assembly, exec.is_some())?;
-        serve_suite(ready, exec, signals, ready_file, seed_command, owner_stdin).await
+        serve_suite(
+            ready,
+            exec,
+            signals,
+            ready_file,
+            seed_command,
+            seed_ready_file,
+            owner_stdin,
+        )
+        .await
     });
     stop_runtime(runtime);
     match result {

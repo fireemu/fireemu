@@ -266,6 +266,7 @@ struct Options {
     /// Private endpoint descriptor for a supervised test world.
     ready_file: Option<PathBuf>,
     seed_command: Option<String>,
+    seed_ready_file: Option<PathBuf>,
     owner_stdin: bool,
     /// Which configuration files were loaded, for the start banner.
     config_origin: String,
@@ -1811,6 +1812,7 @@ struct RawOptions {
     config_path: Option<PathBuf>,
     ready_file: Option<PathBuf>,
     seed_command: Option<String>,
+    seed_ready_file: Option<PathBuf>,
     owner_stdin: bool,
     clock_start: Option<String>,
     test_world_hosting_roots: Option<PathBuf>,
@@ -1962,6 +1964,13 @@ fn parse_raw_options(args: &[String], context: OptionContext) -> Result<RawOptio
                         .ok_or_else(|| CliError::usage("--seed needs a command"))?
                         .clone(),
                 );
+                i += 2;
+            }
+            "--seed-ready-file" => {
+                raw.seed_ready_file =
+                    Some(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        CliError::usage("--seed-ready-file needs a value")
+                    })?));
                 i += 2;
             }
             "--config" => {
@@ -2900,6 +2909,16 @@ fn parse_options(
         }
     }
     plan::check_allowed_names(&raw.allow_inherited_env).map_err(CliError::usage)?;
+    if raw.seed_ready_file.is_some() && raw.seed_command.is_none() {
+        return Err(CliError::usage("--seed-ready-file requires --seed"));
+    }
+    if let (Some(ready), Some(seed_ready)) = (&raw.ready_file, &raw.seed_ready_file) {
+        if ready == seed_ready {
+            return Err(CliError::usage(
+                "--seed-ready-file must be a different path from --ready-file",
+            ));
+        }
+    }
     let facts = plan_facts(
         project_root,
         project_source,
@@ -2917,6 +2936,7 @@ fn parse_options(
             write_missing_indexes,
             ready_file: raw.ready_file,
             seed_command: raw.seed_command,
+            seed_ready_file: raw.seed_ready_file,
             owner_stdin: raw.owner_stdin,
             config_origin,
             plan: plan_format,

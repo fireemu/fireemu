@@ -193,6 +193,11 @@ pub const DAEMON_OPTIONS: &[OptionSpec] = &[
         "Run a one-shot shell command once all emulators are bound (with emulator host variables set), then keep serving. Fails startup if the seed command exits non-zero. Default: none.",
     ),
     opt(
+        &["--seed-ready-file"],
+        Value::Required("<file>"),
+        "Publish endpoint discovery (with seed.status = \"completed\") to this private file only after --seed exits 0, and remove it on graceful shutdown. Never published if --seed fails or is interrupted. Requires --seed and a different path from --ready-file. Default: none.",
+    ),
+    opt(
         &["--clock-start"],
         Value::Required("<rfc3339>"),
         "Pin the daemon virtual clock start instant (RFC 3339, e.g. 2026-01-01T00:00:00Z) and start frozen, overriding daemon.clockStart. Default: wall clock (or daemon.clockStart from configuration).",
