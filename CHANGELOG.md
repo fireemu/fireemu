@@ -8,6 +8,20 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.78.0] - 2026-12-02
+
+### Added
+
+- Python Functions runner support for Remote Config triggers (`@remote_config_fn.on_config_updated()`, `google.firebase.remoteconfig.remoteConfig.v1.updated`), including RFC 3339 microsecond timestamp normalization (whole-second, nanosecond, and lowercase `t`/`z` forms) and optional field defaults expected by `firebase_functions.remote_config_fn`.
+- `--seed-ready-file <file>` CLI option for `up` and `exec` to publish an atomic private endpoint descriptor (with `seed.status = "completed"`) only after `--seed` exits 0, keeping `--ready-file` available for listener discovery during seeding and never publishing if `--seed` fails, is interrupted, or aliases `--ready-file`.
+- Opt-in `includeBroker: true` and `compact: true` options on `POST /v1/sessions/{s}:awaitIdle` (and its UI control proxy): `includeBroker` exposes session-scoped Pub/Sub push broker settle state (`inFlight`, `ready`, `deferred`, `nextEligibleRetryAt`, bounded `subscriptions`, `truncated`) with versioned Functions/broker handoff checking and clock-change wakeups, while `compact` omits the full Functions `status` payload on HTTP `200` responses while retaining full diagnostics on HTTP `504` timeouts.
+
+### Fixed
+
+- Functions UI now receives lightweight SSE `status` events whenever a runner restarts, recovers after session reset, or records a hot-reload status change, preventing the Functions page from staying stuck on a transient `stopped` state after reset.
+- `fireemu config show --explicit` now includes explicit Realtime Database security rules (`database.rules`) with their `firebase.json` origin and path; `fireemu up/exec --plan --deny-inherited-emulator-env` no longer emits a contradictory kept-value warning alongside refusal and labels refused variables as `denied`; and `--only remoteconfig` now points callers to the always-served control listener endpoint (`/v1/projects/<project>/remoteConfig`).
+- Fixed `--seed` interruption cleanup to forward `-INT`/`-TERM` (including `SIGTERM`) and skip spawning an `exec` child when startup publication or seeding fails.
+
 ## [0.77.0] - 2026-12-02
 
 ### Added
@@ -1802,7 +1816,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.77.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.78.0...HEAD
+[0.78.0]: https://github.com/fireemu/fireemu/compare/v0.77.0...v0.78.0
 [0.77.0]: https://github.com/fireemu/fireemu/compare/v0.76.0...v0.77.0
 [0.76.0]: https://github.com/fireemu/fireemu/compare/v0.75.0...v0.76.0
 [0.75.0]: https://github.com/fireemu/fireemu/compare/v0.74.0...v0.75.0
