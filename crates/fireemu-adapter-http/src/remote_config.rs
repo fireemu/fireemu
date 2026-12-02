@@ -710,6 +710,12 @@ impl RemoteConfigStores {
         }
     }
 
+    /// Returns `(client_versions, server_versions)` published in the local Remote Config stores.
+    #[must_use]
+    pub fn published_version_counts(&self) -> (usize, usize) {
+        (self.client.history().len(), self.server.history().len())
+    }
+
     /// Captures both client and server template histories atomically under a fixed lock order.
     pub fn capture_snapshot(&self) -> Result<RemoteConfigSnapshot, String> {
         let client = self

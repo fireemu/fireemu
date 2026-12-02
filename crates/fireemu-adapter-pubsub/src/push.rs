@@ -234,22 +234,47 @@ fn parse_response_status(response: &[u8]) -> Result<u16, String> {
     Err("push endpoint sent too many informational responses".to_owned())
 }
 
+fn trim_ascii_ows(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(start, |i| i + 1);
+    &bytes[start..end]
+}
+
 fn parse_content_length_and_chunked(headers: &[u8]) -> Result<(Option<usize>, bool), String> {
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
-    let text = std::str::from_utf8(headers)
-        .map_err(|_| "push endpoint returned non-UTF-8 headers".to_owned())?;
-    for line in text.split("\r\n").skip(1) {
+    // Split on CRLF at the byte level so unrelated headers containing obs-text (RFC 9110)
+    // bytes such as 0xE9 do not reject an otherwise valid HTTP response.
+    let mut rest = headers;
+    let mut first = true;
+    while !rest.is_empty() {
+        let (line, next) = match rest.windows(2).position(|w| w == b"\r\n") {
+            Some(pos) => (&rest[..pos], &rest[pos + 2..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        if first {
+            first = false;
+            continue;
+        }
         if line.is_empty() {
             continue;
         }
-        let Some((name, value)) = line.split_once(':') else {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             return Err("push endpoint returned a malformed HTTP header".to_owned());
         };
-        let name = name.trim();
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            let parsed = value
+        let name = trim_ascii_ows(&line[..colon]);
+        let value = trim_ascii_ows(&line[colon + 1..]);
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let text = std::str::from_utf8(value)
+                .map_err(|_| "push endpoint returned an invalid Content-Length".to_owned())?;
+            let parsed = text
                 .parse::<usize>()
                 .map_err(|_| "push endpoint returned an invalid Content-Length".to_owned())?;
             if let Some(existing) = content_length {
@@ -260,12 +285,15 @@ fn parse_content_length_and_chunked(headers: &[u8]) -> Result<(Option<usize>, bo
                 }
             }
             content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding")
-            && value
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            let text = std::str::from_utf8(value)
+                .map_err(|_| "push endpoint returned an invalid Transfer-Encoding".to_owned())?;
+            if text
                 .split(',')
                 .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
-        {
-            chunked = true;
+            {
+                chunked = true;
+            }
         }
     }
     Ok((content_length, chunked))
@@ -931,13 +959,14 @@ mod tests {
                     drop(stream);
                 });
             }
-            // 4. Complete 204 response with delayed socket close -> must ack immediately.
+            // 4. Complete 204 response with non-UTF-8 obs-text auxiliary header and delayed close
+            //    -> must ack immediately without waiting for close.
             {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buf = [0_u8; 4096];
                 let _ = stream.read(&mut buf).await;
                 stream
-                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .write_all(b"HTTP/1.1 204 No Content\r\nX-Note: caf\xe9\r\n\r\n")
                     .await
                     .unwrap();
                 tokio::time::sleep(Duration::from_secs(2)).await;

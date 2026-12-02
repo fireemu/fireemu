@@ -1054,7 +1054,10 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
     if addrs.eventarc.is_some() {
         omitted_running_services.push("eventarc".to_owned());
     }
-    if cfg.app_check.enabled {
+    if app_check.is_some()
+        && (cfg.app_check.enabled
+            || (only.appcheck && !only.firestore && !only.auth && !only.storage && !only.database))
+    {
         omitted_running_services.push("appcheck".to_owned());
     }
     let exporter = Arc::new(Exporter {
@@ -1072,6 +1075,7 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
         auth_operation_gate,
         database: realtime_database.clone(),
         pubsub: addrs.pubsub.is_some().then(|| pubsub.clone()),
+        remote_config: remote_config.clone(),
         omitted_running_services,
     });
     // The import happens before the command starts and before the banner claims the

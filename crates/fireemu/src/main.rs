@@ -5018,6 +5018,8 @@ struct Exporter {
     /// Present when the Pub/Sub emulator is running in this suite so export reports can describe
     /// omitted broker state.
     pubsub: Option<fireemu_adapter_pubsub::PubSubHandle>,
+    /// Local Remote Config stores so export reports can warn when published templates are omitted.
+    remote_config: Arc<fireemu_adapter_http::remote_config::RemoteConfigStores>,
     /// Other running services whose state is not included in portable CLI exports.
     omitted_running_services: Vec<String>,
 }
@@ -5034,6 +5036,51 @@ impl Exporter {
             blocking: self.blocking.as_deref(),
             auth_operation_gate: Some(&self.auth_operation_gate),
         }
+    }
+
+    fn storage_omission_report(
+        &self,
+        storage_omissions: fireemu_core_storage::store::StorageExportOmissions,
+        warnings: &mut Vec<String>,
+    ) -> Option<hub::StorageExportOmissionsReport> {
+        if !self.products.storage || storage_omissions.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if storage_omissions.noncurrent_generations > 0 {
+            parts.push(format!(
+                "{} noncurrent generation(s)",
+                storage_omissions.noncurrent_generations
+            ));
+        }
+        if storage_omissions.versioned_buckets > 0 {
+            parts.push(format!(
+                "{} bucket(s) with versioning configuration",
+                storage_omissions.versioned_buckets
+            ));
+        }
+        if storage_omissions.labeled_buckets > 0 {
+            parts.push(format!(
+                "{} bucket(s) with custom bucket metadata/labels",
+                storage_omissions.labeled_buckets
+            ));
+        }
+        if storage_omissions.public_read_objects > 0 {
+            parts.push(format!(
+                "{} publicRead object(s)",
+                storage_omissions.public_read_objects
+            ));
+        }
+        warnings.push(format!(
+            "storage export preserves live objects and uniformBucketLevelAccess only; omitted {} (use Test World checkpoints to preserve historical generations, bucket settings, and publicRead ACLs)",
+            parts.join(", ")
+        ));
+        Some(hub::StorageExportOmissionsReport {
+            noncurrent_generations: storage_omissions.noncurrent_generations,
+            versioned_buckets: storage_omissions.versioned_buckets,
+            labeled_buckets: storage_omissions.labeled_buckets,
+            public_read_objects: storage_omissions.public_read_objects,
+        })
     }
 
     fn build_report(
@@ -5055,45 +5102,7 @@ impl Exporter {
         }
 
         let mut warnings = Vec::new();
-        let storage_omitted = if self.products.storage && !storage_omissions.is_empty() {
-            let mut parts = Vec::new();
-            if storage_omissions.noncurrent_generations > 0 {
-                parts.push(format!(
-                    "{} noncurrent generation(s)",
-                    storage_omissions.noncurrent_generations
-                ));
-            }
-            if storage_omissions.versioned_buckets > 0 {
-                parts.push(format!(
-                    "{} versioned bucket(s)",
-                    storage_omissions.versioned_buckets
-                ));
-            }
-            if storage_omissions.labeled_buckets > 0 {
-                parts.push(format!(
-                    "{} labeled bucket(s)",
-                    storage_omissions.labeled_buckets
-                ));
-            }
-            if storage_omissions.public_read_objects > 0 {
-                parts.push(format!(
-                    "{} publicRead object(s)",
-                    storage_omissions.public_read_objects
-                ));
-            }
-            warnings.push(format!(
-                "storage export preserves live objects and uniformBucketLevelAccess only; omitted {} (use Test World checkpoints to preserve historical generations, bucket settings, and publicRead ACLs)",
-                parts.join(", ")
-            ));
-            Some(hub::StorageExportOmissionsReport {
-                noncurrent_generations: storage_omissions.noncurrent_generations,
-                versioned_buckets: storage_omissions.versioned_buckets,
-                labeled_buckets: storage_omissions.labeled_buckets,
-                public_read_objects: storage_omissions.public_read_objects,
-            })
-        } else {
-            None
-        };
+        let storage_omitted = self.storage_omission_report(storage_omissions, &mut warnings);
 
         let mut omitted_services = Vec::new();
         if let Some(pubsub) = &self.pubsub {
@@ -5105,6 +5114,21 @@ impl Exporter {
             ));
             omitted_services.push(hub::OmittedExportService {
                 service: "pubsub".to_owned(),
+                reason,
+                details: Some(details),
+            });
+        }
+        let (rc_client, rc_server) = self.remote_config.published_version_counts();
+        if rc_client > 0 || rc_server > 0 {
+            let details = format!(
+                "{rc_client} client template version(s), {rc_server} server template version(s)"
+            );
+            let reason = "CLI export does not include Remote Config templates; use Test World checkpoints to save and restore template history".to_owned();
+            warnings.push(format!(
+                "remote_config has published templates ({details}) that are not included in CLI exports; use Test World checkpoints to preserve them"
+            ));
+            omitted_services.push(hub::OmittedExportService {
+                service: "remote_config".to_owned(),
                 reason,
                 details: Some(details),
             });
