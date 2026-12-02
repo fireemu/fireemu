@@ -90,6 +90,29 @@ class TestWorldTest {
             assertTrue(!calls.contains("POST /v1/sessions/default/clock:set"));
             assertTrue(calls.contains("POST /v1/sessions/default/clock:runDue"));
             assertTrue(calls.contains("POST /v1/sessions/default/functions:awaitIdle"));
+
+            // FEAT-3: suite-scoped FireemuExtension detects concurrent test methods and rewinds sequential ones
+            FireemuExtension sharedExt = FireemuExtension.of(opts);
+            sharedExt.beforeAll(null);
+            try {
+                sharedExt.beforeEach(null);
+                assertThrows(IllegalStateException.class, () -> sharedExt.beforeEach(null));
+                sharedExt.afterEach(null);
+                // Sequential second test succeeds and rewinds
+                sharedExt.beforeEach(null);
+                sharedExt.afterEach(null);
+            } finally {
+                sharedExt.afterAll(null);
+            }
+
+            // FEAT-3: perMethod FireemuExtension isolates each test method
+            FireemuExtension perMethodExt = FireemuExtension.perMethod(opts);
+            perMethodExt.beforeEach(null);
+            try {
+                assertEquals(18082, perMethodExt.world().endpoints().get("firestore").port());
+            } finally {
+                perMethodExt.afterEach(null);
+            }
         } finally {
             server.stop(0);
         }

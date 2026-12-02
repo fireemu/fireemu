@@ -770,34 +770,89 @@ impl SubscriptionState {
         ack_ids.retain(|id| self.outstanding.contains_key(id));
     }
 
+    fn is_retention_expired(&self, entry: &Entry, now: LogicalInstant) -> bool {
+        if self.config.enable_message_ordering || !self.config.push_config.push_endpoint.is_empty()
+        {
+            return false;
+        }
+        let Some(retention) = self.config.message_retention_duration else {
+            return false;
+        };
+        let retention_nanos = retention.as_nanos();
+        retention_nanos > 0
+            && now
+                .as_nanos()
+                .saturating_sub(entry.stored.publish_time.as_nanos())
+                >= retention_nanos
+    }
+
     /// Moves every outstanding message whose ack deadline has passed back to available, so the
-    /// next pull redelivers it. Call this on every clock advance.
+    /// next pull redelivers it, and expires unacknowledged messages past an explicit subscription
+    /// retention duration on unordered pull subscriptions. Call this on every clock advance.
     pub fn expire_deadlines(&mut self, now: impl Into<DeliveryTimes>) {
         let times = now.into();
-        if self
+        let mut any_acked = false;
+        if !self
             .uniform_lease_deadline
             .is_some_and(|stamp| !stamp.due(times))
         {
+            let expired: Vec<String> = self
+                .outstanding
+                .iter()
+                .filter(|(_, index)| match &self.entries[**index].state {
+                    Delivery::Outstanding { deadline, .. } => deadline.due(times),
+                    Delivery::Available { .. } | Delivery::Acked | Delivery::ForwardPending => {
+                        false
+                    }
+                })
+                .map(|(ack_id, _)| ack_id.clone())
+                .collect();
+            for ack_id in expired {
+                if let Some(index) = self.outstanding.remove(&ack_id) {
+                    if self.is_retention_expired(&self.entries[index], times.logical) {
+                        self.entries[index].state = Delivery::Acked;
+                        any_acked = true;
+                    } else {
+                        let backoff = self.config.redelivery_backoff(
+                            self.entries[index].delivery_attempt,
+                            self.push_minimum_redelivery_interval,
+                        );
+                        let available_at = self.stamp(times, backoff);
+                        self.entries[index].state = Delivery::Available { available_at };
+                    }
+                }
+            }
+        }
+        if any_acked {
+            self.advance_first_unacked();
+        }
+        self.expire_retained_available(times.logical);
+    }
+
+    fn expire_retained_available(&mut self, now: LogicalInstant) {
+        if self.config.enable_message_ordering || !self.config.push_config.push_endpoint.is_empty()
+        {
             return;
         }
-        let expired: Vec<String> = self
-            .outstanding
-            .iter()
-            .filter(|(_, index)| match &self.entries[**index].state {
-                Delivery::Outstanding { deadline, .. } => deadline.due(times),
-                Delivery::Available { .. } | Delivery::Acked | Delivery::ForwardPending => false,
-            })
-            .map(|(ack_id, _)| ack_id.clone())
-            .collect();
-        for ack_id in expired {
-            if let Some(index) = self.outstanding.remove(&ack_id) {
-                let backoff = self.config.redelivery_backoff(
-                    self.entries[index].delivery_attempt,
-                    self.push_minimum_redelivery_interval,
-                );
-                let available_at = self.stamp(times, backoff);
-                self.entries[index].state = Delivery::Available { available_at };
+        let Some(retention) = self.config.message_retention_duration else {
+            return;
+        };
+        let retention_nanos = retention.as_nanos();
+        if retention_nanos <= 0 {
+            return;
+        }
+        let now_nanos = now.as_nanos();
+        let mut any_acked = false;
+        for entry in &mut self.entries[self.first_unacked..] {
+            if matches!(entry.state, Delivery::Available { .. })
+                && now_nanos.saturating_sub(entry.stored.publish_time.as_nanos()) >= retention_nanos
+            {
+                entry.state = Delivery::Acked;
+                any_acked = true;
             }
+        }
+        if any_acked {
+            self.advance_first_unacked();
         }
     }
 
@@ -845,6 +900,7 @@ impl SubscriptionState {
         admit: impl FnOnce(&[&StoredMessage]) -> bool,
     ) -> PullOutcome {
         let times = now.into();
+        self.expire_retained_available(times.logical);
         if !forwarding_authorized && std::mem::take(&mut self.may_have_pending_forwards) {
             for entry in &mut self.entries[self.first_unacked..] {
                 if entry.state == Delivery::ForwardPending {
@@ -1056,9 +1112,14 @@ impl SubscriptionState {
                 self.push_minimum_redelivery_interval,
             );
             self.outstanding.remove(ack_id);
-            self.entries[index].state = Delivery::Available {
-                available_at: self.stamp(times, backoff),
-            };
+            if self.is_retention_expired(&self.entries[index], times.logical) {
+                self.entries[index].state = Delivery::Acked;
+                self.advance_first_unacked();
+            } else {
+                self.entries[index].state = Delivery::Available {
+                    available_at: self.stamp(times, backoff),
+                };
+            }
         } else {
             let extended = self.stamp(times, LogicalDuration::from_seconds(i64::from(seconds)));
             if let Delivery::Outstanding { deadline, .. } = &mut self.entries[index].state {
@@ -2770,5 +2831,38 @@ mod tests {
         s.modify_ack_deadline(&first.received[0].ack_id, 0, now);
 
         assert_eq!(s.pull(1, now, &mut ids).received.len(), 0);
+    }
+
+    #[test]
+    fn explicit_retention_expires_unacked_messages_on_unordered_pull_while_preserving_active_leases()
+    {
+        let mut config = cfg();
+        config.message_retention_duration = Some(LogicalDuration::from_seconds(600));
+        let mut s = SubscriptionState::new(config);
+        let mut ids = counter();
+
+        let t0 = LogicalInstant::from_unix_seconds(1_000);
+        s.enqueue(stored("old", b"old", 1_000), t0).unwrap();
+
+        // Advance two retention windows (1200s) and publish a fresh message.
+        let t1 = LogicalInstant::from_unix_seconds(2_200);
+        s.enqueue(stored("fresh", b"fresh", 2_200), t1).unwrap();
+
+        // Pull half a retention window later (300s): only the fresh message is eligible.
+        let t2 = LogicalInstant::from_unix_seconds(2_500);
+        let pulled = s.pull(10, t2, &mut ids);
+        assert_eq!(pulled.received.len(), 1);
+        assert_eq!(pulled.received[0].message.message_id, "fresh");
+        let fresh_ack = pulled.received[0].ack_id.clone();
+
+        // Extend lease past retention window: in-flight lease stays ackable until lease expiry.
+        s.modify_ack_deadline(&fresh_ack, 600, t2);
+        let t3 = LogicalInstant::from_unix_seconds(2_900); // publish_time + 700s > 600s, lease ends at 3100s
+        s.expire_deadlines(t3);
+        assert_eq!(s.outstanding_count(), 1);
+        // Nacking past retention expires the message instead of requeueing it.
+        s.modify_ack_deadline(&fresh_ack, 0, t3);
+        assert_eq!(s.outstanding_count(), 0);
+        assert!(s.pull(10, t3, &mut ids).received.is_empty());
     }
 }

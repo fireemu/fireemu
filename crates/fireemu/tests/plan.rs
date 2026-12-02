@@ -1805,8 +1805,8 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
     assert!(text.contains("does-not-exist.rules"), "{text}");
     assert!(text.contains("error: rules source"), "{text}");
 
-    // Because daemon startup loads configured Firestore rules unconditionally, --only storage
-    // with a missing Firestore rules file must fail --plan just like startup does.
+    // Focused CI shards that exclude Firestore (--only storage, --only auth) skip loading
+    // unrelated Firestore rules and index files, while explicit Firestore runs still fail.
     let missing_rules_with_storage = run(
         &dir,
         &[
@@ -1820,11 +1820,29 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
         &[],
     );
     assert!(
-        !missing_rules_with_storage.status.success(),
-        "missing firestore rules fails startup even with --only storage, so --plan must fail too"
+        missing_rules_with_storage.status.success(),
+        "--only storage should not require Firestore rules: {}",
+        stderr(&missing_rules_with_storage)
     );
 
-    // Startup also reads configured Firestore indexes regardless of --only, so --plan fails too.
+    let missing_rules_with_auth = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--firebase-json",
+            "missing-firestore.firebase.json",
+            "--only",
+            "auth",
+        ],
+        &[],
+    );
+    assert!(
+        missing_rules_with_auth.status.success(),
+        "--only auth should not require Firestore rules: {}",
+        stderr(&missing_rules_with_auth)
+    );
+
     write(
         &dir,
         "missing-index.firebase.json",
@@ -1843,8 +1861,25 @@ fn plan_validates_selected_service_inputs_and_import_directory_metadata() {
         &[],
     );
     assert!(
-        !missing_index_with_storage.status.success(),
-        "missing firestore indexes fails startup even with --only storage, so --plan must fail too"
+        missing_index_with_storage.status.success(),
+        "--only storage should not require Firestore indexes: {}",
+        stderr(&missing_index_with_storage)
+    );
+    let missing_index_with_firestore = run(
+        &dir,
+        &[
+            "up",
+            "--plan",
+            "--firebase-json",
+            "missing-index.firebase.json",
+            "--only",
+            "firestore",
+        ],
+        &[],
+    );
+    assert!(
+        !missing_index_with_firestore.status.success(),
+        "--only firestore must still fail when Firestore indexes are missing"
     );
 
     // Unselected Realtime Database rules are only loaded when database starts, so --only storage passes.

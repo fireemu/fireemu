@@ -15,6 +15,18 @@ import { advanceBody, toBody } from './testing-clock.mjs';
 const endpointVariables = {firestore:'FIRESTORE_EMULATOR_HOST',auth:'FIREBASE_AUTH_EMULATOR_HOST',storage:'FIREBASE_STORAGE_EMULATOR_HOST',functions:'FIREEMU_FUNCTIONS_HOST',hosting:'FIREEMU_HOSTING_HOST',eventarc:'CLOUD_EVENTARC_EMULATOR_HOST',tasks:'CLOUD_TASKS_EMULATOR_HOST',pubsub:'PUBSUB_EMULATOR_HOST',database:'FIREBASE_DATABASE_EMULATOR_HOST',appcheck:'FIREEMU_APP_CHECK_EMULATOR_HOST',hub:'FIREBASE_EMULATOR_HUB',logging:'FIREBASE_LOGGING_EMULATOR_HOST'};
 const emulatorVariables = new Set([...Object.values(endpointVariables),'FIREBASE_CONFIG','NODE_PATH','FIREBASE_FIRESTORE_EMULATOR_ADDRESS','STORAGE_EMULATOR_HOST','FIREEMU_CONTROL_TOKEN','FIREEMU_CONTROL_URL','FIREEMU_APP_CHECK_EMULATOR_HOST','FIREEMU_APP_CHECK_JWKS_URL','FIREEMU_APP_CHECK_DEBUG_TOKEN_URL','FIREBASE_DATABASE_EMULATOR_HOST']);
 const emptyEnvironment=base=>Object.fromEntries(Object.entries(base).filter(([name])=>!emulatorVariables.has(name)));
+const nonInjectableEnv=new Set(['TMPDIR','TEMP','TMP']);
+const globalEnvInjectionStacks=new WeakMap();
+const applyEnvInjection=(target,env)=>{
+  for(const key of emulatorVariables){
+    if(!nonInjectableEnv.has(key)&&!Object.prototype.hasOwnProperty.call(env,key))delete target[key];
+  }
+  for(const [key,value] of Object.entries(env)){
+    if(nonInjectableEnv.has(key))continue;
+    if(value===undefined)delete target[key];
+    else target[key]=value;
+  }
+};
 
 function supervise(command,args,options){
   const child=spawn(command,args,{...options,stdio:options.stdio??['ignore','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32'});
@@ -305,47 +317,45 @@ export async function createTestWorld(options={}){
     const resolved=assertUserSnapshotName(name);
     await control('DELETE',`/v1/sessions/default/snapshots/${encodeURIComponent(resolved)}`);
   };
-  const nonInjectableEnv=new Set(['TMPDIR','TEMP','TMP']);
-  const activeEnvInjections=new Map();
-  const applyEnvInjection=(target,env)=>{
-    for(const key of emulatorVariables){
-      if(!nonInjectableEnv.has(key)&&!Object.prototype.hasOwnProperty.call(env,key))delete target[key];
-    }
-    for(const [key,value] of Object.entries(env)){
-      if(nonInjectableEnv.has(key))continue;
-      if(value===undefined)delete target[key];
-      else target[key]=value;
-    }
-  };
+  const ownedEnvTargets=new Set();
   const injectEnv=(target=process.env)=>{
     check();
     const env=current.environment;
     const keys=new Set([...emulatorVariables,...Object.keys(env)]);
     for(const skip of nonInjectableEnv)keys.delete(skip);
-    let stack=activeEnvInjections.get(target);
-    const previous=new Map();
+    let stack=globalEnvInjectionStacks.get(target);
     if(!stack){
+      const previous=new Map();
       for(const key of keys){
         previous.set(key,Object.prototype.hasOwnProperty.call(target,key)?target[key]:undefined);
       }
       stack={previous,entries:[]};
-      activeEnvInjections.set(target,stack);
+      globalEnvInjectionStacks.set(target,stack);
+    }else{
+      for(const key of keys){
+        if(!stack.previous.has(key)){
+          stack.previous.set(key,Object.prototype.hasOwnProperty.call(target,key)?target[key]:undefined);
+        }
+      }
     }
-    const entry={world};
+    const entry={world,getEnv:()=>current.environment};
     stack.entries.push(entry);
+    ownedEnvTargets.add(target);
     applyEnvInjection(target,env);
     let restored=false;
     const restoreEnv=()=>{
       if(restored)return;
       restored=true;
-      const currentStack=activeEnvInjections.get(target);
+      const currentStack=globalEnvInjectionStacks.get(target);
       if(!currentStack)return;
       const idx=currentStack.entries.indexOf(entry);
       if(idx!==-1)currentStack.entries.splice(idx,1);
+      if(!currentStack.entries.some(e=>e.world===world))ownedEnvTargets.delete(target);
       if(currentStack.entries.length>0){
-        applyEnvInjection(target,current.environment);
+        const top=currentStack.entries[currentStack.entries.length-1];
+        applyEnvInjection(target,top.getEnv());
       }else{
-        activeEnvInjections.delete(target);
+        globalEnvInjectionStacks.delete(target);
         for(const [key,prev] of currentStack.previous){
           if(prev===undefined)delete target[key];
           else target[key]=prev;
@@ -536,7 +546,12 @@ export async function createTestWorld(options={}){
         catch(error){const failure=snapshotFailure(error,budget.signal);if(prepared)try{await removeSnapshotTree(generationDirectory);}catch(cleanupError){retainCleanupError(failure,cleanupError);}throw failure;}
         finally{budget.close();}
         await start(prepared,generationDirectory);
-        for(const target of activeEnvInjections.keys())applyEnvInjection(target,current.environment);
+        for(const target of ownedEnvTargets){
+          const stack=globalEnvInjectionStacks.get(target);
+          if(stack&&stack.entries.length>0&&stack.entries[stack.entries.length-1].world===world){
+            applyEnvInjection(target,current.environment);
+          }
+        }
         return world;
       },Error('test world call cancelled: the world was reset'));
     },

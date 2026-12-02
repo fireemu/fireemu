@@ -673,32 +673,32 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
             rows.push(row);
         }
     };
-    // `prepare_auth_rules` and startup index loading read configured Firestore rules/indexes and
-    // Storage rules unconditionally at startup, regardless of `--only`, so `--plan` validates
-    // them under the exact same condition.
+    // Validate each service's configuration files only when that service actually starts,
+    // matching `daemon::run` and `prepare_auth_rules` so focused CI shards (e.g. --only auth
+    // or --only storage) do not require unrelated Firestore files.
     single(
         "rules.source",
         &cfg.rules_file,
         "/rules/source",
-        Some("rules source"),
+        starts.firestore.then_some("rules source"),
     );
     single(
         "firestore.indexFile",
         &cfg.index_file,
         "/firestore/indexFile",
-        Some("index file"),
+        starts.firestore.then_some("index file"),
     );
     single(
         "firestore.textIndexDefinitionFile",
         &cfg.text_index_file,
         "/firestore/textIndexDefinitionFile",
-        Some("text index file"),
+        starts.firestore.then_some("text index file"),
     );
     single(
         "storage.rules",
         &cfg.storage_rules_file,
         "/storage/rules",
-        Some("storage rules source"),
+        starts.storage.then_some("storage rules source"),
     );
     if cfg.functions_loaded.is_empty() {
         single(
@@ -719,7 +719,9 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
             }
             if let Some(file) = file {
                 let mut row = path_row(&format!("firestore[{database}].{kind}"), file, None, facts);
-                row.error = validate_readable_file(label, file);
+                if starts.firestore {
+                    row.error = validate_readable_file(label, file);
+                }
                 rows.push(row);
             }
         }
@@ -727,7 +729,9 @@ fn path_rows(options: &Options, facts: &Facts, starts: &ServiceStarts) -> Vec<Pa
     for (target, file) in &cfg.storage_rules_by_target {
         let setting = format!("storage[{target}].rules");
         let mut row = path_row(&setting, file, None, facts);
-        row.error = validate_readable_file("storage rules source", file);
+        if starts.storage {
+            row.error = validate_readable_file("storage rules source", file);
+        }
         rows.push(row);
     }
     for entry in &cfg.database_rules {

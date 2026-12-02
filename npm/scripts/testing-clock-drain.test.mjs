@@ -74,7 +74,7 @@ async function startMockClockWorld(t, initialTasksMs) {
 
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
-  t.after(() => server.close());
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
 
   const dir = await mkdtemp(join(tmpdir(), 'fireemu-drain-mock-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -131,4 +131,80 @@ test('clock.drain uses nextEligibleMillis even when earliest task is beyond 32-r
   const res = await world.clock.drain({ max: 'PT1H' });
   assert.ok(tasks.every(tk => tk.fired));
   assert.equal(res.advancedMs, 45 * 60_000);
+});
+
+async function startMockEnvWorld(t, basePort) {
+  const server = http.createServer((req, res) => {
+    const buf = Buffer.from(JSON.stringify({ ok: true, ready: true }));
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': buf.length });
+    res.end(buf);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+
+  const dir = await mkdtemp(join(tmpdir(), 'fireemu-env-stack-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'mock-fireemu');
+  const countFile = join(dir, 'count');
+  const script = `#!/bin/sh
+ready=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--ready-file" ]; then ready="$2"; shift 2; continue; fi
+  shift
+done
+c=0
+if [ -f "${countFile}" ]; then c=$(cat "${countFile}"); fi
+c=$((c + 1))
+echo "$c" > "${countFile}"
+p=$((${basePort} + c))
+printf '{"schemaVersion":1,"pid":%s,"projectId":"demo-env","controlUrl":"http://127.0.0.1:%s","controlToken":"tok","environment":{"FIRESTORE_EMULATOR_HOST":"127.0.0.1:%s"}}' "$$" "${port}" "$p" > "$ready"
+cat >/dev/null
+`;
+  await writeFile(bin, script, 'utf8');
+  await chmod(bin, 0o755);
+
+  const world = await createTestWorld({
+    binaryPath: bin,
+    projectId: 'demo-env',
+    services: ['firestore'],
+    clockStart: '2026-01-01T00:00:00Z',
+    noConfigDiscovery: true,
+  });
+  t.after(() => world.dispose());
+  return world;
+}
+
+test('overlapping injectEnv across two worlds restores cleanly in either release order and protects top world on lower restart', async t => {
+  const worldA = await startMockEnvWorld(t, 18100);
+  const worldB = await startMockEnvWorld(t, 18200);
+  const target = { FIRESTORE_EMULATOR_HOST: 'sentinel-original', UNRELATED: 'keep' };
+
+  const restoreA = worldA.injectEnv(target);
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18101');
+  const restoreB = worldB.injectEnv(target);
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18201');
+
+  // Restarting lower world A while B is on top must NOT overwrite B's endpoints
+  await worldA.reset({ mode: 'restart' });
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18201');
+
+  // Out-of-order release: releasing A first keeps B active
+  restoreA();
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18201');
+
+  // Releasing B restores the original sentinel, NOT retired A
+  restoreB();
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, 'sentinel-original');
+  assert.equal(target.UNRELATED, 'keep');
+
+  // LIFO release order also restores A's restarted endpoint, then original
+  const restoreA2 = worldA.injectEnv(target);
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18102');
+  const restoreB2 = worldB.injectEnv(target);
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18201');
+  restoreB2();
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18102');
+  restoreA2();
+  assert.equal(target.FIRESTORE_EMULATOR_HOST, 'sentinel-original');
 });

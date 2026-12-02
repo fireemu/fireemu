@@ -254,26 +254,28 @@ fn may_consume_app_check(runtime: &FunctionsRuntime, function: &str) -> bool {
     }
 }
 
-fn http_trigger_kinds(runtime: &FunctionsRuntime, function: &str) -> (bool, bool, bool) {
+fn http_trigger_kinds(runtime: &FunctionsRuntime, function: &str) -> (bool, bool, bool, bool) {
     let entry = runtime.manifest().get(function);
     let trigger = entry.map(|entry| &entry.trigger);
     let callable = matches!(
         trigger,
         Some(fireemu_core_functions::manifest::Trigger::Http { callable: true, .. })
     );
+    let plain_http = matches!(
+        trigger,
+        Some(fireemu_core_functions::manifest::Trigger::Http {
+            callable: false,
+            ..
+        })
+    );
+    let second_gen = entry.is_some_and(|entry| {
+        entry.generation == fireemu_core_functions::manifest::FunctionGeneration::Second
+    });
     (
         callable,
-        matches!(
-            trigger,
-            Some(fireemu_core_functions::manifest::Trigger::Http {
-                callable: false,
-                ..
-            })
-        ),
-        callable
-            && entry.is_some_and(|entry| {
-                entry.generation == fireemu_core_functions::manifest::FunctionGeneration::Second
-            }),
+        plain_http,
+        callable && second_gen,
+        plain_http && second_gen,
     )
 }
 
@@ -282,6 +284,18 @@ fn accepts_callable_stream(headers: &hyper::HeaderMap) -> bool {
         .get(hyper::header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         == Some("text/event-stream")
+}
+
+fn accepts_event_stream(headers: &hyper::HeaderMap) -> bool {
+    headers.get_all(hyper::header::ACCEPT).iter().any(|value| {
+        value.to_str().is_ok_and(|raw| {
+            raw.split(',').any(|part| {
+                part.split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+            })
+        })
+    })
 }
 
 /// The `Origin` of a request to a support listener (Eventarc, Cloud Tasks), which only a
@@ -2000,14 +2014,17 @@ async fn respond(
         return Ok(refusal);
     }
     let method = req.method().as_str().to_owned();
-    let (callable, plain_http, streaming_callable) = http_trigger_kinds(&runtime, function);
+    let (callable, plain_http, streaming_callable, second_gen_plain_http) =
+        http_trigger_kinds(&runtime, function);
     let callable_preflight = callable && method == "OPTIONS";
     // The SDK's CORS middleware owns every callable OPTIONS response, including
     // explicit cors:false and origin lists. Preflights do not authenticate or invoke
     // the callable handler, so strip credentials without admitting them.
     let origin = function_origin(req.headers(), callable_preflight);
-    let streaming =
+    let callable_streaming =
         !callable_preflight && streaming_callable && accepts_callable_stream(req.headers());
+    let streaming =
+        callable_streaming || (second_gen_plain_http && accepts_event_stream(req.headers()));
     // An entry the daemon marked (a code-level callable that a configured manifest serves as an
     // `onRequest` function, strict profile, no App Check) runs the callable's wrapper too, so
     // its requests pass the same Bearer check. A preflight is the SDK's CORS handling and
@@ -2019,7 +2036,7 @@ async fn respond(
         if let Some(denial) = strict_callable_credential_refusal(
             &runtime,
             req.headers(),
-            streaming,
+            callable_streaming,
             origin.as_deref(),
         ) {
             drain_refused_body(req.into_body()).await;
@@ -2053,7 +2070,7 @@ async fn respond(
                 drain_refused_body(req.into_body()).await;
                 return Ok(callable_credential_refusal(
                     &denial,
-                    streaming,
+                    callable_streaming,
                     origin.as_deref(),
                 ));
             }
@@ -3024,5 +3041,92 @@ mod credential_values_tests {
             "every instance counts"
         );
         assert!(credential_values(&HeaderMap::new(), "authorization").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod progressive_sse_tests {
+    use super::{accepts_event_stream, forward_stream};
+    use hyper::header::{HeaderMap, HeaderValue, ACCEPT};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn accepts_event_stream_matches_exact_and_multi_media_headers() {
+        let mut h = HeaderMap::new();
+        assert!(!accepts_event_stream(&h));
+        h.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        assert!(!accepts_event_stream(&h));
+        h.insert(
+            ACCEPT,
+            HeaderValue::from_static("text/event-stream; charset=utf-8, */*;q=0.1"),
+        );
+        assert!(accepts_event_stream(&h));
+    }
+
+    #[tokio::test]
+    async fn progressive_sse_delivers_first_event_before_handler_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let chunk1 = b"data: first\n\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(format!("{:x}\r\n", chunk1.len()).as_bytes())
+                .await
+                .unwrap();
+            sock.write_all(chunk1).await.unwrap();
+            sock.write_all(b"\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Block until the client confirms it already received the first event.
+            let _ = release_rx.await;
+
+            let chunk2 = b"data: second\n\n";
+            sock.write_all(format!("{:x}\r\n", chunk2.len()).as_bytes())
+                .await
+                .unwrap();
+            sock.write_all(chunk2).await.unwrap();
+            sock.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let mut started = forward_stream(
+            &addr,
+            "GET",
+            "/demo/us-central1/events",
+            &[("accept".to_owned(), "text/event-stream".to_owned())],
+            b"",
+            None,
+        )
+        .await
+        .expect("stream starts as soon as headers arrive");
+        assert_eq!(started.response.status, 200);
+
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            started.response.body.recv(),
+        )
+        .await
+        .expect("first SSE event must arrive before handler finishes")
+        .expect("first chunk present");
+        assert_eq!(first.as_ref(), b"data: first\n\n");
+
+        // Now let the handler emit the second event and close.
+        let _ = release_tx.send(());
+        let second = started
+            .response
+            .body
+            .recv()
+            .await
+            .expect("second chunk present");
+        assert_eq!(second.as_ref(), b"data: second\n\n");
+        assert!(started.response.body.recv().await.is_none());
+        server.await.unwrap();
     }
 }

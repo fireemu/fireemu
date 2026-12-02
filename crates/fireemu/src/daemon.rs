@@ -2345,6 +2345,7 @@ async fn prepare_auth_rules_while_app_check_key_generates<K: Send + 'static, P>(
 
 fn prepare_auth_rules(
     cfg: &RuntimeConfig,
+    starts: &crate::plan::ServiceStarts,
     backend: &Arc<LocalBackend>,
     auth_store: &Arc<Mutex<AuthStore>>,
 ) -> Result<PreparedAuthRules, String> {
@@ -2362,29 +2363,43 @@ fn prepare_auth_rules(
     let mut compilations = RulesCompilationCache::default();
     let rules_literals = cfg.profile.lone_surrogates();
     let rules = Arc::new(
-        RulesetSlot::new(load_rules(cfg, &mut compilations)?).with_lone_surrogates(rules_literals),
+        RulesetSlot::new(if starts.firestore {
+            load_rules(cfg, &mut compilations)?
+        } else {
+            LoadedRules::default()
+        })
+        .with_lone_surrogates(rules_literals),
     );
     let mut database_rules = std::collections::BTreeMap::new();
-    for (database, files) in &cfg.firestore_databases {
-        if database == fireemu_core_types::ids::DatabaseId::DEFAULT {
-            continue;
-        }
-        let loaded = match &files.rules {
-            Some(path) => {
-                let source = std::fs::read_to_string(path)
-                    .map_err(|error| format!("rules source {path}: {error}"))?;
-                compilations
-                    .load(&source)
-                    .map_err(|error| format!("rules source {path} does not parse: {error}"))?
+    if starts.firestore {
+        for (database, files) in &cfg.firestore_databases {
+            if database == fireemu_core_types::ids::DatabaseId::DEFAULT {
+                continue;
             }
-            None => LoadedRules::default(),
-        };
-        database_rules.insert(
-            database.clone(),
-            Arc::new(RulesetSlot::new(loaded).with_lone_surrogates(rules_literals)),
-        );
+            let loaded = match &files.rules {
+                Some(path) => {
+                    let source = std::fs::read_to_string(path)
+                        .map_err(|error| format!("rules source {path}: {error}"))?;
+                    compilations
+                        .load(&source)
+                        .map_err(|error| format!("rules source {path} does not parse: {error}"))?
+                }
+                None => LoadedRules::default(),
+            };
+            database_rules.insert(
+                database.clone(),
+                Arc::new(RulesetSlot::new(loaded).with_lone_surrogates(rules_literals)),
+            );
+        }
     }
-    let storage_rules = load_storage_rules(cfg, &mut compilations)?;
+    let storage_rules = if starts.storage {
+        load_storage_rules(cfg, &mut compilations)?
+    } else {
+        crate::LoadedStorageRules {
+            registry: Arc::new(fireemu_adapter_http::storage::StorageRulesRegistry::default()),
+            watched: Vec::new(),
+        }
+    };
     drop(compilations);
     Ok(PreparedAuthRules {
         barrier,
@@ -2460,10 +2475,17 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
                 }
             }
         }
+        let starts = crate::plan::ServiceStarts::resolve(&cfg, &only)?;
         // The index file declares the query-planning indexes and the TTL policies together.
-        let (default_indexes, default_ttl_policies) = match &cfg.index_file {
-            Some(path) => control::load_index_file(path, cfg.index_file_checks())?,
-            None => Default::default(),
+        // Focused CI shards that exclude Firestore (e.g. --only auth or --only storage) skip
+        // loading Firestore indexes and text index definitions.
+        let (default_indexes, default_ttl_policies) = if starts.firestore {
+            match &cfg.index_file {
+                Some(path) => control::load_index_file(path, cfg.index_file_checks())?,
+                None => Default::default(),
+            }
+        } else {
+            Default::default()
         };
         let gateway = Gateway {
             enforce_limits: cfg.enforce_limits,
@@ -2528,18 +2550,24 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
             fireemu_core_types::ids::DatabaseId::DEFAULT,
             default_ttl_policies,
         );
-        for (database, files) in &cfg.firestore_databases {
-            if database != fireemu_core_types::ids::DatabaseId::DEFAULT {
-                if let Some(path) = &files.indexes {
-                    let (indexes, ttl_policies) =
-                        control::load_index_file(path, cfg.index_file_checks())?;
-                    backend.replace_database_indexes(database, indexes);
-                    backend.replace_shared_ttl_catalog(database, ttl_policies);
+        if starts.firestore {
+            for (database, files) in &cfg.firestore_databases {
+                if database != fireemu_core_types::ids::DatabaseId::DEFAULT {
+                    if let Some(path) = &files.indexes {
+                        let (indexes, ttl_policies) =
+                            control::load_index_file(path, cfg.index_file_checks())?;
+                        backend.replace_database_indexes(database, indexes);
+                        backend.replace_shared_ttl_catalog(database, ttl_policies);
+                    }
                 }
             }
         }
-        // Text Index definitions (FS-TEXT-VAL-1): validated at start, never executed.
-        let text_indexes = Arc::new(Mutex::new(control::load_text_indexes(&cfg)?));
+        // Text Index definitions (FS-TEXT-VAL-1): validated at start when Firestore is enabled.
+        let text_indexes = Arc::new(Mutex::new(if starts.firestore {
+            control::load_text_indexes(&cfg)?
+        } else {
+            Default::default()
+        }));
         backend.set_text_indexes(text_indexes.clone(), cfg.production_exact).map_err(|error| error.to_string())?;
         // The sessions' fault plans (spec 18), shared by every adapter; empty until PUT.
         let faults: fireemu_core_session::fault::SharedFaultRegistry =
@@ -2623,7 +2651,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         };
         let (prepared, explicit_app_check_signer) =
             prepare_auth_rules_while_app_check_key_generates(app_check_key, || {
-                prepare_auth_rules(&cfg, &backend, &auth_store)
+                prepare_auth_rules(&cfg, &starts, &backend, &auth_store)
             })
             .await?;
         let app_check_signer = explicit_app_check_signer.or(app_check_signer);
