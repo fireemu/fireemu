@@ -4280,11 +4280,10 @@ fn capture_storage(
     ),
     ArtifactError,
 > {
-    let guard = endpoints
-        .storage
-        .store
-        .lock()
-        .map_err(|_| ArtifactError::new("storage", section_dir, "the object store is poisoned"))?;
+    let guard =
+        endpoints.storage.store.lock().map_err(|_| {
+            ArtifactError::new("storage", section_dir, "the object store is poisoned")
+        })?;
     let omissions = guard.export_omissions();
     let captured = guard.capture_live_bucket_objects(|_| true);
     Ok((captured, omissions))

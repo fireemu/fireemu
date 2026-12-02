@@ -125,8 +125,9 @@ npm run smoke        # firebase-admin
 npm run smoke:client # firebase client SDK + rules
 npm run smoke:lite   # Firestore Lite (REST) + rules
 
-# App Check (needs the appCheck config and the functions codebase):
+# App Check (needs the appCheck config, narrow rules, and the functions codebase):
 fireemu exec --config tools/sdk-smoke/fireemu.appcheck.json \
+  --firebase-json tools/sdk-smoke/appcheck.firebase.json \
   --firestore-port 8080 --http-port 9099 --storage-port 9199 \
   --functions tools/sdk-smoke/functions-project --functions-port 5001 \
   -- sh -c 'cd tools/sdk-smoke && npm run smoke:appcheck'

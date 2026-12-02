@@ -2044,7 +2044,7 @@ impl FirestoreState {
     }
 
     /// The last commit version that modified a document directly under `(parent, collection)`,
-    /// or [`CommitVersion::ZERO`] if that collection has never been written in this database.
+    /// or `CommitVersion(0)` if that collection currently has no live documents.
     #[must_use]
     pub fn collection_version(
         &self,
@@ -2058,10 +2058,16 @@ impl FirestoreState {
     }
 
     fn record_collection_version(&mut self, path: &DocumentPath, version: CommitVersion) {
-        self.collection_versions.insert(
-            (path.parent_document(), path.collection_id().clone()),
-            version,
-        );
+        let key = (path.parent_document(), path.collection_id().clone());
+        if self
+            .path_indexes
+            .live_direct_collection_paths()
+            .contains_key(&key)
+        {
+            self.collection_versions.insert(key, version);
+        } else {
+            self.collection_versions.remove(&key);
+        }
     }
 
     /// Latest commit version.

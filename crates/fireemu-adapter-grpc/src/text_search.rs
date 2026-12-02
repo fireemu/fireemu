@@ -410,7 +410,9 @@ fn execute_at_snapshot(
             crate::decode::parse_parent(&compiled.input.parent)
                 .ok()
                 .zip(fireemu_core_types::ids::CollectionId::try_new(collection.clone()).ok())
-                .map(|(input_parent, id)| db.collection_version(input_parent.document.as_ref(), &id))
+                .map(|(input_parent, id)| {
+                    db.collection_version(input_parent.document.as_ref(), &id)
+                })
         } else {
             None
         };
@@ -1268,7 +1270,10 @@ mod snapshot_tests {
         // Editing a document in the target collection must refresh results immediately.
         seed_named(&local, "d01", "before updated", "body");
         assert_eq!(search_term("before")[0].results.len(), 2);
-        assert!(cached().is_none(), "first search after target edit only records new key");
+        assert!(
+            cached().is_none(),
+            "first search after target edit only records new key"
+        );
         assert_eq!(search_term("before")[0].results.len(), 2);
         let after_edit = cached().expect("second search after edit retains refreshed index");
         assert!(!Arc::ptr_eq(&warm, &after_edit));

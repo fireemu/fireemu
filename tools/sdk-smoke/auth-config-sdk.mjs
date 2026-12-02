@@ -6,7 +6,11 @@ import { initializeApp as initializeAdminApp } from "firebase-admin/app";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 
 const project = process.env.GOOGLE_CLOUD_PROJECT ?? "demo-app";
-const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST ?? "127.0.0.1:9099";
+const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+assert.ok(
+  authHost && authHost.trim().length > 0,
+  "FIREBASE_AUTH_EMULATOR_HOST must be set to a local emulator host before running this smoke",
+);
 const authUrl = new URL(`http://${authHost}`);
 assert.ok(
   ["127.0.0.1", "localhost", "[::1]"].includes(authUrl.hostname),

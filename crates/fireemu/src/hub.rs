@@ -136,6 +136,36 @@ pub struct ExportReport {
     pub storage_omitted: Option<StorageExportOmissionsReport>,
 }
 
+impl ExportReport {
+    fn to_response_json(&self) -> Value {
+        if self.warnings.is_empty()
+            && self.omitted_services.is_empty()
+            && self.storage_omitted.is_none()
+        {
+            return json!({"message": "OK"});
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("message".to_owned(), json!("OK"));
+        body.insert("exportedServices".to_owned(), json!(self.exported_services));
+        body.insert(
+            "omittedServices".to_owned(),
+            Value::Array(
+                self.omitted_services
+                    .iter()
+                    .map(OmittedExportService::to_json)
+                    .collect(),
+            ),
+        );
+        if let Some(storage_omitted) = self.storage_omitted {
+            body.insert("storageOmitted".to_owned(), storage_omitted.to_json());
+        }
+        if !self.warnings.is_empty() {
+            body.insert("warnings".to_owned(), json!(self.warnings));
+        }
+        Value::Object(body)
+    }
+}
+
 /// Writes an export directory from the live state. `main` implements it; the Hub only knows
 /// that `POST /_admin/export` calls it.
 pub trait ExportRunner: Send + Sync {
@@ -853,38 +883,7 @@ async fn run_export(
         // The official body is `{"message": "OK"}`; when the portable export omits running
         // services or non-portable Storage state, fireemu adds `warnings` and structured
         // coverage fields (`exportedServices`, `omittedServices`, `storageOmitted`).
-        Ok(Ok(report))
-            if report.warnings.is_empty()
-                && report.omitted_services.is_empty()
-                && report.storage_omitted.is_none() =>
-        {
-            json_response(StatusCode::OK, &json!({"message": "OK"}), origin)
-        }
-        Ok(Ok(report)) => {
-            let mut body = serde_json::Map::new();
-            body.insert("message".to_owned(), json!("OK"));
-            body.insert(
-                "exportedServices".to_owned(),
-                json!(report.exported_services),
-            );
-            body.insert(
-                "omittedServices".to_owned(),
-                Value::Array(
-                    report
-                        .omitted_services
-                        .iter()
-                        .map(OmittedExportService::to_json)
-                        .collect(),
-                ),
-            );
-            if let Some(storage_omitted) = report.storage_omitted {
-                body.insert("storageOmitted".to_owned(), storage_omitted.to_json());
-            }
-            if !report.warnings.is_empty() {
-                body.insert("warnings".to_owned(), json!(report.warnings));
-            }
-            json_response(StatusCode::OK, &Value::Object(body), origin)
-        }
+        Ok(Ok(report)) => json_response(StatusCode::OK, &report.to_response_json(), origin),
         Ok(Err(message)) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({ "message": message }),

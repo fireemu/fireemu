@@ -4475,7 +4475,12 @@ mod strict_push_deadline_and_status_tests {
         policy: PagingPolicy,
         endpoint: String,
         ack_deadline_seconds: u32,
-    ) -> (PubSubHandle, Arc<Mutex<VirtualClock>>, TopicName, SubscriptionName) {
+    ) -> (
+        PubSubHandle,
+        Arc<Mutex<VirtualClock>>,
+        TopicName,
+        SubscriptionName,
+    ) {
         let topic = TopicName::new("demo-project", "orders").unwrap();
         let subscription = SubscriptionName::new("demo-project", "fulfilment").unwrap();
         let clock = Arc::new(Mutex::new(VirtualClock::new(
@@ -4566,13 +4571,7 @@ mod strict_push_deadline_and_status_tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(handle.push_backoff_resume_at(&subscription).is_none());
-        assert_eq!(
-            handle
-                .pull(&subscription, 10)
-                .unwrap()
-                .len(),
-            0
-        );
+        assert_eq!(handle.pull(&subscription, 10).unwrap().len(), 0);
         handle.shutdown_push_dispatcher().await;
     }
 
@@ -4586,19 +4585,24 @@ mod strict_push_deadline_and_status_tests {
         let first_notify = first_attempt_started.clone();
 
         let server = tokio::spawn(async move {
-            // Attempt 1: hold past the 10s subscription ack deadline so the push times out.
+            // Attempt 1: hold past the 10s subscription ack deadline without closing so the
+            // client's 10s deadline expires (not a peer disconnect). Keep holding in a detached
+            // task so attempt 2 can be accepted as soon as backoff elapses.
             let (mut first_stream, _) = listener.accept().await.unwrap();
             attempts_server.fetch_add(1, Ordering::SeqCst);
             let _ = read_http_request(&mut first_stream).await;
             first_notify.notify_one();
-            tokio::time::sleep(Duration::from_secs(11)).await;
-            drop(first_stream);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                drop(first_stream);
+            });
 
-            // Attempt 2: after the deadline is raised to 20s, a 6.1s response succeeds once.
+            // Attempt 2: after the deadline is raised to 20s, an 11s response (strictly > 10s
+            // old deadline and < 20s new deadline) succeeds once.
             let (mut second_stream, _) = listener.accept().await.unwrap();
             attempts_server.fetch_add(1, Ordering::SeqCst);
             let _ = read_http_request(&mut second_stream).await;
-            tokio::time::sleep(Duration::from_millis(6_100)).await;
+            tokio::time::sleep(Duration::from_secs(11)).await;
             let _ = second_stream
                 .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 .await;
@@ -4621,7 +4625,9 @@ mod strict_push_deadline_and_status_tests {
             )
             .unwrap();
 
-        first_attempt_started.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), first_attempt_started.notified())
+            .await
+            .expect("first push attempt must start promptly");
         let mut backoff = None;
         for _ in 0..40 {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -4672,7 +4678,10 @@ mod strict_push_deadline_and_status_tests {
     async fn strict_push_nacks_207_and_acks_204_with_identical_payload_and_pinned_time() {
         for (status_line, expect_ack) in [
             ("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", true),
-            ("HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\n\r\n", false),
+            (
+                "HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\n\r\n",
+                false,
+            ),
             ("HTTP/1.1 102 Processing\r\n\r\n", true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4688,11 +4697,8 @@ mod strict_push_deadline_and_status_tests {
                 let _ = stream.shutdown().await;
             });
 
-            let (handle, _clock, topic, subscription) = make_handle(
-                PagingPolicy::Strict,
-                format!("http://{address}/status"),
-                20,
-            );
+            let (handle, _clock, topic, subscription) =
+                make_handle(PagingPolicy::Strict, format!("http://{address}/status"), 20);
             handle.start_push_dispatcher();
             handle
                 .publish(
@@ -4762,11 +4768,8 @@ mod strict_push_deadline_and_status_tests {
             tokio::time::sleep(Duration::from_secs(600)).await;
         });
 
-        let (handle, _clock, topic, _subscription) = make_handle(
-            PagingPolicy::Strict,
-            format!("http://{address}/hang"),
-            60,
-        );
+        let (handle, _clock, topic, _subscription) =
+            make_handle(PagingPolicy::Strict, format!("http://{address}/hang"), 60);
         handle.start_push_dispatcher();
         handle
             .publish(

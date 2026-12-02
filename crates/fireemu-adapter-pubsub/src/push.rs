@@ -207,6 +207,7 @@ fn parse_status_line(line: &[u8]) -> Result<u16, String> {
         .map_err(|_| "push endpoint returned an invalid status".to_owned())
 }
 
+#[cfg(test)]
 fn parse_response_status(response: &[u8]) -> Result<u16, String> {
     let mut remaining = response;
     for _ in 0..=MAX_INFORMATIONAL_RESPONSES {
@@ -233,6 +234,207 @@ fn parse_response_status(response: &[u8]) -> Result<u16, String> {
     Err("push endpoint sent too many informational responses".to_owned())
 }
 
+fn parse_content_length_and_chunked(headers: &[u8]) -> Result<(Option<usize>, bool), String> {
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let text = std::str::from_utf8(headers)
+        .map_err(|_| "push endpoint returned non-UTF-8 headers".to_owned())?;
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err("push endpoint returned a malformed HTTP header".to_owned());
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| "push endpoint returned an invalid Content-Length".to_owned())?;
+            if let Some(existing) = content_length {
+                if existing != parsed {
+                    return Err(
+                        "push endpoint returned conflicting Content-Length headers".to_owned()
+                    );
+                }
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
+        }
+    }
+    Ok((content_length, chunked))
+}
+
+async fn read_more(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+    total_read: &mut usize,
+) -> Result<usize, PushDeliveryError> {
+    let mut chunk = [0_u8; 4096];
+    let n = stream.read(&mut chunk).await.map_err(|error| {
+        PushDeliveryError::Transport(format!("push endpoint read failed: {error}"))
+    })?;
+    if n == 0 {
+        return Ok(0);
+    }
+    *total_read = total_read.saturating_add(n);
+    if *total_read > MAX_RESPONSE_BYTES {
+        return Err(PushDeliveryError::Transport(
+            "push endpoint response is too large".to_owned(),
+        ));
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(n)
+}
+
+async fn read_chunked_body(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+    total_read: &mut usize,
+) -> Result<(), PushDeliveryError> {
+    loop {
+        let line_end = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if read_more(stream, buf, total_read).await? == 0 {
+                return Err(PushDeliveryError::Transport(
+                    "push endpoint closed before completing chunked response".to_owned(),
+                ));
+            }
+        };
+        let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| {
+            PushDeliveryError::Transport("push endpoint returned invalid chunk size".to_owned())
+        })?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex, 16).map_err(|_| {
+            PushDeliveryError::Transport("push endpoint returned invalid chunk size".to_owned())
+        })?;
+        buf.drain(..line_end + 2);
+        if chunk_size == 0 {
+            // Consume optional trailers until the terminating CRLF.
+            loop {
+                if buf.starts_with(b"\r\n") {
+                    buf.drain(..2);
+                    return Ok(());
+                }
+                if let Some(pos) = find_header_end(buf) {
+                    buf.drain(..pos + 4);
+                    return Ok(());
+                }
+                if read_more(stream, buf, total_read).await? == 0 {
+                    return Err(PushDeliveryError::Transport(
+                        "push endpoint closed before terminating chunked response".to_owned(),
+                    ));
+                }
+            }
+        }
+        let needed = chunk_size.checked_add(2).ok_or_else(|| {
+            PushDeliveryError::Transport("push endpoint response is too large".to_owned())
+        })?;
+        while buf.len() < needed {
+            if read_more(stream, buf, total_read).await? == 0 {
+                return Err(PushDeliveryError::Transport(
+                    "push endpoint closed before completing chunked response".to_owned(),
+                ));
+            }
+        }
+        if &buf[chunk_size..chunk_size + 2] != b"\r\n" {
+            return Err(PushDeliveryError::Transport(
+                "push endpoint returned malformed chunk framing".to_owned(),
+            ));
+        }
+        buf.drain(..needed);
+    }
+}
+
+async fn read_http_response_status(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<u16, PushDeliveryError> {
+    let mut buf = Vec::new();
+    let mut total_read = 0usize;
+    for _ in 0..=MAX_INFORMATIONAL_RESPONSES {
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&buf) {
+                break pos;
+            }
+            if read_more(stream, &mut buf, &mut total_read).await? == 0 {
+                return Err(PushDeliveryError::Transport(
+                    "push endpoint returned an incomplete HTTP response".to_owned(),
+                ));
+            }
+        };
+        let header_block = buf[..header_end].to_vec();
+        let line_end = header_block
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .unwrap_or(header_block.len());
+        let status =
+            parse_status_line(&header_block[..line_end]).map_err(PushDeliveryError::Transport)?;
+        buf.drain(..header_end + 4);
+
+        if (100..200).contains(&status) {
+            if buf.is_empty() && read_more(stream, &mut buf, &mut total_read).await? == 0 {
+                if status == 102 {
+                    return Ok(102);
+                }
+                return Err(PushDeliveryError::Transport(
+                    "push endpoint closed after an informational response".to_owned(),
+                ));
+            }
+            continue;
+        }
+
+        let (content_length, chunked) = parse_content_length_and_chunked(&header_block)
+            .map_err(PushDeliveryError::Transport)?;
+
+        // 204 and 304 responses carry no body per RFC 9112; complete immediately without waiting
+        // for the peer to close the socket.
+        if matches!(status, 204 | 304) {
+            return Ok(status);
+        }
+        if chunked {
+            read_chunked_body(stream, &mut buf, &mut total_read).await?;
+            return Ok(status);
+        }
+        if let Some(expected_len) = content_length {
+            if expected_len > MAX_RESPONSE_BYTES {
+                return Err(PushDeliveryError::Transport(
+                    "push endpoint response is too large".to_owned(),
+                ));
+            }
+            let mut body_read = buf.len();
+            buf.clear();
+            while body_read < expected_len {
+                let n = read_more(stream, &mut buf, &mut total_read).await?;
+                if n == 0 {
+                    return Err(PushDeliveryError::Transport(
+                        "push endpoint closed before completing response body".to_owned(),
+                    ));
+                }
+                body_read = body_read.saturating_add(n);
+                buf.clear();
+            }
+            return Ok(status);
+        }
+        // Close-delimited response (no Content-Length or Transfer-Encoding: chunked).
+        buf.clear();
+        while read_more(stream, &mut buf, &mut total_read).await? > 0 {
+            buf.clear();
+        }
+        return Ok(status);
+    }
+    Err(PushDeliveryError::Transport(
+        "push endpoint sent too many informational responses".to_owned(),
+    ))
+}
+
 async fn deliver_async(
     endpoint: &Endpoint,
     body: &str,
@@ -240,14 +442,18 @@ async fn deliver_async(
 ) -> Result<(), PushDeliveryError> {
     let address = lookup_host((endpoint.host.as_str(), endpoint.port))
         .await
-        .map_err(|error| PushDeliveryError::Transport(format!("push endpoint lookup failed: {error}")))?
+        .map_err(|error| {
+            PushDeliveryError::Transport(format!("push endpoint lookup failed: {error}"))
+        })?
         .find(|address| address.ip().is_loopback())
         .ok_or_else(|| {
             PushDeliveryError::Transport("push endpoint has no loopback address".to_owned())
         })?;
-    let mut stream = tokio::net::TcpStream::connect(address).await.map_err(|error| {
-        PushDeliveryError::Transport(format!("push endpoint connection failed: {error}"))
-    })?;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .map_err(|error| {
+            PushDeliveryError::Transport(format!("push endpoint connection failed: {error}"))
+        })?;
     // Keep small messages in one write. A large already formatted JSON payload can be sent from
     // its original buffer without allocating another copy of the complete HTTP request.
     let inline_body = body.len() < 64 * 1024;
@@ -277,20 +483,7 @@ async fn deliver_async(
     stream.flush().await.map_err(|error| {
         PushDeliveryError::Transport(format!("push endpoint write failed: {error}"))
     })?;
-    let mut response = Vec::new();
-    stream
-        .take((MAX_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut response)
-        .await
-        .map_err(|error| {
-            PushDeliveryError::Transport(format!("push endpoint read failed: {error}"))
-        })?;
-    if response.len() > MAX_RESPONSE_BYTES {
-        return Err(PushDeliveryError::Transport(
-            "push endpoint response is too large".to_owned(),
-        ));
-    }
-    let status = parse_response_status(&response).map_err(PushDeliveryError::Transport)?;
+    let status = read_http_response_status(&mut stream).await?;
     if ack_policy.is_ack(status) {
         Ok(())
     } else {
@@ -578,7 +771,9 @@ mod tests {
                 "strict must ack HTTP {status}"
             );
         }
-        for status in [100, 103, 203, 205, 206, 207, 208, 226, 301, 400, 404, 429, 500, 503] {
+        for status in [
+            100, 103, 203, 205, 206, 207, 208, 226, 301, 400, 404, 429, 500, 503,
+        ] {
             assert!(
                 !PushAckPolicy::StrictDocumented.is_ack(status),
                 "strict must nack HTTP {status}"
@@ -595,18 +790,13 @@ mod tests {
             parse_response_status(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"),
             Ok(204)
         );
-        assert_eq!(
-            parse_response_status(b"HTTP/1.0 200 OK\r\n\r\n"),
-            Ok(200)
-        );
+        assert_eq!(parse_response_status(b"HTTP/1.0 200 OK\r\n\r\n"), Ok(200));
         assert_eq!(
             parse_response_status(b"HTTP/1.1 102 Processing\r\n\r\n"),
             Ok(102)
         );
         assert_eq!(
-            parse_response_status(
-                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
-            ),
+            parse_response_status(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"),
             Ok(204)
         );
         assert_eq!(
@@ -686,9 +876,125 @@ mod tests {
             PushAckPolicy::StrictDocumented,
         )
         .await;
-        assert!(matches!(truncated_100, Err(PushDeliveryError::Transport(_))));
+        assert!(matches!(
+            truncated_100,
+            Err(PushDeliveryError::Transport(_))
+        ));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deliver_enforces_http_body_framing_and_completes_204_without_waiting_for_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let subscription = SubscriptionName::new("demo-app", "push").unwrap();
+        let endpoint = format!("http://{address}/framing");
+
+        let server = tokio::spawn(async move {
+            // 1. Truncated Content-Length body -> must fail as transport error.
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx")
+                    .await
+                    .unwrap();
+                let _ = stream.shutdown().await;
+            }
+            // 2. Unterminated chunked response -> must fail as transport error.
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n")
+                    .await
+                    .unwrap();
+                let _ = stream.shutdown().await;
+            }
+            // 3. Complete chunked response -> must succeed without waiting for close.
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    drop(stream);
+                });
+            }
+            // 4. Complete 204 response with delayed socket close -> must ack immediately.
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let truncated_cl = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_secs(2),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert!(
+            matches!(truncated_cl, Err(PushDeliveryError::Transport(_))),
+            "truncated Content-Length must fail: {truncated_cl:?}"
+        );
+
+        let truncated_chunked = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_secs(2),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert!(
+            matches!(truncated_chunked, Err(PushDeliveryError::Transport(_))),
+            "unterminated chunked body must fail: {truncated_chunked:?}"
+        );
+
+        let complete_chunked = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_millis(500),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert_eq!(complete_chunked, Ok(()));
+
+        let fast_204 = deliver_with_timeout(
+            &endpoint,
+            &subscription,
+            &received(),
+            false,
+            Duration::from_millis(500),
+            PushAckPolicy::StrictDocumented,
+        )
+        .await;
+        assert_eq!(fast_204, Ok(()));
+
+        server.abort();
     }
 }
 

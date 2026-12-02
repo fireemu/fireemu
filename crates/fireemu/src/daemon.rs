@@ -1054,6 +1054,9 @@ fn assemble_suite(assembly: ServiceAssembly, exec_mode: bool) -> Result<ReadySui
     if addrs.eventarc.is_some() {
         omitted_running_services.push("eventarc".to_owned());
     }
+    if cfg.app_check.enabled {
+        omitted_running_services.push("appcheck".to_owned());
+    }
     let exporter = Arc::new(Exporter {
         backend: backend.clone(),
         auth: registry.clone(),

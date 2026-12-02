@@ -214,12 +214,18 @@ await check("an unenforced callable still runs without a token", async () => {
 });
 
 await check("Firestore refuses a write from an app that presents no token", async () => {
-  // A bare REST write: no App Check field at all, so the enforced Firestore service denies it.
+  // Attach the signed-in user's ID token so Firestore Security Rules admit the caller,
+  // isolating the refusal strictly to the missing App Check token.
+  const idToken = await auth.currentUser?.getIdToken();
+  if (!idToken) throw new Error("expected signed-in user before App Check refusal check");
   const response = await fetch(
     `http://${fsHost}/v1/projects/${project}/databases/(default)/documents/appcheck?documentId=bare`,
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        authorization: `Bearer ${idToken}`,
+        "content-type": "application/json",
+      },
       body: JSON.stringify({ fields: { via: { stringValue: "no token" } } }),
     },
   );

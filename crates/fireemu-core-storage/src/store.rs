@@ -1557,11 +1557,15 @@ impl StorageState {
     pub fn export_omissions(&self) -> StorageExportOmissions {
         StorageExportOmissions {
             noncurrent_generations: self.noncurrent.len(),
-            versioned_buckets: self.versioning.values().filter(|enabled| **enabled).count(),
+            // Both explicit `true` and explicit `false` change bucket GET responses and are lost
+            // across a portable export/import round trip.
+            versioned_buckets: self.versioning.len(),
+            // Include buckets whose metadata was patched (metageneration > 1) even if labels were
+            // later cleared, because metageneration/etag are also omitted by portable exports.
             labeled_buckets: self
                 .bucket_metadata
                 .values()
-                .filter(|metadata| !metadata.labels.is_empty())
+                .filter(|metadata| !metadata.labels.is_empty() || metadata.metageneration > 1)
                 .count(),
             public_read_objects: self.public_read.len(),
         }

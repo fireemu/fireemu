@@ -5110,12 +5110,14 @@ impl Exporter {
             });
         }
         for service in &self.omitted_running_services {
-            let reason = format!(
-                "CLI export does not include {service} state; use Test World checkpoints for full local session state"
-            );
-            warnings.push(format!(
-                "{service} is running and is not included in CLI exports; use Test World checkpoints for full local session state"
-            ));
+            let reason = match service.as_str() {
+                "tasks" | "eventarc" => format!(
+                    "CLI export does not include {service} state (scheduled tasks and in-flight events are not preserved by CLI exports or Test World checkpoints)"
+                ),
+                "appcheck" => "CLI export does not include App Check state (debug token registrations and metrics are not preserved by CLI exports)".to_owned(),
+                _ => format!("CLI export does not include {service} state"),
+            };
+            warnings.push(format!("{service} is running: {reason}"));
             omitted_services.push(hub::OmittedExportService {
                 service: service.clone(),
                 reason,
