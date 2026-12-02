@@ -8,6 +8,22 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.77.0] - 2026-12-02
+
+### Added
+
+- Structured omission reporting on `POST /_admin/export` (`exportedServices`, `omittedServices`, `storageOmitted`, `warnings`) and CLI `--export-on-exit` / `emulators:export` warnings when a portable export omits noncurrent Storage generations, bucket versioning/metadata settings, `publicRead` ACLs, running Pub/Sub/Tasks/Eventarc/App Check services, or published Remote Config templates, while keeping the official `{"message": "OK"}` response unchanged when nothing is omitted.
+
+### Changed
+
+- Pub/Sub HTTP push delivery now uses each subscription's effective `ackDeadlineSeconds` as the outbound HTTP request timeout (instead of a fixed 5-second timeout), enforces RFC 9112 response framing (`Content-Length`, `Transfer-Encoding: chunked`, and immediate completion for bodyless `204`/`304` responses while allowing obs-text in auxiliary headers), and under the `strict` profile acknowledges only the documented production status codes (`102`, `200`, `201`, `202`, `204`) so `207` and other statuses follow negative-acknowledgment backoff and redelivery.
+- Firestore lexical text search now keys its warm corpus cache to the queried collection's commit version (releasing entries when a collection becomes empty) rather than the whole-database commit version, keeping catalog searches warm across writes to unrelated collections without weakening database identity, epoch, definition, reset, restore, or historical snapshot checks.
+
+### Fixed
+
+- Reconciled `fireemu capabilities` (`AUTH-FEDERATION-ASSERTION-LOCAL`, `FS-ADMIN-INVENTORY-1`, `FS-FIELD-CONFIG-1`, and `PUBSUB-1`) with current daemon support for local signed OIDC/SAML assertions, Firestore Admin database lifecycle (`create`/`patch`/`delete` and `deleteProtectionState`), TTL local `INITIALIZING` operation transitions, and strict Pub/Sub push status/deadline behavior.
+- Resolved Firebase ESM imports in `examples/remote-config-web-offline/` through an inline local import map with startup error surfacing so the example runs completely offline, and updated the checked-in Auth (`projectConfigManager()`) and App Check (scoped Firestore/Storage rules and authenticated refusal check) SDK smoke recipes.
+
 ## [0.76.0] - 2026-12-02
 
 ### Added
@@ -1786,7 +1802,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.76.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.77.0...HEAD
+[0.77.0]: https://github.com/fireemu/fireemu/compare/v0.76.0...v0.77.0
 [0.76.0]: https://github.com/fireemu/fireemu/compare/v0.75.0...v0.76.0
 [0.75.0]: https://github.com/fireemu/fireemu/compare/v0.74.0...v0.75.0
 [0.74.0]: https://github.com/fireemu/fireemu/compare/v0.73.0...v0.74.0

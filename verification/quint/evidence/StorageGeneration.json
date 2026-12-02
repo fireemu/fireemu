@@ -103,7 +103,7 @@
     },
     "crates/fireemu-core-storage/src/store.rs": {
       "kind": "sha256",
-      "value": "e3e2e6f02051eb0ee79a349f56da5e0c96123163da5038c4380bcd5ede878a96"
+      "value": "191c4029ae7dd84280f3a262e23e31c22bc21547108112b9325fe5f279796d61"
     },
     "crates/fireemu-core-types/Cargo.toml": {
       "kind": "sha256",
