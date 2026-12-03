@@ -136,7 +136,7 @@ jobs:
         with:
           name: sdk-python-dist
           path: dist-python
-      - uses: pypa/gh-action-pypi-publish@v1.12.4
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: dist-python/
 
