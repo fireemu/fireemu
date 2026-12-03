@@ -1,0 +1,62 @@
+# Known cargo-tmt (0.23.0) baseline findings for tools/ci/mutation-critical.txt.
+# Format: one `<package>|<finding.id>` key per line. Lines starting with `#` are comments.
+# New critical findings outside this file fail `nightly` and `critical` heavy-verification runs (exit 2).
+# Remove entries as tests or code eliminate the corresponding gaps.
+
+fireemu-core-auth|assertion_gap|src/jwt.rs|encode_payload_shaped|(payload_json.len() + unsigned_header(shape).len()).div_ceil(3) * 4 + 4|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|encode_payload_shaped|(payload_json.len() + unsigned_header(shape).len()).div_ceil(3) * 4|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|encode_payload_shaped|payload_json.len() + unsigned_header(shape).len()|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|encode_payload_shaped|signature.len().div_ceil(3) * 4|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|encode_payload_shaped|token.reserve(signature.len().div_ceil(3) * 4);|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|js_number_to_string|number.abs()|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|string_to_number|digits(whole) && fraction.is_none_or(digits) && !(whole.is_empty() && fraction.is_none_or(str::is...|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|validate_token_claims|decoded.sub().ok_or(JwtError::Malformed)?;|0
+fireemu-core-auth|assertion_gap|src/jwt.rs|validate_token_claims|exp.saturating_add(leeway_seconds)|0
+fireemu-core-auth|assertion_gap|src/mfa.rs|<Drop for TotpSecret>::drop|wipe_secret(&mut self.0);|0
+fireemu-core-auth|assertion_gap|src/mfa.rs|MfaState::detach_totp_secrets|self.pending_enrollments.clear();|0
+fireemu-core-auth|assertion_gap|src/mfa.rs|MfaState::drop_one_finished|self.pending_sign_ins.remove(&sign_in);|0
+fireemu-core-auth|assertion_gap|src/mfa.rs|MfaState::rebind_totp_secrets|factor.last_accepted_step = factor.last_accepted_step.max(source.last_accepted_step);|0
+fireemu-core-auth|assertion_gap|src/mfa.rs|PendingSignInContext::retained_heap_bytes|attributes.write_canonical_json(&mut encoded);|0
+fireemu-core-auth|assertion_gap|src/mfa.rs|PendingSignInContext::retained_heap_bytes|total = total.saturating_add(encoded.len() as u64);|0
+fireemu-core-auth|assertion_gap|src/mfa.rs|wipe_secret|std::hint::black_box(bytes);|0
+fireemu-core-auth|assertion_gap|src/totp.rs|time_step|seconds <= 0|0
+fireemu-core-auth|input_gap|src/jwt.rs|IdTokenSigner::signature_verification_is_immutable|fn signature_verification_is_immutable(&self) -> bool|0
+fireemu-core-auth|input_gap|src/jwt.rs|base64url_decode|(buffer << 6) | u32::from(v)|0
+fireemu-core-auth|input_gap|src/jwt.rs|base64url_decode|bits >= 8|0
+fireemu-core-auth|input_gap|src/jwt.rs|decode_token|header.get("kid").and_then(JsonValue::as_str) != Some(signer.kid())|0
+fireemu-core-auth|input_gap|src/jwt.rs|decode_token|signature.is_empty() || !signer.verify(signing_input.as_bytes(), &signature)|0
+fireemu-core-auth|input_gap|src/jwt.rs|js_number_to_string|n <= 0|0
+fireemu-core-auth|input_gap|src/jwt.rs|js_number_to_string|n <= 21|1
+fireemu-core-auth|input_gap|src/jwt.rs|legacy_token_payload|iat.saturating_add(LEGACY_TOKEN_TTL_SECONDS)|0
+fireemu-core-auth|input_gap|src/jwt.rs|string_to_number|digits(whole) && fraction.is_none_or(digits)|0
+fireemu-core-auth|input_gap|src/jwt.rs|verify_legacy_token|exp.saturating_add(leeway_seconds)|0
+fireemu-core-auth|input_gap|src/jwt.rs|verify_legacy_token|exp.saturating_add(leeway_seconds)|1
+fireemu-core-auth|input_gap|src/mfa.rs|MfaState::holds_no_totp_secret|self.totp.iter().all(|f| f.secret.is_detached()) && self.pending_enrollments.is_empty()|0
+fireemu-core-auth|input_gap|src/mfa.rs|MfaState::pending_retained_bytes|total .saturating_add(id.len() as u64) .saturating_add(core::mem::size_of_val(pending) as u64) .s...|0
+fireemu-core-auth|input_gap|src/mfa.rs|MfaState::pending_retained_bytes|total .saturating_add(id.len() as u64) .saturating_add(core::mem::size_of_val(pending) as u64) .s...|1
+fireemu-core-auth|input_gap|src/mfa.rs|MfaState::pending_retained_bytes|total .saturating_add(id.len() as u64) .saturating_add(core::mem::size_of_val(pending) as u64)|0
+fireemu-core-auth|input_gap|src/mfa.rs|MfaState::pending_retained_bytes|total .saturating_add(id.len() as u64) .saturating_add(core::mem::size_of_val(pending) as u64)|1
+fireemu-core-auth|input_gap|src/mfa.rs|MfaState::pending_retained_bytes|total .saturating_add(id.len() as u64)|0
+fireemu-core-auth|input_gap|src/mfa.rs|MfaState::pending_retained_bytes|total .saturating_add(id.len() as u64)|1
+fireemu-core-auth|input_gap|src/mfa.rs|PendingSignInContext::retained_heap_bytes|total.saturating_add(credentials.retained_heap_bytes())|0
+fireemu-core-auth|input_gap|src/mfa.rs|PendingSignInContext::retained_heap_bytes|total.saturating_add(encoded.len() as u64)|0
+fireemu-core-firestore|assertion_gap|src/store.rs|FirestoreState::transaction_conflicted|c.get() + 1|0
+fireemu-core-firestore|input_gap|src/store.rs|FirestoreState::transaction_conflicted|transaction.read_version == self.version && transaction .queries .iter() .all(|entry| !entry.comp...|0
+fireemu-core-rules|assertion_gap|src/eval.rs|request_path|ctx.service == RulesService::Storage && segments.last().map(String::as_str) == Some(ABSTRACT_LIST...|0
+fireemu-core-rules|input_gap|src/eval.rs|build_request_with_resource|ctx.service == RulesService::Firestore|0
+fireemu-core-session|assertion_gap|src/fault.rs|FaultRegistry::new|fn new() -> Self|0
+fireemu-core-session|assertion_gap|src/fault.rs|FaultState::retained_bytes|total = total .saturating_add(BTREE_ENTRY_OVERHEAD) .saturating_add(bytes(core::mem::size_of::<(S...|0
+fireemu-core-session|assertion_gap|src/fault.rs|FaultState::retained_bytes|total = total .saturating_add(bytes(record.operation.capacity())) .saturating_add( record .functi...|0
+fireemu-core-session|assertion_gap|src/fault.rs|FaultState::retained_bytes|total = total.saturating_add( bytes(plan.rules.capacity()) .saturating_mul(bytes(core::mem::size_...|0
+fireemu-core-session|assertion_gap|src/fault.rs|FaultState::retained_bytes|total = total.saturating_add( bytes(self.fired.capacity()).saturating_mul(bytes(core::mem::size_o...|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::decide|self.dropped.saturating_add(1)|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|bytes(plan.rules.capacity()) .saturating_mul(bytes(core::mem::size_of::<FaultRule>()))|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|bytes(self.fired.capacity()).saturating_mul(bytes(core::mem::size_of::<FaultRecord>()))|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total .saturating_add(BTREE_ENTRY_OVERHEAD) .saturating_add(bytes(core::mem::size_of::<(String, u...|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total .saturating_add(BTREE_ENTRY_OVERHEAD)|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total .saturating_add(bytes(record.operation.capacity())) .saturating_add( record .function .as_r...|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total .saturating_add(bytes(record.operation.capacity()))|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total .saturating_add(bytes(rule.matches.operation.capacity())) .saturating_add( rule.matches .fu...|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total .saturating_add(bytes(rule.matches.operation.capacity()))|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total.saturating_add( bytes(plan.rules.capacity()) .saturating_mul(bytes(core::mem::size_of::<Fau...|0
+fireemu-core-session|input_gap|src/fault.rs|FaultState::retained_bytes|total.saturating_add( bytes(self.fired.capacity()).saturating_mul(bytes(core::mem::size_of::<Faul...|0

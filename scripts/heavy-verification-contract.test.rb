@@ -87,32 +87,27 @@ class HeavyVerificationContractTest < Minitest::Test
   def test_a_summary_merge_that_never_fails_on_a_miss_is_refused
     assert_violation(REAL.sub("extra+=(--fail-on-new-critical)", "extra+=()"), "--fail-on-new-critical")
     assert_violation(REAL.sub("if [[ $FAIL_ON_NEW_CRITICAL == true ]]; then", "if [[ $FAIL_ON_NEW_CRITICAL == never ]]; then"), "--fail-on-new-critical")
-    assert_violation(REAL.sub('"${extra[@]}" shards summary', "shards summary"), "--fail-on-new-critical")
+    assert_violation(REAL.sub('            "${extra[@]}" \\', '            \\'), "--fail-on-new-critical")
     assert_violation(REAL.sub("FAIL_ON_NEW_CRITICAL: ${{ needs.plan.outputs.fail_on_new_critical }}", "FAIL_ON_NEW_CRITICAL: \"false\""), "--fail-on-new-critical")
   end
 
   def test_scheduled_mutation_rules
     assert_violation(REAL.sub('fail_on_new_critical: ${{ steps.validate.outputs.fail_on_new_critical }}', 'fail_on_new_critical: "false"'), "plan must expose")
     assert_violation(REAL.sub("          - critical\n", ''), "critical dispatch")
-    assert_violation(REAL.sub('if [[ $MODE == critical ]]; then', 'if [[ $MODE == never ]]; then'), "critical selection")
-    assert_violation(REAL.sub('args+=(--re "$REGEX")', 'args+=(--file "$REGEX")'), "critical selection")
-    assert_violation(REAL.sub('args+=(-p "$PACKAGE" --re "$REGEX")', 'args+=(-p "$PACKAGE" --file "$PACKAGE")'), "weekly selection")
-    assert_violation(REAL.sub('for package in $PACKAGES; do args+=(-p "$package"); done', 'true'), "critical selection")
+    assert_violation(REAL.sub('if [[ $MODE == critical ]]; then', 'if [[ $MODE == never ]]; then'), "tmt-ci-run.py")
+    assert_violation(REAL.sub('extra+=(--critical tools/ci/mutation-critical.txt)', 'true'), "tmt-ci-run.py")
+    assert_violation(REAL.sub('extra+=(--files "$FILES")', 'true'), "tmt-ci-run.py")
     assert_violation(REAL.sub("      - name: check the critical list against the tree\n        if: needs.plan.outputs.mode == 'critical'\n        run: python3 tools/ci/critical-selection.py --check tools/ci/mutation-critical.txt .\n", ""), "check the critical list")
     assert_violation(REAL.sub('INPUT_JOB=critical INPUT_SHARDS=16', 'INPUT_JOB=critical INPUT_SHARDS=8'), "schedule mapping")
     assert_violation(REAL.sub('run.get("conclusion") == "success"', 'run.get("conclusion") in ("success", "failure")'), "nightly base")
     assert_violation(REAL.sub('job=mutants fail_on_new_critical=true', 'job=mutants fail_on_new_critical=false'), "nightly must enable")
     assert_violation(REAL.sub('job=mutants base_sha=""', 'job=mutants fail_on_new_critical=true base_sha=""'), "weekly must report")
     assert_violation(REAL.sub('show "$ref_sha:tools/ci/mutation-critical.txt"', 'show "HEAD:tools/ci/mutation-critical.txt"'), "critical selection must read the helper and the list from the ref")
-    assert_violation(REAL.sub('|| fail "tools/ci/mutation-critical.txt is not a valid list"', '|| true'), "critical regex must be validated")
+    assert_violation(REAL.sub('|| fail "tools/ci/mutation-critical.txt is not a valid list"', '|| true'), "critical package list must be validated")
     assert_violation(REAL.sub('show "$ref_sha:tools/ci/critical-selection.py"', 'show "HEAD:tools/ci/critical-selection.py"'), "read the helper and the list from the ref")
-    assert_violation(REAL.sub('--survivors tools/ci/mutation-survivors.txt', ''), "survivors and critical lists")
-    assert_violation(REAL.sub('--critical tools/ci/mutation-critical.txt', ''), "survivors and critical lists")
-  end
-
-  def test_a_second_mutation_run_is_refused
-    extra = "      - name: another\n        run: cargo mutants --shard 1/2 --sharding slice\n"
-    assert_violation(REAL.sub("      - name: select the mutants", extra + "      - name: select the mutants"), "--sharding slice once")
+    assert_violation(REAL.sub('--baseline tools/ci/tmt-baseline.txt', ''), "expected packages, baseline and critical lists")
+    assert_violation(sub_last(REAL, '--critical tools/ci/mutation-critical.txt', ''), "expected packages, baseline and critical lists")
+    assert_violation(REAL.sub("cargo install targeted-mutation --version '=0.23.0' --locked", "cargo install targeted-mutation"), "pinned targeted-mutation 0.23.0")
   end
 
   def test_a_wider_token_is_refused
@@ -154,11 +149,11 @@ class HeavyVerificationContractTest < Minitest::Test
 
   def test_an_input_in_a_script_is_refused
     assert_violation(REAL.sub('git fetch --no-tags origin "$BASE"', 'git fetch --no-tags origin ${{ inputs.base }}'), "interpolated into a script")
-    assert_violation(REAL.sub('--shard "$SHARD/$TOTAL"', "--shard ${{ needs.plan.outputs.shards }}"), "interpolated into a script")
+    assert_violation(REAL.sub('--package "$PACKAGE"', "--package ${{ needs.plan.outputs.package }}"), "interpolated into a script")
   end
 
   def test_an_env_value_from_an_unknown_context_is_refused
-    assert_violation(REAL.sub("SHARD: ${{ matrix.shard }}", "SHARD: ${{ github.event.head_commit.message }}"), "unknown context")
+    assert_violation(REAL.sub("PACKAGE: ${{ matrix.package }}", "PACKAGE: ${{ github.event.head_commit.message }}"), "unknown context")
   end
 
   def test_an_unvalidated_checkout_ref_is_refused
@@ -196,7 +191,7 @@ class HeavyVerificationContractTest < Minitest::Test
 
   def test_an_expression_in_another_step_field_is_refused
     assert_violation(REAL.sub("    steps:\n", "    steps:\n      - working-directory: ${{ inputs.base }}\n        run: \"true\"\n"), "working-directory")
-    assert_violation(REAL.sub("name: mutants-shard-${{ matrix.shard }}", "name: mutants-${{ inputs.base }}"), "with.name")
+    assert_violation(REAL.sub("name: mutants-shard-${{ matrix.package }}", "name: mutants-${{ inputs.base }}"), "with.name")
   end
 
   def test_an_unsafe_runner_switch_is_refused
@@ -210,8 +205,8 @@ class HeavyVerificationContractTest < Minitest::Test
   end
 
   def test_an_expression_hidden_beside_an_allowed_one_is_refused
-    assert_violation(REAL.sub("SHARD: ${{ matrix.shard }}", "SHARD: ${{ matrix.shard }}-${{ inputs.base }}"), "unknown context")
-    assert_violation(REAL.sub("SHARD: ${{ matrix.shard }}", "SHARD: x${{ github.event.head_commit.message }}"), "unknown context")
+    assert_violation(REAL.sub("PACKAGE: ${{ matrix.package }}", "PACKAGE: ${{ matrix.package }}-${{ inputs.base }}"), "unknown context")
+    assert_violation(REAL.sub("PACKAGE: ${{ matrix.package }}", "PACKAGE: x${{ github.event.head_commit.message }}"), "unknown context")
     assert_violation(REAL.sub("HEAVY_OUT: ${{ runner.temp }}/heavy-out", "HEAVY_OUT: ${{ runner.temp }}/${{ inputs.script }}"), "unknown context")
   end
 
@@ -227,7 +222,7 @@ class HeavyVerificationContractTest < Minitest::Test
   def test_an_input_in_a_job_level_field_is_refused
     assert_violation(REAL.sub("runs-on: ${{ matrix.os }}", "runs-on: ${{ inputs.base }}"), "runs-on uses an unknown expression")
     assert_violation(REAL.sub("    timeout-minutes: 5\n", "    timeout-minutes: 5\n    container: ${{ inputs.base }}\n"), "container uses an unknown expression")
-    assert_violation(REAL.sub("shard: ${{ fromJSON(needs.plan.outputs.matrix) }}", "shard: ${{ fromJSON(inputs.base) }}"), "strategy uses an unknown expression")
+    assert_violation(REAL.sub("package: ${{ fromJSON(needs.plan.outputs.matrix) }}", "package: ${{ fromJSON(inputs.base) }}"), "strategy uses an unknown expression")
   end
 
   def test_a_plan_that_does_not_pin_the_locale_is_refused
@@ -248,11 +243,11 @@ class HeavyVerificationContractTest < Minitest::Test
     assert_violation(sub_last(REAL, "        run: pnpm -C conformance install --frozen-lockfile\n", "        run: \"true\"\n"), "must install the conformance SDKs before the suite")
   end
 
-  def test_a_mutants_job_without_the_conformance_install_or_the_ignored_files_is_refused
+  def test_a_mutants_job_without_the_conformance_install_or_fixtures_is_refused
     install = "      - name: the pinned real SDKs for the suites that run them\n        run: pnpm -C conformance install --frozen-lockfile\n"
     assert_violation(REAL.sub(install, ""), "mutants must install the conformance SDKs")
-    assert_violation(REAL.gsub("--gitignore=false", "--gitignore=true"), "--gitignore=false")
-    assert_violation(REAL.gsub("--copy-vcs=true", "--copy-vcs=false"), "--copy-vcs=true")
+    assert_violation(REAL.sub("--copy-fixture conformance/node_modules", ""), "--copy-fixture conformance/node_modules")
+    assert_violation(REAL.sub("--git-index", ""), "--git-index")
   end
 
   def test_an_unpinned_pnpm_version_is_refused
@@ -288,17 +283,5 @@ class HeavyVerificationContractTest < Minitest::Test
 
   def test_a_summary_upload_that_may_find_nothing_is_refused
     assert_violation(REAL.sub("          if-no-files-found: error\n", ""), "no summary")
-  end
-
-  def test_the_sharding_must_be_slice_on_the_command_line
-    assert_violation(REAL.sub(" --sharding slice", ""), "--sharding slice")
-    assert_violation(REAL.sub("--sharding slice", "--sharding round-robin"), "--sharding slice")
-    assert_violation(REAL.sub("--sharding slice", "--sharding slice --sharding round-robin"), "--sharding slice")
-    assert_violation(REAL.sub("--shard \"$SHARD/$TOTAL\"", "--shard \"$SHARD/$TOTAL\" --sharding=round-robin"), "--sharding slice")
-  end
-
-  def test_another_sharding_anywhere_in_the_workflow_is_refused
-    source = REAL.sub("cargo nextest run --workspace --profile pr --locked", "cargo nextest run --workspace --profile pr --locked --sharding round-robin")
-    assert_violation(source, "no --sharding value but slice")
   end
 end

@@ -155,7 +155,7 @@ for locale in C.UTF-8 en_US.UTF-8; do
   validate mutants work/my-branch fireemu-core-auth "$main_sha" 05 "" tag
   if grep -qx "ref=$mine_sha" "$work/output" && grep -qx "base=$main_sha" "$work/output" &&
     grep -qx "package=fireemu-core-auth" "$work/output" && grep -qx "total=5" "$work/output" &&
-    grep -qx "matrix=\[0,1,2,3,4\]" "$work/output"; then
+    grep -qx 'matrix=\["fireemu-core-auth"\]' "$work/output"; then
     pass "the outputs carry the resolved commits and the validated values"
   else
     flunk "the outputs carry the resolved commits and the validated values ($(cat "$work/output"))"
@@ -270,7 +270,7 @@ for locale in C.UTF-8 en_US.UTF-8; do
   read -r -a chosen <<< "${listed[$((week % ${#listed[@]}))]}"
   scheduled "41 4 * * 6" validate "" "" "" "" "" "" ""
   if has job=mutants && has mode=weekly && has skip=false && has fail_on_new_critical=false && has total=16 && has "package=${chosen[0]}" &&
-    has "files=${chosen[*]:1}" && has base= && grep -qE '^regex=.+$' "$work/output"; then
+    has "packages=${chosen[0]}" && has "files=${chosen[*]:1}" && has base= && has "matrix=[\"${chosen[0]}\"]"; then
     pass "the weekly takes the line of the ISO week and only reports"
   else
     flunk "the weekly takes the line of the ISO week ($(cat "$work/output"))"

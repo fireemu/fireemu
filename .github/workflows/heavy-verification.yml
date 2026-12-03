@@ -2,14 +2,17 @@ name: heavy-verification
 
 run-name: ${{ github.event_name == 'schedule' && format('heavy-verification scheduled {0}', github.event.schedule == '23 3 * * *' && 'nightly' || github.event.schedule == '41 4 * * 6' && 'weekly' || 'critical') || format('heavy-verification {0} {1}', inputs.job, inputs.tag) }}
 
-# Heavy verification (mutation testing, the whole nextest suite, Linux measurements) on GitHub's
-# standard runners instead of a developer machine. The repository is public, so they cost nothing.
+# Heavy verification (targeted mutation testing with `cargo tmt`, the whole nextest suite, Linux
+# measurements) on GitHub's standard runners instead of a developer machine. The repository is
+# public, so they cost nothing.
 #
 # Three scheduled mutation runs need no one to start them:
-# - nightly: the Rust diff since the last successful scheduled nightly (or 24 hours ago); a failed
-#   nightly does not move the base. A new survivor in a critical file fails the run.
-# - weekly: one whole package from tools/ci/mutation-weekly.txt; survivors are reported only.
-# - critical: whole files from tools/ci/mutation-critical.txt; a new survivor in a critical file fails the run.
+# - nightly: packages with Rust diffs since the last successful scheduled nightly (capped at 7 days,
+#   falling back to 24 hours ago); a failed nightly does not move the base. New critical findings
+#   fail the run.
+# - weekly: one line from tools/ci/mutation-weekly.txt; findings are reported only.
+# - critical: the files and scoped functions in tools/ci/mutation-critical.txt; new critical
+#   findings (outside tools/ci/tmt-baseline.txt) fail the run.
 # All three can also be dispatched from a branch.
 #
 # Security (public repository):
@@ -53,15 +56,15 @@ on:
         type: string
         required: true
       package:
-        description: "mutants, nightly: workspace package to mutate (empty for the whole diff); weekly: the package whose line of tools/ci/mutation-weekly.txt to run (empty for this ISO week's)"
+        description: "mutants, nightly: workspace package to mutate (empty for all packages in diff); weekly: the package whose line of tools/ci/mutation-weekly.txt to run (empty for this ISO week's)"
         type: string
         default: ""
       base:
-        description: "mutants: ref the diff is taken against (--in-diff); nightly and weekly choose their own"
+        description: "mutants: ref the diff is taken against (--since); nightly and weekly choose their own"
         type: string
         default: main
       shards:
-        description: "mutants: number of shards, 1 to 16"
+        description: "retained for heavy-run.sh CLI compatibility (1 to 16); cargo tmt shards by package"
         type: string
         default: "8"
       script:
@@ -94,7 +97,6 @@ jobs:
       skip: ${{ steps.validate.outputs.skip }}
       fail_on_new_critical: ${{ steps.validate.outputs.fail_on_new_critical }}
       files: ${{ steps.validate.outputs.files }}
-      regex: ${{ steps.validate.outputs.regex }}
       packages: ${{ steps.validate.outputs.packages }}
       ref: ${{ steps.validate.outputs.ref }}
       base: ${{ steps.validate.outputs.base }}
@@ -191,11 +193,27 @@ jobs:
           }
           ref_sha=$(resolve "$INPUT_REF") || fail "ref is not a branch of this repository, nor a commit of one"
           base_sha=$(resolve "$INPUT_BASE") || fail "base is not a branch of this repository, nor a commit of one"
-          job=$INPUT_JOB mode=$INPUT_JOB package=$INPUT_PACKAGE files="" regex="" packages="" skip=false fail_on_new_critical=false
+          changed_packages() {
+            local from_sha=$1 to_sha=$2
+            git -C "$RUNNER_TEMP/repo.git" diff --name-only "$from_sha" "$to_sha" -- 'crates/*.rs' 'crates/**/*.rs' |
+              awk -F/ 'NF >= 3 && $1 == "crates" { print $2 }' | sort -u | tr '\n' ' ' | sed -e 's/[[:space:]]*$//'
+          }
+          job=$INPUT_JOB mode=$INPUT_JOB package=$INPUT_PACKAGE files="" packages="" skip=false fail_on_new_critical=false
           case "$INPUT_JOB" in
+            mutants)
+              if [[ -n $package ]]; then
+                packages=$package
+              else
+                packages=$(changed_packages "$base_sha" "$ref_sha")
+                if [[ -z $packages ]]; then
+                  skip=true
+                fi
+              fi
+              ;;
             nightly)
               # Only a successful scheduled nightly moves the base; failed, cancelled and skipped
-              # runs leave it unchanged. Fall back to 24 hours ago when no usable base is found.
+              # runs leave it unchanged. Cap the lookback at 7 days so a prolonged outage recovers
+              # automatically by falling back to 24 hours ago.
               job=mutants fail_on_new_critical=true
               last="" history_complete=false
               for page in {1..10}; do
@@ -216,7 +234,6 @@ jobs:
                 if (( count < 100 )); then history_complete=true; break; fi
               done
               [[ -n $last || $history_complete == true ]] || fail "cannot read the run history; the base is not moved"
-              # Cap the lookback at 7 days so a prolonged outage cannot grow the diff past the 6-hour shard timeout.
               window_floor=$(git -C "$RUNNER_TEMP/repo.git" rev-list -n 1 --before="7 days ago" "$ref_sha")
               if [[ -n $last ]] && git -C "$RUNNER_TEMP/repo.git" cat-file -e "$last^{commit}" 2> /dev/null &&
                 git -C "$RUNNER_TEMP/repo.git" merge-base --is-ancestor "$last" "$ref_sha" &&
@@ -226,12 +243,17 @@ jobs:
                 base_sha=$(git -C "$RUNNER_TEMP/repo.git" rev-list -n 1 --before="24 hours ago" "$ref_sha")
                 [[ -n $base_sha ]] || base_sha=$(git -C "$RUNNER_TEMP/repo.git" rev-list --max-parents=0 "$ref_sha" | tail -n 1)
               fi
-              if [[ -z $(git -C "$RUNNER_TEMP/repo.git" diff --name-only "$base_sha" "$ref_sha" -- '*.rs') ]]; then
+              if [[ -n $package ]]; then
+                packages=$package
+              else
+                packages=$(changed_packages "$base_sha" "$ref_sha")
+              fi
+              if [[ -z $packages ]] || [[ -z $(git -C "$RUNNER_TEMP/repo.git" diff --name-only "$base_sha" "$ref_sha" -- '*.rs') ]]; then
                 skip=true
               fi
               ;;
             weekly)
-              # One package of the rotation, whole. The list is read from the commit under test.
+              # One package of the rotation, whole or scoped by file tokens. Read from the commit under test.
               job=mutants base_sha=""
               week=$((10#$(date -u +%V)))
               mapfile -t entries < <(git -C "$RUNNER_TEMP/repo.git" show "$ref_sha:tools/ci/mutation-weekly.txt" | sed -e 's/[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d')
@@ -251,39 +273,34 @@ jobs:
               read -r -a tokens <<< "$entry"
               package=${tokens[0]}
               [[ $package =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || fail "the rotation names a bad package"
-              selection=()
+              packages=$package
               for token in "${tokens[@]:1}"; do
                 [[ $token =~ ^!?[A-Za-z0-9_./*-]{1,200}$ && $token != *..* && $token != *//* ]] || fail "the rotation names a bad file"
                 files="$files $token"
-                selection+=("$token")
               done
               files=${files# }
-              # The line's files, selected by name within its package (--file did not filter; see
-              # tools/ci/rotation-selection.py). The package's files come from the commit under test.
-              git -C "$RUNNER_TEMP/repo.git" show "$ref_sha:tools/ci/rotation-selection.py" > "$RUNNER_TEMP/rotation-selection.py"
-              git -C "$RUNNER_TEMP/repo.git" ls-tree -r --name-only "$ref_sha" -- "crates/$package" > "$RUNNER_TEMP/package-files.txt"
-              regex=$(python3 "$RUNNER_TEMP/rotation-selection.py" "$package" "${selection[@]}" < "$RUNNER_TEMP/package-files.txt") || fail "the rotation line selects no file of $package"
-              [[ -n $regex && $regex != *[[:space:]]* ]] || fail "the rotation selection must be one regex without spaces"
               ;;
             critical)
-              # The list and the helper that turns it into one regex come from the commit under test. The
-              # regex has no spaces and goes to cargo mutants --re; no other value of the list reaches a command.
+              # The critical list and its package list come from the commit under test.
               job=mutants base_sha="" package="" fail_on_new_critical=true
               git -C "$RUNNER_TEMP/repo.git" show "$ref_sha:tools/ci/critical-selection.py" > "$RUNNER_TEMP/critical-selection.py"
               git -C "$RUNNER_TEMP/repo.git" show "$ref_sha:tools/ci/mutation-critical.txt" > "$RUNNER_TEMP/mutation-critical.txt"
-              regex=$(python3 "$RUNNER_TEMP/critical-selection.py" --regex "$RUNNER_TEMP/mutation-critical.txt") || fail "tools/ci/mutation-critical.txt is not a valid list"
-              [[ -n $regex && $regex != *[[:space:]]* ]] || fail "the critical selection must be one regex without spaces"
-              packages=$(python3 "$RUNNER_TEMP/critical-selection.py" --packages "$RUNNER_TEMP/mutation-critical.txt") || fail "tools/ci/mutation-critical.txt names no package"
+              packages=$(python3 "$RUNNER_TEMP/critical-selection.py" --packages "$RUNNER_TEMP/mutation-critical.txt") || fail "tools/ci/mutation-critical.txt is not a valid list"
               [[ $packages =~ ^[a-z0-9][a-z0-9-]{0,63}( [a-z0-9][a-z0-9-]{0,63})*$ ]] || fail "the critical list names a bad package"
               ;;
           esac
-          matrix=$(seq 0 $((shards - 1)) | paste -sd, -)
+          if [[ -n $packages ]]; then
+            [[ $packages =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}( [A-Za-z0-9][A-Za-z0-9_-]{0,63})*$ ]] || fail "validated package list is malformed"
+          fi
+          matrix="[]"
+          if [[ $job == mutants && $skip != true && -n $packages ]]; then
+            matrix=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "$packages")
+          fi
           {
             echo "job=$job"
             echo "mode=$mode"
             echo "skip=$skip"
             echo "fail_on_new_critical=$fail_on_new_critical"
-            echo "regex=$regex"
             echo "packages=$packages"
             echo "files=$files"
             echo "ref=$ref_sha"
@@ -291,20 +308,18 @@ jobs:
             echo "package=$package"
             echo "script=$INPUT_SCRIPT"
             echo "total=$shards"
-            echo "matrix=[$matrix]"
+            echo "matrix=$matrix"
           } >> "$GITHUB_OUTPUT"
 
   mutants:
     needs: plan
     if: needs.plan.outputs.job == 'mutants' && needs.plan.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      count: ${{ steps.select.outputs.count }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        package: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -317,16 +332,14 @@ jobs:
           toolchain: 1.100.0
       - name: the pinned toolchain is the one in use
         run: rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-      - uses: taiki-e/install-action@v2.87.6
-        with:
-          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.143
       - uses: Swatinem/rust-cache@v2.9.2
         with:
-          key: heavy-mutants
+          key: heavy-tmt
           save-if: "false"
-      # The unmutated baseline runs the whole suite of the mutated package, including the suites that run
-      # the real SDKs and the offline authority checks (run 41476822938 failed its baseline without them):
-      # the same preparation as the nextest job.
+      - name: install pinned targeted-mutation
+        run: |
+          cargo install targeted-mutation --version '=0.23.0' --locked
+          cargo tmt --version | tee /dev/stderr | grep -qx "cargo-tmt 0.23.0"
       - name: fetch locked dependency graph for offline authority checks
         run: cargo fetch --locked
       - uses: pnpm/action-setup@v4.3.0
@@ -337,78 +350,46 @@ jobs:
           node-version: 24
       - name: the pinned real SDKs for the suites that run them
         run: pnpm -C conformance install --frozen-lockfile
-      # What is mutated: the Rust diff against the base (a dispatch, the nightly), or one package of the
-      # rotation, whole or by file (the weekly). Counted first, so that a diff without a mutant (a test-only
-      # change) ends here instead of leaving a run with no result for the summary to refuse.
-      # The critical list is checked against this tree (paths exist, scoped functions are defined), so a stale
-      # entry fails the run before any shard starts.
       - name: check the critical list against the tree
         if: needs.plan.outputs.mode == 'critical'
         run: python3 tools/ci/critical-selection.py --check tools/ci/mutation-critical.txt .
-      - name: select the mutants
-        id: select
+      - name: run cargo tmt for this package
         env:
+          PACKAGE: ${{ matrix.package }}
           MODE: ${{ needs.plan.outputs.mode }}
           BASE: ${{ needs.plan.outputs.base }}
-          PACKAGE: ${{ needs.plan.outputs.package }}
           FILES: ${{ needs.plan.outputs.files }}
-          REGEX: ${{ needs.plan.outputs.regex }}
-          PACKAGES: ${{ needs.plan.outputs.packages }}
+          WORK_DIR: ${{ runner.temp }}/tmt-work
         run: |
           set -euo pipefail
-          args=()
+          extra=()
           if [[ $MODE == critical ]]; then
-            # Selected by name and by package: --file did not filter in a measurement, and --re filters only
-            # within the packages given with -p (see tools/ci/critical-selection.py).
-            for package in $PACKAGES; do args+=(-p "$package"); done
-            args+=(--re "$REGEX")
+            extra+=(--critical tools/ci/mutation-critical.txt)
           elif [[ $MODE == weekly ]]; then
-            # The line's files by name within its package (see tools/ci/rotation-selection.py).
-            args+=(-p "$PACKAGE" --re "$REGEX")
+            extra+=(--files "$FILES")
           else
             git fetch --no-tags origin "$BASE"
-            git diff -U0 FETCH_HEAD...HEAD > "$RUNNER_TEMP/changes.diff"
-            args+=(--in-diff "$RUNNER_TEMP/changes.diff")
-            if [[ -n $PACKAGE ]]; then
-              args+=(-p "$PACKAGE")
-            fi
+            extra+=(--base FETCH_HEAD)
           fi
-          printf '%s\n' "${args[@]}" > "$RUNNER_TEMP/mutants.args"
-          listing=$(cargo mutants "${args[@]}" --list)
-          count=$(grep -c . <<< "$listing" || true)
-          echo "$count mutants selected"
-          echo "count=$count" >> "$GITHUB_OUTPUT"
-      - name: mutate this shard
-        if: steps.select.outputs.count != '0'
-        env:
-          SHARD: ${{ matrix.shard }}
-          TOTAL: ${{ needs.plan.outputs.shards }}
-        run: |
-          set -euo pipefail
-          mapfile -t args < "$RUNNER_TEMP/mutants.args"
-          set +e
-          # The copy of the tree under test keeps what the suites load: the ignored conformance/node_modules
-          # (--gitignore=false) and the git history the build-report tests read (--copy-vcs=true).
-          cargo mutants --gitignore=false --copy-vcs=true --test-tool nextest --cargo-arg=--locked "${args[@]}" \
-            --shard "$SHARD/$TOTAL" --sharding slice --output "mutants-out-$SHARD"
-          code=$?
-          set -e
-          # 0: every mutant caught. 2: some missed. 3: some timed out. The summary job reports
-          # those; any other status (a usage error, a failing baseline) fails this shard.
-          case $code in
-            0 | 2 | 3) exit 0 ;;
-            *) exit "$code" ;;
-          esac
+          python3 tools/ci/tmt-ci-run.py \
+            --package "$PACKAGE" \
+            --mode "$MODE" \
+            --out-dir "mutants-out-$PACKAGE" \
+            --work-dir "$WORK_DIR" \
+            --copy-fixture conformance/node_modules \
+            --git-index \
+            "${extra[@]}"
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: mutants-shard-${{ matrix.shard }}
-          path: mutants-out-${{ matrix.shard }}/mutants.out
+          name: mutants-shard-${{ matrix.package }}
+          path: mutants-out-${{ matrix.package }}
           if-no-files-found: warn
+          retention-days: 1
 
   mutants-summary:
     needs: [plan, mutants]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.job == 'mutants' && needs.plan.outputs.skip != 'true' && needs.mutants.outputs.count != '0'
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.job == 'mutants' && needs.plan.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -422,17 +403,23 @@ jobs:
           path: shards
       - name: merge the shards
         env:
-          TOTAL: ${{ needs.plan.outputs.shards }}
+          PACKAGES: ${{ needs.plan.outputs.packages }}
           MUTANTS_RESULT: ${{ needs.mutants.result }}
           FAIL_ON_NEW_CRITICAL: ${{ needs.plan.outputs.fail_on_new_critical }}
         run: |
           set -euo pipefail
           mkdir summary
           code=0
-          # Nightly and critical runs fail on new critical survivors; other runs only report them.
+          # Nightly and critical runs fail on new critical findings; other runs only report them.
           extra=()
           if [[ $FAIL_ON_NEW_CRITICAL == true ]]; then extra+=(--fail-on-new-critical); fi
-          python3 tools/ci/mutants-summary.py --survivors tools/ci/mutation-survivors.txt --critical tools/ci/mutation-critical.txt --expected-shards "$TOTAL" --mutants-result "$MUTANTS_RESULT" "${extra[@]}" shards summary || code=$?
+          python3 tools/ci/tmt-summary.py \
+            --expected-packages "$PACKAGES" \
+            --mutants-result "$MUTANTS_RESULT" \
+            --baseline tools/ci/tmt-baseline.txt \
+            --critical tools/ci/mutation-critical.txt \
+            "${extra[@]}" \
+            shards summary || code=$?
           # The summary is shown and uploaded whether or not the run can be trusted; the step still fails with the script's status.
           if [[ -f summary/summary.md ]]; then
             cat summary/summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -447,6 +434,7 @@ jobs:
           # A shard (untrusted code) may have created an artifact of this name before this job
           # runs: this job's upload replaces it.
           overwrite: true
+          retention-days: 3
 
   nextest:
     needs: plan
@@ -524,3 +512,4 @@ jobs:
           name: linux-measure-output
           path: ${{ runner.temp }}/heavy-out
           if-no-files-found: warn
+          retention-days: 3

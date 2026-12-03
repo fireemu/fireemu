@@ -163,25 +163,31 @@ def violations(source, toolchain_channel: nil, lock: ActionsLockContract.read(RO
   errors << "the summary upload must run even when the merge failed (if: always())" unless upload && upload["if"].to_s.strip == "always()"
   merge = summary.find { |step| step["name"] == "merge the shards" }
   errors << "the summary merge must pass the shard job's result (--mutants-result \"$MUTANTS_RESULT\")" unless merge && merge["run"].to_s.include?('--mutants-result "$MUTANTS_RESULT"') && merge.dig("env", "MUTANTS_RESULT").to_s.gsub(/\s+/, "") == "${{needs.mutants.result}}"
-  errors << "the summary merge must pass the survivors and critical lists" unless merge &&
-    merge["run"].to_s.include?("--survivors tools/ci/mutation-survivors.txt") && merge["run"].to_s.include?("--critical tools/ci/mutation-critical.txt")
+  errors << "the summary merge must pass the expected packages, baseline and critical lists" unless merge &&
+    merge["run"].to_s.include?("tools/ci/tmt-summary.py") &&
+    merge["run"].to_s.include?('--expected-packages "$PACKAGES"') &&
+    merge["run"].to_s.include?("--baseline tools/ci/tmt-baseline.txt") &&
+    merge["run"].to_s.include?("--critical tools/ci/mutation-critical.txt")
   errors << "the summary merge must pass --fail-on-new-critical only when the plan says so" unless merge &&
     merge.dig("env", "FAIL_ON_NEW_CRITICAL").to_s.gsub(/\s+/, "") == "${{needs.plan.outputs.fail_on_new_critical}}" &&
     merge["run"].to_s.scan("--fail-on-new-critical").length == 1 &&
     merge["run"].to_s.include?('if [[ $FAIL_ON_NEW_CRITICAL == true ]]; then extra+=(--fail-on-new-critical); fi') &&
     merge["run"].to_s.include?('"${extra[@]}"')
   errors << "the summary upload must fail when there is no summary (if-no-files-found: error)" unless upload && upload.dig("with", "if-no-files-found") == "error"
-  mutate_runs = (workflow.dig("jobs", "mutants", "steps") || []).map { |step| step["run"].to_s }.select { |run| run.include?("cargo mutants") }
-  selection = (workflow.dig("jobs", "mutants", "steps") || []).find { |step| step["id"] == "select" }
-  errors << "the weekly selection must go by name within its package (-p \"$PACKAGE\" --re \"$REGEX\") and the plan must compute it from the line's files" unless selection && selection["run"].to_s.include?('args+=(-p "$PACKAGE" --re "$REGEX")') && !selection["run"].to_s.include?('args+=(--file') && ((workflow.dig("jobs", "plan", "steps") || []).find { |st| st["id"] == "validate" }&.fetch("run", "").to_s || "").then { |run| run.include?('rotation-selection.py" "$package" "${selection[@]}"') && run.include?('show "$ref_sha:tools/ci/rotation-selection.py"') }
-  errors << "critical selection must go by name (--re \"$REGEX\") within the packages of the list (-p \"$package\") and never by --file" unless selection && selection["run"].to_s.include?('if [[ $MODE == critical ]]; then') && selection["run"].to_s.include?('for package in $PACKAGES; do args+=(-p "$package"); done') && selection["run"].to_s.include?('args+=(--re "$REGEX")') && selection.dig("env", "PACKAGES").to_s.gsub(/\s+/, "") == "${{needs.plan.outputs.packages}}" && selection["run"].to_s.include?('elif [[ $MODE == weekly ]]; then') && selection["run"].to_s.include?('args+=(-p "$PACKAGE")') && selection.dig("env", "REGEX").to_s.gsub(/\s+/, "") == "${{needs.plan.outputs.regex}}"
+  tmt_install = (workflow.dig("jobs", "mutants", "steps") || []).find { |step| step["name"].to_s == "install pinned targeted-mutation" }
+  errors << "mutants must install pinned targeted-mutation 0.23.0" unless tmt_install &&
+    tmt_install["run"].to_s.include?("cargo install targeted-mutation --version '=0.23.0' --locked") &&
+    tmt_install["run"].to_s.include?('cargo tmt --version | tee /dev/stderr | grep -qx "cargo-tmt 0.23.0"')
+  tmt_run_step = (workflow.dig("jobs", "mutants", "steps") || []).find { |step| step["name"].to_s == "run cargo tmt for this package" }
+  errors << "mutants must run tools/ci/tmt-ci-run.py with critical/weekly/diff selection" unless tmt_run_step &&
+    tmt_run_step["run"].to_s.include?("python3 tools/ci/tmt-ci-run.py") &&
+    tmt_run_step["run"].to_s.include?("if [[ $MODE == critical ]]; then") &&
+    tmt_run_step["run"].to_s.include?("extra+=(--critical tools/ci/mutation-critical.txt)") &&
+    tmt_run_step["run"].to_s.include?("elif [[ $MODE == weekly ]]; then") &&
+    tmt_run_step["run"].to_s.include?('extra+=(--files "$FILES")') &&
+    tmt_run_step["run"].to_s.include?('extra+=(--base FETCH_HEAD)')
   check = (workflow.dig("jobs", "mutants", "steps") || []).find { |step| step["name"].to_s == "check the critical list against the tree" }
   errors << "the mutants job must check the critical list against the tree before it mutates (critical-selection.py --check)" unless check && check["if"].to_s.gsub(/\s+/, "") == "needs.plan.outputs.mode=='critical'" && check["run"].to_s.include?("python3 tools/ci/critical-selection.py --check tools/ci/mutation-critical.txt .")
-  # The selection step only lists the mutants (--list); the shard run is the one that mutates.
-  mutate_runs = mutate_runs.reject { |run| run.include?("--list") && !run.include?("--shard") }
-  shardings = mutate_runs.flat_map { |run| run.scan(/--sharding[= ]\S*/) }
-  errors << "the shards must say --sharding slice once on the command line (the summary checks that layout, whatever the ref's mutants.toml says)" unless mutate_runs.size == 1 && shardings == ["--sharding slice"]
-  errors << "no --sharding value but slice may appear anywhere in the workflow" if code.scan(/--sharding[= ]\S*/).any? { |text| text != "--sharding slice" }
   errors << "the summary merge must append summary/summary.md to the step summary" unless merge && merge["run"].to_s.include?('cat summary/summary.md >> "$GITHUB_STEP_SUMMARY"')
   errors << "the summary merge must keep the script's status (exit \"$code\") after showing the summary" unless merge && merge["run"].to_s.include?('exit "$code"') && merge["run"].to_s.include?("|| code=$?")
   checkout = summary.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
@@ -197,9 +203,9 @@ def violations(source, toolchain_channel: nil, lock: ActionsLockContract.read(RO
   # The mutation baseline runs the same suites, so the shard job installs the SDKs before it mutates.
   mutants_runs = (workflow.dig("jobs", "mutants", "steps") || []).map { |step| step["run"].to_s }
   installed_for_mutants = mutants_runs.index { |run| run.include?("pnpm -C conformance install --frozen-lockfile") }
-  mutating = mutants_runs.index { |run| run.include?("--shard ") }
+  mutating = mutants_runs.index { |run| run.include?("tools/ci/tmt-ci-run.py") }
   errors << "mutants must install the conformance SDKs before the shards mutate (pnpm -C conformance install --frozen-lockfile)" unless installed_for_mutants && mutating && installed_for_mutants < mutating
-  errors << "mutants must keep ignored files in the copy under test (--gitignore=false) and the git history (--copy-vcs=true) so the suites find the SDKs and the commit" unless mutants_runs.any? { |run| run.include?("--shard ") && run.include?("--gitignore=false") && run.include?("--copy-vcs=true") }
+  errors << "mutants must pass --copy-fixture conformance/node_modules and --git-index so the suites find the SDKs and git index" unless mutants_runs.any? { |run| run.include?("tools/ci/tmt-ci-run.py") && run.include?("--copy-fixture conformance/node_modules") && run.include?("--git-index") }
   # Inputs are validated where they enter, and everything downstream takes the validated outputs.
   plan = workflow.dig("jobs", "plan", "steps") || []
   validate = plan.find { |step| step["id"] == "validate" }
@@ -209,7 +215,7 @@ def violations(source, toolchain_channel: nil, lock: ActionsLockContract.read(RO
       errors << "plan must validate #{variable}" unless validate["run"].to_s.include?(variable) && validate.fetch("env", {}).key?(variable)
     end
     script = validate["run"].to_s
-    errors << "plan must expose regex" unless workflow.dig("jobs", "plan", "outputs", "regex") == "${{ steps.validate.outputs.regex }}" && script.include?('echo "regex=$regex"')
+    errors << "plan must expose packages" unless workflow.dig("jobs", "plan", "outputs", "packages") == "${{ steps.validate.outputs.packages }}" && script.include?('echo "packages=$packages"')
     errors << "plan must expose fail_on_new_critical" unless workflow.dig("jobs", "plan", "outputs", "fail_on_new_critical") == "${{ steps.validate.outputs.fail_on_new_critical }}" && script.include?('echo "fail_on_new_critical=$fail_on_new_critical"')
     errors << "critical dispatch must be allowed" unless Array(trigger.dig("workflow_dispatch", "inputs", "job", "options")).include?("critical") && script.include?("mutants | nextest | linux-measure | nightly | weekly | critical)")
     { "23 3 * * *" => "nightly INPUT_SHARDS=8", "41 4 * * 6" => "weekly INPUT_SHARDS=16", "17 5 * * 1,3,5" => "critical INPUT_SHARDS=16" }.each do |cron, mapping|
@@ -225,8 +231,8 @@ def violations(source, toolchain_channel: nil, lock: ActionsLockContract.read(RO
     errors << "nightly history curl must not swallow failures" if nightly.match?(/\|\|\s*listing=""/) || curl_lines.any? { |line| line.match?(/\|\|\s*true\b/) }
     errors << "nightly must enable fail_on_new_critical" unless nightly.include?("job=mutants fail_on_new_critical=true") && script.include?("skip=false fail_on_new_critical=false")
     errors << "weekly must report only" if weekly.include?("fail_on_new_critical=true")
-    errors << "critical selection must read the helper and the list from the ref" unless critical.include?('show "$ref_sha:tools/ci/critical-selection.py"') && critical.include?('show "$ref_sha:tools/ci/mutation-critical.txt"') && critical.include?('--regex "$RUNNER_TEMP/mutation-critical.txt"') && critical.include?('job=mutants base_sha="" package="" fail_on_new_critical=true')
-    errors << "critical regex must be validated: one line, no spaces, or the plan fails" unless critical.include?('[[ -n $regex && $regex != *[[:space:]]* ]] || fail') && critical.include?('|| fail "tools/ci/mutation-critical.txt is not a valid list"')
+    errors << "critical selection must read the helper and the list from the ref" unless critical.include?('show "$ref_sha:tools/ci/critical-selection.py"') && critical.include?('show "$ref_sha:tools/ci/mutation-critical.txt"') && critical.include?('--packages "$RUNNER_TEMP/mutation-critical.txt"') && critical.include?('job=mutants base_sha="" package="" fail_on_new_critical=true')
+    errors << "critical package list must be validated" unless critical.include?('|| fail "tools/ci/mutation-critical.txt is not a valid list"') && critical.include?('|| fail "the critical list names a bad package"')
     errors << "plan must refuse a run from the default branch and from a tag" unless script.include?("$GITHUB_REF") && script.include?("refs/heads/$DEFAULT_BRANCH") && script.include?("refs/tags/")
     errors << "plan must resolve the ref and the base inside this repository" unless script.include?("for-each-ref --contains") && script.include?("refs/heads/$value")
     errors << "plan must pin the locale (export LC_ALL=C) before it matches a pattern" unless script.include?("export LC_ALL=C")
