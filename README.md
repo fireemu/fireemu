@@ -1,5 +1,7 @@
 # Fireemu
 
+[![CI](https://github.com/fireemu/fireemu/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fireemu/fireemu/actions/workflows/ci.yml)
+[![Formal verification](https://github.com/fireemu/fireemu/actions/workflows/formal-verification.yml/badge.svg?branch=main)](https://github.com/fireemu/fireemu/actions/workflows/formal-verification.yml)
 [![npm](https://img.shields.io/npm/v/fireemu)](https://www.npmjs.com/package/fireemu)
 
 **Test against Firebase as it behaves in production.**

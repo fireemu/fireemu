@@ -1,0 +1,277 @@
+name: Formal verification
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani:
+    name: Kani
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.100.0"
+      - name: verify the pinned toolchain
+        run: >-
+          rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)"
+      - name: install Kani
+        run: cargo install --locked kani-verifier --version 0.67.0
+      - name: set up Kani
+        run: cargo kani setup
+      - name: test Kani runner
+        run: python3 -m unittest discover -s verification/kani -p 'test_*.py'
+      - name: run bounded proofs
+        run: python3 verification/kani/run.py
+
+  quint:
+    name: Quint
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: install protected verification JDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          java_path="$(readlink -f "$(command -v java)")"
+          source_jdk="$(dirname "$(dirname "$java_path")")"
+          test "$source_jdk" != / && test -x "$source_jdk/bin/java"
+          test -x "$source_jdk/bin/javac" && test -x "$source_jdk/bin/jar"
+
+          protected_jdk="$(sudo mktemp -d /usr/lib/fireemu-quint-jdk.XXXXXX)"
+          sudo cp -aL "$source_jdk"/. "$protected_jdk"/
+          sudo chown -R root:root "$protected_jdk"
+          sudo chmod -R go-w "$protected_jdk"
+          sudo chmod 0755 "$protected_jdk"
+
+          for executable in java javac jar; do
+            path="$protected_jdk/bin/$executable"
+            test -x "$path"
+            resolved="$(readlink -f "$path")"
+            test "$resolved" = "$path"
+          done
+
+          test "$(find "$protected_jdk" -xdev \( ! -user root -o -perm /022 \) -print -quit)" = ""
+          for executable in java javac jar; do
+            path="$protected_jdk/bin/$executable"
+            parent="$path"
+            while true; do
+              test "$(stat -c '%u' "$parent")" = 0
+              mode="$(stat -c '%a' "$parent")"
+              test "$((8#$mode & 022))" = 0
+              test "$parent" != / || break
+              parent="$(dirname "$parent")"
+            done
+          done
+
+          echo "JAVA_HOME=$protected_jdk" >> "$GITHUB_ENV"
+          echo "$protected_jdk/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: verify pinned Rust toolchain
+        run: rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)"
+      - uses: pnpm/action-setup@v4.3.0
+        with:
+          version: "10.32.1"
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: verification/quint/pnpm-lock.yaml
+      - name: install pinned Quint
+        run: pnpm -C verification/quint install --frozen-lockfile
+      - name: install verified Apalache backend
+        run: |
+          quint_home="$RUNNER_TEMP/quint-home"
+          QUINT_HOME="$quint_home" verification/quint/bin/install-apalache
+          echo "QUINT_HOME=$quint_home" >> "$GITHUB_ENV"
+      - name: install verified Quint Rust evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVALUATOR_VERSION: v0.6.0
+          EVALUATOR_ASSET: quint_evaluator-x86_64-unknown-linux-gnu.tar.gz
+          EVALUATOR_SHA256: 61755a09d5052d93a4e75e840059edfd0d3674aeda164b9d2464be3d6e21b1c2
+        run: |
+          manager="$(find verification/quint/node_modules/.pnpm -path '*/@informalsystems/quint/dist/src/rust/binaryManager.js' -print -quit)"
+          grep -q "QUINT_EVALUATOR_VERSION = '$EVALUATOR_VERSION'" "$manager" || { echo "Quint expects a different evaluator than $EVALUATOR_VERSION" >&2; exit 1; }
+          download="$(mktemp -d)"
+          gh release download "evaluator/$EVALUATOR_VERSION" -R informalsystems/quint -p "$EVALUATOR_ASSET" -D "$download"
+          echo "$EVALUATOR_SHA256  $download/$EVALUATOR_ASSET" | sha256sum -c -
+          target="$QUINT_HOME/rust-evaluator-$EVALUATOR_VERSION"
+          mkdir -p "$target"
+          tar -xzf "$download/$EVALUATOR_ASSET" -C "$target" quint_evaluator
+          chmod 0755 "$target/quint_evaluator"
+          rm -rf "$download"
+      - name: configure guarded Quint path
+        run: |
+          echo "QUINT_REAL_BIN=$GITHUB_WORKSPACE/verification/quint/node_modules/.bin/quint" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/verification/quint/bin" >> "$GITHUB_PATH"
+      - name: fetch locked workspace dependencies for offline authority checks
+        run: cargo fetch --locked
+      - name: normal Quint crate tests
+        run: cargo test -p fireemu-verification-quint
+      - name: complete Quint authority pass without retry
+        env:
+          VERIFICATION_PASSES: "1"
+        run: verification/quint/run-verification.sh
+      - name: fail on leaked owned checker processes
+        if: always()
+        shell: bash
+        run: |
+          ps -eo pid=,comm=,args= | awk \
+            -v root="$GITHUB_WORKSPACE/verification/quint" \
+            -v quint="$GITHUB_WORKSPACE/verification/quint/node_modules/.bin/quint" '
+            {
+              pid = $1
+              comm = $2
+              $1 = $2 = ""
+              args = $0
+            }
+            (comm ~ /^node/ && index(args, root)) ||
+            (comm == "timeout" && index(args, quint)) ||
+            (comm ~ /^java/ && (args ~ /tlc2\.TLC/ || args ~ /[Aa]palache/)) {
+              print pid, comm, args
+              leaked = 1
+            }
+            END { exit leaked }
+          '
+
+  loom:
+    name: Loom
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: verify the pinned toolchain
+        run: rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)"
+      - uses: Swatinem/rust-cache@v2.9.3
+        env:
+          RUSTFLAGS: --cfg loom -D warnings
+        with:
+          shared-key: pr-loom
+          workspaces: . -> target/loom
+          cache-bin: "false"
+          save-if: "false"
+      - name: loom scenarios
+        run: cargo test -p fireemu-verification-loom --release --target-dir target/loom
+        env:
+          RUSTFLAGS: --cfg loom -D warnings
+
+  tla:
+    name: TLA+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: install verified tla2tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TLA_VERSION: v1.7.4
+          TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+        run: |
+          set -euo pipefail
+          tla_dir="$RUNNER_TEMP/tla"
+          mkdir -p "$tla_dir/bin"
+          gh release download "$TLA_VERSION" -R tlaplus/tlaplus -p tla2tools.jar -D "$tla_dir"
+          echo "$TLA_SHA256  $tla_dir/tla2tools.jar" | sha256sum -c -
+          cat <<EOF > "$tla_dir/bin/tla2tools"
+          #!/usr/bin/env bash
+          exec java -XX:+UseParallelGC -jar "$tla_dir/tla2tools.jar" "\$@"
+          EOF
+          chmod 0755 "$tla_dir/bin/tla2tools"
+          echo "$tla_dir/bin" >> "$GITHUB_PATH"
+      - name: verify TLA+ specifications
+        env:
+          TLA_WORKERS: "4"
+        run: scripts/verify-formal-specs.sh --tla-only
+
+  lean:
+    name: Lean 4 (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: install verified elan and pinned Lean 4 toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ELAN_VERSION: v4.5.0
+          ELAN_ASSET: elan-x86_64-unknown-linux-gnu.tar.gz
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+        run: |
+          set -euo pipefail
+          download="$(mktemp -d)"
+          gh release download "$ELAN_VERSION" -R leanprover/elan -p "$ELAN_ASSET" -D "$download"
+          echo "$ELAN_SHA256  $download/$ELAN_ASSET" | sha256sum -c -
+          tar -xzf "$download/$ELAN_ASSET" -C "$download"
+          "$download/elan-init" -y --no-modify-path --default-toolchain none
+          rm -rf "$download"
+          export PATH="$HOME/.elan/bin:$PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          toolchains="$(sort -u verification/lean/*/lean-toolchain)"
+          while IFS= read -r tc; do
+            [[ -n "$tc" ]] || continue
+            elan toolchain install "$tc"
+          done <<< "$toolchains"
+      - name: build Lean 4 packages in shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: "4"
+        run: |
+          set -euo pipefail
+          mapfile -t dirs < <(find verification/lean -mindepth 1 -maxdepth 1 -type d | sort)
+          built=0
+          for i in "${!dirs[@]}"; do
+            if (( (i % TOTAL_SHARDS) + 1 != SHARD )); then
+              continue
+            fi
+            dir="${dirs[$i]}"
+            [[ -f "$dir/lakefile.toml" || -f "$dir/lakefile.lean" ]] || continue
+            echo "=== [shard $SHARD/$TOTAL_SHARDS] lake build $(basename "$dir") ==="
+            (cd "$dir" && lake build)
+            built=$((built + 1))
+          done
+          echo "Built $built Lean 4 packages in shard $SHARD/$TOTAL_SHARDS"
+          test "$built" -gt 0
