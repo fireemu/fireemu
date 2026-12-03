@@ -48,6 +48,14 @@ header.header {
 	height: 1.4375rem;
 	background: var(--fe-brand);
 }
+/* The npm and GitHub links take the same hit area as the theme and language buttons. */
+header .header-nav a.external {
+	min-width: 2.75rem;
+}
+/* The two icon links sit as far apart as the buttons after them (the text links keep the wider gap). */
+header .header-nav a.external + a.external {
+	margin-inline-start: -0.375rem;
+}
 .site-title:hover {
 	color: var(--fe-fg);
 }
@@ -69,10 +77,12 @@ site-search > button[data-open-modal] {
 		width: 2.75rem;
 		height: 2.75rem;
 		padding: 0;
+		border-color: transparent;
+		background: transparent;
 		color: var(--fe-fg-secondary);
 	}
 	site-search > button[data-open-modal]:hover {
-		border-color: var(--fe-fg);
+		background: var(--fe-surface-raised);
 		color: var(--fe-fg);
 	}
 }
@@ -214,7 +224,12 @@ starlight-toc a {
 	color: var(--fe-fg-secondary);
 	font-size: var(--fe-text-min);
 }
-starlight-toc a:hover {
+/* Nested entries step back so the top-level outline reads first. */
+starlight-toc ul ul a {
+	color: var(--fe-fg-muted);
+}
+starlight-toc a:hover,
+starlight-toc ul ul a:hover {
 	color: var(--fe-accent);
 }
 starlight-toc a[aria-current='true'] {
@@ -271,11 +286,13 @@ h1#_top {
 
 .sl-markdown-content a:not(:where(.not-content *)) {
 	color: var(--fe-fg);
+	text-decoration-color: var(--fe-border-control);
 	text-decoration-thickness: 1px;
 	text-underline-offset: 4px;
 }
 .sl-markdown-content a:hover:not(:where(.not-content *)) {
 	color: var(--fe-accent);
+	text-decoration-color: currentColor;
 }
 
 .sl-markdown-content > p:not(:where(.not-content *)) {
@@ -384,6 +401,7 @@ starlight-tabs [role='tablist'] {
 	border-bottom: 1px solid var(--fe-border);
 }
 starlight-tabs .tab > [role='tab'] {
+	white-space: nowrap;
 	min-height: 2.75rem;
 	padding: 0.5rem 1.25rem;
 	box-shadow: none;
@@ -407,13 +425,13 @@ starlight-tabs .tab > [role='tab'][aria-selected='true'] {
 	border: 1px solid var(--fe-border-control);
 }
 .sl-link-button.primary {
-	background: var(--fe-action-bg);
-	border-color: var(--fe-action-bg);
-	color: var(--fe-action-fg);
+	background: var(--fe-cta-bg);
+	border-color: var(--fe-cta-bg);
+	color: var(--fe-cta-fg);
 }
 .sl-link-button.primary:hover {
-	background: var(--fe-action-hover);
-	color: var(--fe-action-fg);
+	background: var(--fe-cta-hover);
+	color: var(--fe-cta-fg);
 }
 .sl-link-button.secondary {
 	color: var(--fe-fg);
@@ -440,11 +458,16 @@ starlight-tabs .tab > [role='tab'][aria-selected='true'] {
 	background: var(--fe-info-bg);
 	color: var(--fe-info);
 }
-.sl-badge.success,
+.sl-badge.success {
+	background: var(--fe-success-bg);
+	color: var(--fe-success);
+}
+/* The common, positive status is plain text; only the exceptions keep a box, so they stand out. */
 .status-supported,
 .status-verified,
 .status-implemented {
-	background: var(--fe-success-bg);
+	border: 0;
+	padding: 0;
 	color: var(--fe-success);
 }
 .sl-badge.caution,

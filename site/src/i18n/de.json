@@ -162,5 +162,6 @@
 	"landing.perf.faster": "{ratio} schneller",
 	"landing.perf.lessMemory": "{ratio} des Speichers",
 	"landing.perf.caption": "Gemessen auf {runner} ({runners} Runner × {pairs} gepaarte Läufe, Fireemu {fireemuVersion} im Profil <code>{profile}</code>; Standard ist <code>{defaultProfile}</code>) gegen <code>firebase-tools</code> {officialVersion}. Vorab geladene Artefakte, neuer Prozess je Lauf; keine Aussage zur gesamten CI-Job-Dauer.",
+	"landing.perf.captionDefault": "Gemessen auf {runner} ({runners} Runner × {pairs} gepaarte Läufe, Fireemu {fireemuVersion} im Standardprofil <code>{profile}</code>) gegen <code>firebase-tools</code> {officialVersion}. Vorab geladene Artefakte, neuer Prozess je Lauf; keine Aussage zur gesamten CI-Job-Dauer.",
 	"landing.perf.link": "Vollständige Benchmark-Methodik und Ergebnisse"
 }

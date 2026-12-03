@@ -46,8 +46,8 @@ const { icon, label, class: className } = Astro.props;
 		justify-content: center;
 		width: 2.75rem;
 		height: 2.75rem;
-		border: 1px solid var(--fe-border-control);
-		background: var(--fe-surface);
+		border: 1px solid transparent;
+		background: transparent;
 		color: var(--fe-fg-secondary);
 		cursor: pointer;
 		list-style: none;
@@ -57,7 +57,7 @@ const { icon, label, class: className } = Astro.props;
 	}
 	.fe-menu summary:hover,
 	.fe-menu[open] summary {
-		border-color: var(--fe-fg);
+		background: var(--fe-surface-raised);
 		color: var(--fe-fg);
 	}
 	.fe-menu summary:focus-visible {

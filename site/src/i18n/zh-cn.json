@@ -162,5 +162,6 @@
 	"landing.perf.faster": "快 {ratio}",
 	"landing.perf.lessMemory": "内存 {ratio}",
 	"landing.perf.caption": "在 {runner} 上测得（{runners} 台运行器 × {pairs} 组配对试验，Fireemu {fireemuVersion} 使用 <code>{profile}</code> 配置；产品默认为 <code>{defaultProfile}</code>），对比 <code>firebase-tools</code> {officialVersion}。资产已预先下载，每次试验新启进程；不代表整个 CI 任务总耗时。",
+	"landing.perf.captionDefault": "在 {runner} 上测得（{runners} 台运行器 × {pairs} 组配对试验，Fireemu {fireemuVersion} 使用产品默认的 <code>{profile}</code> 配置），对比 <code>firebase-tools</code> {officialVersion}。资产已预先下载，每次试验新启进程；不代表整个 CI 任务总耗时。",
 	"landing.perf.link": "查看完整基准测试方法与结果"
 }

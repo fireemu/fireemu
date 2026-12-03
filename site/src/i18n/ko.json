@@ -162,5 +162,6 @@
 	"landing.perf.faster": "{ratio} 빠름",
 	"landing.perf.lessMemory": "메모리 {ratio}",
 	"landing.perf.caption": "{runner}에서 측정({runners}대 러너 × {pairs}쌍 시행, Fireemu {fireemuVersion} <code>{profile}</code> 프로필 측정·제품 기본값은 <code>{defaultProfile}</code>), 비교 대상 <code>firebase-tools</code> {officialVersion}. 사전 다운로드 자산 및 매 시행 새 프로세스 기준이며 전체 CI 작업 시간 단축과는 별개입니다.",
+	"landing.perf.captionDefault": "{runner}에서 측정({runners}대 러너 × {pairs}쌍 시행, Fireemu {fireemuVersion} 제품 기본값인 <code>{profile}</code> 프로필로 측정), 비교 대상 <code>firebase-tools</code> {officialVersion}. 사전 다운로드 자산 및 매 시행 새 프로세스 기준이며 전체 CI 작업 시간 단축과는 별개입니다.",
 	"landing.perf.link": "전체 벤치마크 방법과 결과 보기"
 }

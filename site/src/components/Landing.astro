@@ -7,6 +7,7 @@ import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { Code, Tabs, TabItem } from '@astrojs/starlight/components';
 import { loadRepositoryData, verifiedAreaCount } from '../data/compat.mjs';
 import {
+	barWidths,
 	formatMetricValue,
 	formatRatioBadge,
 	formatReductionPercent,
@@ -19,27 +20,37 @@ const { to, t } = pageLocale(Astro.url, import.meta.env.BASE_URL);
 
 const verifiedAreas = verifiedAreaCount((await loadRepositoryData()).closures);
 const bench = loadLatestBenchmark();
+// Each card draws the two medians as bars against the larger one.
+const bars = (metric: { fireemuMedian: number; officialMedian: number }) => {
+	const widths = barWidths(metric);
+	return { fireemuBar: `${widths.fireemu}%`, officialBar: `${widths.official}%` };
+};
 const perfCards = [
 	{
+		...bars(bench.headline.startupMs),
 		label: t('landing.perf.startup.label'),
 		fireemu: formatMetricValue(bench.headline.startupMs.fireemuMedian, bench.headline.startupMs.displayUnit),
 		official: formatMetricValue(bench.headline.startupMs.officialMedian, bench.headline.startupMs.displayUnit),
 		figure: formatRatioBadge(bench.headline.startupMs, 'faster'),
 	},
 	{
+		...bars(bench.headline.idleMemoryMiB),
 		label: t('landing.perf.idleMemory.label'),
 		fireemu: formatMetricValue(bench.headline.idleMemoryMiB.fireemuMedian, bench.headline.idleMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.idleMemoryMiB.officialMedian, bench.headline.idleMemoryMiB.displayUnit),
 		figure: formatReductionPercent(bench.headline.idleMemoryMiB),
 	},
 	{
+		...bars(bench.headline.peakMemoryMiB),
 		label: t('landing.perf.peakMemory.label'),
 		fireemu: formatMetricValue(bench.headline.peakMemoryMiB.fireemuMedian, bench.headline.peakMemoryMiB.displayUnit),
 		official: formatMetricValue(bench.headline.peakMemoryMiB.officialMedian, bench.headline.peakMemoryMiB.displayUnit),
 		figure: formatReductionPercent(bench.headline.peakMemoryMiB),
 	},
 ];
-const perfCaption = t('landing.perf.caption', {
+const perfCaption = t(
+	bench.fireemu.profile === bench.fireemu.defaultProfile ? 'landing.perf.captionDefault' : 'landing.perf.caption',
+	{
 	runner: bench.environment.runner,
 	runners: String(bench.environment.runnerCount),
 	pairs: String(bench.environment.pairsPerRunner),
@@ -47,7 +58,8 @@ const perfCaption = t('landing.perf.caption', {
 	defaultProfile: bench.fireemu.defaultProfile,
 	fireemuVersion: bench.fireemu.version,
 	officialVersion: bench.official.firebaseToolsVersion,
-});
+	},
+);
 
 const startCommands = `npm install --save-dev fireemu
 npx fireemu init
@@ -67,6 +79,12 @@ fireemu up`;
 
 const testCommand = `npx fireemu exec -- npm test`;
 const testCommandStandalone = `fireemu exec -- python -m pytest`;
+const startTabs = [
+	{ label: 'npm', start: startCommands, test: testCommand },
+	{ label: 'Nix (Flakes)', start: startCommandsNix, test: testCommandStandalone },
+	{ label: 'Homebrew', start: startCommandsBrew, test: testCommandStandalone },
+	{ label: 'Shell', start: startCommandsShell, test: testCommandStandalone },
+];
 
 const missingIndexOutput = `FirebaseError: [code=failed-precondition]: The query requires an index.
 You can create it here: https://console.firebase.google.com/...`;
@@ -254,8 +272,8 @@ const resources = [
 >
 	<div class="lp not-content">
 		<section class="lp-hero" id="intro">
-			<div>
-				<h1 id="_top">{t('landing.h1')}</h1>
+			<div class="lp-hero-intro">
+				<h1 id="_top" set:html={t('landing.h1')} />
 				<p class="lp-lede">{t('landing.lede')}</p>
 				<div class="lp-actions">
 					<a class="lp-btn" href={to('getting-started/install/')}>
@@ -266,45 +284,26 @@ const resources = [
 			</div>
 			<aside class="lp-start" aria-label={t('landing.quickStart')}>
 				<Tabs syncKey="install-method">
-					<TabItem label="npm">
-						<Code code={startCommands} lang="sh" title={t('landing.startLocally')} />
-					</TabItem>
-					<TabItem label="Nix (Flakes)">
-						<Code code={startCommandsNix} lang="sh" title={t('landing.startLocally')} />
-					</TabItem>
-					<TabItem label="Homebrew">
-						<Code code={startCommandsBrew} lang="sh" title={t('landing.startLocally')} />
-					</TabItem>
-					<TabItem label="Shell">
-						<Code code={startCommandsShell} lang="sh" title={t('landing.startLocally')} />
-					</TabItem>
+					{
+						startTabs.map((tab) => (
+							<TabItem label={tab.label}>
+								<Code code={tab.start} lang="sh" title={t('landing.startLocally')} />
+								<Code code={tab.test} lang="sh" title={t('landing.runTests')} />
+							</TabItem>
+						))
+					}
 				</Tabs>
+				<p class="lp-meta">
+					{t('landing.runTestsMeta')}{' '}
+					<a href={to('getting-started/connect/')}>{t('landing.connectFirst')}</a>
+				</p>
 				<p class="lp-meta">{t('landing.platforms')}</p>
-				<div class="lp-next">
-					<Tabs syncKey="install-method">
-						<TabItem label="npm">
-							<Code code={testCommand} lang="sh" title={t('landing.runTests')} />
-						</TabItem>
-						<TabItem label="Nix (Flakes)">
-							<Code code={testCommandStandalone} lang="sh" title={t('landing.runTests')} />
-						</TabItem>
-						<TabItem label="Homebrew">
-							<Code code={testCommandStandalone} lang="sh" title={t('landing.runTests')} />
-						</TabItem>
-						<TabItem label="Shell">
-							<Code code={testCommandStandalone} lang="sh" title={t('landing.runTests')} />
-						</TabItem>
-					</Tabs>
-					<p class="lp-meta">
-						{t('landing.runTestsMeta')}{' '}
-						<a href={to('getting-started/connect/')}>{t('landing.connectFirst')}</a>
-					</p>
-				</div>
 			</aside>
 			<div class="lp-perf-strip" id="performance" aria-label={t('landing.perfHeading')}>
 				<div class="lp-perf-bar-head">
 					<p class="lp-perf-eyebrow">
-						<strong>{t('landing.perf.fireemu')}</strong> vs {t('landing.perf.official')}
+						<span class="lp-perf-key is-fireemu">{t('landing.perf.fireemu')}</span>
+						<span class="lp-perf-key">{t('landing.perf.official')}</span>
 					</p>
 					<a class="lp-perf-more" href={to('compatibility/performance/')}>
 						{t('landing.perf.link')} <span aria-hidden="true">→</span>
@@ -317,17 +316,21 @@ const resources = [
 								<dt class="lp-perf-label">{card.label}</dt>
 								<dd class="lp-perf-stat">
 									<span class="lp-perf-figure">{card.figure ?? card.fireemu}</span>
-									<span class="lp-perf-detail">
-										{card.figure ? (
-											<>
-												<strong class="lp-perf-fireemu">{card.fireemu}</strong>
-												{' '}vs {card.official}
-											</>
-										) : (
-											<>
-												{t('landing.perf.official')}: {card.official}
-											</>
-										)}
+									<span class="lp-perf-bars">
+										<span class="lp-perf-row is-fireemu">
+											<span class="sr-only">{t('landing.perf.fireemu')}: </span>
+											<span class="lp-perf-track" aria-hidden="true">
+												<span style={`width: ${card.fireemuBar}`} />
+											</span>
+											<span class="lp-perf-value">{card.fireemu}</span>
+										</span>
+										<span class="lp-perf-row">
+											<span class="sr-only">{t('landing.perf.official')}: </span>
+											<span class="lp-perf-track" aria-hidden="true">
+												<span style={`width: ${card.officialBar}`} />
+											</span>
+											<span class="lp-perf-value">{card.official}</span>
+										</span>
 									</span>
 								</dd>
 							</div>
@@ -344,17 +347,32 @@ const resources = [
 			<div class="lp-label"><h2>{t('landing.productionHeading')}</h2></div>
 			<div>
 				{
-					features.map((feature) => (
-						<article class="lp-feature">
-							<h3>{feature.title}</h3>
-							<p set:html={feature.body} />
-							{feature.output && (
+					features
+						.filter((feature) => feature.output)
+						.map((feature) => (
+							<article class="lp-feature lp-feature-lead">
+								<div>
+									<h3>{feature.title}</h3>
+									<p set:html={feature.body} />
+									<a href={feature.href}>{feature.link}</a>
+								</div>
 								<Code code={feature.output} lang="ansi" title={t('landing.whatTestSees')} wrap />
-							)}
-							<a href={feature.href}>{feature.link}</a>
-						</article>
-					))
+							</article>
+						))
 				}
+				<div class="lp-feature-grid">
+					{
+						features
+							.filter((feature) => !feature.output)
+							.map((feature) => (
+								<article class="lp-feature">
+									<h3>{feature.title}</h3>
+									<p set:html={feature.body} />
+									<a href={feature.href}>{feature.link}</a>
+								</article>
+							))
+					}
+				</div>
 				<p class="lp-more">
 					<a href={to('compatibility/')}>
 						{t('landing.andMore')} <span aria-hidden="true">→</span>
@@ -401,7 +419,7 @@ const resources = [
 			</div>
 		</section>
 
-		<section class="lp-section" id="verification">
+		<section class="lp-section lp-section-tint" id="verification">
 			<div class="lp-label"><h2>{t('landing.verificationHeading')}</h2></div>
 			<div>
 				<div class="lp-evidence">

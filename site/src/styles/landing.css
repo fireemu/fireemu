@@ -50,11 +50,13 @@
 }
 .lp a {
 	color: inherit;
+	text-decoration-color: var(--fe-border-control);
 	text-decoration-thickness: 1px;
 	text-underline-offset: 4px;
 }
 .lp a:hover {
 	color: var(--fe-accent);
+	text-decoration-color: currentColor;
 }
 .lp :not(pre) > code {
 	background: var(--fe-inline-code-bg);
@@ -71,12 +73,29 @@
 .lp-hero {
 	display: grid;
 	grid-template-columns: 1.2fr 1fr;
+	grid-template-areas:
+		'intro start'
+		'perf perf';
 	gap: 2.5rem 3.5rem;
 	padding: 3.5rem 0 2.75rem;
 	border-bottom: 1px solid var(--fe-border);
 }
 .lp-hero > * {
 	min-width: 0;
+}
+.lp-hero-intro {
+	grid-area: intro;
+}
+.lp-start {
+	grid-area: start;
+}
+/* One tab set holds both steps: install, then run the tests. */
+.lp-start .expressive-code + .expressive-code {
+	margin-top: 1rem;
+}
+/* The Japanese heading breaks only between its phrases. */
+.lp h1 > span {
+	display: inline-block;
 }
 .lp-lede {
 	max-width: 32rem;
@@ -96,15 +115,15 @@
 	gap: 1.375rem;
 	min-height: 2.875rem;
 	padding: 0.625rem 1.125rem;
-	background: var(--fe-action-bg);
-	color: var(--fe-action-fg);
+	background: var(--fe-cta-bg);
+	color: var(--fe-cta-fg);
 	font-size: var(--fe-text-min);
 	font-weight: 600;
 	text-decoration: none;
 }
 .lp a.lp-btn:hover {
-	background: var(--fe-action-hover);
-	color: var(--fe-action-fg);
+	background: var(--fe-cta-hover);
+	color: var(--fe-cta-fg);
 }
 .lp-textlink {
 	font-size: var(--fe-text-min);
@@ -117,6 +136,9 @@
 }
 .lp-meta {
 	margin: 0.875rem 0 0;
+}
+.lp-meta + .lp-meta {
+	margin-top: 0.25rem;
 }
 .lp-meta a {
 	white-space: nowrap;
@@ -141,6 +163,16 @@
 }
 .lp-section > * {
 	min-width: 0;
+}
+/* One section sits on a raised band that runs to the window edges. */
+.lp-section-tint {
+	background: var(--fe-surface);
+	box-shadow: 0 0 0 100vmax var(--fe-surface);
+	clip-path: inset(0 -100vmax);
+	border-bottom: 0;
+}
+.lp-section:has(+ .lp-section-tint) {
+	border-bottom: 0;
 }
 .lp-label h2 {
 	max-width: 16.25rem;
@@ -176,6 +208,26 @@
 }
 .lp-feature:first-child {
 	padding-top: 0;
+}
+/* The feature with sample output leads: words on one side, what the test sees on the other. */
+.lp-feature-lead {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+	align-items: start;
+	gap: 1.5rem 2.25rem;
+	padding-bottom: 2rem;
+}
+.lp-feature-lead .expressive-code {
+	margin: 0;
+}
+.lp-feature-grid {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	column-gap: 2.25rem;
+}
+.lp-feature-grid .lp-feature,
+.lp-feature-grid .lp-feature:first-child {
+	padding: 1.625rem 0;
 }
 .lp-feature p {
 	margin-bottom: 0.5rem;
@@ -288,18 +340,17 @@
 }
 
 .lp-services {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	column-gap: 2.25rem;
 	margin: 0;
 }
 .lp-services > div {
-	display: grid;
-	grid-template-columns: 12.8125rem minmax(0, 1fr);
-	gap: 1.5rem;
 	border-top: 1px solid var(--fe-border);
-	padding: 1.25rem 0;
+	padding: 1.125rem 0 1.25rem;
 }
-.lp-services > div:first-child {
-	border-top: 0;
-	padding-top: 0;
+.lp-services dt {
+	margin-bottom: 0.25rem;
 }
 .lp-services dt {
 	font-weight: 600;
@@ -406,15 +457,20 @@
 		margin-bottom: 0;
 		font-size: 2.25rem;
 	}
-	.lp-services > div {
-		grid-template-columns: 10.625rem minmax(0, 1fr);
-		gap: 1.125rem;
-	}
 }
 @media (max-width: 50rem) {
 	.lp-hero {
 		grid-template-columns: 1fr;
+		grid-template-areas:
+			'intro'
+			'start'
+			'perf';
 		padding: 2.375rem 0 2.25rem;
+	}
+	.lp-feature-lead,
+	.lp-feature-grid,
+	.lp-services {
+		grid-template-columns: 1fr;
 	}
 	.lp-section {
 		grid-template-columns: 1fr;
@@ -429,10 +485,6 @@
 	.lp-perf-grid {
 		grid-template-columns: 1fr;
 		gap: 1.25rem;
-	}
-	.lp-services > div {
-		grid-template-columns: 1fr;
-		gap: 0.5rem;
 	}
 }
 @media (max-width: 30rem) {
@@ -466,7 +518,7 @@
 /* ---- Compact 3-card benchmark strip inside Hero ---- */
 
 .lp-perf-strip {
-	grid-column: 1 / -1;
+	grid-area: perf;
 	scroll-margin-top: calc(var(--sl-nav-height) + 1.5rem);
 }
 .lp-perf-bar-head {
@@ -478,13 +530,28 @@
 	margin-bottom: 0.75rem;
 }
 .lp-perf-eyebrow {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.25rem 1.125rem;
 	margin: 0;
 	font-size: var(--fe-text-min);
 	color: var(--fe-fg-muted);
 }
-.lp-perf-eyebrow strong {
+/* The legend of the bars below. */
+.lp-perf-key::before {
+	content: '';
+	display: inline-block;
+	width: 0.625rem;
+	height: 0.625rem;
+	margin-inline-end: 0.5rem;
+	background: var(--fe-border-control);
+}
+.lp-perf-key.is-fireemu {
 	font-weight: 600;
 	color: var(--fe-fg);
+}
+.lp-perf-key.is-fireemu::before {
+	background: var(--fe-brand);
 }
 .lp-perf-more {
 	font-size: var(--fe-text-min);
@@ -500,7 +567,7 @@
 }
 .lp-perf-card {
 	background: var(--fe-bg);
-	padding: 1.375rem 1.5rem;
+	padding: 1.375rem 1.5rem 1.25rem;
 	display: flex;
 	flex-direction: column;
 	gap: 0.375rem;
@@ -525,29 +592,65 @@
 	font-weight: 600;
 	letter-spacing: -0.03em;
 	line-height: 1.05;
-	color: var(--fe-accent);
+	color: var(--fe-figure);
 	font-variant-numeric: tabular-nums;
 	margin-bottom: 0.375rem;
 }
-.lp-perf-detail {
+.lp-perf-label {
+	flex: 1;
+}
+/* Two bars per card, drawn against the larger median. */
+.lp-perf-bars {
 	order: 3;
-	display: block;
+	display: grid;
+	gap: 0.375rem;
+	margin-top: 0.5rem;
+}
+.lp-perf-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: center;
+	gap: 0.75rem;
 	font-size: var(--fe-text-min);
-	line-height: 1.5;
+	line-height: 1.4;
 	color: var(--fe-fg-muted);
 	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
 }
-.lp-perf-fireemu {
+.lp-perf-row .sr-only {
+	position: absolute;
+}
+.lp-perf-track {
+	display: block;
+	height: 0.5rem;
+}
+.lp-perf-track > span {
+	display: block;
+	height: 100%;
+	background: var(--fe-border-control);
+}
+.lp-perf-row.is-fireemu {
 	font-weight: 600;
 	color: var(--fe-fg);
 }
-.lp-perf-caption {
-	margin: 1rem 0 0;
+.lp-perf-row.is-fireemu .lp-perf-track > span {
+	background: var(--fe-brand);
+}
+.lp-perf-value {
+	min-width: 4.75rem;
+	text-align: end;
+}
+.lp .lp-perf-caption {
+	margin: 1.125rem 0 0;
 	color: var(--fe-fg-muted);
 	font-size: var(--fe-text-min);
 	line-height: 1.6;
 }
 @media (max-width: 50rem) {
+	/* A long link label (German) wraps instead of pushing the page wider than the screen. */
+	.lp-perf-more {
+		white-space: normal;
+	}
 	.lp-perf-cards {
 		grid-template-columns: 1fr;
 	}
@@ -584,4 +687,11 @@
 /* An opening bracket that starts a line (「) sits flush with the left edge instead of half a space in. */
 .lp :is(h1, h2, h3):lang(ja) {
 	text-spacing-trim: trim-start;
+}
+
+/* The Japanese heading is a little smaller on a phone so each phrase fits on its own line. */
+@media (max-width: 30rem) {
+	.lp h1:lang(ja) {
+		font-size: 2.125rem;
+	}
 }

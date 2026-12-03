@@ -22,6 +22,10 @@
 	--fe-action-fg: oklch(21% 0.01 247);
 	--fe-action-hover: oklch(93.5% 0.012 245);
 	--fe-action-active: oklch(86% 0.012 245);
+	--fe-cta-bg: var(--fe-brand);
+	--fe-cta-fg: oklch(21% 0.01 247);
+	--fe-cta-hover: oklch(89% 0.11 84);
+	--fe-figure: var(--fe-accent);
 	--fe-focus: oklch(86% 0.11 82);
 	--fe-success: oklch(80% 0.075 147);
 	--fe-success-bg: oklch(29% 0.018 147);
@@ -64,6 +68,10 @@
 	--fe-action-fg: oklch(98.8% 0.004 245);
 	--fe-action-hover: oklch(27.5% 0.01 250);
 	--fe-action-active: oklch(24.5% 0.01 250);
+	--fe-cta-bg: var(--fe-action-bg);
+	--fe-cta-fg: var(--fe-action-fg);
+	--fe-cta-hover: var(--fe-action-hover);
+	--fe-figure: var(--fe-fg);
 	--fe-focus: oklch(44.5% 0.085 75);
 	--fe-success: oklch(40% 0.075 147);
 	--fe-success-bg: oklch(95.5% 0.018 147);

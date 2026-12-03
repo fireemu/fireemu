@@ -162,5 +162,6 @@
 	"landing.perf.faster": "{ratio} más rápido",
 	"landing.perf.lessMemory": "{ratio} de memoria",
 	"landing.perf.caption": "Medido en {runner} ({runners} runners × {pairs} pruebas emparejadas, Fireemu {fireemuVersion} en perfil <code>{profile}</code>; el valor por defecto es <code>{defaultProfile}</code>) frente a <code>firebase-tools</code> {officialVersion}. Recursos predescargados y proceso nuevo por prueba; no equivale al ahorro total del trabajo de CI.",
+	"landing.perf.captionDefault": "Medido en {runner} ({runners} runners × {pairs} pruebas emparejadas, Fireemu {fireemuVersion} en el perfil por defecto <code>{profile}</code>) frente a <code>firebase-tools</code> {officialVersion}. Recursos predescargados y proceso nuevo por prueba; no equivale al ahorro total del trabajo de CI.",
 	"landing.perf.link": "Ver metodología y resultados completos"
 }
