@@ -11,5 +11,14 @@
     "firebase-functions": "7.3.2",
     "@google-cloud/functions-framework": "5.0.5"
   },
-  "packageManager": "pnpm@10.19.0"
+  "packageManager": "pnpm@10.19.0",
+  "pnpm": {
+    "overrides": {
+      "cross-spawn": "^7.1.0",
+      "fast-xml-parser": "^5.12.1",
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.8",
+      "websocket-driver": "^0.8.2"
+    }
+  }
 }

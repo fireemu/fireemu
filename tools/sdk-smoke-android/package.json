@@ -1,1 +1,14 @@
-{"name":"fireemu-android-sdk-smoke","private":true,"devDependencies":{"firebase-tools":"15.28.2"}}
+{
+  "name": "fireemu-android-sdk-smoke",
+  "private": true,
+  "devDependencies": {
+    "firebase-tools": "15.28.2"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.0",
+    "minimatch": "^11.0.8",
+    "tar": "^8.0.2",
+    "glob": "^14.0.6",
+    "ws": "^8.23.0"
+  }
+}
