@@ -26,6 +26,7 @@
 	--fe-cta-fg: oklch(21% 0.01 247);
 	--fe-cta-hover: oklch(89% 0.11 84);
 	--fe-figure: var(--fe-accent);
+	--fe-band: var(--fe-surface);
 	--fe-focus: oklch(86% 0.11 82);
 	--fe-success: oklch(80% 0.075 147);
 	--fe-success-bg: oklch(29% 0.018 147);
@@ -72,6 +73,7 @@
 	--fe-cta-fg: var(--fe-action-fg);
 	--fe-cta-hover: var(--fe-action-hover);
 	--fe-figure: var(--fe-fg);
+	--fe-band: oklch(94.6% 0.01 245);
 	--fe-focus: oklch(44.5% 0.085 75);
 	--fe-success: oklch(40% 0.075 147);
 	--fe-success-bg: oklch(95.5% 0.018 147);

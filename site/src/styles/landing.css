@@ -134,17 +134,14 @@
 	color: var(--fe-fg-muted);
 	font-size: var(--fe-text-min);
 }
-.lp-meta {
+.lp .lp-meta {
 	margin: 0.875rem 0 0;
 }
-.lp-meta + .lp-meta {
+.lp .lp-meta + .lp-meta {
 	margin-top: 0.25rem;
 }
 .lp-meta a {
 	white-space: nowrap;
-}
-.lp-next {
-	margin-top: 1.75rem;
 }
 
 /* ---- Sections: label column and content column ---- */
@@ -166,8 +163,8 @@
 }
 /* One section sits on a raised band that runs to the window edges. */
 .lp-section-tint {
-	background: var(--fe-surface);
-	box-shadow: 0 0 0 100vmax var(--fe-surface);
+	background: var(--fe-band);
+	box-shadow: 0 0 0 100vmax var(--fe-band);
 	clip-path: inset(0 -100vmax);
 	border-bottom: 0;
 }
@@ -217,7 +214,7 @@
 	gap: 1.5rem 2.25rem;
 	padding-bottom: 2rem;
 }
-.lp-feature-lead .expressive-code {
+.lp .lp-feature-lead .expressive-code {
 	margin: 0;
 }
 .lp-feature-grid {
@@ -234,6 +231,7 @@
 	color: var(--fe-fg-secondary);
 }
 .lp-feature > a,
+.lp-feature-lead a,
 .lp-pair a {
 	font-size: var(--fe-text-min);
 }
