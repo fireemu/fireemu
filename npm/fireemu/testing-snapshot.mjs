@@ -134,6 +134,7 @@ async function restoreDirectoryModes(directories,signal){
   const limit=Number.isSafeInteger(copySupport.maxConcurrentFiles)&&copySupport.maxConcurrentFiles>=1?copySupport.maxConcurrentFiles:16;
   let failed=false;
   try{
+    checkSignal(signal);
     const writable=[],restricted=[];
     for(const entry of directories){
       if((entry[1]&0o700)===0o700)writable.push(entry);
@@ -141,6 +142,7 @@ async function restoreDirectoryModes(directories,signal){
     }
     if(writable.length){
       const results=await mapWithLimit(writable,limit,async([path,mode])=>{
+        checkSignal(signal);
         touched.push(path);
         try{return await checked(signal,()=>chmod(path,mode));}
         catch(error){failed=true;throw error;}
@@ -149,12 +151,12 @@ async function restoreDirectoryModes(directories,signal){
       checkSignal(signal);
     }
     for(const [path,mode] of restricted){
+      checkSignal(signal);
       touched.push(path);
       await checked(signal,()=>chmod(path,mode));
     }
   }catch(error){
-    const rollbackTargets=touched.length?touched:directories.map(([path])=>path);
-    await mapWithLimit(rollbackTargets,limit,path=>chmod(path,0o700).catch(()=>{}));
+    if(touched.length)await mapWithLimit(touched,limit,path=>chmod(path,0o700).catch(()=>{}));
     throw error;
   }
 }
@@ -329,10 +331,10 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     progress.trees??=[];
     progress.activeTree=undefined;
   }
-  const withTreeProgress=async(kind,source,fn)=>{
+  const withTreeProgress=async(kind,source,fn,{symlinkable=false}={})=>{
     if(!progress)return fn(undefined);
     const previous=progress.activeTree;
-    const treeStats={kind,source,files:0,bytes:0,startedAt:performance.now()};
+    const treeStats={kind,source,files:0,bytes:0,symlinkable,startedAt:performance.now()};
     progress.activeTree=treeStats;
     try{
       const result=await fn(treeStats);
@@ -406,7 +408,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     }
     return false;
   };
-  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false,isFunctionsRoot=false,treeKind='dependency tree'}={})=>{
+  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false,isFunctionsRoot=false,treeKind='dependency tree',symlinkable=false}={})=>{
     try{
       const canonical=await checked(signal,()=>realpath(source));
       const pythonRoot=isFunctionsRoot&&!symlinkDeps&&await isPythonCodebaseRoot(canonical);
@@ -427,9 +429,12 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
           externalDepLinks.push([path,join(destination,relative(canonical,path))]);
           return false;
         }
+        if(treeStats&&isFunctionsRoot&&!symlinkDeps&&path!==canonical&&SYMLINK_DEP_DIRS.has(name)&&(info.isDirectory()||info.isSymbolicLink())){
+          treeStats.symlinkable=true;
+        }
         if(info.isSymbolicLink())links.push([path,join(destination,relative(canonical,path))]);
         return true;
-      }}));
+      }}),{symlinkable});
       for(const [sourceDep,targetDep] of externalDepLinks){
         const resolvedDep=await checked(signal,()=>realpath(sourceDep));
         const depStat=await checked(signal,()=>lstat(resolvedDep));
@@ -456,7 +461,9 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
             while(basename(context)!=='node_modules'&&dirname(context)!==context)context=dirname(context);
             if(basename(context)!=='node_modules')context=target;
             const destination=join(baseline,`linked-${sequence++}`,...(basename(context)==='node_modules'?['node_modules']:[]));
-            await captureTree(context,destination,linkedExcludes,{treeKind:'linked dependency'});
+            const fromNodePath=treeKind==='NODE_PATH'||(treeKind==='linked dependency'&&!symlinkable);
+            const insideDepDir=relative(canonical,sourceLink).split(sep).some(part=>SYMLINK_DEP_DIRS.has(part));
+            await captureTree(context,destination,linkedExcludes,{treeKind:'linked dependency',symlinkable:!fromNodePath&&(symlinkable||insideDepDir)});
             copied=join(destination,relative(context,target));
           }
           await checked(signal,()=>unlink(targetLink));
@@ -499,7 +506,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
         await checked(signal,()=>symlink(process.platform==='win32'?graph.get(canonical):relative(ancestor,graph.get(canonical)),target,process.platform==='win32'?'junction':'dir'));
         relocationLinks.push(relative(baseline,target));
       }
-      else await captureTree(modules,target,[],{treeKind:'ancestor node_modules'});
+      else await captureTree(modules,target,[],{treeKind:'ancestor node_modules',symlinkable:true});
     }
     return destination;
   };
@@ -651,7 +658,7 @@ function runCloneCommand(command,args,signal){
   return new Promise((resolve,reject)=>{
     if(signal?.aborted){reject(signal.reason??Object.assign(Error('The operation was aborted'),{name:'AbortError'}));return;}
     const child=spawn(command,args,{stdio:['ignore','ignore','ignore'],windowsHide:true});
-    let settled=false,aborted=false;
+    let settled=false,aborted=false,spawnError;
     const onAbort=()=>{
       aborted=true;
       try{child.kill('SIGTERM');}catch{}
@@ -664,9 +671,13 @@ function runCloneCommand(command,args,signal){
       if(error)reject(error);
       else resolve();
     };
-    child.once('error',error=>finish(error));
+    child.once('error',error=>{
+      if(child.pid===undefined)finish(error);
+      else spawnError=error;
+    });
     child.once('close',(code,sig)=>{
       if(aborted||signal?.aborted)finish(signal?.reason??Object.assign(Error('The operation was aborted'),{name:'AbortError'}));
+      else if(spawnError)finish(spawnError);
       else if(code===0&&!sig)finish(null);
       else finish(Error(`clone command exited ${code??sig}`));
     });

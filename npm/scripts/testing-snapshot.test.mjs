@@ -1772,7 +1772,9 @@ test('snapshot timeout diagnostics report phase, progress, active ancestor node_
       snapshotTimeoutMs: 40,
     }),
     error => {
-      assert.match(error.message, /^test world snapshot timed out during initial input snapshot after \d+ ms \(snapshotTimeoutMs: 40\):/);
+      const m = error.message.match(/^test world snapshot timed out during initial input snapshot after (\d+) ms \(snapshotTimeoutMs: 40\):/);
+      assert.ok(m, error.message);
+      assert.ok(Number(m[1]) < 10_000, `elapsedMs must be reasonable: ${m[1]}`);
       assert.match(error.message, /active tree: ancestor node_modules/);
       assert.ok(error.message.includes(JSON.stringify(ancModules)), `expected ancestor path in: ${error.message}`);
       assert.match(error.message, /Pass functionsSnapshotMode: "symlink-deps"/);
@@ -1972,4 +1974,121 @@ test('cancelled tree clone waits for child close before removing destination dir
   await assert.rejects(pending, /cancel clone/);
   assert.equal(await readFile(marker, 'utf8'), 'closed', 'child process closed before rejection and cleanup completed');
   await assert.rejects(stat(genDir), { code: 'ENOENT' });
+});
+
+test('timeout diagnostics omit symlink-deps hint for plain Functions source without deps and for NODE_PATH links', async t => {
+  await withCloneSupport(t, { file: false, tree: false });
+  const savedCopy = { ...copySupport };
+  copySupport.streamCopyThresholdBytes = 0;
+  t.after(() => Object.assign(copySupport, savedCopy));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-diag-nodepath-')));
+  const tempRoot = join(root, 'tmp');
+  const fnDir = join(root, 'functions');
+  const globalRoot = join(root, 'global-modules');
+  const externalPkg = join(root, 'external-pkg');
+  await mkdir(tempRoot);
+  await mkdir(fnDir);
+  await mkdir(globalRoot);
+  await mkdir(externalPkg);
+  const plainSlow = join(fnDir, 'plain.js');
+  const linkedSlow = join(externalPkg, 'slow.js');
+  await writeFile(plainSlow, 'exports.a = 1;');
+  await writeFile(linkedSlow, 'module.exports = 1;');
+  await symlink(externalPkg, join(globalRoot, 'ext-pkg'), directoryLink);
+  t.after(() => removeSnapshotTree(root));
+
+  let blockPath = plainSlow;
+  const realCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (path, options) => {
+    if (path === blockPath) return new Readable({ signal: options.signal, read() {} });
+    return realCreateReadStream(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  await assert.rejects(
+    createTestWorld({
+      cwd: root,
+      functionsSource: fnDir,
+      services: ['auth', 'functions'],
+      env: { ...process.env, NODE_PATH: '' },
+      binaryPath: process.execPath,
+      tempRoot,
+      snapshotTimeoutMs: 40,
+    }),
+    error => {
+      assert.match(error.message, /active tree: functions source/);
+      assert.match(error.message, /Narrow unused inputs or raise snapshotTimeoutMs/);
+      assert.doesNotMatch(error.message, /symlink-deps/);
+      return true;
+    },
+  );
+
+  blockPath = linkedSlow;
+  await assert.rejects(
+    createTestWorld({
+      cwd: root,
+      functionsSource: fnDir,
+      services: ['auth', 'functions'],
+      env: { ...process.env, NODE_PATH: globalRoot },
+      binaryPath: process.execPath,
+      tempRoot,
+      snapshotTimeoutMs: 40,
+    }),
+    error => {
+      assert.match(error.message, /active tree: linked dependency/);
+      assert.match(error.message, /Narrow unused inputs or raise snapshotTimeoutMs/);
+      assert.doesNotMatch(error.message, /symlink-deps/);
+      return true;
+    },
+  );
+  assert.deepEqual(await readdir(tempRoot), []);
+});
+
+test('streamCopyThresholdBytes boundary routes threshold-1 to fast copyFile and threshold to streamCopy, and failed tree clone caches noTreeClone', async t => {
+  await withCloneSupport(t, { file: false, tree: false });
+  const savedCopy = { ...copySupport };
+  copySupport.streamCopyThresholdBytes = 64;
+  t.after(() => Object.assign(copySupport, savedCopy));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-threshold-')));
+  const fnDir = join(root, 'functions');
+  await mkdir(fnDir);
+  const below = join(fnDir, 'below.bin');
+  const exact = join(fnDir, 'exact.bin');
+  await writeFile(below, Buffer.alloc(63, 0x41));
+  await writeFile(exact, Buffer.alloc(64, 0x42));
+  t.after(() => removeSnapshotTree(root));
+
+  const streamPaths = [];
+  const realCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (path, options) => {
+    streamPaths.push(path);
+    return realCreateReadStream(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const worldDir = join(root, 'world');
+  await mkdir(worldDir, { mode: 0o700 });
+  const snap = await snapshotInputs({ cwd: root, functionsSource: fnDir, services: ['functions'], env: { NODE_PATH: '' } }, worldDir);
+  assert.ok(!streamPaths.includes(below), 'threshold - 1 uses fast copyFile');
+  assert.ok(streamPaths.includes(exact), 'exact threshold uses streamCopy');
+
+  // Verify failed tree clone caches noTreeClone so a second generation skips spawning the tool.
+  let cloneAttempts = 0;
+  const failScript = join(root, 'fail-clone.mjs');
+  await writeFile(failScript, 'process.exit(1);\n');
+  await withCloneSupport(t, {
+    file: false,
+    tree: true,
+    treeCommand: process.execPath,
+    treeArguments: (_s, _d) => { cloneAttempts++; return [failScript]; },
+  });
+  await prepareGeneration(snap, join(worldDir, 'gen-1'));
+  assert.equal(cloneAttempts, 1);
+  assert.equal(snap.noTreeClone, true);
+  await prepareGeneration(snap, join(worldDir, 'gen-2'));
+  assert.equal(cloneAttempts, 1, 'second generation skips failed tree clone');
 });
