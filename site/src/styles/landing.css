@@ -549,7 +549,7 @@
 	color: var(--fe-fg);
 }
 .lp-perf-key.is-fireemu::before {
-	background: var(--fe-brand);
+	background: var(--fe-bar);
 }
 .lp-perf-more {
 	font-size: var(--fe-text-min);
@@ -632,7 +632,7 @@
 	color: var(--fe-fg);
 }
 .lp-perf-row.is-fireemu .lp-perf-track > span {
-	background: var(--fe-brand);
+	background: var(--fe-bar);
 }
 .lp-perf-value {
 	min-width: 4.75rem;
