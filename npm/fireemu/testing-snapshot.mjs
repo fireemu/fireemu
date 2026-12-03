@@ -1,5 +1,5 @@
 // Snapshot caller-owned input once; each generation gets its own writable copy.
-import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
+import { constants as fsConstants, copyFile as fsCopyFile, createReadStream, createWriteStream } from 'node:fs';
 import fsp, { mkdir, open, readFile, writeFile, realpath, symlink, lstat, stat, unlink, readdir, readlink, chmod, rm } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { pipeline } from 'node:stream/promises';
@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { resolveBinary, ensureExecutable } from './binary.mjs';
 
 const runFile = promisify(execFile);
+const copyFileAsync = promisify(fsCopyFile);
 
 function checkSignal(signal){signal?.throwIfAborted();}
 
@@ -48,13 +49,13 @@ export function functionsSelected(services){
 // Internal: tests replace these to exercise each path on any platform.
 export const cloneSupport={
   file:process.platform==='linux'||process.platform==='darwin',
-  tree:process.platform==='darwin',
+  tree:process.platform==='darwin'||process.platform==='linux',
   treeCommand:'/bin/cp',
-  treeArguments:(source,destination)=>['-c','-R','-p',source,destination],
+  treeArguments:(source,destination)=>process.platform==='linux'?['--reflink=always','-R','-p',source,destination]:['-c','-R','-p',source,destination],
 };
 
 // Internal bound shared by portable snapshots and deterministic copy benchmarks.
-export const copySupport={maxConcurrentFiles:4};
+export const copySupport={maxConcurrentFiles:16,streamCopyThresholdBytes:1024*1024};
 
 /** Counters for one snapshot or generation copy; `noClone` remembers source devices that cannot clone. */
 function createCopyStats(){
@@ -113,9 +114,34 @@ async function checked(signal,operation){
   return value;
 }
 
+async function mapWithLimit(items,limit,fn){
+  const results=new Array(items.length);
+  let cursor=0;
+  const workerCount=Math.min(limit,items.length);
+  const workers=Array.from({length:workerCount},async()=>{
+    while(cursor<items.length){
+      const index=cursor++;
+      try{results[index]={status:'fulfilled',value:await fn(items[index],index)};}
+      catch(reason){results[index]={status:'rejected',reason};}
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 async function restoreDirectoryModes(directories,signal){
   try{
-    for(const [path,mode] of directories)await checked(signal,()=>chmod(path,mode));
+    const writable=[],restricted=[];
+    for(const entry of directories){
+      if((entry[1]&0o700)===0o700)writable.push(entry);
+      else restricted.push(entry);
+    }
+    if(writable.length){
+      const limit=Number.isSafeInteger(copySupport.maxConcurrentFiles)&&copySupport.maxConcurrentFiles>=1?copySupport.maxConcurrentFiles:16;
+      const results=await mapWithLimit(writable,limit,([path,mode])=>checked(signal,()=>chmod(path,mode)));
+      for(const result of results)if(result.status==='rejected')throw result.reason;
+    }
+    for(const [path,mode] of restricted)await checked(signal,()=>chmod(path,mode));
   }catch(error){
     await Promise.all(directories.map(([path])=>chmod(path,0o700).catch(()=>{})));
     throw error;
@@ -130,27 +156,38 @@ async function streamCopy(input,output,info,signal){
 
 // A source device that refuses a clone is copied normally from then on; the real copy reports
 // genuine I/O errors.
-async function copyRegularFile(input,output,info,{signal,stats}){
-  let cloned=false;
+async function copyRegularFile(input,output,info,{signal,stats,treeStats}){
+  let cloned=false,usedCopyFile=false;
   if(cloneSupport.file&&!stats.noClone.has(info.dev)){
     try{
       checkSignal(signal);
       await fsp.copyFile(input,output,fsConstants.COPYFILE_FICLONE_FORCE|fsConstants.COPYFILE_EXCL);
       cloned=true;
+      usedCopyFile=true;
     }catch(error){
       checkSignal(signal);
       stats.noClone.add(info.dev);
       await rm(output,{force:true});
     }
   }
-  if(!cloned)await streamCopy(input,output,info,signal);
+  if(!cloned){
+    const threshold=copySupport.streamCopyThresholdBytes??(1024*1024);
+    if(info.size<threshold){
+      checkSignal(signal);
+      await copyFileAsync(input,output,fsConstants.COPYFILE_EXCL);
+      usedCopyFile=true;
+    }else{
+      await streamCopy(input,output,info,signal);
+    }
+  }
   checkSignal(signal);
-  await checked(signal,()=>chmod(output,info.mode&0o777));
+  if(!usedCopyFile||process.platform==='win32')await checked(signal,()=>chmod(output,info.mode&0o777));
   stats.files++;stats.bytes+=info.size;
+  if(treeStats){treeStats.files++;treeStats.bytes+=info.size;}
   if(cloned)stats.cloned++;
 }
 
-async function copyInputTree(source,destination,{signal,dereference=true,filter,directoryModes,stats=createCopyStats()}={}){
+async function copyInputTree(source,destination,{signal,dereference=true,filter,directoryModes,stats=createCopyStats(),treeStats}={}){
   const directories=[];
   const maxConcurrentFiles=copySupport.maxConcurrentFiles;
   if(!Number.isSafeInteger(maxConcurrentFiles)||maxConcurrentFiles<1)throw RangeError('portable snapshot copy bound must be a positive safe integer');
@@ -180,7 +217,7 @@ async function copyInputTree(source,destination,{signal,dereference=true,filter,
     const index=nextCopy++;
     let operation;
     operation=(async()=>{
-      try{await copyRegularFile(input,output,info,{signal:copySignal,stats});}
+      try{await copyRegularFile(input,output,info,{signal:copySignal,stats,treeStats});}
       catch(error){
         // Earlier leaves must finish: their errors precede this one in serial traversal.
         stopCopies(error,index);
@@ -260,7 +297,7 @@ async function readConfiguration(path, options, signal) {
   }
 }
 
-export async function snapshotInputs(options, root, signal=options.signal) {
+export async function snapshotInputs(options, root, signal=options.signal, progress=undefined) {
   checkSignal(signal);
   const started=performance.now();
   const stats=createCopyStats();
@@ -273,6 +310,31 @@ export async function snapshotInputs(options, root, signal=options.signal) {
   if(!['copy','symlink-deps','in-place'].includes(functionsSnapshotMode)){
     throw TypeError('functionsSnapshotMode must be "copy", "symlink-deps", or "in-place"');
   }
+  if(progress){
+    progress.phase='initial input snapshot';
+    progress.functionsSnapshotMode=functionsSnapshotMode;
+    progress.withFunctions=withFunctions;
+    progress.current=stats;
+    progress.trees??=[];
+    progress.activeTree=undefined;
+  }
+  const withTreeProgress=async(kind,source,fn)=>{
+    if(!progress)return fn(undefined);
+    const previous=progress.activeTree;
+    const treeStats={kind,source,files:0,bytes:0,startedAt:performance.now()};
+    progress.activeTree=treeStats;
+    try{
+      const result=await fn(treeStats);
+      treeStats.elapsedMs=Math.round(performance.now()-treeStats.startedAt);
+      progress.trees.push(treeStats);
+      if(progress.activeTree===treeStats)progress.activeTree=previous;
+      return result;
+    }catch(error){
+      treeStats.elapsedMs=Math.round(performance.now()-treeStats.startedAt);
+      progress.trees.push(treeStats);
+      throw error;
+    }
+  };
   const cwd=resolve(options.cwd??process.cwd());
   const nodePathExcludes=options.nodePathExcludes===undefined?[]:options.nodePathExcludes;
   const packageName=value=>{
@@ -333,14 +395,14 @@ export async function snapshotInputs(options, root, signal=options.signal) {
     }
     return false;
   };
-  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false,isFunctionsRoot=false}={})=>{
+  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false,isFunctionsRoot=false,treeKind='dependency tree'}={})=>{
     try{
       const canonical=await checked(signal,()=>realpath(source));
       const pythonRoot=isFunctionsRoot&&!symlinkDeps&&await isPythonCodebaseRoot(canonical);
       graph.set(canonical,destination);
       const links=[];
       const externalDepLinks=[];
-      await copyInputTree(canonical,destination,{signal,dereference:false,directoryModes,stats,filter:(path,info)=>{
+      await withTreeProgress(treeKind,canonical,treeStats=>copyInputTree(canonical,destination,{signal,dereference:false,directoryModes,stats,treeStats,filter:(path,info)=>{
         if(excludes.includes(path)){omitted.add(path);return false;}
         const name=basename(path);
         if(['.git','.worktree'].includes(name))return false;
@@ -356,7 +418,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
         }
         if(info.isSymbolicLink())links.push([path,join(destination,relative(canonical,path))]);
         return true;
-      }});
+      }}));
       for(const [sourceDep,targetDep] of externalDepLinks){
         const resolvedDep=await checked(signal,()=>realpath(sourceDep));
         const depStat=await checked(signal,()=>lstat(resolvedDep));
@@ -383,7 +445,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
             while(basename(context)!=='node_modules'&&dirname(context)!==context)context=dirname(context);
             if(basename(context)!=='node_modules')context=target;
             const destination=join(baseline,`linked-${sequence++}`,...(basename(context)==='node_modules'?['node_modules']:[]));
-            await captureTree(context,destination,linkedExcludes);
+            await captureTree(context,destination,linkedExcludes,{treeKind:'linked dependency'});
             copied=join(destination,relative(context,target));
           }
           await checked(signal,()=>unlink(targetLink));
@@ -415,7 +477,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
     const container=join(baseline,`functions-${sequence++}`);
     const depth=dependencies.at(-1)?.level??0;
     const destination=join(container,...Array(depth).fill('source'));
-    await captureTree(source,destination,[],{symlinkDeps,isFunctionsRoot:true});
+    await captureTree(source,destination,[],{symlinkDeps,isFunctionsRoot:true,treeKind:'functions source'});
     for(const {modules,level} of dependencies){
       let ancestor=destination;for(let count=0;count<level;count++)ancestor=dirname(ancestor);
       const target=join(ancestor,'node_modules'),canonical=await checked(signal,()=>realpath(modules));
@@ -426,7 +488,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
         await checked(signal,()=>symlink(process.platform==='win32'?graph.get(canonical):relative(ancestor,graph.get(canonical)),target,process.platform==='win32'?'junction':'dir'));
         relocationLinks.push(relative(baseline,target));
       }
-      else await captureTree(modules,target);
+      else await captureTree(modules,target,[],{treeKind:'ancestor node_modules'});
     }
     return destination;
   };
@@ -438,13 +500,13 @@ export async function snapshotInputs(options, root, signal=options.signal) {
     catch(error){if(error.code==='ENOENT')return destination;throw error;}
     if(inside(source,privateRoot))throw Error('world temporary directory must be outside the Hosting public directory');
     if(!(await checked(signal,()=>stat(source))).isDirectory())throw Error(`hosting.public must be a directory: ${JSON.stringify(sourcePath)}`);
-    await copyInputTree(source,destination,{signal,dereference:false,directoryModes,stats,filter:async (path,info)=>{
+    await withTreeProgress('hosting public',source,treeStats=>copyInputTree(source,destination,{signal,dereference:false,directoryModes,stats,treeStats,filter:async (path,info)=>{
       if(!info.isSymbolicLink())return info.isDirectory()||info.isFile();
       // Preserve internal links so Hosting can check its ignore list against the resolved asset.
       if(isAbsolute(await checked(signal,()=>readlink(path))))return false;
       try{return inside(source,await checked(signal,()=>realpath(path)));}
       catch(error){if(['ENOENT','ELOOP','ENOTDIR'].includes(error.code))return false;throw error;}
-    }});
+    }}));
     return destination;
   };
   const snapshotFirebase=async(input,base)=>{
@@ -557,7 +619,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
       let destination=graph.get(original);
       if(!destination){
         destination=join(baseline,`node-path-${sequence++}`,'node_modules');
-        await captureTree(original,destination,nodePathExcludes.map(name=>join(original,name)));
+        await captureTree(original,destination,nodePathExcludes.map(name=>join(original,name)),{treeKind:'NODE_PATH'});
       }
       nodePaths.push(destination);
     }catch(cause){
@@ -569,7 +631,7 @@ export async function snapshotInputs(options, root, signal=options.signal) {
   config.functions={...config.functions,clock:{date:'virtual',timers:'real',tasks:'virtual',...config.functions?.clock,...options.clock}};
   await writeTracked(join(baseline,'fireemu.json'),JSON.stringify(config));
   let seed;
-  if(options.import){seed=join(baseline,'seed');await copyInputTree(resolve(cwd,options.import),seed,{signal,dereference:true,directoryModes,stats});}
+  if(options.import){seed=join(baseline,'seed');const importRoot=resolve(cwd,options.import);await withTreeProgress('import seed',importRoot,treeStats=>copyInputTree(importRoot,seed,{signal,dereference:true,directoryModes,stats,treeStats}));}
   await restoreDirectoryModes(directoryModes,signal);
   return {baseline,config,seed,nodePaths,relocationLinks,hostingRootsPath,functionsConfigured,functionsSkipped:!withFunctions,stats:reportStats(stats,started),totals:totalsOf(stats)};
 }
@@ -577,23 +639,28 @@ export async function snapshotInputs(options, root, signal=options.signal) {
 // Clone the whole baseline with the platform tool. Returns false, leaving nothing behind, when the
 // tool is unavailable, refuses (another volume, an unsupported file system) or is cancelled; the file
 // by file copy that follows then stops on the same cancelled signal.
-async function cloneTree(source,destination,signal){
-  if(!cloneSupport.tree)return false;
+async function cloneTree(source,destination,signal,snapshot){
+  if(!cloneSupport.tree||snapshot?.noTreeClone)return false;
   try{
     await runFile(cloneSupport.treeCommand,cloneSupport.treeArguments(source,destination),{windowsHide:true,signal,maxBuffer:1024*1024});
     return true;
   }catch(error){
+    if(snapshot&&!signal?.aborted)snapshot.noTreeClone=true;
     await removeSnapshotTree(destination);
     return false;
   }
 }
 
-async function prepareGenerationInputs(snapshot,directory,signal){
+async function prepareGenerationInputs(snapshot,directory,signal,progress){
   const started=performance.now();
   const stats=createCopyStats();
+  if(progress){
+    progress.current=stats;
+    progress.activeTree=undefined;
+  }
   const inputs=join(directory,'inputs');
   const directoryModes=[];
-  const cloned=await cloneTree(snapshot.baseline,inputs,signal);
+  const cloned=await cloneTree(snapshot.baseline,inputs,signal,snapshot);
   if(cloned)Object.assign(stats,snapshot.totals);
   else await copyInputTree(snapshot.baseline,inputs,{signal,dereference:false,directoryModes,stats});
   // Rewritten files change the byte total by the difference from the baseline copy.
@@ -625,13 +692,13 @@ async function prepareGenerationInputs(snapshot,directory,signal){
   return {configPath:join(inputs,'fireemu.json'),cwd:inputs,seed:snapshot.seed?rewrite(snapshot.seed):undefined,nodePath:(snapshot.nodePaths??[]).map(rewrite).join(delimiter),hostingRootsPath:rewrite(snapshot.hostingRootsPath),stats:reportStats(stats,started,cloned?'clone':undefined)};
 }
 
-export async function prepareGeneration(snapshot,directory,signal){
+export async function prepareGeneration(snapshot,directory,signal,progress){
   let owned=false;
   try{
     checkSignal(signal);
     await mkdir(directory,{mode:0o700});
     owned=true;
     checkSignal(signal);
-    return await prepareGenerationInputs(snapshot,directory,signal);
+    return await prepareGenerationInputs(snapshot,directory,signal,progress);
   }catch(error){if(owned)try{await removeSnapshotTree(directory);}catch(cleanupError){retainCleanupError(error,cleanupError);}throw error;}
 }

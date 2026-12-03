@@ -10,7 +10,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { createTestWorld, withTestWorld } from '../fireemu/testing.mjs';
-import { cloneSupport } from '../fireemu/testing-snapshot.mjs';
+import { cloneSupport, copySupport } from '../fireemu/testing-snapshot.mjs';
 
 const binary = process.env.FIREEMU_TEST_BINARY;
 const runFile = promisify(execFile);
@@ -19,8 +19,13 @@ const native = { skip: !binary, timeout: 30_000 };
 // mid-file; a tree clone (macOS) finishes at once.
 function copyFileByFile(t) {
   const saved = { ...cloneSupport };
+  const savedCopy = { ...copySupport };
   Object.assign(cloneSupport, { file: false, tree: false });
-  t.after(() => Object.assign(cloneSupport, saved));
+  copySupport.streamCopyThresholdBytes = 0;
+  t.after(() => {
+    Object.assign(cloneSupport, saved);
+    Object.assign(copySupport, savedCopy);
+  });
 }
 const options = { binaryPath: binary, env:{...process.env,NODE_PATH:''}, projectId: 'demo-test-worlds', clockStart: '2026-01-31T23:59:00Z', services: ['auth','firestore'], config: { schemaVersion:1, firestore:{edition:'standard'} } };
 

@@ -11,7 +11,7 @@ import fs, { constants as fsConstants } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import fsp from 'node:fs/promises';
 import test from 'node:test';
-import { snapshotInputs, prepareGeneration, readRegularFile, removeSnapshotTree, cloneSupport } from '../fireemu/testing-snapshot.mjs';
+import { snapshotInputs, prepareGeneration, readRegularFile, removeSnapshotTree, cloneSupport, copySupport } from '../fireemu/testing-snapshot.mjs';
 import { createTestWorld } from '../fireemu/testing.mjs';
 
 const exec = promisify(execFile);
@@ -720,6 +720,9 @@ for (const api of ['snapshot', 'generation']) {
   for (const laterFailure of ['leaf', 'traversal']) {
     test(`${api} preserves an earlier slow leaf error before a later ${laterFailure} error`, { timeout: 10_000 }, async t => {
       await withCloneSupport(t, { file: false, tree: false });
+      const savedCopySupport = { ...copySupport };
+      copySupport.streamCopyThresholdBytes = 0;
+      t.after(() => Object.assign(copySupport, savedCopySupport));
       const f = await fixture(t);
       const earlier = join(f.source, '00-earlier.txt'), later = join(f.source, '01-later.txt');
       await writeFile(earlier, 'earlier');
@@ -785,6 +788,10 @@ for (const api of ['snapshot', 'generation']) {
 test('a leaf failure drains admitted copies before generation cleanup and stops later admission', { timeout: 10_000 }, async t => {
   if (process.getuid?.() === 0 || process.platform === 'win32') return t.skip('permissions are not enforced');
   await withCloneSupport(t, { file: true });
+  const savedCopySupport = { ...copySupport };
+  copySupport.maxConcurrentFiles = 4;
+  copySupport.streamCopyThresholdBytes = 0;
+  t.after(() => Object.assign(copySupport, savedCopySupport));
   const f = await fixture(t), baseline = join(f.root, 'baseline'), generation = join(f.root, 'generation');
   await mkdir(baseline);
   for (let index = 0; index < 8; index++) await writeFile(join(baseline, `${String(index).padStart(2, '0')}.txt`), `input ${index}`);
@@ -1093,7 +1100,7 @@ test('portable snapshot file copies stay within the fixed concurrency bound and 
 
   const snapshot = await snapshotInputs({ ...options, services: ['functions'] }, f.world);
   const files = await regularFiles(snapshot.baseline);
-  assert.equal(peak, 4, 'the portable leaf-copy pool reaches but does not exceed its fixed bound');
+  assert.equal(peak, copySupport.maxConcurrentFiles, 'the portable leaf-copy pool reaches but does not exceed its fixed bound');
   assert.equal(snapshot.stats.files, files.length);
   assert.equal(snapshot.stats.bytes, files.reduce((sum, [, size]) => sum + size, 0));
 });
@@ -1390,8 +1397,11 @@ test('a source that cannot be read still fails when clones fall back to the real
   await assert.rejects(snapshotInputs({ ...options, services: ['functions'] }, f.world), /EACCES|permission denied/i);
 });
 
-test('the macOS tree clone preserves modes', () => {
-  assert.deepEqual(cloneSupport.treeArguments('a', 'b'), ['-c', '-R', '-p', 'a', 'b']);
+test('the platform tree clone preserves modes', () => {
+  assert.deepEqual(
+    cloneSupport.treeArguments('a', 'b'),
+    process.platform === 'linux' ? ['--reflink=always', '-R', '-p', 'a', 'b'] : ['-c', '-R', '-p', 'a', 'b'],
+  );
 });
 
 for (const platformClone of [false, true]) {
@@ -1670,4 +1680,221 @@ test('functionsSnapshotMode validates option and supports symlink-deps and in-pl
   assert.equal(inPlaceSnap.config.functions.source, await realpath(fnDir));
   // Only fireemu.json is written.
   assert.equal(inPlaceSnap.stats.files, 1);
+});
+
+test('small files use fast copyFile path, preserve modes, and restore mixed writable/read-only directories', { skip: process.platform === 'win32' }, async t => {
+  await withCloneSupport(t, { file: false, tree: false });
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-fast-copy-')));
+  const fnDir = join(root, 'functions');
+  const writableSub = join(fnDir, 'lib');
+  const roParent = join(fnDir, 'readonly-parent');
+  const roChild = join(roParent, 'readonly-child');
+  t.after(async () => {
+    await chmod(roParent, 0o700).catch(() => {});
+    await chmod(roChild, 0o700).catch(() => {});
+    await removeSnapshotTree(root);
+  });
+  await mkdir(writableSub, { recursive: true });
+  await mkdir(roChild, { recursive: true });
+  await writeFile(join(fnDir, 'index.js'), 'exports.ok = true;\n');
+  await writeFile(join(writableSub, 'helper.js'), 'exports.h = 1;\n');
+  await writeFile(join(roChild, 'secret.txt'), 'locked');
+  await chmod(join(fnDir, 'index.js'), 0o755);
+  await chmod(join(writableSub, 'helper.js'), 0o640);
+  await chmod(join(roChild, 'secret.txt'), 0o444);
+  await chmod(writableSub, 0o750);
+  await chmod(roChild, 0o555);
+  await chmod(roParent, 0o555);
+
+  let streamCalls = 0;
+  const realCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (path, options) => {
+    streamCalls++;
+    return realCreateReadStream(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const worldDir = join(root, 'world');
+  await mkdir(worldDir, { mode: 0o700 });
+  const snap = await snapshotInputs({ cwd: root, functionsSource: fnDir, services: ['functions'], env: { NODE_PATH: '' } }, worldDir);
+  assert.equal(streamCalls, 0, 'small files bypass streamCopy');
+  assert.equal(snap.stats.method, 'copy');
+  assert.equal(snap.stats.files, 4);
+
+  const genDir = join(worldDir, 'generation-1');
+  const gen = await prepareGeneration(snap, genDir);
+  assert.equal(streamCalls, 0, 'generation small files also bypass streamCopy');
+  const genSource = JSON.parse(await readFile(gen.configPath, 'utf8')).functions.source;
+  assert.equal((await stat(join(genSource, 'index.js'))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(genSource, 'lib', 'helper.js'))).mode & 0o777, 0o640);
+  assert.equal((await stat(join(genSource, 'readonly-parent', 'readonly-child', 'secret.txt'))).mode & 0o777, 0o444);
+  assert.equal((await stat(join(genSource, 'lib'))).mode & 0o777, 0o750);
+  assert.equal((await stat(join(genSource, 'readonly-parent'))).mode & 0o777, 0o555);
+  assert.equal((await stat(join(genSource, 'readonly-parent', 'readonly-child'))).mode & 0o777, 0o555);
+});
+
+test('snapshot timeout diagnostics report phase, progress, active ancestor node_modules, and symlink-deps hint', async t => {
+  await withCloneSupport(t, { file: false, tree: false });
+  const savedCopy = { ...copySupport };
+  copySupport.streamCopyThresholdBytes = 0;
+  t.after(() => Object.assign(copySupport, savedCopy));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-diag-init-')));
+  const tempRoot = join(root, 'tmp');
+  const fnDir = join(root, 'functions');
+  const ancModules = join(root, 'node_modules');
+  await mkdir(tempRoot);
+  await mkdir(fnDir);
+  await mkdir(join(ancModules, 'big-pkg'), { recursive: true });
+  await writeFile(join(fnDir, 'index.js'), 'exports.a = 1;');
+  await writeFile(join(ancModules, 'big-pkg', 'a.js'), 'x'.repeat(2048));
+  const slowTarget = join(ancModules, 'big-pkg', 'slow.js');
+  await writeFile(slowTarget, 'y'.repeat(2048));
+  t.after(() => removeSnapshotTree(root));
+
+  const realCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (path, options) => {
+    if (path !== slowTarget) return realCreateReadStream(path, options);
+    return new Readable({ signal: options.signal, read() {} });
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  await assert.rejects(
+    createTestWorld({
+      cwd: root,
+      functionsSource: fnDir,
+      services: ['auth', 'functions'],
+      env: { ...process.env, NODE_PATH: '' },
+      binaryPath: process.execPath,
+      tempRoot,
+      snapshotTimeoutMs: 40,
+    }),
+    error => {
+      assert.match(error.message, /^test world snapshot timed out during initial input snapshot after \d+ ms \(snapshotTimeoutMs: 40\):/);
+      assert.match(error.message, /active tree: ancestor node_modules/);
+      assert.ok(error.message.includes(ancModules), `expected ancestor path in: ${error.message}`);
+      assert.match(error.message, /Pass functionsSnapshotMode: "symlink-deps"/);
+      assert.equal(error.cause?.name, 'TimeoutError');
+      return true;
+    },
+  );
+  assert.deepEqual(await readdir(tempRoot), []);
+});
+
+test('generation 1 timeout diagnostics report initial snapshot cost and largest tree alongside generation progress', async t => {
+  await withCloneSupport(t, { file: false, tree: false });
+  const savedCopy = { ...copySupport };
+  copySupport.streamCopyThresholdBytes = 0;
+  t.after(() => Object.assign(copySupport, savedCopy));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-diag-gen1-')));
+  const tempRoot = join(root, 'tmp');
+  const fnDir = join(root, 'functions');
+  const ancModules = join(root, 'node_modules');
+  await mkdir(tempRoot);
+  await mkdir(fnDir);
+  await mkdir(join(ancModules, 'heavy-pkg'), { recursive: true });
+  await writeFile(join(fnDir, 'index.js'), 'exports.a = 1;');
+  await writeFile(join(ancModules, 'heavy-pkg', 'bundle.js'), 'z'.repeat(4096));
+  t.after(() => removeSnapshotTree(root));
+
+  const realCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (path, options) => {
+    if (String(path).includes('baseline') && String(path).endsWith('bundle.js')) {
+      return new Readable({ signal: options.signal, read() {} });
+    }
+    return realCreateReadStream(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  await assert.rejects(
+    createTestWorld({
+      cwd: root,
+      functionsSource: fnDir,
+      services: ['auth', 'functions'],
+      env: { ...process.env, NODE_PATH: '' },
+      binaryPath: process.execPath,
+      tempRoot,
+      snapshotTimeoutMs: 60,
+    }),
+    error => {
+      assert.match(error.message, /^test world snapshot timed out during generation 1 preparation after \d+ ms \(snapshotTimeoutMs: 60\):/);
+      assert.match(error.message, /initial input snapshot took \d+ ms/);
+      assert.match(error.message, /largest tree: ancestor node_modules/);
+      assert.match(error.message, /generation 1 copied \d+ files/);
+      assert.match(error.message, /Pass functionsSnapshotMode: "symlink-deps"/);
+      assert.equal(error.cause?.name, 'TimeoutError');
+      return true;
+    },
+  );
+  assert.deepEqual(await readdir(tempRoot), []);
+});
+
+test('timeout diagnostics omit symlink-deps hint when already using symlink-deps or without Functions', async t => {
+  await withCloneSupport(t, { file: false, tree: false });
+  const savedCopy = { ...copySupport };
+  copySupport.streamCopyThresholdBytes = 0;
+  t.after(() => Object.assign(copySupport, savedCopy));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-diag-hints-')));
+  const tempRoot = join(root, 'tmp');
+  const fnDir = join(root, 'functions');
+  const seedDir = join(root, 'seed');
+  await mkdir(tempRoot);
+  await mkdir(fnDir);
+  await mkdir(seedDir);
+  const fnFile = join(fnDir, 'slow.js');
+  const seedFile = join(seedDir, 'data.json');
+  await writeFile(fnFile, 'exports.a = 1;');
+  await writeFile(seedFile, '{}');
+  t.after(() => removeSnapshotTree(root));
+
+  const realCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (path, options) => {
+    if (path === fnFile || path === seedFile) return new Readable({ signal: options.signal, read() {} });
+    return realCreateReadStream(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  await assert.rejects(
+    createTestWorld({
+      cwd: root,
+      functionsSource: fnDir,
+      functionsSnapshotMode: 'symlink-deps',
+      services: ['auth', 'functions'],
+      env: { ...process.env, NODE_PATH: '' },
+      binaryPath: process.execPath,
+      tempRoot,
+      snapshotTimeoutMs: 40,
+    }),
+    error => {
+      assert.match(error.message, /during initial input snapshot/);
+      assert.match(error.message, /Narrow unused inputs or raise snapshotTimeoutMs/);
+      assert.doesNotMatch(error.message, /symlink-deps/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    createTestWorld({
+      cwd: root,
+      import: seedDir,
+      services: ['auth', 'firestore'],
+      env: { ...process.env, NODE_PATH: '' },
+      binaryPath: process.execPath,
+      tempRoot,
+      snapshotTimeoutMs: 40,
+    }),
+    error => {
+      assert.match(error.message, /active tree: import seed/);
+      assert.match(error.message, /Narrow unused inputs or raise snapshotTimeoutMs/);
+      assert.doesNotMatch(error.message, /symlink-deps/);
+      return true;
+    },
+  );
+  assert.deepEqual(await readdir(tempRoot), []);
 });

@@ -88,10 +88,59 @@ function snapshotBudget(options,timeout){
   };
 }
 
-function snapshotFailure(error,signal){
+function formatSnapshotBytes(bytes){
+  if(bytes<1024)return `${bytes} B`;
+  if(bytes<1024*1024)return `${(bytes/1024).toFixed(1)} KiB`;
+  if(bytes<1024*1024*1024)return `${(bytes/(1024*1024)).toFixed(1)} MiB`;
+  return `${(bytes/(1024*1024*1024)).toFixed(2)} GiB`;
+}
+
+function largestCopiedTree(trees){
+  if(!Array.isArray(trees)||!trees.length)return undefined;
+  let largest=trees[0];
+  for(const tree of trees){
+    if(tree.bytes>largest.bytes||(tree.bytes===largest.bytes&&tree.files>largest.files))largest=tree;
+  }
+  return largest.files>0||largest.bytes>0?largest:undefined;
+}
+
+function formatTimeoutDiagnostic(progress){
+  if(!progress)return 'test world snapshot timed out';
+  const elapsedMs=Math.max(0,Math.round(Date.now()-progress.startedAt));
+  const phase=progress.phase??'snapshot';
+  const current=progress.current;
+  const parts=[];
+  if(progress.generation!==undefined){
+    if(progress.initial){
+      const init=progress.initial;
+      const largest=largestCopiedTree(init.trees);
+      const largestPart=largest?`; largest tree: ${largest.kind} ${JSON.stringify(largest.source)} (${largest.files} files, ${formatSnapshotBytes(largest.bytes)})`:'';
+      parts.push(`initial input snapshot took ${init.elapsedMs} ms (${init.files} files, ${formatSnapshotBytes(init.bytes)}${largestPart})`);
+    }
+    if(current)parts.push(`generation ${progress.generation} copied ${current.files} files (${formatSnapshotBytes(current.bytes)}) so far`);
+  }else{
+    if(current)parts.push(`copied ${current.files} files (${formatSnapshotBytes(current.bytes)}) so far`);
+    if(progress.activeTree){
+      const t=progress.activeTree;
+      parts.push(`active tree: ${t.kind} ${JSON.stringify(t.source)} (${t.files} files, ${formatSnapshotBytes(t.bytes)})`);
+    }else{
+      const largest=largestCopiedTree(progress.trees);
+      if(largest)parts.push(`largest tree: ${largest.kind} ${JSON.stringify(largest.source)} (${largest.files} files, ${formatSnapshotBytes(largest.bytes)})`);
+    }
+  }
+  const allTrees=[...(progress.activeTree?[progress.activeTree]:[]),...(progress.trees??[]),...(progress.initial?.trees??[])];
+  const hasFunctionsCopy=progress.functionsSnapshotMode==='copy'&&progress.withFunctions!==false&&(progress.functionsConfigured||allTrees.some(t=>t.kind==='functions source'||t.kind==='ancestor node_modules'||t.kind==='linked dependency'||t.kind==='NODE_PATH'));
+  const hint=hasFunctionsCopy
+    ?'Pass functionsSnapshotMode: "symlink-deps" to avoid duplicating dependency trees, or raise snapshotTimeoutMs.'
+    :'Narrow unused inputs or raise snapshotTimeoutMs.';
+  const detail=parts.length?`: ${parts.join('; ')}`:'';
+  return `test world snapshot timed out during ${phase} after ${elapsedMs} ms (snapshotTimeoutMs: ${progress.timeoutMs})${detail}. ${hint}`;
+}
+
+function snapshotFailure(error,signal,progress){
   if(!signal.aborted)return error;
   const reason=signal.reason;
-  if(reason?.name==='TimeoutError')return Error('test world snapshot timed out',{cause:reason});
+  if(reason?.name==='TimeoutError')return Error(formatTimeoutDiagnostic(progress),{cause:reason});
   return Error(`test world snapshot aborted${reason?.message?`: ${reason.message}`:''}`,{cause:reason??error});
 }
 
@@ -131,6 +180,7 @@ export async function createTestWorld(options={}){
   const BASELINE_SNAPSHOT='__fireemu_baseline__';
   const queue=createWorldQueue();
   const snapshotLog={initial:undefined,generations:[]};
+  let initialSnapshotTrees=[];
   const clients=new Set();
   const retiring=new Set();
   const check=()=>{if(closing||disposed)throw Error('test world is disposed');if(!current?.descriptor||current.process.result())throw Error('test world generation is unavailable');};
@@ -546,9 +596,10 @@ export async function createTestWorld(options={}){
         check();
         await retire();
         const next=generation+1,generationDirectory=join(directory,`generation-${next}`),budget=snapshotBudget(options,snapshotTimeout);
+        const progress={phase:`generation ${next} preparation`,generation:next,startedAt:Date.now(),timeoutMs:snapshotTimeout,functionsSnapshotMode:options.functionsSnapshotMode??'copy',withFunctions:!snapshot.functionsSkipped,functionsConfigured:snapshot.functionsConfigured,trees:initialSnapshotTrees};
         let prepared;
-        try{prepared=await prepareGeneration(snapshot,generationDirectory,budget.signal);budget.check();recordGeneration(next,prepared.stats);}
-        catch(error){const failure=snapshotFailure(error,budget.signal);if(prepared)try{await removeSnapshotTree(generationDirectory);}catch(cleanupError){retainCleanupError(failure,cleanupError);}throw failure;}
+        try{prepared=await prepareGeneration(snapshot,generationDirectory,budget.signal,progress);budget.check();recordGeneration(next,prepared.stats);}
+        catch(error){const failure=snapshotFailure(error,budget.signal,progress);if(prepared)try{await removeSnapshotTree(generationDirectory);}catch(cleanupError){retainCleanupError(failure,cleanupError);}throw failure;}
         finally{budget.close();}
         await start(prepared,generationDirectory);
         lastAppliedEnv=current.environment;
@@ -600,19 +651,25 @@ export async function createTestWorld(options={}){
     Object.defineProperty(world,Symbol.asyncDispose,{value:()=>world.dispose(),enumerable:false});
   }
   const budget=snapshotBudget(options,snapshotTimeout),generationDirectory=join(directory,'generation-1');
+  const progress={phase:'initial input snapshot',startedAt:Date.now(),timeoutMs:snapshotTimeout,functionsSnapshotMode:options.functionsSnapshotMode??'copy',trees:[]};
   try{
-    snapshot=await snapshotInputs(options,directory,budget.signal);
+    snapshot=await snapshotInputs(options,directory,budget.signal,progress);
+    initialSnapshotTrees=[...progress.trees];
     snapshotLog.initial=Object.freeze({...snapshot.stats,functions:snapshot.functionsSkipped?'skipped':'included'});
     logSnapshotStats('initial',snapshotLog.initial);
     services??=['auth','firestore','storage',...(snapshot.functionsConfigured?['functions']:[])];
-    const prepared=await prepareGeneration(snapshot,generationDirectory,budget.signal);
+    progress.initial={...snapshot.stats,trees:initialSnapshotTrees};
+    progress.phase='generation 1 preparation';
+    progress.generation=1;
+    progress.functionsConfigured=snapshot.functionsConfigured;
+    const prepared=await prepareGeneration(snapshot,generationDirectory,budget.signal,progress);
     budget.check();
     recordGeneration(1,prepared.stats);
     budget.close();
     await start(prepared,generationDirectory);
     return Object.freeze(world);
   }catch(error){
-    const failure=snapshotFailure(error,budget.signal);
+    const failure=snapshotFailure(error,budget.signal,progress);
     budget.close();
     try{await retire();}catch(cleanupError){retainCleanupError(failure,cleanupError);}
     try{await removeSnapshotTree(directory);}catch(cleanupError){retainCleanupError(failure,cleanupError);}
