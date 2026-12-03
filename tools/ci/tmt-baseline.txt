@@ -29,6 +29,7 @@ fireemu-core-auth|input_gap|src/jwt.rs|js_number_to_string|n <= 0|0
 fireemu-core-auth|input_gap|src/jwt.rs|js_number_to_string|n <= 21|1
 fireemu-core-auth|input_gap|src/jwt.rs|legacy_token_payload|iat.saturating_add(LEGACY_TOKEN_TTL_SECONDS)|0
 fireemu-core-auth|input_gap|src/jwt.rs|string_to_number|digits(whole) && fraction.is_none_or(digits)|0
+fireemu-core-auth|input_gap|src/jwt.rs|validate_token_claims|exp.saturating_add(leeway_seconds)|0
 fireemu-core-auth|input_gap|src/jwt.rs|verify_legacy_token|exp.saturating_add(leeway_seconds)|0
 fireemu-core-auth|input_gap|src/jwt.rs|verify_legacy_token|exp.saturating_add(leeway_seconds)|1
 fireemu-core-auth|input_gap|src/mfa.rs|MfaState::holds_no_totp_secret|self.totp.iter().all(|f| f.secret.is_detached()) && self.pending_enrollments.is_empty()|0
