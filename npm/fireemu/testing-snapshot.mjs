@@ -363,6 +363,13 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
   let sequence=0;
   const directoryModes=[];
   const relocationLinks=[];
+  const nodePathRoots=new Set();
+  if(withFunctions&&options.env?.NODE_PATH){
+    for(const entry of options.env.NODE_PATH.split(delimiter).filter(Boolean)){
+      try{nodePathRoots.add(await checked(signal,()=>realpath(resolve(cwd,entry))));}
+      catch(error){if(signal?.aborted)throw error;}
+    }
+  }
   let hostingRootsPath;
   const writeTracked=async(path,text)=>{
     let before;
@@ -506,7 +513,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
         await checked(signal,()=>symlink(process.platform==='win32'?graph.get(canonical):relative(ancestor,graph.get(canonical)),target,process.platform==='win32'?'junction':'dir'));
         relocationLinks.push(relative(baseline,target));
       }
-      else await captureTree(modules,target,[],{treeKind:'ancestor node_modules',symlinkable:true});
+      else await captureTree(modules,target,[],{treeKind:'ancestor node_modules',symlinkable:!nodePathRoots.has(canonical)});
     }
     return destination;
   };
