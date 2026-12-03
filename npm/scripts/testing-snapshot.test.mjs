@@ -1774,7 +1774,7 @@ test('snapshot timeout diagnostics report phase, progress, active ancestor node_
     error => {
       assert.match(error.message, /^test world snapshot timed out during initial input snapshot after \d+ ms \(snapshotTimeoutMs: 40\):/);
       assert.match(error.message, /active tree: ancestor node_modules/);
-      assert.ok(error.message.includes(ancModules), `expected ancestor path in: ${error.message}`);
+      assert.ok(error.message.includes(JSON.stringify(ancModules)), `expected ancestor path in: ${error.message}`);
       assert.match(error.message, /Pass functionsSnapshotMode: "symlink-deps"/);
       assert.equal(error.cause?.name, 'TimeoutError');
       return true;
@@ -1897,4 +1897,79 @@ test('timeout diagnostics omit symlink-deps hint when already using symlink-deps
     },
   );
   assert.deepEqual(await readdir(tempRoot), []);
+});
+
+test('fast copy masks special mode bits and routes zero-byte files through streamCopy', { skip: process.platform === 'win32' }, async t => {
+  await withCloneSupport(t, { file: false, tree: false });
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-special-bits-')));
+  const fnDir = join(root, 'functions');
+  await mkdir(fnDir);
+  const stickyFile = join(fnDir, 'sticky.js');
+  const zeroFile = join(fnDir, 'empty.txt');
+  await writeFile(stickyFile, 'exports.s = 1;\n');
+  await writeFile(zeroFile, '');
+  await chmod(stickyFile, 0o1755);
+  t.after(() => removeSnapshotTree(root));
+
+  const streamPaths = [];
+  const realCreateReadStream = fs.createReadStream;
+  t.mock.method(fs, 'createReadStream', (path, options) => {
+    streamPaths.push(path);
+    return realCreateReadStream(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const worldDir = join(root, 'world');
+  await mkdir(worldDir, { mode: 0o700 });
+  const snap = await snapshotInputs({ cwd: root, functionsSource: fnDir, services: ['functions'], env: { NODE_PATH: '' } }, worldDir);
+  const copiedSticky = join(snap.config.functions.source, 'sticky.js');
+  assert.equal((await stat(copiedSticky)).mode & 0o7777, 0o755, 'special mode bits are stripped');
+  assert.ok(streamPaths.includes(zeroFile), 'zero-byte files stay on the streamCopy path');
+  assert.ok(!streamPaths.includes(stickyFile), 'non-empty small files use fast copyFile');
+});
+
+test('cancelled tree clone waits for child close before removing destination directory', { skip: process.platform === 'win32' }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'fireemu-world-clone-close-')));
+  const baseline = join(root, 'baseline');
+  const genDir = join(root, 'generation-1');
+  const marker = join(root, 'child-closed');
+  await mkdir(baseline);
+  await writeFile(join(baseline, 'fireemu.json'), JSON.stringify({ daemon: {} }));
+  const script = join(root, 'slow-clone.mjs');
+  await writeFile(script, [
+    'import { mkdirSync, writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'const dest = process.argv[2];',
+    'mkdirSync(dest, { recursive: true });',
+    'writeFileSync(join(dest, "partial.txt"), "running");',
+    'process.on("SIGTERM", () => {',
+    '  setTimeout(() => {',
+    `    writeFileSync(${JSON.stringify(marker)}, "closed");`,
+    '    process.exit(0);',
+    '  }, 80);',
+    '});',
+    'setInterval(() => {}, 1000);',
+  ].join('\n'));
+  t.after(() => removeSnapshotTree(root));
+
+  await withCloneSupport(t, {
+    file: false,
+    tree: true,
+    treeCommand: process.execPath,
+    treeArguments: (_source, destination) => [script, destination],
+  });
+
+  const controller = new AbortController();
+  const pending = prepareGeneration({ baseline, config: { daemon: {} }, nodePaths: [] }, genDir, controller.signal);
+  // Wait until the child creates partial.txt before aborting.
+  const partialPath = join(genDir, 'inputs', 'partial.txt');
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try { await stat(partialPath); break; } catch { await delay(10); }
+  }
+  controller.abort(Error('cancel clone'));
+  await assert.rejects(pending, /cancel clone/);
+  assert.equal(await readFile(marker, 'utf8'), 'closed', 'child process closed before rejection and cleanup completed');
+  await assert.rejects(stat(genDir), { code: 'ENOENT' });
 });

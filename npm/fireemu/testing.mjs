@@ -128,9 +128,10 @@ function formatTimeoutDiagnostic(progress){
       if(largest)parts.push(`largest tree: ${largest.kind} ${JSON.stringify(largest.source)} (${largest.files} files, ${formatSnapshotBytes(largest.bytes)})`);
     }
   }
-  const allTrees=[...(progress.activeTree?[progress.activeTree]:[]),...(progress.trees??[]),...(progress.initial?.trees??[])];
-  const hasFunctionsCopy=progress.functionsSnapshotMode==='copy'&&progress.withFunctions!==false&&(progress.functionsConfigured||allTrees.some(t=>t.kind==='functions source'||t.kind==='ancestor node_modules'||t.kind==='linked dependency'||t.kind==='NODE_PATH'));
-  const hint=hasFunctionsCopy
+  const symlinkDepKinds=new Set(['ancestor node_modules','functions source','linked dependency']);
+  const primaryTree=progress.activeTree??largestCopiedTree(progress.initial?.trees??progress.trees);
+  const suggestSymlinkDeps=progress.functionsSnapshotMode==='copy'&&progress.withFunctions!==false&&Boolean(primaryTree&&symlinkDepKinds.has(primaryTree.kind));
+  const hint=suggestSymlinkDeps
     ?'Pass functionsSnapshotMode: "symlink-deps" to avoid duplicating dependency trees, or raise snapshotTimeoutMs.'
     :'Narrow unused inputs or raise snapshotTimeoutMs.';
   const detail=parts.length?`: ${parts.join('; ')}`:'';

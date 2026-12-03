@@ -4,7 +4,7 @@ import fsp, { mkdir, open, readFile, writeFile, realpath, symlink, lstat, stat, 
 import { performance } from 'node:perf_hooks';
 import { pipeline } from 'node:stream/promises';
 import { basename, dirname, join, resolve, relative, sep, delimiter, isAbsolute } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolveBinary, ensureExecutable } from './binary.mjs';
 
@@ -114,12 +114,12 @@ async function checked(signal,operation){
   return value;
 }
 
-async function mapWithLimit(items,limit,fn){
+async function mapWithLimit(items,limit,fn,shouldStop=()=>false){
   const results=new Array(items.length);
   let cursor=0;
   const workerCount=Math.min(limit,items.length);
   const workers=Array.from({length:workerCount},async()=>{
-    while(cursor<items.length){
+    while(cursor<items.length&&!shouldStop()){
       const index=cursor++;
       try{results[index]={status:'fulfilled',value:await fn(items[index],index)};}
       catch(reason){results[index]={status:'rejected',reason};}
@@ -130,6 +130,9 @@ async function mapWithLimit(items,limit,fn){
 }
 
 async function restoreDirectoryModes(directories,signal){
+  const touched=[];
+  const limit=Number.isSafeInteger(copySupport.maxConcurrentFiles)&&copySupport.maxConcurrentFiles>=1?copySupport.maxConcurrentFiles:16;
+  let failed=false;
   try{
     const writable=[],restricted=[];
     for(const entry of directories){
@@ -137,13 +140,21 @@ async function restoreDirectoryModes(directories,signal){
       else restricted.push(entry);
     }
     if(writable.length){
-      const limit=Number.isSafeInteger(copySupport.maxConcurrentFiles)&&copySupport.maxConcurrentFiles>=1?copySupport.maxConcurrentFiles:16;
-      const results=await mapWithLimit(writable,limit,([path,mode])=>checked(signal,()=>chmod(path,mode)));
-      for(const result of results)if(result.status==='rejected')throw result.reason;
+      const results=await mapWithLimit(writable,limit,async([path,mode])=>{
+        touched.push(path);
+        try{return await checked(signal,()=>chmod(path,mode));}
+        catch(error){failed=true;throw error;}
+      },()=>failed||Boolean(signal?.aborted));
+      for(const result of results)if(result?.status==='rejected')throw result.reason;
+      checkSignal(signal);
     }
-    for(const [path,mode] of restricted)await checked(signal,()=>chmod(path,mode));
+    for(const [path,mode] of restricted){
+      touched.push(path);
+      await checked(signal,()=>chmod(path,mode));
+    }
   }catch(error){
-    await Promise.all(directories.map(([path])=>chmod(path,0o700).catch(()=>{})));
+    const rollbackTargets=touched.length?touched:directories.map(([path])=>path);
+    await mapWithLimit(rollbackTargets,limit,path=>chmod(path,0o700).catch(()=>{}));
     throw error;
   }
 }
@@ -172,7 +183,7 @@ async function copyRegularFile(input,output,info,{signal,stats,treeStats}){
   }
   if(!cloned){
     const threshold=copySupport.streamCopyThresholdBytes??(1024*1024);
-    if(info.size<threshold){
+    if(info.size>0&&info.size<threshold){
       checkSignal(signal);
       await copyFileAsync(input,output,fsConstants.COPYFILE_EXCL);
       usedCopyFile=true;
@@ -181,7 +192,7 @@ async function copyRegularFile(input,output,info,{signal,stats,treeStats}){
     }
   }
   checkSignal(signal);
-  if(!usedCopyFile||process.platform==='win32')await checked(signal,()=>chmod(output,info.mode&0o777));
+  if(!usedCopyFile||process.platform==='win32'||(info.mode&0o7000)!==0)await checked(signal,()=>chmod(output,info.mode&0o777));
   stats.files++;stats.bytes+=info.size;
   if(treeStats){treeStats.files++;treeStats.bytes+=info.size;}
   if(cloned)stats.cloned++;
@@ -636,13 +647,66 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
   return {baseline,config,seed,nodePaths,relocationLinks,hostingRootsPath,functionsConfigured,functionsSkipped:!withFunctions,stats:reportStats(stats,started),totals:totalsOf(stats)};
 }
 
+function runCloneCommand(command,args,signal){
+  return new Promise((resolve,reject)=>{
+    if(signal?.aborted){reject(signal.reason??Object.assign(Error('The operation was aborted'),{name:'AbortError'}));return;}
+    const child=spawn(command,args,{stdio:['ignore','ignore','ignore'],windowsHide:true});
+    let settled=false,aborted=false;
+    const onAbort=()=>{
+      aborted=true;
+      try{child.kill('SIGTERM');}catch{}
+    };
+    signal?.addEventListener('abort',onAbort,{once:true});
+    const finish=error=>{
+      if(settled)return;
+      settled=true;
+      signal?.removeEventListener('abort',onAbort);
+      if(error)reject(error);
+      else resolve();
+    };
+    child.once('error',error=>finish(error));
+    child.once('close',(code,sig)=>{
+      if(aborted||signal?.aborted)finish(signal?.reason??Object.assign(Error('The operation was aborted'),{name:'AbortError'}));
+      else if(code===0&&!sig)finish(null);
+      else finish(Error(`clone command exited ${code??sig}`));
+    });
+  });
+}
+
+async function probeLinuxReflink(source,destination,signal){
+  const probeSource=join(source,'fireemu.json');
+  const probeDest=`${destination}.reflink-probe`;
+  try{
+    checkSignal(signal);
+    const info=await lstat(probeSource);
+    if(!info.isFile()||info.size===0)return true;
+    await copyFileAsync(probeSource,probeDest,fsConstants.COPYFILE_FICLONE_FORCE|fsConstants.COPYFILE_EXCL);
+    await rm(probeDest,{force:true}).catch(()=>{});
+    return true;
+  }catch(error){
+    await rm(probeDest,{force:true}).catch(()=>{});
+    if(signal?.aborted)throw error;
+    return false;
+  }
+}
+
 // Clone the whole baseline with the platform tool. Returns false, leaving nothing behind, when the
 // tool is unavailable, refuses (another volume, an unsupported file system) or is cancelled; the file
 // by file copy that follows then stops on the same cancelled signal.
 async function cloneTree(source,destination,signal,snapshot){
   if(!cloneSupport.tree||snapshot?.noTreeClone)return false;
+  if(process.platform==='linux'&&cloneSupport.treeCommand==='/bin/cp'){
+    try{
+      if(!await probeLinuxReflink(source,destination,signal)){
+        if(snapshot)snapshot.noTreeClone=true;
+        return false;
+      }
+    }catch{
+      return false;
+    }
+  }
   try{
-    await runFile(cloneSupport.treeCommand,cloneSupport.treeArguments(source,destination),{windowsHide:true,signal,maxBuffer:1024*1024});
+    await runCloneCommand(cloneSupport.treeCommand,cloneSupport.treeArguments(source,destination),signal);
     return true;
   }catch(error){
     if(snapshot&&!signal?.aborted)snapshot.noTreeClone=true;
