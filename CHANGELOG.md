@@ -8,6 +8,13 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.78.1] - 2026-12-03
+
+### Fixed
+
+- Sped up `fireemu/testing` Test World snapshot and generation copies by using `fs.copyFile` for small non-empty files (preserving mode masks and keeping zero-byte and >= 1 MiB files on the abortable stream path), raising the portable copy concurrency bound to 16, parallelizing writable directory mode restoration while keeping restricted directories in post-order, probing Linux reflink support once per snapshot before attempting `cp --reflink=always`, and waiting for clone child processes to close before cleanup on cancellation.
+- Added structured timeout diagnostics to `createTestWorld()` and `world.reset()` snapshot timeouts reporting the active phase (`initial input snapshot`, `generation 1 preparation`, or `generation N preparation`), elapsed time against `snapshotTimeoutMs`, copied files and bytes, the active or largest copied tree (such as ancestor `node_modules`), and an actionable `functionsSnapshotMode: "symlink-deps"` hint when duplicating symlinkable dependency trees.
+
 ## [0.78.0] - 2026-12-02
 
 ### Added
@@ -1816,7 +1823,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.78.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.78.1...HEAD
+[0.78.1]: https://github.com/fireemu/fireemu/compare/v0.78.0...v0.78.1
 [0.78.0]: https://github.com/fireemu/fireemu/compare/v0.77.0...v0.78.0
 [0.77.0]: https://github.com/fireemu/fireemu/compare/v0.76.0...v0.77.0
 [0.76.0]: https://github.com/fireemu/fireemu/compare/v0.75.0...v0.76.0
