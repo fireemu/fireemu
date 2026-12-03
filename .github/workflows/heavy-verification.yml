@@ -216,8 +216,11 @@ jobs:
                 if (( count < 100 )); then history_complete=true; break; fi
               done
               [[ -n $last || $history_complete == true ]] || fail "cannot read the run history; the base is not moved"
+              # Cap the lookback at 7 days so a prolonged outage cannot grow the diff past the 6-hour shard timeout.
+              window_floor=$(git -C "$RUNNER_TEMP/repo.git" rev-list -n 1 --before="7 days ago" "$ref_sha")
               if [[ -n $last ]] && git -C "$RUNNER_TEMP/repo.git" cat-file -e "$last^{commit}" 2> /dev/null &&
-                git -C "$RUNNER_TEMP/repo.git" merge-base --is-ancestor "$last" "$ref_sha"; then
+                git -C "$RUNNER_TEMP/repo.git" merge-base --is-ancestor "$last" "$ref_sha" &&
+                { [[ -z $window_floor ]] || git -C "$RUNNER_TEMP/repo.git" merge-base --is-ancestor "$window_floor" "$last"; }; then
                 base_sha=$last
               else
                 base_sha=$(git -C "$RUNNER_TEMP/repo.git" rev-list -n 1 --before="24 hours ago" "$ref_sha")

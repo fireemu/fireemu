@@ -153,6 +153,21 @@ fn transaction_conflicted_short_circuits_when_version_unchanged_and_detects_conc
         CollectionId::try_new("items").unwrap(),
     ));
     let _ = state.run_query_in_transaction(&tx, &query).unwrap();
+    // An incomplete streamed query observation (`complete == false`, `single_page == false`)
+    // is skipped during conflict checks and must not defeat the unchanged-version fast path.
+    let incomplete_query = Query::new(QueryScope::collection(
+        None,
+        CollectionId::try_new("incomplete_only").unwrap(),
+    ));
+    let _ = state
+        .run_query_in_transaction_with_stats_as_with_execution(
+            &tx,
+            &incomplete_query,
+            &incomplete_query,
+            QueryExecutionId(99),
+            false,
+        )
+        .unwrap();
     // No intervening commit: read_version == self.version short-circuits with 0 query re-evals.
     TRANSACTION_CONFLICT_QUERY_REEVALS.with(|c| c.set(0));
     assert!(!state.transaction_conflicted(&tx).unwrap());
