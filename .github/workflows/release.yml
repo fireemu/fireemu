@@ -392,8 +392,8 @@ jobs:
           set -euo pipefail
           first=$(awk '{print $1}' first.sha256); second=$(cat second.sha256)
           echo "first  $first"; echo "second $second"
-          printf '%s\n' "$first" | grep -Eq '^[0-9a-f]{64}$'
-          printf '%s\n' "$second" | grep -Eq '^[0-9a-f]{64}$'
+          [[ "$first" != *$'\n'* && "$first" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$second" != *$'\n'* && "$second" =~ ^[0-9a-f]{64}$ ]]
           test "$first" = "$second"
 
   # The artifact a user installs, not the workspace build, is what the conformance corpus is
@@ -616,12 +616,13 @@ jobs:
           for dir in package-*; do mv "$dir" "${dir#package-}"; done
           find . -maxdepth 2 -print | sort | head -50
 
-      - name: stamp the version
-        run: node npm/scripts/stamp-version.mjs ${{ needs.plan.outputs.version }}
       - name: every declared platform package and archive is present
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: node npm/scripts/verify-publish-inputs.mjs "$VERSION"
+
+      - name: stamp the version
+        run: node npm/scripts/stamp-version.mjs ${{ needs.plan.outputs.version }}
       - name: prepare the launcher package
         run: node npm/scripts/prepare-launcher.mjs
 

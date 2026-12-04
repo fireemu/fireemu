@@ -37,7 +37,7 @@ class CiSpeedupContractTest < Minitest::Test
       release_doc["jobs"]["reproducible"]["steps"].reject! { |s| s.dig("with", "name") == "package-linux-x64" }
     when "reproducible_weak_hash"
       cmp = release_doc["jobs"]["reproducible"]["steps"].find { |s| s["name"] == "the two builds are byte-identical" }
-      cmp["run"] = "first=$(awk '{print $1}' first.sha256); second=$(cat second.sha256)\ntest \"$first\" = \"$second\"\n" if cmp
+      cmp["run"] = "set -euo pipefail\nfirst=$(awk '{print $1}' first.sha256); second=$(cat second.sha256)\nprintf '%s\\n' \"$first\" | grep -Eq '^[0-9a-f]{64}$'\nprintf '%s\\n' \"$second\" | grep -Eq '^[0-9a-f]{64}$'\ntest \"$first\" = \"$second\"\n" if cmp
     else
       flunk "unknown ReleaseDag factor: #{row['ReleaseDag']}"
     end
@@ -89,6 +89,8 @@ class CiSpeedupContractTest < Minitest::Test
       ci_doc["jobs"]["verify"]["steps"].each { |s| s.delete("if") if s["if"] == "github.event_name != 'push'" }
     when "site_push_skips_loom"
       formal_doc["jobs"]["loom"]["if"] = "github.event_name == 'workflow_dispatch'"
+    when "consecutive_push_cancels_loom"
+      formal_doc["concurrency"] = { "group" => "${{ github.workflow }}-${{ github.ref }}", "cancel-in-progress" => true }
     when "push_skips_quint"
       formal_doc["jobs"]["quint"]["if"] = "github.event_name == 'workflow_dispatch'"
     else
@@ -110,7 +112,7 @@ class CiSpeedupContractTest < Minitest::Test
 
   def test_pict_table_holds_all_factors_and_required_seeds
     assert_equal %w[ReleaseDag ReleaseTest CiTest SmokeCache FormalDedup], HEADER
-    assert_operator ROWS.length, :>=, 35
+    assert_operator ROWS.length, :>=, 40
     seeds = File.readlines(File.join(__dir__, "ci-speedup-contract.seed.tsv"), chomp: true).drop(1)
     raw_rows = TABLE.drop(1).map { |r| r.join("\t") }
     seeds.each { |seed| assert_includes raw_rows, seed }
@@ -129,7 +131,7 @@ class CiSpeedupContractTest < Minitest::Test
     end
   end
 
-  def test_main_push_runs_loom_and_kani_exactly_once_for_code_and_site_only_paths
+  def test_consecutive_code_and_site_pushes_plus_manual_dispatch_each_complete_loom_once
     _release_doc, ci_doc, formal_doc, kani_doc = load_real
     %w[
       crates/fireemu/src/lib.rs
@@ -140,12 +142,16 @@ class CiSpeedupContractTest < Minitest::Test
       assert_equal 1, CiSpeedupContract.loom_runs_for_main_push(ci_doc, formal_doc, changed_path), "Loom count for #{changed_path}"
       assert_equal 1, CiSpeedupContract.kani_runs_for_main_push(kani_doc, formal_doc, changed_path), "Kani count for #{changed_path}"
     end
+
+    counts = CiSpeedupContract.completed_loom_runs_for_overlapping_events(
+      ci_doc,
+      formal_doc,
+      CiSpeedupContract::OVERLAPPING_MAIN_EVENTS
+    )
+    assert_equal [1, 1, 1, 1, 1], counts
   end
 
-  # Exercises the actual shell scripts from release.yml's reproducible job under plain `bash -e`
-  # (without relying on implicit runner pipefail) across valid, packaged-missing, rebuild-missing,
-  # both-missing, and byte-mismatch cases.
-  def test_reproducible_shell_steps_reject_packaged_rebuild_and_dual_hash_failures
+  def test_reproducible_shell_steps_reject_multiline_short_long_empty_missing_and_mismatched_hashes
     release_doc, = load_real
     steps = release_doc.dig("jobs", "reproducible", "steps")
     first_script = steps.find { |s| s["name"] == "digest of the packaged linux-x64 binary" }.fetch("run")
@@ -153,9 +159,7 @@ class CiSpeedupContractTest < Minitest::Test
     compare_script = steps.find { |s| s["name"] == "the two builds are byte-identical" }.fetch("run")
 
     run_bash = lambda do |script, dir, env = {}|
-      # Rewrite `/tmp/fireemu-rebuild` to a scratch subdir so tests stay isolated and clean.
       isolated = script.gsub("/tmp/fireemu-rebuild", File.join(dir, "rebuild-copy"))
-      # Ensure Linux `sha256sum` exists on macOS test hosts by providing a tiny shim when absent.
       shim_dir = File.join(dir, "bin-shim")
       Dir.mkdir(shim_dir) unless Dir.exist?(shim_dir)
       unless system("command -v sha256sum >/dev/null 2>&1")
@@ -206,16 +210,25 @@ class CiSpeedupContractTest < Minitest::Test
       refute run_bash.call(compare_script, dir), "compare step must fail when second.sha256 is empty"
     end
 
-    # 4. Both hashes empty (Sol's Should Fix scenario): compare_script MUST refuse `"" = ""`.
-    Dir.mktmpdir("repro-both-empty") do |dir|
-      ws = File.join(dir, "ws")
-      FileUtils.mkdir_p(ws)
-      File.write(File.join(ws, "first.sha256"), "")
-      File.write(File.join(ws, "second.sha256"), "")
-      refute run_bash.call(compare_script, dir), "compare step must refuse matching empty digests"
+    # 4. Invalid identical digests: empty, 63-hex, 65-hex, uppercase, and identical multiline (`64-hex + junk`).
+    valid64 = "a" * 64
+    [
+      ["", ""],
+      ["a" * 63, "a" * 63],
+      ["a" * 65, "a" * 65],
+      ["A" * 64, "A" * 64],
+      ["#{valid64}  bin\nnot-hex  other", "#{valid64}\nnot-hex"]
+    ].each_with_index do |(raw_first, raw_second), case_idx|
+      Dir.mktmpdir("repro-bad-digest-#{case_idx}") do |dir|
+        ws = File.join(dir, "ws")
+        FileUtils.mkdir_p(ws)
+        File.write(File.join(ws, "first.sha256"), raw_first)
+        File.write(File.join(ws, "second.sha256"), raw_second)
+        refute run_bash.call(compare_script, dir), "compare step must refuse invalid pair #{case_idx}"
+      end
     end
 
-    # 5. Mismatched non-empty binaries: compare_script fails.
+    # 5. Mismatched valid 64-hex digests fail.
     Dir.mktmpdir("repro-mismatch") do |dir|
       ws = File.join(dir, "ws")
       FileUtils.mkdir_p(File.join(ws, "npm/platforms/build/linux-x64/bin"))
@@ -260,14 +273,14 @@ class CiSpeedupContractTest < Minitest::Test
       step = rel["jobs"]["reproducible"]["steps"].find { |s| s["name"] == "second build, from a copy under another path" }
       step["run"] = step["run"].sub("set -euo pipefail\n", "")
     end
-    assert_single_violation_refused("reproducible compare step missing 64-hex check") do |rel, _, _, _|
+    assert_single_violation_refused("reproducible compare step missing whole-string 64-hex check") do |rel, _, _, _|
       step = rel["jobs"]["reproducible"]["steps"].find { |s| s["name"] == "the two builds are byte-identical" }
       step["run"] = "set -euo pipefail\nfirst=$(awk '{print $1}' first.sha256); second=$(cat second.sha256)\ntest \"$first\" = \"$second\"\n"
     end
-    assert_single_violation_refused("publish verify-publish-inputs placed after checksums") do |rel, _, _, _|
+    assert_single_violation_refused("publish verify-publish-inputs placed after stamp-version") do |rel, _, _, _|
       steps = rel["jobs"]["publish"]["steps"]
       v = steps.delete(steps.find { |s| s["run"].to_s.include?("verify-publish-inputs.mjs") })
-      idx = steps.index { |s| s["name"] == "publish the platform packages" }
+      idx = steps.index { |s| s["name"] == "prepare the launcher package" }
       steps.insert(idx, v)
     end
     assert_single_violation_refused("ci package missing verify-publish-inputs test") do |_, ci, _, _|
@@ -312,6 +325,15 @@ class CiSpeedupContractTest < Minitest::Test
       formal_on = formal["on"] || formal[true]
       formal_on["push"]["paths-ignore"] = ["site/**"]
     end
+    assert_single_violation_refused("formal concurrency enables cancel-in-progress") do |_, _, formal, _|
+      formal["concurrency"]["cancel-in-progress"] = true
+    end
+    assert_single_violation_refused("formal concurrency shares group across pushes even with cancel false") do |_, _, formal, _|
+      formal["concurrency"] = { "group" => "${{ github.workflow }}-${{ github.ref }}", "cancel-in-progress" => false }
+    end
+    assert_single_violation_refused("formal loom step swallows failure") do |_, _, formal, _|
+      formal["jobs"]["loom"]["steps"].find { |s| s["run"].to_s.include?("fireemu-verification-loom") }["continue-on-error"] = true
+    end
     assert_single_violation_refused("formal loom skips push") do |_, _, formal, _|
       formal["jobs"]["loom"]["if"] = "github.event_name == 'workflow_dispatch'"
     end
@@ -323,7 +345,7 @@ class CiSpeedupContractTest < Minitest::Test
       ci["jobs"]["verify"]["steps"].find { |s| s["run"].to_s.include?("fireemu-verification-loom") }.delete("if")
     end
     assert_single_violation_refused("ci verify loom skipped on pull_request") do |_, ci, _, _|
-      ci["jobs"]["verify"]["steps"].find { |s| s["run"].to_s.include?("fireemu-verification-loom") }["if"] = "false"
+      ci["jobs"]["verify"]["steps"].find { |s| s["run"].to_s.include?("fireemu-verification-loom") }["if"] = "github.event_name == 'workflow_dispatch'"
     end
     assert_single_violation_refused("kani.yml filters out site pushes") do |_, _, _, kani|
       kani_on = kani["on"] || kani[true]

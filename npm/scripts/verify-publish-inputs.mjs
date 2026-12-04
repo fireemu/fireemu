@@ -1,13 +1,22 @@
 #!/usr/bin/env node
 // Verifies that every platform package and release archive declared in `platforms.mjs` is present,
-// stamped at the release version, and non-empty before `publish` computes checksums, signs
-// provenance attestations, uploads release assets, or publishes to npm.
+// complete (manifest fields, daemon binary, and bundled Node/Python runners), extractable without
+// unsafe paths or symlinks, and byte-for-byte identical to the npm package tree before `publish`
+// stamps the launcher, computes checksums, signs provenance attestations, or publishes to npm.
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
-import { PLATFORMS, packageName } from "../platforms/platforms.mjs";
+import {
+  PYTHON_RUNNER_FILES,
+  RUNNER_FILES,
+  platformManifest,
+} from "../platforms/build-platform.mjs";
+import { PLATFORMS } from "../platforms/platforms.mjs";
 import { versionFromTag } from "./stamp-version.mjs";
 
 function archiveFilename(platform, version) {
@@ -15,8 +24,20 @@ function archiveFilename(platform, version) {
   return `fireemu-${version}-${platform.name}.${ext}`;
 }
 
+function expectedPackageFiles(platform) {
+  return [
+    "LICENSE",
+    "README.md",
+    "THIRD_PARTY_LICENSES.txt",
+    "package.json",
+    `bin/fireemu${platform.exe}`,
+    ...RUNNER_FILES.map((file) => `bin/runner-node/${file}`),
+    ...PYTHON_RUNNER_FILES.map((file) => `bin/runner-python/${file}`),
+  ].sort();
+}
+
 function assertDirectory(path, label) {
-  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`missing directory for ${label}: ${path}`);
   }
 }
@@ -32,7 +53,66 @@ function assertExactSet(actual, expected, label) {
   }
 }
 
-export function verifyPublishInputs(rawVersion, { root = process.cwd() } = {}) {
+function collectRegularFiles(rootDir, relDir = "") {
+  const currentDir = join(rootDir, relDir);
+  const files = [];
+  for (const entry of readdirSync(currentDir)) {
+    const relPath = posix.join(relDir, entry);
+    const fullPath = join(rootDir, relPath);
+    const st = lstatSync(fullPath);
+    if (st.isDirectory()) {
+      files.push(...collectRegularFiles(rootDir, relPath));
+    } else if (st.isFile()) {
+      files.push(relPath);
+    } else {
+      throw new Error(`unexpected non-regular entry: ${fullPath}`);
+    }
+  }
+  return files.sort();
+}
+
+function listAndExtractArchive(platform, archivePath, archiveName, scratchDir) {
+  const isZip = platform.os === "win32";
+  let rawListing;
+  try {
+    if (!isZip) {
+      execFileSync("gzip", ["-t", archivePath], { stdio: ["ignore", "pipe", "pipe"] });
+    }
+    rawListing = execFileSync(
+      isZip ? "unzip" : "tar",
+      isZip ? ["-Z1", archivePath] : ["-tzf", archivePath],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (error) {
+    throw new Error(`corrupt or unreadable archive ${archiveName}: ${error.message}`);
+  }
+
+  const members = rawListing.split(/\r?\n/).filter((line) => line.length > 0);
+  if (members.length === 0) {
+    throw new Error(`empty archive ${archiveName}`);
+  }
+  for (const member of members) {
+    if (
+      member.startsWith("/") ||
+      member.includes("\\") ||
+      member.includes(":") ||
+      member.split("/").includes("..")
+    ) {
+      throw new Error(`unsafe archive member in ${archiveName}: ${member}`);
+    }
+  }
+
+  execFileSync(
+    isZip ? "unzip" : "tar",
+    isZip ? ["-q", archivePath, "-d", scratchDir] : ["-xzf", archivePath, "-C", scratchDir],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+}
+
+export function verifyPublishInputs(
+  rawVersion,
+  { root = process.cwd(), scratchParent = tmpdir() } = {},
+) {
   if (typeof rawVersion !== "string") {
     throw new Error("a version string is required");
   }
@@ -47,38 +127,55 @@ export function verifyPublishInputs(rawVersion, { root = process.cwd() } = {}) {
   const expectedPlatforms = PLATFORMS.map((p) => p.name).sort();
   assertExactSet(readdirSync(buildDir), expectedPlatforms, "platform build directory");
 
-  for (const platform of PLATFORMS) {
-    const pkgDir = join(buildDir, platform.name);
-    const manifestPath = join(pkgDir, "package.json");
-    if (!statSync(manifestPath, { throwIfNoEntry: false })?.isFile()) {
-      throw new Error(`missing manifest for ${platform.name}: ${manifestPath}`);
-    }
-    const manifest = JSON.parse(readFileSync(manifestPath));
-    const expectedName = packageName(platform);
-    if (manifest.name !== expectedName) {
-      throw new Error(
-        `manifest name mismatch for ${platform.name}: expected ${expectedName}, got ${manifest.name}`,
-      );
-    }
-    if (manifest.version !== version) {
-      throw new Error(
-        `manifest version mismatch for ${platform.name}: expected ${version}, got ${manifest.version}`,
-      );
-    }
-    const binaryPath = join(pkgDir, "bin", `fireemu${platform.exe}`);
-    const binaryStat = statSync(binaryPath, { throwIfNoEntry: false });
-    if (!binaryStat?.isFile() || binaryStat.size === 0) {
-      throw new Error(`missing or empty binary for ${platform.name}: ${binaryPath}`);
-    }
-  }
-
   const expectedArchives = PLATFORMS.map((p) => archiveFilename(p, version)).sort();
   assertExactSet(readdirSync(distDir), expectedArchives, "archive set");
 
-  for (const archive of expectedArchives) {
-    const archiveStat = statSync(join(distDir, archive));
-    if (!archiveStat.isFile() || archiveStat.size === 0) {
-      throw new Error(`missing or empty archive: ${archive}`);
+  for (const platform of PLATFORMS) {
+    const pkgDir = join(buildDir, platform.name);
+    assertDirectory(pkgDir, `platform package ${platform.name}`);
+    const expectedFiles = expectedPackageFiles(platform);
+    const actualFiles = collectRegularFiles(pkgDir);
+    assertExactSet(actualFiles, expectedFiles, `package files for ${platform.name}`);
+
+    for (const relPath of expectedFiles) {
+      const fullPath = join(pkgDir, relPath);
+      if (lstatSync(fullPath).size === 0) {
+        throw new Error(`empty file in ${platform.name}: ${relPath}`);
+      }
+    }
+
+    const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json")));
+    const expectedManifest = platformManifest(platform, version);
+    if (!isDeepStrictEqual(manifest, expectedManifest)) {
+      throw new Error(
+        `manifest mismatch for ${platform.name}: expected ${JSON.stringify(expectedManifest)}, got ${JSON.stringify(manifest)}`,
+      );
+    }
+
+    const archiveName = archiveFilename(platform, version);
+    const archivePath = join(distDir, archiveName);
+    if (!lstatSync(archivePath).isFile()) {
+      throw new Error(`archive is not a regular file: ${archiveName}`);
+    }
+
+    const scratch = mkdtempSync(join(scratchParent, "fireemu-verify-archive-"));
+    try {
+      listAndExtractArchive(platform, archivePath, archiveName, scratch);
+      assertExactSet(readdirSync(scratch), [platform.name], `archive top-level for ${archiveName}`);
+      const extractedRoot = join(scratch, platform.name);
+      assertDirectory(extractedRoot, `extracted package ${platform.name}`);
+      const extractedFiles = collectRegularFiles(extractedRoot);
+      assertExactSet(extractedFiles, expectedFiles, `archive files for ${archiveName}`);
+
+      for (const relPath of expectedFiles) {
+        const pkgBytes = readFileSync(join(pkgDir, relPath));
+        const archiveBytes = readFileSync(join(extractedRoot, relPath));
+        if (!archiveBytes.equals(pkgBytes)) {
+          throw new Error(`archive content mismatch for ${platform.name}: ${relPath}`);
+        }
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
 

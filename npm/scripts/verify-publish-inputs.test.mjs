@@ -1,44 +1,84 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  cpSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { PLATFORMS, packageName } from "../platforms/platforms.mjs";
+import { buildPlatformPackage } from "../platforms/build-platform.mjs";
+import { PLATFORMS } from "../platforms/platforms.mjs";
 import { runCli, verifyPublishInputs } from "./verify-publish-inputs.mjs";
 
 const scriptPath = resolve(dirname(fileURLToPath(import.meta.url)), "verify-publish-inputs.mjs");
 const VERSION = "1.2.3";
+const templateCache = new Map();
+
+function packPlatformArchive(buildDir, distDir, platform, version = VERSION) {
+  const ext = platform.os === "win32" ? "zip" : "tar.gz";
+  const archivePath = join(distDir, `fireemu-${version}-${platform.name}.${ext}`);
+  rmSync(archivePath, { force: true });
+  if (platform.os === "win32") {
+    execFileSync("zip", ["-qr", archivePath, platform.name], { cwd: buildDir });
+  } else {
+    execFileSync("tar", ["-czf", archivePath, "-C", buildDir, platform.name]);
+  }
+  return archivePath;
+}
+
+function getTemplateRoot(version) {
+  let cached = templateCache.get(version);
+  if (!cached) {
+    cached = mkdtempSync(join(tmpdir(), "fireemu-publish-template-"));
+    process.on("exit", () => rmSync(cached, { recursive: true, force: true }));
+    const buildDir = join(cached, "npm", "platforms", "build");
+    const distDir = join(cached, "dist");
+    const rawBinDir = join(cached, "raw-bins");
+    mkdirSync(buildDir, { recursive: true });
+    mkdirSync(distDir, { recursive: true });
+    mkdirSync(rawBinDir, { recursive: true });
+
+    for (const platform of PLATFORMS) {
+      const rawBin = join(rawBinDir, `daemon-${platform.name}${platform.exe}`);
+      writeFileSync(rawBin, `compiled-daemon-for-${platform.name}-${version}`);
+      buildPlatformPackage({
+        platformName: platform.name,
+        binaryPath: rawBin,
+        outDir: join(buildDir, platform.name),
+        version,
+      });
+      packPlatformArchive(buildDir, distDir, platform, version);
+    }
+    rmSync(rawBinDir, { recursive: true, force: true });
+    templateCache.set(version, cached);
+  }
+  return cached;
+}
 
 function makeValidRoot(t, version = VERSION) {
   const root = mkdtempSync(join(tmpdir(), "fireemu-publish-inputs-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-
-  const buildDir = join(root, "npm", "platforms", "build");
-  const distDir = join(root, "dist");
-  mkdirSync(buildDir, { recursive: true });
-  mkdirSync(distDir, { recursive: true });
-
-  for (const platform of PLATFORMS) {
-    const pkgDir = join(buildDir, platform.name);
-    mkdirSync(join(pkgDir, "bin"), { recursive: true });
-    writeFileSync(
-      join(pkgDir, "package.json"),
-      JSON.stringify({ name: packageName(platform), version }, null, 2),
-    );
-    writeFileSync(join(pkgDir, "bin", `fireemu${platform.exe}`), "binary-bytes");
-
-    const ext = platform.os === "win32" ? "zip" : "tar.gz";
-    writeFileSync(join(distDir, `fireemu-${version}-${platform.name}.${ext}`), "archive-bytes");
-  }
+  cpSync(getTemplateRoot(version), root, { recursive: true });
   return root;
 }
 
-test("verifyPublishInputs accepts complete platform packages and returns sorted manifests and archives", (t) => {
+test("verifyPublishInputs accepts complete real packages/archives and cleans up extraction scratch", (t) => {
   const root = makeValidRoot(t);
-  const summary = verifyPublishInputs(VERSION, { root });
+  const scratchParent = mkdtempSync(join(tmpdir(), "fireemu-scratch-parent-"));
+  t.after(() => rmSync(scratchParent, { recursive: true, force: true }));
+
+  const summary = verifyPublishInputs(VERSION, { root, scratchParent });
+  assert.deepEqual(readdirSync(scratchParent), []);
   assert.deepEqual(summary.platforms, [
     "darwin-arm64",
     "darwin-x64",
@@ -67,8 +107,14 @@ test("verifyPublishInputs normalizes a leading v tag prefix and rejects non-stri
 
 test("verifyPublishInputs reports exact missing, unexpected, and combined platform directory mismatches", (t) => {
   const missingOnly = makeValidRoot(t);
-  rmSync(join(missingOnly, "npm", "platforms", "build", "darwin-arm64"), { recursive: true, force: true });
-  rmSync(join(missingOnly, "npm", "platforms", "build", "linux-x64"), { recursive: true, force: true });
+  rmSync(join(missingOnly, "npm", "platforms", "build", "darwin-arm64"), {
+    recursive: true,
+    force: true,
+  });
+  rmSync(join(missingOnly, "npm", "platforms", "build", "linux-x64"), {
+    recursive: true,
+    force: true,
+  });
   assert.throws(
     () => verifyPublishInputs(VERSION, { root: missingOnly }),
     /^Error: platform build directory mismatch: missing \[darwin-arm64, linux-x64\]$/,
@@ -89,6 +135,17 @@ test("verifyPublishInputs reports exact missing, unexpected, and combined platfo
     () => verifyPublishInputs(VERSION, { root: both }),
     /^Error: platform build directory mismatch: missing \[linux-x64\]; unexpected \[package-linux-x64\]$/,
   );
+
+  const fileAsPkgDir = makeValidRoot(t);
+  rmSync(join(fileAsPkgDir, "npm", "platforms", "build", "linux-x64"), {
+    recursive: true,
+    force: true,
+  });
+  writeFileSync(join(fileAsPkgDir, "npm", "platforms", "build", "linux-x64"), "not-a-dir");
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: fileAsPkgDir }),
+    /missing directory for platform package linux-x64:/,
+  );
 });
 
 test("verifyPublishInputs distinguishes missing platform-packages vs release-archives directories", (t) => {
@@ -107,80 +164,219 @@ test("verifyPublishInputs distinguishes missing platform-packages vs release-arc
   );
 });
 
-test("verifyPublishInputs fails when package.json is missing or carries wrong name or unstamped version", (t) => {
-  const rootMissingManifest = makeValidRoot(t);
-  unlinkSync(join(rootMissingManifest, "npm", "platforms", "build", "darwin-arm64", "package.json"));
+test("verifyPublishInputs rejects wrong manifest version, os, cpu, missing runner files, empty files, extra files, and symlinks", (t) => {
+  const wrongVersion = makeValidRoot(t);
+  const manifestPath = join(wrongVersion, "npm", "platforms", "build", "darwin-arm64", "package.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  manifest.version = "0.0.0-dev";
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootMissingManifest }),
-    /missing manifest for darwin-arm64:/,
+    () => verifyPublishInputs(VERSION, { root: wrongVersion }),
+    /manifest mismatch for darwin-arm64:/,
   );
 
-  const rootWrongName = makeValidRoot(t);
-  writeFileSync(
-    join(rootWrongName, "npm", "platforms", "build", "darwin-arm64", "package.json"),
-    JSON.stringify({ name: "@fireemu/wrong", version: VERSION }),
-  );
+  const wrongOsCpu = makeValidRoot(t);
+  const linuxManifestPath = join(wrongOsCpu, "npm", "platforms", "build", "linux-x64", "package.json");
+  const linuxManifest = JSON.parse(readFileSync(linuxManifestPath, "utf8"));
+  linuxManifest.os = ["darwin"];
+  linuxManifest.cpu = ["arm64"];
+  writeFileSync(linuxManifestPath, JSON.stringify(linuxManifest, null, 2));
   assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootWrongName }),
-    /manifest name mismatch for darwin-arm64: expected @fireemu\/darwin-arm64, got @fireemu\/wrong/,
+    () => verifyPublishInputs(VERSION, { root: wrongOsCpu }),
+    /manifest mismatch for linux-x64:/,
   );
 
-  const rootWrongVersion = makeValidRoot(t);
-  writeFileSync(
-    join(rootWrongVersion, "npm", "platforms", "build", "darwin-arm64", "package.json"),
-    JSON.stringify({ name: "@fireemu/darwin-arm64", version: "0.0.0-dev" }),
+  const missingNodeRunner = makeValidRoot(t);
+  unlinkSync(
+    join(missingNodeRunner, "npm", "platforms", "build", "linux-x64", "bin", "runner-node", "index.mjs"),
   );
   assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootWrongVersion }),
-    /manifest version mismatch for darwin-arm64: expected 1\.2\.3, got 0\.0\.0-dev/,
+    () => verifyPublishInputs(VERSION, { root: missingNodeRunner }),
+    /package files for linux-x64 mismatch: missing \[bin\/runner-node\/index\.mjs\]/,
+  );
+
+  const missingPyRunner = makeValidRoot(t);
+  unlinkSync(
+    join(missingPyRunner, "npm", "platforms", "build", "win32-x64", "bin", "runner-python", "runner.py"),
+  );
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: missingPyRunner }),
+    /package files for win32-x64 mismatch: missing \[bin\/runner-python\/runner\.py\]/,
+  );
+
+  const extraPkgFile = makeValidRoot(t);
+  writeFileSync(join(extraPkgFile, "npm", "platforms", "build", "linux-x64", "stray.txt"), "x");
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: extraPkgFile }),
+    /package files for linux-x64 mismatch: unexpected \[stray\.txt\]/,
+  );
+
+  const emptyBin = makeValidRoot(t);
+  writeFileSync(join(emptyBin, "npm", "platforms", "build", "linux-x64", "bin", "fireemu"), "");
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: emptyBin }),
+    /empty file in linux-x64: bin\/fireemu/,
+  );
+
+  const symlinkInPkg = makeValidRoot(t);
+  symlinkSync(
+    join(symlinkInPkg, "npm", "platforms", "build", "linux-x64", "LICENSE"),
+    join(symlinkInPkg, "npm", "platforms", "build", "linux-x64", "LINK"),
+  );
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: symlinkInPkg }),
+    /unexpected non-regular entry:/,
   );
 });
 
-test("verifyPublishInputs fails when a daemon binary is missing, a directory, or empty", (t) => {
-  const rootMissingBin = makeValidRoot(t);
-  unlinkSync(join(rootMissingBin, "npm", "platforms", "build", "win32-x64", "bin", "fireemu.exe"));
+test("verifyPublishInputs rejects corrupt, truncated, unsafe, mismatched-tree, or mismatched-content archives and cleans up on error", (t) => {
+  const scratchParent = mkdtempSync(join(tmpdir(), "fireemu-err-scratch-"));
+  t.after(() => rmSync(scratchParent, { recursive: true, force: true }));
+
+  const corruptTar = makeValidRoot(t);
+  writeFileSync(join(corruptTar, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`), "archive-bytes");
   assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootMissingBin }),
-    /missing or empty binary for win32-x64:/,
+    () => verifyPublishInputs(VERSION, { root: corruptTar, scratchParent }),
+    /corrupt or unreadable archive fireemu-1\.2\.3-linux-x64\.tar\.gz/,
+  );
+  assert.deepEqual(readdirSync(scratchParent), []);
+
+  const corruptZip = makeValidRoot(t);
+  writeFileSync(join(corruptZip, "dist", `fireemu-${VERSION}-win32-x64.zip`), "archive-bytes");
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: corruptZip }),
+    /corrupt or unreadable archive fireemu-1\.2\.3-win32-x64\.zip/,
   );
 
-  const rootEmptyBin = makeValidRoot(t);
-  writeFileSync(join(rootEmptyBin, "npm", "platforms", "build", "linux-x64", "bin", "fireemu"), "");
+  const truncatedTar = makeValidRoot(t);
+  const tarPath = join(truncatedTar, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
+  writeFileSync(tarPath, readFileSync(tarPath).subarray(0, 40));
   assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootEmptyBin }),
-    /missing or empty binary for linux-x64:/,
-  );
-});
-
-test("verifyPublishInputs fails when an archive is missing, unexpected, a directory, or empty", (t) => {
-  const rootMissingArchive = makeValidRoot(t);
-  unlinkSync(join(rootMissingArchive, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`));
-  assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootMissingArchive }),
-    /^Error: archive set mismatch: missing \[fireemu-1\.2\.3-linux-x64\.tar\.gz\]$/,
+    () => verifyPublishInputs(VERSION, { root: truncatedTar }),
+    /corrupt or unreadable archive fireemu-1\.2\.3-linux-x64\.tar\.gz/,
   );
 
-  const rootEmptyArchive = makeValidRoot(t);
-  writeFileSync(join(rootEmptyArchive, "dist", `fireemu-${VERSION}-win32-x64.zip`), "");
-  assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootEmptyArchive }),
-    /missing or empty archive: fireemu-1\.2\.3-win32-x64\.zip/,
-  );
-
-  const rootDirArchive = makeValidRoot(t);
-  const dirArchivePath = join(rootDirArchive, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
+  const dirArchive = makeValidRoot(t);
+  const dirArchivePath = join(dirArchive, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
   unlinkSync(dirArchivePath);
   mkdirSync(dirArchivePath);
   assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootDirArchive }),
-    /missing or empty archive: fireemu-1\.2\.3-linux-x64\.tar\.gz/,
+    () => verifyPublishInputs(VERSION, { root: dirArchive }),
+    /archive is not a regular file: fireemu-1\.2\.3-linux-x64\.tar\.gz/,
   );
 
-  const rootStrayArchive = makeValidRoot(t);
-  writeFileSync(join(rootStrayArchive, "dist", "fireemu-1.2.2-linux-x64.tar.gz"), "stale");
+  // Empty tar archive (valid gzip of empty tar stream: 1024 zero bytes).
+  const emptyMembersTar = makeValidRoot(t);
+  const emptyTarScratch = mkdtempSync(join(tmpdir(), "empty-tar-"));
+  t.after(() => rmSync(emptyTarScratch, { recursive: true, force: true }));
+  const rawEmptyTar = join(emptyTarScratch, "empty.tar");
+  writeFileSync(rawEmptyTar, Buffer.alloc(1024, 0));
+  const gzBytes = execFileSync("gzip", ["-c", rawEmptyTar]);
+  writeFileSync(join(emptyMembersTar, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`), gzBytes);
   assert.throws(
-    () => verifyPublishInputs(VERSION, { root: rootStrayArchive }),
-    /^Error: archive set mismatch: unexpected \[fireemu-1\.2\.2-linux-x64\.tar\.gz\]$/,
+    () => verifyPublishInputs(VERSION, { root: emptyMembersTar }),
+    /empty archive fireemu-1\.2\.3-linux-x64\.tar\.gz/,
+  );
+
+  // Unsafe path-traversal / leading-slash / backslash / colon archive members.
+  for (const unsafeName of ["../escape.txt", "/abs/path.txt", "linux-x64\\back.txt", "C:drive.txt"]) {
+    const unsafeRoot = makeValidRoot(t);
+    const unsafeArchive = join(unsafeRoot, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
+    execFileSync("python3", [
+      "-c",
+      [
+        "import io, sys, tarfile",
+        "with tarfile.open(sys.argv[1], 'w:gz') as tf:",
+        "    info = tarfile.TarInfo(name=sys.argv[2])",
+        "    data = b'bad'",
+        "    info.size = len(data)",
+        "    tf.addfile(info, io.BytesIO(data))",
+      ].join("\n"),
+      unsafeArchive,
+      unsafeName,
+    ]);
+    assert.throws(
+      () => verifyPublishInputs(VERSION, { root: unsafeRoot }),
+      /unsafe archive member in fireemu-1\.2\.3-linux-x64\.tar\.gz/,
+    );
+  }
+
+  // Wrong top-level directory inside archive.
+  const wrongTop = makeValidRoot(t);
+  const wrongTopScratch = mkdtempSync(join(tmpdir(), "wrong-top-"));
+  t.after(() => rmSync(wrongTopScratch, { recursive: true, force: true }));
+  mkdirSync(join(wrongTopScratch, "wrong-dir"));
+  writeFileSync(join(wrongTopScratch, "wrong-dir", "f.txt"), "x");
+  execFileSync("tar", [
+    "-czf",
+    join(wrongTop, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`),
+    "-C",
+    wrongTopScratch,
+    "wrong-dir",
+  ]);
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: wrongTop }),
+    /archive top-level for fireemu-1\.2\.3-linux-x64\.tar\.gz mismatch/,
+  );
+
+  // Top-level entry named `linux-x64` is a regular file instead of a directory.
+  const fileTop = makeValidRoot(t);
+  const fileTopScratch = mkdtempSync(join(tmpdir(), "file-top-"));
+  t.after(() => rmSync(fileTopScratch, { recursive: true, force: true }));
+  writeFileSync(join(fileTopScratch, "linux-x64"), "not-a-dir");
+  execFileSync("tar", [
+    "-czf",
+    join(fileTop, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`),
+    "-C",
+    fileTopScratch,
+    "linux-x64",
+  ]);
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: fileTop }),
+    /missing directory for extracted package linux-x64:/,
+  );
+
+  // Archive missing a runner file present in the npm package.
+  const missingInArchive = makeValidRoot(t);
+  const pkgCopyParent = mkdtempSync(join(tmpdir(), "archive-missing-"));
+  t.after(() => rmSync(pkgCopyParent, { recursive: true, force: true }));
+  cpSync(
+    join(missingInArchive, "npm", "platforms", "build", "linux-x64"),
+    join(pkgCopyParent, "linux-x64"),
+    { recursive: true },
+  );
+  unlinkSync(join(pkgCopyParent, "linux-x64", "bin", "runner-node", "index.mjs"));
+  execFileSync("tar", [
+    "-czf",
+    join(missingInArchive, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`),
+    "-C",
+    pkgCopyParent,
+    "linux-x64",
+  ]);
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: missingInArchive }),
+    /archive files for fireemu-1\.2\.3-linux-x64\.tar\.gz mismatch: missing \[bin\/runner-node\/index\.mjs\]/,
+  );
+
+  // Archive carries another platform's binary bytes while package has the right file list.
+  const wrongBytesInTar = makeValidRoot(t);
+  writeFileSync(
+    join(wrongBytesInTar, "npm", "platforms", "build", "linux-x64", "bin", "fireemu"),
+    "tampered-after-archiving",
+  );
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: wrongBytesInTar }),
+    /archive content mismatch for linux-x64: bin\/fireemu/,
+  );
+
+  const wrongBytesInZip = makeValidRoot(t);
+  writeFileSync(
+    join(wrongBytesInZip, "npm", "platforms", "build", "win32-x64", "bin", "fireemu.exe"),
+    "tampered-win32-binary",
+  );
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: wrongBytesInZip }),
+    /archive content mismatch for win32-x64: bin\/fireemu\.exe/,
   );
 });
 
@@ -212,13 +408,13 @@ test("CLI entry point, default cwd root, runCli argument checks, and library imp
   assert.equal(missingArg.status, 1);
   assert.match(missingArg.stderr, /verify-publish-inputs: usage: verify-publish-inputs\.mjs <version>/);
 
-  rmSync(join(validRoot, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`));
+  writeFileSync(join(validRoot, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`), "corrupt");
   const bad = spawnSync(process.execPath, [scriptPath, VERSION], {
     cwd: validRoot,
     encoding: "utf8",
   });
   assert.equal(bad.status, 1);
-  assert.match(bad.stderr, /verify-publish-inputs: archive set mismatch/);
+  assert.match(bad.stderr, /verify-publish-inputs: corrupt or unreadable archive/);
 
   const url = pathToFileURL(scriptPath).href;
   for (const extra of [[], ["--", VERSION]]) {

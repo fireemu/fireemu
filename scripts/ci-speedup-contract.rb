@@ -4,17 +4,18 @@
 # Structural contract for CI and release workflow speedups:
 # 1. release.yml builds linux-x64 in its own early job so verify-artifact, strict-production and
 #    reproducible do not wait on macOS/Windows builds, while publish still gates on every job,
-#    verifies every declared platform package and archive before checksums/attestation/publish,
-#    and reproducible propagates sha256sum failures and validates 64-hex SHA-256 digests.
+#    verifies every declared platform package and archive before stamping/checksums/attestation/publish,
+#    and reproducible propagates sha256sum failures and validates whole-string 64-hex SHA-256 digests.
 # 2. release.yml's test job runs across two non-fail-fast shards and preserves the isolated
 #    leak_fixture gate.
 # 3. ci.yml's Linux test job runs across two non-fail-fast shards while keeping all five single-run
 #    repository checks active.
 # 4. ci.yml's third-party SDK smoke jobs share the pr-normal target/normal Rust cache strictly in
 #    read-only mode (cache-mode: read, save-if: "false") instead of isolated never-saved keys.
-# 5. Every main push (both normal code changes and site/**-only changes) runs Kani exactly once
-#    (via kani.yml) and Loom exactly once (via formal-verification.yml), while PRs and manual ci
-#    dispatches run Loom in ci.yml's verify job, and Quint/TLA+/Lean stay unconditional on main.
+# 5. Every main push (both normal code changes and site/**-only changes, including consecutive
+#    pushes and overlapping manual dispatches) runs Loom to completion once via formal-verification.yml
+#    without cancelling prior commits, while PRs and manual ci dispatches run Loom in ci.yml's verify
+#    job, Kani runs once via kani.yml, and Quint/TLA+/Lean stay unconditional on main.
 
 require "yaml"
 
@@ -45,6 +46,17 @@ module CiSpeedupContract
     crates/fireemu/src/lib.rs
     site/astro.config.mjs
     site/src/content/docs/index.mdx
+  ].freeze
+
+  EXPECTED_FORMAL_CONCURRENCY_GROUP =
+    "${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.run_id }}"
+
+  OVERLAPPING_MAIN_EVENTS = [
+    { event: "push", ref: "refs/heads/main", sha: "1111111111111111111111111111111111111111", run_id: "101", path: "crates/fireemu/src/lib.rs" },
+    { event: "push", ref: "refs/heads/main", sha: "2222222222222222222222222222222222222222", run_id: "102", path: "site/astro.config.mjs" },
+    { event: "push", ref: "refs/heads/main", sha: "3333333333333333333333333333333333333333", run_id: "103", path: "site/src/content/docs/index.mdx" },
+    { event: "workflow_dispatch", target: "formal", ref: "refs/heads/main", sha: "2222222222222222222222222222222222222222", run_id: "104", path: "site/astro.config.mjs" },
+    { event: "workflow_dispatch", target: "ci", ref: "refs/heads/work/feature", sha: "4444444444444444444444444444444444444444", run_id: "105", path: "crates/fireemu/src/lib.rs" }
   ].freeze
 
   module_function
@@ -133,9 +145,9 @@ module CiSpeedupContract
 
     compare_step = steps.find { |s| s["name"] == "the two builds are byte-identical" }
     compare_run = compare_step ? compare_step["run"].to_s : ""
-    has_hex_checks = compare_run.include?('printf \'%s\n\' "$first" | grep -Eq \'^[0-9a-f]{64}$\'') &&
-                     compare_run.include?('printf \'%s\n\' "$second" | grep -Eq \'^[0-9a-f]{64}$\'')
-    errors << "reproducible comparison step must validate 64-hex SHA-256 digests before comparing" unless compare_step && !compare_step.key?("if") && !compare_step.key?("continue-on-error") && compare_run.include?("set -euo pipefail") && has_hex_checks && compare_run.include?('test "$first" = "$second"')
+    has_hex_checks = compare_run.include?('[[ "$first" != *$\'\n\'* && "$first" =~ ^[0-9a-f]{64}$ ]]') &&
+                     compare_run.include?('[[ "$second" != *$\'\n\'* && "$second" =~ ^[0-9a-f]{64}$ ]]')
+    errors << "reproducible comparison step must validate whole-variable 64-hex SHA-256 digests before comparing" unless compare_step && !compare_step.key?("if") && !compare_step.key?("continue-on-error") && compare_run.include?("set -euo pipefail") && has_hex_checks && compare_run.include?('test "$first" = "$second"')
   end
 
   def check_publish_completeness_gate(publish_job, ci_doc, errors)
@@ -144,8 +156,9 @@ module CiSpeedupContract
       return
     end
     steps = Array(publish_job["steps"]).select { |s| s.is_a?(Hash) }
-    stamp_idx = steps.index { |s| s["run"].to_s.include?("node npm/scripts/stamp-version.mjs") }
+    layout_idx = steps.index { |s| s["name"] == "the download layout is what the scripts expect" }
     verify_idx = steps.index { |s| s["run"].to_s == 'node npm/scripts/verify-publish-inputs.mjs "$VERSION"' }
+    stamp_idx = steps.index { |s| s["run"].to_s.include?("node npm/scripts/stamp-version.mjs") }
     checksums_idx = steps.index { |s| s["name"] == "checksums" }
     publish_pkg_idx = steps.index { |s| s["name"] == "publish the platform packages" }
 
@@ -154,9 +167,9 @@ module CiSpeedupContract
                    !verify_step.key?("if") &&
                    !verify_step.key?("continue-on-error") &&
                    verify_step.dig("env", "VERSION") == "${{ needs.plan.outputs.version }}" &&
-                   stamp_idx && checksums_idx && publish_pkg_idx &&
-                   stamp_idx < verify_idx && verify_idx < checksums_idx && checksums_idx < publish_pkg_idx
-    errors << "release publish must verify every platform package and archive after stamping and before checksums/publish" unless valid_verify
+                   layout_idx && stamp_idx && checksums_idx && publish_pkg_idx &&
+                   layout_idx < verify_idx && verify_idx < stamp_idx && stamp_idx < checksums_idx && checksums_idx < publish_pkg_idx
+    errors << "release publish must verify built platform packages and archives right after layout setup and before stamp-version/checksums/publish" unless valid_verify
 
     package_runs = ci_doc.is_a?(Hash) ? Array(ci_doc.dig("jobs", "package", "steps")).map { |s| s["run"] if s.is_a?(Hash) }.compact : []
     errors << "ci package job must run verify-publish-inputs.test.mjs" unless package_runs.include?("node --test npm/scripts/verify-publish-inputs.test.mjs")
@@ -269,23 +282,65 @@ module CiSpeedupContract
     false
   end
 
+  def resolve_concurrency_group(template, workflow_name:, event:, ref:, sha:, run_id:)
+    template.to_s.gsub(/\$\{\{\s*(.*?)\s*\}\}/) do
+      expr = Regexp.last_match(1)
+      case expr
+      when "github.workflow" then workflow_name
+      when "github.event_name" then event
+      when "github.ref" then ref
+      when "github.sha" then sha
+      when "github.run_id" then run_id
+      when "github.event_name == 'push' && github.sha || github.run_id"
+        event == "push" ? sha : run_id
+      else
+        expr
+      end
+    end
+  end
+
+  # Simulates a burst of overlapping events arriving while earlier runs are still in progress,
+  # applying GitHub Actions concurrency cancellation (`cancel-in-progress: true` cancels earlier
+  # in-flight runs in the same concurrency group). Returns a map from event index to completed Loom runs.
+  def completed_loom_runs_for_overlapping_events(ci_doc, formal_doc, events)
+    in_flight = []
+    events.each_with_index do |ev, idx|
+      [
+        ["ci", ci_doc, ev[:event] == "push" ? workflow_triggers_main_push?(ci_doc, ev[:path]) : (ev[:target] == "ci" && (ci_doc["on"] || ci_doc[true]).key?(ev[:event]))],
+        ["formal", formal_doc, ev[:event] == "push" ? workflow_triggers_main_push?(formal_doc, ev[:path]) : (ev[:target] == "formal" && (formal_doc["on"] || formal_doc[true]).key?(ev[:event]))]
+      ].each do |wf_key, doc, triggered|
+        next unless triggered
+
+        loom_runs = if wf_key == "ci"
+                      verify = doc.dig("jobs", "verify")
+                      step = verify.is_a?(Hash) ? Array(verify["steps"]).find { |s| s.is_a?(Hash) && s["run"].to_s.include?("fireemu-verification-loom") } : nil
+                      verify.is_a?(Hash) && condition_allows_event?(verify["if"], ev[:event]) && step && condition_allows_event?(step["if"], ev[:event]) && !step.key?("continue-on-error")
+                    else
+                      loom_job = doc.dig("jobs", "loom")
+                      step = loom_job.is_a?(Hash) ? Array(loom_job["steps"]).find { |s| s.is_a?(Hash) && s["run"].to_s.include?("fireemu-verification-loom") } : nil
+                      loom_job.is_a?(Hash) && condition_allows_event?(loom_job["if"], ev[:event]) && !loom_job.key?("continue-on-error") && step && condition_allows_event?(step["if"], ev[:event]) && !step.key?("continue-on-error")
+                    end
+        next unless loom_runs
+
+        conc = doc["concurrency"].is_a?(Hash) ? doc["concurrency"] : {}
+        group = conc["group"] ? resolve_concurrency_group(conc["group"], workflow_name: doc["name"].to_s, event: ev[:event], ref: ev[:ref], sha: ev[:sha], run_id: ev[:run_id]) : nil
+        cancel = conc["cancel-in-progress"] == true
+        in_flight.each { |r| r[:cancelled] = true if group && cancel && r[:wf] == wf_key && r[:group] == group }
+        in_flight << { idx: idx, wf: wf_key, group: group, cancelled: false }
+      end
+    end
+
+    counts = Hash.new(0)
+    in_flight.each { |r| counts[r[:idx]] += 1 unless r[:cancelled] }
+    events.each_index.map { |i| counts[i] }
+  end
+
   def loom_runs_for_main_push(ci_doc, formal_doc, sample_path)
-    count = 0
-    if workflow_triggers_main_push?(ci_doc, sample_path)
-      verify = ci_doc.dig("jobs", "verify")
-      if verify.is_a?(Hash) && condition_allows_event?(verify["if"], "push")
-        loom_step = Array(verify["steps"]).find { |s| s.is_a?(Hash) && s["run"].to_s.include?("fireemu-verification-loom") }
-        count += 1 if loom_step && condition_allows_event?(loom_step["if"], "push") && !loom_step.key?("continue-on-error")
-      end
-    end
-    if workflow_triggers_main_push?(formal_doc, sample_path)
-      loom_job = formal_doc.dig("jobs", "loom")
-      if loom_job.is_a?(Hash) && condition_allows_event?(loom_job["if"], "push") && !loom_job.key?("continue-on-error")
-        loom_step = Array(loom_job["steps"]).find { |s| s.is_a?(Hash) && s["run"].to_s.include?("fireemu-verification-loom") }
-        count += 1 if loom_step && condition_allows_event?(loom_step["if"], "push") && !loom_step.key?("continue-on-error")
-      end
-    end
-    count
+    completed_loom_runs_for_overlapping_events(
+      ci_doc,
+      formal_doc,
+      [{ event: "push", ref: "refs/heads/main", sha: "deadbeef", run_id: "1", path: sample_path }]
+    ).first
   end
 
   def kani_runs_for_main_push(kani_doc, formal_doc, sample_path)
@@ -307,6 +362,9 @@ module CiSpeedupContract
       errors << "formal-verification.yml must define jobs"
       return
     end
+
+    formal_conc = formal_doc["concurrency"]
+    errors << "formal-verification concurrency must isolate each main push SHA and manual run without cancel-in-progress" unless formal_conc.is_a?(Hash) && formal_conc["cancel-in-progress"] == false && formal_conc["group"] == EXPECTED_FORMAL_CONCURRENCY_GROUP
 
     kani_job = formal_jobs["kani"]
     errors << "formal-verification kani must run on workflow_dispatch only" unless kani_job.is_a?(Hash) && kani_job["if"] == "github.event_name == 'workflow_dispatch'"
@@ -331,11 +389,12 @@ module CiSpeedupContract
     end
 
     SAMPLE_MAIN_PATHS.each do |sample_path|
-      loom_count = loom_runs_for_main_push(ci_doc, formal_doc, sample_path)
-      errors << "main push touching #{sample_path} must run Loom exactly once, got #{loom_count}" unless loom_count == 1
       kani_count = kani_runs_for_main_push(kani_doc, formal_doc, sample_path)
       errors << "main push touching #{sample_path} must run Kani exactly once, got #{kani_count}" unless kani_count == 1
     end
+
+    overlapping_counts = completed_loom_runs_for_overlapping_events(ci_doc, formal_doc, OVERLAPPING_MAIN_EVENTS)
+    errors << "overlapping main pushes and manual dispatches must each complete Loom once, got #{overlapping_counts.inspect}" unless overlapping_counts == [1, 1, 1, 1, 1]
 
     lean_shards = formal_jobs.dig("lean", "strategy", "matrix", "shard")
     errors << "formal-verification lean must use 2 shards [1, 2], got #{lean_shards.inspect}" unless lean_shards == [1, 2]

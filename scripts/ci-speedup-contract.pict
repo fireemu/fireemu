@@ -1,11 +1,11 @@
 # CI & release speedup topology contract factors (scripts/ci-speedup-contract.rb).
-# ReleaseDag: linux-x64 early job separation, downstream verify/strict needs, publish gating, pre-publish completeness check, and reproducible artifact/hash checks.
+# ReleaseDag: linux-x64 early job separation, downstream verify/strict needs, publish gating, pre-stamp completeness check, and reproducible artifact/hash checks.
 # ReleaseTest: sharding and leak-fixture coverage of the release.yml test job.
 # CiTest: sharding and single-run check retention of the ci.yml Linux test job.
 # SmokeCache: read-only shared cache configuration on third-party SDK smoke jobs in ci.yml.
-# FormalDedup: exact 1x main-push execution of Kani and Loom across code and site-only paths while keeping Quint/TLA+/Lean unconditional on main push.
+# FormalDedup: exact 1x main-push execution of Kani and Loom across code, site-only, and overlapping consecutive pushes while keeping Quint/TLA+/Lean unconditional on main push.
 ReleaseDag:  valid, missing_linux_job, downstream_waits_all_build, publish_skips_linux_job, publish_missing_input_check, reproducible_not_bound, reproducible_weak_hash
 ReleaseTest: two_shards, unsharded, missing_leak_fixture, fail_fast_true
 CiTest:      two_shards, unsharded, missing_single_gates, fail_fast_true
 SmokeCache:  shared_readonly, writable_mode, saves_cache, isolated_unwritten_key
-FormalDedup: single_push_coverage, push_runs_kani_twice, push_runs_loom_twice, site_push_skips_loom, push_skips_quint
+FormalDedup: single_push_coverage, push_runs_kani_twice, push_runs_loom_twice, site_push_skips_loom, consecutive_push_cancels_loom, push_skips_quint

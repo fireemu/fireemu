@@ -8,5 +8,6 @@ valid	two_shards	two_shards	writable_mode	single_push_coverage
 valid	two_shards	two_shards	isolated_unwritten_key	single_push_coverage
 valid	two_shards	missing_single_gates	shared_readonly	single_push_coverage
 valid	two_shards	two_shards	shared_readonly	site_push_skips_loom
+valid	two_shards	two_shards	shared_readonly	consecutive_push_cancels_loom
 valid	two_shards	two_shards	shared_readonly	push_runs_loom_twice
 valid	two_shards	two_shards	shared_readonly	push_skips_quint
