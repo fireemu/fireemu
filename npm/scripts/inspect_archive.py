@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""In-memory structural and byte-parity verifier for Fireemu release archives.
+"""In-memory structural, CRC, and byte-parity verifier for Fireemu release archives.
 
 Inspects every header entry of a `.tar.gz` or `.zip` archive without extracting anything to disk:
-- Rejects corrupt, truncated, uncompressed, or empty archives.
+- Fully decompresses `.tar.gz` via `gzip.decompress` (validating gzip EOF, CRC-32, and ISIZE) and
+  runs `ZipFile.testzip()` on `.zip` archives.
 - Rejects symlinks, hardlinks, FIFOs, device nodes, or non-regular entries before reading file bytes.
-- Rejects leading slashes, backslashes, drive colons, empty segments, `.` or `..` segments, and
-  duplicate normalized member paths (including a link followed by a regular file of the same name).
+- Rejects leading slashes, backslashes, drive colons, empty segments, `.` or `..` segments,
+  duplicate normalized member paths, and unexpected/file-shadowed directories.
 - Requires Unix `bin/fireemu` members in `.tar.gz` archives to carry executable permissions (0o111).
 - Verifies that the archive's regular file set and every file's exact bytes match `pkg_dir`.
 """
 
+import gzip
+import io
 import json
 from pathlib import Path
 import stat
@@ -56,16 +59,29 @@ def check_exact_set(actual: list[str], expected: list[str], label: str) -> None:
         raise ArchiveError(f"{label} mismatch: {'; '.join(parts)}")
 
 
-def inspect_tar_gz(archive_path: Path, archive_name: str, platform_name: str) -> dict[str, bytes]:
-    head = archive_path.read_bytes()[:2]
-    if head != b"\x1f\x8b":
+def expected_directory_set(platform_name: str, expected_files: list[str]) -> set[str]:
+    dirs = {platform_name}
+    for rel in expected_files:
+        parts = f"{platform_name}/{rel}".split("/")[:-1]
+        for idx in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:idx]))
+    return dirs
+
+
+def inspect_tar_gz(
+    archive_path: Path, archive_name: str, platform_name: str
+) -> tuple[dict[str, bytes], set[str]]:
+    raw_bytes = archive_path.read_bytes()
+    if raw_bytes[:2] != b"\x1f\x8b":
         raise ArchiveError(f"corrupt or unreadable archive {archive_name}: missing gzip header")
     try:
-        with tarfile.open(archive_path, mode="r:gz") as tf:
+        tar_bytes = gzip.decompress(raw_bytes)
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             members = tf.getmembers()
             if not members:
                 raise ArchiveError(f"empty archive {archive_name}")
             seen: set[str] = set()
+            dirs: set[str] = set()
             files: dict[str, bytes] = {}
             for member in members:
                 norm, trailing_slash = validate_member_path(member.name, archive_name)
@@ -84,29 +100,31 @@ def inspect_tar_gz(archive_path: Path, archive_name: str, platform_name: str) ->
                     raise ArchiveError(
                         f"archive top-level for {archive_name} mismatch: unexpected [{norm}]"
                     )
-                if norm == platform_name:
-                    if not member.isdir():
-                        raise ArchiveError(
-                            f"archive root is not a directory in {archive_name}: {norm}"
-                        )
+                if member.isdir():
+                    dirs.add(norm)
                     continue
-                if member.isfile():
-                    rel = norm[len(platform_name) + 1 :]
-                    if rel == "bin/fireemu" and (member.mode & 0o111) != 0o111:
-                        raise ArchiveError(
-                            f"non-executable binary in {archive_name}: {rel} has mode {oct(member.mode)}"
-                        )
-                    handle = tf.extractfile(member)
-                    assert handle is not None
-                    files[rel] = handle.read()
-            return files
+                if norm == platform_name:
+                    raise ArchiveError(
+                        f"archive root is not a directory in {archive_name}: {norm}"
+                    )
+                rel = norm[len(platform_name) + 1 :]
+                if rel == "bin/fireemu" and (member.mode & 0o111) != 0o111:
+                    raise ArchiveError(
+                        f"non-executable binary in {archive_name}: {rel} has mode {oct(member.mode)}"
+                    )
+                handle = tf.extractfile(member)
+                assert handle is not None
+                files[rel] = handle.read()
+            return files, dirs
     except ArchiveError:
         raise
     except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
         raise ArchiveError(f"corrupt or unreadable archive {archive_name}: {exc}") from exc
 
 
-def inspect_zip(archive_path: Path, archive_name: str, platform_name: str) -> dict[str, bytes]:
+def inspect_zip(
+    archive_path: Path, archive_name: str, platform_name: str
+) -> tuple[dict[str, bytes], set[str]]:
     head = archive_path.read_bytes()[:2]
     if head != b"PK":
         raise ArchiveError(f"corrupt or unreadable archive {archive_name}: missing zip header")
@@ -114,11 +132,14 @@ def inspect_zip(archive_path: Path, archive_name: str, platform_name: str) -> di
         with zipfile.ZipFile(archive_path, mode="r") as zf:
             bad = zf.testzip()
             if bad is not None:
-                raise ArchiveError(f"corrupt or unreadable archive {archive_name}: CRC failed on {bad}")
+                raise ArchiveError(
+                    f"corrupt or unreadable archive {archive_name}: CRC failed on {bad}"
+                )
             infos = zf.infolist()
             if not infos:
                 raise ArchiveError(f"empty archive {archive_name}")
             seen: set[str] = set()
+            dirs: set[str] = set()
             files: dict[str, bytes] = {}
             for info in infos:
                 norm, trailing_slash = validate_member_path(info.filename, archive_name)
@@ -144,16 +165,16 @@ def inspect_zip(archive_path: Path, archive_name: str, platform_name: str) -> di
                     raise ArchiveError(
                         f"archive top-level for {archive_name} mismatch: unexpected [{norm}]"
                     )
-                if norm == platform_name:
-                    if not is_dir:
-                        raise ArchiveError(
-                            f"archive root is not a directory in {archive_name}: {norm}"
-                        )
+                if is_dir:
+                    dirs.add(norm)
                     continue
-                if not is_dir:
-                    rel = norm[len(platform_name) + 1 :]
-                    files[rel] = zf.read(info)
-            return files
+                if norm == platform_name:
+                    raise ArchiveError(
+                        f"archive root is not a directory in {archive_name}: {norm}"
+                    )
+                rel = norm[len(platform_name) + 1 :]
+                files[rel] = zf.read(info)
+            return files, dirs
     except ArchiveError:
         raise
     except (zipfile.BadZipFile, EOFError, OSError, zlib.error) as exc:
@@ -169,11 +190,17 @@ def verify_archive(
 ) -> None:
     archive_name = archive_path.name
     if kind == "tar.gz":
-        archive_files = inspect_tar_gz(archive_path, archive_name, platform_name)
+        archive_files, archive_dirs = inspect_tar_gz(archive_path, archive_name, platform_name)
     elif kind == "zip":
-        archive_files = inspect_zip(archive_path, archive_name, platform_name)
+        archive_files, archive_dirs = inspect_zip(archive_path, archive_name, platform_name)
     else:
         raise ArchiveError(f"unsupported archive kind: {kind}")
+
+    unexpected_dirs = sorted(archive_dirs - expected_directory_set(platform_name, expected_files))
+    if unexpected_dirs:
+        raise ArchiveError(
+            f"unexpected archive directory in {archive_name}: {unexpected_dirs[0]}"
+        )
 
     check_exact_set(sorted(archive_files.keys()), expected_files, f"archive files for {archive_name}")
     for rel in expected_files:

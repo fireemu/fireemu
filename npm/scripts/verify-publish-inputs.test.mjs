@@ -283,6 +283,66 @@ test("verifyPublishInputs rejects corrupt, non-executable, link, duplicate, unsa
     /corrupt or unreadable archive fireemu-1\.2\.3-linux-x64\.tar\.gz/,
   );
 
+  // Gzip footer truncation (last 4 bytes missing) and gzip CRC bit-flip even when tar stream was read.
+  const footerTruncated = makeValidRoot(t);
+  const footerTarPath = join(footerTruncated, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
+  const fullGz = readFileSync(footerTarPath);
+  writeFileSync(footerTarPath, fullGz.subarray(0, fullGz.length - 4));
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: footerTruncated }),
+    /corrupt or unreadable archive fireemu-1\.2\.3-linux-x64\.tar\.gz/,
+  );
+
+  const badCrcTar = makeValidRoot(t);
+  const badCrcPath = join(badCrcTar, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
+  const mutatedGz = Buffer.from(readFileSync(badCrcPath));
+  mutatedGz[mutatedGz.length - 6] ^= 0xff;
+  writeFileSync(badCrcPath, mutatedGz);
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: badCrcTar }),
+    /corrupt or unreadable archive fireemu-1\.2\.3-linux-x64\.tar\.gz/,
+  );
+
+  // Directory nested beneath a regular file (`LICENSE/empty/`) in both TAR and ZIP.
+  const fileShadowedDirTar = makeValidRoot(t);
+  const shadowTarPath = join(fileShadowedDirTar, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
+  execFileSync("python3", [
+    "-c",
+    [
+      "import io, sys, tarfile",
+      "src_path = sys.argv[1]",
+      "with tarfile.open(src_path, 'r:gz') as src:",
+      "    items = [(m, src.extractfile(m).read() if m.isfile() else None) for m in src.getmembers()]",
+      "with tarfile.open(src_path, 'w:gz') as dst:",
+      "    for m, payload in items:",
+      "        dst.addfile(m, io.BytesIO(payload) if payload is not None else None)",
+      "    d = tarfile.TarInfo('linux-x64/LICENSE/empty')",
+      "    d.type = tarfile.DIRTYPE",
+      "    dst.addfile(d)",
+    ].join("\n"),
+    shadowTarPath,
+  ]);
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: fileShadowedDirTar }),
+    /unexpected archive directory in fireemu-1\.2\.3-linux-x64\.tar\.gz: linux-x64\/LICENSE\/empty/,
+  );
+
+  const fileShadowedDirZip = makeValidRoot(t);
+  const shadowZipPath = join(fileShadowedDirZip, "dist", `fireemu-${VERSION}-win32-x64.zip`);
+  execFileSync("python3", [
+    "-c",
+    [
+      "import sys, zipfile",
+      "with zipfile.ZipFile(sys.argv[1], 'a') as zf:",
+      "    zf.writestr('win32-x64/LICENSE/empty/', b'')",
+    ].join("\n"),
+    shadowZipPath,
+  ]);
+  assert.throws(
+    () => verifyPublishInputs(VERSION, { root: fileShadowedDirZip }),
+    /unexpected archive directory in fireemu-1\.2\.3-win32-x64\.zip: win32-x64\/LICENSE\/empty/,
+  );
+
   const dirArchive = makeValidRoot(t);
   const dirArchivePath = join(dirArchive, "dist", `fireemu-${VERSION}-linux-x64.tar.gz`);
   unlinkSync(dirArchivePath);

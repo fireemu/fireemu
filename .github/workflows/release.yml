@@ -612,9 +612,10 @@ jobs:
 
       - name: the download layout is what the scripts expect
         run: |
-          # download-artifact writes `<path>/package-<name>/...`; the scripts want `<name>/`.
+          # download-artifact writes `<path>/package-<name>/...` and resets modes to 0644; restore `<name>/` and Unix +x.
           cd npm/platforms/build
           for dir in package-*; do mv "$dir" "${dir#package-}"; done
+          for bin in */bin/fireemu; do [ -f "$bin" ] && chmod 0755 "$bin"; done
           find . -maxdepth 2 -print | sort | head -50
 
       - name: every declared platform package and archive is present

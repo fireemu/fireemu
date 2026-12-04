@@ -162,6 +162,8 @@ module CiSpeedupContract
     end
     steps = Array(publish_job["steps"]).select { |s| s.is_a?(Hash) }
     layout_idx = steps.index { |s| s["name"] == "the download layout is what the scripts expect" }
+    layout_run = layout_idx ? steps[layout_idx]["run"].to_s : ""
+    errors << "release publish layout step must restore 0755 on Unix binaries stripped by download-artifact" unless layout_run.include?('for bin in */bin/fireemu; do [ -f "$bin" ] && chmod 0755 "$bin"; done')
     verify_idx = steps.index { |s| s["run"].to_s == 'node npm/scripts/verify-publish-inputs.mjs "$VERSION"' }
     stamp_idx = steps.index { |s| s["run"].to_s.include?("node npm/scripts/stamp-version.mjs") }
     checksums_idx = steps.index { |s| s["name"] == "checksums" }

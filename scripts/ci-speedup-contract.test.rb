@@ -173,6 +173,58 @@ class CiSpeedupContractTest < Minitest::Test
     end
   end
 
+  def test_publish_layout_step_restores_executable_mode_stripped_by_download_artifact
+    release_doc, = load_real
+    layout_script = release_doc.dig("jobs", "publish", "steps")
+                               .find { |s| s["name"] == "the download layout is what the scripts expect" }
+                               .fetch("run")
+
+    Dir.mktmpdir("publish-layout") do |dir|
+      # Build all 5 real platform packages + archives, then wrap packages in `package-<name>` with 0644 modes
+      # exactly as `actions/download-artifact@v8.0.2` produces them.
+      build_helper = <<~JS
+        import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+        import { execFileSync } from "node:child_process";
+        import { join } from "node:path";
+        import { PLATFORMS } from "./npm/platforms/platforms.mjs";
+        import { buildPlatformPackage } from "./npm/platforms/build-platform.mjs";
+
+        const root = process.argv[1];
+        const buildDir = join(root, "npm", "platforms", "build");
+        const distDir = join(root, "dist");
+        const rawDir = join(root, "raw");
+        mkdirSync(buildDir, { recursive: true });
+        mkdirSync(distDir, { recursive: true });
+        mkdirSync(rawDir, { recursive: true });
+
+        for (const p of PLATFORMS) {
+          const rawBin = join(rawDir, `bin-${p.name}${p.exe}`);
+          writeFileSync(rawBin, `daemon-${p.name}`);
+          const outDir = join(buildDir, p.name);
+          buildPlatformPackage({ platformName: p.name, binaryPath: rawBin, outDir, version: "1.2.3" });
+          if (p.os === "win32") {
+            execFileSync("zip", ["-qr", join(distDir, `fireemu-1.2.3-${p.name}.zip`), p.name], { cwd: buildDir });
+          } else {
+            execFileSync("tar", ["-czf", join(distDir, `fireemu-1.2.3-${p.name}.tar.gz`), "-C", buildDir, p.name], {
+              env: { ...process.env, COPYFILE_DISABLE: "1" },
+            });
+          }
+          // Simulate actions/download-artifact: nested under package-<name> with 0644 on binary.
+          chmodSync(join(outDir, "bin", `fireemu${p.exe}`), 0o644);
+          renameSync(outDir, join(buildDir, `package-${p.name}`));
+        }
+      JS
+      _o, e, s = Open3.capture3("node", "--input-type=module", "-e", build_helper, dir, chdir: ROOT)
+      assert s.success?, "fixture setup failed: #{e}"
+
+      _o2, e2, s2 = Open3.capture3("bash", "-e", "-c", layout_script, chdir: dir)
+      assert s2.success?, "publish layout script failed: #{e2}"
+
+      _o3, e3, s3 = Open3.capture3("node", File.join(ROOT, "npm/scripts/verify-publish-inputs.mjs"), "1.2.3", chdir: dir)
+      assert s3.success?, "verify-publish-inputs failed after layout chmod restoration: #{e3}"
+    end
+  end
+
   def test_reproducible_shell_steps_reject_multiline_short_long_empty_missing_and_mismatched_hashes
     release_doc, = load_real
     steps = release_doc.dig("jobs", "reproducible", "steps")
@@ -302,6 +354,10 @@ class CiSpeedupContractTest < Minitest::Test
     assert_single_violation_refused("reproducible compare step missing whole-string 64-hex check") do |rel, _, _, _|
       step = rel["jobs"]["reproducible"]["steps"].find { |s| s["name"] == "the two builds are byte-identical" }
       step["run"] = "set -euo pipefail\nfirst=$(awk '{print $1}' first.sha256); second=$(cat second.sha256)\ntest \"$first\" = \"$second\"\n"
+    end
+    assert_single_violation_refused("publish layout missing chmod 0755 restoration") do |rel, _, _, _|
+      step = rel["jobs"]["publish"]["steps"].find { |s| s["name"] == "the download layout is what the scripts expect" }
+      step["run"] = step["run"].sub("for bin in */bin/fireemu; do [ -f \"$bin\" ] && chmod 0755 \"$bin\"; done\n", "")
     end
     assert_single_violation_refused("publish verify-publish-inputs placed after stamp-version") do |rel, _, _, _|
       steps = rel["jobs"]["publish"]["steps"]
