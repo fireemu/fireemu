@@ -10,6 +10,8 @@ ROOT = File.expand_path("..", __dir__)
 ActionsSecurityContract.check!(ROOT)
 raise "Heavy verification contract failed" unless system(RbConfig.ruby, File.join(__dir__, "heavy-verification-contract.rb"))
 raise "Actions security regression fixtures failed" unless system(RbConfig.ruby, File.join(__dir__, "actions-security-contract.test.rb"))
+raise "CI speedup contract failed" unless system(RbConfig.ruby, File.join(__dir__, "ci-speedup-contract.rb"))
+raise "CI speedup contract tests failed" unless system(RbConfig.ruby, File.join(__dir__, "ci-speedup-contract.test.rb"))
 
 def assert(condition, message)
   raise message unless condition
@@ -193,21 +195,24 @@ release.fetch("jobs").each do |job, definition|
     assert(step.dig("with", "version"), "release #{job} must pin the pnpm version")
   end
 end
-release.dig("jobs", "build", "steps").select { |step| step["uses"]&.start_with?("dtolnay/rust-toolchain@") }.each do |step|
-  assert(step.dig("with", "toolchain") == toolchain_channel, "release build must install targets for #{toolchain_channel}")
+%w[build-linux-x64 build].each do |build_job|
+  release.dig("jobs", build_job, "steps").select { |step| step["uses"]&.start_with?("dtolnay/rust-toolchain@") }.each do |step|
+    assert(step.dig("with", "toolchain") == toolchain_channel, "release #{build_job} must install targets for #{toolchain_channel}")
+  end
 end
 # The published binary is built and tested from a clean target: no job that feeds it restores a cache
 # another run may have written.
-%w[test build].each do |job|
+%w[test build-linux-x64 build].each do |job|
   cached = release.dig("jobs", job, "steps").select { |step| step["uses"].to_s.match?(%r{\A(Swatinem/rust-cache|actions/cache)(/|@)}) }
   assert(cached.empty?, "release #{job} must not restore a cache")
 end
-release_build = release.dig("jobs", "build")
 # Only the binary the release workflow publishes may carry FIREEMU_RELEASE_BUILD=1 (see the module).
 ReleaseMarkerContract.check!(ROOT)
 raise "Release marker regression fixtures failed" unless system(RbConfig.ruby, File.join(__dir__, "release-marker-contract.test.rb"))
-release_build_runs = release_build.fetch("steps").map { |step| step["run"] }.compact.join("\n")
-assert(!release_build_runs.include?("cargo nextest"), "release platform builds must not duplicate the workspace test suite")
+%w[build-linux-x64 build].each do |build_job|
+  release_build_runs = release.dig("jobs", build_job).fetch("steps").map { |step| step["run"] }.compact.join("\n")
+  assert(!release_build_runs.include?("cargo nextest"), "release #{build_job} must not duplicate the workspace test suite")
+end
 assert(release.dig("jobs", "publish", "needs").include?("test"), "release publish must depend on the dedicated test job")
 release_test_runs = release.dig("jobs", "test", "steps").map { |step| step["run"] }.compact.join("\n")
 assert(
@@ -229,7 +234,7 @@ assert(
 strict = release.dig("jobs", "strict-production")
 assert(strict, "release must compare the strict profile of the installed artifact with the committed production recordings")
 assert(strict["name"].to_s.start_with?("strict-production"), "strict-production must retain the strict-production name prefix")
-assert(strict.fetch("needs").include?("build"), "strict-production must test the built platform package")
+assert(strict.fetch("needs").include?("build-linux-x64"), "strict-production must test the built linux-x64 platform package")
 assert(strict["continue-on-error"].nil?, "strict-production must block publication")
 assert(strict.dig("strategy", "fail-fast") == false && strict.dig("strategy", "matrix", "group") == %w[eventarc transaction rtdb-a rtdb-b rest], "strict-production must run every group without fail-fast")
 assert(release.dig("jobs", "publish", "needs").include?("strict-production"), "release publish must depend on the strict production comparison")
@@ -377,6 +382,7 @@ assert(create["run"].strip == EXPECTED_CREATE_SCRIPT.strip, "the create step's s
 plan_runs = release.dig("jobs", "plan", "steps").map { |step| step["run"] }.compact.join("\n")
 assert(plan_runs.include?("node npm/scripts/changelog-section.mjs"), "release plan must refuse a version without a CHANGELOG section before anything is published")
 assert(load_workflow("ci.yml").dig("jobs", "package", "steps").map { |step| step["run"] }.compact.include?("node --test npm/scripts/changelog-section.test.mjs"), "CI must test the CHANGELOG section extraction")
+assert(load_workflow("ci.yml").dig("jobs", "package", "steps").map { |step| step["run"] }.compact.include?("node --test npm/scripts/matrix.test.mjs"), "CI must test the release platform matrix selection")
 package_runs = jobs.fetch("package").fetch("steps").map { |step| step["run"] }.compact
 types_consumer_command = "node --test npm/scripts/types-consumer.test.mjs"
 assert(package_runs.include?(types_consumer_command), "package CI must type-check actual packed public subpaths")

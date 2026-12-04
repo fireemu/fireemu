@@ -69,6 +69,40 @@ def test_every_file_lands_in_exactly_one_shard(repo):
     assert len(flat) == len(set(flat))
 
 
+def test_shard_arguments_preserve_lexical_file_and_numeric_chunk_order(tmp_path):
+    # Even when a lexically later file is heavier (assigned first), arguments inside a shard
+    # must run in lexical path order so intra-directory helper imports stay deterministic;
+    # and >10 chunks of one file must stay in numeric chunk order (#chunk0002 before #chunk0010).
+    early = "tools/compat-broad/lane/test_a_early.py"
+    heavy_late = "tools/compat-broad/lane/test_z_late.py"
+    chunked = "tools/compat-broad/lane/test_m_chunked.py"
+    for path in (early, heavy_late, chunked):
+        write(tmp_path, path)
+    write(tmp_path, ".github/workflows/compatibility-inventory.yml", "jobs:\n  compat-broad-tests: {}\n")
+
+    budget = 1000.0
+    # chunked is 1500s -> > 400s split limit, math.ceil(1500 / 120) = 13 chunks (>= 11 so chunk 10 vs 2 matters).
+    durations = {early: 10.0, heavy_late: 300.0, chunked: 1500.0}
+    planned = plan(
+        tmp_path,
+        durations,
+        shards=2,
+        budget=budget,
+        default=10.0,
+        collect=lambda _root, p: ids(p, 13),
+    )
+    shard_with_both = next(
+        s["arguments"]
+        for s in planned["shards"]
+        if early in s["arguments"] and heavy_late in s["arguments"]
+    )
+    assert shard_with_both.index(early) < shard_with_both.index(heavy_late)
+
+    for shard in planned["shards"]:
+        chunk_args = [arg for arg in shard["arguments"] if arg.startswith(f"{chunked}::")]
+        assert chunk_args == sorted(chunk_args), f"chunks out of numeric order: {chunk_args}"
+
+
 def ids(path, count):
     return [f"{path}::test_{index:02d}" for index in range(count)]
 

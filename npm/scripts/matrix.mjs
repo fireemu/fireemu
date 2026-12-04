@@ -36,9 +36,6 @@ export function selectMatrix(argv = []) {
     throw new Error("usage: matrix.mjs [--only <platform> | --exclude <platform>]");
   }
   const [flag, targetName] = argv;
-  if (!targetName || targetName.startsWith("--")) {
-    throw new Error(`usage: matrix.mjs ${flag} <platform>`);
-  }
   platformByName(targetName);
   const selected =
     flag === "--only"

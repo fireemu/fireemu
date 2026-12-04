@@ -1,0 +1,11 @@
+# CI & release speedup topology contract factors (scripts/ci-speedup-contract.rb).
+# ReleaseDag: linux-x64 early job separation, downstream verify/strict needs, publish gating, and reproducible artifact binding.
+# ReleaseTest: sharding and leak-fixture coverage of the release.yml test job.
+# CiTest: sharding and single-run check retention of the ci.yml Linux test job.
+# SmokeCache: read-only shared cache configuration on third-party SDK smoke jobs in ci.yml.
+# FormalDedup: main-push deduplication of Kani/Loom while keeping Quint/TLA+/Lean unconditional on main push.
+ReleaseDag:  valid, missing_linux_job, downstream_waits_all_build, publish_skips_linux_job, reproducible_not_bound
+ReleaseTest: two_shards, unsharded, missing_leak_fixture, fail_fast_true
+CiTest:      two_shards, unsharded, missing_single_gates, fail_fast_true
+SmokeCache:  shared_readonly, writable_mode, saves_cache, isolated_unwritten_key
+FormalDedup: dispatch_only_dups, push_runs_kani, push_runs_loom, push_skips_quint

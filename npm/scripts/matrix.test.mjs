@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -10,7 +11,8 @@ import { selectMatrix } from "./matrix.mjs";
 const scriptPath = resolve(dirname(fileURLToPath(import.meta.url)), "matrix.mjs");
 
 test("default matrix lists every published platform in declaration order", () => {
-  const all = selectMatrix([]);
+  const all = selectMatrix();
+  assert.deepEqual(selectMatrix([]), all);
   assert.equal(all.length, PLATFORMS.length);
   assert.deepEqual(
     all.map((entry) => [entry.name, entry.package, entry.target, entry.cross]),
@@ -20,6 +22,20 @@ test("default matrix lists every published platform in declaration order", () =>
   const cli = spawnSync(process.execPath, [scriptPath], { encoding: "utf8" });
   assert.equal(cli.status, 0, cli.stderr);
   assert.equal(cli.stdout, `${JSON.stringify(all)}\n`);
+});
+
+test("importing matrix.mjs as a library has no stdout or argv side effects", () => {
+  const url = pathToFileURL(scriptPath).href;
+  for (const extra of [[], ["--", "--unrelated-flag"]]) {
+    const imported = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `await import(${JSON.stringify(url)});`, ...extra],
+      { encoding: "utf8" },
+    );
+    assert.equal(imported.status, 0, imported.stderr);
+    assert.equal(imported.stdout, "");
+    assert.equal(imported.stderr, "");
+  }
 });
 
 test("--only and --exclude partition the published platforms around linux-x64", () => {
@@ -46,13 +62,14 @@ test("malformed flags, conflicting filters, and unknown platform names are refus
     ["--only"],
     ["--exclude"],
     ["--only", "--exclude"],
+    ["--only", ""],
     ["--only", "unknown-os"],
     ["--exclude", "unknown-os"],
     ["--only", "linux-x64", "--exclude", "darwin-x64"],
     ["--unknown", "linux-x64"],
     ["linux-x64"],
   ]) {
-    assert.throws(() => selectMatrix(badArgs), /usage|unknown|cannot combine/i, badArgs.join(" "));
+    assert.throws(() => selectMatrix(badArgs), /usage|unknown/i, badArgs.join(" "));
   }
 
   const cliBad = spawnSync(process.execPath, [scriptPath, "--only", "unknown-os"], {
