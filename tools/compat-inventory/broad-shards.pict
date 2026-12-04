@@ -1,0 +1,9 @@
+# Shard planning factors for tools/compat-inventory/broad_shards.py.
+# LongFile: whether the longest active suite stays under the split threshold, splits into even or prime-count chunks, or has a single test exceeding the whole shard budget.
+# Unmeasured: whether all active files have recorded durations or many light files rely on fallback/measured entries.
+# Retired: whether RETIRED_SUITES filters out both retired directories and individual retired files.
+# Capacity: whether the shard count has enough total budget for the active suite weight.
+LongFile:   under_split, over_split_even, over_split_prime, single_test_over_budget
+Unmeasured: none, many_light
+Retired:    none, file_and_dir
+Capacity:   enough, too_few

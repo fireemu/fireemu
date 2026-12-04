@@ -23,8 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BROAD = "tools/compat-broad"
 DURATIONS = Path(__file__).with_name("broad-test-durations.json")
-SPLIT_SHARE = 0.8
-CHUNK_SHARE = 0.25
+SPLIT_SHARE = 0.4
+CHUNK_SHARE = 0.12
 sys.path.insert(0, str(Path(__file__).parent))
 
 from closure_records import retired_suites  # noqa: E402
@@ -120,7 +120,7 @@ def plan(
         tests = collect(root, path)
         chunks = _chunks(tests, math.ceil(seconds / (budget * CHUNK_SHARE)))
         for number, chunk in enumerate(chunks):
-            key = f"{path}#chunk{number}"
+            key = f"{path}#chunk{number:04d}"
             units[key] = chunk
             weights[key] = seconds * len(chunk) / len(tests)
     buckets = assign(list(units), weights, shards, default)
@@ -132,7 +132,7 @@ def plan(
                 f"shard {index} needs {seconds:.0f} s, over the {budget:.0f} s budget; "
                 "add shards to the workflow matrix"
             )
-        arguments = [argument for key in bucket for argument in units[key]]
+        arguments = [argument for key in sorted(bucket) for argument in units[key]]
         result.append({"index": index, "seconds": round(seconds, 1), "arguments": arguments})
     return {"files": len(files), "shards": result}
 

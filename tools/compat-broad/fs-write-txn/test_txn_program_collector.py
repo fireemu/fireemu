@@ -370,7 +370,10 @@ def test_a_refused_rollback_the_table_allows_finishes_the_token_as_refused():
     assert {entry["state"] for entry in receipt["tokens"].values()} == {"released-refused"}
 
 
-from test_txn_program_hardening import timing  # noqa: E402
+def timing(start=1.0, end=1.5):
+    from test_txn_program_hardening import timing as _timing
+
+    return _timing(start, end)
 
 
 def _expired_ledger():

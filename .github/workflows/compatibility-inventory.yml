@@ -289,8 +289,8 @@ jobs:
         # Shards are planned from measured per-file durations
         # (tools/compat-inventory/broad-test-durations.json); broad_shards.py refuses a
         # plan in which any shard would need more than 35 minutes, and runs a file longer
-        # than 28 minutes as chunks of whole tests. The longest shard is one file that
-        # cannot be split further (about 27 minutes); seven shards leave headroom.
+        # than 14 minutes (0.4 * 35m) as chunks of whole tests (~4.2m each) so multi-test
+        # recovery suites pack evenly across the seven shards.
         shard: [0, 1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4.4.0
