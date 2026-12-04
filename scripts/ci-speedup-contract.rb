@@ -15,7 +15,9 @@
 # 5. Every main push (both normal code changes and site/**-only changes, including consecutive
 #    pushes and overlapping manual dispatches) runs Loom to completion once via formal-verification.yml
 #    without cancelling prior commits, while PRs and manual ci dispatches run Loom in ci.yml's verify
-#    job, Kani runs once via kani.yml, and Quint/TLA+/Lean stay unconditional on main.
+#    job, Kani runs once via kani.yml (whose own scripts/kani-ci-contract.rb pins ref-level
+#    cancel-in-progress: true to match ci.yml/conformance.yml/quint.yml), and Quint/TLA+/Lean stay
+#    unconditional on main.
 
 require "yaml"
 
@@ -107,8 +109,11 @@ module CiSpeedupContract
       errors << "release.yml must define early job build-linux-x64"
     end
 
-    plan_runs = Array(jobs.dig("plan", "steps")).map { |s| s["run"] if s.is_a?(Hash) }.compact.join("\n")
+    plan_steps = Array(jobs.dig("plan", "steps")).select { |s| s.is_a?(Hash) }
+    plan_runs = plan_steps.map { |s| s["run"] }.compact.join("\n")
     errors << "release plan must exclude linux-x64 from other_platforms" unless plan_runs.include?("node npm/scripts/matrix.mjs --exclude linux-x64")
+    version_step = plan_steps.find { |s| s["id"] == "version" }
+    errors << "release plan must normalize manual inputs.version by stripping a leading v" unless version_step && version_step["run"].to_s.include?('version="${INPUT_VERSION:-0.0.0-dev}"') && version_step["run"].to_s.include?('version="${version#v}"')
     errors << "release build matrix must read needs.plan.outputs.other_platforms" unless jobs.dig("build", "strategy", "matrix", "platform") == "${{ fromJSON(needs.plan.outputs.other_platforms) }}"
 
     %w[verify-artifact strict-production].each do |downstream|

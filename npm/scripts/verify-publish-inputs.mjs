@@ -1,15 +1,14 @@
 #!/usr/bin/env node
 // Verifies that every platform package and release archive declared in `platforms.mjs` is present,
-// complete (manifest fields, daemon binary, and bundled Node/Python runners), extractable without
-// unsafe paths or symlinks, and byte-for-byte identical to the npm package tree before `publish`
-// stamps the launcher, computes checksums, signs provenance attestations, or publishes to npm.
+// complete (exact serialized manifest, executable daemon binary, and bundled Node/Python runners),
+// free of unsafe/duplicate/link archive members without extracting to disk, and byte-for-byte
+// identical to the npm package tree before `publish` stamps the launcher, computes checksums,
+// signs provenance attestations, or publishes to npm.
 
-import { execFileSync } from "node:child_process";
-import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, posix, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 
 import {
   PYTHON_RUNNER_FILES,
@@ -18,6 +17,8 @@ import {
 } from "../platforms/build-platform.mjs";
 import { PLATFORMS } from "../platforms/platforms.mjs";
 import { versionFromTag } from "./stamp-version.mjs";
+
+const INSPECTOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "inspect_archive.py");
 
 function archiveFilename(platform, version) {
   const ext = platform.os === "win32" ? "zip" : "tar.gz";
@@ -71,50 +72,12 @@ function collectRegularFiles(rootDir, relDir = "") {
   return files.sort();
 }
 
-function listAndExtractArchive(platform, archivePath, archiveName, scratchDir) {
-  const isZip = platform.os === "win32";
-  let rawListing;
-  try {
-    if (!isZip) {
-      execFileSync("gzip", ["-t", archivePath], { stdio: ["ignore", "pipe", "pipe"] });
-    }
-    rawListing = execFileSync(
-      isZip ? "unzip" : "tar",
-      isZip ? ["-Z1", archivePath] : ["-tzf", archivePath],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
-  } catch (error) {
-    throw new Error(`corrupt or unreadable archive ${archiveName}: ${error.message}`);
-  }
-
-  const members = rawListing.split(/\r?\n/).filter((line) => line.length > 0);
-  if (members.length === 0) {
-    throw new Error(`empty archive ${archiveName}`);
-  }
-  for (const member of members) {
-    if (
-      member.startsWith("/") ||
-      member.includes("\\") ||
-      member.includes(":") ||
-      member.split("/").includes("..")
-    ) {
-      throw new Error(`unsafe archive member in ${archiveName}: ${member}`);
-    }
-  }
-
-  execFileSync(
-    isZip ? "unzip" : "tar",
-    isZip ? ["-q", archivePath, "-d", scratchDir] : ["-xzf", archivePath, "-C", scratchDir],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
-}
-
-export function verifyPublishInputs(
-  rawVersion,
-  { root = process.cwd(), scratchParent = tmpdir() } = {},
-) {
+export function verifyPublishInputs(rawVersion, { root = process.cwd() } = {}) {
   if (typeof rawVersion !== "string") {
     throw new Error("a version string is required");
+  }
+  if (rawVersion.startsWith("v")) {
+    throw new Error(`version must be normalized without leading v before publish: ${rawVersion}`);
   }
   const version = versionFromTag(rawVersion);
   const resolvedRoot = resolve(root);
@@ -139,16 +102,20 @@ export function verifyPublishInputs(
 
     for (const relPath of expectedFiles) {
       const fullPath = join(pkgDir, relPath);
-      if (lstatSync(fullPath).size === 0) {
+      const st = lstatSync(fullPath);
+      if (st.size === 0) {
         throw new Error(`empty file in ${platform.name}: ${relPath}`);
+      }
+      if (relPath === "bin/fireemu" && (st.mode & 0o111) !== 0o111) {
+        throw new Error(`non-executable package binary in ${platform.name}: ${relPath}`);
       }
     }
 
-    const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json")));
-    const expectedManifest = platformManifest(platform, version);
-    if (!isDeepStrictEqual(manifest, expectedManifest)) {
+    const expectedManifestText = `${JSON.stringify(platformManifest(platform, version), undefined, 2)}\n`;
+    const actualManifestText = readFileSync(join(pkgDir, "package.json"), "utf8");
+    if (actualManifestText !== expectedManifestText) {
       throw new Error(
-        `manifest mismatch for ${platform.name}: expected ${JSON.stringify(expectedManifest)}, got ${JSON.stringify(manifest)}`,
+        `manifest mismatch for ${platform.name}: expected canonical package.json serialization`,
       );
     }
 
@@ -158,24 +125,14 @@ export function verifyPublishInputs(
       throw new Error(`archive is not a regular file: ${archiveName}`);
     }
 
-    const scratch = mkdtempSync(join(scratchParent, "fireemu-verify-archive-"));
-    try {
-      listAndExtractArchive(platform, archivePath, archiveName, scratch);
-      assertExactSet(readdirSync(scratch), [platform.name], `archive top-level for ${archiveName}`);
-      const extractedRoot = join(scratch, platform.name);
-      assertDirectory(extractedRoot, `extracted package ${platform.name}`);
-      const extractedFiles = collectRegularFiles(extractedRoot);
-      assertExactSet(extractedFiles, expectedFiles, `archive files for ${archiveName}`);
-
-      for (const relPath of expectedFiles) {
-        const pkgBytes = readFileSync(join(pkgDir, relPath));
-        const archiveBytes = readFileSync(join(extractedRoot, relPath));
-        if (!archiveBytes.equals(pkgBytes)) {
-          throw new Error(`archive content mismatch for ${platform.name}: ${relPath}`);
-        }
-      }
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
+    const kind = platform.os === "win32" ? "zip" : "tar.gz";
+    const result = spawnSync(
+      "python3",
+      [INSPECTOR_PATH, archivePath, kind, platform.name, pkgDir, JSON.stringify(expectedFiles)],
+      { encoding: "utf8" },
+    );
+    if (result.status !== 0) {
+      throw new Error(result.stderr.trim());
     }
   }
 

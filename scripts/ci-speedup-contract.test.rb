@@ -151,6 +151,28 @@ class CiSpeedupContractTest < Minitest::Test
     assert_equal [1, 1, 1, 1, 1], counts
   end
 
+  def test_release_plan_normalizes_both_plain_and_v_prefixed_manual_versions
+    release_doc, = load_real
+    version_script = release_doc.dig("jobs", "plan", "steps").find { |s| s["id"] == "version" }.fetch("run")
+
+    Dir.mktmpdir("plan-version") do |dir|
+      ["1.2.3", "v1.2.3"].each do |raw_input|
+        out_file = File.join(dir, "gh-out-#{raw_input.tr('.', '_')}")
+        File.write(out_file, "")
+        env = {
+          "EVENT" => "workflow_dispatch",
+          "INPUT_VERSION" => raw_input,
+          "GITHUB_OUTPUT" => out_file
+        }
+        _out, err, status = Open3.capture3(env, "bash", "-e", "-c", version_script, chdir: ROOT)
+        assert status.success?, "plan version script failed for #{raw_input}: #{err}"
+        outputs = File.readlines(out_file, chomp: true).map { |l| l.split("=", 2) }.to_h
+        assert_equal "1.2.3", outputs["version"], "normalized version for #{raw_input}"
+        assert_equal "false", outputs["publish"]
+      end
+    end
+  end
+
   def test_reproducible_shell_steps_reject_multiline_short_long_empty_missing_and_mismatched_hashes
     release_doc, = load_real
     steps = release_doc.dig("jobs", "reproducible", "steps")
@@ -258,6 +280,10 @@ class CiSpeedupContractTest < Minitest::Test
     end
     assert_single_violation_refused("plan not excluding linux-x64") do |rel, _, _, _|
       rel["jobs"]["plan"]["steps"].find { |s| s["id"] == "matrix" }["run"] = 'echo "other_platforms=$(node npm/scripts/matrix.mjs)" >> "$GITHUB_OUTPUT"'
+    end
+    assert_single_violation_refused("plan not stripping leading v on manual version") do |rel, _, _, _|
+      step = rel["jobs"]["plan"]["steps"].find { |s| s["id"] == "version" }
+      step["run"] = step["run"].sub("version=\"${version#v}\"\n", "")
     end
     assert_single_violation_refused("verify-artifact waiting on full build") do |rel, _, _, _|
       rel["jobs"]["verify-artifact"]["needs"] = %w[plan build]

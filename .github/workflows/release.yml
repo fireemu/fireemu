@@ -71,6 +71,7 @@ jobs:
             publish=true
           else
             version="${INPUT_VERSION:-0.0.0-dev}"
+            version="${version#v}"
             publish=false
           fi
           node npm/scripts/stamp-version.mjs "$version" --print
