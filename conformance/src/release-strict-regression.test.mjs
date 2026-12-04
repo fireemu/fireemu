@@ -1555,6 +1555,9 @@ test("rtdb is split in two groups covering R22 to R36 once", () => {
   assert.ok(GROUPS["rtdb-a"].length > 0);
   assert.ok(GROUPS["rtdb-b"].length > 0);
   assert.equal(Object.hasOwn(GROUPS, "rtdb"), false);
+  // Keep multi-minute RTDB replays balanced across both shards (R25 + R26 + R29 + R34 vs R23 + R27 + R36).
+  assert.deepEqual(GROUPS["rtdb-b"], ["R23", "R27", "R36"]);
+  assert.ok(GROUPS["rtdb-a"].includes("R26") && GROUPS["rtdb-a"].includes("R29"));
 });
 
 test("group selection filters runs, comparisons, exports and the R10 report", () => {

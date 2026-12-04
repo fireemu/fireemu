@@ -10,36 +10,44 @@
 # defence against a deliberately obfuscated workflow (a split variable name, a `fromJSON` object,
 # shell tricks); a wrong marker in an ordinary build only makes that test binary write a tag URL,
 # and it cannot reach the published binary, whose URL the release workflow checks and whose bytes
-# the reproducibility builds compare. The checks stay cheap and structural: no shell parsing.
+# the reproducibility rebuild compares against the published linux-x64 package. The checks stay
+# cheap and structural: no shell parsing.
 #
 # The contract is closed: the marker is allowed in exactly three places (the step-level `env` of the
-# daemon build and of the two reproducibility builds), those steps run pinned commands, and the step
-# that checks the written URL is pinned too. Anything else that names the marker, in any workflow
-# file or composite action, fails, so a workflow-level or job-level `env`, a `run:` that exports or
-# unsets it, a write to `$GITHUB_ENV` and a replaced check cannot pass.
+# early linux-x64 daemon build, of the remaining platform matrix daemon build, and of the
+# reproducibility rebuild under another path), those steps run pinned commands, and the steps that
+# check the written URL are pinned too. Anything else that names the marker, in any workflow file or
+# composite action, fails, so a workflow-level or job-level `env`, a `run:` that exports or unsets
+# it, a write to `$GITHUB_ENV` and a replaced check cannot pass.
 require "yaml"
 
 module ReleaseMarkerContract
   MARKER = "FIREEMU_RELEASE_BUILD"
   RELEASE = "release.yml"
 
+  LINUX_BUILD_STEP = ["build-linux-x64", "build the daemon"].freeze
   BUILD_STEP = ["build", "build the daemon"].freeze
-  FIRST_STEP = ["reproducible", "first build, in the checkout"].freeze
   SECOND_STEP = ["reproducible", "second build, from a copy under another path"].freeze
+  LINUX_CHECK_STEP = ["build-linux-x64", "the binary writes the schema URL of its own release tag"].freeze
   CHECK_STEP = ["build", "the binary writes the schema URL of its own release tag"].freeze
 
+  LINUX_BUILD_RUN = "cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl"
   BUILD_RUN = "cargo build --release --locked -p fireemu --target ${{ matrix.platform.target }}"
-  FIRST_RUN = <<~'RUN'
-    cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
-    sha256sum target/x86_64-unknown-linux-musl/release/fireemu | tee first.sha256
-  RUN
   SECOND_RUN = <<~'RUN'
-    rsync -a --exclude target --exclude .git ./ /tmp/fireemu-rebuild/
+    rsync -a --exclude target --exclude npm/platforms/build --exclude .git ./ /tmp/fireemu-rebuild/
     cd /tmp/fireemu-rebuild
     cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
     sha256sum target/x86_64-unknown-linux-musl/release/fireemu | awk '{print $1}' > "$GITHUB_WORKSPACE/second.sha256"
   RUN
   SECOND_RUSTFLAGS = "--remap-path-prefix=/tmp/fireemu-rebuild=/src --remap-path-prefix=/home/runner/.cargo=/cargo -D warnings"
+  LINUX_CHECK_RUN = <<~'RUN'
+    binary="$PWD/target/x86_64-unknown-linux-musl/release/fireemu"
+    scratch="$(mktemp -d)"
+    (cd "$scratch" && "$binary" init --yes)
+    workspace=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+    expected="#:schema https://raw.githubusercontent.com/fireemu/fireemu/v${workspace}/spec/config/fireemu.schema.json"
+    test "$(head -n 1 "$scratch/fireemu.toml")" = "$expected"
+  RUN
   CHECK_RUN = <<~'RUN'
     if [ "${{ matrix.platform.cross }}" = "true" ]; then
       echo "cross-compiled: checked on the host build of the same commit"
@@ -113,8 +121,8 @@ module ReleaseMarkerContract
     end
 
     pinned = {
+      LINUX_BUILD_STEP => [LINUX_BUILD_RUN, { MARKER => "1" }],
       BUILD_STEP => [BUILD_RUN, { MARKER => "1" }],
-      FIRST_STEP => [FIRST_RUN, { MARKER => "1" }],
       SECOND_STEP => [SECOND_RUN, { MARKER => "1", "RUSTFLAGS" => SECOND_RUSTFLAGS }]
     }
     allowed = []
@@ -131,15 +139,20 @@ module ReleaseMarkerContract
       allowed << ["jobs", job, "steps", index, "env", MARKER]
     end
 
-    check = Array(doc.dig("jobs", CHECK_STEP[0], "steps")).select { |s| s.is_a?(Hash) && s["name"] == CHECK_STEP[1] }
-    if check.size != 1
-      errors << "#{CHECK_STEP[0]} must have exactly one step named #{CHECK_STEP[1].inspect}"
-    else
-      errors << "the URL check must carry exactly name, shell and run" unless check.first.keys.sort == %w[name run shell]
-      errors << "the URL check must use shell: bash" unless check.first["shell"] == "bash"
-      errors << "the URL check must run exactly the pinned command" unless check.first["run"] == CHECK_RUN
-      steps = doc.dig("jobs", CHECK_STEP[0], "steps")
-      errors << "the URL check must come after the daemon build" unless steps.index(check.first) > steps.index(step(doc, BUILD_STEP) || check.first)
+    [
+      [LINUX_CHECK_STEP, LINUX_BUILD_STEP, LINUX_CHECK_RUN],
+      [CHECK_STEP, BUILD_STEP, CHECK_RUN]
+    ].each do |check_ref, build_ref, expected_run|
+      check = Array(doc.dig("jobs", check_ref[0], "steps")).select { |s| s.is_a?(Hash) && s["name"] == check_ref[1] }
+      if check.size != 1
+        errors << "#{check_ref[0]} must have exactly one step named #{check_ref[1].inspect}"
+      else
+        errors << "the URL check in #{check_ref[0]} must carry exactly name, shell and run" unless check.first.keys.sort == %w[name run shell]
+        errors << "the URL check in #{check_ref[0]} must use shell: bash" unless check.first["shell"] == "bash"
+        errors << "the URL check in #{check_ref[0]} must run exactly the pinned command" unless check.first["run"] == expected_run
+        steps = doc.dig("jobs", check_ref[0], "steps")
+        errors << "the URL check in #{check_ref[0]} must come after the daemon build" unless steps.index(check.first) > steps.index(step(doc, build_ref) || check.first)
+      end
     end
 
     # Every occurrence in the raw text, comments included (YAML parsing discards them), is a pinned
@@ -153,15 +166,17 @@ module ReleaseMarkerContract
     end
 
     seen = occurrences(doc)
-    seen.each do |path, value|
+    seen.each do |path, _value|
       errors << "#{MARKER} may only be set to \"1\" in the step-level env of the three pinned build steps, found at #{path.join('.')}" unless allowed.include?(path)
     end
 
     # No other build step can replace the checked binary, and the three builds are the only ones.
     reproducible_builds = Array(doc.dig("jobs", "reproducible", "steps")).sum { |s| s.is_a?(Hash) ? s["run"].to_s.scan(/\bcargo build\b/).size : 0 }
-    errors << "the reproducible job must run cargo build exactly twice" unless reproducible_builds == 2
-    cargo_steps = Array(doc.dig("jobs", "build", "steps")).count { |s| s.is_a?(Hash) && s["run"].to_s.match?(/\b(cargo|rustc|rustup)\b/) }
-    errors << "the build job may not run cargo, rustc or rustup outside the daemon build" unless cargo_steps == 1
+    errors << "the reproducible job must run cargo build exactly once (comparing against package-linux-x64)" unless reproducible_builds == 1
+    %w[build-linux-x64 build].each do |job_name|
+      cargo_steps = Array(doc.dig("jobs", job_name, "steps")).count { |s| s.is_a?(Hash) && s["run"].to_s.match?(/\b(cargo|rustc|rustup)\b/) }
+      errors << "the #{job_name} job may not run cargo, rustc or rustup outside the daemon build" unless cargo_steps == 1
+    end
 
     # No write to $GITHUB_ENV that could set or clear a variable for a later step.
     each_run(doc) do |job, index, step|

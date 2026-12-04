@@ -45,11 +45,13 @@ class ReleaseMarkerContractTest < Minitest::Test
     # Workflow-level and job-level env, which every build in scope would inherit.
     refused(edit { |doc| (doc["env"] ||= {})[M] = "1" })
     refused(edit { |doc| doc["jobs"]["test"]["env"] = { M => "1" } })
+    refused(edit { |doc| doc["jobs"]["build-linux-x64"]["env"] = { M => "1" } })
     refused(edit { |doc| doc["jobs"]["build"]["env"] = { M => "1" } })
     refused(edit { |doc| doc["jobs"]["reproducible"]["env"] = { M => "1" } })
     # An ordinary step of another job.
     refused(edit { |doc| doc["jobs"]["test"]["steps"].first["env"] = { M => "1" } })
     # A fourth step in a pinned job, and a `with` value or a name that mentions it.
+    refused(edit { |doc| doc["jobs"]["build-linux-x64"]["steps"].first["env"] = { M => "1" } })
     refused(edit { |doc| doc["jobs"]["build"]["steps"].first["env"] = { M => "1" } })
     refused(edit { |doc| doc["jobs"]["build"]["steps"].first["with"] = { "x" => M } })
     refused(mutate("name: build the daemon", "name: build the daemon with #{M}"))
@@ -67,8 +69,8 @@ class ReleaseMarkerContractTest < Minitest::Test
 
   def test_each_pinned_build_keeps_its_marker_and_command
     [
+      ["build-linux-x64", "build the daemon"],
       ["build", "build the daemon"],
-      ["reproducible", "first build, in the checkout"],
       ["reproducible", "second build, from a copy under another path"]
     ].each do |job, name|
       find = ->(doc) { doc["jobs"][job]["steps"].find { |s| s["name"] == name } }
@@ -87,29 +89,38 @@ class ReleaseMarkerContractTest < Minitest::Test
 
   def test_a_step_with_a_pinned_name_must_be_unique
     # A same-named step that does nothing harmful still makes "the build step" ambiguous.
+    refused(edit { |doc| doc["jobs"]["build-linux-x64"]["steps"] << { "name" => "build the daemon", "run" => "true" } })
+    refused(edit { |doc| doc["jobs"]["build-linux-x64"]["steps"] << { "name" => "the binary writes the schema URL of its own release tag", "run" => "true" } })
     refused(edit { |doc| doc["jobs"]["build"]["steps"] << { "name" => "build the daemon", "run" => "true" } })
     refused(edit { |doc| doc["jobs"]["build"]["steps"] << { "name" => "the binary writes the schema URL of its own release tag", "run" => "true" } })
-    refused(edit { |doc| doc["jobs"]["reproducible"]["steps"] << { "name" => "first build, in the checkout", "run" => "true" } })
+    refused(edit { |doc| doc["jobs"]["reproducible"]["steps"] << { "name" => "second build, from a copy under another path", "run" => "true" } })
   end
 
   def test_a_second_cargo_build_could_replace_the_checked_binary
+    refused(edit { |doc| doc["jobs"]["build-linux-x64"]["steps"] << { "name" => "rebuild", "run" => "cargo build --release -p fireemu" } })
+    refused(edit { |doc| doc["jobs"]["build-linux-x64"]["steps"] << { "name" => "toolchain", "run" => "rustup default nightly" } })
     refused(edit { |doc| doc["jobs"]["build"]["steps"] << { "name" => "rebuild", "run" => "cargo build --release -p fireemu" } })
     refused(edit { |doc| doc["jobs"]["build"]["steps"] << { "name" => "toolchain", "run" => "rustup default nightly" } })
     refused(edit { |doc| doc["jobs"]["reproducible"]["steps"] << { "name" => "rebuild", "run" => "cargo build --release -p fireemu" } })
   end
 
-  def test_the_url_check_is_pinned_and_cannot_be_replaced_by_an_echo
-    find = ->(doc) { doc["jobs"]["build"]["steps"].find { |s| s["name"] == "the binary writes the schema URL of its own release tag" } }
-    refused(edit { |doc| find.(doc)["run"] = "echo \"init --yes\"\n" })
-    refused(edit { |doc| find.(doc)["run"] = ReleaseMarkerContract::CHECK_RUN.sub('test "$(head', 'true "$(head') })
-    refused(edit { |doc| find.(doc)["run"] = ReleaseMarkerContract::CHECK_RUN.sub("v${workspace}", "main") })
-    refused(edit { |doc| find.(doc)["if"] = "false" })
-    refused(edit { |doc| find.(doc)["continue-on-error"] = true })
-    refused(edit { |doc| find.(doc)["shell"] = "sh" })
-    refused(edit { |doc| find.(doc).delete("shell") })
-    refused(edit { |doc| doc["jobs"]["build"]["steps"].delete(find.(doc)) })
-    # Moved before the build it is meant to check.
-    refused(edit { |doc| steps = doc["jobs"]["build"]["steps"]; check = steps.delete(find.(doc)); steps.unshift(check) })
+  def test_the_url_check_is_pinned_in_both_build_jobs_and_cannot_be_replaced_by_an_echo
+    [
+      ["build-linux-x64", ReleaseMarkerContract::LINUX_CHECK_RUN],
+      ["build", ReleaseMarkerContract::CHECK_RUN]
+    ].each do |job, check_run|
+      find = ->(doc) { doc["jobs"][job]["steps"].find { |s| s["name"] == "the binary writes the schema URL of its own release tag" } }
+      refused(edit { |doc| find.(doc)["run"] = "echo \"init --yes\"\n" })
+      refused(edit { |doc| find.(doc)["run"] = check_run.sub('test "$(head', 'true "$(head') })
+      refused(edit { |doc| find.(doc)["run"] = check_run.sub("v${workspace}", "main") })
+      refused(edit { |doc| find.(doc)["if"] = "false" })
+      refused(edit { |doc| find.(doc)["continue-on-error"] = true })
+      refused(edit { |doc| find.(doc)["shell"] = "sh" })
+      refused(edit { |doc| find.(doc).delete("shell") })
+      refused(edit { |doc| doc["jobs"][job]["steps"].delete(find.(doc)) })
+      # Moved before the build it is meant to check.
+      refused(edit { |doc| steps = doc["jobs"][job]["steps"]; check = steps.delete(find.(doc)); steps.unshift(check) })
+    end
   end
 
   def test_the_marker_name_may_not_appear_in_a_comment_or_any_other_raw_line

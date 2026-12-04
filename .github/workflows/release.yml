@@ -35,19 +35,20 @@ env:
   # Reproducibility inputs. The compiler is pinned by rust-toolchain.toml; the two paths a
   # build would otherwise embed (the checkout and the cargo home) are remapped to fixed names,
   # so the same commit built in another directory, or by another machine, yields the same
-  # bytes. The `reproducible` job below builds linux-x64 twice under different paths and
-  # compares them.
+  # bytes. The `reproducible` job below rebuilds linux-x64 under another path and compares it
+  # with the packaged linux-x64 binary.
   RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=/home/runner/.cargo=/cargo -D warnings
   SOURCE_DATE_EPOCH: 0
 
 jobs:
-  # The single source of truth for what gets built is npm/platforms/platforms.mjs; the matrix
-  # is read out of it rather than repeated here.
+  # The single source of truth for what gets built is npm/platforms/platforms.mjs; linux-x64
+  # runs in its own early job so verify-artifact, strict-production and reproducible start as
+  # soon as linux-x64 finishes rather than waiting for the macOS runners.
   plan:
     if: inputs.recover_v0381 != true
     runs-on: ubuntu-latest
     outputs:
-      platforms: ${{ steps.matrix.outputs.platforms }}
+      other_platforms: ${{ steps.matrix.outputs.other_platforms }}
       version: ${{ steps.version.outputs.version }}
       publish: ${{ steps.version.outputs.publish }}
     steps:
@@ -56,7 +57,7 @@ jobs:
         with:
           node-version: 24
       - id: matrix
-        run: echo "platforms=$(node npm/scripts/matrix.mjs)" >> "$GITHUB_OUTPUT"
+        run: echo "other_platforms=$(node npm/scripts/matrix.mjs --exclude linux-x64)" >> "$GITHUB_OUTPUT"
       - id: version
         # A tag publishes; a manual run never does, whatever version it was given. The version
         # is only stripped of its `v` here -- `stamp-version.mjs` is what rejects a tag that is
@@ -132,6 +133,10 @@ jobs:
   test:
     needs: [ui]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@v4.4.0
       - uses: actions/download-artifact@v8.0.2
@@ -154,17 +159,90 @@ jobs:
           node-version: 24
       - name: the pinned real SDK for the Functions runtime tests
         run: pnpm -C conformance install --frozen-lockfile
-      # No cache restore here or in `build`: the published binary is built from a clean target, so a
-      # cache entry written by any other run cannot reach it.
-      - run: cargo nextest run --workspace --profile pr -E 'not binary(leak_fixture)'
-      - run: cargo nextest run -p fireemu --test leak_fixture --profile pr
+      # No cache restore here or in the build jobs: the published binary is built from a clean target,
+      # so a cache entry written by any other run cannot reach it.
+      - run: cargo nextest run --workspace --profile pr -E 'not binary(leak_fixture)' --partition count:${{ matrix.shard }}
+      - if: matrix.shard == '1/2'
+        run: cargo nextest run -p fireemu --test leak_fixture --profile pr
+
+  # Built in its own job so verify-artifact, strict-production and reproducible do not wait for
+  # macOS or Windows platform builds before testing the linux-x64 package.
+  build-linux-x64:
+    needs: [plan, ui]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: ui-dist
+          path: ui/dist
+      - name: the UI bundle arrived
+        shell: bash
+        run: test -f ui/dist/index.html
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.0
+          targets: x86_64-unknown-linux-musl
+      - name: musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # The release-build marker set below makes the binary a release build, so `fireemu init` writes the
+      # schema URL of this release's tag.
+      - name: build the daemon
+        env:
+          FIREEMU_RELEASE_BUILD: "1"
+        run: cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
+      - name: the UI is embedded in the artifact
+        shell: bash
+        run: ./target/x86_64-unknown-linux-musl/release/fireemu doctor
+      - name: the binary writes the schema URL of its own release tag
+        shell: bash
+        run: |
+          binary="$PWD/target/x86_64-unknown-linux-musl/release/fireemu"
+          scratch="$(mktemp -d)"
+          (cd "$scratch" && "$binary" init --yes)
+          workspace=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          expected="#:schema https://raw.githubusercontent.com/fireemu/fireemu/v${workspace}/spec/config/fireemu.schema.json"
+          test "$(head -n 1 "$scratch/fireemu.toml")" = "$expected"
+      - name: assemble the platform package
+        shell: bash
+        run: |
+          node npm/platforms/build-platform.mjs \
+            --platform linux-x64 \
+            --binary target/x86_64-unknown-linux-musl/release/fireemu \
+            --out npm/platforms/build/linux-x64 \
+            --version ${{ needs.plan.outputs.version }}
+      - name: archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          mkdir -p dist
+          base="fireemu-${VERSION}-linux-x64"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH}" \
+            -C npm/platforms/build -cf - "linux-x64" | gzip -n > "dist/${base}.tar.gz"
+          ls -l dist
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package-linux-x64
+          path: npm/platforms/build/linux-x64
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: archive-linux-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3
 
   build:
     needs: [plan, ui]
     strategy:
       fail-fast: true
       matrix:
-        platform: ${{ fromJSON(needs.plan.outputs.platforms) }}
+        platform: ${{ fromJSON(needs.plan.outputs.other_platforms) }}
     runs-on: ${{ matrix.platform.runner }}
     steps:
       - uses: actions/checkout@v4.4.0
@@ -265,20 +343,20 @@ jobs:
           name: package-${{ matrix.platform.name }}
           path: npm/platforms/build/${{ matrix.platform.name }}
           if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: archive-${{ matrix.platform.name }}
           path: dist/*
           if-no-files-found: error
+          retention-days: 3
 
-  # The same commit, built twice under different directories, has to produce the same bytes.
-  # Only linux-x64 is checked: it is the platform every CI container installs, and the other
-  # targets are built with the same flags on the same pinned compiler. The verdict is printed
-  # and blocks publication: a release whose bytes depend on where they were built is not
-  # the release the tag names. (It first passed on run 34227041064, after the build checkout's
-  # path stopped being compiled into the binary.)
+  # The binary packaged by build-linux-x64 and a fresh build from a copy under another directory
+  # on an independent runner must produce the same bytes. Only linux-x64 is checked: it is the
+  # platform every CI container installs, and the other targets are built with the same flags on
+  # the same pinned compiler. The verdict is printed and blocks publication.
   reproducible:
-    needs: [plan, ui]
+    needs: [plan, ui, build-linux-x64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
@@ -286,20 +364,23 @@ jobs:
         with:
           name: ui-dist
           path: ui/dist
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: package-linux-x64
+          path: npm/platforms/build/linux-x64
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.0
+          targets: x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: rustup target add x86_64-unknown-linux-musl
-      - name: first build, in the checkout
-        env:
-          FIREEMU_RELEASE_BUILD: "1"
-        run: |
-          cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
-          sha256sum target/x86_64-unknown-linux-musl/release/fireemu | tee first.sha256
+      - name: digest of the packaged linux-x64 binary
+        run: sha256sum npm/platforms/build/linux-x64/bin/fireemu | tee first.sha256
       - name: second build, from a copy under another path
         env:
           FIREEMU_RELEASE_BUILD: "1"
           RUSTFLAGS: --remap-path-prefix=/tmp/fireemu-rebuild=/src --remap-path-prefix=/home/runner/.cargo=/cargo -D warnings
         run: |
-          rsync -a --exclude target --exclude .git ./ /tmp/fireemu-rebuild/
+          rsync -a --exclude target --exclude npm/platforms/build --exclude .git ./ /tmp/fireemu-rebuild/
           cd /tmp/fireemu-rebuild
           cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
           sha256sum target/x86_64-unknown-linux-musl/release/fireemu | awk '{print $1}' > "$GITHUB_WORKSPACE/second.sha256"
@@ -317,7 +398,7 @@ jobs:
   # profile of the same package is compared with production by `strict-production` below. The
   # npm SBOM of that installation is attached to the release next to the cargo one.
   verify-artifact:
-    needs: [plan, build]
+    needs: [plan, build-linux-x64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
@@ -358,6 +439,7 @@ jobs:
           name: sbom-npm
           path: sbom/*
           if-no-files-found: error
+          retention-days: 3
       - name: the conformance corpus against the installed binary
         env:
           FIREEMU_BIN: ${{ steps.install.outputs.dir }}/node_modules/@fireemu/linux-x64/bin/fireemu
@@ -377,7 +459,7 @@ jobs:
       fail-fast: false
       matrix:
         group: [eventarc, transaction, rtdb-a, rtdb-b, rest]
-    needs: [plan, build]
+    needs: [plan, build-linux-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
@@ -438,23 +520,31 @@ jobs:
           packaged=$(sha256sum npm/platforms/build/linux-x64/bin/fireemu | cut -d' ' -f1)
           echo "installed $installed"; echo "packaged  $packaged"
           test "$installed" = "$packaged"
-      - name: harness dependencies
+      - name: base harness dependencies
         run: |
           uv --version
           "$FIREEMU_NODE" --version
           pnpm -C conformance install --frozen-lockfile
+      - name: RTDB harness dependencies and Chromium
+        if: matrix.group == 'rtdb-a' || matrix.group == 'rtdb-b'
+        run: |
           pnpm -C conformance exec playwright install --with-deps chromium
           npm ci --prefix tools/sdk-smoke-database --ignore-scripts --no-audit --no-fund
           npm ci --prefix conformance/src/rtdb-functions/fixtures --ignore-scripts --no-audit --no-fund
           npm ci --prefix conformance/src/rtdb-functions/fixtures-breadth --ignore-scripts --no-audit --no-fund
           npm ci --prefix conformance/src/rtdb-functions/fixtures-kinds --ignore-scripts --no-audit --no-fund
           node -e 'if (require("./tools/sdk-smoke-database/node_modules/playwright/package.json").version !== require("./conformance/node_modules/playwright/package.json").version) process.exit(1)'
+      - name: release replay harness self-tests
+        if: matrix.group == 'rtdb-b'
+        run: node --test conformance/src/rtdb-release-replay.test.mjs conformance/src/integration-v0.8.0-regression.test.mjs conformance/src/release-strict-regression.test.mjs conformance/src/release-openssl.test.mjs
+      - name: Functions and blocking harness dependencies
+        if: matrix.group == 'rest'
+        run: |
           npm ci --prefix conformance/functions-http/fixtures --ignore-scripts --no-audit --no-fund
           # The task queue fixture's Functions dependencies, served by the daemon in the task queue replay (R38).
           npm ci --prefix conformance/task-queue-functions/functions --ignore-scripts --no-audit --no-fund
           # The AUTH-TENANT-BLOCKING blocking fixture's Functions dependencies, served by the daemon.
           npm ci --prefix conformance/src/auth-tenant-blocking/function --ignore-scripts --no-audit --no-fund
-          node --test conformance/src/rtdb-release-replay.test.mjs conformance/src/integration-v0.8.0-regression.test.mjs conformance/src/release-strict-regression.test.mjs conformance/src/release-openssl.test.mjs
       - name: verify RTDB namespace timeout cleanup
         run: sudo env PATH="$PATH" HOME="$HOME" node conformance/src/rtdb-namespace-probe.mjs --out strict-namespace-probe
       - name: pinned OpenSSL for the frozen federation certificate fixtures
@@ -482,9 +572,10 @@ jobs:
             strict-regression
             strict-namespace-probe
           if-no-files-found: warn
+          retention-days: 3
 
   publish:
-    needs: [plan, build, test, verify-artifact, reproducible, strict-production]
+    needs: [plan, build-linux-x64, build, test, verify-artifact, reproducible, strict-production]
     runs-on: ubuntu-latest
     environment: npm-release
     permissions:
@@ -607,6 +698,7 @@ jobs:
           name: dry-run-archives
           path: dist/*
           if-no-files-found: error
+          retention-days: 3
 
   # The Release page for the tag: its notes are the CHANGELOG section `plan` checked before
   # anything was built, and it carries the archives, the checksums and both SBOMs `publish`
