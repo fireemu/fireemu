@@ -374,20 +374,26 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: digest of the packaged linux-x64 binary
-        run: sha256sum npm/platforms/build/linux-x64/bin/fireemu | tee first.sha256
+        run: |
+          set -euo pipefail
+          sha256sum npm/platforms/build/linux-x64/bin/fireemu | tee first.sha256
       - name: second build, from a copy under another path
         env:
           FIREEMU_RELEASE_BUILD: "1"
           RUSTFLAGS: --remap-path-prefix=/tmp/fireemu-rebuild=/src --remap-path-prefix=/home/runner/.cargo=/cargo -D warnings
         run: |
+          set -euo pipefail
           rsync -a --exclude target --exclude npm/platforms/build --exclude .git ./ /tmp/fireemu-rebuild/
           cd /tmp/fireemu-rebuild
           cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
           sha256sum target/x86_64-unknown-linux-musl/release/fireemu | awk '{print $1}' > "$GITHUB_WORKSPACE/second.sha256"
       - name: the two builds are byte-identical
         run: |
+          set -euo pipefail
           first=$(awk '{print $1}' first.sha256); second=$(cat second.sha256)
           echo "first  $first"; echo "second $second"
+          printf '%s\n' "$first" | grep -Eq '^[0-9a-f]{64}$'
+          printf '%s\n' "$second" | grep -Eq '^[0-9a-f]{64}$'
           test "$first" = "$second"
 
   # The artifact a user installs, not the workspace build, is what the conformance corpus is
@@ -612,6 +618,10 @@ jobs:
 
       - name: stamp the version
         run: node npm/scripts/stamp-version.mjs ${{ needs.plan.outputs.version }}
+      - name: every declared platform package and archive is present
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: node npm/scripts/verify-publish-inputs.mjs "$VERSION"
       - name: prepare the launcher package
         run: node npm/scripts/prepare-launcher.mjs
 

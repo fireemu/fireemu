@@ -171,10 +171,9 @@ jobs:
             END { exit leaked }
           '
 
-  # ci.yml's verify job runs this exact Loom suite unconditionally on pull requests and pushes to
-  # main (and saves pr-loom); keep it here only for manual full formal-verification dispatches.
+  # Runs unconditionally on every push to main (including site-only pushes filtered out by ci.yml)
+  # and refreshes the shared pr-loom cache consumed by pull requests and manual ci dispatches.
   loom:
-    if: github.event_name == 'workflow_dispatch'
     name: Loom
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -194,7 +193,7 @@ jobs:
           shared-key: pr-loom
           workspaces: . -> target/loom
           cache-bin: "false"
-          save-if: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: loom scenarios
         run: cargo test -p fireemu-verification-loom --release --target-dir target/loom
         env:

@@ -3,16 +3,18 @@
 
 # Structural contract for CI and release workflow speedups:
 # 1. release.yml builds linux-x64 in its own early job so verify-artifact, strict-production and
-#    reproducible do not wait on macOS/Windows builds, while publish still gates on every job and
-#    reproducible compares directly against the packaged linux-x64 binary.
+#    reproducible do not wait on macOS/Windows builds, while publish still gates on every job,
+#    verifies every declared platform package and archive before checksums/attestation/publish,
+#    and reproducible propagates sha256sum failures and validates 64-hex SHA-256 digests.
 # 2. release.yml's test job runs across two non-fail-fast shards and preserves the isolated
 #    leak_fixture gate.
 # 3. ci.yml's Linux test job runs across two non-fail-fast shards while keeping all five single-run
 #    repository checks active.
 # 4. ci.yml's third-party SDK smoke jobs share the pr-normal target/normal Rust cache strictly in
 #    read-only mode (cache-mode: read, save-if: "false") instead of isolated never-saved keys.
-# 5. formal-verification.yml keeps Quint, TLA+ and Lean unconditional on pushes to main, while
-#    avoiding duplicate main-push runs of Kani (covered by kani.yml) and Loom (covered by ci.yml).
+# 5. Every main push (both normal code changes and site/**-only changes) runs Kani exactly once
+#    (via kani.yml) and Loom exactly once (via formal-verification.yml), while PRs and manual ci
+#    dispatches run Loom in ci.yml's verify job, and Quint/TLA+/Lean stay unconditional on main.
 
 require "yaml"
 
@@ -39,6 +41,12 @@ module CiSpeedupContract
 
   SMOKE_JOBS = %w[sdk-smoke-python functions-python sdk-smoke-go].freeze
 
+  SAMPLE_MAIN_PATHS = %w[
+    crates/fireemu/src/lib.rs
+    site/astro.config.mjs
+    site/src/content/docs/index.mdx
+  ].freeze
+
   module_function
 
   def load_yaml(path)
@@ -48,26 +56,28 @@ module CiSpeedupContract
   def validate_files(
     release_path: File.join(ROOT, ".github", "workflows", "release.yml"),
     ci_path: File.join(ROOT, ".github", "workflows", "ci.yml"),
-    formal_path: File.join(ROOT, ".github", "workflows", "formal-verification.yml")
+    formal_path: File.join(ROOT, ".github", "workflows", "formal-verification.yml"),
+    kani_path: File.join(ROOT, ".github", "workflows", "kani.yml")
   )
     validate(
       release_doc: load_yaml(release_path),
       ci_doc: load_yaml(ci_path),
-      formal_doc: load_yaml(formal_path)
+      formal_doc: load_yaml(formal_path),
+      kani_doc: load_yaml(kani_path)
     )
   end
 
-  def validate(release_doc:, ci_doc:, formal_doc:)
+  def validate(release_doc:, ci_doc:, formal_doc:, kani_doc: load_yaml(File.join(ROOT, ".github", "workflows", "kani.yml")))
     errors = []
-    check_release_dag(release_doc, errors)
+    check_release_dag(release_doc, ci_doc, errors)
     check_release_test(release_doc, errors)
     check_ci_test(ci_doc, errors)
     check_smoke_cache(ci_doc, errors)
-    check_formal_dedup(formal_doc, errors)
+    check_formal_dedup(ci_doc, formal_doc, kani_doc, errors)
     errors
   end
 
-  def check_release_dag(doc, errors)
+  def check_release_dag(doc, ci_doc, errors)
     jobs = doc.is_a?(Hash) ? doc["jobs"] : nil
     unless jobs.is_a?(Hash)
       errors << "release.yml must define jobs"
@@ -94,20 +104,62 @@ module CiSpeedupContract
       errors << "#{downstream} must depend on [build-linux-x64, plan] without waiting for full build matrix, got #{needs.inspect}" unless needs == %w[build-linux-x64 plan]
     end
 
-    repro = jobs["reproducible"]
-    if repro.is_a?(Hash)
-      repro_needs = Array(repro["needs"]).sort
-      errors << "reproducible must depend on [build-linux-x64, plan, ui], got #{repro_needs.inspect}" unless repro_needs == %w[build-linux-x64 plan ui]
-      downloads = Array(repro["steps"]).select { |s| s.is_a?(Hash) && s["uses"].to_s.start_with?("actions/download-artifact@") }
-                                       .map { |s| s.dig("with", "name") }
-      repro_runs = Array(repro["steps"]).map { |s| s["run"] if s.is_a?(Hash) }.compact.join("\n")
-      errors << "reproducible must download package-linux-x64 and hash its binary" unless downloads.include?("package-linux-x64") && repro_runs.include?("sha256sum npm/platforms/build/linux-x64/bin/fireemu")
-    else
-      errors << "release.yml must define reproducible"
-    end
+    check_reproducible(jobs["reproducible"], errors)
 
     publish_needs = Array(jobs.dig("publish", "needs")).sort
     errors << "release publish must depend on #{REQUIRED_PUBLISH_NEEDS.inspect}, got #{publish_needs.inspect}" unless publish_needs == REQUIRED_PUBLISH_NEEDS
+    check_publish_completeness_gate(jobs["publish"], ci_doc, errors)
+  end
+
+  def check_reproducible(repro, errors)
+    unless repro.is_a?(Hash)
+      errors << "release.yml must define reproducible"
+      return
+    end
+    repro_needs = Array(repro["needs"]).sort
+    errors << "reproducible must depend on [build-linux-x64, plan, ui], got #{repro_needs.inspect}" unless repro_needs == %w[build-linux-x64 plan ui]
+    steps = Array(repro["steps"]).select { |s| s.is_a?(Hash) }
+    downloads = steps.select { |s| s["uses"].to_s.start_with?("actions/download-artifact@") }
+                     .map { |s| s.dig("with", "name") }
+    errors << "reproducible must download package-linux-x64" unless downloads.include?("package-linux-x64")
+
+    first_step = steps.find { |s| s["name"] == "digest of the packaged linux-x64 binary" }
+    first_run = first_step ? first_step["run"].to_s : ""
+    errors << "reproducible packaged digest step must propagate pipeline errors with set -euo pipefail" unless first_step && !first_step.key?("if") && !first_step.key?("continue-on-error") && first_run.include?("set -euo pipefail") && first_run.include?("sha256sum npm/platforms/build/linux-x64/bin/fireemu")
+
+    second_step = steps.find { |s| s["name"] == "second build, from a copy under another path" }
+    second_run = second_step ? second_step["run"].to_s : ""
+    errors << "reproducible rebuild digest step must propagate pipeline errors with set -euo pipefail" unless second_step && !second_step.key?("if") && !second_step.key?("continue-on-error") && second_run.include?("set -euo pipefail") && second_run.include?("sha256sum target/x86_64-unknown-linux-musl/release/fireemu")
+
+    compare_step = steps.find { |s| s["name"] == "the two builds are byte-identical" }
+    compare_run = compare_step ? compare_step["run"].to_s : ""
+    has_hex_checks = compare_run.include?('printf \'%s\n\' "$first" | grep -Eq \'^[0-9a-f]{64}$\'') &&
+                     compare_run.include?('printf \'%s\n\' "$second" | grep -Eq \'^[0-9a-f]{64}$\'')
+    errors << "reproducible comparison step must validate 64-hex SHA-256 digests before comparing" unless compare_step && !compare_step.key?("if") && !compare_step.key?("continue-on-error") && compare_run.include?("set -euo pipefail") && has_hex_checks && compare_run.include?('test "$first" = "$second"')
+  end
+
+  def check_publish_completeness_gate(publish_job, ci_doc, errors)
+    unless publish_job.is_a?(Hash)
+      errors << "release.yml must define publish job"
+      return
+    end
+    steps = Array(publish_job["steps"]).select { |s| s.is_a?(Hash) }
+    stamp_idx = steps.index { |s| s["run"].to_s.include?("node npm/scripts/stamp-version.mjs") }
+    verify_idx = steps.index { |s| s["run"].to_s == 'node npm/scripts/verify-publish-inputs.mjs "$VERSION"' }
+    checksums_idx = steps.index { |s| s["name"] == "checksums" }
+    publish_pkg_idx = steps.index { |s| s["name"] == "publish the platform packages" }
+
+    verify_step = verify_idx ? steps[verify_idx] : nil
+    valid_verify = verify_step &&
+                   !verify_step.key?("if") &&
+                   !verify_step.key?("continue-on-error") &&
+                   verify_step.dig("env", "VERSION") == "${{ needs.plan.outputs.version }}" &&
+                   stamp_idx && checksums_idx && publish_pkg_idx &&
+                   stamp_idx < verify_idx && verify_idx < checksums_idx && checksums_idx < publish_pkg_idx
+    errors << "release publish must verify every platform package and archive after stamping and before checksums/publish" unless valid_verify
+
+    package_runs = ci_doc.is_a?(Hash) ? Array(ci_doc.dig("jobs", "package", "steps")).map { |s| s["run"] if s.is_a?(Hash) }.compact : []
+    errors << "ci package job must run verify-publish-inputs.test.mjs" unless package_runs.include?("node --test npm/scripts/verify-publish-inputs.test.mjs")
   end
 
   def check_release_test(doc, errors)
@@ -174,21 +226,118 @@ module CiSpeedupContract
     end
   end
 
-  def check_formal_dedup(doc, errors)
-    jobs = doc.is_a?(Hash) ? doc["jobs"] : nil
-    unless jobs.is_a?(Hash)
+  def path_matches_glob?(path, pattern)
+    return true if pattern == "**"
+
+    if pattern.end_with?("/**")
+      prefix = pattern.delete_suffix("/**")
+      path == prefix || path.start_with?("#{prefix}/")
+    else
+      File.fnmatch?(pattern, path, File::FNM_PATHNAME)
+    end
+  end
+
+  def workflow_triggers_main_push?(doc, sample_path)
+    trigger = doc.is_a?(Hash) ? (doc["on"] || doc[true]) : nil
+    push_cfg = trigger.is_a?(Hash) ? trigger["push"] : nil
+    return false unless push_cfg.is_a?(Hash) && Array(push_cfg["branches"]).include?("main")
+
+    paths_ignore = Array(push_cfg["paths-ignore"])
+    return false if paths_ignore.any? { |pat| path_matches_glob?(sample_path, pat) }
+
+    paths = push_cfg["paths"]
+    return true unless paths.is_a?(Array) && !paths.empty?
+
+    matched = false
+    paths.each do |rule|
+      if rule.start_with?("!")
+        matched = false if path_matches_glob?(sample_path, rule.delete_prefix("!"))
+      elsif path_matches_glob?(sample_path, rule)
+        matched = true
+      end
+    end
+    matched
+  end
+
+  def condition_allows_event?(cond, event_name)
+    return true if cond.nil?
+
+    stripped = cond.to_s.strip
+    return event_name == "workflow_dispatch" if stripped == "github.event_name == 'workflow_dispatch'"
+    return event_name != "push" if stripped == "github.event_name != 'push'"
+
+    false
+  end
+
+  def loom_runs_for_main_push(ci_doc, formal_doc, sample_path)
+    count = 0
+    if workflow_triggers_main_push?(ci_doc, sample_path)
+      verify = ci_doc.dig("jobs", "verify")
+      if verify.is_a?(Hash) && condition_allows_event?(verify["if"], "push")
+        loom_step = Array(verify["steps"]).find { |s| s.is_a?(Hash) && s["run"].to_s.include?("fireemu-verification-loom") }
+        count += 1 if loom_step && condition_allows_event?(loom_step["if"], "push") && !loom_step.key?("continue-on-error")
+      end
+    end
+    if workflow_triggers_main_push?(formal_doc, sample_path)
+      loom_job = formal_doc.dig("jobs", "loom")
+      if loom_job.is_a?(Hash) && condition_allows_event?(loom_job["if"], "push") && !loom_job.key?("continue-on-error")
+        loom_step = Array(loom_job["steps"]).find { |s| s.is_a?(Hash) && s["run"].to_s.include?("fireemu-verification-loom") }
+        count += 1 if loom_step && condition_allows_event?(loom_step["if"], "push") && !loom_step.key?("continue-on-error")
+      end
+    end
+    count
+  end
+
+  def kani_runs_for_main_push(kani_doc, formal_doc, sample_path)
+    count = 0
+    if workflow_triggers_main_push?(kani_doc, sample_path)
+      kani_job = kani_doc.dig("jobs", "kani")
+      count += 1 if kani_job.is_a?(Hash) && condition_allows_event?(kani_job["if"], "push") && !kani_job.key?("continue-on-error")
+    end
+    if workflow_triggers_main_push?(formal_doc, sample_path)
+      formal_kani = formal_doc.dig("jobs", "kani")
+      count += 1 if formal_kani.is_a?(Hash) && condition_allows_event?(formal_kani["if"], "push") && !formal_kani.key?("continue-on-error")
+    end
+    count
+  end
+
+  def check_formal_dedup(ci_doc, formal_doc, kani_doc, errors)
+    formal_jobs = formal_doc.is_a?(Hash) ? formal_doc["jobs"] : nil
+    unless formal_jobs.is_a?(Hash)
       errors << "formal-verification.yml must define jobs"
       return
     end
-    %w[kani loom].each do |dup_job|
-      job = jobs[dup_job]
-      errors << "formal-verification #{dup_job} must run on workflow_dispatch only to avoid duplicating dedicated workflows on main push" unless job.is_a?(Hash) && job["if"] == "github.event_name == 'workflow_dispatch'"
-    end
-    %w[quint tla lean].each do |required_job|
-      job = jobs[required_job]
+
+    kani_job = formal_jobs["kani"]
+    errors << "formal-verification kani must run on workflow_dispatch only" unless kani_job.is_a?(Hash) && kani_job["if"] == "github.event_name == 'workflow_dispatch'"
+
+    %w[quint loom tla lean].each do |required_job|
+      job = formal_jobs[required_job]
       errors << "formal-verification #{required_job} must run unconditionally on main push" unless job.is_a?(Hash) && !job.key?("if") && !job.key?("continue-on-error")
     end
-    lean_shards = jobs.dig("lean", "strategy", "matrix", "shard")
+
+    formal_loom_cache = Array(formal_jobs.dig("loom", "steps")).find { |s| s.is_a?(Hash) && s["uses"].to_s.start_with?("Swatinem/rust-cache@") }
+    errors << "formal-verification loom must save pr-loom cache on refs/heads/main" unless formal_loom_cache && formal_loom_cache.dig("with", "shared-key") == "pr-loom" && formal_loom_cache.dig("with", "save-if") == "${{ github.ref == 'refs/heads/main' }}"
+
+    ci_verify = ci_doc.is_a?(Hash) ? ci_doc.dig("jobs", "verify") : nil
+    if ci_verify.is_a?(Hash)
+      verify_steps = Array(ci_verify["steps"]).select { |s| s.is_a?(Hash) }
+      ci_loom_cache = verify_steps.find { |s| s["uses"].to_s.start_with?("Swatinem/rust-cache@") && s.dig("with", "shared-key") == "pr-loom" }
+      ci_loom_run = verify_steps.find { |s| s["run"].to_s.include?("fireemu-verification-loom") }
+      errors << "ci verify pr-loom cache must run on non-push triggers with save-if false" unless ci_loom_cache && ci_loom_cache["if"] == "github.event_name != 'push'" && ci_loom_cache.dig("with", "save-if").to_s == "false"
+      errors << "ci verify loom scenarios must run on pull_request and workflow_dispatch (github.event_name != 'push')" unless ci_loom_run && ci_loom_run["if"] == "github.event_name != 'push'" && !ci_loom_run.key?("continue-on-error")
+    else
+      errors << "ci.yml must define verify job"
+    end
+
+    SAMPLE_MAIN_PATHS.each do |sample_path|
+      loom_count = loom_runs_for_main_push(ci_doc, formal_doc, sample_path)
+      errors << "main push touching #{sample_path} must run Loom exactly once, got #{loom_count}" unless loom_count == 1
+      kani_count = kani_runs_for_main_push(kani_doc, formal_doc, sample_path)
+      errors << "main push touching #{sample_path} must run Kani exactly once, got #{kani_count}" unless kani_count == 1
+    end
+
+    lean_shards = formal_jobs.dig("lean", "strategy", "matrix", "shard")
     errors << "formal-verification lean must use 2 shards [1, 2], got #{lean_shards.inspect}" unless lean_shards == [1, 2]
   end
 end

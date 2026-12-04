@@ -156,14 +156,17 @@ jobs:
           toolchain: stable
       - name: the pinned toolchain is the one in use
         run: rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)"
+      # On main pushes, formal-verification.yml runs Loom unconditionally (including site-only
+      # pushes that skip ci.yml) and refreshes pr-loom; run Loom here on PRs and manual dispatches.
       - uses: Swatinem/rust-cache@v2.9.3
+        if: github.event_name != 'push'
         env:
           RUSTFLAGS: --cfg loom -D warnings
         with:
           shared-key: pr-loom
           workspaces: . -> target/loom
           cache-bin: "false"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: "false"
       - name: generated protobuf code matches vendored protos
         run: |
           sudo apt-get update
@@ -172,6 +175,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/verify
       - name: loom scenarios
+        if: github.event_name != 'push'
         run: cargo test -p fireemu-verification-loom --release --target-dir target/loom
         env:
           RUSTFLAGS: --cfg loom -D warnings
@@ -556,6 +560,7 @@ jobs:
       - run: node --test npm/scripts/prepare-launcher.test.mjs
       - run: node --test npm/scripts/release-metadata.test.mjs
       - run: node --test npm/scripts/matrix.test.mjs
+      - run: node --test npm/scripts/verify-publish-inputs.test.mjs
       - run: node --test npm/scripts/changelog-section.test.mjs
       - run: node --test npm/scripts/control.test.mjs npm/scripts/testing-snapshot.test.mjs npm/scripts/testing-config.test.mjs npm/scripts/testing-queue.test.mjs npm/scripts/testing-clock-settle.test.mjs npm/scripts/testing-worlds.test.mjs
       - run: node --test npm/scripts/types-consumer.test.mjs

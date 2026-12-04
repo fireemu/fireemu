@@ -34,6 +34,7 @@ module ReleaseMarkerContract
   LINUX_BUILD_RUN = "cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl"
   BUILD_RUN = "cargo build --release --locked -p fireemu --target ${{ matrix.platform.target }}"
   SECOND_RUN = <<~'RUN'
+    set -euo pipefail
     rsync -a --exclude target --exclude npm/platforms/build --exclude .git ./ /tmp/fireemu-rebuild/
     cd /tmp/fireemu-rebuild
     cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
