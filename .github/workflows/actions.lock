@@ -43,6 +43,9 @@ workflows:
         - 'astral-sh/setup-uv@v6.8.0'
         - 'dtolnay/rust-toolchain@v1'
         - 'pnpm/action-setup@v4.3.0'
+    '.github/workflows/flake.yml':
+        - 'actions/checkout@v4.4.0'
+        - 'cachix/install-nix-action@v31.11.5'
     '.github/workflows/formal-verification.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-java@v6.3.0'
@@ -214,6 +217,11 @@ dependencies:
         commit: 'sha1-d0cc045d04ccac9d8b7881df0226f9e82c39688e'
         owner_id: 115962839
         repo_id: 846733598
+    'cachix/install-nix-action@v31.11.5':
+        ref: 'v31.11.5'
+        commit: 'sha1-3dc140bfc76c49fbd4dd958429132e3746bcb086'
+        owner_id: 36824654
+        repo_id: 212301524
     'dart-lang/setup-dart@v1.7.1':
         ref: 'v1.7.1'
         commit: 'sha1-e51d8e571e22473a2ddebf0ef8a2123f0ab2c02c'

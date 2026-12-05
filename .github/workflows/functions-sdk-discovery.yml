@@ -22,6 +22,7 @@ on:
       - crates/fireemu/tests/functions_environment.rs
       - crates/fireemu/tests/functions_admin_app_check.rs
       - crates/fireemu/tests/functions_runtime_selection.rs
+      - crates/fireemu/tests/functions_virtual_clock.rs
       - crates/fireemu/tests/hub.rs
       - crates/fireemu/tests/census/**
       - crates/fireemu-adapter-functions/**
@@ -54,6 +55,7 @@ on:
       - crates/fireemu/tests/functions_environment.rs
       - crates/fireemu/tests/functions_admin_app_check.rs
       - crates/fireemu/tests/functions_runtime_selection.rs
+      - crates/fireemu/tests/functions_virtual_clock.rs
       - crates/fireemu/tests/hub.rs
       - crates/fireemu/tests/census/**
       - crates/fireemu-adapter-functions/**
@@ -121,6 +123,10 @@ jobs:
         run: cargo test -p fireemu --test hub -- --ignored --test-threads=1
       - name: verify Node runtime selection with the installed loader
         run: cargo test -p fireemu --test functions_runtime_selection
+      - name: verify Functions virtual clock with the installed SDK
+        env:
+          FIREEMU_REQUIRE_SDK: "1"
+        run: cargo test -p fireemu --test functions_virtual_clock -- --test-threads=1
       - name: verify runner trust boundaries and log attribution
         run: node --test tools/runner-node/*.test.mjs
       # The Functions smoke drives the real firebase-admin and firebase-functions SDKs through the

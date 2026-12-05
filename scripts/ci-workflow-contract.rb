@@ -269,7 +269,7 @@ assert(release.dig("jobs", "publish", "environment") == "npm-release", "release 
 assert(release.dig("concurrency", "cancel-in-progress") == false, "release publication must never be cancelled in progress")
 publish_runs = release.dig("jobs", "publish", "steps").map { |step| step["run"] }.compact.join("\n")
 assert(publish_runs.include?("npm@11.9.0"), "release publish must pin an npm version that supports Trusted Publishing")
-assert(publish_runs.include?("npm publish ./npm/fireemu"), "release publish must treat the launcher as a local path")
+assert(publish_runs.include?("node npm/scripts/publish-package.mjs") && publish_runs.include?("./npm/fireemu"), "release publish must use idempotent publish-package.mjs and treat the launcher as a local path")
 assert(!publish_runs.include?("gh release create"), "the publish job must not create the GitHub Release: it only reads the repository")
 # Permissions, per job. The workflow default is read-only. Publication jobs mint OIDC tokens;
 # release jobs write GitHub Releases; recovery additionally reads original run artifacts and attestations.
@@ -412,7 +412,8 @@ assert(runner_sdk_install && runner_sdk_install < runner_tests, "the runner Node
 assert(runner_node["env"] == { "FIREEMU_REQUIRE_SDK" => "1" }, "the runner Node job must require the SDK, so the inventory tests cannot skip")
 # Nothing may make the gate fail open: no continue-on-error, no step-level if, no other working
 # directory, no cache, no defaults. The steps that install and test carry exactly a name and a command.
-assert((runner_node.keys - %w[name runs-on timeout-minutes strategy env steps]).empty?, "the runner Node job may carry only name, runs-on, timeout-minutes, strategy, env and steps")
+assert((runner_node.keys - %w[name needs runs-on timeout-minutes strategy env steps]).empty?, "the runner Node job may carry only name, needs, runs-on, timeout-minutes, strategy, env and steps")
+assert(runner_node["needs"] == ["lint"], "the runner Node job may depend only on lint")
 assert((runner_node.fetch("strategy").keys - %w[fail-fast matrix]).empty?, "the runner Node strategy may carry only fail-fast and matrix")
 runner_steps.each do |step|
   if step["run"]

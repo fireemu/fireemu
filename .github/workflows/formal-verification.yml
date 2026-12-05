@@ -282,6 +282,7 @@ jobs:
             [[ -f "$dir/lakefile.toml" || -f "$dir/lakefile.lean" ]] || continue
             echo "=== [shard $SHARD/$TOTAL_SHARDS] lake build $(basename "$dir") ==="
             (cd "$dir" && lake build)
+            python3 tools/ci/verify-lean-corpus.py --verify-dir "$dir"
             built=$((built + 1))
           done
           echo "Built $built Lean 4 packages in shard $SHARD/$TOTAL_SHARDS"

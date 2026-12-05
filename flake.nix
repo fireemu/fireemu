@@ -38,6 +38,12 @@
       packages = forAllSystems (
         pkgs:
         let
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+          version = cargoToml.workspace.package.version;
+          # Kept in sync with ui/pnpm-lock.yaml by scripts/flake-contract.rb.
+          # Refresh with `scripts/update-flake-pnpm-hash.sh` whenever ui/pnpm-lock.yaml changes.
+          pnpmLockSha256 = "68d6db983c00ac8fe11f7ef799f5fec7105bf30e308688c41aa12cb1aedcf603";
+
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
@@ -62,14 +68,14 @@
 
           fireemu-ui = pkgs.stdenv.mkDerivation (finalAttrs: {
             pname = "fireemu-ui";
-            version = "0.71.0";
+            inherit version;
             src = uiSrc;
 
             pnpmDeps = pkgs.fetchPnpmDeps {
               inherit (finalAttrs) pname version src;
               pnpm = pkgs.pnpm_10;
               fetcherVersion = 5;
-              hash = "sha256-PYgHfO2MllnT8kDAX8WgXRedB9oegmSSzZgSeW/jRh4=";
+              hash = "sha256-60KdB6g7+wkacSee/L0kFRqEIboAHyZSTAcBwmg/wEU=";
             };
 
             nativeBuildInputs = [
@@ -94,7 +100,7 @@
 
           fireemu = rustPlatform.buildRustPackage {
             pname = "fireemu";
-            version = "0.71.0";
+            inherit version;
             src = pkgs.lib.cleanSourceWith {
               src = self;
               filter =
@@ -169,6 +175,12 @@
       devShells = forAllSystems (
         pkgs:
         let
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+          version = cargoToml.workspace.package.version;
+          # Kept in sync with ui/pnpm-lock.yaml by scripts/flake-contract.rb.
+          # Refresh with `scripts/update-flake-pnpm-hash.sh` whenever ui/pnpm-lock.yaml changes.
+          pnpmLockSha256 = "d386d9d9700d8d31e54138709c17538bf822cc51ff36c78fdba88795baba160d";
+
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         in
         {

@@ -123,7 +123,7 @@ Some production setup adds friction to local tests, such as signing keys, signed
 
 ### Verification scope
 
-Fireemu's behavior is checked against recordings taken from real Firebase projects. The [compatibility tables](https://fireemu.github.io/fireemu/compatibility/) list every verified area, the conditions checked, and known differences; [docs/compatibility-contract.md](docs/compatibility-contract.md) documents how the checks run.
+Fireemu's behavior is checked against recordings taken from real Firebase projects for the recorded cases listed in the [compatibility tables](https://fireemu.github.io/fireemu/compatibility/) (some recordings and harnesses are kept outside the public tree and are excluded from automated release replay); [docs/compatibility-contract.md](docs/compatibility-contract.md) documents how the checks run.
 
 Local verification only covers the recorded scope. No local emulator reproduces real quota accounting, billing, IAM, organization policies, regional or network behavior, or backend rollouts, so test critical flows against a dedicated Firebase test project before relying solely on local runs in CI.
 

@@ -1,0 +1,44 @@
+name: flake
+
+on:
+  pull_request:
+    paths:
+      - flake.nix
+      - flake.lock
+      - ui/pnpm-lock.yaml
+      - ui/package.json
+      - .github/workflows/flake.yml
+  push:
+    branches: [main]
+    paths:
+      - flake.nix
+      - flake.lock
+      - ui/pnpm-lock.yaml
+      - ui/package.json
+      - .github/workflows/flake.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nix-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: flake drift contract
+        run: |
+          ruby scripts/flake-contract.rb
+          ruby scripts/flake-contract.test.rb
+      - uses: cachix/install-nix-action@v31.11.5
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+      - name: build fireemu-ui via Nix flake
+        run: nix build .#fireemu-ui --no-link

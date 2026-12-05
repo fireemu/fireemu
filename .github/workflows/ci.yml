@@ -92,6 +92,10 @@ jobs:
         run: scripts/check-core-deps.sh
       - name: Cargo session isolation contract
         run: env -u CARGO_TARGET_DIR scripts/cargo-session.test.sh
+      - name: Nix flake drift-prevention contract
+        run: |
+          ruby scripts/flake-contract.rb
+          ruby scripts/flake-contract.test.rb
 
   test:
     name: tests (ubuntu-latest ${{ matrix.shard }})
@@ -237,6 +241,7 @@ jobs:
   # release workflow, which builds and tests it on a native arm64 runner.
   platforms:
     name: tests (${{ matrix.os }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
+    needs: [lint]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     strategy:
@@ -307,6 +312,7 @@ jobs:
   # so a busy runner does not fail them (tools/runner-node/load-independent-wait.mjs).
   runner-node:
     name: runner node tests (${{ matrix.os }})
+    needs: [lint]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -561,6 +567,7 @@ jobs:
       - run: node --test npm/scripts/release-metadata.test.mjs
       - run: node --test npm/scripts/matrix.test.mjs
       - run: node --test npm/scripts/verify-publish-inputs.test.mjs
+      - run: node --test npm/scripts/publish-package.test.mjs
       - run: node --test npm/scripts/changelog-section.test.mjs
       - run: node --test npm/scripts/control.test.mjs npm/scripts/testing-snapshot.test.mjs npm/scripts/testing-config.test.mjs npm/scripts/testing-queue.test.mjs npm/scripts/testing-clock-settle.test.mjs npm/scripts/testing-worlds.test.mjs
       - run: node --test npm/scripts/types-consumer.test.mjs

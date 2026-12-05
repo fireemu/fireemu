@@ -683,26 +683,26 @@ jobs:
 
       # Platform packages first: `fireemu` pins them exactly, so publishing the launcher before
       # them would leave a version on the registry that cannot be installed.
+      # publish-package.mjs is idempotent: re-running after a partial publish skips packages
+      # already present on npm with matching tarball integrity and refuses mismatches.
       - name: publish the platform packages
         env:
           PUBLISH: ${{ needs.plan.outputs.publish }}
         run: |
-          for dir in npm/platforms/build/*/; do
-            if [ "$PUBLISH" = "true" ]; then
-              npm publish "$dir" --provenance --access public
-            else
-              npm publish "$dir" --dry-run --access public
-            fi
-          done
+          flag="--dry-run"
+          if [ "$PUBLISH" = "true" ]; then
+            flag="--publish"
+          fi
+          node npm/scripts/publish-package.mjs "$flag" npm/platforms/build/*/
       - name: publish the launcher
         env:
           PUBLISH: ${{ needs.plan.outputs.publish }}
         run: |
+          flag="--dry-run"
           if [ "$PUBLISH" = "true" ]; then
-            npm publish ./npm/fireemu --provenance --access public
-          else
-            npm publish ./npm/fireemu --dry-run --access public
+            flag="--publish"
           fi
+          node npm/scripts/publish-package.mjs "$flag" ./npm/fireemu
 
       - name: the dry run's artifacts
         if: needs.plan.outputs.publish != 'true'
