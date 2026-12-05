@@ -7062,6 +7062,65 @@ impl LocalBackend {
         }
     }
 
+    /// Retries contention with release notifications, offloading each synchronous lock-acquiring
+    /// attempt onto Tokio's blocking pool so slow commits never stall Tokio worker threads or
+    /// unrelated databases.
+    pub async fn retry_on_contention_blocking<T, F>(
+        self: &Arc<Self>,
+        parent: &Parent,
+        own: Option<&TransactionId>,
+        lease_writes: &[Write],
+        attempt: F,
+    ) -> Result<T, Status>
+    where
+        T: Send + 'static,
+        F: FnMut(&Arc<LocalBackend>) -> Result<T, Status> + Send + 'static,
+    {
+        let deadline = self.contention_deadline();
+        let lease = CommitWaitLease::inherited_or_new();
+        let owner = lease.owner().clone();
+        let mut attempt = Some(attempt);
+        loop {
+            let handle = self.database_handle(parent)?;
+            // Capture before the attempt, so a release between refusal and registration is visible.
+            let marker = handle.release_marker();
+            let local = Arc::clone(self);
+            let owner = owner.clone();
+            let mut f = attempt
+                .take()
+                .ok_or_else(|| Status::internal("retry attempt closure missing"))?;
+            let (outcome, f) = tokio::task::spawn_blocking(move || {
+                let res = Self::with_commit_wait_owner(Some(&owner), || f(&local));
+                (res, f)
+            })
+            .await
+            .map_err(|error| {
+                Status::internal(format!("Firestore blocking task failed: {error}"))
+            })?;
+            attempt = Some(f);
+            match outcome {
+                Err(status) if Self::is_contention(&status) => {
+                    let released = self.expire_lock_leases(&handle, lease_writes, own);
+                    if !Self::should_wait_for_release(&handle, own, &deadline) {
+                        return Err(status);
+                    }
+                    if !released {
+                        handle.await_release_until(marker, &deadline).await;
+                    }
+                }
+                Err(status)
+                    if status.code() == tonic::Code::Aborted
+                        && status.message()
+                            == fireemu_core_firestore::store::CROSS_TRANSACTION_CONTENTION =>
+                {
+                    self.expire_lock_leases(&handle, lease_writes, own);
+                    return Err(status);
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
     /// Retries contention with release notifications, without occupying a runtime or blocking-pool worker.
     pub async fn retry_on_contention_async<T>(
         &self,

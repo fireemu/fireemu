@@ -451,7 +451,7 @@ class TestWorld {
     }
     return control(
       'POST',
-      '/v1/sessions/default/functions:awaitIdle',
+      '/v1/sessions/default:awaitIdle',
       body: {'scope': scope, 'timeoutSeconds': timeoutSeconds},
     );
   }

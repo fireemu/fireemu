@@ -6580,12 +6580,10 @@ impl FirestoreState {
             .collect();
         let mut observation = QueryObservation::default();
         let mut rows = Vec::new();
-        let stats = self.select(
-            query,
-            Some(self.reading_transaction(id)?.read_version),
-            &required_fields,
-            Consumption::Unordered,
-            |document| {
+        let read_version = self.reading_transaction(id)?.read_version;
+        let stats = if query.find_nearest.is_some() {
+            let (documents, stats) = self.run_find_nearest_with_stats(query, Some(read_version))?;
+            for document in &documents {
                 for (aggregation, accumulator) in aggregations.iter().zip(&mut accumulators) {
                     accumulator.fold(aggregation, document);
                 }
@@ -6597,8 +6595,29 @@ impl FirestoreState {
                         bytes: observed_document_bytes(&document.path, Some(document)),
                     });
                 }
-            },
-        )?;
+            }
+            stats
+        } else {
+            self.select(
+                query,
+                Some(read_version),
+                &required_fields,
+                Consumption::Unordered,
+                |document| {
+                    for (aggregation, accumulator) in aggregations.iter().zip(&mut accumulators) {
+                        accumulator.fold(aggregation, document);
+                    }
+                    if !read_only {
+                        observation.push(document);
+                        rows.push(ObservedQueryDocument {
+                            path: document.path.clone(),
+                            version: document.version,
+                            bytes: observed_document_bytes(&document.path, Some(document)),
+                        });
+                    }
+                },
+            )?
+        };
         let observed_required_fields: Vec<FieldPath> =
             required_fields.iter().copied().cloned().collect();
         self.record_transaction_query_observation_parts(

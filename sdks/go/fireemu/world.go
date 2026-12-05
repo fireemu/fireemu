@@ -463,7 +463,7 @@ func (w *World) AwaitIdle(scope string, timeoutSeconds int) (map[string]any, err
 	if timeoutSeconds < 0 || timeoutSeconds > 600 {
 		return nil, fmt.Errorf("timeoutSeconds must be between 0 and 600, got %d", timeoutSeconds)
 	}
-	return w.Control("POST", "/v1/sessions/default/functions:awaitIdle", map[string]any{
+	return w.Control("POST", "/v1/sessions/default:awaitIdle", map[string]any{
 		"scope":          scope,
 		"timeoutSeconds": timeoutSeconds,
 	})

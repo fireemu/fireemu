@@ -456,15 +456,20 @@ impl Firestore for GatewayService {
                 "UpdateDocument",
             )?;
             let (parent, write) = LocalBackend::plan_update(request.get_ref())?;
+            let local = local.clone();
+            let rules = self.rules.clone();
+            let mask = request.into_inner().mask;
+            let lease_writes = [write.clone()];
+            let parent_for_attempt = parent.clone();
             return local
-                .retry_on_contention_async(&parent, None, std::slice::from_ref(&write), || {
-                    let guard = self.write_guard(&caller);
-                    local.execute_planned_once(
-                        &parent,
-                        &write,
-                        request.get_ref().mask.as_ref(),
-                        &*guard,
-                    )
+                .retry_on_contention_blocking(&parent, None, &lease_writes, move |local| {
+                    let guard = crate::rules::unary_write_guard(
+                        rules.as_ref(),
+                        &caller.principal,
+                        Some(local.clone()),
+                        caller.epoch,
+                    );
+                    local.execute_planned_once(&parent_for_attempt, &write, mask.as_ref(), &*guard)
                 })
                 .await
                 .map(Response::new);
@@ -483,10 +488,19 @@ impl Firestore for GatewayService {
                 "DeleteDocument",
             )?;
             let (parent, write) = LocalBackend::plan_delete(request.get_ref())?;
+            let local = local.clone();
+            let rules = self.rules.clone();
+            let req = request.into_inner();
+            let lease_writes = [write];
             return local
-                .retry_on_contention_async(&parent, None, std::slice::from_ref(&write), || {
-                    let guard = self.write_guard(&caller);
-                    local.delete_document_once(request.get_ref(), &*guard)
+                .retry_on_contention_blocking(&parent, None, &lease_writes, move |local| {
+                    let guard = crate::rules::unary_write_guard(
+                        rules.as_ref(),
+                        &caller.principal,
+                        Some(local.clone()),
+                        caller.epoch,
+                    );
+                    local.delete_document_once(&req, &*guard)
                 })
                 .await
                 .map(Response::new);
@@ -601,13 +615,23 @@ impl Firestore for GatewayService {
             // nothing non-Send is held across the wait.
             let (parent, writes) = LocalBackend::plan_commit(request.get_ref())?;
             let own = local.txn_of(&parent, &request.get_ref().transaction)?;
+            let local = local.clone();
+            let rules = self.rules.clone();
+            let transaction = request.into_inner().transaction;
+            let parent_for_attempt = parent.clone();
+            let writes_for_attempt = writes.clone();
             return local
-                .retry_on_contention_async(&parent, own.as_ref(), &writes, || {
-                    let guard = self.write_guard(&caller);
+                .retry_on_contention_blocking(&parent, own.as_ref(), &writes, move |local| {
+                    let guard = crate::rules::unary_write_guard(
+                        rules.as_ref(),
+                        &caller.principal,
+                        Some(local.clone()),
+                        caller.epoch,
+                    );
                     local.commit_prepared_once(
-                        &parent,
-                        &writes,
-                        &request.get_ref().transaction,
+                        &parent_for_attempt,
+                        &writes_for_attempt,
+                        &transaction,
                         &*guard,
                         fireemu_core_firestore::index_usage::WriteRoute::Commit,
                     )
@@ -3521,7 +3545,12 @@ mod tests {
         let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
         backend.set_change_sink(Arc::new(move |_event| {
             let _ = entered_tx.send(());
-            let _ = release_rx.lock().unwrap().recv();
+            // Bounded wait so a regression that stalls the single-threaded runtime fails
+            // the 200ms timeout assertion instead of hanging the test indefinitely.
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
         }));
 
         // Hold the `(default)` database write lock on a separate OS thread via a commit.
@@ -3591,6 +3620,97 @@ mod tests {
                 doc.name,
                 "projects/demo-app/databases/(default)/documents/items/doc1"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_commit_calls_do_not_stall_other_database_while_write_lock_is_held() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const WRITERS: usize = 4;
+        let backend = test_backend();
+        backend.replace_declared_databases(["other".to_owned()]);
+        let service = Arc::new(GatewayService::local(test_gateway(), backend.clone()));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let hold_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        backend.set_change_sink(Arc::new(move |_event| {
+            if hold_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }
+        }));
+
+        let writer_backend = backend.clone();
+        let holder = std::thread::spawn(move || {
+            writer_backend.commit(&pb::CommitRequest {
+                database: "projects/demo-app/databases/(default)".to_owned(),
+                writes: vec![pb::Write {
+                    operation: Some(pb::write::Operation::Update(pb::Document {
+                        name: "projects/demo-app/databases/(default)/documents/items/doc1"
+                            .to_owned(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("holder acquired the database write lock");
+
+        let mut commits = Vec::new();
+        for i in 0..WRITERS {
+            let svc = Arc::clone(&service);
+            commits.push(tokio::spawn(async move {
+                Firestore::commit(
+                    svc.as_ref(),
+                    Request::new(pb::CommitRequest {
+                        database: "projects/demo-app/databases/(default)".to_owned(),
+                        writes: vec![pb::Write {
+                            operation: Some(pb::write::Operation::Update(pb::Document {
+                                name: format!(
+                                    "projects/demo-app/databases/(default)/documents/items/c{i}"
+                                ),
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                )
+                .await
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let other = tokio::time::timeout(
+            Duration::from_millis(200),
+            Firestore::get_document(
+                service.as_ref(),
+                Request::new(pb::GetDocumentRequest {
+                    name: "projects/demo-app/databases/other/documents/items/missing".to_owned(),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await
+        .expect("single-threaded runtime must remain responsive while Commit waits on write lock");
+        assert_eq!(other.unwrap_err().code(), tonic::Code::NotFound);
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        for task in commits {
+            task.await.unwrap().unwrap();
         }
     }
 }

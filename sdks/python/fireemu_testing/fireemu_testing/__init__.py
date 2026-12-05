@@ -366,7 +366,7 @@ class TestWorld:
             raise ValueError("timeout_seconds must be an integer between 0 and 600")
         return self.control(
             "POST",
-            "/v1/sessions/default/functions:awaitIdle",
+            "/v1/sessions/default:awaitIdle",
             {"scope": scope, "timeoutSeconds": timeout_seconds},
         )
 

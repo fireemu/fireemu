@@ -411,7 +411,7 @@ public final class TestWorld {
         }
         return try await control(
             method: "POST",
-            path: "/v1/sessions/default/functions:awaitIdle",
+            path: "/v1/sessions/default:awaitIdle",
             body: ["scope": scope, "timeoutSeconds": timeoutSeconds]
         )
     }

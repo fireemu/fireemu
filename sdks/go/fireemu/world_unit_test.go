@@ -222,7 +222,7 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	mu.Unlock()
 	for _, want := range []string{
 		"POST /v1/sessions/default/clock:runDue",
-		"POST /v1/sessions/default/functions:awaitIdle",
+		"POST /v1/sessions/default:awaitIdle",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected control call %q in:\n%s", want, joined)

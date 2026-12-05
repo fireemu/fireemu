@@ -155,7 +155,7 @@ class PythonTestWorldUnitTests(unittest.TestCase):
                 recorded = world.control("GET", "/v1/calls")["calls"]
                 paths = [c["path"] for c in recorded]
                 self.assertIn("/v1/sessions/default/clock:runDue", paths)
-                self.assertIn("/v1/sessions/default/functions:awaitIdle", paths)
+                self.assertIn("/v1/sessions/default:awaitIdle", paths)
 
     def test_launcher_child_pid_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmpdir:

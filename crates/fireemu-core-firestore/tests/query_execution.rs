@@ -2878,6 +2878,74 @@ fn transactional_aggregation_records_conflicts_without_materializing_documents()
     db.rollback(&transaction).unwrap();
 }
 
+#[test]
+fn transactional_aggregation_respects_find_nearest_limit() {
+    use fireemu_core_firestore::query::{DistanceMeasure, FindNearest};
+    use fireemu_core_firestore::store::FirestoreState;
+
+    let mut db = FirestoreState::new();
+    let t0 = LogicalInstant::from_unix_seconds(1_788_000_000);
+    db.commit(
+        &[
+            set(
+                "items/a",
+                BTreeMap::from([
+                    ("n".to_owned(), Value::Integer(10)),
+                    ("embedding".to_owned(), Value::Vector(vec![1.0, 0.0])),
+                ]),
+            ),
+            set(
+                "items/b",
+                BTreeMap::from([
+                    ("n".to_owned(), Value::Integer(20)),
+                    ("embedding".to_owned(), Value::Vector(vec![0.5, 0.5])),
+                ]),
+            ),
+            set(
+                "items/c",
+                BTreeMap::from([
+                    ("n".to_owned(), Value::Integer(30)),
+                    ("embedding".to_owned(), Value::Vector(vec![0.0, 1.0])),
+                ]),
+            ),
+        ],
+        None,
+        t0,
+    )
+    .unwrap();
+
+    let query = Query::new(QueryScope::collection(None, collection("items"))).with_find_nearest(
+        FindNearest {
+            vector_field: fp("embedding"),
+            query_vector: vec![1.0, 0.0],
+            distance_measure: DistanceMeasure::Euclidean,
+            limit: 1,
+            distance_result_field: None,
+            distance_threshold: None,
+        },
+    );
+    let aggregations = [
+        Aggregation::Count { up_to: None },
+        Aggregation::Sum(fp("n")),
+    ];
+
+    let (direct, _) = db
+        .run_aggregation_with_stats(&query, &aggregations, None)
+        .unwrap();
+    assert_eq!(direct, vec![Value::Integer(1), Value::Integer(10)]);
+
+    for read_only in [false, true] {
+        let tx = db
+            .begin_transaction(read_only, LogicalInstant::from_unix_seconds(1_788_000_001))
+            .unwrap();
+        let (in_tx, _) = db
+            .run_aggregation_in_transaction_with_stats(&tx, &query, &aggregations)
+            .unwrap();
+        assert_eq!(in_tx, direct, "read_only={read_only}");
+        db.rollback(&tx).unwrap();
+    }
+}
+
 /// A filter that pins `__name__` with `==` or `in` names its candidates outright, so the
 /// selection looks those documents up instead of scanning the whole scope. Scope, snapshot
 /// version, the remaining filter, order and limit still apply exactly as for a scan, and a

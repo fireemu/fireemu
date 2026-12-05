@@ -89,12 +89,11 @@ fn runtime_minor(runtime: &str) -> Option<String> {
         .map(|minor| format!("3.{minor}"))
 }
 
-/// Allowlisted environment for the Python preflight probe.
-///
-/// Mirrors the Functions runner's [`fireemu_adapter_functions::runner::INHERITED_ENV`]
-/// allowlist so host credentials (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_TOKEN`,
-/// `CLOUDSDK_*`, etc.) are not exposed to `.pth` / `sitecustomize` hooks during probing.
-fn probe_env<I>(vars: I) -> Vec<(String, String)>
+/// Allowlisted environment for the Python preflight probe, plus an isolated ADC sandbox
+/// directory (`CLOUDSDK_CONFIG` + `GOOGLE_APPLICATION_CREDENTIALS`) matching the Functions
+/// runner so `HOME` inheritance cannot expose the developer's default gcloud credentials
+/// during `.pth` / `sitecustomize` initialization.
+fn probe_env<I>(vars: I, sandbox: &Path) -> Vec<(String, String)>
 where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
@@ -108,7 +107,38 @@ where
         })
         .collect();
     env.push(("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()));
+    env.push((
+        "CLOUDSDK_CONFIG".to_owned(),
+        sandbox.join("gcloud-empty").to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "GOOGLE_APPLICATION_CREDENTIALS".to_owned(),
+        sandbox
+            .join("no-credentials.json")
+            .to_string_lossy()
+            .into_owned(),
+    ));
     env
+}
+
+struct ProbeSandbox(PathBuf);
+
+impl ProbeSandbox {
+    fn create() -> Result<Self, String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("fireemu-py-probe-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(dir.join("gcloud-empty"))
+            .map_err(|error| format!("cannot create probe credential sandbox: {error}"))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for ProbeSandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Checks the codebase's virtual environment before any runner is spawned, with firebase-tools'
@@ -133,13 +163,14 @@ pub async fn preflight(source: &Path, runtime: Option<&str>) -> Result<PythonEnv
              venv directory. Did you forget to run '{bin} -m venv venv'?"
         ));
     }
+    let sandbox = ProbeSandbox::create()?;
     let mut command = tokio::process::Command::new(&interpreter);
     command
         .arg("-I")
         .arg("-B")
         .arg("-c")
         .env_clear()
-        .envs(probe_env(std::env::vars_os()))
+        .envs(probe_env(std::env::vars_os(), &sandbox.0))
         .arg(PROBE)
         .current_dir(source)
         .stdin(std::process::Stdio::null())
@@ -586,6 +617,7 @@ mod tests {
 
     #[test]
     fn preflight_probe_env_withholds_host_credentials_and_keeps_allowlist() {
+        let sandbox = PathBuf::from("/tmp/fireemu-probe-sandbox");
         let input = [
             ("PATH", "/usr/bin:/bin"),
             ("HOME", "/home/dev"),
@@ -597,15 +629,21 @@ mod tests {
         ]
         .into_iter()
         .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
-        let env = probe_env(input);
-        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
-        assert!(keys.contains(&"PATH"));
-        assert!(keys.contains(&"HOME"));
-        assert!(keys.contains(&"LANG"));
-        assert!(keys.contains(&"PYTHONDONTWRITEBYTECODE"));
-        assert!(!keys.contains(&"GOOGLE_APPLICATION_CREDENTIALS"));
-        assert!(!keys.contains(&"FIREBASE_TOKEN"));
-        assert!(!keys.contains(&"CLOUDSDK_CONFIG"));
-        assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY"));
+        let env = probe_env(input, &sandbox);
+        let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(get("PATH"), Some("/usr/bin:/bin"));
+        assert_eq!(get("HOME"), Some("/home/dev"));
+        assert_eq!(get("LANG"), Some("en_US.UTF-8"));
+        assert_eq!(get("PYTHONDONTWRITEBYTECODE"), Some("1"));
+        assert_eq!(
+            get("CLOUDSDK_CONFIG"),
+            Some("/tmp/fireemu-probe-sandbox/gcloud-empty")
+        );
+        assert_eq!(
+            get("GOOGLE_APPLICATION_CREDENTIALS"),
+            Some("/tmp/fireemu-probe-sandbox/no-credentials.json")
+        );
+        assert_eq!(get("FIREBASE_TOKEN"), None);
+        assert_eq!(get("AWS_SECRET_ACCESS_KEY"), None);
     }
 }

@@ -89,7 +89,7 @@ class TestWorldTest {
             assertTrue(!calls.contains("POST /v1/sessions/default/clock:freeze"));
             assertTrue(!calls.contains("POST /v1/sessions/default/clock:set"));
             assertTrue(calls.contains("POST /v1/sessions/default/clock:runDue"));
-            assertTrue(calls.contains("POST /v1/sessions/default/functions:awaitIdle"));
+            assertTrue(calls.contains("POST /v1/sessions/default:awaitIdle"));
 
             // FEAT-3: suite-scoped FireemuExtension detects concurrent test methods and rewinds sequential ones
             FireemuExtension sharedExt = FireemuExtension.of(opts);

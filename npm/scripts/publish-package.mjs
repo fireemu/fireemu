@@ -5,6 +5,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+const PROVENANCE_PREDICATE_TYPE = "https://slsa.dev/provenance/v1";
+
 function defaultRun(command, args) {
   const result = spawnSync(command, args, {
     encoding: "utf8",
@@ -28,20 +30,35 @@ function parseJson(raw, label) {
   return JSON.parse(trimmed);
 }
 
-function queryPublishedIntegrity(spec, run) {
-  const res = run("npm", ["view", spec, "dist.integrity", "--json"]);
+export function isPrereleaseVersion(version) {
+  return String(version).split("+")[0].includes("-");
+}
+
+function publishTagArgs(version) {
+  return isPrereleaseVersion(version) ? ["--tag", "next"] : [];
+}
+
+function queryPublishedDist(spec, run) {
+  const res = run("npm", ["view", spec, "dist", "--json"]);
   if (res.status === 0) {
-    const parsed = parseJson(res.stdout, `npm view ${spec}`);
-    if (typeof parsed !== "string" || !parsed.startsWith("sha")) {
-      throw new Error(`npm view ${spec} returned unexpected integrity: ${res.stdout.trim()}`);
+    const parsed = parseJson(res.stdout, `npm view ${spec} dist`);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.integrity !== "string" || !parsed.integrity.startsWith("sha")) {
+      throw new Error(`npm view ${spec} dist returned unexpected metadata: ${res.stdout.trim()}`);
     }
-    return parsed;
+    const provenancePredicateType =
+      typeof parsed.attestations?.provenance?.predicateType === "string"
+        ? parsed.attestations.provenance.predicateType
+        : null;
+    return {
+      integrity: parsed.integrity,
+      provenancePredicateType,
+    };
   }
   const combined = `${res.stdout}\n${res.stderr}`;
   if (combined.includes("E404") || combined.includes("404 Not Found") || combined.includes("is not in this registry")) {
     return null;
   }
-  throw new Error(`npm view ${spec} failed (exit ${res.status}): ${combined.trim()}`);
+  throw new Error(`npm view ${spec} dist failed (exit ${res.status}): ${combined.trim()}`);
 }
 
 function computeLocalIntegrity(packageDir, run) {
@@ -57,25 +74,41 @@ function computeLocalIntegrity(packageDir, run) {
   return entry.integrity;
 }
 
+function assertVerifiedPublishedDist(spec, existing, localIntegrity, context) {
+  if (existing.integrity !== localIntegrity) {
+    throw new Error(
+      `${context} ${spec}: registry integrity ${existing.integrity} does not match local tarball integrity ${localIntegrity}`,
+    );
+  }
+  if (existing.provenancePredicateType !== PROVENANCE_PREDICATE_TYPE) {
+    throw new Error(
+      `${context} ${spec}: registry package is missing required SLSA provenance attestation (${PROVENANCE_PREDICATE_TYPE}), got ${existing.provenancePredicateType ?? "none"}`,
+    );
+  }
+}
+
 /**
  * Idempotently publishes a single npm package directory.
  *
- * - In dry-run mode, runs `npm publish <dir> --dry-run --access public`.
- * - In publish mode, compares the local packed tarball integrity with any already-published
- *   version on the registry:
- *   - Matching integrity: skips publication and returns `{ status: "skipped", spec, integrity }`.
- *   - Mismatching integrity: throws an error rather than silently skipping a different artifact.
- *   - Not yet published: runs `npm publish <dir> --provenance --access public`. If publish exits
- *     non-zero (for example after a Rekor 409 transparency-log collision), re-queries the registry
- *     and treats a matching published integrity as recovered.
+ * - Prerelease versions (e.g. `0.0.0-dev`, `0.78.2-rc.1`) automatically pass `--tag next`
+ *   because npm 11+ refuses to publish or dry-run prerelease versions under `latest`.
+ * - In dry-run mode, runs `npm publish <dir> --dry-run --access public [--tag next]`.
+ * - In publish mode, compares the local packed tarball integrity AND SLSA provenance attestation
+ *   with any already-published version on the registry:
+ *   - Matching integrity + valid SLSA provenance: skips publication.
+ *   - Mismatching integrity or missing provenance: throws loudly.
+ *   - Not yet published: runs `npm publish <dir> --provenance --access public [--tag next]`.
+ *     If publish exits non-zero (e.g. Rekor 409 collision), re-queries registry `dist` and
+ *     recovers only if BOTH integrity AND SLSA provenance attestation match.
  */
 export function publishPackage(packageDir, { publish = false, run = defaultRun, log = console.log } = {}) {
   const manifestPath = path.join(packageDir, "package.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
   const spec = `${manifest.name}@${manifest.version}`;
+  const tagArgs = publishTagArgs(manifest.version);
 
   if (!publish) {
-    const res = run("npm", ["publish", packageDir, "--dry-run", "--access", "public"]);
+    const res = run("npm", ["publish", packageDir, "--dry-run", "--access", "public", ...tagArgs]);
     if (res.status !== 0) {
       throw new Error(`npm publish --dry-run failed for ${spec} (exit ${res.status}): ${res.stderr.trim()}`);
     }
@@ -83,18 +116,14 @@ export function publishPackage(packageDir, { publish = false, run = defaultRun, 
   }
 
   const localIntegrity = computeLocalIntegrity(packageDir, run);
-  const existingIntegrity = queryPublishedIntegrity(spec, run);
-  if (existingIntegrity !== null) {
-    if (existingIntegrity === localIntegrity) {
-      log(`already published ${spec} with matching integrity (${localIntegrity}); skipping`);
-      return { status: "skipped", spec, integrity: localIntegrity };
-    }
-    throw new Error(
-      `refusing to skip ${spec}: registry integrity ${existingIntegrity} does not match local tarball integrity ${localIntegrity}`,
-    );
+  const existing = queryPublishedDist(spec, run);
+  if (existing !== null) {
+    assertVerifiedPublishedDist(spec, existing, localIntegrity, "refusing to skip");
+    log(`already published ${spec} with matching integrity (${localIntegrity}) and SLSA provenance; skipping`);
+    return { status: "skipped", spec, integrity: localIntegrity };
   }
 
-  const res = run("npm", ["publish", packageDir, "--provenance", "--access", "public"]);
+  const res = run("npm", ["publish", packageDir, "--provenance", "--access", "public", ...tagArgs]);
   if (res.status === 0) {
     log(`published ${spec} (${localIntegrity})`);
     return { status: "published", spec, integrity: localIntegrity };
@@ -102,15 +131,11 @@ export function publishPackage(packageDir, { publish = false, run = defaultRun, 
 
   // Re-check registry state in case npm uploaded the tarball before failing on a transparency-log
   // collision (e.g. Rekor 409 TLOG_CREATE_ENTRY_ERROR) or transient response error.
-  const afterIntegrity = queryPublishedIntegrity(spec, run);
-  if (afterIntegrity === localIntegrity) {
-    log(`recovered ${spec}: registry now holds matching integrity (${localIntegrity}) after publish error`);
+  const after = queryPublishedDist(spec, run);
+  if (after !== null) {
+    assertVerifiedPublishedDist(spec, after, localIntegrity, "refusing to recover");
+    log(`recovered ${spec}: registry now holds matching integrity (${localIntegrity}) and SLSA provenance after publish error`);
     return { status: "recovered", spec, integrity: localIntegrity };
-  }
-  if (afterIntegrity !== null) {
-    throw new Error(
-      `npm publish failed for ${spec} and registry holds mismatched integrity ${afterIntegrity} (expected ${localIntegrity})`,
-    );
   }
   throw new Error(
     `npm publish failed for ${spec} (exit ${res.status}): ${(res.stderr || res.stdout).trim()}`,

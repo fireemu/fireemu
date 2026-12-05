@@ -69,7 +69,7 @@ void main() {
       expect(calls, isNot(contains('POST /v1/sessions/default/clock:freeze')));
       expect(calls, isNot(contains('POST /v1/sessions/default/clock:set')));
       expect(calls, contains('POST /v1/sessions/default/clock:runDue'));
-      expect(calls, contains('POST /v1/sessions/default/functions:awaitIdle'));
+      expect(calls, contains('POST /v1/sessions/default:awaitIdle'));
     } finally {
       await server.close(force: true);
       if (await tmpDir.exists()) {

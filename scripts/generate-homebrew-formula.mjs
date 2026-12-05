@@ -8,7 +8,7 @@
 //     [--repo fireemu/fireemu] \
 //     [--out Formula/fireemu.rb]
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -116,11 +116,44 @@ end
 `;
 }
 
+/**
+ * Extracts `version "X.Y.Z"` from an existing Formula file, or null if absent.
+ */
+export function extractFormulaVersion(source) {
+  const match = /^\s*version\s+"([^"]+)"\s*$/m.exec(source);
+  return match ? match[1] : null;
+}
+
+/**
+ * Compares two stable `MAJOR.MINOR.PATCH` semver strings.
+ * Returns -1 if a < b, 0 if a == b, 1 if a > b.
+ */
+export function compareSemver(a, b) {
+  const parse = (v) => {
+    const clean = String(v).replace(/^v/, "").split("+")[0].split("-")[0];
+    const parts = clean.split(".").map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isInteger(n) || n < 0)) {
+      throw new Error(`invalid semver version: ${v}`);
+    }
+    return parts;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
 function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (!flag.startsWith("--")) throw new Error(`unexpected argument: ${flag}`);
+    if (flag === "--no-downgrade") {
+      out.noDowngrade = true;
+      continue;
+    }
     const value = argv[++i];
     if (value === undefined) throw new Error(`${flag} requires a value`);
     out[flag.slice(2)] = value;
@@ -132,6 +165,16 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.version) throw new Error("--version is required");
   if (!args.checksums) throw new Error("--checksums is required");
+  const cleanVersion = args.version.replace(/^v/, "");
+  if (args.noDowngrade && args.out && existsSync(args.out)) {
+    const existing = extractFormulaVersion(readFileSync(args.out, "utf8"));
+    if (existing && compareSemver(cleanVersion, existing) < 0) {
+      process.stdout.write(
+        `generate-homebrew-formula: skipping downgrade (${existing} -> ${cleanVersion})\n`,
+      );
+      return;
+    }
+  }
   const checksums = parseChecksums(readFileSync(args.checksums, "utf8"));
   const formula = generateFormula({
     version: args.version,

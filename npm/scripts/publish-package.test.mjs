@@ -5,17 +5,23 @@ import path from "node:path";
 import test from "node:test";
 import { publishPackage } from "./publish-package.mjs";
 
+const SLSA_ATTESTATIONS = {
+  provenance: { predicateType: "https://slsa.dev/provenance/v1" },
+};
+
 function makeTempPkg(name, version) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "fireemu-publish-test-"));
   writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name, version }), "utf8");
   return dir;
 }
 
-test("partial publish re-run skips already-published matching packages and publishes remaining ones", () => {
+test("partial publish re-run skips already-published matching packages with provenance and publishes remaining ones", () => {
   const darwin = makeTempPkg("@fireemu/darwin-arm64", "0.77.0");
   const linux = makeTempPkg("@fireemu/linux-x64", "0.77.0");
   const launcher = makeTempPkg("fireemu", "0.77.0");
-  const registry = new Map([["@fireemu/darwin-arm64@0.77.0", "sha512-darwin-ok"]]);
+  const registry = new Map([
+    ["@fireemu/darwin-arm64@0.77.0", { integrity: "sha512-darwin-ok", attestations: SLSA_ATTESTATIONS }],
+  ]);
   const localHashes = new Map([
     [darwin, "sha512-darwin-ok"],
     [linux, "sha512-linux-ok"],
@@ -38,7 +44,7 @@ test("partial publish re-run skips already-published matching packages and publi
     if (args[0] === "publish") {
       const dir = args[1];
       const spec = dir === darwin ? "@fireemu/darwin-arm64@0.77.0" : dir === linux ? "@fireemu/linux-x64@0.77.0" : "fireemu@0.77.0";
-      registry.set(spec, localHashes.get(dir));
+      registry.set(spec, { integrity: localHashes.get(dir), attestations: SLSA_ATTESTATIONS });
       return { status: 0, stdout: "", stderr: "" };
     }
     throw new Error(`unexpected args: ${args.join(" ")}`);
@@ -69,7 +75,11 @@ test("refuses to skip when registry integrity differs from local tarball", () =>
       return { status: 0, stdout: JSON.stringify([{ integrity: "sha512-local-new" }]), stderr: "" };
     }
     if (args[0] === "view") {
-      return { status: 0, stdout: JSON.stringify("sha512-registry-different"), stderr: "" };
+      return {
+        status: 0,
+        stdout: JSON.stringify({ integrity: "sha512-registry-different", attestations: SLSA_ATTESTATIONS }),
+        stderr: "",
+      };
     }
     throw new Error(`should not publish: ${args.join(" ")}`);
   };
@@ -83,7 +93,49 @@ test("refuses to skip when registry integrity differs from local tarball", () =>
   }
 });
 
-test("recovers when npm publish fails with Rekor 409 after uploading matching tarball", () => {
+test("refuses to skip or recover when registry package lacks SLSA provenance attestation", () => {
+  const pkg = makeTempPkg("@fireemu/linux-x64", "0.77.0");
+  const runSkip = (_cmd, args) => {
+    if (args[0] === "pack") {
+      return { status: 0, stdout: JSON.stringify([{ integrity: "sha512-linux-ok" }]), stderr: "" };
+    }
+    if (args[0] === "view") {
+      return { status: 0, stdout: JSON.stringify({ integrity: "sha512-linux-ok" }), stderr: "" };
+    }
+    throw new Error(`should not publish: ${args.join(" ")}`);
+  };
+  let viewCount = 0;
+  const runRecover = (_cmd, args) => {
+    if (args[0] === "pack") {
+      return { status: 0, stdout: JSON.stringify([{ integrity: "sha512-linux-ok" }]), stderr: "" };
+    }
+    if (args[0] === "view") {
+      viewCount += 1;
+      if (viewCount === 1) {
+        return { status: 1, stdout: "", stderr: "npm error code E404" };
+      }
+      return { status: 0, stdout: JSON.stringify({ integrity: "sha512-linux-ok" }), stderr: "" };
+    }
+    if (args[0] === "publish") {
+      return { status: 1, stdout: "", stderr: "npm error code TLOG_CREATE_ENTRY_ERROR" };
+    }
+    throw new Error(`unexpected args: ${args.join(" ")}`);
+  };
+  try {
+    assert.throws(
+      () => publishPackage(pkg, { publish: true, run: runSkip, log: () => {} }),
+      /missing required SLSA provenance attestation/,
+    );
+    assert.throws(
+      () => publishPackage(pkg, { publish: true, run: runRecover, log: () => {} }),
+      /missing required SLSA provenance attestation/,
+    );
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
+  }
+});
+
+test("recovers when npm publish fails with Rekor 409 after uploading matching tarball with provenance", () => {
   const pkg = makeTempPkg("@fireemu/linux-x64", "0.77.0");
   let viewCount = 0;
   const run = (_cmd, args) => {
@@ -95,7 +147,11 @@ test("recovers when npm publish fails with Rekor 409 after uploading matching ta
       if (viewCount === 1) {
         return { status: 1, stdout: "", stderr: "npm error code E404" };
       }
-      return { status: 0, stdout: JSON.stringify("sha512-linux-ok"), stderr: "" };
+      return {
+        status: 0,
+        stdout: JSON.stringify({ integrity: "sha512-linux-ok", attestations: SLSA_ATTESTATIONS }),
+        stderr: "",
+      };
     }
     if (args[0] === "publish") {
       return {
@@ -114,18 +170,25 @@ test("recovers when npm publish fails with Rekor 409 after uploading matching ta
   }
 });
 
-test("dry-run invokes npm publish --dry-run without querying registry", () => {
-  const pkg = makeTempPkg("fireemu", "0.0.0-dev");
+test("dry-run passes --tag next for prerelease versions like 0.0.0-dev and omits --tag for stable versions", () => {
+  const prerelease = makeTempPkg("fireemu", "0.0.0-dev");
+  const stable = makeTempPkg("fireemu", "0.78.2");
   const calls = [];
   const run = (_cmd, args) => {
     calls.push(args);
     return { status: 0, stdout: "", stderr: "" };
   };
   try {
-    const res = publishPackage(pkg, { publish: false, run, log: () => {} });
-    assert.equal(res.status, "dry-run");
-    assert.deepEqual(calls, [["publish", pkg, "--dry-run", "--access", "public"]]);
+    const r1 = publishPackage(prerelease, { publish: false, run, log: () => {} });
+    const r2 = publishPackage(stable, { publish: false, run, log: () => {} });
+    assert.equal(r1.status, "dry-run");
+    assert.equal(r2.status, "dry-run");
+    assert.deepEqual(calls, [
+      ["publish", prerelease, "--dry-run", "--access", "public", "--tag", "next"],
+      ["publish", stable, "--dry-run", "--access", "public"],
+    ]);
   } finally {
-    rmSync(pkg, { recursive: true, force: true });
+    rmSync(prerelease, { recursive: true, force: true });
+    rmSync(stable, { recursive: true, force: true });
   }
 });

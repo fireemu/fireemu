@@ -363,7 +363,7 @@ public final class TestWorld implements AutoCloseable {
         if (timeoutSeconds < 0 || timeoutSeconds > 600) {
             throw new IllegalArgumentException("timeoutSeconds must be between 0 and 600");
         }
-        return control("POST", "/v1/sessions/default/functions:awaitIdle",
+        return control("POST", "/v1/sessions/default:awaitIdle",
             Map.of("scope", resolvedScope, "timeoutSeconds", timeoutSeconds));
     }
 

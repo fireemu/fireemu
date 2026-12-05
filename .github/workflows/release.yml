@@ -796,7 +796,8 @@ jobs:
           node scripts/generate-homebrew-formula.mjs \
             --version "$VERSION" \
             --checksums dist/SHA256SUMS \
-            --out homebrew-tap/Formula/fireemu.rb
+            --out homebrew-tap/Formula/fireemu.rb \
+            --no-downgrade
           cd homebrew-tap
           if git diff --quiet Formula/fireemu.rb; then
             echo "Formula/fireemu.rb is already up to date for ${VERSION}"
