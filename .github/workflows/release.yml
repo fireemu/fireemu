@@ -532,10 +532,12 @@ jobs:
           uv --version
           "$FIREEMU_NODE" --version
           pnpm -C conformance install --frozen-lockfile
-      - name: RTDB harness dependencies and Chromium
+      - name: Chromium for browser harnesses
+        if: matrix.group == 'rtdb-a' || matrix.group == 'rtdb-b' || matrix.group == 'transaction'
+        run: pnpm -C conformance exec playwright install --with-deps chromium
+      - name: RTDB harness dependencies
         if: matrix.group == 'rtdb-a' || matrix.group == 'rtdb-b'
         run: |
-          pnpm -C conformance exec playwright install --with-deps chromium
           npm ci --prefix tools/sdk-smoke-database --ignore-scripts --no-audit --no-fund
           npm ci --prefix conformance/src/rtdb-functions/fixtures --ignore-scripts --no-audit --no-fund
           npm ci --prefix conformance/src/rtdb-functions/fixtures-breadth --ignore-scripts --no-audit --no-fund

@@ -3044,7 +3044,9 @@ async fn concurrent_transaction_retries_preserve_every_increment_and_item() {
                         Ok(_) => return,
                         Err(status) if status.code() == tonic::Code::Aborted => {
                             retry_transaction = transaction;
-                            tokio::task::yield_now().await;
+                            // Brief backoff lets the held-back commit's blocking-pool retry
+                            // acquire the DB lock before 19 aborted readers re-lock the doc.
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                         }
                         Err(status) => panic!("unexpected transaction failure: {status}"),
                     }
