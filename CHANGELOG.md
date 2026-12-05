@@ -8,6 +8,16 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.78.2] - 2026-12-05
+
+### Fixed
+
+- Rejected non-loopback and malformed `Origin` headers with HTTP `403` on the Realtime Database listener (REST, `OPTIONS`, WebSocket upgrade, and `/.lp` long polling) and the Pub/Sub REST surface, matching the browser-origin guard already enforced by Firestore, Auth, Storage, Hub, UI, and Logging while keeping absent and loopback origins allowed.
+- Cleared inherited host environment variables in the Python Functions preflight probe (`env_clear()` with the runner's `INHERITED_ENV` allowlist) so host credentials such as `GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_TOKEN`, and `CLOUDSDK_*` are not exposed to `.pth` or `sitecustomize` hooks during probing.
+- Offloaded Firestore gRPC `get_document`, `begin_transaction`, and `rollback` handlers onto `spawn_blocking` (`blocking_read` / `blocking_local`), preventing per-database write-lock contention from stalling Tokio worker threads.
+- Updated `flake.nix` to derive its version dynamically from `Cargo.toml` and refreshed the `fetchPnpmDeps` hash for the current `ui/pnpm-lock.yaml`, restoring `nix build` / `nix profile install`.
+- Included notices for all statically linked third-party Rust crates in the distributed `THIRD_PARTY_LICENSES.txt`.
+
 ## [0.78.1] - 2026-12-03
 
 ### Fixed
@@ -1823,7 +1833,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.78.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.78.2...HEAD
+[0.78.2]: https://github.com/fireemu/fireemu/compare/v0.78.1...v0.78.2
 [0.78.1]: https://github.com/fireemu/fireemu/compare/v0.78.0...v0.78.1
 [0.78.0]: https://github.com/fireemu/fireemu/compare/v0.77.0...v0.78.0
 [0.77.0]: https://github.com/fireemu/fireemu/compare/v0.76.0...v0.77.0
