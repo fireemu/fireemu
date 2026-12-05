@@ -10,6 +10,9 @@ description = "Reads whether an open file descriptor carries extended ACL entrie
 
 [dependencies]
 
+[dev-dependencies]
+proptest.workspace = true
+
 # This crate is the one exception to the workspace's `unsafe_code = "forbid"`, approved by the
 # owner for reading an ACL through an open descriptor ("Session RSA cache macOS ACL fix").
 # Cargo cannot override a single inherited lint, so the workspace tables are restated here

@@ -89,6 +89,28 @@ fn runtime_minor(runtime: &str) -> Option<String> {
         .map(|minor| format!("3.{minor}"))
 }
 
+/// Allowlisted environment for the Python preflight probe.
+///
+/// Mirrors the Functions runner's [`fireemu_adapter_functions::runner::INHERITED_ENV`]
+/// allowlist so host credentials (`GOOGLE_APPLICATION_CREDENTIALS`, `FIREBASE_TOKEN`,
+/// `CLOUDSDK_*`, etc.) are not exposed to `.pth` / `sitecustomize` hooks during probing.
+fn probe_env<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut env: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(k, _)| {
+            #[cfg(windows)]
+            let k = &k.to_ascii_uppercase();
+            fireemu_adapter_functions::runner::INHERITED_ENV.contains(&k.as_str())
+        })
+        .collect();
+    env.push(("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()));
+    env
+}
+
 /// Checks the codebase's virtual environment before any runner is spawned, with firebase-tools'
 /// messages where it has them (`src/deploy/functions/runtimes/python/index.ts:117-129`).
 ///
@@ -116,7 +138,8 @@ pub async fn preflight(source: &Path, runtime: Option<&str>) -> Result<PythonEnv
         .arg("-I")
         .arg("-B")
         .arg("-c")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_clear()
+        .envs(probe_env(std::env::vars_os()))
         .arg(PROBE)
         .current_dir(source)
         .stdin(std::process::Stdio::null())
@@ -559,5 +582,30 @@ mod tests {
                 "/r/runner.py".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn preflight_probe_env_withholds_host_credentials_and_keeps_allowlist() {
+        let input = [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/home/dev"),
+            ("LANG", "en_US.UTF-8"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/secret/adc.json"),
+            ("FIREBASE_TOKEN", "secret-token"),
+            ("CLOUDSDK_CONFIG", "/home/dev/.config/gcloud"),
+            ("AWS_SECRET_ACCESS_KEY", "secret-aws"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+        let env = probe_env(input);
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains(&"PATH"));
+        assert!(keys.contains(&"HOME"));
+        assert!(keys.contains(&"LANG"));
+        assert!(keys.contains(&"PYTHONDONTWRITEBYTECODE"));
+        assert!(!keys.contains(&"GOOGLE_APPLICATION_CREDENTIALS"));
+        assert!(!keys.contains(&"FIREBASE_TOKEN"));
+        assert!(!keys.contains(&"CLOUDSDK_CONFIG"));
+        assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY"));
     }
 }

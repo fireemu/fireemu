@@ -1792,3 +1792,86 @@ async fn a_rebound_host_is_refused_on_rest_long_polling_and_websocket() {
     let namespaced = exchange_as(&address, "t1.localhost:9000", "GET /a.json HTTP/1.1\r\n").await;
     assert!(namespaced.ends_with(r#"{"x":1}"#), "{namespaced}");
 }
+
+#[tokio::test]
+async fn foreign_origin_headers_are_refused_on_rest_options_websocket_and_long_poll() {
+    let (address, _) = start(Duration::from_secs(30)).await;
+    let put = exchange(&address, "PUT", "/a.json?ns=t1", r#"{"x":1}"#).await;
+    assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+
+    let send_with_origin = |head_and_headers: String, body: &str| {
+        let address = address.clone();
+        let body = body.to_owned();
+        async move {
+            let mut stream = TcpStream::connect(&address).await.unwrap();
+            let request = format!(
+                "{head_and_headers}Host: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        }
+    };
+
+    let rest_get = "GET /a.json?ns=t1&access_token=owner HTTP/1.1\r\n";
+    let rest_put = "PUT /a.json?ns=t1&access_token=owner HTTP/1.1\r\n";
+    let rest_options = "OPTIONS /a.json?ns=t1 HTTP/1.1\r\n";
+    let long_poll = "GET /.lp?start=t&ser=1&cb=1&v=5&ns=t1 HTTP/1.1\r\n";
+    let websocket = "GET /.ws?v=5&ns=t1 HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+    // Foreign and malformed origins must be refused with 403 across all surfaces.
+    for origin in [
+        "https://attacker.example",
+        "http://evil.example:8080",
+        "not-a-valid-origin",
+    ] {
+        for (surface, body) in [
+            (rest_get, ""),
+            (rest_put, r#"{"x":999}"#),
+            (rest_options, ""),
+            (long_poll, ""),
+            (websocket, ""),
+        ] {
+            let response = send_with_origin(format!("{surface}Origin: {origin}\r\n"), body).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "origin={origin} surface={surface}: {response}"
+            );
+            assert!(response.contains("forbidden origin"), "{response}");
+        }
+    }
+
+    // The rejected PUT must not have modified the database.
+    let check = exchange(&address, "GET", "/a.json?ns=t1", "").await;
+    assert!(check.starts_with("HTTP/1.1 200"), "{check}");
+    assert!(check.ends_with(r#"{"x":1}"#), "{check}");
+
+    // Loopback origin and absent origin remain allowed on REST, OPTIONS, long poll, and WS.
+    for origin_header in [
+        "",
+        "Origin: http://localhost:5173\r\n",
+        "Origin: http://127.0.0.1:3000\r\n",
+    ] {
+        let get = send_with_origin(format!("{rest_get}{origin_header}"), "").await;
+        assert!(get.starts_with("HTTP/1.1 200"), "{origin_header}: {get}");
+        let put = send_with_origin(format!("{rest_put}{origin_header}"), r#"{"x":2}"#).await;
+        assert!(put.starts_with("HTTP/1.1 200"), "{origin_header}: {put}");
+        let opt = send_with_origin(format!("{rest_options}{origin_header}"), "").await;
+        assert!(opt.starts_with("HTTP/1.1 200"), "{origin_header}: {opt}");
+        let lp = send_with_origin(format!("{long_poll}{origin_header}"), "").await;
+        assert!(lp.starts_with("HTTP/1.1 200"), "{origin_header}: {lp}");
+
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        stream
+            .write_all(format!("{websocket}Host: {address}\r\n{origin_header}\r\n").as_bytes())
+            .await
+            .unwrap();
+        let upgraded = read_until(&mut stream, "\r\n\r\n").await;
+        assert!(
+            upgraded.starts_with("HTTP/1.1 101"),
+            "{origin_header}: {upgraded}"
+        );
+    }
+}

@@ -5955,3 +5955,103 @@ async fn a_rebound_host_is_refused_over_rest_and_grpc_is_not_checked() {
         assert!(topics.is_ok(), "{policy:?}: {topics:?}");
     }
 }
+
+#[tokio::test]
+async fn foreign_origin_is_refused_on_pubsub_rest_and_publishes_nothing() {
+    async fn publish_with_origin(
+        address: std::net::SocketAddr,
+        origin: Option<&str>,
+        content_type: &str,
+        payload: &str,
+    ) -> String {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let origin_line = origin
+            .map(|value| format!("Origin: {value}\r\n"))
+            .unwrap_or_default();
+        let body = format!(
+            r#"{{"messages":[{{"data":"{}"}}]}}"#,
+            BASE64.encode(payload.as_bytes())
+        );
+        let request = format!(
+            "POST /v1/projects/demo-app/topics/events:publish HTTP/1.1\r\nHost: {address}\r\n{origin_line}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    let address = start_policy(fireemu_adapter_pubsub::PagingPolicy::Emulator).await;
+
+    let (status, _) = rest_request(
+        address,
+        "PUT",
+        "/v1/projects/demo-app/topics/events",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = rest_request(
+        address,
+        "PUT",
+        "/v1/projects/demo-app/subscriptions/sub",
+        json!({ "topic": "projects/demo-app/topics/events" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Simple text/plain POST with a foreign or malformed Origin must be refused.
+    for origin in [
+        "https://attacker.example",
+        "http://evil.example:8080",
+        "not-a-valid-origin",
+    ] {
+        let response = publish_with_origin(address, Some(origin), "text/plain", "evil").await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "origin={origin}: {response}"
+        );
+        assert!(response.contains("forbidden origin"), "{response}");
+    }
+
+    // Nothing was published by the refused requests.
+    let (status, pulled) = rest_request(
+        address,
+        "POST",
+        "/v1/projects/demo-app/subscriptions/sub:pull",
+        json!({ "maxMessages": 10 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        pulled
+            .get("receivedMessages")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "expected no published messages, got: {pulled}"
+    );
+
+    // Loopback origin and absent origin still publish normally.
+    for (origin, payload) in [
+        (Some("http://localhost:5173"), "from-localhost"),
+        (None, "from-cli"),
+    ] {
+        let response = publish_with_origin(address, origin, "application/json", payload).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "origin={origin:?}: {response}"
+        );
+    }
+
+    let (status, pulled) = rest_request(
+        address,
+        "POST",
+        "/v1/projects/demo-app/subscriptions/sub:pull",
+        json!({ "maxMessages": 10 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let received = pulled["receivedMessages"].as_array().unwrap();
+    assert_eq!(received.len(), 2, "{pulled}");
+}

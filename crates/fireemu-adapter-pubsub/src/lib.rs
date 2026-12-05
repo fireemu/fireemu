@@ -4595,16 +4595,36 @@ async fn refuse_rebound_hosts(
             .iter()
             .map(axum::http::HeaderValue::as_bytes),
     ) {
-        Ok(()) => next.run(request).await,
-        Err(refusal) => axum::response::Response::builder()
-            .status(axum::http::StatusCode::FORBIDDEN)
-            .header(
-                axum::http::header::CONTENT_TYPE,
-                fireemu_core_session::host_guard::REFUSAL_CONTENT_TYPE,
-            )
-            .body(axum::body::Body::from(refusal.body()))
-            .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty())),
+        Ok(()) => {}
+        Err(refusal) => {
+            return axum::response::Response::builder()
+                .status(axum::http::StatusCode::FORBIDDEN)
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    fireemu_core_session::host_guard::REFUSAL_CONTENT_TYPE,
+                )
+                .body(axum::body::Body::from(refusal.body()))
+                .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()));
+        }
     }
+    if matches!(
+        fireemu_core_session::loopback::parse_origin_headers(
+            request
+                .headers()
+                .get_all(axum::http::header::ORIGIN)
+                .iter()
+                .map(axum::http::HeaderValue::as_bytes),
+        ),
+        fireemu_core_session::loopback::OriginHeader::Forbidden
+    ) {
+        // A page on another site must not drive this loopback runtime (simple POST
+        // requests need no preflight).
+        return axum::response::Response::builder()
+            .status(axum::http::StatusCode::FORBIDDEN)
+            .body(axum::body::Body::from("forbidden origin"))
+            .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()));
+    }
+    next.run(request).await
 }
 
 async fn recorded_grpc_error_headers(

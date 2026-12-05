@@ -279,6 +279,21 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
         );
         return response;
     }
+    if matches!(
+        fireemu_core_session::loopback::parse_origin_headers(
+            request
+                .headers()
+                .get_all(hyper::header::ORIGIN)
+                .iter()
+                .map(hyper::header::HeaderValue::as_bytes),
+        ),
+        fireemu_core_session::loopback::OriginHeader::Forbidden
+    ) {
+        // A page on another site must not drive this credentialed loopback runtime
+        // (simple requests need no preflight). Checked before WebSocket upgrade,
+        // long polling, and REST dispatch.
+        return plain(403, "forbidden origin");
+    }
     if is_websocket_upgrade(&request) {
         return upgrade(shared, request);
     }

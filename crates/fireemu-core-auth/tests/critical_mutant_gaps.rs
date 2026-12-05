@@ -228,3 +228,136 @@ fn has_factor_matches_phone_factors_by_exact_id() {
     assert!(state.has_factor("phone-1"));
     assert!(!state.has_factor("phone-2"));
 }
+
+#[test]
+fn decode_token_rejects_mismatched_kid_and_empty_or_invalid_signature() {
+    use fireemu_core_auth::jwt::{decode_token, JwtError};
+
+    struct CheckingSigner;
+    impl IdTokenSigner for CheckingSigner {
+        fn alg(&self) -> &'static str {
+            "RS256"
+        }
+        fn kid(&self) -> &'static str {
+            "expected-kid"
+        }
+        fn sign(&self, input: &[u8]) -> Vec<u8> {
+            input.iter().rev().copied().collect()
+        }
+        fn verify(&self, input: &[u8], signature: &[u8]) -> bool {
+            let expected: Vec<u8> = input.iter().rev().copied().collect();
+            signature == expected
+        }
+        fn public_jwk_json(&self) -> String {
+            String::new()
+        }
+    }
+
+    struct PermissiveRs256Signer;
+    impl IdTokenSigner for PermissiveRs256Signer {
+        fn alg(&self) -> &'static str {
+            "RS256"
+        }
+        fn kid(&self) -> &'static str {
+            "expected-kid"
+        }
+        fn sign(&self, _: &[u8]) -> Vec<u8> {
+            vec![1]
+        }
+        fn verify(&self, _: &[u8], _: &[u8]) -> bool {
+            true
+        }
+        fn public_jwk_json(&self) -> String {
+            String::new()
+        }
+    }
+
+    let signer = CheckingSigner;
+    let payload_b64 = base64url_encode(br#"{"sub":"u1"}"#);
+
+    // Valid signature + matching kid succeeds.
+    let good_header = base64url_encode(br#"{"alg":"RS256","kid":"expected-kid","typ":"JWT"}"#);
+    let good_input = format!("{good_header}.{payload_b64}");
+    let good_sig = base64url_encode(&signer.sign(good_input.as_bytes()));
+    let good_token = format!("{good_input}.{good_sig}");
+    assert!(decode_token(&good_token, Some(&signer)).is_ok());
+
+    // Valid signature but different kid must fail with UnknownKeyId.
+    let wrong_kid_header = base64url_encode(br#"{"alg":"RS256","kid":"other-kid","typ":"JWT"}"#);
+    let wrong_kid_input = format!("{wrong_kid_header}.{payload_b64}");
+    let wrong_kid_sig = base64url_encode(&signer.sign(wrong_kid_input.as_bytes()));
+    let wrong_kid_token = format!("{wrong_kid_input}.{wrong_kid_sig}");
+    assert_eq!(
+        decode_token(&wrong_kid_token, Some(&signer)).unwrap_err(),
+        JwtError::UnknownKeyId
+    );
+
+    // Empty signature segment must fail with BadSignature even if a signer would otherwise accept.
+    let empty_sig_token = format!("{good_input}.");
+    assert_eq!(
+        decode_token(&empty_sig_token, Some(&signer)).unwrap_err(),
+        JwtError::BadSignature
+    );
+    // Also verify empty signature against a permissive signer that returns true from verify().
+    assert_eq!(
+        decode_token(&empty_sig_token, Some(&PermissiveRs256Signer)).unwrap_err(),
+        JwtError::BadSignature
+    );
+
+    // Non-empty wrong signature must fail with BadSignature.
+    let bad_sig_token = format!("{good_input}.{}", base64url_encode(b"tampered"));
+    assert_eq!(
+        decode_token(&bad_sig_token, Some(&signer)).unwrap_err(),
+        JwtError::BadSignature
+    );
+}
+
+#[test]
+fn validate_token_claims_enforces_sub_presence_and_exp_leeway_boundary() {
+    use fireemu_core_auth::jwt::{verify_id_token_decoded_with_leeway, JwtError};
+
+    let mut store = AuthStore::new("demo-app", SplitMix64::new(7), TotpPolicy::default());
+    let issued_at = LogicalInstant::from_unix_seconds(1_000);
+    let uid = store
+        .create_user(NewUser::email("boundary@example.test"), issued_at)
+        .unwrap();
+    let claims = store.id_token_claims(&uid, None, issued_at).unwrap();
+    let exp = claims.exp;
+    let token = encode_unsigned(&claims);
+
+    // At exp + leeway - 1, token is still valid.
+    let leeway = 30;
+    assert!(verify_id_token_decoded_with_leeway(
+        &token,
+        &store,
+        LogicalInstant::from_unix_seconds(exp + leeway - 1),
+        leeway,
+    )
+    .is_ok());
+
+    // At exactly exp + leeway, token is expired (`now_secs >= exp.saturating_add(leeway_seconds)`).
+    assert_eq!(
+        verify_id_token_decoded_with_leeway(
+            &token,
+            &store,
+            LogicalInstant::from_unix_seconds(exp + leeway),
+            leeway,
+        )
+        .unwrap_err(),
+        JwtError::Expired
+    );
+
+    // A token missing `sub` must be rejected as Malformed.
+    let header_b64 = base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload_without_sub = format!(
+        r#"{{"iss":"https://securetoken.google.com/demo-app","aud":"demo-app","iat":1000,"auth_time":1000,"exp":{exp},"firebase":{{"identities":{{}},"sign_in_provider":"password"}}}}"#
+    );
+    let no_sub_token = format!(
+        "{header_b64}.{}.",
+        base64url_encode(payload_without_sub.as_bytes())
+    );
+    assert_eq!(
+        verify_id_token_decoded_with_leeway(&no_sub_token, &store, issued_at, 0).unwrap_err(),
+        JwtError::Malformed
+    );
+}

@@ -219,8 +219,8 @@ impl GatewayService {
         rules.check_audience(&caller.principal, parent.project.as_str())
     }
 
-    /// Read guard for the local backend (runs inside the read's critical section, after
-    /// admission: a caller from a previous epoch is refused there).
+    /// Read guard for the local backend (used by unit tests verifying epoch admission).
+    #[cfg(test)]
     fn read_guard<'a>(&'a self, caller: &'a Caller) -> crate::rules::BoxedReadGuard<'a> {
         crate::rules::unary_read_guard(
             self.rules.as_ref(),
@@ -407,10 +407,14 @@ impl Firestore for GatewayService {
     ) -> Result<Response<pb::Document>, Status> {
         if let Some(local) = self.local_backend() {
             let caller = self.caller(request.metadata(), &request.get_ref().name, "GetDocument")?;
-            let guard = self.read_guard(&caller);
-            return local
-                .get_document(request.get_ref(), &*guard)
-                .map(Response::new);
+            let local = local.clone();
+            let rules = self.rules.clone();
+            let request = request.into_inner();
+            return blocking_read(local, rules, caller, move |local, guard| {
+                local.get_document(&request, guard)
+            })
+            .await
+            .map(Response::new);
         }
         self.client()?.get_document(request.into_inner()).await
     }
@@ -577,7 +581,10 @@ impl Firestore for GatewayService {
                 rules
                     .check_new_transaction(&caller.principal, request.get_ref().options.as_ref())?;
             }
-            let transaction = local.begin_transaction(request.get_ref())?;
+            let local = local.clone();
+            let request = request.into_inner();
+            let transaction =
+                blocking_local(local, move |local| local.begin_transaction(&request)).await?;
             return Ok(Response::new(pb::BeginTransactionResponse { transaction }));
         }
         self.client()?.begin_transaction(request.into_inner()).await
@@ -619,7 +626,11 @@ impl Firestore for GatewayService {
             let caller =
                 self.caller(request.metadata(), &request.get_ref().database, "Rollback")?;
             self.check_database_audience(&caller, &request.get_ref().database)?;
-            return local.rollback(request.get_ref()).map(Response::new);
+            let local = local.clone();
+            let request = request.into_inner();
+            return blocking_local(local, move |local| local.rollback(&request))
+                .await
+                .map(Response::new);
         }
         self.client()?.rollback(request.into_inner()).await
     }
@@ -3492,6 +3503,94 @@ mod tests {
         }
         for task in tasks {
             task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_get_document_calls_do_not_stall_runtime_while_write_lock_is_held() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const READERS: usize = 8;
+        let backend = test_backend();
+        backend.replace_declared_databases(["other".to_owned()]);
+        let service = Arc::new(GatewayService::local(test_gateway(), backend.clone()));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        backend.set_change_sink(Arc::new(move |_event| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        }));
+
+        // Hold the `(default)` database write lock on a separate OS thread via a commit.
+        let writer_backend = backend.clone();
+        let writer = std::thread::spawn(move || {
+            writer_backend.commit(&pb::CommitRequest {
+                database: "projects/demo-app/databases/(default)".to_owned(),
+                writes: vec![pb::Write {
+                    operation: Some(pb::write::Operation::Update(pb::Document {
+                        name: "projects/demo-app/databases/(default)/documents/items/doc1"
+                            .to_owned(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer acquired the database write lock");
+
+        // Issue many concurrent get_document calls against the locked database on this
+        // single-threaded tokio runtime.
+        let mut readers = Vec::new();
+        for _ in 0..READERS {
+            let reader_service = Arc::clone(&service);
+            readers.push(tokio::spawn(async move {
+                Firestore::get_document(
+                    reader_service.as_ref(),
+                    Request::new(pb::GetDocumentRequest {
+                        name: "projects/demo-app/databases/(default)/documents/items/doc1"
+                            .to_owned(),
+                        ..Default::default()
+                    }),
+                )
+                .await
+            }));
+        }
+
+        // Give the reader tasks a chance to enter `get_document` and block on the write lock.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // If `get_document` blocked the single tokio worker, this timeout would fire.
+        let other = tokio::time::timeout(
+            Duration::from_millis(200),
+            Firestore::get_document(
+                service.as_ref(),
+                Request::new(pb::GetDocumentRequest {
+                    name: "projects/demo-app/databases/other/documents/items/missing".to_owned(),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await
+        .expect(
+            "single-threaded runtime must remain responsive while get_document waits on write lock",
+        );
+        assert_eq!(other.unwrap_err().code(), tonic::Code::NotFound);
+
+        release_tx.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        for reader in readers {
+            let doc = reader.await.unwrap().unwrap().into_inner();
+            assert_eq!(
+                doc.name,
+                "projects/demo-app/databases/(default)/documents/items/doc1"
+            );
         }
     }
 }

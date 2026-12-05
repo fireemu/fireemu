@@ -1,4 +1,4 @@
-# Known cargo-tmt (0.23.0) baseline findings for tools/ci/mutation-critical.txt.
+# Known cargo-tmt (0.25.1) baseline findings for tools/ci/mutation-critical.txt.
 # Format: one `<package>|<finding.id>` key per line. Lines starting with `#` are comments.
 # New critical findings outside this file fail `nightly` and `critical` heavy-verification runs (exit 2).
 # Remove entries as tests or code eliminate the corresponding gaps.
@@ -10,8 +10,6 @@ fireemu-core-auth|assertion_gap|src/jwt.rs|encode_payload_shaped|signature.len()
 fireemu-core-auth|assertion_gap|src/jwt.rs|encode_payload_shaped|token.reserve(signature.len().div_ceil(3) * 4);|0
 fireemu-core-auth|assertion_gap|src/jwt.rs|js_number_to_string|number.abs()|0
 fireemu-core-auth|assertion_gap|src/jwt.rs|string_to_number|digits(whole) && fraction.is_none_or(digits) && !(whole.is_empty() && fraction.is_none_or(str::is...|0
-fireemu-core-auth|assertion_gap|src/jwt.rs|validate_token_claims|decoded.sub().ok_or(JwtError::Malformed)?;|0
-fireemu-core-auth|assertion_gap|src/jwt.rs|validate_token_claims|exp.saturating_add(leeway_seconds)|0
 fireemu-core-auth|assertion_gap|src/mfa.rs|<Drop for TotpSecret>::drop|wipe_secret(&mut self.0);|0
 fireemu-core-auth|assertion_gap|src/mfa.rs|MfaState::detach_totp_secrets|self.pending_enrollments.clear();|0
 fireemu-core-auth|assertion_gap|src/mfa.rs|MfaState::drop_one_finished|self.pending_sign_ins.remove(&sign_in);|0
@@ -23,13 +21,10 @@ fireemu-core-auth|assertion_gap|src/totp.rs|time_step|seconds <= 0|0
 fireemu-core-auth|input_gap|src/jwt.rs|IdTokenSigner::signature_verification_is_immutable|fn signature_verification_is_immutable(&self) -> bool|0
 fireemu-core-auth|input_gap|src/jwt.rs|base64url_decode|(buffer << 6) | u32::from(v)|0
 fireemu-core-auth|input_gap|src/jwt.rs|base64url_decode|bits >= 8|0
-fireemu-core-auth|input_gap|src/jwt.rs|decode_token|header.get("kid").and_then(JsonValue::as_str) != Some(signer.kid())|0
-fireemu-core-auth|input_gap|src/jwt.rs|decode_token|signature.is_empty() || !signer.verify(signing_input.as_bytes(), &signature)|0
 fireemu-core-auth|input_gap|src/jwt.rs|js_number_to_string|n <= 0|0
 fireemu-core-auth|input_gap|src/jwt.rs|js_number_to_string|n <= 21|1
 fireemu-core-auth|input_gap|src/jwt.rs|legacy_token_payload|iat.saturating_add(LEGACY_TOKEN_TTL_SECONDS)|0
 fireemu-core-auth|input_gap|src/jwt.rs|string_to_number|digits(whole) && fraction.is_none_or(digits)|0
-fireemu-core-auth|input_gap|src/jwt.rs|validate_token_claims|exp.saturating_add(leeway_seconds)|0
 fireemu-core-auth|input_gap|src/jwt.rs|verify_legacy_token|exp.saturating_add(leeway_seconds)|0
 fireemu-core-auth|input_gap|src/jwt.rs|verify_legacy_token|exp.saturating_add(leeway_seconds)|1
 fireemu-core-auth|input_gap|src/mfa.rs|MfaState::holds_no_totp_secret|self.totp.iter().all(|f| f.secret.is_detached()) && self.pending_enrollments.is_empty()|0

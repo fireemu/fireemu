@@ -103,10 +103,23 @@ fn run(name: &str, daemon: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn ensure_sdk_installed() -> bool {
+    if sdk_root().join("node_modules/firebase-functions").exists() {
+        return true;
+    }
+    let required = std::env::var_os("FIREEMU_REQUIRE_SDK")
+        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+    assert!(
+        !required,
+        "FIREEMU_REQUIRE_SDK is set, but tools/sdk-smoke has no node_modules/firebase-functions"
+    );
+    eprintln!("skipped: tools/sdk-smoke has no node_modules");
+    false
+}
+
 #[test]
 fn an_unpinned_virtual_functions_clock_advances_date_and_fires_timers_with_real_time() {
-    if !sdk_root().join("node_modules/firebase-functions").exists() {
-        eprintln!("skipped: tools/sdk-smoke has no node_modules");
+    if !ensure_sdk_installed() {
         return;
     }
     // The second state comes from a runner the daemon started again after a crash.
@@ -124,8 +137,7 @@ fn an_unpinned_virtual_functions_clock_advances_date_and_fires_timers_with_real_
 
 #[test]
 fn a_pinned_virtual_functions_clock_stands_still_until_moved() {
-    if !sdk_root().join("node_modules/firebase-functions").exists() {
-        eprintln!("skipped: tools/sdk-smoke has no node_modules");
+    if !ensure_sdk_installed() {
         return;
     }
     let state = run("pinned", r#"{"clockStart":"2026-01-31T23:59:00Z"}"#).remove(0);
