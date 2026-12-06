@@ -254,3 +254,47 @@ fn the_strict_profile_keeps_the_last_value_and_refuses_mixed_members() {
         }
     }
 }
+
+/// The body is read as the method the request is handled as: a `PATCH` overridden to `PUT`
+/// (`X-HTTP-Method-Override`) answers what the `PUT` answers.
+#[test]
+fn an_overridden_method_reads_the_body_as_the_method_it_becomes() {
+    for body in [
+        r#"{"x":null,".value":1}"#,
+        r#"{"a":1,"a":null}"#,
+        r#"{".value":1,"x":null}"#,
+    ] {
+        let mut direct = open_database(false);
+        let mut overridden = open_database(false);
+        let want = call(&mut direct, "PUT", "/o.json?ns=t1", body);
+        let got = call_as(
+            &mut overridden,
+            "PATCH",
+            "/o.json?ns=t1",
+            &[("X-HTTP-Method-Override", "PUT")],
+            body,
+        );
+        assert_eq!(got, want, "{body}");
+        assert_eq!(
+            read(&mut overridden, "/o", "", None),
+            read(&mut direct, "/o", "", None),
+            "{body}"
+        );
+    }
+}
+
+/// A server value that replaces a branch does not hide the branch from the push length limit
+/// (not in the recorded table; the recorded control replaces the branch with `0`).
+#[test]
+fn a_branch_replaced_by_a_server_value_still_counts_for_the_push_length_limit() {
+    let parent = format!("/{}", "k".repeat(737));
+    for (n, status) in [(7, 200), (8, 400)] {
+        let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n));
+        for replacement in ["0", r#"{".sv":"timestamp"}"#, r#"{".value":0}"#] {
+            let mut db = open_database(false);
+            let body = format!(r#"{{"a":{branch},"a":{replacement}}}"#);
+            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
+            assert_eq!(answered, status, "n={n} {replacement}: {answer}");
+        }
+    }
+}

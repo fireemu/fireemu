@@ -175,6 +175,12 @@ fn union(earlier: Json, later: Json) -> Json {
             for (key, member) in later {
                 union_into(&mut earlier, key, member);
             }
+            // A leaf beside children (one value of the key was `.value` or `.sv`, another had
+            // children) would hide the children from the limit: the children are measured.
+            if earlier.keys().any(|key| !key.starts_with('.')) {
+                earlier.remove(VALUE_KEY);
+                earlier.remove(SERVER_VALUE_KEY);
+            }
             Json::Object(earlier)
         }
         (Json::Array(mut earlier), Json::Array(later)) => {

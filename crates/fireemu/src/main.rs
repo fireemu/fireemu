@@ -5462,14 +5462,23 @@ impl ShutdownSignals {
                 let signal = self.recv().await;
                 match counter.observe(std::time::Instant::now()) {
                     StopStep::Begin => {
+                        if let Some(path) = &acknowledgement {
+                            // First of all, so that the launcher sees it as early as it can.
+                            // Best effort: without it the launcher forwards its copy, which
+                            // the repeat window absorbs unless the launcher is late. Created
+                            // exclusively: an existing file, link or pipe at the path is
+                            // neither followed, truncated nor waited for.
+                            let _ = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(path)
+                                .and_then(|mut file| {
+                                    std::io::Write::write_all(&mut file, signal.name().as_bytes())
+                                });
+                        }
                         // The request goes out before the line: no output failure may keep
                         // the shutdown from starting.
                         let _ = sender.send(signal);
-                        if let Some(path) = &acknowledgement {
-                            // Best effort: without it the launcher forwards its copy, which
-                            // the repeat window absorbs unless the launcher is late.
-                            let _ = std::fs::write(path, signal.name());
-                        }
                         if !quiet {
                             let _ = diagnostic_aside(
                                 crate::term::Stream::Stdout,

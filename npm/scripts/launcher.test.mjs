@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -460,5 +460,24 @@ test(
     const [code] = await exited;
     assert.equal(code, 0);
     assert.deepEqual(read().match(/got \w+/g), ["got SIGTERM", "got SIGHUP"]);
+  },
+);
+
+test(
+  "a first signal long after the daemon acknowledged a stop is a second request and is forwarded",
+  { skip: !unix },
+  async (t) => {
+    const { child, exited, read } = startAcknowledging(t, "stale", {
+      ACK_AT_START: "1",
+      EXIT_AFTER: "1",
+    });
+    await until(() => read().includes("ready"), "the daemon is ready");
+    const acknowledgement = /ack (.+)/.exec(read())?.[1];
+    const longAgo = new Date(Date.now() - 60_000);
+    utimesSync(acknowledgement, longAgo, longAgo);
+    process.kill(child.pid, "SIGINT");
+    const [code] = await exited;
+    assert.equal(code, 0);
+    assert.deepEqual(read().match(/got \w+/g), ["got SIGINT"]);
   },
 );

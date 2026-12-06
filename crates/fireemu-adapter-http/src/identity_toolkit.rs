@@ -16215,7 +16215,13 @@ fn create_auth_uri(
         Some(u) => {
             if store.has_password(&u.local_id) {
                 methods.push("password".to_owned());
-            } else if u.provider == fireemu_core_auth::store::Provider::EmailLink {
+            } else if u.email_link_signin
+                || u.provider == fireemu_core_auth::store::Provider::EmailLink
+            {
+                // By the sign-in itself, not by how the account was created: an
+                // identity-provider account that signed in with an email link lists it too
+                // (the official emulator answers from `emailLinkSignin`), and an export and
+                // import keep the answer.
                 methods.push("emailLink".to_owned());
             }
             methods.extend(u.federated.iter().map(|f| f.provider_id.clone()));

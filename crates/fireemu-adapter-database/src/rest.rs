@@ -1943,7 +1943,11 @@ pub fn parse_body(request: &HttpRequest) -> Option<ParsedBody> {
     let text = std::str::from_utf8(&request.body).ok()?;
     // The members of a PATCH body are the paths it writes; the values below them are read as
     // any other value.
-    let values_from = usize::from(request.method == "PATCH");
+    // The method is the one the request is handled as (`X-HTTP-Method-Override`).
+    let method = request
+        .header("X-HTTP-Method-Override")
+        .unwrap_or(&request.method);
+    let values_from = usize::from(method.eq_ignore_ascii_case("PATCH"));
     (!text.is_empty()).then(|| parse_ordered(text, values_from))
 }
 

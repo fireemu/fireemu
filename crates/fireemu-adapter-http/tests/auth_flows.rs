@@ -1656,6 +1656,47 @@ fn idp_jwt(payload: &Value) -> String {
     )
 }
 
+/// An identity-provider account that later signs in with an email link lists `emailLink`
+/// among its sign-in methods: the answer follows the sign-in (`emailLinkSignin`, as in the
+/// official emulator), not how the account was created, so an export and import keep it.
+#[test]
+fn an_identity_provider_account_that_signed_in_by_email_link_lists_email_link() {
+    let s = state();
+    let google = json!({"sub": "g-9", "email": "both@example.com", "email_verified": true});
+    let (status, signed) = post(
+        &s,
+        &format!("{V1}/accounts:signInWithIdp"),
+        &json!({"postBody": format!("id_token={}&providerId=google.com", idp_jwt(&google)), "requestUri": "http://localhost"}),
+    );
+    assert_eq!(status, 200, "{signed}");
+    let methods = |s: &AuthState| {
+        post(
+            s,
+            &format!("{V1}/accounts:createAuthUri"),
+            &json!({"identifier": "both@example.com", "continueUri": "http://localhost"}),
+        )
+        .1["signinMethods"]
+            .clone()
+    };
+    assert_eq!(methods(&s), json!(["google.com"]));
+    let (status, body) = post(
+        &s,
+        &format!("{V1}/accounts:sendOobCode"),
+        &json!({"requestType": "EMAIL_SIGNIN", "email": "both@example.com", "continueUrl": "https://app.example/finish"}),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (_, codes) = get(&s, &format!("{EMU}/oobCodes"));
+    let code = codes["oobCodes"][0]["oobCode"].as_str().unwrap().to_owned();
+    let (status, linked) = post(
+        &s,
+        &format!("{V1}/accounts:signInWithEmailLink"),
+        &json!({"email": "both@example.com", "oobCode": code}),
+    );
+    assert_eq!(status, 200, "{linked}");
+    assert_eq!(linked["localId"], signed["localId"]);
+    assert_eq!(methods(&s), json!(["emailLink", "google.com"]));
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn fixture_identity_providers_sign_in_link_and_show_up_as_provider_info() {

@@ -1728,12 +1728,18 @@ async fn serve_suite(
     let mut owner_closed = Box::pin(super::owner_input_closed(owner_stdin));
     // A stop requested while the daemon was still starting: neither the seed nor the command
     // runs, and the shutdown below follows as for a stop right after the start.
-    let stopped_while_starting = stops.pending();
+    let mut stopped_while_starting = stops.pending();
     if publication_error.is_none() && stopped_while_starting.is_none() {
         if let Some(seed_cmd) = &seed_command {
             if !quiet {
                 outln!("  running seed command: {seed_cmd}");
             }
+            // Looked at again right before the spawn: the line above can wait for the terminal.
+            stopped_while_starting = stops.pending();
+        }
+    }
+    if publication_error.is_none() && stopped_while_starting.is_none() {
+        if let Some(seed_cmd) = &seed_command {
             let seed_plan = super::ExecPlan {
                 command: super::ExecCommand::Shell(seed_cmd.clone()),
             };
@@ -1817,6 +1823,16 @@ async fn serve_suite(
     // The seed command was reaped (or stopped) above; a forced exit has no command to kill now.
     stops.set_command(None);
     // Every listener is now served, so an exec child can safely use all advertised endpoints.
+    // A stop that came while the seed command was finishing starts no command and prints no
+    // line for one. It is looked at again right before the spawn: the line can wait for the
+    // terminal.
+    if stopped_while_starting.is_none() {
+        stopped_while_starting = stops.pending();
+    }
+    if !quiet && exec.is_some() && publication_error.is_none() && stopped_while_starting.is_none() {
+        outln!("  running command");
+        stopped_while_starting = stops.pending();
+    }
     let mut child = if publication_error.is_none() && stopped_while_starting.is_none() {
         match &exec {
             Some(plan) => {
@@ -1827,9 +1843,6 @@ async fn serve_suite(
                     &control_token,
                     &storage_admin_capability,
                 );
-                if !quiet {
-                    outln!("  running command");
-                }
                 Some(spawn_child(plan, &env)?)
             }
             None => None,
