@@ -2662,6 +2662,227 @@ fn the_export_runs_when_the_daemon_is_terminated() {
     );
 }
 
+/// An exec run whose command records its pid (its process group), then waits; `script` is the
+/// shell body run after the pid is written and before the ready file is touched.
+#[cfg(unix)]
+fn signalled_export_run(name: &str, script: &str) -> (TrustedTempDir, PathBuf, ChildGuard, i32) {
+    let dir = scratch(name);
+    let out = dir.join("out");
+    let ready = dir.join("ready");
+    let child_pid_path = dir.join("child-pid");
+    let supervisor = ChildGuard::new(
+        exec()
+            .args(["--import"])
+            .arg(fixture("official-multiproduct"))
+            .arg("--export-on-exit")
+            .arg(&out)
+            .args(["--", "/bin/sh", "-c"])
+            .arg(format!(
+                "printf '%s' $$ > {}; {script} touch {}; while :; do sleep 1; done",
+                child_pid_path.display(),
+                ready.display()
+            ))
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while !ready.exists() && started.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready.exists(), "the command started");
+    let command_group = std::fs::read_to_string(&child_pid_path)
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    (dir, out, supervisor, command_group)
+}
+
+#[cfg(unix)]
+fn send(pid: u32, signal: rustix::process::Signal) {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    rustix::process::kill_process(pid, signal).unwrap();
+}
+
+/// Waits (bounded) for the daemon, then for its command's group to empty, and only then reads
+/// the output: a daemon that died without stopping its command would otherwise leave the
+/// command holding the output pipes, and the read would never end.
+#[cfg(unix)]
+fn finish(mut supervisor: ChildGuard, command_group: i32, context: &str) -> Output {
+    let child = supervisor.0.as_mut().expect("child is present");
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+    }
+    let survivors = census::wait_for_empty_process_group(command_group, Duration::from_secs(10));
+    if !survivors.is_empty() {
+        if let Some(group) = rustix::process::Pid::from_raw(command_group) {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+    let output = supervisor.wait_with_output().unwrap();
+    assert!(
+        survivors.is_empty(),
+        "{context}: the command's group survived\n{}\n{}",
+        census::table(&survivors),
+        text(&output)
+    );
+    output
+}
+
+/// SIGHUP (a closed terminal or a dropped SSH session) and SIGQUIT run the same graceful
+/// shutdown as SIGTERM, as the official emulator does: the export is written and the command's
+/// group is stopped.
+#[cfg(unix)]
+#[test]
+fn the_export_runs_when_the_daemon_is_hung_up_or_quit() {
+    use rustix::process::Signal;
+    for (label, signal) in [("sighup", Signal::HUP), ("sigquit", Signal::QUIT)] {
+        let (_dir, out, supervisor, command_group) = signalled_export_run(label, "");
+        send(supervisor.id(), signal);
+        let output = finish(supervisor, command_group, label);
+        let log = text(&output);
+        assert!(
+            out.join("firebase-export-metadata.json").is_file(),
+            "{label} still wrote the export: {log}"
+        );
+        assert!(!log.contains("received again"), "{label}: {log}");
+    }
+}
+
+/// A second interrupt while the shutdown is still running (here: a command that ignores the
+/// stop signals, so the daemon would wait ten seconds for it) stops the daemon at once with a
+/// message, skips the export, and leaves no command process behind.
+#[cfg(unix)]
+#[test]
+fn a_second_interrupt_during_the_shutdown_forces_the_exit() {
+    use rustix::process::Signal;
+    let (_dir, out, supervisor, command_group) =
+        signalled_export_run("forced", "trap '' INT TERM;");
+    send(supervisor.id(), Signal::INT);
+    std::thread::sleep(Duration::from_millis(1500));
+    let forced = Instant::now();
+    send(supervisor.id(), Signal::INT);
+    let output = finish(supervisor, command_group, "forced");
+    let log = text(&output);
+    assert!(
+        forced.elapsed() < Duration::from_secs(5),
+        "the second interrupt stopped the daemon at once ({:?}): {log}",
+        forced.elapsed()
+    );
+    assert_eq!(output.status.code(), Some(130), "{log}");
+    assert!(
+        log.contains("SIGINT received again"),
+        "the forced exit says why: {log}"
+    );
+    assert!(
+        !out.join("firebase-export-metadata.json").exists(),
+        "a forced exit skips the export: {log}"
+    );
+}
+
+/// One Ctrl-C can reach the daemon twice at once: the terminal signals the whole foreground
+/// group and the npm launcher forwards its own copy. Such a duplicate is not a second request,
+/// so the export still runs.
+#[cfg(unix)]
+#[test]
+fn a_duplicate_interrupt_does_not_skip_the_export() {
+    use rustix::process::Signal;
+    let (_dir, out, supervisor, command_group) = signalled_export_run("duplicate", "");
+    send(supervisor.id(), Signal::INT);
+    send(supervisor.id(), Signal::INT);
+    let output = finish(supervisor, command_group, "duplicate");
+    let log = text(&output);
+    assert!(!log.contains("received again"), "{log}");
+    assert!(
+        out.join("firebase-export-metadata.json").is_file(),
+        "a duplicate interrupt still wrote the export: {log}"
+    );
+}
+
+/// Closing the terminal hangs it up: the daemon gets SIGHUP and every later write to the terminal
+/// fails with EIO. The shutdown must survive its own "shutting down" line and still export.
+/// The terminal is a pseudo-terminal that Python's `pty` module opens (skipped without python3).
+#[cfg(unix)]
+#[test]
+fn closing_the_terminal_still_writes_the_export() {
+    const DRIVER: &str = r#"
+import os, pty, select, sys, time
+ready, args = sys.argv[1], sys.argv[2:]
+pid, master = pty.fork()
+if pid == 0:
+    os.execv(args[0], args)
+deadline = time.time() + 60
+while not os.path.exists(ready) and time.time() < deadline:
+    if select.select([master], [], [], 0.05)[0]:
+        try:
+            os.read(master, 65536)
+        except OSError:
+            break
+time.sleep(0.2)
+os.close(master)
+deadline = time.time() + 60
+while time.time() < deadline:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        print("status", os.waitstatus_to_exitcode(status))
+        sys.exit(0)
+    time.sleep(0.05)
+os.kill(pid, 9)
+os.waitpid(pid, 0)
+print("timeout")
+"#;
+    if Command::new("python3")
+        .arg("--version")
+        .output()
+        .map_or(true, |output| !output.status.success())
+    {
+        eprintln!("skipped: python3 is not available to open a pseudo-terminal");
+        return;
+    }
+    let dir = scratch("hangup-terminal");
+    let out = dir.join("out");
+    let ready = dir.join("ready");
+    let mut daemon = vec![
+        env!("CARGO_BIN_EXE_fireemu").to_owned(),
+        "up".to_owned(),
+        "--project".to_owned(),
+        "demo-export".to_owned(),
+        "--import".to_owned(),
+        fixture("official-multiproduct").display().to_string(),
+        "--export-on-exit".to_owned(),
+        out.display().to_string(),
+        "--ready-file".to_owned(),
+        ready.display().to_string(),
+    ];
+    for port in [
+        "--firestore-port",
+        "--http-port",
+        "--storage-port",
+        "--logging-port",
+        "--ui-port",
+        "--hub-port",
+    ] {
+        daemon.push(port.to_owned());
+        daemon.push("0".to_owned());
+    }
+    let output = Command::new("python3")
+        .args(["-I", "-c", DRIVER])
+        .arg(&ready)
+        .args(&daemon)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let log = text(&output);
+    assert!(log.contains("status 0"), "the daemon exited cleanly: {log}");
+    assert!(
+        out.join("firebase-export-metadata.json").is_file(),
+        "the hung-up daemon still wrote the export: {log}"
+    );
+}
+
 #[test]
 fn a_startup_failure_writes_no_export_at_all() {
     let dir = scratch("startup-failure");

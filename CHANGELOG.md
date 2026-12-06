@@ -10,6 +10,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
+- `SIGHUP` (a closed terminal or a dropped SSH session) and `SIGQUIT` now stop the daemon gracefully, as `SIGTERM` does and as the official emulator does: the export on exit, the command's cleanup and the Hub locator removal run. They used to kill the process outright. Output to a terminal that hung up no longer aborts the shutdown.
+- A second stop signal (`SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT`) while the daemon is shutting down now ends it at once with a message and exit status 128 + n, killing the running command and skipping the export; it used to be ignored. A repeat within 500 ms counts as the same request, because the npm launcher forwards the Ctrl-C the terminal already delivered. The npm launcher now forwards `SIGHUP` and `SIGQUIT` too.
 - Hosting rewrites to a function or Cloud Run service now forward only the `__session` cookie, as production Hosting does, in both profiles; other cookies were forwarded, so a function that kept its session in another cookie worked locally and failed once deployed.
 
 ## [0.78.2] - 2026-12-05

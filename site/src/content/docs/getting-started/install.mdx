@@ -250,7 +250,7 @@ fireemu exec -- python -m pytest
 3. Shuts down all emulators when the command finishes.
 4. Exits with your command's exit code.
 
-On Unix, `SIGINT` and `SIGTERM` are forwarded to the child command. `exec` skips the Emulator UI unless you pass `--ui`.
+On Unix, `SIGINT` and `SIGTERM` are forwarded to the child command; `SIGHUP` (a closed terminal or SSH session) and `SIGQUIT` stop the run like `SIGTERM`. Each runs the export on exit. A second stop signal while Fireemu is shutting down ends it at once, without the export. `exec` skips the Emulator UI unless you pass `--ui`.
 
 The Firebase CLI command names also work as aliases:
 

@@ -906,7 +906,7 @@
       "--log-verbosity quiet | silent | info | debug (case-insensitive): quiet and silent suppress the banner and the notices, debug adds the resolved configuration",
       "emulators:exec starts without the Emulator UI unless --ui is present, while emulators:start keeps the official automatic UI selection for supported services; an explicit fireemu --ui-port remains the stronger local override",
       "exit codes: the command's own status from exec, 128 + signal when a signal ended it, 1 for a startup failure or a refused configuration, 2 for a usage error, and 1 when --export-on-exit fails after a command that succeeded (a failing command keeps its own status; firebase-tools 15.28.2 only warns); a refusal never starts a listener and never runs the command",
-      "SIGINT and SIGTERM are forwarded to the command with their identity and the whole process group is swept afterwards"
+      "SIGINT and SIGTERM are forwarded to the command with their identity, SIGHUP and SIGQUIT stop the run like SIGTERM (the command gets SIGTERM, the export on exit runs), the whole process group is swept afterwards, and a second stop signal during the shutdown ends fireemu at once (128 + n) without the export"
     ],
     "unimplemented": [
       "the official CLI takes the exec script as one positional shell string; fireemu requires an argv-safe command after --"

@@ -101,7 +101,7 @@ function start(t, args, env = {}, cwd) {
   return { child, exited, stdout: () => stdout, stderr: () => stderr, result: () => result };
 }
 
-for (const signal of ["SIGTERM", "SIGINT"]) {
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
   for (const target of ["launcher", "process group"]) {
     test(
       `${signal} to ${target} waits for the owned child's cleanup`,
@@ -111,8 +111,9 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
         // Run a real Node executable through the supported binary override. Its stdin handshake
         // prevents shutdown completion until the test explicitly releases it.
         const script = `
-        process.on('SIGTERM', () => console.log('received:SIGTERM'));
-        process.on('SIGINT', () => console.log('received:SIGINT'));
+        for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT']) {
+          process.on(s, () => console.log('received:' + s));
+        }
         process.stdin.resume();
         process.stdin.on('data', () => process.exit(7));
         console.log('ready:' + process.pid);
@@ -173,7 +174,7 @@ test("the launcher preserves arguments, environment, streams and normal exit sta
   assert.deepEqual(JSON.parse(run.stdout()), ["argument with spaces", "value", "input"]);
 });
 
-for (const signal of ["SIGTERM", "SIGINT"]) {
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
   test(`native ${signal} death preserves shell-style status`, { skip: !unix }, async (t) => {
     const run = start(t, ["-e", `process.kill(process.pid, '${signal}')`], {
       FIREEMU_BINARY_PATH: process.execPath,
@@ -209,7 +210,7 @@ test("a non-executable path reports a startup failure without hanging", async (t
   assert.ok(run.stderr().includes(dir));
 });
 
-for (const signal of ["SIGTERM", "SIGINT"]) {
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
   test(
     `installed native emulator stops serving after launcher ${signal}`,
     {
@@ -317,7 +318,7 @@ const fakeDaemon = `
 import { appendFileSync, writeFileSync } from "node:fs";
 const log = process.env.DAEMON_LOG;
 writeFileSync(log, "pid " + process.pid + "\\n");
-for (const s of ["SIGTERM", "SIGINT"]) {
+for (const s of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
   process.on(s, () => { appendFileSync(log, "got " + s + "\\n"); setTimeout(() => process.exit(0), 50); });
 }
 appendFileSync(log, "ready\\n");
@@ -325,7 +326,7 @@ setTimeout(() => { appendFileSync(log, "timeout\\n"); process.exit(7); }, 3000);
 `;
 
 for (const at of ["after", "before"]) {
-  for (const signal of ["SIGTERM", "SIGINT"]) {
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
     test(
       `a ${signal} delivered ${at} the launcher spawns the daemon leaves no daemon behind`,
       { skip: !unix },

@@ -33,7 +33,7 @@ use super::{
     random_secret, release_storage_spill, reportable_exit_code, runtime_thread_counts,
     service_admission, session_rsa_cache, spawn_child, start_firestore_config_reload_supervisors,
     stop_child, storage_state, ui, wait_child, BoundAddrs, ExecPlan, Exporter, Listeners, Options,
-    RedactedRuntimeConfig, RuntimeConfig, Selection, ShutdownSignals, Verbosity,
+    RedactedRuntimeConfig, RuntimeConfig, Selection, ShutdownSignals, StopSignal, Verbosity,
 };
 
 struct BoundStartup {
@@ -1343,10 +1343,6 @@ async fn serve_suite(
     seed_ready_file: Option<PathBuf>,
     owner_stdin: bool,
 ) -> Result<i32, String> {
-    let ShutdownSignals {
-        mut interrupt,
-        mut terminate,
-    } = signals;
     let ReadySuite {
         denial_flush,
         log_bus,
@@ -1376,6 +1372,9 @@ async fn serve_suite(
         pubsub,
         realtime_database,
     } = ready;
+    // From here on a second stop signal ends the process at once, whatever the shutdown is
+    // doing (the export on exit, the command's cleanup, the Functions shutdown).
+    let mut stops = signals.watch(quiet);
     let Listeners {
         firestore: grpc_listener,
         control: http_listener,
@@ -1741,6 +1740,7 @@ async fn serve_suite(
                 }
                 Ok(mut seed_child) => {
                     let seed_pid = super::child_id(&seed_child);
+                    stops.set_command(seed_pid);
                     tokio::select! {
                         () = &mut owner_closed => {
                             if let Some(pid) = seed_pid {
@@ -1748,23 +1748,14 @@ async fn serve_suite(
                             }
                             publication_error = Some("seed interrupted: owner stdin closed".to_owned());
                         }
-                        () = interrupt.recv() => {
-                            if !quiet {
-                                outln!("shutting down");
-                            }
+                        signal = stops.recv() => {
                             if let Some(pid) = seed_pid {
-                                let _ = super::stop_child(&mut seed_child, pid, "-INT").await;
+                                let _ = super::stop_child(&mut seed_child, pid, signal.child_signal()).await;
                             }
-                            publication_error = Some("seed interrupted by signal".to_owned());
-                        }
-                        () = terminate.recv() => {
-                            if !quiet {
-                                outln!("shutting down (SIGTERM)");
-                            }
-                            if let Some(pid) = seed_pid {
-                                let _ = super::stop_child(&mut seed_child, pid, "-TERM").await;
-                            }
-                            publication_error = Some("seed interrupted by SIGTERM".to_owned());
+                            publication_error = Some(match signal {
+                                StopSignal::Interrupt => "seed interrupted by signal".to_owned(),
+                                other => format!("seed interrupted by {}", other.name()),
+                            });
                         }
                         result = servers.join_next() => {
                             if let Some(pid) = seed_pid {
@@ -1818,6 +1809,8 @@ async fn serve_suite(
             }
         }
     }
+    // The seed command was reaped (or stopped) above; a forced exit has no command to kill now.
+    stops.set_command(None);
     // Every listener is now served, so an exec child can safely use all advertised endpoints.
     let mut child = if publication_error.is_none() {
         match &exec {
@@ -1840,7 +1833,8 @@ async fn serve_suite(
         None
     };
     let child_pid = child.as_ref().and_then(super::child_id);
-    let mut terminated = false;
+    stops.set_command(child_pid);
+    let mut stopped_by = None;
     let outcome = if let Some(error) = publication_error {
         Err(error)
     } else {
@@ -1855,17 +1849,8 @@ async fn serve_suite(
                 Ok(status) => Ok(Some(exit_code(status))),
                 Err(e) => Err(format!("waiting for the command: {e}")),
             },
-            () = interrupt.recv() => {
-                if !quiet {
-                    outln!("shutting down");
-                }
-                Ok::<Option<i32>, String>(None)
-            }
-            () = terminate.recv() => {
-                if !quiet {
-                    outln!("shutting down (SIGTERM)");
-                }
-                terminated = true;
+            signal = stops.recv() => {
+                stopped_by = Some(signal);
                 Ok::<Option<i32>, String>(None)
             }
         }
@@ -1888,10 +1873,13 @@ async fn serve_suite(
         }
         (Ok(Some(code)), _, None) => *code,
         (_, Some(child), Some(pid)) => {
-            stop_child(child, pid, if terminated { "-TERM" } else { "-INT" }).await
+            let signal = stopped_by.map_or("-INT", StopSignal::child_signal);
+            stop_child(child, pid, signal).await
         }
         _ => 0,
     };
+    // The command was reaped: a forced exit from here on must not signal its (reusable) pid.
+    stops.set_command(None);
     if let Some(output) = &write_missing_indexes {
         let path = &output.path;
         let reports = fireemu_adapter_grpc::gateway::missing_index_reports();
