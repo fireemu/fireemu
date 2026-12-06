@@ -4137,7 +4137,6 @@ fn exported_account(
         ),
         None => (None, None, Vec::new()),
     };
-    let has_password = password.is_some();
     // The account's own record of an email-link sign-in, whatever else it holds (a password, a
     // linked identity provider): the lookup reports it the same way.
     let email_link_signin =

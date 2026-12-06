@@ -1100,6 +1100,8 @@ impl std::error::Error for ImportUserError {}
 
 /// A user an import artifact recorded, with the identity and times it has to keep.
 #[derive(Debug, Clone, PartialEq)]
+// Independent recorded facts about one account, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ImportedUser {
     /// The account identifier, exactly as recorded.
     pub local_id: String,
