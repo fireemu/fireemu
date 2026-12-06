@@ -2783,6 +2783,39 @@ fn a_second_interrupt_during_the_shutdown_forces_the_exit() {
     );
 }
 
+/// The forced exit does not depend on anybody reading the daemon's output: with its stdout pipe
+/// full (the command fills it and the test drains nothing until the daemon is gone), the first
+/// signal's line cannot be written, and the second interrupt still stops the daemon at once.
+#[cfg(unix)]
+#[test]
+fn a_second_interrupt_forces_the_exit_while_stdout_is_blocked() {
+    use rustix::process::Signal;
+    let (_dir, out, supervisor, command_group) = signalled_export_run(
+        "forced-blocked-stdout",
+        "trap '' INT TERM; (dd if=/dev/zero bs=1 count=4194304 2>/dev/null &); sleep 2;",
+    );
+    send(supervisor.id(), Signal::INT);
+    std::thread::sleep(Duration::from_millis(1500));
+    let forced = Instant::now();
+    send(supervisor.id(), Signal::INT);
+    let output = finish(supervisor, command_group, "forced-blocked-stdout");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        forced.elapsed() < Duration::from_secs(5),
+        "the second interrupt stopped the daemon at once ({:?}): {log}",
+        forced.elapsed()
+    );
+    assert_eq!(output.status.code(), Some(130), "{log}");
+    assert!(
+        log.contains("SIGINT received again"),
+        "the forced exit says why: {log}"
+    );
+    assert!(
+        !out.join("firebase-export-metadata.json").exists(),
+        "a forced exit skips the export: {log}"
+    );
+}
+
 /// One Ctrl-C can reach the daemon twice at once: the terminal signals the whole foreground
 /// group and the npm launcher forwards its own copy. Such a duplicate is not a second request,
 /// so the export still runs.

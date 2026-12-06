@@ -213,8 +213,23 @@ pub(crate) fn write_stdout(text: &str) {
     }
 }
 
-/// Writes `text` followed by a newline to stdout, silently stopping if nobody reads it any more.
+/// Writes `text` followed by a newline to stdout, silently stopping on `BrokenPipe`. Like
+/// [`write_stdout`] it carries a command's product (`config show --json`, `env --json`), so any
+/// other failure, EIO included, still panics.
 pub(crate) fn write_stdout_line(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let res = std::io::Write::write_all(&mut out, text.as_bytes())
+        .and_then(|()| std::io::Write::write_all(&mut out, b"\n"));
+    if let Err(err) = res {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            return;
+        }
+        panic!("failed printing to stdout: {err}");
+    }
+}
+
+/// Writes a diagnostic line (`outln!`) to stdout, silently stopping if nobody reads it any more.
+pub(crate) fn write_stdout_diagnostic_line(text: &str) {
     write_parts(
         &mut std::io::stdout().lock(),
         &[text.as_bytes(), b"\n"],
@@ -235,7 +250,7 @@ pub(crate) fn write_stderr_line(text: &str) {
 /// reads stdout any more.
 macro_rules! outln {
     ($($arg:tt)*) => {
-        $crate::term::write_stdout_line(&$crate::term::paint($crate::term::Stream::Stdout, &format!($($arg)*)))
+        $crate::term::write_stdout_diagnostic_line(&$crate::term::paint($crate::term::Stream::Stdout, &format!($($arg)*)))
     };
 }
 

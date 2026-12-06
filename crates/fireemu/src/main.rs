@@ -5460,12 +5460,9 @@ impl ShutdownSignals {
                         // the shutdown from starting.
                         let _ = sender.send(signal);
                         if !quiet {
-                            diagnostic(
-                                std::io::stdout(),
-                                &crate::term::paint(
-                                    crate::term::Stream::Stdout,
-                                    &signal.announcement(),
-                                ),
+                            let _ = diagnostic_aside(
+                                crate::term::Stream::Stdout,
+                                signal.announcement(),
                             );
                         }
                     }
@@ -5484,10 +5481,31 @@ fn diagnostic(mut stream: impl std::io::Write, line: &str) {
     let _ = writeln!(stream, "{line}");
 }
 
+/// Writes a stop-signal line on a thread of its own, so a stream nobody drains (a full pipe)
+/// blocks that thread and never the watcher. The receiver reports when the line was written.
+fn diagnostic_aside(stream: crate::term::Stream, line: String) -> std::sync::mpsc::Receiver<()> {
+    let (written, receiver) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("fireemu-stop-line".to_owned())
+        .spawn(move || {
+            let line = crate::term::paint(stream, &line);
+            match stream {
+                crate::term::Stream::Stdout => diagnostic(std::io::stdout(), &line),
+                crate::term::Stream::Stderr => diagnostic(std::io::stderr(), &line),
+            }
+            let _ = written.send(());
+        });
+    receiver
+}
+
+/// How long a forced exit waits for its message to be written before it exits anyway.
+const FORCED_EXIT_MESSAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Stops the process on a second stop request, without the export or the rest of the cleanup.
 fn force_exit(signal: StopSignal, command: &Mutex<Option<u32>>) -> ! {
-    // Held until the exit: the serving loop cannot clear (and the command cannot be reaped and
-    // its pid reused) between the read and the kill.
+    // Held until the exit, so the serving loop cannot register or clear a command between the
+    // read and the kill. (It does not stop `child.wait()` from reaping: the slot is cleared right
+    // after the reap, a window of a few instructions in the serving task.)
     let command = command
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5498,16 +5516,14 @@ fn force_exit(signal: StopSignal, command: &Mutex<Option<u32>>) -> ! {
     // Windows ends the command's Job Object with the process.
     #[cfg(windows)]
     let _ = &command;
-    diagnostic(
-        std::io::stderr(),
-        &term::paint(
-            term::Stream::Stderr,
-            &format!(
-                "error: {} received again: stopping now, without the export on exit or the rest of the shutdown",
-                signal.name()
-            ),
+    let written = diagnostic_aside(
+        crate::term::Stream::Stderr,
+        format!(
+            "error: {} received again: stopping now, without the export on exit or the rest of the shutdown",
+            signal.name()
         ),
     );
+    let _ = written.recv_timeout(FORCED_EXIT_MESSAGE_WAIT);
     std::process::exit(128 + signal.number())
 }
 
