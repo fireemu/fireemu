@@ -45,20 +45,20 @@ def _await_idle_request_timeout(request_timeout_s: float, timeout_seconds: int) 
     return max(request_timeout_s, timeout_seconds + AWAIT_IDLE_REQUEST_MARGIN_S)
 
 
-def _effective_uid() -> int | None:
-    geteuid = getattr(os, "geteuid", None)
-    return geteuid() if geteuid is not None else None
+def _effective_uid() -> int:
+    """`os.geteuid()`, replaceable in tests; only called on POSIX."""
+    return os.geteuid()
 
 
 def _trusts_owner(owner: int, *, euid: int, sudo_uid: str | None) -> bool:
     """`Trust::trusts` of crates/fireemu/src/config_discovery.rs: the effective user, root, and,
-    when the effective user is root, the user `SUDO_UID` names (parsed as Rust parses a `u32`)."""
+    when the effective user is root, the user `SUDO_UID` names (parsed as Rust parses a `u32`:
+    ASCII digits with an optional leading plus sign)."""
     if owner == euid or owner == 0:
         return True
-    if euid != 0 or sudo_uid is None or re.fullmatch(r"\+?[0-9]+", sudo_uid) is None:
+    if euid != 0 or sudo_uid is None or re.fullmatch(r"\+?[0-9]+", sudo_uid, re.ASCII) is None:
         return False
-    value = int(sudo_uid)
-    return value <= 0xFFFFFFFF and value == owner
+    return int(sudo_uid) == owner
 
 
 def _regular_file_stat(path: Path) -> os.stat_result | None:
@@ -107,8 +107,7 @@ def _discovers_project_config(
         return False
     if not posix:
         return True
-    euid = _effective_uid()
-    if euid is not None and not _trusts_owner(found.st_uid, euid=euid, sudo_uid=os.environ.get("SUDO_UID")):
+    if not _trusts_owner(found.st_uid, euid=_effective_uid(), sudo_uid=os.environ.get("SUDO_UID")):
         return False  # skipped by the daemon with a warning; its built-in defaults apply
     return not found.st_mode & 0o002
 

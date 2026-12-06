@@ -27,19 +27,16 @@ var effectiveUID = os.Geteuid
 
 // trustsOwner is Trust::trusts of crates/fireemu/src/config_discovery.rs: the effective user,
 // root, and, when the effective user is root, the user SUDO_UID names (parsed as Rust parses a
-// u32: decimal digits with an optional leading plus sign).
-func trustsOwner(owner, euid uint32, sudoUID string, hasSudoUID bool) bool {
+// u32: decimal digits with an optional leading plus sign). sudoUID is empty when SUDO_UID is unset.
+func trustsOwner(owner, euid uint32, sudoUID string) bool {
 	if owner == euid || owner == 0 {
 		return true
 	}
-	if euid != 0 || !hasSudoUID {
+	if euid != 0 {
 		return false
 	}
-	digits := strings.TrimPrefix(sudoUID, "+")
-	if digits == "" || strings.TrimLeft(digits, "0123456789") != "" {
-		return false
-	}
-	value, err := strconv.ParseUint(digits, 10, 32)
+	// ParseUint takes no sign, so only the one plus sign Rust allows is removed first.
+	value, err := strconv.ParseUint(strings.TrimPrefix(sudoUID, "+"), 10, 32)
 	return err == nil && uint32(value) == owner
 }
 
@@ -105,12 +102,8 @@ func discoversProjectConfig(opts Options) bool {
 	if !judgesOwnership {
 		return true
 	}
-	if owner, ok := fileOwner(found); ok {
-		euid := effectiveUID()
-		sudoUID, hasSudoUID := os.LookupEnv("SUDO_UID")
-		if euid >= 0 && !trustsOwner(owner, uint32(euid), sudoUID, hasSudoUID) {
-			return false // skipped by the daemon with a warning; its built-in defaults apply
-		}
+	if owner, ok := fileOwner(found); ok && !trustsOwner(owner, uint32(effectiveUID()), os.Getenv("SUDO_UID")) {
+		return false // skipped by the daemon with a warning; its built-in defaults apply
 	}
 	return found.Mode().Perm()&0o002 == 0
 }

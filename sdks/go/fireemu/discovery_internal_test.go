@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -150,31 +151,102 @@ func TestTrustedOwnersMirrorTheDaemon(t *testing.T) {
 	cases := []struct {
 		owner, euid uint32
 		sudo        string
-		hasSudo     bool
 		want        bool
 	}{
-		{501, 501, "", false, true},
-		{0, 501, "", false, true},
-		{502, 501, "", false, false},
-		{502, 501, "502", true, false},
-		{502, 0, "502", true, true},
-		{502, 0, "+502", true, true},
-		{502, 0, "503", true, false},
-		{502, 0, "", true, false},
-		{502, 0, "abc", true, false},
-		{502, 0, "-502", true, false},
-		{502, 0, " 502", true, false},
-		{502, 0, "502 ", true, false},
-		{502, 0, "4294967296", true, false},
-		{502, 0, "0x1f6", true, false},
-		{502, 0, "5_02", true, false},
-		{502, 0, "++502", true, false},
-		{4294967295, 0, "4294967295", true, true},
+		{501, 501, "", true},
+		{0, 501, "", true},
+		{502, 501, "", false},
+		// SUDO_UID counts only when the effective user is root.
+		{502, 501, "502", false},
+		{502, 0, "502", true},
+		{502, 0, "+502", true},
+		{502, 0, "0502", true},
+		{502, 0, "503", false},
+		{502, 0, "501", false},
+		{502, 0, "", false},
+		{502, 0, "abc", false},
+		{502, 0, "-502", false},
+		{502, 0, " 502", false},
+		{502, 0, "502 ", false},
+		{502, 0, "0x1f6", false},
+		{502, 0, "5_02", false},
+		{502, 0, "++502", false},
+		// Out of the u32 range, including values whose low 32 bits name the owner.
+		{502, 0, "4294967798", false},
+		{4294967295, 0, "4294967296", false},
+		{4294967295, 0, "4294967295", true},
 	}
 	for _, c := range cases {
-		if got := trustsOwner(c.owner, c.euid, c.sudo, c.hasSudo); got != c.want {
-			t.Errorf("trustsOwner(%d, euid %d, SUDO_UID %q set=%v) = %v, want %v", c.owner, c.euid, c.sudo, c.hasSudo, got, c.want)
+		if got := trustsOwner(c.owner, c.euid, c.sudo); got != c.want {
+			t.Errorf("trustsOwner(%d, euid %d, SUDO_UID %q) = %v, want %v", c.owner, c.euid, c.sudo, got, c.want)
 		}
+	}
+}
+
+// TestDiscoveryNearMisses checks each input of the decision alone against a discovered
+// fireemu.toml (or its absence), next to the PICT table's pairwise rows.
+func TestDiscoveryNearMisses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("modes are only judged on Unix")
+	}
+	cases := []struct {
+		name         string
+		workdir      string
+		toml, json   string
+		tomlFileMode os.FileMode
+		opts         Options
+		want         bool
+	}{
+		{name: "toml alone", workdir: "private", toml: "regular", json: "absent", want: true},
+		{name: "json alone", workdir: "private", toml: "absent", json: "regular", want: true},
+		{name: "world-writable json alone", workdir: "private", toml: "absent", json: "worldWritable", want: false},
+		{name: "directory named fireemu.toml alone", workdir: "private", toml: "directory", json: "absent", want: false},
+		{name: "toml others may execute", workdir: "private", toml: "regular", json: "absent", tomlFileMode: 0o645, want: true},
+		{name: "toml with FirebaseJSON", workdir: "private", toml: "regular", json: "absent", opts: Options{FirebaseJSON: "firebase.json"}, want: false},
+		{name: "toml with NoConfigDiscovery", workdir: "private", toml: "regular", json: "absent", opts: Options{NoConfigDiscovery: true}, want: false},
+		{name: "toml with extra --firebase-json", workdir: "private", toml: "regular", json: "absent", opts: Options{ExtraArgs: []string{"--firebase-json", "f.json"}}, want: false},
+		{name: "toml with extra --no-config-discovery", workdir: "private", toml: "regular", json: "absent", opts: Options{ExtraArgs: []string{"--no-config-discovery"}}, want: false},
+		{name: "toml with an unrelated extra flag", workdir: "private", toml: "regular", json: "absent", opts: Options{ExtraArgs: []string{"--log-verbosity", "debug"}}, want: true},
+		{name: "nothing with an unrelated extra flag", workdir: "private", toml: "absent", json: "absent", opts: Options{ExtraArgs: []string{"--log-verbosity", "debug"}}, want: false},
+		{name: "ConfigPath without files", workdir: "worldWritable", toml: "absent", json: "absent", opts: Options{ConfigPath: "c.toml"}, want: true},
+	}
+	for _, c := range cases {
+		dir := arrangeProject(t, c.workdir, c.toml, c.json)
+		if c.tomlFileMode != 0 {
+			if err := os.Chmod(filepath.Join(dir, "fireemu.toml"), c.tomlFileMode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		opts := c.opts
+		opts.WorkDir = dir
+		if got := discoversProjectConfig(opts); got != c.want {
+			t.Errorf("%s: discoversProjectConfig = %v, want %v", c.name, got, c.want)
+		}
+	}
+	if discoversProjectConfig(Options{WorkDir: filepath.Join(t.TempDir(), "missing")}) {
+		t.Error("a working directory that does not exist holds no configuration")
+	}
+}
+
+func TestSudoUIDNamesATrustedOwnerUnderRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ownership is only judged on Unix")
+	}
+	me := os.Geteuid()
+	if me == 0 {
+		t.Skip("needs a non-root owner")
+	}
+	dir := arrangeProject(t, "private", "regular", "absent")
+	original := effectiveUID
+	effectiveUID = func() int { return 0 }
+	defer func() { effectiveUID = original }()
+	t.Setenv("SUDO_UID", strconv.Itoa(me))
+	if !discoversProjectConfig(Options{WorkDir: dir}) {
+		t.Fatal("under root, a file the SUDO_UID user owns is trusted")
+	}
+	t.Setenv("SUDO_UID", strconv.Itoa(me+1))
+	if discoversProjectConfig(Options{WorkDir: dir}) {
+		t.Fatal("under root, a file another user owns is skipped")
 	}
 }
 
@@ -222,6 +294,7 @@ func TestAwaitIdleRequestTimeoutCoversTheWait(t *testing.T) {
 		want    time.Duration
 	}{
 		{80 * time.Second, 0, 80 * time.Second},
+		{80*time.Second - 1, 75, 80 * time.Second},
 		{80 * time.Second, 75, 80 * time.Second},
 		{80 * time.Second, 76, 81 * time.Second},
 		{80 * time.Second, 120, 125 * time.Second},
@@ -233,5 +306,33 @@ func TestAwaitIdleRequestTimeoutCoversTheWait(t *testing.T) {
 		if got := awaitIdleRequestTimeout(c.request, c.seconds); got != c.want {
 			t.Errorf("awaitIdleRequestTimeout(%v, %d) = %v, want %v", c.request, c.seconds, got, c.want)
 		}
+	}
+}
+
+func TestDiscoveryWithoutAWorkingDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a removed working directory is a Unix case")
+	}
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "gone")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(previous) }()
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Getwd(); err == nil {
+		t.Skip("this platform still names a removed working directory")
+	}
+	// The daemon finds nothing without a working directory (ConfigOrigin::NoWorkingDirectory).
+	if discoversProjectConfig(Options{}) {
+		t.Fatal("no working directory means no discovered configuration")
 	}
 }

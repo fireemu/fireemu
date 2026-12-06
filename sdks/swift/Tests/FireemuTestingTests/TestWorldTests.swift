@@ -187,7 +187,8 @@ final class TestWorldTests: XCTestCase {
                 requestTimeoutSeconds: 1
             )
         ) { world in
-            let idle = try await world.awaitIdle(scope: "all", timeoutSeconds: 3)
+            // The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+            let idle = try await world.awaitIdle(scope: "all", timeoutSeconds: 1)
             XCTAssertEqual(idle["idle"] as? Bool, true)
             // Every other control request keeps requestTimeoutSeconds.
             do {

@@ -327,10 +327,88 @@ class ConfigDiscoveryTests(unittest.TestCase):
         self.assertFalse(_trusts_owner(502, euid=501, sudo_uid="502"))
         self.assertTrue(_trusts_owner(502, euid=0, sudo_uid="502"))
         self.assertTrue(_trusts_owner(502, euid=0, sudo_uid="+502"))
+        self.assertTrue(_trusts_owner(502, euid=0, sudo_uid="0502"))
         self.assertFalse(_trusts_owner(502, euid=0, sudo_uid="503"))
-        for bad in ("", "abc", "-502", " 502", "502 ", "4294967296", "0x1f6"):
+        self.assertFalse(_trusts_owner(502, euid=0, sudo_uid="501"))
+        self.assertFalse(_trusts_owner(502, euid=0, sudo_uid=None))
+        for bad in ("", "abc", "-502", " 502", "502 ", "4294967798", "0x1f6", "5_02", "++502", "\uff15\uff10\uff12"):
             self.assertFalse(_trusts_owner(502, euid=0, sudo_uid=bad), bad)
+        self.assertFalse(_trusts_owner(4294967295, euid=0, sudo_uid="4294967296"))
         self.assertTrue(_trusts_owner(4294967295, euid=0, sudo_uid="4294967295"))
+
+    @unittest.skipUnless(os.name == "posix", "modes are only judged on Unix")
+    def test_discovery_near_misses(self):
+        """Each input of the decision alone, next to the PICT table's pairwise rows."""
+        from fireemu_testing import _discovers_project_config
+
+        cases = [
+            ("toml alone", "private", "regular", "absent", None, {}, True),
+            ("json alone", "private", "absent", "regular", None, {}, True),
+            ("world-writable json alone", "private", "absent", "worldWritable", None, {}, False),
+            ("directory named fireemu.toml alone", "private", "directory", "absent", None, {}, False),
+            ("toml others may execute", "private", "regular", "absent", 0o645, {}, True),
+            ("toml with firebase_json", "private", "regular", "absent", None, {"firebase_json": "firebase.json"}, False),
+            ("toml with no_config_discovery", "private", "regular", "absent", None, {"no_config_discovery": True}, False),
+            ("toml with extra --firebase-json", "private", "regular", "absent", None, {"extra_args": ("--firebase-json", "f.json")}, False),
+            ("toml with extra --no-config-discovery", "private", "regular", "absent", None, {"extra_args": ("--no-config-discovery",)}, False),
+            ("toml with an unrelated extra flag", "private", "regular", "absent", None, {"extra_args": ("--log-verbosity", "debug")}, True),
+            ("config_path without files", "worldWritable", "absent", "absent", None, {"config_path": "c.toml"}, True),
+            ("extra --config without files", "worldWritable", "absent", "absent", None, {"extra_args": ("--config", "c.toml")}, True),
+        ]
+        for name, workdir, toml, json_file, toml_mode, options, expected in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmpdir:
+                cwd = self._arrange(Path(tmpdir), workdir, toml, json_file)
+                if toml_mode is not None:
+                    (cwd / "fireemu.toml").chmod(toml_mode)
+                kwargs = dict(config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+                kwargs.update(options)
+                self.assertEqual(_discovers_project_config(str(cwd), **kwargs), expected)
+                cwd.chmod(0o755)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing = str(Path(tmpdir) / "missing")
+            self.assertFalse(
+                _discovers_project_config(missing, config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+            )
+
+    @unittest.skipUnless(os.name == "posix", "ownership is only judged on Unix")
+    def test_sudo_uid_names_a_trusted_owner_under_root(self):
+        import fireemu_testing
+        from fireemu_testing import _discovers_project_config
+
+        me = os.geteuid()
+        if me == 0:
+            self.skipTest("needs a non-root owner")
+        kwargs = dict(config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = self._arrange(Path(tmpdir), "private", "regular", "absent")
+            original_uid = fireemu_testing._effective_uid
+            old_sudo = os.environ.get("SUDO_UID")
+            fireemu_testing._effective_uid = lambda: 0
+            try:
+                os.environ["SUDO_UID"] = str(me)
+                self.assertTrue(_discovers_project_config(str(cwd), **kwargs))
+                os.environ["SUDO_UID"] = str(me + 1)
+                self.assertFalse(_discovers_project_config(str(cwd), **kwargs))
+            finally:
+                fireemu_testing._effective_uid = original_uid
+                if old_sudo is None:
+                    os.environ.pop("SUDO_UID", None)
+                else:
+                    os.environ["SUDO_UID"] = old_sudo
+
+    def test_discovery_uses_the_process_directory_without_cwd(self):
+        from fireemu_testing import _discovers_project_config
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = self._arrange(Path(tmpdir), "private", "regular", "absent")
+            previous = os.getcwd()
+            os.chdir(cwd)
+            try:
+                self.assertTrue(
+                    _discovers_project_config(None, config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+                )
+            finally:
+                os.chdir(previous)
 
     @unittest.skipUnless(os.name == "posix", "modes are only judged on Unix")
     def test_untrusted_owner_is_not_loaded(self):
@@ -368,6 +446,7 @@ class AwaitIdleTimeoutTests(unittest.TestCase):
         from fireemu_testing import _await_idle_request_timeout
 
         self.assertEqual(_await_idle_request_timeout(80.0, 0), 80.0)
+        self.assertEqual(_await_idle_request_timeout(79.5, 75), 80.0)
         self.assertEqual(_await_idle_request_timeout(80.0, 75), 80.0)
         self.assertEqual(_await_idle_request_timeout(80.0, 76), 81.0)
         self.assertEqual(_await_idle_request_timeout(80.0, 120), 125.0)
@@ -388,8 +467,10 @@ class AwaitIdleTimeoutTests(unittest.TestCase):
                     request_timeout_s=1.0,
                     startup_timeout_s=30.0,
                 ) as world:
-                    # The daemon holds the answer up to timeoutSeconds; the request must outlast it.
-                    self.assertTrue(world.await_idle(scope="all", timeout_seconds=3)["idle"])
+                    # The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+                    self.assertTrue(world.await_idle(scope="all", timeout_seconds=1)["idle"])
+                    sent = [c for c in world.control("GET", "/v1/calls")["calls"] if c["path"].endswith(":awaitIdle")]
+                    self.assertEqual(sent[-1]["body"], {"scope": "all", "timeoutSeconds": 1})
                     # Every other control request keeps request_timeout_s.
                     with self.assertRaises(OSError):
                         world.control("GET", "/v1/slow")

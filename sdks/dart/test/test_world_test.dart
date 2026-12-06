@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:fireemu_testing/fireemu_testing.dart';
 import 'package:test/test.dart';
@@ -84,9 +85,12 @@ void main() {
 
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((req) async {
-      // Hold the answer as the daemon does while work is outstanding.
+      // Hold the answer as the daemon does while work is outstanding. A zero-second awaitIdle is
+      // held past its five-second margin, so only a longer request timeout lets it finish.
+      final body = await utf8.decoder.bind(req).join();
       if (req.uri.path.endsWith(':awaitIdle') || req.uri.path == '/v1/slow') {
-        await Future<void>.delayed(const Duration(seconds: 2));
+        final zero = body.contains('"timeoutSeconds":0');
+        await Future<void>.delayed(Duration(seconds: zero ? 6 : 2));
       }
       try {
         req.response
@@ -119,7 +123,8 @@ void main() {
 
       await withTestWorld(
         (world) async {
-          final idle = await world.awaitIdle(scope: 'all', timeoutSeconds: 3);
+          // The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+          final idle = await world.awaitIdle(scope: 'all', timeoutSeconds: 1);
           expect(idle['idle'], isTrue);
           await expectLater(
             world.control('GET', '/v1/slow'),
@@ -131,6 +136,20 @@ void main() {
           services: const ['firestore'],
           noConfigDiscovery: true,
           requestTimeout: const Duration(seconds: 1),
+        ),
+      );
+
+      // A request timeout longer than the wait still applies to awaitIdle.
+      await withTestWorld(
+        (world) async {
+          final idle = await world.awaitIdle(scope: 'all', timeoutSeconds: 0);
+          expect(idle['idle'], isTrue);
+        },
+        options: TestWorldOptions(
+          binaryPath: mockBin.path,
+          services: const ['firestore'],
+          noConfigDiscovery: true,
+          requestTimeout: const Duration(seconds: 8),
         ),
       );
     } finally {

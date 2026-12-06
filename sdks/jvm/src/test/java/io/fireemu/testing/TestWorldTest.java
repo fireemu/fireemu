@@ -179,7 +179,8 @@ class TestWorldTest {
                 .requestTimeout(Duration.ofSeconds(1))
                 .build();
             try (TestWorld world = TestWorld.start(opts)) {
-                assertEquals(true, world.awaitIdle("all", 3).get("idle"));
+                // The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+                assertEquals(true, world.awaitIdle("all", 1).get("idle"));
                 // Every other control request keeps requestTimeout.
                 assertThrows(java.net.http.HttpTimeoutException.class, () -> world.control("GET", "/v1/slow", null));
             }

@@ -231,7 +231,16 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 }
 
 func TestAwaitIdleOutlivesRequestTimeout(t *testing.T) {
+	var mu sync.Mutex
+	var awaitBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ":awaitIdle") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			awaitBody = body
+			mu.Unlock()
+		}
 		// Hold the answer as the daemon does while work is outstanding.
 		if strings.HasSuffix(r.URL.Path, ":awaitIdle") || r.URL.Path == "/v1/slow" {
 			time.Sleep(2 * time.Second)
@@ -247,9 +256,16 @@ func TestAwaitIdleOutlivesRequestTimeout(t *testing.T) {
 		NoConfigDiscovery: true,
 		RequestTimeout:    time.Second,
 	})
-	res, err := world.AwaitIdle("all", 3)
+	// The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+	res, err := world.AwaitIdle("all", 1)
 	if err != nil || res["idle"] != true {
-		t.Fatalf("AwaitIdle(3) with a 1 s request timeout: res=%v err=%v", res, err)
+		t.Fatalf("AwaitIdle(1) with a 1 s request timeout: res=%v err=%v", res, err)
+	}
+	mu.Lock()
+	sent := awaitBody
+	mu.Unlock()
+	if sent["scope"] != "all" || sent["timeoutSeconds"] != float64(1) {
+		t.Fatalf("awaitIdle body = %v, want scope all and timeoutSeconds 1", sent)
 	}
 	// Every other control request keeps RequestTimeout.
 	if _, err := world.Control("GET", "/v1/slow", nil); err == nil {
