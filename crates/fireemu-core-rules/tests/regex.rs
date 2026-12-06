@@ -819,3 +819,17 @@ mod scoped_flag_properties {
         }
     }
 }
+
+/// Compiled patterns compare by what they match: the flags in force at a leaf are part of it,
+/// and a leaf written without flags carries none.
+#[test]
+fn compiled_patterns_compare_their_flags_and_groups() {
+    let compile = |pattern: &str| Regex::new(pattern).unwrap();
+    assert_eq!(compile("a(?i:b)"), compile("a(?i:b)"));
+    assert_ne!(compile("(?i)a"), compile("a"));
+    assert_ne!(compile("(?i:a)"), compile("(?s:a)"));
+    assert_ne!(compile("(?:a)"), compile("(?:b)"));
+    assert_ne!(compile("(a)"), compile("(?:a)"));
+    assert!(!format!("{:?}", compile("a.[b](?-i:c)")).contains("Flagged"));
+    assert!(format!("{:?}", compile("(?i)a")).contains("Flagged"));
+}
