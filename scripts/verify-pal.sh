@@ -20,6 +20,8 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
+INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated"
+
 verify_kernel() {
   label=$1
   src=$2
@@ -32,8 +34,7 @@ verify_kernel() {
     only_args="$only_args --only-function $fn"
   done
   # shellcheck disable=SC2086
-  "$pal" -q --portable -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated \
-    -DC2PULSE -DFEMU_SCALAR_SCANS $only_args "$src" -o "$out"
+  "$pal" -q --portable $INC -DC2PULSE -DFEMU_SCALAR_SCANS $only_args "$src" -o "$out"
   for fn in "$@"; do
     verified=0
     for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
@@ -53,17 +54,28 @@ verify_kernel() {
   echo "[pal] $label ... OK"
 }
 
-# 1. femu_arena.h + femu_arena.c: alignment, chunk growth, checkpoint predicates, bounded zeroing
+# 1. femu_arena.{h,c} (5 kernels)
 verify_kernel "femu_arena" "native/base/femu_arena.c" \
   femu_align_up_u64 femu_arena_next_chunk_cap femu_ckpt_keep_on_rollback femu_ckpt_keep_on_rebaseline femu_arena_zero_range
 
-# 2. femu_slice.h + femu_utf8.c: RFC 3629 UTF-8 step, unbounded UTF-8 validator, UTF-16 unit counter, dunder check
+# 2. femu_slice.h + femu_utf8.c (4 kernels)
 verify_kernel "femu_utf8" "native/base/femu_utf8.c" \
   femu_utf8_step femu_utf8_validate femu_utf8_utf16_units femu_is_dunder_reserved
 
-if [ -f "native/codec/femu_order_key.c" ]; then
-  verify_kernel "femu_order_key" "native/codec/femu_order_key.c" \
-    femu_f64_order_bits femu_write_be64 femu_write_be16 femu_escaped_bytes_bound femu_checked_add_u64 femu_checked_vector_key_bytes
-fi
+# 3. femu_order_key.{h,c} (6 kernels)
+verify_kernel "femu_order_key" "native/codec/femu_order_key.c" \
+  femu_f64_order_bits femu_write_be64 femu_write_be16 femu_escaped_bytes_bound femu_checked_add_u64 femu_checked_vector_key_bytes
 
-echo "All C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."
+# 4. femu_cow_btree.{h,c} (3 kernels)
+verify_kernel "femu_cow_btree" "native/store/femu_cow_btree.c" \
+  femu_btree_key_prefix_be64 femu_btree_is_valid_snap_name femu_btree_prefix_lower_bound
+
+# 5. femu_json.{h,c} (3 kernels)
+verify_kernel "femu_json" "native/json/femu_json.c" \
+  femu_json_is_ws femu_json_utf8_scalar_len femu_json_skip_ws
+
+# 6. femu_crypto.{h,c} (5 kernels)
+verify_kernel "femu_crypto" "native/crypto/femu_crypto.c" \
+  femu_b64url_encoded_len femu_b64url_decoded_len femu_sha256_rotr32 femu_crc32c_byte_sw femu_sha256_compress_block
+
+echo "All 26 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

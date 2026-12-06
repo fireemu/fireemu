@@ -19,7 +19,7 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/extract.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-for module in FemuOrderSpec FemuPbWire; do
+for module in FemuOrderSpec FemuPbWire FemuBTreeSpec FemuJsonEscape FemuCrypto; do
   echo "[fstar] Verifying proof/fstar/$module.fst ..."
   "$fstar" --report_assumes error --z3rlimit 30 --warn_error -288 \
     --include proof/fstar --cache_checked_modules --cache_dir "$cache" \
@@ -27,38 +27,55 @@ for module in FemuOrderSpec FemuPbWire; do
 done
 
 update=${1:-}
-dest="native/codec/generated"
-extract_dir="$scratch/pbwire"
-mkdir -p "$extract_dir"
 
-echo "[krml] Extracting FemuPbWire -> $dest/FemuPbWire.{c,h} ..."
-"$fstar" --include proof/fstar --cache_dir "$cache" --codegen KrmlC \
-  --custard_entry FemuPbWire.pb_read_varint64 \
-  --custard_entry FemuPbWire.pb_read_tag \
-  --custard_entry FemuPbWire.pb_read_len_delim \
-  --custard_entry FemuPbWire.pb_skip_payload \
-  -o "$extract_dir/pbwire.krml" proof/fstar/FemuPbWire.fst
+extract_bundle() {
+  bundle=$1
+  src_fst=$2
+  dest=$3
+  shift 3
 
-"$krml" -minimal -drop Prims -ftail-calls -add-early-include '"femu_krml_runtime.h"' \
-  -bundle 'Custard=*[rename=FemuPbWire,rename-prefix]' \
-  -skip-compilation -tmpdir "$extract_dir" "$extract_dir/pbwire.krml"
+  extract_dir="$scratch/$bundle"
+  mkdir -p "$extract_dir"
+  echo "[krml] Extracting $bundle -> $dest/$bundle.{c,h} ..."
+  entry_args=""
+  for fn in "$@"; do
+    entry_args="$entry_args --custard_entry ${bundle}.${fn}"
+  done
 
-if grep -q 'init_globals' "$extract_dir/FemuPbWire.h"; then
-  echo "ERROR: Extracted FemuPbWire.h must not require mutable global initialization" >&2
-  exit 1
-fi
+  # shellcheck disable=SC2086
+  "$fstar" --include proof/fstar --cache_dir "$cache" --codegen KrmlC \
+    $entry_args -o "$extract_dir/${bundle}.krml" "$src_fst"
 
-mkdir -p "$extract_dir/stable"
-for file in FemuPbWire.c FemuPbWire.h; do
-  sed 's/[[:blank:]]*$//; /KaRaMeL invocation:/d; ${/^$/d;}' "$extract_dir/$file" > "$extract_dir/stable/$file"
-done
+  "$krml" -minimal -drop Prims -ftail-calls -add-early-include '"femu_krml_runtime.h"' \
+    -bundle "Custard=*[rename=${bundle},rename-prefix]" \
+    -skip-compilation -tmpdir "$extract_dir" "$extract_dir/${bundle}.krml"
 
-if [ "$update" = "--update" ]; then
-  mkdir -p "$dest"
-  cp "$extract_dir/stable/FemuPbWire.c" "$extract_dir/stable/FemuPbWire.h" "$dest/"
-  echo "[krml] Updated $dest/FemuPbWire.{c,h}"
-else
-  diff -u "$dest/FemuPbWire.c" "$extract_dir/stable/FemuPbWire.c"
-  diff -u "$dest/FemuPbWire.h" "$extract_dir/stable/FemuPbWire.h"
-  echo "[krml] Extraction diff verified OK"
-fi
+  if grep -q 'init_globals' "$extract_dir/${bundle}.h"; then
+    echo "ERROR: Extracted ${bundle}.h must not require mutable global initialization" >&2
+    exit 1
+  fi
+
+  mkdir -p "$extract_dir/stable"
+  for file in "${bundle}.c" "${bundle}.h"; do
+    sed 's/[[:blank:]]*$//; /KaRaMeL invocation:/d; ${/^$/d;}' "$extract_dir/$file" > "$extract_dir/stable/$file"
+  done
+
+  if [ "$update" = "--update" ]; then
+    mkdir -p "$dest"
+    cp "$extract_dir/stable/${bundle}.c" "$extract_dir/stable/${bundle}.h" "$dest/"
+    echo "[krml] Updated $dest/${bundle}.{c,h}"
+  else
+    diff -u "$dest/${bundle}.c" "$extract_dir/stable/${bundle}.c"
+    diff -u "$dest/${bundle}.h" "$extract_dir/stable/${bundle}.h"
+    echo "[krml] $bundle extraction diff verified OK"
+  fi
+}
+
+extract_bundle "FemuPbWire" "proof/fstar/FemuPbWire.fst" "native/codec/generated" \
+  pb_read_varint64 pb_read_tag pb_read_len_delim pb_skip_payload
+
+extract_bundle "FemuJsonEscape" "proof/fstar/FemuJsonEscape.fst" "native/json/generated" \
+  json_decode_escape
+
+extract_bundle "FemuCrypto" "proof/fstar/FemuCrypto.fst" "native/crypto/generated" \
+  ct_memeq b64url_encode_sextet b64url_decode_byte b64std_encode_sextet b64std_decode_byte

@@ -50,11 +50,20 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 name = "femu-diff-oracle"
 version = "0.1.0"
 dependencies = [
+ "fireemu-core-auth",
  "fireemu-core-firestore",
  "fireemu-core-types",
  "fireemu-proto-firestore",
  "prost",
  "prost-types",
+]
+
+[[package]]
+name = "fireemu-core-auth"
+version = "0.78.2"
+dependencies = [
+ "fireemu-core-limits",
+ "fireemu-core-types",
 ]
 
 [[package]]

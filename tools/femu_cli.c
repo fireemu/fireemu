@@ -5,6 +5,9 @@
 #include <time.h>
 
 #include "femu_arena.h"
+#include "femu_cow_btree.h"
+#include "femu_crypto.h"
+#include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_slice.h"
 
@@ -124,6 +127,265 @@ static int cmd_diff_path(void) {
   return 0;
 }
 
+static void print_hex(const uint8_t *p, size_t n) {
+  static const char kHex[] = "0123456789abcdef";
+  for (size_t i = 0U; i < n; i++) {
+    putchar(kHex[(p[i] >> 4U) & 0xFU]);
+    putchar(kHex[p[i] & 0xFU]);
+  }
+}
+
+typedef struct {
+  size_t count;
+} cli_scan_ctx_t;
+
+static bool cli_scan_printer(femu_slice_t key, femu_slice_t val, void *user_ctx) {
+  cli_scan_ctx_t *ctx = (cli_scan_ctx_t *)user_ctx;
+  if (ctx->count > 0U) {
+    putchar(',');
+  }
+  print_hex(key.ptr, key.len);
+  putchar('=');
+  print_hex(val.ptr, val.len);
+  ctx->count += 1U;
+  return true;
+}
+
+static int cmd_diff_btree(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+
+  char *line = NULL;
+  size_t cap = 0U;
+  uint8_t kb[4096], vb[4096];
+
+  while (getline(&line, &cap, stdin) > 0) {
+    size_t len = strlen(line);
+    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
+      line[--len] = '\0';
+    }
+    if (len == 0U) continue;
+
+    char *toks[10] = {0};
+    size_t nt = 0U;
+    char *p = line;
+    while (nt < 10U) {
+      toks[nt++] = p;
+      char *tab = strchr(p, '\t');
+      if (tab == NULL) break;
+      *tab = '\0';
+      p = tab + 1;
+    }
+    if (nt == 0U) continue;
+    const char *op = toks[0];
+    if (strcmp(op, "PUT") == 0 && nt == 3U) {
+      size_t kl = 0U, vl = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), kb, sizeof(kb), &kl) ||
+          !decode_hex(toks[2], strlen(toks[2]), vb, sizeof(vb), &vl)) return 2;
+      bool chg = false;
+      femu_store_err_t e = femu_btree_upsert(
+          &tree, femu_slice_from_bytes(kb, kl), femu_slice_from_bytes(vb, vl), &chg);
+      printf("PUT\t%d\t%d\t%zu\t%" PRIu64 "\n", (int)e, chg ? 1 : 0, tree.entry_count, tree.commit_version);
+    } else if (strcmp(op, "DEL") == 0 && nt == 2U) {
+      size_t kl = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), kb, sizeof(kb), &kl)) return 2;
+      bool rem = false;
+      femu_store_err_t e = femu_btree_remove(&tree, femu_slice_from_bytes(kb, kl), &rem);
+      printf("DEL\t%d\t%d\t%zu\t%" PRIu64 "\n", (int)e, rem ? 1 : 0, tree.entry_count, tree.commit_version);
+    } else if (strcmp(op, "GET") == 0 && nt == 2U) {
+      size_t kl = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), kb, sizeof(kb), &kl)) return 2;
+      femu_slice_t got;
+      bool ok = femu_btree_get(&tree, femu_slice_from_bytes(kb, kl), &got);
+      printf("GET\t%d\t", ok ? 1 : 0);
+      if (ok) print_hex(got.ptr, got.len);
+      putchar('\n');
+    } else if (strcmp(op, "SNAP") == 0 && nt == 2U) {
+      size_t nl = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), kb, sizeof(kb), &nl)) return 2;
+      femu_store_err_t e = femu_btree_checkpoint(&tree, femu_slice_from_bytes(kb, nl));
+      printf("SNAP\t%d\n", e == FEMU_STORE_OK ? 1 : 0);
+    } else if (strcmp(op, "RESTORE") == 0 && nt == 2U) {
+      size_t nl = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), kb, sizeof(kb), &nl)) return 2;
+      femu_store_err_t e = femu_btree_restore(&tree, femu_slice_from_bytes(kb, nl));
+      printf("RESTORE\t%d\t%zu\t%" PRIu64 "\n", e == FEMU_STORE_OK ? 1 : 0, tree.entry_count, tree.commit_version);
+    } else if (strcmp(op, "DELSNAP") == 0 && nt == 2U) {
+      size_t nl = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), kb, sizeof(kb), &nl)) return 2;
+      femu_store_err_t e = femu_btree_delete_checkpoint(&tree, femu_slice_from_bytes(kb, nl));
+      printf("DELSNAP\t%d\n", e == FEMU_STORE_OK ? 1 : 0);
+    } else if (strcmp(op, "REBASE") == 0) {
+      femu_store_err_t e = femu_btree_rebaseline(&tree);
+      printf("REBASE\t%d\n", e == FEMU_STORE_OK ? 1 : 0);
+    } else if (strcmp(op, "RESET") == 0) {
+      femu_store_err_t e = femu_btree_reset_state(&tree);
+      printf("RESET\t%d\t%zu\t%" PRIu64 "\n", e == FEMU_STORE_OK ? 1 : 0, tree.entry_count, tree.commit_version);
+    } else if (strcmp(op, "SCAN") == 0 && nt == 8U) {
+      int sbk = atoi(toks[1]);
+      size_t skl = 0U, ekl = 0U;
+      if (!decode_hex(toks[2], strlen(toks[2]), kb, sizeof(kb), &skl)) return 2;
+      int ebk = atoi(toks[3]);
+      if (!decode_hex(toks[4], strlen(toks[4]), vb, sizeof(vb), &ekl)) return 2;
+      bool desc = atoi(toks[5]) != 0;
+      size_t off = (size_t)strtoull(toks[6], NULL, 10);
+      size_t lim = (size_t)strtoull(toks[7], NULL, 10);
+      femu_range_bound_t sb = {(femu_range_bound_kind_t)sbk, femu_slice_from_bytes(kb, skl)};
+      femu_range_bound_t eb = {(femu_range_bound_kind_t)ebk, femu_slice_from_bytes(vb, ekl)};
+      printf("SCAN\t");
+      cli_scan_ctx_t sctx = {0U};
+      size_t vis = femu_btree_range_scan(&tree, sb, eb, desc, off, lim, cli_scan_printer, &sctx);
+      printf("\t%zu\n", vis);
+    } else {
+      return 2;
+    }
+  }
+
+  free(line);
+  femu_btree_destroy(&tree);
+  return 0;
+}
+
+static void print_canonical_json_summary(const femu_json_val_t *v) {
+  switch (v->kind) {
+    case FEMU_JSON_NULL:
+      printf("N");
+      break;
+    case FEMU_JSON_BOOL:
+      printf("B:%d", v->u.bool_val ? 1 : 0);
+      break;
+    case FEMU_JSON_INT64:
+      printf("I:%" PRId64, v->u.int64_val);
+      break;
+    case FEMU_JSON_DOUBLE: {
+      uint64_t bits = 0ULL;
+      double dv = v->u.double_val == 0.0 ? 0.0 : v->u.double_val;
+      memcpy(&bits, &dv, 8U);
+      printf("F:%016" PRIx64, bits);
+      break;
+    }
+    case FEMU_JSON_STRING:
+      printf("S:");
+      print_hex(v->u.str_val.ptr, v->u.str_val.len);
+      break;
+    case FEMU_JSON_ARRAY:
+      printf("[");
+      for (size_t i = 0U; i < v->u.array_val.count; i++) {
+        if (i > 0U) putchar(',');
+        print_canonical_json_summary(&v->u.array_val.items[i]);
+      }
+      printf("]");
+      break;
+    case FEMU_JSON_OBJECT:
+      printf("{");
+      for (size_t i = 0U; i < v->u.object_val.count; i++) {
+        if (i > 0U) putchar(',');
+        print_hex(v->u.object_val.members[i].key.ptr, v->u.object_val.members[i].key.len);
+        putchar(':');
+        print_canonical_json_summary(v->u.object_val.members[i].value);
+      }
+      printf("}");
+      break;
+  }
+}
+
+static int cmd_diff_json(void) {
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 65536U)) return 1;
+
+  char *line = NULL;
+  size_t cap = 0U;
+  uint8_t buf[65536];
+
+  while (getline(&line, &cap, stdin) > 0) {
+    size_t len = strlen(line);
+    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
+      line[--len] = '\0';
+    }
+    size_t blen = 0U;
+    if (!decode_hex(line, len, buf, sizeof(buf), &blen)) return 2;
+
+    femu_arena_reset_state(&arena);
+    if (!femu_utf8_validate(buf, blen)) {
+      printf("ERR\tutf8\n");
+      continue;
+    }
+    /* Match `fireemu_core_types::json::parse` (`allow_nonfinite_float = true`, `max_depth = 64`) */
+    femu_json_parse_opts_t opts = {64U, true};
+    femu_json_val_t root;
+    femu_json_err_t err = femu_json_parse_ex(femu_slice_from_bytes(buf, blen), &arena, opts, &root, NULL);
+    if (err != FEMU_JSON_OK) {
+      printf("ERR\t%d\n", (int)err);
+    } else {
+      printf("OK\t");
+      print_canonical_json_summary(&root);
+      putchar('\n');
+    }
+  }
+
+  free(line);
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
+static int cmd_diff_crypto(void) {
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 65536U)) return 1;
+
+  char *line = NULL;
+  size_t cap = 0U;
+  uint8_t data[16384], key[4096];
+
+  while (getline(&line, &cap, stdin) > 0) {
+    size_t len = strlen(line);
+    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
+      line[--len] = '\0';
+    }
+    char *tab = strchr(line, '\t');
+    if (tab == NULL) return 2;
+    *tab = '\0';
+    size_t dlen = 0U, klen = 0U;
+    if (!decode_hex(line, strlen(line), data, sizeof(data), &dlen) ||
+        !decode_hex(tab + 1, strlen(tab + 1), key, sizeof(key), &klen)) {
+      return 2;
+    }
+
+    femu_arena_reset_state(&arena);
+    femu_slice_t ds = femu_slice_from_bytes(data, dlen);
+    femu_slice_t ks = femu_slice_from_bytes(key, klen);
+
+    uint8_t sha[32], hmac[32];
+    femu_sha256(ds, sha);
+    femu_hmac_sha256(ks, ds, hmac);
+    uint32_t crc = femu_crc32c(ds);
+
+    femu_slice_t b64u, b64s;
+    (void)femu_base64url_encode(ds, &arena, &b64u);
+    (void)femu_base64_std_encode(ds, &arena, &b64s);
+
+    /* Also test `base64url_decode_ex(..., false)` on `ds` as candidate text to compare vs `jwt.rs` */
+    femu_slice_t dec_cand;
+    bool cand_ok = femu_base64url_decode_ex(ds, false, &arena, &dec_cand) == FEMU_CRYPTO_OK;
+
+    print_hex(sha, 32U);
+    putchar('\t');
+    print_hex(hmac, 32U);
+    printf("\t%08x\t%.*s\t%.*s\t%d\t",
+           crc,
+           (int)b64u.len, b64u.len > 0U ? (const char *)b64u.ptr : "",
+           (int)b64s.len, b64s.len > 0U ? (const char *)b64s.ptr : "",
+           cand_ok ? 1 : 0);
+    if (cand_ok) {
+      print_hex(dec_cand.ptr, dec_cand.len);
+    }
+    putchar('\n');
+  }
+
+  free(line);
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 static int cmd_bench(uint64_t iters) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 65536U)) return 1;
@@ -195,6 +457,80 @@ static int cmd_bench(uint64_t iters) {
          sink_cmp,
          sink_bytes);
 
+  /* --- Milestone 2 Reference Benchmarks --- */
+  /* Benchmark 4: 1,000-doc ordered store `checkpoint` + 4 CoW mutations + `restore` */
+  femu_cow_btree_t btree;
+  femu_btree_init(&btree);
+  for (int d = 0; d < 1000; d++) {
+    char kb[48], vb[64];
+    int kl = snprintf(kb, sizeof(kb), "projects/p1/docs/users/user_%06d", d);
+    int vl = snprintf(vb, sizeof(vb), "payload_document_body_%06d_0123456789abcdef", d);
+    (void)femu_btree_upsert(&btree, femu_slice_from_bytes((const uint8_t *)kb, (size_t)kl),
+                            femu_slice_from_bytes((const uint8_t *)vb, (size_t)vl), NULL);
+  }
+  uint64_t snap_iters = iters / 10ULL > 0ULL ? (iters / 10ULL) : 1000ULL;
+  volatile size_t sink_snap = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < snap_iters; i++) {
+    (void)femu_btree_checkpoint(&btree, femu_slice_from_cstr("step"));
+    (void)femu_btree_upsert(&btree, femu_slice_from_cstr("projects/p1/docs/users/user_000100"),
+                            femu_slice_from_cstr("mutated_1"), NULL);
+    (void)femu_btree_upsert(&btree, femu_slice_from_cstr("projects/p1/docs/users/user_000500"),
+                            femu_slice_from_cstr("mutated_2"), NULL);
+    (void)femu_btree_remove(&btree, femu_slice_from_cstr("projects/p1/docs/users/user_000750"), NULL);
+    (void)femu_btree_upsert(&btree, femu_slice_from_cstr("projects/p1/docs/users/user_001005"),
+                            femu_slice_from_cstr("inserted_new"), NULL);
+    (void)femu_btree_restore(&btree, femu_slice_from_cstr("step"));
+    sink_snap += btree.entry_count;
+  }
+  uint64_t dt_snap = monotonic_ns() - t0;
+  femu_btree_destroy(&btree);
+
+  /* Benchmark 5: Zero-copy SIMD JSON parse + `sub` lookup on realistic Auth token payload */
+  static const char kAuthJson[] =
+      "{\"iss\":\"https://securetoken.google.com/my-prod-project-01\","
+      "\"aud\":\"my-prod-project-01\",\"auth_time\":1700000000,"
+      "\"user_id\":\"user_9988776655\",\"sub\":\"user_9988776655\","
+      "\"iat\":1700000000,\"exp\":1700003600,\"email\":\"alice@example.com\","
+      "\"email_verified\":true,\"firebase\":{\"sign_in_provider\":\"password\"}}";
+  femu_slice_t json_in = femu_slice_from_bytes((const uint8_t *)kAuthJson, sizeof(kAuthJson) - 1U);
+  volatile size_t sink_json = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < iters; i++) {
+    femu_arena_reset_state(&arena);
+    femu_json_val_t jroot;
+    if (femu_json_parse(json_in, &arena, &jroot) == FEMU_JSON_OK) {
+      const femu_json_val_t *sub = femu_json_object_get(&jroot, femu_slice_from_cstr("sub"));
+      if (sub != NULL) sink_json += sub->u.str_val.len;
+    }
+  }
+  uint64_t dt_json = monotonic_ns() - t0;
+
+  /* Benchmark 6: 1 KiB Storage `CRC32C` + `SHA-256` + `Base64url` digest encoding */
+  uint8_t blob1k[1024];
+  for (size_t i = 0U; i < sizeof(blob1k); i++) blob1k[i] = (uint8_t)(i * 31U + 7U);
+  femu_slice_t blob_slice = femu_slice_from_bytes(blob1k, sizeof(blob1k));
+  volatile uint32_t sink_crc = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < iters; i++) {
+    femu_arena_reset_state(&arena);
+    uint8_t digest[32];
+    uint32_t c = femu_crc32c(blob_slice);
+    femu_sha256(blob_slice, digest);
+    femu_slice_t b64;
+    (void)femu_base64url_encode(femu_slice_from_bytes(digest, 32U), &arena, &b64);
+    sink_crc ^= c ^ (uint32_t)b64.len;
+  }
+  uint64_t dt_crypto = monotonic_ns() - t0;
+
+  printf("BENCH_C_M2\tcow_snap_cycle_ns=%.2f\tjson_parse_ns=%.2f\tcrypto_1k_ns=%.2f\tsink=%zu/%zu/%u\n",
+         (double)dt_snap / (double)snap_iters,
+         (double)dt_json / (double)iters,
+         (double)dt_crypto / (double)iters,
+         sink_snap,
+         sink_json,
+         sink_crc);
+
   free(wire_a);
   free(wire_b);
   femu_arena_destroy(&arena);
@@ -208,10 +544,19 @@ int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "diff-path") == 0) {
     return cmd_diff_path();
   }
+  if (argc >= 2 && strcmp(argv[1], "diff-btree") == 0) {
+    return cmd_diff_btree();
+  }
+  if (argc >= 2 && strcmp(argv[1], "diff-json") == 0) {
+    return cmd_diff_json();
+  }
+  if (argc >= 2 && strcmp(argv[1], "diff-crypto") == 0) {
+    return cmd_diff_crypto();
+  }
   if (argc >= 2 && strcmp(argv[1], "bench") == 0) {
     uint64_t iters = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 500000ULL;
     return cmd_bench(iters);
   }
-  fprintf(stderr, "Usage: %s <diff-pb-order|diff-path|bench [iters]>\n", argv[0]);
+  fprintf(stderr, "Usage: %s <diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|bench [iters]>\n", argv[0]);
   return 1;
 }

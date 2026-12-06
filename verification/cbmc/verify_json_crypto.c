@@ -1,0 +1,83 @@
+#define FEMU_SCALAR_SCANS 1
+#define FEMU_ARENA_MIN_CHUNK_CAP 64ULL
+#define FEMU_ARENA_MAX_TOTAL_BYTES 256ULL
+#define FEMU_ARENA_MAX_CHECKPOINTS 2U
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#undef memcpy
+#undef memmove
+#undef memset
+
+#include "../../native/base/femu_arena.c"
+#include "../../native/base/femu_utf8.c"
+#include "../../native/json/generated/FemuJsonEscape.c"
+#include "../../native/json/femu_json.h"
+#include "../../native/crypto/generated/FemuCrypto.c"
+#include "../../native/crypto/femu_crypto.c"
+
+uint8_t nondet_u8(void);
+uint32_t nondet_u32(void);
+
+/* Harness 1: Pulse `ct_memeq` exact equivalence + untrusted `Base64url` decoder safety under OOM */
+void proof_crypto_ct_and_b64url(void) {
+  uint32_t clen = nondet_u32();
+  __CPROVER_assume(clen <= 4U);
+  uint8_t ca[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  uint8_t cb[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  bool ref_eq =
+      (clen <= 0U || ca[0U] == cb[0U]) && (clen <= 1U || ca[1U] == cb[1U]) &&
+      (clen <= 2U || ca[2U] == cb[2U]) && (clen <= 3U || ca[3U] == cb[3U]);
+  assert(FemuCrypto_ct_memeq(ca, cb, clen) == ref_eq);
+
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 64U)) {
+    return;
+  }
+  /* Symbolic untrusted 0..4 byte Base64url input: `len == 1` MUST be rejected, and any accepted
+     canonical decode (`rlen` in `0..3`) MUST roundtrip identically through `femu_base64url_encode`. */
+  uint32_t blen = nondet_u32();
+  __CPROVER_assume(blen <= 4U);
+  uint8_t bbuf[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  femu_slice_t in_b64 = femu_slice_from_bytes(bbuf, blen);
+  femu_slice_t dec;
+  femu_crypto_err_t derr = femu_base64url_decode(in_b64, &arena, &dec);
+  if (blen == 1U) {
+    assert(derr == FEMU_CRYPTO_ERR_INVALID_BASE64);
+  }
+  if (derr == FEMU_CRYPTO_OK) {
+    assert(dec.len <= 3U);
+    if (dec.len == 3U) {
+      femu_slice_t reenc;
+      if (femu_base64url_encode(dec, &arena, &reenc) == FEMU_CRYPTO_OK) {
+        assert(reenc.len == 4U);
+        assert(reenc.ptr[0U] == bbuf[0U] && reenc.ptr[1U] == bbuf[1U] &&
+               reenc.ptr[2U] == bbuf[2U] && reenc.ptr[3U] == bbuf[3U]);
+      }
+    }
+  }
+  femu_arena_destroy(&arena);
+}
+
+/* Harness 2: Pulse `FemuJsonEscape_json_decode_escape` bounds, surrogate safety, & UTF-8 shrinkage */
+void proof_json_escape_bounds(void) {
+  uint32_t elen = nondet_u32();
+  __CPROVER_assume(elen <= 12U);
+  uint8_t ebuf[12] = {
+      nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8(),
+      nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8(),
+  };
+  uint32_t cp = 0U, next_off = 0U;
+  uint8_t st = FemuJsonEscape_json_decode_escape(ebuf, elen, 0U, elen, &cp, &next_off);
+  if (st == 0U) {
+    assert(next_off >= 1U && next_off <= elen);
+    assert(cp <= 0x10FFFFU && (cp < 0xD800U || cp >= 0xE000U));
+    assert(femu_json_utf8_scalar_len(cp) <= next_off + 1U);
+  } else {
+    assert(st >= 1U && st <= 4U);
+    assert(cp == 0U && next_off == 0U);
+  }
+}

@@ -1,0 +1,4 @@
+PayloadLenClass: empty_0, rem1_mod3, rem2_mod3, exact_55_oneblock, boundary_56_twoblock, exact_64_block, multi_block_137
+HmacKeyClass: short_key_16, exact_block_64, long_hashed_key_100
+Base64Mutation: valid_unpadded_url, valid_padded_std, reject_padding_in_url, reject_std_chars_in_url, reject_len_mod4_eq1, reject_nonzero_trailing_bits
+JwtCase: hs256_valid, hs256_sig_tampered, hs256_payload_tampered, alg_none_allowed, alg_none_rejected_strict, alg_none_with_nonempty_sig_err

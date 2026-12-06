@@ -3,14 +3,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Bound;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use fireemu_core_auth::jwt::{base64url_decode, base64url_encode};
 use fireemu_core_firestore::field_path::{FieldPath, FieldPathError};
 use fireemu_core_firestore::path::DocumentPath;
 use fireemu_core_firestore::size::document_name_size;
 use fireemu_core_firestore::value::{GeoPoint, Timestamp, Value};
+use fireemu_core_types::hash::{base64_standard, crc32c, Sha256};
 use fireemu_core_types::ids::DocumentId;
+use fireemu_core_types::json::{parse as parse_json_ref, JsonValue};
 use fireemu_proto_firestore::google::firestore::v1 as pb;
 use fireemu_proto_firestore::google::r#type::LatLng;
 use prost::Message;
@@ -710,6 +714,472 @@ fn run_diff_paths_and_utf8(c_cli: &str) {
     );
 }
 
+fn is_valid_snap_name_ref(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > 64 || name == b"__fireemu_baseline__" {
+        return false;
+    }
+    name.iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
+}
+
+fn run_diff_btree(c_cli: &str) {
+    let mut rng = XorShift64(0x1357_9bdf_2468_ace0);
+    let mut cmds: Vec<String> = Vec::new();
+    let mut expected: Vec<String> = Vec::new();
+
+    let mut live: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut ver: u64 = 0;
+    let mut base_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut base_ver: u64 = 0;
+    let mut snaps: HashMap<Vec<u8>, (BTreeMap<Vec<u8>, Vec<u8>>, u64)> = HashMap::new();
+
+    let snap_names: Vec<Vec<u8>> = vec![
+        b"s1".to_vec(),
+        b"s2".to_vec(),
+        b"s3.alpha_01-ok".to_vec(),
+        b"".to_vec(),
+        b"__fireemu_baseline__".to_vec(),
+        b"bad/slash".to_vec(),
+    ];
+
+    let make_key = |idx: u64| -> Vec<u8> {
+        if idx % 5 == 0 {
+            format!("long_shared_prefix_0000_{:04}", idx % 120).into_bytes()
+        } else {
+            format!("k{:03}", idx % 120).into_bytes()
+        }
+    };
+
+    for step in 0..3000u64 {
+        let r = rng.next() % 100;
+        if r < 40 {
+            let k = make_key(rng.next());
+            let v = format!("val_{}", rng.next() % 8).into_bytes();
+            cmds.push(format!("PUT\t{}\t{}", to_hex(&k), to_hex(&v)));
+            let chg = match live.get(&k) {
+                Some(old) if old == &v => false,
+                _ => {
+                    live.insert(k, v);
+                    ver += 1;
+                    true
+                }
+            };
+            expected.push(format!(
+                "PUT\t0\t{}\t{}\t{}",
+                if chg { 1 } else { 0 },
+                live.len(),
+                ver
+            ));
+        } else if r < 60 {
+            let k = make_key(rng.next());
+            cmds.push(format!("DEL\t{}", to_hex(&k)));
+            let rem = live.remove(&k).is_some();
+            if rem {
+                ver += 1;
+            }
+            expected.push(format!(
+                "DEL\t0\t{}\t{}\t{}",
+                if rem { 1 } else { 0 },
+                live.len(),
+                ver
+            ));
+        } else if r < 72 {
+            let k = make_key(rng.next());
+            cmds.push(format!("GET\t{}", to_hex(&k)));
+            match live.get(&k) {
+                Some(v) => expected.push(format!("GET\t1\t{}", to_hex(v))),
+                None => expected.push("GET\t0\t".to_string()),
+            }
+        } else if r < 80 {
+            let nm = if step % 9 == 0 {
+                format!("slot_{}", step % 20).into_bytes()
+            } else {
+                snap_names[(rng.next() as usize) % snap_names.len()].clone()
+            };
+            cmds.push(format!("SNAP\t{}", to_hex(&nm)));
+            let ok = if !is_valid_snap_name_ref(&nm) {
+                false
+            } else if snaps.contains_key(&nm) || snaps.len() < 16 {
+                snaps.insert(nm, (live.clone(), ver));
+                true
+            } else {
+                false
+            };
+            expected.push(format!("SNAP\t{}", if ok { 1 } else { 0 }));
+        } else if r < 85 {
+            let nm = snap_names[(rng.next() as usize) % snap_names.len()].clone();
+            cmds.push(format!("RESTORE\t{}", to_hex(&nm)));
+            let ok = if is_valid_snap_name_ref(&nm) {
+                if let Some((m, sv)) = snaps.get(&nm) {
+                    live = m.clone();
+                    ver = *sv;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            expected.push(format!(
+                "RESTORE\t{}\t{}\t{}",
+                if ok { 1 } else { 0 },
+                live.len(),
+                ver
+            ));
+        } else if r < 88 {
+            let nm = snap_names[(rng.next() as usize) % snap_names.len()].clone();
+            cmds.push(format!("DELSNAP\t{}", to_hex(&nm)));
+            let ok = is_valid_snap_name_ref(&nm) && snaps.remove(&nm).is_some();
+            expected.push(format!("DELSNAP\t{}", if ok { 1 } else { 0 }));
+        } else if r < 90 {
+            cmds.push("REBASE".to_string());
+            base_map = live.clone();
+            base_ver = ver;
+            expected.push("REBASE\t1".to_string());
+        } else if r < 92 {
+            cmds.push("RESET".to_string());
+            live = base_map.clone();
+            ver = base_ver;
+            expected.push(format!("RESET\t1\t{}\t{}", live.len(), ver));
+        } else {
+            let sbk = (rng.next() % 3) as usize;
+            let ebk = (rng.next() % 3) as usize;
+            let sk = make_key(rng.next());
+            let ek = make_key(rng.next());
+            let desc = (rng.next() & 1) != 0;
+            let off = (rng.next() % 4) as usize;
+            let lim = (rng.next() % 8) as usize;
+
+            cmds.push(format!(
+                "SCAN\t{sbk}\t{}\t{ebk}\t{}\t{}\t{off}\t{lim}",
+                to_hex(&sk),
+                to_hex(&ek),
+                if desc { 1 } else { 0 }
+            ));
+
+            let empty_inv = sbk != 0
+                && ebk != 0
+                && (sk > ek || (sk == ek && (sbk == 2 || ebk == 2)));
+            let items: Vec<(&Vec<u8>, &Vec<u8>)> = if empty_inv {
+                Vec::new()
+            } else {
+                let b_start = match sbk {
+                    0 => Bound::Unbounded,
+                    1 => Bound::Included(sk.clone()),
+                    _ => Bound::Excluded(sk.clone()),
+                };
+                let b_end = match ebk {
+                    0 => Bound::Unbounded,
+                    1 => Bound::Included(ek.clone()),
+                    _ => Bound::Excluded(ek.clone()),
+                };
+                let mut v: Vec<_> = live.range((b_start, b_end)).collect();
+                if desc {
+                    v.reverse();
+                }
+                let iter = v.into_iter().skip(off);
+                if lim > 0 {
+                    iter.take(lim).collect()
+                } else {
+                    iter.collect()
+                }
+            };
+            let joined = items
+                .iter()
+                .map(|(k, v)| format!("{}={}", to_hex(k), to_hex(v)))
+                .collect::<Vec<_>>()
+                .join(",");
+            expected.push(format!("SCAN\t{joined}\t{}", items.len()));
+        }
+    }
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-btree")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-btree");
+    let mut child_stdin = child.stdin.take().unwrap();
+    let cmds_clone = cmds.clone();
+    let writer = std::thread::spawn(move || {
+        for c in &cmds_clone {
+            writeln!(child_stdin, "{c}").unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-btree");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-btree failed");
+
+    let lines: Vec<String> = BufReader::new(&out.stdout[..])
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
+    assert_eq!(lines.len(), expected.len());
+    for (idx, (got, exp)) in lines.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            got, exp,
+            "BTREE MISMATCH at step #{idx} (`{}`):\n  C    = {got}\n  Rust = {exp}",
+            cmds[idx]
+        );
+    }
+    println!(
+        "[diff-oracle] Verified {} stateful CoW B+Tree mutations, O(1) snapshots, and bidirectional range scans (0 divergences).",
+        expected.len()
+    );
+}
+
+fn summarize_rust_json(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Null => "N".to_string(),
+        JsonValue::Bool(b) => format!("B:{}", if *b { 1 } else { 0 }),
+        JsonValue::Int(i) => format!("I:{i}"),
+        JsonValue::Float(d) => {
+            let norm = if *d == 0.0 { 0.0 } else { *d };
+            format!("F:{:016x}", norm.to_bits())
+        }
+        JsonValue::String(s) => format!("S:{}", to_hex(s.as_bytes())),
+        JsonValue::Array(items) => {
+            let inner: Vec<String> = items.iter().map(summarize_rust_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        JsonValue::Object(map) => {
+            let inner: Vec<String> = map
+                .iter()
+                .map(|(k, val)| format!("{}:{}", to_hex(k.as_bytes()), summarize_rust_json(val)))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+    }
+}
+
+fn run_diff_json(c_cli: &str) {
+    let mut samples: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"null".to_vec(),
+        b"true".to_vec(),
+        b"false".to_vec(),
+        b"0".to_vec(),
+        b"-0".to_vec(),
+        b"0.0".to_vec(),
+        b"-0.0".to_vec(),
+        b"01".to_vec(),
+        b"-01".to_vec(),
+        b"9223372036854775807".to_vec(),
+        b"-9223372036854775808".to_vec(),
+        b"9223372036854775808".to_vec(),
+        b"-9223372036854775809".to_vec(),
+        b"1e400".to_vec(),
+        b"-1e400".to_vec(),
+        br#""""#.to_vec(),
+        br#""0123456789abcdef0123456789abcdef_zero_copy""#.to_vec(),
+        br#""\n\r\t\b\f\"\\\/""#.to_vec(),
+        br#""\u00e9\uD83D\uDE00\uD83E\uDDEF""#.to_vec(),
+        br#""\uD800""#.to_vec(),
+        br#""\uDC00""#.to_vec(),
+        br#""\uD800\u0041""#.to_vec(),
+        br#""\u+001""#.to_vec(),
+        b"\"raw\x1fctrl\"".to_vec(),
+        br#"{"b":1,"a":2,"b":3}"#.to_vec(),
+        br#"{"nested":[{"k":"\u0000"},true,null,-42.5e-2]}"#.to_vec(),
+        br#"{"trailing":1} extra"#.to_vec(),
+        br#"[1,]"#.to_vec(),
+    ];
+    let d64 = "[".repeat(64) + "1" + &"]".repeat(64);
+    let d65 = "[".repeat(65) + "1" + &"]".repeat(65);
+    samples.push(d64.into_bytes());
+    samples.push(d65.into_bytes());
+
+    let mut rng = XorShift64(0xfeed_face_cafe_beef);
+    for i in 0..300 {
+        if i % 2 == 0 {
+            let s = format!(
+                "{{\"id\":{},\"flag\":{},\"msg\":\"str_{}_\\u00a9\",\"arr\":[{},\"dup\"],\"id\":{}}}",
+                (rng.next() as i64) >> 12,
+                if (rng.next() & 1) == 0 { "true" } else { "false" },
+                rng.next() % 10000,
+                rng.next() % 999,
+                (rng.next() as i64) >> 8
+            );
+            samples.push(s.into_bytes());
+        } else {
+            let len = (rng.next() % 40) as usize;
+            let mut b = Vec::with_capacity(len);
+            for _ in 0..len {
+                b.push((rng.next() & 0x7f) as u8);
+            }
+            samples.push(b);
+        }
+    }
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-json");
+    let mut child_stdin = child.stdin.take().unwrap();
+    let samples_clone = samples.clone();
+    let writer = std::thread::spawn(move || {
+        for s in &samples_clone {
+            writeln!(child_stdin, "{}", to_hex(s)).unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-json");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-json failed");
+
+    let lines: Vec<String> = BufReader::new(&out.stdout[..])
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
+    assert_eq!(lines.len(), samples.len());
+
+    for (idx, (sample, line)) in samples.iter().zip(lines.iter()).enumerate() {
+        let rust_res = std::str::from_utf8(sample)
+            .ok()
+            .and_then(|s| parse_json_ref(s).ok());
+        match rust_res {
+            None => assert!(
+                line.starts_with("ERR\t"),
+                "JSON false positive at #{idx} ({:?}): {line}",
+                String::from_utf8_lossy(sample)
+            ),
+            Some(rv) => {
+                let exp = format!("OK\t{}", summarize_rust_json(&rv));
+                assert_eq!(
+                    line, &exp,
+                    "JSON mismatch at #{idx} ({:?}):\n  C    = {line}\n  Rust = {exp}",
+                    String::from_utf8_lossy(sample)
+                );
+            }
+        }
+    }
+    println!(
+        "[diff-oracle] Verified {} JSON parse, UTF-16 surrogate, number, and duplicate-key cases against fireemu_core_types::json (0 divergences).",
+        samples.len()
+    );
+}
+
+fn sha256_once(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+fn hmac_sha256_ref(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let hk = sha256_once(key);
+        k_pad[..32].copy_from_slice(&hk);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = k_pad[i] ^ 0x36;
+        opad[i] = k_pad[i] ^ 0x5c;
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let ih = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&ih);
+    outer.finalize()
+}
+
+fn run_diff_crypto(c_cli: &str) {
+    let mut cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (vec![], vec![]),
+        (b"abc".to_vec(), b"key".to_vec()),
+        (b"123456789".to_vec(), vec![0x0b; 20]),
+        (vec![b'a'; 55], vec![b'k'; 64]),
+        (vec![b'a'; 56], vec![b'k'; 65]),
+        (vec![b'a'; 64], vec![b'k'; 100]),
+        (b"YQ==".to_vec(), b"s".to_vec()),
+        (b"abcde".to_vec(), b"s".to_vec()),
+        (b"AB".to_vec(), b"s".to_vec()),
+        (b"eyJhbGciOiJub25lIn0".to_vec(), b"secret".to_vec()),
+    ];
+
+    let mut rng = XorShift64(0x0123_4567_89ab_cdef);
+    for i in 0..400usize {
+        let dlen = if i < 150 { i } else { (rng.next() % 300) as usize };
+        let klen = (rng.next() % 110) as usize;
+        let mut d = Vec::with_capacity(dlen);
+        for _ in 0..dlen {
+            if i % 5 == 0 {
+                const URL_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=";
+                d.push(URL_CHARS[(rng.next() as usize) % URL_CHARS.len()]);
+            } else {
+                d.push((rng.next() & 0xff) as u8);
+            }
+        }
+        let mut k = Vec::with_capacity(klen);
+        for _ in 0..klen {
+            k.push((rng.next() & 0xff) as u8);
+        }
+        cases.push((d, k));
+    }
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-crypto")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-crypto");
+    let mut child_stdin = child.stdin.take().unwrap();
+    let cases_clone = cases.clone();
+    let writer = std::thread::spawn(move || {
+        for (d, k) in &cases_clone {
+            writeln!(child_stdin, "{}\t{}", to_hex(d), to_hex(k)).unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-crypto");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-crypto failed");
+
+    let lines: Vec<String> = BufReader::new(&out.stdout[..])
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
+    assert_eq!(lines.len(), cases.len());
+
+    for (idx, ((d, k), line)) in cases.iter().zip(lines.iter()).enumerate() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 7);
+        let exp_sha = to_hex(&sha256_once(d));
+        let exp_hmac = to_hex(&hmac_sha256_ref(k, d));
+        let exp_crc = format!("{:08x}", crc32c(d));
+        let exp_b64u = base64url_encode(d);
+        let exp_b64s = base64_standard(d);
+
+        assert_eq!(cols[0], exp_sha, "SHA-256 mismatch at #{idx}");
+        assert_eq!(cols[1], exp_hmac, "HMAC-SHA256 mismatch at #{idx}");
+        assert_eq!(cols[2], exp_crc, "CRC32C mismatch at #{idx}");
+        assert_eq!(cols[3], exp_b64u, "Base64url encode mismatch at #{idx}");
+        assert_eq!(cols[4], exp_b64s, "Base64 std encode mismatch at #{idx}");
+
+        let rust_dec = std::str::from_utf8(d)
+            .ok()
+            .and_then(|s| base64url_decode(s).ok());
+        match rust_dec {
+            None => assert_eq!(cols[5], "0", "Base64url decode false positive at #{idx}"),
+            Some(bytes) => {
+                assert_eq!(cols[5], "1", "Base64url decode false negative at #{idx}");
+                assert_eq!(cols[6], to_hex(&bytes), "Base64url decoded bytes mismatch at #{idx}");
+            }
+        }
+    }
+    println!(
+        "[diff-oracle] Verified {} SHA-256, HMAC-SHA256, ARM64 CRC32C, Base64, and Base64url cases against fireemu crates (0 divergences).",
+        cases.len()
+    );
+}
+
 fn write_bench_fixtures_and_run_rust_bench(iters: u64) {
     let val_a = Value::Map(BTreeMap::from([
         (
@@ -819,6 +1289,72 @@ fn write_bench_fixtures_and_run_rust_bench(iters: u64) {
         sink_cmp,
         sink_bytes
     );
+
+    // --- Milestone 2 Reference Benchmarks ---
+    // Rust Benchmark 4: 1,000-doc BTreeMap clone snapshot + 4 mutations + restore (matches visible_snapshot clone)
+    let mut btree: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for d in 0..1000u32 {
+        btree.insert(
+            format!("projects/p1/docs/users/user_{d:06}").into_bytes(),
+            format!("payload_document_body_{d:06}_0123456789abcdef").into_bytes(),
+        );
+    }
+    let snap_iters = (iters / 10).max(1000);
+    let mut sink_snap: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..snap_iters {
+        let snap = black_box(&btree).clone();
+        btree.insert(b"projects/p1/docs/users/user_000100".to_vec(), b"mutated_1".to_vec());
+        btree.insert(b"projects/p1/docs/users/user_000500".to_vec(), b"mutated_2".to_vec());
+        btree.remove(b"projects/p1/docs/users/user_000750".as_slice());
+        btree.insert(b"projects/p1/docs/users/user_001005".to_vec(), b"inserted_new".to_vec());
+        btree = snap;
+        sink_snap = sink_snap.wrapping_add(btree.len());
+    }
+    let dt_snap = t0.elapsed().as_nanos() as f64;
+
+    // Rust Benchmark 5: fireemu_core_types::json::parse + `.get("sub")` on realistic Auth token JSON
+    let auth_json = concat!(
+        "{\"iss\":\"https://securetoken.google.com/my-prod-project-01\",",
+        "\"aud\":\"my-prod-project-01\",\"auth_time\":1700000000,",
+        "\"user_id\":\"user_9988776655\",\"sub\":\"user_9988776655\",",
+        "\"iat\":1700000000,\"exp\":1700003600,\"email\":\"alice@example.com\",",
+        "\"email_verified\":true,\"firebase\":{\"sign_in_provider\":\"password\"}}"
+    );
+    let mut sink_json: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let jroot = parse_json_ref(black_box(auth_json)).unwrap();
+        if let Some(s) = jroot.get("sub").and_then(|v| v.as_str()) {
+            sink_json = sink_json.wrapping_add(s.len());
+        }
+    }
+    let dt_json = t0.elapsed().as_nanos() as f64;
+
+    // Rust Benchmark 6: 1 KiB Storage `Crc32c` + `Sha256` + `base64url_encode`
+    let mut blob1k = [0u8; 1024];
+    for (i, b) in blob1k.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31).wrapping_add(7)) as u8;
+    }
+    let mut sink_crc: u32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let c = crc32c(black_box(&blob1k));
+        let digest = sha256_once(black_box(&blob1k));
+        let b64 = base64url_encode(&digest);
+        sink_crc ^= c ^ (b64.len() as u32);
+    }
+    let dt_crypto = t0.elapsed().as_nanos() as f64;
+
+    println!(
+        "BENCH_RUST_M2\tbtree_snap_cycle_ns={:.2}\tjson_parse_ns={:.2}\tcrypto_1k_ns={:.2}\tsink={}/{}/{}",
+        dt_snap / (snap_iters as f64),
+        dt_json / (iters as f64),
+        dt_crypto / (iters as f64),
+        sink_snap,
+        sink_json,
+        sink_crc
+    );
 }
 
 fn main() {
@@ -830,6 +1366,9 @@ fn main() {
         "diff" => {
             run_diff_order_and_wire(c_cli);
             run_diff_paths_and_utf8(c_cli);
+            run_diff_btree(c_cli);
+            run_diff_json(c_cli);
+            run_diff_crypto(c_cli);
         }
         "bench" => {
             let iters: u64 = args

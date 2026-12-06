@@ -1,0 +1,7 @@
+TreePopulation: empty, single_leaf, split_two_level, deep_multi_level
+SnapshotState: unshared_live, shared_with_checkpoint, restored_then_forked, rebaselined_then_reset
+StartBound: unbounded, included_exact, excluded_exact, included_gap
+EndBound: unbounded, included_exact, excluded_exact, inverted_empty
+ScanDirection: ascending, descending
+
+IF [EndBound] = "inverted_empty" THEN [StartBound] = "included_exact";

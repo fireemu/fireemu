@@ -1,0 +1,124 @@
+#ifndef FEMU_JSON_H
+#define FEMU_JSON_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_arena.h"
+#include "femu_slice.h"
+#include "pal.h"
+
+#ifndef FEMU_JSON_DEFAULT_MAX_DEPTH
+#define FEMU_JSON_DEFAULT_MAX_DEPTH 64U /* Matches `fireemu_core_types::json::MAX_DEPTH` */
+#endif
+
+typedef enum {
+  FEMU_JSON_NULL = 0,
+  FEMU_JSON_BOOL,
+  FEMU_JSON_INT64,
+  FEMU_JSON_DOUBLE,
+  FEMU_JSON_STRING,
+  FEMU_JSON_ARRAY,
+  FEMU_JSON_OBJECT
+} femu_json_kind_t;
+
+typedef enum {
+  FEMU_JSON_OK = 0,
+  FEMU_JSON_ERR_OOM,
+  FEMU_JSON_ERR_INVALID_INPUT,
+  FEMU_JSON_ERR_EOF,
+  FEMU_JSON_ERR_SYNTAX,
+  FEMU_JSON_ERR_TRAILING_BYTES,
+  FEMU_JSON_ERR_INVALID_UTF8,
+  FEMU_JSON_ERR_BAD_ESCAPE,
+  FEMU_JSON_ERR_LONE_SURROGATE,
+  FEMU_JSON_ERR_CONTROL_CHAR,
+  FEMU_JSON_ERR_LEADING_ZERO,
+  FEMU_JSON_ERR_NUMBER_RANGE,
+  FEMU_JSON_ERR_MAX_DEPTH
+} femu_json_err_t;
+
+typedef struct femu_json_val femu_json_val_t;
+
+typedef struct {
+  femu_slice_t key;
+  const femu_json_val_t *value;
+} femu_json_member_t;
+
+struct femu_json_val {
+  femu_json_kind_t kind;
+  union {
+    bool bool_val;
+    int64_t int64_val;
+    double double_val;
+    femu_slice_t str_val; /* Zero-copy slice into input when unescaped; arena slice when escaped */
+    struct {
+      const femu_json_val_t *items;
+      size_t count;
+    } array_val;
+    struct {
+      const femu_json_member_t *members; /* Sorted by UTF-8 key ascending (last-wins on duplicates) */
+      size_t count;
+    } object_val;
+  } u;
+};
+
+typedef struct {
+  uint32_t max_depth;          /* 0 uses `FEMU_JSON_DEFAULT_MAX_DEPTH` (64) */
+  bool allow_nonfinite_float;  /* false = reject `1e400 -> Inf` (RFC 8259 / serde_json); true = match `json.rs` */
+} femu_json_parse_opts_t;
+
+/* --- C-with-PAL verified JSON whitespace & scalar UTF-8 length kernels --- */
+
+static inline bool femu_json_is_ws(uint8_t b)
+  _ensures(return == (b == 32U || b == 9U || b == 10U || b == 13U))
+{
+  return b == 32U || b == 9U || b == 10U || b == 13U;
+}
+
+static inline uint32_t femu_json_utf8_scalar_len(uint32_t cp)
+  _requires(cp <= 1114111U && (cp < 55296U || cp >= 57344U))
+  _ensures(return >= 1U && return <= 4U)
+{
+  if (cp <= 127U) {
+    return 1U;
+  }
+  if (cp <= 2047U) {
+    return 2U;
+  }
+  if (cp <= 65535U) {
+    return 3U;
+  }
+  return 4U;
+}
+
+size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
+  _requires(buf._length == len && start <= len)
+  _ensures(return >= start && return <= len)
+  _ensures(return < len ==> !femu_json_is_ws(buf[return]));
+
+/* --- Public Zero-Copy SIMD Tape JSON Parser, Object Lookup & Canonical Serializer --- */
+
+femu_json_err_t femu_json_parse_ex(femu_slice_t input,
+                                   femu_arena_t *arena,
+                                   femu_json_parse_opts_t opts,
+                                   femu_json_val_t *out_root,
+                                   size_t *out_err_offset);
+
+static inline femu_json_err_t femu_json_parse(femu_slice_t input,
+                                              femu_arena_t *arena,
+                                              femu_json_val_t *out_root) {
+  femu_json_parse_opts_t opts = {FEMU_JSON_DEFAULT_MAX_DEPTH, false};
+  return femu_json_parse_ex(input, arena, opts, out_root, NULL);
+}
+
+/* O(log K) binary-search lookup on a parsed `FEMU_JSON_OBJECT` */
+const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key);
+
+/* Serialize a `femu_json_val_t` into compact canonical RFC 8259 UTF-8 JSON inside `arena` */
+femu_json_err_t femu_json_write(const femu_json_val_t *val,
+                                femu_arena_t *arena,
+                                femu_slice_t *out_json);
+
+#endif

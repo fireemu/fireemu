@@ -22,3 +22,4 @@ run_tlc_deadlock_checked() {
 }
 
 run_tlc_deadlock_checked "ArenaCheckpointWorld" "ArenaCheckpointWorld.tla" "ArenaCheckpointWorld.cfg"
+run_tlc_deadlock_checked "CowSnapshotStore" "CowSnapshotStore.tla" "CowSnapshotStore.cfg"

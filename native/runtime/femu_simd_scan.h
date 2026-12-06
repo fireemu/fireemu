@@ -91,4 +91,39 @@ static inline uint32_t femu_simd_first_zero_or_slash16(const uint8_t *p) {
 #endif
 }
 
+/*
+ * Return index in [0..15] of the first JSON string special byte in `p[0..15]`:
+ * raw control character (`< 0x20`), `"` (`0x22`), or `\` (`0x5C`), or 16 if none.
+ * Proved bit-exact across NEON, SSE2, and scalar in `verification/smt/verify_simd_equiv.smt2`.
+ */
+static inline uint32_t femu_simd_first_json_special16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t ctrl = vcltq_u8(v, vdupq_n_u8(0x20U));
+  uint8x16_t quot = vceqq_u8(v, vdupq_n_u8(0x22U));
+  uint8x16_t bsls = vceqq_u8(v, vdupq_n_u8(0x5CU));
+  uint8x16_t hits = vorrq_u8(ctrl, vorrq_u8(quot, bsls));
+  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  /* Unsigned `b < 0x20` holds iff `(b & 0xE0) == 0` */
+  __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
+  __m128i quot = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x22));
+  __m128i bsls = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x5C));
+  __m128i hits = _mm_or_si128(ctrl, _mm_or_si128(quot, bsls));
+  int mask = _mm_movemask_epi8(hits);
+  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+#else
+  for (uint32_t i = 0; i < 16U; i++) {
+    uint8_t b = p[i];
+    if (b < 0x20U || b == 0x22U || b == 0x5CU) {
+      return i;
+    }
+  }
+  return 16U;
+#endif
+}
+
 #endif

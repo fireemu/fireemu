@@ -8,6 +8,9 @@
 
 #include "FemuPbWire.h"
 #include "femu_arena.h"
+#include "femu_cow_btree.h"
+#include "femu_crypto.h"
+#include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_slice.h"
 
@@ -1128,13 +1131,705 @@ static void run_pict_firestore_order_key(void) {
   CHECK(rows == 76U);
 }
 
+/* --- Milestone 2 Unit & PICT Combinatorial Suites (`femu-store`, `femu-json`, `femu-crypto`) --- */
+
+typedef struct {
+  int keys[512];
+  size_t count;
+  size_t stop_after;
+} scan_collect_t;
+
+static bool collect_int_key_visitor(femu_slice_t key, femu_slice_t val, void *ctx) {
+  scan_collect_t *sc = (scan_collect_t *)ctx;
+  /* Keys formatted as `"prefix_shared_000123"` (20 chars) */
+  CHECK(key.len == 20U && val.len >= 1U);
+  int v = atoi((const char *)key.ptr + 14);
+  sc->keys[sc->count++] = v;
+  if (sc->stop_after > 0U && sc->count >= sc->stop_after) {
+    return false;
+  }
+  return true;
+}
+
+static void fmt_shared_key(int n, char out[21]) {
+  /* First 14 bytes `"prefix_shared_"` are identical (> 8 bytes) so `key_prefix_be` ties
+     exercise full slice tie-breaking alongside prefix binary search! */
+  snprintf(out, 21U, "prefix_shared_%06d", n);
+}
+
+static void test_cow_btree_snapshots_and_splits(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+
+  /* Snapshot name validation (`control.rs:2913-2925`) */
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("")) == FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("__fireemu_baseline__")) ==
+        FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("bad/name")) ==
+        FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
+
+  /* Insert 260 keys (forces 3-level B+Tree splits) in shuffled stride order */
+  for (int step = 0; step < 260; step++) {
+    int k = (step * 73) % 260;
+    char kb[21], vb[16];
+    fmt_shared_key(k, kb);
+    int vn = snprintf(vb, sizeof(vb), "v%d", k);
+    bool chg = false;
+    CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes((const uint8_t *)kb, 20U),
+                            femu_slice_from_bytes((const uint8_t *)vb, (size_t)vn), &chg) == FEMU_STORE_OK);
+    CHECK(chg);
+  }
+  CHECK(tree.entry_count == 260U);
+  uint64_t ver_after_load = tree.commit_version;
+  CHECK(ver_after_load == 260ULL);
+
+  /* No-op write optimization (`store.rs:4863`): writing identical value keeps `commit_version` */
+  {
+    char kb[21];
+    fmt_shared_key(42, kb);
+    bool chg = true;
+    CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes((const uint8_t *)kb, 20U),
+                            femu_slice_from_cstr("v42"), &chg) == FEMU_STORE_OK);
+    CHECK(!chg && tree.commit_version == ver_after_load);
+  }
+
+  /* Rebaseline at 260 keys, take checkpoint "s_even_del", then delete all even keys (130 removals!) */
+  CHECK(femu_btree_rebaseline(&tree) == FEMU_STORE_OK);
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("snap-260")) == FEMU_STORE_OK);
+
+  for (int k = 0; k < 260; k += 2) {
+    char kb[21];
+    fmt_shared_key(k, kb);
+    bool rem = false;
+    CHECK(femu_btree_remove(&tree, femu_slice_from_bytes((const uint8_t *)kb, 20U), &rem) == FEMU_STORE_OK);
+    CHECK(rem);
+  }
+  CHECK(tree.entry_count == 130U);
+
+  /* Verify live tree has only odd keys, then test descending bounded range scan `[11, 25)` */
+  {
+    char k11[21], k25[21];
+    fmt_shared_key(11, k11);
+    fmt_shared_key(25, k25);
+    femu_range_bound_t sb = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)k11, 20U)};
+    femu_range_bound_t eb = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)k25, 20U)};
+    scan_collect_t sc = {{0}, 0U, 0U};
+    size_t vis = femu_btree_range_scan(&tree, sb, eb, true, 1U, 4U, collect_int_key_visitor, &sc);
+    /* Odd keys in `[11, 25)` descending are: 23, 21, 19, 17, 15, 13, 11 -> skip 1 (`23`), limit 4 => 21, 19, 17, 15 */
+    CHECK(vis == 4U && sc.count == 4U);
+    CHECK(sc.keys[0] == 21 && sc.keys[1] == 19 && sc.keys[2] == 17 && sc.keys[3] == 15);
+  }
+
+  /* Enforce 16-snapshot cap (`MAX_SNAPSHOTS_PER_SESSION = 16`), allowing overwrite of existing name at 16/16 */
+  for (int s = 1; s < 16; s++) {
+    char sname[16];
+    int sl = snprintf(sname, sizeof(sname), "s-%d", s);
+    CHECK(femu_btree_checkpoint(&tree, femu_slice_from_bytes((const uint8_t *)sname, (size_t)sl)) == FEMU_STORE_OK);
+  }
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("s-overflow")) == FEMU_STORE_ERR_SNAPSHOT_LIMIT);
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("s-15")) == FEMU_STORE_OK);
+  CHECK(femu_btree_delete_checkpoint(&tree, femu_slice_from_cstr("s-15")) == FEMU_STORE_OK);
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("s-overflow")) == FEMU_STORE_OK);
+
+  /* O(1) `restore("snap-260")` brings back all 260 keys intact! */
+  CHECK(femu_btree_restore(&tree, femu_slice_from_cstr("snap-260")) == FEMU_STORE_OK);
+  CHECK(tree.entry_count == 260U && tree.commit_version == ver_after_load);
+  for (int k = 0; k < 260; k++) {
+    char kb[21];
+    fmt_shared_key(k, kb);
+    femu_slice_t got;
+    CHECK(femu_btree_get(&tree, femu_slice_from_bytes((const uint8_t *)kb, 20U), &got));
+  }
+
+  /* Delete ALL 260 keys down to empty tree, then `reset_state()` back to baseline (260 keys) */
+  for (int k = 0; k < 260; k++) {
+    char kb[21];
+    fmt_shared_key(k, kb);
+    bool rem = false;
+    CHECK(femu_btree_remove(&tree, femu_slice_from_bytes((const uint8_t *)kb, 20U), &rem) == FEMU_STORE_OK && rem);
+  }
+  CHECK(tree.entry_count == 0U && tree.root == NULL);
+  CHECK(femu_btree_reset_state(&tree) == FEMU_STORE_OK);
+  CHECK(tree.entry_count == 260U);
+
+  femu_btree_destroy(&tree);
+}
+
+static void run_pict_cow_btree_range(void) {
+  FILE *fp = fopen("verification/pict/cow-btree-range.tsv", "r");
+  CHECK(fp != NULL);
+  char line[1024];
+  char *cols[8];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\0' || line[0] == '\n') continue;
+    size_t nc = split_tsv_cols(line, cols, 8U);
+    CHECK(nc == 5U);
+    const char *pop = cols[0];
+    const char *snap_st = cols[1];
+    const char *sb_s = cols[2];
+    const char *eb_s = cols[3];
+    const char *dir_s = cols[4];
+
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+
+    int n = 0;
+    if (strcmp(pop, "single_leaf") == 0) n = 6;
+    else if (strcmp(pop, "split_two_level") == 0) n = 25;
+    else if (strcmp(pop, "deep_multi_level") == 0) n = 120;
+
+    /* Populate even numbers `0, 2, ..., 2*(n-1)` so odd numbers act as gap keys */
+    for (int i = 0; i < n; i++) {
+      char kb[21];
+      fmt_shared_key(i * 2, kb);
+      CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes((const uint8_t *)kb, 20U),
+                              femu_slice_from_cstr("v"), NULL) == FEMU_STORE_OK);
+    }
+
+    if (strcmp(snap_st, "shared_with_checkpoint") == 0) {
+      CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("c1")) == FEMU_STORE_OK);
+    } else if (strcmp(snap_st, "restored_then_forked") == 0) {
+      CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("c1")) == FEMU_STORE_OK);
+      char extra[21];
+      fmt_shared_key(9999, extra);
+      CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes((const uint8_t *)extra, 20U),
+                              femu_slice_from_cstr("tmp"), NULL) == FEMU_STORE_OK);
+      CHECK(femu_btree_restore(&tree, femu_slice_from_cstr("c1")) == FEMU_STORE_OK);
+      if (n > 0) {
+        char k0[21];
+        fmt_shared_key(0, k0);
+        CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes((const uint8_t *)k0, 20U),
+                                femu_slice_from_cstr("v2"), NULL) == FEMU_STORE_OK);
+      }
+    } else if (strcmp(snap_st, "rebaselined_then_reset") == 0) {
+      CHECK(femu_btree_rebaseline(&tree) == FEMU_STORE_OK);
+      char extra[21];
+      fmt_shared_key(8888, extra);
+      CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes((const uint8_t *)extra, 20U),
+                              femu_slice_from_cstr("tmp"), NULL) == FEMU_STORE_OK);
+      CHECK(femu_btree_reset_state(&tree) == FEMU_STORE_OK);
+    }
+
+    int s_val = 4, e_val = (n > 4) ? ((n - 2) * 2) : 8;
+    char sk_buf[21], ek_buf[21];
+    femu_range_bound_t sb = {FEMU_BOUND_UNBOUNDED, {NULL, 0U}};
+    femu_range_bound_t eb = {FEMU_BOUND_UNBOUNDED, {NULL, 0U}};
+
+    if (strcmp(sb_s, "included_exact") == 0) {
+      fmt_shared_key(s_val, sk_buf);
+      sb.kind = FEMU_BOUND_INCLUDED;
+      sb.key = femu_slice_from_bytes((const uint8_t *)sk_buf, 20U);
+    } else if (strcmp(sb_s, "excluded_exact") == 0) {
+      fmt_shared_key(s_val, sk_buf);
+      sb.kind = FEMU_BOUND_EXCLUDED;
+      sb.key = femu_slice_from_bytes((const uint8_t *)sk_buf, 20U);
+    } else if (strcmp(sb_s, "included_gap") == 0) {
+      s_val = 5;
+      fmt_shared_key(s_val, sk_buf);
+      sb.kind = FEMU_BOUND_INCLUDED;
+      sb.key = femu_slice_from_bytes((const uint8_t *)sk_buf, 20U);
+    }
+
+    if (strcmp(eb_s, "included_exact") == 0) {
+      fmt_shared_key(e_val, ek_buf);
+      eb.kind = FEMU_BOUND_INCLUDED;
+      eb.key = femu_slice_from_bytes((const uint8_t *)ek_buf, 20U);
+    } else if (strcmp(eb_s, "excluded_exact") == 0) {
+      fmt_shared_key(e_val, ek_buf);
+      eb.kind = FEMU_BOUND_EXCLUDED;
+      eb.key = femu_slice_from_bytes((const uint8_t *)ek_buf, 20U);
+    } else if (strcmp(eb_s, "inverted_empty") == 0) {
+      e_val = 2; /* < s_val (4) */
+      fmt_shared_key(e_val, ek_buf);
+      eb.kind = FEMU_BOUND_INCLUDED;
+      eb.key = femu_slice_from_bytes((const uint8_t *)ek_buf, 20U);
+    }
+
+    bool desc = (strcmp(dir_s, "descending") == 0);
+    scan_collect_t sc = {{0}, 0U, 0U};
+    size_t vis = femu_btree_range_scan(&tree, sb, eb, desc, 0U, 0U, collect_int_key_visitor, &sc);
+    CHECK(vis == sc.count);
+
+    /* Cross-check against reference array filter */
+    int expected[256];
+    size_t exp_cnt = 0U;
+    for (int i = 0; i < n; i++) {
+      int kv = i * 2;
+      bool ok_s = (sb.kind == FEMU_BOUND_UNBOUNDED) ||
+                  (sb.kind == FEMU_BOUND_INCLUDED ? kv >= s_val : kv > s_val);
+      bool ok_e = (eb.kind == FEMU_BOUND_UNBOUNDED) ||
+                  (eb.kind == FEMU_BOUND_INCLUDED ? kv <= e_val : kv < e_val);
+      if (ok_s && ok_e) {
+        expected[exp_cnt++] = kv;
+      }
+    }
+    CHECK(sc.count == exp_cnt);
+    for (size_t i = 0U; i < exp_cnt; i++) {
+      int ref_k = desc ? expected[exp_cnt - 1U - i] : expected[i];
+      CHECK(sc.keys[i] == ref_k);
+    }
+
+    femu_btree_destroy(&tree);
+    rows++;
+  }
+  fclose(fp);
+  CHECK(rows == 23U);
+}
+
+static void test_json_codec_and_zero_copy(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 8192U));
+
+  /* 1. Verify true zero-copy slice pointer into input buffer for unescaped strings! */
+  const char *raw_json = "{\"plain_long_key_0123456789\":\"zero_copy_payload_0123456789abcdef\",\"esc\":\"x\\u00e9\\ud83d\\ude00\\n\"}";
+  femu_json_val_t root;
+  CHECK(femu_json_parse(femu_slice_from_cstr(raw_json), &arena, &root) == FEMU_JSON_OK);
+  const femu_json_val_t *zc = femu_json_object_get(&root, femu_slice_from_cstr("plain_long_key_0123456789"));
+  CHECK(zc != NULL && zc->kind == FEMU_JSON_STRING);
+  /* `zc->u.str_val.ptr` MUST point directly inside `raw_json` without copying! */
+  CHECK(zc->u.str_val.ptr >= (const uint8_t *)raw_json &&
+        zc->u.str_val.ptr < (const uint8_t *)raw_json + strlen(raw_json));
+
+  const femu_json_val_t *esc = femu_json_object_get(&root, femu_slice_from_cstr("esc"));
+  const uint8_t expected_esc[] = {'x', 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, '\n'};
+  CHECK(esc != NULL && esc->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(esc->u.str_val, femu_slice_from_bytes(expected_esc, sizeof(expected_esc))));
+
+  /* 2. Duplicate keys last-wins + canonical writer + roundtrip preserving Int64 vs Double(2.0) */
+  const char *dup_json = "{\"b\":1,\"a\":2.0,\"b\":9223372036854775807,\"min\":-9223372036854775808}";
+  femu_json_val_t dup_val, rt_val;
+  CHECK(femu_json_parse(femu_slice_from_cstr(dup_json), &arena, &dup_val) == FEMU_JSON_OK);
+  CHECK(dup_val.u.object_val.count == 3U);
+  CHECK(femu_json_object_get(&dup_val, femu_slice_from_cstr("b"))->u.int64_val == INT64_MAX);
+  CHECK(femu_json_object_get(&dup_val, femu_slice_from_cstr("min"))->u.int64_val == INT64_MIN);
+  CHECK(femu_json_object_get(&dup_val, femu_slice_from_cstr("a"))->kind == FEMU_JSON_DOUBLE);
+
+  femu_slice_t serialized;
+  CHECK(femu_json_write(&dup_val, &arena, &serialized) == FEMU_JSON_OK);
+  CHECK(femu_json_parse(serialized, &arena, &rt_val) == FEMU_JSON_OK);
+  CHECK(femu_json_object_get(&rt_val, femu_slice_from_cstr("a"))->kind == FEMU_JSON_DOUBLE);
+  CHECK(femu_json_object_get(&rt_val, femu_slice_from_cstr("b"))->u.int64_val == INT64_MAX);
+
+  femu_arena_destroy(&arena);
+}
+
+static void run_pict_json_codec(void) {
+  FILE *fp = fopen("verification/pict/json-codec.tsv", "r");
+  CHECK(fp != NULL);
+  char line[1024];
+  char *cols[8];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\0' || line[0] == '\n') continue;
+    size_t nc = split_tsv_cols(line, cols, 8U);
+    CHECK(nc == 4U);
+    const char *shape = cols[0];
+    const char *scls = cols[1];
+    const char *ncls = cols[2];
+    const char *dcls = cols[3];
+
+    femu_arena_reset_state(&arena);
+    bool expect_ok = true;
+
+    const char *s_tok = "\"ok\"";
+    if (strcmp(scls, "ascii_long_simd_zerocopy") == 0) {
+      s_tok = "\"0123456789abcdef0123456789abcdef_long_ascii\"";
+    } else if (strcmp(scls, "multibyte_utf8_zerocopy") == 0) {
+      s_tok = "\"\xC3\xA9\xEF\xBC\x90\xF0\x9F\xA7\xAF_utf8\"";
+    } else if (strcmp(scls, "basic_escapes") == 0) {
+      s_tok = "\"line1\\n\\t\\\"slash\\\\\\/\\b\\f\\r\"";
+    } else if (strcmp(scls, "surrogate_pair_astral") == 0) {
+      s_tok = "\"pair:\\uD83D\\uDE80!\"";
+    } else if (strcmp(scls, "lone_high_surrogate_err") == 0) {
+      s_tok = "\"\\uD800\"";
+      expect_ok = false;
+    } else if (strcmp(scls, "lone_low_surrogate_err") == 0) {
+      s_tok = "\"\\uDC00\"";
+      expect_ok = false;
+    } else if (strcmp(scls, "raw_control_err") == 0) {
+      s_tok = "\"bad\x1F" "ctrl\"";
+      expect_ok = false;
+    }
+
+    const char *n_tok = "0";
+    if (strcmp(ncls, "int64_min_max") == 0) {
+      n_tok = "-9223372036854775808";
+    } else if (strcmp(ncls, "int64_overflow_to_f64") == 0) {
+      n_tok = "9223372036854775808";
+    } else if (strcmp(ncls, "fraction_and_exp") == 0) {
+      n_tok = "-12.5e+3";
+    } else if (strcmp(ncls, "leading_zero_err") == 0) {
+      n_tok = "01";
+      expect_ok = false;
+    } else if (strcmp(ncls, "huge_exp_overflow_err") == 0) {
+      n_tok = "1e400";
+      expect_ok = false;
+    }
+
+    char core[512];
+    if (strcmp(shape, "scalar_only") == 0) {
+      /* Include both `s_tok` and `n_tok` if either is expected to fail, else test `s_tok` */
+      if (strcmp(ncls, "leading_zero_err") == 0 || strcmp(ncls, "huge_exp_overflow_err") == 0) {
+        snprintf(core, sizeof(core), "%s", n_tok);
+      } else {
+        snprintf(core, sizeof(core), "%s", s_tok);
+      }
+    } else if (strcmp(shape, "array_mix") == 0) {
+      snprintf(core, sizeof(core), "[%s, %s, true, false, null]", s_tok, n_tok);
+    } else if (strcmp(shape, "object_unique_keys") == 0) {
+      snprintf(core, sizeof(core), "{\"s\": %s, \"n\": %s}", s_tok, n_tok);
+    } else {
+      snprintf(core, sizeof(core), "{\"k\": 1, \"s\": %s, \"k\": %s}", s_tok, n_tok);
+    }
+
+    /* Wrap to exact target depth (`core` is already depth 0 for scalar, 1 for array/object) */
+    int cur_depth = (strcmp(shape, "scalar_only") == 0) ? 0 : 1;
+    int target_depth = strcmp(dcls, "shallow_2") == 0
+                           ? 2
+                           : (strcmp(dcls, "exact_max_64") == 0 ? 64 : 65);
+    if (target_depth > 64) {
+      expect_ok = false;
+    }
+    int wraps = target_depth > cur_depth ? (target_depth - cur_depth) : 0;
+
+    char full[1024];
+    size_t flen = 0U;
+    for (int w = 0; w < wraps; w++) full[flen++] = '[';
+    size_t clen = strlen(core);
+    memcpy(full + flen, core, clen);
+    flen += clen;
+    for (int w = 0; w < wraps; w++) full[flen++] = ']';
+
+    femu_json_val_t val;
+    femu_json_err_t jerr = femu_json_parse(femu_slice_from_bytes((const uint8_t *)full, flen), &arena, &val);
+    CHECK((jerr == FEMU_JSON_OK) == expect_ok);
+    if (jerr == FEMU_JSON_OK) {
+      femu_slice_t out_j;
+      CHECK(femu_json_write(&val, &arena, &out_j) == FEMU_JSON_OK);
+      femu_json_val_t reparsed;
+      CHECK(femu_json_parse(out_j, &arena, &reparsed) == FEMU_JSON_OK);
+    }
+    rows++;
+  }
+  fclose(fp);
+  femu_arena_destroy(&arena);
+  CHECK(rows == 48U);
+}
+
+static void test_crypto_hashes_base64_and_jwt(void) {
+  /* 1. FIPS 180-4 SHA-256 standard vectors ("", "abc", 56-byte 2-block message) */
+  uint8_t dig[32];
+  static const uint8_t kShaEmpty[32] = {
+      0xE3, 0xB0, 0xC4, 0x42, 0x98, 0xFC, 0x1C, 0x14, 0x9A, 0xFB, 0xF4, 0xC8, 0x99, 0x6F, 0xB9, 0x24,
+      0x27, 0xAE, 0x41, 0xE4, 0x64, 0x9B, 0x93, 0x4C, 0xA4, 0x95, 0x99, 0x1B, 0x78, 0x52, 0xB8, 0x55};
+  static const uint8_t kShaAbc[32] = {
+      0xBA, 0x78, 0x16, 0xBF, 0x8F, 0x01, 0xCF, 0xEA, 0x41, 0x41, 0x40, 0xDE, 0x5D, 0xAE, 0x22, 0x23,
+      0xB0, 0x03, 0x61, 0xA3, 0x96, 0x17, 0x7A, 0x9C, 0xB4, 0x10, 0xFF, 0x61, 0xF2, 0x00, 0x15, 0xAD};
+  femu_sha256(femu_slice_from_bytes((const uint8_t *)"", 0U), dig);
+  CHECK(memcmp(dig, kShaEmpty, 32U) == 0);
+  femu_sha256(femu_slice_from_cstr("abc"), dig);
+  CHECK(memcmp(dig, kShaAbc, 32U) == 0);
+
+  /* 2. RFC 4231 Test Case 1 HMAC-SHA256 (20x 0x0b key, "Hi There") */
+  uint8_t rfc_key[20];
+  memset(rfc_key, 0x0BU, sizeof(rfc_key));
+  uint8_t mac[32];
+  static const uint8_t kRfc4231Tc1[32] = {
+      0xB0, 0x34, 0x4C, 0x61, 0xD8, 0xDB, 0x38, 0x53, 0x5C, 0xA8, 0xAF, 0xCE, 0xAF, 0x0B, 0xF1, 0x2B,
+      0x88, 0x1D, 0xC2, 0x00, 0xC9, 0x83, 0x3D, 0xA7, 0x26, 0xE9, 0x37, 0x6C, 0x2E, 0x32, 0xCF, 0xF7};
+  femu_hmac_sha256(femu_slice_from_bytes(rfc_key, 20U), femu_slice_from_cstr("Hi There"), mac);
+  CHECK(memcmp(mac, kRfc4231Tc1, 32U) == 0);
+  CHECK(femu_hmac_sha256_verify(femu_slice_from_bytes(rfc_key, 20U), femu_slice_from_cstr("Hi There"), kRfc4231Tc1));
+
+  /* 3. RFC 3720 Castagnoli CRC32C ("123456789" -> 0xE3069283) */
+  CHECK(femu_crc32c(femu_slice_from_cstr("123456789")) == 0xE3069283U);
+
+  /* 4. Forged `"RS256"` token is NEVER accepted even when `allow_alg_none = true` (`jwt.rs:93-95`) */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_slice_t rs_hdr, pay;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"RS256\"}"), &arena, &rs_hdr) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"u1\"}"), &arena, &pay) == FEMU_CRYPTO_OK);
+  char forged[256];
+  int fl = snprintf(forged, sizeof(forged), "%.*s.%.*s.AAAA",
+                    (int)rs_hdr.len, (const char *)rs_hdr.ptr, (int)pay.len, (const char *)pay.ptr);
+  femu_jwt_verified_t ver;
+  CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes((const uint8_t *)forged, (size_t)fl),
+                                   femu_slice_from_cstr("sec"), true, &arena, &ver) ==
+        FEMU_CRYPTO_ERR_UNSUPPORTED_ALG);
+  femu_arena_destroy(&arena);
+}
+
+static void run_pict_crypto_jwt(void) {
+  FILE *fp = fopen("verification/pict/crypto-jwt.tsv", "r");
+  CHECK(fp != NULL);
+  char line[1024];
+  char *cols[8];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\0' || line[0] == '\n') continue;
+    size_t nc = split_tsv_cols(line, cols, 8U);
+    CHECK(nc == 4U);
+    const char *plen_s = cols[0];
+    const char *kcls_s = cols[1];
+    const char *b64_s  = cols[2];
+    const char *jwt_s  = cols[3];
+
+    femu_arena_reset_state(&arena);
+
+    size_t plen = 0U;
+    if (strcmp(plen_s, "rem1_mod3") == 0) plen = 7U;
+    else if (strcmp(plen_s, "rem2_mod3") == 0) plen = 8U;
+    else if (strcmp(plen_s, "exact_55_oneblock") == 0) plen = 55U;
+    else if (strcmp(plen_s, "boundary_56_twoblock") == 0) plen = 56U;
+    else if (strcmp(plen_s, "exact_64_block") == 0) plen = 64U;
+    else if (strcmp(plen_s, "multi_block_137") == 0) plen = 137U;
+
+    uint8_t payload[256];
+    for (size_t i = 0U; i < plen; i++) {
+      payload[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    }
+    femu_slice_t pslice = femu_slice_from_bytes(payload, plen);
+
+    size_t klen = strcmp(kcls_s, "short_key_16") == 0
+                      ? 16U
+                      : (strcmp(kcls_s, "exact_block_64") == 0 ? 64U : 100U);
+    uint8_t keybuf[128];
+    for (size_t i = 0U; i < klen; i++) keybuf[i] = (uint8_t)(0xA5U ^ (uint8_t)i);
+    femu_slice_t kslice = femu_slice_from_bytes(keybuf, klen);
+
+    /* Streaming vs one-shot SHA-256 + HMAC verify */
+    uint8_t d1[32], d2[32];
+    femu_sha256(pslice, d1);
+    femu_sha256_ctx_t sctx;
+    femu_sha256_init(&sctx);
+    for (size_t i = 0U; i < plen; i += 13U) {
+      size_t chunk = (plen - i < 13U) ? (plen - i) : 13U;
+      femu_sha256_update(&sctx, payload + i, chunk);
+    }
+    femu_sha256_final(&sctx, d2);
+    CHECK(femu_ct_slice_eq(femu_slice_from_bytes(d1, 32U), femu_slice_from_bytes(d2, 32U)));
+
+    uint8_t mac[32];
+    femu_hmac_sha256(kslice, pslice, mac);
+    CHECK(femu_hmac_sha256_verify(kslice, pslice, mac));
+    mac[31] ^= 0x01U;
+    CHECK(!femu_hmac_sha256_verify(kslice, pslice, mac));
+
+    /* Base64 / Base64url roundtrip & mutation rejection */
+    if (strcmp(b64_s, "valid_unpadded_url") == 0) {
+      femu_slice_t enc, dec;
+      CHECK(femu_base64url_encode(pslice, &arena, &enc) == FEMU_CRYPTO_OK);
+      CHECK(femu_base64url_decode(enc, &arena, &dec) == FEMU_CRYPTO_OK);
+      CHECK(femu_slice_eq(pslice, dec));
+    } else if (strcmp(b64_s, "valid_padded_std") == 0) {
+      femu_slice_t enc, dec;
+      CHECK(femu_base64_std_encode(pslice, &arena, &enc) == FEMU_CRYPTO_OK);
+      CHECK(femu_base64_std_decode(enc, &arena, &dec) == FEMU_CRYPTO_OK);
+      CHECK(femu_slice_eq(pslice, dec));
+    } else if (strcmp(b64_s, "reject_padding_in_url") == 0) {
+      femu_slice_t dec;
+      CHECK(femu_base64url_decode(femu_slice_from_cstr("YQ=="), &arena, &dec) == FEMU_CRYPTO_ERR_INVALID_BASE64);
+    } else if (strcmp(b64_s, "reject_std_chars_in_url") == 0) {
+      femu_slice_t dec;
+      CHECK(femu_base64url_decode(femu_slice_from_cstr("ab+c"), &arena, &dec) == FEMU_CRYPTO_ERR_INVALID_BASE64);
+    } else if (strcmp(b64_s, "reject_len_mod4_eq1") == 0) {
+      femu_slice_t dec;
+      CHECK(femu_base64url_decode(femu_slice_from_cstr("abcde"), &arena, &dec) == FEMU_CRYPTO_ERR_INVALID_BASE64);
+    } else if (strcmp(b64_s, "reject_nonzero_trailing_bits") == 0) {
+      /* `"AB"` has `s1 = 1` (`s1 & 0x0F != 0`): rejected in canonical mode, accepted in `jwt.rs` mode */
+      femu_slice_t dec;
+      CHECK(femu_base64url_decode_ex(femu_slice_from_cstr("AB"), true, &arena, &dec) == FEMU_CRYPTO_ERR_INVALID_BASE64);
+      CHECK(femu_base64url_decode_ex(femu_slice_from_cstr("AB"), false, &arena, &dec) == FEMU_CRYPTO_OK);
+    }
+
+    /* JWT encode / verify matrix */
+    femu_slice_t claims = femu_slice_from_cstr("{\"sub\":\"u123\",\"aud\":\"proj-1\",\"exp\":3600}");
+    femu_slice_t tok;
+    CHECK(femu_jwt_encode_hs256(claims, kslice, &arena, &tok) == FEMU_CRYPTO_OK);
+    femu_jwt_verified_t ver;
+
+    if (strcmp(jwt_s, "hs256_valid") == 0) {
+      CHECK(femu_jwt_decode_and_verify(tok, kslice, false, &arena, &ver) == FEMU_CRYPTO_OK);
+      const femu_json_val_t *sub = femu_json_object_get(&ver.payload, femu_slice_from_cstr("sub"));
+      CHECK(sub != NULL && femu_slice_eq(sub->u.str_val, femu_slice_from_cstr("u123")));
+    } else if (strcmp(jwt_s, "hs256_sig_tampered") == 0) {
+      uint8_t *mut = (uint8_t *)femu_arena_alloc_aligned(&arena, tok.len, 1U);
+      memcpy(mut, tok.ptr, tok.len);
+      mut[tok.len - 2U] = (mut[tok.len - 2U] == 'A') ? 'B' : 'A';
+      CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes(mut, tok.len), kslice, false, &arena, &ver) ==
+            FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH);
+    } else if (strcmp(jwt_s, "hs256_payload_tampered") == 0) {
+      femu_slice_t bad_pay;
+      CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"admin\"}"), &arena, &bad_pay) == FEMU_CRYPTO_OK);
+      /* Splice `bad_pay` with original HS256 signature */
+      const uint8_t *d1p = (const uint8_t *)memchr(tok.ptr, '.', tok.len);
+      const uint8_t *d2p = (const uint8_t *)memchr(d1p + 1, '.', tok.len - (size_t)(d1p - tok.ptr) - 1U);
+      size_t hlen = (size_t)(d1p - tok.ptr);
+      size_t slen = tok.len - (size_t)(d2p - tok.ptr);
+      uint8_t *forged = (uint8_t *)femu_arena_alloc_aligned(&arena, hlen + 1U + bad_pay.len + slen, 1U);
+      memcpy(forged, tok.ptr, hlen + 1U);
+      memcpy(forged + hlen + 1U, bad_pay.ptr, bad_pay.len);
+      memcpy(forged + hlen + 1U + bad_pay.len, d2p, slen);
+      CHECK(femu_jwt_decode_and_verify(
+                femu_slice_from_bytes(forged, hlen + 1U + bad_pay.len + slen), kslice, true, &arena, &ver) ==
+            FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH);
+    } else {
+      /* `alg: "none"` unsecured token */
+      femu_slice_t nhdr, npay;
+      CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\"}"), &arena, &nhdr) == FEMU_CRYPTO_OK);
+      CHECK(femu_base64url_encode(claims, &arena, &npay) == FEMU_CRYPTO_OK);
+      char nbuf[256];
+      const char *sig_tail = strcmp(jwt_s, "alg_none_with_nonempty_sig_err") == 0 ? "AAAA" : "";
+      int nl = snprintf(nbuf, sizeof(nbuf), "%.*s.%.*s.%s",
+                        (int)nhdr.len, (const char *)nhdr.ptr, (int)npay.len, (const char *)npay.ptr, sig_tail);
+      femu_slice_t ntok = femu_slice_from_bytes((const uint8_t *)nbuf, (size_t)nl);
+      if (strcmp(jwt_s, "alg_none_allowed") == 0) {
+        CHECK(femu_jwt_decode_and_verify(ntok, kslice, true, &arena, &ver) == FEMU_CRYPTO_OK);
+      } else if (strcmp(jwt_s, "alg_none_rejected_strict") == 0) {
+        CHECK(femu_jwt_decode_and_verify(ntok, kslice, false, &arena, &ver) == FEMU_CRYPTO_ERR_UNSUPPORTED_ALG);
+      } else {
+        CHECK(femu_jwt_decode_and_verify(ntok, kslice, true, &arena, &ver) == FEMU_CRYPTO_ERR_MALFORMED_JWT);
+      }
+    }
+
+    rows++;
+  }
+  fclose(fp);
+  femu_arena_destroy(&arena);
+  CHECK(rows == 45U);
+}
+
+static bool match_hex32(const uint8_t d[32], const char *hex64) {
+  static const char kHex[] = "0123456789abcdef";
+  for (size_t i = 0U; i < 32U; i++) {
+    if (kHex[d[i] >> 4U] != hex64[i * 2U] || kHex[d[i] & 0x0FU] != hex64[i * 2U + 1U]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void test_m2_mutation_boundaries(void) {
+  /* 1. SHA-256 exact 55 / 56 / 57 / 64-byte padding block boundaries (`buf_used > 56U`) */
+  uint8_t abuf[64];
+  memset(abuf, 'a', sizeof(abuf));
+  uint8_t dig[32];
+  femu_sha256(femu_slice_from_bytes(abuf, 55U), dig);
+  CHECK(match_hex32(dig, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"));
+  femu_sha256(femu_slice_from_bytes(abuf, 56U), dig);
+  CHECK(match_hex32(dig, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"));
+  femu_sha256(femu_slice_from_bytes(abuf, 57U), dig);
+  CHECK(match_hex32(dig, "f13b2d724659eb3bf47f2dd6af1accc87b81f09f59f2b75e5c0bed6589dfe8c6"));
+  femu_sha256(femu_slice_from_bytes(abuf, 64U), dig);
+  CHECK(match_hex32(dig, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"));
+
+  /* 2. HMAC-SHA256 exact 0 / 1 / 63 / 64 / 65-byte key boundaries (`key.len > 64U`) */
+  uint8_t kbuf[65];
+  memset(kbuf, 'k', sizeof(kbuf));
+  uint8_t msg1 = 'm';
+  femu_slice_t mslice = femu_slice_from_bytes(&msg1, 1U);
+  femu_hmac_sha256(femu_slice_from_bytes(NULL, 0U), mslice, dig);
+  CHECK(match_hex32(dig, "a64092104c76d9ef65599c33c177609ecd49857456eb28133c4daea25bea960a"));
+  femu_hmac_sha256(femu_slice_from_bytes(kbuf, 1U), mslice, dig);
+  CHECK(match_hex32(dig, "b60090e3052297aeb5a080889ce2fc4bca957e756faeb4df7d31800ca1e771ec"));
+  femu_hmac_sha256(femu_slice_from_bytes(kbuf, 63U), mslice, dig);
+  CHECK(match_hex32(dig, "e458f5dd7e8afee6b774e5d451ae43f4d268bf11646030143d0b0231dcb02383"));
+  femu_hmac_sha256(femu_slice_from_bytes(kbuf, 64U), mslice, dig);
+  CHECK(match_hex32(dig, "3b7a8d453e76edb519238a515105a57508d0f169f480ebeee120a9e7803289fa"));
+  femu_hmac_sha256(femu_slice_from_bytes(kbuf, 65U), mslice, dig);
+  CHECK(match_hex32(dig, "c2d7d4c2256ddb097409ec0c67e1d58fa1a007fc6932cac0d892a525d08af7cc"));
+
+  /* 3. CRC32C 0 / 1 / 7 / 8 / 9-byte boundaries & JWT 0-byte / 1-byte secret + slice-end guard */
+  CHECK(femu_crc32c(femu_slice_from_bytes(NULL, 0U)) == 0U);
+  CHECK(femu_crc32c(femu_slice_from_bytes(abuf, 1U)) != femu_crc32c(femu_slice_from_bytes(abuf, 7U)));
+  CHECK(femu_crc32c(femu_slice_from_bytes(abuf, 8U)) != femu_crc32c(femu_slice_from_bytes(abuf, 9U)));
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 8192U));
+  femu_slice_t tok0, tok1;
+  femu_jwt_verified_t ver;
+  CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr("{}"), femu_slice_from_bytes(NULL, 0U), &arena, &tok0) == FEMU_CRYPTO_OK);
+  CHECK(femu_jwt_decode_and_verify(tok0, femu_slice_from_bytes(NULL, 0U), false, &arena, &ver) == FEMU_CRYPTO_OK);
+  CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr("{}"), femu_slice_from_bytes(kbuf, 1U), &arena, &tok1) == FEMU_CRYPTO_OK);
+  /* Place a trailing `'.'` immediately past `tok1.len` to catch any out-of-slice `i <= token.len` read */
+  uint8_t *padded_tok = (uint8_t *)femu_arena_alloc_aligned(&arena, tok1.len + 2U, 1U);
+  memcpy(padded_tok, tok1.ptr, tok1.len);
+  padded_tok[tok1.len] = '.';
+  padded_tok[tok1.len + 1U] = 'X';
+  CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes(padded_tok, tok1.len),
+                                   femu_slice_from_bytes(kbuf, 1U), false, &arena, &ver) == FEMU_CRYPTO_OK);
+  femu_arena_destroy(&arena);
+
+  /* 4. CoW B+Tree empty key/val, 15->16 shared-leaf CoW insert, all 16 snapshots, & zero-leak check */
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  bool chg = false;
+  CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), &chg) == FEMU_STORE_OK && chg);
+  femu_slice_t got;
+  CHECK(femu_btree_get(&tree, femu_slice_from_bytes(NULL, 0U), &got) && got.len == 0U);
+  CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("v"), &chg) == FEMU_STORE_OK && chg);
+  CHECK(femu_btree_upsert(&tree, femu_slice_from_cstr("k"), femu_slice_from_bytes(NULL, 0U), &chg) == FEMU_STORE_OK && chg);
+  CHECK(femu_btree_get(&tree, femu_slice_from_cstr("k"), &got) && got.len == 0U);
+  femu_btree_destroy(&tree);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+#endif
+
+  /* Fill exactly 15 keys (`MAX_KEYS - 1`), snapshot all 16 slots, CoW insert 16th in middle, then destroy */
+  femu_btree_init(&tree);
+  for (uint32_t i = 0U; i < 15U; i++) {
+    uint8_t k = (uint8_t)(i * 2U + 2U);
+    CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes(&k, 1U), femu_slice_from_bytes(&k, 1U), NULL) == FEMU_STORE_OK);
+  }
+  for (uint32_t s = 0U; s < FEMU_BTREE_MAX_SNAPSHOTS; s++) {
+    char sname[8];
+    int sl = snprintf(sname, sizeof(sname), "s%u", s);
+    CHECK(femu_btree_checkpoint(&tree, femu_slice_from_bytes((const uint8_t *)sname, (size_t)sl)) == FEMU_STORE_OK);
+  }
+  uint8_t mid_k = 15U;
+  CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes(&mid_k, 1U), femu_slice_from_bytes(&mid_k, 1U), &chg) == FEMU_STORE_OK && chg);
+  for (uint32_t i = 0U; i < 15U; i++) {
+    uint8_t k = (uint8_t)(i * 2U + 2U);
+    CHECK(femu_btree_get(&tree, femu_slice_from_bytes(&k, 1U), &got) && got.len == 1U && got.ptr[0U] == k);
+  }
+  CHECK(femu_btree_get(&tree, femu_slice_from_bytes(&mid_k, 1U), &got) && got.len == 1U && got.ptr[0U] == mid_k);
+  femu_btree_destroy(&tree);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+#endif
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
   test_order_key_tricky_boundaries();
+  test_cow_btree_snapshots_and_splits();
+  test_json_codec_and_zero_copy();
+  test_crypto_hashes_base64_and_jwt();
+  test_m2_mutation_boundaries();
   run_pict_utf8_resource_path();
   run_pict_protobuf_wire();
   run_pict_firestore_order_key();
-  printf("All unit & PICT combinatorial suites passed (96 + 47 + 76 = 219 PICT rows + edge suites).\n");
+  run_pict_cow_btree_range();
+  run_pict_json_codec();
+  run_pict_crypto_jwt();
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+#endif
+  printf("All unit & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 = 335 PICT rows + edge suites).\n");
   return 0;
 }
