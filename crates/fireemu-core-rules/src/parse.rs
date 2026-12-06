@@ -214,7 +214,7 @@ fn compile_literal_pattern(
     let ExprKind::Member { name, .. } = callee.kind() else {
         return Ok(None);
     };
-    if !matches!(name.as_str(), "matches" | "replace") {
+    if !matches!(name.as_str(), "matches" | "replace" | "split") {
         return Ok(None);
     }
     let Some(ExprKind::Literal(Literal::Str(pattern))) = args.first().map(Expr::kind) else {

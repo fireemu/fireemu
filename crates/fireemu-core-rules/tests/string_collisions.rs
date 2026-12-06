@@ -166,7 +166,8 @@ fn ordinary_strings_keep_their_operations() {
     for mode in MODES {
         for condition in [
             r#""é🔥x"[0:"é🔥x".size()] == "é🔥x""#,
-            r#""🔥x".split("x").size() == 2"#,
+            // A trailing empty part is dropped (official emulator, 2026-12-06).
+            r#""🔥x".split("x") == ["🔥"]"#,
             r#""🔥x".replace("🔥", "!") == "!x""#,
             r#""🔥x".matches("🔥.")"#,
             r#""🔥x".lower() == "🔥x""#,

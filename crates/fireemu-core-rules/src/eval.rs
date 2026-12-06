@@ -4104,6 +4104,11 @@ impl<'a> Evaluator<'a> {
         };
         let float_arg = |i: usize| -> Result<f64, EvalError> { as_float(&args[i]) };
         Ok(match (namespace, name) {
+            // Firestore rules have no `firestore` namespace: the official emulator loads the
+            // call and fails it with `Null value error.` when evaluated (2026-12-06).
+            ("firestore", "get" | "exists") if self.service == RulesService::Firestore => {
+                return Err(soft("Null value error."))
+            }
             ("firestore", "get" | "exists") => return self.document_call(name, args),
             ("timestamp", "date") => {
                 arity(3)?;
@@ -5065,6 +5070,16 @@ impl<'a> Evaluator<'a> {
                     return self.call_user(f, arguments);
                 }
                 match name.as_str() {
+                    // Storage rules read Firestore only through `firestore.get()` /
+                    // `firestore.exists()`; the bare calls load and fail when evaluated
+                    // (official emulator, 2026-12-06).
+                    "get" | "exists" | "getAfter" | "existsAfter"
+                        if self.service == RulesService::Storage =>
+                    {
+                        Err(soft(format!(
+                            "{name}() is not a Storage rules function; use firestore.get() or firestore.exists()"
+                        )))
+                    }
                     "get" | "exists" | "getAfter" | "existsAfter" => {
                         let values = args
                             .iter()
@@ -5211,7 +5226,7 @@ impl<'a> Evaluator<'a> {
                 {
                     self.ill_formed_string_call(&receiver, name, &values, compiled_regex)
                 } else if matches!(receiver, RulesValue::String(_))
-                    && matches!(name.as_str(), "matches" | "replace")
+                    && matches!(name.as_str(), "matches" | "replace" | "split")
                 {
                     self.string_regex_call(&receiver, name, &values, compiled_regex)
                 } else if let Some(answer) =
@@ -5344,6 +5359,12 @@ impl<'a> Evaluator<'a> {
             }
             ("replace", [_, _]) => Err(soft("replace() expects a pattern and a replacement")),
             ("replace", _) => Err(soft("replace() takes 2 argument(s)")),
+            ("split", [separator @ RulesValue::String(_)]) => {
+                let subject: Vec<_> = subject.chars().map(crate::value::Piece::Char).collect();
+                self.split_by(&subject, separator, compiled_regex)
+            }
+            ("split", [_]) => Err(soft("split() expects a string")),
+            ("split", _) => Err(soft("split() takes 1 argument(s)")),
             _ => unreachable!("the caller checks the method name"),
         }
     }
@@ -5372,7 +5393,7 @@ impl<'a> Evaluator<'a> {
                 if production {
                     return Err(soft("split() with a lone surrogate"));
                 }
-                Ok(split_pieces(receiver, separator))
+                self.split_by(&pieces_of(receiver), separator, compiled_regex)
             }
             ("split", _) => Err(soft("split() expects a string")),
             ("matches", [pattern]) if is_text(pattern) => {
@@ -5397,6 +5418,32 @@ impl<'a> Evaluator<'a> {
             ("matches", _) => Err(soft("matches() expects a string pattern")),
             _ => Err(soft("replace() expects a pattern and a replacement")),
         }
+    }
+
+    /// `split()`: the separator is a regular expression (measured on the official emulator,
+    /// 2026-12-06). A split that cuts a surrogate pair, which the official emulator does after
+    /// an empty match just before one, fails the rule in production mode: production was not
+    /// recorded with it, and it fails the rule wherever else a lone surrogate appears.
+    fn split_by(
+        &mut self,
+        subject: &[crate::value::Piece],
+        separator: &RulesValue,
+        compiled_regex: Option<&Arc<crate::regex::Regex>>,
+    ) -> Result<RulesValue, EvalError> {
+        let regex = self.regex_for_text(separator, compiled_regex)?;
+        let split = regex
+            .split_pieces(subject)
+            .map_err(|e| self.regex_failure(e))?;
+        if split.cut_pair && self.lone_surrogates == crate::ast::LoneSurrogates::Production {
+            return Err(soft("split() that cuts a surrogate pair"));
+        }
+        Ok(RulesValue::List(
+            split
+                .parts
+                .iter()
+                .map(|part| crate::value::string_from_pieces(part))
+                .collect(),
+        ))
     }
 
     fn call_user(
@@ -5919,17 +5966,6 @@ fn method_call(
             arity(0)?;
             V::String(s.trim().to_owned())
         }
-        (V::String(s), "split") => {
-            arity(1)?;
-            match &args[0] {
-                V::String(sep) => V::List(
-                    s.split(sep.as_str())
-                        .map(|p| V::String(p.to_owned()))
-                        .collect(),
-                ),
-                _ => return Err(soft("split() expects a string")),
-            }
-        }
         (V::List(items) | V::Set(items), "size") => {
             arity(0)?;
             V::Int(i64::try_from(items.len()).unwrap_or(i64::MAX))
@@ -6437,41 +6473,6 @@ fn units_case(units: &[u16], lower: bool) -> Vec<u16> {
             _ => *unit,
         })
         .collect()
-}
-
-/// `split()` where a lone surrogate is involved (the official emulator): the separator is
-/// searched for character by character, and a lone unit matches only a lone unit, never half
-/// of a pair (`regex#split-fire-by-hi-1`: `"a🔥b".split("\ud83d").size() == 1`).
-fn split_pieces(subject: &RulesValue, separator: &RulesValue) -> RulesValue {
-    let pieces_of =
-        |text: &RulesValue| crate::value::pieces(&text.utf16_units().unwrap_or_default());
-    let subject = pieces_of(subject);
-    let separator = pieces_of(separator);
-    let mut parts: Vec<RulesValue> = Vec::new();
-    let mut start = 0;
-    let mut at = 0;
-    if separator.is_empty() {
-        // Rust's `split("")` on an ordinary string: an empty part, each character, an empty part.
-        parts.push(RulesValue::String(String::new()));
-        parts.extend(
-            subject
-                .iter()
-                .map(|piece| crate::value::string_from_pieces(&[*piece])),
-        );
-        parts.push(RulesValue::String(String::new()));
-        return RulesValue::List(parts);
-    }
-    while at + separator.len() <= subject.len() {
-        if subject[at..at + separator.len()] == separator[..] {
-            parts.push(crate::value::string_from_pieces(&subject[start..at]));
-            at += separator.len();
-            start = at;
-        } else {
-            at += 1;
-        }
-    }
-    parts.push(crate::value::string_from_pieces(&subject[start..]));
-    RulesValue::List(parts)
 }
 
 /// Nanoseconds per day.

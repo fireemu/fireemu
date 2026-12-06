@@ -1,0 +1,679 @@
+//! `string.split(re)` splits around matches of a regular expression, as `matches()` and
+//! `replace()` read their pattern.
+//!
+//! The rows were measured on the official emulator (firebase-tools 15.28.2, Firestore emulator
+//! 1.22.0, 2026-12-06): each condition guarded `allow get` and a missing document answered 404
+//! when allowed and 403 when denied. The semantics are RE2J's `Pattern.split` with no limit:
+//! trailing empty strings are dropped, an all-empty result is `[""]`, and after an empty match
+//! the search moves on by one UTF-16 unit. Production splits by regular expression too (the
+//! Rules reference names the argument `re`, and the FS-RULES-SHAPES recording files `split()`
+//! under the `regex` program); its answers outside the lone-surrogate rows are not recorded, so
+//! both profiles follow the official emulator except where a split would cut a surrogate pair.
+
+use std::collections::BTreeMap;
+
+use fireemu_core_rules::ast::LoneSurrogates;
+use fireemu_core_rules::eval::{
+    evaluate_request, Decision, DenyReason, Method, RequestContext, RulesService,
+};
+use fireemu_core_rules::parse::parse_ruleset;
+use fireemu_core_rules::value::{AuthContext, RulesValue};
+use proptest::prelude::*;
+
+const STRICT: LoneSurrogates = LoneSurrogates::Production;
+const EMULATOR: LoneSurrogates = LoneSurrogates::Official;
+
+fn request(value: Option<&str>) -> RequestContext {
+    RequestContext {
+        service: RulesService::Firestore,
+        method: Method::Get,
+        path: "/databases/(default)/documents/notes/n1".to_owned(),
+        auth: Some(AuthContext {
+            uid: "alice".to_owned(),
+            token: BTreeMap::new(),
+        }),
+        resource: value.map(|value| {
+            RulesValue::Map(BTreeMap::from([(
+                "data".to_owned(),
+                RulesValue::Map(BTreeMap::from([(
+                    "value".to_owned(),
+                    RulesValue::String(value.to_owned()),
+                )])),
+            )]))
+        }),
+        request_resource: None,
+        time_unix_nanos: 1_788_004_860_i128 * 1_000_000_000,
+        abstract_path: false,
+        request_query: None,
+    }
+}
+
+fn source(allows: &[String]) -> String {
+    let allows: String = allows
+        .iter()
+        .map(|condition| ["allow get: if ", condition, "; "].concat())
+        .collect();
+    format!(
+        "rules_version = '2';\nservice cloud.firestore {{ match /databases/{{d}}/documents {{ match /notes/{{id}} {{ {allows}}} }} }}"
+    )
+}
+
+fn decision(condition: &str, mode: LoneSurrogates, value: Option<&str>) -> Decision {
+    let ruleset = parse_ruleset(&source(&[condition.to_owned()]))
+        .unwrap_or_else(|e| panic!("{condition}: {e:?}"))
+        .with_lone_surrogates(mode);
+    evaluate_request(&ruleset, &request(value)).decision
+}
+
+fn allowed(condition: &str, mode: LoneSurrogates) -> bool {
+    matches!(decision(condition, mode, None), Decision::Allow)
+}
+
+/// id, condition, strict allowed, emulator allowed (the official emulator's answer).
+type Row = (&'static str, &'static str, bool, bool);
+
+const MEASURED: &[Row] = &[
+    ("ctl-true", r#""a,b".split(",").size() == 2"#, true, true),
+    ("ctl-false", r#""a,b".split(",").size() == 3"#, false, false),
+    (
+        "cls-4",
+        r#""a,b,c,d".split("[,;]").size() == 4"#,
+        true,
+        true,
+    ),
+    (
+        "cls-1",
+        r#""a,b,c,d".split("[,;]").size() == 1"#,
+        false,
+        false,
+    ),
+    (
+        "cls-mixed",
+        r#""a,b;c".split("[,;]") == ["a","b","c"]"#,
+        true,
+        true,
+    ),
+    (
+        "ws",
+        r#""john  smith".split("\\s+") == ["john","smith"]"#,
+        true,
+        true,
+    ),
+    (
+        "ws-1",
+        r#""john  smith".split("\\s+").size() == 1"#,
+        false,
+        false,
+    ),
+    ("dot-0", r#""a.b".split(".").size() == 0"#, false, false),
+    ("dot-1", r#""a.b".split(".").size() == 1"#, true, true),
+    ("dot-3", r#""a.b".split(".").size() == 3"#, false, false),
+    ("dot-emptystr", r#""a.b".split(".") == [""]"#, true, true),
+    ("dot-empty", r#""a.b".split(".") == []"#, false, false),
+    ("dot-lit", r#""a.b".split("\\.") == ["a","b"]"#, true, true),
+    (
+        "trail",
+        r#""a,b,".split(",") == ["a","b",""]"#,
+        false,
+        false,
+    ),
+    (
+        "trail-drop",
+        r#""a,b,".split(",") == ["a","b"]"#,
+        true,
+        true,
+    ),
+    ("trail2", r#""a,,".split(",") == ["a"]"#, true, true),
+    ("lead", r#"",a".split(",") == ["","a"]"#, true, true),
+    ("mid", r#""a,,b".split(",") == ["a","","b"]"#, true, true),
+    ("all-1", r#"",,,".split(",").size() == 1"#, true, true),
+    ("all-emptystr", r#"",,,".split(",") == [""]"#, true, true),
+    ("all-0", r#"",,,".split(",").size() == 0"#, false, false),
+    ("all-4", r#"",,,".split(",").size() == 4"#, false, false),
+    ("one-sep", r#"",".split(",") == [""]"#, true, true),
+    ("empty-subj", r#""".split(",") == [""]"#, true, true),
+    ("empty-subj-0", r#""".split(",").size() == 0"#, false, false),
+    ("empty-both", r#""".split("") == [""]"#, true, true),
+    (
+        "empty-sep",
+        r#""abc".split("") == ["","a","b","c"]"#,
+        true,
+        true,
+    ),
+    (
+        "empty-sep-3",
+        r#""abc".split("") == ["a","b","c"]"#,
+        false,
+        false,
+    ),
+    (
+        "star",
+        r#""abc".split("x*") == ["","a","b","c"]"#,
+        true,
+        true,
+    ),
+    (
+        "star-comma",
+        r#""a,b".split(",*") == ["","a","","b"]"#,
+        true,
+        true,
+    ),
+    ("aaa", r#""aaa".split("a*") == [""]"#, true, true),
+    ("baaa", r#""baaa".split("a*") == ["","b"]"#, true, true),
+    ("caret", r#""abc".split("^") == ["","abc"]"#, true, true),
+    ("caret-not", r#""abc".split("^") == ["abc"]"#, false, false),
+    ("caret-a", r#""a,b".split("^a") == ["",",b"]"#, true, true),
+    ("dollar", r#""abc".split("$").size() == 1"#, true, true),
+    ("alt", r#""abc".split("a|ab") == ["","bc"]"#, true, true),
+    (
+        "lazy",
+        r#""abc".split("b??") == ["","a","b","c"]"#,
+        true,
+        true,
+    ),
+    ("group", r#""a1b".split("(1)") == ["a","b"]"#, true, true),
+    (
+        "groups",
+        r#""a1b22c".split("(\\d)+") == ["a","b","c"]"#,
+        true,
+        true,
+    ),
+    ("pipe", r#""a|b".split("|").size() == 3"#, false, false),
+    ("pipe-lit", r#""a|b".split("\\|") == ["a","b"]"#, true, true),
+    (
+        "case-fold",
+        r#""aXbxc".split("(?i)x") == ["a","b","c"]"#,
+        true,
+        true,
+    ),
+    (
+        "nul",
+        r#""a\u0000b".split("\u0000") == ["a","b"]"#,
+        true,
+        true,
+    ),
+    ("fire", r#""a🔥b".split("🔥") == ["a","b"]"#, true, true),
+    (
+        "fire-class",
+        r#""a🔥b".split("[🔥]") == ["a","b"]"#,
+        true,
+        true,
+    ),
+    ("fire-dot", r#""🔥".split(".") == [""]"#, true, true),
+    ("fire-a-dot-b", r#""a🔥b".split("a.b") == [""]"#, true, true),
+    ("uni-dot", r#""é🔥x".split(".").size() == 1"#, true, true),
+    // After an empty match the official emulator moves on one UTF-16 unit and splits the pair.
+    // Production has no recorded answer for a split inside a pair; strict fails the rule.
+    ("uni-5", r#""é🔥x".split("").size() == 5"#, false, true),
+    ("uni-4", r#""é🔥x".split("").size() == 4"#, false, false),
+    ("uni-0", r#""é🔥x".split("")[0] == """#, false, true),
+    ("uni-1", r#""é🔥x".split("")[1] == "é""#, false, true),
+    ("uni-2", r#""é🔥x".split("")[2] == "🔥""#, false, false),
+    (
+        "uni-halves",
+        r#""é🔥x".split("") == ["","é","\ud83d","\udd25","x"]"#,
+        false,
+        true,
+    ),
+    (
+        "uni-or",
+        r#""é🔥x".split("").size() == 5 || true"#,
+        true,
+        true,
+    ),
+    // The empty match before the pair cuts it, so a list holding it whole is false in both.
+    (
+        "fire-not-cut",
+        r#""a🔥b".split(",*") == ["","a","🔥","b"]"#,
+        false,
+        false,
+    ),
+    // A dynamic pattern that does not compile fails the rule when it is evaluated.
+    (
+        "bad-dynamic",
+        r#""abc".split(["("][0]).size() == 1"#,
+        false,
+        false,
+    ),
+    (
+        "non-string",
+        r#"["abc"][0].split([1][0]) == ["abc"]"#,
+        false,
+        false,
+    ),
+];
+
+#[test]
+fn split_answers_as_the_official_emulator_measured() {
+    for (id, condition, strict, emulator) in MEASURED {
+        assert_eq!(
+            allowed(condition, STRICT),
+            *strict,
+            "strict {id}: {condition}"
+        );
+        assert_eq!(
+            allowed(condition, EMULATOR),
+            *emulator,
+            "emulator {id}: {condition}"
+        );
+    }
+}
+
+/// `"a🔥b".split(",*")`: the empty match before the pair moves the official search into the
+/// middle of it, where `,*` matches empty again. The halves are separate strings there.
+#[test]
+fn an_empty_match_before_a_pair_cuts_it_only_in_the_emulator_profile() {
+    let condition = r#""a🔥b".split(",*") == ["","a","\ud83d","\udd25","b"]"#;
+    assert!(allowed(condition, EMULATOR));
+    assert!(!allowed(condition, STRICT));
+    assert!(matches!(
+        decision(r#""a🔥b".split(",*").size() > 0"#, STRICT, None),
+        Decision::Deny(DenyReason::NoMatchingAllow)
+    ));
+}
+
+/// The official emulator compiles a literal pattern of `split()` with the ruleset, as it does
+/// for `matches()`: `"abc".split("(")` fails the load with `Invalid regular expression
+/// pattern. Pattern: (.` even behind `false &&`.
+#[test]
+fn a_literal_pattern_that_does_not_compile_fails_the_ruleset() {
+    for condition in [
+        r#""abc".split("(").size() == 1"#,
+        r#"false && "abc".split("(").size() == 1"#,
+    ] {
+        let error = parse_ruleset(&source(&[condition.to_owned()])).expect_err(condition);
+        assert!(
+            error
+                .message
+                .contains("Invalid regular expression pattern. Pattern: (."),
+            "{condition}: {error:?}"
+        );
+    }
+    // A literal that compiles loads.
+    assert!(parse_ruleset(&source(&[r#""abc".split("[(]").size() == 1"#.to_owned()])).is_ok());
+}
+
+/// `split()` charges the same per-request budget as `matches()`: an exhausting split no longer
+/// ends the request, but the fifth in one request does.
+#[test]
+fn split_counts_toward_the_regex_exhaustion_cap() {
+    let exhausting = "resource.data.value.split('(a|aa)*b').size() == 1".to_owned();
+    let value = "a".repeat(10_000);
+    let rules = |exhausting_allows: usize| {
+        let mut allows = vec![exhausting.clone(); exhausting_allows];
+        allows.push("true".to_owned());
+        parse_ruleset(&source(&allows)).unwrap()
+    };
+    for count in [1, 4] {
+        let report = evaluate_request(&rules(count), &request(Some(&value)));
+        assert!(
+            matches!(report.decision, Decision::Allow),
+            "{count}: {report:?}"
+        );
+    }
+    let report = evaluate_request(&rules(5), &request(Some(&value)));
+    assert!(
+        matches!(
+            report.decision,
+            Decision::Deny(DenyReason::BudgetExceeded {
+                limit_id: "FIREEMU-REGEX-EXHAUSTIONS-PER-REQUEST",
+                current: 5,
+                maximum: 4,
+            })
+        ),
+        "{report:?}"
+    );
+}
+
+fn list_literal(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+    format!("[{}]", quoted.join(","))
+}
+
+/// RE2J's `split` with no limit: trailing empty strings dropped, and `[""]` for nothing left.
+fn trimmed(mut parts: Vec<String>) -> Vec<String> {
+    while parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        parts.push(String::new());
+    }
+    parts
+}
+
+const PATTERNS: &[&str] = &[
+    ",", "[,;]", ",+", ",*", "a|ab", "b??", "", "x*", "^a", "b$", "(,)", ".", "a*", "[^,]",
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// A separator with no metacharacter splits where the literal text occurs.
+    #[test]
+    fn a_plain_separator_splits_at_each_occurrence(
+        subject in "[ab,]{0,12}",
+        separator in "[ab,]{1,3}",
+    ) {
+        let expected = trimmed(subject.split(separator.as_str()).map(str::to_owned).collect());
+        let condition = format!(
+            "\"{subject}\".split(\"{separator}\") == {}",
+            list_literal(&expected)
+        );
+        prop_assert!(allowed(&condition, STRICT), "{}", condition);
+        prop_assert!(allowed(&condition, EMULATOR), "{}", condition);
+    }
+
+    /// Splitting finds the same matches as `replace()`: replacing each match with a marker and
+    /// cutting at the markers gives the same parts.
+    #[test]
+    fn split_cuts_where_replace_rewrites(
+        subject in "[ab,;]{0,10}",
+        pattern in proptest::sample::select(PATTERNS),
+    ) {
+        let marked = replace_marked(&subject, pattern);
+        let expected = trimmed(marked.split('#').map(str::to_owned).collect());
+        let split = format!(
+            "\"{subject}\".split(\"{pattern}\") == {}",
+            list_literal(&expected)
+        );
+        let replace = format!("\"{subject}\".replace(\"{pattern}\", \"#\") == \"{marked}\"");
+        prop_assert!(allowed(&replace, EMULATOR), "{}", replace);
+        prop_assert!(allowed(&split, STRICT), "{}", split);
+        prop_assert!(allowed(&split, EMULATOR), "{}", split);
+    }
+}
+
+/// `replace(pattern, "#")` as the evaluator computes it, read back through rules one
+/// character at a time (the subject holds no `#`, so each `#` marks one match).
+fn replace_marked(subject: &str, pattern: &str) -> String {
+    let mut known = String::new();
+    let alphabet = ['a', 'b', ',', ';', '#'];
+    let size_of = |rule: &str| allowed(rule, EMULATOR);
+    let mut length = 0;
+    while !size_of(&format!(
+        "\"{subject}\".replace(\"{pattern}\", \"#\").size() == {length}"
+    )) {
+        length += 1;
+        assert!(length <= 64, "{subject} {pattern}");
+    }
+    for index in 0..length {
+        let found = alphabet
+            .iter()
+            .find(|c| {
+                size_of(&format!(
+                    "\"{subject}\".replace(\"{pattern}\", \"#\")[{index}] == \"{c}\""
+                ))
+            })
+            .unwrap_or_else(|| panic!("{subject} {pattern} at {index}"));
+        known.push(*found);
+    }
+    known
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Profile {
+    Emulator,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Expected {
+    /// The rule loads and the split equals this list literal.
+    List(&'static str),
+    /// The rule loads and the split fails it.
+    EvalError,
+    /// The rule loads and a pattern that does not compile denies it. fireemu stops the
+    /// request there (as for `matches()` and `replace()`), where the official emulator lets
+    /// `|| true` still allow, so only the denial is checked.
+    BadPattern,
+    /// The ruleset does not load.
+    LoadError,
+}
+
+/// A pairwise (PICT) table over profile, separator kind, subject kind and edge shape, seeded
+/// with the required rows. Each list was checked with `==` on the official emulator
+/// (2026-12-06). Strict fails the rule wherever a lone surrogate takes part or a pair is cut.
+const PICT: &[(&str, Profile, &str, Expected)] = &[
+    (
+        "01-emulator-metachar_class-ascii-none",
+        Profile::Emulator,
+        r#""a,b;c".split("[,;]")"#,
+        Expected::List(r#"["a","b","c"]"#),
+    ),
+    (
+        "02-strict-metachar_class-ascii-none",
+        Profile::Strict,
+        r#""a,b;c".split("[,;]")"#,
+        Expected::List(r#"["a","b","c"]"#),
+    ),
+    (
+        "03-emulator-plain-ascii-trailing_empties",
+        Profile::Emulator,
+        r#""a,b;c,,".split(",")"#,
+        Expected::List(r#"["a","b;c"]"#),
+    ),
+    (
+        "04-strict-dot-ascii-all_empties",
+        Profile::Strict,
+        r#""qqq".split(".")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "05-emulator-empty_pattern-supplementary-leading_empty",
+        Profile::Emulator,
+        r#""a🔥,b;🔥".split("")"#,
+        Expected::List(r#"["","a","\ud83d","\udd25",",","b",";","\ud83d","\udd25"]"#),
+    ),
+    (
+        "06-strict-empty_pattern-supplementary-leading_empty",
+        Profile::Strict,
+        r#""a🔥,b;🔥".split("")"#,
+        Expected::EvalError,
+    ),
+    (
+        "07-emulator-invalid_literal-ascii-none",
+        Profile::Emulator,
+        r#""a,b;c".split("(")"#,
+        Expected::LoadError,
+    ),
+    (
+        "08-strict-lone_surrogate-lone_surrogate-none",
+        Profile::Strict,
+        r#""a\ud83d,b\ud83d".split("\ud83d")"#,
+        Expected::EvalError,
+    ),
+    (
+        "09-emulator-lone_surrogate-lone_surrogate-none",
+        Profile::Emulator,
+        r#""a\ud83d,b\ud83d".split("\ud83d")"#,
+        Expected::List(r#"["a",",b"]"#),
+    ),
+    (
+        "10-emulator-invalid_dynamic-empty-none",
+        Profile::Emulator,
+        r#""".split(["("][0])"#,
+        Expected::BadPattern,
+    ),
+    (
+        "11-emulator-star_zero_width-lone_surrogate-all_empties",
+        Profile::Emulator,
+        r#""xxx".split("x*")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "12-strict-star_zero_width-ascii-leading_empty",
+        Profile::Strict,
+        r#""xa,b;c".split("x*")"#,
+        Expected::List(r#"["","","a",",","b",";","c"]"#),
+    ),
+    (
+        "13-strict-lone_surrogate-supplementary-trailing_empties",
+        Profile::Strict,
+        r#""a🔥,b;🔥\ud83d\ud83d".split("\ud83d")"#,
+        Expected::EvalError,
+    ),
+    (
+        "14-strict-empty_pattern-empty-all_empties",
+        Profile::Strict,
+        r#""".split("")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "15-strict-invalid_literal-lone_surrogate-none",
+        Profile::Strict,
+        r#""a\ud83d,b\ud83d".split("(")"#,
+        Expected::LoadError,
+    ),
+    (
+        "16-emulator-dot-empty-none",
+        Profile::Emulator,
+        r#""".split(".")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "17-strict-plain-supplementary-all_empties",
+        Profile::Strict,
+        r#"",,,".split(",")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "18-strict-invalid_dynamic-ascii-none",
+        Profile::Strict,
+        r#""a,b;c".split(["("][0])"#,
+        Expected::BadPattern,
+    ),
+    (
+        "19-strict-invalid_dynamic-lone_surrogate-none",
+        Profile::Strict,
+        r#""a\ud83d,b\ud83d".split(["("][0])"#,
+        Expected::BadPattern,
+    ),
+    (
+        "20-strict-plain-empty-none",
+        Profile::Strict,
+        r#""".split(",")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "21-strict-plain-lone_surrogate-leading_empty",
+        Profile::Strict,
+        r#"",a\ud83d,b\ud83d".split(",")"#,
+        Expected::EvalError,
+    ),
+    (
+        "22-strict-empty_pattern-lone_surrogate-trailing_empties",
+        Profile::Strict,
+        r#""a\ud83d,b\ud83d".split("")"#,
+        Expected::EvalError,
+    ),
+    (
+        "23-strict-dot-lone_surrogate-trailing_empties",
+        Profile::Strict,
+        r#""a\ud83d,b\ud83dqq".split(".")"#,
+        Expected::EvalError,
+    ),
+    (
+        "24-emulator-invalid_literal-empty-none",
+        Profile::Emulator,
+        r#""".split("(")"#,
+        Expected::LoadError,
+    ),
+    (
+        "25-emulator-metachar_class-empty-all_empties",
+        Profile::Emulator,
+        r#"";;".split("[,;]")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "26-strict-metachar_class-supplementary-leading_empty",
+        Profile::Strict,
+        r#"";a🔥,b;🔥".split("[,;]")"#,
+        Expected::List(r#"["","a🔥","b","🔥"]"#),
+    ),
+    (
+        "27-emulator-invalid_literal-supplementary-none",
+        Profile::Emulator,
+        r#""a🔥,b;🔥".split("(")"#,
+        Expected::LoadError,
+    ),
+    (
+        "28-emulator-star_zero_width-empty-none",
+        Profile::Emulator,
+        r#""".split("x*")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "29-strict-lone_surrogate-empty-all_empties",
+        Profile::Strict,
+        r#""\ud83d\ud83d".split("\ud83d")"#,
+        Expected::EvalError,
+    ),
+    (
+        "30-emulator-lone_surrogate-ascii-leading_empty",
+        Profile::Emulator,
+        r#""\ud83da,b;c".split("\ud83d")"#,
+        Expected::List(r#"["","a,b;c"]"#),
+    ),
+    (
+        "31-strict-dot-supplementary-leading_empty",
+        Profile::Strict,
+        r#""qa🔥,b;🔥".split(".")"#,
+        Expected::List(r#"[""]"#),
+    ),
+    (
+        "32-strict-metachar_class-lone_surrogate-trailing_empties",
+        Profile::Strict,
+        r#""a\ud83d,b\ud83d;;".split("[,;]")"#,
+        Expected::EvalError,
+    ),
+    (
+        "33-emulator-star_zero_width-supplementary-trailing_empties",
+        Profile::Emulator,
+        r#""a🔥,b;🔥xx".split("x*")"#,
+        Expected::List(r#"["","a","\ud83d","\udd25",",","b",";","\ud83d","\udd25"]"#),
+    ),
+    (
+        "34-emulator-empty_pattern-ascii-none",
+        Profile::Emulator,
+        r#""a,b;c".split("")"#,
+        Expected::List(r#"["","a",",","b",";","c"]"#),
+    ),
+    (
+        "35-emulator-invalid_dynamic-supplementary-none",
+        Profile::Emulator,
+        r#""a🔥,b;🔥".split(["("][0])"#,
+        Expected::BadPattern,
+    ),
+];
+
+#[test]
+fn pict_rows_answer_as_the_official_emulator() {
+    for (id, profile, split, expected) in PICT {
+        let mode = match profile {
+            Profile::Emulator => EMULATOR,
+            Profile::Strict => STRICT,
+        };
+        match expected {
+            Expected::List(list) => {
+                assert!(allowed(&format!("{split} == {list}"), mode), "{id}");
+                assert!(!allowed(&format!("{split} != {list}"), mode), "{id}");
+            }
+            Expected::EvalError => {
+                assert!(!allowed(&format!("{split}.size() >= 0"), mode), "{id}");
+                assert!(
+                    allowed(&format!("{split}.size() >= 0 || true"), mode),
+                    "{id}"
+                );
+            }
+            Expected::BadPattern => {
+                assert!(!allowed(&format!("{split}.size() >= 0"), mode), "{id}");
+            }
+            Expected::LoadError => {
+                assert!(
+                    parse_ruleset(&source(&[format!("{split}.size() >= 0")])).is_err(),
+                    "{id}"
+                );
+            }
+        }
+    }
+}

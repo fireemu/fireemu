@@ -1020,6 +1020,200 @@ impl Regex {
         }
         Ok(out)
     }
+
+    /// Splits `subject` around every match, as the official runtime's `split()` (RE2J's
+    /// `Pattern.split` with no limit) does: trailing empty parts are dropped, and a split that
+    /// leaves nothing is one empty part.
+    ///
+    /// Matches are found as [`Self::replace_all_pieces`] finds them, except that after an empty
+    /// match just before a supplementary character the search moves on one UTF-16 unit, into
+    /// the middle of the pair, where the pattern sees the low half as a lone unit (measured on
+    /// the official emulator, 2026-12-06: `"é🔥x".split("")` has five parts). A part may then
+    /// hold a half of the pair, and [`SplitParts::cut_pair`] says so.
+    pub(crate) fn split_pieces(&self, subject: &[Piece]) -> Result<SplitParts, RegexRuntimeError> {
+        let mut elements: Vec<u32> = subject.iter().copied().map(element_of_piece).collect();
+        let counters = MatchCounters::default();
+        let mut parts: Vec<Vec<Piece>> = Vec::new();
+        let mut cut_pair = false;
+        let mut last = SplitPosition::at(0);
+        let mut at = SplitPosition::at(0);
+        while at.index <= subject.len() {
+            let found = self.match_end_at(subject, &mut elements, at, &counters)?;
+            let Some(end) = found else {
+                at = SplitPosition::at(at.index + 1);
+                continue;
+            };
+            cut_pair |= at.mid || end.mid;
+            parts.push(pieces_between(subject, last, at));
+            last = end;
+            at = if end != at {
+                end
+            } else if !at.mid && subject.get(at.index).copied().is_some_and(is_pair) {
+                SplitPosition {
+                    index: at.index,
+                    mid: true,
+                }
+            } else {
+                SplitPosition::at(at.index + 1)
+            };
+        }
+        parts.push(pieces_between(
+            subject,
+            last,
+            SplitPosition::at(subject.len()),
+        ));
+        while parts.last().is_some_and(Vec::is_empty) {
+            parts.pop();
+        }
+        if parts.is_empty() {
+            parts.push(Vec::new());
+        }
+        Ok(SplitParts { parts, cut_pair })
+    }
+
+    /// Where the first match that starts at `at` ends, if one does. In the middle of a pair the
+    /// pattern sees the low half as a lone unit and cannot match `^` there.
+    fn match_end_at(
+        &self,
+        subject: &[Piece],
+        elements: &mut [u32],
+        at: SplitPosition,
+        counters: &MatchCounters,
+    ) -> Result<Option<SplitPosition>, RegexRuntimeError> {
+        if !at.mid {
+            return Ok(self
+                .first_match_end(elements, at.index, counters)?
+                .map(SplitPosition::at));
+        }
+        let Some(Piece::Char(pair)) = subject.get(at.index).copied() else {
+            unreachable!("only a supplementary character has a middle")
+        };
+        let (high, low) = surrogate_halves(pair);
+        if at.index == 0 {
+            // `^` matches at element 0, so the high half goes in front of the low one here.
+            let mut shifted = Vec::with_capacity(elements.len() + 1);
+            shifted.push(element_of_piece(Piece::Lone(high)));
+            shifted.push(element_of_piece(Piece::Lone(low)));
+            shifted.extend_from_slice(&elements[1..]);
+            return Ok(self
+                .first_match_end(&shifted, 1, counters)?
+                .map(|end| SplitPosition::from_shifted_middle(0, end - 1)));
+        }
+        let whole = elements[at.index];
+        elements[at.index] = element_of_piece(Piece::Lone(low));
+        let found = self.first_match_end(elements, at.index, counters);
+        elements[at.index] = whole;
+        Ok(found?.map(|end| SplitPosition::from_shifted_middle(at.index, end - at.index)))
+    }
+
+    /// The end of the first match (in priority order) that starts at `start`.
+    fn first_match_end(
+        &self,
+        elements: &[u32],
+        start: usize,
+        counters: &MatchCounters,
+    ) -> Result<Option<usize>, RegexRuntimeError> {
+        let caps = RefCell::new(if self.groups == 0 {
+            Vec::new()
+        } else {
+            vec![None; self.groups + 1]
+        });
+        let ctx = MatchContext {
+            chars: elements,
+            steps: &counters.steps,
+            depth: &counters.depth,
+            peak_depth: &counters.peak_depth,
+            attempted_branch_probes: &counters.attempted_branch_probes,
+            charged_branch_probes: &counters.charged_branch_probes,
+            capture_slots_copied: &counters.capture_slots_copied,
+            caps: &caps,
+            flags: self.flags,
+            analysis: &self.analysis,
+        };
+        let mut first = None;
+        match_node(&self.node, &ctx, start, &mut |end| {
+            first = Some(end);
+            Ok(true)
+        })?;
+        Ok(first)
+    }
+}
+
+/// The parts of a `split()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitParts {
+    pub(crate) parts: Vec<Vec<Piece>>,
+    /// Whether a match started or ended in the middle of a surrogate pair.
+    pub(crate) cut_pair: bool,
+}
+
+/// The work counters one `split()` shares across its match attempts.
+#[derive(Default)]
+struct MatchCounters {
+    steps: Cell<u64>,
+    depth: Cell<u64>,
+    peak_depth: Cell<u64>,
+    attempted_branch_probes: Cell<u64>,
+    charged_branch_probes: Cell<u64>,
+    capture_slots_copied: Cell<u64>,
+}
+
+/// A position in a split subject: before piece `index`, or (`mid`) between the two halves of
+/// the supplementary character at `index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitPosition {
+    index: usize,
+    mid: bool,
+}
+
+impl SplitPosition {
+    const fn at(index: usize) -> Self {
+        Self { index, mid: false }
+    }
+
+    /// The position `consumed` elements past the middle of the pair at `index`: none leaves it
+    /// in the middle, one or more consumed the low half and what follows.
+    const fn from_shifted_middle(index: usize, consumed: usize) -> Self {
+        if consumed == 0 {
+            Self { index, mid: true }
+        } else {
+            Self::at(index + consumed)
+        }
+    }
+}
+
+fn is_pair(piece: Piece) -> bool {
+    matches!(piece, Piece::Char(c) if u32::from(c) > 0xFFFF)
+}
+
+/// The high and low surrogate units of a supplementary character.
+fn surrogate_halves(c: char) -> (u16, u16) {
+    let mut units = [0u16; 2];
+    let encoded = c.encode_utf16(&mut units);
+    debug_assert_eq!(encoded.len(), 2);
+    (units[0], units[1])
+}
+
+/// The pieces from `from` to `to`, with the half of a pair where either is in its middle.
+fn pieces_between(subject: &[Piece], from: SplitPosition, to: SplitPosition) -> Vec<Piece> {
+    if from == to {
+        return Vec::new();
+    }
+    let mut part = Vec::new();
+    let mut index = from.index;
+    if from.mid {
+        if let Piece::Char(pair) = subject[index] {
+            part.push(Piece::Lone(surrogate_halves(pair).1));
+        }
+        index += 1;
+    }
+    part.extend_from_slice(&subject[index..to.index]);
+    if to.mid {
+        if let Piece::Char(pair) = subject[to.index] {
+            part.push(Piece::Lone(surrogate_halves(pair).0));
+        }
+    }
+    part
 }
 
 /// A lone surrogate unit is an element above every scalar (U+10FFFF), so no escape, class

@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Security Rules `string.split()` now treats its argument as a regular expression, as `matches()` and `replace()` do: `"a,b;c".split("[,;]")` has three parts and `"a.b".split(".")` is `[""]`. Trailing empty parts are dropped and a literal pattern that does not compile fails the ruleset load, matching the official emulator. Rules that relied on a literal separator containing regex metacharacters (`.`, `|`, `[`, `\`) need to escape it.
+- Storage Rules no longer read Firestore through bare `get()`, `exists()`, `getAfter()` or `existsAfter()`: they fail the rule, as on the official emulator; use `firestore.get()` / `firestore.exists()`. Firestore Rules no longer accept `firestore.get()` / `firestore.exists()`, which fail the rule there.
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed
