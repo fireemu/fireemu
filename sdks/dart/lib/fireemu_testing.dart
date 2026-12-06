@@ -330,11 +330,23 @@ class TestWorld {
     return Endpoint(host: host, port: port, url: '${uri.scheme}://$host:$port');
   }
 
+  /// How much longer than the requested wait an awaitIdle request may take: the daemon holds
+  /// the answer for up to `timeoutSeconds` and then still has to send it.
+  static const Duration _awaitIdleRequestMargin = Duration(seconds: 5);
+
   Future<Map<String, dynamic>> control(
     String method,
     String path, {
     Map<String, dynamic>? body,
-  }) async {
+  }) =>
+      _control(method, path, body, _requestTimeout);
+
+  Future<Map<String, dynamic>> _control(
+    String method,
+    String path,
+    Map<String, dynamic>? body,
+    Duration timeout,
+  ) async {
     if (_closed) throw StateError('TestWorld is disposed');
     if (!path.startsWith('/') || path.startsWith('//')) {
       throw ArgumentError("control path must start with '/': $path");
@@ -347,14 +359,14 @@ class TestWorld {
     }
     final req = await _httpClient
         .openUrl(method.toUpperCase(), target)
-        .timeout(_requestTimeout);
+        .timeout(timeout);
     req.followRedirects = false;
     req.headers.set('Authorization', 'Bearer $_controlToken');
     if (body != null) {
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode(body));
     }
-    final resp = await req.close().timeout(_requestTimeout);
+    final resp = await req.close().timeout(timeout);
     final raw = await resp.transform(utf8.decoder).join();
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw HttpException(
@@ -449,10 +461,13 @@ class TestWorld {
     if (timeoutSeconds < 0 || timeoutSeconds > 600) {
       throw ArgumentError('timeoutSeconds must be between 0 and 600');
     }
-    return control(
+    // The daemon holds the answer for up to timeoutSeconds: wait at least that long plus a margin.
+    final wait = Duration(seconds: timeoutSeconds) + _awaitIdleRequestMargin;
+    return _control(
       'POST',
       '/v1/sessions/default:awaitIdle',
-      body: {'scope': scope, 'timeoutSeconds': timeoutSeconds},
+      {'scope': scope, 'timeoutSeconds': timeoutSeconds},
+      wait > _requestTimeout ? wait : _requestTimeout,
     );
   }
 

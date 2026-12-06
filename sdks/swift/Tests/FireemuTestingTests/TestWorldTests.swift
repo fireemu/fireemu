@@ -117,4 +117,86 @@ final class TestWorldTests: XCTestCase {
         let passedArgs = try String(contentsOf: argsFile, encoding: .utf8)
         XCTAssertTrue(passedArgs.contains("--clock-start\n2026-01-31T23:59:00Z"))
     }
+
+    func testAwaitIdleRequestTimeoutCoversTheWait() {
+        XCTAssertEqual(TestWorld.awaitIdleRequestTimeout(requestTimeout: 80, timeoutSeconds: 0), 80)
+        XCTAssertEqual(TestWorld.awaitIdleRequestTimeout(requestTimeout: 80, timeoutSeconds: 75), 80)
+        XCTAssertEqual(TestWorld.awaitIdleRequestTimeout(requestTimeout: 80, timeoutSeconds: 76), 81)
+        XCTAssertEqual(TestWorld.awaitIdleRequestTimeout(requestTimeout: 80, timeoutSeconds: 120), 125)
+        XCTAssertEqual(TestWorld.awaitIdleRequestTimeout(requestTimeout: 80, timeoutSeconds: 600), 605)
+        XCTAssertEqual(TestWorld.awaitIdleRequestTimeout(requestTimeout: 1, timeoutSeconds: 3), 8)
+        XCTAssertEqual(TestWorld.awaitIdleRequestTimeout(requestTimeout: 700, timeoutSeconds: 600), 700)
+    }
+
+    func testAwaitIdleOutlivesRequestTimeout() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // The mock holds awaitIdle and /v1/slow for 2 s, as the daemon holds an awaitIdle answer.
+        let serverScript = tmpDir.appendingPathComponent("mock_fireemu.py")
+        let py = """
+        import http.server, json, os, sys, threading, time
+        from pathlib import Path
+        args = sys.argv[1:]
+        ready_file = Path(args[args.index("--ready-file") + 1])
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _h(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                if n: self.rfile.read(n)
+                if self.path.endswith(":awaitIdle") or self.path == "/v1/slow":
+                    time.sleep(2)
+                b = json.dumps({"ok": True, "idle": True}).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                except OSError:
+                    pass
+            def do_GET(self): self._h()
+            def do_POST(self): self._h()
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        port = s.server_address[1]
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        ready_file.write_text(json.dumps({
+            "schemaVersion": 1,
+            "pid": os.getpid(),
+            "projectId": "demo-swift",
+            "controlUrl": f"http://127.0.0.1:{port}",
+            "controlToken": "mock-token",
+            "environment": {},
+        }))
+        sys.stdin.read()
+        s.shutdown()
+        """
+        try py.write(to: serverScript, atomically: true, encoding: .utf8)
+        let mockBin = tmpDir.appendingPathComponent("fireemu")
+        try "#!/bin/sh\nexec /usr/bin/python3 \"\(serverScript.path)\" \"$@\"\n"
+            .write(to: mockBin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+        try await withTestWorld(
+            options: TestWorldOptions(
+                binaryPath: mockBin.path,
+                services: ["firestore"],
+                noConfigDiscovery: true,
+                requestTimeoutSeconds: 1
+            )
+        ) { world in
+            // The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+            let idle = try await world.awaitIdle(scope: "all", timeoutSeconds: 1)
+            XCTAssertEqual(idle["idle"] as? Bool, true)
+            // Every other control request keeps requestTimeoutSeconds.
+            do {
+                _ = try await world.control(method: "GET", path: "/v1/slow")
+                XCTFail("a control request slower than requestTimeoutSeconds must time out")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .timedOut)
+            }
+        }
+    }
 }

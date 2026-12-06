@@ -297,8 +297,21 @@ public final class TestWorld {
         return out
     }
 
+    /// How much longer than the requested wait an awaitIdle request may take: the daemon holds
+    /// the answer for up to `timeoutSeconds` and then still has to send it.
+    static let awaitIdleRequestMargin: TimeInterval = 5
+
+    /// The HTTP timeout of one awaitIdle request: long enough for the daemon's own wait.
+    static func awaitIdleRequestTimeout(requestTimeout: TimeInterval, timeoutSeconds: Int) -> TimeInterval {
+        max(requestTimeout, TimeInterval(timeoutSeconds) + awaitIdleRequestMargin)
+    }
+
     @discardableResult
     public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        try await control(method: method, path: path, body: body, timeout: requestTimeout)
+    }
+
+    private func control(method: String, path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> [String: Any] {
         if closed { throw TestWorldError.disposed }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else {
             throw TestWorldError.invalidArgument("control path must start with '/': \(path)")
@@ -309,7 +322,10 @@ public final class TestWorld {
               target.port == controlBaseURL.port else {
             throw TestWorldError.invalidArgument("control path resolves outside control origin: \(path)")
         }
-        var req = URLRequest(url: target, timeoutInterval: requestTimeout)
+        var req = URLRequest(url: target)
+        // Assigned, not passed to the initializer: swift-corelibs-foundation (Linux) honours a
+        // request's timeout over the session's only when the property was set.
+        req.timeoutInterval = timeout
         req.httpMethod = method.uppercased()
         req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
         if let body {
@@ -412,7 +428,8 @@ public final class TestWorld {
         return try await control(
             method: "POST",
             path: "/v1/sessions/default:awaitIdle",
-            body: ["scope": scope, "timeoutSeconds": timeoutSeconds]
+            body: ["scope": scope, "timeoutSeconds": timeoutSeconds],
+            timeout: Self.awaitIdleRequestTimeout(requestTimeout: requestTimeout, timeoutSeconds: timeoutSeconds)
         )
     }
 

@@ -3,6 +3,7 @@ package fireemu_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,5 +92,33 @@ func TestWorldStateRewindAndCheckpoints(t *testing.T) {
 	}
 	if err := world.ResetState(); err != nil {
 		t.Fatalf("ResetState: %v", err)
+	}
+}
+
+func TestWorldKeepsTheClockOfADiscoveredConfig(t *testing.T) {
+	bin := testBinary(t)
+	for _, c := range []struct {
+		toml string
+		want string
+	}{
+		{"", "2026-01-01T00:00:00"},
+		{"schemaVersion = 1\n\n[daemon]\nclockStart = \"2030-06-01T00:00:00Z\"\n", "2030-06-01T00:00:00"},
+	} {
+		dir := t.TempDir()
+		if c.toml != "" {
+			if err := os.WriteFile(filepath.Join(dir, "fireemu.toml"), []byte(c.toml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		world := fireemu.Start(t, fireemu.Options{BinaryPath: bin, Services: []string{"firestore"}, WorkDir: dir})
+		resp, err := world.ClockGet()
+		if err != nil {
+			t.Fatalf("ClockGet: %v", err)
+		}
+		got, _ := resp["clock"].(map[string]any)["clock"].(string)
+		if !strings.HasPrefix(got, c.want) {
+			t.Fatalf("fireemu.toml %q: clock %q, want it to start at %s", c.toml, got, c.want)
+		}
+		_ = world.Close()
 	}
 }

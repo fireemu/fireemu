@@ -117,4 +117,77 @@ class TestWorldTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void awaitIdleRequestTimeoutCoversTheWait() {
+        Duration d80 = Duration.ofSeconds(80);
+        assertEquals(d80, TestWorld.awaitIdleRequestTimeout(d80, 0));
+        assertEquals(d80, TestWorld.awaitIdleRequestTimeout(d80, 75));
+        assertEquals(Duration.ofSeconds(81), TestWorld.awaitIdleRequestTimeout(d80, 76));
+        assertEquals(Duration.ofSeconds(125), TestWorld.awaitIdleRequestTimeout(d80, 120));
+        assertEquals(Duration.ofSeconds(605), TestWorld.awaitIdleRequestTimeout(d80, 600));
+        assertEquals(Duration.ofSeconds(8), TestWorld.awaitIdleRequestTimeout(Duration.ofSeconds(1), 3));
+        assertEquals(Duration.ofSeconds(700), TestWorld.awaitIdleRequestTimeout(Duration.ofSeconds(700), 600));
+    }
+
+    @Test
+    void awaitIdleOutlivesRequestTimeout(@TempDir Path tempDir) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newCachedThreadPool();
+        server.setExecutor(executor);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            // Hold the answer as the daemon does while work is outstanding.
+            if (path.endsWith(":awaitIdle") || path.equals("/v1/slow")) {
+                try {
+                    Thread.sleep(2000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            byte[] resp = "{\"ok\":true,\"idle\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            try {
+                exchange.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(resp);
+                }
+            } catch (java.io.IOException ignored) {
+                // The client gave up first (the slow request below).
+            }
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            Path mockBin = tempDir.resolve("fireemu");
+            String descJson = "{\"schemaVersion\":1,\"pid\":999999,\"projectId\":\"demo-jvm\","
+                + "\"controlUrl\":\"http://127.0.0.1:" + port + "\","
+                + "\"controlToken\":\"mock-token\",\"environment\":{}}";
+            String script = "#!/bin/sh\n"
+                + "ready=\"\"\n"
+                + "while [ $# -gt 0 ]; do\n"
+                + "  if [ \"$1\" = \"--ready-file\" ]; then ready=\"$2\"; shift 2; continue; fi\n"
+                + "  shift\n"
+                + "done\n"
+                + "printf '%s' '" + descJson + "' > \"$ready\"\n"
+                + "cat >/dev/null\n";
+            Files.writeString(mockBin, script);
+            Files.setPosixFilePermissions(mockBin, PosixFilePermissions.fromString("rwxr-xr-x"));
+            TestWorldOptions opts = TestWorldOptions.builder()
+                .binaryPath(mockBin)
+                .services("firestore")
+                .noConfigDiscovery(true)
+                .requestTimeout(Duration.ofSeconds(1))
+                .build();
+            try (TestWorld world = TestWorld.start(opts)) {
+                // The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+                assertEquals(true, world.awaitIdle("all", 1).get("idle"));
+                // Every other control request keeps requestTimeout.
+                assertThrows(java.net.http.HttpTimeoutException.class, () -> world.control("GET", "/v1/slow", null));
+            }
+        } finally {
+            server.stop(0);
+            executor.shutdownNow();
+        }
+    }
 }

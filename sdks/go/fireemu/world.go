@@ -30,15 +30,6 @@ const (
 	defaultClockStart = "2026-01-01T00:00:00Z"
 )
 
-func hasConfigFlag(extraArgs []string) bool {
-	for _, arg := range extraArgs {
-		if arg == "--config" || arg == "-c" || strings.HasPrefix(arg, "--config=") {
-			return true
-		}
-	}
-	return false
-}
-
 // Endpoint describes a bound service address.
 type Endpoint struct {
 	Host string
@@ -219,16 +210,7 @@ func New(opts Options) (*World, error) {
 	if opts.ImportDir != "" {
 		args = append(args, "--import", opts.ImportDir)
 	}
-	if !opts.RealtimeClock {
-		userHasConfig := opts.ConfigPath != "" || hasConfigFlag(opts.ExtraArgs)
-		resolvedClockStart := opts.ClockStart
-		if resolvedClockStart == "" && !userHasConfig {
-			resolvedClockStart = defaultClockStart
-		}
-		if resolvedClockStart != "" {
-			args = append(args, "--clock-start", resolvedClockStart)
-		}
-	}
+	args = append(args, clockStartArgs(opts)...)
 	for _, s := range services {
 		if s == "hosting" {
 			args = append(args, "--hosting-port", "0")
@@ -335,6 +317,11 @@ func decodeEndpoints(desc *readyDescriptor) map[string]Endpoint {
 
 // Control invokes the fireemu Control REST API and decodes the JSON response.
 func (w *World) Control(method, path string, body any) (map[string]any, error) {
+	return w.control(method, path, body, w.client.Timeout)
+}
+
+// control sends one control request with the given HTTP timeout.
+func (w *World) control(method, path string, body any, timeout time.Duration) (map[string]any, error) {
 	w.mu.Lock()
 	closed := w.closed
 	w.mu.Unlock()
@@ -371,7 +358,9 @@ func (w *World) Control(method, path string, body any) (map[string]any, error) {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := w.client.Do(req)
+	client := *w.client
+	client.Timeout = timeout
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -463,10 +452,10 @@ func (w *World) AwaitIdle(scope string, timeoutSeconds int) (map[string]any, err
 	if timeoutSeconds < 0 || timeoutSeconds > 600 {
 		return nil, fmt.Errorf("timeoutSeconds must be between 0 and 600, got %d", timeoutSeconds)
 	}
-	return w.Control("POST", "/v1/sessions/default:awaitIdle", map[string]any{
+	return w.control("POST", "/v1/sessions/default:awaitIdle", map[string]any{
 		"scope":          scope,
 		"timeoutSeconds": timeoutSeconds,
-	})
+	}, awaitIdleRequestTimeout(w.client.Timeout, timeoutSeconds))
 }
 
 // ResetState rewinds in-memory emulator state and virtual clock to the startup baseline.

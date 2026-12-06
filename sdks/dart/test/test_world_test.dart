@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:fireemu_testing/fireemu_testing.dart';
 import 'package:test/test.dart';
@@ -70,6 +72,86 @@ void main() {
       expect(calls, isNot(contains('POST /v1/sessions/default/clock:set')));
       expect(calls, contains('POST /v1/sessions/default/clock:runDue'));
       expect(calls, contains('POST /v1/sessions/default:awaitIdle'));
+    } finally {
+      await server.close(force: true);
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    }
+  });
+
+  test('awaitIdle outlives the request timeout; other control requests keep it', () async {
+    if (Platform.isWindows) return;
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      // Hold the answer as the daemon does while work is outstanding. A zero-second awaitIdle is
+      // held past its five-second margin, so only a longer request timeout lets it finish.
+      final body = await utf8.decoder.bind(req).join();
+      if (req.uri.path.endsWith(':awaitIdle') || req.uri.path == '/v1/slow') {
+        final zero = body.contains('"timeoutSeconds":0');
+        await Future<void>.delayed(Duration(seconds: zero ? 6 : 2));
+      }
+      try {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write('{"ok":true,"idle":true}');
+        await req.response.close();
+      } catch (_) {
+        // The client gave up first (the slow request below).
+      }
+    });
+
+    final tmpDir = await Directory.systemTemp.createTemp('fireemu-dart-test-');
+    try {
+      final mockBin = File('${tmpDir.path}/fireemu');
+      final descJson = '{"schemaVersion":1,"pid":999999,"projectId":"demo-dart",'
+          '"controlUrl":"http://127.0.0.1:${server.port}",'
+          '"controlToken":"mock-token","environment":{}}';
+      await mockBin.writeAsString(
+        '#!/bin/sh\n'
+        'ready=""\n'
+        'while [ \$# -gt 0 ]; do\n'
+        '  if [ "\$1" = "--ready-file" ]; then ready="\$2"; shift 2; continue; fi\n'
+        '  shift\n'
+        'done\n'
+        'printf \'%s\' \'$descJson\' > "\$ready"\n'
+        'cat >/dev/null\n',
+      );
+      await Process.run('chmod', ['+x', mockBin.path]);
+
+      await withTestWorld(
+        (world) async {
+          // The daemon answers a little after its own timeoutSeconds; the request must outlast both.
+          final idle = await world.awaitIdle(scope: 'all', timeoutSeconds: 1);
+          expect(idle['idle'], isTrue);
+          await expectLater(
+            world.control('GET', '/v1/slow'),
+            throwsA(isA<TimeoutException>()),
+          );
+        },
+        options: TestWorldOptions(
+          binaryPath: mockBin.path,
+          services: const ['firestore'],
+          noConfigDiscovery: true,
+          requestTimeout: const Duration(seconds: 1),
+        ),
+      );
+
+      // A request timeout longer than the wait still applies to awaitIdle.
+      await withTestWorld(
+        (world) async {
+          final idle = await world.awaitIdle(scope: 'all', timeoutSeconds: 0);
+          expect(idle['idle'], isTrue);
+        },
+        options: TestWorldOptions(
+          binaryPath: mockBin.path,
+          services: const ['firestore'],
+          noConfigDiscovery: true,
+          requestTimeout: const Duration(seconds: 8),
+        ),
+      );
     } finally {
       await server.close(force: true);
       if (await tmpDir.exists()) {

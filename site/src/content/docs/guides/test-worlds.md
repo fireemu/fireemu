@@ -330,7 +330,9 @@ fireemu_world, fireemu = make_pytest_fixtures(
 | Python (`fireemu_testing`) | Pinned at `2026-01-01T00:00:00Z` | `clock_start="2026-03-01T08:31:00Z"` | `clock_start=None` |
 | Go (`sdks/go/fireemu`) | Pinned at `2026-01-01T00:00:00Z` | `ClockStart: "2026-03-01T08:31:00Z"` | `RealtimeClock: true` |
 
-When `--config` is passed through `extra_args` / `ExtraArgs` without an explicit `clock_start` / `ClockStart`, Python and Go defer to the configuration file's clock settings.
+Without an explicit `clock_start` / `ClockStart`, Python and Go leave the clock to the configuration file whenever the daemon loads one: a file named with `config_path` / `ConfigPath` or `--config` in `extra_args` / `ExtraArgs`, or the `fireemu.toml` or `fireemu.json` that `fireemu up` finds in the working directory (`cwd` / `WorkDir`). They check for that file with the same rules as the daemon: `--firebase-json` and `--no-config-discovery` turn automatic discovery off (a file named with `--config` still applies), a `fireemu.toml` the daemon cannot open is passed over for `fireemu.json`, and a working directory any user can write, or a candidate the daemon would skip as untrusted, leaves the pinned default in place. `clock_start=None` and `RealtimeClock: true` only drop the SDK's pin; a configuration file the daemon loads can still pin the clock.
+
+The `awaitIdle` helpers of every wrapper wait for the daemon's answer for at least the requested `timeoutSeconds` plus five seconds, even when the request timeout is shorter; the request timeout still applies to every other control call.
 ## TypeScript
 
 `fireemu/testing` and `fireemu/control` ship type declarations for strict `NodeNext` and bundler module resolution; import the subpaths directly, with no separate types package.

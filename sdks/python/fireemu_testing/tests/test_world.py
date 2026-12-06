@@ -38,6 +38,19 @@ class PythonTestWorldTests(unittest.TestCase):
             self.assertEqual(world.clock.get()["clock"]["clock"], base_clock)
             world.reset_state()
 
+    def test_a_discovered_config_keeps_its_clock(self):
+        import tempfile
+
+        for toml, start in (
+            (None, "2026-01-01T00:00:00"),
+            ('schemaVersion = 1\n\n[daemon]\nclockStart = "2030-06-01T00:00:00Z"\n', "2030-06-01T00:00:00"),
+        ):
+            with self.subTest(toml=toml), tempfile.TemporaryDirectory() as tmpdir:
+                if toml is not None:
+                    (Path(tmpdir) / "fireemu.toml").write_text(toml, encoding="utf-8")
+                with create_test_world(binary_path=DEFAULT_BINARY, services=("firestore",), cwd=tmpdir) as world:
+                    self.assertTrue(world.clock.get()["clock"]["clock"].startswith(start))
+
 
 if __name__ == "__main__":
     unittest.main()
