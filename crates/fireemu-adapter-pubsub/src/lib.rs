@@ -474,6 +474,11 @@ pub struct PubSubHandle {
     /// Pins delivery and pull scheduling to the same wall instant in clock tests.
     #[cfg(test)]
     freeze_wall_at_origin: bool,
+    /// Pins only the delivery clock's wall time; wakes keep following Tokio's clock, so an
+    /// expired wake is rescheduled at the safety cadence rather than spinning, while lease
+    /// deadlines stay exact.
+    #[cfg(test)]
+    freeze_delivery_wall: bool,
 }
 
 /// Bounded summary of a single Pub/Sub push subscription's settle state.
@@ -556,6 +561,8 @@ impl PubSubHandle {
             wall_skew_nanos: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             freeze_wall_at_origin: false,
+            #[cfg(test)]
+            freeze_delivery_wall: false,
             paging_policy: PagingPolicy::Emulator,
             local_bearer_token: None,
             rest_negative_cache: None,
@@ -672,7 +679,7 @@ impl PubSubHandle {
         let mut wall = self.wall_origin.elapsed().as_nanos();
         #[cfg(test)]
         {
-            if self.freeze_wall_at_origin {
+            if self.freeze_wall_at_origin || self.freeze_delivery_wall {
                 wall = 0;
             }
             wall += u128::from(self.wall_skew_nanos.load(Ordering::Acquire));
@@ -974,10 +981,12 @@ impl PubSubHandle {
     }
 
     /// Atomically admits adapter output storage between broker selection and delivery leases.
+    /// `lease` is the stream's ack deadline; `None` leases for the subscription's.
     fn pull_admitted(
         &self,
         subscription: &SubscriptionName,
         max: usize,
+        lease: Option<fireemu_core_types::time::LogicalDuration>,
         admit: impl FnOnce(&[&StoredMessage]) -> bool,
     ) -> Result<Vec<ReceivedMessage>, PubSubError> {
         #[cfg(test)]
@@ -991,6 +1000,7 @@ impl PubSubHandle {
                 max,
                 times,
                 OrderedPullBatching::Mixed,
+                lease,
                 admit,
             )?
         };

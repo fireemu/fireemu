@@ -169,12 +169,13 @@ fn prepare_stream_response(
     handle: &PubSubHandle,
     subscription: &SubscriptionName,
     max: usize,
+    lease: Option<fireemu_core_types::time::LogicalDuration>,
     budget: &Arc<OutputBudget>,
     report_attempt: bool,
     properties: Option<pb::streaming_pull_response::SubscriptionProperties>,
 ) -> Result<Option<QueuedResponse>, fireemu_core_pubsub::PubSubError> {
     let mut reservation = None;
-    let messages = handle.pull_admitted(subscription, max, |messages| {
+    let messages = handle.pull_admitted(subscription, max, lease, |messages| {
         reservation = budget.try_reserve(crate::convert::streaming_size_bound(messages));
         reservation.is_some()
     })?;
@@ -203,11 +204,23 @@ fn stream_pull_max(
     Ok(limit.saturating_sub(outstanding_ack_ids.len()).min(100))
 }
 
-/// Applies the acks and modify-ack-deadlines carried by one streaming-pull request.
+/// The lease length a stream's `stream_ack_deadline_seconds` asks for. Production documents
+/// 10..=600 seconds, so a positive value is clamped into that range; zero (proto3's omitted value)
+/// and negative values set nothing, and the subscription's ackDeadlineSeconds applies.
+fn stream_lease_seconds(requested: i32) -> Option<fireemu_core_types::time::LogicalDuration> {
+    (requested > 0).then(|| {
+        fireemu_core_types::time::LogicalDuration::from_seconds(i64::from(requested.clamp(10, 600)))
+    })
+}
+
+/// Applies the stream deadline, acks and modify-ack-deadlines carried by one streaming-pull
+/// request. A positive `stream_ack_deadline_seconds` sets the lease of later deliveries on this
+/// stream; leases already granted keep theirs.
 fn apply_stream_request(
     handle: &PubSubHandle,
     sub: &SubscriptionName,
     req: &pb::StreamingPullRequest,
+    lease: &mut Option<fireemu_core_types::time::LogicalDuration>,
 ) -> Result<(), Status> {
     if handle.paging_policy == crate::PagingPolicy::Strict {
         if req.modify_deadline_ack_ids.len() != req.modify_deadline_seconds.len() {
@@ -218,6 +231,9 @@ fn apply_stream_request(
         for seconds in &req.modify_deadline_seconds {
             crate::admission::ack_deadline(i64::from(*seconds)).map_err(|error| status(&error))?;
         }
+    }
+    if let Some(requested) = stream_lease_seconds(req.stream_ack_deadline_seconds) {
+        *lease = Some(requested);
     }
     let ids: Vec<_> = req
         .ack_ids
@@ -582,6 +598,7 @@ impl Subscriber for SubscriberService {
                 .insert(name.to_full(), Arc::downgrade(&output_budget));
             let mut outstanding_ack_ids = BTreeSet::new();
             let mut first = Some(first);
+            let mut lease = None;
             let mut inbound_open = true;
             let mut delivered = false;
             let mut ready = true;
@@ -614,7 +631,7 @@ impl Subscriber for SubscriberService {
                     }, if inbound_open => {
                         match msg {
                             Ok(Some(req)) => {
-                                if let Err(error) = apply_stream_request(&handle, &name, &req) {
+                                if let Err(error) = apply_stream_request(&handle, &name, &req, &mut lease) {
                                     let _ = tx.send(Err(error)).await;
                                     break;
                                 }
@@ -643,7 +660,7 @@ impl Subscriber for SubscriberService {
                             ready = false;
                             continue;
                         }
-                        match prepare_stream_response(&handle, &name, max, &output_budget, report_attempt, subscription_properties) {
+                        match prepare_stream_response(&handle, &name, max, lease, &output_budget, report_attempt, subscription_properties) {
                             Ok(Some(response)) => {
                                 if message_limit.is_some() {
                                     outstanding_ack_ids.extend(response.messages.iter().map(|message| message.ack_id.clone()));
@@ -877,6 +894,7 @@ mod ack_wire_tests {
                 modify_deadline_seconds: vec![0],
                 ..Default::default()
             },
+            &mut None,
         )
         .unwrap();
         let renewed = handle.pull(&sub, 1).unwrap();
@@ -890,6 +908,7 @@ mod ack_wire_tests {
                 ack_ids: vec![issued, current],
                 ..Default::default()
             },
+            &mut None,
         )
         .unwrap();
         assert_eq!(
@@ -941,6 +960,7 @@ mod ack_wire_tests {
                 .unwrap();
             let owned = handle.pull(&sub, 2).unwrap();
             assert_eq!(owned.len(), 2);
+            let mut lease = None;
             let _result = apply_stream_request(
                 &handle,
                 &sub,
@@ -954,8 +974,14 @@ mod ack_wire_tests {
                         handle.paging_policy,
                     )],
                     modify_deadline_seconds: deadline.into_iter().collect(),
+                    stream_ack_deadline_seconds: 300,
                     ..Default::default()
                 },
+                &mut lease,
+            );
+            assert_eq!(
+                lease, None,
+                "a refused frame must not set the stream deadline"
             );
             clock
                 .lock()
@@ -1368,7 +1394,7 @@ mod output_tests {
         let occupied = budget.try_reserve(2048).unwrap();
         let before = crate::convert::PAYLOAD_CLONED_BYTES.with(std::cell::Cell::get);
         assert!(
-            prepare_stream_response(&handle, &name, 100, &budget, true, None)
+            prepare_stream_response(&handle, &name, 100, None, &budget, true, None)
                 .unwrap()
                 .is_none()
         );
@@ -1377,7 +1403,7 @@ mod output_tests {
             before
         );
         drop(occupied);
-        let response = prepare_stream_response(&handle, &name, 100, &budget, true, None)
+        let response = prepare_stream_response(&handle, &name, 100, None, &budget, true, None)
             .unwrap()
             .unwrap();
         assert_eq!(response.messages[0].delivery_attempt, 1);
@@ -1623,5 +1649,404 @@ mod output_tests {
         assert!(budget.try_reserve(1).is_none());
         drop(rx);
         assert!(budget.try_reserve(10).is_some());
+    }
+}
+
+#[cfg(test)]
+mod stream_lease_tests {
+    use super::*;
+    use fireemu_core_pubsub::{PubSubState, PubsubMessage, TopicName};
+    use fireemu_core_session::clock::VirtualClock;
+    use fireemu_core_types::time::{LogicalDuration, LogicalInstant};
+    use proptest::prelude::*;
+
+    proptest! {
+        /// A positive stream deadline is clamped to production's documented 10..=600 seconds;
+        /// zero and negative values leave the stream without a deadline of its own.
+        #[test]
+        fn stream_lease_seconds_clamps_positive_and_ignores_the_rest(requested in any::<i32>()) {
+            let expected = if requested > 0 {
+                Some(LogicalDuration::from_seconds(i64::from(requested.clamp(10, 600))))
+            } else {
+                None
+            };
+            prop_assert_eq!(stream_lease_seconds(requested), expected);
+        }
+    }
+
+    #[test]
+    fn stream_lease_seconds_boundaries() {
+        for (requested, expected) in [
+            (i32::MIN, None),
+            (-1, None),
+            (0, None),
+            (1, Some(10)),
+            (9, Some(10)),
+            (10, Some(10)),
+            (11, Some(11)),
+            (599, Some(599)),
+            (600, Some(600)),
+            (601, Some(600)),
+            (i32::MAX, Some(600)),
+        ] {
+            assert_eq!(
+                stream_lease_seconds(requested),
+                expected.map(LogicalDuration::from_seconds),
+                "{requested}"
+            );
+        }
+    }
+
+    struct Fixture {
+        handle: PubSubHandle,
+        name: SubscriptionName,
+        topic: TopicName,
+        client: pb::subscriber_client::SubscriberClient<tonic::transport::Channel>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    /// A handle whose delivery clock counts no wall time, so lease deadlines are exact.
+    async fn fixture(policy: crate::PagingPolicy, ack_deadline_seconds: i32) -> Fixture {
+        let mut handle = PubSubHandle::new(
+            Arc::new(Mutex::new(PubSubState::new(42))),
+            Arc::new(Mutex::new(VirtualClock::new(LogicalInstant::UNIX_EPOCH))),
+            None,
+        )
+        .with_paging_policy(policy);
+        handle.freeze_delivery_wall = true;
+        let topic = TopicName::new("demo-app", "lease").unwrap();
+        handle
+            .state()
+            .create_topic(topic.clone(), BTreeMap::new())
+            .unwrap();
+        let config = crate::convert::subscription_from_proto(&pb::Subscription {
+            name: "projects/demo-app/subscriptions/lease".to_owned(),
+            topic: topic.to_full(),
+            ack_deadline_seconds,
+            ..Default::default()
+        })
+        .unwrap();
+        let name = config.name.clone();
+        handle.state().create_subscription(config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_handle = handle.clone();
+        let server = tokio::spawn(async move {
+            let _ = crate::serve_pubsub(listener, server_handle).await;
+        });
+        let channel = tonic::transport::Channel::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        Fixture {
+            handle,
+            name,
+            topic,
+            client: pb::subscriber_client::SubscriberClient::new(channel),
+            server,
+        }
+    }
+
+    fn publish(f: &Fixture, data: &[u8]) {
+        f.handle
+            .publish(
+                &f.topic,
+                vec![PubsubMessage {
+                    data: data.to_vec(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+    }
+
+    fn advance(f: &Fixture, seconds: i64) {
+        f.handle
+            .clock
+            .lock()
+            .unwrap()
+            .advance(LogicalDuration::from_seconds(seconds))
+            .unwrap();
+        f.handle.on_clock_changed();
+    }
+
+    async fn next_delivery(
+        responses: &mut tonic::Streaming<pb::StreamingPullResponse>,
+    ) -> pb::ReceivedMessage {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), responses.message())
+            .await
+            .expect("the stream delivers within the local bound")
+            .unwrap()
+            .expect("the stream stays open");
+        assert_eq!(response.received_messages.len(), 1);
+        response.received_messages.into_iter().next().unwrap()
+    }
+
+    /// The PICT rows of the coverage ledger model `review-1206-pubsub-l7` (`Profile`, `Opener`,
+    /// `SubAck`, `Followup`, `Expiry`), including the required seed rows.
+    const ROWS: &[(&str, &str, i32, &str, &str)] = &[
+        ("emulator", "at_min", 600, "none", "after_stream"),
+        ("strict", "at_min", 600, "none", "after_stream"),
+        ("emulator", "at_max", 10, "none", "before_stream"),
+        ("emulator", "zero", 600, "none", "before_stream"),
+        ("strict", "mid", 600, "raise", "after_stream"),
+        ("strict", "zero", 600, "none", "after_stream"),
+        ("strict", "above_max", 10, "raise", "before_stream"),
+        ("emulator", "below_min", 10, "zero", "after_stream"),
+        ("emulator", "at_min", 10, "raise", "before_stream"),
+        ("emulator", "above_max", 600, "none", "after_stream"),
+        ("strict", "negative", 10, "none", "after_stream"),
+        ("strict", "at_min", 600, "zero", "before_stream"),
+        ("strict", "at_max", 600, "raise", "after_stream"),
+        ("strict", "below_min", 600, "raise", "before_stream"),
+        ("emulator", "mid", 10, "none", "before_stream"),
+        ("emulator", "zero", 10, "zero", "before_stream"),
+        ("strict", "mid", 600, "zero", "before_stream"),
+        ("strict", "at_max", 600, "zero", "after_stream"),
+        ("emulator", "negative", 600, "raise", "before_stream"),
+        ("strict", "above_max", 10, "zero", "after_stream"),
+        ("strict", "below_min", 600, "none", "after_stream"),
+        ("emulator", "negative", 600, "zero", "before_stream"),
+        ("emulator", "zero", 10, "raise", "after_stream"),
+    ];
+
+    /// Review L7: a `StreamingPull` lease lasts the stream's ack deadline (opener, or a later
+    /// positive update), not the subscription's ackDeadlineSeconds. After the client goes away,
+    /// the message is not redelivered before that deadline and is redelivered at it.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stream_lease_follows_the_stream_deadline_pict_rows() {
+        for &(profile, opener, subscription_seconds, followup, expiry) in ROWS {
+            let row = format!("{profile}/{opener}/{subscription_seconds}/{followup}/{expiry}");
+            let policy = match profile {
+                "strict" => crate::PagingPolicy::Strict,
+                _ => crate::PagingPolicy::Emulator,
+            };
+            let requested = match opener {
+                "zero" => 0,
+                "negative" => -5,
+                "below_min" => 3,
+                "at_min" => 10,
+                "mid" => 60,
+                "at_max" => 600,
+                "above_max" => 601,
+                other => unreachable!("{other}"),
+            };
+            let mut f = fixture(policy, subscription_seconds).await;
+            publish(&f, b"first");
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(pb::StreamingPullRequest {
+                subscription: f.name.to_full(),
+                stream_ack_deadline_seconds: requested,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let opened = f.client.streaming_pull(ReceiverStream::new(rx)).await;
+            if policy == crate::PagingPolicy::Strict && requested == 0 {
+                // The recorded strict refusal stands and leases nothing.
+                let error = match opened {
+                    Err(error) => error,
+                    Ok(response) => response.into_inner().message().await.unwrap_err(),
+                };
+                assert_eq!(error.code(), tonic::Code::Internal, "{row}");
+                assert_eq!(f.handle.pull(&f.name, 10).unwrap().len(), 1, "{row}");
+                f.server.abort();
+                continue;
+            }
+            let mut responses = opened.unwrap().into_inner();
+            let first = next_delivery(&mut responses).await;
+            let mut effective = if requested > 0 {
+                i64::from(requested.clamp(10, 600))
+            } else {
+                i64::from(subscription_seconds)
+            };
+            let update = match followup {
+                "raise" => 300,
+                "zero" | "none" => 0,
+                other => unreachable!("{other}"),
+            };
+            if update > 0 {
+                effective = i64::from(update);
+            }
+            // Acknowledge the first message, in the same frame as any deadline update.
+            tx.send(pb::StreamingPullRequest {
+                ack_ids: vec![first.ack_id.clone()],
+                stream_ack_deadline_seconds: update,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let internal = crate::ack_token::internal(&first.ack_id, policy);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let mut ids = std::collections::BTreeSet::from([internal.clone()]);
+                    f.handle
+                        .retain_outstanding_ack_ids(&f.name, &mut ids)
+                        .unwrap();
+                    if ids.is_empty() {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{row}: the acknowledgement is applied"));
+            publish(&f, b"second");
+            let second = next_delivery(&mut responses).await;
+            assert_eq!(second.message.as_ref().unwrap().data, b"second", "{row}");
+
+            // The client crashes: wait until the server's stream task has ended.
+            drop(tx);
+            drop(responses);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let alive = f
+                        .handle
+                        .stream_output_budgets
+                        .lock()
+                        .unwrap()
+                        .get(&f.name.to_full())
+                        .is_some_and(|budget| budget.upgrade().is_some());
+                    if !alive {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{row}: the stream task ends"));
+
+            // One second before the stream deadline: still leased.
+            advance(&f, effective - 1);
+            assert!(
+                f.handle.pull(&f.name, 10).unwrap().is_empty(),
+                "{row}: redelivered before the {effective}s stream deadline"
+            );
+            // At it: redelivered. Every row checks both sides of the deadline; the Expiry
+            // axis only names which side the row's seed was written for.
+            assert!(matches!(expiry, "before_stream" | "after_stream"), "{row}");
+            advance(&f, 1);
+            let redelivered = f.handle.pull(&f.name, 10).unwrap();
+            assert_eq!(
+                redelivered.len(),
+                1,
+                "{row}: not redelivered at {effective}s"
+            );
+            assert_eq!(redelivered[0].message.message.data, b"second", "{row}");
+            f.server.abort();
+        }
+    }
+    async fn next_batch(
+        responses: &mut tonic::Streaming<pb::StreamingPullResponse>,
+    ) -> Vec<pb::ReceivedMessage> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), responses.message())
+            .await
+            .expect("the stream delivers within the local bound")
+            .unwrap()
+            .expect("the stream stays open")
+            .received_messages
+    }
+
+    async fn assert_quiet(responses: &mut tonic::Streaming<pb::StreamingPullResponse>, why: &str) {
+        let quiet =
+            tokio::time::timeout(std::time::Duration::from_millis(200), responses.message()).await;
+        assert!(quiet.is_err(), "{why}: {quiet:?}");
+    }
+
+    fn data(message: &pb::ReceivedMessage) -> &[u8] {
+        &message.message.as_ref().unwrap().data
+    }
+
+    /// A later stream deadline applies to later leases on the same stream, including the
+    /// redelivery of a lease taken before the update; each lease expires on its own deadline.
+    #[tokio::test]
+    async fn stream_deadline_update_applies_to_later_leases_and_same_stream_redelivery() {
+        for policy in [crate::PagingPolicy::Strict, crate::PagingPolicy::Emulator] {
+            let mut f = fixture(policy, 600).await;
+            // Age the fixture past the one-second wake cadence: a frozen wake base would make
+            // every stream timer due at once and starve delivery.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            publish(&f, b"m0");
+            publish(&f, b"m1");
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(pb::StreamingPullRequest {
+                subscription: f.name.to_full(),
+                stream_ack_deadline_seconds: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let mut responses = f
+                .client
+                .streaming_pull(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut first = Vec::new();
+            while first.len() < 2 {
+                first.extend(next_batch(&mut responses).await);
+            }
+            assert_eq!(data(&first[0]), b"m0", "{policy:?}");
+            assert_eq!(data(&first[1]), b"m1", "{policy:?}");
+            // At t=0: ACK m0 and raise the stream deadline to 30 s in one frame; m1 stays
+            // leased for 10 s.
+            tx.send(pb::StreamingPullRequest {
+                ack_ids: vec![first[0].ack_id.clone()],
+                stream_ack_deadline_seconds: 30,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let internal = crate::ack_token::internal(&first[0].ack_id, policy);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let mut ids = std::collections::BTreeSet::from([internal.clone()]);
+                    f.handle
+                        .retain_outstanding_ack_ids(&f.name, &mut ids)
+                        .unwrap();
+                    if ids.is_empty() {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the acknowledgement is applied");
+            publish(&f, b"m2");
+            let second = next_batch(&mut responses).await;
+            assert_eq!(second.len(), 1, "{policy:?}");
+            assert_eq!(data(&second[0]), b"m2", "{policy:?}: m2 leased until t=30");
+
+            advance(&f, 9);
+            assert_quiet(&mut responses, "t=9: m1's 10 s lease holds").await;
+            advance(&f, 1);
+            let redelivered = next_batch(&mut responses).await;
+            assert_eq!(redelivered.len(), 1, "{policy:?}");
+            assert_eq!(
+                data(&redelivered[0]),
+                b"m1",
+                "{policy:?}: m1 redelivered at t=10"
+            );
+            // m1's redelivery is leased for the updated 30 s: until t=40. m2 lapses at t=30.
+            advance(&f, 19);
+            assert_quiet(&mut responses, "t=29: m2's 30 s lease holds").await;
+            advance(&f, 1);
+            let lapsed = next_batch(&mut responses).await;
+            assert_eq!(lapsed.len(), 1, "{policy:?}");
+            assert_eq!(
+                data(&lapsed[0]),
+                b"m2",
+                "{policy:?}: m2 redelivered at t=30"
+            );
+            advance(&f, 9);
+            assert_quiet(&mut responses, "t=39: m1's second lease holds").await;
+            advance(&f, 1);
+            let again = next_batch(&mut responses).await;
+            assert_eq!(again.len(), 1, "{policy:?}");
+            assert_eq!(data(&again[0]), b"m1", "{policy:?}: m1 redelivered at t=40");
+            drop(tx);
+            f.server.abort();
+        }
     }
 }

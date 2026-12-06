@@ -6055,3 +6055,244 @@ async fn foreign_origin_is_refused_on_pubsub_rest_and_publishes_nothing() {
     let received = pulled["receivedMessages"].as_array().unwrap();
     assert_eq!(received.len(), 2, "{pulled}");
 }
+
+/// The PICT rows of the coverage ledger model `review-1206-pubsub-l8` (`Profile`, `Ordered`,
+/// `Keys`, `SeekPoint`, `Prior`, `Transport`), including the required seed rows.
+const ORDERED_SEEK_ROWS: &[(&str, bool, &str, &str, &str, &str)] = &[
+    ("strict", true, "one_key", "middle", "acked", "grpc"),
+    ("emulator", true, "one_key", "middle", "acked", "grpc"),
+    (
+        "emulator",
+        true,
+        "two_keys",
+        "before_all",
+        "outstanding",
+        "rest",
+    ),
+    ("strict", false, "unkeyed", "middle", "acked", "rest"),
+    ("strict", false, "two_keys", "before_all", "acked", "grpc"),
+    (
+        "emulator",
+        false,
+        "unkeyed",
+        "after_all",
+        "outstanding",
+        "grpc",
+    ),
+    ("strict", false, "one_key", "middle", "outstanding", "rest"),
+    (
+        "strict",
+        false,
+        "one_key",
+        "before_all",
+        "undelivered",
+        "rest",
+    ),
+    (
+        "emulator",
+        true,
+        "two_keys",
+        "middle",
+        "undelivered",
+        "grpc",
+    ),
+    (
+        "emulator",
+        true,
+        "unkeyed",
+        "before_all",
+        "undelivered",
+        "rest",
+    ),
+    ("strict", true, "two_keys", "after_all", "acked", "rest"),
+    (
+        "strict",
+        false,
+        "one_key",
+        "after_all",
+        "undelivered",
+        "rest",
+    ),
+];
+
+/// Review L8: production seeks a subscription with message ordering to a timestamp like any
+/// other; the official emulator answers UNIMPLEMENTED, and fireemu now follows production in
+/// both profiles (accepting more than the official emulator). The replay redelivers what was
+/// published at or after the time, keeping each ordering key in publish order.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ordered_seek_to_time_is_accepted_pict_rows() {
+    use fireemu_core_types::time::LogicalDuration;
+    for &(profile, ordered, keys, seek_point, prior, transport) in ORDERED_SEEK_ROWS {
+        let row = format!("{profile}/{ordered}/{keys}/{seek_point}/{prior}/{transport}");
+        let policy = match profile {
+            "strict" => fireemu_adapter_pubsub::PagingPolicy::Strict,
+            _ => fireemu_adapter_pubsub::PagingPolicy::Emulator,
+        };
+        let clock = Arc::new(Mutex::new(VirtualClock::new(
+            LogicalInstant::from_unix_seconds(1_700_000_000),
+        )));
+        let handle = PubSubHandle::new(
+            Arc::new(Mutex::new(PubSubState::new(99))),
+            clock.clone(),
+            None,
+        )
+        .with_paging_policy(policy);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = serve_pubsub(listener, handle).await;
+        });
+        let base = "/v1/projects/demo-app";
+        let (status, body) = rest_request(
+            address,
+            "PUT",
+            &format!("{base}/topics/ordered-seek"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "{row}: {body}");
+        let (status, body) = rest_request(
+            address,
+            "PUT",
+            &format!("{base}/subscriptions/ordered-seek"),
+            json!({"topic": "projects/demo-app/topics/ordered-seek", "enableMessageOrdering": ordered}),
+        )
+        .await;
+        assert_eq!(status, 200, "{row}: {body}");
+        let key = |index: usize| match keys {
+            "unkeyed" => "",
+            "one_key" => "k",
+            _ if index % 2 == 0 => "a",
+            _ => "b",
+        };
+        // Messages 0 and 1 at 22:13:20Z, 2 and 3 a hundred seconds later.
+        for index in 0..4 {
+            if index == 2 {
+                clock
+                    .lock()
+                    .unwrap()
+                    .advance(LogicalDuration::from_seconds(100))
+                    .unwrap();
+            }
+            let mut message = json!({"data": BASE64.encode(format!("m{index}"))});
+            if !key(index).is_empty() {
+                message["orderingKey"] = json!(key(index));
+            }
+            let (status, body) = rest_request(
+                address,
+                "POST",
+                &format!("{base}/topics/ordered-seek:publish"),
+                json!({"messages": [message]}),
+            )
+            .await;
+            assert_eq!(status, 200, "{row}: {body}");
+        }
+        clock
+            .lock()
+            .unwrap()
+            .advance(LogicalDuration::from_seconds(200))
+            .unwrap();
+        if prior != "undelivered" {
+            let (status, pulled) = rest_request(
+                address,
+                "POST",
+                &format!("{base}/subscriptions/ordered-seek:pull"),
+                json!({"maxMessages": 10}),
+            )
+            .await;
+            assert_eq!(status, 200, "{row}: {pulled}");
+            let ack_ids: Vec<_> = pulled["receivedMessages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["ackId"].clone())
+                .collect();
+            assert_eq!(ack_ids.len(), 4, "{row}: {pulled}");
+            if prior == "acked" {
+                let (status, body) = rest_request(
+                    address,
+                    "POST",
+                    &format!("{base}/subscriptions/ordered-seek:acknowledge"),
+                    json!({"ackIds": ack_ids}),
+                )
+                .await;
+                assert_eq!(status, 200, "{row}: {body}");
+            }
+        }
+        let (time, seconds, expected): (&str, i64, &[&str]) = match seek_point {
+            "before_all" => (
+                "2023-11-14T22:00:00Z",
+                1_699_999_200,
+                &["m0", "m1", "m2", "m3"],
+            ),
+            "middle" => ("2023-11-14T22:14:10Z", 1_700_000_050, &["m2", "m3"]),
+            _ => ("2023-11-14T22:16:40Z", 1_700_000_200, &[]),
+        };
+        if transport == "grpc" {
+            let mut subscriber = SubscriberClient::new(grpc_channel(address).await);
+            subscriber
+                .seek(pb::SeekRequest {
+                    subscription: "projects/demo-app/subscriptions/ordered-seek".to_owned(),
+                    target: Some(pb::seek_request::Target::Time(prost_types::Timestamp {
+                        seconds,
+                        nanos: 0,
+                    })),
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{row}: {error}"));
+        } else {
+            let (status, body) = rest_request(
+                address,
+                "POST",
+                &format!("{base}/subscriptions/ordered-seek:seek"),
+                json!({"time": time}),
+            )
+            .await;
+            assert_eq!(status, 200, "{row}: {body}");
+        }
+        let (status, replayed) = rest_request(
+            address,
+            "POST",
+            &format!("{base}/subscriptions/ordered-seek:pull"),
+            json!({"maxMessages": 10, "returnImmediately": true}),
+        )
+        .await;
+        assert_eq!(status, 200, "{row}: {replayed}");
+        let delivered: Vec<(String, String)> = replayed["receivedMessages"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(|m| {
+                let data = BASE64
+                    .decode(m["message"]["data"].as_str().unwrap())
+                    .unwrap();
+                (
+                    String::from_utf8(data).unwrap(),
+                    m["message"]["orderingKey"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                )
+            })
+            .collect();
+        let mut names: Vec<&str> = delivered.iter().map(|(data, _)| data.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{row}: {replayed}");
+        // Within each ordering key, the replay keeps publish order.
+        for (index, (data, key)) in delivered.iter().enumerate() {
+            if key.is_empty() {
+                continue;
+            }
+            assert!(
+                delivered[..index]
+                    .iter()
+                    .filter(|(_, earlier)| earlier == key)
+                    .all(|(earlier, _)| earlier < data),
+                "{row}: key {key} out of order: {replayed}"
+            );
+        }
+        server.abort();
+    }
+}

@@ -888,6 +888,7 @@ impl SubscriptionState {
             now,
             forwarding_authorized,
             batching,
+            None,
             next_ack_id,
             |_| true,
         )
@@ -895,13 +896,16 @@ impl SubscriptionState {
 
     /// Plans the unchanged batch and admits output storage before assigning any delivery lease.
     /// A refused admission is a stutter step for delivery attempts and ACK identifiers.
-    #[allow(clippy::too_many_lines)] // Keep selection, admission and lease commit in one transaction.
+    /// `ack_deadline` replaces the subscription's lease length (a `StreamingPull` stream deadline).
+    // Keep selection, admission and lease commit in one transaction.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(crate) fn pull_with_admission(
         &mut self,
         max: usize,
         now: impl Into<DeliveryTimes>,
         forwarding_authorized: bool,
         batching: OrderedPullBatching,
+        ack_deadline: Option<LogicalDuration>,
         mut next_ack_id: impl FnMut() -> String,
         admit: impl FnOnce(&[&StoredMessage]) -> bool,
     ) -> PullOutcome {
@@ -920,7 +924,12 @@ impl SubscriptionState {
         if max == 0 {
             return out;
         }
-        let deadline = self.stamp(times, self.config.ack_deadline());
+        // A StreamingPull lease lasts the stream's ack deadline; other pulls use the
+        // subscription's.
+        let deadline = self.stamp(
+            times,
+            ack_deadline.unwrap_or_else(|| self.config.ack_deadline()),
+        );
         let max_attempts = self
             .config
             .dead_letter_policy
@@ -1141,19 +1150,14 @@ impl SubscriptionState {
 
     /// Seeks the subscription to a point in time: every message published before `time` is
     /// marked acked (skipped) and every message published at or after it becomes available for
-    /// redelivery. Rejected for ordered subscriptions, which the official emulator does not
-    /// support seeking by time.
+    /// redelivery. Ordered subscriptions seek too, as in production; the official emulator
+    /// refuses them, and refusing less than it does is within both profiles.
     pub fn seek_to_time(
         &mut self,
         time: LogicalInstant,
         now: impl Into<DeliveryTimes>,
     ) -> Result<()> {
         let times = now.into();
-        if self.config.enable_message_ordering {
-            return Err(PubSubError::unimplemented(
-                "seek to a timestamp is not supported for ordered subscriptions (official emulator limitation)",
-            ));
-        }
         for e in &mut self.entries {
             if e.stored.publish_time < time {
                 e.state = Delivery::Acked;
@@ -1536,6 +1540,7 @@ mod tests {
             now,
             true,
             OrderedPullBatching::Mixed,
+            None,
             &mut ids,
             |messages| {
                 assert_eq!(messages[0].message.data, b"payload");
@@ -1572,7 +1577,7 @@ mod tests {
             for (step, (command, limit)) in commands.into_iter().enumerate() {
                 match command {
                     0 => { // Output cancellation before admission is a stutter step.
-                        let denied = actual.pull_with_admission(limit,instant,true,OrderedPullBatching::Mixed,&mut actual_ids,|_|false);
+                        let denied = actual.pull_with_admission(limit,instant,true,OrderedPullBatching::Mixed,None,&mut actual_ids,|_|false);
                         prop_assert!(denied.received.is_empty());
                     }
                     1 => {
@@ -2653,6 +2658,75 @@ mod tests {
         let replayed = s.pull(10, now, &mut ids);
         assert_eq!(replayed.received.len(), 1);
         assert_eq!(replayed.received[0].message.message_id, "2");
+    }
+
+    /// Production seeks ordered subscriptions to a timestamp like any other (review L8); the
+    /// replay keeps each ordering key in publish order and skips what precedes the seek time.
+    #[test]
+    fn ordered_seek_to_time_replays_in_key_order() {
+        let mut config = cfg();
+        config.enable_message_ordering = true;
+        let mut s = SubscriptionState::new(config);
+        let now = LogicalInstant::from_unix_seconds(400);
+        for (id, key, t) in [
+            ("1", "k", 100),
+            ("2", "k", 200),
+            ("3", "j", 250),
+            ("4", "k", 300),
+        ] {
+            let mut message = stored(id, b"m", t);
+            message.message.ordering_key = key.to_owned();
+            s.enqueue(message, now).unwrap();
+        }
+        let mut ids = counter();
+        let first = s.pull(10, now, &mut ids);
+        assert_eq!(message_ids(&first.received), ["1", "2", "3", "4"]);
+        let acks: Vec<String> = first.received.iter().map(|r| r.ack_id.clone()).collect();
+        s.acknowledge(&acks);
+        assert!(!s.has_pending(now));
+
+        s.seek_to_time(LogicalInstant::from_unix_seconds(150), now)
+            .expect("an ordered subscription seeks to a timestamp");
+        let replayed = s.pull(10, now, &mut ids);
+        assert_eq!(message_ids(&replayed.received), ["2", "3", "4"]);
+        assert!(replayed.received.iter().all(|r| r.delivery_attempt == 1));
+    }
+
+    proptest! {
+        /// A lease override (a StreamingPull stream deadline) sets the lease length; without one
+        /// the subscription's ackDeadlineSeconds does.
+        #[test]
+        fn pull_lease_override_sets_the_deadline(
+            subscription_seconds in 10u32..=600,
+            stream_seconds in proptest::option::of(10i64..=600),
+        ) {
+            let mut config = cfg();
+            config.ack_deadline_seconds = subscription_seconds;
+            let mut sub = SubscriptionState::new(config);
+            let now = LogicalInstant::from_unix_seconds(100);
+            sub.enqueue(stored("1", b"a", 100), now).unwrap();
+            let out = sub.pull_with_admission(
+                1,
+                now,
+                true,
+                OrderedPullBatching::Mixed,
+                stream_seconds.map(LogicalDuration::from_seconds),
+                counter(),
+                |_| true,
+            );
+            prop_assert_eq!(out.received.len(), 1);
+            let expected = stream_seconds.unwrap_or(i64::from(subscription_seconds));
+            prop_assert_eq!(
+                sub.next_pull_deadline(now),
+                now.checked_add(LogicalDuration::from_seconds(expected))
+            );
+            let before = now.checked_add(LogicalDuration::from_seconds(expected - 1)).unwrap();
+            sub.expire_deadlines(before);
+            prop_assert_eq!(sub.outstanding_count(), 1);
+            let at = now.checked_add(LogicalDuration::from_seconds(expected)).unwrap();
+            sub.expire_deadlines(at);
+            prop_assert_eq!(sub.outstanding_count(), 0);
+        }
     }
 
     fn push_cfg() -> SubscriptionConfig {
