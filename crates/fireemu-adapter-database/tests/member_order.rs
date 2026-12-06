@@ -275,6 +275,22 @@ fn an_overridden_method_reads_the_body_as_the_method_it_becomes() {
             body,
         );
         assert_eq!(got, want, "{body}");
+        // Without a pre-parsed body the request is read the same way.
+        let mut unparsed = open_database(false);
+        let request = HttpRequest {
+            method: "PATCH".to_owned(),
+            target: "/o.json?ns=t1".to_owned(),
+            headers: vec![("X-HTTP-Method-Override".to_owned(), "PUT".to_owned())],
+            body: body.as_bytes().to_vec(),
+        };
+        let Handled::Response { response, .. } = unparsed.handle_parsed(&request, None, NOW) else {
+            panic!("no response for {body}");
+        };
+        assert_eq!(
+            (response.status, String::from_utf8(response.body).unwrap()),
+            want,
+            "{body}"
+        );
         assert_eq!(
             read(&mut overridden, "/o", "", None),
             read(&mut direct, "/o", "", None),

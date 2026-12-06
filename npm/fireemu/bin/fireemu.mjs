@@ -12,7 +12,7 @@
 // published beside this launcher.
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { resolveBinary, ensureExecutable } from "../binary.mjs";
 import { constants as osConstants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -80,11 +80,11 @@ function main() {
   // forward a signal the daemon has already acted on: the daemon creates `stopAcknowledged` when
   // its shutdown begins, and the first signal is not forwarded once that file exists. The check
   // is synchronous, so nothing can run between it and the forward. Every later signal is
-  // forwarded: it is a second request. The acknowledgement counts only while it is fresh
-  // (STOP_ACKNOWLEDGEMENT_FRESH_MS): a first signal that reaches the launcher alone long after
-  // a signal sent to the daemon alone began its shutdown is a second request and is forwarded.
-  // Inside that time it is taken for the same request; send it again to stop at once.
-  const STOP_ACKNOWLEDGEMENT_FRESH_MS = 5000;
+  // forwarded: it is a second request. The launcher cannot tell its late copy of a signal the
+  // terminal sent to both from a first signal sent to the launcher alone while a signal sent
+  // to the daemon alone is already shutting it down. It takes both for the same request,
+  // whatever the delay: forwarding the late copy would force the exit and lose the export,
+  // while the other case only needs the signal sent once more to stop at once.
   let child;
   let signalsSeen = 0;
   let acknowledgementDir;
@@ -100,15 +100,8 @@ function main() {
       delete env.FIREEMU_STOP_ACK_FILE;
     }
   }
-  const stopAcknowledged = () => {
-    if (env.FIREEMU_STOP_ACK_FILE === undefined) return false;
-    try {
-      const age = Date.now() - statSync(env.FIREEMU_STOP_ACK_FILE).mtimeMs;
-      return age < STOP_ACKNOWLEDGEMENT_FRESH_MS;
-    } catch {
-      return false;
-    }
-  };
+  const stopAcknowledged = () =>
+    env.FIREEMU_STOP_ACK_FILE !== undefined && existsSync(env.FIREEMU_STOP_ACK_FILE);
   const removeAcknowledgement = () => {
     try {
       if (acknowledgementDir) rmSync(acknowledgementDir, { recursive: true, force: true });

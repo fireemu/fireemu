@@ -1941,14 +1941,17 @@ struct OfficialReading {
 /// lock and pass the result to [`Database::handle_parsed`].
 pub fn parse_body(request: &HttpRequest) -> Option<ParsedBody> {
     let text = std::str::from_utf8(&request.body).ok()?;
-    // The members of a PATCH body are the paths it writes; the values below them are read as
-    // any other value.
-    // The method is the one the request is handled as (`X-HTTP-Method-Override`).
+    (!text.is_empty()).then(|| parse_ordered(text, values_from(request)))
+}
+
+/// The depth at which the written values of `request`'s body begin. The members of a PATCH
+/// body are the paths it writes; the values below them are read as any other value. The
+/// method is the one the request is handled as (`X-HTTP-Method-Override`).
+fn values_from(request: &HttpRequest) -> usize {
     let method = request
         .header("X-HTTP-Method-Override")
         .unwrap_or(&request.method);
-    let values_from = usize::from(method.eq_ignore_ascii_case("PATCH"));
-    (!text.is_empty()).then(|| parse_ordered(text, values_from))
+    usize::from(method.eq_ignore_ascii_case("PATCH"))
 }
 
 /// Parses a body and, for an object, notes the order of its members: a `PATCH` notifies
@@ -2152,8 +2155,7 @@ fn body(
         return Err(Refusal::bad("No data supplied."));
     }
     let text = std::str::from_utf8(&request.body).map_err(|_| Refusal::bad(PARSE_ERROR))?;
-    let parsed =
-        parsed.unwrap_or_else(|| parse_ordered(text, usize::from(request.method == "PATCH")));
+    let parsed = parsed.unwrap_or_else(|| parse_ordered(text, values_from(request)));
     let (json, measured) = match parsed.official {
         _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
         Some(official) if !strict => (official.stored, Some(official.measured)),

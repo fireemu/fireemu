@@ -464,7 +464,7 @@ test(
 );
 
 test(
-  "a first signal long after the daemon acknowledged a stop is a second request and is forwarded",
+  "a late first signal is still the same request, however old the acknowledgement",
   { skip: !unix },
   async (t) => {
     const { child, exited, read } = startAcknowledging(t, "stale", {
@@ -475,6 +475,9 @@ test(
     const acknowledgement = /ack (.+)/.exec(read())?.[1];
     const longAgo = new Date(Date.now() - 60_000);
     utimesSync(acknowledgement, longAgo, longAgo);
+    process.kill(child.pid, "SIGTERM");
+    await delay(700);
+    assert.equal(read().includes("got"), false, `not forwarded: ${read()}`);
     process.kill(child.pid, "SIGINT");
     const [code] = await exited;
     assert.equal(code, 0);
