@@ -24,6 +24,23 @@ use crate::value::Piece;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegexError(pub String);
 
+/// fireemu's own bounds on a pattern (its length and nesting), which keep compilation and
+/// matching within a request thread's stack. The official emulator compiles such a pattern.
+const PATTERN_TOO_LONG: &str = "pattern too long";
+const PATTERN_NESTING_TOO_DEEP: &str = "pattern nesting too deep";
+const PARSER_NESTING_GUARD: &str = "recursive parser nesting guard exceeded";
+
+impl RegexError {
+    /// Whether the pattern exceeds one of fireemu's own bounds rather than being malformed.
+    #[must_use]
+    pub fn is_fireemu_limit(&self) -> bool {
+        matches!(
+            self.0.as_str(),
+            PATTERN_TOO_LONG | PATTERN_NESTING_TOO_DEEP | PARSER_NESTING_GUARD
+        )
+    }
+}
+
 impl fmt::Display for RegexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "invalid regular expression: {}", self.0)
@@ -126,8 +143,12 @@ enum Node {
         negated: bool,
         items: Vec<ClassItem>,
     },
+    /// `^`: the start of the text, or of a line under `(?m)`.
     Start,
+    /// `$`: the end of the text, or of a line under `(?m)`.
     End,
+    /// `\A`, `\z`, `\b` and `\B`.
+    Assert(Assertion),
     /// `Some(i)`: the `i`-th capturing group (1-based); `None`: `(?: )`.
     Group(Option<usize>, Box<Node>),
     Alt(Vec<Node>),
@@ -310,6 +331,20 @@ impl NamedClass {
     }
 }
 
+/// A zero-width assertion written as an escape (RE2's, as the official emulator reads them,
+/// measured 2026-12-06: a word character is an ASCII letter, digit or `_`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Assertion {
+    /// `\A`: the start of the text.
+    TextStart,
+    /// `\z`: the end of the text.
+    TextEnd,
+    /// `\b`: a word character on exactly one side.
+    WordBoundary,
+    /// `\B`: a word character on both sides or on neither.
+    NotWordBoundary,
+}
+
 /// Pattern-wide flags set by an inline `(?flags)` group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Flags {
@@ -317,6 +352,8 @@ struct Flags {
     case_insensitive: bool,
     /// `s`: `.` also matches a newline.
     dot_all: bool,
+    /// `m`: `^` and `$` also match at the start and end of each line.
+    multi_line: bool,
 }
 
 /// The span of each capturing group in the current match attempt, indexed 1-based.
@@ -493,7 +530,7 @@ impl Parser<'_> {
     fn parse_group(&mut self) -> Result<Node, RegexError> {
         let current = self.depth.saturating_add(1);
         if current > PARSE_DEPTH_BUDGET {
-            return Err(RegexError("recursive parser nesting guard exceeded".into()));
+            return Err(RegexError(PARSER_NESTING_GUARD.into()));
         }
         self.depth = current;
         let result = self.parse_group_inner();
@@ -523,7 +560,8 @@ impl Parser<'_> {
                         match self.bump() {
                             Some('i') => self.flags.case_insensitive = !negate,
                             Some('s') => self.flags.dot_all = !negate,
-                            Some('m' | 'U') => {}
+                            Some('m') => self.flags.multi_line = !negate,
+                            Some('U') => {}
                             Some('-') => negate = true,
                             Some(':') => break,
                             Some(')') => return Ok(Node::Seq(Vec::new())),
@@ -592,7 +630,12 @@ impl Parser<'_> {
                 if in_class {
                     return Err(RegexError("invalid escape in class".into()));
                 }
-                return Err(RegexError("word boundaries are not supported".into()));
+                Node::Assert(match e {
+                    'b' => Assertion::WordBoundary,
+                    'B' => Assertion::NotWordBoundary,
+                    'A' => Assertion::TextStart,
+                    _ => Assertion::TextEnd,
+                })
             }
             other if other.is_ascii_punctuation() || other == ' ' => Node::Char(other),
             other => return Err(RegexError(format!("unknown escape \\{other}"))),
@@ -772,7 +815,7 @@ fn analyze_node(node: &Node, analyses: &mut HashMap<usize, NodeAnalysis>) -> Nod
                 items: items.clone(),
             }),
         },
-        Node::Start | Node::End => NodeAnalysis {
+        Node::Start | Node::End | Node::Assert(_) => NodeAnalysis {
             deterministic: true,
             single_leaf: None,
         },
@@ -851,7 +894,7 @@ impl Regex {
         lone_at: Vec<Option<u16>>,
     ) -> Result<Self, RegexError> {
         if pattern.len() > 2048 {
-            return Err(RegexError("pattern too long".into()));
+            return Err(RegexError(PATTERN_TOO_LONG.into()));
         }
         check_pattern_nesting(pattern)?;
         let mut p = Parser {
@@ -1072,7 +1115,7 @@ impl Regex {
     }
 
     /// Where the first match that starts at `at` ends, if one does. In the middle of a pair the
-    /// pattern sees the low half as a lone unit and cannot match `^` there.
+    /// pattern sees the high half before it and the low half after it, as lone units.
     fn match_end_at(
         &self,
         subject: &[Piece],
@@ -1099,9 +1142,14 @@ impl Regex {
                 .first_match_end(&shifted, 1, counters)?
                 .map(|end| SplitPosition::from_shifted_middle(0, end - 1)));
         }
+        // The high half stands in for the element before, which only an assertion (`\b`,
+        // `(?m)^`) reads, and the low half for the pair.
+        let before = elements[at.index - 1];
         let whole = elements[at.index];
+        elements[at.index - 1] = element_of_piece(Piece::Lone(high));
         elements[at.index] = element_of_piece(Piece::Lone(low));
         let found = self.first_match_end(elements, at.index, counters);
+        elements[at.index - 1] = before;
         elements[at.index] = whole;
         Ok(found?.map(|end| SplitPosition::from_shifted_middle(at.index, end - at.index)))
     }
@@ -1216,6 +1264,30 @@ fn pieces_between(subject: &[Piece], from: SplitPosition, to: SplitPosition) -> 
     part
 }
 
+/// Whether a zero-width node holds at `pos`.
+fn assertion_holds(node: &Node, ctx: &MatchContext<'_>, pos: usize) -> bool {
+    let before = pos
+        .checked_sub(1)
+        .and_then(|index| ctx.chars.get(index))
+        .copied();
+    let after = ctx.chars.get(pos).copied();
+    let newline = u32::from('\n');
+    let word = |element: Option<u32>| {
+        element
+            .and_then(char::from_u32)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    match node {
+        Node::Start => before.is_none() || (ctx.flags.multi_line && before == Some(newline)),
+        Node::End => after.is_none() || (ctx.flags.multi_line && after == Some(newline)),
+        Node::Assert(Assertion::TextStart) => before.is_none(),
+        Node::Assert(Assertion::TextEnd) => after.is_none(),
+        Node::Assert(Assertion::WordBoundary) => word(before) != word(after),
+        Node::Assert(Assertion::NotWordBoundary) => word(before) == word(after),
+        _ => unreachable!("only zero-width nodes are assertions"),
+    }
+}
+
 /// A lone surrogate unit is an element above every scalar (U+10FFFF), so no escape, class
 /// range or literal in a pattern can name it.
 const LONE_ELEMENT_BASE: u32 = 0x11_0000;
@@ -1265,7 +1337,7 @@ fn check_pattern_nesting(pattern: &str) -> Result<(), RegexError> {
             '(' => {
                 depth = depth.saturating_add(1);
                 if depth > PARSE_DEPTH_BUDGET {
-                    return Err(RegexError("pattern nesting too deep".into()));
+                    return Err(RegexError(PATTERN_NESTING_TOO_DEEP.into()));
                 }
             }
             ')' => depth = depth.saturating_sub(1),
@@ -1557,9 +1629,9 @@ fn deterministic_end(
                         };
                         end = next;
                     }
-                    Node::Start if end == 0 => {}
-                    Node::End if end == ctx.chars.len() => {}
-                    Node::Start | Node::End => {
+                    Node::Start | Node::End | Node::Assert(_)
+                        if assertion_holds(node, ctx, end) => {}
+                    Node::Start | Node::End | Node::Assert(_) => {
                         *ctx.caps.borrow_mut() = original_captures;
                         return Ok(None);
                     }
@@ -1649,7 +1721,8 @@ fn match_node(
         | Node::Any
         | Node::Class { .. }
         | Node::Start
-        | Node::End => {
+        | Node::End
+        | Node::Assert(_) => {
             unreachable!("deterministic nodes return before recursive matching")
         }
         Node::Group(None, inner) => match_node(inner, ctx, pos, k),

@@ -220,18 +220,26 @@ fn compile_literal_pattern(
     let Some(ExprKind::Literal(Literal::Str(pattern))) = args.first().map(Expr::kind) else {
         return Ok(None);
     };
-    crate::regex::Regex::new(pattern)
-        .map(std::sync::Arc::new)
-        .map(Some)
-        .map_err(|_| ParseError {
-            message: format!(
-                "Invalid regular expression pattern. Pattern: {}.",
-                crate::regex::escape_diagnostic_text(pattern)
-            ),
-            line: span.line,
-            column: span.column,
-            offset: span.offset,
-        })
+    match crate::regex::Regex::new(pattern) {
+        Ok(regex) => return Ok(Some(std::sync::Arc::new(regex))),
+        // Beyond fireemu's own bounds the official emulator still loads the ruleset; the
+        // pattern is compiled again, and refused, only where it is evaluated.
+        Err(error) if error.is_fireemu_limit() => return Ok(None),
+        // The official emulator compiles the pattern of `matches()` and `split()` with the
+        // ruleset (production too, for `matches()`: `regex-invalid-literal`), and that of
+        // `replace()` only when it is evaluated (2026-12-06).
+        Err(_) if name == "replace" => return Ok(None),
+        Err(_) => {}
+    }
+    Err(ParseError {
+        message: format!(
+            "Invalid regular expression pattern. Pattern: {}.",
+            crate::regex::escape_diagnostic_text(pattern)
+        ),
+        line: span.line,
+        column: span.column,
+        offset: span.offset,
+    })
 }
 
 #[cfg(test)]

@@ -235,6 +235,89 @@ const MEASURED: &[Row] = &[
         false,
         false,
     ),
+    // RE2's zero-width escapes and `(?m)` (a word character is ASCII).
+    (
+        "word-boundary",
+        r#""a b".split("\\b") == ["","a"," ","b"]"#,
+        true,
+        true,
+    ),
+    (
+        "not-word-boundary",
+        r#""abc".split("\\B") == ["a","b","c"]"#,
+        true,
+        true,
+    ),
+    (
+        "not-word-boundary-space",
+        r#""a b".split("\\B") == ["a b"]"#,
+        true,
+        true,
+    ),
+    (
+        "text-start",
+        r#""ab".split("\\A") == ["","ab"]"#,
+        true,
+        true,
+    ),
+    ("text-end", r#""ab".split("\\z") == ["ab"]"#, true, true),
+    ("word-ascii", r#""é".split("\\b") == ["é"]"#, true, true),
+    (
+        "word-fire",
+        r#""🔥a".split("\\b") == ["🔥","a"]"#,
+        true,
+        true,
+    ),
+    (
+        "multi-line-start",
+        r#""a\nb".split("(?m)^") == ["","a\n","b"]"#,
+        true,
+        true,
+    ),
+    (
+        "multi-line-end",
+        r#""a\nb".split("(?m)$") == ["a","\nb"]"#,
+        true,
+        true,
+    ),
+    (
+        "single-line-end",
+        r#""a\nb".split("$") == ["a\nb"]"#,
+        true,
+        true,
+    ),
+    // In the middle of a pair the pattern sees the high half before it: `^` does not hold
+    // there, and neither does a line start after the newline before the pair.
+    (
+        "mid-pair-start",
+        r#""🔥a".split("^[^🔥]|") == ["","\ud83d","\udd25","a"]"#,
+        false,
+        true,
+    ),
+    (
+        "mid-pair-line-start",
+        r#""a\n🔥".split("(?m)^") == ["","a\n","🔥"]"#,
+        true,
+        true,
+    ),
+    (
+        "mid-pair-not-word-boundary",
+        r#""🔥".split("\\B") == ["","\ud83d","\udd25"]"#,
+        false,
+        true,
+    ),
+    (
+        "dynamic",
+        r#""a,b;c".split(["[,;]"][0]) == ["a","b","c"]"#,
+        true,
+        true,
+    ),
+    (
+        "bad-dynamic-or",
+        r#""abc".split(["("][0]).size() == 1 || true"#,
+        true,
+        true,
+    ),
     (
         "non-string",
         r#"["abc"][0].split([1][0]) == ["abc"]"#,
@@ -422,10 +505,6 @@ enum Expected {
     List(&'static str),
     /// The rule loads and the split fails it.
     EvalError,
-    /// The rule loads and a pattern that does not compile denies it. fireemu stops the
-    /// request there (as for `matches()` and `replace()`), where the official emulator lets
-    /// `|| true` still allow, so only the denial is checked.
-    BadPattern,
     /// The ruleset does not load.
     LoadError,
 }
@@ -492,7 +571,7 @@ const PICT: &[(&str, Profile, &str, Expected)] = &[
         "10-emulator-invalid_dynamic-empty-none",
         Profile::Emulator,
         r#""".split(["("][0])"#,
-        Expected::BadPattern,
+        Expected::EvalError,
     ),
     (
         "11-emulator-star_zero_width-lone_surrogate-all_empties",
@@ -540,13 +619,13 @@ const PICT: &[(&str, Profile, &str, Expected)] = &[
         "18-strict-invalid_dynamic-ascii-none",
         Profile::Strict,
         r#""a,b;c".split(["("][0])"#,
-        Expected::BadPattern,
+        Expected::EvalError,
     ),
     (
         "19-strict-invalid_dynamic-lone_surrogate-none",
         Profile::Strict,
         r#""a\ud83d,b\ud83d".split(["("][0])"#,
-        Expected::BadPattern,
+        Expected::EvalError,
     ),
     (
         "20-strict-plain-empty-none",
@@ -642,7 +721,7 @@ const PICT: &[(&str, Profile, &str, Expected)] = &[
         "35-emulator-invalid_dynamic-supplementary-none",
         Profile::Emulator,
         r#""a🔥,b;🔥".split(["("][0])"#,
-        Expected::BadPattern,
+        Expected::EvalError,
     ),
 ];
 
@@ -665,9 +744,6 @@ fn pict_rows_answer_as_the_official_emulator() {
                     "{id}"
                 );
             }
-            Expected::BadPattern => {
-                assert!(!allowed(&format!("{split}.size() >= 0"), mode), "{id}");
-            }
             Expected::LoadError => {
                 assert!(
                     parse_ruleset(&source(&[format!("{split}.size() >= 0")])).is_err(),
@@ -676,4 +752,51 @@ fn pict_rows_answer_as_the_official_emulator() {
             }
         }
     }
+}
+
+/// `matches()` and `replace()` read the same zero-width escapes (official emulator,
+/// 2026-12-06); `\b` in a class is not one and fails the load.
+#[test]
+fn zero_width_escapes_answer_as_the_official_emulator_measured() {
+    for (condition, expected) in [
+        (r#""ab cd".matches("\\bab\\b.*")"#, true),
+        (r#""abc".matches("a\\bbc")"#, false),
+        (r#""_a1".matches("\\b_a1\\b")"#, true),
+        (r#""a\n".matches("a\\b\n")"#, true),
+        (r#""ab\n".matches("ab\\z")"#, false),
+        (r#""a\nb".matches("(?m)a$\nb")"#, true),
+        (r#""a\nb".matches("a$\nb")"#, false),
+        (r##""a\nb".replace("(?m)^", "#") == "#a\n#b""##, true),
+        (r##""a\nb".replace("^", "#") == "#a\nb""##, true),
+        (r##""a\nb".replace("(?m)\\A", "#") == "#a\nb""##, true),
+    ] {
+        for mode in [STRICT, EMULATOR] {
+            assert_eq!(allowed(condition, mode), expected, "{mode:?} {condition}");
+        }
+    }
+    assert!(parse_ruleset(&source(&[r#""ab".matches("[\\b]")"#.to_owned()])).is_err());
+}
+
+/// The step budget is shared by every start position of one `split()`: each start alone is
+/// cheap, and together they exhaust it, where one full match does not.
+#[test]
+fn the_step_budget_accumulates_across_split_starts() {
+    // One full match of `(a|aa)*b` over 18 letters takes about 116,000 of the 200,000 steps;
+    // the starts after it take the rest and more.
+    let value = "a".repeat(18);
+    let decide = |condition: &str| {
+        let ruleset = parse_ruleset(&source(&[condition.to_owned()])).unwrap();
+        evaluate_request(&ruleset, &request(Some(&value))).decision
+    };
+    assert!(matches!(
+        decide("resource.data.value.matches('(a|aa)*b') == false"),
+        Decision::Allow
+    ));
+    assert!(matches!(
+        decide("resource.data.value.split('(a|aa)*b').size() == 1"),
+        Decision::Deny(DenyReason::BudgetExceeded {
+            limit_id: "FIREEMU-REGEX-STEPS-PER-MATCH",
+            ..
+        })
+    ));
 }

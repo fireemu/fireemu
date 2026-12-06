@@ -25,6 +25,21 @@ impl DocumentAccess for Store {
     fn get(&self, segments: &[String]) -> Option<RulesValue> {
         self.0.get(&segments.join("/")).cloned()
     }
+
+    /// After the write, `alice` is off and `bob` exists.
+    fn get_after(&self, segments: &[String]) -> Option<Option<RulesValue>> {
+        let flag = |on: bool| {
+            RulesValue::Map(BTreeMap::from([(
+                "data".to_owned(),
+                RulesValue::Map(BTreeMap::from([("on".to_owned(), RulesValue::Bool(on))])),
+            )]))
+        };
+        Some(match segments.join("/").as_str() {
+            "databases/(default)/documents/admins/alice"
+            | "databases/(default)/documents/admins/bob" => Some(flag(false)),
+            _ => None,
+        })
+    }
 }
 
 fn store() -> Store {
@@ -91,6 +106,13 @@ fn rows() -> Vec<Row> {
         (Firestore, format!("exists({PRESENT})"), true),
         (Firestore, format!("!exists({MISSING})"), true),
         (Firestore, format!("get({PRESENT}).data.on"), true),
+        (
+            Firestore,
+            format!("getAfter({PRESENT}).data.on == false"),
+            true,
+        ),
+        (Firestore, format!("existsAfter({MISSING})"), true),
+        (Firestore, format!("!existsAfter({MISSING})"), false),
         // Storage rules read Firestore through the namespace.
         (Storage, format!("firestore.exists({PRESENT})"), true),
         (Storage, format!("!firestore.exists({MISSING})"), true),

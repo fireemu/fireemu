@@ -3251,6 +3251,7 @@ impl<'a> Evaluator<'a> {
                             | "bind"
                             | "matches"
                             | "replace"
+                            | "split"
                     ) =>
                 {
                     self.query_numeric_stringification_sensitive_with(object)
@@ -5203,6 +5204,7 @@ impl<'a> Evaluator<'a> {
                             | "bind"
                             | "matches"
                             | "replace"
+                            | "split"
                     );
                     if lookup_or_membership
                         && (receiver_is_representation_sensitive
@@ -5272,11 +5274,7 @@ impl<'a> Evaluator<'a> {
                 let pieces = crate::value::pieces(&other.utf16_units().unwrap_or_default());
                 crate::regex::Regex::from_pieces(&pieces)
                     .map(Arc::new)
-                    .map_err(|error| {
-                        EvalError::Unsupported(crate::regex::escape_diagnostic_text(
-                            &error.to_string(),
-                        ))
-                    })
+                    .map_err(|error| regex_compile_error(&error))
             }
         }
     }
@@ -5291,9 +5289,7 @@ impl<'a> Evaluator<'a> {
         }
         if let Some(cached) = self.regex_cache.get(pattern) {
             self.regex_diagnostics.cache_hits = self.regex_diagnostics.cache_hits.saturating_add(1);
-            return cached.clone().map_err(|error| {
-                EvalError::Unsupported(crate::regex::escape_diagnostic_text(&error.to_string()))
-            });
+            return cached.clone().map_err(|error| regex_compile_error(&error));
         }
         self.regex_diagnostics.runtime_compiles =
             self.regex_diagnostics.runtime_compiles.saturating_add(1);
@@ -5306,9 +5302,7 @@ impl<'a> Evaluator<'a> {
                 .peak_cache_entries
                 .max(self.regex_cache.len());
         }
-        compiled.map_err(|error| {
-            EvalError::Unsupported(crate::regex::escape_diagnostic_text(&error.to_string()))
-        })
+        compiled.map_err(|error| regex_compile_error(&error))
     }
 
     /// A failed match: a step-budget exhaustion counts toward the request's cap, and past it the
@@ -6473,6 +6467,19 @@ fn units_case(units: &[u16], lower: bool) -> Vec<u16> {
             _ => *unit,
         })
         .collect()
+}
+
+/// A pattern computed at request time that does not compile. A malformed pattern is an
+/// ordinary error of the expression, as the official emulator answers (`"a".matches(["("][0])
+/// || true` is allowed, 2026-12-06); a pattern beyond one of fireemu's own bounds is
+/// unsupported and fails the request closed.
+fn regex_compile_error(error: &crate::regex::RegexError) -> EvalError {
+    let message = crate::regex::escape_diagnostic_text(&error.to_string());
+    if error.is_fireemu_limit() {
+        EvalError::Unsupported(message)
+    } else {
+        EvalError::Soft(message)
+    }
 }
 
 /// Nanoseconds per day.
