@@ -314,3 +314,68 @@ fn a_branch_replaced_by_a_server_value_still_counts_for_the_push_length_limit() 
         }
     }
 }
+
+/// More of the official emulator's answers (`member-extra.official-4.11.2.tsv`): a `PATCH`
+/// whose own members repeat (its root is a map of paths: the last one wins), children that
+/// write nothing in arrays and nested objects, and the push length limit over replaced
+/// branches of every shape.
+#[test]
+fn the_extra_recorded_cases_are_answered_as_the_official_emulator_answers_them() {
+    let parent = format!("/{}", "k".repeat(737));
+    let mut rows_checked = 0;
+    for [case, status, exported] in rows(include_str!("member-extra.official-4.11.2.tsv")) {
+        let mut db = open_database(false);
+        if let Some(body) = case.strip_prefix("patch-root ") {
+            call(&mut db, "PUT", "/r.json?ns=t1", r#"{"a":5,"b":6}"#);
+            let (answered, answer) = call(&mut db, "PATCH", "/r.json?ns=t1", body);
+            assert_eq!(answered.to_string(), status, "{case}: {answer}");
+            assert_eq!(
+                fireemu_adapter_database::json_parse::parse(&read(
+                    &mut db,
+                    "/r",
+                    "&format=export",
+                    None
+                ))
+                .unwrap(),
+                fireemu_adapter_database::json_parse::parse(exported).unwrap(),
+                "{case}"
+            );
+        } else if let Some(body) = case.strip_prefix("put ") {
+            let (answered, answer) = call(&mut db, "PUT", "/r.json?ns=t1", body);
+            assert_eq!(answered.to_string(), status, "{case}: {answer}");
+            if status == "200" {
+                assert_eq!(
+                    fireemu_adapter_database::json_parse::parse(&read(
+                        &mut db,
+                        "/r",
+                        "&format=export",
+                        None
+                    ))
+                    .unwrap(),
+                    fireemu_adapter_database::json_parse::parse(exported).unwrap(),
+                    "{case}"
+                );
+            }
+        } else if let Some(length) = case.strip_prefix("len ") {
+            let (shape, n) = length.split_once(" n=").expect("a length row");
+            let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n.parse().unwrap()));
+            let body = match shape {
+                "dup-sv" => format!(r#"{{"a":{branch},"a":{{".sv":"timestamp"}}}}"#),
+                "dup-value" => format!(r#"{{"a":{branch},"a":{{".value":0}}}}"#),
+                "arr-dup" => format!(r#"{{"a":[{branch}],"a":[0]}}"#),
+                "arr-plain" => format!(r#"{{"a":[{branch}]}}"#),
+                "obj-merge" => format!(r#"{{"a":{branch},"a":{{"c":1}}}}"#),
+                "arr-longer" => format!(r#"{{"a":[0],"a":[0,{branch}]}}"#),
+                "arr-scalar" => format!(r#"{{"a":[{branch}],"a":0}}"#),
+                "sv-first" => format!(r#"{{"a":{{".sv":"timestamp"}},"a":{branch}}}"#),
+                other => panic!("unknown shape {other}"),
+            };
+            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
+            assert_eq!(answered.to_string(), status, "{case}: {answer}");
+        } else {
+            panic!("unknown case {case}");
+        }
+        rows_checked += 1;
+    }
+    assert_eq!(rows_checked, 96);
+}

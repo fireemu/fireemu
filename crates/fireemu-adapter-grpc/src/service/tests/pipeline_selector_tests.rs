@@ -179,7 +179,7 @@ async fn selector_native_cases_match_both_rounds_and_profiles() {
                         "'auto_commit_transaction' must be used with a transaction."
                     );
                     assert_eq!(err.details(), AUTO_ALONE_DETAILS);
-                    assert_eq!(transaction_stats(&backend).active, 0);
+                    no_active_transactions(&backend).await;
                     continue;
                 }
                 let rows =
@@ -202,7 +202,7 @@ async fn selector_native_cases_match_both_rounds_and_profiles() {
                             rollback(&backend, existing).unwrap_err().code(),
                             tonic::Code::Aborted
                         );
-                        assert_eq!(transaction_stats(&backend).active, 0);
+                        no_active_transactions(&backend).await;
                     } else {
                         assert!(read_token(&backend, &existing).is_ok());
                         rollback(&backend, existing).unwrap();
@@ -212,7 +212,7 @@ async fn selector_native_cases_match_both_rounds_and_profiles() {
                     rollback(&backend, rows[0].transaction.clone()).unwrap();
                 } else {
                     // Local lifecycle obligation, not a native same-token closure observation.
-                    assert_eq!(transaction_stats(&backend).active, 0);
+                    no_active_transactions(&backend).await;
                 }
             }
         }
@@ -253,7 +253,7 @@ async fn selector_seeded_generated_inputs_keep_empty_announcements_and_auto_clos
             )
             .unwrap();
         }
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
@@ -397,7 +397,7 @@ async fn selector_validation_precedes_minting() {
             value(pb::value::ValueType::IntegerValue(1)),
         ));
         assert!(responses(&service, req).await.is_err());
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
         assert_eq!(transaction_stats(&backend).finished, 0);
     }
 }
@@ -486,7 +486,7 @@ async fn selector_commit_failure_is_returned_and_releases_only_own_new_token() {
                 assert!(read_token(&backend, &existing).is_ok());
                 rollback(&backend, existing).unwrap();
             }
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
         }
     }
 }
@@ -502,7 +502,7 @@ async fn selector_invalid_auto_existing_token_is_not_treated_as_latest() {
             responses(&service, req).await.unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
@@ -776,7 +776,7 @@ async fn selector_query_modes_report_the_token_and_close_auto_commits() {
                     }
                     (_, true) => {}
                 }
-                assert_eq!(transaction_stats(&backend).active, 0);
+                no_active_transactions(&backend).await;
             }
         }
     }
@@ -1029,7 +1029,7 @@ async fn selector_query_validation_precedes_minting_and_other_inputs_stay_refuse
                 value(pb::value::ValueType::IntegerValue(1)),
             ));
             assert!(responses(&service, req).await.is_err());
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
             assert_eq!(transaction_stats(&backend).finished, 0);
         }
         // Inputs production did not answer with a selector keep the refusal, before any mint.
@@ -1061,7 +1061,7 @@ async fn selector_query_validation_precedes_minting_and_other_inputs_stay_refuse
                 err.message(),
                 "pipeline consistency is unsupported for this input"
             );
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
             assert_eq!(transaction_stats(&backend).finished, 0);
         }
     }
@@ -1164,7 +1164,7 @@ async fn selector_query_commit_failure_is_returned_and_releases_only_own_new_tok
                 assert!(read_token(&backend, &existing).is_ok());
                 rollback(&backend, existing).unwrap();
             }
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
         }
     }
 }
@@ -1187,7 +1187,7 @@ async fn selector_query_invalid_existing_token_is_not_treated_as_latest() {
                     responses(&service, req).await.unwrap_err().code(),
                     tonic::Code::InvalidArgument
                 );
-                assert_eq!(transaction_stats(&backend).active, 0);
+                no_active_transactions(&backend).await;
             }
         }
     }
@@ -1323,7 +1323,7 @@ mod selector_query_model {
                     prop_assert!(read_token(&backend, &anchored).is_ok());
                 }
                 rollback(&backend, anchored).ok();
-                prop_assert_eq!(transaction_stats(&backend).active, 0);
+                no_active_transactions(&backend).await;
                 Ok(())
             })?;
         }

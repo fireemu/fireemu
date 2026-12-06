@@ -1,0 +1,97 @@
+case	status	exported
+patch-root {"a":1,"a":null}	200	{"b":6}
+patch-root {"a":null,"a":1}	200	{"a":1,"b":6}
+patch-root {"a":{"x":1},"a":{"y":2}}	200	{"a":{"y":2},"b":6}
+patch-root {"a":1,"b":2,"a":3}	200	{"a":3,"b":2}
+put {"a":[null,null],".value":7}	200	7
+put {"a":[null,1],".value":7}	400	-
+put {"a":{".priority":1},".value":7}	400	-
+put {"a":{"b":[null]},".value":7}	200	7
+put {"a":{".value":null},".value":7}	400	-
+put {"a":[],".value":7}	200	7
+put {"a":{},".value":7}	200	7
+put {"a":[{}],".value":7}	200	7
+put {"a":[null],"a":1}	200	{"a":1}
+put {"a":1,"a":[null]}	200	{"a":1}
+put {"a":1,"a":{"b":[null,null]}}	200	{"a":1}
+put {"a":1,"a":{".priority":1}}	400	-
+len dup-sv n=3	200	-
+len dup-value n=3	200	-
+len arr-dup n=3	200	-
+len arr-plain n=3	200	-
+len obj-merge n=3	200	-
+len arr-longer n=3	200	-
+len arr-scalar n=3	200	-
+len sv-first n=3	200	-
+len dup-sv n=4	200	-
+len dup-value n=4	200	-
+len arr-dup n=4	200	-
+len arr-plain n=4	200	-
+len obj-merge n=4	200	-
+len arr-longer n=4	200	-
+len arr-scalar n=4	200	-
+len sv-first n=4	200	-
+len dup-sv n=5	200	-
+len dup-value n=5	200	-
+len arr-dup n=5	200	-
+len arr-plain n=5	200	-
+len obj-merge n=5	200	-
+len arr-longer n=5	200	-
+len arr-scalar n=5	200	-
+len sv-first n=5	200	-
+len dup-sv n=6	200	-
+len dup-value n=6	200	-
+len arr-dup n=6	400	-
+len arr-plain n=6	400	-
+len obj-merge n=6	200	-
+len arr-longer n=6	400	-
+len arr-scalar n=6	400	-
+len sv-first n=6	200	-
+len dup-sv n=7	200	-
+len dup-value n=7	200	-
+len arr-dup n=7	400	-
+len arr-plain n=7	400	-
+len obj-merge n=7	200	-
+len arr-longer n=7	400	-
+len arr-scalar n=7	400	-
+len sv-first n=7	200	-
+len dup-sv n=8	400	-
+len dup-value n=8	400	-
+len arr-dup n=8	400	-
+len arr-plain n=8	400	-
+len obj-merge n=8	400	-
+len arr-longer n=8	400	-
+len arr-scalar n=8	400	-
+len sv-first n=8	400	-
+len dup-sv n=9	400	-
+len dup-value n=9	400	-
+len arr-dup n=9	400	-
+len arr-plain n=9	400	-
+len obj-merge n=9	400	-
+len arr-longer n=9	400	-
+len arr-scalar n=9	400	-
+len sv-first n=9	400	-
+len dup-sv n=10	400	-
+len dup-value n=10	400	-
+len arr-dup n=10	400	-
+len arr-plain n=10	400	-
+len obj-merge n=10	400	-
+len arr-longer n=10	400	-
+len arr-scalar n=10	400	-
+len sv-first n=10	400	-
+len dup-sv n=11	400	-
+len dup-value n=11	400	-
+len arr-dup n=11	400	-
+len arr-plain n=11	400	-
+len obj-merge n=11	400	-
+len arr-longer n=11	400	-
+len arr-scalar n=11	400	-
+len sv-first n=11	400	-
+len dup-sv n=12	400	-
+len dup-value n=12	400	-
+len arr-dup n=12	400	-
+len arr-plain n=12	400	-
+len obj-merge n=12	400	-
+len arr-longer n=12	400	-
+len arr-scalar n=12	400	-
+len sv-first n=12	400	-

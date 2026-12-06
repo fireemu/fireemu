@@ -189,7 +189,7 @@ async fn assert_multipage_cancellation_preserves_transaction_ownership(analyze: 
                         })
                         .unwrap();
                 }
-                assert_eq!(transaction_stats(&backend).active, 0);
+                no_active_transactions(&backend).await;
                 assert_eq!(transaction_stats(&backend).conflict_ledger_bytes, 0);
             }
         }
@@ -251,7 +251,7 @@ async fn run_query_multipage_read_write_commits_after_complete_delivery() {
             .into_inner();
             assert_eq!(result.write_results.len(), 1);
             assert!(result.commit_time.is_some());
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
             assert_eq!(transaction_stats(&backend).conflict_ledger_bytes, 0);
             assert_eq!(selection_bytes(&backend), 0);
         }
@@ -668,7 +668,7 @@ async fn execute_pipeline_drop_during_continuation_releases_snapshot_and_stops_p
         2
     );
     // The pipeline's input query has no consistency selector: it reads without a transaction.
-    assert_eq!(transaction_stats(&backend).active, 0);
+    no_active_transactions(&backend).await;
     task.abort();
     release_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1060,7 +1060,7 @@ async fn bare_run_query_page_admits_concurrent_readers_of_the_same_database() {
         assert!(get.unwrap().unwrap().document.is_some());
         assert_eq!(query_names(&first).len(), 65);
         assert_eq!(query_names(&first), query_names(&second));
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
@@ -1163,7 +1163,7 @@ async fn bare_run_query_pages_keep_their_snapshot_across_commits_between_pages()
             .map(|response| response.read_time.map(|t| (t.seconds, t.nanos)))
             .collect();
         assert_eq!(read_times.len(), 1, "every page reports one snapshot");
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
         // The selection's accounting is released by the query worker's destructor, which can
         // still be running after the last response arrived: wait for it (bounded).
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1230,7 +1230,7 @@ async fn bare_run_query_page_after_its_snapshot_was_compacted_is_aborted() {
             .filter_map(|response| response.document.as_ref())
             .all(|document| document.fields["rank"].value_type
                 != Some(pb::value::ValueType::IntegerValue(1_000))));
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
@@ -1285,7 +1285,7 @@ async fn bare_run_query_page_after_its_database_was_recreated_is_aborted() {
                 document.fields["rank"].value_type,
                 Some(pb::value::ValueType::IntegerValue(rank)) if rank >= 2_000
             )));
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 

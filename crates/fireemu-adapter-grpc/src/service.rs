@@ -3585,7 +3585,7 @@ mod tests {
                         ..Default::default()
                     })
                     .unwrap();
-                assert_eq!(transaction_stats(&backend).active, 0);
+                no_active_transactions(&backend).await;
             }
         }
     }
@@ -3669,7 +3669,7 @@ mod tests {
             })
             .await
             .expect("an unreceived transaction must be released");
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
         }
     }
 
@@ -3693,7 +3693,7 @@ mod tests {
             })
             .await
             .expect("an unpolled announcement must be released");
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
         }
     }
 
@@ -3849,7 +3849,7 @@ mod tests {
         })
         .await
         .expect("an unreceived transaction must be released");
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
         // A delivered token stays usable.
         let service = GatewayService::local(test_gateway(), backend.clone());
         let opened = Firestore::begin_transaction(
@@ -3905,7 +3905,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
         }
     }
 

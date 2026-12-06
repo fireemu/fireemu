@@ -81,7 +81,7 @@ async fn explain_analyze_counts_emitted_documents_once_after_offset() {
         assert!(responses
             .iter()
             .all(|response| response.read_time.is_some()));
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
@@ -119,7 +119,7 @@ async fn explain_analyze_survives_more_than_64_in_flight_queries() {
             65
         );
     }
-    assert_eq!(transaction_stats(&backend).active, 0);
+    no_active_transactions(&backend).await;
 }
 
 #[tokio::test]
@@ -307,7 +307,7 @@ async fn explain_grpc_rejects_invalid_query_parent_and_snapshot() {
             };
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
         }
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
@@ -363,7 +363,7 @@ async fn explain_grpc_authorizes_before_scanning_and_cleans_rejected_new_transac
                 };
                 assert_eq!(error.code(), expected);
                 assert!(backend.latest_query_execution_stats().is_none());
-                assert_eq!(transaction_stats(&backend).active, 0);
+                no_active_transactions(&backend).await;
             }
         }
     }
@@ -387,7 +387,7 @@ async fn explain_plan_only_aggregation_preserves_announced_and_existing_transact
         assert!(response.transaction.is_empty());
         assert!(response.result.is_none());
         assert!(response.read_time.is_none());
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
         let pb::run_query_request::ConsistencySelector::NewTransaction(options) =
             new_query_transaction(read_only)
         else {
@@ -427,7 +427,7 @@ async fn explain_plan_only_aggregation_preserves_announced_and_existing_transact
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
@@ -490,7 +490,7 @@ async fn explain_analyze_empty_output_still_returns_final_metrics() {
                 .results_returned,
             1
         );
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
     }
 }
 
