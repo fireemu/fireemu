@@ -479,30 +479,48 @@ async fn read_any_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     (header[0] & 0x0f, payload)
 }
 
-/// L10: a client frame that reaches the server over several TCP writes, with a live log line
-/// sent out between every two of them, is decoded whole. The server must not lose the bytes
-/// it already read when a log line wins the race against the rest of the frame.
+/// L10 over a real socket: client frames that reach the server over several TCP writes,
+/// with a live log line sent out between every two of them, are decoded whole. The server must
+/// not lose the bytes it already read when a log line wins the race against the rest of a
+/// frame. (`frames_read_in_pieces_survive_log_lines_winning_between_the_pieces` in
+/// `server.rs` pins the same race deterministically.)
 #[tokio::test]
 async fn a_ping_split_across_writes_survives_interleaved_log_lines() {
     let (bus, addr) = start().await;
     let mut stream = handshake(addr, "127.0.0.1").await;
 
-    // A masked ping with a 200-byte payload: 16-bit extended length, so the header, the
-    // extended length, the mask and the payload can each be cut.
-    let payload: Vec<u8> = (0..200u8).collect();
     let mask = [0x12, 0x34, 0x56, 0x78];
-    let mut frame = vec![0x89, 0x80 | 0x7e];
-    frame.extend_from_slice(&200u16.to_be_bytes());
-    frame.extend_from_slice(&mask);
-    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-    // Cuts inside the header, the extended length, the mask and the payload.
-    let cuts = [1, 3, 6, 40, 120, frame.len()];
+    let masked = |first: u8, length: &[u8], payload: &[u8]| {
+        let mut frame = vec![first];
+        frame.extend_from_slice(length);
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        frame
+    };
+    // A 200-byte binary frame with a 16-bit extended length, then a 100-byte ping (a control
+    // frame stays within 125 bytes, RFC 6455 §5.5), so the header, the extended length, the
+    // mask and the payload can each be cut.
+    let data = vec![0x5a; 200];
+    let payload: Vec<u8> = (0..100u8).collect();
+    let mut frames = masked(0x82, &[0x80 | 0x7e, 0, 200], &data);
+    let ping_at = frames.len();
+    frames.extend(masked(0x89, &[0x80 | 0x64], &payload));
+    let cuts = [
+        1,
+        3,
+        6,
+        40,
+        ping_at + 1,
+        ping_at + 4,
+        ping_at + 50,
+        frames.len(),
+    ];
 
     let mut start_at = 0;
     for (index, &end) in cuts.iter().enumerate() {
-        stream.write_all(&frame[start_at..end]).await.unwrap();
+        stream.write_all(&frames[start_at..end]).await.unwrap();
         start_at = end;
-        if end == frame.len() {
+        if end == frames.len() {
             break;
         }
         // Give the server time to read the partial frame, then make a log line win the race.

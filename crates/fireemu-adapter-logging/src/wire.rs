@@ -500,24 +500,24 @@ pub fn decode_client_frame(
             let Some((ext, rest)) = rest.split_first_chunk::<2>() else {
                 return Ok(None);
             };
-            (usize::from(u16::from_be_bytes(*ext)), rest)
+            (u64::from(u16::from_be_bytes(*ext)), rest)
         }
         127 => {
             let Some((ext, rest)) = rest.split_first_chunk::<8>() else {
                 return Ok(None);
             };
-            // A length past usize is past every accepted maximum too.
-            let len = usize::try_from(u64::from_be_bytes(*ext)).unwrap_or(usize::MAX);
-            (len, rest)
+            (u64::from_be_bytes(*ext), rest)
         }
-        short => (usize::from(short), rest),
+        short => (u64::from(short), rest),
     };
     if !masked {
         return Err(FrameError::Unmasked);
     }
-    if payload_len > max_payload {
-        return Err(FrameError::TooLarge);
-    }
+    // A length past usize is past every accepted maximum too, even `usize::MAX`.
+    let payload_len = match usize::try_from(payload_len) {
+        Ok(len) if len <= max_payload => len,
+        _ => return Err(FrameError::TooLarge),
+    };
     let Some((mask, rest)) = rest.split_first_chunk::<4>() else {
         return Ok(None);
     };
@@ -1041,6 +1041,16 @@ mod frame_decoder_tests {
             decode_client_frame(&header, 1 << 20),
             Err(FrameError::TooLarge)
         );
+        // On a 32-bit target a 64-bit length past usize is refused even with no limit.
+        #[cfg(target_pointer_width = "32")]
+        {
+            let mut header = vec![0x82, 0x80 | 127];
+            header.extend_from_slice(&(1u64 << 32).to_be_bytes());
+            assert_eq!(
+                decode_client_frame(&header, usize::MAX),
+                Err(FrameError::TooLarge)
+            );
+        }
         // An unmasked frame is refused as soon as its length is known, before the size check.
         let mut header = vec![0x82, 127];
         header.extend_from_slice(&(1u64 << 40).to_be_bytes());

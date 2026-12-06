@@ -4,7 +4,7 @@
 use std::io::{self, IoSlice};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -48,6 +48,10 @@ const MAX_CLIENT_PAYLOAD: usize = 1 << 20;
 /// never holds more than one frame header, [`MAX_CLIENT_PAYLOAD`] and one chunk.
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
+/// The inbound buffer capacity kept between frames; a larger one, left by a large frame, is
+/// released once the buffer is nearly empty again.
+const RETAINED_INBOUND_BYTES: usize = 64 * 1024;
+
 /// Serves the Logging emulator on `listener` until the task is dropped. Each accepted connection
 /// is handled on its own task; a failing connection never affects the others or the daemon.
 ///
@@ -86,6 +90,8 @@ where
         // says the listener itself is broken ends the server (the daemon then reports it).
         let (stream, _peer) =
             fireemu_adapter_support::accept::accept_with_backoff("logging", &mut accept).await?;
+        // Disable Nagle so a single small log frame reaches the client immediately.
+        let _ = stream.set_nodelay(true);
         let bus = bus.clone();
         tokio::spawn(async move {
             let _ = handle_connection(stream, bus, limits).await;
@@ -93,13 +99,11 @@ where
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     bus: LogBus,
     limits: HandshakeLimits,
 ) -> io::Result<()> {
-    // Disable Nagle so a single small log frame reaches the client immediately.
-    let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
 
     // The head must arrive whole, inside the deadline and inside the size cap. A peer that
@@ -139,14 +143,17 @@ async fn handle_connection(
     // Client bytes are appended to `inbound` and frames are taken off its front. The only
     // read raced against the log stream is a single `read`, which is cancel safe: when a log
     // line wins, no byte has been taken from the socket, and a partly received frame stays
-    // in `inbound` for the next round.
+    // in `inbound` for the next round. `inbound.len()` stays under one frame header,
+    // MAX_CLIENT_PAYLOAD and one chunk, because an oversized frame is refused from its header.
     let mut inbound = Vec::new();
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     loop {
+        // Take every complete frame, then drop the decoded bytes in one move.
+        let mut decoded = 0;
         while let Some((frame, consumed)) =
-            decode_client_frame(&inbound, MAX_CLIENT_PAYLOAD).map_err(frame_error)?
+            decode_client_frame(&inbound[decoded..], MAX_CLIENT_PAYLOAD).map_err(frame_error)?
         {
-            inbound.drain(..consumed);
+            decoded += consumed;
             match frame {
                 ClientFrame::Ping(payload) => {
                     reader
@@ -162,6 +169,11 @@ async fn handle_connection(
                 // Data and pong frames carry no request; ignore and keep streaming.
                 ClientFrame::Data | ClientFrame::Pong => {}
             }
+        }
+        inbound.drain(..decoded);
+        // A near-limit frame must not pin its allocation for the life of the connection.
+        if inbound.capacity() > RETAINED_INBOUND_BYTES && inbound.len() <= READ_CHUNK_BYTES {
+            inbound.shrink_to(READ_CHUNK_BYTES);
         }
         tokio::select! {
             live = sub.live.recv() => match live {
@@ -213,7 +225,10 @@ async fn write_text_frame(writer: &mut (impl AsyncWrite + Unpin), text: &str) ->
 }
 
 /// Answers one refused handshake and closes the connection. No frame is ever written here.
-async fn refuse(reader: &mut BufReader<TcpStream>, error: &HandshakeError) -> io::Result<()> {
+async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    error: &HandshakeError,
+) -> io::Result<()> {
     reader
         .get_mut()
         .write_all(error.response().as_bytes())
@@ -260,8 +275,183 @@ async fn read_handshake_head<R: AsyncReadExt + Unpin>(
 #[cfg(test)]
 mod write_tests {
     use super::*;
+    use crate::bus::LogInput;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::io::{DuplexStream, ReadBuf};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+    /// The server side of an in-memory connection that reports how many bytes each completed
+    /// read took, so a test can tell when the server has consumed what the client wrote.
+    struct ObservedStream {
+        inner: DuplexStream,
+        reads: UnboundedSender<usize>,
+    }
+
+    impl AsyncRead for ObservedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+            let taken = buf.filled().len() - before;
+            if taken > 0 {
+                let _ = self.reads.send(taken);
+            }
+            polled
+        }
+    }
+
+    impl AsyncWrite for ObservedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A masked client frame with the minimal length encoding.
+    fn masked_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        let (header, header_len) = frame_header(opcode, payload.len());
+        let mut frame = header[..header_len].to_vec();
+        frame[1] |= 0x80;
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        frame
+    }
+
+    /// Reads one server frame from the client side: `(opcode, payload)`.
+    async fn server_frame(client: &mut DuplexStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 2];
+        client.read_exact(&mut header).await.unwrap();
+        let len = match header[1] & 0x7f {
+            126 => {
+                let mut ext = [0u8; 2];
+                client.read_exact(&mut ext).await.unwrap();
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                client.read_exact(&mut ext).await.unwrap();
+                usize::try_from(u64::from_be_bytes(ext)).unwrap()
+            }
+            short => usize::from(short),
+        };
+        let mut payload = vec![0u8; len];
+        client.read_exact(&mut payload).await.unwrap();
+        (header[0] & 0x0f, payload)
+    }
+
+    /// Waits until the server has read exactly `expected` more bytes.
+    async fn server_consumed(reads: &mut UnboundedReceiver<usize>, expected: usize) {
+        let mut taken = 0;
+        while taken < expected {
+            taken += tokio::time::timeout(Duration::from_secs(5), reads.recv())
+                .await
+                .expect("the server did not read the partial frame")
+                .expect("the connection task ended");
+        }
+        assert_eq!(taken, expected, "the server read past what was written");
+    }
+
+    /// L10, deterministically: each piece of a split stream is read by the server *before* a
+    /// log line wins the select!, so the partial frame sits in the reader while the live
+    /// branch runs. Every frame must still be decoded whole and in order.
+    #[tokio::test]
+    async fn frames_read_in_pieces_survive_log_lines_winning_between_the_pieces() {
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let (reads, mut read_events) = unbounded_channel();
+        let bus = LogBus::with_capacity(16);
+        let connection = tokio::spawn(handle_connection(
+            ObservedStream {
+                inner: server,
+                reads,
+            },
+            bus.clone(),
+            HandshakeLimits::default(),
+        ));
+
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\
+                  Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        while read_events.try_recv().is_ok() {}
+
+        // A 100-byte ping (short length), a 300-byte binary frame (16-bit length) and a
+        // 3-byte ping, cut inside every part of the first two frames.
+        let first_ping: Vec<u8> = (0..100).collect();
+        let data: Vec<u8> = (0..300u16)
+            .map(|i| u8::try_from(i % 256).unwrap())
+            .collect();
+        let mut stream = masked_frame(0x9, &first_ping, [1, 2, 3, 4]);
+        let data_at = stream.len();
+        stream.extend(masked_frame(0x2, &data, [5, 6, 7, 8]));
+        stream.extend(masked_frame(0x9, b"end", [9, 10, 11, 12]));
+        let cuts = [
+            1,
+            4,
+            30,
+            data_at + 1,
+            data_at + 3,
+            data_at + 6,
+            data_at + 150,
+            stream.len() - 2,
+            stream.len(),
+        ];
+
+        let mut start = 0;
+        for (index, &end) in cuts.iter().enumerate() {
+            client.write_all(&stream[start..end]).await.unwrap();
+            server_consumed(&mut read_events, end - start).await;
+            start = end;
+            // The pongs are written before the next log line, in stream order.
+            if end == data_at + 1 {
+                assert_eq!(server_frame(&mut client).await, (0xA, first_ping.clone()));
+            }
+            if end == stream.len() {
+                break;
+            }
+            let message = format!("between pieces {index}");
+            bus.publish(&LogInput::plain("info", &message, 1));
+            let (opcode, text) = server_frame(&mut client).await;
+            assert_eq!(opcode, 0x1);
+            assert!(String::from_utf8(text).unwrap().contains(&message));
+        }
+        assert_eq!(server_frame(&mut client).await, (0xA, b"end".to_vec()));
+
+        // Still streaming, and a close ends the connection cleanly.
+        bus.publish(&LogInput::plain("info", "after", 2));
+        assert_eq!(server_frame(&mut client).await.0, 0x1);
+        client
+            .write_all(&masked_frame(0x8, &[], [0; 4]))
+            .await
+            .unwrap();
+        assert_eq!(server_frame(&mut client).await.0, 0x8);
+        connection.await.unwrap().unwrap();
+    }
 
     /// L9: descriptor exhaustion is waited out with the shared backoff instead of being
     /// retried in a busy loop, an aborted connection is skipped at once, and an error that
