@@ -2792,7 +2792,9 @@ fn a_second_interrupt_forces_the_exit_while_stdout_is_blocked() {
     use rustix::process::Signal;
     let (_dir, out, supervisor, command_group) = signalled_export_run(
         "forced-blocked-stdout",
-        "trap '' INT TERM; (dd if=/dev/zero bs=1 count=4194304 2>/dev/null &); sleep 2;",
+        // A writer still alive after two seconds is blocked on the full pipe; otherwise the
+        // run never reports ready.
+        "trap '' INT TERM; dd if=/dev/zero bs=1 count=4194304 2>/dev/null & filler=$!; sleep 2; kill -0 $filler || exit 9;",
     );
     send(supervisor.id(), Signal::INT);
     std::thread::sleep(Duration::from_millis(1500));
