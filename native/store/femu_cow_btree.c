@@ -62,8 +62,8 @@ uint32_t femu_btree_prefix_lower_bound(_array const uint64_t *prefixes,
 #ifndef C2PULSE
 
 _Static_assert(FEMU_BTREE_MAX_KEYS >= 2U && (FEMU_BTREE_MAX_KEYS % 2U) == 0U &&
-                   FEMU_BTREE_MAX_KEYS <= 4096U,
-               "FEMU_BTREE_MAX_KEYS must be an even integer in [2..4096]");
+                   FEMU_BTREE_MAX_KEYS <= 64U,
+               "FEMU_BTREE_MAX_KEYS must be an even integer in [2..64]");
 _Static_assert(FEMU_BTREE_MAX_HEIGHT >= 1U && FEMU_BTREE_MAX_HEIGHT <= 31U,
                "FEMU_BTREE_MAX_HEIGHT must be in [1..31]");
 _Static_assert(FEMU_BTREE_MAX_SNAPSHOTS >= 1U, "FEMU_BTREE_MAX_SNAPSHOTS must be >= 1");

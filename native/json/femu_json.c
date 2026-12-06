@@ -53,7 +53,7 @@ _Static_assert(FEMU_JSON_DEFAULT_MAX_DEPTH >= 1U &&
 #error "femu_json requires Apple xlocale or POSIX.1-2008 newlocale/uselocale for locale-independent float conversion"
 #endif
 
-/* Fail-closed C-locale `strtod` (`false` only if POSIX `newlocale("C")` allocation failed) */
+/* Fail-closed C-locale `strtod` (`false` if POSIX `newlocale`/`uselocale` failed) */
 static bool c_locale_strtod(const char *num_cstr, char **out_endptr, double *out_dv) {
 #if defined(__APPLE__)
   *out_dv = strtod_l(num_cstr, out_endptr, NULL);
@@ -66,13 +66,22 @@ static bool c_locale_strtod(const char *num_cstr, char **out_endptr, double *out
     return false;
   }
   locale_t prev = uselocale(g_femu_json_c_locale);
+  if (prev == (locale_t)0) {
+    *out_endptr = NULL;
+    *out_dv = 0.0;
+    return false;
+  }
   *out_dv = strtod(num_cstr, out_endptr);
-  uselocale(prev);
+  if (uselocale(prev) == (locale_t)0) {
+    *out_endptr = NULL;
+    *out_dv = 0.0;
+    return false;
+  }
   return true;
 #endif
 }
 
-/* Fail-closed C-locale `snprintf("%.17g")` (`-1` if POSIX `newlocale("C")` allocation failed) */
+/* Fail-closed C-locale `snprintf("%.17g")` (`-1` if POSIX `newlocale`/`uselocale` failed) */
 static int c_locale_snprintf_f64(char *dst, size_t cap, double dv) {
 #if defined(__APPLE__)
   return snprintf_l(dst, cap, NULL, "%.17g", dv);
@@ -82,8 +91,13 @@ static int c_locale_snprintf_f64(char *dst, size_t cap, double dv) {
     return -1;
   }
   locale_t prev = uselocale(g_femu_json_c_locale);
+  if (prev == (locale_t)0) {
+    return -1;
+  }
   int n = snprintf(dst, cap, "%.17g", dv);
-  uselocale(prev);
+  if (uselocale(prev) == (locale_t)0) {
+    return -1;
+  }
   return n;
 #endif
 }

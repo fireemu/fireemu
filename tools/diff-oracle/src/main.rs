@@ -744,9 +744,9 @@ fn run_diff_btree(c_cli: &str) {
 
     let make_key = |idx: u64| -> Vec<u8> {
         if idx % 5 == 0 {
-            format!("long_shared_prefix_0000_{:04}", idx % 120).into_bytes()
+            format!("long_shared_prefix_0000_{:04}", idx % 320).into_bytes()
         } else {
-            format!("k{:03}", idx % 120).into_bytes()
+            format!("k{:03}", idx % 320).into_bytes()
         }
     };
 

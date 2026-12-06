@@ -45,7 +45,13 @@ void proof_crypto_ct_and_b64url(void) {
   femu_slice_t in_b64 = femu_slice_from_bytes(bbuf, blen);
   femu_slice_t dec;
   femu_crypto_err_t derr = femu_base64url_decode(in_b64, &arena, &dec);
-  if (blen == 1U) {
+  if (blen == 0U) {
+    assert(derr == FEMU_CRYPTO_OK && dec.len == 0U);
+    femu_slice_t re0;
+    assert(femu_base64url_encode(femu_slice_from_bytes(dec.ptr, 0U), &arena, &re0) ==
+               FEMU_CRYPTO_OK &&
+           re0.len == 0U);
+  } else if (blen == 1U) {
     assert(derr == FEMU_CRYPTO_ERR_INVALID_BASE64);
   }
   if (derr == FEMU_CRYPTO_OK) {

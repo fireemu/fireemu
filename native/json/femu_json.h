@@ -9,7 +9,7 @@
 #include "femu_slice.h"
 #include "pal.h"
 
-/* Unconditional C-stack safety ceiling on JSON nesting depth (cannot be overridden above 512) */
+/* Unconditional recursion-depth ceiling on JSON nesting (bounds recursion frames to <= 513) */
 #define FEMU_JSON_HARD_MAX_DEPTH 512U
 
 #ifndef FEMU_JSON_DEFAULT_MAX_DEPTH

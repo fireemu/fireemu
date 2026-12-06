@@ -126,12 +126,12 @@ femu_store_err_t femu_btree_remove(femu_cow_btree_t *tree,
                                    bool *out_removed);
 
 /* Copy-on-Write session snapshot operations (`TestWorld` control plane):
- * - With fixed compile-time `FEMU_BTREE_MAX_SNAPSHOTS` / `FEMU_BTREE_MAX_SNAP_NAME_LEN` /
- *   `FEMU_BTREE_MAX_KEYS`, `checkpoint` onto an unused slot is worst-case O(1) (`O(S * L)` in
- *   slot count S and name cap L).
- * - Overwriting an existing `checkpoint`, `restore`, `delete_checkpoint`, `rebaseline`, and
- *   `reset_state` swap root pointers in O(1) plus O(U) (`O(U * MAX_KEYS)`) synchronous reclamation
- *   of the U nodes whose reference count drops to zero (O(1) when U = 0, i.e., still shared).
+ * - With fixed compile-time `FEMU_BTREE_MAX_SNAPSHOTS` (S), `FEMU_BTREE_MAX_SNAP_NAME_LEN` (L),
+ *   and `FEMU_BTREE_MAX_KEYS` (K, even in `2..64`), `checkpoint` onto an unused slot is
+ *   worst-case O(1) (`O(S * L)` in configured S and L).
+ * - Named `checkpoint` overwrite, `restore`, and `delete_checkpoint` take `O(S * L)` slot lookup
+ *   plus O(1) root swap and `O(U * K)` synchronous reclamation of the U nodes whose reference
+ *   count drops to zero; `rebaseline` and `reset_state` skip slot lookup (`O(1) + O(U * K)`).
  * - Valid snapshot names are 1..`FEMU_BTREE_MAX_SNAP_NAME_LEN` bytes matching `[A-Za-z0-9._-]`. */
 femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name);
 femu_store_err_t femu_btree_restore(femu_cow_btree_t *tree, femu_slice_t name);
