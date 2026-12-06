@@ -758,6 +758,11 @@ fn inline_flags_do_not_leak_out_of_their_group() {
         ("(?:a|(?i)b)+", "aB", true),
         ("(?:a|(?i)b)+", "AB", false),
         ("(?:(?i)a|(?-i)b)c", "AC", false),
+        ("(?:(?i)a|(?-i)b)c", "Ac", true),
+        // Whole-pattern flags behave as before, through the single-character fast paths too.
+        ("(?i)(?:a|b|c)*", "CCC", true),
+        (r"(?i)[\x61-\x63]+", "ABC", true),
+        (r"(?i:[\x61-\x63])+[a-c]", "ABC", false),
         ("((?i)a)b", "Ab", true),
         ("((?i)a)b", "AB", false),
         ("(?i:a(?-i:b)c)d", "AbCd", true),
