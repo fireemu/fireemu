@@ -156,16 +156,13 @@ impl OfficialObject {
 }
 
 /// Whether a value stores nothing: a null, or an object or array of nothing but such values
-/// (a null `.priority` among them). An object with `.value`, `.sv` or a `.priority` that is
-/// not null is left to the node builder.
+/// (a null `.priority` among them). `.value`, `.sv` and a `.priority` that is not null hold
+/// something (a null `.value` is refused where its object is read), so an object with one
+/// is left to the node builder.
 fn writes_nothing(json: &Json) -> bool {
     match json {
         Json::Null => true,
-        Json::Object(map) => map.iter().all(|(key, member)| match key.as_str() {
-            PRIORITY_KEY => matches!(member, Json::Null),
-            VALUE_KEY | SERVER_VALUE_KEY => false,
-            _ => writes_nothing(member),
-        }),
+        Json::Object(map) => map.values().all(writes_nothing),
         Json::Array(items) => items.iter().all(writes_nothing),
         _ => false,
     }
