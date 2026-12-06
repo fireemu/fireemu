@@ -214,7 +214,7 @@ fn stream_lease_seconds(requested: i32) -> Option<fireemu_core_types::time::Logi
 }
 
 /// Applies the stream deadline, acks and modify-ack-deadlines carried by one streaming-pull
-/// request. A nonzero `stream_ack_deadline_seconds` sets the lease of later deliveries on this
+/// request. A positive `stream_ack_deadline_seconds` sets the lease of later deliveries on this
 /// stream; leases already granted keep theirs.
 fn apply_stream_request(
     handle: &PubSubHandle,
@@ -1713,7 +1713,7 @@ mod stream_lease_tests {
             None,
         )
         .with_paging_policy(policy);
-        handle.freeze_wall_at_origin = true;
+        handle.freeze_delivery_wall = true;
         let topic = TopicName::new("demo-app", "lease").unwrap();
         handle
             .state()
@@ -1811,8 +1811,8 @@ mod stream_lease_tests {
     ];
 
     /// Review L7: a `StreamingPull` lease lasts the stream's ack deadline (opener, or a later
-    /// nonzero update), not the subscription's ackDeadlineSeconds. After the client goes away,
-    /// the message is not redelivered before that deadline and is redelivered after it.
+    /// positive update), not the subscription's ackDeadlineSeconds. After the client goes away,
+    /// the message is not redelivered before that deadline and is redelivered at it.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn stream_lease_follows_the_stream_deadline_pict_rows() {
@@ -1964,6 +1964,9 @@ mod stream_lease_tests {
     async fn stream_deadline_update_applies_to_later_leases_and_same_stream_redelivery() {
         for policy in [crate::PagingPolicy::Strict, crate::PagingPolicy::Emulator] {
             let mut f = fixture(policy, 600).await;
+            // Age the fixture past the one-second wake cadence: a frozen wake base would make
+            // every stream timer due at once and starve delivery.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             publish(&f, b"m0");
             publish(&f, b"m1");
             let (tx, rx) = tokio::sync::mpsc::channel(4);

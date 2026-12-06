@@ -474,6 +474,10 @@ pub struct PubSubHandle {
     /// Pins delivery and pull scheduling to the same wall instant in clock tests.
     #[cfg(test)]
     freeze_wall_at_origin: bool,
+    /// Pins only the delivery clock's wall time; wakes keep following Tokio's clock, so a
+    /// stream's timers never fall due and spin while lease deadlines stay exact.
+    #[cfg(test)]
+    freeze_delivery_wall: bool,
 }
 
 /// Bounded summary of a single Pub/Sub push subscription's settle state.
@@ -556,6 +560,8 @@ impl PubSubHandle {
             wall_skew_nanos: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             freeze_wall_at_origin: false,
+            #[cfg(test)]
+            freeze_delivery_wall: false,
             paging_policy: PagingPolicy::Emulator,
             local_bearer_token: None,
             rest_negative_cache: None,
@@ -672,7 +678,7 @@ impl PubSubHandle {
         let mut wall = self.wall_origin.elapsed().as_nanos();
         #[cfg(test)]
         {
-            if self.freeze_wall_at_origin {
+            if self.freeze_wall_at_origin || self.freeze_delivery_wall {
                 wall = 0;
             }
             wall += u128::from(self.wall_skew_nanos.load(Ordering::Acquire));
