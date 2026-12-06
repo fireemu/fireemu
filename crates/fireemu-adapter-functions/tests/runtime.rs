@@ -4620,6 +4620,8 @@ fn pubsub_and_auth_events_carry_the_shapes_the_sdk_decodes() {
     let uid = store
         .create_user(NewUser::email("u@example.com"), START)
         .unwrap();
+    // A password lists the `password` provider; an address alone does not (review M5).
+    store.set_password(&uid, "hunter22", START).unwrap();
     let user = store.user(&uid).unwrap().clone();
     let e = auth_event("a1", "demo-app", AuthEvent::Created, &user, START);
     assert_eq!(e["type"], "google.firebase.auth.user.v1.created");
