@@ -3740,7 +3740,11 @@ mod tests {
         let (woken_tx, woken_rx) = mpsc::channel();
         let waker = std::task::Waker::from(Arc::new(SignalWaker(Mutex::new(woken_tx))));
         let mut context = std::task::Context::from_waker(&waker);
+        // The lock held over the first poll keeps the blocking task from finishing before it.
+        let (release, holder) = hold_database_lock(backend);
         assert!(handler.as_mut().poll(&mut context).is_pending());
+        release.send(()).unwrap();
+        holder.join().unwrap();
         woken_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(transaction_stats(backend).active, 1);
         let (release, holder) = hold_database_lock(backend);
@@ -3873,8 +3877,16 @@ mod tests {
             .into_inner();
             let announcement = stream.next().await.unwrap().unwrap();
             assert!(!announcement.transaction.is_empty());
-            // The rest of the answer is left unread: the token is the client's now.
+            // The rest of the answer is left unread: the token is the client's now. A rollback
+            // the drop started would hold a backend reference until it finished.
             drop(stream);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&backend) > 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
             assert_eq!(transaction_stats(&backend).active, 1);
             backend
                 .commit(&pb::CommitRequest {
