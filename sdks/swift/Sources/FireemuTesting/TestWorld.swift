@@ -322,7 +322,10 @@ public final class TestWorld {
               target.port == controlBaseURL.port else {
             throw TestWorldError.invalidArgument("control path resolves outside control origin: \(path)")
         }
-        var req = URLRequest(url: target, timeoutInterval: timeout)
+        var req = URLRequest(url: target)
+        // Assigned, not passed to the initializer: swift-corelibs-foundation (Linux) honours a
+        // request's timeout over the session's only when the property was set.
+        req.timeoutInterval = timeout
         req.httpMethod = method.uppercased()
         req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
         if let body {
