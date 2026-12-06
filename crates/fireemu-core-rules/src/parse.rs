@@ -222,9 +222,14 @@ fn compile_literal_pattern(
     };
     match crate::regex::Regex::new(pattern) {
         Ok(regex) => return Ok(Some(std::sync::Arc::new(regex))),
-        // Beyond fireemu's own bounds the official emulator still loads the ruleset; the
-        // pattern is compiled again, and refused, only where it is evaluated.
-        Err(error) if error.is_fireemu_limit() => return Ok(None),
+        // Beyond fireemu's own bounds the official emulator still loads a well-formed
+        // pattern; it is compiled again, and refused, only where it is evaluated.
+        Err(error)
+            if error.is_fireemu_limit()
+                && crate::regex::Regex::check_syntax_beyond_bounds(pattern).is_ok() =>
+        {
+            return Ok(None)
+        }
         // The official emulator compiles the pattern of `matches()` and `split()` with the
         // ruleset (production too, for `matches()`: `regex-invalid-literal`), and that of
         // `replace()` only when it is evaluated (2026-12-06).

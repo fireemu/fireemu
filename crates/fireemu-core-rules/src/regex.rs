@@ -132,6 +132,10 @@ const DEPTH_BUDGET: u64 = 32;
 /// Maximum nested groups accepted while compiling a pattern.
 const PARSE_DEPTH_BUDGET: u64 = 8;
 
+/// How deep [`Regex::check_syntax_beyond_bounds`] follows groups: a stack-safe depth on any
+/// thread, far beyond what a practical pattern nests.
+const SYNTAX_CHECK_DEPTH: u64 = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     Char(char),
@@ -405,6 +409,8 @@ struct Parser<'a> {
     multi_line: bool,
     groups: usize,
     depth: u64,
+    /// The deepest group nesting this parse may enter.
+    depth_budget: u64,
     _src: &'a str,
 }
 
@@ -536,7 +542,7 @@ impl Parser<'_> {
 
     fn parse_group(&mut self) -> Result<Node, RegexError> {
         let current = self.depth.saturating_add(1);
-        if current > PARSE_DEPTH_BUDGET {
+        if current > self.depth_budget {
             return Err(RegexError(PARSER_NESTING_GUARD.into()));
         }
         self.depth = current;
@@ -560,9 +566,10 @@ impl Parser<'_> {
                     return Err(RegexError("lookarounds are not supported".into()));
                 }
                 Some(_) => {
-                    // `(?flags)` sets them for the pattern, `(?flags:...)` opens a
-                    // non-capturing group. fireemu applies either to the whole
-                    // pattern, which is what every practical Rules pattern means.
+                    // `(?flags)` sets them, `(?flags:...)` opens a non-capturing group.
+                    // `m` follows RE2's scope (to the end of the enclosing group, or
+                    // within the group); fireemu applies `i` and `s` to the whole pattern,
+                    // which is what every practical Rules pattern means.
                     let mut negate = false;
                     loop {
                         match self.bump() {
@@ -897,6 +904,36 @@ impl Regex {
         Self::compile(&text, text.chars().collect(), lone_at)
     }
 
+    /// Whether a pattern that exceeds one of fireemu's own bounds is otherwise well formed:
+    /// it is parsed without the nesting preflight and up to [`SYNTAX_CHECK_DEPTH`] groups
+    /// deep. `Err` holds the syntax error; a pattern deeper than that, or longer than the
+    /// length bound, is not judged here and answers `Ok`.
+    pub(crate) fn check_syntax_beyond_bounds(pattern: &str) -> Result<(), RegexError> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut p = Parser {
+            lone_at: Vec::new(),
+            pos: 0,
+            flags: Flags::default(),
+            multi_line: false,
+            groups: 0,
+            depth: 0,
+            depth_budget: SYNTAX_CHECK_DEPTH,
+            _src: pattern,
+            chars,
+        };
+        let parsed = p.parse_alt().and_then(|_| {
+            if p.pos < p.chars.len() {
+                Err(RegexError("unexpected )".into()))
+            } else {
+                Ok(())
+            }
+        });
+        match parsed {
+            Err(error) if !error.is_fireemu_limit() => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     fn compile(
         pattern: &str,
         chars: Vec<char>,
@@ -914,6 +951,7 @@ impl Regex {
             multi_line: false,
             groups: 0,
             depth: 0,
+            depth_budget: PARSE_DEPTH_BUDGET,
             _src: pattern,
         };
         let node = Arc::new(p.parse_alt()?);
@@ -1309,15 +1347,10 @@ fn element_of_piece(piece: Piece) -> u32 {
     }
 }
 
-/// Refuses a pattern nested beyond fireemu's bound before the recursive parser sees it. A
-/// pattern whose groups or classes do not close is malformed rather than too deep, so the
-/// whole pattern is scanned before the bound is reported.
 fn check_pattern_nesting(pattern: &str) -> Result<(), RegexError> {
     let characters: Vec<char> = pattern.chars().collect();
     let mut index = 0;
     let mut depth = 0u64;
-    let mut too_deep = false;
-    let mut unbalanced = false;
     let mut in_class = false;
     let mut class_first = false;
     while let Some(character) = characters.get(index).copied() {
@@ -1351,23 +1384,16 @@ fn check_pattern_nesting(pattern: &str) -> Result<(), RegexError> {
             }
             '(' => {
                 depth = depth.saturating_add(1);
-                too_deep |= depth > PARSE_DEPTH_BUDGET;
+                if depth > PARSE_DEPTH_BUDGET {
+                    return Err(RegexError(PATTERN_NESTING_TOO_DEEP.into()));
+                }
             }
-            ')' => match depth.checked_sub(1) {
-                Some(outer) => depth = outer,
-                None => unbalanced = true,
-            },
+            ')' => depth = depth.saturating_sub(1),
             _ => {}
         }
         index = index.saturating_add(1);
     }
-    if !too_deep {
-        return Ok(());
-    }
-    if unbalanced || depth > 0 || in_class {
-        return Err(RegexError("unterminated group or class".into()));
-    }
-    Err(RegexError(PATTERN_NESTING_TOO_DEEP.into()))
+    Ok(())
 }
 
 fn posix_class_width(characters: &[char], start: usize) -> Option<std::num::NonZeroUsize> {

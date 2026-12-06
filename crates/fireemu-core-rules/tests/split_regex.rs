@@ -796,6 +796,20 @@ fn zero_width_escapes_answer_as_the_official_emulator_measured() {
             "{condition}"
         );
     }
+    // A well-formed pattern beyond the nesting bound still loads and is refused only where it
+    // is evaluated. `[A-[:digit:]` is a closed class: `[` is the upper end of the range `A-[`
+    // and `:digit:` are literal members.
+    let deep = format!("{}a{}", "(".repeat(100), ")".repeat(100));
+    for pattern in ["(((((((((a)))))))))[A-[:digit:]", deep.as_str()] {
+        let condition = format!(r#""aA".matches("{pattern}")"#);
+        assert!(
+            parse_ruleset(&source(&[format!("{condition} || true")])).is_ok(),
+            "{pattern}"
+        );
+        for mode in [STRICT, EMULATOR] {
+            assert!(!allowed(&condition, mode), "{mode:?} {pattern}");
+        }
+    }
 }
 
 /// The step budget is shared by every start position of one `split()`: each start alone is
