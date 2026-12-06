@@ -539,16 +539,18 @@ impl Firestore for GatewayService {
             );
             // A minted transaction stays owned by the blocking result until its announcement
             // is polled: a handler dropped before then (a deadline, a cancelled call) drops the
-            // result, which rolls the transaction back instead of leaving its locks behind.
+            // result, which rolls the transaction back (off the runtime) instead of leaving its
+            // locks behind.
             let guard_local = Arc::clone(&local);
             let (outcome, announcement_guard) =
                 blocking_read(local, rules, caller, move |local, guard| {
                     let outcome = local.batch_get_documents(&request, guard)?;
-                    let announcement_guard = new_transaction.then(|| QueryTransactionGuard {
-                        local: guard_local,
-                        database: request.database.clone(),
-                        transaction: outcome.transaction.clone(),
-                    });
+                    let announcement_guard =
+                        DeferredRollback(new_transaction.then(|| QueryTransactionGuard {
+                            local: guard_local,
+                            database: request.database.clone(),
+                            transaction: outcome.transaction.clone(),
+                        }));
                     Ok((outcome, announcement_guard))
                 })
                 .await?;
@@ -613,18 +615,18 @@ impl Firestore for GatewayService {
             let guard_local = local.clone();
             let local = local.clone();
             let request = request.into_inner();
-            // Owned by the blocking result until the handler resumes: a handler dropped while
-            // the task waits for the database lock rolls the minted transaction back.
+            // Owned by the blocking result until the handler resumes: a handler dropped before
+            // then rolls the minted transaction back (off the runtime).
             let mut minted = blocking_local(local, move |local| {
                 let transaction = local.begin_transaction(&request)?;
-                Ok(QueryTransactionGuard {
+                Ok(DeferredRollback(Some(QueryTransactionGuard {
                     local: guard_local,
                     database: request.database,
                     transaction,
-                })
+                })))
             })
             .await?;
-            let transaction = std::mem::take(&mut minted.transaction);
+            let transaction = minted.disarm();
             return Ok(Response::new(pb::BeginTransactionResponse { transaction }));
         }
         self.client()?.begin_transaction(request.into_inner()).await
@@ -1433,13 +1435,7 @@ impl tokio_stream::Stream for QueryResponseStream {
 /// response announcing it is polled out (see `QueryResponseStream`).
 struct BatchGetResponseStream {
     responses: std::collections::VecDeque<Result<pb::BatchGetDocumentsResponse, Status>>,
-    announcement_guard: Option<QueryTransactionGuard>,
-}
-
-impl Drop for BatchGetResponseStream {
-    fn drop(&mut self) {
-        QueryTransactionGuard::release_off_runtime(self.announcement_guard.take());
-    }
+    announcement_guard: DeferredRollback,
 }
 
 impl tokio_stream::Stream for BatchGetResponseStream {
@@ -1453,9 +1449,7 @@ impl tokio_stream::Stream for BatchGetResponseStream {
         let response = this.responses.pop_front();
         if let Some(Ok(message)) = &response {
             if !message.transaction.is_empty() {
-                if let Some(mut guard) = this.announcement_guard.take() {
-                    guard.transaction.clear();
-                }
+                this.announcement_guard.disarm();
             }
         }
         std::task::Poll::Ready(response)
@@ -1953,9 +1947,9 @@ struct QueryTransactionGuard {
 }
 
 impl QueryTransactionGuard {
-    /// Releases an unreceived transaction from a response stream's destructor. A stream is
-    /// dropped on a runtime worker, and the rollback takes the database write lock, so inside
-    /// a runtime it runs on the blocking pool; a delivered (disarmed) guard does nothing.
+    /// Releases an unreceived transaction from a destructor that may run on a runtime worker.
+    /// The rollback takes the database write lock, so inside a runtime it runs on the blocking
+    /// pool; a delivered (disarmed) guard does nothing.
     fn release_off_runtime(guard: Option<Self>) {
         let Some(guard) = guard.filter(|guard| !guard.transaction.is_empty()) else {
             return;
@@ -1965,6 +1959,27 @@ impl QueryTransactionGuard {
             Ok(runtime) => drop(runtime.spawn_blocking(move || drop(guard))),
             Err(_) => drop(guard),
         }
+    }
+}
+
+/// A transaction guard that may be dropped on a runtime worker (a cancelled handler drops the
+/// blocking result it awaited, a dropped stream its guard): the rollback, which takes the
+/// database write lock, then runs on the blocking pool.
+struct DeferredRollback(Option<QueryTransactionGuard>);
+
+impl DeferredRollback {
+    /// Hands the transaction over to the client: nothing is rolled back any more.
+    fn disarm(&mut self) -> Vec<u8> {
+        self.0
+            .take()
+            .map(|mut guard| std::mem::take(&mut guard.transaction))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for DeferredRollback {
+    fn drop(&mut self) {
+        QueryTransactionGuard::release_off_runtime(self.0.take());
     }
 }
 
@@ -3702,6 +3717,84 @@ mod tests {
         })
         .await
         .expect("the unpolled announcement is still released");
+    }
+
+    /// Wakes a channel when the handler's blocking task finishes.
+    struct SignalWaker(Mutex<mpsc::Sender<()>>);
+
+    impl std::task::Wake for SignalWaker {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.lock().unwrap().send(());
+        }
+    }
+
+    /// Polls `handler` once, waits (without polling again) until its blocking task has
+    /// finished, then drops it while another thread holds the database lock: the minted
+    /// transaction sits unreceived in the finished task's output. Returns how long the drop
+    /// blocked the runtime thread, after checking the transaction is still released.
+    async fn drop_after_blocking_result<F>(backend: &Arc<LocalBackend>, handler: F) -> Duration
+    where
+        F: std::future::Future + Send,
+    {
+        let mut handler = Box::pin(handler);
+        let (woken_tx, woken_rx) = mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(SignalWaker(Mutex::new(woken_tx))));
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(handler.as_mut().poll(&mut context).is_pending());
+        woken_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(transaction_stats(backend).active, 1);
+        let (release, holder) = hold_database_lock(backend);
+        let started = std::time::Instant::now();
+        drop(handler);
+        let delay = started.elapsed();
+        release.send(()).unwrap_or(());
+        holder.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transaction_stats(backend).finished != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the unreceived transaction is released");
+        delay
+    }
+
+    /// A handler cancelled after its blocking task finished but before it resumed drops the
+    /// minted transaction with the task's output, on the runtime thread: the rollback must
+    /// not wait for the database lock there.
+    #[tokio::test(flavor = "current_thread")]
+    async fn handlers_dropped_with_a_finished_blocking_result_release_off_the_runtime() {
+        let backend = test_backend();
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let delay = drop_after_blocking_result(
+            &backend,
+            Firestore::batch_get_documents(
+                &service,
+                Request::new(batch_get_in_new_transaction(false)),
+            ),
+        )
+        .await;
+        assert!(
+            delay < Duration::from_secs(2),
+            "BatchGet drop stalled for {delay:?}"
+        );
+        let backend = test_backend();
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let delay = drop_after_blocking_result(
+            &backend,
+            Firestore::begin_transaction(
+                &service,
+                Request::new(pb::BeginTransactionRequest {
+                    database: "projects/demo-app/databases/(default)".to_owned(),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            delay < Duration::from_secs(2),
+            "BeginTransaction drop stalled for {delay:?}"
+        );
     }
 
     /// A `BeginTransaction` cancelled while it waits for the database lock must not leave the
