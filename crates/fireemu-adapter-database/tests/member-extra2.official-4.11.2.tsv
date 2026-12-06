@@ -1,0 +1,105 @@
+case	status	exported
+put {"a":"\ud800","a":null}	200	{"a":"?"}
+put {"a":1,"a":"x\udc00y"}	200	{"a":"x?y"}
+put {"a":{"b":"\ud800"},".priority":1,"a":null}	200	{".priority":1.0,"a":{"b":"?"}}
+put {"a":1,"a":{".priority":null}}	200	{"a":1}
+put {"a":1,"a":{"b":{".priority":null}}}	200	{"a":1}
+put {"a":1,"a":{".value":null}}	400	-
+override patch {"a":1,"a":null}	200	{"b":6}
+override Patch {"a":null,"a":1}	200	{"a":1,"b":6}
+len obj3 n=3	200	-
+len obj3-nested n=3	200	-
+len arr3-longer n=3	200	-
+len arr3-same n=3	200	-
+len arr3-first n=3	200	-
+len arr-then-obj n=3	200	-
+len obj-then-arr n=3	200	-
+len value-then-obj n=3	200	-
+len long-other n=3	200	-
+len obj3 n=4	200	-
+len obj3-nested n=4	200	-
+len arr3-longer n=4	200	-
+len arr3-same n=4	200	-
+len arr3-first n=4	200	-
+len arr-then-obj n=4	200	-
+len obj-then-arr n=4	200	-
+len value-then-obj n=4	200	-
+len long-other n=4	400	-
+len obj3 n=5	200	-
+len obj3-nested n=5	200	-
+len arr3-longer n=5	200	-
+len arr3-same n=5	200	-
+len arr3-first n=5	200	-
+len arr-then-obj n=5	200	-
+len obj-then-arr n=5	200	-
+len value-then-obj n=5	200	-
+len long-other n=5	400	-
+len obj3 n=6	200	-
+len obj3-nested n=6	400	-
+len arr3-longer n=6	400	-
+len arr3-same n=6	400	-
+len arr3-first n=6	400	-
+len arr-then-obj n=6	400	-
+len obj-then-arr n=6	200	-
+len value-then-obj n=6	200	-
+len long-other n=6	400	-
+len obj3 n=7	200	-
+len obj3-nested n=7	400	-
+len arr3-longer n=7	400	-
+len arr3-same n=7	400	-
+len arr3-first n=7	400	-
+len arr-then-obj n=7	400	-
+len obj-then-arr n=7	200	-
+len value-then-obj n=7	200	-
+len long-other n=7	400	-
+len obj3 n=8	400	-
+len obj3-nested n=8	400	-
+len arr3-longer n=8	400	-
+len arr3-same n=8	400	-
+len arr3-first n=8	400	-
+len arr-then-obj n=8	400	-
+len obj-then-arr n=8	400	-
+len value-then-obj n=8	400	-
+len long-other n=8	400	-
+len obj3 n=9	400	-
+len obj3-nested n=9	400	-
+len arr3-longer n=9	400	-
+len arr3-same n=9	400	-
+len arr3-first n=9	400	-
+len arr-then-obj n=9	400	-
+len obj-then-arr n=9	400	-
+len value-then-obj n=9	400	-
+len long-other n=9	400	-
+len obj3 n=10	400	-
+len obj3-nested n=10	400	-
+len arr3-longer n=10	400	-
+len arr3-same n=10	400	-
+len arr3-first n=10	400	-
+len arr-then-obj n=10	400	-
+len obj-then-arr n=10	400	-
+len value-then-obj n=10	400	-
+len long-other n=10	400	-
+len obj3 n=11	400	-
+len obj3-nested n=11	400	-
+len arr3-longer n=11	400	-
+len arr3-same n=11	400	-
+len arr3-first n=11	400	-
+len arr-then-obj n=11	400	-
+len obj-then-arr n=11	400	-
+len value-then-obj n=11	400	-
+len long-other n=11	400	-
+len obj3 n=12	400	-
+len obj3-nested n=12	400	-
+len arr3-longer n=12	400	-
+len arr3-same n=12	400	-
+len arr3-first n=12	400	-
+len arr-then-obj n=12	400	-
+len obj-then-arr n=12	400	-
+len value-then-obj n=12	400	-
+len long-other n=12	400	-
+put {"a":{".priority":null},".value":7}	200	7
+put {"a":{".priority":null,"b":null},".value":7}	200	7
+put {"a":1,"a":{".priority":null,"b":null}}	200	{"a":1}
+put {"a":1,"a":[{".priority":null}]}	200	{"a":1}
+put {"a":{"b":{".priority":null}},".value":7}	200	7
+put {"a":1,"a":{".priority":null,"b":2}}	200	{"a":{"b":2}}

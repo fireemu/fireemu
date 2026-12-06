@@ -379,3 +379,79 @@ fn the_extra_recorded_cases_are_answered_as_the_official_emulator_answers_them()
     }
     assert_eq!(rows_checked, 96);
 }
+
+/// A third table of the official emulator's answers (`member-extra2.official-4.11.2.tsv`): a
+/// lone surrogate in a body read member by member, children that hold nothing but a null
+/// `.priority`, a method override in any case, and the push length limit over a key given
+/// three values or values of different kinds.
+#[test]
+fn the_three_fold_recorded_cases_are_answered_as_the_official_emulator_answers_them() {
+    let parent = format!("/{}", "k".repeat(737));
+    let export = |db: &mut Database| {
+        fireemu_adapter_database::json_parse::parse(&read(db, "/r", "&format=export", None))
+            .unwrap()
+    };
+    let mut rows_checked = 0;
+    let mut wrong: Vec<String> = Vec::new();
+    for [case, status, exported] in rows(include_str!("member-extra2.official-4.11.2.tsv")) {
+        let mut db = open_database(false);
+        if let Some(body) = case.strip_prefix("put ") {
+            let (answered, answer) = call(&mut db, "PUT", "/r.json?ns=t1", body);
+            if answered.to_string() != status {
+                wrong.push(format!("{case}: {answered} {answer}"));
+            } else if status == "200" {
+                let stored = export(&mut db);
+                if stored != fireemu_adapter_database::json_parse::parse(exported).unwrap() {
+                    wrong.push(format!("{case}: stored {stored:?}"));
+                }
+            }
+        } else if let Some(overridden) = case.strip_prefix("override ") {
+            let (method, body) = overridden.split_once(' ').expect("a method and a body");
+            call(&mut db, "PUT", "/r.json?ns=t1", r#"{"a":5,"b":6}"#);
+            let (answered, answer) = call_as(
+                &mut db,
+                "POST",
+                "/r.json?ns=t1",
+                &[("X-HTTP-Method-Override", method)],
+                body,
+            );
+            assert_eq!(answered.to_string(), status, "{case}: {answer}");
+            assert_eq!(
+                export(&mut db),
+                fireemu_adapter_database::json_parse::parse(exported).unwrap(),
+                "{case}"
+            );
+        } else if let Some(length) = case.strip_prefix("len ") {
+            let (shape, n) = length.split_once(" n=").expect("a length row");
+            let n: usize = n.parse().unwrap();
+            let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n));
+            let body = match shape {
+                "obj3" => format!(r#"{{"a":{{"c":1}},"a":{branch},"a":0}}"#),
+                "obj3-nested" => {
+                    format!(r#"{{"a":{{"x":{{"c":1}}}},"a":{{"x":{branch}}},"a":0}}"#)
+                }
+                "arr3-longer" => format!(r#"{{"a":[0],"a":[0,{branch}],"a":0}}"#),
+                "arr3-same" => format!(r#"{{"a":[0],"a":[{branch}],"a":0}}"#),
+                "arr3-first" => format!(r#"{{"a":[{branch},0],"a":[0],"a":0}}"#),
+                "arr-then-obj" => format!(r#"{{"a":[{branch}],"a":{{"c":1}}}}"#),
+                "obj-then-arr" => format!(r#"{{"a":{branch},"a":[0]}}"#),
+                "value-then-obj" => format!(r#"{{"a":{{".value":0}},"a":{branch},"a":0}}"#),
+                "long-other" => format!(
+                    r#"{{"a":{{"{}":1}},"a":{{".value":0}},"{}":0}}"#,
+                    "b".repeat(n),
+                    "z".repeat(n + 4)
+                ),
+                other => panic!("unknown shape {other}"),
+            };
+            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
+            if answered.to_string() != status {
+                wrong.push(format!("{case}: {answered} {answer}"));
+            }
+        } else {
+            panic!("unknown case {case}");
+        }
+        rows_checked += 1;
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    assert_eq!(rows_checked, 104);
+}

@@ -77,7 +77,7 @@ pub fn parse_noting_irregular(
 }
 
 /// Reads a body as the official emulator's REST parser does (firebase-database-emulator
-/// v4.11.2, measured on every order of up to three members; see [`OfficialObject`]), for the
+/// v4.11.2, measured on every order of up to three members; see `OfficialObject`), for the
 /// objects at `from_depth` and below. A body it refuses is a [`ParseError`].
 pub fn parse_official_members(
     text: &str,
@@ -155,17 +155,31 @@ impl OfficialObject {
     }
 }
 
-/// Whether a value stores nothing: a null, or an object or array of nothing but such values.
-/// An object with a `.`-member (`.value`, `.sv`, `.priority`) is left to the node builder.
+/// Whether a value stores nothing: a null, or an object or array of nothing but such values
+/// (a null `.priority` among them). An object with `.value`, `.sv` or a `.priority` that is
+/// not null is left to the node builder.
 fn writes_nothing(json: &Json) -> bool {
     match json {
         Json::Null => true,
-        Json::Object(map) => map
-            .iter()
-            .all(|(key, member)| !key.starts_with('.') && writes_nothing(member)),
+        Json::Object(map) => map.iter().all(|(key, member)| match key.as_str() {
+            PRIORITY_KEY => matches!(member, Json::Null),
+            VALUE_KEY | SERVER_VALUE_KEY => false,
+            _ => writes_nothing(member),
+        }),
         Json::Array(items) => items.iter().all(writes_nothing),
         _ => false,
     }
+}
+
+/// An array as the object of its indexes.
+fn indexed(items: Vec<Json>) -> Json {
+    Json::Object(
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| (index.to_string(), item))
+            .collect(),
+    )
 }
 
 /// Both values a key was given, for [`Members::Union`].
@@ -194,11 +208,11 @@ fn union(earlier: Json, later: Json) -> Json {
             }
             Json::Array(earlier)
         }
-        (kept @ (Json::Object(_) | Json::Array(_)), later)
-            if !matches!(later, Json::Object(_) | Json::Array(_)) =>
-        {
-            kept
-        }
+        // An object and an array: both are measured, the array as the object of its indexes
+        // (the two measure alike while the array has fewer than ten items).
+        (Json::Array(items), later @ Json::Object(_)) => union(indexed(items), later),
+        (earlier @ Json::Object(_), Json::Array(items)) => union(earlier, indexed(items)),
+        (kept @ (Json::Object(_) | Json::Array(_)), _) => kept,
         (_, later) => later,
     }
 }
