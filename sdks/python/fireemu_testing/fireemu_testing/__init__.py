@@ -9,7 +9,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -26,11 +28,114 @@ DEFAULT_CLOCK_START = "2026-01-01T00:00:00Z"
 _UNSET = object()
 
 
+# How much longer than the requested wait an awaitIdle request may take: the daemon holds the
+# answer for up to `timeoutSeconds` and then still has to build and send it.
+AWAIT_IDLE_REQUEST_MARGIN_S = 5.0
+
+
 def _has_config_flag(extra_args: Sequence[str]) -> bool:
     for arg in extra_args:
         if arg in ("--config", "-c") or arg.startswith("--config="):
             return True
     return False
+
+
+def _await_idle_request_timeout(request_timeout_s: float, timeout_seconds: int) -> float:
+    """The socket timeout of one awaitIdle request: long enough for the daemon's own wait."""
+    return max(request_timeout_s, timeout_seconds + AWAIT_IDLE_REQUEST_MARGIN_S)
+
+
+def _effective_uid() -> int | None:
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid() if geteuid is not None else None
+
+
+def _trusts_owner(owner: int, *, euid: int, sudo_uid: str | None) -> bool:
+    """`Trust::trusts` of crates/fireemu/src/config_discovery.rs: the effective user, root, and,
+    when the effective user is root, the user `SUDO_UID` names (parsed as Rust parses a `u32`)."""
+    if owner == euid or owner == 0:
+        return True
+    if euid != 0 or sudo_uid is None or re.fullmatch(r"\+?[0-9]+", sudo_uid) is None:
+        return False
+    value = int(sudo_uid)
+    return value <= 0xFFFFFFFF and value == owner
+
+
+def _regular_file_stat(path: Path) -> os.stat_result | None:
+    try:
+        info = os.stat(path)  # follows a symbolic link, as the daemon judges its target
+    except (OSError, ValueError):
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def _discovers_project_config(
+    cwd: str | None,
+    *,
+    config_path: str | None,
+    firebase_json: str | None,
+    no_config_discovery: bool,
+    extra_args: Sequence[str],
+) -> bool:
+    """Whether `fireemu up`, started in `cwd` with these options, loads a fireemu configuration
+    file: one named with `--config`, or the `fireemu.toml` / `fireemu.json` the daemon discovers in
+    its working directory. Mirrors `discover_project_config` (crates/fireemu/src/main.rs) and
+    `config_discovery::discover`; a `firebase.json` cannot set the clock, so it is not looked for."""
+    if config_path is not None or _has_config_flag(extra_args):
+        return True
+    if (
+        firebase_json is not None
+        or no_config_discovery
+        or "--firebase-json" in extra_args
+        or "--no-config-discovery" in extra_args
+    ):
+        return False
+    directory = Path(cwd) if cwd is not None else Path.cwd()
+    posix = os.name == "posix"
+    try:
+        directory_stat = os.stat(directory)
+    except (OSError, ValueError):
+        return False
+    if posix and directory_stat.st_mode & 0o002:
+        return False  # a working directory any user can write is not searched
+    toml = _regular_file_stat(directory / "fireemu.toml")
+    json_file = _regular_file_stat(directory / "fireemu.json")
+    if toml is not None and json_file is not None:
+        return True  # both: the daemon refuses to start, so no default is worth adding
+    found = toml if toml is not None else json_file
+    if found is None:
+        return False
+    if not posix:
+        return True
+    euid = _effective_uid()
+    if euid is not None and not _trusts_owner(found.st_uid, euid=euid, sudo_uid=os.environ.get("SUDO_UID")):
+        return False  # skipped by the daemon with a warning; its built-in defaults apply
+    return not found.st_mode & 0o002
+
+
+def _clock_start_args(
+    *,
+    clock_start: str | None,
+    clock_start_explicit: bool,
+    cwd: str | None,
+    config_path: str | None,
+    firebase_json: str | None,
+    no_config_discovery: bool,
+    extra_args: Sequence[str],
+) -> list[str]:
+    """The `--clock-start` arguments: an explicit `clock_start` always, the SDK default only when
+    the daemon loads no configuration file, so a file's `daemon.clockStart` / `daemon.clock` wins."""
+    if clock_start is None:
+        return []
+    if not clock_start_explicit and _discovers_project_config(
+        cwd,
+        config_path=config_path,
+        firebase_json=firebase_json,
+        no_config_discovery=no_config_discovery,
+        extra_args=extra_args,
+    ):
+        return []
+    return ["--clock-start", clock_start]
 
 _ENDPOINT_ENV_MAP = {
     "firestore": "FIRESTORE_EMULATOR_HOST",
@@ -253,9 +358,17 @@ class TestWorld:
             args.append("--no-config-discovery")
         if self._import_dir is not None:
             args.extend(["--import", self._import_dir])
-        has_user_config = self._config_path is not None or _has_config_flag(self._extra_args)
-        if self._clock_start is not None and (not has_user_config or self._clock_start_explicit):
-            args.extend(["--clock-start", self._clock_start])
+        args.extend(
+            _clock_start_args(
+                clock_start=self._clock_start,
+                clock_start_explicit=self._clock_start_explicit,
+                cwd=self._cwd,
+                config_path=self._config_path,
+                firebase_json=self._firebase_json,
+                no_config_discovery=self._no_config_discovery,
+                extra_args=self._extra_args,
+            )
+        )
         if "hosting" in self._services:
             args.extend(["--hosting-port", "0"])
         args.extend(self._extra_args)
@@ -336,6 +449,9 @@ class TestWorld:
         self.endpoints = eps
 
     def control(self, method: str, path: str, body: Any = None) -> Any:
+        return self._control(method, path, body, self._request_timeout_s)
+
+    def _control(self, method: str, path: str, body: Any, timeout_s: float) -> Any:
         if self._disposed:
             raise RuntimeError("TestWorld is disposed")
         if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
@@ -352,7 +468,7 @@ class TestWorld:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
-            with _CONTROL_OPENER.open(req, timeout=self._request_timeout_s) as resp:
+            with _CONTROL_OPENER.open(req, timeout=timeout_s) as resp:
                 raw = resp.read()
                 return json.loads(raw.decode("utf-8")) if raw else None
         except urllib.error.HTTPError as err:
@@ -364,10 +480,11 @@ class TestWorld:
             raise ValueError(f"scope must be 'runnable' or 'all', got {scope!r}")
         if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not (0 <= timeout_seconds <= 600):
             raise ValueError("timeout_seconds must be an integer between 0 and 600")
-        return self.control(
+        return self._control(
             "POST",
             "/v1/sessions/default:awaitIdle",
             {"scope": scope, "timeoutSeconds": timeout_seconds},
+            _await_idle_request_timeout(self._request_timeout_s, timeout_seconds),
         )
 
     def reset_state(self) -> TestWorld:

@@ -1,0 +1,237 @@
+package fireemu
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+// discoveryTable is the PICT table of the clock-start decision: 24 rows over 7 factors (config
+// flag, firebase.json flag, discovery switch, working directory mode, fireemu.toml,
+// fireemu.json, clock option), with 11 required rows seeded.
+var discoveryTable = [][7]string{
+	{"none", "none", "no", "private", "absent", "absent", "unset"},
+	{"none", "none", "no", "private", "regular", "absent", "unset"},
+	{"none", "none", "no", "private", "absent", "regular", "unset"},
+	{"none", "none", "no", "worldWritable", "regular", "absent", "unset"},
+	{"none", "none", "no", "private", "worldWritable", "absent", "unset"},
+	{"none", "none", "no", "private", "directory", "regular", "unset"},
+	{"none", "option", "no", "private", "regular", "absent", "unset"},
+	{"none", "none", "extraFlag", "private", "regular", "absent", "unset"},
+	{"none", "none", "no", "private", "regular", "absent", "explicit"},
+	{"none", "none", "no", "private", "regular", "absent", "disabled"},
+	{"none", "none", "no", "private", "worldWritable", "regular", "unset"},
+	{"configOption", "extraFlag", "option", "worldWritable", "regular", "worldWritable", "explicit"},
+	{"extraConfigFlag", "option", "extraFlag", "worldWritable", "worldWritable", "worldWritable", "disabled"},
+	{"extraConfigFlag", "option", "option", "worldWritable", "directory", "regular", "explicit"},
+	{"none", "extraFlag", "option", "private", "absent", "regular", "disabled"},
+	{"extraConfigFlag", "extraFlag", "no", "private", "regular", "worldWritable", "unset"},
+	{"extraConfigFlag", "extraFlag", "extraFlag", "worldWritable", "absent", "absent", "explicit"},
+	{"configOption", "none", "option", "private", "absent", "worldWritable", "unset"},
+	{"configOption", "extraFlag", "extraFlag", "worldWritable", "directory", "regular", "disabled"},
+	{"configOption", "option", "no", "private", "regular", "regular", "disabled"},
+	{"configOption", "extraFlag", "option", "private", "worldWritable", "absent", "explicit"},
+	{"none", "none", "option", "private", "directory", "worldWritable", "disabled"},
+	{"extraConfigFlag", "none", "extraFlag", "worldWritable", "directory", "absent", "disabled"},
+	{"extraConfigFlag", "option", "no", "private", "absent", "absent", "explicit"},
+}
+
+// expectedDiscovery restates the rule of crates/fireemu/src/config_discovery.rs independently.
+func expectedDiscovery(config, firebaseJSON, noDiscovery, workdir, toml, jsonFile string) bool {
+	if config != "none" {
+		return true
+	}
+	if firebaseJSON != "none" || noDiscovery != "no" || workdir == "worldWritable" {
+		return false
+	}
+	tomlFile := toml == "regular" || toml == "worldWritable"
+	jsonRegular := jsonFile == "regular" || jsonFile == "worldWritable"
+	switch {
+	case tomlFile && jsonRegular:
+		return true
+	case tomlFile:
+		return toml == "regular"
+	case jsonRegular:
+		return jsonFile == "regular"
+	}
+	return false
+}
+
+func arrangeProject(t *testing.T, workdir, toml, jsonFile string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "project")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []struct{ name, kind string }{{"fireemu.toml", toml}, {"fireemu.json", jsonFile}} {
+		path := filepath.Join(dir, f.name)
+		switch f.kind {
+		case "absent":
+			continue
+		case "directory":
+			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mode := os.FileMode(0o644)
+		if f.kind == "worldWritable" {
+			mode = 0o666
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mode := os.FileMode(0o755)
+	if workdir == "worldWritable" {
+		mode = 0o777
+	}
+	if err := os.Chmod(dir, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	return dir
+}
+
+func TestClockStartDefaultFollowsConfigDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("modes are only judged on Unix")
+	}
+	for _, row := range discoveryTable {
+		config, firebaseJSON, noDiscovery, workdir, toml, jsonFile, clock := row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+		dir := arrangeProject(t, workdir, toml, jsonFile)
+		opts := Options{WorkDir: dir}
+		switch config {
+		case "configOption":
+			opts.ConfigPath = "cfg.toml"
+		case "extraConfigFlag":
+			opts.ExtraArgs = append(opts.ExtraArgs, "--config", "other.toml")
+		}
+		switch firebaseJSON {
+		case "option":
+			opts.FirebaseJSON = "firebase.json"
+		case "extraFlag":
+			opts.ExtraArgs = append(opts.ExtraArgs, "--firebase-json", "firebase.json")
+		}
+		switch noDiscovery {
+		case "option":
+			opts.NoConfigDiscovery = true
+		case "extraFlag":
+			opts.ExtraArgs = append(opts.ExtraArgs, "--no-config-discovery")
+		}
+		switch clock {
+		case "explicit":
+			opts.ClockStart = "2030-06-01T00:00:00Z"
+		case "disabled":
+			opts.RealtimeClock = true
+		}
+		var want []string
+		switch {
+		case clock == "explicit":
+			want = []string{"--clock-start", "2030-06-01T00:00:00Z"}
+		case clock == "disabled":
+		case expectedDiscovery(config, firebaseJSON, noDiscovery, workdir, toml, jsonFile):
+		default:
+			want = []string{"--clock-start", defaultClockStart}
+		}
+		got := clockStartArgs(opts)
+		if len(got) != len(want) || (len(got) == 2 && (got[0] != want[0] || got[1] != want[1])) {
+			t.Errorf("row %v: got %q, want %q", row, got, want)
+		}
+	}
+}
+
+func TestTrustedOwnersMirrorTheDaemon(t *testing.T) {
+	cases := []struct {
+		owner, euid uint32
+		sudo        string
+		hasSudo     bool
+		want        bool
+	}{
+		{501, 501, "", false, true},
+		{0, 501, "", false, true},
+		{502, 501, "", false, false},
+		{502, 501, "502", true, false},
+		{502, 0, "502", true, true},
+		{502, 0, "+502", true, true},
+		{502, 0, "503", true, false},
+		{502, 0, "", true, false},
+		{502, 0, "abc", true, false},
+		{502, 0, "-502", true, false},
+		{502, 0, " 502", true, false},
+		{502, 0, "502 ", true, false},
+		{502, 0, "4294967296", true, false},
+		{502, 0, "0x1f6", true, false},
+		{502, 0, "5_02", true, false},
+		{502, 0, "++502", true, false},
+		{4294967295, 0, "4294967295", true, true},
+	}
+	for _, c := range cases {
+		if got := trustsOwner(c.owner, c.euid, c.sudo, c.hasSudo); got != c.want {
+			t.Errorf("trustsOwner(%d, euid %d, SUDO_UID %q set=%v) = %v, want %v", c.owner, c.euid, c.sudo, c.hasSudo, got, c.want)
+		}
+	}
+}
+
+func TestUntrustedOwnerIsNotLoaded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ownership is only judged on Unix")
+	}
+	dir := arrangeProject(t, "private", "regular", "absent")
+	if !discoversProjectConfig(Options{WorkDir: dir}) {
+		t.Fatal("a fireemu.toml the user owns must be discovered")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("files root owns are always trusted")
+	}
+	original := effectiveUID
+	effectiveUID = func() int { return os.Geteuid() + 1 }
+	defer func() { effectiveUID = original }()
+	if discoversProjectConfig(Options{WorkDir: dir}) {
+		t.Fatal("a fireemu.toml another user owns is skipped by the daemon")
+	}
+}
+
+func TestDiscoveryUsesTheProcessDirectoryWithoutWorkDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("modes are only judged on Unix")
+	}
+	dir := arrangeProject(t, "private", "regular", "absent")
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(previous) }()
+	if !discoversProjectConfig(Options{}) {
+		t.Fatal("without WorkDir the daemon searches the test process directory")
+	}
+}
+
+func TestAwaitIdleRequestTimeoutCoversTheWait(t *testing.T) {
+	cases := []struct {
+		request time.Duration
+		seconds int
+		want    time.Duration
+	}{
+		{80 * time.Second, 0, 80 * time.Second},
+		{80 * time.Second, 75, 80 * time.Second},
+		{80 * time.Second, 76, 81 * time.Second},
+		{80 * time.Second, 120, 125 * time.Second},
+		{80 * time.Second, 600, 605 * time.Second},
+		{time.Second, 3, 8 * time.Second},
+		{700 * time.Second, 600, 700 * time.Second},
+	}
+	for _, c := range cases {
+		if got := awaitIdleRequestTimeout(c.request, c.seconds); got != c.want {
+			t.Errorf("awaitIdleRequestTimeout(%v, %d) = %v, want %v", c.request, c.seconds, got, c.want)
+		}
+	}
+}

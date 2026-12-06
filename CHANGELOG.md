@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Python, Go, JVM, Swift, and Dart Test World SDKs' `awaitIdle` helpers timing out at the 80-second request timeout before the daemon answered a longer `timeoutSeconds` (up to 600): the `awaitIdle` request now waits at least `timeoutSeconds` plus five seconds, as `fireemu/testing` does, and every other control request keeps the request timeout.
+- Fixed the Python and Go Test World SDKs overriding the clock of a `fireemu.toml` or `fireemu.json` that `fireemu up` discovers in the working directory with their pinned `2026-01-01T00:00:00Z` default: without an explicit `clock_start` / `ClockStart`, they now pass no `--clock-start` whenever the daemon loads a configuration file, judged with the daemon's discovery rules (working directory only, `--firebase-json` and `--no-config-discovery` respected, untrusted or world-writable files skipped).
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed

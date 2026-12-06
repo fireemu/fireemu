@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:fireemu_testing/fireemu_testing.dart';
 import 'package:test/test.dart';
@@ -70,6 +71,68 @@ void main() {
       expect(calls, isNot(contains('POST /v1/sessions/default/clock:set')));
       expect(calls, contains('POST /v1/sessions/default/clock:runDue'));
       expect(calls, contains('POST /v1/sessions/default:awaitIdle'));
+    } finally {
+      await server.close(force: true);
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    }
+  });
+
+  test('awaitIdle outlives the request timeout; other control requests keep it', () async {
+    if (Platform.isWindows) return;
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      // Hold the answer as the daemon does while work is outstanding.
+      if (req.uri.path.endsWith(':awaitIdle') || req.uri.path == '/v1/slow') {
+        await Future<void>.delayed(const Duration(seconds: 2));
+      }
+      try {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write('{"ok":true,"idle":true}');
+        await req.response.close();
+      } catch (_) {
+        // The client gave up first (the slow request below).
+      }
+    });
+
+    final tmpDir = await Directory.systemTemp.createTemp('fireemu-dart-test-');
+    try {
+      final mockBin = File('${tmpDir.path}/fireemu');
+      final descJson = '{"schemaVersion":1,"pid":999999,"projectId":"demo-dart",'
+          '"controlUrl":"http://127.0.0.1:${server.port}",'
+          '"controlToken":"mock-token","environment":{}}';
+      await mockBin.writeAsString(
+        '#!/bin/sh\n'
+        'ready=""\n'
+        'while [ \$# -gt 0 ]; do\n'
+        '  if [ "\$1" = "--ready-file" ]; then ready="\$2"; shift 2; continue; fi\n'
+        '  shift\n'
+        'done\n'
+        'printf \'%s\' \'$descJson\' > "\$ready"\n'
+        'cat >/dev/null\n',
+      );
+      await Process.run('chmod', ['+x', mockBin.path]);
+
+      await withTestWorld(
+        (world) async {
+          final idle = await world.awaitIdle(scope: 'all', timeoutSeconds: 3);
+          expect(idle['idle'], isTrue);
+          await expectLater(
+            world.control('GET', '/v1/slow'),
+            throwsA(isA<TimeoutException>()),
+          );
+        },
+        options: TestWorldOptions(
+          binaryPath: mockBin.path,
+          services: const ['firestore'],
+          noConfigDiscovery: true,
+          requestTimeout: const Duration(seconds: 1),
+        ),
+      );
     } finally {
       await server.close(force: true);
       if (await tmpDir.exists()) {

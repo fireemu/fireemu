@@ -229,3 +229,63 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestAwaitIdleOutlivesRequestTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Hold the answer as the daemon does while work is outstanding.
+		if strings.HasSuffix(r.URL.Path, ":awaitIdle") || r.URL.Path == "/v1/slow" {
+			time.Sleep(2 * time.Second)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"idle":true}`))
+	}))
+	defer srv.Close()
+	argsLog := filepath.Join(t.TempDir(), "args.txt")
+	world := fireemu.Start(t, fireemu.Options{
+		BinaryPath:        buildMockDaemon(t, srv.URL, argsLog),
+		Services:          []string{"firestore"},
+		NoConfigDiscovery: true,
+		RequestTimeout:    time.Second,
+	})
+	res, err := world.AwaitIdle("all", 3)
+	if err != nil || res["idle"] != true {
+		t.Fatalf("AwaitIdle(3) with a 1 s request timeout: res=%v err=%v", res, err)
+	}
+	// Every other control request keeps RequestTimeout.
+	if _, err := world.Control("GET", "/v1/slow", nil); err == nil {
+		t.Fatal("a control request slower than RequestTimeout must time out")
+	}
+}
+
+func TestDiscoveredConfigSuppressesTheDefaultClock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	for _, hasToml := range []bool{false, true} {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if hasToml {
+			if err := os.WriteFile(filepath.Join(dir, "fireemu.toml"), []byte("[daemon]\nclockStart = \"2030-06-01T00:00:00Z\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		argsLog := filepath.Join(t.TempDir(), "args.txt")
+		world := fireemu.Start(t, fireemu.Options{
+			BinaryPath: buildMockDaemon(t, srv.URL, argsLog),
+			Services:   []string{"firestore"},
+			WorkDir:    dir,
+		})
+		raw, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(raw), "--clock-start\n"); got == hasToml {
+			t.Fatalf("fireemu.toml present=%v: --clock-start passed=%v in:\n%s", hasToml, got, raw)
+		}
+		_ = world.Close()
+	}
+}

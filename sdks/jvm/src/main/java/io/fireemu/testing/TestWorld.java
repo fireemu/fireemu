@@ -252,8 +252,25 @@ public final class TestWorld implements AutoCloseable {
     public String uiUrl() { return uiUrl; }
     public String hostingUrl() { return hostingUrl; }
 
-    @SuppressWarnings("unchecked")
+    /**
+     * How much longer than the requested wait an awaitIdle request may take: the daemon holds
+     * the answer for up to {@code timeoutSeconds} and then still has to send it.
+     */
+    static final Duration AWAIT_IDLE_REQUEST_MARGIN = Duration.ofSeconds(5);
+
+    /** The HTTP timeout of one awaitIdle request: long enough for the daemon's own wait. */
+    static Duration awaitIdleRequestTimeout(Duration requestTimeout, int timeoutSeconds) {
+        Duration wait = Duration.ofSeconds(timeoutSeconds).plus(AWAIT_IDLE_REQUEST_MARGIN);
+        return wait.compareTo(requestTimeout) > 0 ? wait : requestTimeout;
+    }
+
     public Map<String, Object> control(String method, String path, Object body)
+            throws IOException, InterruptedException {
+        return control(method, path, body, requestTimeout);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> control(String method, String path, Object body, Duration timeout)
             throws IOException, InterruptedException {
         if (closed) throw new IllegalStateException("TestWorld is closed");
         if (path == null || !path.startsWith("/") || path.startsWith("//")) {
@@ -265,7 +282,7 @@ public final class TestWorld implements AutoCloseable {
             throw new IllegalArgumentException("control path resolves outside control origin: " + path);
         }
         HttpRequest.Builder req = HttpRequest.newBuilder(target)
-            .timeout(requestTimeout)
+            .timeout(timeout)
             .header("Authorization", "Bearer " + controlToken);
         if (body != null) {
             String json = MiniJson.stringify(body);
@@ -364,7 +381,8 @@ public final class TestWorld implements AutoCloseable {
             throw new IllegalArgumentException("timeoutSeconds must be between 0 and 600");
         }
         return control("POST", "/v1/sessions/default:awaitIdle",
-            Map.of("scope", resolvedScope, "timeoutSeconds", timeoutSeconds));
+            Map.of("scope", resolvedScope, "timeoutSeconds", timeoutSeconds),
+            awaitIdleRequestTimeout(requestTimeout, timeoutSeconds));
     }
 
     @Override
