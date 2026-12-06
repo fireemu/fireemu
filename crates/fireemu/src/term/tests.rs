@@ -209,3 +209,70 @@ proptest! {
         prop_assert!(!paint_line(&line).contains('\n'));
     }
 }
+
+/// A writer that fails every write with `error`, after recording what it was given.
+struct Failing {
+    error: fn() -> std::io::Error,
+    seen: Vec<u8>,
+}
+
+impl std::io::Write for Failing {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.seen.extend_from_slice(buf);
+        Err((self.error)())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_line_reaches_a_working_writer_with_its_newline() {
+    let mut out = Vec::new();
+    super::write_parts(&mut out, &[b"shutting down", b"\n"], "stdout");
+    assert_eq!(out, b"shutting down\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_pipe_or_a_hung_up_terminal_drops_the_line_quietly() {
+    let gone: [fn() -> std::io::Error; 2] = [
+        || std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        // what every write to a hung-up terminal answers (Linux and macOS alike)
+        || std::io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error()),
+    ];
+    for error in gone {
+        assert!(super::reader_gone(&error()));
+        let mut out = Failing {
+            error,
+            seen: Vec::new(),
+        };
+        super::write_parts(&mut out, &[b"shutting down (SIGHUP)", b"\n"], "stdout");
+        assert_eq!(out.seen, b"shutting down (SIGHUP)");
+    }
+}
+
+#[test]
+#[should_panic(expected = "failed printing to stderr")]
+fn any_other_write_failure_still_panics() {
+    let error = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(!super::reader_gone(&error()));
+    let mut out = Failing {
+        error,
+        seen: Vec::new(),
+    };
+    super::write_parts(&mut out, &[b"x"], "stderr");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_eio_counts_as_a_hung_up_terminal() {
+    for errno in [
+        rustix::io::Errno::NOSPC,
+        rustix::io::Errno::AGAIN,
+        rustix::io::Errno::BADF,
+    ] {
+        let error = std::io::Error::from_raw_os_error(errno.raw_os_error());
+        assert!(!super::reader_gone(&error), "{errno:?}");
+    }
+}

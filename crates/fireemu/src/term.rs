@@ -171,7 +171,38 @@ fn paint_tokens(text: &str) -> String {
     out
 }
 
+/// Whether a failed write means nobody reads the stream any more: a closed pipe, or a terminal
+/// that hung up (a closed terminal window, a dropped SSH session), to which every write fails
+/// with EIO. The output is then dropped instead of panicking, so a daemon whose terminal went
+/// away still finishes its shutdown and the export on exit.
+pub(crate) fn reader_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::BrokenPipe || terminal_hung_up(error)
+}
+
+#[cfg(unix)]
+fn terminal_hung_up(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
+}
+
+#[cfg(not(unix))]
+fn terminal_hung_up(_: &std::io::Error) -> bool {
+    false
+}
+
+/// Writes `parts` in order; a write that fails for any other reason than a gone reader panics,
+/// as `println!` does.
+pub(crate) fn write_parts(out: &mut impl std::io::Write, parts: &[&[u8]], stream: &str) {
+    if let Err(err) = parts.iter().try_for_each(|part| out.write_all(part)) {
+        if reader_gone(&err) {
+            return;
+        }
+        panic!("failed printing to {stream}: {err}");
+    }
+}
+
 /// Writes `text` to stdout, silently stopping if the downstream pipe closed (`BrokenPipe`).
+/// This carries a command's product (`plan`, `doctor`, help), so any other failure, EIO
+/// included, still panics rather than exit 0 with the output cut short.
 pub(crate) fn write_stdout(text: &str) {
     let mut out = std::io::stdout().lock();
     if let Err(err) = std::io::Write::write_all(&mut out, text.as_bytes()) {
@@ -182,7 +213,9 @@ pub(crate) fn write_stdout(text: &str) {
     }
 }
 
-/// Writes `text` followed by a newline to stdout, silently stopping on `BrokenPipe`.
+/// Writes `text` followed by a newline to stdout, silently stopping on `BrokenPipe`. Like
+/// [`write_stdout`] it carries a command's product (`config show --json`, `env --json`), so any
+/// other failure, EIO included, still panics.
 pub(crate) fn write_stdout_line(text: &str) {
     let mut out = std::io::stdout().lock();
     let res = std::io::Write::write_all(&mut out, text.as_bytes())
@@ -195,17 +228,37 @@ pub(crate) fn write_stdout_line(text: &str) {
     }
 }
 
-/// `println!` whose line is painted when stdout takes colour and exits cleanly on `BrokenPipe`.
+/// Writes a diagnostic line (`outln!`) to stdout, silently stopping if nobody reads it any more.
+pub(crate) fn write_stdout_diagnostic_line(text: &str) {
+    write_parts(
+        &mut std::io::stdout().lock(),
+        &[text.as_bytes(), b"\n"],
+        "stdout",
+    );
+}
+
+/// Writes `text` followed by a newline to stderr, silently stopping if nobody reads it any more.
+pub(crate) fn write_stderr_line(text: &str) {
+    write_parts(
+        &mut std::io::stderr().lock(),
+        &[text.as_bytes(), b"\n"],
+        "stderr",
+    );
+}
+
+/// `println!` whose line is painted when stdout takes colour and that stops quietly when nobody
+/// reads stdout any more.
 macro_rules! outln {
     ($($arg:tt)*) => {
-        $crate::term::write_stdout_line(&$crate::term::paint($crate::term::Stream::Stdout, &format!($($arg)*)))
+        $crate::term::write_stdout_diagnostic_line(&$crate::term::paint($crate::term::Stream::Stdout, &format!($($arg)*)))
     };
 }
 
-/// `eprintln!` whose line is painted when stderr takes colour.
+/// `eprintln!` whose line is painted when stderr takes colour and that stops quietly when
+/// nobody reads stderr any more.
 macro_rules! errln {
     ($($arg:tt)*) => {
-        eprintln!("{}", $crate::term::paint($crate::term::Stream::Stderr, &format!($($arg)*)))
+        $crate::term::write_stderr_line(&$crate::term::paint($crate::term::Stream::Stderr, &format!($($arg)*)))
     };
 }
 

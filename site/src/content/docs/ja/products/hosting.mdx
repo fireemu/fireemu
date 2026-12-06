@@ -127,7 +127,7 @@ npx fireemu up
 
 - 関数IDは、`function`に続く文字列、その`functionId`、または`run`の`serviceId`です。リージョンは転送先の`region`、なければルールの`region`、それもなければ`us-central1`です。
 - `run`のリライトは、Cloud Runサービスと同じIDを持つローカルの関数に送られます。FireemuがCloud Runサービスを検索することはありません。
-- リクエストはメソッド、パス、クエリ、ヘッダーを保ちます。ボディは32 MiBまでです。Fireemuは`x-original-url`と`x-forwarded-host`を追加します。`Cache-Control`のないレスポンスには`private`が付き、`Vary`は`Accept-Encoding, Authorization, Cookie`に設定されます。
+- リクエストはメソッド、パス、クエリ、ヘッダーを保ちます。ただしCookieは、本番と同じく`__session`だけが関数に届きます（両方のプロファイル）。ほかのCookieにセッションを持たせると、デプロイ後と同じくローカルでも届きません。ボディは32 MiBまでです。Fireemuは`x-original-url`と`x-forwarded-host`を追加します。`Cache-Control`のないレスポンスには`private`が付き、`Vary`は`Accept-Encoding, Authorization, Cookie`に設定されます。
 - Functionsコードベースが読み込まれていない場合、リライトは503を返し、到達できないアップストリームには502を返します。デプロイ済みの関数へのフォールバックはありません。
 
 ## プロファイル

@@ -32,6 +32,7 @@ What `--import` accepts:
 
 What `--export-on-exit` does:
 
+- The export runs when the command exits and when the run is stopped by `SIGINT` (Ctrl-C), `SIGTERM`, `SIGHUP` (a closed terminal or SSH session) or `SIGQUIT`. A second stop signal of any kind during the shutdown ends Fireemu at once and abandons the export if it has not finished, so wait for it when the data matters. Any repeat within half a second of the first counts as the same request, since `npx` delivers one Ctrl-C twice.
 - A failed `--export-on-exit` is printed as an `error:` line, and the run exits 1 when the command succeeded. The official CLI only warns and exits 0; Fireemu differs so that a CI job that depends on the saved data cannot pass without it.
 - The export directory may be a volume mount point, such as a container volume mounted at `/data`. A mount point cannot be replaced by an atomic rename, so the export is staged inside it and moved into place, the old `firebase-export-metadata.json` leaving first and the new one arriving last. That replacement is not atomic: an interrupted export leaves a directory without the manifest, which `--import` refuses instead of loading part of it.
 - Any other directory is still replaced atomically.

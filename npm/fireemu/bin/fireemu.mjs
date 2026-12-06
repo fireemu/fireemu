@@ -69,8 +69,11 @@ function main() {
   // The handlers are registered before the daemon is spawned: a signal that reached the launcher
   // between spawn() and process.on() would kill it with the default action and orphan the daemon.
   // Node runs a handler on the event loop, after main() has returned, so `child` exists by then.
+  //
+  // SIGHUP (a closed terminal, a dropped SSH session) and SIGQUIT are stop requests too: the
+  // daemon runs its graceful shutdown, export on exit included, for all four.
   let child;
-  for (const signal of ["SIGTERM", "SIGINT"]) {
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
     process.on(signal, () => {
       // Windows delivers console Ctrl-C to the child directly; child.kill would forcefully
       // terminate it instead of requesting graceful shutdown. Only wait on that platform.

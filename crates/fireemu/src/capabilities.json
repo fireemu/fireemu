@@ -906,7 +906,7 @@
       "--log-verbosity quiet | silent | info | debug (case-insensitive): quiet and silent suppress the banner and the notices, debug adds the resolved configuration",
       "emulators:exec starts without the Emulator UI unless --ui is present, while emulators:start keeps the official automatic UI selection for supported services; an explicit fireemu --ui-port remains the stronger local override",
       "exit codes: the command's own status from exec, 128 + signal when a signal ended it, 1 for a startup failure or a refused configuration, 2 for a usage error, and 1 when --export-on-exit fails after a command that succeeded (a failing command keeps its own status; firebase-tools 15.28.2 only warns); a refusal never starts a listener and never runs the command",
-      "SIGINT and SIGTERM are forwarded to the command with their identity and the whole process group is swept afterwards"
+      "SIGINT and SIGTERM are forwarded to the command with their identity, SIGHUP and SIGQUIT stop the run like SIGTERM (the command gets SIGTERM, the export on exit runs), the whole process group is swept afterwards, and a second stop signal of any kind at least 500 ms after the first ends fireemu at once (128 + n), killing the command and abandoning the export if it has not finished"
     ],
     "unimplemented": [
       "the official CLI takes the exec script as one positional shell string; fireemu requires an argv-safe command after --"
@@ -977,7 +977,7 @@
     "implemented": [
       "--import <dir> reads every section of the products --only selected into memory, including every distinct Firestore output partition referenced by overall_export_metadata, and installs them together under the exclusive admission barrier, so a corrupt record, duplicate or aliased output reference, missing partition, partition-count overflow or failure in any product leaves the empty start state and exits 1 naming the product and the path",
       "a section of a product --only did not select is skipped with a notice rather than refused",
-      "--export-on-exit [dir] writes the export on a clean exit, on the command's failure and on SIGINT or SIGTERM; an omitted directory resolves to the --import one, and the working directory or a parent is refused",
+      "--export-on-exit [dir] writes the export on a clean exit, on the command's failure and on SIGINT, SIGTERM, SIGHUP or SIGQUIT (on Unix; Windows has Ctrl-C), unless a second stop signal ends the run first; an omitted directory resolves to the --import one, and the working directory or a parent is refused",
       "emulators:export <dir> finds the running suite through its Emulator Hub locator file and drives POST /_admin/export, whose body is the official {\"path\", \"initiatedBy\"} and which refuses a request carrying an Origin header",
       "overwrite protection: a directory is overwritten only when it is empty or already holds a firebase-export-metadata.json",
       "on Unix, every exported directory is created 0700 and every file 0600, because an Auth export carries password material and TOTP secrets",

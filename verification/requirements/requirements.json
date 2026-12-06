@@ -1493,7 +1493,7 @@
     },
     {
       "id": "DATA-04",
-      "statement": "The shutdown export runs on a clean exit, on the command's failure and on SIGINT and SIGTERM, and a run that never started writes none.",
+      "statement": "The shutdown export runs on a clean exit, on the command's failure and on SIGINT, SIGTERM, SIGHUP and SIGQUIT, a second stop signal of any kind at least 500 ms after the first stops at once and abandons an export that has not finished, and a run that never started writes none.",
       "criticality": "important",
       "owner": "fireemu",
       "status": "implemented",

@@ -3436,10 +3436,17 @@ fn child_environment(
 /// The command runs in its own process group when the supervisor is not on a terminal
 /// (CI, a script), so a signal reaches its whole tree; on a terminal it stays in the
 /// foreground group so it keeps the terminal and receives Ctrl-C itself.
+///
+/// The answer is taken once, the first time it is asked (the stop-signal handlers ask it at
+/// startup), and kept: after the terminal hangs up stdin stops being a terminal, and a command
+/// spawned in the foreground group would otherwise be signalled as a process group it never had.
 #[cfg(not(windows))]
 fn own_process_group() -> bool {
-    use std::io::IsTerminal as _;
-    !std::io::stdin().is_terminal()
+    static OWN_GROUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN_GROUP.get_or_init(|| {
+        use std::io::IsTerminal as _;
+        !std::io::stdin().is_terminal()
+    })
 }
 
 #[cfg(unix)]
@@ -5244,87 +5251,280 @@ impl hub::ExportRunner for Exporter {
 /// Registering lazily inside the serving `select!` left a window that opened the moment the
 /// readiness banner was printed: a SIGTERM arriving there killed the daemon outright, so the
 /// Hub locator outlived the process that wrote it. The handlers therefore go up before the
-/// suite is assembled; a signal that arrives before the `select!` first polls them is
-/// buffered and delivered on that poll.
+/// suite is assembled; a signal that arrives before the watcher first polls them is buffered
+/// and delivered on that poll.
+///
+/// SIGHUP (a closed terminal, a dropped SSH session) and SIGQUIT stop the daemon as SIGTERM
+/// does, with the export on exit and the cleanup, as the official emulator handles all four
+/// (firebase-tools `shutdownWhenKilled`). Their default disposition killed the daemon outright.
 pub(crate) struct ShutdownSignals {
+    #[cfg(unix)]
+    handlers: [(StopSignal, Option<tokio::signal::unix::Signal>); 4],
+}
+
+/// A signal that asks the daemon to stop. Windows raises only `Interrupt` (Ctrl-C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum StopSignal {
     /// SIGINT, which is also what Ctrl-C raises.
-    pub(crate) interrupt: InterruptSignal,
+    Interrupt,
     /// SIGTERM, so a killed daemon still stops its runner.
-    pub(crate) terminate: TerminateSignal,
+    Terminate,
+    /// SIGHUP: the controlling terminal or session went away.
+    Hangup,
+    /// SIGQUIT (Ctrl-\).
+    Quit,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl StopSignal {
+    pub(crate) const ALL: [Self; 4] = [Self::Interrupt, Self::Terminate, Self::Hangup, Self::Quit];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+            Self::Hangup => "SIGHUP",
+            Self::Quit => "SIGQUIT",
+        }
+    }
+
+    /// The POSIX signal number (the same on Linux and macOS), for the `128 + n` exit status.
+    pub(crate) fn number(self) -> i32 {
+        match self {
+            Self::Interrupt => 2,
+            Self::Terminate => 15,
+            Self::Hangup => 1,
+            Self::Quit => 3,
+        }
+    }
+
+    /// The line printed when the signal starts the shutdown.
+    pub(crate) fn announcement(self) -> String {
+        match self {
+            Self::Interrupt => "shutting down (press Ctrl-C again to stop at once)".to_owned(),
+            other => format!("shutting down ({})", other.name()),
+        }
+    }
+
+    /// What the exec command is sent: an interrupt keeps its identity, every other stop
+    /// request asks the command to terminate.
+    pub(crate) fn child_signal(self) -> &'static str {
+        match self {
+            Self::Interrupt => "-INT",
+            Self::Terminate | Self::Hangup | Self::Quit => "-TERM",
+        }
+    }
+
+    #[cfg(unix)]
+    fn kind(self) -> tokio::signal::unix::SignalKind {
+        use tokio::signal::unix::SignalKind;
+        match self {
+            Self::Interrupt => SignalKind::interrupt(),
+            Self::Terminate => SignalKind::terminate(),
+            Self::Hangup => SignalKind::hangup(),
+            Self::Quit => SignalKind::quit(),
+        }
+    }
+}
+
+/// How long after a counted stop signal another one is taken for the same request delivered
+/// twice: Ctrl-C reaches the daemon from the terminal (the whole foreground group) and again
+/// from the npm launcher, which forwards its own copy. The official emulator ignores a repeat
+/// within 100 ms; the launcher's forward can take longer on a loaded machine.
+pub(crate) const STOP_REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What a stop signal means given the ones before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopStep {
+    /// The first request: begin the graceful shutdown.
+    Begin,
+    /// A repeat inside [`STOP_REPEAT_WINDOW`] of the first: the same request, ignored.
+    Duplicate,
+    /// A second request: stop at once.
+    Force,
+}
+
+/// Counts stop signals: the first begins the shutdown, a later one outside the repeat window
+/// forces the exit, and one inside it is a duplicate delivery.
+#[derive(Debug, Default)]
+pub(crate) struct StopCounter {
+    first: Option<std::time::Instant>,
+}
+
+impl StopCounter {
+    pub(crate) fn observe(&mut self, now: std::time::Instant) -> StopStep {
+        match self.first {
+            None => {
+                self.first = Some(now);
+                StopStep::Begin
+            }
+            Some(first) if now.saturating_duration_since(first) < STOP_REPEAT_WINDOW => {
+                StopStep::Duplicate
+            }
+            Some(_) => StopStep::Force,
+        }
+    }
+}
+
+/// The first stop request, as the serving loop sees it.
+pub(crate) struct StopRequests {
+    requests: tokio::sync::mpsc::UnboundedReceiver<StopSignal>,
+    /// The exec or seed command running now, killed by a forced exit. A forced exit holds the
+    /// lock from reading it to the process exit, so a command cleared here is never signalled.
+    command: Arc<Mutex<Option<u32>>>,
+}
+
+impl StopRequests {
+    /// Resolves on the first stop request; never resolves once the watcher is gone.
+    pub(crate) async fn recv(&mut self) -> StopSignal {
+        match self.requests.recv().await {
+            Some(signal) => signal,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Records the command a forced exit must not leave behind (`None` once it was reaped).
+    pub(crate) fn set_command(&self, pid: Option<u32>) {
+        *self
+            .command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pid;
+    }
 }
 
 impl ShutdownSignals {
-    /// Installs both handlers. Called from inside the runtime, before anything an operator
+    /// Installs the handlers. Called from inside the runtime, before anything an operator
     /// or a test can observe as readiness. A handler that cannot be installed never
     /// resolves, which is what a platform without the signal already did.
     pub(crate) fn install() -> Self {
-        Self {
-            interrupt: InterruptSignal::install(),
-            terminate: TerminateSignal::install(),
-        }
-    }
-}
-
-/// The installed SIGINT handler.
-pub(crate) struct InterruptSignal {
-    #[cfg(unix)]
-    signal: Option<tokio::signal::unix::Signal>,
-}
-
-impl InterruptSignal {
-    fn install() -> Self {
+        // Fix the command's signal target while stdin is still what the operator started us on.
+        #[cfg(not(windows))]
+        let _ = own_process_group();
         Self {
             #[cfg(unix)]
-            signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+            handlers: StopSignal::ALL
+                .map(|signal| (signal, tokio::signal::unix::signal(signal.kind()).ok())),
         }
     }
 
-    /// Resolves on the first interrupt.
-    pub(crate) async fn recv(&mut self) {
+    /// Resolves on the next stop signal.
+    async fn recv(&mut self) -> StopSignal {
         #[cfg(unix)]
         {
-            match &mut self.signal {
-                Some(signal) => {
-                    signal.recv().await;
+            async fn next(
+                handler: &mut (StopSignal, Option<tokio::signal::unix::Signal>),
+            ) -> StopSignal {
+                let (signal, handler) = handler;
+                if let Some(handler) = handler {
+                    if handler.recv().await.is_some() {
+                        return *signal;
+                    }
                 }
-                None => std::future::pending::<()>().await,
+                std::future::pending().await
+            }
+            let [interrupt, terminate, hangup, quit] = &mut self.handlers;
+            tokio::select! {
+                signal = next(interrupt) => signal,
+                signal = next(terminate) => signal,
+                signal = next(hangup) => signal,
+                signal = next(quit) => signal,
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
-}
-
-/// The installed SIGTERM handler; never resolves on a platform without the signal.
-pub(crate) struct TerminateSignal {
-    #[cfg(unix)]
-    signal: Option<tokio::signal::unix::Signal>,
-}
-
-impl TerminateSignal {
-    fn install() -> Self {
-        Self {
-            #[cfg(unix)]
-            signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
-        }
-    }
-
-    /// Resolves on the first termination request.
-    pub(crate) async fn recv(&mut self) {
-        #[cfg(unix)]
-        {
-            match &mut self.signal {
-                Some(signal) => {
-                    signal.recv().await;
-                }
-                None => std::future::pending::<()>().await,
+            // Windows has Ctrl-C only. A listener that cannot be set up never resolves, so a
+            // failure is not taken for a stream of interrupts.
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => StopSignal::Interrupt,
+                Err(_) => std::future::pending().await,
             }
         }
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
     }
+
+    /// Hands the signals to a watcher task for the rest of the process's life. The first
+    /// request is announced and passed to the serving loop; a second one, whenever it comes
+    /// (during the export, the command's cleanup or the Functions shutdown), stops the
+    /// process at once with a message, killing the running command.
+    pub(crate) fn watch(mut self, quiet: bool) -> StopRequests {
+        let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
+        let command = Arc::new(Mutex::new(None));
+        let running = command.clone();
+        tokio::spawn(async move {
+            let mut counter = StopCounter::default();
+            loop {
+                let signal = self.recv().await;
+                match counter.observe(std::time::Instant::now()) {
+                    StopStep::Begin => {
+                        // The request goes out before the line: no output failure may keep
+                        // the shutdown from starting.
+                        let _ = sender.send(signal);
+                        if !quiet {
+                            let _ = diagnostic_aside(
+                                crate::term::Stream::Stdout,
+                                signal.announcement(),
+                            );
+                        }
+                    }
+                    StopStep::Duplicate => {}
+                    StopStep::Force => force_exit(signal, &running),
+                }
+            }
+        });
+        StopRequests { requests, command }
+    }
+}
+
+/// Writes a stop-signal line, ignoring every write error: the signal handling must not depend
+/// on whether anybody can read it (a full disk, a closed pipe, a hung-up terminal).
+fn diagnostic(mut stream: impl std::io::Write, line: &str) {
+    let _ = writeln!(stream, "{line}");
+}
+
+/// Writes a stop-signal line on a thread of its own, so a stream nobody drains (a full pipe)
+/// blocks that thread and never the watcher. The receiver reports when the line was written.
+fn diagnostic_aside(stream: crate::term::Stream, line: String) -> std::sync::mpsc::Receiver<()> {
+    let (written, receiver) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("fireemu-stop-line".to_owned())
+        .spawn(move || {
+            let line = crate::term::paint(stream, &line);
+            match stream {
+                crate::term::Stream::Stdout => diagnostic(std::io::stdout(), &line),
+                crate::term::Stream::Stderr => diagnostic(std::io::stderr(), &line),
+            }
+            let _ = written.send(());
+        });
+    receiver
+}
+
+/// How long a forced exit waits for its message to be written before it exits anyway.
+const FORCED_EXIT_MESSAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Stops the process on a second stop request, without the export or the rest of the cleanup.
+fn force_exit(signal: StopSignal, command: &Mutex<Option<u32>>) -> ! {
+    // Held until the exit, so the serving loop cannot register or clear a command between the
+    // read and the kill. (It does not stop `child.wait()` from reaping: the slot is cleared right
+    // after the reap, a window of a few instructions in the serving task.)
+    let command = command
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(not(windows))]
+    if let Some(pid) = *command {
+        signal_child(pid, "-KILL");
+    }
+    // Windows ends the command's Job Object with the process.
+    #[cfg(windows)]
+    let _ = &command;
+    let written = diagnostic_aside(
+        crate::term::Stream::Stderr,
+        format!(
+            "error: {} received again: stopping now, without the export on exit or the rest of the shutdown",
+            signal.name()
+        ),
+    );
+    let _ = written.recv_timeout(FORCED_EXIT_MESSAGE_WAIT);
+    std::process::exit(128 + signal.number())
 }
 
 /// A 128-bit secret from the operating system's entropy source; the daemon refuses to start
@@ -8152,3 +8352,117 @@ mod ephemeral_bind_tests {
 #[cfg(test)]
 #[path = "main_hosting_multisite_tests.rs"]
 mod hosting_bind_tests;
+
+#[cfg(test)]
+mod stop_signal_tests {
+    use super::{StopCounter, StopSignal, StopStep, STOP_REPEAT_WINDOW};
+    use proptest::prelude::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn every_stop_signal_has_its_posix_name_number_and_command_signal() {
+        let table = StopSignal::ALL.map(|signal| {
+            (
+                signal.name(),
+                signal.number(),
+                signal.child_signal(),
+                signal.announcement(),
+            )
+        });
+        assert_eq!(
+            table,
+            [
+                (
+                    "SIGINT",
+                    2,
+                    "-INT",
+                    "shutting down (press Ctrl-C again to stop at once)".to_owned()
+                ),
+                ("SIGTERM", 15, "-TERM", "shutting down (SIGTERM)".to_owned()),
+                ("SIGHUP", 1, "-TERM", "shutting down (SIGHUP)".to_owned()),
+                ("SIGQUIT", 3, "-TERM", "shutting down (SIGQUIT)".to_owned()),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_numbers_are_the_platform_signal_numbers() {
+        use tokio::signal::unix::SignalKind;
+        for signal in StopSignal::ALL {
+            assert_eq!(signal.kind().as_raw_value(), signal.number(), "{signal:?}");
+        }
+        assert_eq!(StopSignal::Hangup.kind(), SignalKind::hangup());
+        assert_eq!(StopSignal::Quit.kind(), SignalKind::quit());
+    }
+
+    #[test]
+    fn the_first_begins_a_repeat_inside_the_window_is_a_duplicate_and_a_later_one_forces() {
+        let start = Instant::now();
+        let mut counter = StopCounter::default();
+        assert_eq!(counter.observe(start), StopStep::Begin);
+        assert_eq!(counter.observe(start), StopStep::Duplicate);
+        let edge = STOP_REPEAT_WINDOW
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(counter.observe(start + edge), StopStep::Duplicate);
+        assert_eq!(counter.observe(start + STOP_REPEAT_WINDOW), StopStep::Force);
+        // a clock reading before the first (another thread's earlier `Instant`) is a duplicate
+        let mut late = StopCounter::default();
+        assert_eq!(late.observe(start + edge), StopStep::Begin);
+        assert_eq!(late.observe(start), StopStep::Duplicate);
+    }
+
+    struct Full(Vec<u8>);
+
+    impl std::io::Write for Full {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // A stop-signal line that cannot be written (stderr on a full disk, a hung-up terminal)
+    // must not panic the watcher: the forced exit and the shutdown request depend on it.
+    #[test]
+    fn a_stop_line_that_cannot_be_written_is_dropped_without_a_panic() {
+        let mut full = Full(Vec::new());
+        super::diagnostic(&mut full, "SIGINT received again");
+        assert_eq!(full.0, b"SIGINT received again");
+        let mut written = Vec::new();
+        super::diagnostic(&mut written, "shutting down (SIGHUP)");
+        assert_eq!(written, b"shutting down (SIGHUP)\n");
+    }
+
+    proptest! {
+        // Over any arrival pattern the counter is the reference rule: the first signal begins,
+        // a signal earlier than the window after the first is a duplicate, any other forces.
+        // So a shutdown is forced only by a second signal at least the window after the first.
+        #[test]
+        fn the_counter_matches_the_reference_rule(
+            gaps in prop::collection::vec(0_u64..1_500, 1..8),
+        ) {
+            let start = Instant::now();
+            let mut counter = StopCounter::default();
+            let mut at = start;
+            let mut first = None;
+            for gap in gaps {
+                at += Duration::from_millis(gap);
+                let expected = match first {
+                    None => {
+                        first = Some(at);
+                        StopStep::Begin
+                    }
+                    Some(first) if at.duration_since(first) < STOP_REPEAT_WINDOW => {
+                        StopStep::Duplicate
+                    }
+                    Some(_) => StopStep::Force,
+                };
+                prop_assert_eq!(counter.observe(at), expected);
+            }
+        }
+    }
+}

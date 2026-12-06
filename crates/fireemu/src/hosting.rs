@@ -1371,10 +1371,18 @@ impl Site {
         for (name, value) in &parts.headers {
             if !matches!(
                 name.as_str(),
-                "host" | "connection" | "transfer-encoding" | "content-length" | "upgrade"
+                "host"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "content-length"
+                    | "upgrade"
+                    | "cookie"
             ) {
                 outbound = outbound.header(name, value);
             }
+        }
+        if let Some(cookie) = session_cookie(&parts.headers) {
+            outbound = outbound.header(hyper::header::COOKIE, cookie);
         }
         outbound = outbound
             .header("host", upstream.to_string())
@@ -1439,6 +1447,38 @@ impl Site {
             _ => response(502, "Local Hosting rewrite failed", None),
         }
     }
+}
+
+/// The Cookie header a Functions or Cloud Run rewrite receives: only the `__session` pairs of
+/// every Cookie line, in order, or no header at all.
+///
+/// Production Hosting strips every other cookie before it calls the function or service (Firebase
+/// Hosting documentation, "Manage cache behavior": `__session` is the only cookie passed through).
+/// The official emulator means to do the same (`Cookie: sessionCookie` in firebase-tools
+/// `hosting/proxy.js`) but then copies every request header, `cookie` included, so it forwards
+/// them all. Both profiles follow production here: nothing is refused, and a function that keeps
+/// its session in another cookie fails locally the way it fails once deployed.
+fn session_cookie(headers: &hyper::HeaderMap) -> Option<hyper::header::HeaderValue> {
+    let mut kept: Vec<u8> = Vec::new();
+    for line in headers.get_all(hyper::header::COOKIE) {
+        for pair in line.as_bytes().split(|byte| *byte == b';') {
+            let Some(equals) = pair.iter().position(|byte| *byte == b'=') else {
+                continue;
+            };
+            let (name, value) = pair.split_at(equals);
+            if name.trim_ascii() != b"__session" {
+                continue;
+            }
+            if !kept.is_empty() {
+                kept.extend_from_slice(b"; ");
+            }
+            kept.extend_from_slice(b"__session");
+            kept.extend_from_slice(value.trim_ascii_end());
+        }
+    }
+    (!kept.is_empty())
+        .then(|| hyper::header::HeaderValue::from_bytes(&kept).ok())
+        .flatten()
 }
 
 // Match encodeURI for an already decoded configured redirect. Canonical asset
@@ -2193,6 +2233,186 @@ mod i18n_path_tests {
             prop_assert_eq!(&canonical, &format!("/{root}/fr_ALL/{file}"));
             let spelled = i18n_path(&format!("{lead}{root}{trail}"), "fr_ALL", &format!("{gap}{file}"));
             prop_assert_eq!(spelled, canonical);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rewrite_cookie_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn cookies(lines: &[&str]) -> hyper::HeaderMap {
+        let mut map = hyper::HeaderMap::new();
+        for line in lines {
+            map.append(
+                hyper::header::COOKIE,
+                hyper::header::HeaderValue::try_from(*line).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn forwarded(lines: &[&str]) -> Option<String> {
+        session_cookie(&cookies(lines)).map(|value| value.to_str().unwrap().to_owned())
+    }
+
+    // Production Hosting passes only the `__session` cookie to a Functions or Cloud Run rewrite.
+    // The rows come from the PICT table of the coverage ledger (cookie.pict and its seeds).
+    #[test]
+    fn the_forwarded_cookie_keeps_only_session_pairs() {
+        let rows: &[(&[&str], Option<&str>)] = &[
+            (&[], None),
+            (&["sid=1"], None),
+            (&["sid=1; __session=abc"], Some("__session=abc")),
+            (&["__session=abc; token=t"], Some("__session=abc")),
+            (&["a=1;__session=x;b=2"], Some("__session=x")),
+            (&["  __session=x  ;  b=2"], Some("__session=x")),
+            (&["sid=1", "__session=abc"], Some("__session=abc")),
+            (
+                &["__session=a", "x=1; __session=b"],
+                Some("__session=a; __session=b"),
+            ),
+            (&["__session2=a; x__session=b; __Session=c"], None),
+            (&["__session"], None),
+            (&["__session="], Some("__session=")),
+            (&["__session=a=b"], Some("__session=a=b")),
+            (&["sid=1; __session =abc"], Some("__session=abc")),
+        ];
+        for (lines, expected) in rows {
+            assert_eq!(forwarded(lines).as_deref(), *expected, "{lines:?}");
+        }
+    }
+
+    fn pair() -> impl Strategy<Value = (String, String)> {
+        (
+            prop_oneof![
+                Just("__session".to_owned()),
+                Just("__Session".to_owned()),
+                Just("__session2".to_owned()),
+                Just("x__session".to_owned()),
+                "[a-zA-Z_]{1,8}",
+            ],
+            "[a-zA-Z0-9_=.-]{0,8}",
+        )
+    }
+
+    proptest! {
+        // Whatever the other cookies and however they are split over header lines, the
+        // upstream sees exactly the `__session` pairs, in their order, and no Cookie header when
+        // there is none.
+        #[test]
+        fn only_the_session_pairs_survive_in_order(
+            lines in prop::collection::vec(prop::collection::vec(pair(), 1..5), 0..4),
+            spacing in prop_oneof![Just(";"), Just("; "), Just(" ; ")],
+        ) {
+            let rendered: Vec<String> = lines
+                .iter()
+                .map(|line| {
+                    line.iter()
+                        .map(|(name, value)| format!("{name}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(spacing)
+                })
+                .collect();
+            let refs: Vec<&str> = rendered.iter().map(String::as_str).collect();
+            let expected: Vec<String> = lines
+                .iter()
+                .flatten()
+                .filter(|(name, _)| name == "__session")
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            let expected = (!expected.is_empty()).then(|| expected.join("; "));
+            prop_assert_eq!(forwarded(&refs), expected);
+        }
+    }
+
+    async fn capture_upstream() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buffer[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        (address, task)
+    }
+
+    async fn rewrite_head(strict: bool, request_cookies: &[&str]) -> String {
+        let (upstream, captured) = capture_upstream().await;
+        let public = std::env::temp_dir().join(format!(
+            "fireemu-rewrite-cookie-{}-{strict}",
+            std::process::id()
+        ));
+        let config = Config::parse(
+            &json!({"public": public.to_string_lossy(), "rewrites": [{"source": "**", "function": "api"}]}),
+            Path::new("/"),
+        )
+        .unwrap();
+        let prepared = prepare(
+            config,
+            "demo-cookie".to_owned(),
+            Some(upstream),
+            Value::Null,
+            Mode {
+                strict,
+                default_cache_control: false,
+                client_country: true,
+            },
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, prepared));
+        let mut request = String::from(
+            "GET /api/x HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer t\r\nconnection: close\r\n",
+        );
+        for cookie in request_cookies {
+            request.push_str("cookie: ");
+            request.push_str(cookie);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        server.abort();
+        captured.await.unwrap().to_ascii_lowercase()
+    }
+
+    fn cookie_lines(head: &str) -> Vec<&str> {
+        head.lines()
+            .filter(|line| line.starts_with("cookie:"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_function_rewrite_receives_only_the_session_cookie_in_both_profiles() {
+        for strict in [true, false] {
+            let head = rewrite_head(strict, &["sid=1; __session=abc", "token=t"]).await;
+            assert_eq!(cookie_lines(&head), ["cookie: __session=abc"], "{head}");
+            // the other request headers still reach the function
+            assert!(head.contains("authorization: bearer t\r\n"), "{head}");
+            assert!(head.contains("x-forwarded-host: localhost\r\n"), "{head}");
+            assert!(head.contains("x-original-url: /api/x\r\n"), "{head}");
+            let head = rewrite_head(strict, &["sid=1; token=t"]).await;
+            assert!(cookie_lines(&head).is_empty(), "{head}");
         }
     }
 }
