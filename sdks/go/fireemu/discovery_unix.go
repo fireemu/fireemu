@@ -20,3 +20,7 @@ func fileOwner(info os.FileInfo) (uint32, bool) {
 	}
 	return st.Uid, true
 }
+
+// candidatePath names a file in dir as the daemon's working directory sees it. Not
+// filepath.Join: it would clean "link/.." lexically, while Unix resolves ".." after the link.
+func candidatePath(dir, name string) string { return dir + "/" + name }

@@ -135,11 +135,8 @@ func discoversProjectConfig(opts Options) bool {
 	if judgesOwnership && dirInfo.Mode().Perm()&0o002 != 0 {
 		return false // a working directory any user can write is not searched
 	}
-	// Not filepath.Join: it would clean "link/.." lexically, while the daemon's directory is
-	// the one the operating system resolves.
-	sep := string(os.PathSeparator)
-	toml, hasToml := openRegularFile(dir + sep + "fireemu.toml")
-	jsonFile, hasJSON := openRegularFile(dir + sep + "fireemu.json")
+	toml, hasToml := openRegularFile(candidatePath(dir, "fireemu.toml"))
+	jsonFile, hasJSON := openRegularFile(candidatePath(dir, "fireemu.json"))
 	if hasToml && hasJSON {
 		return true // both: the daemon refuses to start, so no default is worth adding
 	}
