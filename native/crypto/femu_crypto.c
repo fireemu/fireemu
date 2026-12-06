@@ -283,10 +283,10 @@ femu_crypto_err_t femu_base64_std_encode(femu_slice_t raw,
     *out_b64 = femu_slice_from_bytes((const uint8_t *)"", 0U);
     return FEMU_CRYPTO_OK;
   }
-  if (raw.len > (SIZE_MAX / 4U) * 3U - 3U) {
+  if (raw.len > (SIZE_MAX / 4U) * 3U) {
     return FEMU_CRYPTO_ERR_OOM;
   }
-  size_t groups = (raw.len + 2U) / 3U;
+  size_t groups = (raw.len / 3U) + ((raw.len % 3U) != 0U ? 1U : 0U);
   size_t enc_len = groups * 4U;
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, enc_len, 1U);
   if (dst == NULL) {
@@ -415,6 +415,9 @@ void femu_sha256_update(femu_sha256_ctx_t *ctx, const uint8_t *data, size_t len)
   if (ctx == NULL || len == 0U || data == NULL) {
     return;
   }
+  if ((uint64_t)len > FEMU_SHA256_MAX_INPUT_BYTES - ctx->total_bytes) {
+    ctx->length_overflow = true;
+  }
   ctx->total_bytes += (uint64_t)len;
   size_t pos = 0U;
 
@@ -443,9 +446,14 @@ void femu_sha256_update(femu_sha256_ctx_t *ctx, const uint8_t *data, size_t len)
   }
 }
 
-void femu_sha256_final(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]) {
+bool femu_sha256_final_ok(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]) {
   if (ctx == NULL || out_digest == NULL) {
-    return;
+    return false;
+  }
+  if (ctx->length_overflow) {
+    memset(out_digest, 0, FEMU_SHA256_DIGEST_BYTES);
+    secure_zero_mem(ctx, sizeof(*ctx));
+    return false;
   }
   uint64_t total_bits = ctx->total_bytes * 8ULL;
   ctx->buf[ctx->buf_used++] = 0x80U;
@@ -469,6 +477,11 @@ void femu_sha256_final(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DI
     out_digest[i * 4U + 3U] = (uint8_t)w;
   }
   secure_zero_mem(ctx, sizeof(*ctx));
+  return true;
+}
+
+void femu_sha256_final(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]) {
+  (void)femu_sha256_final_ok(ctx, out_digest);
 }
 
 void femu_sha256(femu_slice_t data, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]) {
@@ -568,7 +581,7 @@ femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,
                                         femu_arena_t *arena,
                                         femu_slice_t *out_token) {
   if (arena == NULL || out_token == NULL || (payload_json.len > 0U && payload_json.ptr == NULL) ||
-      (secret.len > 0U && secret.ptr == NULL)) {
+      secret.ptr == NULL || secret.len < FEMU_JWT_HS256_MIN_SECRET_BYTES) {
     return FEMU_CRYPTO_ERR_INVALID_INPUT;
   }
   /* Fixed base64url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" */
@@ -644,30 +657,60 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
   femu_slice_t sig_b64 = femu_slice_from_bytes(token.ptr + dot2 + 1U, token.len - dot2 - 1U);
 
   femu_slice_t hdr_raw, pay_raw;
-  if (femu_base64url_decode(hdr_b64, arena, &hdr_raw) != FEMU_CRYPTO_OK ||
-      femu_base64url_decode(pay_b64, arena, &pay_raw) != FEMU_CRYPTO_OK) {
+  femu_crypto_err_t berr = femu_base64url_decode(hdr_b64, arena, &hdr_raw);
+  if (berr != FEMU_CRYPTO_OK) {
+    return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+  }
+  berr = femu_base64url_decode(pay_b64, arena, &pay_raw);
+  if (berr != FEMU_CRYPTO_OK) {
+    return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+  }
+
+  femu_json_val_t hdr_obj, pay_obj;
+  femu_json_err_t jerr = femu_json_parse(hdr_raw, arena, &hdr_obj);
+  if (jerr != FEMU_JSON_OK) {
+    return jerr == FEMU_JSON_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+  }
+  if (hdr_obj.kind != FEMU_JSON_OBJECT) {
+    return FEMU_CRYPTO_ERR_MALFORMED_JWT;
+  }
+  jerr = femu_json_parse(pay_raw, arena, &pay_obj);
+  if (jerr != FEMU_JSON_OK) {
+    return jerr == FEMU_JSON_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+  }
+  if (pay_obj.kind != FEMU_JSON_OBJECT) {
     return FEMU_CRYPTO_ERR_MALFORMED_JWT;
   }
 
-  if (femu_json_parse(hdr_raw, arena, &out_verified->header) != FEMU_JSON_OK ||
-      out_verified->header.kind != FEMU_JSON_OBJECT ||
-      femu_json_parse(pay_raw, arena, &out_verified->payload) != FEMU_JSON_OK ||
-      out_verified->payload.kind != FEMU_JSON_OBJECT) {
-    return FEMU_CRYPTO_ERR_MALFORMED_JWT;
+  /* RFC 7515 §4.1.11: reject malformed `"crit"` and fail closed on any unrecognized critical extension */
+  const femu_json_val_t *crit_v = femu_json_object_get(&hdr_obj, femu_slice_from_cstr("crit"));
+  if (crit_v != NULL) {
+    if (crit_v->kind != FEMU_JSON_ARRAY || crit_v->u.array_val.count == 0U) {
+      return FEMU_CRYPTO_ERR_MALFORMED_JWT;
+    }
+    for (size_t i = 0U; i < crit_v->u.array_val.count; i++) {
+      const femu_json_val_t *item = &crit_v->u.array_val.items[i];
+      if (item->kind != FEMU_JSON_STRING || item->u.str_val.len == 0U) {
+        return FEMU_CRYPTO_ERR_MALFORMED_JWT;
+      }
+    }
+    return FEMU_CRYPTO_ERR_UNSUPPORTED_ALG;
   }
 
-  const femu_json_val_t *alg_v =
-      femu_json_object_get(&out_verified->header, femu_slice_from_cstr("alg"));
+  const femu_json_val_t *alg_v = femu_json_object_get(&hdr_obj, femu_slice_from_cstr("alg"));
   if (alg_v == NULL || alg_v->kind != FEMU_JSON_STRING) {
     return FEMU_CRYPTO_ERR_MALFORMED_JWT;
   }
   femu_slice_t alg = alg_v->u.str_val;
-  out_verified->alg = alg;
 
   if (femu_slice_eq(alg, femu_slice_from_cstr("HS256"))) {
+    if (secret.ptr == NULL || secret.len < FEMU_JWT_HS256_MIN_SECRET_BYTES) {
+      return FEMU_CRYPTO_ERR_INVALID_INPUT;
+    }
     femu_slice_t sig_raw;
-    if (femu_base64url_decode(sig_b64, arena, &sig_raw) != FEMU_CRYPTO_OK) {
-      return FEMU_CRYPTO_ERR_MALFORMED_JWT;
+    berr = femu_base64url_decode(sig_b64, arena, &sig_raw);
+    if (berr != FEMU_CRYPTO_OK) {
+      return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
     }
     if (sig_raw.len != FEMU_SHA256_DIGEST_BYTES) {
       return FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH;
@@ -676,6 +719,9 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
     if (!femu_hmac_sha256_verify(secret, signing_input, sig_raw.ptr)) {
       return FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH;
     }
+    out_verified->alg = alg;
+    out_verified->header = hdr_obj;
+    out_verified->payload = pay_obj;
     return FEMU_CRYPTO_OK;
   }
 
@@ -688,6 +734,9 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
     if (sig_b64.len != 0U) {
       return FEMU_CRYPTO_ERR_MALFORMED_JWT;
     }
+    out_verified->alg = alg;
+    out_verified->header = hdr_obj;
+    out_verified->payload = pay_obj;
     return FEMU_CRYPTO_OK;
   }
 

@@ -10,8 +10,10 @@
 #include "femu_slice.h"
 #include "pal.h"
 
-#define FEMU_SHA256_BLOCK_BYTES  64U
-#define FEMU_SHA256_DIGEST_BYTES 32U
+#define FEMU_SHA256_BLOCK_BYTES         64U
+#define FEMU_SHA256_DIGEST_BYTES        32U
+#define FEMU_SHA256_MAX_INPUT_BYTES     ((1ULL << 61) - 1ULL) /* FIPS 180-4 §5.1.1 (< 2^64 bits) */
+#define FEMU_JWT_HS256_MIN_SECRET_BYTES 32U                   /* RFC 7518 §3.2 (>= 256 bits) */
 
 typedef enum {
   FEMU_CRYPTO_OK = 0,
@@ -27,6 +29,7 @@ typedef struct {
   uint32_t state[8];
   uint64_t total_bytes;
   uint32_t buf_used;
+  bool length_overflow;
   uint8_t buf[FEMU_SHA256_BLOCK_BYTES];
   uint32_t w_sched[64];
 } femu_sha256_ctx_t;
@@ -42,7 +45,7 @@ typedef struct {
 static inline bool femu_b64url_encoded_len(uint64_t raw_len, _out uint64_t *out_len)
   _ensures(return ==> (raw_len == 0ULL ==> *out_len == 0ULL))
 {
-  if (raw_len > 13835058055282163710ULL) { /* <= floor((UINT64_MAX - 4) / 4) * 3 */
+  if (raw_len > 13835058055282163711ULL) { /* Exact max raw_len whose unpadded len <= UINT64_MAX */
     *out_len = 0ULL;
     return false;
   }
@@ -82,7 +85,9 @@ void femu_sha256_compress_block(_array uint32_t *state,
 
 uint32_t femu_crc32c_byte_sw(uint32_t crc, uint8_t b);
 
-/* --- Public Constant-Time, Base64/Base64url, Digest, MAC, CRC32C & JWT API --- */
+/* --- Public Constant-Time, Base64/Base64url, Digest, MAC, CRC32C & JWT API ---
+ * Note: Arena-backed functions (`base64*`, `jwt*`) allocate into `arena`; if an error occurs
+ * mid-operation, bump allocations remain owned by `arena` until rollback/reset/destroy. */
 
 /* Constant-time equality over equal-length slices (delegates to Pulse-extracted `FemuCrypto_ct_memeq`) */
 bool femu_ct_slice_eq(femu_slice_t a, femu_slice_t b);
@@ -112,9 +117,11 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
                                          femu_arena_t *arena,
                                          femu_slice_t *out_raw);
 
-/* FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 */
+/* FIPS 180-4 SHA-256 (cumulative message length <= `FEMU_SHA256_MAX_INPUT_BYTES`, i.e., < 2^61 B)
+ * & RFC 2104 HMAC-SHA256. `femu_sha256_final_ok` returns `false` if cumulative bytes overflowed. */
 void femu_sha256_init(femu_sha256_ctx_t *ctx);
 void femu_sha256_update(femu_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
+bool femu_sha256_final_ok(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
 void femu_sha256_final(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
 void femu_sha256(femu_slice_t data, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
 
@@ -130,7 +137,13 @@ bool femu_hmac_sha256_verify(femu_slice_t key,
 uint32_t femu_crc32c_update(uint32_t crc, const uint8_t *data, size_t len);
 uint32_t femu_crc32c(femu_slice_t data);
 
-/* Arena-backed JWT (`HS256` & optional emulator `"none"` with strict `alg` confusion defense) */
+/* Compact JWS / JWT (`HS256` & optional emulator `"none"`):
+ * - `HS256` requires `secret.len >= FEMU_JWT_HS256_MIN_SECRET_BYTES` (32 bytes, RFC 7518 §3.2).
+ * - Rejects any JWS `"crit"` header extension (RFC 7515 §4.1.11) and algorithm confusion
+ *   (`"RS256"` or non-empty signature on `"none"` is never accepted even when `allow_alg_none`).
+ * - Verifies compact framing, JSON object header/payload, `alg`/`crit` policy, and cryptographic
+ *   MAC. Temporal & principal claims (`exp`, `nbf`, `iat`, `iss`, `aud`, `sub`) are evaluated by
+ *   the caller's Auth / Security Rules policy layer. `*out_verified` is zeroed on any failure. */
 femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,
                                         femu_slice_t secret,
                                         femu_arena_t *arena,

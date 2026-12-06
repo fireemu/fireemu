@@ -61,6 +61,15 @@ uint32_t femu_btree_prefix_lower_bound(_array const uint64_t *prefixes,
 
 #ifndef C2PULSE
 
+_Static_assert(FEMU_BTREE_MAX_KEYS >= 2U && (FEMU_BTREE_MAX_KEYS % 2U) == 0U &&
+                   FEMU_BTREE_MAX_KEYS <= 4096U,
+               "FEMU_BTREE_MAX_KEYS must be an even integer in [2..4096]");
+_Static_assert(FEMU_BTREE_MAX_HEIGHT >= 1U && FEMU_BTREE_MAX_HEIGHT <= 31U,
+               "FEMU_BTREE_MAX_HEIGHT must be in [1..31]");
+_Static_assert(FEMU_BTREE_MAX_SNAPSHOTS >= 1U, "FEMU_BTREE_MAX_SNAPSHOTS must be >= 1");
+_Static_assert(FEMU_BTREE_MAX_SNAP_NAME_LEN >= 1U && FEMU_BTREE_MAX_SNAP_NAME_LEN <= 64U,
+               "FEMU_BTREE_MAX_SNAP_NAME_LEN must be in [1..64]");
+
 struct femu_btree_kv {
   uint32_t refcount;
   uint32_t key_len;
@@ -899,6 +908,11 @@ femu_store_err_t femu_btree_remove(femu_cow_btree_t *tree,
 
 /* --- O(1) Session Snapshot Control Plane --- */
 
+static inline bool is_allowed_snap_name(femu_slice_t name) {
+  return name.len <= FEMU_BTREE_MAX_SNAP_NAME_LEN &&
+         femu_btree_is_valid_snap_name(name.ptr, name.len);
+}
+
 static int32_t find_snapshot_slot(const femu_cow_btree_t *tree, femu_slice_t name) {
   for (uint32_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     if (tree->snapshots[i].valid &&
@@ -914,7 +928,7 @@ femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name
   if (tree == NULL || name.ptr == NULL) {
     return FEMU_STORE_ERR_INVALID_INPUT;
   }
-  if (!femu_btree_is_valid_snap_name(name.ptr, name.len)) {
+  if (!is_allowed_snap_name(name)) {
     return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
   }
 
@@ -950,7 +964,7 @@ femu_store_err_t femu_btree_restore(femu_cow_btree_t *tree, femu_slice_t name) {
   if (tree == NULL || name.ptr == NULL) {
     return FEMU_STORE_ERR_INVALID_INPUT;
   }
-  if (!femu_btree_is_valid_snap_name(name.ptr, name.len)) {
+  if (!is_allowed_snap_name(name)) {
     return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
   }
   int32_t idx = find_snapshot_slot(tree, name);
@@ -971,7 +985,7 @@ femu_store_err_t femu_btree_delete_checkpoint(femu_cow_btree_t *tree, femu_slice
   if (tree == NULL || name.ptr == NULL) {
     return FEMU_STORE_ERR_INVALID_INPUT;
   }
-  if (!femu_btree_is_valid_snap_name(name.ptr, name.len)) {
+  if (!is_allowed_snap_name(name)) {
     return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
   }
   int32_t idx = find_snapshot_slot(tree, name);
@@ -1258,5 +1272,84 @@ size_t femu_btree_range_scan(const femu_cow_btree_t *tree,
   }
   return visited;
 }
+
+#if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
+static bool check_node_invariants_rec(const femu_btree_node_t *n,
+                                      bool is_root,
+                                      bool has_lo,
+                                      femu_slice_t lo_inc,
+                                      bool has_hi,
+                                      femu_slice_t hi_exc,
+                                      size_t *io_entries) {
+  if (n == NULL || n->refcount == 0U || n->count > FEMU_BTREE_MAX_KEYS) {
+    return false;
+  }
+  if (!is_root && n->count < FEMU_BTREE_MIN_KEYS) {
+    return false;
+  }
+  if (is_root && n->count == 0U) {
+    return false;
+  }
+  uint32_t c = (uint32_t)n->count;
+  for (uint32_t i = 0U; i < c; i++) {
+    if (n->keys[i] == NULL || n->keys[i]->refcount == 0U) {
+      return false;
+    }
+    femu_slice_t k = kv_key_slice(n->keys[i]);
+    uint64_t expected_pfx = k.len == 0U ? 0ULL : femu_btree_key_prefix_be64(k.ptr, k.len);
+    if (n->prefixes[i] != expected_pfx || n->keys[i]->key_prefix_be != expected_pfx) {
+      return false;
+    }
+    if (i > 0U && femu_slice_cmp(kv_key_slice(n->keys[i - 1U]), k) >= 0) {
+      return false;
+    }
+    if (has_lo && femu_slice_cmp(k, lo_inc) < 0) {
+      return false;
+    }
+    if (has_hi && femu_slice_cmp(k, hi_exc) >= 0) {
+      return false;
+    }
+  }
+  if (n->is_leaf) {
+    if (n->height != 1U) {
+      return false;
+    }
+    *io_entries += (size_t)c;
+    return true;
+  }
+  if (n->height < 2U || n->height > FEMU_BTREE_MAX_HEIGHT) {
+    return false;
+  }
+  for (uint32_t i = 0U; i <= c; i++) {
+    const femu_btree_node_t *ch = n->children[i];
+    if (ch == NULL || ch->height + 1U != n->height) {
+      return false;
+    }
+    bool ch_has_lo = i > 0U ? true : has_lo;
+    femu_slice_t ch_lo = i > 0U ? kv_key_slice(n->keys[i - 1U]) : lo_inc;
+    bool ch_has_hi = i < c ? true : has_hi;
+    femu_slice_t ch_hi = i < c ? kv_key_slice(n->keys[i]) : hi_exc;
+    if (!check_node_invariants_rec(ch, false, ch_has_lo, ch_lo, ch_has_hi, ch_hi, io_entries)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool femu_btree_debug_check_invariants(const femu_cow_btree_t *tree) {
+  if (tree == NULL) {
+    return false;
+  }
+  if (tree->root == NULL) {
+    return tree->entry_count == 0U;
+  }
+  size_t counted = 0U;
+  femu_slice_t dummy = femu_slice_from_bytes(NULL, 0U);
+  if (!check_node_invariants_rec(tree->root, true, false, dummy, false, dummy, &counted)) {
+    return false;
+  }
+  return counted == tree->entry_count;
+}
+#endif
 
 #endif /* !C2PULSE */

@@ -1,13 +1,10 @@
+#if !defined(__APPLE__) && !defined(C2PULSE) && (defined(__linux__) || defined(__unix__))
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "femu_json.h"
-
-#include <errno.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#include "FemuJsonEscape.h"
-#include "femu_simd_scan.h"
 
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
@@ -27,6 +24,81 @@ size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
 }
 
 #ifndef C2PULSE
+
+#include <errno.h>
+#include <locale.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#elif defined(__linux__) || defined(__unix__)
+#include <pthread.h>
+static locale_t g_femu_json_c_locale;
+static pthread_once_t g_femu_json_c_locale_once = PTHREAD_ONCE_INIT;
+static void init_femu_json_c_locale(void) {
+  g_femu_json_c_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+}
+#endif
+
+#include "FemuJsonEscape.h"
+#include "femu_simd_scan.h"
+
+static double c_locale_strtod(char *num_cstr, size_t tlen, char **out_endptr) {
+#if defined(__APPLE__)
+  (void)tlen;
+  return strtod_l(num_cstr, out_endptr, NULL);
+#elif defined(__linux__) || defined(__unix__)
+  (void)tlen;
+  pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);
+  if (g_femu_json_c_locale != (locale_t)0) {
+    locale_t prev = uselocale(g_femu_json_c_locale);
+    double v = strtod(num_cstr, out_endptr);
+    uselocale(prev);
+    return v;
+  }
+  return strtod(num_cstr, out_endptr);
+#else
+  const struct lconv *lc = localeconv();
+  char dp = (lc != NULL && lc->decimal_point != NULL && lc->decimal_point[0] != '\0')
+                ? lc->decimal_point[0]
+                : '.';
+  if (dp != '.') {
+    for (size_t i = 0U; i < tlen; i++) {
+      if (num_cstr[i] == '.') {
+        num_cstr[i] = dp;
+      }
+    }
+  }
+  return strtod(num_cstr, out_endptr);
+#endif
+}
+
+static int c_locale_snprintf_f64(char *dst, size_t cap, double dv) {
+#if defined(__APPLE__)
+  return snprintf_l(dst, cap, NULL, "%.17g", dv);
+#elif defined(__linux__) || defined(__unix__)
+  pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);
+  if (g_femu_json_c_locale != (locale_t)0) {
+    locale_t prev = uselocale(g_femu_json_c_locale);
+    int n = snprintf(dst, cap, "%.17g", dv);
+    uselocale(prev);
+    return n;
+  }
+  return snprintf(dst, cap, "%.17g", dv);
+#else
+  int n = snprintf(dst, cap, "%.17g", dv);
+  if (n > 0 && (size_t)n < cap) {
+    for (int i = 0; i < n; i++) {
+      if (dst[i] == ',') {
+        dst[i] = '.';
+      }
+    }
+  }
+  return n;
+#endif
+}
 
 typedef struct {
   const uint8_t *src;
@@ -288,7 +360,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
 
   errno = 0;
   char *endptr = NULL;
-  double dv = strtod(num_cstr, &endptr);
+  double dv = c_locale_strtod(num_cstr, tlen, &endptr);
   if (endptr != num_cstr + tlen) {
     return FEMU_JSON_ERR_SYNTAX;
   }
@@ -575,7 +647,7 @@ femu_json_err_t femu_json_parse_ex(femu_slice_t input,
     *out_err_offset = 0U;
   }
   if (arena == NULL || out_root == NULL || (input.len > 0U && input.ptr == NULL) ||
-      input.len > (size_t)UINT32_MAX) {
+      input.len > (size_t)UINT32_MAX || opts.max_depth > FEMU_JSON_HARD_MAX_DEPTH) {
     return FEMU_JSON_ERR_INVALID_INPUT;
   }
   if (input.len == 0U) {
@@ -725,7 +797,9 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
     case FEMU_JSON_INT64: {
       char tmp[32];
       int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v->u.int64_val);
-      return (n > 0 && jw_put_bytes(w, tmp, (size_t)n)) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
+      return (n > 0 && (size_t)n < sizeof(tmp) && jw_put_bytes(w, tmp, (size_t)n))
+                 ? FEMU_JSON_OK
+                 : FEMU_JSON_ERR_OOM;
     }
     case FEMU_JSON_DOUBLE: {
       if (!isfinite(v->u.double_val)) {
@@ -733,8 +807,9 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
       }
       double dv = v->u.double_val == 0.0 ? 0.0 : v->u.double_val;
       char tmp[64];
-      int n = snprintf(tmp, sizeof(tmp) - 3U, "%.17g", dv);
-      if (n <= 0) {
+      const size_t fmt_cap = sizeof(tmp) - 3U;
+      int n = c_locale_snprintf_f64(tmp, fmt_cap, dv);
+      if (n <= 0 || (size_t)n >= fmt_cap) {
         return FEMU_JSON_ERR_OOM;
       }
       if (strchr(tmp, '.') == NULL && strchr(tmp, 'e') == NULL && strchr(tmp, 'E') == NULL) {

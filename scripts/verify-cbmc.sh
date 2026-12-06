@@ -41,8 +41,14 @@ echo "[cbmc] verify_cow_btree.c (proof_cow_btree_split_and_get) ..."
 echo "[cbmc] verify_cow_btree.c (proof_cow_btree_snapshot_isolation) ..."
 # shellcheck disable=SC2086
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 \
-  --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.2:2,femu_btree_get.0:1,femu_btree_upsert.0:1 --unwind 3 \
+  --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.2:2,femu_btree_get.0:1,femu_btree_upsert.0:1 --unwind 6 \
   --function proof_cow_btree_snapshot_isolation verification/cbmc/verify_cow_btree.c
+
+echo "[cbmc] verify_cow_btree.c (proof_cow_btree_remove_rebalance) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 \
+  --unwindset upsert_cow_rec:2,remove_cow_rec:2,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4 \
+  --function proof_cow_btree_remove_rebalance verification/cbmc/verify_cow_btree.c
 
 echo "[cbmc] verify_json_crypto.c (proof_crypto_ct_and_b64url) ..."
 # shellcheck disable=SC2086

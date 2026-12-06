@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <float.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1656,21 +1657,32 @@ static void run_pict_crypto_jwt(void) {
       CHECK(femu_base64url_decode_ex(femu_slice_from_cstr("AB"), false, &arena, &dec) == FEMU_CRYPTO_OK);
     }
 
-    /* JWT encode / verify matrix */
+    /* JWT encode / verify matrix (`short_key_16` < 32B must be rejected for HS256 per RFC 7518 §3.2) */
     femu_slice_t claims = femu_slice_from_cstr("{\"sub\":\"u123\",\"aud\":\"proj-1\",\"exp\":3600}");
     femu_slice_t tok;
-    CHECK(femu_jwt_encode_hs256(claims, kslice, &arena, &tok) == FEMU_CRYPTO_OK);
     femu_jwt_verified_t ver;
+    uint8_t hs_key32[32];
+    for (size_t i = 0U; i < 32U; i++) hs_key32[i] = (uint8_t)(0x5CU ^ (uint8_t)i);
+    femu_slice_t jwt_key = klen >= FEMU_JWT_HS256_MIN_SECRET_BYTES
+                               ? kslice
+                               : femu_slice_from_bytes(hs_key32, sizeof(hs_key32));
+    if (klen < FEMU_JWT_HS256_MIN_SECRET_BYTES) {
+      CHECK(femu_jwt_encode_hs256(claims, kslice, &arena, &tok) == FEMU_CRYPTO_ERR_INVALID_INPUT);
+    }
+    CHECK(femu_jwt_encode_hs256(claims, jwt_key, &arena, &tok) == FEMU_CRYPTO_OK);
+    if (klen < FEMU_JWT_HS256_MIN_SECRET_BYTES) {
+      CHECK(femu_jwt_decode_and_verify(tok, kslice, false, &arena, &ver) == FEMU_CRYPTO_ERR_INVALID_INPUT);
+    }
 
     if (strcmp(jwt_s, "hs256_valid") == 0) {
-      CHECK(femu_jwt_decode_and_verify(tok, kslice, false, &arena, &ver) == FEMU_CRYPTO_OK);
+      CHECK(femu_jwt_decode_and_verify(tok, jwt_key, false, &arena, &ver) == FEMU_CRYPTO_OK);
       const femu_json_val_t *sub = femu_json_object_get(&ver.payload, femu_slice_from_cstr("sub"));
       CHECK(sub != NULL && femu_slice_eq(sub->u.str_val, femu_slice_from_cstr("u123")));
     } else if (strcmp(jwt_s, "hs256_sig_tampered") == 0) {
       uint8_t *mut = (uint8_t *)femu_arena_alloc_aligned(&arena, tok.len, 1U);
       memcpy(mut, tok.ptr, tok.len);
       mut[tok.len - 2U] = (mut[tok.len - 2U] == 'A') ? 'B' : 'A';
-      CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes(mut, tok.len), kslice, false, &arena, &ver) ==
+      CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes(mut, tok.len), jwt_key, false, &arena, &ver) ==
             FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH);
     } else if (strcmp(jwt_s, "hs256_payload_tampered") == 0) {
       femu_slice_t bad_pay;
@@ -1685,7 +1697,7 @@ static void run_pict_crypto_jwt(void) {
       memcpy(forged + hlen + 1U, bad_pay.ptr, bad_pay.len);
       memcpy(forged + hlen + 1U + bad_pay.len, d2p, slen);
       CHECK(femu_jwt_decode_and_verify(
-                femu_slice_from_bytes(forged, hlen + 1U + bad_pay.len + slen), kslice, true, &arena, &ver) ==
+                femu_slice_from_bytes(forged, hlen + 1U + bad_pay.len + slen), jwt_key, true, &arena, &ver) ==
             FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH);
     } else {
       /* `alg: "none"` unsecured token */
@@ -1762,16 +1774,22 @@ static void test_m2_mutation_boundaries(void) {
   CHECK(femu_arena_init(&arena, 8192U));
   femu_slice_t tok0, tok1;
   femu_jwt_verified_t ver;
-  CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr("{}"), femu_slice_from_bytes(NULL, 0U), &arena, &tok0) == FEMU_CRYPTO_OK);
-  CHECK(femu_jwt_decode_and_verify(tok0, femu_slice_from_bytes(NULL, 0U), false, &arena, &ver) == FEMU_CRYPTO_OK);
-  CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr("{}"), femu_slice_from_bytes(kbuf, 1U), &arena, &tok1) == FEMU_CRYPTO_OK);
+  /* RFC 7518 §3.2: `< 32`-byte HS256 secrets (`0`, `1`, `31` bytes) MUST fail closed */
+  CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr("{}"), femu_slice_from_bytes(NULL, 0U), &arena, &tok0) ==
+        FEMU_CRYPTO_ERR_INVALID_INPUT);
+  CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr("{}"), femu_slice_from_bytes(kbuf, 31U), &arena, &tok0) ==
+        FEMU_CRYPTO_ERR_INVALID_INPUT);
+  CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr("{}"), femu_slice_from_bytes(kbuf, 32U), &arena, &tok1) ==
+        FEMU_CRYPTO_OK);
+  CHECK(femu_jwt_decode_and_verify(tok1, femu_slice_from_bytes(kbuf, 31U), false, &arena, &ver) ==
+        FEMU_CRYPTO_ERR_INVALID_INPUT);
   /* Place a trailing `'.'` immediately past `tok1.len` to catch any out-of-slice `i <= token.len` read */
   uint8_t *padded_tok = (uint8_t *)femu_arena_alloc_aligned(&arena, tok1.len + 2U, 1U);
   memcpy(padded_tok, tok1.ptr, tok1.len);
   padded_tok[tok1.len] = '.';
   padded_tok[tok1.len + 1U] = 'X';
   CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes(padded_tok, tok1.len),
-                                   femu_slice_from_bytes(kbuf, 1U), false, &arena, &ver) == FEMU_CRYPTO_OK);
+                                   femu_slice_from_bytes(kbuf, 32U), false, &arena, &ver) == FEMU_CRYPTO_OK);
   femu_arena_destroy(&arena);
 
   /* 4. CoW B+Tree empty key/val, 15->16 shared-leaf CoW insert, all 16 snapshots, & zero-leak check */
@@ -1807,8 +1825,131 @@ static void test_m2_mutation_boundaries(void) {
     CHECK(femu_btree_get(&tree, femu_slice_from_bytes(&k, 1U), &got) && got.len == 1U && got.ptr[0U] == k);
   }
   CHECK(femu_btree_get(&tree, femu_slice_from_bytes(&mid_k, 1U), &got) && got.len == 1U && got.ptr[0U] == mid_k);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_btree_debug_check_invariants(&tree));
+#endif
   femu_btree_destroy(&tree);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+#endif
+}
+
+static void test_m2_review_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 32768U));
+
+  /* 1. JSON locale independence (`LC_NUMERIC` with `','` decimal separator) & hard `max_depth` cap */
+  const char *saved_loc = setlocale(LC_NUMERIC, NULL);
+  char loc_copy[128] = "C";
+  if (saved_loc != NULL) {
+    snprintf(loc_copy, sizeof(loc_copy), "%s", saved_loc);
+  }
+  (void)(setlocale(LC_NUMERIC, "de_DE.UTF-8") || setlocale(LC_NUMERIC, "fr_FR.UTF-8"));
+  femu_json_val_t jnum, jrt;
+  CHECK(femu_json_parse(femu_slice_from_cstr("1.5"), &arena, &jnum) == FEMU_JSON_OK);
+  CHECK(jnum.kind == FEMU_JSON_DOUBLE && jnum.u.double_val == 1.5);
+  femu_slice_t jout;
+  CHECK(femu_json_write(&jnum, &arena, &jout) == FEMU_JSON_OK);
+  CHECK(femu_slice_eq(jout, femu_slice_from_cstr("1.5")));
+  jnum.u.double_val = 2.0;
+  CHECK(femu_json_write(&jnum, &arena, &jout) == FEMU_JSON_OK);
+  CHECK(femu_slice_eq(jout, femu_slice_from_cstr("2.0")));
+  CHECK(femu_json_parse(jout, &arena, &jrt) == FEMU_JSON_OK && jrt.u.double_val == 2.0);
+  setlocale(LC_NUMERIC, loc_copy);
+
+  femu_json_parse_opts_t over_depth = {FEMU_JSON_HARD_MAX_DEPTH + 1U, false};
+  CHECK(femu_json_parse_ex(femu_slice_from_cstr("{}"), &arena, over_depth, &jnum, NULL) ==
+        FEMU_JSON_ERR_INVALID_INPUT);
+
+  /* 2. JWT `crit` rejection (RFC 7515 §4.1.11), OOM propagation, & zeroed output on failure */
+  uint8_t sec32[32];
+  memset(sec32, 0x42U, sizeof(sec32));
+  femu_slice_t k32 = femu_slice_from_bytes(sec32, sizeof(sec32));
+
+  const char *crit_hdrs[] = {
+      "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}",
+      "{\"alg\":\"HS256\",\"crit\":[]}",
+      "{\"alg\":\"HS256\",\"crit\":\"exp\"}",
+      "{\"alg\":\"HS256\",\"crit\":[\"\"]}"};
+  const femu_crypto_err_t crit_expected[] = {
+      FEMU_CRYPTO_ERR_UNSUPPORTED_ALG,
+      FEMU_CRYPTO_ERR_MALFORMED_JWT,
+      FEMU_CRYPTO_ERR_MALFORMED_JWT,
+      FEMU_CRYPTO_ERR_MALFORMED_JWT};
+  femu_slice_t pay_b64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"u1\"}"), &arena, &pay_b64) == FEMU_CRYPTO_OK);
+  for (size_t i = 0U; i < 4U; i++) {
+    femu_slice_t hb64, sb64;
+    CHECK(femu_base64url_encode(femu_slice_from_cstr(crit_hdrs[i]), &arena, &hb64) == FEMU_CRYPTO_OK);
+    char signing[256];
+    int sl = snprintf(signing, sizeof(signing), "%.*s.%.*s",
+                      (int)hb64.len, (const char *)hb64.ptr, (int)pay_b64.len, (const char *)pay_b64.ptr);
+    uint8_t mac[32];
+    femu_hmac_sha256(k32, femu_slice_from_bytes((const uint8_t *)signing, (size_t)sl), mac);
+    CHECK(femu_base64url_encode(femu_slice_from_bytes(mac, 32U), &arena, &sb64) == FEMU_CRYPTO_OK);
+    char full_tok[384];
+    int fl = snprintf(full_tok, sizeof(full_tok), "%s.%.*s", signing, (int)sb64.len, (const char *)sb64.ptr);
+    femu_jwt_verified_t ver;
+    ver.alg = femu_slice_from_cstr("stale");
+    CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes((const uint8_t *)full_tok, (size_t)fl),
+                                     k32, true, &arena, &ver) == crit_expected[i]);
+    CHECK(ver.alg.ptr == NULL && ver.alg.len == 0U);
+  }
+
+  /* Verify OOM propagation (`FEMU_CRYPTO_ERR_OOM`, not `MALFORMED_JWT`) under a tiny bounded arena */
+  femu_slice_t valid_tok;
+  CHECK(femu_jwt_encode_hs256(
+            femu_slice_from_cstr("{\"sub\":\"long_claim_value_exceeding_tiny_arena_budget_0123456789\"}"),
+            k32, &arena, &valid_tok) == FEMU_CRYPTO_OK);
+  femu_arena_t tiny_arena;
+  CHECK(femu_arena_init_bounded(&tiny_arena, 32U, 64U));
+  femu_jwt_verified_t tiny_ver;
+  CHECK(femu_jwt_decode_and_verify(valid_tok, k32, false, &tiny_arena, &tiny_ver) == FEMU_CRYPTO_ERR_OOM);
+  femu_arena_destroy(&tiny_arena);
+
+  /* SHA-256 cumulative `>= 2^61`-byte overflow guard in `femu_sha256_final_ok` */
+  femu_sha256_ctx_t octx;
+  femu_sha256_init(&octx);
+  octx.total_bytes = FEMU_SHA256_MAX_INPUT_BYTES;
+  uint8_t one_b = 0x41U, odig[32];
+  femu_sha256_update(&octx, &one_b, 1U);
+  CHECK(!femu_sha256_final_ok(&octx, odig));
+
+  femu_arena_destroy(&arena);
+
+  /* 3. Height-3+ CoW B+Tree structural occupancy invariant across 600 inserts, snapshots, & 600 deletes */
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  for (uint32_t i = 0U; i < 600U; i++) {
+    uint32_t perm = (i * 197U + 31U) % 600U;
+    char kb[16], vb[16];
+    int kl = snprintf(kb, sizeof(kb), "doc_%04u", perm);
+    int vl = snprintf(vb, sizeof(vb), "val_%04u", perm);
+    CHECK(femu_btree_upsert(&tree, femu_slice_from_bytes((const uint8_t *)kb, (size_t)kl),
+                            femu_slice_from_bytes((const uint8_t *)vb, (size_t)vl), NULL) == FEMU_STORE_OK);
+    if (i == 299U) {
+      CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("mid300")) == FEMU_STORE_OK);
+    }
+    if ((i % 25U) == 24U) {
+      CHECK(femu_btree_debug_check_invariants(&tree));
+    }
+  }
+  CHECK(femu_btree_debug_check_invariants(&tree));
+  for (uint32_t i = 0U; i < 600U; i++) {
+    uint32_t perm = (i * 353U + 17U) % 600U;
+    char kb[16];
+    int kl = snprintf(kb, sizeof(kb), "doc_%04u", perm);
+    bool rem = false;
+    CHECK(femu_btree_remove(&tree, femu_slice_from_bytes((const uint8_t *)kb, (size_t)kl), &rem) == FEMU_STORE_OK && rem);
+    if ((i % 25U) == 24U) {
+      CHECK(femu_btree_debug_check_invariants(&tree));
+    }
+  }
+  CHECK(tree.root == NULL && tree.entry_count == 0U);
+  CHECK(femu_btree_restore(&tree, femu_slice_from_cstr("mid300")) == FEMU_STORE_OK);
+  CHECK(tree.entry_count == 300U && femu_btree_debug_check_invariants(&tree));
+  femu_btree_destroy(&tree);
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
 }
@@ -1821,6 +1962,7 @@ int main(void) {
   test_json_codec_and_zero_copy();
   test_crypto_hashes_base64_and_jwt();
   test_m2_mutation_boundaries();
+  test_m2_review_regressions();
   run_pict_utf8_resource_path();
   run_pict_protobuf_wire();
   run_pict_firestore_order_key();

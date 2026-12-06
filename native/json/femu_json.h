@@ -13,6 +13,10 @@
 #define FEMU_JSON_DEFAULT_MAX_DEPTH 64U /* Matches `fireemu_core_types::json::MAX_DEPTH` */
 #endif
 
+#ifndef FEMU_JSON_HARD_MAX_DEPTH
+#define FEMU_JSON_HARD_MAX_DEPTH 512U /* Hard C-stack safety ceiling on `opts.max_depth` */
+#endif
+
 typedef enum {
   FEMU_JSON_NULL = 0,
   FEMU_JSON_BOOL,
@@ -65,7 +69,7 @@ struct femu_json_val {
 };
 
 typedef struct {
-  uint32_t max_depth;          /* 0 uses `FEMU_JSON_DEFAULT_MAX_DEPTH` (64) */
+  uint32_t max_depth;          /* 0 uses `FEMU_JSON_DEFAULT_MAX_DEPTH` (64); > `FEMU_JSON_HARD_MAX_DEPTH` returns `FEMU_JSON_ERR_INVALID_INPUT` */
   bool allow_nonfinite_float;  /* false = reject `1e400 -> Inf` (RFC 8259 / serde_json); true = match `json.rs` */
 } femu_json_parse_opts_t;
 
@@ -98,7 +102,9 @@ size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _ensures(return >= start && return <= len)
   _ensures(return < len ==> !femu_json_is_ws(buf[return]));
 
-/* --- Public Zero-Copy SIMD Tape JSON Parser, Object Lookup & Canonical Serializer --- */
+/* --- Public Zero-Copy SIMD Tape JSON Parser, Object Lookup & Canonical Serializer ---
+ * Note: Arena allocations performed before an error return remain owned by `arena` until
+ * `femu_arena_restore` / `femu_arena_reset_state` / `femu_arena_destroy`. */
 
 femu_json_err_t femu_json_parse_ex(femu_slice_t input,
                                    femu_arena_t *arena,

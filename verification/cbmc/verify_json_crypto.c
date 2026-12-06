@@ -22,7 +22,7 @@
 uint8_t nondet_u8(void);
 uint32_t nondet_u32(void);
 
-/* Harness 1: Pulse `ct_memeq` exact equivalence + untrusted `Base64url` decoder safety under OOM */
+/* Harness 1: Pulse `ct_memeq` exact equivalence + untrusted `Base64url` decoder roundtrips (`0..3` B) */
 void proof_crypto_ct_and_b64url(void) {
   uint32_t clen = nondet_u32();
   __CPROVER_assume(clen <= 4U);
@@ -37,8 +37,8 @@ void proof_crypto_ct_and_b64url(void) {
   if (!femu_arena_init(&arena, 64U)) {
     return;
   }
-  /* Symbolic untrusted 0..4 byte Base64url input: `len == 1` MUST be rejected, and any accepted
-     canonical decode (`rlen` in `0..3`) MUST roundtrip identically through `femu_base64url_encode`. */
+  /* Symbolic untrusted 0..4 byte Base64url input: `len == 1` MUST be rejected, and EVERY accepted
+     canonical decode (`dec.len` in `0..3`) MUST roundtrip identically through `femu_base64url_encode`. */
   uint32_t blen = nondet_u32();
   __CPROVER_assume(blen <= 4U);
   uint8_t bbuf[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
@@ -50,11 +50,24 @@ void proof_crypto_ct_and_b64url(void) {
   }
   if (derr == FEMU_CRYPTO_OK) {
     assert(dec.len <= 3U);
-    if (dec.len == 3U) {
-      femu_slice_t reenc;
-      if (femu_base64url_encode(dec, &arena, &reenc) == FEMU_CRYPTO_OK) {
-        assert(reenc.len == 4U);
-        assert(reenc.ptr[0U] == bbuf[0U] && reenc.ptr[1U] == bbuf[1U] &&
+    femu_slice_t reenc;
+    if (dec.len == 0U) {
+      assert(blen == 0U);
+    } else if (dec.len == 1U) {
+      assert(blen == 2U);
+      if (femu_base64url_encode(femu_slice_from_bytes(dec.ptr, 1U), &arena, &reenc) == FEMU_CRYPTO_OK) {
+        assert(reenc.len == 2U && reenc.ptr[0U] == bbuf[0U] && reenc.ptr[1U] == bbuf[1U]);
+      }
+    } else if (dec.len == 2U) {
+      assert(blen == 3U);
+      if (femu_base64url_encode(femu_slice_from_bytes(dec.ptr, 2U), &arena, &reenc) == FEMU_CRYPTO_OK) {
+        assert(reenc.len == 3U && reenc.ptr[0U] == bbuf[0U] && reenc.ptr[1U] == bbuf[1U] &&
+               reenc.ptr[2U] == bbuf[2U]);
+      }
+    } else {
+      assert(blen == 4U);
+      if (femu_base64url_encode(femu_slice_from_bytes(dec.ptr, 3U), &arena, &reenc) == FEMU_CRYPTO_OK) {
+        assert(reenc.len == 4U && reenc.ptr[0U] == bbuf[0U] && reenc.ptr[1U] == bbuf[1U] &&
                reenc.ptr[2U] == bbuf[2U] && reenc.ptr[3U] == bbuf[3U]);
       }
     }

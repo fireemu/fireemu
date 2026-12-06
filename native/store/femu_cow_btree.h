@@ -112,6 +112,8 @@ uint32_t femu_btree_prefix_lower_bound(_array const uint64_t *prefixes, uint32_t
 void femu_btree_init(femu_cow_btree_t *tree);
 void femu_btree_destroy(femu_cow_btree_t *tree);
 
+/* Point lookup. If found, `*out_val` borrows bytes inside the live tree and remains valid until
+ * the next mutating call (`upsert`, `remove`, `restore`, `reset_state`) or `femu_btree_destroy`. */
 bool femu_btree_get(const femu_cow_btree_t *tree, femu_slice_t key, femu_slice_t *out_val);
 
 femu_store_err_t femu_btree_upsert(femu_cow_btree_t *tree,
@@ -123,7 +125,12 @@ femu_store_err_t femu_btree_remove(femu_cow_btree_t *tree,
                                    femu_slice_t key,
                                    bool *out_removed);
 
-/* O(1) Copy-on-Write session snapshot operations (`TestWorld` control plane) */
+/* Copy-on-Write session snapshot operations (`TestWorld` control plane):
+ * - `checkpoint` onto an unused slot is strict worst-case O(1) (retains root pointer).
+ * - Overwriting an existing `checkpoint`, `restore`, `delete_checkpoint`, `rebaseline`, and
+ *   `reset_state` swap root pointers in O(1) plus O(U) synchronous reclamation of the U nodes
+ *   whose reference count drops to zero (O(1) when U = 0, i.e., still shared).
+ * - Valid snapshot names are 1..`FEMU_BTREE_MAX_SNAP_NAME_LEN` bytes matching `[A-Za-z0-9._-]`. */
 femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name);
 femu_store_err_t femu_btree_restore(femu_cow_btree_t *tree, femu_slice_t name);
 femu_store_err_t femu_btree_delete_checkpoint(femu_cow_btree_t *tree, femu_slice_t name);
@@ -131,7 +138,8 @@ femu_store_err_t femu_btree_rebaseline(femu_cow_btree_t *tree);
 femu_store_err_t femu_btree_reset_state(femu_cow_btree_t *tree);
 
 /* Bidirectional range scan with Unbounded / Included / Excluded start & end cursors.
- * Returns number of entries visited before completion or visitor early stop (`return false`). */
+ * `visitor` borrows key/value slices from `tree` and MUST NOT mutate or destroy `tree` during
+ * the scan. Returns number of entries visited before completion or visitor early stop (`false`). */
 size_t femu_btree_range_scan(const femu_cow_btree_t *tree,
                              femu_range_bound_t start_bound,
                              femu_range_bound_t end_bound,
@@ -144,6 +152,7 @@ size_t femu_btree_range_scan(const femu_cow_btree_t *tree,
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
 size_t femu_btree_debug_live_nodes(void);
 size_t femu_btree_debug_live_kvs(void);
+bool femu_btree_debug_check_invariants(const femu_cow_btree_t *tree);
 #endif
 
 #endif
