@@ -171,10 +171,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         inbound.drain(..decoded);
-        // A near-limit frame must not pin its allocation for the life of the connection.
-        if inbound.capacity() > RETAINED_INBOUND_BYTES && inbound.len() <= READ_CHUNK_BYTES {
-            inbound.shrink_to(READ_CHUNK_BYTES);
-        }
+        release_spare_capacity(&mut inbound);
         tokio::select! {
             live = sub.live.recv() => match live {
                 Ok(text) => {
@@ -191,6 +188,15 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 n => inbound.extend_from_slice(&chunk[..n]),
             },
         }
+    }
+}
+
+/// Releases the allocation a near-limit frame left behind, so it is not pinned for the life of
+/// the connection: once the buffer holds at most one chunk again, a capacity above
+/// [`RETAINED_INBOUND_BYTES`] is cut back to one chunk.
+fn release_spare_capacity(inbound: &mut Vec<u8>) {
+    if inbound.capacity() > RETAINED_INBOUND_BYTES && inbound.len() <= READ_CHUNK_BYTES {
+        inbound.shrink_to(READ_CHUNK_BYTES);
     }
 }
 
@@ -458,6 +464,35 @@ mod write_tests {
             .unwrap();
         assert_eq!(server_frame(&mut client).await.0, 0x8);
         connection.await.unwrap().unwrap();
+    }
+
+    /// The inbound buffer gives back what a large frame left behind, and only then: an 8 KiB
+    /// read chunk, a 64 KiB retained capacity.
+    #[test]
+    fn spare_inbound_capacity_is_released_only_after_a_large_frame() {
+        // A 1 MiB frame was decoded; one partial chunk remains.
+        let mut inbound = Vec::with_capacity(1 << 20);
+        inbound.resize(8 * 1024, 0);
+        release_spare_capacity(&mut inbound);
+        assert!(inbound.capacity() < 64 * 1024, "{}", inbound.capacity());
+        assert_eq!(inbound.len(), 8 * 1024);
+
+        // A partial large frame is still being received: keep its allocation.
+        let mut inbound = Vec::with_capacity(1 << 20);
+        inbound.resize(8 * 1024 + 1, 0);
+        release_spare_capacity(&mut inbound);
+        assert!(inbound.capacity() >= 1 << 20);
+
+        // An ordinary buffer is left alone.
+        let mut inbound = Vec::with_capacity(32 * 1024);
+        inbound.resize(100, 0);
+        release_spare_capacity(&mut inbound);
+        assert!(inbound.capacity() >= 32 * 1024);
+
+        // Exactly at the retained capacity is not above it.
+        let mut inbound = Vec::with_capacity(64 * 1024);
+        release_spare_capacity(&mut inbound);
+        assert!(inbound.capacity() >= 64 * 1024);
     }
 
     /// L9: descriptor exhaustion is waited out with the shared backoff instead of being
