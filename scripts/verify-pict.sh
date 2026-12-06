@@ -27,7 +27,7 @@ for model in verification/pict/*.pict; do
   echo "[pict] $name ..."
   if [ -f "$seed" ]; then
     "$pict_bin" "$model" "/e:$seed" > "$gen"
-    "$pict_check" "$seed" "$gen"
+    "$pict_check" "$model" "$seed" "$gen"
   else
     "$pict_bin" "$model" > "$gen"
   fi

@@ -1,7 +1,8 @@
 {
   "include": "proof/fstar",
   "fstarArgs": "--warn_error -288",
-  "z3rlimit": 30,
+  "z3rlimit": 15,
+  "timeout": 60,
   "proofOnly": true,
-  "failOnGaps": true
+  "failOnSpecGaps": true
 }

@@ -1,0 +1,10 @@
+# Combinatorial model for UTF-8 validation, Firestore IDs, Resource Paths, and Field Names
+EncodingClass: ascii, two_byte, three_byte_bmp, four_byte_astral, overlong_or_surrogate, truncated_multibyte, control_c0_c1_del
+SegmentShape: normal, empty, single_dot, double_dot, double_underscore_short, double_underscore_reserved, max_1500_bytes, over_1500_bytes
+NamespaceForm: standard_default, custom_db_named_documents, missing_prefix, odd_relative_segments, depth_100_exact, depth_101_exceeded
+TotalDocBytes: normal, exact_6144, exceed_6145
+Context: document_path, stored_field_name, query_field_name
+
+IF [SegmentShape] = "empty" OR [SegmentShape] = "single_dot" OR [SegmentShape] = "double_dot" THEN [EncodingClass] = "ascii";
+IF [TotalDocBytes] <> "normal" THEN [Context] = "document_path" AND [NamespaceForm] = "standard_default";
+IF [NamespaceForm] <> "standard_default" THEN [Context] = "document_path";

@@ -1,0 +1,641 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::hint::black_box;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use fireemu_core_firestore::path::DocumentPath;
+use fireemu_core_firestore::size::document_name_size;
+use fireemu_core_firestore::value::{GeoPoint, Timestamp, Value};
+use fireemu_core_types::ids::DocumentId;
+use fireemu_proto_firestore::google::firestore::v1 as pb;
+use fireemu_proto_firestore::google::r#type::LatLng;
+use prost::Message;
+
+const MAX_NESTING_DEPTH: u32 = 20;
+
+fn is_dunder_reserved(s: &str) -> bool {
+    s.len() >= 4 && s.starts_with("__") && s.ends_with("__")
+}
+
+fn validate_field_name_ref(s: &str, allow_dunder_name: bool) -> bool {
+    if s.is_empty() || s.chars().any(char::is_control) || s.len() > 1500 {
+        return false;
+    }
+    if is_dunder_reserved(s) {
+        return allow_dunder_name && s == "__name__";
+    }
+    true
+}
+
+fn encode_pb_value(v: &Value) -> pb::Value {
+    use pb::value::ValueType as V;
+    let value_type = match v {
+        Value::Null => V::NullValue(0),
+        Value::Boolean(b) => V::BooleanValue(*b),
+        Value::Integer(i) => V::IntegerValue(*i),
+        Value::Double(d) => V::DoubleValue(*d),
+        Value::Timestamp(t) => V::TimestampValue(prost_types::Timestamp {
+            seconds: t.seconds(),
+            nanos: t.nanos() as i32,
+        }),
+        Value::String(s) => V::StringValue(s.clone()),
+        Value::Bytes(b) => V::BytesValue(b.clone()),
+        Value::Reference(r) => V::ReferenceValue(r.clone()),
+        Value::GeoPoint(g) => V::GeoPointValue(LatLng {
+            latitude: g.latitude(),
+            longitude: g.longitude(),
+        }),
+        Value::Array(items) => V::ArrayValue(pb::ArrayValue {
+            values: items.iter().map(encode_pb_value).collect(),
+        }),
+        Value::Vector(dims) => {
+            let mut fields = HashMap::new();
+            fields.insert(
+                "__type__".to_string(),
+                pb::Value {
+                    value_type: Some(V::StringValue("__vector__".to_string())),
+                },
+            );
+            fields.insert(
+                "value".to_string(),
+                pb::Value {
+                    value_type: Some(V::ArrayValue(pb::ArrayValue {
+                        values: dims
+                            .iter()
+                            .map(|d| pb::Value {
+                                value_type: Some(V::DoubleValue(*d)),
+                            })
+                            .collect(),
+                    })),
+                },
+            );
+            V::MapValue(pb::MapValue { fields })
+        }
+        Value::Map(entries) => {
+            let mut fields = HashMap::new();
+            for (k, val) in entries {
+                fields.insert(k.clone(), encode_pb_value(val));
+            }
+            V::MapValue(pb::MapValue { fields })
+        }
+    };
+    pb::Value {
+        value_type: Some(value_type),
+    }
+}
+
+fn decode_pb_value_ref(v: &pb::Value, depth: u32) -> Result<Value, &'static str> {
+    use pb::value::ValueType as V;
+    let Some(vt) = &v.value_type else {
+        return Err("missing value_type");
+    };
+    match vt {
+        V::NullValue(_) => Ok(Value::Null),
+        V::BooleanValue(b) => Ok(Value::Boolean(*b)),
+        V::IntegerValue(i) => Ok(Value::Integer(*i)),
+        V::DoubleValue(d) => Ok(Value::Double(*d)),
+        V::TimestampValue(t) => {
+            let ns = u32::try_from(t.nanos).map_err(|_| "neg nanos")?;
+            let ts = Timestamp::new(t.seconds, ns).map_err(|_| "ts range")?;
+            Ok(Value::Timestamp(ts))
+        }
+        V::StringValue(s) => Ok(Value::String(s.clone())),
+        V::BytesValue(b) => Ok(Value::Bytes(b.clone())),
+        V::ReferenceValue(r) => Ok(Value::Reference(r.clone())),
+        V::GeoPointValue(g) => {
+            let gp = GeoPoint::new(g.latitude, g.longitude).map_err(|_| "geopoint")?;
+            Ok(Value::GeoPoint(gp))
+        }
+        V::ArrayValue(a) => {
+            if depth >= MAX_NESTING_DEPTH {
+                return Err("depth");
+            }
+            let mut out = Vec::with_capacity(a.values.len());
+            for item in &a.values {
+                out.push(decode_pb_value_ref(item, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        V::MapValue(m) => {
+            if m.fields.len() == 2 {
+                if let (Some(t), Some(val)) = (m.fields.get("__type__"), m.fields.get("value")) {
+                    if matches!(&t.value_type, Some(V::StringValue(s)) if s == "__vector__") {
+                        if let Some(V::ArrayValue(arr)) = &val.value_type {
+                            let mut dims = Vec::with_capacity(arr.values.len());
+                            for elem in &arr.values {
+                                match &elem.value_type {
+                                    Some(V::DoubleValue(d)) => dims.push(*d),
+                                    Some(V::IntegerValue(i)) => dims.push(*i as f64),
+                                    _ => return Err("vector elem"),
+                                }
+                            }
+                            return Ok(Value::Vector(dims));
+                        }
+                    }
+                }
+            }
+            if depth >= MAX_NESTING_DEPTH {
+                return Err("depth");
+            }
+            let mut sorted: Vec<(&String, &pb::Value)> = m.fields.iter().collect();
+            sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            let mut map = BTreeMap::new();
+            for (k, sub) in sorted {
+                if is_dunder_reserved(k) {
+                    return Err("reserved field");
+                }
+                map.insert(k.clone(), decode_pb_value_ref(sub, depth + 1)?);
+            }
+            Ok(Value::Map(map))
+        }
+        _ => Err("unsupported"),
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct XorShift64(u64);
+impl XorShift64 {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+fn build_value_corpus() -> Vec<Value> {
+    let mut v = vec![
+        Value::Null,
+        Value::Boolean(false),
+        Value::Boolean(true),
+        Value::Double(f64::NAN),
+        Value::Double(f64::from_bits(0x7ff8_0000_0000_0001)),
+        Value::Double(f64::from_bits(0xfff8_dead_beef_0001)),
+        Value::Double(f64::NEG_INFINITY),
+        Value::Double(-1e300),
+        Value::Double(-9_223_372_036_854_775_808.0 * 2.0),
+        Value::Double(-9_223_372_036_854_775_808.0), // == i64::MIN
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MIN + 1),
+        Value::Integer(i64::MIN + 1023),
+        Value::Integer(i64::MIN + 1024),
+        Value::Double(-9_223_372_036_854_774_784.0),
+        Value::Double(-9_007_199_254_740_994.0),
+        Value::Integer(-(1_i64 << 53) - 2),
+        Value::Integer(-(1_i64 << 53) - 1),
+        Value::Double(-9_007_199_254_740_992.0),
+        Value::Integer(-(1_i64 << 53)),
+        Value::Integer(-(1_i64 << 53) + 1),
+        Value::Double(-1.5),
+        Value::Integer(-1),
+        Value::Double(-1.0),
+        Value::Double(-0.5),
+        Value::Double(-f64::MIN_POSITIVE),
+        Value::Double(-f64::from_bits(1)), // negative subnormal
+        Value::Double(-0.0),
+        Value::Double(0.0),
+        Value::Integer(0),
+        Value::Double(f64::from_bits(1)), // positive subnormal
+        Value::Double(f64::MIN_POSITIVE),
+        Value::Double(0.5),
+        Value::Integer(1),
+        Value::Double(1.0),
+        Value::Double(1.5),
+        Value::Integer((1_i64 << 53) - 1),
+        Value::Integer(1_i64 << 53),
+        Value::Double(9_007_199_254_740_992.0),
+        Value::Integer((1_i64 << 53) + 1),
+        Value::Integer((1_i64 << 53) + 2),
+        Value::Double(9_007_199_254_740_994.0),
+        Value::Double(9_223_372_036_854_774_784.0),
+        Value::Integer(i64::MAX - 1023),
+        Value::Integer(i64::MAX - 1),
+        Value::Integer(i64::MAX),
+        Value::Double(9_223_372_036_854_775_808.0), // +2^63 > i64::MAX
+        Value::Double(1e300),
+        Value::Double(f64::INFINITY),
+        Value::Timestamp(Timestamp::new(-62_135_596_800, 0).unwrap()),
+        Value::Timestamp(Timestamp::new(-1, 999_999_999).unwrap()),
+        Value::Timestamp(Timestamp::new(0, 0).unwrap()),
+        Value::Timestamp(Timestamp::new(1_700_000_000, 123_456_789).unwrap()),
+        Value::Timestamp(Timestamp::new(253_402_300_799, 999_999_999).unwrap()),
+        Value::String(String::new()),
+        Value::String("\0".to_string()),
+        Value::String("\0\0".to_string()),
+        Value::String("\0\x01".to_string()),
+        Value::String("a".to_string()),
+        Value::String("a\0".to_string()),
+        Value::String("a\x01".to_string()),
+        Value::String("\u{FF10}".to_string()),  // BMP EF BC 90
+        Value::String("\u{10000}".to_string()), // Astral F0 90 80 80
+        Value::String("0123456789abcdef\0tail_after_simd_block".to_string()),
+        Value::Bytes(vec![]),
+        Value::Bytes(vec![0x00]),
+        Value::Bytes(vec![0x00, 0x00]),
+        Value::Bytes(vec![0x00, 0x01]),
+        Value::Bytes(vec![0x00, 0xff]),
+        Value::Bytes(vec![1, 2, 3, 0, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0]),
+        Value::Reference(String::new()),
+        Value::Reference("a".to_string()),
+        Value::Reference("a/".to_string()),
+        Value::Reference("a/b".to_string()),
+        Value::Reference("a!".to_string()),
+        Value::Reference("a\0".to_string()),
+        Value::Reference("projects/p/databases/(default)/documents/users/u1".to_string()),
+        Value::Reference("projects/p/databases/(default)/documents/users/u1/items/i1".to_string()),
+        Value::Reference("projects/p/databases/(default)/documents/users!/u1".to_string()),
+        Value::GeoPoint(GeoPoint::new(-90.0, -180.0).unwrap()),
+        Value::GeoPoint(GeoPoint::new(-0.0, 0.0).unwrap()),
+        Value::GeoPoint(GeoPoint::new(0.0, -0.0).unwrap()),
+        Value::GeoPoint(GeoPoint::new(90.0, 180.0).unwrap()),
+        Value::Array(vec![]),
+        Value::Array(vec![Value::Null]),
+        Value::Array(vec![Value::String(String::new())]),
+        Value::Array(vec![Value::String("\0".to_string()), Value::Integer(1)]),
+        Value::Array(vec![Value::String(String::new()), Value::Integer(2)]),
+        Value::Array(vec![Value::Integer((1_i64 << 53) + 1)]),
+        Value::Array(vec![Value::Double(9_007_199_254_740_992.0)]),
+        Value::Vector(vec![]),
+        Value::Vector(vec![9.0]),
+        Value::Vector(vec![-0.0]),
+        Value::Vector(vec![0.0]),
+        Value::Vector(vec![0.0, 0.0]),
+        Value::Vector(vec![1.0, -2.5, f64::INFINITY]),
+        Value::Map(BTreeMap::new()),
+        Value::Map(BTreeMap::from([(String::new(), Value::Null)])),
+        Value::Map(BTreeMap::from([("\0".to_string(), Value::Null)])),
+        Value::Map(BTreeMap::from([
+            ("a".to_string(), Value::Integer(1)),
+            ("b".to_string(), Value::Reference("a/b".to_string())),
+        ])),
+        Value::Map(BTreeMap::from([
+            ("a".to_string(), Value::Double(1.0)),
+            ("b".to_string(), Value::Reference("a!".to_string())),
+        ])),
+    ];
+
+    // Add deterministic pseudo-random numbers and strings
+    let mut rng = XorShift64(0x5eed_cafe_f00d_1234);
+    for _ in 0..40 {
+        let r = rng.next();
+        v.push(Value::Integer(r as i64));
+        let d = f64::from_bits(r);
+        if !d.is_nan() {
+            v.push(Value::Double(d));
+        }
+    }
+    v
+}
+
+fn run_diff_order_and_wire(c_cli: &str) {
+    let corpus = build_value_corpus();
+    let encoded: Vec<Vec<u8>> = corpus
+        .iter()
+        .map(|val| encode_pb_value(val).encode_to_vec())
+        .collect();
+
+    // Test ALL N x N pairs of corpus values!
+    let n = corpus.len();
+    let mut child = Command::new(c_cli)
+        .arg("diff-pb-order")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-pb-order");
+
+    let mut child_stdin = child.stdin.take().unwrap();
+    let encoded_clone = encoded.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 0..n {
+            let ha = to_hex(&encoded_clone[i]);
+            for j in 0..n {
+                let hb = to_hex(&encoded_clone[j]);
+                writeln!(child_stdin, "{ha}\t{hb}").unwrap();
+            }
+        }
+    });
+
+    let out = child.wait_with_output().expect("wait femu_cli");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-pb-order exited non-zero");
+
+    let reader = BufReader::new(&out.stdout[..]);
+    let mut lines = reader.lines();
+    let mut checked_pairs = 0usize;
+
+    for i in 0..n {
+        for j in 0..n {
+            let line = lines.next().expect("missing output line").unwrap();
+            let parts: Vec<&str> = line.split('\t').collect();
+            assert_eq!(
+                parts[0], "OK",
+                "unexpected decode error on pair ({i}, {j}): {line}"
+            );
+            let c_cmp: i32 = parts[1].parse().unwrap();
+            let rust_cmp = match corpus[i].canonical_cmp(&corpus[j]) {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            };
+            assert_eq!(
+                c_cmp.signum(),
+                rust_cmp,
+                "ORDER MISMATCH at ({i}, {j}):\n  left  = {:?}\n  right = {:?}\n  C     = {c_cmp}\n  Rust  = {rust_cmp}",
+                corpus[i],
+                corpus[j]
+            );
+            checked_pairs += 1;
+        }
+    }
+    println!(
+        "[diff-oracle] Verified {checked_pairs} all-pairs Protobuf decode + Canonical Order Key comparisons (0 divergences)."
+    );
+}
+
+fn run_diff_paths_and_utf8(c_cli: &str) {
+    let mut samples: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b".".to_vec(),
+        b"..".to_vec(),
+        b"...".to_vec(),
+        b"_".to_vec(),
+        b"__".to_vec(),
+        b"___".to_vec(),
+        b"____".to_vec(),
+        b"__name__".to_vec(),
+        b"__type__".to_vec(),
+        b"normal_id_123".to_vec(),
+        b"has/slash".to_vec(),
+        b"ctrl\x00nul".to_vec(),
+        b"ctrl\x1funit".to_vec(),
+        b"ctrl\x7fdel".to_vec(),
+        "ctrl\u{0085}c1".as_bytes().to_vec(),
+        "ctrl\u{009F}c1".as_bytes().to_vec(),
+        "\u{00A0}nbsp_allowed".as_bytes().to_vec(),
+        "\u{FF10}\u{1F600}mixed_utf16".as_bytes().to_vec(),
+        vec![b'a'; 1500],
+        vec![b'a'; 1501],
+        vec![0xED, 0xA0, 0x80],       // surrogate U+D800
+        vec![0xC0, 0xAF],             // overlong
+        vec![0xF4, 0x90, 0x80, 0x80], // > U+10FFFF
+        vec![0xF0, 0x9F, 0x98],       // truncated 4-byte
+        b"projects/p1/databases/(default)/documents/users/u1".to_vec(),
+        b"projects/documents/databases/documents/documents/users/u1/posts/p2".to_vec(),
+        b"projects/-bad/databases/(default)/documents/users/u1".to_vec(),
+        b"projects/p1/databases/bad-/documents/users/u1".to_vec(),
+        b"projects/p1/databases/(default)/documents/users".to_vec(),
+        b"projects/p1/databases/(default)/documents/users/.".to_vec(),
+        b"projects/p1/databases/(default)/documents/users/__x__".to_vec(),
+    ];
+
+    // Depth 100 vs Depth 101 paths
+    let rel100 = (0..100).map(|_| "c/d").collect::<Vec<_>>().join("/");
+    let rel101 = (0..101).map(|_| "c/d").collect::<Vec<_>>().join("/");
+    samples.push(format!("projects/p1/databases/(default)/documents/{rel100}").into_bytes());
+    samples.push(format!("projects/p1/databases/(default)/documents/{rel101}").into_bytes());
+
+    // Exact 6144 charged bytes vs 6145 charged bytes
+    let seg1000 = "a".repeat(1000);
+    let exact_rel = format!(
+        "{seg1000}/{seg1000}/{seg1000}/{seg1000}/{seg1000}/{}",
+        "b".repeat(6127 - 5005)
+    );
+    let over_rel = format!(
+        "{seg1000}/{seg1000}/{seg1000}/{seg1000}/{seg1000}/{}",
+        "b".repeat(6128 - 5005)
+    );
+    samples.push(format!("projects/p1/databases/(default)/documents/{exact_rel}").into_bytes());
+    samples.push(format!("projects/p1/databases/(default)/documents/{over_rel}").into_bytes());
+
+    // Add 500 pseudo-random byte slices to fuzz UTF-8 / ID / path boundaries
+    let mut rng = XorShift64(0x9876_5432_10fe_dcba);
+    for _ in 0..500 {
+        let len = (rng.next() % 48) as usize;
+        let mut b = Vec::with_capacity(len);
+        for _ in 0..len {
+            b.push((rng.next() & 0xff) as u8);
+        }
+        samples.push(b);
+    }
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-path")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-path");
+
+    let mut child_stdin = child.stdin.take().unwrap();
+    let samples_clone = samples.clone();
+    let writer = std::thread::spawn(move || {
+        for s in &samples_clone {
+            writeln!(child_stdin, "{}", to_hex(s)).unwrap();
+        }
+    });
+
+    let out = child.wait_with_output().expect("wait femu_cli diff-path");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-path failed");
+
+    let reader = BufReader::new(&out.stdout[..]);
+    for (idx, (sample, line_res)) in samples.iter().zip(reader.lines()).enumerate() {
+        let line = line_res.unwrap();
+        let cols: Vec<&str> = line.split('\t').collect();
+        let c_utf8 = cols[0] == "1";
+        let c_units: usize = cols[1].parse().unwrap();
+        let c_id = cols[2] == "1";
+        let c_sfn = cols[3] == "1";
+        let c_qfn = cols[4] == "1";
+        let c_doc = cols[5] == "1";
+        let c_depth: usize = cols[6].parse().unwrap();
+        let c_charged: usize = cols[7].parse().unwrap();
+
+        match std::str::from_utf8(sample) {
+            Err(_) => {
+                assert!(!c_utf8, "UTF-8 false positive at sample #{idx}: {sample:?}");
+                assert!(!c_id && !c_sfn && !c_qfn && !c_doc);
+            }
+            Ok(s) => {
+                assert!(c_utf8, "UTF-8 false negative at sample #{idx}: {s:?}");
+                assert_eq!(c_units, s.encode_utf16().count(), "UTF-16 unit mismatch at #{idx}");
+                assert_eq!(c_id, DocumentId::try_new(s).is_ok(), "DocumentId mismatch on {s:?}");
+                assert_eq!(
+                    c_sfn,
+                    validate_field_name_ref(s, false),
+                    "Stored field name mismatch on {s:?}"
+                );
+                assert_eq!(
+                    c_qfn,
+                    validate_field_name_ref(s, true),
+                    "Query field name mismatch on {s:?}"
+                );
+                match DocumentPath::from_resource_name(s) {
+                    None => assert!(!c_doc, "DocumentPath false positive on {s:?}"),
+                    Some(dp) => {
+                        assert!(c_doc, "DocumentPath false negative on {s:?}");
+                        assert_eq!(c_depth, dp.pairs().len(), "depth mismatch on {s:?}");
+                        assert_eq!(
+                            c_charged,
+                            document_name_size(&dp).unwrap() as usize,
+                            "document_name_size mismatch on {s:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    println!(
+        "[diff-oracle] Verified {} UTF-8, UTF-16 unit, DocumentId, FieldName, and DocumentPath cases (0 divergences).",
+        samples.len()
+    );
+}
+
+fn write_bench_fixtures_and_run_rust_bench(iters: u64) {
+    let val_a = Value::Map(BTreeMap::from([
+        (
+            "active".to_string(),
+            Value::Boolean(true),
+        ),
+        (
+            "embedding".to_string(),
+            Value::Vector(vec![0.125, -0.875, 1.5, 3.25, -2.0, 0.5, 0.0, 4.125]),
+        ),
+        (
+            "owner".to_string(),
+            Value::Reference(
+                "projects/my-prod-project-01/databases/(default)/documents/users/user_998877"
+                    .to_string(),
+            ),
+        ),
+        (
+            "score".to_string(),
+            Value::Integer((1_i64 << 53) + 1),
+        ),
+        (
+            "tags".to_string(),
+            Value::Array(vec![
+                Value::String("verified".to_string()),
+                Value::String("production-strict".to_string()),
+                Value::Timestamp(Timestamp::new(1_700_000_123, 456_000).unwrap()),
+            ]),
+        ),
+    ]));
+
+    let val_b = Value::Map(BTreeMap::from([
+        (
+            "active".to_string(),
+            Value::Boolean(true),
+        ),
+        (
+            "embedding".to_string(),
+            Value::Vector(vec![0.125, -0.875, 1.5, 3.25, -2.0, 0.5, 0.0, 4.25]),
+        ),
+        (
+            "owner".to_string(),
+            Value::Reference(
+                "projects/my-prod-project-01/databases/(default)/documents/users/user_998878"
+                    .to_string(),
+            ),
+        ),
+        (
+            "score".to_string(),
+            Value::Double(9_007_199_254_740_992.0),
+        ),
+        (
+            "tags".to_string(),
+            Value::Array(vec![
+                Value::String("verified".to_string()),
+                Value::String("production-strict".to_string()),
+                Value::Timestamp(Timestamp::new(1_700_000_123, 456_000).unwrap()),
+            ]),
+        ),
+    ]));
+
+    let wire_a = encode_pb_value(&val_a).encode_to_vec();
+    let wire_b = encode_pb_value(&val_b).encode_to_vec();
+
+    let mut f = File::create("build/bench_fixtures.bin").expect("create bench_fixtures.bin");
+    f.write_all(&(wire_a.len() as u32).to_le_bytes()).unwrap();
+    f.write_all(&wire_a).unwrap();
+    f.write_all(&(wire_b.len() as u32).to_le_bytes()).unwrap();
+    f.write_all(&wire_b).unwrap();
+
+    let doc_path_str = "projects/my-prod-project-01/databases/(default)/documents/organizations/org_987654/workspaces/ws_alpha/members/user_1234567890";
+
+    // Rust Benchmark 1: prost decode + Value decode + canonical_cmp
+    let mut sink_cmp: i32 = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let pba = pb::Value::decode(black_box(&wire_a[..])).unwrap();
+        let pbb = pb::Value::decode(black_box(&wire_b[..])).unwrap();
+        let da = decode_pb_value_ref(&pba, 0).unwrap();
+        let db = decode_pb_value_ref(&pbb, 0).unwrap();
+        sink_cmp = sink_cmp.wrapping_add(da.canonical_cmp(&db) as i32);
+    }
+    let dt_decode_cmp = t0.elapsed().as_nanos() as f64;
+
+    // Rust Benchmark 2: Pre-decoded Value AST `canonical_cmp` (used during BTree/index lookups in Rust fireemu)
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        sink_cmp = sink_cmp.wrapping_add(black_box(&val_a).canonical_cmp(black_box(&val_b)) as i32);
+    }
+    let dt_ast_cmp = t0.elapsed().as_nanos() as f64;
+
+    // Rust Benchmark 3: DocumentPath::from_resource_name + document_name_size
+    let mut sink_bytes: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        if let Some(dp) = DocumentPath::from_resource_name(black_box(doc_path_str)) {
+            sink_bytes = sink_bytes.wrapping_add(document_name_size(&dp).unwrap() as usize);
+        }
+    }
+    let dt_path = t0.elapsed().as_nanos() as f64;
+
+    println!(
+        "BENCH_RUST\tdecode_and_order_ns={:.2}\tpredecoded_cmp_ns={:.2}\tpath_parse_ns={:.2}\tsink={}/{}",
+        dt_decode_cmp / (iters as f64),
+        dt_ast_cmp / (iters as f64),
+        dt_path / (iters as f64),
+        sink_cmp,
+        sink_bytes
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(String::as_str).unwrap_or("diff");
+    let c_cli = args.get(2).map(String::as_str).unwrap_or("./build/femu_cli");
+
+    match mode {
+        "diff" => {
+            run_diff_order_and_wire(c_cli);
+            run_diff_paths_and_utf8(c_cli);
+        }
+        "bench" => {
+            let iters: u64 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(500_000);
+            write_bench_fixtures_and_run_rust_bench(iters);
+        }
+        _ => {
+            eprintln!("Usage: femu-diff-oracle <diff|bench> [c_cli] [iters]");
+            std::process::exit(1);
+        }
+    }
+}

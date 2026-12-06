@@ -1,0 +1,14 @@
+EncodingClass	SegmentShape	NamespaceForm	TotalDocBytes	Context
+ascii	normal	standard_default	normal	document_path
+ascii	normal	custom_db_named_documents	normal	document_path
+ascii	double_underscore_short	standard_default	normal	document_path
+ascii	double_underscore_reserved	standard_default	normal	stored_field_name
+ascii	double_underscore_reserved	standard_default	normal	query_field_name
+four_byte_astral	max_1500_bytes	standard_default	normal	document_path
+four_byte_astral	over_1500_bytes	standard_default	normal	document_path
+control_c0_c1_del	normal	standard_default	normal	document_path
+overlong_or_surrogate	normal	standard_default	normal	document_path
+ascii	normal	depth_100_exact	normal	document_path
+ascii	normal	depth_101_exceeded	normal	document_path
+ascii	normal	standard_default	exact_6144	document_path
+ascii	normal	standard_default	exceed_6145	document_path

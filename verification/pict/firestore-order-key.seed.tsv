@@ -1,0 +1,17 @@
+LeftKind	RightKind	NumericEdge	ByteStringEdge	ContainerEdge
+null	same_kind	none	none	flat
+nan	same_kind	nan_payload_variants	none	flat
+nan	adjacent_rank	inf_edges	none	flat
+double	same_kind	neg_zero_pos_zero	none	flat
+int64	cross_int_double	pow2_53_boundary	none	flat
+int64	cross_int_double	i64_min_exact_f64	none	flat
+int64	cross_int_double	i64_max_vs_pow2_63	none	flat
+int64	cross_int_double	fractional_mid	none	flat
+string	same_kind	none	bmp_vs_astral_utf8	flat
+string	same_kind	none	embedded_nul_0x00	flat
+bytes	same_kind	none	embedded_nul_0x00	flat
+reference	same_kind	none	slash_vs_bang_ref	flat
+geopoint	same_kind	neg_zero_pos_zero	none	flat
+array	same_kind	none	none	empty_vs_singleton
+vector	same_kind	nan_payload_variants	none	vector_len_vs_elem
+map	same_kind	none	embedded_nul_0x00	map_key_order_tiebreak

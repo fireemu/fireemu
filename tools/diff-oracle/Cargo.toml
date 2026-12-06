@@ -1,0 +1,16 @@
+[package]
+name = "femu-diff-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fireemu-core-types = { path = "../../../firebase-emulator/crates/fireemu-core-types" }
+fireemu-core-firestore = { path = "../../../firebase-emulator/crates/fireemu-core-firestore" }
+fireemu-proto-firestore = { path = "../../../firebase-emulator/crates/fireemu-proto-firestore" }
+prost = "0.13"
+prost-types = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

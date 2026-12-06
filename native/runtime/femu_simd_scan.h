@@ -1,0 +1,93 @@
+#ifndef FEMU_SIMD_SCAN_H
+#define FEMU_SIMD_SCAN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__)
+#include <arm_neon.h>
+#define FEMU_SIMD_BACKEND_NEON 1
+#elif !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__x86_64__) && defined(__SSE2__)
+#include <emmintrin.h>
+#define FEMU_SIMD_BACKEND_SSE2 1
+#endif
+
+/*
+ * Return index in [0..15] of the first byte >= 0x80 in `p[0..15]`, or 16 if all 16 bytes are ASCII.
+ * Verified bit-exact across NEON, SSE2, and scalar in `verification/smt/verify_simd_equiv.smt2`.
+ */
+static inline uint32_t femu_simd_first_non_ascii16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t msb = vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(0));
+  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(msb), 4);
+  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  int mask = _mm_movemask_epi8(v);
+  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+#else
+  for (uint32_t i = 0; i < 16U; i++) {
+    if (p[i] >= 0x80U) {
+      return i;
+    }
+  }
+  return 16U;
+#endif
+}
+
+/*
+ * Return index in [0..15] of the first NUL (0x00) byte in `p[0..15]`, or 16 if none.
+ * Used for zero-escaped memcomparable string/bytes encoding.
+ */
+static inline uint32_t femu_simd_first_zero16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t hits = vceqzq_u8(v);
+  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i hits = _mm_cmpeq_epi8(v, _mm_setzero_si128());
+  int mask = _mm_movemask_epi8(hits);
+  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+#else
+  for (uint32_t i = 0; i < 16U; i++) {
+    if (p[i] == 0U) {
+      return i;
+    }
+  }
+  return 16U;
+#endif
+}
+
+/*
+ * Return index in [0..15] of the first NUL (0x00) or '/' (0x2F) byte in `p[0..15]`, or 16 if none.
+ * Used for Firestore Reference segment-wise memcomparable encoding and resource path scanning.
+ */
+static inline uint32_t femu_simd_first_zero_or_slash16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t hits = vorrq_u8(vceqzq_u8(v), vceqq_u8(v, vdupq_n_u8(0x2FU)));
+  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_setzero_si128()),
+                              _mm_cmpeq_epi8(v, _mm_set1_epi8(0x2F)));
+  int mask = _mm_movemask_epi8(hits);
+  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+#else
+  for (uint32_t i = 0; i < 16U; i++) {
+    if (p[i] == 0U || p[i] == 0x2FU) {
+      return i;
+    }
+  }
+  return 16U;
+#endif
+}
+
+#endif

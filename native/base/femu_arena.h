@@ -1,0 +1,116 @@
+#ifndef FEMU_ARENA_H
+#define FEMU_ARENA_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "pal.h"
+
+#ifndef FEMU_ARENA_MAX_CHECKPOINTS
+#define FEMU_ARENA_MAX_CHECKPOINTS 16U
+#endif
+
+#ifndef FEMU_ARENA_MIN_CHUNK_CAP
+#define FEMU_ARENA_MIN_CHUNK_CAP 4096ULL
+#endif
+
+#ifndef FEMU_ARENA_MAX_TOTAL_BYTES
+#define FEMU_ARENA_MAX_TOTAL_BYTES 1099511627776ULL /* 1 TiB logical cap (2^40) */
+#endif
+
+typedef struct femu_arena_chunk {
+  struct femu_arena_chunk *next;
+  uint8_t *data;
+  size_t cap;
+  size_t used;
+  size_t base_total; /* Cumulative bytes in strictly preceding chunks */
+} femu_arena_chunk_t;
+
+typedef struct {
+  bool valid;
+  uint32_t name_id;
+  size_t total_off;
+  uint64_t epoch;
+} femu_arena_ckpt_t;
+
+typedef struct {
+  femu_arena_chunk_t *head;
+  femu_arena_chunk_t *curr;
+  size_t default_chunk_cap;
+  size_t total_used;
+  size_t baseline_off;
+  uint64_t epoch;
+  femu_arena_ckpt_t checkpoints[FEMU_ARENA_MAX_CHECKPOINTS];
+} femu_arena_t;
+
+/* --- C-with-PAL verified arithmetic & state-transition kernels --- */
+
+static inline uint64_t femu_align_up_u64(uint64_t val, uint64_t align)
+  _requires((align == 1ULL || align == 2ULL || align == 4ULL || align == 8ULL ||
+             align == 16ULL) &&
+            val <= UINT64_MAX - (align - 1ULL))
+  _ensures(return >= val && return - val < align)
+  _ensures(return % align == 0ULL)
+{
+#ifdef C2PULSE
+  uint64_t rem = val % align;
+  if (rem == 0ULL) {
+    return val;
+  }
+  return val + (align - rem);
+#else
+  /* Bitwise fast path proved equivalent to the `%` spec across all 2^64 inputs in Z3 (`verify_simd_equiv.smt2`) */
+  uint64_t mask = align - 1ULL;
+  return (val + mask) & ~mask;
+#endif
+}
+
+static inline uint64_t femu_arena_next_chunk_cap(uint64_t prev_cap, uint64_t min_needed)
+  _requires(min_needed <= FEMU_ARENA_MAX_TOTAL_BYTES && prev_cap <= FEMU_ARENA_MAX_TOTAL_BYTES)
+  _ensures(return >= min_needed && return >= FEMU_ARENA_MIN_CHUNK_CAP &&
+           return <= FEMU_ARENA_MAX_TOTAL_BYTES)
+{
+  uint64_t cap = prev_cap < FEMU_ARENA_MIN_CHUNK_CAP ? FEMU_ARENA_MIN_CHUNK_CAP : prev_cap;
+  if (cap <= FEMU_ARENA_MAX_TOTAL_BYTES / 2ULL) {
+    cap = cap * 2ULL;
+  } else {
+    cap = FEMU_ARENA_MAX_TOTAL_BYTES;
+  }
+  if (cap < min_needed) {
+    cap = min_needed;
+  }
+  return cap;
+}
+
+static inline bool femu_ckpt_keep_on_rollback(bool was_valid, uint64_t ckpt_off, uint64_t target_off)
+  _ensures(return == (was_valid && ckpt_off <= target_off))
+{
+  return was_valid && ckpt_off <= target_off;
+}
+
+static inline bool femu_ckpt_keep_on_rebaseline(bool was_valid, uint64_t ckpt_off, uint64_t new_base_off)
+  _ensures(return == (was_valid && ckpt_off >= new_base_off))
+{
+  return was_valid && ckpt_off >= new_base_off;
+}
+
+/* --- Public Arena Lifecycle & TestWorld Snapshot API --- */
+
+bool femu_arena_init(femu_arena_t *arena, size_t initial_chunk_cap);
+void femu_arena_destroy(femu_arena_t *arena);
+
+void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align);
+void *femu_arena_calloc(femu_arena_t *arena, size_t count, size_t elem_size);
+
+static inline void *femu_arena_alloc(femu_arena_t *arena, size_t size) {
+  return femu_arena_alloc_aligned(arena, size, 8U);
+}
+
+/* Named checkpoints & baseline management (modeled in `verification/tla/ArenaCheckpointWorld.tla`) */
+bool femu_arena_checkpoint(femu_arena_t *arena, uint32_t name_id);
+bool femu_arena_restore(femu_arena_t *arena, uint32_t name_id);
+bool femu_arena_rebaseline(femu_arena_t *arena);
+void femu_arena_reset_state(femu_arena_t *arena);
+
+#endif
