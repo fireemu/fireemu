@@ -321,14 +321,14 @@
     ]
   },
   "artifact": {
-    "sourceCommit": "2b044cd8923208ca355a6e979ce3ff52792abe99",
+    "sourceCommit": "f5804d785a4baaaee1945d4ebf8f134afcc722ea",
     "runtimeInputsScheme": "binary-v1",
     "dependencyInfoInExcludedTrees": [],
     "dependencyInfoWorkspaceFiles": 369,
     "uiBundled": false,
-    "runtimeInputsDigest": "ba35fa0fd540d90b140d1e4a83aa706d574eb6ce9a77fcfd2379a6ad8a03e4d1",
+    "runtimeInputsDigest": "4881ce52c4cffb8d39b60fb66176e4e77efdc480741f16da20f805b84b1cc6eb",
     "runtimeInputCount": 502,
-    "artifactSha256": "694a9a53827b9d3ad31f2d7ca149264c1407a12d5f34760dbf7525481432db60",
+    "artifactSha256": "265c009a1eb3bb739cce7868548950de39ddf198d660109d1dade873f7065aa2",
     "buildCommand": [
       "cargo",
       "build",
@@ -340,21 +340,21 @@
       "--manifest-path",
       "$CUSTODY_MANIFEST"
     ],
-    "buildLogSha256": "f8bc316f3f49662a64f163e4d5a951a8415db73f4bdd4477903e93c00b301865",
+    "buildLogSha256": "be0c94f76adcacc7d4d74cd7f35b434a4027b556ed3c75ee8b45eb0f5388d1b8",
     "sourceUnchanged": true,
     "exitCode": 0
   },
   "buildReceipt": {
-    "path": "docs.local/runs/fs-transaction-postproduction-build-review-1206-a/build-receipt.json",
-    "sha256": "74664aeed0084ecea2aff6c8d30fb5909925bde509f7d39af6998eb47bc179c1"
+    "path": "docs.local/runs/fs-transaction-postproduction-build-regex-scoped-flags-a/build-receipt.json",
+    "sha256": "b96b710e1a100c909a589382570736ae635d281c818814230988452a715ce283"
   },
   "profiles": {
     "strict": {
       "acquisitionComplete": true,
-      "sourceCommit": "2b044cd8923208ca355a6e979ce3ff52792abe99",
-      "artifactSha256": "694a9a53827b9d3ad31f2d7ca149264c1407a12d5f34760dbf7525481432db60",
+      "sourceCommit": "f5804d785a4baaaee1945d4ebf8f134afcc722ea",
+      "artifactSha256": "265c009a1eb3bb739cce7868548950de39ddf198d660109d1dade873f7065aa2",
       "runtimeInputsScheme": "binary-v1",
-      "runtimeInputsDigest": "ba35fa0fd540d90b140d1e4a83aa706d574eb6ce9a77fcfd2379a6ad8a03e4d1",
+      "runtimeInputsDigest": "4881ce52c4cffb8d39b60fb66176e4e77efdc480741f16da20f805b84b1cc6eb",
       "runtimeInputCount": 502,
       "runtimeInputsClean": true,
       "pythonRuntime": {
@@ -388,12 +388,12 @@
         ]
       },
       "receipt": {
-        "path": "docs.local/runs/fs-transaction-recorded-local-review-1206-a-after-strict/receipt.json",
-        "sha256": "7ce1a936ca270304284602c92ffee228b391859f733a027d54f45dc73cecb70a"
+        "path": "docs.local/runs/fs-transaction-recorded-local-regex-scoped-flags-a-after-strict/receipt.json",
+        "sha256": "a1e38b28e78adb08d0186ce221fed1ff1dc99a2b2aec8a2b9c5bef593c862e2a"
       },
       "comparison": {
-        "path": "docs.local/runs/fs-transaction-recorded-local-review-1206-a-after-strict/production-comparison.json",
-        "sha256": "afb8ee8e891eabf4b019146e692e62df22fdcef563a03b4efec289d38baab1b9"
+        "path": "docs.local/runs/fs-transaction-recorded-local-regex-scoped-flags-a-after-strict/production-comparison.json",
+        "sha256": "712b4a7c45e141b356d250d9e9d1cd06b9f11df74866d35f1672b941ffc5c766"
       },
       "results": [
         {
@@ -417,21 +417,21 @@
               "finished-token/rollback-after-rollback": null,
               "idle-expiry/commit-after-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:55:43.972597Z",
+                "endedAt": "2026-12-06T13:28:18.518965Z",
                 "measuredSeconds": 70.0,
                 "mode": "control-clock",
                 "requestedSeconds": 70,
-                "startedAt": "2026-12-06T11:55:43.906967Z",
-                "wallSeconds": 0.06563210487365723
+                "startedAt": "2026-12-06T13:28:18.456371Z",
+                "wallSeconds": 0.06259632110595703
               },
               "idle-expiry/commit-before-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:55:43.836576Z",
+                "endedAt": "2026-12-06T13:28:18.389881Z",
                 "measuredSeconds": 20.0,
                 "mode": "control-clock",
                 "requestedSeconds": 20,
-                "startedAt": "2026-12-06T11:55:43.770967Z",
-                "wallSeconds": 0.06560993194580078
+                "startedAt": "2026-12-06T13:28:18.326313Z",
+                "wallSeconds": 0.06356978416442871
               },
               "idle-expiry/lock-held-before-idle": null,
               "idle-expiry/lock-released-after-idle": null,
@@ -634,21 +634,21 @@
               "finished-token/rollback-after-rollback": null,
               "idle-expiry/commit-after-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:55:43.972597Z",
+                "endedAt": "2026-12-06T13:28:18.518965Z",
                 "measuredSeconds": 70.0,
                 "mode": "control-clock",
                 "requestedSeconds": 70,
-                "startedAt": "2026-12-06T11:55:43.906967Z",
-                "wallSeconds": 0.06563210487365723
+                "startedAt": "2026-12-06T13:28:18.456371Z",
+                "wallSeconds": 0.06259632110595703
               },
               "idle-expiry/commit-before-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:55:43.836576Z",
+                "endedAt": "2026-12-06T13:28:18.389881Z",
                 "measuredSeconds": 20.0,
                 "mode": "control-clock",
                 "requestedSeconds": 20,
-                "startedAt": "2026-12-06T11:55:43.770967Z",
-                "wallSeconds": 0.06560993194580078
+                "startedAt": "2026-12-06T13:28:18.326313Z",
+                "wallSeconds": 0.06356978416442871
               },
               "idle-expiry/lock-held-before-idle": null,
               "idle-expiry/lock-released-after-idle": null,
@@ -834,10 +834,10 @@
     },
     "emulator": {
       "acquisitionComplete": true,
-      "sourceCommit": "2b044cd8923208ca355a6e979ce3ff52792abe99",
-      "artifactSha256": "694a9a53827b9d3ad31f2d7ca149264c1407a12d5f34760dbf7525481432db60",
+      "sourceCommit": "f5804d785a4baaaee1945d4ebf8f134afcc722ea",
+      "artifactSha256": "265c009a1eb3bb739cce7868548950de39ddf198d660109d1dade873f7065aa2",
       "runtimeInputsScheme": "binary-v1",
-      "runtimeInputsDigest": "ba35fa0fd540d90b140d1e4a83aa706d574eb6ce9a77fcfd2379a6ad8a03e4d1",
+      "runtimeInputsDigest": "4881ce52c4cffb8d39b60fb66176e4e77efdc480741f16da20f805b84b1cc6eb",
       "runtimeInputCount": 502,
       "runtimeInputsClean": true,
       "pythonRuntime": {
@@ -871,12 +871,12 @@
         ]
       },
       "receipt": {
-        "path": "docs.local/runs/fs-transaction-recorded-local-review-1206-a-after-emulator/receipt.json",
-        "sha256": "fe76fd3f8f86fd5f8dfbbfe5a3d5bbc2b84a9394cd81011b5efe29ef829f6715"
+        "path": "docs.local/runs/fs-transaction-recorded-local-regex-scoped-flags-a-after-emulator/receipt.json",
+        "sha256": "fd762785b34b28c687b992a5998b6ac4077b4e288c10afff3ae9a28140d557f8"
       },
       "comparison": {
-        "path": "docs.local/runs/fs-transaction-recorded-local-review-1206-a-after-emulator/production-comparison.json",
-        "sha256": "26e243f4b23ef4b6b977536cd856d4b036ebf3aa7901fe237de4588cbf98843f"
+        "path": "docs.local/runs/fs-transaction-recorded-local-regex-scoped-flags-a-after-emulator/production-comparison.json",
+        "sha256": "64f3943ff1955f2a979b3cca42f9ee5a1ae7fe99c7c762a9ecf0a92356f761df"
       },
       "results": [
         {
@@ -916,21 +916,21 @@
               "finished-token/rollback-after-rollback": null,
               "idle-expiry/commit-after-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:56:03.124433Z",
+                "endedAt": "2026-12-06T13:28:37.560559Z",
                 "measuredSeconds": 70.0,
                 "mode": "control-clock",
                 "requestedSeconds": 70,
-                "startedAt": "2026-12-06T11:56:03.059485Z",
-                "wallSeconds": 0.06494998931884766
+                "startedAt": "2026-12-06T13:28:37.495034Z",
+                "wallSeconds": 0.06552672386169434
               },
               "idle-expiry/commit-before-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:56:02.987100Z",
+                "endedAt": "2026-12-06T13:28:37.425614Z",
                 "measuredSeconds": 20.0,
                 "mode": "control-clock",
                 "requestedSeconds": 20,
-                "startedAt": "2026-12-06T11:56:02.920994Z",
-                "wallSeconds": 0.06610798835754395
+                "startedAt": "2026-12-06T13:28:37.358263Z",
+                "wallSeconds": 0.0673527717590332
               },
               "idle-expiry/lock-held-before-idle": null,
               "idle-expiry/lock-released-after-idle": null,
@@ -1013,21 +1013,21 @@
               "finished-token/rollback-after-rollback": null,
               "idle-expiry/commit-after-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:56:03.124433Z",
+                "endedAt": "2026-12-06T13:28:37.560559Z",
                 "measuredSeconds": 70.0,
                 "mode": "control-clock",
                 "requestedSeconds": 70,
-                "startedAt": "2026-12-06T11:56:03.059485Z",
-                "wallSeconds": 0.06494998931884766
+                "startedAt": "2026-12-06T13:28:37.495034Z",
+                "wallSeconds": 0.06552672386169434
               },
               "idle-expiry/commit-before-idle": {
                 "checkpoints": 1,
-                "endedAt": "2026-12-06T11:56:02.987100Z",
+                "endedAt": "2026-12-06T13:28:37.425614Z",
                 "measuredSeconds": 20.0,
                 "mode": "control-clock",
                 "requestedSeconds": 20,
-                "startedAt": "2026-12-06T11:56:02.920994Z",
-                "wallSeconds": 0.06610798835754395
+                "startedAt": "2026-12-06T13:28:37.358263Z",
+                "wallSeconds": 0.0673527717590332
               },
               "idle-expiry/lock-held-before-idle": null,
               "idle-expiry/lock-released-after-idle": null,
