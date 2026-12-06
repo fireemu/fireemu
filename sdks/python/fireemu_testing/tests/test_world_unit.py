@@ -279,7 +279,7 @@ class ConfigDiscoveryTests(unittest.TestCase):
                 continue
             path.write_text("{}" if name.endswith(".json") else "", encoding="utf-8")
             path.chmod(0o666 if kind == "worldWritable" else 0o644)
-        cwd.chmod(0o777 if workdir == "worldWritable" else 0o755)
+        cwd.chmod({"worldWritable": 0o777, "groupWritable": 0o775}.get(workdir, 0o755))
         return cwd
 
     @unittest.skipUnless(os.name == "posix", "modes are only judged on Unix")
@@ -352,6 +352,8 @@ class ConfigDiscoveryTests(unittest.TestCase):
             ("world-writable json alone", "private", "absent", "worldWritable", None, {}, False),
             ("directory named fireemu.toml alone", "private", "directory", "absent", None, {}, False),
             ("toml others may execute", "private", "regular", "absent", 0o645, {}, True),
+            ("group-writable toml", "private", "regular", "absent", 0o664, {}, True),
+            ("group-writable working directory", "groupWritable", "regular", "absent", None, {}, True),
             ("toml with firebase_json", "private", "regular", "absent", None, {"firebase_json": "firebase.json"}, False),
             ("toml with no_config_discovery", "private", "regular", "absent", None, {"no_config_discovery": True}, False),
             ("toml with extra --firebase-json", "private", "regular", "absent", None, {"extra_args": ("--firebase-json", "f.json")}, False),
@@ -446,6 +448,12 @@ class ConfigDiscoveryTests(unittest.TestCase):
                 with create_test_world(binary_path=mock_bin, services=("firestore",), cwd=cwd) as world:
                     args = world.control("GET", "/v1/args")["args"]
                     self.assertEqual("--clock-start" in args, not has_toml, args)
+            # An explicit clock_start is passed whatever the daemon discovers.
+            with create_test_world(
+                binary_path=mock_bin, services=("firestore",), cwd=root / "project-True", clock_start="2031-01-01T00:00:00Z"
+            ) as world:
+                args = world.control("GET", "/v1/args")["args"]
+                self.assertIn("2031-01-01T00:00:00Z", args)
 
 
     @unittest.skipUnless(os.name == "posix", "modes are only judged on Unix")

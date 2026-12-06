@@ -182,10 +182,7 @@ public final class TestWorld {
         proc.standardError = stderrHandle
 
         let config = URLSessionConfiguration.ephemeral
-        // Each request carries its own timeoutInterval; the session's must not cut an awaitIdle
-        // request short, which may wait up to 600 s plus the margin.
-        config.timeoutIntervalForRequest = Self.awaitIdleRequestTimeout(
-            requestTimeout: options.requestTimeoutSeconds, timeoutSeconds: 600)
+        config.timeoutIntervalForRequest = options.requestTimeoutSeconds
         self.session = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
         self.process = proc
         self.stdinPipe = pipe

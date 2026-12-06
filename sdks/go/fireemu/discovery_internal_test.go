@@ -90,8 +90,11 @@ func arrangeProject(t *testing.T, workdir, toml, jsonFile string) string {
 		}
 	}
 	mode := os.FileMode(0o755)
-	if workdir == "worldWritable" {
+	switch workdir {
+	case "worldWritable":
 		mode = 0o777
+	case "groupWritable":
+		mode = 0o775
 	}
 	if err := os.Chmod(dir, mode); err != nil {
 		t.Fatal(err)
@@ -206,6 +209,8 @@ func TestDiscoveryNearMisses(t *testing.T) {
 		{name: "world-writable json alone", workdir: "private", toml: "absent", json: "worldWritable", want: false},
 		{name: "directory named fireemu.toml alone", workdir: "private", toml: "directory", json: "absent", want: false},
 		{name: "toml others may execute", workdir: "private", toml: "regular", json: "absent", tomlFileMode: 0o645, want: true},
+		{name: "group-writable toml", workdir: "private", toml: "regular", json: "absent", tomlFileMode: 0o664, want: true},
+		{name: "group-writable working directory", workdir: "groupWritable", toml: "regular", json: "absent", want: true},
 		{name: "toml with FirebaseJSON", workdir: "private", toml: "regular", json: "absent", opts: Options{FirebaseJSON: "firebase.json"}, want: false},
 		{name: "toml with NoConfigDiscovery", workdir: "private", toml: "regular", json: "absent", opts: Options{NoConfigDiscovery: true}, want: false},
 		{name: "toml with extra --firebase-json", workdir: "private", toml: "regular", json: "absent", opts: Options{ExtraArgs: []string{"--firebase-json", "f.json"}}, want: false},
