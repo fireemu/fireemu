@@ -1219,6 +1219,17 @@ static void test_cow_btree_snapshots_and_splits(void) {
     /* Odd keys in `[11, 25)` descending are: 23, 21, 19, 17, 15, 13, 11 -> skip 1 (`23`), limit 4 => 21, 19, 17, 15 */
     CHECK(vis == 4U && sc.count == 4U);
     CHECK(sc.keys[0] == 21 && sc.keys[1] == 19 && sc.keys[2] == 17 && sc.keys[3] == 15);
+
+    /* Visitor early-stop (`return false` when `count == stop_after`, `limit = 0`) in both directions */
+    scan_collect_t sc_asc = {{0}, 0U, 3U};
+    size_t vis_asc = femu_btree_range_scan(&tree, sb, eb, false, 0U, 0U, collect_int_key_visitor, &sc_asc);
+    CHECK(vis_asc == 3U && sc_asc.count == 3U);
+    CHECK(sc_asc.keys[0] == 11 && sc_asc.keys[1] == 13 && sc_asc.keys[2] == 15);
+
+    scan_collect_t sc_desc = {{0}, 0U, 3U};
+    size_t vis_desc = femu_btree_range_scan(&tree, sb, eb, true, 0U, 0U, collect_int_key_visitor, &sc_desc);
+    CHECK(vis_desc == 3U && sc_desc.count == 3U);
+    CHECK(sc_desc.keys[0] == 23 && sc_desc.keys[1] == 21 && sc_desc.keys[2] == 19);
   }
 
   /* Enforce 16-snapshot cap (`MAX_SNAPSHOTS_PER_SESSION = 16`), allowing overwrite of existing name at 16/16 */
@@ -1869,6 +1880,24 @@ static void test_m2_review_regressions(void) {
   femu_json_parse_opts_t over_depth = {FEMU_JSON_HARD_MAX_DEPTH + 1U, false};
   CHECK(femu_json_parse_ex(femu_slice_from_cstr("{}"), &arena, over_depth, &jnum, NULL) ==
         FEMU_JSON_ERR_INVALID_INPUT);
+
+  /* Depth 512 nested arrays succeed & serialize; depth 513 hits `FEMU_JSON_ERR_MAX_DEPTH` */
+  char deep_json[1100];
+  for (size_t d = 0U; d < 512U; d++) deep_json[d] = '[';
+  deep_json[512U] = '0';
+  for (size_t d = 0U; d < 512U; d++) deep_json[513U + d] = ']';
+  femu_json_parse_opts_t max_ok_opts = {FEMU_JSON_HARD_MAX_DEPTH, false};
+  femu_arena_t deep_arena;
+  CHECK(femu_arena_init(&deep_arena, 65536U));
+  CHECK(femu_json_parse_ex(femu_slice_from_bytes((const uint8_t *)deep_json, 1025U),
+                           &deep_arena, max_ok_opts, &jnum, NULL) == FEMU_JSON_OK);
+  CHECK(femu_json_write(&jnum, &deep_arena, &jout) == FEMU_JSON_OK && jout.len == 1025U);
+  for (size_t d = 0U; d < 513U; d++) deep_json[d] = '[';
+  deep_json[513U] = '0';
+  for (size_t d = 0U; d < 513U; d++) deep_json[514U + d] = ']';
+  CHECK(femu_json_parse_ex(femu_slice_from_bytes((const uint8_t *)deep_json, 1027U),
+                           &deep_arena, max_ok_opts, &jnum, NULL) == FEMU_JSON_ERR_MAX_DEPTH);
+  femu_arena_destroy(&deep_arena);
 
   /* 2. JWT `crit` rejection (RFC 7515 §4.1.11), OOM propagation, & zeroed output on failure */
   uint8_t sec32[32];
