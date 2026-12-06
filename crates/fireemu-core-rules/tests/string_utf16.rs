@@ -399,8 +399,10 @@ fn production_fails_what_it_was_not_recorded_to_do_with_a_lone_unit() {
         r#""a\ud83db".split("\ud83d")[1] == "b""#,
         OFFICIAL
     ));
-    assert!(allowed_in(r#""ab".split("").size() == 4"#, PRODUCTION));
-    assert!(allowed_in(r#""a\ud83d".split("").size() == 4"#, OFFICIAL));
+    // An empty pattern splits before each character; the trailing empty part is dropped
+    // (official emulator, 2026-12-06).
+    assert!(allowed_in(r#""ab".split("").size() == 3"#, PRODUCTION));
+    assert!(allowed_in(r#""a\ud83d".split("").size() == 3"#, OFFICIAL));
 }
 
 /// Where a lone unit already in the string, and a half cut from a pair, sit side by side.

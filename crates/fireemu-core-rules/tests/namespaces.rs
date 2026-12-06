@@ -418,10 +418,16 @@ fn get_after_reads_the_state_after_the_write_and_fails_closed_elsewhere() {
         format!("getAfter({counter_path}).data.n == get({counter_path}).data.n + 1"),
         format!("getAfter({counter_path}).data.n == 2 && get({counter_path}).data.n == 1"),
         format!("exists({counter_path}) && !exists(/databases/$(database)/documents/counters/x)"),
+    ] {
+        assert!(matches!(eval(&cond, &access), Decision::Allow), "{cond}");
+    }
+    // Firestore rules have no `firestore` namespace: the official emulator fails the call
+    // (`Null value error.`, 2026-12-06), so only Storage rules read documents through it.
+    for cond in [
         format!("firestore.get({counter_path}).data.n == 1"),
         format!("firestore.exists({counter_path})"),
     ] {
-        assert!(matches!(eval(&cond, &access), Decision::Allow), "{cond}");
+        assert!(!matches!(eval(&cond, &access), Decision::Allow), "{cond}");
     }
     // A missing document after the write.
     let deleted = Access {

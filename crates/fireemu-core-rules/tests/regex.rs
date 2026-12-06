@@ -261,7 +261,6 @@ fn quantifier_group_escape_and_class_syntax_boundaries() {
         "(?<=a)",
         "(?<!a)",
         "\\q",
-        "\\b",
         "[c-a]",
         "[a",
         "[\\b]",

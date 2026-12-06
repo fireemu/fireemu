@@ -24,6 +24,23 @@ use crate::value::Piece;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegexError(pub String);
 
+/// fireemu's own bounds on a pattern (its length and nesting), which keep compilation and
+/// matching within a request thread's stack. The official emulator compiles such a pattern.
+const PATTERN_TOO_LONG: &str = "pattern too long";
+const PATTERN_NESTING_TOO_DEEP: &str = "pattern nesting too deep";
+const PARSER_NESTING_GUARD: &str = "recursive parser nesting guard exceeded";
+
+impl RegexError {
+    /// Whether the pattern exceeds one of fireemu's own bounds rather than being malformed.
+    #[must_use]
+    pub fn is_fireemu_limit(&self) -> bool {
+        matches!(
+            self.0.as_str(),
+            PATTERN_TOO_LONG | PATTERN_NESTING_TOO_DEEP | PARSER_NESTING_GUARD
+        )
+    }
+}
+
 impl fmt::Display for RegexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "invalid regular expression: {}", self.0)
@@ -115,6 +132,10 @@ const DEPTH_BUDGET: u64 = 32;
 /// Maximum nested groups accepted while compiling a pattern.
 const PARSE_DEPTH_BUDGET: u64 = 8;
 
+/// How deep [`Regex::check_syntax_beyond_bounds`] follows groups: a stack-safe depth on any
+/// thread, far beyond what a practical pattern nests.
+const SYNTAX_CHECK_DEPTH: u64 = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     Char(char),
@@ -126,8 +147,12 @@ enum Node {
         negated: bool,
         items: Vec<ClassItem>,
     },
+    /// `^`: the start of the text, or of a line under `(?m)`.
     Start,
+    /// `$`: the end of the text, or of a line under `(?m)`.
     End,
+    /// `\A`, `\z`, `\b` and `\B`.
+    Assert(Assertion),
     /// `Some(i)`: the `i`-th capturing group (1-based); `None`: `(?: )`.
     Group(Option<usize>, Box<Node>),
     Alt(Vec<Node>),
@@ -310,6 +335,24 @@ impl NamedClass {
     }
 }
 
+/// A zero-width assertion written as an escape (RE2's, as the official emulator reads them,
+/// measured 2026-12-06: a word character is an ASCII letter, digit or `_`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Assertion {
+    /// `\A`: the start of the text.
+    TextStart,
+    /// `\z`: the end of the text.
+    TextEnd,
+    /// `^` under `(?m)`: the start of the text or just after a newline.
+    LineStart,
+    /// `$` under `(?m)`: the end of the text or just before a newline.
+    LineEnd,
+    /// `\b`: a word character on exactly one side.
+    WordBoundary,
+    /// `\B`: a word character on both sides or on neither.
+    NotWordBoundary,
+}
+
 /// Pattern-wide flags set by an inline `(?flags)` group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Flags {
@@ -361,8 +404,13 @@ struct Parser<'a> {
     lone_at: Vec<Option<u16>>,
     pos: usize,
     flags: Flags,
+    /// `m` where the parser is: an inline `(?m)` holds to the end of its group, and
+    /// `(?m:...)` within the group only (RE2's scoping; `i` and `s` apply pattern-wide).
+    multi_line: bool,
     groups: usize,
     depth: u64,
+    /// The deepest group nesting this parse may enter.
+    depth_budget: u64,
     _src: &'a str,
 }
 
@@ -476,6 +524,8 @@ impl Parser<'_> {
             .ok_or_else(|| RegexError("unexpected end".into()))?;
         Ok(match c {
             '.' => Node::Any,
+            '^' if self.multi_line => Node::Assert(Assertion::LineStart),
+            '$' if self.multi_line => Node::Assert(Assertion::LineEnd),
             '^' => Node::Start,
             '$' => Node::End,
             '(' => self.parse_group()?,
@@ -492,8 +542,8 @@ impl Parser<'_> {
 
     fn parse_group(&mut self) -> Result<Node, RegexError> {
         let current = self.depth.saturating_add(1);
-        if current > PARSE_DEPTH_BUDGET {
-            return Err(RegexError("recursive parser nesting guard exceeded".into()));
+        if current > self.depth_budget {
+            return Err(RegexError(PARSER_NESTING_GUARD.into()));
         }
         self.depth = current;
         let result = self.parse_group_inner();
@@ -502,6 +552,7 @@ impl Parser<'_> {
     }
 
     fn parse_group_inner(&mut self) -> Result<Node, RegexError> {
+        let outer_multi_line = self.multi_line;
         let mut index = Some(0);
         if self.peek() == Some('?') {
             self.pos += 1;
@@ -515,15 +566,17 @@ impl Parser<'_> {
                     return Err(RegexError("lookarounds are not supported".into()));
                 }
                 Some(_) => {
-                    // `(?flags)` sets them for the pattern, `(?flags:...)` opens a
-                    // non-capturing group. fireemu applies either to the whole
-                    // pattern, which is what every practical Rules pattern means.
+                    // `(?flags)` sets them, `(?flags:...)` opens a non-capturing group.
+                    // `m` follows RE2's scope (to the end of the enclosing group, or
+                    // within the group); fireemu applies `i` and `s` to the whole pattern,
+                    // which is what every practical Rules pattern means.
                     let mut negate = false;
                     loop {
                         match self.bump() {
                             Some('i') => self.flags.case_insensitive = !negate,
                             Some('s') => self.flags.dot_all = !negate,
-                            Some('m' | 'U') => {}
+                            Some('m') => self.multi_line = !negate,
+                            Some('U') => {}
                             Some('-') => negate = true,
                             Some(':') => break,
                             Some(')') => return Ok(Node::Seq(Vec::new())),
@@ -542,6 +595,7 @@ impl Parser<'_> {
         if self.bump() != Some(')') {
             return Err(RegexError("unterminated group".into()));
         }
+        self.multi_line = outer_multi_line;
         Ok(Node::Group(index, Box::new(inner)))
     }
 
@@ -592,7 +646,12 @@ impl Parser<'_> {
                 if in_class {
                     return Err(RegexError("invalid escape in class".into()));
                 }
-                return Err(RegexError("word boundaries are not supported".into()));
+                Node::Assert(match e {
+                    'b' => Assertion::WordBoundary,
+                    'B' => Assertion::NotWordBoundary,
+                    'A' => Assertion::TextStart,
+                    _ => Assertion::TextEnd,
+                })
             }
             other if other.is_ascii_punctuation() || other == ' ' => Node::Char(other),
             other => return Err(RegexError(format!("unknown escape \\{other}"))),
@@ -772,7 +831,7 @@ fn analyze_node(node: &Node, analyses: &mut HashMap<usize, NodeAnalysis>) -> Nod
                 items: items.clone(),
             }),
         },
-        Node::Start | Node::End => NodeAnalysis {
+        Node::Start | Node::End | Node::Assert(_) => NodeAnalysis {
             deterministic: true,
             single_leaf: None,
         },
@@ -845,13 +904,37 @@ impl Regex {
         Self::compile(&text, text.chars().collect(), lone_at)
     }
 
+    /// Whether a pattern that exceeds one of fireemu's own bounds is otherwise well formed:
+    /// it is parsed without the length bound or the nesting preflight, up to
+    /// [`SYNTAX_CHECK_DEPTH`] groups deep. `Err` holds the syntax error, or the nesting guard
+    /// for a pattern deeper than that, whose syntax cannot be judged.
+    pub(crate) fn check_syntax_beyond_bounds(pattern: &str) -> Result<(), RegexError> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut p = Parser {
+            lone_at: Vec::new(),
+            pos: 0,
+            flags: Flags::default(),
+            multi_line: false,
+            groups: 0,
+            depth: 0,
+            depth_budget: SYNTAX_CHECK_DEPTH,
+            _src: pattern,
+            chars,
+        };
+        p.parse_alt()?;
+        if p.pos < p.chars.len() {
+            return Err(RegexError("unexpected )".into()));
+        }
+        Ok(())
+    }
+
     fn compile(
         pattern: &str,
         chars: Vec<char>,
         lone_at: Vec<Option<u16>>,
     ) -> Result<Self, RegexError> {
         if pattern.len() > 2048 {
-            return Err(RegexError("pattern too long".into()));
+            return Err(RegexError(PATTERN_TOO_LONG.into()));
         }
         check_pattern_nesting(pattern)?;
         let mut p = Parser {
@@ -859,8 +942,10 @@ impl Regex {
             lone_at,
             pos: 0,
             flags: Flags::default(),
+            multi_line: false,
             groups: 0,
             depth: 0,
+            depth_budget: PARSE_DEPTH_BUDGET,
             _src: pattern,
         };
         let node = Arc::new(p.parse_alt()?);
@@ -1020,6 +1105,229 @@ impl Regex {
         }
         Ok(out)
     }
+
+    /// Splits `subject` around every match, as the official runtime's `split()` (RE2J's
+    /// `Pattern.split` with no limit) does: trailing empty parts are dropped, and a split that
+    /// leaves nothing is one empty part.
+    ///
+    /// Matches are found as [`Self::replace_all_pieces`] finds them, except that after an empty
+    /// match just before a supplementary character the search moves on one UTF-16 unit, into
+    /// the middle of the pair, where the pattern sees the low half as a lone unit (measured on
+    /// the official emulator, 2026-12-06: `"é🔥x".split("")` has five parts). A part may then
+    /// hold a half of the pair, and [`SplitParts::cut_pair`] says so.
+    pub(crate) fn split_pieces(&self, subject: &[Piece]) -> Result<SplitParts, RegexRuntimeError> {
+        let mut elements: Vec<u32> = subject.iter().copied().map(element_of_piece).collect();
+        let counters = MatchCounters::default();
+        let mut parts: Vec<Vec<Piece>> = Vec::new();
+        let mut cut_pair = false;
+        let mut last = SplitPosition::at(0);
+        let mut at = SplitPosition::at(0);
+        while at.index <= subject.len() {
+            let found = self.match_end_at(subject, &mut elements, at, &counters)?;
+            let Some(end) = found else {
+                at = SplitPosition::at(at.index + 1);
+                continue;
+            };
+            cut_pair |= at.mid || end.mid;
+            parts.push(pieces_between(subject, last, at));
+            last = end;
+            at = if end != at {
+                end
+            } else if !at.mid && subject.get(at.index).copied().is_some_and(is_pair) {
+                SplitPosition {
+                    index: at.index,
+                    mid: true,
+                }
+            } else {
+                SplitPosition::at(at.index + 1)
+            };
+        }
+        parts.push(pieces_between(
+            subject,
+            last,
+            SplitPosition::at(subject.len()),
+        ));
+        while parts.last().is_some_and(Vec::is_empty) {
+            parts.pop();
+        }
+        if parts.is_empty() {
+            parts.push(Vec::new());
+        }
+        Ok(SplitParts { parts, cut_pair })
+    }
+
+    /// Where the first match that starts at `at` ends, if one does. In the middle of a pair the
+    /// pattern sees the high half before it and the low half after it, as lone units.
+    fn match_end_at(
+        &self,
+        subject: &[Piece],
+        elements: &mut [u32],
+        at: SplitPosition,
+        counters: &MatchCounters,
+    ) -> Result<Option<SplitPosition>, RegexRuntimeError> {
+        if !at.mid {
+            return Ok(self
+                .first_match_end(elements, at.index, counters)?
+                .map(SplitPosition::at));
+        }
+        let Some(Piece::Char(pair)) = subject.get(at.index).copied() else {
+            unreachable!("only a supplementary character has a middle")
+        };
+        let (high, low) = surrogate_halves(pair);
+        if at.index == 0 {
+            // `^` matches at element 0, so the high half goes in front of the low one here.
+            let mut shifted = Vec::with_capacity(elements.len() + 1);
+            shifted.push(element_of_piece(Piece::Lone(high)));
+            shifted.push(element_of_piece(Piece::Lone(low)));
+            shifted.extend_from_slice(&elements[1..]);
+            return Ok(self
+                .first_match_end(&shifted, 1, counters)?
+                .map(|end| SplitPosition::from_shifted_middle(0, end - 1)));
+        }
+        // The high half stands in for the element before, which only an assertion (`\b`,
+        // `(?m)^`) reads, and the low half for the pair.
+        let before = elements[at.index - 1];
+        let whole = elements[at.index];
+        elements[at.index - 1] = element_of_piece(Piece::Lone(high));
+        elements[at.index] = element_of_piece(Piece::Lone(low));
+        let found = self.first_match_end(elements, at.index, counters);
+        elements[at.index - 1] = before;
+        elements[at.index] = whole;
+        Ok(found?.map(|end| SplitPosition::from_shifted_middle(at.index, end - at.index)))
+    }
+
+    /// The end of the first match (in priority order) that starts at `start`.
+    fn first_match_end(
+        &self,
+        elements: &[u32],
+        start: usize,
+        counters: &MatchCounters,
+    ) -> Result<Option<usize>, RegexRuntimeError> {
+        let caps = RefCell::new(if self.groups == 0 {
+            Vec::new()
+        } else {
+            vec![None; self.groups + 1]
+        });
+        let ctx = MatchContext {
+            chars: elements,
+            steps: &counters.steps,
+            depth: &counters.depth,
+            peak_depth: &counters.peak_depth,
+            attempted_branch_probes: &counters.attempted_branch_probes,
+            charged_branch_probes: &counters.charged_branch_probes,
+            capture_slots_copied: &counters.capture_slots_copied,
+            caps: &caps,
+            flags: self.flags,
+            analysis: &self.analysis,
+        };
+        let mut first = None;
+        match_node(&self.node, &ctx, start, &mut |end| {
+            first = Some(end);
+            Ok(true)
+        })?;
+        Ok(first)
+    }
+}
+
+/// The parts of a `split()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitParts {
+    pub(crate) parts: Vec<Vec<Piece>>,
+    /// Whether a match started or ended in the middle of a surrogate pair.
+    pub(crate) cut_pair: bool,
+}
+
+/// The work counters one `split()` shares across its match attempts.
+#[derive(Default)]
+struct MatchCounters {
+    steps: Cell<u64>,
+    depth: Cell<u64>,
+    peak_depth: Cell<u64>,
+    attempted_branch_probes: Cell<u64>,
+    charged_branch_probes: Cell<u64>,
+    capture_slots_copied: Cell<u64>,
+}
+
+/// A position in a split subject: before piece `index`, or (`mid`) between the two halves of
+/// the supplementary character at `index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitPosition {
+    index: usize,
+    mid: bool,
+}
+
+impl SplitPosition {
+    const fn at(index: usize) -> Self {
+        Self { index, mid: false }
+    }
+
+    /// The position `consumed` elements past the middle of the pair at `index`: none leaves it
+    /// in the middle, one or more consumed the low half and what follows.
+    const fn from_shifted_middle(index: usize, consumed: usize) -> Self {
+        if consumed == 0 {
+            Self { index, mid: true }
+        } else {
+            Self::at(index + consumed)
+        }
+    }
+}
+
+fn is_pair(piece: Piece) -> bool {
+    matches!(piece, Piece::Char(c) if u32::from(c) > 0xFFFF)
+}
+
+/// The high and low surrogate units of a supplementary character.
+fn surrogate_halves(c: char) -> (u16, u16) {
+    let mut units = [0u16; 2];
+    let encoded = c.encode_utf16(&mut units);
+    debug_assert_eq!(encoded.len(), 2);
+    (units[0], units[1])
+}
+
+/// The pieces from `from` to `to`, with the half of a pair where either is in its middle.
+fn pieces_between(subject: &[Piece], from: SplitPosition, to: SplitPosition) -> Vec<Piece> {
+    if from == to {
+        return Vec::new();
+    }
+    let mut part = Vec::new();
+    let mut index = from.index;
+    if from.mid {
+        if let Piece::Char(pair) = subject[index] {
+            part.push(Piece::Lone(surrogate_halves(pair).1));
+        }
+        index += 1;
+    }
+    part.extend_from_slice(&subject[index..to.index]);
+    if to.mid {
+        if let Piece::Char(pair) = subject[to.index] {
+            part.push(Piece::Lone(surrogate_halves(pair).0));
+        }
+    }
+    part
+}
+
+/// Whether a zero-width node holds at `pos`.
+fn assertion_holds(node: &Node, ctx: &MatchContext<'_>, pos: usize) -> bool {
+    let before = pos
+        .checked_sub(1)
+        .and_then(|index| ctx.chars.get(index))
+        .copied();
+    let after = ctx.chars.get(pos).copied();
+    let newline = u32::from('\n');
+    let word = |element: Option<u32>| {
+        element
+            .and_then(char::from_u32)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    match node {
+        Node::Start | Node::Assert(Assertion::TextStart) => before.is_none(),
+        Node::End | Node::Assert(Assertion::TextEnd) => after.is_none(),
+        Node::Assert(Assertion::LineStart) => before.is_none() || before == Some(newline),
+        Node::Assert(Assertion::LineEnd) => after.is_none() || after == Some(newline),
+        Node::Assert(Assertion::WordBoundary) => word(before) != word(after),
+        Node::Assert(Assertion::NotWordBoundary) => word(before) == word(after),
+        _ => unreachable!("only zero-width nodes are assertions"),
+    }
 }
 
 /// A lone surrogate unit is an element above every scalar (U+10FFFF), so no escape, class
@@ -1071,7 +1379,7 @@ fn check_pattern_nesting(pattern: &str) -> Result<(), RegexError> {
             '(' => {
                 depth = depth.saturating_add(1);
                 if depth > PARSE_DEPTH_BUDGET {
-                    return Err(RegexError("pattern nesting too deep".into()));
+                    return Err(RegexError(PATTERN_NESTING_TOO_DEEP.into()));
                 }
             }
             ')' => depth = depth.saturating_sub(1),
@@ -1363,9 +1671,9 @@ fn deterministic_end(
                         };
                         end = next;
                     }
-                    Node::Start if end == 0 => {}
-                    Node::End if end == ctx.chars.len() => {}
-                    Node::Start | Node::End => {
+                    Node::Start | Node::End | Node::Assert(_)
+                        if assertion_holds(node, ctx, end) => {}
+                    Node::Start | Node::End | Node::Assert(_) => {
                         *ctx.caps.borrow_mut() = original_captures;
                         return Ok(None);
                     }
@@ -1455,7 +1763,8 @@ fn match_node(
         | Node::Any
         | Node::Class { .. }
         | Node::Start
-        | Node::End => {
+        | Node::End
+        | Node::Assert(_) => {
             unreachable!("deterministic nodes return before recursive matching")
         }
         Node::Group(None, inner) => match_node(inner, ctx, pos, k),

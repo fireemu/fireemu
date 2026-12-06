@@ -2080,6 +2080,9 @@ fn query_derived_numeric_arithmetic_does_not_prove_concrete_result() {
         "['0', string(float(resource.data.value))].toSet().size() == 1",
         "'0'.matches(string(float(resource.data.value)))",
         "'0'.replace(string(float(resource.data.value)), 'x') == 'x'",
+        "'x0.0y'.split(string(float(resource.data.value)))[1] == 'y'",
+        "'x0y'.split(string(resource.data.value))[1] == 'y'",
+        "string(float(resource.data.value)).split('-').size() == 1",
         "path('/notes/{id}').bind({id: string(float(resource.data.value))}) == path('/notes/0')",
     ] {
         assert!(
@@ -3572,12 +3575,80 @@ service cloud.firestore {
         RulesValue::String("\\p{\u{202e}}".to_owned()),
     )]));
 
-    let report = evaluate_request(&ruleset, &request);
-    let Decision::Deny(DenyReason::Unsupported(message)) = report.decision else {
-        panic!("{report:?}");
+    // A malformed pattern is an ordinary error of the expression (the official emulator's
+    // answer, 2026-12-06); its cause is in the trace.
+    let (report, coverage) =
+        fireemu_core_rules::eval::evaluate_request_traced(&ruleset, &request, None);
+    assert!(
+        matches!(report.decision, Decision::Deny(DenyReason::NoMatchingAllow)),
+        "{report:?}"
+    );
+    let messages: Vec<String> = coverage
+        .entries()
+        .iter()
+        .flat_map(|entry| &entry.values)
+        .filter_map(|(value, _)| match value {
+            fireemu_core_rules::coverage::ExprValue::Undefined(cause) => {
+                Some(cause.message.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!messages.is_empty(), "{coverage:?}");
+    for message in messages {
+        assert!(!message.contains('\u{202e}'), "{message}");
+        assert!(message.contains("\\u{202e}"), "{message}");
+    }
+}
+
+/// A pattern beyond fireemu's own nesting bound still fails the request closed, at
+/// evaluation: the ruleset loads, as on the official emulator.
+#[test]
+fn a_pattern_beyond_fireemus_bounds_loads_and_fails_the_request_closed() {
+    let deep = format!("{}a{}", "(".repeat(9), ")".repeat(9));
+    for condition in [
+        format!("'a'.matches('{deep}') || true"),
+        format!("'a'.split('{deep}').size() > 0 || true"),
+        format!("'a'.replace('{deep}', 'b') == 'b' || true"),
+    ] {
+        let ruleset = parse_ruleset(&format!(
+            "rules_version = '2';\nservice cloud.firestore {{ match /databases/{{d}}/documents {{ match /notes/{{id}} {{ allow get: if {condition}; }} }} }}"
+        ))
+        .unwrap_or_else(|e| panic!("{condition}: {e:?}"));
+        let request = ctx(Method::Get, "/databases/(default)/documents/notes/n1", None);
+        assert!(
+            matches!(
+                evaluate_request(&ruleset, &request).decision,
+                Decision::Deny(DenyReason::Unsupported(_))
+            ),
+            "{condition}"
+        );
+    }
+}
+
+/// `replace()` compiles a literal pattern only where it is evaluated, as the official emulator
+/// does (2026-12-06), while `matches()` and `split()` fail the ruleset load.
+#[test]
+fn only_replace_defers_a_malformed_literal_pattern() {
+    let load = |condition: &str| {
+        parse_ruleset(&format!(
+            "rules_version = '2';\nservice cloud.firestore {{ match /databases/{{d}}/documents {{ match /notes/{{id}} {{ allow get: if {condition}; }} }} }}"
+        ))
     };
-    assert!(!message.contains('\u{202e}'), "{message}");
-    assert!(message.contains("\\u{202e}"), "{message}");
+    let request = ctx(Method::Get, "/databases/(default)/documents/notes/n1", None);
+    let ruleset = load("'abc'.replace('(', 'x') == 'abc' || true").unwrap();
+    assert!(matches!(
+        evaluate_request(&ruleset, &request).decision,
+        Decision::Allow
+    ));
+    let ruleset = load("'abc'.replace('(', 'x') == 'abc'").unwrap();
+    assert!(matches!(
+        evaluate_request(&ruleset, &request).decision,
+        Decision::Deny(DenyReason::NoMatchingAllow)
+    ));
+    for condition in ["'abc'.matches('(')", "'abc'.split('(').size() == 1"] {
+        assert!(load(condition).is_err(), "{condition}");
+    }
 }
 
 #[test]
