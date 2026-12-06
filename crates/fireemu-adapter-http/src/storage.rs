@@ -5437,10 +5437,6 @@ fn inject_download_token(store: &mut ObjectStore, meta: &mut NewMetadata) {
     }
 }
 
-/// Commits a Firebase-dialect one-shot upload: rules on the received bytes, then the
-/// commit, then the `contentDisposition: "inline"` default (after the finalize event, as
-/// upstream mutates its stored metadata).
-#[allow(clippy::too_many_arguments)]
 /// Production types a Firebase upload by its file name when the request names no type or the
 /// generic `application/octet-stream` (recorded, lean-v5: six `.txt` objects uploaded as
 /// `application/octet-stream` come back `text/plain`, while `.bin` objects stay generic). Only
@@ -5458,6 +5454,10 @@ fn infer_content_type_from_name(meta: &mut NewMetadata, name: &ObjectName) {
     }
 }
 
+/// Commits a Firebase-dialect one-shot upload: rules on the received bytes and the declared
+/// metadata, then the default `contentDisposition` (see `fill_default_content_disposition`),
+/// then the commit, whose finalized event carries the completed metadata.
+#[allow(clippy::too_many_arguments)]
 fn fb_commit(
     state: &StorageState,
     principal: &Principal,

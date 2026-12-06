@@ -3257,6 +3257,66 @@ fn a_firebase_upload_finalized_event_carries_the_default_content_disposition() {
     }
 }
 
+/// An upload that names no `contentDisposition` over an object that has one replaces it: the
+/// replaced generation's events keep the old value, and the new generation is finalized with the
+/// default at metageneration 1.
+#[test]
+fn a_firebase_overwrite_without_a_disposition_finalizes_with_the_default() {
+    for acceptance in BOTH_PROFILES {
+        for kind in [
+            FirebaseUpload::Media,
+            FirebaseUpload::Multipart,
+            FirebaseUpload::ResumableUploadFinalize,
+            FirebaseUpload::ResumableFinalizeOnly,
+        ] {
+            let mut s = state_with(Some(ALLOW_ALL_RULES), acceptance);
+            let first = firebase_upload(&s, FirebaseUpload::Multipart, "a.txt", Some("attachment"));
+            assert_eq!(first.status, 200, "{acceptance:?} {kind:?}");
+            let published: Arc<Mutex<Vec<StorageEvent>>> = Arc::default();
+            s.events = Some(Arc::new(CapturingStorageEvents(published.clone())));
+            let second = firebase_upload(&s, kind, "a.txt", None);
+            let context = format!("{acceptance:?} {kind:?}");
+            assert_eq!(
+                second.status,
+                200,
+                "{context}: {}",
+                String::from_utf8_lossy(&second.body)
+            );
+            let bucket = BucketName::try_new(BUCKET).unwrap();
+            let object = ObjectName::try_new("a.txt").unwrap();
+            let stored = s
+                .store
+                .lock()
+                .unwrap()
+                .get(&bucket, &object)
+                .unwrap()
+                .clone();
+            assert_eq!(
+                stored.content_disposition.as_deref(),
+                Some("inline; filename*=utf-8''a.txt"),
+                "{context}"
+            );
+            assert_eq!(stored.metageneration, 1, "{context}");
+            let events = published.lock().unwrap();
+            let (last, replaced) = events.split_last().expect("events");
+            assert_eq!(last, &StorageEvent::Finalized(stored), "{context}");
+            assert!(!replaced.is_empty(), "{context}: {events:?}");
+            for event in replaced {
+                let old = match event {
+                    StorageEvent::Deleted { object, .. }
+                    | StorageEvent::Archived { object, .. } => object,
+                    other => panic!("{context}: {other:?}"),
+                };
+                assert_eq!(
+                    old.content_disposition.as_deref(),
+                    Some("attachment"),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
 /// The default `contentDisposition` belongs to the Firebase protocol: a JSON API resumable upload
 /// that names none commits, answers and announces the object without one, in both profiles.
 #[test]
