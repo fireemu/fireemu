@@ -59,6 +59,18 @@ void proof_arena_lifecycle(void) {
     assert(arena.total_used == base_off);
     /* Checkpoint 2 was strictly ahead of checkpoint 1 and MUST be invalidated */
     assert(!femu_arena_restore(&arena, 2U));
+  } else {
+    /* On OOM / cap failure, cursor and checkpoint 1 remain intact */
+    assert(arena.total_used == base_off);
+  }
+
+  /* 4. Post-rollback / post-OOM reuse allocation */
+  size_t s3 = nondet_size();
+  __CPROVER_assume(s3 >= 1U && s3 <= 16U);
+  uint8_t *p3 = (uint8_t *)femu_arena_alloc_aligned(&arena, s3, 16U);
+  if (p3 != NULL) {
+    p3[0U] = 0x33U;
+    p3[s3 - 1U] = 0x44U;
   }
 
   if (p1 != NULL) {

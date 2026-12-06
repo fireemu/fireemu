@@ -424,7 +424,77 @@ fn run_diff_order_and_wire(c_cli: &str) {
     // Cross-check negative & edge wire inputs (overwritten invalid UTF-8, overwritten truncated
     // submessages, mismatched wire types, active Pipeline tags 19..22, and duplicate-entry errors)
     // directly against `prost` + `decode_pb_value_ref`!
-    let edge_wires: Vec<Vec<u8>> = vec![
+    // Helper: wrap a wire `Value` in `levels` nested `ArrayValue`s or `MapValue`s, then overwrite
+    // at top level with `boolean_value = true` (`0x08, 0x01`) to test wire-vs-domain depth caps!
+    let wrap_overwritten_array = |levels: usize| -> Vec<u8> {
+        let mut inner = vec![0x10u8, 0x01]; // IntegerValue(1)
+        for _ in 0..levels {
+            let elem = pb::ArrayValue { values: vec![] };
+            let _ = elem;
+            // ArrayValue { values: [inner] } => 0x0A <len(inner)> <inner>
+            let mut arr_body = vec![0x0A];
+            let mut l = inner.len();
+            while l >= 0x80 {
+                arr_body.push(((l & 0x7F) as u8) | 0x80);
+                l >>= 7;
+            }
+            arr_body.push(l as u8);
+            arr_body.extend_from_slice(&inner);
+            // Value { array_value: arr_body } => 0x4A <len(arr_body)> <arr_body>
+            let mut outer = vec![0x4A];
+            let mut al = arr_body.len();
+            while al >= 0x80 {
+                outer.push(((al & 0x7F) as u8) | 0x80);
+                al >>= 7;
+            }
+            outer.push(al as u8);
+            outer.extend_from_slice(&arr_body);
+            inner = outer;
+        }
+        inner.extend_from_slice(&[0x08, 0x01]); // overwritten by boolean_value = true
+        inner
+    };
+    let wrap_overwritten_map = |levels: usize| -> Vec<u8> {
+        let mut inner = vec![0x10u8, 0x01]; // IntegerValue(1)
+        for _ in 0..levels {
+            // MapEntry { key: "k", value: inner } => 0x0A 0x01 'k' 0x12 <len(inner)> <inner>
+            let mut entry = vec![0x0A, 0x01, b'k', 0x12];
+            let mut il = inner.len();
+            while il >= 0x80 {
+                entry.push(((il & 0x7F) as u8) | 0x80);
+                il >>= 7;
+            }
+            entry.push(il as u8);
+            entry.extend_from_slice(&inner);
+            // MapValue { fields: [entry] } => 0x0A <len(entry)> <entry>
+            let mut map_body = vec![0x0A];
+            let mut el = entry.len();
+            while el >= 0x80 {
+                map_body.push(((el & 0x7F) as u8) | 0x80);
+                el >>= 7;
+            }
+            map_body.push(el as u8);
+            map_body.extend_from_slice(&entry);
+            // Value { map_value: map_body } => 0x32 <len(map_body)> <map_body>
+            let mut outer = vec![0x32];
+            let mut ml = map_body.len();
+            while ml >= 0x80 {
+                outer.push(((ml & 0x7F) as u8) | 0x80);
+                ml >>= 7;
+            }
+            outer.push(ml as u8);
+            outer.extend_from_slice(&map_body);
+            inner = outer;
+        }
+        inner.extend_from_slice(&[0x08, 0x01]); // overwritten by boolean_value = true
+        inner
+    };
+
+    let dunder_1500 = format!("__{}__", "a".repeat(1496));
+    let dunder_1501 = format!("__{}__", "a".repeat(1497));
+    let ctrl_1501 = format!("{}\x00", "a".repeat(1500));
+
+    let mut edge_wires: Vec<Vec<u8>> = vec![
         vec![],                                                 // empty -> missing value_type
         vec![0x8A, 0x01, 0x02, 0xC0, 0xAF, 0x10, 0x01],         // bad UTF-8 overwritten by int64
         vec![0x52, 0x01, 0x80, 0x08, 0x01],                     // truncated Timestamp overwritten by bool
@@ -441,6 +511,14 @@ fn run_diff_order_and_wire(c_cli: &str) {
         vec![0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, 0x7F, 0x12, 0x02, 0x08, 0x01], // Map key U+007F (DEL) rejected
         vec![0x32, 0x0A, 0x0A, 0x08, 0x0A, 0x02, 0xC2, 0x85, 0x12, 0x02, 0x08, 0x01], // Map key U+0085 (C1) rejected
     ];
+    edge_wires.push(encode_pb_value(&Value::Map(BTreeMap::from([(dunder_1500, Value::Null)]))).encode_to_vec()); // 1500B `__...__` -> rejected
+    edge_wires.push(encode_pb_value(&Value::Map(BTreeMap::from([(dunder_1501, Value::Null)]))).encode_to_vec()); // 1501B `__...__` -> deferred/accepted!
+    edge_wires.push(encode_pb_value(&Value::Map(BTreeMap::from([(ctrl_1501, Value::Null)]))).encode_to_vec());   // 1501B with NUL -> rejected
+    edge_wires.push(wrap_overwritten_array(50)); // 50 * 2 = 100 wire depth -> accepted
+    edge_wires.push(wrap_overwritten_array(51)); // 51 * 2 = 102 wire depth -> rejected
+    edge_wires.push(wrap_overwritten_map(33));   // 33 * 3 = 99 wire depth  -> accepted
+    edge_wires.push(wrap_overwritten_map(34));   // 34 * 3 = 102 wire depth -> rejected
+
     let mut child = Command::new(c_cli)
         .arg("diff-pb-order")
         .stdin(Stdio::piped())
@@ -456,8 +534,18 @@ fn run_diff_order_and_wire(c_cli: &str) {
     }
     let out = child.wait_with_output().expect("wait femu_cli (edge)");
     assert!(out.status.success());
-    for (idx, (ew, line_res)) in edge_wires.iter().zip(BufReader::new(&out.stdout[..]).lines()).enumerate() {
-        let line = line_res.unwrap();
+    let edge_lines: Vec<String> = BufReader::new(&out.stdout[..])
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
+    assert_eq!(
+        edge_lines.len(),
+        edge_wires.len(),
+        "femu_cli diff-pb-order (edge) returned {} lines for {} inputs",
+        edge_lines.len(),
+        edge_wires.len()
+    );
+    for (idx, (ew, line)) in edge_wires.iter().zip(edge_lines.iter()).enumerate() {
         let c_ok = line.starts_with("OK\t");
         let rust_ok = pb::Value::decode(&ew[..])
             .ok()
@@ -559,9 +647,18 @@ fn run_diff_paths_and_utf8(c_cli: &str) {
     writer.join().unwrap();
     assert!(out.status.success(), "femu_cli diff-path failed");
 
-    let reader = BufReader::new(&out.stdout[..]);
-    for (idx, (sample, line_res)) in samples.iter().zip(reader.lines()).enumerate() {
-        let line = line_res.unwrap();
+    let path_lines: Vec<String> = BufReader::new(&out.stdout[..])
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
+    assert_eq!(
+        path_lines.len(),
+        samples.len(),
+        "femu_cli diff-path returned {} lines for {} samples",
+        path_lines.len(),
+        samples.len()
+    );
+    for (idx, (sample, line)) in samples.iter().zip(path_lines.iter()).enumerate() {
         let cols: Vec<&str> = line.split('\t').collect();
         let c_utf8 = cols[0] == "1";
         let c_units: usize = cols[1].parse().unwrap();

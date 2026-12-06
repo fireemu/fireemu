@@ -16,7 +16,7 @@
 #define FEMU_MAX_VECTOR_DIMENSIONS   2048U
 #endif
 #ifndef FEMU_MAX_WIRE_RECURSION
-#define FEMU_MAX_WIRE_RECURSION      64U
+#define FEMU_MAX_WIRE_RECURSION      100U /* Matches `prost` RECURSION_LIMIT (embedded submessages) */
 #endif
 
 typedef enum {
@@ -167,12 +167,17 @@ femu_codec_err_t femu_firestore_validate_vector_write(const femu_value_t *val);
  *   - Accepts wire buffers up to `UINT32_MAX` bytes at the codec boundary; gRPC/REST frame size
  *     caps (e.g. 4 MiB / 10 MiB, strictly below Protobuf's 2 GiB convention) are enforced at the
  *     transport layer.
+ *   - Enforces two independent depth caps: wire embedded-message recursion up to
+ *     `FEMU_MAX_WIRE_RECURSION` (`100`, matching `prost`'s `RECURSION_LIMIT` across every nested
+ *     Protobuf submessage including `ArrayValue`, `MapValue`, and `MapEntry`) during wire parsing,
+ *     and Firestore's `FEMU_MAX_NESTING_DEPTH` (`20`, with Vector sentinels adding `0`) on the
+ *     final merged `Value`.
  *   - Validates wire syntax and RFC 3629 UTF-8 on every encountered field (even if later overwritten
  *     by another `oneof` member or duplicate `MapEntry`), merges repeated singular message fields
- *     (including `MapEntry.value`), and enforces Firestore domain constraints (including rejecting
- *     reserved `__.*__` names and C0/DEL/C1 control characters on deduplicated `MapValue` keys while
- *     deferring empty/over-long key checks to write vs. query context, matching `decode.rs`) on the
- *     final merged value. */
+ *     (including `MapEntry.value`), and enforces Firestore domain constraints (rejecting C0/DEL/C1
+ *     control characters on all deduplicated `MapValue` keys, rejecting reserved `__.*__` names up
+ *     to `1,500` bytes, and deferring empty or `> 1,500`-byte key checks to write vs. query context,
+ *     matching `FieldPath::from_segments` + `decode.rs`) on the final merged value. */
 femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes,
                                                 femu_arena_t *arena,
                                                 femu_value_t *out_val);

@@ -669,7 +669,7 @@ static femu_codec_err_t pb_validate_function_or_stage_wire(uint8_t *base,
                                                            uint32_t last,
                                                            uint32_t wire_depth,
                                                            femu_arena_t *arena) {
-  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+  if (wire_depth > FEMU_MAX_WIRE_RECURSION) {
     return FEMU_CODEC_ERR_NESTING_DEPTH;
   }
   uint32_t pos = first;
@@ -700,6 +700,7 @@ static femu_codec_err_t pb_validate_function_or_stage_wire(uint8_t *base,
       pos = sl;
     } else if (fno == 3U) { /* map<string, Value> options */
       if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      if (wire_depth + 1U > FEMU_MAX_WIRE_RECURSION) return FEMU_CODEC_ERR_NESTING_DEPTH;
       uint32_t ef = 0U, el = 0U;
       st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &ef, &el);
       if (st != 0U) return map_wire_status(st);
@@ -726,7 +727,7 @@ static femu_codec_err_t pb_validate_function_or_stage_wire(uint8_t *base,
           pb_raw_value_t tmp;
           memset(&tmp, 0, sizeof(tmp));
           femu_codec_err_t verr =
-              pb_merge_raw_value(base, total_size, vf, vl, wire_depth + 1U, arena, &tmp);
+              pb_merge_raw_value(base, total_size, vf, vl, wire_depth + 2U, arena, &tmp);
           if (verr != FEMU_CODEC_OK) return verr;
           epos = vl;
         } else {
@@ -752,7 +753,7 @@ static femu_codec_err_t pb_validate_pipeline_wire(uint8_t *base,
                                                   uint32_t last,
                                                   uint32_t wire_depth,
                                                   femu_arena_t *arena) {
-  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+  if (wire_depth > FEMU_MAX_WIRE_RECURSION) {
     return FEMU_CODEC_ERR_NESTING_DEPTH;
   }
   uint32_t pos = first;
@@ -863,7 +864,7 @@ static femu_codec_err_t pb_merge_array_wire(uint8_t *base,
                                             uint32_t wire_depth,
                                             femu_arena_t *arena,
                                             pb_raw_value_t *rv) {
-  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+  if (wire_depth > FEMU_MAX_WIRE_RECURSION) {
     return FEMU_CODEC_ERR_NESTING_DEPTH;
   }
   if (rv->active_fno != 9U) {
@@ -918,7 +919,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
                                           uint32_t wire_depth,
                                           femu_arena_t *arena,
                                           pb_raw_value_t *rv) {
-  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+  if (wire_depth > FEMU_MAX_WIRE_RECURSION) {
     return FEMU_CODEC_ERR_NESTING_DEPTH;
   }
   if (rv->active_fno != 6U) {
@@ -937,6 +938,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
     pos = next;
     if (fno == 1U) {
       if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      if (wire_depth + 1U > FEMU_MAX_WIRE_RECURSION) return FEMU_CODEC_ERR_NESTING_DEPTH;
       uint32_t ef = 0U, el = 0U;
       st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &ef, &el);
       if (st != 0U) return map_wire_status(st);
@@ -972,7 +974,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
           }
           /* Repeated `value = 2` inside the SAME `MapEntry` merges into `entry_val`! */
           femu_codec_err_t verr =
-              pb_merge_raw_value(base, total_size, vf, vl, wire_depth + 1U, arena, entry_val);
+              pb_merge_raw_value(base, total_size, vf, vl, wire_depth + 2U, arena, entry_val);
           if (verr != FEMU_CODEC_OK) return verr;
           epos = vl;
         } else {
@@ -1013,7 +1015,7 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
                                            uint32_t wire_depth,
                                            femu_arena_t *arena,
                                            pb_raw_value_t *rv) {
-  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+  if (wire_depth > FEMU_MAX_WIRE_RECURSION) {
     return FEMU_CODEC_ERR_NESTING_DEPTH;
   }
   uint32_t pos = first;
@@ -1078,6 +1080,7 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
 
       case 10U: /* timestamp_value */ {
         if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        if (wire_depth + 1U > FEMU_MAX_WIRE_RECURSION) return FEMU_CODEC_ERR_NESTING_DEPTH;
         uint32_t sf = 0U, sl = 0U;
         st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
         if (st != 0U) return map_wire_status(st);
@@ -1089,6 +1092,7 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
 
       case 8U: /* geo_point_value */ {
         if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        if (wire_depth + 1U > FEMU_MAX_WIRE_RECURSION) return FEMU_CODEC_ERR_NESTING_DEPTH;
         uint32_t sf = 0U, sl = 0U;
         st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
         if (st != 0U) return map_wire_status(st);
@@ -1103,7 +1107,8 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
         uint32_t sf = 0U, sl = 0U;
         st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
         if (st != 0U) return map_wire_status(st);
-        femu_codec_err_t err = pb_merge_array_wire(base, total_size, sf, sl, wire_depth, arena, rv);
+        femu_codec_err_t err =
+            pb_merge_array_wire(base, total_size, sf, sl, wire_depth + 1U, arena, rv);
         if (err != FEMU_CODEC_OK) return err;
         pos = sl;
         break;
@@ -1114,7 +1119,8 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
         uint32_t sf = 0U, sl = 0U;
         st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
         if (st != 0U) return map_wire_status(st);
-        femu_codec_err_t err = pb_merge_map_wire(base, total_size, sf, sl, wire_depth, arena, rv);
+        femu_codec_err_t err =
+            pb_merge_map_wire(base, total_size, sf, sl, wire_depth + 1U, arena, rv);
         if (err != FEMU_CODEC_OK) return err;
         pos = sl;
         break;
@@ -1344,11 +1350,15 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       if (entries == NULL || vals == NULL) return FEMU_CODEC_ERR_OOM;
 
       for (size_t i = 0U; i < unique_count; i++) {
-        if (femu_is_dunder_reserved(items[i].key.ptr, items[i].key.len)) {
-          return FEMU_CODEC_ERR_RESERVED_FIELD_NAME;
-        }
+        /* Match `FieldPath::from_segments` + `decode.rs:319`: control characters are always
+           rejected first; keys > 1500 bytes defer `SegmentTooLong` to write/query context before
+           reserved-segment checks, while keys <= 1500 bytes reject `__.*__` (`len >= 4`). */
         if (femu_utf8_has_control_char(items[i].key)) {
           return FEMU_CODEC_ERR_INVALID_FIELD_NAME;
+        }
+        if (items[i].key.len <= FEMU_MAX_ID_UTF8_BYTES &&
+            femu_is_dunder_reserved(items[i].key.ptr, items[i].key.len)) {
+          return FEMU_CODEC_ERR_RESERVED_FIELD_NAME;
         }
         femu_codec_err_t err = convert_raw_value(items[i].val, depth + 1U, arena, &vals[i]);
         if (err != FEMU_CODEC_OK) return err;

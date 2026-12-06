@@ -188,18 +188,11 @@ static bool find_subslice(femu_slice_t hay, const char *needle, size_t needle_le
   }
   const uint8_t first = (uint8_t)needle[0U];
   const size_t limit = hay.len - needle_len;
-  size_t off = 0U;
-  while (off <= limit) {
-    const uint8_t *hit = (const uint8_t *)memchr(hay.ptr + off, first, (limit - off) + 1U);
-    if (hit == NULL) {
-      return false;
-    }
-    size_t pos = (size_t)(hit - hay.ptr);
-    if (memcmp(hit, needle, needle_len) == 0) {
+  for (size_t pos = 0U; pos <= limit; pos++) {
+    if (hay.ptr[pos] == first && memcmp(hay.ptr + pos, needle, needle_len) == 0) {
       *out_pos = pos;
       return true;
     }
-    off = pos + 1U;
   }
   return false;
 }

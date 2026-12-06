@@ -21,7 +21,7 @@ Reference single-run measurements on Apple Silicon (`darwin-arm64`, `-O3` vs. Ru
 | Pre-encoded index key `memcmp` vs. `Value::canonical_cmp` AST walk | **3.02** | 14.10 | **4.67x** |
 | UTF-8 + Firestore `DocumentPath` parse & storage-size charge | **136.69** | 295.25 | **2.16x** |
 
-Differential testing (`make diff-test`) cross-checks **36,481** all-pairs Protobuf `Value` decode + ordering combinations (including repeated `oneof` and `MapEntry.value` submessage merging), **11** malformed/overwritten/control-character wire rejection cases against `prost` + `FieldPath`, and **536** UTF-8 / `DocumentId` / `FieldName` / `DocumentPath` boundary & fuzz cases directly against the Rust `fireemu` crates with **0 divergences**.
+Differential testing (`make diff-test`) cross-checks **36,481** all-pairs Protobuf `Value` decode + ordering combinations (including repeated `oneof` and `MapEntry.value` submessage merging), **18** malformed/overwritten/control-character/depth wire edge cases against `prost` + `FieldPath`, and **536** UTF-8 / `DocumentId` / `FieldName` / `DocumentPath` boundary & fuzz cases directly against the Rust `fireemu` crates with **0 divergences**.
 
 ## Layered Formal Verification
 
@@ -29,7 +29,7 @@ See [VERIFICATION.md](VERIFICATION.md) and [AGENTS.override.md](AGENTS.override.
 
 1. **F\* & Pulse + KaRaMeL (`proof/fstar/`)**: Pure order-isomorphism lemmas (`FemuOrderSpec.fst`) and unpatched Protobuf wire scanner (`FemuPbWire.fst` -> `native/codec/generated/FemuPbWire.{c,h}`).
 2. **C with PAL (`native/`, `--portable -DC2PULSE`)**: 15 production C11 kernels verified with separation logic and zero assumes.
-3. **CBMC (`verification/cbmc/`)**: Bounded model checking of multi-chunk arena lifecycles (with `--malloc-may-fail`), RFC 3629 UTF-8 + UTF-16 equivalence, and wire/key bounds.
+3. **CBMC (`verification/cbmc/`)**: Bounded model checking of 3-step multi-chunk arena lifecycles with OOM/post-rollback reuse (`--malloc-may-fail`), RFC 3629 UTF-8 + UTF-16 equivalence (`0..6` bytes), and `FemuPbWire` / number-key bounds.
 4. **Z3 SMT-LIB2 (`verification/smt/`, `QF_BV`)**: Exhaustive $2^{128}$ equivalence proofs for NEON/SSE2/scalar SIMD kernels and the 80-bit `int64_t` / IEEE-754 `double` canonical number key (`10/10 unsat`).
 5. **TLA+ / TLC (`verification/tla/`)**: Exhaustive model checking (`80,029` distinct states, deadlock-checked) of `ArenaCheckpointWorld`.
 6. **PICT, Differential Oracle & Targeted Mutation Testing**: 219 PICT combinatorial rows (`pict-check` verified), Rust `fireemu` differential oracle, `targeted-mutation-fstar`, and `targeted-mutation-c` (`tmtc`).
