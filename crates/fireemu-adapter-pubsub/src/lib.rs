@@ -974,10 +974,12 @@ impl PubSubHandle {
     }
 
     /// Atomically admits adapter output storage between broker selection and delivery leases.
+    /// `lease` is the stream's ack deadline; `None` leases for the subscription's.
     fn pull_admitted(
         &self,
         subscription: &SubscriptionName,
         max: usize,
+        lease: Option<fireemu_core_types::time::LogicalDuration>,
         admit: impl FnOnce(&[&StoredMessage]) -> bool,
     ) -> Result<Vec<ReceivedMessage>, PubSubError> {
         #[cfg(test)]
@@ -991,6 +993,7 @@ impl PubSubHandle {
                 max,
                 times,
                 OrderedPullBatching::Mixed,
+                lease,
                 admit,
             )?
         };

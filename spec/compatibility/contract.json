@@ -2660,6 +2660,14 @@
               "precision": "conservative"
             },
             {
+              "behaviour": "a seek to a timestamp on a subscription with message ordering enabled succeeds under both profiles and replays what was published at or after that time, each ordering key in publish order, as the Cloud Pub/Sub documentation describes for production; the official emulator answers UNIMPLEMENTED, so fireemu accepts more than it does here. Production's answer is not recorded",
+              "precision": "documented-not-observed"
+            },
+            {
+              "behaviour": "a StreamingPull lease lasts the stream's streamAckDeadlineSeconds (set by the opening request and replaced by a later request's nonzero value, for messages delivered after it) rather than the subscription's ackDeadlineSeconds, under both profiles, as the StreamingPullRequest documentation describes; a positive value is clamped to the documented 10 to 600 seconds, and zero or a negative value leaves the subscription's ackDeadlineSeconds in force (the strict profile still refuses an opening zero, as recorded). Unary Pull and push keep the subscription's ackDeadlineSeconds. Production's lease length and its answer to a value outside 10 to 600 are not recorded",
+              "precision": "documented-not-observed"
+            },
+            {
               "behaviour": "resource names, message attributes and ordering keys are rejected when they carry a NUL byte, which the official emulator admits; identifiers can never smuggle a NUL into a trace, a JSON document or a function payload",
               "precision": "strict-validation-only"
             }

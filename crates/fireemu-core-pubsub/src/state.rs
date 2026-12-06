@@ -2469,17 +2469,19 @@ impl PubSubState {
         batching: OrderedPullBatching,
     ) -> Result<PullResult> {
         let now: crate::subscription::DeliveryTimes = now.into();
-        self.pull_with_dead_letters_admitted(name, max, now, batching, |_| true)
+        self.pull_with_dead_letters_admitted(name, max, now, batching, None, |_| true)
     }
 
     /// Admits storage for a complete candidate batch before consuming ACK IDs or starting leases.
     /// The callback runs under the broker lock and must not acquire that lock or block.
+    /// `ack_deadline` overrides the subscription's lease length (a `StreamingPull` stream deadline).
     pub fn pull_with_dead_letters_admitted(
         &mut self,
         name: &SubscriptionName,
         max: usize,
         now: impl Into<crate::subscription::DeliveryTimes>,
         batching: OrderedPullBatching,
+        ack_deadline: Option<LogicalDuration>,
         admit: impl FnOnce(&[&StoredMessage]) -> bool,
     ) -> Result<PullResult> {
         let now: crate::subscription::DeliveryTimes = now.into();
@@ -2509,6 +2511,7 @@ impl PubSubState {
                 now,
                 authorized,
                 batching,
+                ack_deadline,
                 || format!("ack-{:016x}", seed_bump.next_u64()),
                 admit,
             )
