@@ -448,6 +448,12 @@ pub struct Built {
 }
 
 impl Built {
+    /// Whether this is `null` (or a container that holds nothing).
+    #[must_use]
+    pub fn is_nothing(&self) -> bool {
+        self.node.is_none()
+    }
+
     /// `null`.
     pub fn null() -> Self {
         Self {
@@ -536,6 +542,12 @@ impl Assembly {
         let depth = self.depth + 1;
         let bytes = self.bytes + usize::from(self.depth > 0) + key.len();
         (depth <= limits.max_depth && bytes <= limits.max_path_bytes).then_some((depth, bytes))
+    }
+
+    /// Whether the object already holds a child `key`.
+    #[must_use]
+    pub fn holds(&self, key: &str) -> bool {
+        self.children.contains_key(key)
     }
 
     /// Adds the member `key` of an object (the last of a repeated key stands).

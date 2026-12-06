@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c60725a14e6ef0c189e761a6935d5f42c61279f6ff8e9b20d6b76185c0dff96d # shrinks to text = "{\"1\":{\"\":null},\"1\":null}", limits = Limits { max_depth: 32, max_path_bytes: 768, max_string_bytes: 10485760 }, lone = None
+cc da67d6fd18cad83c60161cc43f5f2dd40fc038e548d3e4b1327a6536e7eadfcb # shrinks to text = "[{\".value\":null}]", lone = None
+cc ae778a920302e1660dea7b31e2e24a69a4e27180f0e268db049d404f749eaa6d # shrinks to text = "{\"a\":{\".value\" : null}}", lone = None

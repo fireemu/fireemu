@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use fireemu_core_database::node::{Assembly, Built};
+use fireemu_core_database::node::{Assembly, Built, VALUE_KEY};
+use fireemu_core_database::path::PRIORITY_KEY;
+use fireemu_core_database::server_value::SERVER_VALUE_KEY;
 use fireemu_core_database::{Json, Leaf, Limits, Node, Number};
 
 /// A body that is not one JSON value.
@@ -24,6 +26,182 @@ pub struct KeyAt {
     pub column: usize,
     /// How many objects and arrays enclose the key's object (0 for the outermost).
     pub depth: usize,
+}
+
+/// How the members of an object are put together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Members {
+    /// A repeated key keeps its last value.
+    Last,
+    /// As the official emulator's REST parser reads them, one after another, from `from_depth`
+    /// down (see [`OfficialObject`]); objects above that depth keep the last value.
+    Official { from_depth: usize },
+    /// Every value a key was given, merged: what the official emulator measures for its
+    /// path-length limit, which counts a member that a later one replaces.
+    Union,
+}
+
+/// A body read with the last value of a repeated key, as [`parse_with_keys_replacing`] reads it.
+#[derive(Debug)]
+pub struct NotedBody {
+    /// The value.
+    pub json: Json,
+    /// The keys of the body in the order they were sent, when asked for.
+    pub keys: Vec<KeyAt>,
+    /// Whether a lone surrogate escape was replaced.
+    pub replaced: bool,
+    /// Whether an object repeats a key, holds `.value` or `.sv` beside another member, or
+    /// holds a null `.value`: the bodies [`parse_official_members`] can read differently.
+    pub irregular: bool,
+}
+
+/// [`parse`] (or [`parse_replacing`] with a replacement; [`parse_with_keys_replacing`] when
+/// `record_keys`) that also reports whether the body is one the official emulator's
+/// member-by-member reading can differ on.
+pub fn parse_noting_irregular(
+    text: &str,
+    with: Option<char>,
+    record_keys: bool,
+) -> Result<NotedBody, ParseError> {
+    let mut parser = Parser::new(text, record_keys);
+    if let Some(with) = with {
+        parser.lone = Lone::Replace(with);
+    }
+    let json = parser.whole()?;
+    Ok(NotedBody {
+        json,
+        keys: parser.keys,
+        replaced: parser.replaced,
+        irregular: parser.irregular,
+    })
+}
+
+/// Reads a body as the official emulator's REST parser does (firebase-database-emulator
+/// v4.11.2, measured on every order of up to three members; see [`OfficialObject`]), for the
+/// objects at `from_depth` and below. A body it refuses is a [`ParseError`].
+pub fn parse_official_members(
+    text: &str,
+    with: char,
+    from_depth: usize,
+) -> Result<Json, ParseError> {
+    let mut parser = Parser::new(text, false);
+    parser.lone = Lone::Replace(with);
+    parser.members = Members::Official { from_depth };
+    parser.whole()
+}
+
+/// Reads a body keeping every value a repeated key was given: objects merged member by member,
+/// arrays item by item, and an object or an array kept over a leaf. The official emulator
+/// measures the path-length limit while it reads, so a member a later one replaces still counts.
+pub fn parse_member_union(text: &str, with: char) -> Result<Json, ParseError> {
+    let mut parser = Parser::new(text, false);
+    parser.lone = Lone::Replace(with);
+    parser.members = Members::Union;
+    parser.whole()
+}
+
+/// One object as the official emulator's REST parser builds it, member by member in the order
+/// sent (measured on v4.11.2 for every sequence of up to three members drawn from a null child,
+/// an empty child, a child, `.value`, `.value` null, `.sv` and `.priority`, by PUT, POST and
+/// PATCH, at the top and nested):
+/// - `.priority` keeps its last value;
+/// - `.value` and `.sv` make the object a leaf, the later of them winning. `.value` is refused
+///   after a child that writes something, and when it is null, an object or an array; `.sv` is
+///   accepted after children, which are then dropped;
+/// - a child is refused once the object is a leaf. One that writes nothing (a null, or an
+///   object or array of nothing but such values) changes nothing, so it does not replace an
+///   earlier child of the same key; any other replaces it.
+#[derive(Default)]
+struct OfficialObject {
+    children: BTreeMap<String, Json>,
+    /// Whether a child that writes something was read.
+    written: bool,
+    leaf: Option<(&'static str, Json)>,
+    priority: Option<Json>,
+}
+
+impl OfficialObject {
+    fn add(&mut self, key: String, value: Json) -> Result<(), ParseError> {
+        match key.as_str() {
+            PRIORITY_KEY => self.priority = Some(value),
+            VALUE_KEY => {
+                if self.written || matches!(value, Json::Null | Json::Object(_) | Json::Array(_)) {
+                    return Err(ParseError);
+                }
+                self.leaf = Some((VALUE_KEY, value));
+            }
+            SERVER_VALUE_KEY => self.leaf = Some((SERVER_VALUE_KEY, value)),
+            _ if self.leaf.is_some() => return Err(ParseError),
+            _ if writes_nothing(&value) => {
+                self.children.entry(key).or_insert(value);
+            }
+            _ => {
+                self.children.insert(key, value);
+                self.written = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Json {
+        let mut map = match self.leaf {
+            Some((key, value)) => BTreeMap::from([(key.to_owned(), value)]),
+            None => self.children,
+        };
+        if let Some(priority) = self.priority {
+            map.insert(PRIORITY_KEY.to_owned(), priority);
+        }
+        Json::Object(map)
+    }
+}
+
+/// Whether a value stores nothing: a null, or an object or array of nothing but such values.
+/// An object with a `.`-member (`.value`, `.sv`, `.priority`) is left to the node builder.
+fn writes_nothing(json: &Json) -> bool {
+    match json {
+        Json::Null => true,
+        Json::Object(map) => map
+            .iter()
+            .all(|(key, member)| !key.starts_with('.') && writes_nothing(member)),
+        Json::Array(items) => items.iter().all(writes_nothing),
+        _ => false,
+    }
+}
+
+/// Both values a key was given, for [`Members::Union`].
+fn union(earlier: Json, later: Json) -> Json {
+    match (earlier, later) {
+        (Json::Object(mut earlier), Json::Object(later)) => {
+            for (key, member) in later {
+                union_into(&mut earlier, key, member);
+            }
+            Json::Object(earlier)
+        }
+        (Json::Array(mut earlier), Json::Array(later)) => {
+            for (index, item) in later.into_iter().enumerate() {
+                if index < earlier.len() {
+                    let merged = union(std::mem::replace(&mut earlier[index], Json::Null), item);
+                    earlier[index] = merged;
+                } else {
+                    earlier.push(item);
+                }
+            }
+            Json::Array(earlier)
+        }
+        (kept @ (Json::Object(_) | Json::Array(_)), later)
+            if !matches!(later, Json::Object(_) | Json::Array(_)) =>
+        {
+            kept
+        }
+        (_, later) => later,
+    }
+}
+
+fn union_into(map: &mut BTreeMap<String, Json>, key: String, value: Json) {
+    match map.remove(&key) {
+        Some(earlier) => map.insert(key, union(earlier, value)),
+        None => map.insert(key, value),
+    };
 }
 
 /// The deepest nesting read; deeper bodies are refused rather than exhausting the stack.
@@ -198,6 +376,8 @@ pub fn parse_prefix(text: &str) -> Result<(Json, usize), ParseError> {
     Ok((value, parser.at))
 }
 
+// Independent switches and observations of one read, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 struct Parser<'a> {
     text: &'a str,
     at: usize,
@@ -219,6 +399,10 @@ struct Parser<'a> {
     /// The last position computed: byte index, line and column. Positions are asked for in
     /// increasing order, so each is computed from the previous one in linear total time.
     mark: (usize, usize, usize),
+    /// How repeated and `.`-members are put together.
+    members: Members,
+    /// See [`NotedBody::irregular`].
+    irregular: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -236,6 +420,8 @@ impl<'a> Parser<'a> {
             last_number_is_iat: None,
             iat_is_number: false,
             mark: (0, 1, 1),
+            members: Members::Last,
+            irregular: false,
         }
     }
 
@@ -356,6 +542,12 @@ impl<'a> Parser<'a> {
             self.at += 1;
             return Ok(Json::Object(map));
         }
+        let mut official = match self.members {
+            Members::Official { from_depth } if depth >= from_depth => {
+                Some(OfficialObject::default())
+            }
+            _ => None,
+        };
         loop {
             self.skip_whitespace();
             if self.peek() != Some(b'"') {
@@ -386,13 +578,28 @@ impl<'a> Parser<'a> {
                 self.iat_is_number = matches!(value, Json::Number(_) | Json::String(_))
                     && self.last_number_is_iat == Some(true);
             }
-            // A repeated key keeps its last value.
-            map.insert(key, value);
+            if let Some(official) = &mut official {
+                official.add(key, value)?;
+            } else if self.members == Members::Union {
+                union_into(&mut map, key, value);
+            } else if map.insert(key, value).is_some() {
+                // A repeated key keeps its last value.
+                self.irregular = true;
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => self.at += 1,
                 Some(b'}') => {
                     self.at += 1;
+                    if let Some(official) = official {
+                        return Ok(official.finish());
+                    }
+                    let leaf_members = usize::from(map.contains_key(VALUE_KEY))
+                        + usize::from(map.contains_key(SERVER_VALUE_KEY));
+                    let others = map.len() - usize::from(map.contains_key(PRIORITY_KEY));
+                    if (leaf_members > 0 && others > 1) || map.get(VALUE_KEY) == Some(&Json::Null) {
+                        self.irregular = true;
+                    }
                     return Ok(Json::Object(map));
                 }
                 _ => return Err(ParseError),
@@ -480,7 +687,11 @@ impl<'a> Parser<'a> {
             let (member_depth, member_bytes) =
                 members.member(&key, limits).ok_or(Halt::Declined)?;
             let value = self.node(member_depth, member_bytes, limits)?;
-            // A repeated key keeps its last value.
+            // The official emulator reads a repeated key and a null `.value` its own way
+            // ([`OfficialObject`]); such a file is read the long way.
+            if members.holds(&key) || (key == VALUE_KEY && value.is_nothing()) {
+                return Err(Halt::Declined);
+            }
             members.put(key, value);
             self.skip_whitespace();
             match self.peek() {

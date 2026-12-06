@@ -28,10 +28,13 @@ use fireemu_core_types::admission::EventAdmissionError;
 
 use crate::access::{Access, LoadedRules, WriteOp};
 pub use crate::access::{Credentials, IdTokenVerifier};
-use crate::json_parse::{parse_node, parse_replacing, parse_with_keys_replacing, Read};
+use crate::json_parse::{
+    parse_member_union, parse_node, parse_noting_irregular, parse_official_members,
+    parse_with_keys_replacing, Read,
+};
 use crate::json_text::{
-    output_json, parse, priority_at, render, render_ordered, value_at, written_priority_at,
-    Ordered, ParseError, Style,
+    output_json, priority_at, render, render_ordered, value_at, written_priority_at, Ordered,
+    ParseError, Style,
 };
 use crate::listen::Listen;
 use crate::namespace::route;
@@ -988,6 +991,7 @@ impl Database {
                     text: "null",
                     json: Ok(Json::Null),
                     order: Vec::new(),
+                    measured: None,
                 },
             ),
             // The official emulator refuses a push below `.priority` before it validates
@@ -1088,6 +1092,7 @@ impl Database {
     }
 
     fn post(&mut self, call: &Call<'_>, body: Body<'_>) -> Result<Handled, Refusal> {
+        let measured = body.measured;
         let value = body.json.map_err(|_| Refusal::bad(PARSE_ERROR))?;
         let id = self
             .push_ids
@@ -1096,7 +1101,9 @@ impl Database {
         // The push child is longer than the parsed path: a body the official emulator finds
         // too long there is refused as data before the rules (review 2026-12-06 L6;
         // production unrecorded, so both profiles do).
-        if !push_fits(&value, &child, &self.options.limits) {
+        if !push_fits(&value, &child, &self.options.limits)
+            || measured.is_some_and(|measured| !push_fits(&measured, &child, &self.options.limits))
+        {
             return Err(Refusal::bad(PARSE_ERROR));
         }
         let op = WriteOp::Set(&child, &value);
@@ -1914,37 +1921,50 @@ pub struct ParsedBody {
     replaced_lone_surrogate: bool,
     /// The members of an object body in the order they were sent.
     order: Vec<String>,
+    /// The official emulator's reading of a body that repeats a key or mixes `.value` or `.sv`
+    /// with other members; `None` for every other body, which it reads as `json`.
+    official: Option<OfficialReading>,
+}
+
+/// How the official emulator's REST parser reads an irregular body (the emulator profile
+/// answers with it; the strict profile keeps the last value of a repeated key and refuses the
+/// mixed members, production being unrecorded).
+#[derive(Debug)]
+struct OfficialReading {
+    /// The value it stores, or the refusal of the body.
+    stored: Result<Json, ParseError>,
+    /// Every member it read, replaced ones included: what its path-length limit measures.
+    measured: Json,
 }
 
 /// Parses the body of `request`, if it has a UTF-8 one. Call it before taking the database
 /// lock and pass the result to [`Database::handle_parsed`].
 pub fn parse_body(request: &HttpRequest) -> Option<ParsedBody> {
     let text = std::str::from_utf8(&request.body).ok()?;
-    (!text.is_empty()).then(|| parse_ordered(text))
+    // The members of a PATCH body are the paths it writes; the values below them are read as
+    // any other value.
+    let values_from = usize::from(request.method == "PATCH");
+    (!text.is_empty()).then(|| parse_ordered(text, values_from))
 }
 
 /// Parses a body and, for an object, notes the order of its members: a `PATCH` notifies
-/// its entries in that order.
-fn parse_ordered(text: &str) -> ParsedBody {
-    if !text.trim_start().starts_with('{') {
-        return match parse_replacing(text, '?') {
-            Ok((json, replaced)) => ParsedBody {
-                json: Ok(json),
-                replaced_lone_surrogate: replaced,
-                order: Vec::new(),
-            },
-            Err(err) => ParsedBody {
-                json: Err(err),
-                replaced_lone_surrogate: false,
-                order: Vec::new(),
-            },
-        };
-    }
-    match parse_with_keys_replacing(text, '?') {
-        Ok((json, keys, replaced)) => ParsedBody {
-            json: Ok(json),
-            replaced_lone_surrogate: replaced,
-            order: keys
+/// its entries in that order. `values_from` is the depth at which the written values begin.
+fn parse_ordered(text: &str, values_from: usize) -> ParsedBody {
+    let record_keys = text.trim_start().starts_with('{');
+    match parse_noting_irregular(text, Some('?'), record_keys) {
+        Ok(read) => ParsedBody {
+            official: read
+                .irregular
+                .then(|| parse_member_union(text, '?').ok())
+                .flatten()
+                .map(|measured| OfficialReading {
+                    stored: parse_official_members(text, '?', values_from),
+                    measured,
+                }),
+            json: Ok(read.json),
+            replaced_lone_surrogate: read.replaced,
+            order: read
+                .keys
                 .into_iter()
                 .filter(|at| at.depth == 0)
                 .map(|at| at.key)
@@ -1954,6 +1974,7 @@ fn parse_ordered(text: &str) -> ParsedBody {
             json: Err(err),
             replaced_lone_surrogate: false,
             order: Vec::new(),
+            official: None,
         },
     }
 }
@@ -2023,17 +2044,38 @@ pub fn prepare_import(
     text: String,
     limits: &Limits,
 ) -> Result<PreparedImport, String> {
-    prepare_import_as(namespace, text, limits, false)
+    prepare_import_reading(namespace, text, limits, false, true)
 }
 
 /// [`prepare_import`], where `lone_surrogate_values` says whether a lone surrogate escape in a value is `?`, as
 /// the official emulator stores it (the emulator profile), or refuses the file before anything is installed (the
 /// strict profile, production has not answered it). A key that holds one is refused either way.
+///
+/// The same switch says how a file that repeats a key or mixes `.value` or `.sv` with other
+/// members is read: as the official emulator reads it (the emulator profile), or keeping the
+/// last value and refusing the mixed members (the strict profile). [`prepare_import`] reads
+/// such a file as the official emulator does.
 pub fn prepare_import_as(
     namespace: &str,
     text: String,
     limits: &Limits,
     lone_surrogate_values: bool,
+) -> Result<PreparedImport, String> {
+    prepare_import_reading(
+        namespace,
+        text,
+        limits,
+        lone_surrogate_values,
+        lone_surrogate_values,
+    )
+}
+
+fn prepare_import_reading(
+    namespace: &str,
+    text: String,
+    limits: &Limits,
+    lone_surrogate_values: bool,
+    official_members: bool,
 ) -> Result<PreparedImport, String> {
     let namespace = route(Some(namespace), None, namespace)
         .map_err(|_| "Invalid Firebase database name".to_owned())?;
@@ -2056,16 +2098,16 @@ pub fn prepare_import_as(
         Ok(Read::Declined) => {}
         Err(_) => return Err(PARSE_ERROR.to_owned()),
     }
-    let json = if lone_surrogate_values {
-        parse_replacing(&text, '?').map(|(json, _)| json)
-    } else {
-        parse(&text)
-    }
-    .map_err(|_| PARSE_ERROR.to_owned())?;
-    if has_server_value(&json) {
+    let read = parse_noting_irregular(&text, lone_surrogate_values.then_some('?'), false)
+        .map_err(|_| PARSE_ERROR.to_owned())?;
+    let json = read.json;
+    // A server value is resolved, and a body the official emulator reads member by member is
+    // read that way (the emulator profile), by the import request itself.
+    if has_server_value(&json) || (read.irregular && official_members) {
         drop(json);
         let options = RestOptions {
             limits: *limits,
+            production_shapes: !official_members,
             ..RestOptions::default()
         };
         Database::new(options, 0).import_text(&namespace, &text, 0)?;
@@ -2090,6 +2132,9 @@ struct Body<'a> {
     text: &'a str,
     json: Result<Json, ParseError>,
     order: Vec<String>,
+    /// What the official emulator measures for its path-length limit when that is more than
+    /// `json` (see [`OfficialReading::measured`]).
+    measured: Option<Json>,
 }
 
 /// The body of `request`. `strict` is the strict profile, which refuses a value holding a lone surrogate escape
@@ -2103,16 +2148,18 @@ fn body(
         return Err(Refusal::bad("No data supplied."));
     }
     let text = std::str::from_utf8(&request.body).map_err(|_| Refusal::bad(PARSE_ERROR))?;
-    let parsed = parsed.unwrap_or_else(|| parse_ordered(text));
-    let json = if strict && parsed.replaced_lone_surrogate {
-        Err(ParseError)
-    } else {
-        parsed.json
+    let parsed =
+        parsed.unwrap_or_else(|| parse_ordered(text, usize::from(request.method == "PATCH")));
+    let (json, measured) = match parsed.official {
+        _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
+        Some(official) if !strict => (official.stored, Some(official.measured)),
+        _ => (parsed.json, None),
     };
     Ok(Body {
         text,
         json,
         order: parsed.order,
+        measured,
     })
 }
 

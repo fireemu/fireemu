@@ -1,0 +1,81 @@
+body	status	exported
+{"a":1,"a":null,".value":7}	400	-
+{"a":1,"a":null}	200	{"a":1}
+{"a":1,"a":null,".priority":1}	200	{".priority":1.0,"a":1}
+{"a":null,"a":1,".value":7}	400	-
+{"a":1,"a":{},".value":7}	400	-
+{"a":{"b":null},".value":7}	200	7
+{"a":{"b":1},"a":{"b":null},".value":7}	400	-
+{"x":1,".sv":"bogus"}	400	-
+{".sv":"bogus"}	400	-
+{"x":1,".sv":{"increment":1}}	200	1
+{".sv":{"increment":1}}	200	1
+{".sv":null}	400	-
+{".sv":1}	400	-
+{".value":{"a":1}}	400	-
+{".value":[1]}	400	-
+{".value":{}}	400	-
+{".value":[]}	400	-
+{".value":"s"}	200	"s"
+{".value":true}	200	true
+{".priority":3,".value":7}	200	{".priority":3.0,".value":7}
+{"c":1,".priority":3,".sv":"timestamp"}	200	{".priority":3.0,".value":"TS"}
+{".priority":1,".priority":2,".value":7}	200	{".priority":2.0,".value":7}
+{".value":7,".priority":null}	200	7
+{".sv":"timestamp",".value":7,".priority":3}	200	{".priority":3.0,".value":7}
+{".value":7,".value":8}	200	8
+{".value":7,".sv":"timestamp",".priority":"p"}	200	{".priority":"p",".value":"TS"}
+{"c":1,".priority":{"x":1}}	400	-
+{"c":1,".priority":{".sv":"timestamp"}}	200	{".priority":"TS","c":1}
+[{"x":null,".value":1}]	200	[1]
+[{"x":1,".sv":"timestamp"},2]	200	["TS",2]
+{"a":{"b":2},"a":0}	200	{"a":0}
+{"a":0,"a":{"b":2}}	200	{"a":{"b":2}}
+{"a":{"b":2},"a":{"c":3}}	200	{"a":{"c":3}}
+{"a":[1,2],"a":[3]}	200	{"a":[3]}
+{"a":1,"b":2,"a":3}	200	{"a":3,"b":2}
+len dup-first n=4	200	-
+len dup-last n=4	200	-
+len plain n=4	200	-
+len dup-null n=4	200	-
+len other-key n=4	200	-
+len dup-first n=5	200	-
+len dup-last n=5	200	-
+len plain n=5	200	-
+len dup-null n=5	200	-
+len other-key n=5	200	-
+len dup-first n=6	200	-
+len dup-last n=6	200	-
+len plain n=6	200	-
+len dup-null n=6	200	-
+len other-key n=6	200	-
+len dup-first n=7	200	-
+len dup-last n=7	200	-
+len plain n=7	200	-
+len dup-null n=7	200	-
+len other-key n=7	200	-
+len dup-first n=8	400	-
+len dup-last n=8	400	-
+len plain n=8	400	-
+len dup-null n=8	400	-
+len other-key n=8	400	-
+len dup-first n=9	400	-
+len dup-last n=9	400	-
+len plain n=9	400	-
+len dup-null n=9	400	-
+len other-key n=9	400	-
+len dup-first n=10	400	-
+len dup-last n=10	400	-
+len plain n=10	400	-
+len dup-null n=10	400	-
+len other-key n=10	400	-
+len dup-first n=11	400	-
+len dup-last n=11	400	-
+len plain n=11	400	-
+len dup-null n=11	400	-
+len other-key n=11	400	-
+len dup-first n=12	400	-
+len dup-last n=12	400	-
+len plain n=12	400	-
+len dup-null n=12	400	-
+len other-key n=12	400	-

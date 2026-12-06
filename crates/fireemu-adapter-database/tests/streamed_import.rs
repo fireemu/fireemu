@@ -64,7 +64,31 @@ fn agree(text: &str, limits: &Limits, lone: Option<char>) {
 fn agree_exactly(text: &str, limits: &Limits, lone: Option<char>) {
     agree(text, limits, lone);
     if let Long::Tree(root) = long_way(text, limits, lone) {
-        assert_eq!(read(text, limits, lone), Ok(Read::Tree(root)), "{text}");
+        let streamed = read(text, limits, lone);
+        // A null `.value` is left to the long way (see the test below).
+        let spaceless: String = text.split_whitespace().collect();
+        if streamed == Ok(Read::Declined) && spaceless.contains(r#"".value":null"#) {
+            return;
+        }
+        assert_eq!(streamed, Ok(Read::Tree(root)), "{text}");
+    }
+}
+
+/// A file the official emulator reads member by member in its own way (a child given twice, a
+/// null `.value`) is declined, so that the import reads it the long way with the profile's
+/// reading. A null followed by a value of the same key reads the same either way and is built.
+#[test]
+fn a_file_the_official_emulator_reads_its_own_way_is_declined() {
+    let limits = Limits::default();
+    for text in [
+        r#"{"a":1,"a":null}"#,
+        r#"{"a":1,"a":2}"#,
+        r#"{"x":{"a":{"b":1},"a":{"c":2}}}"#,
+        r#"[{"a":1,"a":null}]"#,
+        r#"{".value":null}"#,
+        r#"{"a":{".value":null}}"#,
+    ] {
+        assert_eq!(read(text, &limits, None), Ok(Read::Declined), "{text}");
     }
 }
 
@@ -78,7 +102,6 @@ fn a_plain_file_is_built_without_a_parsed_value() {
         "5",
         "\"s\"",
         r#"{"a":{"b":[1,null,{"c":true}],"d":2.5},"e":"x"}"#,
-        r#"{"a":1,"a":null}"#,
         r#"{"a":null,"a":1}"#,
         r#"{"a":{"b":null}}"#,
         r#"{".priority":1,"a":1}"#,
