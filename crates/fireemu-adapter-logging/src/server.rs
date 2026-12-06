@@ -332,8 +332,15 @@ mod write_tests {
         frame
     }
 
-    /// Reads one server frame from the client side: `(opcode, payload)`.
+    /// Reads one server frame from the client side, `(opcode, payload)`, failing the test
+    /// rather than hanging when the server never writes it.
     async fn server_frame(client: &mut DuplexStream) -> (u8, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(5), read_server_frame(client))
+            .await
+            .expect("the server did not write the expected frame")
+    }
+
+    async fn read_server_frame(client: &mut DuplexStream) -> (u8, Vec<u8>) {
         let mut header = [0u8; 2];
         client.read_exact(&mut header).await.unwrap();
         let len = match header[1] & 0x7f {
