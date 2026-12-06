@@ -99,6 +99,13 @@ static bool has_unicode_control(const uint8_t *p, size_t len) {
   return false;
 }
 
+bool femu_utf8_has_control_char(femu_slice_t s) {
+  if (s.len == 0U || s.ptr == NULL) {
+    return false;
+  }
+  return has_unicode_control(s.ptr, s.len);
+}
+
 static bool is_valid_kebab_ascii_id(femu_slice_t s) {
   if (s.ptr == NULL || s.len == 0U || s.len > FEMU_MAX_PROJECT_DB_ID_BYTES) {
     return false;

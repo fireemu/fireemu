@@ -160,7 +160,9 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
             arena->total_used = cur_base + curr->used;
             return ptr;
           }
-          return NULL;
+          if (pad == 0U) {
+            return NULL;
+          }
         }
       }
     }

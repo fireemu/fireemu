@@ -53,8 +53,16 @@ enum {
 };
 
 static inline uint64_t max_key_budget(void) {
+  uint64_t cap = FEMU_ARENA_MAX_TOTAL_BYTES;
   uint64_t smax_safe = (uint64_t)(SIZE_MAX - 16U);
-  return smax_safe < FEMU_ARENA_MAX_TOTAL_BYTES ? smax_safe : FEMU_ARENA_MAX_TOTAL_BYTES;
+  if (smax_safe < cap) {
+    cap = smax_safe;
+  }
+  uint64_t pmax = (uint64_t)PTRDIFF_MAX;
+  if (pmax < cap) {
+    cap = pmax;
+  }
+  return cap;
 }
 
 static inline uint64_t f64_to_raw_u64(double d) {
@@ -212,39 +220,38 @@ static femu_codec_err_t measure_escaped_bytes_checked(femu_slice_t s, size_t *ou
 }
 
 static size_t emit_escaped_bytes(uint8_t *dst, size_t cap, femu_slice_t s) {
-  uint8_t *out = dst;
+  size_t written = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
     uint32_t hit = femu_simd_first_zero16(s.ptr + at);
     if (hit == 16U) {
-      memcpy(out, s.ptr + at, 16U);
-      out += 16U;
+      memcpy(dst + written, s.ptr + at, 16U);
+      written += 16U;
       at += 16U;
     } else {
       if (hit > 0U) {
-        memcpy(out, s.ptr + at, (size_t)hit);
-        out += hit;
+        memcpy(dst + written, s.ptr + at, (size_t)hit);
+        written += (size_t)hit;
       }
-      out[0U] = 0x00U;
-      out[1U] = 0xFFU;
-      out += 2U;
+      dst[written] = 0x00U;
+      dst[written + 1U] = 0xFFU;
+      written += 2U;
       at += (size_t)hit + 1U;
     }
   }
   while (at < s.len) {
     uint8_t b = s.ptr[at++];
     if (b == 0U) {
-      out[0U] = 0x00U;
-      out[1U] = 0xFFU;
-      out += 2U;
+      dst[written] = 0x00U;
+      dst[written + 1U] = 0xFFU;
+      written += 2U;
     } else {
-      *out++ = b;
+      dst[written++] = b;
     }
   }
-  out[0U] = 0x00U;
-  out[1U] = 0x00U;
-  out += 2U;
-  size_t written = (size_t)(out - dst);
+  dst[written] = 0x00U;
+  dst[written + 1U] = 0x00U;
+  written += 2U;
   return written <= cap ? written : 0U;
 }
 
@@ -283,46 +290,45 @@ static femu_codec_err_t measure_reference_segments_checked(femu_slice_t s, size_
 }
 
 static size_t emit_reference_segments(uint8_t *dst, size_t cap, femu_slice_t s) {
-  uint8_t *out = dst;
+  size_t written = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
     uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
     if (hit == 16U) {
-      memcpy(out, s.ptr + at, 16U);
-      out += 16U;
+      memcpy(dst + written, s.ptr + at, 16U);
+      written += 16U;
       at += 16U;
     } else {
       if (hit > 0U) {
-        memcpy(out, s.ptr + at, (size_t)hit);
-        out += hit;
+        memcpy(dst + written, s.ptr + at, (size_t)hit);
+        written += (size_t)hit;
       }
       uint8_t sep = s.ptr[at + hit];
-      out[0U] = 0x00U;
-      out[1U] = sep == 0U ? 0xFFU : 0x01U;
-      out += 2U;
+      dst[written] = 0x00U;
+      dst[written + 1U] = sep == 0U ? 0xFFU : 0x01U;
+      written += 2U;
       at += (size_t)hit + 1U;
     }
   }
   while (at < s.len) {
     uint8_t b = s.ptr[at++];
     if (b == 0U) {
-      out[0U] = 0x00U;
-      out[1U] = 0xFFU;
-      out += 2U;
+      dst[written] = 0x00U;
+      dst[written + 1U] = 0xFFU;
+      written += 2U;
     } else if (b == 0x2FU) {
-      out[0U] = 0x00U;
-      out[1U] = 0x01U;
-      out += 2U;
+      dst[written] = 0x00U;
+      dst[written + 1U] = 0x01U;
+      written += 2U;
     } else {
-      *out++ = b;
+      dst[written++] = b;
     }
   }
-  out[0U] = 0x00U;
-  out[1U] = 0x01U;
-  out[2U] = 0x00U;
-  out[3U] = 0x00U;
-  out += 4U;
-  size_t written = (size_t)(out - dst);
+  dst[written] = 0x00U;
+  dst[written + 1U] = 0x01U;
+  dst[written + 2U] = 0x00U;
+  dst[written + 3U] = 0x00U;
+  written += 4U;
   return written <= cap ? written : 0U;
 }
 
@@ -1340,6 +1346,9 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       for (size_t i = 0U; i < unique_count; i++) {
         if (femu_is_dunder_reserved(items[i].key.ptr, items[i].key.len)) {
           return FEMU_CODEC_ERR_RESERVED_FIELD_NAME;
+        }
+        if (femu_utf8_has_control_char(items[i].key)) {
+          return FEMU_CODEC_ERR_INVALID_FIELD_NAME;
         }
         femu_codec_err_t err = convert_raw_value(items[i].val, depth + 1U, arena, &vals[i]);
         if (err != FEMU_CODEC_OK) return err;

@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use fireemu_core_firestore::field_path::{FieldPath, FieldPathError};
 use fireemu_core_firestore::path::DocumentPath;
 use fireemu_core_firestore::size::document_name_size;
 use fireemu_core_firestore::value::{GeoPoint, Timestamp, Value};
@@ -144,8 +145,15 @@ fn decode_pb_value_ref(v: &pb::Value, depth: u32) -> Result<Value, &'static str>
             sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             let mut map = BTreeMap::new();
             for (k, sub) in sorted {
-                if is_dunder_reserved(k) {
-                    return Err("reserved field");
+                if k == "__name__" {
+                    return Err("reserved __name__");
+                }
+                match FieldPath::from_segments([k.as_str()]) {
+                    Ok(_)
+                    | Err(
+                        FieldPathError::EmptySegment { .. } | FieldPathError::SegmentTooLong { .. },
+                    ) => {}
+                    Err(_) => return Err("invalid field name"),
                 }
                 map.insert(k.clone(), decode_pb_value_ref(sub, depth + 1)?);
             }
@@ -277,7 +285,6 @@ fn build_value_corpus() -> Vec<Value> {
         Value::Vector(vec![1.0, -2.5, f64::INFINITY]),
         Value::Map(BTreeMap::new()),
         Value::Map(BTreeMap::from([(String::new(), Value::Null)])),
-        Value::Map(BTreeMap::from([("\0".to_string(), Value::Null)])),
         Value::Map(BTreeMap::from([
             ("a".to_string(), Value::Integer(1)),
             ("b".to_string(), Value::Reference("a/b".to_string())),
@@ -340,6 +347,15 @@ fn run_diff_order_and_wire(c_cli: &str) {
         ], // Vector sentinel whose "value" MapEntry merges two ArrayValue submessages => Vector([7.0, 128.0])
         vec![0x9A, 0x01, 0x01, b'x', 0x08, 0x01], // tag 19 overwritten by boolean_value(true)
         vec![0x08, 0x01, 0x98, 0x06, 0x2A],       // boolean_value(true) followed by unknown tag 99
+        vec![
+            0x32, 0x0D, 0x0A, 0x0B,
+            0x0A, 0x01, 0x00,       // initial key = "\0" (control char)
+            0x0A, 0x02, b'o', b'k', // overwritten inside SAME MapEntry by valid key "ok"
+            0x12, 0x02, 0x08, 0x01, // value = true
+        ],
+        vec![
+            0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, b'k', 0x12, 0x02, 0x10, 0x01,
+        ], // standalone valid MapEntry {"k": 1} (paired with truncated-first-entry case below)
     ];
     for ew in extra_wires {
         let pb_val = pb::Value::decode(&ew[..]).expect("prost decode merged wire");
@@ -417,10 +433,13 @@ fn run_diff_order_and_wire(c_cli: &str) {
         vec![0x08, 0x01, 0x9A, 0x01, 0x01, b'x'],               // bool overwritten by Pipeline tag 19 -> unsupported
         vec![0xA2, 0x01, 0x04, 0x0A, 0x02, 0xC0, 0xAF, 0x08, 0x01], // Function(tag 20) with bad UTF-8 overwritten by bool
         vec![
-            0x32, 0x13,
+            0x32, 0x12,
             0x0A, 0x07, 0x0A, 0x01, b'k', 0x12, 0x02, 0x10, 0x80, // truncated varint in overwritten MapEntry!
-            0x0A, 0x08, 0x0A, 0x01, b'k', 0x12, 0x03, 0x10, 0x01, 0x08, // second MapEntry
+            0x0A, 0x07, 0x0A, 0x01, b'k', 0x12, 0x02, 0x10, 0x01, // valid second MapEntry {"k": 1}
         ],
+        vec![0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, 0x00, 0x12, 0x02, 0x08, 0x01], // Map key U+0000 rejected
+        vec![0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, 0x7F, 0x12, 0x02, 0x08, 0x01], // Map key U+007F (DEL) rejected
+        vec![0x32, 0x0A, 0x0A, 0x08, 0x0A, 0x02, 0xC2, 0x85, 0x12, 0x02, 0x08, 0x01], // Map key U+0085 (C1) rejected
     ];
     let mut child = Command::new(c_cli)
         .arg("diff-pb-order")

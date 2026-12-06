@@ -172,6 +172,7 @@ bool femu_is_dunder_reserved(_array const uint8_t *seg, size_t len)
  * or the same `1..=63` kebab-ASCII syntax) intentionally match Fireemu's local emulator namespace
  * rules (`fireemu-core-types/src/ids.rs`), which are broader than Cloud Firestore's CreateDatabase
  * admin API (`4..=63` starting with a letter). */
+bool femu_utf8_has_control_char(femu_slice_t s);
 femu_path_err_t femu_firestore_validate_id(femu_slice_t seg);
 femu_path_err_t femu_firestore_validate_field_name(femu_slice_t name, bool allow_dunder_name);
 femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,

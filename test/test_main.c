@@ -120,6 +120,42 @@ static void test_arena_lifecycle_and_checkpoints(void) {
   CHECK(capped.total_used == 64U);
   CHECK(femu_arena_alloc_aligned(&capped, 1U, 1U) == NULL);
   femu_arena_destroy(&capped);
+
+  /* Retained-chunk padding-vs-cap spill regressions (Sol & Terra Round 3):
+     When a reused chunk has physical capacity (`req_size <= cap - aligned_used`) but intra-chunk
+     alignment padding (`pad > 0`) would exceed `max_total_bytes`, the allocator MUST spill onto
+     the next/fresh 16B-aligned chunk (`pad == 0`) rather than failing prematurely. */
+  {
+    femu_arena_t reuse_a;
+    CHECK(femu_arena_init_bounded(&reuse_a, 16U, 32U));
+    CHECK(femu_arena_checkpoint(&reuse_a, 1U));
+    CHECK(femu_arena_alloc_aligned(&reuse_a, 1U, 1U) != NULL);
+    CHECK(femu_arena_alloc_aligned(&reuse_a, 16U, 1U) != NULL); /* creates 2nd chunk with cap 31 */
+    femu_arena_reset_state(&reuse_a);
+    CHECK(femu_arena_alloc_aligned(&reuse_a, 16U, 1U) != NULL);
+    CHECK(femu_arena_alloc_aligned(&reuse_a, 15U, 1U) != NULL); /* total_used == 31 in reused 2nd chunk */
+    uint8_t *p32 = (uint8_t *)femu_arena_alloc_aligned(&reuse_a, 1U, 16U);
+    CHECK(p32 != NULL && (((uintptr_t)p32) & 15U) == 0U && reuse_a.total_used == 32U);
+    /* Same sequence via `restore` to offset 0 */
+    CHECK(femu_arena_restore(&reuse_a, 1U));
+    CHECK(femu_arena_alloc_aligned(&reuse_a, 16U, 1U) != NULL);
+    CHECK(femu_arena_alloc_aligned(&reuse_a, 15U, 1U) != NULL);
+    p32 = (uint8_t *)femu_arena_alloc_aligned(&reuse_a, 1U, 16U);
+    CHECK(p32 != NULL && (((uintptr_t)p32) & 15U) == 0U && reuse_a.total_used == 32U);
+    CHECK(femu_arena_alloc_aligned(&reuse_a, 1U, 1U) == NULL && reuse_a.total_used == 32U);
+    femu_arena_destroy(&reuse_a);
+
+    femu_arena_t reuse_b;
+    CHECK(femu_arena_init_bounded(&reuse_b, 16U, 20U));
+    CHECK(femu_arena_alloc_aligned(&reuse_b, 1U, 1U) != NULL);
+    CHECK(femu_arena_alloc_aligned(&reuse_b, 16U, 1U) != NULL);
+    femu_arena_reset_state(&reuse_b);
+    CHECK(femu_arena_alloc_aligned(&reuse_b, 16U, 1U) != NULL);
+    CHECK(femu_arena_alloc_aligned(&reuse_b, 1U, 1U) != NULL); /* total_used == 17 */
+    uint8_t *p18 = (uint8_t *)femu_arena_alloc_aligned(&reuse_b, 1U, 8U);
+    CHECK(p18 != NULL && (((uintptr_t)p18) & 7U) == 0U && reuse_b.total_used == 18U);
+    femu_arena_destroy(&reuse_b);
+  }
 }
 
 static void test_utf8_and_firestore_paths(void) {
@@ -562,6 +598,20 @@ static void test_order_key_tricky_boundaries(void) {
       CHECK(femu_pb_decode_firestore_value(
                 femu_slice_from_bytes(w_unknown_after_bool, sizeof(w_unknown_after_bool)), &arena, &dv) ==
             FEMU_CODEC_OK && dv.kind == FEMU_VAL_BOOL && dv.u.bool_val);
+
+      /* Map keys containing C0/DEL/C1 control characters (`\0`, `\x7F`, `U+0085`) are rejected on
+         wire decode (`decode.rs:319`), while pure `femu_encode_order_key` still zero-escapes any
+         in-memory `femu_value_t` Map keys (`"" < "\0"`). */
+      const uint8_t w_map_nul_key[] = {0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, 0x00, 0x12, 0x02, 0x08, 0x01};
+      CHECK(femu_pb_decode_firestore_value(
+                femu_slice_from_bytes(w_map_nul_key, sizeof(w_map_nul_key)), &arena, &dv) ==
+            FEMU_CODEC_ERR_INVALID_FIELD_NAME);
+      femu_value_t v_null_leaf = {.kind = FEMU_VAL_NULL};
+      femu_map_entry_t me_empty = {.key = femu_slice_from_bytes((const uint8_t *)"", 0U), .value = &v_null_leaf};
+      femu_map_entry_t me_nul = {.key = femu_slice_from_bytes((const uint8_t *)"\0", 1U), .value = &v_null_leaf};
+      femu_value_t m_empty = {.kind = FEMU_VAL_MAP, .u.map_val = {&me_empty, 1U}};
+      femu_value_t m_nul = {.kind = FEMU_VAL_MAP, .u.map_val = {&me_nul, 1U}};
+      CHECK(compare_values_via_keys(&arena, &m_empty, &m_nul) < 0);
     }
   }
 

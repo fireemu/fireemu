@@ -4,7 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__)
+#if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
+    !defined(__AARCH64EB__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
 #include <arm_neon.h>
 #define FEMU_SIMD_BACKEND_NEON 1
 #elif !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__x86_64__) && defined(__SSE2__)
