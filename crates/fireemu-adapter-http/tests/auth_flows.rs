@@ -4663,7 +4663,7 @@ fn blocking_auth_receives_idp_context_and_can_select_session_claims() {
 fn before_sign_in_session_claims_with_protocol_names_survive_refresh() {
     let session_claims = json!({
         "email": "alias@example.com",
-        "email_verified": false,
+        "email_verified": "alias-verified",
         "sub": "alias-subject",
         "phone_number": "+15550009999",
         "identities": "alias",
@@ -4708,12 +4708,31 @@ fn before_sign_in_session_claims_with_protocol_names_survive_refresh() {
             );
             assert_eq!(status, 200, "stateless={stateless} idp={idp}: {refreshed}");
             let second = claims(refreshed["id_token"].as_str().unwrap());
-            for name in session_claims.as_object().unwrap().keys() {
-                assert_eq!(
-                    second.get(name),
-                    first.get(name),
-                    "stateless={stateless} idp={idp}: claim {name:?}"
-                );
+            // The account's own `sub`, `email` and `email_verified` take precedence over
+            // same-named session claims; the other session claims are carried as given.
+            let account_email = if idp {
+                "refresh-idp@example.com"
+            } else {
+                "refresh-claims@example.com"
+            };
+            let expected = json!({
+                "sub": signed["localId"],
+                "email": account_email,
+                "email_verified": false,
+                "phone_number": "+15550009999",
+                "identities": "alias",
+                "sign_in_provider": "alias",
+                "": true,
+                "tier": "gold"
+            });
+            for (token, label) in [(&first, "sign-in"), (&second, "refresh")] {
+                for (name, value) in expected.as_object().unwrap() {
+                    assert_eq!(
+                        token.get(name),
+                        Some(value),
+                        "stateless={stateless} idp={idp} {label}: claim {name:?}"
+                    );
+                }
             }
         }
     }
