@@ -1,0 +1,23 @@
+# Build & generated artifacts
+/build/
+/tools/diff-oracle/target/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+
+# Local private working logs, coverage ledgers, reviews, and worktrees
+/docs.local/
+/.worktree/
+
+# Formal verification caches & temporary state
+*.checked
+*.krml
+/.tmt-work/
+/tmt-work/
+/.tmt-checkpoint*
+/states/
+
+# OS / editor noise
+.DS_Store

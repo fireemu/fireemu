@@ -1,0 +1,56 @@
+CC ?= cc
+CFLAGS ?= -std=c11 -O3 -Wall -Wextra -Werror
+CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated
+
+BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
+CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
+LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS)
+
+.PHONY: all build test diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all clean
+
+all: build
+
+build: build/test_main build/femu_cli
+
+build/test_main: $(LIB_SRCS) test/test_main.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) test/test_main.c -o build/test_main
+
+build/femu_cli: $(LIB_SRCS) tools/femu_cli.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/femu_cli.c -o build/femu_cli
+
+test: build/test_main
+	./build/test_main
+
+diff-test: build/femu_cli
+	sh scripts/run-diff-test.sh
+
+bench: build/femu_cli
+	sh scripts/run-bench.sh
+
+verify-fstar:
+	sh scripts/verify-fstar.sh
+
+verify-pal:
+	sh scripts/verify-pal.sh
+
+verify-cbmc:
+	sh scripts/verify-cbmc.sh
+
+verify-smt:
+	sh scripts/verify-smt.sh
+
+verify-tla:
+	sh scripts/verify-tla.sh
+
+verify-pict:
+	sh scripts/verify-pict.sh
+
+verify-mutation:
+	sh scripts/verify-mutation.sh
+
+verify-all: verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test diff-test
+
+clean:
+	rm -rf build tools/diff-oracle/target
