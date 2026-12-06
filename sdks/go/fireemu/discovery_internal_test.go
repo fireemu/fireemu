@@ -406,6 +406,10 @@ func TestConfigOptionsSkipOptionValues(t *testing.T) {
 		{[]string{"-P", "--firebase-json"}, false, false},
 		{[]string{"--log-verbosity", "debug", "--no-config-discovery"}, false, true},
 		{[]string{"--inspect-functions", "--no-config-discovery"}, false, true},
+		{[]string{"--only"}, false, false},
+		{[]string{"--auth-port", "9099"}, false, false},
+		{[]string{"script.sh"}, false, false},
+		{[]string{"a--config=b"}, false, false},
 	}
 	for _, c := range cases {
 		named, off := configOptions(c.args)
@@ -413,7 +417,42 @@ func TestConfigOptionsSkipOptionValues(t *testing.T) {
 			t.Errorf("configOptions(%q) = (%v, %v), want (%v, %v)", c.args, named, off, c.named, c.off)
 		}
 	}
-	for flag := range valueOptions {
+	// The options of parse_raw_options (crates/fireemu/src/main.rs) that take a required value.
+	daemonValueOptions := []string{
+		"--allow-inherited-emulator-env",
+		"--auth-port",
+		"--clock-start",
+		"--config",
+		"--database-port",
+		"--eventarc-port",
+		"--firebase-json",
+		"--firestore-port",
+		"--functions",
+		"--functions-port",
+		"--hosting-port",
+		"--http-port",
+		"--hub-port",
+		"--import",
+		"--log-verbosity",
+		"--logging-port",
+		"--only",
+		"--project",
+		"-P",
+		"--pubsub-port",
+		"--ready-file",
+		"--seed",
+		"--seed-ready-file",
+		"--storage-port",
+		"--tasks-port",
+		"--ui-port",
+	}
+	if len(valueOptions) != len(daemonValueOptions) {
+		t.Errorf("valueOptions has %d entries, the daemon %d", len(valueOptions), len(daemonValueOptions))
+	}
+	for _, flag := range daemonValueOptions {
+		if !valueOptions[flag] {
+			t.Errorf("valueOptions misses %s", flag)
+		}
 		if flag == "--firebase-json" {
 			continue // turns discovery off itself
 		}

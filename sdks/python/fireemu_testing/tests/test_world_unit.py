@@ -523,10 +523,44 @@ class ConfigDiscoveryTests(unittest.TestCase):
             (("-P", "--firebase-json"), (False, False)),
             (("--log-verbosity", "debug", "--no-config-discovery"), (False, True)),
             (("--inspect-functions", "--no-config-discovery"), (False, True)),
+            (("--only",), (False, False)),
+            (("--auth-port", "9099"), (False, False)),
+            (("script.sh",), (False, False)),
+            (("a--config=b",), (False, False)),
         ]
         for args, expected in cases:
             self.assertEqual(_config_options(args), expected, args)
-        for option in _VALUE_OPTIONS - {"--firebase-json"}:
+        # The options of parse_raw_options (crates/fireemu/src/main.rs) that take a required value.
+        daemon_value_options = {
+            "--allow-inherited-emulator-env",
+            "--auth-port",
+            "--clock-start",
+            "--config",
+            "--database-port",
+            "--eventarc-port",
+            "--firebase-json",
+            "--firestore-port",
+            "--functions",
+            "--functions-port",
+            "--hosting-port",
+            "--http-port",
+            "--hub-port",
+            "--import",
+            "--log-verbosity",
+            "--logging-port",
+            "--only",
+            "--project",
+            "-P",
+            "--pubsub-port",
+            "--ready-file",
+            "--seed",
+            "--seed-ready-file",
+            "--storage-port",
+            "--tasks-port",
+            "--ui-port",
+        }
+        self.assertEqual(_VALUE_OPTIONS, daemon_value_options)
+        for option in daemon_value_options - {"--firebase-json"}:
             self.assertEqual(_config_options((option, "--no-config-discovery"))[1], False, option)
 
     @unittest.skipUnless(os.name == "posix", "a removed working directory is a Unix case")
