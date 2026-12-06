@@ -53,6 +53,9 @@ void proof_crypto_ct_and_b64url(void) {
     femu_slice_t reenc;
     if (dec.len == 0U) {
       assert(blen == 0U);
+      if (femu_base64url_encode(femu_slice_from_bytes(NULL, 0U), &arena, &reenc) == FEMU_CRYPTO_OK) {
+        assert(reenc.len == 0U);
+      }
     } else if (dec.len == 1U) {
       assert(blen == 2U);
       if (femu_base64url_encode(femu_slice_from_bytes(dec.ptr, 1U), &arena, &reenc) == FEMU_CRYPTO_OK) {

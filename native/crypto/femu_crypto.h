@@ -118,12 +118,18 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
                                          femu_slice_t *out_raw);
 
 /* FIPS 180-4 SHA-256 (cumulative message length <= `FEMU_SHA256_MAX_INPUT_BYTES`, i.e., < 2^61 B)
- * & RFC 2104 HMAC-SHA256. `femu_sha256_final_ok` returns `false` if cumulative bytes overflowed. */
+ * & RFC 2104 HMAC-SHA256 (`key.len <= FEMU_SHA256_MAX_INPUT_BYTES` and `message.len <=
+ * FEMU_SHA256_MAX_INPUT_BYTES - 64`). `femu_sha256_final_ok` and `femu_hmac_sha256_ok` return
+ * `false` (and `femu_hmac_sha256_verify` fails closed) if any SHA-256 length limit overflows. */
 void femu_sha256_init(femu_sha256_ctx_t *ctx);
 void femu_sha256_update(femu_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
 bool femu_sha256_final_ok(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
 void femu_sha256_final(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
 void femu_sha256(femu_slice_t data, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
+
+bool femu_hmac_sha256_ok(femu_slice_t key,
+                         femu_slice_t message,
+                         uint8_t out_mac[FEMU_SHA256_DIGEST_BYTES]);
 
 void femu_hmac_sha256(femu_slice_t key,
                       femu_slice_t message,

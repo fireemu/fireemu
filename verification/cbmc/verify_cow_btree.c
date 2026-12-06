@@ -193,10 +193,12 @@ void proof_cow_btree_remove_rebalance(void) {
     femu_slice_t g;
     assert(femu_btree_get(&tree, femu_slice_from_bytes(&k1, 1U), &g) && g.ptr[0U] == v1);
     if (has_third) {
-      assert(!tree.root->is_leaf && tree.root->height == 2U);
+      assert(!tree.root->is_leaf && tree.root->height == 2U && tree.root->count == 1U);
+      assert(tree.root->children[0U]->count == 1U && tree.root->children[1U]->count == 1U);
+      assert(kv_key_slice(tree.root->keys[0U]).ptr[0U] == k2);
       assert(femu_btree_get(&tree, femu_slice_from_bytes(&k2, 1U), &g) && g.ptr[0U] == v2);
     } else {
-      assert(tree.root->is_leaf && tree.root->height == 1U);
+      assert(tree.root->is_leaf && tree.root->height == 1U && tree.root->count == 1U);
     }
   }
   femu_btree_destroy(&tree);

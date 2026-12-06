@@ -45,57 +45,45 @@ static void init_femu_json_c_locale(void) {
 #include "FemuJsonEscape.h"
 #include "femu_simd_scan.h"
 
-static double c_locale_strtod(char *num_cstr, size_t tlen, char **out_endptr) {
+_Static_assert(FEMU_JSON_DEFAULT_MAX_DEPTH >= 1U &&
+                   FEMU_JSON_DEFAULT_MAX_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH,
+               "FEMU_JSON_DEFAULT_MAX_DEPTH must be in [1..FEMU_JSON_HARD_MAX_DEPTH]");
+
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(__unix__)
+#error "femu_json requires Apple xlocale or POSIX.1-2008 newlocale/uselocale for locale-independent float conversion"
+#endif
+
+/* Fail-closed C-locale `strtod` (`false` only if POSIX `newlocale("C")` allocation failed) */
+static bool c_locale_strtod(const char *num_cstr, char **out_endptr, double *out_dv) {
 #if defined(__APPLE__)
-  (void)tlen;
-  return strtod_l(num_cstr, out_endptr, NULL);
-#elif defined(__linux__) || defined(__unix__)
-  (void)tlen;
-  pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);
-  if (g_femu_json_c_locale != (locale_t)0) {
-    locale_t prev = uselocale(g_femu_json_c_locale);
-    double v = strtod(num_cstr, out_endptr);
-    uselocale(prev);
-    return v;
-  }
-  return strtod(num_cstr, out_endptr);
+  *out_dv = strtod_l(num_cstr, out_endptr, NULL);
+  return true;
 #else
-  const struct lconv *lc = localeconv();
-  char dp = (lc != NULL && lc->decimal_point != NULL && lc->decimal_point[0] != '\0')
-                ? lc->decimal_point[0]
-                : '.';
-  if (dp != '.') {
-    for (size_t i = 0U; i < tlen; i++) {
-      if (num_cstr[i] == '.') {
-        num_cstr[i] = dp;
-      }
-    }
+  pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);
+  if (g_femu_json_c_locale == (locale_t)0) {
+    *out_endptr = NULL;
+    *out_dv = 0.0;
+    return false;
   }
-  return strtod(num_cstr, out_endptr);
+  locale_t prev = uselocale(g_femu_json_c_locale);
+  *out_dv = strtod(num_cstr, out_endptr);
+  uselocale(prev);
+  return true;
 #endif
 }
 
+/* Fail-closed C-locale `snprintf("%.17g")` (`-1` if POSIX `newlocale("C")` allocation failed) */
 static int c_locale_snprintf_f64(char *dst, size_t cap, double dv) {
 #if defined(__APPLE__)
   return snprintf_l(dst, cap, NULL, "%.17g", dv);
-#elif defined(__linux__) || defined(__unix__)
-  pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);
-  if (g_femu_json_c_locale != (locale_t)0) {
-    locale_t prev = uselocale(g_femu_json_c_locale);
-    int n = snprintf(dst, cap, "%.17g", dv);
-    uselocale(prev);
-    return n;
-  }
-  return snprintf(dst, cap, "%.17g", dv);
 #else
-  int n = snprintf(dst, cap, "%.17g", dv);
-  if (n > 0 && (size_t)n < cap) {
-    for (int i = 0; i < n; i++) {
-      if (dst[i] == ',') {
-        dst[i] = '.';
-      }
-    }
+  pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);
+  if (g_femu_json_c_locale == (locale_t)0) {
+    return -1;
   }
+  locale_t prev = uselocale(g_femu_json_c_locale);
+  int n = snprintf(dst, cap, "%.17g", dv);
+  uselocale(prev);
   return n;
 #endif
 }
@@ -360,7 +348,10 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
 
   errno = 0;
   char *endptr = NULL;
-  double dv = c_locale_strtod(num_cstr, tlen, &endptr);
+  double dv = 0.0;
+  if (!c_locale_strtod(num_cstr, &endptr, &dv)) {
+    return FEMU_JSON_ERR_OOM;
+  }
   if (endptr != num_cstr + tlen) {
     return FEMU_JSON_ERR_SYNTAX;
   }
@@ -646,8 +637,10 @@ femu_json_err_t femu_json_parse_ex(femu_slice_t input,
   if (out_err_offset != NULL) {
     *out_err_offset = 0U;
   }
+  uint32_t eff_max_depth =
+      opts.max_depth == 0U ? FEMU_JSON_DEFAULT_MAX_DEPTH : opts.max_depth;
   if (arena == NULL || out_root == NULL || (input.len > 0U && input.ptr == NULL) ||
-      input.len > (size_t)UINT32_MAX || opts.max_depth > FEMU_JSON_HARD_MAX_DEPTH) {
+      input.len > (size_t)UINT32_MAX || eff_max_depth > FEMU_JSON_HARD_MAX_DEPTH) {
     return FEMU_JSON_ERR_INVALID_INPUT;
   }
   if (input.len == 0U) {
@@ -658,7 +651,7 @@ femu_json_err_t femu_json_parse_ex(femu_slice_t input,
   p.src = input.ptr;
   p.len = input.len;
   p.pos = femu_json_skip_ws(input.ptr, input.len, 0U);
-  p.max_depth = opts.max_depth == 0U ? FEMU_JSON_DEFAULT_MAX_DEPTH : opts.max_depth;
+  p.max_depth = eff_max_depth;
   p.allow_nonfinite_float = opts.allow_nonfinite_float;
   p.arena = arena;
 
@@ -784,7 +777,7 @@ static bool jw_write_escaped_str(json_writer_t *w, femu_slice_t s) {
 }
 
 static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t *v, uint32_t depth) {
-  if (depth > 512U) {
+  if (depth > FEMU_JSON_HARD_MAX_DEPTH) {
     return FEMU_JSON_ERR_MAX_DEPTH;
   }
   switch (v->kind) {

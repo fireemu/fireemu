@@ -9,12 +9,11 @@
 #include "femu_slice.h"
 #include "pal.h"
 
+/* Unconditional C-stack safety ceiling on JSON nesting depth (cannot be overridden above 512) */
+#define FEMU_JSON_HARD_MAX_DEPTH 512U
+
 #ifndef FEMU_JSON_DEFAULT_MAX_DEPTH
 #define FEMU_JSON_DEFAULT_MAX_DEPTH 64U /* Matches `fireemu_core_types::json::MAX_DEPTH` */
-#endif
-
-#ifndef FEMU_JSON_HARD_MAX_DEPTH
-#define FEMU_JSON_HARD_MAX_DEPTH 512U /* Hard C-stack safety ceiling on `opts.max_depth` */
 #endif
 
 typedef enum {

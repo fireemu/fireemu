@@ -1844,7 +1844,16 @@ static void test_m2_review_regressions(void) {
   if (saved_loc != NULL) {
     snprintf(loc_copy, sizeof(loc_copy), "%s", saved_loc);
   }
-  (void)(setlocale(LC_NUMERIC, "de_DE.UTF-8") || setlocale(LC_NUMERIC, "fr_FR.UTF-8"));
+  const char *comma_loc = setlocale(LC_NUMERIC, "de_DE.UTF-8");
+  if (comma_loc == NULL) {
+    comma_loc = setlocale(LC_NUMERIC, "fr_FR.UTF-8");
+  }
+  if (comma_loc == NULL) {
+    printf("[note] comma-decimal locale (de_DE.UTF-8 / fr_FR.UTF-8) unavailable on host; testing under active locale\n");
+  } else {
+    const struct lconv *lc = localeconv();
+    CHECK(lc != NULL && lc->decimal_point != NULL && lc->decimal_point[0] == ',');
+  }
   femu_json_val_t jnum, jrt;
   CHECK(femu_json_parse(femu_slice_from_cstr("1.5"), &arena, &jnum) == FEMU_JSON_OK);
   CHECK(jnum.kind == FEMU_JSON_DOUBLE && jnum.u.double_val == 1.5);
@@ -1907,13 +1916,27 @@ static void test_m2_review_regressions(void) {
   CHECK(femu_jwt_decode_and_verify(valid_tok, k32, false, &tiny_arena, &tiny_ver) == FEMU_CRYPTO_ERR_OOM);
   femu_arena_destroy(&tiny_arena);
 
-  /* SHA-256 cumulative `>= 2^61`-byte overflow guard in `femu_sha256_final_ok` */
+  /* SHA-256 & HMAC cumulative `>= 2^61`-byte overflow guards */
   femu_sha256_ctx_t octx;
   femu_sha256_init(&octx);
   octx.total_bytes = FEMU_SHA256_MAX_INPUT_BYTES;
   uint8_t one_b = 0x41U, odig[32];
   femu_sha256_update(&octx, &one_b, 1U);
   CHECK(!femu_sha256_final_ok(&octx, odig));
+
+  /* Verify `out_verified` is zeroed even on immediate invalid-argument errors (`arena==NULL`, `token.ptr==NULL`, bad `secret`) */
+  femu_jwt_verified_t bad_ver;
+  bad_ver.alg = femu_slice_from_cstr("stale");
+  CHECK(femu_jwt_decode_and_verify(valid_tok, k32, false, NULL, &bad_ver) == FEMU_CRYPTO_ERR_INVALID_INPUT);
+  CHECK(bad_ver.alg.ptr == NULL && bad_ver.alg.len == 0U);
+  bad_ver.alg = femu_slice_from_cstr("stale");
+  femu_slice_t null_tok = {NULL, 4U};
+  CHECK(femu_jwt_decode_and_verify(null_tok, k32, false, &arena, &bad_ver) == FEMU_CRYPTO_ERR_INVALID_INPUT);
+  CHECK(bad_ver.alg.ptr == NULL && bad_ver.alg.len == 0U);
+  bad_ver.alg = femu_slice_from_cstr("stale");
+  femu_slice_t bad_sec = {NULL, 32U};
+  CHECK(femu_jwt_decode_and_verify(valid_tok, bad_sec, false, &arena, &bad_ver) == FEMU_CRYPTO_ERR_INVALID_INPUT);
+  CHECK(bad_ver.alg.ptr == NULL && bad_ver.alg.len == 0U);
 
   femu_arena_destroy(&arena);
 

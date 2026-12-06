@@ -187,39 +187,52 @@ static inline femu_btree_node_t *node_retain(femu_btree_node_t *n) {
   return n;
 }
 
+typedef struct {
+  femu_btree_node_t *node;
+  uint32_t next_child;
+} release_frame_t;
+
 static void node_release(femu_btree_node_t *root_n) {
   if (root_n == NULL) {
     return;
   }
-  /* Iterative worklist stack (bounded by `(FEMU_BTREE_MAX_KEYS + 1) * FEMU_BTREE_MAX_HEIGHT`)
-     avoids C call-stack recursion during deep tree destruction. */
-  femu_btree_node_t *stack[(FEMU_BTREE_MAX_KEYS + 1U) * FEMU_BTREE_MAX_HEIGHT + 2U];
-  size_t sp = 0U;
-  stack[sp++] = root_n;
+  if (root_n->refcount > 1U) {
+    root_n->refcount -= 1U;
+    return;
+  }
+  /* O(FEMU_BTREE_MAX_HEIGHT) post-order cursor stack (<= 512 B even if MAX_KEYS == 4096) */
+  release_frame_t stack[FEMU_BTREE_MAX_HEIGHT + 1U];
+  uint32_t sp = 0U;
+  stack[sp].node = root_n;
+  stack[sp].next_child = 0U;
+  sp += 1U;
+
   while (sp > 0U) {
-    femu_btree_node_t *n = stack[--sp];
-    if (n == NULL) {
-      continue;
-    }
-    if (n->refcount > 1U) {
-      n->refcount -= 1U;
-      continue;
-    }
+    release_frame_t *top = &stack[sp - 1U];
+    femu_btree_node_t *n = top->node;
     uint32_t c = (uint32_t)n->count;
-    for (uint32_t i = 0U; i < c; i++) {
-      kv_release(n->keys[i]);
-    }
-    if (!n->is_leaf) {
-      for (uint32_t i = 0U; i <= c; i++) {
-        if (n->children[i] != NULL) {
-          stack[sp++] = n->children[i];
+    if (!n->is_leaf && top->next_child <= c) {
+      femu_btree_node_t *ch = n->children[top->next_child];
+      top->next_child += 1U;
+      if (ch != NULL) {
+        if (ch->refcount > 1U) {
+          ch->refcount -= 1U;
+        } else {
+          stack[sp].node = ch;
+          stack[sp].next_child = 0U;
+          sp += 1U;
         }
       }
+      continue;
+    }
+    for (uint32_t i = 0U; i < c; i++) {
+      kv_release(n->keys[i]);
     }
     free(n);
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
     g_femu_btree_live_nodes -= 1U;
 #endif
+    sp -= 1U;
   }
 }
 

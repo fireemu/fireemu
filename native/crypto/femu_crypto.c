@@ -493,14 +493,34 @@ void femu_sha256(femu_slice_t data, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]
   femu_sha256_final(&ctx, out_digest);
 }
 
-void femu_hmac_sha256(femu_slice_t key,
-                      femu_slice_t message,
-                      uint8_t out_mac[FEMU_SHA256_DIGEST_BYTES]) {
+bool femu_hmac_sha256_ok(femu_slice_t key,
+                         femu_slice_t message,
+                         uint8_t out_mac[FEMU_SHA256_DIGEST_BYTES]) {
+  if (out_mac == NULL) {
+    return false;
+  }
+  if ((key.len > 0U && key.ptr == NULL) || (message.len > 0U && message.ptr == NULL)) {
+    memset(out_mac, 0, FEMU_SHA256_DIGEST_BYTES);
+    return false;
+  }
+  if ((uint64_t)key.len > FEMU_SHA256_MAX_INPUT_BYTES ||
+      (uint64_t)message.len > FEMU_SHA256_MAX_INPUT_BYTES - FEMU_SHA256_BLOCK_BYTES) {
+    memset(out_mac, 0, FEMU_SHA256_DIGEST_BYTES);
+    return false;
+  }
+
   uint8_t k_pad[FEMU_SHA256_BLOCK_BYTES];
   memset(k_pad, 0, sizeof(k_pad));
+  femu_sha256_ctx_t ctx;
   if (key.len > FEMU_SHA256_BLOCK_BYTES) {
-    femu_sha256(key, k_pad);
-  } else if (key.len > 0U && key.ptr != NULL) {
+    femu_sha256_init(&ctx);
+    femu_sha256_update(&ctx, key.ptr, key.len);
+    if (!femu_sha256_final_ok(&ctx, k_pad)) {
+      secure_zero_mem(k_pad, sizeof(k_pad));
+      memset(out_mac, 0, FEMU_SHA256_DIGEST_BYTES);
+      return false;
+    }
+  } else if (key.len > 0U) {
     memcpy(k_pad, key.ptr, key.len);
   }
 
@@ -512,23 +532,34 @@ void femu_hmac_sha256(femu_slice_t key,
   }
 
   uint8_t inner_hash[FEMU_SHA256_DIGEST_BYTES];
-  femu_sha256_ctx_t ctx;
   femu_sha256_init(&ctx);
   femu_sha256_update(&ctx, ipad, sizeof(ipad));
-  if (message.len > 0U && message.ptr != NULL) {
+  if (message.len > 0U) {
     femu_sha256_update(&ctx, message.ptr, message.len);
   }
-  femu_sha256_final(&ctx, inner_hash);
+  bool ok_in = femu_sha256_final_ok(&ctx, inner_hash);
 
-  femu_sha256_init(&ctx);
-  femu_sha256_update(&ctx, opad, sizeof(opad));
-  femu_sha256_update(&ctx, inner_hash, sizeof(inner_hash));
-  femu_sha256_final(&ctx, out_mac);
+  bool ok_out = false;
+  if (ok_in) {
+    femu_sha256_init(&ctx);
+    femu_sha256_update(&ctx, opad, sizeof(opad));
+    femu_sha256_update(&ctx, inner_hash, sizeof(inner_hash));
+    ok_out = femu_sha256_final_ok(&ctx, out_mac);
+  } else {
+    memset(out_mac, 0, FEMU_SHA256_DIGEST_BYTES);
+  }
 
   secure_zero_mem(k_pad, sizeof(k_pad));
   secure_zero_mem(ipad, sizeof(ipad));
   secure_zero_mem(opad, sizeof(opad));
   secure_zero_mem(inner_hash, sizeof(inner_hash));
+  return ok_out;
+}
+
+void femu_hmac_sha256(femu_slice_t key,
+                      femu_slice_t message,
+                      uint8_t out_mac[FEMU_SHA256_DIGEST_BYTES]) {
+  (void)femu_hmac_sha256_ok(key, message, out_mac);
 }
 
 bool femu_hmac_sha256_verify(femu_slice_t key,
@@ -538,7 +569,10 @@ bool femu_hmac_sha256_verify(femu_slice_t key,
     return false;
   }
   uint8_t actual[FEMU_SHA256_DIGEST_BYTES];
-  femu_hmac_sha256(key, message, actual);
+  if (!femu_hmac_sha256_ok(key, message, actual)) {
+    secure_zero_mem(actual, sizeof(actual));
+    return false;
+  }
   bool ok = FemuCrypto_ct_memeq(actual, (uint8_t *)(uintptr_t)expected_mac, FEMU_SHA256_DIGEST_BYTES);
   secure_zero_mem(actual, sizeof(actual));
   return ok;
@@ -611,7 +645,10 @@ femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,
   }
 
   uint8_t mac[FEMU_SHA256_DIGEST_BYTES];
-  femu_hmac_sha256(secret, femu_slice_from_bytes(tok, signing_len), mac);
+  if (!femu_hmac_sha256_ok(secret, femu_slice_from_bytes(tok, signing_len), mac)) {
+    secure_zero_mem(mac, sizeof(mac));
+    return FEMU_CRYPTO_ERR_INVALID_INPUT;
+  }
   femu_slice_t sig_b64;
   err = femu_base64url_encode(femu_slice_from_bytes(mac, sizeof(mac)), arena, &sig_b64);
   secure_zero_mem(mac, sizeof(mac));
@@ -629,11 +666,13 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
                                              bool allow_alg_none,
                                              femu_arena_t *arena,
                                              femu_jwt_verified_t *out_verified) {
+  if (out_verified != NULL) {
+    memset(out_verified, 0, sizeof(*out_verified));
+  }
   if (arena == NULL || out_verified == NULL || token.ptr == NULL ||
       (secret.len > 0U && secret.ptr == NULL)) {
     return FEMU_CRYPTO_ERR_INVALID_INPUT;
   }
-  memset(out_verified, 0, sizeof(*out_verified));
 
   /* Locate exact two '.' separators using `size_t` indices (32-bit `ptrdiff_t` safe) */
   size_t dot1 = SIZE_MAX, dot2 = SIZE_MAX;
