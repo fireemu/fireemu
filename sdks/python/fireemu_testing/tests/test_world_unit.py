@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -473,9 +474,15 @@ class ConfigDiscoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             cwd = self._arrange(Path(tmpdir), "private", "absent", "absent")
             os.mkfifo(cwd / "fireemu.toml", 0o644)
-            self.assertFalse(
-                _discovers_project_config(str(cwd), config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+            # In a child process, so an open that blocks waiting for a writer fails the test.
+            probe = (
+                "import sys; from fireemu_testing import _discovers_project_config as d; "
+                "sys.exit(3 if d(sys.argv[1], config_path=None, firebase_json=None, no_config_discovery=False, extra_args=()) else 0)"
             )
+            package_root = str(Path(__file__).resolve().parents[1])
+            env = dict(os.environ, PYTHONPATH=package_root + os.pathsep + os.environ.get("PYTHONPATH", ""))
+            result = subprocess.run([sys.executable, "-c", probe, str(cwd)], env=env, timeout=20)
+            self.assertEqual(result.returncode, 0, "a FIFO named fireemu.toml is not a configuration file")
 
     @unittest.skipUnless(os.name == "posix", "symbolic links need privileges on Windows")
     def test_discovery_resolves_cwd_like_the_operating_system(self):
