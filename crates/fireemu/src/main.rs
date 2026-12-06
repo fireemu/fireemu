@@ -5497,7 +5497,9 @@ impl ShutdownSignals {
 
 /// The environment variables through which the npm launcher asks for a stop acknowledgement:
 /// its own process id and the file to create once the shutdown has begun.
+#[cfg(unix)]
 pub(crate) const LAUNCHER_PID_ENV: &str = "FIREEMU_LAUNCHER_PID";
+#[cfg(unix)]
 pub(crate) const STOP_ACKNOWLEDGEMENT_ENV: &str = "FIREEMU_STOP_ACK_FILE";
 
 /// Where to acknowledge the first stop request for the npm launcher, when this process is the
