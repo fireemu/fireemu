@@ -339,6 +339,10 @@ enum Assertion {
     TextStart,
     /// `\z`: the end of the text.
     TextEnd,
+    /// `^` under `(?m)`: the start of the text or just after a newline.
+    LineStart,
+    /// `$` under `(?m)`: the end of the text or just before a newline.
+    LineEnd,
     /// `\b`: a word character on exactly one side.
     WordBoundary,
     /// `\B`: a word character on both sides or on neither.
@@ -352,8 +356,6 @@ struct Flags {
     case_insensitive: bool,
     /// `s`: `.` also matches a newline.
     dot_all: bool,
-    /// `m`: `^` and `$` also match at the start and end of each line.
-    multi_line: bool,
 }
 
 /// The span of each capturing group in the current match attempt, indexed 1-based.
@@ -398,6 +400,9 @@ struct Parser<'a> {
     lone_at: Vec<Option<u16>>,
     pos: usize,
     flags: Flags,
+    /// `m` where the parser is: an inline `(?m)` holds to the end of its group, and
+    /// `(?m:...)` within the group only (RE2's scoping; `i` and `s` apply pattern-wide).
+    multi_line: bool,
     groups: usize,
     depth: u64,
     _src: &'a str,
@@ -513,6 +518,8 @@ impl Parser<'_> {
             .ok_or_else(|| RegexError("unexpected end".into()))?;
         Ok(match c {
             '.' => Node::Any,
+            '^' if self.multi_line => Node::Assert(Assertion::LineStart),
+            '$' if self.multi_line => Node::Assert(Assertion::LineEnd),
             '^' => Node::Start,
             '$' => Node::End,
             '(' => self.parse_group()?,
@@ -539,6 +546,7 @@ impl Parser<'_> {
     }
 
     fn parse_group_inner(&mut self) -> Result<Node, RegexError> {
+        let outer_multi_line = self.multi_line;
         let mut index = Some(0);
         if self.peek() == Some('?') {
             self.pos += 1;
@@ -560,7 +568,7 @@ impl Parser<'_> {
                         match self.bump() {
                             Some('i') => self.flags.case_insensitive = !negate,
                             Some('s') => self.flags.dot_all = !negate,
-                            Some('m') => self.flags.multi_line = !negate,
+                            Some('m') => self.multi_line = !negate,
                             Some('U') => {}
                             Some('-') => negate = true,
                             Some(':') => break,
@@ -580,6 +588,7 @@ impl Parser<'_> {
         if self.bump() != Some(')') {
             return Err(RegexError("unterminated group".into()));
         }
+        self.multi_line = outer_multi_line;
         Ok(Node::Group(index, Box::new(inner)))
     }
 
@@ -902,6 +911,7 @@ impl Regex {
             lone_at,
             pos: 0,
             flags: Flags::default(),
+            multi_line: false,
             groups: 0,
             depth: 0,
             _src: pattern,
@@ -1278,10 +1288,10 @@ fn assertion_holds(node: &Node, ctx: &MatchContext<'_>, pos: usize) -> bool {
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     match node {
-        Node::Start => before.is_none() || (ctx.flags.multi_line && before == Some(newline)),
-        Node::End => after.is_none() || (ctx.flags.multi_line && after == Some(newline)),
-        Node::Assert(Assertion::TextStart) => before.is_none(),
-        Node::Assert(Assertion::TextEnd) => after.is_none(),
+        Node::Start | Node::Assert(Assertion::TextStart) => before.is_none(),
+        Node::End | Node::Assert(Assertion::TextEnd) => after.is_none(),
+        Node::Assert(Assertion::LineStart) => before.is_none() || before == Some(newline),
+        Node::Assert(Assertion::LineEnd) => after.is_none() || after == Some(newline),
         Node::Assert(Assertion::WordBoundary) => word(before) != word(after),
         Node::Assert(Assertion::NotWordBoundary) => word(before) == word(after),
         _ => unreachable!("only zero-width nodes are assertions"),
@@ -1299,10 +1309,15 @@ fn element_of_piece(piece: Piece) -> u32 {
     }
 }
 
+/// Refuses a pattern nested beyond fireemu's bound before the recursive parser sees it. A
+/// pattern whose groups or classes do not close is malformed rather than too deep, so the
+/// whole pattern is scanned before the bound is reported.
 fn check_pattern_nesting(pattern: &str) -> Result<(), RegexError> {
     let characters: Vec<char> = pattern.chars().collect();
     let mut index = 0;
     let mut depth = 0u64;
+    let mut too_deep = false;
+    let mut unbalanced = false;
     let mut in_class = false;
     let mut class_first = false;
     while let Some(character) = characters.get(index).copied() {
@@ -1336,16 +1351,23 @@ fn check_pattern_nesting(pattern: &str) -> Result<(), RegexError> {
             }
             '(' => {
                 depth = depth.saturating_add(1);
-                if depth > PARSE_DEPTH_BUDGET {
-                    return Err(RegexError(PATTERN_NESTING_TOO_DEEP.into()));
-                }
+                too_deep |= depth > PARSE_DEPTH_BUDGET;
             }
-            ')' => depth = depth.saturating_sub(1),
+            ')' => match depth.checked_sub(1) {
+                Some(outer) => depth = outer,
+                None => unbalanced = true,
+            },
             _ => {}
         }
         index = index.saturating_add(1);
     }
-    Ok(())
+    if !too_deep {
+        return Ok(());
+    }
+    if unbalanced || depth > 0 || in_class {
+        return Err(RegexError("unterminated group or class".into()));
+    }
+    Err(RegexError(PATTERN_NESTING_TOO_DEEP.into()))
 }
 
 fn posix_class_width(characters: &[char], start: usize) -> Option<std::num::NonZeroUsize> {

@@ -766,6 +766,14 @@ fn zero_width_escapes_answer_as_the_official_emulator_measured() {
         (r#""ab\n".matches("ab\\z")"#, false),
         (r#""a\nb".matches("(?m)a$\nb")"#, true),
         (r#""a\nb".matches("a$\nb")"#, false),
+        // `(?m:...)` holds within its group, `(?m)` to the end of its group.
+        (r#""a\nb".matches("a$\n(?m:b)")"#, false),
+        (r#""a\nb".matches("(?m)a$\n(?-m:b)")"#, true),
+        (r#""a\nb".matches("(?m:a$)\nb")"#, true),
+        (r#""a\nb".matches("(?:(?m)a$)\nb")"#, true),
+        (r#""a\nb".matches("(?:(?m))a$\nb")"#, false),
+        // A boundary that fails after the first branch sends the match to the second.
+        (r#""ab".matches("(?:\\ba|ab)\\b")"#, true),
         (r##""a\nb".replace("(?m)^", "#") == "#a\n#b""##, true),
         (r##""a\nb".replace("^", "#") == "#a\nb""##, true),
         (r##""a\nb".replace("(?m)\\A", "#") == "#a\nb""##, true),
@@ -775,6 +783,19 @@ fn zero_width_escapes_answer_as_the_official_emulator_measured() {
         }
     }
     assert!(parse_ruleset(&source(&[r#""ab".matches("[\\b]")"#.to_owned()])).is_err());
+    // Unclosed groups are malformed however deep they go: the load fails, as on the official
+    // emulator, rather than waiting for fireemu's nesting bound at evaluation.
+    for condition in [
+        r#""a".matches("(((((((((")"#,
+        r#""a".split("(((((((((").size() > 0"#,
+        r#""a".matches("(((((((((a)))))))))[")"#,
+        r#""a".matches("(((((((((a))))))))))")"#,
+    ] {
+        assert!(
+            parse_ruleset(&source(&[condition.to_owned()])).is_err(),
+            "{condition}"
+        );
+    }
 }
 
 /// The step budget is shared by every start position of one `split()`: each start alone is
