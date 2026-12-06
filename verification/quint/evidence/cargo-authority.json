@@ -148,6 +148,7 @@
       "procMacro": false,
       "features": [],
       "dependencies": [
+        "path+crates/fireemu-adapter-support/Cargo.toml#fireemu-adapter-support@workspace",
         "path+crates/fireemu-core-session/Cargo.toml#fireemu-core-session@workspace",
         "registry+https://github.com/rust-lang/crates.io-index#base64@0.22.1",
         "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.151",

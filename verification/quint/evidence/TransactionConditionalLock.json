@@ -196,7 +196,7 @@
     },
     "crates/fireemu-core-firestore/src/query.rs": {
       "kind": "sha256",
-      "value": "10f36a0082ffe98d3a267928b20ab23510b775f12dcbaf4d7f8eb1802d88d59e"
+      "value": "1f1d79f760f3550ff6e80e5e1562d5cdea80cdd743564ddaf66a43dfaf0e8a5e"
     },
     "crates/fireemu-core-firestore/src/size.rs": {
       "kind": "sha256",
@@ -352,7 +352,7 @@
     },
     "verification/quint/evidence/cargo-authority.json": {
       "kind": "json-semantic",
-      "value": "dbdb985e7c1cbcb24e6a36c3acdfa721efd9f14d2577e7346a7a3182a596f54c"
+      "value": "826745223cb4b8b4e8bcf13044e60080f5cebb853ea410121297bc82dd442c37"
     },
     "verification/quint/java/io/fireemu/verification/LoopbackServerProviderAgent.java": {
       "kind": "sha256",
