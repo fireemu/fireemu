@@ -243,6 +243,22 @@ impl DatabaseHandle {
             .unwrap_or(false)
     }
 
+    /// Whether the database was detached or the holder a writer waits for has expired, read
+    /// without waiting for the database lock: this runs on a runtime worker, and a long commit
+    /// holding the lock must not stall it. While the lock is held nothing is known (`false`);
+    /// the holder's release wakes the wait, and so does the deadline's next poll.
+    fn detached_or_holder_expired_if_unlocked(&self, deadline: &ContentionDeadline) -> bool {
+        match self.0.cell.try_read() {
+            Ok(cell) => {
+                cell.detached
+                    || cell
+                        .state
+                        .read_write_holder_expired(deadline.transaction_now())
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Waits for this database's release publications without occupying a worker thread.
     async fn await_release_until(&self, marker: u64, deadline: &ContentionDeadline) {
         loop {
@@ -250,9 +266,8 @@ impl DatabaseHandle {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.release_marker() != marker
-                || self.is_detached()
                 || deadline.expired()
-                || self.holder_expired(deadline)
+                || self.detached_or_holder_expired_if_unlocked(deadline)
             {
                 return;
             }
@@ -9405,6 +9420,43 @@ mod lock_tests {
         holder.lock().unwrap().take().unwrap().join().unwrap();
         assert!(
             delay < Duration::from_secs(4),
+            "runtime stalled for {delay:?}"
+        );
+    }
+
+    /// The wait for a release runs on a runtime worker. While another thread holds the database
+    /// lock (a long commit), its checks must not wait for that lock: a single-threaded runtime
+    /// keeps running its other tasks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_wait_for_a_release_does_not_wait_for_the_database_lock() {
+        let backend = contention_backend(&pinned_clock(), false);
+        let handle = backend.database_handle(&contention_parent()).unwrap();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holding = handle.clone();
+        let holder = std::thread::spawn(move || {
+            holding
+                .with(|_| {
+                    locked_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = backend.contention_deadline();
+        let marker = handle.release_marker();
+        let waiting = handle.clone();
+        let wait =
+            tokio::spawn(async move { waiting.await_release_until(marker, &deadline).await });
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let delay = started.elapsed();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        wait.abort();
+        assert!(
+            delay < Duration::from_secs(2),
             "runtime stalled for {delay:?}"
         );
     }

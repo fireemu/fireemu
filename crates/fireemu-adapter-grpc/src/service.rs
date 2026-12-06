@@ -933,7 +933,7 @@ impl Firestore for GatewayService {
                 &compiled.stages,
             );
             let mut transaction = Vec::new();
-            let mut rollback = None;
+            let mut rollback = DeferredRollback(None);
             let mut auto_commit = None;
             let input: BoxStream<pb::RunQueryResponse> = if compiled.database {
                 let local = self
@@ -986,11 +986,12 @@ impl Firestore for GatewayService {
                         )?;
                         // The blocking result owns a newly minted token before an await can
                         // discard it. Existing caller tokens are never abandoned on drop.
-                        let rollback = creates_transaction.then(|| QueryTransactionGuard {
-                            local: guard_local,
-                            database: guard_database,
-                            transaction: token.clone(),
-                        });
+                        let rollback =
+                            DeferredRollback(creates_transaction.then(|| QueryTransactionGuard {
+                                local: guard_local,
+                                database: guard_database,
+                                transaction: token.clone(),
+                            }));
                         #[cfg(test)]
                         if let Some(ready) = first_query_page_ready {
                             ready();
@@ -1138,11 +1139,15 @@ impl Firestore for GatewayService {
             let (response, announcement_guard) =
                 blocking_read(local, rules, caller, move |local, guard| {
                     let response = local.run_aggregation_query(&request, guard)?;
-                    let rollback = creates_transaction.then(|| QueryTransactionGuard {
-                        local: guard_local,
-                        database,
-                        transaction: response.transaction.clone(),
-                    });
+                    // Owned by the blocking result from here: a handler dropped while it
+                    // awaits, or a stream dropped before the announcement is polled, rolls the
+                    // transaction back off the runtime.
+                    let rollback =
+                        DeferredRollback(creates_transaction.then(|| QueryTransactionGuard {
+                            local: guard_local,
+                            database,
+                            transaction: response.transaction.clone(),
+                        }));
                     Ok((response, rollback))
                 })
                 .await?;
@@ -1406,9 +1411,12 @@ fn database_name_from_query_parent(parent: &str) -> String {
 
 // A channel send only enqueues an announcement. Ownership transfers to the caller when
 // tonic polls that announcement out of the stream; physical network receipt is unknowable.
+//
+// A stream dropped before then rolls its new transaction back; the rollback takes the database
+// write lock, so it runs on the blocking pool (`DeferredRollback`).
 struct QueryResponseStream {
     receiver: tokio::sync::mpsc::Receiver<Result<pb::RunQueryResponse, Status>>,
-    announcement_guard: Option<QueryTransactionGuard>,
+    announcement_guard: DeferredRollback,
 }
 
 impl tokio_stream::Stream for QueryResponseStream {
@@ -1422,9 +1430,7 @@ impl tokio_stream::Stream for QueryResponseStream {
         let response = this.receiver.poll_recv(cx);
         if let std::task::Poll::Ready(Some(Ok(message))) = &response {
             if !message.transaction.is_empty() {
-                if let Some(mut guard) = this.announcement_guard.take() {
-                    guard.transaction.clear();
-                }
+                this.announcement_guard.disarm();
             }
         }
         response
@@ -1458,7 +1464,7 @@ impl tokio_stream::Stream for BatchGetResponseStream {
 
 struct AggregationResponseStream {
     response: Option<pb::RunAggregationQueryResponse>,
-    announcement_guard: Option<QueryTransactionGuard>,
+    announcement_guard: DeferredRollback,
 }
 
 impl tokio_stream::Stream for AggregationResponseStream {
@@ -1474,9 +1480,7 @@ impl tokio_stream::Stream for AggregationResponseStream {
             .as_ref()
             .is_some_and(|response| !response.transaction.is_empty())
         {
-            if let Some(mut guard) = this.announcement_guard.take() {
-                guard.transaction.clear();
-            }
+            this.announcement_guard.disarm();
         }
         std::task::Poll::Ready(response.map(Ok))
     }
@@ -1683,7 +1687,7 @@ struct PipelineResponseStream {
     ready: std::collections::VecDeque<Result<pb::ExecutePipelineResponse, Status>>,
     done: bool,
     transaction: Vec<u8>,
-    rollback: Option<QueryTransactionGuard>,
+    rollback: DeferredRollback,
     auto_commit: Option<(Arc<LocalBackend>, String, Vec<u8>)>,
     commit_task: Option<tokio::task::JoinHandle<Result<(), Status>>>,
 }
@@ -1707,7 +1711,7 @@ impl PipelineResponseStream {
             ready: std::collections::VecDeque::new(),
             done: false,
             transaction: Vec::new(),
-            rollback: None,
+            rollback: DeferredRollback(None),
             auto_commit: None,
             commit_task: None,
         }
@@ -1734,7 +1738,7 @@ impl PipelineResponseStream {
             ready: std::collections::VecDeque::new(),
             done: false,
             transaction: Vec::new(),
-            rollback: None,
+            rollback: DeferredRollback(None),
             auto_commit: None,
             commit_task: None,
         }
@@ -1743,7 +1747,7 @@ impl PipelineResponseStream {
     fn with_transaction(
         mut self,
         transaction: Vec<u8>,
-        rollback: Option<QueryTransactionGuard>,
+        rollback: DeferredRollback,
         auto_commit: Option<(Arc<LocalBackend>, String, Vec<u8>)>,
     ) -> Self {
         self.transaction = transaction;
@@ -1794,7 +1798,8 @@ impl PipelineResponseStream {
             Ok(rows) => {
                 self.absorb(&rows);
                 if let Some((local, database, transaction)) = self.auto_commit.take() {
-                    let mut rollback = self.rollback.take();
+                    let mut rollback =
+                        std::mem::replace(&mut self.rollback, DeferredRollback(None));
                     self.commit_task = Some(tokio::task::spawn_blocking(move || {
                         let result = local
                             .commit(&pb::CommitRequest {
@@ -1804,9 +1809,7 @@ impl PipelineResponseStream {
                             })
                             .map(|_| ());
                         if result.is_ok() {
-                            if let Some(guard) = rollback.as_mut() {
-                                guard.transaction.clear();
-                            }
+                            rollback.disarm();
                         }
                         // A dropped receiver cannot leak the owned new token on failure.
                         drop(rollback);
@@ -1893,9 +1896,7 @@ impl tokio_stream::Stream for PipelineResponseStream {
                     .as_ref()
                     .is_ok_and(|response| !response.transaction.is_empty())
                 {
-                    if let Some(mut guard) = this.rollback.take() {
-                        guard.transaction.clear();
-                    }
+                    this.rollback.disarm();
                 }
                 return Poll::Ready(Some(item));
             }
@@ -2003,14 +2004,7 @@ impl GatewayService {
         &self,
         caller: Caller,
         input: &pb::RunQueryRequest,
-    ) -> Result<
-        (
-            BoxStream<pb::RunQueryResponse>,
-            Vec<u8>,
-            Option<QueryTransactionGuard>,
-        ),
-        Status,
-    > {
+    ) -> Result<(BoxStream<pb::RunQueryResponse>, Vec<u8>, DeferredRollback), Status> {
         use tokio_stream::StreamExt as _;
         let local = Arc::clone(
             self.local_backend()
@@ -2029,18 +2023,18 @@ impl GatewayService {
             .into_inner();
         let mut responses = Vec::new();
         let mut transaction = Vec::new();
-        let mut owned = None;
+        let mut owned = DeferredRollback(None);
         while let Some(response) = stream.next().await {
             let response = response?;
             // The stream has handed the announcement over, so this scan owns the new token
             // from here on: dropping it (an error, a cancelled request) rolls it back.
-            if creates_transaction && owned.is_none() && !response.transaction.is_empty() {
+            if creates_transaction && owned.0.is_none() && !response.transaction.is_empty() {
                 transaction.clone_from(&response.transaction);
-                owned = Some(QueryTransactionGuard {
+                owned = DeferredRollback(Some(QueryTransactionGuard {
                     local: Arc::clone(&local),
                     database: database.clone(),
                     transaction: response.transaction.clone(),
-                });
+                }));
             }
             responses.push(response);
         }
@@ -2160,11 +2154,12 @@ impl GatewayService {
                             guard,
                             query_execution_id,
                         )?;
-                    let rollback = creates_transaction.then(|| QueryTransactionGuard {
-                        local: guard_local,
-                        database: guard_database,
-                        transaction: announced_transaction(&first).unwrap_or_default(),
-                    });
+                    let rollback =
+                        DeferredRollback(creates_transaction.then(|| QueryTransactionGuard {
+                            local: guard_local,
+                            database: guard_database,
+                            transaction: announced_transaction(&first).unwrap_or_default(),
+                        }));
                     #[cfg(test)]
                     if let Some(ready) = first_query_page_ready {
                         ready();
@@ -2331,12 +2326,15 @@ impl GatewayService {
                     delivered = delivered.saturating_add(batch_documents);
                     results_returned = results_returned.saturating_add(i64::from(batch_documents));
                 }
-                if let Some(transaction) = transaction.as_deref().filter(|_| !plan_only) {
-                    if let Err(error) = local.finish_query_execution(
-                        &database_name_from_query_parent(&req.parent),
-                        transaction,
-                        query_execution_id,
-                    ) {
+                if let Some(transaction) = transaction.clone().filter(|_| !plan_only) {
+                    // Takes the database write lock, so it runs on the blocking pool: a long
+                    // commit holding the lock must not stall this task's worker.
+                    let database = database_name_from_query_parent(&req.parent);
+                    let finished = blocking_local(Arc::clone(&local), move |local| {
+                        local.finish_query_execution(&database, &transaction, query_execution_id)
+                    })
+                    .await;
+                    if let Err(error) = finished {
                         let _ = sender.send(Err(error)).await;
                         return;
                     }
@@ -3409,6 +3407,18 @@ mod tests {
         backend: &LocalBackend,
     ) -> fireemu_core_firestore::store::TransactionBookkeepingStats {
         transaction_stats_for(backend, &query_request().parent)
+    }
+
+    /// Waits until no transaction is active: a stream or a handler dropped with a new
+    /// transaction it never announced rolls it back on the blocking pool, not in the drop.
+    async fn no_active_transactions(backend: &LocalBackend) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while transaction_stats(backend).active != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the unannounced transaction is released");
     }
 
     fn transaction_stats_for(

@@ -214,7 +214,7 @@ async fn explain_plan_only_query_preserves_transaction_ownership_without_scannin
                     })
                     .unwrap();
             }
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
         }
     }
 }
@@ -234,7 +234,7 @@ async fn explain_plan_only_aggregation_releases_unannounced_transaction() {
         .unwrap()
         .into_inner();
     drop(stream);
-    assert_eq!(transaction_stats(&backend).active, 0);
+    no_active_transactions(&backend).await;
 }
 
 #[tokio::test]
@@ -817,4 +817,99 @@ async fn grpc_aggregation_and_query_without_a_query_answer_as_rest_does() {
         refused.message(),
         crate::query_messages::AGGREGATION_WITHOUT_QUERY
     );
+}
+
+/// The rollback of a new transaction whose announcement was never polled takes the database
+/// lock. A `RunQuery` or `RunAggregationQuery` stream dropped on a runtime worker while another
+/// thread holds that lock must not stall the runtime: the rollback runs on the blocking pool.
+#[tokio::test(flavor = "current_thread")]
+async fn unpolled_query_and_aggregation_streams_release_off_the_runtime() {
+    for aggregate in [false, true] {
+        let backend = test_backend();
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let mut query = query_request();
+        query.consistency_selector =
+            Some(pb::run_query_request::ConsistencySelector::NewTransaction(
+                pb::TransactionOptions::default(),
+            ));
+        let drop_stream: Box<dyn FnOnce()> = if aggregate {
+            let mut request = aggregation(query_request());
+            request.consistency_selector = Some(
+                pb::run_aggregation_query_request::ConsistencySelector::NewTransaction(
+                    pb::TransactionOptions::default(),
+                ),
+            );
+            let stream = Firestore::run_aggregation_query(&service, Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+            Box::new(move || drop(stream))
+        } else {
+            let stream = Firestore::run_query(&service, Request::new(query))
+                .await
+                .unwrap()
+                .into_inner();
+            Box::new(move || drop(stream))
+        };
+        assert_eq!(
+            transaction_stats(&backend).active,
+            1,
+            "aggregate={aggregate}"
+        );
+        let (release, holder) = hold_database_lock(&backend);
+        let started = std::time::Instant::now();
+        drop_stream();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let delay = started.elapsed();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            delay < Duration::from_secs(2),
+            "aggregate={aggregate}: the runtime stalled for {delay:?}"
+        );
+        no_active_transactions(&backend).await;
+        assert_eq!(
+            transaction_stats(&backend).finished,
+            1,
+            "aggregate={aggregate}"
+        );
+    }
+}
+
+/// A `RunQuery` inside a transaction records the end of its execution under the database write
+/// lock once its pages are sent. While another thread holds that lock, the task sending the
+/// pages must not stall a single-threaded runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn the_end_of_a_transactional_query_is_recorded_off_the_runtime() {
+    let backend = test_backend();
+    let service = GatewayService::local(test_gateway(), backend.clone());
+    let mut query = query_request();
+    query.consistency_selector = Some(pb::run_query_request::ConsistencySelector::NewTransaction(
+        pb::TransactionOptions::default(),
+    ));
+    // The first page is read before the stream is answered; the rest runs in a spawned task.
+    let (release, holder) = {
+        let stream = Firestore::run_query(&service, Request::new(query));
+        let held = std::cell::RefCell::new(None);
+        let stream = {
+            let stream = stream.await.unwrap().into_inner();
+            *held.borrow_mut() = Some(hold_database_lock(&backend));
+            stream
+        };
+        let started = std::time::Instant::now();
+        let reading = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let delay = started.elapsed();
+        let (release, holder) = held.into_inner().unwrap();
+        release.send(()).unwrap();
+        assert!(
+            delay < Duration::from_secs(2),
+            "the runtime stalled for {delay:?}"
+        );
+        let responses = reading.await.unwrap();
+        assert!(responses.iter().all(Result::is_ok), "{responses:?}");
+        (release, holder)
+    };
+    drop(release);
+    holder.join().unwrap();
 }

@@ -442,7 +442,7 @@ async fn selector_evaluation_error_does_not_commit_or_abandon_existing_token() {
             assert!(read_token(&backend, &existing).is_ok());
             rollback(&backend, existing).unwrap();
         }
-        assert_eq!(transaction_stats(&backend).active, 0);
+        no_active_transactions(&backend).await;
         assert_eq!(transaction_stats(&backend).finished, 1);
     }
 }
@@ -570,11 +570,11 @@ async fn selector_queued_announcement_keeps_guard_until_polled() {
         )
         .with_transaction(
             token.clone(),
-            Some(QueryTransactionGuard {
+            DeferredRollback(Some(QueryTransactionGuard {
                 local: backend.clone(),
                 database: DATABASE.to_owned(),
                 transaction: token.clone(),
-            }),
+            })),
             None,
         );
         stream.flush();
@@ -588,7 +588,7 @@ async fn selector_queued_announcement_keeps_guard_until_polled() {
             assert!(read_token(&backend, &token).is_ok());
             rollback(&backend, token).unwrap();
         } else {
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
             assert_eq!(
                 read_token(&backend, &token).unwrap_err().code(),
                 tonic::Code::Aborted
@@ -1119,7 +1119,7 @@ async fn selector_query_evaluation_error_does_not_commit_or_abandon_existing_tok
                 assert!(read_token(&backend, &existing).is_ok());
                 rollback(&backend, existing).unwrap();
             }
-            assert_eq!(transaction_stats(&backend).active, 0);
+            no_active_transactions(&backend).await;
             assert_eq!(transaction_stats(&backend).finished, 1);
         }
     }
