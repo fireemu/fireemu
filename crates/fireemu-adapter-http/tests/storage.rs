@@ -3272,6 +3272,15 @@ fn a_firebase_overwrite_without_a_disposition_finalizes_with_the_default() {
             let mut s = state_with(Some(ALLOW_ALL_RULES), acceptance);
             let first = firebase_upload(&s, FirebaseUpload::Multipart, "a.txt", Some("attachment"));
             assert_eq!(first.status, 200, "{acceptance:?} {kind:?}");
+            let bucket = BucketName::try_new(BUCKET).unwrap();
+            let object = ObjectName::try_new("a.txt").unwrap();
+            let replaced = s
+                .store
+                .lock()
+                .unwrap()
+                .get(&bucket, &object)
+                .unwrap()
+                .clone();
             let published: Arc<Mutex<Vec<StorageEvent>>> = Arc::default();
             s.events = Some(Arc::new(CapturingStorageEvents(published.clone())));
             let second = firebase_upload(&s, kind, "a.txt", None);
@@ -3282,8 +3291,6 @@ fn a_firebase_overwrite_without_a_disposition_finalizes_with_the_default() {
                 "{context}: {}",
                 String::from_utf8_lossy(&second.body)
             );
-            let bucket = BucketName::try_new(BUCKET).unwrap();
-            let object = ObjectName::try_new("a.txt").unwrap();
             let stored = s
                 .store
                 .lock()
@@ -3297,21 +3304,15 @@ fn a_firebase_overwrite_without_a_disposition_finalizes_with_the_default() {
                 "{context}"
             );
             assert_eq!(stored.metageneration, 1, "{context}");
-            let events = published.lock().unwrap();
-            let (last, replaced) = events.split_last().expect("events");
-            assert_eq!(last, &StorageEvent::Finalized(stored), "{context}");
-            assert!(!replaced.is_empty(), "{context}: {events:?}");
-            for event in replaced {
-                let old = match event {
-                    StorageEvent::Deleted { object, .. }
-                    | StorageEvent::Archived { object, .. } => object,
-                    other => panic!("{context}: {other:?}"),
-                };
-                assert_eq!(
-                    old.content_disposition.as_deref(),
-                    Some("attachment"),
-                    "{context}"
-                );
+            // An unversioned bucket deletes the replaced generation, then finalizes the new one.
+            assert_eq!(replaced.content_disposition.as_deref(), Some("attachment"));
+            let events = published.lock().unwrap().clone();
+            match events.as_slice() {
+                [StorageEvent::Deleted { object: old, .. }, StorageEvent::Finalized(new)] => {
+                    assert_eq!(old, &replaced, "{context}");
+                    assert_eq!(new, &stored, "{context}");
+                }
+                other => panic!("{context}: {other:?}"),
             }
         }
     }
