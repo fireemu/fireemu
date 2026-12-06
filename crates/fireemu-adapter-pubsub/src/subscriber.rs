@@ -1705,13 +1705,15 @@ mod stream_lease_tests {
         server: tokio::task::JoinHandle<()>,
     }
 
+    /// A handle whose delivery clock counts no wall time, so lease deadlines are exact.
     async fn fixture(policy: crate::PagingPolicy, ack_deadline_seconds: i32) -> Fixture {
-        let handle = PubSubHandle::new(
+        let mut handle = PubSubHandle::new(
             Arc::new(Mutex::new(PubSubState::new(42))),
             Arc::new(Mutex::new(VirtualClock::new(LogicalInstant::UNIX_EPOCH))),
             None,
         )
         .with_paging_policy(policy);
+        handle.freeze_wall_at_origin = true;
         let topic = TopicName::new("demo-app", "lease").unwrap();
         handle
             .state()
@@ -1915,9 +1917,8 @@ mod stream_lease_tests {
             .await
             .unwrap_or_else(|_| panic!("{row}: the stream task ends"));
 
-            // Before the stream deadline: still leased. (The two-second margin absorbs the wall
-            // time a frozen delivery clock counts during the test.)
-            advance(&f, effective - 2);
+            // One second before the stream deadline: still leased.
+            advance(&f, effective - 1);
             assert!(
                 f.handle.pull(&f.name, 10).unwrap().is_empty(),
                 "{row}: redelivered before the {effective}s stream deadline"
@@ -1925,7 +1926,7 @@ mod stream_lease_tests {
             // After it: redelivered. Every row checks both sides of the deadline; the Expiry
             // axis only names which side the row's seed was written for.
             assert!(matches!(expiry, "before_stream" | "after_stream"), "{row}");
-            advance(&f, 3);
+            advance(&f, 1);
             let redelivered = f.handle.pull(&f.name, 10).unwrap();
             assert_eq!(
                 redelivered.len(),
@@ -1933,6 +1934,115 @@ mod stream_lease_tests {
                 "{row}: not redelivered after {effective}s"
             );
             assert_eq!(redelivered[0].message.message.data, b"second", "{row}");
+            f.server.abort();
+        }
+    }
+    async fn next_batch(
+        responses: &mut tonic::Streaming<pb::StreamingPullResponse>,
+    ) -> Vec<pb::ReceivedMessage> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), responses.message())
+            .await
+            .expect("the stream delivers within the local bound")
+            .unwrap()
+            .expect("the stream stays open")
+            .received_messages
+    }
+
+    async fn assert_quiet(responses: &mut tonic::Streaming<pb::StreamingPullResponse>, why: &str) {
+        let quiet =
+            tokio::time::timeout(std::time::Duration::from_millis(200), responses.message()).await;
+        assert!(quiet.is_err(), "{why}: {quiet:?}");
+    }
+
+    fn data(message: &pb::ReceivedMessage) -> &[u8] {
+        &message.message.as_ref().unwrap().data
+    }
+
+    /// A later stream deadline applies to later leases on the same stream, including the
+    /// redelivery of a lease taken before the update; each lease expires on its own deadline.
+    #[tokio::test]
+    async fn stream_deadline_update_applies_to_later_leases_and_same_stream_redelivery() {
+        for policy in [crate::PagingPolicy::Strict, crate::PagingPolicy::Emulator] {
+            let mut f = fixture(policy, 600).await;
+            publish(&f, b"m0");
+            publish(&f, b"m1");
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(pb::StreamingPullRequest {
+                subscription: f.name.to_full(),
+                stream_ack_deadline_seconds: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let mut responses = f
+                .client
+                .streaming_pull(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            let mut first = Vec::new();
+            while first.len() < 2 {
+                first.extend(next_batch(&mut responses).await);
+            }
+            assert_eq!(data(&first[0]), b"m0", "{policy:?}");
+            assert_eq!(data(&first[1]), b"m1", "{policy:?}");
+            // At t=0: ACK m0 and raise the stream deadline to 30 s in one frame; m1 stays
+            // leased for 10 s.
+            tx.send(pb::StreamingPullRequest {
+                ack_ids: vec![first[0].ack_id.clone()],
+                stream_ack_deadline_seconds: 30,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let internal = crate::ack_token::internal(&first[0].ack_id, policy);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let mut ids = std::collections::BTreeSet::from([internal.clone()]);
+                    f.handle
+                        .retain_outstanding_ack_ids(&f.name, &mut ids)
+                        .unwrap();
+                    if ids.is_empty() {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the acknowledgement is applied");
+            publish(&f, b"m2");
+            let second = next_batch(&mut responses).await;
+            assert_eq!(second.len(), 1, "{policy:?}");
+            assert_eq!(data(&second[0]), b"m2", "{policy:?}: m2 leased until t=30");
+
+            advance(&f, 9);
+            assert_quiet(&mut responses, "t=9: m1's 10 s lease holds").await;
+            advance(&f, 1);
+            let redelivered = next_batch(&mut responses).await;
+            assert_eq!(redelivered.len(), 1, "{policy:?}");
+            assert_eq!(
+                data(&redelivered[0]),
+                b"m1",
+                "{policy:?}: m1 redelivered at t=10"
+            );
+            // m1's redelivery is leased for the updated 30 s: until t=40. m2 lapses at t=30.
+            advance(&f, 19);
+            assert_quiet(&mut responses, "t=29: m2's 30 s lease holds").await;
+            advance(&f, 1);
+            let lapsed = next_batch(&mut responses).await;
+            assert_eq!(lapsed.len(), 1, "{policy:?}");
+            assert_eq!(
+                data(&lapsed[0]),
+                b"m2",
+                "{policy:?}: m2 redelivered at t=30"
+            );
+            advance(&f, 9);
+            assert_quiet(&mut responses, "t=39: m1's second lease holds").await;
+            advance(&f, 1);
+            let again = next_batch(&mut responses).await;
+            assert_eq!(again.len(), 1, "{policy:?}");
+            assert_eq!(data(&again[0]), b"m1", "{policy:?}: m1 redelivered at t=40");
+            drop(tx);
             f.server.abort();
         }
     }

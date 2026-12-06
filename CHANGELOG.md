@@ -10,8 +10,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
-- Pub/Sub StreamingPull now leases each delivered message for the stream's `streamAckDeadlineSeconds` (from the opening request, or a later request's nonzero value) instead of the subscription's `ackDeadlineSeconds`, so a crashed subscriber's messages are redelivered when the stream deadline lapses, as in production. Positive values are clamped to 10-600 seconds; zero or negative values keep the subscription deadline.
-- Pub/Sub seek to a timestamp now succeeds on subscriptions with message ordering enabled, as in production, instead of answering `UNIMPLEMENTED` under every profile; the replay keeps each ordering key in publish order.
+- Pub/Sub StreamingPull now leases each delivered message for the stream's `streamAckDeadlineSeconds` instead of the subscription's `ackDeadlineSeconds`, so a crashed subscriber's messages are redelivered when the stream deadline lapses, as in production. A positive value in any request sets or replaces the stream deadline for later leases, clamped to 10-600 seconds; zero or a negative value leaves the current setting unchanged, and the subscription deadline applies until the stream sets one.
+- Pub/Sub seek to a timestamp now succeeds on subscriptions with message ordering enabled, as in production, instead of answering `UNIMPLEMENTED` under every profile; the replay of retained messages keeps each ordering key in publish order.
 
 ## [0.78.2] - 2026-12-05
 
