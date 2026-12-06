@@ -456,3 +456,76 @@ async fn a_normal_client_completes_well_inside_the_deadline() {
         .expect("no frame arrived");
     assert!(frame.contains("history line"));
 }
+
+/// Reads one unmasked server frame of any opcode and returns `(opcode, payload)`.
+async fn read_any_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).await.unwrap();
+    let len = match (header[1] & 0x7f) as usize {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.unwrap();
+            u64::from_be_bytes(ext) as usize
+        }
+        other => other,
+    };
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.unwrap();
+    (header[0] & 0x0f, payload)
+}
+
+/// L10: a client frame that reaches the server over several TCP writes, with a live log line
+/// sent out between every two of them, is decoded whole. The server must not lose the bytes
+/// it already read when a log line wins the race against the rest of the frame.
+#[tokio::test]
+async fn a_ping_split_across_writes_survives_interleaved_log_lines() {
+    let (bus, addr) = start().await;
+    let mut stream = handshake(addr, "127.0.0.1").await;
+
+    // A masked ping with a 200-byte payload: 16-bit extended length, so the header, the
+    // extended length, the mask and the payload can each be cut.
+    let payload: Vec<u8> = (0..200u8).collect();
+    let mask = [0x12, 0x34, 0x56, 0x78];
+    let mut frame = vec![0x89, 0x80 | 0x7e];
+    frame.extend_from_slice(&200u16.to_be_bytes());
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    // Cuts inside the header, the extended length, the mask and the payload.
+    let cuts = [1, 3, 6, 40, 120, frame.len()];
+
+    let mut start_at = 0;
+    for (index, &end) in cuts.iter().enumerate() {
+        stream.write_all(&frame[start_at..end]).await.unwrap();
+        start_at = end;
+        if end == frame.len() {
+            break;
+        }
+        // Give the server time to read the partial frame, then make a log line win the race.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let message = format!("interleaved {index}");
+        bus.publish(&LogInput::plain("info", &message, 1).for_emulator("functions"));
+        let text = tokio::time::timeout(Duration::from_secs(5), read_text_frame(&mut stream))
+            .await
+            .expect("no log frame arrived between two partial writes");
+        assert!(text.contains(&message), "unexpected frame: {text}");
+    }
+
+    let (opcode, echoed) =
+        tokio::time::timeout(Duration::from_secs(5), read_any_frame(&mut stream))
+            .await
+            .expect("the split ping was never answered");
+    assert_eq!(opcode, 0xA, "expected a pong");
+    assert_eq!(echoed, payload);
+
+    // The connection is still streaming afterwards.
+    bus.publish(&LogInput::plain("info", "after the ping", 2).for_emulator("functions"));
+    let text = tokio::time::timeout(Duration::from_secs(5), read_text_frame(&mut stream))
+        .await
+        .expect("the connection stopped streaming after the split ping");
+    assert!(text.contains("after the ping"));
+}

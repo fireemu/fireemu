@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped the Logging emulator's accept loop from busy-spinning when `accept()` keeps failing: descriptor or buffer exhaustion (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`) is now waited out with the same bounded backoff as the Hub and Firestore listeners, and an error that means the listener is broken stops the daemon with a "Logging emulator server stopped" message instead of spinning forever.
+- Fixed Logging emulator WebSocket connections losing bytes of a client frame (a ping, a close or a data frame) that arrived over several TCP reads while log lines were being streamed; such frames were misparsed and could disconnect the client. Client frames are now buffered and decoded incrementally.
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed

@@ -9,6 +9,7 @@ publish.workspace = true
 description = "The official Firebase Logging emulator: an RFC 6455 WebSocket server that streams the EmulatorLog wire format (firebase-tools loggingEmulator.js) over a bounded log bus"
 
 [dependencies]
+fireemu-adapter-support = { path = "../fireemu-adapter-support" }
 fireemu-core-session = { path = "../fireemu-core-session" }
 serde_json.workspace = true
 sha1 = "0.10"
@@ -16,7 +17,8 @@ base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "io-util"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "io-util", "time"] }
+proptest.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "io-util", "time", "test-util"] }
 
 [lints]
 workspace = true

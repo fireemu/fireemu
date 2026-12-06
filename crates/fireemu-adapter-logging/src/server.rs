@@ -10,8 +10,8 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::bus::LogBus;
 use crate::wire::{
-    close_frame, encode_frame, encode_text_frame, frame_header, handshake_response,
-    parse_handshake, unmask, ClientFrame, HandshakeError,
+    close_frame, decode_client_frame, encode_frame, encode_text_frame, frame_header,
+    handshake_response, parse_handshake, ClientFrame, FrameError, HandshakeError,
 };
 
 /// The largest handshake request head accepted, in bytes. A well-formed handshake is a few
@@ -44,10 +44,20 @@ impl Default for HandshakeLimits {
 /// a larger frame closes the connection rather than allocating for it.
 const MAX_CLIENT_PAYLOAD: usize = 1 << 20;
 
+/// How much one socket read may append to a connection's inbound buffer. The buffer therefore
+/// never holds more than one frame header, [`MAX_CLIENT_PAYLOAD`] and one chunk.
+const READ_CHUNK_BYTES: usize = 8 * 1024;
+
 /// Serves the Logging emulator on `listener` until the task is dropped. Each accepted connection
 /// is handled on its own task; a failing connection never affects the others or the daemon.
-pub async fn serve_logging(listener: TcpListener, bus: LogBus) {
-    serve_logging_with_limits(listener, bus, HandshakeLimits::default()).await;
+///
+/// # Errors
+///
+/// Returns the `accept()` error that says the listener can no longer accept (see
+/// [`fireemu_adapter_support::accept::accept_with_backoff`]); transient and resource errors
+/// are retried.
+pub async fn serve_logging(listener: TcpListener, bus: LogBus) -> io::Result<()> {
+    serve_logging_with_limits(listener, bus, HandshakeLimits::default()).await
 }
 
 /// [`serve_logging`] with explicit handshake bounds. Tests use it to exercise the deadline and
@@ -56,12 +66,26 @@ pub async fn serve_logging_with_limits(
     listener: TcpListener,
     bus: LogBus,
     limits: HandshakeLimits,
-) {
+) -> io::Result<()> {
+    serve_accepting(|| listener.accept(), bus, limits).await
+}
+
+/// The accept loop over any source of connections, so tests can script `accept()` errors.
+async fn serve_accepting<F, Fut>(
+    mut accept: F,
+    bus: LogBus,
+    limits: HandshakeLimits,
+) -> io::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<(TcpStream, std::net::SocketAddr)>>,
+{
     loop {
-        // A transient accept error must not tear the whole emulator down.
-        let Ok((stream, _peer)) = listener.accept().await else {
-            continue;
-        };
+        // A transient accept error must not tear the whole emulator down, and descriptor
+        // exhaustion must be waited out rather than retried in a busy loop. Only an error that
+        // says the listener itself is broken ends the server (the daemon then reports it).
+        let (stream, _peer) =
+            fireemu_adapter_support::accept::accept_with_backoff("logging", &mut accept).await?;
         let bus = bus.clone();
         tokio::spawn(async move {
             let _ = handle_connection(stream, bus, limits).await;
@@ -112,7 +136,33 @@ async fn handle_connection(
     }
     drop(sub.history);
 
+    // Client bytes are appended to `inbound` and frames are taken off its front. The only
+    // read raced against the log stream is a single `read`, which is cancel safe: when a log
+    // line wins, no byte has been taken from the socket, and a partly received frame stays
+    // in `inbound` for the next round.
+    let mut inbound = Vec::new();
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     loop {
+        while let Some((frame, consumed)) =
+            decode_client_frame(&inbound, MAX_CLIENT_PAYLOAD).map_err(frame_error)?
+        {
+            inbound.drain(..consumed);
+            match frame {
+                ClientFrame::Ping(payload) => {
+                    reader
+                        .get_mut()
+                        .write_all(&encode_frame(0xA, &payload))
+                        .await?;
+                }
+                ClientFrame::Close => {
+                    let _ = reader.get_mut().write_all(&close_frame()).await;
+                    let _ = reader.get_mut().shutdown().await;
+                    return Ok(());
+                }
+                // Data and pong frames carry no request; ignore and keep streaming.
+                ClientFrame::Data | ClientFrame::Pong => {}
+            }
+        }
         tokio::select! {
             live = sub.live.recv() => match live {
                 Ok(text) => {
@@ -123,22 +173,22 @@ async fn handle_connection(
                 Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return Ok(()),
             },
-            frame = read_client_frame(&mut reader) => match frame? {
-                Some(ClientFrame::Ping(payload)) => {
-                    reader.get_mut().write_all(&encode_frame(0xA, &payload)).await?;
-                }
-                Some(ClientFrame::Close) => {
-                    let _ = reader.get_mut().write_all(&close_frame()).await;
-                    let _ = reader.get_mut().shutdown().await;
-                    return Ok(());
-                }
-                // Data and pong frames carry no request; ignore and keep streaming.
-                Some(ClientFrame::Data | ClientFrame::Pong) => {}
-                // The client's half closed: stop.
-                None => return Ok(()),
+            read = reader.read(&mut chunk) => match read? {
+                // The client's half closed, possibly mid-frame: stop.
+                0 => return Ok(()),
+                n => inbound.extend_from_slice(&chunk[..n]),
             },
         }
     }
+}
+
+/// A refused client frame ends the connection with `InvalidData`.
+fn frame_error(error: FrameError) -> io::Error {
+    let message = match error {
+        FrameError::Unmasked => "client frame is not masked",
+        FrameError::TooLarge => "client frame payload too large",
+    };
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 // Keep the text borrowed from its Arc while the socket consumes the frame.
@@ -207,90 +257,37 @@ async fn read_handshake_head<R: AsyncReadExt + Unpin>(
     }
 }
 
-/// Reads one client frame, handling masking and extended lengths. `Ok(None)` means the peer's
-/// half closed. Data frames are consumed but reported as [`ClientFrame::Data`].
-async fn read_client_frame<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-) -> io::Result<Option<ClientFrame>> {
-    let mut header = [0u8; 2];
-    if !read_exact_or_eof(reader, &mut header).await? {
-        return Ok(None);
-    }
-    let opcode = header[0] & 0x0f;
-    let masked = header[1] & 0x80 != 0;
-    let len7 = (header[1] & 0x7f) as usize;
-
-    let payload_len = match len7 {
-        126 => {
-            let mut ext = [0u8; 2];
-            if !read_exact_or_eof(reader, &mut ext).await? {
-                return Ok(None);
-            }
-            u16::from_be_bytes(ext) as usize
-        }
-        127 => {
-            let mut ext = [0u8; 8];
-            if !read_exact_or_eof(reader, &mut ext).await? {
-                return Ok(None);
-            }
-            let len = u64::from_be_bytes(ext);
-            usize::try_from(len).unwrap_or(usize::MAX)
-        }
-        other => other,
-    };
-
-    // RFC 6455 §5.1: every client-to-server frame MUST be masked.
-    if !masked {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "client frame is not masked",
-        ));
-    }
-    if payload_len > MAX_CLIENT_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "client frame payload too large",
-        ));
-    }
-
-    let mut mask = [0u8; 4];
-    if !read_exact_or_eof(reader, &mut mask).await? {
-        return Ok(None);
-    }
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 && !read_exact_or_eof(reader, &mut payload).await? {
-        return Ok(None);
-    }
-    unmask(&mut payload, mask);
-
-    Ok(Some(match opcode {
-        0x8 => ClientFrame::Close,
-        0x9 => ClientFrame::Ping(payload),
-        0xA => ClientFrame::Pong,
-        // 0x0 continuation, 0x1 text, 0x2 binary, and any reserved data opcode: ignored.
-        _ => ClientFrame::Data,
-    }))
-}
-
-/// Fills `buf` exactly. `Ok(false)` means clean EOF before the first byte or mid-buffer.
-async fn read_exact_or_eof<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-    buf: &mut [u8],
-) -> io::Result<bool> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let n = reader.read(&mut buf[filled..]).await?;
-        if n == 0 {
-            return Ok(false);
-        }
-        filled += n;
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod write_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// L9: descriptor exhaustion is waited out with the shared backoff instead of being
+    /// retried in a busy loop, an aborted connection is skipped at once, and an error that
+    /// says the listener is broken ends the server with that error.
+    #[tokio::test(start_paused = true)]
+    async fn resource_accept_errors_are_waited_out_and_a_fatal_one_ends_the_server() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let accept = move || {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(match call {
+                0 => io::Error::from(io::ErrorKind::ConnectionAborted),
+                1..=3 => io::Error::from(io::ErrorKind::OutOfMemory),
+                4 => io::Error::other("the listener is gone"),
+                _ => panic!("accept called {call} times: the loop did not stop"),
+            }))
+        };
+        let start = tokio::time::Instant::now();
+        let error = serve_accepting(accept, LogBus::new(), HandshakeLimits::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "the listener is gone");
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        // 100 + 200 + 400 ms for the three resource errors, nothing for the aborted one.
+        assert_eq!(start.elapsed(), Duration::from_millis(700));
+    }
 
     #[tokio::test]
     async fn text_frame_keeps_every_byte_across_partial_writes() {
