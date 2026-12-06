@@ -1072,9 +1072,17 @@ fn check_negation_rules(f: &FilterExpr) -> Result<(), QueryError> {
 }
 
 /// Whether a resource name is well formed but names a collection: an odd number of
-/// non-empty segments after `.../documents/`.
+/// non-empty segments after `projects/{p}/databases/{d}/documents/`. The namespace is
+/// consumed segment by segment, as `size::reference_size` does: a project or database ID may
+/// itself be `documents`.
 fn names_a_collection(name: &str) -> bool {
-    name.split_once("/documents/").is_some_and(|(_, relative)| {
+    let relative = name
+        .strip_prefix("projects/")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(_, rest)| rest.strip_prefix("databases/"))
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(_, rest)| rest.strip_prefix("documents/"));
+    relative.is_some_and(|relative| {
         let segments: Vec<&str> = relative.split('/').collect();
         segments.len() % 2 == 1 && segments.iter().all(|segment| !segment.is_empty())
     })
@@ -1104,10 +1112,16 @@ fn check_name_filters(f: &FilterExpr, production: bool) -> Result<(), QueryError
         FilterExpr::Unary { field, .. } if production && field.is_document_name() => {
             Err(QueryError::NameFilterValue)
         }
-        FilterExpr::Field { field, value, .. } if field.is_document_name() => {
+        FilterExpr::Field { field, op, value } if field.is_document_name() => {
+            // Only an operator taking a list compares `__name__` to an array of references. A
+            // scalar operator compared to an array is no key comparison: production refuses
+            // every non-Key value, and the official emulator refuses this shape too
+            // (`EQUAL` / `NOT_EQUAL` in these words, range operators with an internal error).
             let ok = match value {
                 Value::Reference(_) => true,
-                Value::Array(items) => items.iter().all(|v| matches!(v, Value::Reference(_))),
+                Value::Array(items) if op.takes_array() => {
+                    items.iter().all(|v| matches!(v, Value::Reference(_)))
+                }
                 _ => false,
             };
             if ok {

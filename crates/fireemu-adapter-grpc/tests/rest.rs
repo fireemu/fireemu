@@ -7037,6 +7037,60 @@ fn another_projects_token_is_refused_on_its_database_in_productions_shape() {
         Some(&format!("Bearer {token}")),
     );
     assert_eq!(status, 200);
+    // A commit without writes and a batchGet without documents name no document either: the
+    // audience is checked on the database, so another project's token neither commits nor
+    // finishes a transaction there.
+    let (status, opened) = call(
+        &s,
+        "POST",
+        "/v1/projects/demo-b/databases/(default)/documents:beginTransaction",
+        json!({}),
+    );
+    assert_eq!(status, 200, "{opened}");
+    let foreign = opened["transaction"].as_str().unwrap().to_owned();
+    for body in [
+        json!({}),
+        json!({"writes": []}),
+        json!({"transaction": foreign}),
+    ] {
+        let (status, err) = call_as(
+            &s,
+            "POST",
+            "/v1/projects/demo-b/databases/(default)/documents:commit",
+            body.clone(),
+            Some(&format!("Bearer {token}")),
+        );
+        assert_eq!(status, 403, "{body}: {err}");
+        assert_eq!(
+            err["error"]["message"], "Missing or insufficient permissions.",
+            "{body}"
+        );
+    }
+    let (status, err) = call_as(
+        &s,
+        "POST",
+        "/v1/projects/demo-b/databases/(default)/documents:batchGet",
+        json!({"documents": [], "newTransaction": {"readOnly": {}}}),
+        Some(&format!("Bearer {token}")),
+    );
+    assert_eq!(status, 403, "{err}");
+    // The refused commit left the owner's transaction open: the owner still commits it.
+    let (status, body) = call(
+        &s,
+        "POST",
+        "/v1/projects/demo-b/databases/(default)/documents:commit",
+        json!({"transaction": foreign}),
+    );
+    assert_eq!(status, 200, "{body}");
+    // Its own project commits an empty write list.
+    let (status, body) = call_as(
+        &s,
+        "POST",
+        &format!("{DOCS}:commit"),
+        json!({"writes": []}),
+        Some(&format!("Bearer {token}")),
+    );
+    assert_eq!(status, 200, "{body}");
 }
 
 /// With `network.allowNonLoopbackHosts` a peer on another host can reach the Firestore port. The

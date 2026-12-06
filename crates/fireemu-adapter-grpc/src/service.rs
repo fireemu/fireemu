@@ -230,8 +230,9 @@ impl GatewayService {
         )
     }
 
-    /// Write guard for the local backend (runs inside the commit critical section, after
-    /// admission: a caller from a previous epoch is refused there).
+    /// Write guard for the local backend (used by unit tests verifying epoch admission; the
+    /// handlers build theirs on the blocking pool).
+    #[cfg(test)]
     fn write_guard<'a>(&'a self, caller: &'a Caller) -> crate::rules::BoxedWriteGuard<'a> {
         crate::rules::unary_write_guard(
             self.rules.as_ref(),
@@ -536,10 +537,21 @@ impl Firestore for GatewayService {
                 request.consistency_selector,
                 Some(pb::batch_get_documents_request::ConsistencySelector::NewTransaction(_))
             );
-            let outcome = blocking_read(local, rules, caller, move |local, guard| {
-                local.batch_get_documents(&request, guard)
-            })
-            .await?;
+            // A minted transaction stays owned by the blocking result until its announcement
+            // is polled: a handler dropped before then (a deadline, a cancelled call) drops the
+            // result, which rolls the transaction back instead of leaving its locks behind.
+            let guard_local = Arc::clone(&local);
+            let (outcome, announcement_guard) =
+                blocking_read(local, rules, caller, move |local, guard| {
+                    let outcome = local.batch_get_documents(&request, guard)?;
+                    let announcement_guard = new_transaction.then(|| QueryTransactionGuard {
+                        local: guard_local,
+                        database: request.database.clone(),
+                        transaction: outcome.transaction.clone(),
+                    });
+                    Ok((outcome, announcement_guard))
+                })
+                .await?;
             let read_time = Some(crate::encode::encode_instant(outcome.read_time));
             let mask = outcome.mask;
             let transaction = outcome.transaction;
@@ -571,7 +583,10 @@ impl Firestore for GatewayService {
                     result: Some(item.encode(mask.as_deref())),
                 })
             }));
-            return Ok(Response::new(Box::pin(tokio_stream::iter(responses))));
+            return Ok(Response::new(Box::pin(BatchGetResponseStream {
+                responses: responses.into(),
+                announcement_guard,
+            })));
         }
         let response = self
             .client()?
@@ -610,6 +625,10 @@ impl Firestore for GatewayService {
     ) -> Result<Response<pb::CommitResponse>, Status> {
         if let Some(local) = self.local_backend() {
             let caller = self.caller(request.metadata(), &request.get_ref().database, "Commit")?;
+            // A commit without writes never reaches the write guard: the audience is checked
+            // here so a token of another project can neither commit nor finish a transaction
+            // in this one.
+            self.check_database_audience(&caller, &request.get_ref().database)?;
             // A commit that collides with an active transaction's locks waits (off the
             // runtime) for a release, then tries again; the guard is rebuilt per attempt so
             // nothing non-Send is held across the wait.
@@ -1216,10 +1235,22 @@ impl Firestore for GatewayService {
             if let Some(rules) = &self.rules {
                 rules.require_owner(&caller.principal, "BatchWrite")?;
             }
-            let guard = self.write_guard(&caller);
-            return local
-                .batch_write_with(request.get_ref(), &*guard)
-                .map(Response::new);
+            // The database lock is taken on the blocking pool, as every other write does.
+            let local = local.clone();
+            let guard_local = local.clone();
+            let rules = self.rules.clone();
+            let request = request.into_inner();
+            return blocking_local(local, move |local| {
+                let guard = crate::rules::unary_write_guard(
+                    rules.as_ref(),
+                    &caller.principal,
+                    Some(guard_local),
+                    caller.epoch,
+                );
+                local.batch_write_with(&request, &*guard)
+            })
+            .await
+            .map(Response::new);
         }
         self.client()?.batch_write(request.into_inner()).await
     }
@@ -1235,10 +1266,18 @@ impl Firestore for GatewayService {
                 "CreateDocument",
             )?;
             let (parent, lease) = LocalBackend::plan_create_lease(request.get_ref())?;
+            let rules = self.rules.clone();
+            let request = request.into_inner();
+            let lease_writes = [lease];
             return local
-                .retry_on_contention_async(&parent, None, std::slice::from_ref(&lease), || {
-                    let guard = self.write_guard(&caller);
-                    local.create_document_once(request.get_ref(), &*guard)
+                .retry_on_contention_blocking(&parent, None, &lease_writes, move |local| {
+                    let guard = crate::rules::unary_write_guard(
+                        rules.as_ref(),
+                        &caller.principal,
+                        Some(local.clone()),
+                        caller.epoch,
+                    );
+                    local.create_document_once(&request, &*guard)
                 })
                 .await
                 .map(Response::new);
@@ -1376,6 +1415,33 @@ impl tokio_stream::Stream for QueryResponseStream {
             }
         }
         response
+    }
+}
+
+/// The answer of a `BatchGetDocuments`; a newly minted transaction is rolled back unless the
+/// response announcing it is polled out (see `QueryResponseStream`).
+struct BatchGetResponseStream {
+    responses: std::collections::VecDeque<Result<pb::BatchGetDocumentsResponse, Status>>,
+    announcement_guard: Option<QueryTransactionGuard>,
+}
+
+impl tokio_stream::Stream for BatchGetResponseStream {
+    type Item = Result<pb::BatchGetDocumentsResponse, Status>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let response = this.responses.pop_front();
+        if let Some(Ok(message)) = &response {
+            if !message.transaction.is_empty() {
+                if let Some(mut guard) = this.announcement_guard.take() {
+                    guard.transaction.clear();
+                }
+            }
+        }
+        std::task::Poll::Ready(response)
     }
 }
 
@@ -3464,6 +3530,224 @@ mod tests {
                 assert_eq!(transaction_stats(&backend).active, 0);
             }
         }
+    }
+
+    /// A `BatchGetDocuments` that opens a transaction of `options` and reads one document.
+    fn batch_get_in_new_transaction(read_only: bool) -> pb::BatchGetDocumentsRequest {
+        let pb::run_query_request::ConsistencySelector::NewTransaction(options) =
+            new_query_transaction(read_only)
+        else {
+            unreachable!()
+        };
+        pb::BatchGetDocumentsRequest {
+            database: "projects/demo-app/databases/(default)".to_owned(),
+            documents: vec!["projects/demo-app/databases/(default)/documents/items/a".to_owned()],
+            consistency_selector: Some(
+                pb::batch_get_documents_request::ConsistencySelector::NewTransaction(options),
+            ),
+            ..Default::default()
+        }
+    }
+
+    /// Holds the write lock of the default database on another thread until `release` fires
+    /// (or five seconds pass); returns once the lock is held.
+    fn hold_database_lock(
+        backend: &Arc<LocalBackend>,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let handle = backend
+            .database_handle(&parse_parent(&query_request().parent).unwrap())
+            .unwrap();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            handle
+                .with(|_| {
+                    locked_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (release_tx, holder)
+    }
+
+    /// A cancelled `BatchGetDocuments` (a client deadline, a dropped call) whose blocking read
+    /// still mints the new transaction afterwards must not leave it holding locks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_get_cancelled_before_its_answer_releases_new_transactions() {
+        for read_only in [true, false] {
+            let backend = test_backend();
+            let service = GatewayService::local(test_gateway(), backend.clone());
+            let (release, holder) = hold_database_lock(&backend);
+            let baseline = Arc::strong_count(&backend);
+            let call = tokio::spawn(async move {
+                Firestore::batch_get_documents(
+                    &service,
+                    Request::new(batch_get_in_new_transaction(read_only)),
+                )
+                .await
+                .map(|_| ())
+            });
+            // The handler's clone of the backend moves into the blocking read, which runs to
+            // completion once spawned, whatever happens to the handler.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&backend) <= baseline {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while transaction_stats(&backend).finished != 1 || Arc::strong_count(&backend) != 1
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("an unreceived transaction must be released");
+            assert_eq!(transaction_stats(&backend).active, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_unpolled_stream_releases_new_transactions() {
+        for read_only in [true, false] {
+            let backend = test_backend();
+            let service = GatewayService::local(test_gateway(), backend.clone());
+            let stream = Firestore::batch_get_documents(
+                &service,
+                Request::new(batch_get_in_new_transaction(read_only)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(transaction_stats(&backend).active, 1);
+            drop(stream);
+            assert_eq!(transaction_stats(&backend).finished, 1);
+            assert_eq!(transaction_stats(&backend).active, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_get_delivered_transactions_remain_usable() {
+        use tokio_stream::StreamExt;
+        for read_only in [true, false] {
+            let backend = test_backend();
+            let service = GatewayService::local(test_gateway(), backend.clone());
+            let mut stream = Firestore::batch_get_documents(
+                &service,
+                Request::new(batch_get_in_new_transaction(read_only)),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let announcement = stream.next().await.unwrap().unwrap();
+            assert!(!announcement.transaction.is_empty());
+            // The rest of the answer is left unread: the token is the client's now.
+            drop(stream);
+            assert_eq!(transaction_stats(&backend).active, 1);
+            backend
+                .commit(&pb::CommitRequest {
+                    database: "projects/demo-app/databases/(default)".to_owned(),
+                    transaction: announcement.transaction,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(transaction_stats(&backend).active, 0);
+        }
+    }
+
+    /// How long a 10 ms timer takes to fire on a single-threaded runtime while `call` waits
+    /// for the database lock another thread holds for up to five seconds.
+    async fn timer_delay_while_blocked<F>(backend: &Arc<LocalBackend>, call: F) -> Duration
+    where
+        F: std::future::Future<Output = Result<(), Status>> + Send + 'static,
+    {
+        let (release, holder) = hold_database_lock(backend);
+        let task = tokio::spawn(call);
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let delay = started.elapsed();
+        release.send(()).unwrap_or(());
+        task.await.unwrap().unwrap();
+        holder.join().unwrap();
+        delay
+    }
+
+    /// A write waiting for the database lock waits on the blocking pool: on a single-threaded
+    /// runtime (a two-core CI runner is not far off) the other requests keep moving.
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_write_waits_for_the_database_lock_off_the_runtime() {
+        let backend = test_backend();
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let delay = timer_delay_while_blocked(&backend, async move {
+            Firestore::batch_write(
+                &service,
+                Request::new(pb::BatchWriteRequest {
+                    database: "projects/demo-app/databases/(default)".to_owned(),
+                    writes: vec![pb::Write {
+                        operation: Some(pb::write::Operation::Update(pb::Document {
+                            name: "projects/demo-app/databases/(default)/documents/items/w"
+                                .to_owned(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(|response| assert_eq!(response.get_ref().status.len(), 1))
+        })
+        .await;
+        assert!(
+            delay < Duration::from_secs(2),
+            "runtime stalled for {delay:?}"
+        );
+        assert!(backend
+            .get_document(
+                &pb::GetDocumentRequest {
+                    name: "projects/demo-app/databases/(default)/documents/items/w".to_owned(),
+                    ..Default::default()
+                },
+                &crate::rules::allow_all_reads,
+            )
+            .is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_document_waits_for_the_database_lock_off_the_runtime() {
+        let backend = test_backend();
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let delay = timer_delay_while_blocked(&backend, async move {
+            Firestore::create_document(
+                &service,
+                Request::new(pb::CreateDocumentRequest {
+                    parent: "projects/demo-app/databases/(default)/documents".to_owned(),
+                    collection_id: "items".to_owned(),
+                    document_id: "c".to_owned(),
+                    document: Some(pb::Document::default()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(|response| {
+                assert_eq!(
+                    response.get_ref().name,
+                    "projects/demo-app/databases/(default)/documents/items/c"
+                );
+            })
+        })
+        .await;
+        assert!(
+            delay < Duration::from_secs(2),
+            "runtime stalled for {delay:?}"
+        );
     }
 
     mod explain_tests;

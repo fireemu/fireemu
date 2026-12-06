@@ -885,3 +885,161 @@ fn value_counts_come_first_and_do_not_hide_later_limits() {
         .message
         .ends_with("]. A query may not have more than 10 distinct inequality fields."));
 }
+
+/// A cursor `__name__` order position over a reference of `name`.
+fn name_cursor_error(name: &str) -> Option<QueryError> {
+    let mut q = base().with_order(OrderClause {
+        field: FieldPath::document_name(),
+        direction: Direction::Ascending,
+    });
+    q.start_at = Some(Cursor {
+        values: vec![Value::Reference(name.to_owned())],
+        before: true,
+    });
+    q.canonicalize()
+        .unwrap()
+        .check_production_cursor_constraints()
+        .err()
+}
+
+/// A project or database ID may itself be `documents` (or `databases`, `projects`): the
+/// namespace is consumed segment by segment, so a collection reference is still told apart.
+#[test]
+fn cursor_collection_references_are_recognised_whatever_the_namespace_ids() {
+    for (project, database) in [
+        ("documents", "(default)"),
+        ("p", "documents"),
+        ("documents", "documents"),
+        ("databases", "databases"),
+        ("projects", "documents"),
+    ] {
+        let collection = format!("projects/{project}/databases/{database}/documents/qn");
+        assert!(
+            matches!(
+                name_cursor_error(&collection),
+                Some(QueryError::CursorReferenceNotDocument { .. })
+            ),
+            "{collection}"
+        );
+        let nested = format!("{collection}/d/sub");
+        assert!(
+            matches!(
+                name_cursor_error(&nested),
+                Some(QueryError::CursorReferenceNotDocument { .. })
+            ),
+            "{nested}"
+        );
+        assert_eq!(name_cursor_error(&format!("{collection}/d")), None);
+    }
+}
+
+proptest::proptest! {
+    /// Odd relative segment counts name collections, even ones documents, an empty segment
+    /// neither; for any project and database ID, including the namespace keywords.
+    #[test]
+    fn cursor_reference_kind_does_not_depend_on_namespace_ids(
+        project in proptest::prop_oneof![
+            proptest::strategy::Just("documents".to_owned()),
+            proptest::strategy::Just("databases".to_owned()),
+            proptest::strategy::Just("projects".to_owned()),
+            "[a-z][a-z0-9-]{4,12}[a-z0-9]",
+        ],
+        database in proptest::prop_oneof![
+            proptest::strategy::Just("(default)".to_owned()),
+            proptest::strategy::Just("documents".to_owned()),
+            proptest::strategy::Just("databases".to_owned()),
+            "[a-z][a-z0-9-]{3,12}[a-z0-9]",
+        ],
+        segments in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just("documents".to_owned()),
+                "[a-z]{1,6}",
+            ],
+            1..6,
+        ),
+        empty_at in proptest::option::of(0usize..6),
+    ) {
+        let mut segments = segments;
+        if let Some(index) = empty_at {
+            let index = index % segments.len();
+            segments[index] = String::new();
+        }
+        let name = format!(
+            "projects/{project}/databases/{database}/documents/{}",
+            segments.join("/")
+        );
+        let error = name_cursor_error(&name);
+        if segments.iter().any(String::is_empty) {
+            proptest::prop_assert!(
+                matches!(error, Some(QueryError::CursorNameValue { .. })),
+                "{name}: {error:?}"
+            );
+        } else if segments.len() % 2 == 1 {
+            proptest::prop_assert!(
+                matches!(error, Some(QueryError::CursorReferenceNotDocument { .. })),
+                "{name}: {error:?}"
+            );
+        } else {
+            proptest::prop_assert!(error.is_none(), "{name}: {error:?}");
+        }
+    }
+}
+
+/// `__name__` compared by a scalar operator to an array (of references or not) is no key
+/// comparison: the official emulator (Firestore emulator 1.22.0, firebase-tools 15.28.2)
+/// refuses `EQUAL` / `NOT_EQUAL` with "__key__ filter value must be a Key" and every range
+/// operator with an internal error, and production refuses any non-Key value with that text
+/// (FS-QUERY-INDEX), so both profiles refuse it in production's words. The whole
+/// operator x value x profile product (docs.local PICT model p1-name-filter, `/o:3`).
+#[test]
+fn name_filters_take_an_array_only_for_in_and_not_in() {
+    let reference =
+        || Value::Reference("projects/p/databases/(default)/documents/tasks/a".to_owned());
+    let values = [
+        ("reference", reference()),
+        ("array_of_references", Value::Array(vec![reference()])),
+        (
+            "array_with_non_reference",
+            Value::Array(vec![reference(), Value::Integer(1)]),
+        ),
+        ("string", Value::String("a".to_owned())),
+    ];
+    let ops = [
+        FieldOp::Equal,
+        FieldOp::NotEqual,
+        FieldOp::LessThan,
+        FieldOp::LessThanOrEqual,
+        FieldOp::GreaterThan,
+        FieldOp::GreaterThanOrEqual,
+        FieldOp::In,
+        FieldOp::NotIn,
+    ];
+    for op in ops {
+        let takes_array = matches!(op, FieldOp::In | FieldOp::NotIn);
+        for (kind, value) in &values {
+            let query = base().with_filter(field("__name__", op, value.clone()));
+            for (profile, outcome) in [
+                ("strict", query.canonicalize()),
+                ("emulator", query.canonicalize_emulator()),
+            ] {
+                let expected: Result<(), &str> = match (*kind, takes_array) {
+                    ("reference", false) | ("array_of_references", true) => Ok(()),
+                    ("reference" | "string", true) => Err("array required"),
+                    _ => Err("__key__ filter value must be a Key"),
+                };
+                let got = match &outcome {
+                    Ok(_) => Ok(()),
+                    Err(QueryError::ArrayValueRequired { .. }) => Err("array required"),
+                    Err(error) => Err(
+                        if error.to_string() == "__key__ filter value must be a Key" {
+                            "__key__ filter value must be a Key"
+                        } else {
+                            "other"
+                        },
+                    ),
+                };
+                assert_eq!(got, expected, "{op:?} {kind} {profile}: {outcome:?}");
+            }
+        }
+    }
+}

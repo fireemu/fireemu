@@ -2069,8 +2069,11 @@ impl RestState {
         body: &Value,
     ) -> Result<RestResponse, Status> {
         json::strict_keys(body, &["writes", "transaction"]).map_err(|e| bad(&e))?;
+        let database = database_of(resource)?;
+        // A commit without writes never reaches the write guard (see `begin_transaction`).
+        self.check_database_audience(principal, &database)?;
         let req = pb::CommitRequest {
-            database: database_of(resource)?,
+            database,
             writes: writes_from_json(body)?,
             transaction: transaction_bytes(body.get("transaction"))?,
             request_options: None,
@@ -2171,8 +2174,11 @@ impl RestState {
                     None => None,
                 }
             };
+        let database = database_of(resource)?;
+        // An empty batch never reaches the read guard (see `begin_transaction`).
+        self.check_database_audience(principal, &database)?;
         let req = pb::BatchGetDocumentsRequest {
-            database: database_of(resource)?,
+            database,
             documents,
             mask: mask_from_json(body.get("mask")).map_err(|e| bad(&e))?,
             request_options: None,

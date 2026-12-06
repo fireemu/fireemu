@@ -3012,6 +3012,60 @@ async fn transactions_are_bound_to_the_token_audience_too() {
     h.handle.abort();
 }
 
+/// A commit without writes names no document the write guard could check: the audience is
+/// checked on the database, so another project's token neither commits there nor finishes a
+/// transaction of that project.
+#[tokio::test]
+async fn commits_are_bound_to_the_token_audience_even_without_writes() {
+    let mut h = start().await;
+    let (_, token) = h.user("c@example.com");
+    let foreign_db = "projects/demo-b/databases/(default)";
+    let foreign_txn = h
+        .backend
+        .begin_transaction(&pb::BeginTransactionRequest {
+            database: foreign_db.to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    for transaction in [Vec::new(), foreign_txn.clone()] {
+        let err = h
+            .client
+            .commit(with_bearer(
+                pb::CommitRequest {
+                    database: foreign_db.to_owned(),
+                    writes: Vec::new(),
+                    transaction: transaction.clone(),
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
+        assert_eq!(err.message(), "Missing or insufficient permissions.");
+    }
+    // The refused commit left the transaction open: its owner still commits it.
+    h.backend
+        .commit(&pb::CommitRequest {
+            database: foreign_db.to_owned(),
+            transaction: foreign_txn,
+            ..Default::default()
+        })
+        .unwrap();
+    // The token's own project commits an empty write list.
+    h.client
+        .commit(with_bearer(
+            pb::CommitRequest {
+                database: DB.to_owned(),
+                ..Default::default()
+            },
+            &token,
+        ))
+        .await
+        .unwrap();
+    h.handle.abort();
+}
+
 /// A query of `open` that opens a transaction with `options`.
 fn open_query_in_new_transaction(options: pb::TransactionOptions) -> pb::RunQueryRequest {
     pb::RunQueryRequest {

@@ -8,6 +8,13 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Firestore `Commit` (gRPC and REST) and REST `batchGet` now check the ID token's audience against the database even when the request carries no write or document, so another project's token can no longer commit an empty write list or finish a transaction there (`PERMISSION_DENIED`, as `BeginTransaction` already answered).
+- A Firestore gRPC `BatchGetDocuments` that opens a transaction and is cancelled before its answer is delivered now rolls that transaction back instead of leaving its locks until the lease expires.
+- Firestore gRPC `BatchWrite` and `CreateDocument` wait for the database lock on the blocking pool, so a long commit no longer stalls the async runtime and unrelated requests.
+- A Firestore query whose `__name__` filter compares a scalar operator (`==`, `!=`, `<`, `<=`, `>`, `>=`) to an array is refused with `__key__ filter value must be a Key` under both profiles, as the official emulator and production refuse it; a cursor reference to a collection is reported as such when the project or database ID is `documents`.
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed
