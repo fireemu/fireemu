@@ -990,6 +990,10 @@ impl Database {
                     order: Vec::new(),
                 },
             ),
+            // The official emulator refuses a push below `.priority` before it validates
+            // the body (even an empty one) or reads the rules (review 2026-12-06 M4);
+            // production is unrecorded, so both profiles do.
+            "POST" if call.path.is_priority() => Err(Refusal::bad("Invalid path")),
             "POST" => self.post(
                 &call,
                 body(request, parsed, self.options.production_shapes)?,
@@ -1089,6 +1093,12 @@ impl Database {
             .push_ids
             .next(u64::try_from(call.context.now_millis).unwrap_or(0));
         let child = call.path.child(&id);
+        // The push child is longer than the parsed path: a body the official emulator finds
+        // too long there is refused as data before the rules (review 2026-12-06 L6;
+        // production unrecorded, so both profiles do).
+        if !push_fits(&value, &child, &self.options.limits) {
+            return Err(Refusal::bad(PARSE_ERROR));
+        }
         let op = WriteOp::Set(&child, &value);
         if !self.may_write(&call.namespace, &op, &call.access, call.context.now_millis) {
             return Err(Refusal::new(401, "Permission denied"));
@@ -2481,6 +2491,54 @@ fn write_refusal(err: &DatabaseError, otherwise: impl FnOnce() -> Refusal) -> Re
         return Refusal::bad("could not set priority on non-existent node");
     }
     otherwise()
+}
+
+/// Whether the official emulator (v4.11.2, measured) accepts a push of `value` at `child` for
+/// its length, before the rules. Two measures hold, each against the path-length limit:
+/// - for a value that is not null, every place it writes, separators counted, null and
+///   empty members included ([`Node::within_path_limit`]);
+/// - the child's keys summed without separators, plus the value's [`extra_key_bytes`]
+///   (none for a null).
+fn push_fits(value: &Json, child: &Path, limits: &Limits) -> bool {
+    let key_bytes: usize = child.keys().iter().map(String::len).sum();
+    key_bytes + extra_key_bytes(value).unwrap_or(0) <= limits.max_path_bytes
+        && (matches!(value, Json::Null) || Node::within_path_limit(value, child, limits))
+}
+
+/// The key bytes the official emulator adds below a value's place, or `None` when the value
+/// writes nothing (a null, or an object or array of nothing but such values). A leaf, a leaf
+/// with `.value` and a server value add nothing. An object adds its longest key (`.priority`
+/// counted as a key when present, even null) plus the largest addition of its children, the
+/// two maxima taken separately even when they come from different children; an array adds the
+/// digits of its length plus the largest addition of its items. Only children that write
+/// something count (review 2026-12-06 L6; every rule checked against measured thresholds).
+fn extra_key_bytes(json: &Json) -> Option<usize> {
+    match json {
+        Json::Null => None,
+        Json::Object(map) if map.contains_key(SERVER_VALUE_KEY) || map.contains_key(VALUE_KEY) => {
+            Some(0)
+        }
+        Json::Object(map) => {
+            let written: Vec<(usize, usize)> = map
+                .iter()
+                .filter(|(key, _)| key.as_str() != PRIORITY_KEY)
+                .filter_map(|(key, member)| extra_key_bytes(member).map(|below| (key.len(), below)))
+                .collect();
+            let deepest = written.iter().map(|&(_, below)| below).max()?;
+            let longest = written.iter().map(|&(key, _)| key).max().unwrap_or(0);
+            let priority = if map.contains_key(PRIORITY_KEY) {
+                PRIORITY_KEY.len()
+            } else {
+                0
+            };
+            Some(longest.max(priority) + deepest)
+        }
+        Json::Array(items) => {
+            let deepest = items.iter().filter_map(extra_key_bytes).max()?;
+            Some(items.len().to_string().len() + deepest)
+        }
+        _ => Some(0),
+    }
 }
 
 /// The refusal for data the tree did not accept: the position of the first key, in

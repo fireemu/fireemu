@@ -1057,3 +1057,32 @@ proptest! {
         }
     }
 }
+
+/// A path of `bytes` bytes (one or two keys), near the path-length limit.
+fn long_path() -> impl Strategy<Value = Path> {
+    (735usize..=772, any::<bool>()).prop_map(|(bytes, split)| {
+        if split {
+            Path::from_keys(["p".repeat(bytes - 2), "q".to_owned()])
+        } else {
+            Path::from_keys(["p".repeat(bytes)])
+        }
+    })
+}
+
+proptest! {
+    /// `Node::within_path_limit` (what a push checks before the rules) agrees with what
+    /// building the node refuses for its length (review 2026-12-06 L6): a non-null value is
+    /// refused when its own place or any member's is beyond the limit, a null never.
+    #[test]
+    fn the_push_path_check_agrees_with_building_the_node(
+        at in long_path(),
+        value in prop_oneof![value(), prioritized_value()],
+    ) {
+        let limits = Limits::default();
+        let built = Node::from_json(&value, &at, &limits);
+        if let Err(err) = &built {
+            prop_assert_eq!(err.kind, fireemu_core_database::ErrorKind::PathTooLong, "{:?}", err);
+        }
+        prop_assert_eq!(Node::within_path_limit(&value, &at, &limits), built.is_ok());
+    }
+}

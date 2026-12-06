@@ -3023,3 +3023,320 @@ fn a_lone_surrogate_in_a_body_value_is_a_question_mark_on_the_emulator_profile_o
     assert_eq!(status, 200);
     assert!(answer.ends_with(r#":"x?"}"#), "{answer}");
 }
+
+#[test]
+fn post_to_a_priority_location_is_an_invalid_path_before_the_body_and_the_rules() {
+    // Recorded on the official emulator (review 2026-12-06 M4): a push below `.priority`
+    // would make a child named `.priority`; the location is refused before the body is
+    // parsed and before the rules are read. Production's answer is unrecorded, so the strict
+    // profile refuses the same way.
+    for strict in [false, true] {
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            42,
+        );
+        assert_eq!(
+            call(&mut db, "PUT", "/users/u1.json?ns=t1", r#"{"a":1}"#).0,
+            200
+        );
+        for (path, body) in [
+            ("/users/u1/.priority", r#"{"x":1}"#),
+            ("/users/u1/.priority", "5"),
+            ("/users/u1/.priority", "null"),
+            ("/users/u1/.priority", "{x"),
+            ("/users/u1/.priority", ""),
+            ("/absent/.priority", "5"),
+            ("/.priority", "5"),
+        ] {
+            assert_eq!(
+                call(&mut db, "POST", &format!("{path}.json?ns=t1"), body),
+                (400, error("Invalid path")),
+                "strict={strict} POST {path} {body}"
+            );
+        }
+        let silent = call(
+            &mut db,
+            "POST",
+            "/users/u1/.priority.json?ns=t1&print=silent",
+            "1",
+        );
+        assert_eq!(silent, (400, error("Invalid path")), "strict={strict}");
+        // Nothing was stored below `.priority`, and the export still reads back.
+        assert_eq!(
+            call(&mut db, "GET", "/users/u1.json?ns=t1&format=export", ""),
+            (200, r#"{"a":1}"#.to_owned()),
+            "strict={strict}"
+        );
+    }
+}
+
+#[test]
+fn post_refuses_a_non_null_body_that_writes_beyond_the_path_length_limit() {
+    // Recorded on the official emulator (review 2026-12-06 L6): the push child is 21 bytes
+    // longer than its parent, so a parent of 747 bytes makes a child of exactly 768 and one of
+    // 748 a child of 769. A body that writes beyond the limit, at the child or at any member
+    // below it, is refused as data before the rules; a null body writes nothing and is
+    // answered with a name. Production's answer is unrecorded, so the strict profile refuses
+    // the same way.
+    let parse = error("Invalid data; couldn't parse JSON object, array, or value.");
+    let at_limit = "a".repeat(747);
+    let over = "a".repeat(748);
+    for strict in [false, true] {
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            42,
+        );
+        for (parent, body, refused) in [
+            (&over, "1", true),
+            (&over, "{}", true),
+            (&over, "[]", true),
+            (&over, r#""""#, true),
+            (&over, r#"{".sv":"timestamp"}"#, true),
+            (&over, r#"{".value":1}"#, true),
+            (&over, "null", false),
+            (&at_limit, "1", false),
+            (&at_limit, "{}", false),
+            (&at_limit, r#"{".sv":"timestamp"}"#, false),
+            (&at_limit, r#"{".priority":1,".value":2}"#, false),
+            (&at_limit, r#"{"x":1}"#, true),
+            (&at_limit, r#"{"x":null}"#, true),
+            (&at_limit, r#"{"x":{}}"#, true),
+            (&at_limit, r#"{"x":{".sv":"timestamp"}}"#, true),
+            (&at_limit, "[1]", true),
+            (&at_limit, "[null]", true),
+        ] {
+            let (status, answer) = call(&mut db, "POST", &format!("/{parent}.json?ns=t1"), body);
+            let label = format!("strict={strict} parent={} body={body}", parent.len());
+            if refused {
+                assert_eq!((status, answer), (400, parse.clone()), "{label}");
+            } else {
+                assert_eq!(status, 200, "{label}: {answer}");
+                assert!(answer.starts_with(r#"{"name":"-"#), "{label}: {answer}");
+            }
+        }
+        // A refused push stored nothing.
+        assert_eq!(
+            call(&mut db, "GET", &format!("/{over}.json?ns=t1"), ""),
+            (200, "null".to_owned())
+        );
+    }
+}
+
+#[test]
+fn post_generated_cases_refuse_in_the_official_emulator_order() {
+    // PICT rows (tests/post-checks.generated.tsv, parent x body x profile x access). The
+    // expected answer is the order the official emulator was measured to follow on every
+    // combination of the emulator profile (75 rows): a `.priority` location, then a body that
+    // does not parse or writes beyond the path-length limit, then the rules. The strict
+    // profile refuses the same way (production unrecorded).
+    let parse = error("Invalid data; couldn't parse JSON object, array, or value.");
+    let mut rows = 0;
+    for line in include_str!("post-checks.generated.tsv")
+        .lines()
+        .skip(1)
+        .map(str::trim_end)
+    {
+        let columns: Vec<_> = line.split('\t').collect();
+        assert_eq!(columns.len(), 4, "{line}");
+        let (parent, body, profile, access) = (columns[0], columns[1], columns[2], columns[3]);
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: profile == "strict",
+                ..RestOptions::default()
+            },
+            42,
+        );
+        let owner: &[(&str, &str)] = &[("Authorization", "Bearer owner")];
+        let open = match access {
+            "owner" => None,
+            "unauth_allow" => Some(true),
+            "unauth_deny" => Some(false),
+            _ => panic!("unknown access {line}"),
+        };
+        if let Some(open) = open {
+            let rules = format!(r#"{{"rules":{{".read":{open},".write":{open}}}}}"#);
+            let loaded = send(&mut db, "PUT", "/.settings/rules.json?ns=t1", owner, &rules);
+            assert_eq!(loaded.status, 200, "{line}");
+        }
+        assert_eq!(
+            send(&mut db, "PUT", "/a.json?ns=t1", owner, r#"{"b":1}"#).status,
+            200
+        );
+        let target = match parent {
+            "plain" => "/a/b".to_owned(),
+            "priority" => "/a/.priority".to_owned(),
+            "root_priority" => "/.priority".to_owned(),
+            "long747" => format!("/{}", "a".repeat(747)),
+            "long748" => format!("/{}", "a".repeat(748)),
+            _ => panic!("unknown parent {line}"),
+        };
+        let text = match body {
+            "null" => "null",
+            "scalar" => "1",
+            "object" => r#"{"x":1}"#,
+            "empty_object" => "{}",
+            "invalid_json" => "{x",
+            _ => panic!("unknown body {line}"),
+        };
+        let headers: &[(&str, &str)] = if open.is_none() { owner } else { &[] };
+        let response = send(
+            &mut db,
+            "POST",
+            &format!("{target}.json?ns=t1"),
+            headers,
+            text,
+        );
+        let got = (response.status, String::from_utf8(response.body).unwrap());
+        let beyond =
+            body != "null" && (parent == "long748" || (parent == "long747" && body == "object"));
+        if parent.ends_with("priority") {
+            assert_eq!(got, (400, error("Invalid path")), "{line}");
+        } else if body == "invalid_json" || beyond {
+            assert_eq!(got, (400, parse.clone()), "{line}");
+        } else if open == Some(false) {
+            assert_eq!(got, (401, error("Permission denied")), "{line}");
+        } else {
+            assert_eq!(got.0, 200, "{line}: {}", got.1);
+        }
+        rows += 1;
+    }
+    assert_eq!(rows, 25);
+}
+
+#[test]
+fn post_length_limits_follow_the_official_emulator_thresholds() {
+    // The longest parent key the official emulator accepted a push under, measured by bisection
+    // for each prefix and body (review 2026-12-06 L6, Codex r1 to r3): a null is held to the
+    // child's keys summed without separators; a value to every place it writes with
+    // separators, and to the child's keys plus the key bytes the emulator adds below (an
+    // object's longest key, `.priority` included, plus its children's largest addition; an
+    // array's length digits plus its items' largest). One byte more is refused as data. Both
+    // profiles (production unrecorded).
+    let parse = error("Invalid data; couldn't parse JSON object, array, or value.");
+    // (prefix, body, the longest parent key accepted)
+    let rows: [(&str, &str, usize); 44] = [
+        ("", "null", 748),
+        ("x/", "null", 747),
+        ("x/y/", "null", 746),
+        ("", "1", 747),
+        ("x/", "1", 745),
+        ("x/y/", "1", 743),
+        ("", r#"{"x":2}"#, 745),
+        ("x/", r#"{"x":2}"#, 743),
+        ("", r#"{".priority":1,"x":2}"#, 739),
+        ("x/", r#"{".priority":1,"x":2}"#, 738),
+        ("x/y/", r#"{".priority":1,"x":2}"#, 737),
+        ("", r#"{"x":{".priority":1,"y":2}}"#, 738),
+        ("", r#"{".priority":1,".value":2}"#, 747),
+        ("", r#"{".priority":"abc","x":2}"#, 739),
+        ("", r#"{"x":{".value":2,".priority":1}}"#, 745),
+        ("", r#"{"x":null}"#, 745),
+        ("", "{}", 747),
+        ("", r#"{".priority":1,"x":null,"z":1}"#, 739),
+        ("", r#"{"x":[{".priority":1,"y":1}]}"#, 737),
+        ("", r#"{"x":{".priority":1,".value":2}}"#, 745),
+        ("", r#"{"x":{".sv":"timestamp"},".priority":1}"#, 739),
+        ("", r#"{"abcde":{"fg":{".priority":1,"h":1}}}"#, 732),
+        ("", r#"{".priority":{".sv":"timestamp"},"x":1}"#, 739),
+        ("", r#"{".sv":"timestamp"}"#, 747),
+        ("", "[1]", 745),
+        ("", r#"{"x":{".priority":null},"y":1}"#, 745),
+        (
+            "",
+            r#"[{".priority":1,"x":2},null,null,null,null,null,null,null,null]"#,
+            738,
+        ),
+        ("", r#"{"x":{"longkeylongkey":{".priority":1,"b":2}}}"#, 724),
+        ("", r#"{"x":{".priority":1,".value":2},"y":{"z":1}}"#, 743),
+        ("", r#"{"abc":[1,2,3,4,5,6,7,8,9,10,11]}"#, 740),
+        ("", r#"{"x":{".priority":1,"abcdefghijklmnop":1}}"#, 728),
+        (
+            "",
+            r#"{"longkeylongkey":null,"a":{".priority":1,"b":2}}"#,
+            732,
+        ),
+        (
+            "",
+            r#"{"longkeylongkey":{},"a":{".priority":1,"b":2}}"#,
+            732,
+        ),
+        // An object's longest key and deepest child add up across branches; an array
+        // counts its length.
+        ("", r#"{"longkey":{"x":1},"a":{".priority":1,"b":2}}"#, 732),
+        (
+            "",
+            r#"[{".priority":1,"x":2},null,null,null,null,null,null,null,null,null]"#,
+            737,
+        ),
+        ("", r#"{"longkeylongkey":1,"a":{".priority":1,"b":2}}"#, 725),
+        ("", r#"{".priority":null,"x":{".priority":1,"y":1}}"#, 730),
+        // Random bodies (seeded), measured the same way.
+        ("", r#"[[1],[{"a":true}]]"#, 741),
+        (
+            "",
+            r#"{"a":{"a":{"x9":null},"longkey":1},"x9":["s",["s"]],"longkey":{"ccc":{"ccc":"s",".priority":1},"a":{"longkey":true,"ccc":1,"a":"s"}}}"#,
+            729,
+        ),
+        (
+            "",
+            r#"{"longkey":{"a":{"ccc":null,"x9":true,"a":null},"longkey":{"a":null},".priority":null}}"#,
+            729,
+        ),
+        (
+            "",
+            r#"{"ccc":{"ccc":1,"longkey":null},"bb":{"longkey":{".priority":"p","ccc":true}}}"#,
+            729,
+        ),
+        ("", r#"{"longkey":{"ccc":[null,null]}}"#, 733),
+        ("", r#"{"x9":{".priority":"p","bb":{"a":1}}}"#, 736),
+        (
+            "",
+            r#"[{"ccc":{"a":null},"longkey":{"longkey":1,"x9":1}},{"bb":1}]"#,
+            729,
+        ),
+    ];
+    for strict in [false, true] {
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            42,
+        );
+        for (prefix, body, longest) in rows {
+            for (length, accepted) in [(longest, true), (longest + 1, false)] {
+                let target = format!("/{prefix}{}.json?ns=t1", "a".repeat(length));
+                let (status, answer) = call(&mut db, "POST", &target, body);
+                let label = format!("strict={strict} {prefix}+{length} {body}");
+                if accepted {
+                    assert_eq!(status, 200, "{label}: {answer}");
+                } else {
+                    assert_eq!((status, answer), (400, parse.clone()), "{label}");
+                }
+            }
+        }
+        // Keys are measured in UTF-8 bytes: 374 two-byte characters make 748 bytes.
+        for (count, body, accepted) in [
+            (374, "null", true),
+            (375, "null", false),
+            (373, "1", true),
+            (374, "1", false),
+            (369, r#"{".priority":1,"x":2}"#, true),
+            (370, r#"{".priority":1,"x":2}"#, false),
+        ] {
+            let target = format!("/{}.json?ns=t1", "%C3%A9".repeat(count));
+            let status = call(&mut db, "POST", &target, body).0;
+            assert_eq!(
+                status,
+                if accepted { 200 } else { 400 },
+                "é x{count} {body}"
+            );
+        }
+    }
+}

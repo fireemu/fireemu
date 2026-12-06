@@ -166,10 +166,12 @@ pub struct Requester<'a> {
 }
 
 impl Rules {
-    /// These rules with the emulator profile's regular-expression dialect switched on or off.
+    /// These rules with the emulator profile's dialect switched on or off: its regular
+    /// expressions, and its reads of a priority below the node.
     #[must_use]
     pub fn with_jar_dialect(mut self, on: bool) -> Self {
         self.dialect.regex = on;
+        self.dialect.priority_read_below_node = on;
         self
     }
 
@@ -286,6 +288,17 @@ impl Rules {
         kind: ReadKind,
         requester: &Requester<'_>,
     ) -> bool {
+        // The official emulator reads `<path>/.priority` as a child of `<path>`, so a
+        // `$wildcard` below the node may grant it (review 2026-12-06 P2). Production is
+        // unrecorded; without the emulator dialect the read is judged at the node the priority
+        // belongs to, as a priority write is in every profile (`can_write`).
+        let parent;
+        let path = if path.is_priority() && !self.dialect.priority_read_below_node {
+            parent = path.parent().unwrap_or_else(Path::root);
+            &parent
+        } else {
+            path
+        };
         let mut wildcards = BTreeMap::new();
         let mut node = Some(&self.root);
         let mut at = Path::root();

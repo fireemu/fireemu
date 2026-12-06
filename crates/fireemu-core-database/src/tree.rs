@@ -6,7 +6,7 @@ use crate::error::{DatabaseError, ErrorKind, Result};
 use crate::json::Json;
 use crate::limits::Limits;
 use crate::node::{Content, Format, Node, Priority};
-use crate::path::Path;
+use crate::path::{Path, PRIORITY_KEY};
 use crate::server_value::{resolve, stored_priority, ServerValueContext};
 
 /// One checked write, ready to apply.
@@ -142,6 +142,21 @@ impl Tree {
             return Err(DatabaseError::new(
                 ErrorKind::ReadOnlyPath,
                 format!("{path} is read-only"),
+            ));
+        }
+        // A parsed path holds `.priority` only last; a built one (a push child of
+        // `<path>/.priority`) may not, and would store a child named `.priority` (review
+        // 2026-12-06 M4).
+        if path
+            .keys()
+            .iter()
+            .rev()
+            .skip(1)
+            .any(|key| key == PRIORITY_KEY)
+        {
+            return Err(DatabaseError::new(
+                ErrorKind::InvalidPath,
+                format!("{path} has {PRIORITY_KEY:?} before its last key"),
             ));
         }
         if path.is_priority() {
