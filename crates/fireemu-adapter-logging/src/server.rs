@@ -489,6 +489,12 @@ mod write_tests {
         release_spare_capacity(&mut inbound);
         assert!(inbound.capacity() >= 32 * 1024);
 
+        // One byte above the retained capacity is released.
+        let mut inbound = Vec::with_capacity(64 * 1024 + 1);
+        inbound.resize(100, 0);
+        release_spare_capacity(&mut inbound);
+        assert!(inbound.capacity() < 64 * 1024, "{}", inbound.capacity());
+
         // Exactly at the retained capacity is not above it.
         let mut inbound = Vec::with_capacity(64 * 1024);
         release_spare_capacity(&mut inbound);
