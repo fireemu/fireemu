@@ -2078,6 +2078,9 @@ impl RestState {
         if self.gateway.production_refusals() {
             validate_commit_typed_bytes(body)?;
         }
+        // A commit without writes never reaches the write guard (see `begin_transaction`);
+        // checked after the body is read, so the request's own refusals keep their precedence.
+        self.check_database_audience(principal, &req.database)?;
         let guard = self.write_guard(principal);
         let response = self.local.commit_with(&req, &*guard)?;
         Ok(ok(commit_to_json(
@@ -2183,6 +2186,8 @@ impl RestState {
         {
             self.check_new_transaction(principal, Some(options))?;
         }
+        // An empty batch never reaches the read guard (see `begin_transaction`).
+        self.check_database_audience(principal, &req.database)?;
         let guard = self.read_guard(principal);
         let outcome = self.local.batch_get_documents(&req, &*guard)?;
         let read_time = optional_timestamp_to_json(Some(&encode_instant(outcome.read_time)));

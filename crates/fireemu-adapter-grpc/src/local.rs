@@ -7100,8 +7100,15 @@ impl LocalBackend {
             attempt = Some(f);
             match outcome {
                 Err(status) if Self::is_contention(&status) => {
-                    let released = self.expire_lock_leases(&handle, lease_writes, own);
-                    if !Self::should_wait_for_release(&handle, own, &deadline) {
+                    let (released, wait) = self
+                        .contention_bookkeeping_blocking(
+                            &handle,
+                            lease_writes,
+                            own,
+                            Some(&deadline),
+                        )
+                        .await?;
+                    if !wait {
                         return Err(status);
                     }
                     if !released {
@@ -7113,12 +7120,41 @@ impl LocalBackend {
                         && status.message()
                             == fireemu_core_firestore::store::CROSS_TRANSACTION_CONTENTION =>
                 {
-                    self.expire_lock_leases(&handle, lease_writes, own);
+                    // A terminal abort: only the leases are expired, no wait is decided.
+                    self.contention_bookkeeping_blocking(&handle, lease_writes, own, None)
+                        .await?;
                     return Err(status);
                 }
                 outcome => return outcome,
             }
         }
+    }
+
+    /// The lease bookkeeping after a refused attempt ([`Self::expire_lock_leases`]) and, with a
+    /// deadline, whether to wait for a release ([`Self::should_wait_for_release`]; `false`
+    /// without one), on the blocking pool: both take the database lock, which a long commit
+    /// may hold.
+    async fn contention_bookkeeping_blocking(
+        self: &Arc<Self>,
+        handle: &DatabaseHandle,
+        lease_writes: &[Write],
+        own: Option<&TransactionId>,
+        deadline: Option<&ContentionDeadline>,
+    ) -> Result<(bool, bool), Status> {
+        let local = Arc::clone(self);
+        let handle = handle.clone();
+        let lease_writes = lease_writes.to_vec();
+        let own = own.cloned();
+        let deadline = deadline.cloned();
+        tokio::task::spawn_blocking(move || {
+            let released = local.expire_lock_leases(&handle, &lease_writes, own.as_ref());
+            let wait = deadline.as_ref().is_some_and(|deadline| {
+                Self::should_wait_for_release(&handle, own.as_ref(), deadline)
+            });
+            (released, wait)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("Firestore blocking task failed: {error}")))
     }
 
     /// Retries contention with release notifications, without occupying a runtime or blocking-pool worker.
@@ -9314,6 +9350,63 @@ mod lock_tests {
 
     fn contention_parent() -> Parent {
         crate::decode::parse_parent("projects/demo-app/databases/(default)/documents").unwrap()
+    }
+
+    /// After a contended attempt the lease bookkeeping takes the database write lock. A
+    /// blocking-pool retry does it off the runtime: while another thread holds the lock, a
+    /// single-threaded runtime keeps running its other tasks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn lease_bookkeeping_after_a_contended_blocking_attempt_runs_off_the_runtime() {
+        let backend = contention_backend_waiting(&pinned_clock(), false, Duration::ZERO);
+        let handle = backend.database_handle(&contention_parent()).unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let holder = Arc::new(Mutex::new(None));
+        let attempt_holder = Arc::clone(&holder);
+        let attempt = move |_: &Arc<LocalBackend>| {
+            // Another thread takes the database lock, then this attempt reports contention.
+            if let Some(release) = release_rx.lock().unwrap().take() {
+                let handle = handle.clone();
+                let (locked_tx, locked_rx) = mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    handle
+                        .with(|_| {
+                            locked_tx.send(()).unwrap();
+                            let _ = release.recv_timeout(Duration::from_secs(5));
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+                locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                *attempt_holder.lock().unwrap() = Some(thread);
+            }
+            Err::<(), Status>(Status::aborted(
+                fireemu_core_firestore::store::TOO_MUCH_CONTENTION,
+            ))
+        };
+        let waiting = Arc::clone(&backend);
+        let task = tokio::spawn(async move {
+            waiting
+                .retry_on_contention_blocking(&contention_parent(), None, &[], attempt)
+                .await
+        });
+        // The lock is released only after the attempt held it and was about to report
+        // contention, plus a margin, so it is still held when the bookkeeping runs. A runtime
+        // stalled by that bookkeeping could not get here before the holder gives up (5 s).
+        let started = std::time::Instant::now();
+        while holder.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let delay = started.elapsed();
+        release_tx.send(()).unwrap_or(());
+        let outcome = task.await.unwrap();
+        assert!(LocalBackend::is_contention(&outcome.unwrap_err()));
+        holder.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(
+            delay < Duration::from_secs(2),
+            "runtime stalled for {delay:?}"
+        );
     }
 
     fn contended_attempt(
