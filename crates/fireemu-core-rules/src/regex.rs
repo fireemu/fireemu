@@ -162,6 +162,9 @@ enum Node {
         negated: bool,
         items: Vec<ClassItem>,
     },
+    /// A `Char`, `Any` or `Class` leaf written where inline flags were in force. Every other
+    /// leaf is read without flags.
+    Flagged(Flags, Box<Node>),
     /// `^`: the start of the text, or of a line under `(?m)`.
     Start,
     /// `$`: the end of the text, or of a line under `(?m)`.
@@ -368,7 +371,7 @@ enum Assertion {
     NotWordBoundary,
 }
 
-/// Pattern-wide flags set by an inline `(?flags)` group.
+/// The `i` and `s` flags an inline `(?flags)` group puts in force for the leaves in its scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Flags {
     /// `i`: ASCII and Unicode case folding on literals and classes.
@@ -389,6 +392,8 @@ enum AtomicLeaf {
         negated: bool,
         items: Vec<ClassItem>,
     },
+    /// A leaf read under inline flags ([`Node::Flagged`]).
+    Flagged(Flags, Box<AtomicLeaf>),
 }
 
 #[derive(Debug, Clone)]
@@ -402,13 +407,12 @@ struct NodeAnalysis {
 pub struct Regex {
     node: Arc<Node>,
     analysis: Arc<HashMap<usize, NodeAnalysis>>,
-    flags: Flags,
     groups: usize,
 }
 
 impl PartialEq for Regex {
     fn eq(&self, other: &Self) -> bool {
-        self.node == other.node && self.flags == other.flags && self.groups == other.groups
+        self.node == other.node && self.groups == other.groups
     }
 }
 
@@ -533,7 +537,19 @@ impl Parser<'_> {
         })
     }
 
+    /// One atom; a character, `.` or class leaf carries the flags in force where it is written.
     fn parse_atom(&mut self) -> Result<Node, RegexError> {
+        let flags = self.flags;
+        let atom = self.parse_unflagged_atom()?;
+        Ok(match atom {
+            Node::Char(_) | Node::Any | Node::Class { .. } if flags != Flags::default() => {
+                Node::Flagged(flags, Box::new(atom))
+            }
+            atom => atom,
+        })
+    }
+
+    fn parse_unflagged_atom(&mut self) -> Result<Node, RegexError> {
         let c = self
             .bump()
             .ok_or_else(|| RegexError("unexpected end".into()))?;
@@ -567,6 +583,7 @@ impl Parser<'_> {
     }
 
     fn parse_group_inner(&mut self) -> Result<Node, RegexError> {
+        let outer_flags = self.flags;
         let outer_multi_line = self.multi_line;
         let mut index = Some(0);
         if self.peek() == Some('?') {
@@ -581,10 +598,9 @@ impl Parser<'_> {
                     return Err(RegexError("lookarounds are not supported".into()));
                 }
                 Some(_) => {
-                    // `(?flags)` sets them, `(?flags:...)` opens a non-capturing group.
-                    // `m` follows RE2's scope (to the end of the enclosing group, or
-                    // within the group); fireemu applies `i` and `s` to the whole pattern,
-                    // which is what every practical Rules pattern means.
+                    // `(?flags)` sets them to the end of the enclosing group, and
+                    // `(?flags:...)` opens a non-capturing group and sets them within it
+                    // (RE2's scope): the group restores what it found when it closes.
                     let mut negate = false;
                     loop {
                         match self.bump() {
@@ -610,6 +626,7 @@ impl Parser<'_> {
         if self.bump() != Some(')') {
             return Err(RegexError("unterminated group".into()));
         }
+        self.flags = outer_flags;
         self.multi_line = outer_multi_line;
         Ok(Node::Group(index, Box::new(inner)))
     }
@@ -846,6 +863,12 @@ fn analyze_node(node: &Node, analyses: &mut HashMap<usize, NodeAnalysis>) -> Nod
                 items: items.clone(),
             }),
         },
+        Node::Flagged(flags, leaf) => NodeAnalysis {
+            deterministic: true,
+            single_leaf: analyze_node(leaf, analyses)
+                .single_leaf
+                .map(|leaf| AtomicLeaf::Flagged(*flags, Box::new(leaf))),
+        },
         Node::Start | Node::End | Node::Assert(_) => NodeAnalysis {
             deterministic: true,
             single_leaf: None,
@@ -969,7 +992,6 @@ impl Regex {
         Ok(Self {
             node,
             analysis: Arc::new(analysis),
-            flags: p.flags,
             groups: p.groups,
         })
     }
@@ -1025,7 +1047,6 @@ impl Regex {
             charged_branch_probes: &charged_branch_probes,
             capture_slots_copied: &capture_slots_copied,
             caps: &caps,
-            flags: self.flags,
             analysis: &self.analysis,
         };
         let result = match_node(&self.node, &ctx, 0, &mut |end| Ok(end == chars.len()));
@@ -1086,7 +1107,6 @@ impl Regex {
                 charged_branch_probes: &charged_branch_probes,
                 capture_slots_copied: &capture_slots_copied,
                 caps: &caps,
-                flags: self.flags,
                 analysis: &self.analysis,
             };
             let mut best: Option<(usize, Captures)> = None;
@@ -1229,7 +1249,6 @@ impl Regex {
             charged_branch_probes: &counters.charged_branch_probes,
             capture_slots_copied: &counters.capture_slots_copied,
             caps: &caps,
-            flags: self.flags,
             analysis: &self.analysis,
         };
         let mut first = None;
@@ -1528,8 +1547,7 @@ fn expand(
     out
 }
 
-/// Everything one match attempt needs: the subject, the step budget, the capture slots and
-/// the pattern-wide flags.
+/// Everything one match attempt needs: the subject, the step budget and the capture slots.
 struct MatchContext<'a> {
     chars: &'a [u32],
     steps: &'a Cell<u64>,
@@ -1539,7 +1557,6 @@ struct MatchContext<'a> {
     charged_branch_probes: &'a Cell<u64>,
     capture_slots_copied: &'a Cell<u64>,
     caps: &'a RefCell<Captures>,
-    flags: Flags,
     analysis: &'a HashMap<usize, NodeAnalysis>,
 }
 
@@ -1679,14 +1696,18 @@ fn element_in_class(actual: u32, negated: bool, items: &[ClassItem], flags: Flag
 
 fn atomic_end(node: &Node, ctx: &MatchContext<'_>, pos: usize) -> Option<usize> {
     let actual = *ctx.chars.get(pos)?;
+    leaf_node_matches(node, actual, Flags::default()).then_some(pos + 1)
+}
+
+/// Whether a leaf node matches one subject element under `flags`; no other node does.
+fn leaf_node_matches(node: &Node, actual: u32, flags: Flags) -> bool {
     match node {
-        Node::Char(expected) => element_is_char(actual, *expected, ctx.flags).then_some(pos + 1),
-        Node::LoneUnit(expected) => element_is_lone_unit(actual, *expected).then_some(pos + 1),
-        Node::Any => element_is_any(actual, ctx.flags).then_some(pos + 1),
-        Node::Class { negated, items } => {
-            element_in_class(actual, *negated, items, ctx.flags).then_some(pos + 1)
-        }
-        _ => None,
+        Node::Char(expected) => element_is_char(actual, *expected, flags),
+        Node::LoneUnit(expected) => element_is_lone_unit(actual, *expected),
+        Node::Any => element_is_any(actual, flags),
+        Node::Class { negated, items } => element_in_class(actual, *negated, items, flags),
+        Node::Flagged(flags, leaf) => leaf_node_matches(leaf, actual, *flags),
+        _ => false,
     }
 }
 
@@ -1694,13 +1715,16 @@ fn atomic_leaf_matches(leaf: &AtomicLeaf, ctx: &MatchContext<'_>, pos: usize) ->
     let Some(actual) = ctx.chars.get(pos).copied() else {
         return false;
     };
+    atomic_leaf_matches_element(leaf, actual, Flags::default())
+}
+
+fn atomic_leaf_matches_element(leaf: &AtomicLeaf, actual: u32, flags: Flags) -> bool {
     match leaf {
-        AtomicLeaf::Char(expected) => element_is_char(actual, *expected, ctx.flags),
+        AtomicLeaf::Char(expected) => element_is_char(actual, *expected, flags),
         AtomicLeaf::LoneUnit(expected) => element_is_lone_unit(actual, *expected),
-        AtomicLeaf::Any => element_is_any(actual, ctx.flags),
-        AtomicLeaf::Class { negated, items } => {
-            element_in_class(actual, *negated, items, ctx.flags)
-        }
+        AtomicLeaf::Any => element_is_any(actual, flags),
+        AtomicLeaf::Class { negated, items } => element_in_class(actual, *negated, items, flags),
+        AtomicLeaf::Flagged(flags, leaf) => atomic_leaf_matches_element(leaf, actual, *flags),
     }
 }
 
@@ -1728,7 +1752,11 @@ fn deterministic_end(
             DeterministicTask::Match(node) => {
                 charge_step(ctx)?;
                 match node {
-                    Node::Char(_) | Node::LoneUnit(_) | Node::Any | Node::Class { .. } => {
+                    Node::Char(_)
+                    | Node::LoneUnit(_)
+                    | Node::Any
+                    | Node::Class { .. }
+                    | Node::Flagged(..) => {
                         let Some(next) = atomic_end(node, ctx, end) else {
                             *ctx.caps.borrow_mut() = original_captures;
                             return Ok(None);
@@ -1826,6 +1854,7 @@ fn match_node(
         | Node::LoneUnit(_)
         | Node::Any
         | Node::Class { .. }
+        | Node::Flagged(..)
         | Node::Start
         | Node::End
         | Node::Assert(_) => {

@@ -879,6 +879,26 @@ fn ill_formed_literal_patterns_are_judged_at_load() {
     assert!(allowed(r#""a".matches("[\ud83d]") || true"#, STRICT));
 }
 
+/// A flag scoped to a group decides a rule only inside the group: `a(?i:b)` does not separate
+/// `ABx` (RE2 syntax; the review's case).
+#[test]
+fn scoped_flags_decide_a_rule() {
+    for (condition, expected) in [
+        (r#""ABx".split("a(?i:b)")[0] == "ABx""#, true),
+        (r#""ABx".split("a(?i:b)")[0] == """#, false),
+        (r#""aBx".split("a(?i:b)")[0] == """#, true),
+        (r#""ABx".split("(?i)ab")[0] == """#, true),
+        (r#""AB".matches("a(?i:b)")"#, false),
+        (r#""aB".matches("a(?i:b)")"#, true),
+        (r#""AbAb".replace("(?i:a)b", "-") == "--""#, true),
+        (r#""ABAb".replace("(?i:a)b", "-") == "AB-""#, true),
+    ] {
+        for mode in [STRICT, EMULATOR] {
+            assert_eq!(allowed(condition, mode), expected, "{mode:?} {condition}");
+        }
+    }
+}
+
 /// The step budget is shared by every start position of one `split()`: each start alone is
 /// cheap, and together they exhaust it, where one full match does not.
 #[test]

@@ -675,3 +675,147 @@ fn a_repetition_below_its_minimum_may_take_an_empty_iteration() {
     assert!(full("^(a*)*$", "aaa"));
     assert!(!full("^(a*)*$", "aab"));
 }
+
+/// Where an inline flag sits around two atoms `A` and `B` (a comma keeps them apart), and
+/// which of them it covers (RE2: `(?f)` holds to the end of its group, `(?f:...)` within the
+/// group).
+const FLAG_FORMS: [(&str, &str, bool, bool); 7] = [
+    ("bare_start", "(?f)A,B", true, true),
+    ("bare_mid", "A,(?f)B", false, true),
+    ("group_second", "A,(?f:B)", false, true),
+    ("group_first", "(?f:A),B", true, false),
+    ("bare_in_group", "(?:(?f)A),B", true, false),
+    ("negated_bare", "(?f)A(?-f),B", true, false),
+    ("negated_group", "(?f)A,(?-f:B)", true, false),
+];
+
+/// One atom of a scope row: its pattern text, a subject character it matches without the
+/// flag, and one it matches only under the flag.
+type ScopeAtom = (&'static str, char, char);
+
+/// Every row of the scope model (flag x form x leaf x repeat, 42 rows): an atom is read under
+/// the flag exactly when the form covers it, for every combination of plain and flag-only
+/// subject characters.
+#[test]
+fn inline_flags_hold_within_their_scope() {
+    let leaves: [(&str, &str, ScopeAtom, ScopeAtom); 3] = [
+        ("i", "char", ("a", 'a', 'A'), ("b", 'b', 'B')),
+        ("i", "class", ("[a-c]", 'a', 'A'), ("[x-z]", 'x', 'X')),
+        ("s", "dot", (".", 'q', '\n'), (".", 'q', '\n')),
+    ];
+    let mut rows = 0;
+    for (flag, leaf, first, second) in leaves {
+        for (form, template, first_covered, second_covered) in FLAG_FORMS {
+            for repeat in ["", "+"] {
+                rows += 1;
+                let pattern = template
+                    .replace('f', flag)
+                    .replace('A', &format!("{}{repeat}", first.0))
+                    .replace('B', &format!("{}{repeat}", second.0));
+                let copies = if repeat.is_empty() { 1 } else { 2 };
+                for first_needs_flag in [false, true] {
+                    for second_needs_flag in [false, true] {
+                        let pick = |atom: ScopeAtom, needs_flag: bool| {
+                            let character = if needs_flag { atom.2 } else { atom.1 };
+                            // Under a repeat the plain character comes first, so the flag
+                            // must still hold on a later round.
+                            let mut text = String::new();
+                            for copy in 0..copies {
+                                text.push(if copy == 0 { atom.1 } else { character });
+                            }
+                            if copies == 1 {
+                                text = character.to_string();
+                            }
+                            text
+                        };
+                        let subject = format!(
+                            "{},{}",
+                            pick(first, first_needs_flag),
+                            pick(second, second_needs_flag)
+                        );
+                        let expected = (!first_needs_flag || first_covered)
+                            && (!second_needs_flag || second_covered);
+                        assert_eq!(
+                            full(&pattern, &subject),
+                            expected,
+                            "{flag} {form} {leaf} repeat={repeat:?}: {pattern:?} on {subject:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 42);
+}
+
+/// A flag set in one alternative holds for the later alternatives of the same group (RE2: to
+/// the end of the group), and a group restores the flags it found when it closes.
+#[test]
+fn inline_flags_do_not_leak_out_of_their_group() {
+    for (pattern, subject, expected) in [
+        ("(?:(?i)a|b)+", "Aab", true),
+        ("(?:(?i)a|b)+", "AaB", true),
+        ("(?:a|(?i)b)+", "aB", true),
+        ("(?:a|(?i)b)+", "AB", false),
+        ("(?:(?i)a|(?-i)b)c", "AC", false),
+        ("((?i)a)b", "Ab", true),
+        ("((?i)a)b", "AB", false),
+        ("(?i:a(?-i:b)c)d", "AbCd", true),
+        ("(?i:a(?-i:b)c)d", "ABCd", false),
+        ("(?i:a(?-i:b)c)d", "AbCD", false),
+        ("(?is:a.)b.", "A\nbq", true),
+        ("(?is:a.)b.", "A\nb\n", false),
+        ("(?i)(?s:.)a.", "\nAq", true),
+        ("(?i)(?s:.)a.", "\nA\n", false),
+        ("(?i)[^a]", "A", false),
+        ("x(?i:[^a])", "xA", false),
+        ("(?i:x)[^a]", "XA", true),
+    ] {
+        assert_eq!(
+            full(pattern, subject),
+            expected,
+            "{pattern:?} on {subject:?}"
+        );
+    }
+}
+
+mod scoped_flag_properties {
+    use super::full;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// `(?i:S)T` matches exactly the texts whose head is `S` up to ASCII case and whose
+        /// tail is `T` itself.
+        #[test]
+        fn a_scoped_case_flag_folds_only_its_group(
+            head in "[a-c]{1,4}",
+            tail in "[a-cA-C]{1,4}",
+            subject in "[a-cA-C]{2,8}",
+            derive in any::<bool>(),
+            mask in any::<u8>(),
+        ) {
+            // Half the cases derive the subject from the pattern so that matches are common.
+            let subject = if derive {
+                let folded: String = head
+                    .chars()
+                    .enumerate()
+                    .map(|(index, c)| if mask >> (index % 8) & 1 == 1 { c.to_ascii_uppercase() } else { c })
+                    .collect();
+                format!("{folded}{tail}")
+            } else {
+                subject
+            };
+            let expected = subject.len() == head.len() + tail.len()
+                && subject[..head.len()].eq_ignore_ascii_case(&head)
+                && subject[head.len()..] == tail;
+            prop_assert_eq!(full(&format!("(?i:{head}){tail}"), &subject), expected);
+            // The mirrored scope: only the tail folds.
+            let mirrored = subject.len() == head.len() + tail.len()
+                && subject[..head.len()] == head
+                && subject[head.len()..].eq_ignore_ascii_case(&tail);
+            prop_assert_eq!(full(&format!("{head}(?i:{tail})"), &subject), mirrored);
+        }
+    }
+}
