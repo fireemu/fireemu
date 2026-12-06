@@ -471,6 +471,76 @@ pub fn unmask(payload: &mut [u8], mask: [u8; 4]) {
     }
 }
 
+/// Why a client frame was refused. Either one ends the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameError {
+    /// The frame is not masked (RFC 6455 §5.1: every client frame MUST be masked).
+    Unmasked,
+    /// The declared payload is larger than the accepted maximum.
+    TooLarge,
+}
+
+/// Decodes the first client frame at the start of `buf`.
+///
+/// `Ok(None)` means the frame is not complete yet: the caller keeps `buf` and appends what it
+/// reads next. `Ok(Some((frame, consumed)))` means the first `consumed` bytes held one frame.
+/// The refusals are decided as soon as the header and the extended length are complete, so an
+/// oversized payload is never waited for nor buffered.
+pub fn decode_client_frame(
+    buf: &[u8],
+    max_payload: usize,
+) -> Result<Option<(ClientFrame, usize)>, FrameError> {
+    let [first, second, rest @ ..] = buf else {
+        return Ok(None);
+    };
+    let opcode = first & 0x0f;
+    let masked = second & 0x80 != 0;
+    let (payload_len, rest) = match second & 0x7f {
+        126 => {
+            let Some((ext, rest)) = rest.split_first_chunk::<2>() else {
+                return Ok(None);
+            };
+            (u64::from(u16::from_be_bytes(*ext)), rest)
+        }
+        127 => {
+            let Some((ext, rest)) = rest.split_first_chunk::<8>() else {
+                return Ok(None);
+            };
+            (u64::from_be_bytes(*ext), rest)
+        }
+        short => (u64::from(short), rest),
+    };
+    if !masked {
+        return Err(FrameError::Unmasked);
+    }
+    // A length past usize is past every accepted maximum too, even `usize::MAX`.
+    let payload_len = match usize::try_from(payload_len) {
+        Ok(len) if len <= max_payload => len,
+        _ => return Err(FrameError::TooLarge),
+    };
+    let Some((mask, rest)) = rest.split_first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let Some(payload) = rest.get(..payload_len) else {
+        return Ok(None);
+    };
+    let consumed = buf.len() - rest.len() + payload_len;
+    Ok(Some((
+        match opcode {
+            0x8 => ClientFrame::Close,
+            0x9 => {
+                let mut payload = payload.to_vec();
+                unmask(&mut payload, *mask);
+                ClientFrame::Ping(payload)
+            }
+            0xA => ClientFrame::Pong,
+            // 0x0 continuation, 0x1 text, 0x2 binary, and any reserved opcode: ignored.
+            _ => ClientFrame::Data,
+        },
+        consumed,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +845,322 @@ mod tests {
         assert_ne!(&buf, b"hello!");
         unmask(&mut buf, mask);
         assert_eq!(&buf, b"hello!");
+    }
+}
+
+#[cfg(test)]
+mod frame_decoder_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// How a frame's payload length is written.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LengthForm {
+        Short,
+        Ext16,
+        Ext64,
+    }
+
+    /// Encodes one client frame. `form` may be wider than the minimal encoding (the decoder
+    /// accepts it, as the stateless reader did).
+    fn client_frame(
+        opcode: u8,
+        payload: &[u8],
+        mask: Option<[u8; 4]>,
+        form: LengthForm,
+    ) -> Vec<u8> {
+        let mask_bit = if mask.is_some() { 0x80 } else { 0 };
+        let mut frame = vec![0x80 | opcode];
+        match form {
+            LengthForm::Short => {
+                frame.push(mask_bit | u8::try_from(payload.len()).unwrap());
+            }
+            LengthForm::Ext16 => {
+                frame.push(mask_bit | 0x7e);
+                frame.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+            }
+            LengthForm::Ext64 => {
+                frame.push(mask_bit | 127);
+                frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+        }
+        if let Some(mask) = mask {
+            frame.extend_from_slice(&mask);
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        } else {
+            frame.extend_from_slice(payload);
+        }
+        frame
+    }
+
+    /// The reference meaning of a decoded frame.
+    fn expected_frame(opcode: u8, payload: &[u8]) -> ClientFrame {
+        match opcode {
+            0x8 => ClientFrame::Close,
+            0x9 => ClientFrame::Ping(payload.to_vec()),
+            0xA => ClientFrame::Pong,
+            _ => ClientFrame::Data,
+        }
+    }
+
+    /// Feeds `bytes` to the decoder in the pieces `cuts` makes, the way the server loop does:
+    /// append a piece, then take every complete frame off the front.
+    fn feed(
+        bytes: &[u8],
+        cuts: &[usize],
+        max_payload: usize,
+    ) -> (Vec<ClientFrame>, Option<FrameError>, usize) {
+        let mut buffer = Vec::new();
+        let mut frames = Vec::new();
+        let mut start = 0;
+        let mut ends: Vec<usize> = cuts
+            .iter()
+            .copied()
+            .filter(|&c| c > 0 && c < bytes.len())
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        ends.push(bytes.len());
+        for end in ends {
+            buffer.extend_from_slice(&bytes[start..end]);
+            start = end;
+            loop {
+                match decode_client_frame(&buffer, max_payload) {
+                    Ok(Some((frame, consumed))) => {
+                        assert!(consumed > 0 && consumed <= buffer.len());
+                        buffer.drain(..consumed);
+                        frames.push(frame);
+                    }
+                    Ok(None) => break,
+                    Err(error) => return (frames, Some(error), buffer.len()),
+                }
+            }
+        }
+        (frames, None, buffer.len())
+    }
+
+    const PICT_OPCODES: [(&str, u8); 4] =
+        [("data", 0x1), ("ping", 0x9), ("pong", 0xA), ("close", 0x8)];
+
+    /// The rows PICT generated from docs.local/coverage-ledger/pict/review-1206-logging.pict
+    /// (Opcode, Length, Mask, Limit, Delivery), seeds included.
+    const PICT_ROWS: &[[&str; 5]] = &[
+        ["ping", "short", "masked", "under", "bytewise"],
+        ["data", "ext64", "masked", "over", "split_in_ext"],
+        ["close", "short", "masked", "under", "whole"],
+        ["ping", "ext16", "unmasked", "under", "split_in_header"],
+        ["ping", "ext16", "masked", "at", "split_in_mask"],
+        ["pong", "ext64", "unmasked", "over", "bytewise"],
+        ["pong", "short", "masked", "under", "split_in_mask"],
+        ["close", "short", "unmasked", "at", "split_in_header"],
+        ["data", "ext16", "unmasked", "at", "bytewise"],
+        ["ping", "ext64", "masked", "at", "split_in_payload"],
+        ["data", "ext64", "masked", "under", "split_in_mask"],
+        ["close", "ext64", "masked", "at", "split_in_mask"],
+        ["ping", "ext16", "unmasked", "over", "whole"],
+        ["pong", "ext16", "masked", "at", "split_in_payload"],
+        ["ping", "ext16", "unmasked", "at", "split_in_ext"],
+        ["pong", "ext64", "unmasked", "under", "split_in_ext"],
+        ["data", "ext64", "unmasked", "at", "whole"],
+        ["pong", "ext64", "masked", "over", "split_in_header"],
+        ["close", "short", "masked", "under", "split_in_payload"],
+        ["close", "ext16", "unmasked", "over", "bytewise"],
+        ["close", "ext16", "unmasked", "over", "split_in_ext"],
+        ["data", "short", "unmasked", "over", "split_in_header"],
+        ["pong", "short", "unmasked", "under", "whole"],
+        ["data", "short", "masked", "under", "split_in_payload"],
+    ];
+
+    #[test]
+    fn pict_rows_decode_as_expected() {
+        for row in PICT_ROWS {
+            let [opcode, length, mask, limit, delivery] = *row;
+            let opcode = PICT_OPCODES
+                .iter()
+                .find(|(name, _)| *name == opcode)
+                .unwrap()
+                .1;
+            let (form, len) = match length {
+                "short" => (LengthForm::Short, 100),
+                "ext16" => (LengthForm::Ext16, 300),
+                _ => (LengthForm::Ext64, 70_000),
+            };
+            let max_payload = match limit {
+                "under" => len + 1,
+                "at" => len,
+                _ => len - 1,
+            };
+            let payload: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i * 7 % 251).unwrap())
+                .collect();
+            let masked = mask == "masked";
+            let bytes = client_frame(opcode, &payload, masked.then_some([1, 2, 3, 4]), form);
+            let header_len = match form {
+                LengthForm::Short => 2,
+                LengthForm::Ext16 => 4,
+                LengthForm::Ext64 => 10,
+            };
+            let cuts: Vec<usize> = match delivery {
+                "whole" => vec![],
+                "split_in_header" => vec![1],
+                "split_in_ext" => vec![header_len - 1],
+                "split_in_mask" => vec![header_len + 2],
+                "split_in_payload" => vec![header_len + 4 + len / 2],
+                _ => (1..bytes.len()).collect(),
+            };
+            let (frames, error, _) = feed(&bytes, &cuts, max_payload);
+            let expected_error = if !masked {
+                Some(FrameError::Unmasked)
+            } else if limit == "over" {
+                Some(FrameError::TooLarge)
+            } else {
+                None
+            };
+            assert_eq!(error, expected_error, "{row:?}");
+            if expected_error.is_none() {
+                assert_eq!(frames, vec![expected_frame(opcode, &payload)], "{row:?}");
+            } else {
+                assert!(frames.is_empty(), "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_oversized_frame_is_refused_from_its_header_alone() {
+        // Only the header and the 64-bit length: no mask, no payload yet.
+        let mut header = vec![0x82, 0x80 | 127];
+        header.extend_from_slice(&(1u64 << 40).to_be_bytes());
+        assert_eq!(
+            decode_client_frame(&header, 1 << 20),
+            Err(FrameError::TooLarge)
+        );
+        // A length that does not fit usize on any target is still refused, never wrapped.
+        let mut header = vec![0x82, 0x80 | 127];
+        header.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(
+            decode_client_frame(&header, 1 << 20),
+            Err(FrameError::TooLarge)
+        );
+        // On a 32-bit target a 64-bit length past usize is refused even with no limit.
+        #[cfg(target_pointer_width = "32")]
+        {
+            let mut header = vec![0x82, 0x80 | 127];
+            header.extend_from_slice(&(1u64 << 32).to_be_bytes());
+            assert_eq!(
+                decode_client_frame(&header, usize::MAX),
+                Err(FrameError::TooLarge)
+            );
+        }
+        // An unmasked frame is refused as soon as its length is known, before the size check.
+        let mut header = vec![0x82, 127];
+        header.extend_from_slice(&(1u64 << 40).to_be_bytes());
+        assert_eq!(
+            decode_client_frame(&header, 1 << 20),
+            Err(FrameError::Unmasked)
+        );
+        // An incomplete length is not judged yet.
+        assert_eq!(decode_client_frame(&header[..9], 1 << 20), Ok(None));
+    }
+
+    #[test]
+    fn an_empty_or_short_buffer_is_incomplete() {
+        assert_eq!(decode_client_frame(&[], 10), Ok(None));
+        assert_eq!(decode_client_frame(&[0x89], 10), Ok(None));
+        // Header complete, mask missing.
+        assert_eq!(decode_client_frame(&[0x89, 0x80], 10), Ok(None));
+        assert_eq!(decode_client_frame(&[0x89, 0x80, 1, 2, 3], 10), Ok(None));
+        // An empty masked ping is complete after its mask.
+        assert_eq!(
+            decode_client_frame(&[0x89, 0x80, 1, 2, 3, 4, 0xFF], 10),
+            Ok(Some((ClientFrame::Ping(Vec::new()), 6)))
+        );
+        // Masked ping with one payload byte: incomplete without it, complete with it.
+        assert_eq!(decode_client_frame(&[0x89, 0x81, 1, 2, 3, 4], 10), Ok(None));
+        assert_eq!(
+            decode_client_frame(&[0x89, 0x81, 1, 2, 3, 4, b'a' ^ 1], 10),
+            Ok(Some((ClientFrame::Ping(b"a".to_vec()), 7)))
+        );
+    }
+
+    fn frame_spec() -> impl Strategy<Value = (u8, Vec<u8>, [u8; 4], LengthForm)> {
+        (
+            prop_oneof![
+                Just(0x0u8),
+                Just(0x1),
+                Just(0x2),
+                Just(0x3),
+                Just(0x8),
+                Just(0x9),
+                Just(0xA),
+                Just(0xF)
+            ],
+            prop_oneof![
+                4 => proptest::collection::vec(any::<u8>(), 0..130),
+                1 => proptest::collection::vec(any::<u8>(), 60_000..70_000),
+            ],
+            any::<[u8; 4]>(),
+            prop_oneof![
+                Just(LengthForm::Short),
+                Just(LengthForm::Ext16),
+                Just(LengthForm::Ext64)
+            ],
+        )
+            .prop_map(|(opcode, payload, mask, form)| {
+                // Use the requested form when it can hold the length, otherwise a wider one.
+                let form = match form {
+                    LengthForm::Short if payload.len() < 126 => LengthForm::Short,
+                    LengthForm::Short | LengthForm::Ext16 if payload.len() <= 0xFFFF => {
+                        LengthForm::Ext16
+                    }
+                    _ => LengthForm::Ext64,
+                };
+                (opcode, payload, mask, form)
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+        /// O4: wherever the stream is cut, the decoder yields exactly the frames that were
+        /// sent, and nothing is left over.
+        #[test]
+        fn incremental_decoding_matches_the_reference_model(
+            specs in proptest::collection::vec(frame_spec(), 0..6),
+            cuts in proptest::collection::vec(any::<prop::sample::Index>(), 0..40),
+        ) {
+            let mut bytes = Vec::new();
+            let mut expected = Vec::new();
+            for (opcode, payload, mask, form) in &specs {
+                bytes.extend(client_frame(*opcode, payload, Some(*mask), *form));
+                expected.push(expected_frame(*opcode, payload));
+            }
+            let cuts: Vec<usize> = if bytes.is_empty() {
+                Vec::new()
+            } else {
+                cuts.iter().map(|index| index.index(bytes.len())).collect()
+            };
+            let (frames, error, left) = feed(&bytes, &cuts, 1 << 20);
+            prop_assert_eq!(error, None);
+            prop_assert_eq!(left, 0);
+            prop_assert_eq!(frames, expected);
+        }
+
+        /// O5: arbitrary bytes never panic the decoder, a decoded frame never claims more
+        /// bytes than were given, and a prefix of a buffer never decodes differently from
+        /// the whole buffer (it is either incomplete or the same outcome).
+        #[test]
+        fn decoding_arbitrary_bytes_never_panics_or_overconsumes(
+            bytes in proptest::collection::vec(any::<u8>(), 0..64),
+            max_payload in 0usize..64,
+        ) {
+            let whole = decode_client_frame(&bytes, max_payload);
+            if let Ok(Some((_, consumed))) = &whole {
+                prop_assert!(*consumed >= 2 && *consumed <= bytes.len());
+            }
+            for end in 0..bytes.len() {
+                let prefix = decode_client_frame(&bytes[..end], max_payload);
+                prop_assert!(prefix == Ok(None) || prefix == whole, "prefix {end}: {prefix:?} vs {whole:?}");
+            }
+        }
     }
 }

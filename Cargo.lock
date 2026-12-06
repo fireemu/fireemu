@@ -801,7 +801,9 @@ name = "fireemu-adapter-logging"
 version = "0.78.2"
 dependencies = [
  "base64",
+ "fireemu-adapter-support",
  "fireemu-core-session",
+ "proptest",
  "serde_json",
  "sha1",
  "tokio",
