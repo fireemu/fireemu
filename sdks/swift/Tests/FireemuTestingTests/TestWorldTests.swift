@@ -194,7 +194,9 @@ final class TestWorldTests: XCTestCase {
             do {
                 _ = try await world.control(method: "GET", path: "/v1/slow")
                 XCTFail("a control request slower than requestTimeoutSeconds must time out")
-            } catch {}
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .timedOut)
+            }
         }
     }
 }

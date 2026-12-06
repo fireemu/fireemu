@@ -30,15 +30,6 @@ const (
 	defaultClockStart = "2026-01-01T00:00:00Z"
 )
 
-func hasConfigFlag(extraArgs []string) bool {
-	for _, arg := range extraArgs {
-		if arg == "--config" || arg == "-c" || strings.HasPrefix(arg, "--config=") {
-			return true
-		}
-	}
-	return false
-}
-
 // Endpoint describes a bound service address.
 type Endpoint struct {
 	Host string

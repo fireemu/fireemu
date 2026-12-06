@@ -133,7 +133,8 @@ class TestWorldTest {
     @Test
     void awaitIdleOutlivesRequestTimeout(@TempDir Path tempDir) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newCachedThreadPool();
+        server.setExecutor(executor);
         server.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
             // Hold the answer as the daemon does while work is outstanding.
@@ -186,6 +187,7 @@ class TestWorldTest {
             }
         } finally {
             server.stop(0);
+            executor.shutdownNow();
         }
     }
 }

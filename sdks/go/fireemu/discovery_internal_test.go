@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -175,6 +176,9 @@ func TestTrustedOwnersMirrorTheDaemon(t *testing.T) {
 		{502, 0, "4294967798", false},
 		{4294967295, 0, "4294967296", false},
 		{4294967295, 0, "4294967295", true},
+		// Rust reads any number of leading zeros.
+		{502, 0, strings.Repeat("0", 4301) + "502", true},
+		{502, 0, "+" + strings.Repeat("0", 4301) + "502", true},
 	}
 	for _, c := range cases {
 		if got := trustsOwner(c.owner, c.euid, c.sudo); got != c.want {
@@ -334,5 +338,82 @@ func TestDiscoveryWithoutAWorkingDirectory(t *testing.T) {
 	// The daemon finds nothing without a working directory (ConfigOrigin::NoWorkingDirectory).
 	if discoversProjectConfig(Options{}) {
 		t.Fatal("no working directory means no discovered configuration")
+	}
+}
+
+func TestDiscoveryFollowsTheDaemonsOpen(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs Unix modes and a user that file modes restrict")
+	}
+	// An unreadable candidate cannot be opened, so the daemon looks at the next one.
+	dir := arrangeProject(t, "private", "regular", "absent")
+	toml := filepath.Join(dir, "fireemu.toml")
+	if err := os.Chmod(toml, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if discoversProjectConfig(Options{WorkDir: dir}) {
+		t.Error("an unreadable fireemu.toml alone is not loaded")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fireemu.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !discoversProjectConfig(Options{WorkDir: dir}) {
+		t.Error("an unreadable fireemu.toml beside a readable fireemu.json loads the JSON")
+	}
+	_ = os.Chmod(toml, 0o644)
+}
+
+func TestDiscoveryResolvesWorkDirLikeTheOperatingSystem(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links need privileges on Windows")
+	}
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(real, "child"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "fireemu.toml"), []byte("schemaVersion = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// "link/.." is real/child/.., that is real, where the daemon starts.
+	if !discoversProjectConfig(Options{WorkDir: base + "/link/.."}) {
+		t.Error("the fireemu.toml of the directory the OS resolves is discovered")
+	}
+}
+
+func TestConfigOptionsSkipOptionValues(t *testing.T) {
+	cases := []struct {
+		args       []string
+		named, off bool
+	}{
+		{nil, false, false},
+		{[]string{"--config", "c.toml"}, true, false},
+		{[]string{"--config=c.toml"}, true, false},
+		{[]string{"-c", "c.toml"}, true, false},
+		{[]string{"--firebase-json", "f.json"}, false, true},
+		{[]string{"--no-config-discovery"}, false, true},
+		{[]string{"--functions", "--no-config-discovery"}, false, false},
+		{[]string{"--only", "--config"}, false, false},
+		{[]string{"--firebase-json", "--config"}, false, true},
+		{[]string{"-P", "--firebase-json"}, false, false},
+		{[]string{"--log-verbosity", "debug", "--no-config-discovery"}, false, true},
+		{[]string{"--inspect-functions", "--no-config-discovery"}, false, true},
+	}
+	for _, c := range cases {
+		named, off := configOptions(c.args)
+		if named != c.named || off != c.off {
+			t.Errorf("configOptions(%q) = (%v, %v), want (%v, %v)", c.args, named, off, c.named, c.off)
+		}
+	}
+	for flag := range valueOptions {
+		if flag == "--firebase-json" {
+			continue // turns discovery off itself
+		}
+		if _, off := configOptions([]string{flag, "--no-config-discovery"}); off {
+			t.Errorf("the value of %s is read as an option", flag)
+		}
 	}
 }

@@ -285,7 +285,7 @@ func TestDiscoveredConfigSuppressesTheDefaultClock(t *testing.T) {
 			t.Fatal(err)
 		}
 		if hasToml {
-			if err := os.WriteFile(filepath.Join(dir, "fireemu.toml"), []byte("[daemon]\nclockStart = \"2030-06-01T00:00:00Z\"\n"), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "fireemu.toml"), []byte("schemaVersion = 1\n\n[daemon]\nclockStart = \"2030-06-01T00:00:00Z\"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}

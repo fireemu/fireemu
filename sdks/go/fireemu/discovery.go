@@ -2,7 +2,6 @@ package fireemu
 
 import (
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -40,23 +39,72 @@ func trustsOwner(owner, euid uint32, sudoUID string) bool {
 	return err == nil && uint32(value) == owner
 }
 
-// regularFile stats path, following a symbolic link as the daemon judges its target, and
-// answers only for a regular file.
-func regularFile(path string) (os.FileInfo, bool) {
-	info, err := os.Stat(path)
+// openRegularFile is config_discovery::open: the candidate's metadata read from a handle opened
+// for reading (following a symbolic link, never blocking on a FIFO), or false when it cannot be
+// opened or is not a regular file.
+func openRegularFile(path string) (os.FileInfo, bool) {
+	f, err := os.OpenFile(path, candidateOpenFlags, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, false
 	}
 	return info, true
 }
 
-func hasArg(args []string, name string) bool {
-	for _, arg := range args {
-		if arg == name {
-			return true
+// valueOptions are the `fireemu up` options that take a value (parse_raw_options in
+// crates/fireemu/src/main.rs). Their value is never read as an option, so
+// `--functions --no-config-discovery` names a directory and leaves discovery on. Options with an
+// optional value take none that starts with "-", so they need no entry.
+var valueOptions = map[string]bool{
+	"--allow-inherited-emulator-env": true,
+	"--auth-port":                    true,
+	"--clock-start":                  true,
+	"--config":                       true,
+	"--database-port":                true,
+	"--eventarc-port":                true,
+	"--firebase-json":                true,
+	"--firestore-port":               true,
+	"--functions":                    true,
+	"--functions-port":               true,
+	"--hosting-port":                 true,
+	"--http-port":                    true,
+	"--hub-port":                     true,
+	"--import":                       true,
+	"--log-verbosity":                true,
+	"--logging-port":                 true,
+	"--only":                         true,
+	"--project":                      true,
+	"-P":                             true,
+	"--pubsub-port":                  true,
+	"--ready-file":                   true,
+	"--seed":                         true,
+	"--seed-ready-file":              true,
+	"--storage-port":                 true,
+	"--tasks-port":                   true,
+	"--ui-port":                      true,
+}
+
+// configOptions reads extraArgs as the daemon does and reports whether they name a
+// configuration file (--config) and whether they turn the search for fireemu.toml /
+// fireemu.json off (--firebase-json, --no-config-discovery).
+func configOptions(extraArgs []string) (named, off bool) {
+	for i := 0; i < len(extraArgs); i++ {
+		arg := extraArgs[i]
+		switch {
+		case arg == "--config" || arg == "-c" || strings.HasPrefix(arg, "--config="):
+			named = true
+		case arg == "--firebase-json" || arg == "--no-config-discovery":
+			off = true
+		}
+		if valueOptions[arg] {
+			i++
 		}
 	}
-	return false
+	return named, off
 }
 
 // discoversProjectConfig reports whether `fireemu up`, started with these options, loads a
@@ -65,18 +113,18 @@ func hasArg(args []string, name string) bool {
 // (crates/fireemu/src/main.rs) and config_discovery::discover; a firebase.json cannot set the
 // clock, so it is not looked for.
 func discoversProjectConfig(opts Options) bool {
-	if opts.ConfigPath != "" || hasConfigFlag(opts.ExtraArgs) {
+	named, off := configOptions(opts.ExtraArgs)
+	if opts.ConfigPath != "" || named {
 		return true
 	}
-	if opts.FirebaseJSON != "" || opts.NoConfigDiscovery ||
-		hasArg(opts.ExtraArgs, "--firebase-json") || hasArg(opts.ExtraArgs, "--no-config-discovery") {
+	if opts.FirebaseJSON != "" || opts.NoConfigDiscovery || off {
 		return false
 	}
 	dir := opts.WorkDir
 	if dir == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return false
+			return false // without a working directory the daemon searches nothing
 		}
 		dir = wd
 	}
@@ -87,8 +135,11 @@ func discoversProjectConfig(opts Options) bool {
 	if judgesOwnership && dirInfo.Mode().Perm()&0o002 != 0 {
 		return false // a working directory any user can write is not searched
 	}
-	toml, hasToml := regularFile(filepath.Join(dir, "fireemu.toml"))
-	jsonFile, hasJSON := regularFile(filepath.Join(dir, "fireemu.json"))
+	// Not filepath.Join: it would clean "link/.." lexically, while the daemon's directory is
+	// the one the operating system resolves.
+	sep := string(os.PathSeparator)
+	toml, hasToml := openRegularFile(dir + sep + "fireemu.toml")
+	jsonFile, hasJSON := openRegularFile(dir + sep + "fireemu.json")
 	if hasToml && hasJSON {
 		return true // both: the daemon refuses to start, so no default is worth adding
 	}

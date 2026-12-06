@@ -33,11 +33,56 @@ _UNSET = object()
 AWAIT_IDLE_REQUEST_MARGIN_S = 5.0
 
 
-def _has_config_flag(extra_args: Sequence[str]) -> bool:
-    for arg in extra_args:
+# The `fireemu up` options that take a value (`parse_raw_options` in crates/fireemu/src/main.rs).
+# Their value is never read as an option, so `--functions --no-config-discovery` names a
+# directory and leaves discovery on. Options with an optional value take none that starts with
+# `-`, so they need no entry.
+_VALUE_OPTIONS = frozenset(
+    {
+        "--allow-inherited-emulator-env",
+        "--auth-port",
+        "--clock-start",
+        "--config",
+        "--database-port",
+        "--eventarc-port",
+        "--firebase-json",
+        "--firestore-port",
+        "--functions",
+        "--functions-port",
+        "--hosting-port",
+        "--http-port",
+        "--hub-port",
+        "--import",
+        "--log-verbosity",
+        "--logging-port",
+        "--only",
+        "--project",
+        "-P",
+        "--pubsub-port",
+        "--ready-file",
+        "--seed",
+        "--seed-ready-file",
+        "--storage-port",
+        "--tasks-port",
+        "--ui-port",
+    }
+)
+
+
+def _config_options(extra_args: Sequence[str]) -> tuple[bool, bool]:
+    """Reads `extra_args` as the daemon does and answers (a configuration file is named,
+    discovery is off): `--config` names one, `--firebase-json` and `--no-config-discovery` turn
+    the search for `fireemu.toml` / `fireemu.json` off."""
+    named = off = False
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
         if arg in ("--config", "-c") or arg.startswith("--config="):
-            return True
-    return False
+            named = True
+        elif arg in ("--firebase-json", "--no-config-discovery"):
+            off = True
+        i += 2 if arg in _VALUE_OPTIONS else 1
+    return named, off
 
 
 def _await_idle_request_timeout(request_timeout_s: float, timeout_seconds: int) -> float:
@@ -58,14 +103,26 @@ def _trusts_owner(owner: int, *, euid: int, sudo_uid: str | None) -> bool:
         return True
     if euid != 0 or sudo_uid is None or re.fullmatch(r"\+?[0-9]+", sudo_uid, re.ASCII) is None:
         return False
-    return int(sudo_uid) == owner
+    # Leading zeros are allowed in any number; strip them so `int` never meets its digit limit.
+    digits = sudo_uid.lstrip("+").lstrip("0") or "0"
+    return len(digits) <= 10 and int(digits) == owner
 
 
-def _regular_file_stat(path: Path) -> os.stat_result | None:
+def _open_regular_file(path: Path) -> os.stat_result | None:
+    """`config_discovery::open`: the candidate's metadata read from a handle opened for reading
+    (following a symbolic link, never blocking on a FIFO), or `None` when it cannot be opened or
+    is not a regular file."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
     try:
-        info = os.stat(path)  # follows a symbolic link, as the daemon judges its target
+        fd = os.open(path, flags)
     except (OSError, ValueError):
         return None
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
     return info if stat.S_ISREG(info.st_mode) else None
 
 
@@ -81,25 +138,22 @@ def _discovers_project_config(
     file: one named with `--config`, or the `fireemu.toml` / `fireemu.json` the daemon discovers in
     its working directory. Mirrors `discover_project_config` (crates/fireemu/src/main.rs) and
     `config_discovery::discover`; a `firebase.json` cannot set the clock, so it is not looked for."""
-    if config_path is not None or _has_config_flag(extra_args):
+    named, off = _config_options(extra_args)
+    if config_path is not None or named:
         return True
-    if (
-        firebase_json is not None
-        or no_config_discovery
-        or "--firebase-json" in extra_args
-        or "--no-config-discovery" in extra_args
-    ):
+    if firebase_json is not None or no_config_discovery or off:
         return False
-    directory = Path(cwd) if cwd is not None else Path.cwd()
     posix = os.name == "posix"
     try:
+        # Without a working directory the daemon searches nothing (`NoWorkingDirectory`).
+        directory = Path(cwd) if cwd is not None else Path.cwd()
         directory_stat = os.stat(directory)
     except (OSError, ValueError):
         return False
     if posix and directory_stat.st_mode & 0o002:
         return False  # a working directory any user can write is not searched
-    toml = _regular_file_stat(directory / "fireemu.toml")
-    json_file = _regular_file_stat(directory / "fireemu.json")
+    toml = _open_regular_file(directory / "fireemu.toml")
+    json_file = _open_regular_file(directory / "fireemu.json")
     if toml is not None and json_file is not None:
         return True  # both: the daemon refuses to start, so no default is worth adding
     found = toml if toml is not None else json_file

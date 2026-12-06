@@ -335,6 +335,10 @@ class ConfigDiscoveryTests(unittest.TestCase):
             self.assertFalse(_trusts_owner(502, euid=0, sudo_uid=bad), bad)
         self.assertFalse(_trusts_owner(4294967295, euid=0, sudo_uid="4294967296"))
         self.assertTrue(_trusts_owner(4294967295, euid=0, sudo_uid="4294967295"))
+        # Rust reads any number of leading zeros; Python's int() limit must not refuse them.
+        self.assertTrue(_trusts_owner(502, euid=0, sudo_uid="0" * 4301 + "502"))
+        self.assertTrue(_trusts_owner(502, euid=0, sudo_uid="+" + "0" * 4301 + "502"))
+        self.assertFalse(_trusts_owner(502, euid=0, sudo_uid="1" + "0" * 4301 + "502"))
 
     @unittest.skipUnless(os.name == "posix", "modes are only judged on Unix")
     def test_discovery_near_misses(self):
@@ -415,6 +419,8 @@ class ConfigDiscoveryTests(unittest.TestCase):
         from fireemu_testing import _discovers_project_config
         import fireemu_testing
 
+        if os.geteuid() == 0:
+            self.skipTest("files root owns are always trusted")
         with tempfile.TemporaryDirectory() as tmpdir:
             cwd = self._arrange(Path(tmpdir), "private", "regular", "absent")
             kwargs = dict(config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
@@ -435,10 +441,91 @@ class ConfigDiscoveryTests(unittest.TestCase):
                 cwd.mkdir()
                 cwd.chmod(0o755)
                 if has_toml:
-                    (cwd / "fireemu.toml").write_text('[daemon]\nclockStart = "2030-06-01T00:00:00Z"\n', encoding="utf-8")
+                    (cwd / "fireemu.toml").write_text('schemaVersion = 1\n\n[daemon]\nclockStart = "2030-06-01T00:00:00Z"\n', encoding="utf-8")
                 with create_test_world(binary_path=mock_bin, services=("firestore",), cwd=cwd) as world:
                     args = world.control("GET", "/v1/args")["args"]
                     self.assertEqual("--clock-start" in args, not has_toml, args)
+
+
+    @unittest.skipUnless(os.name == "posix", "modes are only judged on Unix")
+    def test_discovery_follows_the_daemons_open(self):
+        from fireemu_testing import _discovers_project_config
+
+        if os.geteuid() == 0:
+            self.skipTest("needs a user that file modes restrict")
+        kwargs = dict(config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = self._arrange(Path(tmpdir), "private", "regular", "absent")
+            toml = cwd / "fireemu.toml"
+            toml.chmod(0o000)
+            try:
+                # An unreadable candidate cannot be opened, so the daemon looks at the next one.
+                self.assertFalse(_discovers_project_config(str(cwd), **kwargs))
+                (cwd / "fireemu.json").write_text("{}", encoding="utf-8")
+                self.assertTrue(_discovers_project_config(str(cwd), **kwargs))
+            finally:
+                toml.chmod(0o644)
+
+    @unittest.skipUnless(os.name == "posix", "symbolic links need privileges on Windows")
+    def test_discovery_resolves_cwd_like_the_operating_system(self):
+        from fireemu_testing import _discovers_project_config
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            (base / "real" / "child").mkdir(parents=True)
+            (base / "link").symlink_to(base / "real" / "child")
+            (base / "real" / "fireemu.toml").write_text("schemaVersion = 1\n", encoding="utf-8")
+            self.assertTrue(
+                _discovers_project_config(
+                    f"{base}/link/..", config_path=None, firebase_json=None, no_config_discovery=False, extra_args=()
+                )
+            )
+
+    def test_config_options_skip_option_values(self):
+        from fireemu_testing import _VALUE_OPTIONS, _config_options
+
+        cases = [
+            ((), (False, False)),
+            (("--config", "c.toml"), (True, False)),
+            (("--config=c.toml",), (True, False)),
+            (("-c", "c.toml"), (True, False)),
+            (("--firebase-json", "f.json"), (False, True)),
+            (("--no-config-discovery",), (False, True)),
+            (("--functions", "--no-config-discovery"), (False, False)),
+            (("--only", "--config"), (False, False)),
+            (("--firebase-json", "--config"), (False, True)),
+            (("-P", "--firebase-json"), (False, False)),
+            (("--log-verbosity", "debug", "--no-config-discovery"), (False, True)),
+            (("--inspect-functions", "--no-config-discovery"), (False, True)),
+        ]
+        for args, expected in cases:
+            self.assertEqual(_config_options(args), expected, args)
+        for option in _VALUE_OPTIONS - {"--firebase-json"}:
+            self.assertEqual(_config_options((option, "--no-config-discovery"))[1], False, option)
+
+    @unittest.skipUnless(os.name == "posix", "a removed working directory is a Unix case")
+    def test_discovery_without_a_working_directory(self):
+        from fireemu_testing import _discovers_project_config
+
+        previous = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gone = Path(tmpdir) / "gone"
+            gone.mkdir()
+            os.chdir(gone)
+            try:
+                gone.rmdir()
+                try:
+                    os.getcwd()
+                except OSError:
+                    pass
+                else:
+                    self.skipTest("this platform still names a removed working directory")
+                # The daemon finds nothing without a working directory (NoWorkingDirectory).
+                self.assertFalse(
+                    _discovers_project_config(None, config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+                )
+            finally:
+                os.chdir(previous)
 
 
 class AwaitIdleTimeoutTests(unittest.TestCase):
