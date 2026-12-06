@@ -785,11 +785,22 @@ fn zero_width_escapes_answer_as_the_official_emulator_measured() {
     assert!(parse_ruleset(&source(&[r#""ab".matches("[\\b]")"#.to_owned()])).is_err());
     // Unclosed groups are malformed however deep they go: the load fails, as on the official
     // emulator, rather than waiting for fireemu's nesting bound at evaluation.
+    // Beyond 128 groups the syntax is not judged and the load fails either way.
+    let unclosed = |depth: usize| format!(r#""a".matches("{}") || true"#, "(".repeat(depth));
+    let closed = format!(
+        r#""a".matches("{}a{}") || true"#,
+        "(".repeat(129),
+        ")".repeat(129)
+    );
     for condition in [
         r#""a".matches("(((((((((")"#,
         r#""a".split("(((((((((").size() > 0"#,
         r#""a".matches("(((((((((a)))))))))[")"#,
         r#""a".matches("(((((((((a))))))))))")"#,
+        unclosed(128).as_str(),
+        unclosed(129).as_str(),
+        unclosed(2000).as_str(),
+        closed.as_str(),
     ] {
         assert!(
             parse_ruleset(&source(&[condition.to_owned()])).is_err(),
@@ -799,7 +810,7 @@ fn zero_width_escapes_answer_as_the_official_emulator_measured() {
     // A well-formed pattern beyond the nesting bound still loads and is refused only where it
     // is evaluated. `[A-[:digit:]` is a closed class: `[` is the upper end of the range `A-[`
     // and `:digit:` are literal members.
-    let deep = format!("{}a{}", "(".repeat(100), ")".repeat(100));
+    let deep = format!("{}a{}", "(".repeat(128), ")".repeat(128));
     for pattern in ["(((((((((a)))))))))[A-[:digit:]", deep.as_str()] {
         let condition = format!(r#""aA".matches("{pattern}")"#);
         assert!(

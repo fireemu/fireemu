@@ -905,9 +905,9 @@ impl Regex {
     }
 
     /// Whether a pattern that exceeds one of fireemu's own bounds is otherwise well formed:
-    /// it is parsed without the nesting preflight and up to [`SYNTAX_CHECK_DEPTH`] groups
-    /// deep. `Err` holds the syntax error; a pattern deeper than that, or longer than the
-    /// length bound, is not judged here and answers `Ok`.
+    /// it is parsed without the length bound or the nesting preflight, up to
+    /// [`SYNTAX_CHECK_DEPTH`] groups deep. `Err` holds the syntax error, or the nesting guard
+    /// for a pattern deeper than that, whose syntax cannot be judged.
     pub(crate) fn check_syntax_beyond_bounds(pattern: &str) -> Result<(), RegexError> {
         let chars: Vec<char> = pattern.chars().collect();
         let mut p = Parser {
@@ -921,17 +921,11 @@ impl Regex {
             _src: pattern,
             chars,
         };
-        let parsed = p.parse_alt().and_then(|_| {
-            if p.pos < p.chars.len() {
-                Err(RegexError("unexpected )".into()))
-            } else {
-                Ok(())
-            }
-        });
-        match parsed {
-            Err(error) if !error.is_fireemu_limit() => Err(error),
-            _ => Ok(()),
+        p.parse_alt()?;
+        if p.pos < p.chars.len() {
+            return Err(RegexError("unexpected )".into()));
         }
+        Ok(())
     }
 
     fn compile(
