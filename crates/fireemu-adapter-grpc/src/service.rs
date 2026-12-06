@@ -610,10 +610,21 @@ impl Firestore for GatewayService {
                 rules
                     .check_new_transaction(&caller.principal, request.get_ref().options.as_ref())?;
             }
+            let guard_local = local.clone();
             let local = local.clone();
             let request = request.into_inner();
-            let transaction =
-                blocking_local(local, move |local| local.begin_transaction(&request)).await?;
+            // Owned by the blocking result until the handler resumes: a handler dropped while
+            // the task waits for the database lock rolls the minted transaction back.
+            let mut minted = blocking_local(local, move |local| {
+                let transaction = local.begin_transaction(&request)?;
+                Ok(QueryTransactionGuard {
+                    local: guard_local,
+                    database: request.database,
+                    transaction,
+                })
+            })
+            .await?;
+            let transaction = std::mem::take(&mut minted.transaction);
             return Ok(Response::new(pb::BeginTransactionResponse { transaction }));
         }
         self.client()?.begin_transaction(request.into_inner()).await
@@ -1425,6 +1436,12 @@ struct BatchGetResponseStream {
     announcement_guard: Option<QueryTransactionGuard>,
 }
 
+impl Drop for BatchGetResponseStream {
+    fn drop(&mut self) {
+        QueryTransactionGuard::release_off_runtime(self.announcement_guard.take());
+    }
+}
+
 impl tokio_stream::Stream for BatchGetResponseStream {
     type Item = Result<pb::BatchGetDocumentsResponse, Status>;
 
@@ -1933,6 +1950,22 @@ struct QueryTransactionGuard {
     local: Arc<LocalBackend>,
     database: String,
     transaction: Vec<u8>,
+}
+
+impl QueryTransactionGuard {
+    /// Releases an unreceived transaction from a response stream's destructor. A stream is
+    /// dropped on a runtime worker, and the rollback takes the database write lock, so inside
+    /// a runtime it runs on the blocking pool; a delivered (disarmed) guard does nothing.
+    fn release_off_runtime(guard: Option<Self>) {
+        let Some(guard) = guard.filter(|guard| !guard.transaction.is_empty()) else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            // Should the runtime refuse the task, dropping the closure still rolls back.
+            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(guard))),
+            Err(_) => drop(guard),
+        }
+    }
 }
 
 impl Drop for QueryTransactionGuard {
@@ -3628,9 +3661,108 @@ mod tests {
             .unwrap();
             assert_eq!(transaction_stats(&backend).active, 1);
             drop(stream);
-            assert_eq!(transaction_stats(&backend).finished, 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while transaction_stats(&backend).finished != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("an unpolled announcement must be released");
             assert_eq!(transaction_stats(&backend).active, 0);
         }
+    }
+
+    /// The rollback of an unpolled announcement takes the database lock: dropping the stream
+    /// on a runtime worker while another thread holds that lock must not stall the runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_get_unpolled_stream_releases_off_the_runtime() {
+        let backend = test_backend();
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let stream = Firestore::batch_get_documents(
+            &service,
+            Request::new(batch_get_in_new_transaction(false)),
+        )
+        .await
+        .unwrap();
+        let (release, holder) = hold_database_lock(&backend);
+        let started = std::time::Instant::now();
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let delay = started.elapsed();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            delay < Duration::from_secs(2),
+            "runtime stalled for {delay:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transaction_stats(&backend).finished != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the unpolled announcement is still released");
+    }
+
+    /// A `BeginTransaction` cancelled while it waits for the database lock must not leave the
+    /// transaction it then mints behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn begin_transaction_cancelled_before_its_answer_releases_the_transaction() {
+        let backend = test_backend();
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let (release, holder) = hold_database_lock(&backend);
+        let baseline = Arc::strong_count(&backend);
+        let call = tokio::spawn(async move {
+            Firestore::begin_transaction(
+                &service,
+                Request::new(pb::BeginTransactionRequest {
+                    database: "projects/demo-app/databases/(default)".to_owned(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map(|_| ())
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&backend) <= baseline + 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transaction_stats(&backend).finished != 1 || Arc::strong_count(&backend) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an unreceived transaction must be released");
+        assert_eq!(transaction_stats(&backend).active, 0);
+        // A delivered token stays usable.
+        let service = GatewayService::local(test_gateway(), backend.clone());
+        let opened = Firestore::begin_transaction(
+            &service,
+            Request::new(pb::BeginTransactionRequest {
+                database: "projects/demo-app/databases/(default)".to_owned(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(transaction_stats(&backend).active, 1);
+        backend
+            .commit(&pb::CommitRequest {
+                database: "projects/demo-app/databases/(default)".to_owned(),
+                transaction: opened.transaction,
+                ..Default::default()
+            })
+            .unwrap();
     }
 
     #[tokio::test]

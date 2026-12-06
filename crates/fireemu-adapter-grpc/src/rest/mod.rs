@@ -2069,11 +2069,8 @@ impl RestState {
         body: &Value,
     ) -> Result<RestResponse, Status> {
         json::strict_keys(body, &["writes", "transaction"]).map_err(|e| bad(&e))?;
-        let database = database_of(resource)?;
-        // A commit without writes never reaches the write guard (see `begin_transaction`).
-        self.check_database_audience(principal, &database)?;
         let req = pb::CommitRequest {
-            database,
+            database: database_of(resource)?,
             writes: writes_from_json(body)?,
             transaction: transaction_bytes(body.get("transaction"))?,
             request_options: None,
@@ -2081,6 +2078,9 @@ impl RestState {
         if self.gateway.production_refusals() {
             validate_commit_typed_bytes(body)?;
         }
+        // A commit without writes never reaches the write guard (see `begin_transaction`);
+        // checked after the body is read, so the request's own refusals keep their precedence.
+        self.check_database_audience(principal, &req.database)?;
         let guard = self.write_guard(principal);
         let response = self.local.commit_with(&req, &*guard)?;
         Ok(ok(commit_to_json(
@@ -2174,11 +2174,8 @@ impl RestState {
                     None => None,
                 }
             };
-        let database = database_of(resource)?;
-        // An empty batch never reaches the read guard (see `begin_transaction`).
-        self.check_database_audience(principal, &database)?;
         let req = pb::BatchGetDocumentsRequest {
-            database,
+            database: database_of(resource)?,
             documents,
             mask: mask_from_json(body.get("mask")).map_err(|e| bad(&e))?,
             request_options: None,
@@ -2189,6 +2186,8 @@ impl RestState {
         {
             self.check_new_transaction(principal, Some(options))?;
         }
+        // An empty batch never reaches the read guard (see `begin_transaction`).
+        self.check_database_audience(principal, &req.database)?;
         let guard = self.read_guard(principal);
         let outcome = self.local.batch_get_documents(&req, &*guard)?;
         let read_time = optional_timestamp_to_json(Some(&encode_instant(outcome.read_time)));
