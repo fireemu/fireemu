@@ -6,6 +6,7 @@ use fireemu_core_storage::hash::{base64, crc32c, hex, md5};
 use fireemu_core_storage::name::{BucketName, NameError, ObjectName};
 use fireemu_core_storage::store::{
     MetadataPatch, NewMetadata, Precondition, StorageError, StorageEvent, StorageState, UploadId,
+    UploadPhase,
 };
 use fireemu_core_types::time::LogicalInstant;
 
@@ -1219,55 +1220,66 @@ fn upload_sessions_expire_are_capped_and_reject_oversized_totals() {
         .is_ok());
 }
 
+/// A finalize that fills the declared metadata commits the filled metadata as one generation:
+/// the stored object, its only (finalized) event and a replayed finalize carry it, with no
+/// metadata update. The session keeps the metadata it declared, so a finalize the stored-byte
+/// bound refuses is retried, and filled, from the declared metadata again.
 #[test]
-fn the_default_content_disposition_fills_only_an_absent_value_without_a_bump_or_event() {
+fn finalizing_with_a_fill_shapes_the_event_and_keeps_the_session_metadata() {
     let mut s = StorageState::new(1);
+    s.set_stored_bytes_limit(Some(4));
     let b = bucket();
-    let named = name("a/b.txt");
-    s.put(
-        &b,
-        &named,
-        b"x".to_vec(),
-        NewMetadata::default(),
-        Precondition::default(),
-        t(1),
-    )
-    .unwrap();
-    let before = s.get(&b, &named).unwrap().clone();
-    let filled = s
-        .default_content_disposition(&b, &named, "inline; filename*=utf-8''b.txt")
+    let n = name("a/b.txt");
+    let id = s
+        .begin_upload(
+            &b,
+            &n,
+            NewMetadata {
+                content_type: Some("text/plain".to_owned()),
+                ..NewMetadata::default()
+            },
+            Precondition::default(),
+            None,
+            t(1),
+        )
         .unwrap();
+    s.upload_chunk(&id, 0, b"abcde", false, t(2)).unwrap();
+    let declared = std::cell::RefCell::new(Vec::new());
+    let fill = |meta: &mut NewMetadata| {
+        declared.borrow_mut().push(meta.clone());
+        meta.content_disposition = Some("inline; filename*=utf-8''b.txt".to_owned());
+    };
     assert_eq!(
-        filled.content_disposition.as_deref(),
+        s.finalize_upload_filling_with_admission(&id, t(3), fill, |_| Ok(())),
+        Err(StorageError::StoredBytesLimit)
+    );
+    assert!(s.drain_events().is_empty());
+    s.set_stored_bytes_limit(None);
+    let (committed, events) = s
+        .finalize_upload_filling_with_admission(&id, t(4), fill, |events| Ok(events.to_vec()))
+        .unwrap();
+    // Both attempts saw the metadata the session declared.
+    let declared = declared.into_inner();
+    assert_eq!(declared.len(), 2);
+    for seen in &declared {
+        assert_eq!(seen.content_disposition, None);
+        assert_eq!(seen.content_type.as_deref(), Some("text/plain"));
+    }
+    assert_eq!(
+        committed.content_disposition.as_deref(),
         Some("inline; filename*=utf-8''b.txt")
     );
-    assert_eq!(filled.metageneration, before.metageneration);
-    assert_eq!(filled.updated, before.updated);
-    // A value that is already there is kept.
-    let again = s.default_content_disposition(&b, &named, "other").unwrap();
+    assert_eq!(committed.metageneration, 1);
+    assert_eq!(s.get(&b, &n), Some(&committed));
+    assert_eq!(events, vec![StorageEvent::Finalized(committed.clone())]);
     assert_eq!(
-        again.content_disposition.as_deref(),
-        Some("inline; filename*=utf-8''b.txt")
+        s.drain_events(),
+        vec![StorageEvent::Finalized(committed.clone())]
     );
-    let kept = name("c.txt");
-    s.put(
-        &b,
-        &kept,
-        b"x".to_vec(),
-        NewMetadata {
-            content_disposition: Some("attachment".to_owned()),
-            ..NewMetadata::default()
-        },
-        Precondition::default(),
-        t(1),
-    )
-    .unwrap();
-    let still = s.default_content_disposition(&b, &kept, "inline").unwrap();
-    assert_eq!(still.content_disposition.as_deref(), Some("attachment"));
-    assert!(matches!(
-        s.default_content_disposition(&b, &name("absent"), "inline"),
-        Err(StorageError::NotFound)
-    ));
+    assert_eq!(
+        s.upload_phase(&id, t(5)).unwrap(),
+        UploadPhase::Finalized(Box::new(committed))
+    );
 }
 
 #[test]

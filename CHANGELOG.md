@@ -18,6 +18,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 - Pub/Sub seek to a timestamp now succeeds on subscriptions with message ordering enabled, as in production, instead of answering `UNIMPLEMENTED` under every profile; the replay of retained messages keeps each ordering key in publish order.
 - Stopped the Logging emulator's accept loop from busy-spinning when `accept()` keeps failing: descriptor or buffer exhaustion (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`) is now waited out with the same bounded backoff as the Hub and Firestore listeners, and an error that means the listener is broken stops the daemon with a "Logging emulator server stopped" message instead of spinning forever.
 - Fixed Logging emulator WebSocket connections losing bytes of a client frame (a ping, a close or a data frame) that arrived over several TCP reads while log lines were being streamed; such frames were misparsed and could disconnect the client. Client frames are now buffered and decoded incrementally.
+- Fixed Firebase-protocol Storage uploads (media, multipart, and resumable) that name no `contentDisposition` publishing their `onObjectFinalized` event without the default `inline; filename*=utf-8''<file>` value that the upload answer and later `getMetadata()` calls return; the default is now part of the committed generation, so the finalized event carries it, in both profiles. Storage Security Rules still see the metadata the client declared.
 
 ## [0.78.2] - 2026-12-05
 

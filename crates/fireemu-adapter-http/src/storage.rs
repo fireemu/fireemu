@@ -960,10 +960,21 @@ impl StoreGuard<'_> {
         id: &UploadId,
         now: LogicalInstant,
     ) -> Result<ObjectMetadata, StorageError> {
+        self.finalize_upload_filling(id, now, |_| {})
+    }
+
+    /// Finalizes a resumable upload whose declared metadata `fill` completes first, through the
+    /// source/outbox publication boundary: the finalized event carries the filled metadata.
+    pub fn finalize_upload_filling(
+        &mut self,
+        id: &UploadId,
+        now: LogicalInstant,
+        fill: impl FnOnce(&mut NewMetadata),
+    ) -> Result<ObjectMetadata, StorageError> {
         let sink = self.sink.cloned();
         let (metadata, publication) =
             self.guard
-                .finalize_upload_with_admission(id, now, |events| {
+                .finalize_upload_filling_with_admission(id, now, fill, |events| {
                     Self::reserve_event(sink.as_ref(), events)
                 })?;
         publication.publish();
@@ -1821,6 +1832,17 @@ fn encode_segment(s: &str) -> String {
 fn default_content_disposition(name: &ObjectName) -> String {
     let file = name.as_str().rsplit('/').next().unwrap_or(name.as_str());
     format!("inline; filename*=utf-8''{}", rfc5987_encode(file))
+}
+
+/// Completes the declared metadata of a Firebase-protocol upload with the default
+/// `contentDisposition` before the object is committed. Production stores the default with the
+/// generation it creates (stage 3 v9: metageneration 1 already carries it), so the finalized
+/// event carries it too; the official emulator writes it after building the event, which left
+/// `onObjectFinalized` without it. The rules run before this, on the metadata the client declared.
+fn fill_default_content_disposition(meta: &mut NewMetadata, name: &ObjectName) {
+    if meta.content_disposition.is_none() {
+        meta.content_disposition = Some(default_content_disposition(name));
+    }
 }
 
 fn rfc5987_encode(s: &str) -> String {
@@ -5415,10 +5437,6 @@ fn inject_download_token(store: &mut ObjectStore, meta: &mut NewMetadata) {
     }
 }
 
-/// Commits a Firebase-dialect one-shot upload: rules on the received bytes, then the
-/// commit, then the `contentDisposition: "inline"` default (after the finalize event, as
-/// upstream mutates its stored metadata).
-#[allow(clippy::too_many_arguments)]
 /// Production types a Firebase upload by its file name when the request names no type or the
 /// generic `application/octet-stream` (recorded, lean-v5: six `.txt` objects uploaded as
 /// `application/octet-stream` come back `text/plain`, while `.bin` objects stay generic). Only
@@ -5436,6 +5454,10 @@ fn infer_content_type_from_name(meta: &mut NewMetadata, name: &ObjectName) {
     }
 }
 
+/// Commits a Firebase-dialect one-shot upload: rules on the received bytes and the declared
+/// metadata, then the default `contentDisposition` (see `fill_default_content_disposition`),
+/// then the commit, whose finalized event carries the completed metadata.
+#[allow(clippy::too_many_arguments)]
 fn fb_commit(
     state: &StorageState,
     principal: &Principal,
@@ -5488,11 +5510,9 @@ fn fb_commit(
                     denial.with_header("x-goog-upload-status", "final")
                 }
             })?;
-        store
-            .put_prepared(b, n, prepared, meta, Precondition::default(), now)
-            .map_err(fb_core_err)?;
+        fill_default_content_disposition(&mut meta, n);
         let m = store
-            .default_content_disposition(b, n, &default_content_disposition(n))
+            .put_prepared(b, n, prepared, meta, Precondition::default(), now)
             .map_err(fb_core_err)?;
         Ok(StorageResponse::json(200, &firebase_json(&m)))
     })();
@@ -5609,7 +5629,16 @@ fn fb_resumable_command(
         // A repeated finalize answers with the outcome of the first one, as upstream
         // replays its recorded response code.
         let finalized = if let Some(chunk) = finalizing_chunk {
-            finalize_resumable_with_chunk(state, &mut store, &id, chunk, &req, now, signature)
+            finalize_resumable_with_chunk(
+                state,
+                &mut store,
+                Dialect::Firebase,
+                &id,
+                chunk,
+                &req,
+                now,
+                signature,
+            )
         } else {
             // Finalize-only requests retain terminal replay handling in the Firebase caller.
             match store.upload_phase(&id, now) {
@@ -5623,8 +5652,16 @@ fn fb_resumable_command(
                 Ok(UploadPhase::Active(_)) => {}
                 Err(e) => return Ok(fb_core_err(e)),
             }
-            finalize_resumable(state, &mut store, &id, &req, now, signature)
-                .map_err(FinalizingChunkError::Finalize)
+            finalize_resumable(
+                state,
+                &mut store,
+                Dialect::Firebase,
+                &id,
+                &req,
+                now,
+                signature,
+            )
+            .map_err(FinalizingChunkError::Finalize)
         };
         let m = finalized.map_err(|e| match e {
             FinalizingChunkError::Append {
@@ -5654,10 +5691,6 @@ fn fb_resumable_command(
                 principal_refusal_response(Dialect::Firebase, status, &message)
             }
         })?;
-        let (b, n) = (m.bucket.clone(), m.name.clone());
-        let m = store
-            .default_content_disposition(&b, &n, &default_content_disposition(&n))
-            .map_err(fb_core_err)?;
         return Ok(StorageResponse::json(200, &firebase_json(&m))
             .with_header("x-goog-upload-status", "final"));
     }
@@ -5677,9 +5710,11 @@ enum FinalizingChunkError {
 }
 
 /// Appends and finalizes one chunk, rolling it back only when the stored-byte bound refuses the commit; transport callers keep their error rendering.
+#[allow(clippy::too_many_arguments)]
 fn finalize_resumable_with_chunk(
     state: &StorageState,
     store: &mut StoreGuard<'_>,
+    dialect: Dialect,
     id: &UploadId,
     finalizing_chunk: (u64, Vec<u8>),
     req: &StorageRequest,
@@ -5692,7 +5727,7 @@ fn finalize_resumable_with_chunk(
         .append_upload_owned(id, offset, chunk, now)
         .map_err(|error| FinalizingChunkError::Append { offset, error })?;
 
-    let finalized = finalize_resumable(state, store, id, req, now, signature);
+    let finalized = finalize_resumable(state, store, dialect, id, req, now, signature);
     if let (Err(FinalizeError::Store(StorageError::StoredBytesLimit)), Some(checkpoint)) =
         (&finalized, checkpoint)
     {
@@ -5705,10 +5740,13 @@ fn finalize_resumable_with_chunk(
 
 /// Authorizes and commits a resumable upload against the bytes actually received (the
 /// principal that started the session; the then-current destination). A rules refusal is
-/// terminal: the session remembers it and never publishes.
+/// terminal: the session remembers it and never publishes. The Firebase dialect commits the
+/// declared metadata completed with its default `contentDisposition`; the JSON API dialect
+/// commits it as declared.
 fn finalize_resumable(
     state: &StorageState,
     store: &mut StoreGuard<'_>,
+    dialect: Dialect,
     id: &UploadId,
     req: &StorageRequest,
     now: LogicalInstant,
@@ -5767,7 +5805,13 @@ fn finalize_resumable(
         let _ = store.mark_upload_denied(id, now);
         return Err(FinalizeError::Denied(denial));
     }
-    store.finalize_upload(id, now).map_err(FinalizeError::Store)
+    store
+        .finalize_upload_filling(id, now, |meta| {
+            if dialect == Dialect::Firebase {
+                fill_default_content_disposition(meta, &n);
+            }
+        })
+        .map_err(FinalizeError::Store)
 }
 
 // ------------------------------------------------------------------------------------------
@@ -7563,6 +7607,7 @@ fn gcs_resumable_put(
         let finalized = finalize_resumable_with_chunk(
             state,
             &mut store,
+            Dialect::Gcs,
             &id,
             (start, chunk),
             &req,
