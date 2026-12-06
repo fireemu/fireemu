@@ -466,6 +466,17 @@ class ConfigDiscoveryTests(unittest.TestCase):
             finally:
                 toml.chmod(0o644)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_fifo_candidate_neither_blocks_nor_counts(self):
+        from fireemu_testing import _discovers_project_config
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = self._arrange(Path(tmpdir), "private", "absent", "absent")
+            os.mkfifo(cwd / "fireemu.toml", 0o644)
+            self.assertFalse(
+                _discovers_project_config(str(cwd), config_path=None, firebase_json=None, no_config_discovery=False, extra_args=())
+            )
+
     @unittest.skipUnless(os.name == "posix", "symbolic links need privileges on Windows")
     def test_discovery_resolves_cwd_like_the_operating_system(self):
         from fireemu_testing import _discovers_project_config

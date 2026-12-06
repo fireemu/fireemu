@@ -417,3 +417,23 @@ func TestConfigOptionsSkipOptionValues(t *testing.T) {
 		}
 	}
 }
+
+func TestAFIFOCandidateNeitherBlocksNorCounts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs named pipes")
+	}
+	dir := arrangeProject(t, "private", "absent", "absent")
+	if err := mkfifo(filepath.Join(dir, "fireemu.toml")); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- discoversProjectConfig(Options{WorkDir: dir}) }()
+	select {
+	case got := <-done:
+		if got {
+			t.Fatal("a FIFO named fireemu.toml is not a configuration file")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening a FIFO candidate blocked")
+	}
+}
