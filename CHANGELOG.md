@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Refused a Realtime Database REST `POST` to a `.priority` location with `400` `Invalid path` instead of storing a child named `.priority` that broke reads, SDK snapshots and `format=export` round trips, and refused a `POST` whose generated child (or a member below it) would exceed the 768-byte path limit with the data error the official emulator answers, before the Security Rules are read.
+- Judged a Realtime Database read of `<path>/.priority` at `<path>` under the strict profile, as priority writes already are, so a `$wildcard` rule below a node no longer grants its priority there; the emulator profile keeps the official emulator's reading.
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed

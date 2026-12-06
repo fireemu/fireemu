@@ -1084,11 +1084,22 @@ impl Database {
     }
 
     fn post(&mut self, call: &Call<'_>, body: Body<'_>) -> Result<Handled, Refusal> {
+        // The official emulator refuses a push below `.priority` before it reads the body
+        // or the rules (review 2026-12-06 M4); production is unrecorded, so both profiles do.
+        if call.path.is_priority() {
+            return Err(Refusal::bad("Invalid path"));
+        }
         let value = body.json.map_err(|_| Refusal::bad(PARSE_ERROR))?;
         let id = self
             .push_ids
             .next(u64::try_from(call.context.now_millis).unwrap_or(0));
         let child = call.path.child(&id);
+        // The push child is longer than the parsed path: a body that would write beyond the
+        // path-length limit is refused as data before the rules, as the official emulator
+        // does (review 2026-12-06 L6; production unrecorded, so both profiles do).
+        if !Node::within_path_limit(&value, &child, &self.options.limits) {
+            return Err(Refusal::bad(PARSE_ERROR));
+        }
         let op = WriteOp::Set(&child, &value);
         if !self.may_write(&call.namespace, &op, &call.access, call.context.now_millis) {
             return Err(Refusal::new(401, "Permission denied"));

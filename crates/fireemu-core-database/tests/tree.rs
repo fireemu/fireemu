@@ -2,7 +2,7 @@
 
 mod support;
 
-use fireemu_core_database::{ErrorKind, Format, Json, Limits, Path, Tree};
+use fireemu_core_database::{ErrorKind, Format, Json, Limits, Node, Path, Tree};
 use serde_json::json;
 use support::{j, p, s, tree_with, NOW};
 
@@ -629,4 +629,101 @@ fn the_retained_bytes_count_nodes_keys_strings_and_priorities() {
         tree_with(json!({"ab": {".value": 1, ".priority": "pp"}})).retained_bytes(),
         2 * node + key + 2 + 2
     );
+}
+
+#[test]
+fn a_set_below_a_priority_key_is_an_invalid_path() {
+    // A path built without parsing (a push child of `<path>/.priority`) never writes a child
+    // named `.priority` (review 2026-12-06 M4).
+    let mut tree = tree_with(json!({"a": {"b": 1}}));
+    for keys in [vec!["a", ".priority", "x"], vec![".priority", "x"]] {
+        let err = tree
+            .set(&Path::from_keys(keys.clone()), &j(json!({"y": 1})), NOW)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidPath, "{keys:?}");
+    }
+    assert_eq!(export(&tree, "/"), json!({"a": {"b": 1}}));
+}
+
+#[test]
+fn a_set_beyond_the_path_length_limit_writes_nothing_unless_it_is_a_delete() {
+    // A path built without parsing (a push child) is held to the limit when it writes
+    // (review 2026-12-06 L6); a null writes nothing there and is accepted.
+    let limits = Limits::default();
+    let mut tree = tree_with(json!({"a": 1}));
+    let over = Path::from_keys(["k".repeat(limits.max_path_bytes + 1)]);
+    let at = Path::from_keys(["k".repeat(limits.max_path_bytes)]);
+    for value in [
+        json!(1),
+        json!({}),
+        json!({"x": null}),
+        json!({".value": 1}),
+    ] {
+        let err = tree.set(&over, &j(value.clone()), NOW).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PathTooLong, "{value}");
+    }
+    tree.set(&over, &Json::Null, NOW).unwrap();
+    tree.set(&at, &j(json!(2)), NOW).unwrap();
+    assert_eq!(s(&tree.get_json(&at, Format::Plain)), json!(2));
+}
+
+#[test]
+fn the_push_path_check_reads_server_values_and_special_members_at_their_place() {
+    // Measured on the official emulator: a push of `{".sv":"timestamp"}` or
+    // `{".priority":1,".value":2}` to a child of exactly 768 bytes is accepted, while a
+    // member below it (`{"x":...}`, `[1]`), even a null or an empty one, is refused.
+    let limits = Limits::default();
+    let at = Path::from_keys(["k".repeat(limits.max_path_bytes)]);
+    let over = Path::from_keys(["k".repeat(limits.max_path_bytes + 1)]);
+    for (value, fits) in [
+        (json!(null), true),
+        (json!(1), true),
+        (json!({}), true),
+        (json!({".sv": "timestamp"}), true),
+        (json!({".sv": {"increment": 1}}), true),
+        (json!({".priority": 1, ".value": 2}), true),
+        (json!({"x": 1}), false),
+        (json!({"x": null}), false),
+        (json!({"x": {}}), false),
+        (json!({"x": {".sv": "timestamp"}}), false),
+        (json!([1]), false),
+        (json!([null]), false),
+    ] {
+        assert_eq!(
+            Node::within_path_limit(&j(value.clone()), &at, &limits),
+            fits,
+            "{value}"
+        );
+        let over_fits = value.is_null();
+        assert_eq!(
+            Node::within_path_limit(&j(value.clone()), &over, &limits),
+            over_fits,
+            "over {value}"
+        );
+    }
+    // Below the root (no separator before the first key) the first member counts its key only.
+    let short = Limits {
+        max_path_bytes: 3,
+        ..limits
+    };
+    assert!(Node::within_path_limit(
+        &j(json!({"abc": 1})),
+        &Path::root(),
+        &short
+    ));
+    assert!(!Node::within_path_limit(
+        &j(json!({"abcd": 1})),
+        &Path::root(),
+        &short
+    ));
+    assert!(Node::within_path_limit(
+        &j(json!({"a": {"b": 1}})),
+        &Path::root(),
+        &short
+    ));
+    assert!(!Node::within_path_limit(
+        &j(json!({"a": {"bc": 1}})),
+        &Path::root(),
+        &short
+    ));
 }

@@ -172,6 +172,11 @@ impl Node {
     /// [`Node::from_json`] taking the value: each part of `json` is dropped as soon as its
     /// node is built, so a large write (an import) is not held twice.
     pub fn from_json_owned(json: Json, at: &Path, limits: &Limits) -> Result<Option<Self>> {
+        // A parsed path is within the limit; a built one (a push child) may not be. A null
+        // writes nothing at `at`, so only a value is held to it (review 2026-12-06 L6).
+        if !matches!(json, Json::Null) {
+            check_path_bytes(at.byte_len(), limits)?;
+        }
         Self::build(
             json,
             Position {
@@ -180,6 +185,37 @@ impl Node {
             },
             limits,
         )
+    }
+
+    /// Whether a write of `json` at `at` stays within the path-length limit: a null writes
+    /// nothing; any other value is held to it at `at` and at every member below, a null or
+    /// empty member included. `.priority` and `.value` members and a server value are read
+    /// at their object's own place. [`Node::from_json`] refuses the same lengths, after server
+    /// values are resolved; this reads the unresolved body, so a push can be refused before
+    /// the rules, as the official emulator does (review 2026-12-06 L6).
+    pub fn within_path_limit(json: &Json, at: &Path, limits: &Limits) -> bool {
+        fn fits(json: &Json, depth: usize, bytes: usize, limits: &Limits) -> bool {
+            if bytes > limits.max_path_bytes {
+                return false;
+            }
+            let member = |key: &str, value: &Json| {
+                let child = bytes + usize::from(depth > 0) + key.len();
+                fits(value, depth + 1, child, limits)
+            };
+            match json {
+                Json::Object(map) if map.contains_key(SERVER_VALUE_KEY) => true,
+                Json::Object(map) => map
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), PRIORITY_KEY | VALUE_KEY))
+                    .all(|(key, value)| member(key, value)),
+                Json::Array(items) => items
+                    .iter()
+                    .enumerate()
+                    .all(|(index, value)| member(&index.to_string(), value)),
+                _ => true,
+            }
+        }
+        matches!(json, Json::Null) || fits(json, at.depth(), at.byte_len(), limits)
     }
 
     fn build(json: Json, at: Position, limits: &Limits) -> Result<Option<Self>> {
