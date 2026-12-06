@@ -75,6 +75,8 @@ struct femu_value {
 typedef enum {
   FEMU_CODEC_OK = 0,
   FEMU_CODEC_ERR_OOM,
+  FEMU_CODEC_ERR_KEY_TOO_LARGE,
+  FEMU_CODEC_ERR_INVALID_INPUT,
   FEMU_CODEC_ERR_WIRE_EOF,
   FEMU_CODEC_ERR_WIRE_OVERFLOW,
   FEMU_CODEC_ERR_BAD_WIRE_TYPE,
@@ -89,7 +91,7 @@ typedef enum {
   FEMU_CODEC_ERR_INVALID_GEOPOINT
 } femu_codec_err_t;
 
-/* --- C-with-PAL & Z3-verified canonical number & byte-writing kernels --- */
+/* --- C-with-PAL & Z3-verified canonical number, checked-size, & byte-writing kernels --- */
 
 static inline uint64_t femu_f64_order_bits(uint64_t raw_bits)
   _ensures((raw_bits & 9223372036854775807ULL) == 0ULL ==> return == 9223372036854775808ULL)
@@ -112,11 +114,34 @@ static inline uint64_t femu_escaped_bytes_bound(uint64_t src_len)
   return src_len * 2ULL + 2ULL;
 }
 
+static inline bool femu_checked_add_u64(uint64_t a, uint64_t b, uint64_t max_val, _out uint64_t *out)
+  _ensures(return == (a <= max_val && b <= max_val - a))
+  _ensures(return ==> (*out == a + b && *out <= max_val))
+{
+  if (a > max_val || b > max_val - a) {
+    *out = 0ULL;
+    return false;
+  }
+  *out = a + b;
+  return true;
+}
+
+static inline bool femu_checked_vector_key_bytes(uint64_t dim_count, uint64_t max_val, _out uint64_t *out)
+  _ensures(return ==> (*out == 9ULL + dim_count * 8ULL && *out <= max_val))
+{
+  if (max_val < 9ULL || dim_count > (max_val - 9ULL) / 8ULL) {
+    *out = 0ULL;
+    return false;
+  }
+  *out = 9ULL + dim_count * 8ULL;
+  return true;
+}
+
 /* Encode 80-bit (10-byte) memcomparable Firestore Number keys (proved in `verify_number_order_equiv.smt2`) */
 void femu_encode_f64_number_key(double d, uint8_t out10[10]);
 void femu_encode_i64_number_key(int64_t i, uint8_t out10[10]);
 
-/* Encode any Firestore `Value` into an arena-allocated memcomparable byte slice (`memcmp` == `canonical_cmp`) */
+/* Encode any Firestore `Value` (up to `FEMU_MAX_NESTING_DEPTH`) into an arena-allocated memcomparable key */
 femu_codec_err_t femu_encode_order_key(const femu_value_t *val,
                                        femu_arena_t *arena,
                                        femu_slice_t *out_key);
@@ -125,6 +150,9 @@ femu_codec_err_t femu_encode_order_key(const femu_value_t *val,
 static inline int femu_compare_order_keys(femu_slice_t ka, femu_slice_t kb) {
   return femu_slice_cmp(ka, kb);
 }
+
+/* Validate Firestore write-side Vector constraints (`1 <= dims <= 2048` and no `NaN` elements) */
+femu_codec_err_t femu_firestore_validate_vector_write(const femu_value_t *val);
 
 /* Direct zero-copy decode of Protobuf `google.firestore.v1.Value` using Pulse-extracted `FemuPbWire` */
 femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes,

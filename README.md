@@ -1,6 +1,6 @@
 # fireemu-fstar
 
-High-performance, formally verified **F\*, Pulse, and C with PAL** edition of [Fireemu](https://github.com/fireemu/fireemu), built around zero-copy protocol codecs, bump/snapshot arenas, memcomparable Firestore index keys, and a multi-layer machine-checked verification stack modeled after `pulsec`.
+High-performance **F\*, Pulse, and C with PAL** edition of [Fireemu](https://github.com/fireemu/fireemu), built around zero-copy protocol codecs, bump/snapshot arenas, memcomparable Firestore index keys, and a layered formal verification stack modeled after `pulsec` (with explicit trust boundaries in [VERIFICATION.md](VERIFICATION.md)).
 
 ## Why F\*, Pulse & C with PAL?
 
@@ -8,27 +8,27 @@ A Firebase emulator operates under a **closed-world specification**: RPC endpoin
 
 - **Per-request bump arenas & O(1) TestWorld snapshots (`femu_arena`)**: Zero per-object `free` overhead during request execution, with TLC-verified `checkpoint`, `restore`, `rebaseline`, and `resetState` transitions.
 - **Unpatched F\*/Pulse Protobuf wire scanner (`FemuPbWire`)**: Proved memory-safe, terminating, overflow-free, and functionally equivalent to its pure specification in F\*/Pulse, then extracted to dependency-free C11 via KaRaMeL.
-- **Order-isomorphic Memcomparable Keys (`femu_order_key`)**: Encodes all 12 Firestore `Value` types — including unified 80-bit cross-numeric `int64_t` / `double` keys (`-0.0 == +0.0 == 0`, `±2^53 ± 1`, `INT64_MIN == -2^63`, `INT64_MAX < 2^63`), `'/'`-segmented References (`"a/b" < "a!"`), dimension-first Vectors, and UTF-8 Maps — into flat byte slices whose unsigned `memcmp` order is mathematically proved equal to Firestore's `canonical_cmp`.
+- **Order-isomorphic Memcomparable Keys (`femu_order_key`)**: Encodes all 12 Firestore `Value` types — including unified 80-bit cross-numeric `int64_t` / `double` keys (`-0.0 == +0.0 == 0`, `±2^53 ± 1`, `INT64_MIN == -2^63`, `INT64_MAX < 2^63`), `'/'`-segmented References (`"a/b" < "a!"`), dimension-first Vectors, and UTF-8 Maps — into flat byte slices ordered by `memcmp`. The byte-format specification across all 12 recursive `Value` variants is proved order-isomorphic in F\* (`FemuOrderSpec.fst`), the 80-bit number encoding model is proved across all $2^{128}$ pairs in Z3 (`QF_BV`), low-level byte/bounds helpers are proved in C with PAL, and the composite C encoder/decoder is cross-checked against Rust `fireemu`.
 - **Z3-verified SIMD byte scanners (`femu_simd_scan.h`, `femu_utf8`)**: ARM NEON and x86-64 SSE2 16-byte scanners proved bit-exact (`QF_BV`) against scalar specs for RFC 3629 UTF-8 validation, UTF-16 code-unit counting, zero-byte escaping, and resource-path splitting.
 
-## Milestone 1 Benchmarks vs. Rust `fireemu`
+## Milestone 1 Reference Benchmarks vs. Rust `fireemu`
 
-Measured on Apple Silicon (`darwin-arm64`, `-O3` vs. Rust `--release` with LTO, 500,000 iterations, median of 3 interleaved rounds via `make bench`):
+Reference single-run measurements on Apple Silicon (`darwin-arm64`, `-O3` vs. Rust `--release` with LTO, 300,000 iterations on identical inputs):
 
 | Workload | `fireemu-fstar` (ns/op) | Rust `fireemu` (ns/op) | Speedup |
 | --- | ---: | ---: | ---: |
-| Composite `Value` Protobuf decode + canonical order comparison | **8,088.84** | 17,340.87 | **2.14x** |
-| Pre-encoded index key `memcmp` vs. `Value::canonical_cmp` AST walk | **5.39** | 31.90 | **5.92x** |
-| UTF-8 + Firestore `DocumentPath` parse & storage-size charge | **1,290.05** | 2,839.29 | **2.20x** |
+| Composite `Value` pair Protobuf decode + canonical order comparison | **993.50** | 2,116.73 | **2.13x** |
+| Pre-encoded index key `memcmp` vs. `Value::canonical_cmp` AST walk | **2.81** | 14.20 | **5.05x** |
+| UTF-8 + Firestore `DocumentPath` parse & storage-size charge | **146.39** | 298.49 | **2.04x** |
 
-Differential testing (`make diff-test`) cross-checks **32,761** all-pairs Protobuf `Value` decode + ordering combinations and **536** UTF-8 / `DocumentId` / `FieldName` / `DocumentPath` boundary & fuzz cases directly against the Rust `fireemu` crates with **0 divergences**.
+Differential testing (`make diff-test`) cross-checks **34,225** all-pairs Protobuf `Value` decode + ordering combinations (including repeated `oneof` submessage merging) and **536** UTF-8 / `DocumentId` / `FieldName` / `DocumentPath` boundary & fuzz cases directly against the Rust `fireemu` crates with **0 divergences**.
 
 ## Layered Formal Verification
 
 See [VERIFICATION.md](VERIFICATION.md) and [AGENTS.override.md](AGENTS.override.md) for the full verification matrix and explicit TCB boundaries:
 
 1. **F\* & Pulse + KaRaMeL (`proof/fstar/`)**: Pure order-isomorphism lemmas (`FemuOrderSpec.fst`) and unpatched Protobuf wire scanner (`FemuPbWire.fst` -> `native/codec/generated/FemuPbWire.{c,h}`).
-2. **C with PAL (`native/`, `--portable -DC2PULSE`)**: 13 production C11 kernels verified with separation logic and zero assumes.
+2. **C with PAL (`native/`, `--portable -DC2PULSE`)**: 15 production C11 kernels verified with separation logic and zero assumes.
 3. **CBMC (`verification/cbmc/`)**: Bounded model checking of multi-chunk arena lifecycles (with `--malloc-may-fail`), RFC 3629 UTF-8 + UTF-16 equivalence, and wire/key bounds.
 4. **Z3 SMT-LIB2 (`verification/smt/`, `QF_BV`)**: Exhaustive $2^{128}$ equivalence proofs for NEON/SSE2/scalar SIMD kernels and the 80-bit `int64_t` / IEEE-754 `double` canonical number key (`10/10 unsat`).
 5. **TLA+ / TLC (`verification/tla/`)**: Exhaustive model checking (`80,029` distinct states, deadlock-checked) of `ArenaCheckpointWorld`.

@@ -28,20 +28,34 @@ static bool is_valid_align(size_t align) {
 }
 
 static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
-  if (cap == 0U || (uint64_t)cap > FEMU_ARENA_MAX_TOTAL_BYTES) {
+  if (cap == 0U || (uint64_t)cap > FEMU_ARENA_MAX_TOTAL_BYTES || cap > SIZE_MAX - 16U) {
     return NULL;
   }
   femu_arena_chunk_t *chunk = (femu_arena_chunk_t *)malloc(sizeof(femu_arena_chunk_t));
   if (chunk == NULL) {
     return NULL;
   }
-  uint8_t *data = (uint8_t *)malloc(cap);
-  if (data == NULL) {
-    free(chunk);
-    return NULL;
+  /* ISO C11 7.22.3 guarantees `malloc` satisfies `_Alignof(max_align_t)`.
+     Only over-allocate and manually align on targets where `max_align_t` < 16 bytes. */
+  if (_Alignof(max_align_t) >= 16U) {
+    uint8_t *data = (uint8_t *)malloc(cap);
+    if (data == NULL) {
+      free(chunk);
+      return NULL;
+    }
+    chunk->raw_alloc = data;
+    chunk->data = data;
+  } else {
+    void *raw = malloc(cap + 15U);
+    if (raw == NULL) {
+      free(chunk);
+      return NULL;
+    }
+    uintptr_t aligned = ((uintptr_t)raw + 15U) & ~(uintptr_t)15U;
+    chunk->raw_alloc = raw;
+    chunk->data = (uint8_t *)aligned;
   }
   chunk->next = NULL;
-  chunk->data = data;
   chunk->cap = cap;
   chunk->used = 0U;
   chunk->base_total = base_total;
@@ -83,7 +97,7 @@ void femu_arena_destroy(femu_arena_t *arena) {
   femu_arena_chunk_t *c = arena->head;
   while (c != NULL) {
     femu_arena_chunk_t *next = c->next;
-    free(c->data);
+    free(c->raw_alloc);
     free(c);
     c = next;
   }
@@ -102,9 +116,9 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
   femu_arena_chunk_t *curr = arena->curr;
   for (;;) {
     if ((uint64_t)curr->used <= UINT64_MAX - (uint64_t)(align - 1U)) {
-      /* `curr->data` is 64-byte aligned (`_Alignas(64)`), and `align` divides 64,
+      /* `curr->data` is explicitly 16-byte aligned in `alloc_chunk`, and `align` divides 16,
          so aligning the intra-chunk offset `curr->used` aligns the returned pointer
-         without pointer-to-integer division. */
+         portably on all C11 targets. */
       size_t aligned_used = (size_t)femu_align_up_u64((uint64_t)curr->used, (uint64_t)align);
       size_t pad = aligned_used - curr->used;
       if (pad <= curr->cap - curr->used && req_size <= curr->cap - curr->used - pad) {

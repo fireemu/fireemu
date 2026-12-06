@@ -21,7 +21,8 @@
 
 typedef struct femu_arena_chunk {
   struct femu_arena_chunk *next;
-  uint8_t *data;
+  void *raw_alloc;
+  uint8_t *data;     /* Guaranteed 16-byte aligned across all C11 targets */
   size_t cap;
   size_t used;
   size_t base_total; /* Cumulative bytes in strictly preceding chunks */

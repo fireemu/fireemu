@@ -303,13 +303,32 @@ fn build_value_corpus() -> Vec<Value> {
 
 fn run_diff_order_and_wire(c_cli: &str) {
     let corpus = build_value_corpus();
-    let encoded: Vec<Vec<u8>> = corpus
+    let mut encoded: Vec<Vec<u8>> = corpus
         .iter()
         .map(|val| encode_pb_value(val).encode_to_vec())
         .collect();
+    let mut all_values = corpus;
+
+    // Also append raw wire cases with repeated same-oneof submessages (Timestamp, Array, Map, reset)
+    // and decode them through `prost` to verify identical Protobuf oneof-merging behavior!
+    let extra_wires: Vec<Vec<u8>> = vec![
+        vec![0x52, 0x02, 0x08, 0x0A, 0x52, 0x02, 0x10, 0x19], // merged Timestamp(10, 25)
+        vec![0x52, 0x02, 0x08, 0x0A, 0x10, 0x63, 0x52, 0x02, 0x10, 0x19], // reset Timestamp(0, 25)
+        vec![0x4A, 0x04, 0x0A, 0x02, 0x10, 0x01, 0x4A, 0x04, 0x0A, 0x02, 0x10, 0x02], // merged Array [1, 2]
+        vec![
+            0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, b'a', 0x12, 0x02, 0x10, 0x01,
+            0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, b'b', 0x12, 0x02, 0x10, 0x02,
+        ], // merged Map {"a": 1, "b": 2}
+    ];
+    for ew in extra_wires {
+        let pb_val = pb::Value::decode(&ew[..]).expect("prost decode merged wire");
+        let rust_val = decode_pb_value_ref(&pb_val, 0).expect("decode_pb_value_ref merged wire");
+        encoded.push(ew);
+        all_values.push(rust_val);
+    }
 
     // Test ALL N x N pairs of corpus values!
-    let n = corpus.len();
+    let n = all_values.len();
     let mut child = Command::new(c_cli)
         .arg("diff-pb-order")
         .stdin(Stdio::piped())
@@ -346,7 +365,7 @@ fn run_diff_order_and_wire(c_cli: &str) {
                 "unexpected decode error on pair ({i}, {j}): {line}"
             );
             let c_cmp: i32 = parts[1].parse().unwrap();
-            let rust_cmp = match corpus[i].canonical_cmp(&corpus[j]) {
+            let rust_cmp = match all_values[i].canonical_cmp(&all_values[j]) {
                 Ordering::Less => -1,
                 Ordering::Equal => 0,
                 Ordering::Greater => 1,
@@ -355,8 +374,8 @@ fn run_diff_order_and_wire(c_cli: &str) {
                 c_cmp.signum(),
                 rust_cmp,
                 "ORDER MISMATCH at ({i}, {j}):\n  left  = {:?}\n  right = {:?}\n  C     = {c_cmp}\n  Rust  = {rust_cmp}",
-                corpus[i],
-                corpus[j]
+                all_values[i],
+                all_values[j]
             );
             checked_pairs += 1;
         }

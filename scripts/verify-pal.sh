@@ -63,7 +63,7 @@ verify_kernel "femu_utf8" "native/base/femu_utf8.c" \
 
 if [ -f "native/codec/femu_order_key.c" ]; then
   verify_kernel "femu_order_key" "native/codec/femu_order_key.c" \
-    femu_f64_order_bits femu_write_be64 femu_write_be16 femu_escaped_bytes_bound
+    femu_f64_order_bits femu_write_be64 femu_write_be16 femu_escaped_bytes_bound femu_checked_add_u64 femu_checked_vector_key_bytes
 fi
 
 echo "All C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

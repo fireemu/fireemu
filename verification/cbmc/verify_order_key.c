@@ -49,14 +49,15 @@ void proof_order_key_bounds(void) {
   }
   femu_slice_t s1 = femu_slice_from_bytes(b1, l1);
   femu_slice_t s2 = femu_slice_from_bytes(b2, l2);
-  size_t m1 = measure_reference_segments(s1);
-  size_t m2 = measure_reference_segments(s2);
+  size_t m1 = 0U, m2 = 0U;
+  assert(measure_reference_segments_checked(s1, &m1) == FEMU_CODEC_OK);
+  assert(measure_reference_segments_checked(s2, &m2) == FEMU_CODEC_OK);
   assert(m1 >= 4U && m1 <= l1 * 2U + 4U);
   assert(m2 >= 4U && m2 <= l2 * 2U + 4U);
 
   uint8_t out1[12], out2[12];
-  size_t w1 = emit_reference_segments(out1, s1);
-  size_t w2 = emit_reference_segments(out2, s2);
+  size_t w1 = emit_reference_segments(out1, sizeof(out1), s1);
+  size_t w2 = emit_reference_segments(out2, sizeof(out2), s2);
   assert(w1 == m1 && w2 == m2);
 
   /* 3. Pulse-extracted `FemuPbWire` tag + payload scanner bounds safety on symbolic 0..5 byte wire slices */

@@ -318,6 +318,136 @@ static void test_order_key_tricky_boundaries(void) {
     const uint8_t w_pipe[] = {0x9A, 0x01, 0x01, 'x'};
     CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_pipe, sizeof(w_pipe)), &arena, &dv) ==
           FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE);
+
+    /* 9. Protobuf repeated same-oneof submessage merging (Timestamp, Array, Map, and mid-stream reset) */
+    /* Timestamp split across two tag-10 submessages: first sets seconds=10, second sets nanos=25 */
+    const uint8_t w_ts_merged[] = {
+        0x52, 0x02, 0x08, 0x0A, /* timestamp_value { seconds: 10 } */
+        0x52, 0x02, 0x10, 0x19  /* timestamp_value { nanos: 25 } */
+    };
+    CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_ts_merged, sizeof(w_ts_merged)), &arena, &dv) ==
+          FEMU_CODEC_OK);
+    CHECK(dv.kind == FEMU_VAL_TIMESTAMP &&
+          dv.u.timestamp_val.seconds == 10 &&
+          dv.u.timestamp_val.nanos == 25U);
+
+    /* Timestamp interrupted by another oneof (`integer_value: 99`) resets earlier timestamp */
+    const uint8_t w_ts_reset[] = {
+        0x52, 0x02, 0x08, 0x0A, /* timestamp_value { seconds: 10 } */
+        0x10, 0x63,             /* integer_value: 99 (resets oneof!) */
+        0x52, 0x02, 0x10, 0x19  /* timestamp_value { nanos: 25 } -> seconds must be 0, not 10! */
+    };
+    CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_ts_reset, sizeof(w_ts_reset)), &arena, &dv) ==
+          FEMU_CODEC_OK);
+    CHECK(dv.kind == FEMU_VAL_TIMESTAMP &&
+          dv.u.timestamp_val.seconds == 0 &&
+          dv.u.timestamp_val.nanos == 25U);
+
+    /* Array split across two tag-9 submessages: [1] + [2] => [1, 2] */
+    const uint8_t w_arr_merged[] = {
+        0x4A, 0x04, 0x0A, 0x02, 0x10, 0x01,
+        0x4A, 0x04, 0x0A, 0x02, 0x10, 0x02
+    };
+    CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_arr_merged, sizeof(w_arr_merged)), &arena, &dv) ==
+          FEMU_CODEC_OK);
+    CHECK(dv.kind == FEMU_VAL_ARRAY && dv.u.array_val.count == 2U &&
+          dv.u.array_val.items[0].u.int64_val == 1 &&
+          dv.u.array_val.items[1].u.int64_val == 2);
+
+    /* Map split across two tag-6 submessages: {"a": 1} + {"b": 2} => {"a": 1, "b": 2} */
+    const uint8_t w_map_merged[] = {
+        0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, 'a', 0x12, 0x02, 0x10, 0x01,
+        0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, 'b', 0x12, 0x02, 0x10, 0x02
+    };
+    CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_map_merged, sizeof(w_map_merged)), &arena, &dv) ==
+          FEMU_CODEC_OK);
+    CHECK(dv.kind == FEMU_VAL_MAP && dv.u.map_val.count == 2U);
+
+    /* 10. Adversarial recursive `__type__` Vector-candidate map (depth 25) MUST fail cleanly with NESTING_DEPTH */
+    uint8_t adv[2048];
+    /* Innermost: StringValue("x") -> 0x8A 0x01 0x01 'x' */
+    adv[0] = 0x8AU; adv[1] = 0x01U; adv[2] = 0x01U; adv[3] = 'x';
+    size_t adv_len = 4U;
+    for (int d = 0; d < 25; d++) {
+      /* Wrap `adv` as `__type__` in `{ "__type__": adv, "value": [] }` */
+      uint8_t next_buf[2048];
+      size_t e1_body = 10U + 1U + (adv_len >= 128U ? 2U : 1U) + adv_len;
+      size_t e2_body = 11U; /* key "value" (7B) + Value { array_value: {} } (4B) */
+      size_t map_body = 1U + (e1_body >= 128U ? 2U : 1U) + e1_body + 2U + e2_body;
+      size_t p = 0U;
+      next_buf[p++] = 0x32U; /* tag 6: map_value */
+      if (map_body >= 128U) { next_buf[p++] = (uint8_t)((map_body & 0x7FU) | 0x80U); next_buf[p++] = (uint8_t)(map_body >> 7U); }
+      else { next_buf[p++] = (uint8_t)map_body; }
+      next_buf[p++] = 0x0AU; /* entry 1 */
+      if (e1_body >= 128U) { next_buf[p++] = (uint8_t)((e1_body & 0x7FU) | 0x80U); next_buf[p++] = (uint8_t)(e1_body >> 7U); }
+      else { next_buf[p++] = (uint8_t)e1_body; }
+      memcpy(next_buf + p, "\x0A\x08__type__", 10U); p += 10U;
+      next_buf[p++] = 0x12U;
+      if (adv_len >= 128U) { next_buf[p++] = (uint8_t)((adv_len & 0x7FU) | 0x80U); next_buf[p++] = (uint8_t)(adv_len >> 7U); }
+      else { next_buf[p++] = (uint8_t)adv_len; }
+      memcpy(next_buf + p, adv, adv_len); p += adv_len;
+      memcpy(next_buf + p, "\x0A\x0B\x0A\x05value\x12\x02\x4A\x00", 13U); p += 13U;
+      memcpy(adv, next_buf, p);
+      adv_len = p;
+    }
+    /* Non-vector `__type__` is rejected immediately at depth 0 as RESERVED_FIELD_NAME without recursing! */
+    CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(adv, adv_len), &arena, &dv) ==
+          FEMU_CODEC_ERR_RESERVED_FIELD_NAME);
+
+    /* Normal non-reserved Map nested 21 levels deep fails with NESTING_DEPTH */
+    uint8_t deep_map[1024];
+    deep_map[0] = 0x10U; deep_map[1] = 0x01U; /* IntegerValue(1) */
+    size_t dm_len = 2U;
+    for (int d = 0; d < 21; d++) {
+      uint8_t next_dm[1024];
+      size_t entry_len = 3U + 1U + (dm_len >= 128U ? 2U : 1U) + dm_len; /* key "k" (3B) + val */
+      size_t map_len = 1U + (entry_len >= 128U ? 2U : 1U) + entry_len;
+      size_t p = 0U;
+      next_dm[p++] = 0x32U;
+      if (map_len >= 128U) { next_dm[p++] = (uint8_t)((map_len & 0x7FU) | 0x80U); next_dm[p++] = (uint8_t)(map_len >> 7U); }
+      else { next_dm[p++] = (uint8_t)map_len; }
+      next_dm[p++] = 0x0AU;
+      if (entry_len >= 128U) { next_dm[p++] = (uint8_t)((entry_len & 0x7FU) | 0x80U); next_dm[p++] = (uint8_t)(entry_len >> 7U); }
+      else { next_dm[p++] = (uint8_t)entry_len; }
+      memcpy(next_dm + p, "\x0A\x01k", 3U); p += 3U;
+      next_dm[p++] = 0x12U;
+      if (dm_len >= 128U) { next_dm[p++] = (uint8_t)((dm_len & 0x7FU) | 0x80U); next_dm[p++] = (uint8_t)(dm_len >> 7U); }
+      else { next_dm[p++] = (uint8_t)dm_len; }
+      memcpy(next_dm + p, deep_map, dm_len); p += dm_len;
+      memcpy(deep_map, next_dm, p);
+      dm_len = p;
+    }
+    CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(deep_map, dm_len), &arena, &dv) ==
+          FEMU_CODEC_ERR_NESTING_DEPTH);
+
+    /* 11. Shared-subtree DAG & overflow guards in `femu_encode_order_key` */
+    femu_value_t dag_nodes[22];
+    dag_nodes[0].kind = FEMU_VAL_STRING;
+    dag_nodes[0].u.slice_val = femu_slice_from_cstr("leaf");
+    for (int i = 1; i <= 21; i++) {
+      dag_nodes[i].kind = FEMU_VAL_ARRAY;
+      dag_nodes[i].u.array_val.items = &dag_nodes[i - 1];
+      dag_nodes[i].u.array_val.count = 1U;
+    }
+    femu_slice_t out_k;
+    CHECK(femu_encode_order_key(&dag_nodes[20], &arena, &out_k) == FEMU_CODEC_OK);
+    CHECK(femu_encode_order_key(&dag_nodes[21], &arena, &out_k) == FEMU_CODEC_ERR_NESTING_DEPTH);
+
+    double dummy_dim = 1.0;
+    femu_value_t huge_vec = {.kind = FEMU_VAL_VECTOR, .u.vector_val = {&dummy_dim, (size_t)(FEMU_ARENA_MAX_TOTAL_BYTES / 4ULL)}};
+    CHECK(femu_encode_order_key(&huge_vec, &arena, &out_k) == FEMU_CODEC_ERR_KEY_TOO_LARGE);
+
+    /* 12. Write-side Vector dimension & NaN validation (`1..=2048`) */
+    double *dims_2049 = (double *)femu_arena_calloc(&arena, 2049U, sizeof(double));
+    CHECK(dims_2049 != NULL);
+    femu_value_t vec_empty = {.kind = FEMU_VAL_VECTOR, .u.vector_val = {dims_2049, 0U}};
+    femu_value_t vec_2048 = {.kind = FEMU_VAL_VECTOR, .u.vector_val = {dims_2049, 2048U}};
+    femu_value_t vec_2049 = {.kind = FEMU_VAL_VECTOR, .u.vector_val = {dims_2049, 2049U}};
+    CHECK(femu_firestore_validate_vector_write(&vec_empty) == FEMU_CODEC_ERR_INVALID_VECTOR);
+    CHECK(femu_firestore_validate_vector_write(&vec_2048) == FEMU_CODEC_OK);
+    CHECK(femu_firestore_validate_vector_write(&vec_2049) == FEMU_CODEC_ERR_INVALID_VECTOR);
+    dims_2049[100] = nan("");
+    CHECK(femu_firestore_validate_vector_write(&vec_2048) == FEMU_CODEC_ERR_INVALID_VECTOR);
   }
 
   femu_arena_destroy(&arena);
