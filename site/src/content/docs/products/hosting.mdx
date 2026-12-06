@@ -127,7 +127,7 @@ A rewrite with a `function` or `run` target is forwarded to the Functions emulat
 
 - The function ID is the string after `function`, its `functionId`, or the `serviceId` of `run`. The region is the target's `region`, else the rule's, else `us-central1`.
 - A `run` rewrite goes to the local function with the same ID as the Cloud Run service; Fireemu never looks up a Cloud Run service.
-- The request keeps its method, path, query and headers; the body is limited to 32 MiB. Fireemu adds `x-original-url` and `x-forwarded-host`. A response without `Cache-Control` gets `private`, and `Vary` is set to `Accept-Encoding, Authorization, Cookie`.
+- The request keeps its method, path, query and headers, except cookies: as in production, only the `__session` cookie reaches the function, in both profiles, so a session kept in any other cookie is missing locally as it is once deployed. The body is limited to 32 MiB. Fireemu adds `x-original-url` and `x-forwarded-host`. A response without `Cache-Control` gets `private`, and `Vary` is set to `Accept-Encoding, Authorization, Cookie`.
 - Without a loaded Functions codebase the rewrite answers 503, and an upstream that cannot be reached answers 502. There is no fallback to a deployed function.
 
 ## Profiles

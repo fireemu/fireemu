@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Hosting rewrites to a function or Cloud Run service now forward only the `__session` cookie, as production Hosting does, in both profiles; other cookies were forwarded, so a function that kept its session in another cookie worked locally and failed once deployed.
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed
