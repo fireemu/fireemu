@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -379,3 +379,86 @@ for (const at of ["after", "before"]) {
     );
   }
 }
+
+// The daemon side of the stop acknowledgement: it reports the two variables the launcher gave it
+// and, with ACK_AT_START, creates the acknowledgement file before it reports ready, as a daemon
+// does that already acted on the terminal's copy of a Ctrl-C. It logs each signal it gets, exits
+// 0 on its second one, and otherwise exits 7 after six seconds.
+const acknowledgingDaemon = `
+import { appendFileSync, writeFileSync } from "node:fs";
+const log = process.env.DAEMON_LOG;
+writeFileSync(log, "pid " + process.pid + "\\n");
+appendFileSync(log, "launcher " + process.env.FIREEMU_LAUNCHER_PID + "\\n");
+appendFileSync(log, "ack " + process.env.FIREEMU_STOP_ACK_FILE + "\\n");
+let seen = 0;
+for (const s of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
+  process.on(s, () => {
+    seen += 1;
+    appendFileSync(log, "got " + s + "\\n");
+    if (seen === Number(process.env.EXIT_AFTER)) setTimeout(() => process.exit(0), 50);
+  });
+}
+if (process.env.ACK_AT_START) writeFileSync(process.env.FIREEMU_STOP_ACK_FILE, "SIGINT");
+appendFileSync(log, "ready\\n");
+setTimeout(() => { appendFileSync(log, "timeout\\n"); process.exit(7); }, 6000);
+`;
+
+function startAcknowledging(t, name, env) {
+  const dir = mkdtempSync(join(tmpdir(), "fireemu-launcher-ack-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const daemon = join(dir, "daemon.mjs");
+  const log = join(dir, "daemon.log");
+  writeFileSync(daemon, acknowledgingDaemon);
+  const token = `fireemu-ack-${process.pid}-${name}`;
+  const child = spawn(process.execPath, [launcher, daemon, token], {
+    env: { ...process.env, FIREEMU_BINARY_PATH: process.execPath, DAEMON_LOG: log, ...env },
+    stdio: "ignore",
+  });
+  const exited = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => resolve([code, signal]));
+  });
+  const read = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
+  t.after(() => stopOwned(Number(/pid (\d+)/.exec(read())?.[1]) || undefined, token));
+  return { child, exited, read };
+}
+
+test(
+  "the first signal is not forwarded once the daemon acknowledged a stop; the next one is",
+  { skip: !unix },
+  async (t) => {
+    const { child, exited, read } = startAcknowledging(t, "held", {
+      ACK_AT_START: "1",
+      EXIT_AFTER: "1",
+    });
+    await until(() => read().includes("ready"), "the daemon is ready");
+    assert.equal(/launcher (\d+)/.exec(read())?.[1], String(child.pid));
+    const acknowledgement = /ack (.+)/.exec(read())?.[1];
+    assert.ok(existsSync(acknowledgement), "the daemon acknowledged");
+    process.kill(child.pid, "SIGTERM");
+    // The forward, were there one, takes milliseconds.
+    await delay(700);
+    assert.equal(read().includes("got"), false, `the first signal stayed with the launcher: ${read()}`);
+    process.kill(child.pid, "SIGINT");
+    const [code, killedBy] = await exited;
+    assert.equal(killedBy, null);
+    assert.equal(code, 0);
+    assert.deepEqual(read().match(/got \w+/g), ["got SIGINT"]);
+    assert.equal(existsSync(dirname(acknowledgement)), false, "the launcher removed its directory");
+  },
+);
+
+test(
+  "every signal is forwarded while the daemon has not acknowledged a stop",
+  { skip: !unix },
+  async (t) => {
+    const { child, exited, read } = startAcknowledging(t, "forwarded", { EXIT_AFTER: "2" });
+    await until(() => read().includes("ready"), "the daemon is ready");
+    process.kill(child.pid, "SIGTERM");
+    await until(() => read().includes("got SIGTERM"), "the first signal is forwarded");
+    process.kill(child.pid, "SIGHUP");
+    const [code] = await exited;
+    assert.equal(code, 0);
+    assert.deepEqual(read().match(/got \w+/g), ["got SIGTERM", "got SIGHUP"]);
+  },
+);

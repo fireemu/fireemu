@@ -2666,6 +2666,16 @@ fn the_export_runs_when_the_daemon_is_terminated() {
 /// shell body run after the pid is written and before the ready file is touched.
 #[cfg(unix)]
 fn signalled_export_run(name: &str, script: &str) -> (TrustedTempDir, PathBuf, ChildGuard, i32) {
+    signalled_export_run_with(name, script, &[])
+}
+
+/// [`signalled_export_run`] with extra environment variables for the daemon.
+#[cfg(unix)]
+fn signalled_export_run_with(
+    name: &str,
+    script: &str,
+    environment: &[(&str, std::ffi::OsString)],
+) -> (TrustedTempDir, PathBuf, ChildGuard, i32) {
     let dir = scratch(name);
     let out = dir.join("out");
     let ready = dir.join("ready");
@@ -2676,6 +2686,7 @@ fn signalled_export_run(name: &str, script: &str) -> (TrustedTempDir, PathBuf, C
             .arg(fixture("official-multiproduct"))
             .arg("--export-on-exit")
             .arg(&out)
+            .envs(environment.iter().map(|(name, value)| (name, value)))
             .args(["--", "/bin/sh", "-c"])
             .arg(format!(
                 "printf '%s' $$ > {}; {script} touch {}; while :; do sleep 1; done",
@@ -2828,23 +2839,191 @@ fn a_second_interrupt_forces_the_exit_while_stdout_is_blocked() {
     );
 }
 
-/// One Ctrl-C can reach the daemon twice at once: the terminal signals the whole foreground
-/// group and the npm launcher forwards its own copy. Such a duplicate is not a second request,
-/// so the export still runs.
+/// One Ctrl-C can reach the daemon twice: the terminal signals the whole foreground group and
+/// the npm launcher forwards its own copy. Such a duplicate is not a second request, so the
+/// export still runs. The second signal is sent once the daemon has acknowledged the first (the
+/// file it writes for its parent launcher), so the two cannot merge into one delivery.
 #[cfg(unix)]
 #[test]
 fn a_duplicate_interrupt_does_not_skip_the_export() {
     use rustix::process::Signal;
-    let (_dir, out, supervisor, command_group) = signalled_export_run("duplicate", "");
+    let dir = scratch("duplicate-acknowledgement");
+    let acknowledgement = dir.join("acknowledged");
+    let (_dir, out, supervisor, command_group) = signalled_export_run_with(
+        "duplicate",
+        "",
+        &[
+            (
+                "FIREEMU_LAUNCHER_PID",
+                std::process::id().to_string().into(),
+            ),
+            ("FIREEMU_STOP_ACK_FILE", acknowledgement.clone().into()),
+        ],
+    );
+    assert!(
+        !acknowledgement.exists(),
+        "nothing is acknowledged before a stop"
+    );
     send(supervisor.id(), Signal::INT);
+    let started = Instant::now();
+    while !acknowledgement.exists() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(acknowledgement.exists(), "the daemon acknowledged the stop");
     send(supervisor.id(), Signal::INT);
     let output = finish(supervisor, command_group, "duplicate");
     let log = text(&output);
+    assert_eq!(std::fs::read_to_string(&acknowledgement).unwrap(), "SIGINT");
     assert!(!log.contains("received again"), "{log}");
     assert!(
         out.join("firebase-export-metadata.json").is_file(),
         "a duplicate interrupt still wrote the export: {log}"
     );
+}
+
+/// The acknowledgement variables are inherited by every process below a launcher. A daemon whose
+/// parent is not the launcher they name (one started by another daemon's command) leaves the
+/// file alone: it would stop the outer launcher from forwarding its first signal.
+#[cfg(unix)]
+#[test]
+fn a_stop_is_not_acknowledged_for_a_launcher_that_is_not_the_parent() {
+    use rustix::process::Signal;
+    let dir = scratch("foreign-acknowledgement");
+    let acknowledgement = dir.join("acknowledged");
+    let (_dir, out, supervisor, command_group) = signalled_export_run_with(
+        "foreign-launcher",
+        "",
+        &[
+            ("FIREEMU_LAUNCHER_PID", "1".into()),
+            ("FIREEMU_STOP_ACK_FILE", acknowledgement.clone().into()),
+        ],
+    );
+    send(supervisor.id(), Signal::TERM);
+    let output = finish(supervisor, command_group, "foreign-launcher");
+    let log = text(&output);
+    assert!(out.join("firebase-export-metadata.json").is_file(), "{log}");
+    assert!(!acknowledgement.exists(), "{log}");
+}
+
+/// The real Node binary behind `node` on PATH (a version manager's shim would take the signals
+/// meant for the launcher), or `None` without Node.
+#[cfg(unix)]
+fn real_node() -> Option<PathBuf> {
+    let output = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .ok()?;
+    let path = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    (output.status.success() && path.is_file()).then_some(path)
+}
+
+/// One stop request through the npm launcher never forces the exit, however late the launcher
+/// forwards its copy: the launcher is suspended, its process group (the daemon included) is
+/// signalled once, and the launcher resumes after the daemon's repeat window has passed. The
+/// command ignores SIGTERM for three seconds, so the shutdown is still running then. The
+/// launcher sees the daemon's acknowledgement and keeps its copy; the export is written.
+/// (Skipped without Node.)
+#[cfg(unix)]
+#[test]
+fn a_late_launcher_forward_of_one_stop_request_does_not_skip_the_export() {
+    use rustix::process::Signal;
+    use std::os::unix::process::CommandExt as _;
+    let Some(node) = real_node() else {
+        eprintln!("skipped: node is not installed");
+        return;
+    };
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../npm/fireemu/bin/fireemu.mjs");
+    let dir = scratch("late-launcher-forward");
+    let out = dir.join("out");
+    let ready = dir.join("ready");
+    let mut command = Command::new(node);
+    command
+        .arg(launcher)
+        .args(exec().get_args())
+        .args(["--import"])
+        .arg(fixture("official-multiproduct"))
+        .arg("--export-on-exit")
+        .arg(&out)
+        .args(["--", "/bin/sh", "-c"])
+        .arg(format!(
+            "trap '' TERM; touch {}; n=0; while [ $n -lt 3 ]; do sleep 1; n=$((n+1)); done",
+            ready.display()
+        ))
+        .env("FIREEMU_BINARY_PATH", env!("CARGO_BIN_EXE_fireemu"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // A group of its own, so that one signal reaches the launcher and the daemon together,
+        // as a terminal's Ctrl-C does, and nothing else.
+        .process_group(0);
+    let mut supervisor = ChildGuard::new(command.spawn().unwrap());
+    let started = Instant::now();
+    while !ready.exists() && started.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready.exists(), "the command started");
+    let launcher_pid =
+        rustix::process::Pid::from_raw(i32::try_from(supervisor.id()).unwrap()).unwrap();
+    send(supervisor.id(), Signal::STOP);
+    std::thread::sleep(Duration::from_millis(200));
+    rustix::process::kill_process_group(launcher_pid, Signal::TERM).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    send(supervisor.id(), Signal::CONT);
+    let stopped = exits_within(&mut supervisor, Duration::from_secs(60));
+    if !stopped {
+        let _ = rustix::process::kill_process_group(launcher_pid, Signal::KILL);
+    }
+    let output = supervisor.wait_with_output().unwrap();
+    let log = text(&output);
+    assert!(stopped, "the launcher and the daemon stopped: {log}");
+    assert!(!log.contains("received again"), "{log}");
+    assert!(
+        out.join("firebase-export-metadata.json").is_file(),
+        "one stop request still wrote the export: {log}"
+    );
+    assert_eq!(output.status.code(), Some(0), "{log}");
+}
+
+/// A stop request while the daemon is still starting is acted on: the command does not run and
+/// the daemon shuts down as for a stop right after the start. The signal races the start, so an
+/// attempt in which the daemon was not yet listening for signals (it dies of the signal) or the
+/// command had already begun proves nothing and is skipped.
+#[cfg(unix)]
+#[test]
+fn a_stop_during_the_start_runs_no_command() {
+    use rustix::process::Signal;
+    for delay in [20_u64, 40, 60, 80, 120, 160, 240] {
+        let dir = scratch(&format!("stop-while-starting-{delay}"));
+        let out = dir.join("out");
+        let ran = dir.join("ran");
+        let mut supervisor = ChildGuard::new(
+            exec()
+                .args(["--import"])
+                .arg(fixture("official-multiproduct"))
+                .arg("--export-on-exit")
+                .arg(&out)
+                .args(["--", "/bin/sh", "-c"])
+                .arg(format!(
+                    "touch {}; while :; do sleep 1; done",
+                    ran.display()
+                ))
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(delay));
+        send(supervisor.id(), Signal::TERM);
+        let stopped = exits_within(&mut supervisor, Duration::from_secs(60));
+        let command_ran = ran.exists();
+        let output = supervisor.wait_with_output().unwrap();
+        let log = text(&output);
+        assert!(stopped, "the daemon stopped: {log}");
+        if output.status.code().is_none() || command_ran {
+            continue;
+        }
+        assert!(log.contains("shutting down (SIGTERM)"), "{log}");
+        assert!(!log.contains("running command"), "{log}");
+        assert!(!log.contains("received again"), "{log}");
+    }
 }
 
 /// Closing the terminal hangs it up: the daemon gets SIGHUP and every later write to the terminal

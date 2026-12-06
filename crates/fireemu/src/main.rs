@@ -5384,6 +5384,11 @@ impl StopRequests {
         }
     }
 
+    /// The stop request that already arrived, if any, without waiting.
+    pub(crate) fn pending(&mut self) -> Option<StopSignal> {
+        self.requests.try_recv().ok()
+    }
+
     /// Records the command a forced exit must not leave behind (`None` once it was reaped).
     pub(crate) fn set_command(&self, pid: Option<u32>) {
         *self
@@ -5450,6 +5455,7 @@ impl ShutdownSignals {
         let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
         let command = Arc::new(Mutex::new(None));
         let running = command.clone();
+        let acknowledgement = launcher_stop_acknowledgement();
         tokio::spawn(async move {
             let mut counter = StopCounter::default();
             loop {
@@ -5459,6 +5465,11 @@ impl ShutdownSignals {
                         // The request goes out before the line: no output failure may keep
                         // the shutdown from starting.
                         let _ = sender.send(signal);
+                        if let Some(path) = &acknowledgement {
+                            // Best effort: without it the launcher forwards its copy, which
+                            // the repeat window absorbs unless the launcher is late.
+                            let _ = std::fs::write(path, signal.name());
+                        }
                         if !quiet {
                             let _ = diagnostic_aside(
                                 crate::term::Stream::Stdout,
@@ -5473,6 +5484,53 @@ impl ShutdownSignals {
         });
         StopRequests { requests, command }
     }
+}
+
+/// The environment variables through which the npm launcher asks for a stop acknowledgement:
+/// its own process id and the file to create once the shutdown has begun.
+pub(crate) const LAUNCHER_PID_ENV: &str = "FIREEMU_LAUNCHER_PID";
+pub(crate) const STOP_ACKNOWLEDGEMENT_ENV: &str = "FIREEMU_STOP_ACK_FILE";
+
+/// Where to acknowledge the first stop request for the npm launcher, when this process is the
+/// launcher's own child.
+///
+/// One Ctrl-C reaches the daemon from the terminal (the foreground group) and again from the
+/// launcher, which forwards its copy. A launcher that was late (suspended, or its event loop
+/// starved) would forward after [`STOP_REPEAT_WINDOW`], and the forward would count as a second
+/// request. The launcher therefore reads this file, synchronously, before it forwards its first
+/// signal, and keeps the copy to itself when the daemon is already shutting down.
+///
+/// The variables are inherited by every process below the launcher, so the file is honoured
+/// only when the parent process is the launcher that named it: a daemon started by the exec
+/// command of another daemon must not acknowledge on the outer one's behalf.
+fn launcher_stop_acknowledgement() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        stop_acknowledgement_for(
+            std::env::var(LAUNCHER_PID_ENV).ok().as_deref(),
+            std::env::var_os(STOP_ACKNOWLEDGEMENT_ENV),
+            rustix::process::getppid()
+                .map(rustix::process::Pid::as_raw_nonzero)
+                .map(std::num::NonZero::get),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        // The Windows launcher forwards nothing: the console delivers Ctrl-C to the daemon.
+        None
+    }
+}
+
+/// The acknowledgement file named by `file`, when `launcher` is the decimal id of `parent`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn stop_acknowledgement_for(
+    launcher: Option<&str>,
+    file: Option<std::ffi::OsString>,
+    parent: Option<i32>,
+) -> Option<PathBuf> {
+    let launcher = launcher?.parse::<i32>().ok()?;
+    let file = file.filter(|file| !file.is_empty())?;
+    (Some(launcher) == parent).then(|| PathBuf::from(file))
 }
 
 /// Writes a stop-signal line, ignoring every write error: the signal handling must not depend
@@ -8356,6 +8414,34 @@ mod hosting_bind_tests;
 #[cfg(test)]
 mod stop_signal_tests {
     use super::{StopCounter, StopSignal, StopStep, STOP_REPEAT_WINDOW};
+
+    /// The acknowledgement file is honoured only for the launcher that is this process's
+    /// parent: the variables are inherited by daemons started below another daemon's command.
+    #[test]
+    fn the_stop_acknowledgement_belongs_to_the_parent_launcher() {
+        use super::stop_acknowledgement_for as file;
+        let path = |name: &str| Some(std::ffi::OsString::from(name));
+        assert_eq!(
+            file(Some("41"), path("/tmp/x/acknowledged"), Some(41)),
+            Some(std::path::PathBuf::from("/tmp/x/acknowledged"))
+        );
+        for (launcher, named, parent) in [
+            (Some("41"), path("/tmp/x/acknowledged"), Some(42)),
+            (Some("41"), path("/tmp/x/acknowledged"), None),
+            (None, path("/tmp/x/acknowledged"), Some(41)),
+            (Some("41"), None, Some(41)),
+            (Some("41"), path(""), Some(41)),
+            (Some(""), path("/tmp/x/acknowledged"), Some(41)),
+            (Some("41 "), path("/tmp/x/acknowledged"), Some(41)),
+            (Some("launcher"), path("/tmp/x/acknowledged"), Some(41)),
+        ] {
+            assert_eq!(
+                file(launcher, named.clone(), parent),
+                None,
+                "{launcher:?} {named:?} {parent:?}"
+            );
+        }
+    }
     use proptest::prelude::*;
     use std::time::{Duration, Instant};
 

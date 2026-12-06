@@ -33,7 +33,8 @@ use super::{
     random_secret, release_storage_spill, reportable_exit_code, runtime_thread_counts,
     service_admission, session_rsa_cache, spawn_child, start_firestore_config_reload_supervisors,
     stop_child, storage_state, ui, wait_child, BoundAddrs, ExecPlan, Exporter, Listeners, Options,
-    RedactedRuntimeConfig, RuntimeConfig, Selection, ShutdownSignals, StopSignal, Verbosity,
+    RedactedRuntimeConfig, RuntimeConfig, Selection, ShutdownSignals, StopRequests, StopSignal,
+    Verbosity,
 };
 
 struct BoundStartup {
@@ -1337,7 +1338,7 @@ struct ReadySuite {
 async fn serve_suite(
     ready: ReadySuite,
     exec: Option<ExecPlan>,
-    signals: ShutdownSignals,
+    mut stops: StopRequests,
     ready_file: Option<PathBuf>,
     seed_command: Option<String>,
     seed_ready_file: Option<PathBuf>,
@@ -1372,9 +1373,8 @@ async fn serve_suite(
         pubsub,
         realtime_database,
     } = ready;
-    // From here on a second stop signal ends the process at once, whatever the shutdown is
-    // doing (the export on exit, the command's cleanup, the Functions shutdown).
-    let mut stops = signals.watch(quiet);
+    // A second stop signal ends the process at once, whatever the daemon is doing (the start,
+    // the export on exit, the command's cleanup, the Functions shutdown).
     let Listeners {
         firestore: grpc_listener,
         control: http_listener,
@@ -1726,7 +1726,10 @@ async fn serve_suite(
     }
     let mut seed_ready_guard = None;
     let mut owner_closed = Box::pin(super::owner_input_closed(owner_stdin));
-    if publication_error.is_none() {
+    // A stop requested while the daemon was still starting: neither the seed nor the command
+    // runs, and the shutdown below follows as for a stop right after the start.
+    let stopped_while_starting = stops.pending();
+    if publication_error.is_none() && stopped_while_starting.is_none() {
         if let Some(seed_cmd) = &seed_command {
             if !quiet {
                 outln!("  running seed command: {seed_cmd}");
@@ -1814,7 +1817,7 @@ async fn serve_suite(
     // The seed command was reaped (or stopped) above; a forced exit has no command to kill now.
     stops.set_command(None);
     // Every listener is now served, so an exec child can safely use all advertised endpoints.
-    let mut child = if publication_error.is_none() {
+    let mut child = if publication_error.is_none() && stopped_while_starting.is_none() {
         match &exec {
             Some(plan) => {
                 let env = child_environment(
@@ -1836,9 +1839,11 @@ async fn serve_suite(
     };
     let child_pid = child.as_ref().and_then(super::child_id);
     stops.set_command(child_pid);
-    let mut stopped_by = None;
+    let mut stopped_by = stopped_while_starting;
     let outcome = if let Some(error) = publication_error {
         Err(error)
+    } else if stopped_while_starting.is_some() {
+        Ok(None)
     } else {
         tokio::select! {
             () = &mut owner_closed => Ok(None),
@@ -2501,7 +2506,9 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         // The stop signals are installed before anything else: everything below this line
         // can advertise readiness, and a SIGTERM that arrives before its handler exists
         // terminates the process without running a destructor.
-        let signals = ShutdownSignals::install();
+        // They are watched from here on, too: a stop request during a long start (an import,
+        // the Functions start) is announced at once, and a second one ends the process.
+        let stops = ShutdownSignals::install().watch(quiet);
         let clock = make_clock(&cfg, clock_reading);
         let created_at = cfg.database_create_time.unwrap_or(cfg.clock_start);
         if created_at > cfg.clock_start {
@@ -2972,7 +2979,7 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
         serve_suite(
             ready,
             exec,
-            signals,
+            stops,
             ready_file,
             seed_command,
             seed_ready_file,

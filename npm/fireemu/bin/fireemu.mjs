@@ -12,9 +12,9 @@
 // published beside this launcher.
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { resolveBinary, ensureExecutable } from "../binary.mjs";
-import { constants as osConstants } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -72,17 +72,51 @@ function main() {
   //
   // SIGHUP (a closed terminal, a dropped SSH session) and SIGQUIT are stop requests too: the
   // daemon runs its graceful shutdown, export on exit included, for all four.
+  //
+  // One Ctrl-C reaches the daemon twice: from the terminal, which signals the whole foreground
+  // group, and from the forward below. The daemon takes a repeat within half a second for the
+  // same request and a later one for a second request, which stops it at once without the export
+  // on exit. A launcher that was late (suspended, or its event loop starved) must therefore not
+  // forward a signal the daemon has already acted on: the daemon creates `stopAcknowledged` when
+  // its shutdown begins, and the first signal is not forwarded once that file exists. The check
+  // is synchronous, so nothing can run between it and the forward. Every later signal is
+  // forwarded: it is a second request. (A first signal sent to the launcher alone while a signal
+  // sent to the daemon alone is already shutting it down is taken for the same request; send it
+  // again to stop at once.)
   let child;
+  let signalsSeen = 0;
+  let acknowledgementDir;
+  const env = { ...process.env };
+  if (process.platform !== "win32") {
+    try {
+      acknowledgementDir = mkdtempSync(join(tmpdir(), "fireemu-stop-"));
+      env.FIREEMU_LAUNCHER_PID = String(process.pid);
+      env.FIREEMU_STOP_ACK_FILE = join(acknowledgementDir, "acknowledged");
+    } catch {
+      // No temporary directory: every signal is forwarded, as before.
+      delete env.FIREEMU_LAUNCHER_PID;
+      delete env.FIREEMU_STOP_ACK_FILE;
+    }
+  }
+  const stopAcknowledged = () =>
+    env.FIREEMU_STOP_ACK_FILE !== undefined && existsSync(env.FIREEMU_STOP_ACK_FILE);
+  const removeAcknowledgement = () => {
+    if (acknowledgementDir) rmSync(acknowledgementDir, { recursive: true, force: true });
+  };
+  process.on("exit", removeAcknowledgement);
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) {
     process.on(signal, () => {
       // Windows delivers console Ctrl-C to the child directly; child.kill would forcefully
       // terminate it instead of requesting graceful shutdown. Only wait on that platform.
       if (process.platform === "win32") return;
+      signalsSeen += 1;
+      if (signalsSeen === 1 && stopAcknowledged()) return;
       // Do not use child.killed here: it means a signal was sent, not that the child exited.
       if (child.exitCode === null && child.signalCode === null) child.kill(signal);
     });
   }
   child = spawn(binary.path, process.argv.slice(2), {
+    env,
     stdio: "inherit",
     windowsHide: false,
   });
