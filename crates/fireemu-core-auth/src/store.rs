@@ -423,6 +423,20 @@ pub struct UserRecord {
     password: Option<PasswordDigest>,
 }
 
+impl UserRecord {
+    /// Whether the account lists a `password` provider: an address with a password credential
+    /// or an email-link sign-in. An address alone (an identity-provider account, or one an
+    /// admin created without a password) lists none, as the recorded lookup's
+    /// `providerUserInfo` shows.
+    #[must_use]
+    pub fn lists_password_provider(&self) -> bool {
+        self.email.is_some()
+            && (self.password.is_some()
+                || self.email_link_signin
+                || self.provider == Provider::EmailLink)
+    }
+}
+
 /// Borrowed account metadata. Exact-query selectors remain in the store's indexed setters.
 pub struct UserMetadataMut<'a> {
     /// Display name.
@@ -5458,10 +5472,14 @@ impl AuthStore {
             p.sign_in_provider_claim()
                 .clone_into(&mut claims.firebase.sign_in_provider);
         }
+        // The session's claims passed issuance, which checks them with the Functions SDK list
+        // (narrower than the Admin SDK one: Blocking Auth `sessionClaims` may use `email`,
+        // `sub` or the empty name). The refresh applies the same check, so it never refuses a
+        // session its sign-in accepted.
         for (k, v) in session.claims.entries() {
             claims
                 .custom
-                .insert(k, v.clone())
+                .insert_blocking_response(k, v.clone())
                 .map_err(|_| AuthError::InvalidRefreshToken)?;
         }
         Ok(claims)

@@ -738,7 +738,8 @@ fn provider_entry(
 #[must_use]
 pub fn user_record_json(u: &UserRecord) -> Value {
     let mut providers: Vec<Value> = Vec::new();
-    if let Some(email) = &u.email {
+    // The same `password` entry rule as the lookup's `providerUserInfo` (2026-12-06 review M5).
+    if let Some(email) = u.email.as_ref().filter(|_| u.lists_password_provider()) {
         providers.push(provider_entry(
             email,
             "password",
@@ -1552,6 +1553,8 @@ mod auth_event_shapes {
     fn password_user(email: &str, created: LogicalInstant) -> UserRecord {
         let mut store = AuthStore::new("demo-app", SplitMix64::new(1), TotpPolicy::default());
         let uid = store.create_user(NewUser::email(email), created).unwrap();
+        // Every recorded account had a password, which is what lists its `password` entry.
+        store.set_password(&uid, "hunter22", created).unwrap();
         let mut user = store.user(&uid).unwrap().clone();
         user.created_at = created;
         user
@@ -1773,6 +1776,122 @@ mod auth_event_shapes {
         let wire = user_record_json(&user);
         assert_eq!(wire["metadata"]["creationTime"], "2026-10-04T18:44:34Z");
         assert_eq!(wire["metadata"]["lastSignInTime"], "2026-10-04T18:44:35Z");
+    }
+
+    fn provider_ids(user: &UserRecord) -> Vec<String> {
+        user_record_json(user)["providerData"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["providerId"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Every combination of the account facts that decide `providerData` (2026-12-06 project
+    /// review M5). The `password` entry follows the lookup's `providerUserInfo` (recorded): an
+    /// address with a password credential or an email-link sign-in, never an address alone.
+    /// The cross product is a superset of the PICT table in the coverage ledger.
+    #[test]
+    fn the_password_entry_needs_a_password_or_an_email_link_not_only_an_email() {
+        use fireemu_core_auth::store::{FederatedIdentity, Provider};
+        let providers = [
+            Provider::Password,
+            Provider::EmailLink,
+            Provider::Federated("google.com".to_owned()),
+            Provider::Anonymous,
+            Provider::Custom,
+            Provider::Phone,
+        ];
+        let created = at(FRAME_55_SECOND, 0);
+        for bits in 0_u8..32 {
+            for provider in &providers {
+                let (email, password, link, phone, federated) = (
+                    bits & 1 != 0,
+                    bits & 2 != 0,
+                    bits & 4 != 0,
+                    bits & 8 != 0,
+                    bits & 16 != 0,
+                );
+                let mut store =
+                    AuthStore::new("demo-app", SplitMix64::new(1), TotpPolicy::default());
+                let new_user = NewUser {
+                    email: email.then(|| "m5@example.test".to_owned()),
+                    email_verified: false,
+                    provider: provider.clone(),
+                };
+                let uid = store.create_user(new_user, created).unwrap();
+                if password {
+                    store.set_password(&uid, "hunter22", created).unwrap();
+                }
+                let mut user = store.user(&uid).unwrap().clone();
+                user.provider = provider.clone();
+                user.email_link_signin = link;
+                if phone {
+                    user.phone_number = Some("+15550001234".to_owned());
+                }
+                if federated {
+                    user.federated = vec![FederatedIdentity {
+                        provider_id: "google.com".to_owned(),
+                        raw_id: "g-1".to_owned(),
+                        email: None,
+                        display_name: None,
+                        photo_url: None,
+                    }];
+                }
+                let mut expected = Vec::new();
+                if email && (password || link || *provider == Provider::EmailLink) {
+                    expected.push("password".to_owned());
+                }
+                if phone {
+                    expected.push("phone".to_owned());
+                }
+                if federated {
+                    expected.push("google.com".to_owned());
+                }
+                assert_eq!(
+                    provider_ids(&user),
+                    expected,
+                    "email={email} password={password} link={link} provider={provider:?} phone={phone} federated={federated}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_google_account_with_an_email_lists_only_google() {
+        // Review M5 repro: a signInWithIdp account carries the IdP's address but no password.
+        use fireemu_core_auth::store::{FederatedIdentity, Provider};
+        let mut store = AuthStore::new("demo-app", SplitMix64::new(1), TotpPolicy::default());
+        let uid = store
+            .create_user(
+                NewUser {
+                    email: Some("g@example.test".to_owned()),
+                    email_verified: true,
+                    provider: Provider::Federated("google.com".to_owned()),
+                },
+                at(FRAME_55_SECOND, 0),
+            )
+            .unwrap();
+        let mut user = store.user(&uid).unwrap().clone();
+        user.federated = vec![FederatedIdentity {
+            provider_id: "google.com".to_owned(),
+            raw_id: "g-1".to_owned(),
+            email: Some("g@example.test".to_owned()),
+            display_name: None,
+            photo_url: None,
+        }];
+        assert_eq!(provider_ids(&user), ["google.com"]);
+    }
+
+    #[test]
+    fn an_admin_created_email_only_account_lists_no_provider() {
+        // Review M5 repro: `createUser({email})` without a password.
+        let mut store = AuthStore::new("demo-app", SplitMix64::new(1), TotpPolicy::default());
+        let uid = store
+            .create_user(NewUser::email("e@example.test"), at(FRAME_55_SECOND, 0))
+            .unwrap();
+        let user = store.user(&uid).unwrap().clone();
+        assert_eq!(user_record_json(&user)["providerData"], json!([]));
     }
 
     #[test]

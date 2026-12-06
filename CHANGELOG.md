@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed refreshing an Auth session whose `beforeSignIn` blocking function selected `sessionClaims` named like protocol claims (`email`, `sub`, `email_verified`, the empty name, ...): the refresh now applies the same reserved-name check as the sign-in instead of the Admin SDK list, so `securetoken` no longer answers `INVALID_REFRESH_TOKEN` and client SDKs no longer sign the user out after an hour.
+- Fixed Auth trigger events (`auth.user().onCreate` / `onDelete`) listing a `password` entry in `providerData` for every account with an email address; the entry now appears only with a password credential or an email-link sign-in, matching the account lookup (`getUser()`), so identity-provider accounts and accounts created without a password no longer show it.
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed

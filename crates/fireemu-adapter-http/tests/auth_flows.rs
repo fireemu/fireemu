@@ -4654,6 +4654,71 @@ fn blocking_auth_receives_idp_context_and_can_select_session_claims() {
     }
 }
 
+/// beforeSignIn may select session claims whose names the Admin SDK reserves (`email`, `sub`,
+/// the empty name): the Functions SDK list is narrower. The session's refresh keeps working and
+/// carries the same claims as the sign-in token, in both refresh-token modes for a password
+/// sign-in and in the emulator mode for an identity-provider sign-in (2026-12-06 project
+/// review M2).
+#[test]
+fn before_sign_in_session_claims_with_protocol_names_survive_refresh() {
+    let session_claims = json!({
+        "email": "alias@example.com",
+        "email_verified": false,
+        "sub": "alias-subject",
+        "phone_number": "+15550009999",
+        "identities": "alias",
+        "sign_in_provider": "alias",
+        "": true,
+        "tier": "gold"
+    });
+    for stateless in [true, false] {
+        for idp in [false, true] {
+            // Without the emulator's stateless refresh tokens an identity-provider sign-in needs a
+            // configured provider; the password sign-in covers that mode.
+            if idp && !stateless {
+                continue;
+            }
+            let mut s = state();
+            s.stateless_refresh_tokens = stateless;
+            let path = if idp {
+                format!("{V1}/accounts:signInWithIdp")
+            } else {
+                sign_up(&s, "refresh-claims@example.com");
+                format!("{V1}/accounts:signInWithPassword")
+            };
+            let body = if idp {
+                let oidc =
+                    json!({"sub": "oidc-refresh-claims", "email": "refresh-idp@example.com"});
+                json!({"postBody": format!("providerId=oidc.corp&id_token={}", percent(&oidc.to_string())), "requestUri": DUMMY_URI})
+            } else {
+                json!({"email": "refresh-claims@example.com", "password": "hunter22"})
+            };
+            s.blocking = Some(Arc::new(FixedBeforeSignInHook {
+                response: json!({"userRecord": {"updateMask": "sessionClaims", "sessionClaims": session_claims}}),
+            }));
+            let (status, signed) = post(&s, &path, &body);
+            assert_eq!(status, 200, "stateless={stateless} idp={idp}: {signed}");
+            let first = claims(signed["idToken"].as_str().unwrap());
+            assert_eq!(first["tier"], "gold");
+
+            let (status, refreshed) = post(
+                &s,
+                "/securetoken.googleapis.com/v1/token",
+                &json!({"grant_type": "refresh_token", "refresh_token": signed["refreshToken"]}),
+            );
+            assert_eq!(status, 200, "stateless={stateless} idp={idp}: {refreshed}");
+            let second = claims(refreshed["id_token"].as_str().unwrap());
+            for name in session_claims.as_object().unwrap().keys() {
+                assert_eq!(
+                    second.get(name),
+                    first.get(name),
+                    "stateless={stateless} idp={idp}: claim {name:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn blocking_auth_forwards_raw_idp_credentials_only_when_opted_in() {
     let oidc = json!({

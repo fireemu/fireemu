@@ -10873,13 +10873,8 @@ fn account_providers(store: &AuthStore, uid: &LocalId) -> Vec<Value> {
     }
     // The official record lists a `password` provider for an email with a password or an
     // email-link sign-in, and nothing for an address that has neither.
-    if let Some(email) = &u.email {
-        if store.has_password(uid)
-            || u.email_link_signin
-            || u.provider == fireemu_core_auth::store::Provider::EmailLink
-        {
-            providers.push(json!({"providerId": "password", "rawId": email, "federatedId": email, "email": email, "displayName": u.display_name, "photoUrl": u.photo_url}));
-        }
+    if let Some(email) = u.email.as_ref().filter(|_| u.lists_password_provider()) {
+        providers.push(json!({"providerId": "password", "rawId": email, "federatedId": email, "email": email, "displayName": u.display_name, "photoUrl": u.photo_url}));
     }
     providers
 }
