@@ -3047,6 +3047,7 @@ fn post_to_a_priority_location_is_an_invalid_path_before_the_body_and_the_rules(
             ("/users/u1/.priority", "5"),
             ("/users/u1/.priority", "null"),
             ("/users/u1/.priority", "{x"),
+            ("/users/u1/.priority", ""),
             ("/absent/.priority", "5"),
             ("/.priority", "5"),
         ] {
@@ -3206,4 +3207,62 @@ fn post_generated_cases_refuse_in_the_official_emulator_order() {
         rows += 1;
     }
     assert_eq!(rows, 25);
+}
+
+#[test]
+fn post_length_limits_follow_the_official_emulator_thresholds() {
+    // The longest parent key the official emulator accepted a push under, measured by bisection
+    // for each prefix and body (review 2026-12-06 L6, Codex r1): a null is held to the child's
+    // keys summed without separators, a value to every place it writes with separators, and an
+    // object with children and a `.priority` to its keys and `.priority` summed without
+    // separators. One byte more is refused as data. Both profiles (production unrecorded).
+    let parse = error("Invalid data; couldn't parse JSON object, array, or value.");
+    let rows: [(&str, &str, usize); 25] = [
+        ("", "null", 748),
+        ("x/", "null", 747),
+        ("x/y/", "null", 746),
+        ("", "1", 747),
+        ("x/", "1", 745),
+        ("x/y/", "1", 743),
+        ("", r#"{"x":2}"#, 745),
+        ("x/", r#"{"x":2}"#, 743),
+        ("", r#"{".priority":1,"x":2}"#, 739),
+        ("x/", r#"{".priority":1,"x":2}"#, 738),
+        ("x/y/", r#"{".priority":1,"x":2}"#, 737),
+        ("", r#"{"x":{".priority":1,"y":2}}"#, 738),
+        ("", r#"{".priority":1,".value":2}"#, 747),
+        ("", r#"{".priority":"abc","x":2}"#, 739),
+        ("", r#"{"x":{".value":2,".priority":1}}"#, 745),
+        ("", r#"{"x":null}"#, 745),
+        ("", "{}", 747),
+        ("", r#"{".priority":1,"x":null,"z":1}"#, 739),
+        ("", r#"{"x":[{".priority":1,"y":1}]}"#, 737),
+        ("", r#"{"x":{".priority":1,".value":2}}"#, 745),
+        ("", r#"{"x":{".sv":"timestamp"},".priority":1}"#, 739),
+        ("", r#"{"abcde":{"fg":{".priority":1,"h":1}}}"#, 732),
+        ("", r#"{".priority":{".sv":"timestamp"},"x":1}"#, 739),
+        ("", r#"{".sv":"timestamp"}"#, 747),
+        ("", "[1]", 745),
+    ];
+    for strict in [false, true] {
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            42,
+        );
+        for (prefix, body, longest) in rows {
+            for (length, accepted) in [(longest, true), (longest + 1, false)] {
+                let target = format!("/{prefix}{}.json?ns=t1", "a".repeat(length));
+                let (status, answer) = call(&mut db, "POST", &target, body);
+                let label = format!("strict={strict} {prefix}+{length} {body}");
+                if accepted {
+                    assert_eq!(status, 200, "{label}: {answer}");
+                } else {
+                    assert_eq!((status, answer), (400, parse.clone()), "{label}");
+                }
+            }
+        }
+    }
 }

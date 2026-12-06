@@ -4102,3 +4102,67 @@ fn a_priority_read_is_judged_below_its_node_on_the_emulator_profile_and_at_it_on
         assert_eq!(denied, strict, "strict={strict} {replies:?}");
     }
 }
+
+#[test]
+fn a_conditional_priority_write_and_a_priority_stream_read_as_a_priority_get() {
+    // Measured on the official emulator with a write granted at `$uid` and a read only at
+    // `$field`: a conditional PUT of `/users/u1/.priority` (whose read check walks to the
+    // `.priority` child) answers 200 with the right ETag and 412 with another, and an event
+    // stream there opens. The strict profile judges the read at `/users/u1` (review
+    // 2026-12-06 P2), so both are refused.
+    let rules = r#"{"rules":{"users":{"$uid":{".write":true,"$field":{".read":true}}}}}"#;
+    for strict in [false, true] {
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            7,
+        );
+        load(&mut db, "pr", rules);
+        call(
+            &mut db,
+            "PUT",
+            "/users.json?ns=pr",
+            OWNER,
+            r#"{"u1":{".priority":7,"a":1}}"#,
+        );
+        let (tagged, _) = respond(
+            &mut db,
+            "GET",
+            "/users/u1/.priority.json?ns=pr",
+            &[
+                ("Authorization", "Bearer owner"),
+                ("X-Firebase-ETag", "true"),
+            ],
+            "",
+        );
+        let tag = tagged
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value.clone())
+            .expect("an ETag");
+        let target = "/users/u1/.priority.json?ns=pr";
+        let right = call(&mut db, "PUT", target, &[("if-match", tag.as_str())], "8");
+        let wrong = call(&mut db, "PUT", target, &[("if-match", "xyz")], "9");
+        if strict {
+            assert_eq!(right, (401, denied()));
+            assert_eq!(wrong, (401, denied()));
+        } else {
+            assert_eq!(right, (200, "8".to_owned()));
+            assert_eq!(wrong.0, 412, "{wrong:?}");
+        }
+        let stream = db.handle(
+            &request("GET", target, &[("Accept", "text/event-stream")], ""),
+            NOW,
+        );
+        match stream {
+            Handled::Stream { .. } => assert!(!strict, "strict opened a stream"),
+            Handled::Response { response, .. } => {
+                assert!(strict, "{response:?}");
+                assert_eq!(response.status, 401);
+            }
+        }
+    }
+}

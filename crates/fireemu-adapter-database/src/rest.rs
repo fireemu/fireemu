@@ -990,6 +990,10 @@ impl Database {
                     order: Vec::new(),
                 },
             ),
+            // The official emulator refuses a push below `.priority` before it reads the
+            // body (even an empty one) or the rules (review 2026-12-06 M4); production is
+            // unrecorded, so both profiles do.
+            "POST" if call.path.is_priority() => Err(Refusal::bad("Invalid path")),
             "POST" => self.post(
                 &call,
                 body(request, parsed, self.options.production_shapes)?,
@@ -1084,20 +1088,15 @@ impl Database {
     }
 
     fn post(&mut self, call: &Call<'_>, body: Body<'_>) -> Result<Handled, Refusal> {
-        // The official emulator refuses a push below `.priority` before it reads the body
-        // or the rules (review 2026-12-06 M4); production is unrecorded, so both profiles do.
-        if call.path.is_priority() {
-            return Err(Refusal::bad("Invalid path"));
-        }
         let value = body.json.map_err(|_| Refusal::bad(PARSE_ERROR))?;
         let id = self
             .push_ids
             .next(u64::try_from(call.context.now_millis).unwrap_or(0));
         let child = call.path.child(&id);
-        // The push child is longer than the parsed path: a body that would write beyond the
-        // path-length limit is refused as data before the rules, as the official emulator
-        // does (review 2026-12-06 L6; production unrecorded, so both profiles do).
-        if !Node::within_path_limit(&value, &child, &self.options.limits) {
+        // The push child is longer than the parsed path: a body the official emulator
+        // finds too long there is refused as data before the rules (review 2026-12-06 L6;
+        // production unrecorded, so both profiles do).
+        if !push_fits(&value, &child, &self.options.limits) {
             return Err(Refusal::bad(PARSE_ERROR));
         }
         let op = WriteOp::Set(&child, &value);
@@ -2492,6 +2491,42 @@ fn write_refusal(err: &DatabaseError, otherwise: impl FnOnce() -> Refusal) -> Re
         return Refusal::bad("could not set priority on non-existent node");
     }
     otherwise()
+}
+
+/// Whether the official emulator (v4.11.2, measured) accepts a push of `value` at `child`
+/// for its length. Three limits hold, each against the path-length limit:
+/// - the child's keys summed without separators, whatever the body (a null too);
+/// - for a value that is not null, every place it writes, separators counted
+///   ([`Node::within_path_limit`]);
+/// - for an object that holds children and a `.priority`, its keys and `.priority` summed
+///   without separators (a leaf's `.priority` beside `.value` is not counted).
+fn push_fits(value: &Json, child: &Path, limits: &Limits) -> bool {
+    fn priorities_fit(json: &Json, key_bytes: usize, limits: &Limits) -> bool {
+        match json {
+            Json::Object(map)
+                if map.contains_key(SERVER_VALUE_KEY) || map.contains_key(VALUE_KEY) =>
+            {
+                true
+            }
+            Json::Object(map) => {
+                (!map.contains_key(PRIORITY_KEY)
+                    || key_bytes + PRIORITY_KEY.len() <= limits.max_path_bytes)
+                    && map
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != PRIORITY_KEY)
+                        .all(|(key, member)| priorities_fit(member, key_bytes + key.len(), limits))
+            }
+            Json::Array(items) => items.iter().enumerate().all(|(index, item)| {
+                priorities_fit(item, key_bytes + index.to_string().len(), limits)
+            }),
+            _ => true,
+        }
+    }
+    let key_bytes: usize = child.keys().iter().map(String::len).sum();
+    key_bytes <= limits.max_path_bytes
+        && (matches!(value, Json::Null)
+            || (Node::within_path_limit(value, child, limits)
+                && priorities_fit(value, key_bytes, limits)))
 }
 
 /// The refusal for data the tree did not accept: the position of the first key, in
