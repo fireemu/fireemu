@@ -2703,6 +2703,18 @@ fn send(pid: u32, signal: rustix::process::Signal) {
     rustix::process::kill_process(pid, signal).unwrap();
 }
 
+/// Whether the daemon exits within `limit`, measured on the daemon alone: the wait for its
+/// command's group in [`finish`] can take its whole bound on Linux.
+#[cfg(unix)]
+fn exits_within(supervisor: &mut ChildGuard, limit: Duration) -> bool {
+    let child = supervisor.0.as_mut().expect("child is present");
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.try_wait().unwrap().is_some()
+}
+
 /// Waits (bounded) for the daemon, then for its command's group to empty, and only then reads
 /// the output: a daemon that died without stopping its command would otherwise leave the
 /// command holding the output pipes, and the read would never end.
@@ -2759,18 +2771,17 @@ fn the_export_runs_when_the_daemon_is_hung_up_or_quit() {
 #[test]
 fn a_second_interrupt_during_the_shutdown_forces_the_exit() {
     use rustix::process::Signal;
-    let (_dir, out, supervisor, command_group) =
+    let (_dir, out, mut supervisor, command_group) =
         signalled_export_run("forced", "trap '' INT TERM;");
     send(supervisor.id(), Signal::INT);
     std::thread::sleep(Duration::from_millis(1500));
-    let forced = Instant::now();
     send(supervisor.id(), Signal::INT);
+    let at_once = exits_within(&mut supervisor, Duration::from_secs(5));
     let output = finish(supervisor, command_group, "forced");
     let log = text(&output);
     assert!(
-        forced.elapsed() < Duration::from_secs(5),
-        "the second interrupt stopped the daemon at once ({:?}): {log}",
-        forced.elapsed()
+        at_once,
+        "the second interrupt stopped the daemon at once: {log}"
     );
     assert_eq!(output.status.code(), Some(130), "{log}");
     assert!(
@@ -2790,7 +2801,7 @@ fn a_second_interrupt_during_the_shutdown_forces_the_exit() {
 #[test]
 fn a_second_interrupt_forces_the_exit_while_stdout_is_blocked() {
     use rustix::process::Signal;
-    let (_dir, out, supervisor, command_group) = signalled_export_run(
+    let (_dir, out, mut supervisor, command_group) = signalled_export_run(
         "forced-blocked-stdout",
         // A writer still alive after two seconds is blocked on the full pipe; otherwise the
         // run never reports ready.
@@ -2798,14 +2809,13 @@ fn a_second_interrupt_forces_the_exit_while_stdout_is_blocked() {
     );
     send(supervisor.id(), Signal::INT);
     std::thread::sleep(Duration::from_millis(1500));
-    let forced = Instant::now();
     send(supervisor.id(), Signal::INT);
+    let at_once = exits_within(&mut supervisor, Duration::from_secs(5));
     let output = finish(supervisor, command_group, "forced-blocked-stdout");
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(
-        forced.elapsed() < Duration::from_secs(5),
-        "the second interrupt stopped the daemon at once ({:?}): {log}",
-        forced.elapsed()
+        at_once,
+        "the second interrupt stopped the daemon at once: {log}"
     );
     assert_eq!(output.status.code(), Some(130), "{log}");
     assert!(
