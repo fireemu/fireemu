@@ -2992,38 +2992,52 @@ fn a_late_launcher_forward_of_one_stop_request_does_not_skip_the_export() {
 #[test]
 fn a_stop_during_the_start_runs_no_command() {
     use rustix::process::Signal;
-    for delay in [20_u64, 40, 60, 80, 120, 160, 240] {
-        let dir = scratch(&format!("stop-while-starting-{delay}"));
-        let out = dir.join("out");
-        let ran = dir.join("ran");
-        let mut supervisor = ChildGuard::new(
-            exec()
-                .args(["--import"])
-                .arg(fixture("official-multiproduct"))
-                .arg("--export-on-exit")
-                .arg(&out)
-                .args(["--", "/bin/sh", "-c"])
-                .arg(format!(
-                    "touch {}; while :; do sleep 1; done",
-                    ran.display()
-                ))
-                .spawn()
-                .unwrap(),
-        );
-        std::thread::sleep(Duration::from_millis(delay));
-        send(supervisor.id(), Signal::TERM);
-        let stopped = exits_within(&mut supervisor, Duration::from_secs(60));
-        let command_ran = ran.exists();
-        let output = supervisor.wait_with_output().unwrap();
-        let log = text(&output);
-        assert!(stopped, "the daemon stopped: {log}");
-        if output.status.code().is_none() || command_ran {
-            continue;
-        }
-        assert!(log.contains("shutting down (SIGTERM)"), "{log}");
-        assert!(!log.contains("running command"), "{log}");
-        assert!(!log.contains("received again"), "{log}");
-    }
+    use std::io::{Read as _, Write as _};
+    let dir = scratch("stop-while-starting");
+    let out = dir.join("out");
+    let ran = dir.join("ran");
+    // The start is held at its first line of output by a pipe that is already full, so the
+    // stop certainly arrives while the daemon is starting (a start takes only milliseconds).
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+    rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+    while writer.write(&[b'.'; 4096]).is_ok() {}
+    rustix::fs::fcntl_setfl(&writer, flags).unwrap();
+    let mut supervisor = ChildGuard::new(
+        exec()
+            .args(["--import"])
+            .arg(fixture("official-multiproduct"))
+            .arg("--export-on-exit")
+            .arg(&out)
+            .args(["--", "/bin/sh", "-c"])
+            .arg(format!(
+                "touch {}; while :; do sleep 1; done",
+                ran.display()
+            ))
+            .stdout(writer)
+            .spawn()
+            .unwrap(),
+    );
+    // Long enough for the daemon to install its handlers and reach the line it waits at; a
+    // daemon that had not would die of the signal and fail the exit code below.
+    std::thread::sleep(Duration::from_secs(3));
+    send(supervisor.id(), Signal::TERM);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!ran.exists(), "the start was held before the command");
+    let drained = std::thread::spawn(move || {
+        let mut printed = Vec::new();
+        let _ = reader.read_to_end(&mut printed);
+        String::from_utf8_lossy(&printed).into_owned()
+    });
+    let stopped = exits_within(&mut supervisor, Duration::from_secs(60));
+    let output = supervisor.wait_with_output().unwrap();
+    let log = format!("{}{}", drained.join().unwrap(), text(&output));
+    assert!(stopped, "the daemon stopped: {log}");
+    assert_eq!(output.status.code(), Some(0), "{log}");
+    assert!(!ran.exists(), "the command did not run: {log}");
+    assert!(log.contains("shutting down (SIGTERM)"), "{log}");
+    assert!(!log.contains("running command"), "{log}");
+    assert!(!log.contains("received again"), "{log}");
 }
 
 /// Closing the terminal hangs it up: the daemon gets SIGHUP and every later write to the terminal
