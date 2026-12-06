@@ -412,7 +412,8 @@ pub struct Regex {
 
 impl PartialEq for Regex {
     fn eq(&self, other: &Self) -> bool {
-        self.node == other.node && self.groups == other.groups
+        // The tree holds everything a pattern means: each capturing group carries its index.
+        self.node == other.node
     }
 }
 
