@@ -1774,6 +1774,8 @@ async fn serve_suite(
                                 #[cfg(windows)]
                                 super::sweep_child_tree(&mut seed_child, pid).await;
                             }
+                            // Reaped: a forced exit must not signal its (reusable) pid.
+                            stops.set_command(None);
                             match status {
                                 Ok(status) if status.success() => {
                                     if !quiet {

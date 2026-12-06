@@ -3436,10 +3436,17 @@ fn child_environment(
 /// The command runs in its own process group when the supervisor is not on a terminal
 /// (CI, a script), so a signal reaches its whole tree; on a terminal it stays in the
 /// foreground group so it keeps the terminal and receives Ctrl-C itself.
+///
+/// The answer is taken once, the first time it is asked (the stop-signal handlers ask it at
+/// startup), and kept: after the terminal hangs up stdin stops being a terminal, and a command
+/// spawned in the foreground group would otherwise be signalled as a process group it never had.
 #[cfg(not(windows))]
 fn own_process_group() -> bool {
-    use std::io::IsTerminal as _;
-    !std::io::stdin().is_terminal()
+    static OWN_GROUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN_GROUP.get_or_init(|| {
+        use std::io::IsTerminal as _;
+        !std::io::stdin().is_terminal()
+    })
 }
 
 #[cfg(unix)]
@@ -5255,8 +5262,9 @@ pub(crate) struct ShutdownSignals {
     handlers: [(StopSignal, Option<tokio::signal::unix::Signal>); 4],
 }
 
-/// A signal that asks the daemon to stop.
+/// A signal that asks the daemon to stop. Windows raises only `Interrupt` (Ctrl-C).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum StopSignal {
     /// SIGINT, which is also what Ctrl-C raises.
     Interrupt,
@@ -5268,6 +5276,7 @@ pub(crate) enum StopSignal {
     Quit,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl StopSignal {
     pub(crate) const ALL: [Self; 4] = [Self::Interrupt, Self::Terminate, Self::Hangup, Self::Quit];
 
@@ -5361,8 +5370,9 @@ impl StopCounter {
 /// The first stop request, as the serving loop sees it.
 pub(crate) struct StopRequests {
     requests: tokio::sync::mpsc::UnboundedReceiver<StopSignal>,
-    /// The exec or seed command running now (0: none), killed by a forced exit.
-    command: Arc<std::sync::atomic::AtomicU32>,
+    /// The exec or seed command running now, killed by a forced exit. A forced exit holds the
+    /// lock from reading it to the process exit, so a command cleared here is never signalled.
+    command: Arc<Mutex<Option<u32>>>,
 }
 
 impl StopRequests {
@@ -5376,8 +5386,10 @@ impl StopRequests {
 
     /// Records the command a forced exit must not leave behind (`None` once it was reaped).
     pub(crate) fn set_command(&self, pid: Option<u32>) {
-        self.command
-            .store(pid.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+        *self
+            .command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pid;
     }
 }
 
@@ -5386,6 +5398,9 @@ impl ShutdownSignals {
     /// or a test can observe as readiness. A handler that cannot be installed never
     /// resolves, which is what a platform without the signal already did.
     pub(crate) fn install() -> Self {
+        // Fix the command's signal target while stdin is still what the operator started us on.
+        #[cfg(not(windows))]
+        let _ = own_process_group();
         Self {
             #[cfg(unix)]
             handlers: StopSignal::ALL
@@ -5433,7 +5448,7 @@ impl ShutdownSignals {
     /// process at once with a message, killing the running command.
     pub(crate) fn watch(mut self, quiet: bool) -> StopRequests {
         let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
-        let command = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let command = Arc::new(Mutex::new(None));
         let running = command.clone();
         tokio::spawn(async move {
             let mut counter = StopCounter::default();
@@ -5441,15 +5456,21 @@ impl ShutdownSignals {
                 let signal = self.recv().await;
                 match counter.observe(std::time::Instant::now()) {
                     StopStep::Begin => {
-                        if !quiet {
-                            outln!("{}", signal.announcement());
-                        }
+                        // The request goes out before the line: no output failure may keep
+                        // the shutdown from starting.
                         let _ = sender.send(signal);
+                        if !quiet {
+                            diagnostic(
+                                std::io::stdout(),
+                                &crate::term::paint(
+                                    crate::term::Stream::Stdout,
+                                    &signal.announcement(),
+                                ),
+                            );
+                        }
                     }
                     StopStep::Duplicate => {}
-                    StopStep::Force => {
-                        force_exit(signal, running.load(std::sync::atomic::Ordering::SeqCst))
-                    }
+                    StopStep::Force => force_exit(signal, &running),
                 }
             }
         });
@@ -5457,18 +5478,36 @@ impl ShutdownSignals {
     }
 }
 
+/// Writes a stop-signal line, ignoring every write error: the signal handling must not depend
+/// on whether anybody can read it (a full disk, a closed pipe, a hung-up terminal).
+fn diagnostic(mut stream: impl std::io::Write, line: &str) {
+    let _ = writeln!(stream, "{line}");
+}
+
 /// Stops the process on a second stop request, without the export or the rest of the cleanup.
-fn force_exit(signal: StopSignal, command: u32) -> ! {
-    errln!(
-        "{} received again: stopping now, without the export on exit or the rest of the shutdown",
-        signal.name()
-    );
+fn force_exit(signal: StopSignal, command: &Mutex<Option<u32>>) -> ! {
+    // Held until the exit: the serving loop cannot clear (and the command cannot be reaped and
+    // its pid reused) between the read and the kill.
+    let command = command
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(not(windows))]
-    if command != 0 {
-        signal_child(command, "-KILL");
+    if let Some(pid) = *command {
+        signal_child(pid, "-KILL");
     }
+    // Windows ends the command's Job Object with the process.
     #[cfg(windows)]
-    let _ = command;
+    let _ = &command;
+    diagnostic(
+        std::io::stderr(),
+        &term::paint(
+            term::Stream::Stderr,
+            &format!(
+                "error: {} received again: stopping now, without the export on exit or the rest of the shutdown",
+                signal.name()
+            ),
+        ),
+    );
     std::process::exit(128 + signal.number())
 }
 
@@ -8356,6 +8395,30 @@ mod stop_signal_tests {
         let mut late = StopCounter::default();
         assert_eq!(late.observe(start + edge), StopStep::Begin);
         assert_eq!(late.observe(start), StopStep::Duplicate);
+    }
+
+    struct Full(Vec<u8>);
+
+    impl std::io::Write for Full {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // A stop-signal line that cannot be written (stderr on a full disk, a hung-up terminal)
+    // must not panic the watcher: the forced exit and the shutdown request depend on it.
+    #[test]
+    fn a_stop_line_that_cannot_be_written_is_dropped_without_a_panic() {
+        let mut full = Full(Vec::new());
+        super::diagnostic(&mut full, "SIGINT received again");
+        assert_eq!(full.0, b"SIGINT received again");
+        let mut written = Vec::new();
+        super::diagnostic(&mut written, "shutting down (SIGHUP)");
+        assert_eq!(written, b"shutting down (SIGHUP)\n");
     }
 
     proptest! {

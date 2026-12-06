@@ -200,9 +200,17 @@ pub(crate) fn write_parts(out: &mut impl std::io::Write, parts: &[&[u8]], stream
     }
 }
 
-/// Writes `text` to stdout, silently stopping if nobody reads it any more ([`reader_gone`]).
+/// Writes `text` to stdout, silently stopping if the downstream pipe closed (`BrokenPipe`).
+/// This carries a command's product (`plan`, `doctor`, help), so any other failure, EIO
+/// included, still panics rather than exit 0 with the output cut short.
 pub(crate) fn write_stdout(text: &str) {
-    write_parts(&mut std::io::stdout().lock(), &[text.as_bytes()], "stdout");
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = std::io::Write::write_all(&mut out, text.as_bytes()) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            return;
+        }
+        panic!("failed printing to stdout: {err}");
+    }
 }
 
 /// Writes `text` followed by a newline to stdout, silently stopping if nobody reads it any more.
