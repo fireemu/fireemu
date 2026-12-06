@@ -12891,6 +12891,7 @@ fn batch_row_user(
         phone_number,
         disabled: opt_bool(row, "disabled")?.unwrap_or(false),
         provider,
+        email_link_signin: false,
         custom_claims,
         created_at: millis_field(row, "createdAt").unwrap_or(at),
         last_sign_in_at: millis_field(row, "lastLoginAt"),

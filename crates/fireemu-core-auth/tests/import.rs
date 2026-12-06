@@ -37,6 +37,7 @@ fn account(local_id: &str) -> ImportedUser {
         phone_number: None,
         disabled: false,
         provider: Provider::Anonymous,
+        email_link_signin: false,
         custom_claims: CustomClaims::default(),
         created_at: t(-1_000),
         last_sign_in_at: None,
@@ -629,4 +630,34 @@ fn an_imported_hash_is_never_exported_as_an_emulator_form_and_debug_redacts_it()
         salt: vec![8; 4],
     };
     assert_eq!(format!("{imported:?}"), "ImportedPasswordHash([redacted])");
+}
+
+/// An import carries the account's record of an email-link sign-in, so the account lists its
+/// `password` provider afterwards whatever provider it is attributed to.
+#[test]
+fn an_imported_email_link_sign_in_is_kept() {
+    for (provider, flag, listed) in [
+        (Provider::Federated("google.com".to_owned()), true, true),
+        (Provider::Federated("google.com".to_owned()), false, false),
+        (Provider::Phone, true, true),
+        (Provider::Password, false, false),
+        (Provider::EmailLink, false, true),
+    ] {
+        let mut store = store();
+        let uid = store
+            .import_user(ImportedUser {
+                email: Some("link@example.com".to_owned()),
+                provider: provider.clone(),
+                email_link_signin: flag,
+                ..account("user-link")
+            })
+            .expect("the import succeeds");
+        let user = store.user_by_id(uid.as_str()).expect("the account exists");
+        assert_eq!(user.email_link_signin, flag, "{provider:?}");
+        assert_eq!(
+            user.lists_password_provider(),
+            listed,
+            "{provider:?} {flag}"
+        );
+    }
 }

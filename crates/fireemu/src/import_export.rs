@@ -2632,6 +2632,7 @@ fn imported_user(record: &UserRecord, path: &Path) -> Result<ImportedUser, Artif
         phone_number: record.phone_number.clone(),
         disabled: record.disabled,
         provider: provider_of(record),
+        email_link_signin: record.email_link_signin,
         custom_claims,
         created_at,
         last_sign_in_at: match record.last_login_at.as_deref() {
@@ -2750,6 +2751,12 @@ fn provider_of(record: &UserRecord) -> Provider {
     }
     if has("phone") {
         return Provider::Phone;
+    }
+    // An address and nothing else: an account an admin created without a password, or one whose
+    // password was removed. It lists no provider, and it is not anonymous (a batch import
+    // attributes it the same way).
+    if record.email.is_some() {
+        return Provider::Password;
     }
     Provider::Anonymous
 }
@@ -4131,9 +4138,11 @@ fn exported_account(
         None => (None, None, Vec::new()),
     };
     let has_password = password.is_some();
+    // The account's own record of an email-link sign-in, whatever else it holds (a password, a
+    // linked identity provider): the lookup reports it the same way.
     let email_link_signin =
-        user.provider == fireemu_core_auth::store::Provider::EmailLink && !has_password;
-    let providers = exported_providers(user, has_password, email_link_signin);
+        user.email_link_signin || user.provider == fireemu_core_auth::store::Provider::EmailLink;
+    let providers = exported_providers(user);
     let mut mfa_info = Vec::new();
     for factor in user.mfa.phone_factors() {
         mfa_info.push(MfaEnrollment {
@@ -4187,15 +4196,16 @@ fn exported_account(
     }
 }
 
-fn exported_providers(
-    user: &fireemu_core_auth::store::UserRecord,
-    has_password: bool,
-    email_link_signin: bool,
-) -> Vec<ProviderUserInfo> {
+/// The providers an account lists, by the rule the lookup and the Auth trigger events use
+/// ([`fireemu_core_auth::store::UserRecord::lists_password_provider`]): an address alone lists no
+/// `password` provider.
+fn exported_providers(user: &fireemu_core_auth::store::UserRecord) -> Vec<ProviderUserInfo> {
     let mut providers = Vec::new();
-    if let Some(email) = user.email.as_ref().filter(|_| {
-        matches!(&user.provider, Provider::Password) || has_password || email_link_signin
-    }) {
+    if let Some(email) = user
+        .email
+        .as_ref()
+        .filter(|_| user.lists_password_provider())
+    {
         providers.push(ProviderUserInfo {
             provider_id: "password".to_owned(),
             raw_id: email.clone(),
@@ -8215,6 +8225,141 @@ mod tests {
         );
     }
 
+    /// An account as an import would install it, for the round-trip tests below.
+    fn source_account(local_id: &str, email: &str) -> fireemu_core_auth::store::ImportedUser {
+        use fireemu_core_types::time::LogicalInstant;
+        fireemu_core_auth::store::ImportedUser {
+            local_id: local_id.to_owned(),
+            email: Some(email.to_owned()),
+            email_verified: false,
+            display_name: None,
+            photo_url: None,
+            phone_number: None,
+            disabled: false,
+            provider: fireemu_core_auth::store::Provider::Password,
+            email_link_signin: false,
+            custom_claims: fireemu_core_auth::claims::CustomClaims::default(),
+            created_at: LogicalInstant::from_nanos(1_000_000_000),
+            last_sign_in_at: None,
+            last_refresh_at: None,
+            tokens_valid_after: LogicalInstant::from_nanos(1_000_000_000),
+            federated: Vec::new(),
+            password: None,
+            imported_password: None,
+            allow_shared_email: false,
+            totp_factors: Vec::new(),
+            phone_factors: Vec::new(),
+        }
+    }
+
+    /// Exports `account`, imports the record into a fresh store and exports it again: the
+    /// archive lists the `password` provider exactly when the lookup and the Auth triggers do,
+    /// and neither that nor the record of an email-link sign-in changes on the way.
+    fn round_trip(
+        account: fireemu_core_auth::store::ImportedUser,
+    ) -> (
+        fireemu_core_export::auth::UserRecord,
+        fireemu_core_auth::store::Provider,
+    ) {
+        use fireemu_core_auth::mfa::TotpPolicy;
+        use fireemu_core_auth::store::AuthStore;
+        use fireemu_core_types::determinism::SplitMix64;
+
+        let mut source = AuthStore::new("demo-app", SplitMix64::new(31), TotpPolicy::default());
+        let uid = source.import_user(account).expect("the source account");
+        let original = source.user_by_id(uid.as_str()).expect("the account exists");
+        let exported = super::exported_account(&source, original, None);
+        assert_eq!(
+            exported
+                .provider_user_info
+                .iter()
+                .any(|provider| provider.provider_id == "password"),
+            original.lists_password_provider(),
+            "the export lists the password provider exactly when the lookup does"
+        );
+        assert_eq!(exported.email_link_signin, original.email_link_signin);
+        let imported = super::imported_user(&exported, std::path::Path::new("accounts.json"))
+            .expect("the exported account imports");
+        let mut target = AuthStore::new("demo-app", SplitMix64::new(37), TotpPolicy::default());
+        let imported_uid = target.import_user(imported).expect("the account imports");
+        let restored = target
+            .user_by_id(imported_uid.as_str())
+            .expect("the imported account exists");
+        assert_eq!(
+            restored.lists_password_provider(),
+            original.lists_password_provider()
+        );
+        assert_eq!(restored.email_link_signin, original.email_link_signin);
+        let again = super::exported_account(&target, restored, None);
+        assert_eq!(again.provider_user_info, exported.provider_user_info);
+        assert_eq!(again.email_link_signin, exported.email_link_signin);
+        assert_eq!(again.email, exported.email);
+        assert_eq!(again.password_hash, exported.password_hash);
+        (exported, restored.provider.clone())
+    }
+
+    /// An account an admin created with an address and no password lists no `password` provider
+    /// in the lookup or the trigger events, and none in the archive; the import still takes it
+    /// for an email account, not an anonymous one.
+    #[test]
+    fn an_address_only_account_round_trips_without_a_password_provider() {
+        use fireemu_core_auth::store::Provider;
+
+        let (exported, provider) =
+            round_trip(source_account("admin-made", "admin-made@example.com"));
+        assert!(exported.provider_user_info.is_empty(), "{exported:?}");
+        assert!(!exported.email_link_signin);
+        assert_eq!(provider, Provider::Password);
+    }
+
+    /// An identity-provider account that later signed in by email link keeps that record and
+    /// its `password` provider entry through the archive; without the sign-in it lists only
+    /// the identity provider.
+    #[test]
+    fn an_email_link_sign_in_on_a_federated_account_round_trips() {
+        use fireemu_core_auth::store::{FederatedIdentity, ImportedUser, Provider};
+
+        for (signed_in_by_link, listed) in [
+            (true, vec!["password", "google.com"]),
+            (false, vec!["google.com"]),
+        ] {
+            let (exported, _) = round_trip(ImportedUser {
+                provider: Provider::Federated("google.com".to_owned()),
+                email_link_signin: signed_in_by_link,
+                federated: vec![FederatedIdentity {
+                    provider_id: "google.com".to_owned(),
+                    raw_id: "google-federated-link".to_owned(),
+                    email: Some("federated-link@example.com".to_owned()),
+                    display_name: None,
+                    photo_url: None,
+                }],
+                ..source_account("federated-link", "federated-link@example.com")
+            });
+            assert_eq!(exported.email_link_signin, signed_in_by_link);
+            let providers: Vec<&str> = exported
+                .provider_user_info
+                .iter()
+                .map(|provider| provider.provider_id.as_str())
+                .collect();
+            assert_eq!(providers, listed);
+        }
+    }
+
+    /// A password account that also signed in by email link keeps both through the archive.
+    #[test]
+    fn an_email_link_sign_in_on_a_password_account_round_trips() {
+        use fireemu_core_auth::store::{ImportedUser, Provider};
+
+        let (exported, provider) = round_trip(ImportedUser {
+            email_link_signin: true,
+            password: Some(("salt".to_owned(), "a-password".to_owned())),
+            ..source_account("both", "both@example.com")
+        });
+        assert!(exported.email_link_signin);
+        assert!(exported.password_hash.is_some());
+        assert_eq!(provider, Provider::Password);
+    }
+
     #[test]
     fn a_hashless_password_provider_with_an_email_stays_password() {
         use fireemu_core_export::auth::{ProviderUserInfo, UserRecord};
@@ -8314,8 +8459,12 @@ mod tests {
             .all(|provider| provider.provider_id != "password"));
     }
 
+    /// A `password` entry with neither a password nor an email-link sign-in behind it is not
+    /// listed again: the official emulator keeps that entry only for an address with a
+    /// `passwordHash` or `emailLinkSignin` (firebase-tools `auth/state.js`, `updateUserByLocalId`),
+    /// and the lookup lists none. The other linked providers stay.
     #[test]
-    fn hashless_password_provider_with_federated_identity_is_preserved() {
+    fn a_hashless_password_entry_beside_a_federated_identity_is_not_listed_again() {
         use fireemu_core_auth::mfa::TotpPolicy;
         use fireemu_core_auth::store::AuthStore;
         use fireemu_core_export::auth::{ProviderUserInfo, UserRecord};
@@ -8347,7 +8496,7 @@ mod tests {
             store.user_by_id(uid.as_str()).expect("the account exists"),
             None,
         );
-        assert!(exported
+        assert!(!exported
             .provider_user_info
             .iter()
             .any(|provider| provider.provider_id == "password"));
@@ -8357,8 +8506,12 @@ mod tests {
             .any(|provider| provider.provider_id == "google.com"));
     }
 
+    /// A `password` entry with neither a password nor an email-link sign-in behind it is not
+    /// listed again: the official emulator keeps that entry only for an address with a
+    /// `passwordHash` or `emailLinkSignin` (firebase-tools `auth/state.js`, `updateUserByLocalId`),
+    /// and the lookup lists none. The other linked providers stay.
     #[test]
-    fn hashless_password_provider_with_phone_identity_is_preserved() {
+    fn a_hashless_password_entry_beside_a_phone_identity_is_not_listed_again() {
         use fireemu_core_auth::mfa::TotpPolicy;
         use fireemu_core_auth::store::AuthStore;
         use fireemu_core_export::auth::{ProviderUserInfo, UserRecord};
@@ -8384,7 +8537,7 @@ mod tests {
             store.user_by_id(uid.as_str()).expect("the account exists"),
             None,
         );
-        assert!(exported
+        assert!(!exported
             .provider_user_info
             .iter()
             .any(|provider| provider.provider_id == "password"));

@@ -1117,6 +1117,8 @@ pub struct ImportedUser {
     pub disabled: bool,
     /// The sign-in provider the account is attributed to.
     pub provider: Provider,
+    /// Whether the account ever signed in by email link (`emailLinkSignin`).
+    pub email_link_signin: bool,
     /// Custom claims.
     pub custom_claims: CustomClaims,
     /// When the account was created.
@@ -2999,7 +3001,7 @@ impl AuthStore {
                 // production bound; an artifact import assigns its own second afterwards.
                 emulator_valid_since: Some(Self::unix_second(user.tokens_valid_after)),
                 custom_auth: false,
-                email_link_signin: false,
+                email_link_signin: user.email_link_signin,
                 email_link_created: false,
                 initial_email: None,
                 removed_password_updated_at: None,

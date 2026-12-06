@@ -1443,6 +1443,7 @@ mod tests {
                 phone_number: None,
                 disabled: false,
                 provider: Provider::Password,
+                email_link_signin: false,
                 custom_claims: fireemu_core_auth::claims::CustomClaims::default(),
                 created_at: at,
                 last_refresh_at: None,

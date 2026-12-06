@@ -106,6 +106,7 @@ fn imported(local_id: &str, tokens_valid_after: i64) -> ImportedUser {
         phone_number: None,
         disabled: false,
         provider: Provider::Anonymous,
+        email_link_signin: false,
         custom_claims: CustomClaims::default(),
         created_at: at(NOW - 5_000),
         last_sign_in_at: None,

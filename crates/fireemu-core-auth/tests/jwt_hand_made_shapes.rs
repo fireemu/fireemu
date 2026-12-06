@@ -272,6 +272,7 @@ fn store_for(profile: Profile, account: Account) -> (AuthStore, LocalId) {
                 phone_number: None,
                 disabled: false,
                 provider: Provider::Password,
+                email_link_signin: false,
                 custom_claims: CustomClaims::default(),
                 created_at: at(CREATED_AT),
                 last_sign_in_at: None,

@@ -24,6 +24,7 @@ fn import(store: &mut AuthStore, id: &str, email: Option<&str>, phone: Option<&s
             phone_number: phone.map(str::to_owned),
             disabled: false,
             provider: Provider::Anonymous,
+            email_link_signin: false,
             custom_claims: CustomClaims::default(),
             created_at: NOW,
             last_refresh_at: None,
