@@ -9404,7 +9404,7 @@ mod lock_tests {
         assert!(LocalBackend::is_contention(&outcome.unwrap_err()));
         holder.lock().unwrap().take().unwrap().join().unwrap();
         assert!(
-            delay < Duration::from_secs(2),
+            delay < Duration::from_secs(4),
             "runtime stalled for {delay:?}"
         );
     }

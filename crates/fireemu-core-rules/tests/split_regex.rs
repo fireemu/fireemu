@@ -823,6 +823,62 @@ fn zero_width_escapes_answer_as_the_official_emulator_measured() {
     }
 }
 
+/// RE2's `\\Q...\\E` quotes a literal (RE2 syntax; not yet measured on the official emulator):
+/// the quoted text stands for itself up to `\\E` or the end of the pattern, a quantifier after
+/// it binds to its last character, and the ruleset loads.
+#[test]
+fn quoted_literals_stand_for_themselves() {
+    for (condition, expected) in [
+        (r#""a.b".split("\\Q.\\E").size() == 2"#, true),
+        (r#""axb".split("\\Q.\\E").size() == 1"#, true),
+        (r#""a+b".matches("a\\Q+\\Eb")"#, true),
+        (r#""aab".matches("a\\Q+\\Eb")"#, false),
+        (r#""a.++b".matches("a\\Q.+\\E+b")"#, true),
+        (r#""a.+.+b".matches("a\\Q.+\\E+b")"#, false),
+        (r#""a(.".matches("a\\Q(.")"#, true),
+        (r#""a\\E".matches("a\\Q\\\\E")"#, false),
+        (r#""a\\".matches("a\\Q\\\\E")"#, true),
+        (r#""a]".matches("a[\\Q]\\E]")"#, true),
+        (r#""\\Qa".matches("\\\\Qa")"#, true),
+        (r#""((((((((((".matches("\\Q((((((((((\\E")"#, true),
+    ] {
+        for mode in [STRICT, EMULATOR] {
+            assert_eq!(allowed(condition, mode), expected, "{mode:?} {condition}");
+        }
+    }
+}
+
+/// A literal pattern with a lone surrogate unit is still compiled with the ruleset: a
+/// malformed one fails the load instead of becoming a soft error that `|| true` absorbs, and a
+/// well-formed one loads (`replace()` is compiled only where it is evaluated).
+#[test]
+fn ill_formed_literal_patterns_are_judged_at_load() {
+    for condition in [
+        r#""abc".matches("(\ud83d") || true"#,
+        r#""abc".split("(\ud83d").size() == 1 || true"#,
+    ] {
+        assert!(
+            parse_ruleset(&source(&[condition.to_owned()])).is_err(),
+            "{condition}"
+        );
+    }
+    for condition in [
+        r#""abc".matches("a\ud83d") || true"#,
+        r#""abc".split("\ud83d").size() == 1 || true"#,
+        r#""abc".replace("(\ud83d", "x") == "abc" || true"#,
+    ] {
+        assert!(
+            parse_ruleset(&source(&[condition.to_owned()])).is_ok(),
+            "{condition}"
+        );
+    }
+    // A lone unit as a class member is not modelled: the ruleset loads, and under the emulator
+    // profile the request fails closed, which `|| true` does not absorb. (Under strict every
+    // pattern that holds a lone unit is an ordinary error of the expression.)
+    assert!(!allowed(r#""a".matches("[\ud83d]") || true"#, EMULATOR));
+    assert!(allowed(r#""a".matches("[\ud83d]") || true"#, STRICT));
+}
+
 /// The step budget is shared by every start position of one `split()`: each start alone is
 /// cheap, and together they exhaust it, where one full match does not.
 #[test]

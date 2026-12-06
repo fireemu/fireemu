@@ -217,16 +217,34 @@ fn compile_literal_pattern(
     if !matches!(name.as_str(), "matches" | "replace" | "split") {
         return Ok(None);
     }
-    let Some(ExprKind::Literal(Literal::Str(pattern))) = args.first().map(Expr::kind) else {
-        return Ok(None);
+    // A literal with a lone surrogate unit is a literal all the same: its syntax is judged with
+    // the unit standing for one character.
+    let lossy;
+    let (pattern, compiled, ill_formed) = match args.first().map(Expr::kind) {
+        Some(ExprKind::Literal(Literal::Str(pattern))) => {
+            (pattern.as_str(), crate::regex::Regex::new(pattern), false)
+        }
+        Some(ExprKind::Literal(Literal::IllFormedStr(units))) => {
+            lossy = String::from_utf16_lossy(units);
+            (
+                lossy.as_str(),
+                crate::regex::Regex::from_pieces(&crate::value::pieces(units)),
+                true,
+            )
+        }
+        _ => return Ok(None),
     };
-    match crate::regex::Regex::new(pattern) {
+    match compiled {
+        // The evaluator still decides what a lone surrogate unit means in each profile, so
+        // only a well-formed literal carries its compiled pattern there.
+        Ok(_) if ill_formed => return Ok(None),
         Ok(regex) => return Ok(Some(std::sync::Arc::new(regex))),
         // Beyond fireemu's own bounds the official emulator still loads a well-formed
         // pattern; it is compiled again, and refused, only where it is evaluated.
         Err(error)
-            if error.is_fireemu_limit()
-                && crate::regex::Regex::check_syntax_beyond_bounds(pattern).is_ok() =>
+            if error.is_lone_surrogate_in_class()
+                || (error.is_fireemu_limit()
+                    && crate::regex::Regex::check_syntax_beyond_bounds(pattern).is_ok()) =>
         {
             return Ok(None)
         }

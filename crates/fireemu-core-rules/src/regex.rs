@@ -29,6 +29,9 @@ pub struct RegexError(pub String);
 const PATTERN_TOO_LONG: &str = "pattern too long";
 const PATTERN_NESTING_TOO_DEEP: &str = "pattern nesting too deep";
 const PARSER_NESTING_GUARD: &str = "recursive parser nesting guard exceeded";
+/// A lone surrogate unit as a class member is not modelled (no observation says what it
+/// matches), so it is a bound of fireemu's too: the request fails closed where it is evaluated.
+const LONE_SURROGATE_IN_CLASS: &str = "a lone surrogate in a class";
 
 impl RegexError {
     /// Whether the pattern exceeds one of fireemu's own bounds rather than being malformed.
@@ -36,8 +39,20 @@ impl RegexError {
     pub fn is_fireemu_limit(&self) -> bool {
         matches!(
             self.0.as_str(),
-            PATTERN_TOO_LONG | PATTERN_NESTING_TOO_DEEP | PARSER_NESTING_GUARD
+            PATTERN_TOO_LONG
+                | PATTERN_NESTING_TOO_DEEP
+                | PARSER_NESTING_GUARD
+                | LONE_SURROGATE_IN_CLASS
         )
+    }
+}
+
+impl RegexError {
+    /// Whether the pattern holds a lone surrogate unit as a class member, which fireemu does
+    /// not model; the rest of such a pattern is not judged.
+    #[must_use]
+    pub(crate) fn is_lone_surrogate_in_class(&self) -> bool {
+        self.0 == LONE_SURROGATE_IN_CLASS
     }
 }
 
@@ -428,7 +443,7 @@ impl Parser<'_> {
     /// A lone surrogate cannot be a class member or a range end (no escape names one).
     fn reject_lone_in_class(&self) -> Result<(), RegexError> {
         if self.lone_at.get(self.pos - 1).copied().flatten().is_some() {
-            return Err(RegexError("a lone surrogate in a class".into()));
+            return Err(RegexError(LONE_SURROGATE_IN_CLASS.into()));
         }
         Ok(())
     }
@@ -881,7 +896,7 @@ fn analyze_node(node: &Node, analyses: &mut HashMap<usize, NodeAnalysis>) -> Nod
 impl Regex {
     /// Compiles a pattern.
     pub fn new(pattern: &str) -> Result<Self, RegexError> {
-        Self::compile(pattern, pattern.chars().collect(), Vec::new())
+        Self::compile(pattern, &pattern.chars().collect::<Vec<char>>(), &[])
     }
 
     /// Compiles a pattern given as pieces, where a lone surrogate unit is a literal that
@@ -894,14 +909,14 @@ impl Regex {
                 Piece::Lone(_) => char::REPLACEMENT_CHARACTER,
             })
             .collect();
-        let lone_at = pattern
+        let lone_at: Vec<Option<u16>> = pattern
             .iter()
             .map(|piece| match piece {
                 Piece::Char(_) => None,
                 Piece::Lone(unit) => Some(*unit),
             })
             .collect();
-        Self::compile(&text, text.chars().collect(), lone_at)
+        Self::compile(&text, &text.chars().collect::<Vec<char>>(), &lone_at)
     }
 
     /// Whether a pattern that exceeds one of fireemu's own bounds is otherwise well formed:
@@ -909,9 +924,9 @@ impl Regex {
     /// [`SYNTAX_CHECK_DEPTH`] groups deep. `Err` holds the syntax error, or the nesting guard
     /// for a pattern deeper than that, whose syntax cannot be judged.
     pub(crate) fn check_syntax_beyond_bounds(pattern: &str) -> Result<(), RegexError> {
-        let chars: Vec<char> = pattern.chars().collect();
+        let (chars, lone_at) = expand_quoted_literals(&pattern.chars().collect::<Vec<char>>(), &[]);
         let mut p = Parser {
-            lone_at: Vec::new(),
+            lone_at,
             pos: 0,
             flags: Flags::default(),
             multi_line: false,
@@ -928,15 +943,12 @@ impl Regex {
         Ok(())
     }
 
-    fn compile(
-        pattern: &str,
-        chars: Vec<char>,
-        lone_at: Vec<Option<u16>>,
-    ) -> Result<Self, RegexError> {
+    fn compile(pattern: &str, chars: &[char], lone_at: &[Option<u16>]) -> Result<Self, RegexError> {
         if pattern.len() > 2048 {
             return Err(RegexError(PATTERN_TOO_LONG.into()));
         }
-        check_pattern_nesting(pattern)?;
+        let (chars, lone_at) = expand_quoted_literals(chars, lone_at);
+        check_pattern_nesting(&chars.iter().collect::<String>())?;
         let mut p = Parser {
             chars,
             lone_at,
@@ -1339,6 +1351,58 @@ fn element_of_piece(piece: Piece) -> u32 {
         Piece::Char(c) => c as u32,
         Piece::Lone(unit) => LONE_ELEMENT_BASE + u32::from(unit) - 0xD800,
     }
+}
+
+/// Rewrites RE2's quoted literals: the text between `\Q` and `\E` (or the end of the pattern)
+/// stands for itself, so its punctuation is escaped one character at a time and the rest of
+/// the parser never sees the quoting. A lone surrogate unit keeps its place.
+fn expand_quoted_literals(
+    chars: &[char],
+    lone_at: &[Option<u16>],
+) -> (Vec<char>, Vec<Option<u16>>) {
+    let lone = |index: usize| lone_at.get(index).copied().flatten();
+    let mut expanded = Vec::with_capacity(chars.len());
+    let mut expanded_lone = Vec::with_capacity(chars.len());
+    let mut quoting = false;
+    let mut index = 0;
+    while let Some(character) = chars.get(index).copied() {
+        let next_index = index.saturating_add(1);
+        let escape = character == '\\' && lone(index).is_none();
+        let next = chars
+            .get(next_index)
+            .copied()
+            .filter(|_| lone(next_index).is_none());
+        if quoting {
+            if escape && next == Some('E') {
+                quoting = false;
+                index = next_index.saturating_add(1);
+                continue;
+            }
+            if lone(index).is_none() && character.is_ascii_punctuation() {
+                expanded.push('\\');
+                expanded_lone.push(None);
+            }
+        } else if escape {
+            if next == Some('Q') {
+                quoting = true;
+                index = next_index.saturating_add(1);
+                continue;
+            }
+            // Any other escape is copied whole, so `\\Q` stays an escaped backslash and a `Q`.
+            if let Some(escaped) = chars.get(next_index).copied() {
+                expanded.push(character);
+                expanded_lone.push(None);
+                expanded.push(escaped);
+                expanded_lone.push(lone(next_index));
+                index = next_index.saturating_add(1);
+                continue;
+            }
+        }
+        expanded.push(character);
+        expanded_lone.push(lone(index));
+        index = next_index;
+    }
+    (expanded, expanded_lone)
 }
 
 fn check_pattern_nesting(pattern: &str) -> Result<(), RegexError> {
