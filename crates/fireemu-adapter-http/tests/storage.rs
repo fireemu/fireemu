@@ -3062,6 +3062,291 @@ fn a_firebase_upload_defaults_the_content_disposition_to_inline_with_the_file_na
     }
 }
 
+/// A sink that keeps every published event as it was reserved.
+struct CapturingStorageEvents(Arc<Mutex<Vec<StorageEvent>>>);
+struct CapturedPublication(Arc<Mutex<Vec<StorageEvent>>>, StorageEvent);
+
+impl StorageEventPublication for CapturedPublication {
+    fn publish(self: Box<Self>) {
+        self.0.lock().unwrap().push(self.1);
+    }
+}
+
+impl AtomicStorageEventSink for CapturingStorageEvents {
+    fn reserve(
+        &self,
+        event: &StorageEvent,
+    ) -> Result<Box<dyn StorageEventPublication>, fireemu_core_types::admission::EventAdmissionError>
+    {
+        Ok(Box::new(CapturedPublication(self.0.clone(), event.clone())))
+    }
+}
+
+/// The four ways a Firebase-protocol upload commits an object.
+#[derive(Clone, Copy, Debug)]
+enum FirebaseUpload {
+    Media,
+    Multipart,
+    ResumableUploadFinalize,
+    ResumableFinalizeOnly,
+}
+
+/// Uploads `name` (`b"hello"`) the Firebase way, naming `disposition` in the declared metadata
+/// when there is one (a media upload declares none), and returns the final answer.
+fn firebase_upload(
+    s: &StorageState,
+    kind: FirebaseUpload,
+    name: &str,
+    disposition: Option<&str>,
+) -> fireemu_adapter_http::storage::StorageResponse {
+    let mut meta = json!({"contentType": "text/plain"});
+    if let Some(d) = disposition {
+        meta["contentDisposition"] = json!(d);
+    }
+    match kind {
+        FirebaseUpload::Media => handle(
+            s,
+            req(
+                "POST",
+                &format!("/v0/b/{BUCKET}/o?name={name}&uploadType=media"),
+                &[("content-type", "text/plain")],
+                b"hello",
+            ),
+        ),
+        FirebaseUpload::Multipart => {
+            let (ct, body) = multipart(&meta, "text/plain", b"hello");
+            handle(
+                s,
+                req(
+                    "POST",
+                    &format!("/v0/b/{BUCKET}/o?name={name}&uploadType=multipart"),
+                    &[
+                        ("content-type", &ct),
+                        ("x-goog-upload-protocol", "multipart"),
+                    ],
+                    &body,
+                ),
+            )
+        }
+        FirebaseUpload::ResumableUploadFinalize | FirebaseUpload::ResumableFinalizeOnly => {
+            let start = handle(
+                s,
+                req(
+                    "POST",
+                    &format!("/v0/b/{BUCKET}/o?name={name}"),
+                    &[
+                        ("x-goog-upload-protocol", "resumable"),
+                        ("x-goog-upload-command", "start"),
+                    ],
+                    meta.to_string().as_bytes(),
+                ),
+            );
+            assert_eq!(
+                start.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&start.body)
+            );
+            let session = header(&start, "x-goog-upload-url")
+                .unwrap()
+                .strip_prefix("http://127.0.0.1:9199")
+                .unwrap()
+                .to_owned();
+            if matches!(kind, FirebaseUpload::ResumableUploadFinalize) {
+                return handle(
+                    s,
+                    req(
+                        "POST",
+                        &session,
+                        &[
+                            ("x-goog-upload-command", "upload, finalize"),
+                            ("x-goog-upload-offset", "0"),
+                        ],
+                        b"hello",
+                    ),
+                );
+            }
+            let uploaded = handle(
+                s,
+                req(
+                    "POST",
+                    &session,
+                    &[
+                        ("x-goog-upload-command", "upload"),
+                        ("x-goog-upload-offset", "0"),
+                    ],
+                    b"hello",
+                ),
+            );
+            assert_eq!(uploaded.status, 200);
+            handle(
+                s,
+                req(
+                    "POST",
+                    &session,
+                    &[
+                        ("x-goog-upload-command", "finalize"),
+                        ("x-goog-upload-offset", "5"),
+                    ],
+                    b"",
+                ),
+            )
+        }
+    }
+}
+
+/// The Finalized event of a Firebase-protocol upload carries the object as it is stored: the
+/// default `contentDisposition` of an upload that names none is part of the committed
+/// generation, so `onObjectFinalized` sees what the upload answer and a later `getMetadata()`
+/// return (production stores the default at creation, stage 3 v9: metageneration 1 already
+/// carries it). Filling it in is no metadata update: no second event, no metageneration bump.
+#[test]
+fn a_firebase_upload_finalized_event_carries_the_default_content_disposition() {
+    for acceptance in BOTH_PROFILES {
+        for kind in [
+            FirebaseUpload::Media,
+            FirebaseUpload::Multipart,
+            FirebaseUpload::ResumableUploadFinalize,
+            FirebaseUpload::ResumableFinalizeOnly,
+        ] {
+            let named: &[Option<&str>] = if matches!(kind, FirebaseUpload::Media) {
+                &[None]
+            } else {
+                &[None, Some("attachment")]
+            };
+            for &disposition in named {
+                let mut s = state_with(Some(ALLOW_ALL_RULES), acceptance);
+                let published: Arc<Mutex<Vec<StorageEvent>>> = Arc::default();
+                s.events = Some(Arc::new(CapturingStorageEvents(published.clone())));
+                let answer = firebase_upload(&s, kind, "dir%2Fb%20c.txt", disposition);
+                let context = format!("{acceptance:?} {kind:?} {disposition:?}");
+                assert_eq!(
+                    answer.status,
+                    200,
+                    "{context}: {}",
+                    String::from_utf8_lossy(&answer.body)
+                );
+                let expected = disposition.unwrap_or("inline; filename*=utf-8''b%20c.txt");
+                assert_eq!(
+                    json_body(&answer)["contentDisposition"],
+                    expected,
+                    "{context}"
+                );
+                let bucket = BucketName::try_new(BUCKET).unwrap();
+                let object = ObjectName::try_new("dir/b c.txt").unwrap();
+                let stored = s
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get(&bucket, &object)
+                    .unwrap()
+                    .clone();
+                assert_eq!(
+                    stored.content_disposition.as_deref(),
+                    Some(expected),
+                    "{context}"
+                );
+                assert_eq!(stored.metageneration, 1, "{context}");
+                assert_eq!(
+                    *published.lock().unwrap(),
+                    vec![StorageEvent::Finalized(stored)],
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// The default `contentDisposition` belongs to the Firebase protocol: a JSON API resumable upload
+/// that names none commits, answers and announces the object without one, in both profiles.
+#[test]
+fn a_json_api_resumable_upload_gets_no_default_content_disposition() {
+    for acceptance in BOTH_PROFILES {
+        let mut s = state_with(Some(ALLOW_ALL_RULES), acceptance);
+        let published: Arc<Mutex<Vec<StorageEvent>>> = Arc::default();
+        s.events = Some(Arc::new(CapturingStorageEvents(published.clone())));
+        let start = handle(
+            &s,
+            req(
+                "POST",
+                &format!("/upload/storage/v1/b/{BUCKET}/o?uploadType=resumable&name=res.bin"),
+                &[
+                    ("authorization", "Bearer owner"),
+                    ("content-type", "application/json"),
+                ],
+                b"{}",
+            ),
+        );
+        assert_eq!(start.status, 200, "{acceptance:?}");
+        let location = header(&start, "location")
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:9199")
+            .unwrap()
+            .to_owned();
+        let done = handle(
+            &s,
+            req(
+                "PUT",
+                &location,
+                &[
+                    ("authorization", "Bearer owner"),
+                    ("content-range", "bytes 0-2/3"),
+                ],
+                b"abc",
+            ),
+        );
+        assert_eq!(
+            done.status,
+            200,
+            "{acceptance:?}: {}",
+            String::from_utf8_lossy(&done.body)
+        );
+        assert_eq!(
+            json_body(&done).get("contentDisposition"),
+            None,
+            "{acceptance:?}"
+        );
+        let events = published.lock().unwrap();
+        assert_eq!(events.len(), 1, "{acceptance:?}");
+        let StorageEvent::Finalized(m) = &events[0] else {
+            panic!("{acceptance:?}: {:?}", events[0]);
+        };
+        assert_eq!(m.content_disposition, None, "{acceptance:?}");
+    }
+}
+
+/// The rules see the upload as the client declared it: the default `contentDisposition` is
+/// filled in after the rules ran, so `request.resource.contentDisposition` stays null.
+#[test]
+fn the_rules_do_not_see_the_default_content_disposition() {
+    const NO_DISPOSITION: &str = "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match /{path=**} { allow read: if true; allow write: if request.resource.contentDisposition == null; } } }";
+    for acceptance in BOTH_PROFILES {
+        for kind in [
+            FirebaseUpload::Media,
+            FirebaseUpload::Multipart,
+            FirebaseUpload::ResumableUploadFinalize,
+            FirebaseUpload::ResumableFinalizeOnly,
+        ] {
+            let s = state_with(Some(NO_DISPOSITION), acceptance);
+            let answer = firebase_upload(&s, kind, "a.txt", None);
+            assert_eq!(
+                answer.status,
+                200,
+                "{acceptance:?} {kind:?}: {}",
+                String::from_utf8_lossy(&answer.body)
+            );
+            assert_eq!(
+                json_body(&answer)["contentDisposition"],
+                "inline; filename*=utf-8''a.txt"
+            );
+            if !matches!(kind, FirebaseUpload::Media) {
+                let refused = firebase_upload(&s, kind, "b.txt", Some("attachment"));
+                assert_eq!(refused.status, 403, "{acceptance:?} {kind:?}");
+            }
+        }
+    }
+}
+
 /// In both profiles a value that is no JWT is an anonymous caller (production, stage 3 v9: the rules'
 /// 403, and the parser's 400 first for a malformed PATCH body), and an ID token whose refresh tokens
 /// were revoked is still honoured on Storage (`token-revoked`: allowed).

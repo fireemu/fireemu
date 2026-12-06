@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Firebase-protocol Storage uploads (media, multipart, and resumable) that name no `contentDisposition` publishing their `onObjectFinalized` event without the default `inline; filename*=utf-8''<file>` value that the upload answer and later `getMetadata()` calls return; the default is now part of the committed generation, so the finalized event carries it, in both profiles. Storage Security Rules still see the metadata the client declared.
+
 ## [0.78.2] - 2026-12-05
 
 ### Fixed

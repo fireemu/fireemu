@@ -3846,8 +3846,23 @@ impl StorageState {
         now: LogicalInstant,
         admit: impl FnOnce(&[StorageEvent]) -> Result<R, StorageError>,
     ) -> Result<(ObjectMetadata, R), StorageError> {
+        self.finalize_upload_filling_with_admission(id, now, |_| {}, admit)
+    }
+
+    /// Commits a resumable upload whose declared metadata `fill` completes first (a protocol
+    /// default such as the Firebase dialect's `contentDisposition`), only after its finalized
+    /// event is admitted. The filled metadata is what the committed generation, its finalized
+    /// event and a replayed finalize carry; the session keeps the metadata it declared, so a
+    /// finalize that fails and leaves the session open is retried with the declared metadata.
+    pub fn finalize_upload_filling_with_admission<R>(
+        &mut self,
+        id: &UploadId,
+        now: LogicalInstant,
+        fill: impl FnOnce(&mut NewMetadata),
+        admit: impl FnOnce(&[StorageEvent]) -> Result<R, StorageError>,
+    ) -> Result<(ObjectMetadata, R), StorageError> {
         self.with_upload_accounting(id, |store| {
-            store.finalize_upload_with_admission_inner(id, now, admit)
+            store.finalize_upload_with_admission_inner(id, now, fill, admit)
         })
     }
 
@@ -3855,6 +3870,7 @@ impl StorageState {
         &mut self,
         id: &UploadId,
         now: LogicalInstant,
+        complete_metadata: impl FnOnce(&mut NewMetadata),
         admit: impl FnOnce(&[StorageEvent]) -> Result<R, StorageError>,
     ) -> Result<(ObjectMetadata, R), StorageError> {
         let (bucket, name, metadata, precondition, digests, size) = {
@@ -3903,6 +3919,8 @@ impl StorageState {
                 u.received.len(),
             )
         };
+        let mut metadata = metadata;
+        complete_metadata(&mut metadata);
         let plan = match self.plan_put(&bucket, &name, size, digests, metadata, precondition, now) {
             Ok(plan) => plan,
             // The stored-byte bound is not the session's fault: it stays open, so the
@@ -4120,26 +4138,6 @@ impl StorageState {
             prefixes,
             next_page_token: if more { last.map(str::to_owned) } else { None },
         }
-    }
-
-    /// Applies the Firebase dialect's post-commit `contentDisposition` default (`value`) to a
-    /// stored object that has none, exactly as the official emulator mutates the stored
-    /// metadata after its rules ran and after the finalize event was built: no metageneration
-    /// bump and no event. Returns the updated metadata.
-    pub fn default_content_disposition(
-        &mut self,
-        bucket: &BucketName,
-        name: &ObjectName,
-        value: &str,
-    ) -> Result<ObjectMetadata, StorageError> {
-        let meta = self
-            .objects
-            .get_mut(&(bucket.clone(), name.clone()))
-            .ok_or(StorageError::NotFound)?;
-        if meta.content_disposition.is_none() {
-            meta.content_disposition = Some(value.to_owned());
-        }
-        Ok(meta.clone())
     }
 }
 
