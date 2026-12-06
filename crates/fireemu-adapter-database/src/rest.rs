@@ -990,9 +990,9 @@ impl Database {
                     order: Vec::new(),
                 },
             ),
-            // The official emulator refuses a push below `.priority` before it reads the
-            // body (even an empty one) or the rules (review 2026-12-06 M4); production is
-            // unrecorded, so both profiles do.
+            // The official emulator refuses a push below `.priority` before it validates
+            // the body (even an empty one) or reads the rules (review 2026-12-06 M4);
+            // production is unrecorded, so both profiles do.
             "POST" if call.path.is_priority() => Err(Refusal::bad("Invalid path")),
             "POST" => self.post(
                 &call,
@@ -1093,8 +1093,8 @@ impl Database {
             .push_ids
             .next(u64::try_from(call.context.now_millis).unwrap_or(0));
         let child = call.path.child(&id);
-        // The push child is longer than the parsed path: a body the official emulator
-        // finds too long there is refused as data before the rules (review 2026-12-06 L6;
+        // The push child is longer than the parsed path: a body too long there for the
+        // official emulator is refused as data before the rules (review 2026-12-06 L6;
         // production unrecorded, so both profiles do).
         if !push_fits(&value, &child, &self.options.limits) {
             return Err(Refusal::bad(PARSE_ERROR));
@@ -2493,40 +2493,62 @@ fn write_refusal(err: &DatabaseError, otherwise: impl FnOnce() -> Refusal) -> Re
     otherwise()
 }
 
-/// Whether the official emulator (v4.11.2, measured) accepts a push of `value` at `child`
-/// for its length. Three limits hold, each against the path-length limit:
-/// - the child's keys summed without separators, whatever the body (a null too);
+/// Whether a push of `value` at `child` stays within what the official emulator (v4.11.2,
+/// measured) accepts for its length, before the rules. Two limits hold, each against the
+/// path-length limit:
 /// - for a value that is not null, every place it writes, separators counted
 ///   ([`Node::within_path_limit`]);
-/// - for an object that holds children and a `.priority`, its keys and `.priority` summed
-///   without separators (a leaf's `.priority` beside `.value` is not counted).
+/// - the child's keys summed without separators, plus the longest such sum below the child
+///   over the places the value writes, where a priority on an object that keeps children
+///   counts as a `.priority` key (a null writes nothing and adds nothing).
+///
+/// The emulator measures the second sum from the longest key and the deepest place of an
+/// object even when they lie on different branches (and an array's length rather than its
+/// indexes), so it refuses some bodies whose branches each fit. This check stays at or below
+/// the emulator's measure, so it never refuses what the emulator accepts (review 2026-12-06
+/// L6).
 fn push_fits(value: &Json, child: &Path, limits: &Limits) -> bool {
-    fn priorities_fit(json: &Json, key_bytes: usize, limits: &Limits) -> bool {
-        match json {
-            Json::Object(map)
-                if map.contains_key(SERVER_VALUE_KEY) || map.contains_key(VALUE_KEY) =>
-            {
-                true
-            }
-            Json::Object(map) => {
-                (!map.contains_key(PRIORITY_KEY)
-                    || key_bytes + PRIORITY_KEY.len() <= limits.max_path_bytes)
-                    && map
-                        .iter()
-                        .filter(|(key, _)| key.as_str() != PRIORITY_KEY)
-                        .all(|(key, member)| priorities_fit(member, key_bytes + key.len(), limits))
-            }
-            Json::Array(items) => items.iter().enumerate().all(|(index, item)| {
-                priorities_fit(item, key_bytes + index.to_string().len(), limits)
-            }),
-            _ => true,
-        }
-    }
     let key_bytes: usize = child.keys().iter().map(String::len).sum();
-    key_bytes <= limits.max_path_bytes
-        && (matches!(value, Json::Null)
-            || (Node::within_path_limit(value, child, limits)
-                && priorities_fit(value, key_bytes, limits)))
+    let below = written_key_bytes(value).unwrap_or(0);
+    key_bytes + below <= limits.max_path_bytes
+        && (matches!(value, Json::Null) || Node::within_path_limit(value, child, limits))
+}
+
+/// The longest sum of keys, without separators, from `json`'s place to a place it writes, or
+/// `None` when it writes nothing (a null, or an object or array of nothing but nulls). A
+/// priority counts as a `.priority` key on an object that keeps children; a leaf's priority
+/// beside `.value` and a server value count nothing.
+fn written_key_bytes(json: &Json) -> Option<usize> {
+    match json {
+        Json::Null => None,
+        Json::Object(map) if map.contains_key(SERVER_VALUE_KEY) => Some(0),
+        Json::Object(map) if map.contains_key(VALUE_KEY) => map
+            .get(VALUE_KEY)
+            .filter(|value| !matches!(value, Json::Null))
+            .map(|_| 0),
+        Json::Object(map) => {
+            let children = map
+                .iter()
+                .filter(|(key, _)| key.as_str() != PRIORITY_KEY)
+                .filter_map(|(key, member)| {
+                    written_key_bytes(member).map(|below| key.len() + below)
+                })
+                .max()?;
+            let priority = map
+                .get(PRIORITY_KEY)
+                .filter(|priority| !matches!(priority, Json::Null))
+                .map_or(0, |_| PRIORITY_KEY.len());
+            Some(children.max(priority))
+        }
+        Json::Array(items) => items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                written_key_bytes(item).map(|below| index.to_string().len() + below)
+            })
+            .max(),
+        _ => Some(0),
+    }
 }
 
 /// The refusal for data the tree did not accept: the position of the first key, in

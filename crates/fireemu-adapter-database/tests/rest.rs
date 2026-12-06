@@ -3210,39 +3210,108 @@ fn post_generated_cases_refuse_in_the_official_emulator_order() {
 }
 
 #[test]
-fn post_length_limits_follow_the_official_emulator_thresholds() {
+fn post_length_limits_never_refuse_what_the_official_emulator_accepts() {
     // The longest parent key the official emulator accepted a push under, measured by bisection
-    // for each prefix and body (review 2026-12-06 L6, Codex r1): a null is held to the child's
-    // keys summed without separators, a value to every place it writes with separators, and an
-    // object with children and a `.priority` to its keys and `.priority` summed without
-    // separators. One byte more is refused as data. Both profiles (production unrecorded).
+    // for each prefix and body (review 2026-12-06 L6, Codex r1 and r2), beside the longest
+    // fireemu accepts. A null is held to the child's keys summed without separators, a value
+    // to every place it writes with separators, and to the child's keys plus the longest key
+    // sum below (a priority on an object that keeps children counting as `.priority`). The
+    // emulator adds an object's longest key to its deepest place even across branches and
+    // counts an array's length, so on some bodies it refuses more; fireemu never refuses more
+    // than it. One byte past fireemu's own limit is refused as data. Both profiles
+    // (production unrecorded).
     let parse = error("Invalid data; couldn't parse JSON object, array, or value.");
-    let rows: [(&str, &str, usize); 25] = [
-        ("", "null", 748),
-        ("x/", "null", 747),
-        ("x/y/", "null", 746),
-        ("", "1", 747),
-        ("x/", "1", 745),
-        ("x/y/", "1", 743),
-        ("", r#"{"x":2}"#, 745),
-        ("x/", r#"{"x":2}"#, 743),
-        ("", r#"{".priority":1,"x":2}"#, 739),
-        ("x/", r#"{".priority":1,"x":2}"#, 738),
-        ("x/y/", r#"{".priority":1,"x":2}"#, 737),
-        ("", r#"{"x":{".priority":1,"y":2}}"#, 738),
-        ("", r#"{".priority":1,".value":2}"#, 747),
-        ("", r#"{".priority":"abc","x":2}"#, 739),
-        ("", r#"{"x":{".value":2,".priority":1}}"#, 745),
-        ("", r#"{"x":null}"#, 745),
-        ("", "{}", 747),
-        ("", r#"{".priority":1,"x":null,"z":1}"#, 739),
-        ("", r#"{"x":[{".priority":1,"y":1}]}"#, 737),
-        ("", r#"{"x":{".priority":1,".value":2}}"#, 745),
-        ("", r#"{"x":{".sv":"timestamp"},".priority":1}"#, 739),
-        ("", r#"{"abcde":{"fg":{".priority":1,"h":1}}}"#, 732),
-        ("", r#"{".priority":{".sv":"timestamp"},"x":1}"#, 739),
-        ("", r#"{".sv":"timestamp"}"#, 747),
-        ("", "[1]", 745),
+    // (prefix, body, the official emulator's longest, fireemu's longest)
+    let rows: [(&str, &str, usize, usize); 37] = [
+        ("", "null", 748, 748),
+        ("x/", "null", 747, 747),
+        ("x/y/", "null", 746, 746),
+        ("", "1", 747, 747),
+        ("x/", "1", 745, 745),
+        ("x/y/", "1", 743, 743),
+        ("", r#"{"x":2}"#, 745, 745),
+        ("x/", r#"{"x":2}"#, 743, 743),
+        ("", r#"{".priority":1,"x":2}"#, 739, 739),
+        ("x/", r#"{".priority":1,"x":2}"#, 738, 738),
+        ("x/y/", r#"{".priority":1,"x":2}"#, 737, 737),
+        ("", r#"{"x":{".priority":1,"y":2}}"#, 738, 738),
+        ("", r#"{".priority":1,".value":2}"#, 747, 747),
+        ("", r#"{".priority":"abc","x":2}"#, 739, 739),
+        ("", r#"{"x":{".value":2,".priority":1}}"#, 745, 745),
+        ("", r#"{"x":null}"#, 745, 745),
+        ("", "{}", 747, 747),
+        ("", r#"{".priority":1,"x":null,"z":1}"#, 739, 739),
+        ("", r#"{"x":[{".priority":1,"y":1}]}"#, 737, 737),
+        ("", r#"{"x":{".priority":1,".value":2}}"#, 745, 745),
+        ("", r#"{"x":{".sv":"timestamp"},".priority":1}"#, 739, 739),
+        ("", r#"{"abcde":{"fg":{".priority":1,"h":1}}}"#, 732, 732),
+        ("", r#"{".priority":{".sv":"timestamp"},"x":1}"#, 739, 739),
+        ("", r#"{".sv":"timestamp"}"#, 747, 747),
+        ("", "[1]", 745, 745),
+        ("", r#"{"x":{".priority":null},"y":1}"#, 745, 745),
+        (
+            "",
+            r#"[{".priority":1,"x":2},null,null,null,null,null,null,null,null]"#,
+            738,
+            738,
+        ),
+        (
+            "",
+            r#"{"x":{"longkeylongkey":{".priority":1,"b":2}}}"#,
+            724,
+            724,
+        ),
+        (
+            "",
+            r#"{"x":{".priority":1,".value":2},"y":{"z":1}}"#,
+            743,
+            743,
+        ),
+        ("", r#"{"abc":[1,2,3,4,5,6,7,8,9,10,11]}"#, 740, 740),
+        (
+            "",
+            r#"{"x":{".priority":1,"abcdefghijklmnop":1}}"#,
+            728,
+            728,
+        ),
+        // A null or empty member's own place counts with separators.
+        (
+            "",
+            r#"{"longkeylongkey":null,"a":{".priority":1,"b":2}}"#,
+            732,
+            732,
+        ),
+        (
+            "",
+            r#"{"longkeylongkey":{},"a":{".priority":1,"b":2}}"#,
+            732,
+            732,
+        ),
+        // The emulator's cross-branch and array-length measure refuses more.
+        (
+            "",
+            r#"{"longkey":{"x":1},"a":{".priority":1,"b":2}}"#,
+            732,
+            737,
+        ),
+        (
+            "",
+            r#"[{".priority":1,"x":2},null,null,null,null,null,null,null,null,null]"#,
+            737,
+            738,
+        ),
+        (
+            "",
+            r#"{"longkeylongkey":1,"a":{".priority":1,"b":2}}"#,
+            725,
+            732,
+        ),
+        (
+            "",
+            r#"{".priority":null,"x":{".priority":1,"y":1}}"#,
+            730,
+            738,
+        ),
     ];
     for strict in [false, true] {
         let mut db = Database::new(
@@ -3252,8 +3321,9 @@ fn post_length_limits_follow_the_official_emulator_thresholds() {
             },
             42,
         );
-        for (prefix, body, longest) in rows {
-            for (length, accepted) in [(longest, true), (longest + 1, false)] {
+        for (prefix, body, official, longest) in rows {
+            assert!(longest >= official, "{body}");
+            for (length, accepted) in [(official, true), (longest, true), (longest + 1, false)] {
                 let target = format!("/{prefix}{}.json?ns=t1", "a".repeat(length));
                 let (status, answer) = call(&mut db, "POST", &target, body);
                 let label = format!("strict={strict} {prefix}+{length} {body}");
@@ -3263,6 +3333,23 @@ fn post_length_limits_follow_the_official_emulator_thresholds() {
                     assert_eq!((status, answer), (400, parse.clone()), "{label}");
                 }
             }
+        }
+        // Keys are measured in UTF-8 bytes: 374 two-byte characters make 748 bytes.
+        for (count, body, accepted) in [
+            (374, "null", true),
+            (375, "null", false),
+            (373, "1", true),
+            (374, "1", false),
+            (369, r#"{".priority":1,"x":2}"#, true),
+            (370, r#"{".priority":1,"x":2}"#, false),
+        ] {
+            let target = format!("/{}.json?ns=t1", "%C3%A9".repeat(count));
+            let status = call(&mut db, "POST", &target, body).0;
+            assert_eq!(
+                status,
+                if accepted { 200 } else { 400 },
+                "é x{count} {body}"
+            );
         }
     }
 }
