@@ -309,8 +309,9 @@ fn run_diff_order_and_wire(c_cli: &str) {
         .collect();
     let mut all_values = corpus;
 
-    // Also append raw wire cases with repeated same-oneof submessages (Timestamp, Array, Map, reset)
-    // and decode them through `prost` to verify identical Protobuf oneof-merging behavior!
+    // Also append raw wire cases with repeated same-oneof submessages (Timestamp, Array, Map, reset,
+    // repeated `MapEntry.value` merges for Timestamp/GeoPoint/Array/Vector, overwritten Pipeline oneof,
+    // and unknown fields) and decode them through `prost` to verify identical Proto3 behavior!
     let extra_wires: Vec<Vec<u8>> = vec![
         vec![0x52, 0x02, 0x08, 0x0A, 0x52, 0x02, 0x10, 0x19], // merged Timestamp(10, 25)
         vec![0x52, 0x02, 0x08, 0x0A, 0x10, 0x63, 0x52, 0x02, 0x10, 0x19], // reset Timestamp(0, 25)
@@ -319,6 +320,26 @@ fn run_diff_order_and_wire(c_cli: &str) {
             0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, b'a', 0x12, 0x02, 0x10, 0x01,
             0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, b'b', 0x12, 0x02, 0x10, 0x02,
         ], // merged Map {"a": 1, "b": 2}
+        vec![
+            0x32, 0x11, 0x0A, 0x0F, 0x0A, 0x01, b't',
+            0x12, 0x04, 0x52, 0x02, 0x08, 0x0A,
+            0x12, 0x04, 0x52, 0x02, 0x10, 0x19,
+        ], // single MapEntry with two `value` fields merging Timestamp(10, 25)
+        vec![
+            0x32, 0x16,
+            0x0A, 0x09, 0x0A, 0x01, b't', 0x12, 0x04, 0x52, 0x02, 0x08, 0x0A,
+            0x0A, 0x09, 0x0A, 0x01, b't', 0x12, 0x04, 0x52, 0x02, 0x10, 0x19,
+        ], // two MapEntries with duplicate key "t" -> second replaces first => Timestamp(0, 25)
+        vec![
+            0x32, 0x35,
+            0x0A, 0x19, 0x0A, 0x08, b'_', b'_', b't', b'y', b'p', b'e', b'_', b'_',
+            0x12, 0x0D, 0x8A, 0x01, 0x0A, b'_', b'_', b'v', b'e', b'c', b't', b'o', b'r', b'_', b'_',
+            0x0A, 0x18, 0x0A, 0x05, b'v', b'a', b'l', b'u', b'e',
+            0x12, 0x06, 0x4A, 0x04, 0x0A, 0x02, 0x10, 0x07,
+            0x12, 0x07, 0x4A, 0x05, 0x0A, 0x03, 0x10, 0x80, 0x01,
+        ], // Vector sentinel whose "value" MapEntry merges two ArrayValue submessages => Vector([7.0, 128.0])
+        vec![0x9A, 0x01, 0x01, b'x', 0x08, 0x01], // tag 19 overwritten by boolean_value(true)
+        vec![0x08, 0x01, 0x98, 0x06, 0x2A],       // boolean_value(true) followed by unknown tag 99
     ];
     for ew in extra_wires {
         let pb_val = pb::Value::decode(&ew[..]).expect("prost decode merged wire");
@@ -382,6 +403,55 @@ fn run_diff_order_and_wire(c_cli: &str) {
     }
     println!(
         "[diff-oracle] Verified {checked_pairs} all-pairs Protobuf decode + Canonical Order Key comparisons (0 divergences)."
+    );
+
+    // Cross-check negative & edge wire inputs (overwritten invalid UTF-8, overwritten truncated
+    // submessages, mismatched wire types, active Pipeline tags 19..22, and duplicate-entry errors)
+    // directly against `prost` + `decode_pb_value_ref`!
+    let edge_wires: Vec<Vec<u8>> = vec![
+        vec![],                                                 // empty -> missing value_type
+        vec![0x8A, 0x01, 0x02, 0xC0, 0xAF, 0x10, 0x01],         // bad UTF-8 overwritten by int64
+        vec![0x52, 0x01, 0x80, 0x08, 0x01],                     // truncated Timestamp overwritten by bool
+        vec![0x4A, 0x02, 0x0A, 0x05, 0x08, 0x01],               // truncated Array overwritten by bool
+        vec![0x0A, 0x01, b'x', 0x08, 0x01],                     // wrong wire type on tag 1 before valid bool
+        vec![0x08, 0x01, 0x9A, 0x01, 0x01, b'x'],               // bool overwritten by Pipeline tag 19 -> unsupported
+        vec![0xA2, 0x01, 0x04, 0x0A, 0x02, 0xC0, 0xAF, 0x08, 0x01], // Function(tag 20) with bad UTF-8 overwritten by bool
+        vec![
+            0x32, 0x13,
+            0x0A, 0x07, 0x0A, 0x01, b'k', 0x12, 0x02, 0x10, 0x80, // truncated varint in overwritten MapEntry!
+            0x0A, 0x08, 0x0A, 0x01, b'k', 0x12, 0x03, 0x10, 0x01, 0x08, // second MapEntry
+        ],
+    ];
+    let mut child = Command::new(c_cli)
+        .arg("diff-pb-order")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-pb-order (edge)");
+    {
+        let mut child_stdin = child.stdin.take().unwrap();
+        for ew in &edge_wires {
+            let h = to_hex(ew);
+            writeln!(child_stdin, "{h}\t{h}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("wait femu_cli (edge)");
+    assert!(out.status.success());
+    for (idx, (ew, line_res)) in edge_wires.iter().zip(BufReader::new(&out.stdout[..]).lines()).enumerate() {
+        let line = line_res.unwrap();
+        let c_ok = line.starts_with("OK\t");
+        let rust_ok = pb::Value::decode(&ew[..])
+            .ok()
+            .and_then(|pv| decode_pb_value_ref(&pv, 0).ok())
+            .is_some();
+        assert_eq!(
+            c_ok, rust_ok,
+            "EDGE WIRE MISMATCH at #{idx} ({ew:02x?}): C={line}, Rust ok={rust_ok}"
+        );
+    }
+    println!(
+        "[diff-oracle] Verified {} malformed/overwritten Proto3 wire rejection cases against prost (0 divergences).",
+        edge_wires.len()
     );
 }
 

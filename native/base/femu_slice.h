@@ -167,7 +167,11 @@ bool femu_is_dunder_reserved(_array const uint8_t *seg, size_t len)
   _ensures(return ==> len >= 4)
   _ensures(len < 4 ==> !return);
 
-/* Firestore identifier, field name, and document resource path validation */
+/* Firestore identifier, field name, and document resource path validation.
+ * Note: ProjectId (`1..=63` `[a-z0-9-]`, no leading/trailing `'-'`) and DatabaseId (`"(default)"`
+ * or the same `1..=63` kebab-ASCII syntax) intentionally match Fireemu's local emulator namespace
+ * rules (`fireemu-core-types/src/ids.rs`), which are broader than Cloud Firestore's CreateDatabase
+ * admin API (`4..=63` starting with a letter). */
 femu_path_err_t femu_firestore_validate_id(femu_slice_t seg);
 femu_path_err_t femu_firestore_validate_field_name(femu_slice_t name, bool allow_dunder_name);
 femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,

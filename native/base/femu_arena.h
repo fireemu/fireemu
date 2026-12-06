@@ -39,6 +39,7 @@ typedef struct {
   femu_arena_chunk_t *head;
   femu_arena_chunk_t *curr;
   size_t default_chunk_cap;
+  size_t max_total_bytes;
   size_t total_used;
   size_t baseline_off;
   uint64_t epoch;
@@ -99,6 +100,7 @@ static inline bool femu_ckpt_keep_on_rebaseline(bool was_valid, uint64_t ckpt_of
 /* --- Public Arena Lifecycle & TestWorld Snapshot API --- */
 
 bool femu_arena_init(femu_arena_t *arena, size_t initial_chunk_cap);
+bool femu_arena_init_bounded(femu_arena_t *arena, size_t initial_chunk_cap, size_t max_total_bytes);
 void femu_arena_destroy(femu_arena_t *arena);
 
 void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align);

@@ -23,12 +23,20 @@ void femu_arena_zero_range(_array uint8_t *buf, uint32_t size, uint32_t first, u
 
 #ifndef C2PULSE
 
+static inline uint64_t arena_effective_max_bytes(void) {
+  uint64_t smax_safe = (uint64_t)(SIZE_MAX - 16U);
+  return (uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES < smax_safe
+             ? (uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES
+             : smax_safe;
+}
+
 static bool is_valid_align(size_t align) {
   return align == 1U || align == 2U || align == 4U || align == 8U || align == 16U;
 }
 
 static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
-  if (cap == 0U || (uint64_t)cap > FEMU_ARENA_MAX_TOTAL_BYTES || cap > SIZE_MAX - 16U) {
+  uint64_t eff_max = arena_effective_max_bytes();
+  if (cap == 0U || (uint64_t)cap > eff_max) {
     return NULL;
   }
   femu_arena_chunk_t *chunk = (femu_arena_chunk_t *)malloc(sizeof(femu_arena_chunk_t));
@@ -62,12 +70,17 @@ static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
   return chunk;
 }
 
-bool femu_arena_init(femu_arena_t *arena, size_t initial_chunk_cap) {
-  if (arena == NULL) {
+bool femu_arena_init_bounded(femu_arena_t *arena, size_t initial_chunk_cap, size_t max_total_bytes) {
+  if (arena == NULL || max_total_bytes == 0U) {
     return false;
   }
+  uint64_t hard_max = arena_effective_max_bytes();
+  uint64_t eff_max = (uint64_t)max_total_bytes <= hard_max ? (uint64_t)max_total_bytes : hard_max;
   size_t cap = initial_chunk_cap == 0U ? (size_t)FEMU_ARENA_MIN_CHUNK_CAP : initial_chunk_cap;
-  if ((uint64_t)cap > FEMU_ARENA_MAX_TOTAL_BYTES) {
+  if (initial_chunk_cap == 0U && (uint64_t)cap > eff_max) {
+    cap = (size_t)eff_max;
+  }
+  if ((uint64_t)cap > eff_max) {
     return false;
   }
   femu_arena_chunk_t *first = alloc_chunk(cap, 0U);
@@ -78,6 +91,7 @@ bool femu_arena_init(femu_arena_t *arena, size_t initial_chunk_cap) {
   arena->head = first;
   arena->curr = first;
   arena->default_chunk_cap = cap;
+  arena->max_total_bytes = (size_t)eff_max;
   arena->total_used = 0U;
   arena->baseline_off = 0U;
   arena->epoch = 0ULL;
@@ -88,6 +102,10 @@ bool femu_arena_init(femu_arena_t *arena, size_t initial_chunk_cap) {
     arena->checkpoints[i].epoch = 0ULL;
   }
   return true;
+}
+
+bool femu_arena_init(femu_arena_t *arena, size_t initial_chunk_cap) {
+  return femu_arena_init_bounded(arena, initial_chunk_cap, (size_t)arena_effective_max_bytes());
 }
 
 void femu_arena_destroy(femu_arena_t *arena) {
@@ -108,57 +126,77 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
   if (arena == NULL || arena->curr == NULL || !is_valid_align(align)) {
     return NULL;
   }
-  if ((uint64_t)size > FEMU_ARENA_MAX_TOTAL_BYTES) {
+  uint64_t hard_max = arena_effective_max_bytes();
+  uint64_t eff_max = (uint64_t)arena->max_total_bytes <= hard_max
+                         ? (uint64_t)arena->max_total_bytes
+                         : hard_max;
+  if (eff_max == 0ULL || (uint64_t)size > eff_max) {
     return NULL;
   }
   size_t req_size = size == 0U ? 1U : size;
+  if ((uint64_t)req_size > eff_max) {
+    return NULL;
+  }
 
   femu_arena_chunk_t *curr = arena->curr;
+  size_t cur_base = curr->base_total;
+  size_t cur_used = curr->used;
   for (;;) {
-    if ((uint64_t)curr->used <= UINT64_MAX - (uint64_t)(align - 1U)) {
-      /* `curr->data` is explicitly 16-byte aligned in `alloc_chunk`, and `align` divides 16,
-         so aligning the intra-chunk offset `curr->used` aligns the returned pointer
+    if ((uint64_t)cur_used <= UINT64_MAX - (uint64_t)(align - 1U)) {
+      /* `curr->data` is 16-byte aligned in `alloc_chunk`, and `align` divides 16,
+         so aligning the intra-chunk offset `cur_used` aligns the returned pointer
          portably on all C11 targets. */
-      size_t aligned_used = (size_t)femu_align_up_u64((uint64_t)curr->used, (uint64_t)align);
-      size_t pad = aligned_used - curr->used;
-      if (pad <= curr->cap - curr->used && req_size <= curr->cap - curr->used - pad) {
-        size_t delta = pad + req_size;
-        if ((uint64_t)arena->total_used > FEMU_ARENA_MAX_TOTAL_BYTES - (uint64_t)delta) {
+      uint64_t aligned_u64 = femu_align_up_u64((uint64_t)cur_used, (uint64_t)align);
+      if (aligned_u64 <= (uint64_t)curr->cap) {
+        size_t aligned_used = (size_t)aligned_u64;
+        size_t pad = aligned_used - cur_used;
+        if (req_size <= curr->cap - aligned_used) {
+          size_t delta = pad + req_size;
+          if ((uint64_t)cur_base + (uint64_t)cur_used <= eff_max - (uint64_t)delta) {
+            uint8_t *ptr = curr->data + aligned_used;
+            curr->base_total = cur_base;
+            curr->used = cur_used + delta;
+            arena->curr = curr;
+            arena->total_used = cur_base + curr->used;
+            return ptr;
+          }
           return NULL;
         }
-        uint8_t *ptr = curr->data + aligned_used;
-        curr->used += delta;
-        arena->curr = curr;
-        arena->total_used = curr->base_total + curr->used;
-        return ptr;
       }
     }
 
-    size_t next_base = curr->base_total + curr->used;
+    if ((uint64_t)cur_used > eff_max - (uint64_t)cur_base) {
+      return NULL;
+    }
+    size_t next_base = cur_base + cur_used;
     if (curr->next != NULL) {
       curr = curr->next;
-      curr->base_total = next_base;
-      curr->used = 0U;
+      cur_base = next_base;
+      cur_used = 0U;
       continue;
     }
 
-    if ((uint64_t)req_size > FEMU_ARENA_MAX_TOTAL_BYTES - (uint64_t)align) {
+    /* A fresh chunk starts at `used = 0` on a 16-byte aligned base, so zero padding is needed. */
+    uint64_t min_needed = (uint64_t)req_size;
+    if ((uint64_t)next_base > eff_max - min_needed) {
       return NULL;
     }
-    uint64_t min_needed = (uint64_t)req_size + (uint64_t)(align - 1U);
-    if ((uint64_t)next_base > FEMU_ARENA_MAX_TOTAL_BYTES - min_needed) {
-      return NULL;
-    }
+    uint64_t rem_cap = eff_max - (uint64_t)next_base;
     uint64_t prev_cap = (uint64_t)curr->cap <= FEMU_ARENA_MAX_TOTAL_BYTES
                             ? (uint64_t)curr->cap
                             : FEMU_ARENA_MAX_TOTAL_BYTES;
-    size_t new_cap = (size_t)femu_arena_next_chunk_cap(prev_cap, min_needed);
-    femu_arena_chunk_t *fresh = alloc_chunk(new_cap, next_base);
+    uint64_t grown_cap = femu_arena_next_chunk_cap(prev_cap, min_needed);
+    if (grown_cap > rem_cap) {
+      grown_cap = rem_cap;
+    }
+    femu_arena_chunk_t *fresh = alloc_chunk((size_t)grown_cap, next_base);
     if (fresh == NULL) {
       return NULL;
     }
     curr->next = fresh;
     curr = fresh;
+    cur_base = next_base;
+    cur_used = 0U;
   }
 }
 
@@ -178,7 +216,6 @@ static void rewind_to_offset(femu_arena_t *arena, size_t target_off) {
   size_t old_total = arena->total_used;
   femu_arena_chunk_t *c = arena->head;
   while (c != NULL) {
-    size_t chunk_end = c->base_total + c->cap;
     if (target_off >= c->base_total && target_off <= c->base_total + c->used) {
       c->used = target_off - c->base_total;
       arena->curr = c;
@@ -189,7 +226,6 @@ static void rewind_to_offset(femu_arena_t *arena, size_t target_off) {
       }
       break;
     }
-    (void)chunk_end;
     c = c->next;
   }
   arena->total_used = target_off;

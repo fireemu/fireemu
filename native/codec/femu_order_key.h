@@ -15,6 +15,9 @@
 #ifndef FEMU_MAX_VECTOR_DIMENSIONS
 #define FEMU_MAX_VECTOR_DIMENSIONS   2048U
 #endif
+#ifndef FEMU_MAX_WIRE_RECURSION
+#define FEMU_MAX_WIRE_RECURSION      64U
+#endif
 
 typedef enum {
   FEMU_VAL_NULL = 0,
@@ -154,7 +157,14 @@ static inline int femu_compare_order_keys(femu_slice_t ka, femu_slice_t kb) {
 /* Validate Firestore write-side Vector constraints (`1 <= dims <= 2048` and no `NaN` elements) */
 femu_codec_err_t femu_firestore_validate_vector_write(const femu_value_t *val);
 
-/* Direct zero-copy decode of Protobuf `google.firestore.v1.Value` using Pulse-extracted `FemuPbWire` */
+/* Direct zero-copy decode of Proto3 `google.firestore.v1.Value` using Pulse-extracted `FemuPbWire`.
+ * Wire contract:
+ *   - Supports Proto3 wire types `0` (varint), `1` (64-bit), `2` (length-delimited), and `5` (32-bit).
+ *   - Intentionally rejects deprecated Protobuf2 `group` wire types (`3` and `4`), field number `0`,
+ *     and wire-type mismatches on known `Value` fields (`FEMU_CODEC_ERR_BAD_WIRE_TYPE`), matching `prost`.
+ *   - Validates wire syntax and RFC 3629 UTF-8 on every encountered field (even if later overwritten
+ *     by another `oneof` member or duplicate `MapEntry`), merges repeated singular message fields
+ *     (including `MapEntry.value`), and applies Firestore domain limits to the final merged value. */
 femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes,
                                                 femu_arena_t *arena,
                                                 femu_value_t *out_val);

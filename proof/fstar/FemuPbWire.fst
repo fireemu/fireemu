@@ -187,7 +187,9 @@ fn pb_read_varint64
   pb_varint_step buf size pos limit 0ul 0uL out_val out_next
 }
 
-(* Pure ghost specification of Protobuf tag decoding (`(field_number << 3) | wire_type`) *)
+(* Pure ghost specification of Proto3 tag decoding (`(field_number << 3) | wire_type`).
+   Supports non-group wire types `{0, 1, 2, 5}`; deprecated Protobuf2 `group` wire types
+   (`3 = SGROUP`, `4 = EGROUP`) and reserved wire types (`6`, `7`) are intentionally rejected. *)
 noeq
 type spec_tag_res = {
   st_status : U8.t;

@@ -53,8 +53,8 @@ enum {
 };
 
 static inline uint64_t max_key_budget(void) {
-  uint64_t smax = (uint64_t)SIZE_MAX;
-  return smax < FEMU_ARENA_MAX_TOTAL_BYTES ? smax : FEMU_ARENA_MAX_TOTAL_BYTES;
+  uint64_t smax_safe = (uint64_t)(SIZE_MAX - 16U);
+  return smax_safe < FEMU_ARENA_MAX_TOTAL_BYTES ? smax_safe : FEMU_ARENA_MAX_TOTAL_BYTES;
 }
 
 static inline uint64_t f64_to_raw_u64(double d) {
@@ -568,18 +568,28 @@ femu_codec_err_t femu_encode_order_key(const femu_value_t *val,
   return FEMU_CODEC_OK;
 }
 
-/* --- Zero-Copy Protobuf `google.firestore.v1.Value` Decoder --- */
+/* =========================================================================
+ * Two-Stage Proto3 `google.firestore.v1.Value` Decoder
+ *
+ * Stage 1 (`pb_merge_raw_value`):
+ *   - Single-pass Proto3 wire syntax validation + standard Protobuf merging
+ *     on every encountered field (even if later overwritten by another `oneof`
+ *     variant or duplicate `MapEntry`).
+ *   - Validates UTF-8 on every string field (`5, 17, 19, 22`, `MapEntry.key`)
+ *     and wire structure on every embedded message (`6, 8, 9, 10, 20, 21`).
+ *   - Merges repeated singular message fields, including `MapEntry.value`!
+ *
+ * Stage 2 (`convert_raw_value`):
+ *   - Applies Firestore domain rules (Timestamp/GeoPoint bounds, Vector
+ *     `{"__type__": "__vector__", "value": ArrayValue}` sentinel without
+ *     depth increment, `FEMU_MAX_NESTING_DEPTH = 20`, reserved field names,
+ *     and Pipeline `19..22` rejection) solely to the final merged tree.
+ * ========================================================================= */
 
 static femu_codec_err_t map_wire_status(uint8_t st) {
-  if (st == 1U) {
-    return FEMU_CODEC_ERR_WIRE_EOF;
-  }
-  if (st == 2U) {
-    return FEMU_CODEC_ERR_WIRE_OVERFLOW;
-  }
-  if (st == 3U) {
-    return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-  }
+  if (st == 1U) return FEMU_CODEC_ERR_WIRE_EOF;
+  if (st == 2U) return FEMU_CODEC_ERR_WIRE_OVERFLOW;
+  if (st == 3U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
   return FEMU_CODEC_ERR_ZERO_FIELD_NO;
 }
 
@@ -594,26 +604,68 @@ static inline uint64_t read_le64(const uint8_t *p) {
          ((uint64_t)p[7U] << 56U);
 }
 
-static inline bool is_value_oneof_fno(uint32_t fno) {
-  return fno == 1U || fno == 2U || fno == 3U || fno == 5U || fno == 6U ||
-         fno == 8U || fno == 9U || fno == 10U || fno == 11U || fno == 17U ||
-         fno == 18U || (fno >= 19U && fno <= 22U);
-}
+typedef struct pb_raw_value pb_raw_value_t;
+typedef struct pb_raw_array_node pb_raw_array_node_t;
+typedef struct pb_raw_map_node pb_raw_map_node_t;
 
-static femu_codec_err_t decode_value_range(uint8_t *base,
+struct pb_raw_array_node {
+  pb_raw_array_node_t *next;
+  pb_raw_value_t *elem;
+};
+
+struct pb_raw_map_node {
+  pb_raw_map_node_t *next;
+  femu_slice_t key;
+  pb_raw_value_t *val; /* NULL if `MapEntry` omitted field 2 (`value`) */
+  size_t seq_order;
+};
+
+struct pb_raw_value {
+  uint32_t active_fno; /* 0 if unset */
+  union {
+    uint64_t u64_val;
+    femu_slice_t slice_val;
+    struct {
+      int64_t seconds;
+      int32_t nanos;
+    } ts;
+    struct {
+      double lat;
+      double lng;
+    } gp;
+    struct {
+      pb_raw_array_node_t *head;
+      pb_raw_array_node_t *tail;
+      size_t count;
+    } arr;
+    struct {
+      pb_raw_map_node_t *head;
+      pb_raw_map_node_t *tail;
+      size_t count;
+    } map;
+  } u;
+};
+
+static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
                                            uint32_t total_size,
                                            uint32_t first,
                                            uint32_t last,
-                                           uint32_t depth,
+                                           uint32_t wire_depth,
                                            femu_arena_t *arena,
-                                           femu_value_t *out_val);
+                                           pb_raw_value_t *rv);
 
-static femu_codec_err_t merge_timestamp_submsg(uint8_t *base,
-                                               uint32_t total_size,
-                                               uint32_t first,
-                                               uint32_t last,
-                                               int64_t *io_seconds,
-                                               int32_t *io_nanos) {
+/* Validate wire syntax and UTF-8 of `google.firestore.v1.Function` (tag 20) or
+   `google.firestore.v1.Pipeline.Stage` (`1: string name`, `2: repeated Value args`,
+   `3: map<string, Value> options`), matching `prost` even when later overwritten. */
+static femu_codec_err_t pb_validate_function_or_stage_wire(uint8_t *base,
+                                                           uint32_t total_size,
+                                                           uint32_t first,
+                                                           uint32_t last,
+                                                           uint32_t wire_depth,
+                                                           femu_arena_t *arena) {
+  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+    return FEMU_CODEC_ERR_NESTING_DEPTH;
+  }
   uint32_t pos = first;
   while (pos < last) {
     uint32_t fno = 0U;
@@ -622,17 +674,138 @@ static femu_codec_err_t merge_timestamp_submsg(uint8_t *base,
     uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
-    if (fno == 1U && wt == 0U) {
-      uint64_t v = 0ULL;
-      st = FemuPbWire_pb_read_varint64(base, total_size, pos, last, &v, &next);
+    if (fno == 1U) { /* string name */
+      if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      uint32_t sf = 0U, sl = 0U;
+      st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
       if (st != 0U) return map_wire_status(st);
-      *io_seconds = (int64_t)v;
+      if (!femu_utf8_validate(base + sf, (size_t)(sl - sf))) return FEMU_CODEC_ERR_INVALID_UTF8;
+      pos = sl;
+    } else if (fno == 2U) { /* repeated Value args */
+      if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      uint32_t sf = 0U, sl = 0U;
+      st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+      if (st != 0U) return map_wire_status(st);
+      pb_raw_value_t tmp;
+      memset(&tmp, 0, sizeof(tmp));
+      femu_codec_err_t err =
+          pb_merge_raw_value(base, total_size, sf, sl, wire_depth + 1U, arena, &tmp);
+      if (err != FEMU_CODEC_OK) return err;
+      pos = sl;
+    } else if (fno == 3U) { /* map<string, Value> options */
+      if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      uint32_t ef = 0U, el = 0U;
+      st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &ef, &el);
+      if (st != 0U) return map_wire_status(st);
+      uint32_t epos = ef;
+      while (epos < el) {
+        uint32_t efno = 0U;
+        uint8_t ewt = 0U;
+        uint32_t enext = epos;
+        uint8_t est = FemuPbWire_pb_read_tag(base, total_size, epos, el, &efno, &ewt, &enext);
+        if (est != 0U) return map_wire_status(est);
+        epos = enext;
+        if (efno == 1U) {
+          if (ewt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+          uint32_t kf = 0U, kl = 0U;
+          est = FemuPbWire_pb_read_len_delim(base, total_size, epos, el, &kf, &kl);
+          if (est != 0U) return map_wire_status(est);
+          if (!femu_utf8_validate(base + kf, (size_t)(kl - kf))) return FEMU_CODEC_ERR_INVALID_UTF8;
+          epos = kl;
+        } else if (efno == 2U) {
+          if (ewt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+          uint32_t vf = 0U, vl = 0U;
+          est = FemuPbWire_pb_read_len_delim(base, total_size, epos, el, &vf, &vl);
+          if (est != 0U) return map_wire_status(est);
+          pb_raw_value_t tmp;
+          memset(&tmp, 0, sizeof(tmp));
+          femu_codec_err_t verr =
+              pb_merge_raw_value(base, total_size, vf, vl, wire_depth + 1U, arena, &tmp);
+          if (verr != FEMU_CODEC_OK) return verr;
+          epos = vl;
+        } else {
+          est = FemuPbWire_pb_skip_payload(base, total_size, ewt, epos, el, &enext);
+          if (est != 0U) return map_wire_status(est);
+          epos = enext;
+        }
+      }
+      pos = el;
+    } else {
+      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      if (st != 0U) return map_wire_status(st);
       pos = next;
-    } else if (fno == 2U && wt == 0U) {
+    }
+  }
+  return FEMU_CODEC_OK;
+}
+
+/* Validate wire syntax and UTF-8 of `google.firestore.v1.Pipeline` (`1: repeated Stage stages`). */
+static femu_codec_err_t pb_validate_pipeline_wire(uint8_t *base,
+                                                  uint32_t total_size,
+                                                  uint32_t first,
+                                                  uint32_t last,
+                                                  uint32_t wire_depth,
+                                                  femu_arena_t *arena) {
+  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+    return FEMU_CODEC_ERR_NESTING_DEPTH;
+  }
+  uint32_t pos = first;
+  while (pos < last) {
+    uint32_t fno = 0U;
+    uint8_t wt = 0U;
+    uint32_t next = pos;
+    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    if (st != 0U) return map_wire_status(st);
+    pos = next;
+    if (fno == 1U) {
+      if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      uint32_t sf = 0U, sl = 0U;
+      st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+      if (st != 0U) return map_wire_status(st);
+      femu_codec_err_t err =
+          pb_validate_function_or_stage_wire(base, total_size, sf, sl, wire_depth + 1U, arena);
+      if (err != FEMU_CODEC_OK) return err;
+      pos = sl;
+    } else {
+      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      if (st != 0U) return map_wire_status(st);
+      pos = next;
+    }
+  }
+  return FEMU_CODEC_OK;
+}
+
+static femu_codec_err_t pb_merge_timestamp_wire(uint8_t *base,
+                                                uint32_t total_size,
+                                                uint32_t first,
+                                                uint32_t last,
+                                                pb_raw_value_t *rv) {
+  if (rv->active_fno != 10U) {
+    rv->active_fno = 10U;
+    rv->u.ts.seconds = 0;
+    rv->u.ts.nanos = 0;
+  }
+  uint32_t pos = first;
+  while (pos < last) {
+    uint32_t fno = 0U;
+    uint8_t wt = 0U;
+    uint32_t next = pos;
+    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    if (st != 0U) return map_wire_status(st);
+    pos = next;
+    if (fno == 1U) {
+      if (wt != 0U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
       uint64_t v = 0ULL;
       st = FemuPbWire_pb_read_varint64(base, total_size, pos, last, &v, &next);
       if (st != 0U) return map_wire_status(st);
-      *io_nanos = (int32_t)(uint32_t)v;
+      rv->u.ts.seconds = (int64_t)v;
+      pos = next;
+    } else if (fno == 2U) {
+      if (wt != 0U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      uint64_t v = 0ULL;
+      st = FemuPbWire_pb_read_varint64(base, total_size, pos, last, &v, &next);
+      if (st != 0U) return map_wire_status(st);
+      rv->u.ts.nanos = (int32_t)(uint32_t)v;
       pos = next;
     } else {
       st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
@@ -643,46 +816,16 @@ static femu_codec_err_t merge_timestamp_submsg(uint8_t *base,
   return FEMU_CODEC_OK;
 }
 
-static femu_codec_err_t decode_merged_timestamp(uint8_t *base,
-                                                uint32_t total_size,
-                                                uint32_t active_start,
-                                                uint32_t msg_last,
-                                                femu_timestamp_t *out_ts) {
-  int64_t seconds = 0;
-  int32_t nanos = 0;
-  uint32_t pos = active_start;
-  while (pos < msg_last) {
-    uint32_t fno = 0U;
-    uint8_t wt = 0U;
-    uint32_t next = pos;
-    (void)FemuPbWire_pb_read_tag(base, total_size, pos, msg_last, &fno, &wt, &next);
-    pos = next;
-    if (fno == 10U && wt == 2U) {
-      uint32_t sf = 0U, sl = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, pos, msg_last, &sf, &sl);
-      femu_codec_err_t err =
-          merge_timestamp_submsg(base, total_size, sf, sl, &seconds, &nanos);
-      if (err != FEMU_CODEC_OK) return err;
-      pos = sl;
-    } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, wt, pos, msg_last, &next);
-      pos = next;
-    }
+static femu_codec_err_t pb_merge_geopoint_wire(uint8_t *base,
+                                               uint32_t total_size,
+                                               uint32_t first,
+                                               uint32_t last,
+                                               pb_raw_value_t *rv) {
+  if (rv->active_fno != 8U) {
+    rv->active_fno = 8U;
+    rv->u.gp.lat = 0.0;
+    rv->u.gp.lng = 0.0;
   }
-  if (seconds < -62135596800LL || seconds > 253402300799LL || nanos < 0 || nanos >= 1000000000) {
-    return FEMU_CODEC_ERR_INVALID_TIMESTAMP;
-  }
-  out_ts->seconds = seconds;
-  out_ts->nanos = (uint32_t)nanos;
-  return FEMU_CODEC_OK;
-}
-
-static femu_codec_err_t merge_geopoint_submsg(uint8_t *base,
-                                              uint32_t total_size,
-                                              uint32_t first,
-                                              uint32_t last,
-                                              double *io_lat,
-                                              double *io_lng) {
   uint32_t pos = first;
   while (pos < last) {
     uint32_t fno = 0U;
@@ -691,11 +834,12 @@ static femu_codec_err_t merge_geopoint_submsg(uint8_t *base,
     uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
-    if ((fno == 1U || fno == 2U) && wt == 1U) {
+    if (fno == 1U || fno == 2U) {
+      if (wt != 1U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
       if (last - pos < 8U) return FEMU_CODEC_ERR_WIRE_EOF;
       double d = raw_u64_to_f64(read_le64(base + pos));
-      if (fno == 1U) *io_lat = d;
-      else *io_lng = d;
+      if (fno == 1U) rv->u.gp.lat = d;
+      else rv->u.gp.lng = d;
       pos += 8U;
     } else {
       st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
@@ -706,781 +850,513 @@ static femu_codec_err_t merge_geopoint_submsg(uint8_t *base,
   return FEMU_CODEC_OK;
 }
 
-static femu_codec_err_t decode_merged_geopoint(uint8_t *base,
-                                               uint32_t total_size,
-                                               uint32_t active_start,
-                                               uint32_t msg_last,
-                                               femu_geopoint_t *out_gp) {
-  double lat = 0.0;
-  double lng = 0.0;
-  uint32_t pos = active_start;
-  while (pos < msg_last) {
+static femu_codec_err_t pb_merge_array_wire(uint8_t *base,
+                                            uint32_t total_size,
+                                            uint32_t first,
+                                            uint32_t last,
+                                            uint32_t wire_depth,
+                                            femu_arena_t *arena,
+                                            pb_raw_value_t *rv) {
+  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+    return FEMU_CODEC_ERR_NESTING_DEPTH;
+  }
+  if (rv->active_fno != 9U) {
+    rv->active_fno = 9U;
+    rv->u.arr.head = NULL;
+    rv->u.arr.tail = NULL;
+    rv->u.arr.count = 0U;
+  }
+  uint32_t pos = first;
+  while (pos < last) {
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    (void)FemuPbWire_pb_read_tag(base, total_size, pos, msg_last, &fno, &wt, &next);
+    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    if (st != 0U) return map_wire_status(st);
     pos = next;
-    if (fno == 8U && wt == 2U) {
+    if (fno == 1U) {
+      if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
       uint32_t sf = 0U, sl = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, pos, msg_last, &sf, &sl);
+      st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+      if (st != 0U) return map_wire_status(st);
+      pb_raw_value_t *elem = (pb_raw_value_t *)femu_arena_calloc(arena, 1U, sizeof(pb_raw_value_t));
+      pb_raw_array_node_t *node =
+          (pb_raw_array_node_t *)femu_arena_calloc(arena, 1U, sizeof(pb_raw_array_node_t));
+      if (elem == NULL || node == NULL) return FEMU_CODEC_ERR_OOM;
       femu_codec_err_t err =
-          merge_geopoint_submsg(base, total_size, sf, sl, &lat, &lng);
+          pb_merge_raw_value(base, total_size, sf, sl, wire_depth + 1U, arena, elem);
       if (err != FEMU_CODEC_OK) return err;
+      node->elem = elem;
+      if (rv->u.arr.tail == NULL) {
+        rv->u.arr.head = node;
+        rv->u.arr.tail = node;
+      } else {
+        rv->u.arr.tail->next = node;
+        rv->u.arr.tail = node;
+      }
+      rv->u.arr.count += 1U;
       pos = sl;
     } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, wt, pos, msg_last, &next);
+      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      if (st != 0U) return map_wire_status(st);
       pos = next;
     }
   }
-  if (isnan(lat) || isnan(lng) || lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
-    return FEMU_CODEC_ERR_INVALID_GEOPOINT;
-  }
-  out_gp->latitude = lat;
-  out_gp->longitude = lng;
   return FEMU_CODEC_OK;
 }
 
-static femu_codec_err_t decode_merged_array(uint8_t *base,
-                                            uint32_t total_size,
-                                            uint32_t active_start,
-                                            uint32_t msg_last,
-                                            uint32_t depth,
-                                            femu_arena_t *arena,
-                                            femu_value_t *out_val) {
-  if (depth >= FEMU_MAX_NESTING_DEPTH) {
+static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
+                                          uint32_t total_size,
+                                          uint32_t first,
+                                          uint32_t last,
+                                          uint32_t wire_depth,
+                                          femu_arena_t *arena,
+                                          pb_raw_value_t *rv) {
+  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
     return FEMU_CODEC_ERR_NESTING_DEPTH;
   }
-  /* Pass 1: count all tag 1 (`values`) elements across every merged `array_value` submessage */
-  size_t count = 0U;
-  uint32_t outer = active_start;
-  while (outer < msg_last) {
-    uint32_t ofno = 0U;
-    uint8_t owt = 0U;
-    uint32_t onext = outer;
-    (void)FemuPbWire_pb_read_tag(base, total_size, outer, msg_last, &ofno, &owt, &onext);
-    outer = onext;
-    if (ofno == 9U && owt == 2U) {
-      uint32_t af = 0U, al = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, outer, msg_last, &af, &al);
-      uint32_t pos = af;
-      while (pos < al) {
-        uint32_t fno = 0U;
-        uint8_t wt = 0U;
-        uint32_t next = pos;
-        uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, al, &fno, &wt, &next);
+  if (rv->active_fno != 6U) {
+    rv->active_fno = 6U;
+    rv->u.map.head = NULL;
+    rv->u.map.tail = NULL;
+    rv->u.map.count = 0U;
+  }
+  uint32_t pos = first;
+  while (pos < last) {
+    uint32_t fno = 0U;
+    uint8_t wt = 0U;
+    uint32_t next = pos;
+    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    if (st != 0U) return map_wire_status(st);
+    pos = next;
+    if (fno == 1U) {
+      if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+      uint32_t ef = 0U, el = 0U;
+      st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &ef, &el);
+      if (st != 0U) return map_wire_status(st);
+
+      femu_slice_t key_slice = femu_slice_from_bytes((const uint8_t *)"", 0U);
+      pb_raw_value_t *entry_val = NULL;
+      uint32_t epos = ef;
+      while (epos < el) {
+        uint32_t efno = 0U;
+        uint8_t ewt = 0U;
+        uint32_t enext = epos;
+        uint8_t est = FemuPbWire_pb_read_tag(base, total_size, epos, el, &efno, &ewt, &enext);
+        if (est != 0U) return map_wire_status(est);
+        epos = enext;
+        if (efno == 1U) {
+          if (ewt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+          uint32_t kf = 0U, kl = 0U;
+          est = FemuPbWire_pb_read_len_delim(base, total_size, epos, el, &kf, &kl);
+          if (est != 0U) return map_wire_status(est);
+          if (!femu_utf8_validate(base + kf, (size_t)(kl - kf))) {
+            return FEMU_CODEC_ERR_INVALID_UTF8;
+          }
+          key_slice = femu_slice_from_bytes(base + kf, (size_t)(kl - kf));
+          epos = kl;
+        } else if (efno == 2U) {
+          if (ewt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+          uint32_t vf = 0U, vl = 0U;
+          est = FemuPbWire_pb_read_len_delim(base, total_size, epos, el, &vf, &vl);
+          if (est != 0U) return map_wire_status(est);
+          if (entry_val == NULL) {
+            entry_val = (pb_raw_value_t *)femu_arena_calloc(arena, 1U, sizeof(pb_raw_value_t));
+            if (entry_val == NULL) return FEMU_CODEC_ERR_OOM;
+          }
+          /* Repeated `value = 2` inside the SAME `MapEntry` merges into `entry_val`! */
+          femu_codec_err_t verr =
+              pb_merge_raw_value(base, total_size, vf, vl, wire_depth + 1U, arena, entry_val);
+          if (verr != FEMU_CODEC_OK) return verr;
+          epos = vl;
+        } else {
+          est = FemuPbWire_pb_skip_payload(base, total_size, ewt, epos, el, &enext);
+          if (est != 0U) return map_wire_status(est);
+          epos = enext;
+        }
+      }
+
+      pb_raw_map_node_t *mnode =
+          (pb_raw_map_node_t *)femu_arena_calloc(arena, 1U, sizeof(pb_raw_map_node_t));
+      if (mnode == NULL) return FEMU_CODEC_ERR_OOM;
+      mnode->key = key_slice;
+      mnode->val = entry_val;
+      mnode->seq_order = rv->u.map.count;
+      if (rv->u.map.tail == NULL) {
+        rv->u.map.head = mnode;
+        rv->u.map.tail = mnode;
+      } else {
+        rv->u.map.tail->next = mnode;
+        rv->u.map.tail = mnode;
+      }
+      rv->u.map.count += 1U;
+      pos = el;
+    } else {
+      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      if (st != 0U) return map_wire_status(st);
+      pos = next;
+    }
+  }
+  return FEMU_CODEC_OK;
+}
+
+static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
+                                           uint32_t total_size,
+                                           uint32_t first,
+                                           uint32_t last,
+                                           uint32_t wire_depth,
+                                           femu_arena_t *arena,
+                                           pb_raw_value_t *rv) {
+  if (wire_depth >= FEMU_MAX_WIRE_RECURSION) {
+    return FEMU_CODEC_ERR_NESTING_DEPTH;
+  }
+  uint32_t pos = first;
+  while (pos < last) {
+    uint32_t fno = 0U;
+    uint8_t wt = 0U;
+    uint32_t next = pos;
+    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    if (st != 0U) return map_wire_status(st);
+    pos = next;
+
+    switch (fno) {
+      case 1U:  /* boolean_value */
+      case 2U:  /* integer_value */
+      case 11U: /* null_value */ {
+        if (wt != 0U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint64_t v = 0ULL;
+        st = FemuPbWire_pb_read_varint64(base, total_size, pos, last, &v, &next);
+        if (st != 0U) return map_wire_status(st);
+        rv->active_fno = fno;
+        rv->u.u64_val = v;
+        pos = next;
+        break;
+      }
+
+      case 3U: /* double_value */ {
+        if (wt != 1U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        if (last - pos < 8U) return FEMU_CODEC_ERR_WIRE_EOF;
+        rv->active_fno = 3U;
+        rv->u.u64_val = read_le64(base + pos);
+        pos += 8U;
+        break;
+      }
+
+      case 5U:  /* reference_value (UTF-8 string) */
+      case 17U: /* string_value (UTF-8 string) */
+      case 19U: /* field_reference_value (UTF-8 string, Pipeline) */
+      case 22U: /* variable_reference_value (UTF-8 string, Pipeline) */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        if (!femu_utf8_validate(base + sf, (size_t)(sl - sf))) {
+          return FEMU_CODEC_ERR_INVALID_UTF8;
+        }
+        rv->active_fno = fno;
+        rv->u.slice_val = femu_slice_from_bytes(base + sf, (size_t)(sl - sf));
+        pos = sl;
+        break;
+      }
+
+      case 18U: /* bytes_value */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        rv->active_fno = 18U;
+        rv->u.slice_val = femu_slice_from_bytes(base + sf, (size_t)(sl - sf));
+        pos = sl;
+        break;
+      }
+
+      case 10U: /* timestamp_value */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        femu_codec_err_t err = pb_merge_timestamp_wire(base, total_size, sf, sl, rv);
+        if (err != FEMU_CODEC_OK) return err;
+        pos = sl;
+        break;
+      }
+
+      case 8U: /* geo_point_value */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        femu_codec_err_t err = pb_merge_geopoint_wire(base, total_size, sf, sl, rv);
+        if (err != FEMU_CODEC_OK) return err;
+        pos = sl;
+        break;
+      }
+
+      case 9U: /* array_value */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        femu_codec_err_t err = pb_merge_array_wire(base, total_size, sf, sl, wire_depth, arena, rv);
+        if (err != FEMU_CODEC_OK) return err;
+        pos = sl;
+        break;
+      }
+
+      case 6U: /* map_value */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        femu_codec_err_t err = pb_merge_map_wire(base, total_size, sf, sl, wire_depth, arena, rv);
+        if (err != FEMU_CODEC_OK) return err;
+        pos = sl;
+        break;
+      }
+
+      /* Note: In `google.firestore.v1.Value` (`fireemu-proto-firestore`), tags 19..22 are
+         defined members of `oneof value_type` (`field_reference_value = 19`,
+         `function_value = 20`, `pipeline_value = 21`, `variable_reference_value = 22`).
+         They participate in `oneof` last-wins replacement on the wire, and yield
+         `FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE` only if still active after wire merging.
+         Truly unknown field numbers (e.g. `>= 23`) hit `default:` and are skipped without
+         disturbing `rv->active_fno`. */
+      case 20U: /* function_value (message Function, Pipeline oneof member) */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        femu_codec_err_t err =
+            pb_validate_function_or_stage_wire(base, total_size, sf, sl, wire_depth + 1U, arena);
+        if (err != FEMU_CODEC_OK) return err;
+        rv->active_fno = 20U;
+        pos = sl;
+        break;
+      }
+
+      case 21U: /* pipeline_value (message Pipeline, Pipeline oneof member) */ {
+        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+        uint32_t sf = 0U, sl = 0U;
+        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
+        if (st != 0U) return map_wire_status(st);
+        femu_codec_err_t err =
+            pb_validate_pipeline_wire(base, total_size, sf, sl, wire_depth + 1U, arena);
+        if (err != FEMU_CODEC_OK) return err;
+        rv->active_fno = 21U;
+        pos = sl;
+        break;
+      }
+
+      default:
+        st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
         if (st != 0U) return map_wire_status(st);
         pos = next;
-        if (fno == 1U && wt == 2U) {
-          uint32_t sf = 0U, sl = 0U;
-          st = FemuPbWire_pb_read_len_delim(base, total_size, pos, al, &sf, &sl);
-          if (st != 0U) return map_wire_status(st);
-          count += 1U;
-          pos = sl;
-        } else {
-          st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, al, &next);
-          if (st != 0U) return map_wire_status(st);
-          pos = next;
-        }
-      }
-      outer = al;
-    } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, owt, outer, msg_last, &onext);
-      outer = onext;
+        break;
     }
   }
-
-  femu_value_t *items = NULL;
-  if (count > 0U) {
-    items = (femu_value_t *)femu_arena_calloc(arena, count, sizeof(femu_value_t));
-    if (items == NULL) return FEMU_CODEC_ERR_OOM;
-  }
-
-  size_t idx = 0U;
-  outer = active_start;
-  while (outer < msg_last) {
-    uint32_t ofno = 0U;
-    uint8_t owt = 0U;
-    uint32_t onext = outer;
-    (void)FemuPbWire_pb_read_tag(base, total_size, outer, msg_last, &ofno, &owt, &onext);
-    outer = onext;
-    if (ofno == 9U && owt == 2U) {
-      uint32_t af = 0U, al = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, outer, msg_last, &af, &al);
-      uint32_t pos = af;
-      while (pos < al) {
-        uint32_t fno = 0U;
-        uint8_t wt = 0U;
-        uint32_t next = pos;
-        (void)FemuPbWire_pb_read_tag(base, total_size, pos, al, &fno, &wt, &next);
-        pos = next;
-        if (fno == 1U && wt == 2U) {
-          uint32_t sf = 0U, sl = 0U;
-          (void)FemuPbWire_pb_read_len_delim(base, total_size, pos, al, &sf, &sl);
-          femu_codec_err_t err =
-              decode_value_range(base, total_size, sf, sl, depth + 1U, arena, &items[idx++]);
-          if (err != FEMU_CODEC_OK) return err;
-          pos = sl;
-        } else {
-          (void)FemuPbWire_pb_skip_payload(base, total_size, wt, pos, al, &next);
-          pos = next;
-        }
-      }
-      outer = al;
-    } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, owt, outer, msg_last, &onext);
-      outer = onext;
-    }
-  }
-
-  out_val->kind = FEMU_VAL_ARRAY;
-  out_val->u.array_val.items = items;
-  out_val->u.array_val.count = count;
   return FEMU_CODEC_OK;
 }
 
 typedef struct {
   femu_slice_t key;
-  uint32_t val_first;
-  uint32_t val_last;
+  pb_raw_value_t *val;
   size_t seq_order;
-} raw_map_span_t;
+} raw_map_item_t;
 
-static int cmp_raw_map_spans(const void *pa, const void *pb) {
-  const raw_map_span_t *a = (const raw_map_span_t *)pa;
-  const raw_map_span_t *b = (const raw_map_span_t *)pb;
+static int cmp_raw_map_items(const void *pa, const void *pb) {
+  const raw_map_item_t *a = (const raw_map_item_t *)pa;
+  const raw_map_item_t *b = (const raw_map_item_t *)pb;
   int c = femu_slice_cmp(a->key, b->key);
-  if (c != 0) {
-    return c;
-  }
+  if (c != 0) return c;
   return a->seq_order < b->seq_order ? -1 : (a->seq_order > b->seq_order ? 1 : 0);
 }
 
-/*
- * Strictly NON-RECURSIVE O(len) check whether a `Value` wire slice `[first, last)`
- * decodes to `StringValue("__vector__")`. Never recurses into nested maps or arrays,
- * preventing any stack-exhaustion bypass of `FEMU_MAX_NESTING_DEPTH`.
- */
-static femu_codec_err_t check_scalar_is_vector_type_tag(uint8_t *base,
-                                                        uint32_t total_size,
-                                                        uint32_t first,
-                                                        uint32_t last,
-                                                        bool *out_is_vector_tag) {
-  *out_is_vector_tag = false;
-  bool seen = false;
-  uint32_t chosen_fno = 0U;
-  uint32_t sf = 0U, sl = 0U;
-
-  uint32_t pos = first;
-  while (pos < last) {
-    uint32_t fno = 0U;
-    uint8_t wt = 0U;
-    uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
-    if (st != 0U) return map_wire_status(st);
-    pos = next;
-    if (fno >= 19U && fno <= 22U) {
-      return FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE;
-    }
-    if (fno == 17U) {
-      if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-      st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
-      if (st != 0U) return map_wire_status(st);
-      seen = true;
-      chosen_fno = 17U;
-      pos = sl;
-    } else {
-      if (is_value_oneof_fno(fno)) {
-        if ((fno == 1U || fno == 2U || fno == 11U) && wt != 0U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        if (fno == 3U && wt != 1U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        if ((fno == 5U || fno == 6U || fno == 8U || fno == 9U || fno == 10U || fno == 18U) && wt != 2U) {
-          return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        }
-        seen = true;
-        chosen_fno = fno;
-      }
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
-      if (st != 0U) return map_wire_status(st);
-      pos = next;
-    }
-  }
-
-  if (!seen) {
-    return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
-  }
-  if (chosen_fno == 17U) {
-    size_t len = (size_t)(sl - sf);
-    if (!femu_utf8_validate(base + sf, len)) {
-      return FEMU_CODEC_ERR_INVALID_UTF8;
-    }
-    static const char kVecLit[10] = {'_', '_', 'v', 'e', 'c', 't', 'o', 'r', '_', '_'};
-    if (len == 10U && memcmp(base + sf, kVecLit, 10U) == 0) {
-      *out_is_vector_tag = true;
-    }
-  }
-  return FEMU_CODEC_OK;
-}
-
-/*
- * Strictly NON-RECURSIVE O(len) decoder for a single Vector element `Value` message.
- * Accepts only `DoubleValue` (tag 3) or `IntegerValue` (tag 2, widened to `double`);
- * rejects any nested `MapValue`/`ArrayValue` or non-numeric scalar immediately in O(1) stack.
- */
-static femu_codec_err_t decode_scalar_vector_element(uint8_t *base,
-                                                     uint32_t total_size,
-                                                     uint32_t first,
-                                                     uint32_t last,
-                                                     double *out_dim) {
-  bool seen = false;
-  uint32_t chosen_fno = 0U;
-  uint64_t chosen_u64 = 0ULL;
-
-  uint32_t pos = first;
-  while (pos < last) {
-    uint32_t fno = 0U;
-    uint8_t wt = 0U;
-    uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
-    if (st != 0U) return map_wire_status(st);
-    pos = next;
-    if (fno >= 19U && fno <= 22U) {
-      return FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE;
-    }
-    if (fno == 2U) {
-      if (wt != 0U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-      st = FemuPbWire_pb_read_varint64(base, total_size, pos, last, &chosen_u64, &next);
-      if (st != 0U) return map_wire_status(st);
-      seen = true;
-      chosen_fno = 2U;
-      pos = next;
-    } else if (fno == 3U) {
-      if (wt != 1U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-      if (last - pos < 8U) return FEMU_CODEC_ERR_WIRE_EOF;
-      chosen_u64 = read_le64(base + pos);
-      seen = true;
-      chosen_fno = 3U;
-      pos += 8U;
-    } else {
-      if (is_value_oneof_fno(fno)) {
-        if ((fno == 1U || fno == 11U) && wt != 0U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        if ((fno == 5U || fno == 6U || fno == 8U || fno == 9U || fno == 10U || fno == 17U || fno == 18U) && wt != 2U) {
-          return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        }
-        seen = true;
-        chosen_fno = fno;
-      }
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
-      if (st != 0U) return map_wire_status(st);
-      pos = next;
-    }
-  }
-
-  if (!seen) {
-    return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
-  }
-  if (chosen_fno == 3U) {
-    *out_dim = raw_u64_to_f64(chosen_u64);
-    return FEMU_CODEC_OK;
-  }
-  if (chosen_fno == 2U) {
-    *out_dim = (double)(int64_t)chosen_u64;
-    return FEMU_CODEC_OK;
-  }
-  return FEMU_CODEC_ERR_INVALID_VECTOR;
-}
-
-/* Non-recursive Vector `ArrayValue` decoder supporting merged `array_value` submessages */
-static femu_codec_err_t decode_vector_array_value(uint8_t *base,
-                                                  uint32_t total_size,
-                                                  uint32_t val_msg_first,
-                                                  uint32_t val_msg_last,
-                                                  femu_arena_t *arena,
-                                                  femu_value_t *out_val,
-                                                  bool *out_was_array_value) {
-  *out_was_array_value = false;
-  bool seen = false;
-  uint32_t chosen_fno = 0U;
-  uint32_t first_active_pos = val_msg_first;
-
-  uint32_t pos = val_msg_first;
-  while (pos < val_msg_last) {
-    uint32_t tag_pos = pos;
-    uint32_t fno = 0U;
-    uint8_t wt = 0U;
-    uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, val_msg_last, &fno, &wt, &next);
-    if (st != 0U) return map_wire_status(st);
-    pos = next;
-    if (fno >= 19U && fno <= 22U) {
-      return FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE;
-    }
-    if (is_value_oneof_fno(fno)) {
-      if ((fno == 1U || fno == 2U || fno == 11U) && wt != 0U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-      if (fno == 3U && wt != 1U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-      if ((fno == 5U || fno == 6U || fno == 8U || fno == 9U || fno == 10U || fno == 17U || fno == 18U) && wt != 2U) {
-        return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-      }
-      if (!seen || chosen_fno != fno) {
-        first_active_pos = tag_pos;
-      }
-      seen = true;
-      chosen_fno = fno;
-    }
-    st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, val_msg_last, &next);
-    if (st != 0U) return map_wire_status(st);
-    pos = next;
-  }
-
-  if (!seen) {
-    return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
-  }
-  if (chosen_fno != 9U) {
-    return FEMU_CODEC_OK;
-  }
-  *out_was_array_value = true;
-
-  /* Count dimensions across all merged `array_value` submessages in `[first_active_pos, val_msg_last)` */
-  size_t count = 0U;
-  uint32_t outer = first_active_pos;
-  while (outer < val_msg_last) {
-    uint32_t ofno = 0U;
-    uint8_t owt = 0U;
-    uint32_t onext = outer;
-    (void)FemuPbWire_pb_read_tag(base, total_size, outer, val_msg_last, &ofno, &owt, &onext);
-    outer = onext;
-    if (ofno == 9U && owt == 2U) {
-      uint32_t af = 0U, al = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, outer, val_msg_last, &af, &al);
-      uint32_t ipos = af;
-      while (ipos < al) {
-        uint32_t fno = 0U;
-        uint8_t wt = 0U;
-        uint32_t inext = ipos;
-        uint8_t st = FemuPbWire_pb_read_tag(base, total_size, ipos, al, &fno, &wt, &inext);
-        if (st != 0U) return map_wire_status(st);
-        ipos = inext;
-        if (fno == 1U && wt == 2U) {
-          uint32_t sf = 0U, sl = 0U;
-          st = FemuPbWire_pb_read_len_delim(base, total_size, ipos, al, &sf, &sl);
-          if (st != 0U) return map_wire_status(st);
-          count += 1U;
-          ipos = sl;
-        } else {
-          st = FemuPbWire_pb_skip_payload(base, total_size, wt, ipos, al, &inext);
-          if (st != 0U) return map_wire_status(st);
-          ipos = inext;
-        }
-      }
-      outer = al;
-    } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, owt, outer, val_msg_last, &onext);
-      outer = onext;
-    }
-  }
-
-  double *dims = NULL;
-  if (count > 0U) {
-    dims = (double *)femu_arena_calloc(arena, count, sizeof(double));
-    if (dims == NULL) return FEMU_CODEC_ERR_OOM;
-  }
-
-  size_t idx = 0U;
-  outer = first_active_pos;
-  while (outer < val_msg_last) {
-    uint32_t ofno = 0U;
-    uint8_t owt = 0U;
-    uint32_t onext = outer;
-    (void)FemuPbWire_pb_read_tag(base, total_size, outer, val_msg_last, &ofno, &owt, &onext);
-    outer = onext;
-    if (ofno == 9U && owt == 2U) {
-      uint32_t af = 0U, al = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, outer, val_msg_last, &af, &al);
-      uint32_t ipos = af;
-      while (ipos < al) {
-        uint32_t fno = 0U;
-        uint8_t wt = 0U;
-        uint32_t inext = ipos;
-        (void)FemuPbWire_pb_read_tag(base, total_size, ipos, al, &fno, &wt, &inext);
-        ipos = inext;
-        if (fno == 1U && wt == 2U) {
-          uint32_t sf = 0U, sl = 0U;
-          (void)FemuPbWire_pb_read_len_delim(base, total_size, ipos, al, &sf, &sl);
-          femu_codec_err_t err = decode_scalar_vector_element(base, total_size, sf, sl, &dims[idx++]);
-          if (err != FEMU_CODEC_OK) return err;
-          ipos = sl;
-        } else {
-          (void)FemuPbWire_pb_skip_payload(base, total_size, wt, ipos, al, &inext);
-          ipos = inext;
-        }
-      }
-      outer = al;
-    } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, owt, outer, val_msg_last, &onext);
-      outer = onext;
-    }
-  }
-
-  out_val->kind = FEMU_VAL_VECTOR;
-  out_val->u.vector_val.dims = dims;
-  out_val->u.vector_val.count = count;
-  return FEMU_CODEC_OK;
-}
-
-static femu_codec_err_t decode_merged_map_or_vector(uint8_t *base,
-                                                    uint32_t total_size,
-                                                    uint32_t active_start,
-                                                    uint32_t msg_last,
-                                                    uint32_t depth,
-                                                    femu_arena_t *arena,
-                                                    femu_value_t *out_val) {
-  /* Pass 1: count all map entries across every merged `map_value` (tag 6) submessage */
-  size_t raw_count = 0U;
-  uint32_t outer = active_start;
-  while (outer < msg_last) {
-    uint32_t ofno = 0U;
-    uint8_t owt = 0U;
-    uint32_t onext = outer;
-    (void)FemuPbWire_pb_read_tag(base, total_size, outer, msg_last, &ofno, &owt, &onext);
-    outer = onext;
-    if (ofno == 6U && owt == 2U) {
-      uint32_t mf = 0U, ml = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, outer, msg_last, &mf, &ml);
-      uint32_t pos = mf;
-      while (pos < ml) {
-        uint32_t fno = 0U;
-        uint8_t wt = 0U;
-        uint32_t next = pos;
-        uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, ml, &fno, &wt, &next);
-        if (st != 0U) return map_wire_status(st);
-        pos = next;
-        if (fno == 1U && wt == 2U) {
-          uint32_t sf = 0U, sl = 0U;
-          st = FemuPbWire_pb_read_len_delim(base, total_size, pos, ml, &sf, &sl);
-          if (st != 0U) return map_wire_status(st);
-          raw_count += 1U;
-          pos = sl;
-        } else {
-          st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, ml, &next);
-          if (st != 0U) return map_wire_status(st);
-          pos = next;
-        }
-      }
-      outer = ml;
-    } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, owt, outer, msg_last, &onext);
-      outer = onext;
-    }
-  }
-
-  if (raw_count == 0U) {
-    if (depth >= FEMU_MAX_NESTING_DEPTH) {
-      return FEMU_CODEC_ERR_NESTING_DEPTH;
-    }
-    out_val->kind = FEMU_VAL_MAP;
-    out_val->u.map_val.entries = NULL;
-    out_val->u.map_val.count = 0U;
-    return FEMU_CODEC_OK;
-  }
-
-  raw_map_span_t *spans =
-      (raw_map_span_t *)femu_arena_calloc(arena, raw_count, sizeof(raw_map_span_t));
-  if (spans == NULL) return FEMU_CODEC_ERR_OOM;
-
-  size_t idx = 0U;
-  outer = active_start;
-  while (outer < msg_last) {
-    uint32_t ofno = 0U;
-    uint8_t owt = 0U;
-    uint32_t onext = outer;
-    (void)FemuPbWire_pb_read_tag(base, total_size, outer, msg_last, &ofno, &owt, &onext);
-    outer = onext;
-    if (ofno == 6U && owt == 2U) {
-      uint32_t mf = 0U, ml = 0U;
-      (void)FemuPbWire_pb_read_len_delim(base, total_size, outer, msg_last, &mf, &ml);
-      uint32_t pos = mf;
-      while (pos < ml) {
-        uint32_t fno = 0U;
-        uint8_t wt = 0U;
-        uint32_t next = pos;
-        (void)FemuPbWire_pb_read_tag(base, total_size, pos, ml, &fno, &wt, &next);
-        pos = next;
-        if (fno == 1U && wt == 2U) {
-          uint32_t ef = 0U, el = 0U;
-          (void)FemuPbWire_pb_read_len_delim(base, total_size, pos, ml, &ef, &el);
-          femu_slice_t key_slice = femu_slice_from_bytes((const uint8_t *)"", 0U);
-          uint32_t vf = 0U, vl = 0U;
-          bool has_val = false;
-          uint32_t epos = ef;
-          while (epos < el) {
-            uint32_t efno = 0U;
-            uint8_t ewt = 0U;
-            uint32_t enext = epos;
-            uint8_t est = FemuPbWire_pb_read_tag(base, total_size, epos, el, &efno, &ewt, &enext);
-            if (est != 0U) return map_wire_status(est);
-            epos = enext;
-            if (efno == 1U && ewt == 2U) {
-              uint32_t kf = 0U, kl = 0U;
-              est = FemuPbWire_pb_read_len_delim(base, total_size, epos, el, &kf, &kl);
-              if (est != 0U) return map_wire_status(est);
-              if (!femu_utf8_validate(base + kf, (size_t)(kl - kf))) {
-                return FEMU_CODEC_ERR_INVALID_UTF8;
-              }
-              key_slice = femu_slice_from_bytes(base + kf, (size_t)(kl - kf));
-              epos = kl;
-            } else if (efno == 2U && ewt == 2U) {
-              uint32_t svf = 0U, svl = 0U;
-              est = FemuPbWire_pb_read_len_delim(base, total_size, epos, el, &svf, &svl);
-              if (est != 0U) return map_wire_status(est);
-              vf = svf;
-              vl = svl;
-              has_val = true;
-              epos = svl;
-            } else {
-              est = FemuPbWire_pb_skip_payload(base, total_size, ewt, epos, el, &enext);
-              if (est != 0U) return map_wire_status(est);
-              epos = enext;
-            }
-          }
-          if (!has_val) {
-            return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
-          }
-          spans[idx].key = key_slice;
-          spans[idx].val_first = vf;
-          spans[idx].val_last = vl;
-          spans[idx].seq_order = idx;
-          idx++;
-          pos = el;
-        } else {
-          (void)FemuPbWire_pb_skip_payload(base, total_size, wt, pos, ml, &next);
-          pos = next;
-        }
-      }
-      outer = ml;
-    } else {
-      (void)FemuPbWire_pb_skip_payload(base, total_size, owt, outer, msg_last, &onext);
-      outer = onext;
-    }
-  }
-
-  /* Sort by key ascending and collapse duplicate keys (last occurrence wins) */
-  if (raw_count <= 16U) {
-    for (size_t i = 1U; i < raw_count; i++) {
-      raw_map_span_t cur = spans[i];
-      size_t j = i;
-      while (j > 0U && cmp_raw_map_spans(&spans[j - 1U], &cur) > 0) {
-        spans[j] = spans[j - 1U];
-        j--;
-      }
-      spans[j] = cur;
-    }
-  } else {
-    qsort(spans, raw_count, sizeof(raw_map_span_t), cmp_raw_map_spans);
-  }
-
-  size_t unique_count = 0U;
-  for (size_t i = 0U; i < raw_count; i++) {
-    if (i + 1U < raw_count && femu_slice_eq(spans[i].key, spans[i + 1U].key)) {
-      continue;
-    }
-    spans[unique_count++] = spans[i];
-  }
-
-  /* Non-recursive Vector wire sentinel check (`{"__type__": "__vector__", "value": ArrayValue}`)
-     executed in O(1) call-stack space before `depth >= FEMU_MAX_NESTING_DEPTH`. */
-  if (unique_count == 2U &&
-      femu_slice_eq(spans[0U].key, femu_slice_from_cstr("__type__")) &&
-      femu_slice_eq(spans[1U].key, femu_slice_from_cstr("value"))) {
-    bool is_vec_tag = false;
-    femu_codec_err_t terr = check_scalar_is_vector_type_tag(
-        base, total_size, spans[0U].val_first, spans[0U].val_last, &is_vec_tag);
-    if (terr != FEMU_CODEC_OK) return terr;
-    if (is_vec_tag) {
-      bool was_array = false;
-      femu_codec_err_t verr = decode_vector_array_value(
-          base, total_size, spans[1U].val_first, spans[1U].val_last, arena, out_val, &was_array);
-      if (verr != FEMU_CODEC_OK) return verr;
-      if (was_array) {
-        return FEMU_CODEC_OK;
-      }
-    }
-  }
-
-  if (depth >= FEMU_MAX_NESTING_DEPTH) {
-    return FEMU_CODEC_ERR_NESTING_DEPTH;
-  }
-
-  femu_map_entry_t *entries =
-      (femu_map_entry_t *)femu_arena_calloc(arena, unique_count, sizeof(femu_map_entry_t));
-  femu_value_t *vals =
-      (femu_value_t *)femu_arena_calloc(arena, unique_count, sizeof(femu_value_t));
-  if (entries == NULL || vals == NULL) {
-    return FEMU_CODEC_ERR_OOM;
-  }
-
-  for (size_t i = 0U; i < unique_count; i++) {
-    if (femu_is_dunder_reserved(spans[i].key.ptr, spans[i].key.len)) {
-      return FEMU_CODEC_ERR_RESERVED_FIELD_NAME;
-    }
-    femu_codec_err_t err = decode_value_range(
-        base, total_size, spans[i].val_first, spans[i].val_last, depth + 1U, arena, &vals[i]);
-    if (err != FEMU_CODEC_OK) {
-      return err;
-    }
-    entries[i].key = spans[i].key;
-    entries[i].value = &vals[i];
-  }
-
-  out_val->kind = FEMU_VAL_MAP;
-  out_val->u.map_val.entries = entries;
-  out_val->u.map_val.count = unique_count;
-  return FEMU_CODEC_OK;
-}
-
-static femu_codec_err_t decode_value_range(uint8_t *base,
-                                           uint32_t total_size,
-                                           uint32_t first,
-                                           uint32_t last,
-                                           uint32_t depth,
-                                           femu_arena_t *arena,
-                                           femu_value_t *out_val) {
-  bool seen = false;
-  uint32_t chosen_fno = 0U;
-  uint64_t chosen_u64 = 0ULL;
-  uint32_t chosen_sf = 0U, chosen_sl = 0U;
-  uint32_t first_active_pos = first;
-
-  uint32_t pos = first;
-  while (pos < last) {
-    uint32_t tag_pos = pos;
-    uint32_t fno = 0U;
-    uint8_t wt = 0U;
-    uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
-    if (st != 0U) {
-      return map_wire_status(st);
-    }
-    pos = next;
-
-    switch (fno) {
-      case 1U:  /* boolean_value (varint) */
-      case 2U:  /* integer_value (varint) */
-      case 11U: /* null_value (varint) */
-        if (wt != 0U) {
-          return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        }
-        st = FemuPbWire_pb_read_varint64(base, total_size, pos, last, &chosen_u64, &next);
-        if (st != 0U) {
-          return map_wire_status(st);
-        }
-        if (!seen || chosen_fno != fno) {
-          first_active_pos = tag_pos;
-        }
-        seen = true;
-        chosen_fno = fno;
-        pos = next;
-        break;
-
-      case 3U: /* double_value (fixed64) */
-        if (wt != 1U) {
-          return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        }
-        if (last - pos < 8U) {
-          return FEMU_CODEC_ERR_WIRE_EOF;
-        }
-        chosen_u64 = read_le64(base + pos);
-        if (!seen || chosen_fno != fno) {
-          first_active_pos = tag_pos;
-        }
-        seen = true;
-        chosen_fno = fno;
-        pos += 8U;
-        break;
-
-      case 5U:  /* reference_value */
-      case 6U:  /* map_value */
-      case 8U:  /* geo_point_value */
-      case 9U:  /* array_value */
-      case 10U: /* timestamp_value */
-      case 17U: /* string_value */
-      case 18U: /* bytes_value */
-        if (wt != 2U) {
-          return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        }
-        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &chosen_sf, &chosen_sl);
-        if (st != 0U) {
-          return map_wire_status(st);
-        }
-        if (!seen || chosen_fno != fno) {
-          first_active_pos = tag_pos;
-        }
-        seen = true;
-        chosen_fno = fno;
-        pos = chosen_sl;
-        break;
-
-      case 19U:
-      case 20U:
-      case 21U:
-      case 22U:
-        return FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE;
-
-      default:
-        st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
-        if (st != 0U) {
-          return map_wire_status(st);
-        }
-        pos = next;
-        break;
-    }
-  }
-
-  if (!seen) {
+static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
+                                          uint32_t depth,
+                                          femu_arena_t *arena,
+                                          femu_value_t *out_val) {
+  if (rv == NULL || rv->active_fno == 0U) {
     return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
   }
 
-  switch (chosen_fno) {
+  switch (rv->active_fno) {
     case 11U:
       out_val->kind = FEMU_VAL_NULL;
       return FEMU_CODEC_OK;
     case 1U:
       out_val->kind = FEMU_VAL_BOOL;
-      out_val->u.bool_val = chosen_u64 != 0ULL;
+      out_val->u.bool_val = rv->u.u64_val != 0ULL;
       return FEMU_CODEC_OK;
     case 2U:
       out_val->kind = FEMU_VAL_INT64;
-      out_val->u.int64_val = (int64_t)chosen_u64;
+      out_val->u.int64_val = (int64_t)rv->u.u64_val;
       return FEMU_CODEC_OK;
     case 3U:
       out_val->kind = FEMU_VAL_DOUBLE;
-      out_val->u.double_val = raw_u64_to_f64(chosen_u64);
+      out_val->u.double_val = raw_u64_to_f64(rv->u.u64_val);
       return FEMU_CODEC_OK;
     case 17U:
-      if (!femu_utf8_validate(base + chosen_sf, (size_t)(chosen_sl - chosen_sf))) {
-        return FEMU_CODEC_ERR_INVALID_UTF8;
-      }
       out_val->kind = FEMU_VAL_STRING;
-      out_val->u.slice_val = femu_slice_from_bytes(base + chosen_sf, (size_t)(chosen_sl - chosen_sf));
+      out_val->u.slice_val = rv->u.slice_val;
       return FEMU_CODEC_OK;
     case 18U:
       out_val->kind = FEMU_VAL_BYTES;
-      out_val->u.slice_val = femu_slice_from_bytes(base + chosen_sf, (size_t)(chosen_sl - chosen_sf));
+      out_val->u.slice_val = rv->u.slice_val;
       return FEMU_CODEC_OK;
     case 5U:
-      if (!femu_utf8_validate(base + chosen_sf, (size_t)(chosen_sl - chosen_sf))) {
-        return FEMU_CODEC_ERR_INVALID_UTF8;
-      }
       out_val->kind = FEMU_VAL_REFERENCE;
-      out_val->u.slice_val = femu_slice_from_bytes(base + chosen_sf, (size_t)(chosen_sl - chosen_sf));
+      out_val->u.slice_val = rv->u.slice_val;
       return FEMU_CODEC_OK;
-    case 10U:
+    case 10U: {
+      int64_t sec = rv->u.ts.seconds;
+      int32_t ns = rv->u.ts.nanos;
+      if (sec < -62135596800LL || sec > 253402300799LL || ns < 0 || ns >= 1000000000) {
+        return FEMU_CODEC_ERR_INVALID_TIMESTAMP;
+      }
       out_val->kind = FEMU_VAL_TIMESTAMP;
-      return decode_merged_timestamp(base, total_size, first_active_pos, last, &out_val->u.timestamp_val);
-    case 8U:
+      out_val->u.timestamp_val.seconds = sec;
+      out_val->u.timestamp_val.nanos = (uint32_t)ns;
+      return FEMU_CODEC_OK;
+    }
+    case 8U: {
+      double lat = rv->u.gp.lat;
+      double lng = rv->u.gp.lng;
+      if (isnan(lat) || isnan(lng) || lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
+        return FEMU_CODEC_ERR_INVALID_GEOPOINT;
+      }
       out_val->kind = FEMU_VAL_GEOPOINT;
-      return decode_merged_geopoint(base, total_size, first_active_pos, last, &out_val->u.geopoint_val);
-    case 9U:
-      return decode_merged_array(base, total_size, first_active_pos, last, depth, arena, out_val);
-    case 6U:
-      return decode_merged_map_or_vector(base, total_size, first_active_pos, last, depth, arena, out_val);
+      out_val->u.geopoint_val.latitude = lat;
+      out_val->u.geopoint_val.longitude = lng;
+      return FEMU_CODEC_OK;
+    }
+    case 9U: {
+      if (depth >= FEMU_MAX_NESTING_DEPTH) {
+        return FEMU_CODEC_ERR_NESTING_DEPTH;
+      }
+      size_t count = rv->u.arr.count;
+      femu_value_t *items = NULL;
+      if (count > 0U) {
+        items = (femu_value_t *)femu_arena_calloc(arena, count, sizeof(femu_value_t));
+        if (items == NULL) return FEMU_CODEC_ERR_OOM;
+      }
+      size_t i = 0U;
+      for (pb_raw_array_node_t *n = rv->u.arr.head; n != NULL; n = n->next) {
+        femu_codec_err_t err = convert_raw_value(n->elem, depth + 1U, arena, &items[i++]);
+        if (err != FEMU_CODEC_OK) return err;
+      }
+      out_val->kind = FEMU_VAL_ARRAY;
+      out_val->u.array_val.items = items;
+      out_val->u.array_val.count = count;
+      return FEMU_CODEC_OK;
+    }
+    case 6U: {
+      size_t raw_count = rv->u.map.count;
+      if (raw_count == 0U) {
+        if (depth >= FEMU_MAX_NESTING_DEPTH) {
+          return FEMU_CODEC_ERR_NESTING_DEPTH;
+        }
+        out_val->kind = FEMU_VAL_MAP;
+        out_val->u.map_val.entries = NULL;
+        out_val->u.map_val.count = 0U;
+        return FEMU_CODEC_OK;
+      }
+
+      raw_map_item_t *items =
+          (raw_map_item_t *)femu_arena_calloc(arena, raw_count, sizeof(raw_map_item_t));
+      if (items == NULL) return FEMU_CODEC_ERR_OOM;
+      size_t idx = 0U;
+      for (pb_raw_map_node_t *n = rv->u.map.head; n != NULL; n = n->next) {
+        items[idx].key = n->key;
+        items[idx].val = n->val;
+        items[idx].seq_order = n->seq_order;
+        idx++;
+      }
+
+      if (raw_count <= 16U) {
+        for (size_t i = 1U; i < raw_count; i++) {
+          raw_map_item_t cur = items[i];
+          size_t j = i;
+          while (j > 0U && cmp_raw_map_items(&items[j - 1U], &cur) > 0) {
+            items[j] = items[j - 1U];
+            j--;
+          }
+          items[j] = cur;
+        }
+      } else {
+        qsort(items, raw_count, sizeof(raw_map_item_t), cmp_raw_map_items);
+      }
+
+      size_t unique_count = 0U;
+      for (size_t i = 0U; i < raw_count; i++) {
+        if (i + 1U < raw_count && femu_slice_eq(items[i].key, items[i + 1U].key)) {
+          continue;
+        }
+        items[unique_count++] = items[i];
+      }
+
+      /* Check Vector wire sentinel (`{"__type__": "__vector__", "value": ArrayValue}`)
+         BEFORE enforcing `depth >= FEMU_MAX_NESTING_DEPTH` (`decode.rs:270-300`). */
+      if (unique_count == 2U &&
+          femu_slice_eq(items[0U].key, femu_slice_from_cstr("__type__")) &&
+          femu_slice_eq(items[1U].key, femu_slice_from_cstr("value")) &&
+          items[0U].val != NULL && items[0U].val->active_fno == 17U &&
+          femu_slice_eq(items[0U].val->u.slice_val, femu_slice_from_cstr("__vector__")) &&
+          items[1U].val != NULL && items[1U].val->active_fno == 9U) {
+        size_t dim_count = items[1U].val->u.arr.count;
+        double *dims = NULL;
+        if (dim_count > 0U) {
+          dims = (double *)femu_arena_calloc(arena, dim_count, sizeof(double));
+          if (dims == NULL) return FEMU_CODEC_ERR_OOM;
+        }
+        size_t di = 0U;
+        for (pb_raw_array_node_t *an = items[1U].val->u.arr.head; an != NULL; an = an->next) {
+          if (an->elem == NULL || an->elem->active_fno == 0U) {
+            return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
+          }
+          if (an->elem->active_fno == 3U) {
+            dims[di++] = raw_u64_to_f64(an->elem->u.u64_val);
+          } else if (an->elem->active_fno == 2U) {
+            dims[di++] = (double)(int64_t)an->elem->u.u64_val;
+          } else {
+            return FEMU_CODEC_ERR_INVALID_VECTOR;
+          }
+        }
+        out_val->kind = FEMU_VAL_VECTOR;
+        out_val->u.vector_val.dims = dims;
+        out_val->u.vector_val.count = dim_count;
+        return FEMU_CODEC_OK;
+      }
+
+      if (depth >= FEMU_MAX_NESTING_DEPTH) {
+        return FEMU_CODEC_ERR_NESTING_DEPTH;
+      }
+
+      femu_map_entry_t *entries =
+          (femu_map_entry_t *)femu_arena_calloc(arena, unique_count, sizeof(femu_map_entry_t));
+      femu_value_t *vals =
+          (femu_value_t *)femu_arena_calloc(arena, unique_count, sizeof(femu_value_t));
+      if (entries == NULL || vals == NULL) return FEMU_CODEC_ERR_OOM;
+
+      for (size_t i = 0U; i < unique_count; i++) {
+        if (femu_is_dunder_reserved(items[i].key.ptr, items[i].key.len)) {
+          return FEMU_CODEC_ERR_RESERVED_FIELD_NAME;
+        }
+        femu_codec_err_t err = convert_raw_value(items[i].val, depth + 1U, arena, &vals[i]);
+        if (err != FEMU_CODEC_OK) return err;
+        entries[i].key = items[i].key;
+        entries[i].value = &vals[i];
+      }
+
+      out_val->kind = FEMU_VAL_MAP;
+      out_val->u.map_val.entries = entries;
+      out_val->u.map_val.count = unique_count;
+      return FEMU_CODEC_OK;
+    }
+    case 19U:
+    case 20U:
+    case 21U:
+    case 22U:
+      return FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE;
     default:
       return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
   }
@@ -1501,8 +1377,20 @@ femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes,
   if (wire_bytes.ptr == NULL) {
     return FEMU_CODEC_ERR_WIRE_EOF;
   }
-  return decode_value_range(
-      (uint8_t *)(uintptr_t)wire_bytes.ptr, (uint32_t)wire_bytes.len, 0U, (uint32_t)wire_bytes.len, 0U, arena, out_val);
+  pb_raw_value_t root;
+  memset(&root, 0, sizeof(root));
+  femu_codec_err_t werr = pb_merge_raw_value(
+      (uint8_t *)(uintptr_t)wire_bytes.ptr,
+      (uint32_t)wire_bytes.len,
+      0U,
+      (uint32_t)wire_bytes.len,
+      0U,
+      arena,
+      &root);
+  if (werr != FEMU_CODEC_OK) {
+    return werr;
+  }
+  return convert_raw_value(&root, 0U, arena, out_val);
 }
 
 #endif /* !C2PULSE */

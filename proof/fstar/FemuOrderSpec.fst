@@ -142,9 +142,13 @@ let lemma_reference_slash_before_bang ()
                          (escape_segments [[97uy; 33uy]]) == OrdLt)
 
 (*
- * Full recursive specification model of all 12 Firestore `ValueKind`s
- * (Fixed-width scalar payloads are modeled as fixed-length big-endian byte tuples
- *  whose arithmetic bit-level equivalence is discharged in `verify_number_order_equiv.smt2`.)
+ * Full recursive specification model of all 12 Firestore `ValueKind`s.
+ * Fixed-width scalar payloads (`SVNumber`, `SVTimestamp`, `SVGeoPoint`, and `SVVector`
+ * dimensions) are modeled here as pre-normalized big-endian byte tuples (`bytes8`..`bytes16`).
+ * The 80-bit cross-numeric (`int64_t` / `double`) encoding into `bytes10` is proved
+ * order-isomorphic in Z3 (`verification/smt/verify_number_order_equiv.smt2`), while
+ * `femu_f64_order_bits` / `femu_write_be64` are verified in C with PAL and the full C
+ * Timestamp/GeoPoint/Vector emitters are cross-checked against Rust `fireemu`.
  *)
 type bytes8  = l:list U8.t{L.length l == 8}
 type bytes10 = l:list U8.t{L.length l == 10}

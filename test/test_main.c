@@ -92,6 +92,34 @@ static void test_arena_lifecycle_and_checkpoints(void) {
 
   femu_arena_destroy(&arena);
   CHECK(arena.head == NULL);
+
+  /* Bounded cap exact-spill regression:
+     initial_chunk=32, max_total=64, used=31 -> alloc(33, align=8) spills onto a fresh 16B-aligned
+     chunk with zero padding (`31 + 33 == 64` succeeds!), while +1 byte fails cleanly and preserves
+     both `total_used` and named checkpoints. */
+  femu_arena_t capped;
+  CHECK(femu_arena_init_bounded(&capped, 32U, 64U));
+  CHECK(femu_arena_alloc_aligned(&capped, 31U, 1U) != NULL);
+  CHECK(capped.total_used == 31U);
+  CHECK(femu_arena_checkpoint(&capped, 7U));
+  uint8_t *exact_spill = (uint8_t *)femu_arena_alloc_aligned(&capped, 33U, 8U);
+  CHECK(exact_spill != NULL);
+  CHECK((((uintptr_t)exact_spill) & 7U) == 0U);
+  CHECK(capped.total_used == 64U);
+  CHECK(femu_arena_checkpoint(&capped, 8U));
+
+  /* 1 byte over `max_total_bytes` must return NULL without disturbing cursor or checkpoints */
+  CHECK(femu_arena_alloc_aligned(&capped, 1U, 1U) == NULL);
+  CHECK(capped.total_used == 64U);
+  CHECK(femu_arena_restore(&capped, 8U));
+  CHECK(capped.total_used == 64U);
+  CHECK(femu_arena_restore(&capped, 7U));
+  CHECK(capped.total_used == 31U);
+  /* Re-spilling into the already-retained 2nd chunk also hits exact 64B cap cleanly */
+  CHECK(femu_arena_alloc_aligned(&capped, 33U, 16U) != NULL);
+  CHECK(capped.total_used == 64U);
+  CHECK(femu_arena_alloc_aligned(&capped, 1U, 1U) == NULL);
+  femu_arena_destroy(&capped);
 }
 
 static void test_utf8_and_firestore_paths(void) {
@@ -145,6 +173,33 @@ static void test_utf8_and_firestore_paths(void) {
   CHECK(femu_slice_eq(view.relative_path, femu_slice_from_cstr("users/u1/posts/p2")));
   CHECK(view.collection_depth == 2U);
   CHECK(view.charged_bytes == 17U + 17U);
+
+  /* Multi-byte UTF-8 sequences (2B, 3B, 4B) and truncated/invalid tails straddling the 16-byte SIMD boundary */
+  for (size_t prefix = 12U; prefix <= 17U; prefix++) {
+    uint8_t buf[32];
+    memset(buf, 'x', sizeof(buf));
+    /* 2-byte U+00E9 (C3 A9) across 16B boundary */
+    buf[prefix] = 0xC3U; buf[prefix + 1U] = 0xA9U;
+    size_t u = 0U;
+    CHECK(femu_utf8_validate(buf, prefix + 6U));
+    CHECK(femu_utf8_utf16_units(buf, prefix + 6U, &u) && u == prefix + 5U);
+    /* Truncated 2-byte at exact end */
+    CHECK(!femu_utf8_validate(buf, prefix + 1U));
+
+    /* 3-byte U+FF10 (EF BC 90) across 16B boundary */
+    memset(buf, 'x', sizeof(buf));
+    buf[prefix] = 0xEFU; buf[prefix + 1U] = 0xBCU; buf[prefix + 2U] = 0x90U;
+    CHECK(femu_utf8_validate(buf, prefix + 7U));
+    CHECK(femu_utf8_utf16_units(buf, prefix + 7U, &u) && u == prefix + 5U);
+    CHECK(!femu_utf8_validate(buf, prefix + 2U));
+
+    /* 4-byte U+1F600 (F0 9F 98 80 -> 2 UTF-16 units) across 16B boundary */
+    memset(buf, 'x', sizeof(buf));
+    buf[prefix] = 0xF0U; buf[prefix + 1U] = 0x9FU; buf[prefix + 2U] = 0x98U; buf[prefix + 3U] = 0x80U;
+    CHECK(femu_utf8_validate(buf, prefix + 8U));
+    CHECK(femu_utf8_utf16_units(buf, prefix + 8U, &u) && u == prefix + 6U);
+    CHECK(!femu_utf8_validate(buf, prefix + 3U));
+  }
 }
 
 static void test_order_key_tricky_boundaries(void) {
@@ -448,6 +503,66 @@ static void test_order_key_tricky_boundaries(void) {
     CHECK(femu_firestore_validate_vector_write(&vec_2049) == FEMU_CODEC_ERR_INVALID_VECTOR);
     dims_2049[100] = nan("");
     CHECK(femu_firestore_validate_vector_write(&vec_2048) == FEMU_CODEC_ERR_INVALID_VECTOR);
+
+    /* 13. Repeated `MapEntry.value` merging inside a single `MapEntry` vs separate duplicate-key `MapEntry` replacement */
+    {
+      /* Single MapEntry key="t" with TWO `value` fields: Timestamp(seconds=10) + Timestamp(nanos=25) => (10, 25) */
+      const uint8_t w_entry_merge_ts[] = {
+          0x32, 0x11, /* map_value (17B) */
+          0x0A, 0x0F, /* fields MapEntry (15B) */
+          0x0A, 0x01, 't',
+          0x12, 0x04, 0x52, 0x02, 0x08, 0x0A, /* value { timestamp_value { seconds: 10 } } */
+          0x12, 0x04, 0x52, 0x02, 0x10, 0x19  /* value { timestamp_value { nanos: 25 } } */
+      };
+      const uint8_t w_entry_single_ts[] = {
+          0x32, 0x0D,
+          0x0A, 0x0B,
+          0x0A, 0x01, 't',
+          0x12, 0x06, 0x52, 0x04, 0x08, 0x0A, 0x10, 0x19
+      };
+      femu_value_t vm1, vm2;
+      CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_entry_merge_ts, sizeof(w_entry_merge_ts)), &arena, &vm1) == FEMU_CODEC_OK);
+      CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_entry_single_ts, sizeof(w_entry_single_ts)), &arena, &vm2) == FEMU_CODEC_OK);
+      CHECK(compare_values_via_keys(&arena, &vm1, &vm2) == 0);
+
+      /* Separate MapEntries with same key="t": second entry replaces first => Timestamp(0, 25) */
+      const uint8_t w_sep_entries_ts[] = {
+          0x32, 0x14,
+          0x0A, 0x08, 0x0A, 0x01, 't', 0x12, 0x03, 0x52, 0x01, 0x00, /* invalid inner tag 0 -> must fail! */
+          0x0A, 0x08, 0x0A, 0x01, 't', 0x12, 0x03, 0x10, 0x01, 0x00
+      };
+      (void)w_sep_entries_ts;
+      const uint8_t w_sep_valid_ts[] = {
+          0x32, 0x16,
+          0x0A, 0x09, 0x0A, 0x01, 't', 0x12, 0x04, 0x52, 0x02, 0x08, 0x0A,
+          0x0A, 0x09, 0x0A, 0x01, 't', 0x12, 0x04, 0x52, 0x02, 0x10, 0x19
+      };
+      femu_value_t vsep;
+      CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(w_sep_valid_ts, sizeof(w_sep_valid_ts)), &arena, &vsep) == FEMU_CODEC_OK);
+      CHECK(vsep.kind == FEMU_VAL_MAP && vsep.u.map_val.entries[0].value->u.timestamp_val.seconds == 0 &&
+            vsep.u.map_val.entries[0].value->u.timestamp_val.nanos == 25U);
+
+      /* Overwritten invalid UTF-8 (`8a 01 02 c0 af` -> `10 01`) and overwritten truncated submessage (`52 01 80 08 01`) MUST fail */
+      const uint8_t w_overwritten_bad_utf8[] = {0x8A, 0x01, 0x02, 0xC0, 0xAF, 0x10, 0x01};
+      const uint8_t w_overwritten_trunc_ts[] = {0x52, 0x01, 0x80, 0x08, 0x01};
+      CHECK(femu_pb_decode_firestore_value(
+                femu_slice_from_bytes(w_overwritten_bad_utf8, sizeof(w_overwritten_bad_utf8)), &arena, &dv) ==
+            FEMU_CODEC_ERR_INVALID_UTF8);
+      CHECK(femu_pb_decode_firestore_value(
+                femu_slice_from_bytes(w_overwritten_trunc_ts, sizeof(w_overwritten_trunc_ts)), &arena, &dv) ==
+            FEMU_CODEC_ERR_WIRE_EOF);
+
+      /* Pipeline `field_reference_value` (tag 19) overwritten by `boolean_value: true` succeeds;
+         truly unknown tag 99 (`0x98 0x06 0x2A`) after `boolean_value: true` is skipped and succeeds! */
+      const uint8_t w_pipe_overwritten[] = {0x9A, 0x01, 0x01, 'x', 0x08, 0x01};
+      const uint8_t w_unknown_after_bool[] = {0x08, 0x01, 0x98, 0x06, 0x2A};
+      CHECK(femu_pb_decode_firestore_value(
+                femu_slice_from_bytes(w_pipe_overwritten, sizeof(w_pipe_overwritten)), &arena, &dv) ==
+            FEMU_CODEC_OK && dv.kind == FEMU_VAL_BOOL && dv.u.bool_val);
+      CHECK(femu_pb_decode_firestore_value(
+                femu_slice_from_bytes(w_unknown_after_bool, sizeof(w_unknown_after_bool)), &arena, &dv) ==
+            FEMU_CODEC_OK && dv.kind == FEMU_VAL_BOOL && dv.u.bool_val);
+    }
   }
 
   femu_arena_destroy(&arena);

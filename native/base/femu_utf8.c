@@ -245,7 +245,8 @@ femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,
     return FEMU_PATH_ERR_EMPTY_ID;
   }
 
-  /* Split `rel` on '/' and validate each segment as CollectionId / DocumentId */
+  /* Split `rel` on '/' and validate each segment as CollectionId / DocumentId,
+     bounding `seg_count` while preserving even/odd parity so `uint32_t` never wraps. */
   uint32_t seg_count = 0U;
   size_t seg_start = 0U;
   for (size_t i = 0U; i <= rel.len; i++) {
@@ -255,7 +256,13 @@ femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,
       if (err != FEMU_PATH_OK) {
         return err;
       }
-      seg_count += 1U;
+      if (seg_count < FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 2U) {
+        seg_count += 1U;
+      } else {
+        seg_count = (seg_count == FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 2U)
+                        ? (FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 3U)
+                        : (FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 2U);
+      }
       seg_start = i + 1U;
     }
   }
@@ -267,11 +274,11 @@ femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,
   if (pairs > FEMU_MAX_SUBCOLLECTION_DEPTH) {
     return FEMU_PATH_ERR_DEPTH_EXCEEDED;
   }
-  /* Firestore charged bytes: 16 + sum(seg_len + 1) == rel.len + 17 */
-  size_t charged = rel.len + 17U;
-  if (charged > FEMU_MAX_DOCUMENT_NAME_BYTES) {
+  /* Pre-addition check for Firestore charged bytes (`16 + sum(seg_len + 1) == rel.len + 17`) */
+  if (rel.len > FEMU_MAX_DOCUMENT_NAME_BYTES - 17U) {
     return FEMU_PATH_ERR_NAME_TOO_LONG;
   }
+  size_t charged = rel.len + 17U;
 
   out_view->project_id = project_id;
   out_view->database_id = database_id;
