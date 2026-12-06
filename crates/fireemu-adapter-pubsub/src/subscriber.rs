@@ -1923,7 +1923,7 @@ mod stream_lease_tests {
                 f.handle.pull(&f.name, 10).unwrap().is_empty(),
                 "{row}: redelivered before the {effective}s stream deadline"
             );
-            // After it: redelivered. Every row checks both sides of the deadline; the Expiry
+            // At it: redelivered. Every row checks both sides of the deadline; the Expiry
             // axis only names which side the row's seed was written for.
             assert!(matches!(expiry, "before_stream" | "after_stream"), "{row}");
             advance(&f, 1);
@@ -1931,7 +1931,7 @@ mod stream_lease_tests {
             assert_eq!(
                 redelivered.len(),
                 1,
-                "{row}: not redelivered after {effective}s"
+                "{row}: not redelivered at {effective}s"
             );
             assert_eq!(redelivered[0].message.message.data, b"second", "{row}");
             f.server.abort();

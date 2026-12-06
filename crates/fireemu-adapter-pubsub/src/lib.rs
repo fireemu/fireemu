@@ -474,8 +474,9 @@ pub struct PubSubHandle {
     /// Pins delivery and pull scheduling to the same wall instant in clock tests.
     #[cfg(test)]
     freeze_wall_at_origin: bool,
-    /// Pins only the delivery clock's wall time; wakes keep following Tokio's clock, so a
-    /// stream's timers never fall due and spin while lease deadlines stay exact.
+    /// Pins only the delivery clock's wall time; wakes keep following Tokio's clock, so an
+    /// expired wake is rescheduled at the safety cadence rather than spinning, while lease
+    /// deadlines stay exact.
     #[cfg(test)]
     freeze_delivery_wall: bool,
 }
