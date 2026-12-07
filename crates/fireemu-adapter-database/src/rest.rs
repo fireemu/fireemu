@@ -557,8 +557,23 @@ impl Database {
         context: ServerValueContext,
         principal: crate::changes::Principal,
     ) -> Result<(), crate::changes::ChangeError> {
+        let max_path_bytes = self.options.limits.max_path_bytes;
+        self.commit_update_within(namespace, path, entries, context, principal, max_path_bytes)
+    }
+
+    /// [`Database::commit_update`] holding the written paths to `max_path_bytes` (see
+    /// [`Tree::update_within`]).
+    fn commit_update_within(
+        &mut self,
+        namespace: &str,
+        path: &Path,
+        entries: &[(String, Json)],
+        context: ServerValueContext,
+        principal: crate::changes::Principal,
+        max_path_bytes: usize,
+    ) -> Result<(), crate::changes::ChangeError> {
         self.commit_change(namespace, path, context, principal, |tree| {
-            tree.update(path, entries, context)
+            tree.update_within(path, entries, context, max_path_bytes)
         })
     }
 
@@ -1139,14 +1154,38 @@ impl Database {
     }
 
     fn patch(&mut self, call: &Call<'_>, body: Body) -> Result<Handled, Refusal> {
-        let entries = patch_entries(body.json, &body.order, &self.options.limits)?;
+        let limits = self.options.limits;
+        // The emulator profile measures each entry as the official emulator does
+        // ([`patch_entry_fits`]), before the rules, and writes what fits without holding the
+        // written paths to the limit again with separators counted; the strict profile counts
+        // separators, in the entry's path and in the tree.
+        let max_path_bytes = if self.options.production_shapes {
+            limits.max_path_bytes
+        } else {
+            usize::MAX
+        };
+        let entries = patch_entries(
+            body.json,
+            &body.order,
+            &Limits {
+                max_path_bytes,
+                ..limits
+            },
+        )?;
+        if !self.options.production_shapes
+            && !entries
+                .iter()
+                .all(|entry| patch_entry_fits(&entry.value, &call.path, &entry.path, &limits))
+        {
+            return Err(Refusal::bad(PATCH_ERROR));
+        }
         let absolute: Vec<Path> = entries.iter().map(|e| call.path.join(&e.path)).collect();
         let before = self.before_write(&call.namespace, &absolute);
         let wire: Vec<(String, Json)> = entries
             .iter()
             .map(|entry| (entry.key.clone(), entry.value.clone()))
             .collect();
-        let op = WriteOp::Update(&call.path, &wire);
+        let op = WriteOp::Update(&call.path, &wire, max_path_bytes);
         if !self.may_write(&call.namespace, &op, &call.access, call.context.now_millis) {
             return Err(Refusal::new(401, "Permission denied"));
         }
@@ -1157,15 +1196,16 @@ impl Database {
             (!call.output.silent).then(|| patch_echo(tree, &call.path, &entries, call.context));
         if call.disable_triggers {
             self.tree_mut(&call.namespace)
-                .update(&call.path, &wire, call.context)
+                .update_within(&call.path, &wire, call.context, max_path_bytes)
                 .map_err(crate::changes::ChangeError::Database)
         } else {
-            self.commit_update(
+            self.commit_update_within(
                 &call.namespace,
                 &call.path,
                 &wire,
                 call.context,
                 call.access.principal(),
+                max_path_bytes,
             )
         }
         .map_err(|err| change_refusal(&err, || Refusal::bad(PATCH_ERROR)))?;
@@ -2638,6 +2678,25 @@ fn push_fits(value: &Json, child: &Path, limits: &Limits) -> bool {
     let key_bytes: usize = child.keys().iter().map(String::len).sum();
     key_bytes + extra_key_bytes(value).unwrap_or(0) <= limits.max_path_bytes
         && (matches!(value, Json::Null) || Node::within_path_limit(value, child, limits))
+}
+
+/// Whether the official emulator (v4.11.2, measured on loopback 2026-12-07,
+/// `tests/path-length.official-4.11.2.tsv`) accepts a `PATCH` entry of `value` at `entry`
+/// below `base` for its length. Two measures hold, each against the path-length limit:
+/// - the keys of `base` and `entry` summed without separators, plus the value's
+///   [`extra_key_bytes`] (none for a null);
+/// - the value written at `base` itself, separators counted, as a `PUT` there measures it
+///   ([`Node::within_path_limit`]): the official emulator measures an entry's value at the
+///   request path, not at the entry's place.
+fn patch_entry_fits(value: &Json, base: &Path, entry: &Path, limits: &Limits) -> bool {
+    let key_bytes: usize = base
+        .keys()
+        .iter()
+        .chain(entry.keys())
+        .map(String::len)
+        .sum();
+    key_bytes + extra_key_bytes(value).unwrap_or(0) <= limits.max_path_bytes
+        && Node::within_path_limit(value, base, limits)
 }
 
 /// The key bytes the official emulator adds below a value's place, or `None` when the value

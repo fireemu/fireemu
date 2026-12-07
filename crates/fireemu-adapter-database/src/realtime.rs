@@ -816,7 +816,7 @@ impl Session {
             .collect();
         if !db.may_write(
             &self.namespace,
-            &WriteOp::Update(&path, &wire),
+            &WriteOp::Update(&path, &wire, db.options().limits.max_path_bytes),
             &self.access,
             context.now_millis,
         ) {

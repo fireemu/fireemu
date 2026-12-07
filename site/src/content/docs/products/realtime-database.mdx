@@ -365,6 +365,7 @@ Where production has not been observed, recorded official-emulator behavior is t
 - the credentials of each profile;
 - the regular-expression dialect;
 - where the official emulator refuses a key of 768 bytes in a write's body but accepts it in the path;
+- how a REST `PATCH` measures the paths it writes against the 768-byte limit: under the `emulator` profile, without separators, as the official emulator measures them;
 - the patterns it cannot determinize.
 
 ## Differences from the official emulator

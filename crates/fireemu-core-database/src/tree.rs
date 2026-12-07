@@ -80,7 +80,7 @@ impl Tree {
         value: &Json,
         context: ServerValueContext,
     ) -> Result<Option<Node>> {
-        let write = self.prepare(path, value, context)?;
+        let write = self.prepare(path, value, context, &self.limits)?;
         let written = match &write {
             Write::Value(_, node) | Write::Unchanged(node) => node.clone(),
             Write::Priority(..) => None,
@@ -107,23 +107,40 @@ impl Tree {
         entries: &[(String, Json)],
         context: ServerValueContext,
     ) -> Result<()> {
+        self.update_within(base, entries, context, self.limits.max_path_bytes)
+    }
+
+    /// [`Tree::update`] holding the paths it writes to `max_path_bytes` (separators counted)
+    /// instead of the tree's own limit: a caller that measured the entries another way (the
+    /// official emulator's `PATCH` measure) passes a larger one. Every other limit holds.
+    pub fn update_within(
+        &mut self,
+        base: &Path,
+        entries: &[(String, Json)],
+        context: ServerValueContext,
+        max_path_bytes: usize,
+    ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
+        let limits = Limits {
+            max_path_bytes,
+            ..self.limits
+        };
         let paths = entries
             .iter()
             .map(|(relative, _)| {
-                let relative = Path::parse(relative, &self.limits)?;
+                let relative = Path::parse(relative, &limits)?;
                 // Re-parsing the joined path applies the `.info` and `.priority` placement
                 // rules to the whole path, not only to the relative part.
-                Path::parse(&base.join(&relative).to_string(), &self.limits)
+                Path::parse(&base.join(&relative).to_string(), &limits)
             })
             .collect::<Result<Vec<_>>>()?;
         check_disjoint(&paths)?;
         let writes = paths
             .iter()
             .zip(entries)
-            .map(|(path, (_, value))| self.prepare(path, value, context))
+            .map(|(path, (_, value))| self.prepare(path, value, context, &limits))
             .collect::<Result<Vec<_>>>()?;
         // Priorities go last, after the values at their level, as the SDK's
         // `applySubtreeWrite` orders them; a node the update empties keeps no priority.
@@ -137,7 +154,13 @@ impl Tree {
     }
 
     /// Checks one write against the tree as it is now and resolves its server values.
-    fn prepare(&self, path: &Path, value: &Json, context: ServerValueContext) -> Result<Write> {
+    fn prepare(
+        &self,
+        path: &Path,
+        value: &Json,
+        context: ServerValueContext,
+        limits: &Limits,
+    ) -> Result<Write> {
         if path.is_info() {
             return Err(DatabaseError::new(
                 ErrorKind::ReadOnlyPath,
@@ -175,7 +198,7 @@ impl Tree {
             return Ok(Write::Priority(parent, priority));
         }
         let resolved = resolve(value, self.get(path), context)?;
-        let node = Node::from_json_owned(resolved, path, &self.limits)?;
+        let node = Node::from_json_owned(resolved, path, limits)?;
         if node.as_ref() == self.get(path) {
             return Ok(Write::Unchanged(node));
         }

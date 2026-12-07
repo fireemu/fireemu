@@ -1283,3 +1283,41 @@ fn production_stale_transaction_rows_replay_as_recorded() {
         vec![reply(2, "ok", "1")]
     );
 }
+
+/// A WebSocket update keeps counting separators in its written paths in both profiles (only the
+/// REST `PATCH` of the emulator profile measures as the official emulator's REST server does),
+/// and the rules judge it against the same limit: an update the tree refuses for its length is
+/// refused for its length, not judged by rules that refuse every write.
+#[test]
+fn a_websocket_update_holds_its_written_paths_to_the_limit_with_separators() {
+    for strict in [false, true] {
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            1,
+        );
+        let rules = fireemu_adapter_database::rest::HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=w20".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":true,".write":false}}"#.to_vec(),
+        };
+        let _ = db.handle(&rules, 1);
+        let (mut s, _) = open(&mut db, "/.ws?v=5&ns=w20");
+        let fits = format!(r#"{{"p":"/u","d":{{"{}":1}}}}"#, "k".repeat(766));
+        let long = format!(r#"{{"p":"/u","d":{{"{}":1}}}}"#, "k".repeat(767));
+        assert_eq!(
+            send(&mut db, &mut s, &request(1, "m", &fits)),
+            vec![reply(1, "permission_denied", r#""Permission denied""#)],
+            "{strict}"
+        );
+        let refused = send(&mut db, &mut s, &request(2, "m", &long));
+        assert_eq!(refused.len(), 1, "{strict}");
+        assert!(
+            !refused[0].contains("permission_denied"),
+            "{strict} {refused:?}"
+        );
+    }
+}

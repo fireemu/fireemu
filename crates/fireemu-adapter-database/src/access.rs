@@ -296,8 +296,9 @@ fn default_rules_text(open: bool) -> String {
 pub(crate) enum WriteOp<'a> {
     /// A set of `value` at `path`.
     Set(&'a Path, &'a Json),
-    /// An update of `entries` (paths relative to `base`).
-    Update(&'a Path, &'a [(String, Json)]),
+    /// An update of `entries` (paths relative to `base`), whose written paths are held to the
+    /// path-length limit given (separators counted; see `Tree::update_within`).
+    Update(&'a Path, &'a [(String, Json)], usize),
 }
 
 impl Database {
@@ -360,10 +361,17 @@ impl Database {
                 }
                 vec![(*path).clone()]
             }
-            WriteOp::Update(base, entries) => {
-                if after.update(base, entries, context).is_err() {
+            WriteOp::Update(base, entries, max_path_bytes) => {
+                if after
+                    .update_within(base, entries, context, *max_path_bytes)
+                    .is_err()
+                {
                     return true;
                 }
+                let limits = fireemu_core_database::Limits {
+                    max_path_bytes: *max_path_bytes,
+                    ..limits
+                };
                 entries
                     .iter()
                     .filter_map(|(key, _)| Path::parse(key, &limits).ok())
