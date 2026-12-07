@@ -1208,7 +1208,7 @@
     },
     "crates/fireemu-adapter-pubsub/src/lib.rs": {
       "kind": "sha256",
-      "value": "2e4b29ef417e2cd08fec65f0f087d52542bfcd3228c41f32b015721d60775685"
+      "value": "806184cadf5b5889ad6319a42a142fe29160e6f022ed19baa2ef5cb7ef55b91f"
     },
     "crates/fireemu-adapter-pubsub/src/publisher.rs": {
       "kind": "sha256",

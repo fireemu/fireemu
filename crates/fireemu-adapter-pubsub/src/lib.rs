@@ -450,6 +450,8 @@ pub struct PubSubHandle {
     bridge: Option<Arc<dyn TopicDelivery>>,
     publication_gate: Arc<Mutex<()>>,
     dead_letter_gate: Arc<Mutex<()>>,
+    /// Empty polls of waiting unary Pulls, so tests can act once a Pull is waiting.
+    unary_empty_polls: Arc<AtomicU64>,
     push_dispatch: Arc<Mutex<PushDispatchState>>,
     push_dispatcher: Arc<Mutex<PushDispatcherLifecycle>>,
     dead_letter_dispatcher: Arc<Mutex<DeadLetterDispatcherLifecycle>>,
@@ -600,6 +602,7 @@ impl PubSubHandle {
             bridge,
             publication_gate: Arc::new(Mutex::new(())),
             dead_letter_gate: Arc::new(Mutex::new(())),
+            unary_empty_polls: Arc::new(AtomicU64::new(0)),
             push_dispatch: Arc::new(Mutex::new(PushDispatchState::default())),
             push_dispatcher: Arc::new(Mutex::new(PushDispatcherLifecycle::default())),
             dead_letter_dispatcher: Arc::new(Mutex::new(DeadLetterDispatcherLifecycle::default())),
@@ -651,6 +654,14 @@ impl PubSubHandle {
         self.rest_negative_cache
             .as_ref()
             .map_or(0, |cache| cache.lock().expect("negative cache lock").len())
+    }
+
+    /// The number of empty polls waiting unary Pulls have made (tests): a test that changes the
+    /// subscription while a Pull waits acts once this has moved, not after a fixed sleep.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn unary_empty_polls(&self) -> u64 {
+        self.unary_empty_polls.load(Ordering::SeqCst)
     }
 
     /// Returns whether the REST negative cache is enabled.
@@ -1112,6 +1123,7 @@ impl PubSubHandle {
             if !pulled.received.is_empty() {
                 return Ok(pulled);
             }
+            self.unary_empty_polls.fetch_add(1, Ordering::SeqCst);
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => return Ok(pulled),

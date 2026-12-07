@@ -26,6 +26,13 @@ async fn start_with_numbers(
     policy: fireemu_adapter_pubsub::PagingPolicy,
     numbers: std::collections::BTreeMap<String, String>,
 ) -> std::net::SocketAddr {
+    start_with_handle(policy, numbers).await.0
+}
+
+async fn start_with_handle(
+    policy: fireemu_adapter_pubsub::PagingPolicy,
+    numbers: std::collections::BTreeMap<String, String>,
+) -> (std::net::SocketAddr, PubSubHandle) {
     let clock = Arc::new(Mutex::new(VirtualClock::new(
         LogicalInstant::from_unix_seconds(1_700_000_000),
     )));
@@ -34,11 +41,24 @@ async fn start_with_numbers(
     let handle = PubSubHandle::new(state, clock, None).with_paging_policy(policy);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let served = handle.clone();
     tokio::spawn(async move {
-        let _ = serve_pubsub(listener, handle).await;
+        let _ = serve_pubsub(listener, served).await;
     });
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    address
+    (address, handle)
+}
+
+/// Waits until a waiting unary Pull has polled empty after `before`, so a change made next lands
+/// while the Pull waits.
+async fn until_unary_pull_waits(handle: &PubSubHandle, before: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while handle.unary_empty_polls() <= before {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unary Pull polled empty");
 }
 
 async fn rest_request(
@@ -6299,7 +6319,11 @@ async fn ordered_seek_to_time_is_accepted_pict_rows() {
 
 #[tokio::test]
 async fn strict_rest_pull_reports_the_attempt_by_the_policy_when_the_wait_ends() {
-    let address = start().await;
+    let (address, handle) = start_with_handle(
+        fireemu_adapter_pubsub::PagingPolicy::Strict,
+        std::collections::BTreeMap::new(),
+    )
+    .await;
     let topic = "projects/demo-late/topics/source";
     let dead = "projects/demo-late/topics/dead";
     let source = "projects/demo-late/subscriptions/source";
@@ -6341,6 +6365,7 @@ async fn strict_rest_pull_reports_the_attempt_by_the_policy_when_the_wait_ends()
             rest_request(address, "PATCH", &format!("/v1/{source}"), patch(before)).await;
         assert_eq!(status, 200, "{body}");
         let pull_path = format!("/v1/{source}:pull");
+        let polls = handle.unary_empty_polls();
         let pull = tokio::spawn(async move {
             rest_request(
                 address,
@@ -6350,7 +6375,7 @@ async fn strict_rest_pull_reports_the_attempt_by_the_policy_when_the_wait_ends()
             )
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        until_unary_pull_waits(&handle, polls).await;
         let (status, body) =
             rest_request(address, "PATCH", &format!("/v1/{source}"), patch(during)).await;
         assert_eq!(status, 200, "{body}");
