@@ -74,7 +74,10 @@ function virtualClock() {
 //   localEndMs(label): when the stream stops answering without a status (a local end), or null;
 //   foreignFrameMs(label): when the stream carries one frame of another message, or null;
 //   noDelivery: labels whose stream never delivers; deliveryAttempt: send deliveryAttempt n+1;
-//   refusePull: true, or a label predicate, for a refused unary Pull.
+//   refusePull: true, or a label predicate, for a refused unary Pull;
+//   pullHoldMs: how long a Pull without returnImmediately waits for the message before an empty
+//     answer (the reply comes as soon as the message is visible);
+//   foreignEveryMs: a frame of another message every so often on every stream, or null.
 function streamWorld({ clock, policy = {} }) {
   const {
     redeliveryMs = ({ openerSeconds }) => Math.min(600, Math.max(10, openerSeconds)) * 1000,
@@ -89,6 +92,8 @@ function streamWorld({ clock, policy = {} }) {
     refuseCreate = null,
     refusePull = false,
     publishIds = ["m1"],
+    pullHoldMs = 0,
+    foreignEveryMs = null,
   } = policy;
   const topics = new Set(),
     subs = new Map(),
@@ -106,6 +111,12 @@ function streamWorld({ clock, policy = {} }) {
     async call(call) {
       calls.push({ ...call, at: clock.value });
       await clock.sleep(call.method.startsWith("Create") ? 2000 : 700);
+      if (call.method === "Pull" && call.request.returnImmediately !== true) {
+        const sub = subs.get(call.request.subscription);
+        const wake =
+          sub?.visibleAt !== null && sub?.visibleAt !== undefined ? sub.visibleAt : Infinity;
+        await clock.sleep(Math.max(0, Math.min(clock.value + pullHoldMs, wake) - clock.value));
+      }
       const { method, request } = call;
       const missing = {
         ok: false,
@@ -145,7 +156,12 @@ function streamWorld({ clock, policy = {} }) {
         return ok();
       }
       if (method === "Publish") {
-        published = { id: "m1", data: request.messages[0].data, at: clock.value };
+        published = {
+          id: "m1",
+          data: request.messages[0].data,
+          at: clock.value,
+          publishTime: new Date(EPOCH + clock.value).toISOString(),
+        };
         return ok({ messageIds: publishIds });
       }
       if (method === "Pull") {
@@ -161,7 +177,14 @@ function streamWorld({ clock, policy = {} }) {
           sub.pulled = true;
           return ok({
             receivedMessages: [
-              { ackId: "pull-ack", message: { messageId: published.id, data: published.data } },
+              {
+                ackId: "pull-ack",
+                message: {
+                  messageId: published.id,
+                  data: published.data,
+                  publishTime: published.publishTime,
+                },
+              },
             ],
           });
         }
@@ -189,6 +212,18 @@ function streamWorld({ clock, policy = {} }) {
         deliveries: 0,
         first: null,
         last: null,
+        lastForeign: null,
+      };
+      // As the real stream: a frame the meter refuses ends the stream locally, without a status.
+      const frameIn = () => {
+        try {
+          meter.frame("in", 64);
+          return true;
+        } catch {
+          self.localEnded = true;
+          events.push({ event: "frame-refused", at: clock.value, label: name });
+          return false;
+        }
       };
       const nextDue = () => {
         if (!published || noDelivery.has(name)) return Infinity;
@@ -202,6 +237,7 @@ function streamWorld({ clock, policy = {} }) {
         return delay === null ? Infinity : self.last + delay;
       };
       const stream = {
+        startedClock: openedAt - 50,
         async next(timeoutMs = 90000) {
           if (self.cancelled || self.terminal || self.localEnded) return null;
           const limit = clock.value + timeoutMs,
@@ -212,7 +248,12 @@ function streamWorld({ clock, policy = {} }) {
                   ? self.first + cutAfterDelivery
                   : Infinity,
             endAt = localEnd === null ? Infinity : openedAt + localEnd,
-            foreignAt = foreign === null || self.foreignSent ? Infinity : openedAt + foreign,
+            foreignAt =
+              foreign !== null && !self.foreignSent
+                ? openedAt + foreign
+                : foreignEveryMs !== null
+                  ? (self.lastForeign ?? openedAt) + foreignEveryMs
+                  : Infinity,
             due = nextDue(),
             at = Math.min(limit, cutAt, endAt, foreignAt, due);
           await clock.sleep(at - clock.value);
@@ -224,7 +265,8 @@ function streamWorld({ clock, policy = {} }) {
           }
           if (at === foreignAt) {
             self.foreignSent = true;
-            meter.frame("in", 64);
+            self.lastForeign = clock.value;
+            if (!frameIn()) return null;
             return {
               receivedMessages: [
                 { ackId: `ack-${name}-other`, message: { messageId: "m-other", data: "eA==" } },
@@ -239,7 +281,7 @@ function streamWorld({ clock, policy = {} }) {
             return null;
           }
           if (at !== due) return null;
-          meter.frame("in", 64);
+          if (!frameIn()) return null;
           self.deliveries++;
           self.first ??= clock.value;
           self.last = clock.value;
@@ -248,7 +290,11 @@ function streamWorld({ clock, policy = {} }) {
             receivedMessages: [
               {
                 ackId: `ack-${name}-${self.deliveries}`,
-                message: { messageId: published.id, data: published.data },
+                message: {
+                  messageId: published.id,
+                  data: published.data,
+                  publishTime: published.publishTime,
+                },
                 ...(deliveryAttempt ? { deliveryAttempt: self.deliveries } : {}),
               },
             ],
@@ -373,7 +419,16 @@ test("the open-stream selection is one G4 cell whose ceilings are its category c
   assert.ok(plan.caps.totalRequests < 250);
   assert.equal(plan.caps.framesPerCell, 150);
   assert.equal(plan.caps.framesIn, 150);
-  assert.equal(plan.caps.framesOut, 150);
+  assert.equal(plan.caps.framesOut, 15);
+  assert.deepEqual(plan.frameBudget, {
+    streams: 15,
+    ownFramesPerStream: 8,
+    spareFramesPerStream: 2,
+    inbound: 150,
+    outbound: 15,
+    derivation:
+      "inbound 15 streams x (1 delivery + 7 redeliveries + 2 frames without an own message) = 150; outbound 15 openers and nothing else",
+  });
   assert.equal(plan.caps.smallPublishes, 1);
   assert.equal(plan.caps.largePublishes, 0);
   assert.equal(plan.caps.sourceWallMs, 600000);
@@ -382,7 +437,7 @@ test("the open-stream selection is one G4 cell whose ceilings are its category c
     order: ["W1"],
     concurrentCells: [],
     concurrentWithinCell: {
-      W1: "15 streams on 15 subscriptions of one topic, opened one after another and then observed together",
+      W1: "15 streams on 15 subscriptions of one topic, all opened (opener written) before the one publication and then observed together",
     },
     sourceRequestsPerRecording: 176,
     recoveryRequestsPerRecording: 14,
@@ -432,6 +487,7 @@ test("the conditions and limits are the ones the packet states", () => {
     maxRedeliveries: 7,
     pollIntervalMs: 10000,
     pullCap: 96,
+    spareFramesPerStream: 2,
   });
 });
 
@@ -452,6 +508,9 @@ test("the meter keeps six frames a cell unless the plan declares another cap", (
   const wide = meterFor(SELECTION, "W1");
   for (let i = 0; i < 150; i++) wide.frame("in", 1);
   assert.throws(() => wide.frame("in", 1), /frame cap exhausted/);
+  // Outbound: the fifteen openers and nothing more.
+  for (let i = 0; i < 15; i++) wide.frame("out", 1);
+  assert.throws(() => wide.frame("out", 1), /frame cap exhausted/);
 });
 
 test("every stream has its own subscription of one topic, created and read before any stream opens", async () => {
@@ -570,8 +629,12 @@ test("a stream the service ends early is read with unary Pull every 10 s until t
   assert.deepEqual(pulls[0].request, {
     subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-c2-sub`,
     maxMessages: 1,
-    returnImmediately: true,
   });
+  assert.deepEqual(
+    c2.afterDrop.pulls.map((pull) => pull.hit),
+    [false, false, false, true],
+  );
+  for (const pull of c2.afterDrop.pulls) assert.equal(pull.replyMs - pull.dispatchMs, 700);
   for (let i = 1; i < pulls.length; i++) assert.equal(pulls[i].at - pulls[i - 1].at, 10000);
   assert.equal(pulls.length, 4);
   assert.equal(c2.afterDrop.polls, 4);
@@ -946,20 +1009,33 @@ test("a server end exactly at the window end is a window end and starts no polli
     cutSinceDeliveryMs: (label) => (label === "e2" ? 240000 : null),
   });
   assert.equal(result.complete, true, result.reason);
-  assert.deepEqual(byStream(rows).e2.end, { kind: "window", code: null, sinceDeliveryMs: 240000 });
+  const { kind, code, sinceDeliveryMs } = byStream(rows).e2.end;
+  assert.deepEqual(
+    { kind, code, sinceDeliveryMs },
+    { kind: "window", code: null, sinceDeliveryMs: 240000 },
+  );
   assert.equal(byStream(rows).e2.afterDrop, null);
   assert.equal(world.calls.filter((c) => c.method === "Pull").length, 0);
 });
 
-test("a stream that stops without a status before the window end leaves the cell incomplete", async () => {
-  const { result, rows } = await runOpenStream({
+test("a stream that stops without a status before the window end stops the whole cell", async () => {
+  const { result, rows, world } = await runOpenStream({
     redeliveryMs: () => null,
     localEndMs: (label) => (label === "b1" ? 60000 : null),
   });
   assert.equal(result.complete, false);
   assert.match(result.reason, /open-stream end not observed: b1$/);
-  assert.equal(byStream(rows).b1.end.kind, "unknown");
-  assert.equal(byStream(rows).b1.afterDrop, null);
+  const b1 = byStream(rows).b1;
+  assert.equal(b1.end.kind, "unknown");
+  assert.equal(b1.afterDrop, null);
+  // Every other watch stops at that moment, unacknowledged, and cleanup deletes everything.
+  const stoppedAt = world.events.find((e) => e.event === "local-end" && e.label === "b1").at;
+  for (const label of streamLabels().filter((l) => l !== "b1")) {
+    assert.equal(byStream(rows)[label].end.kind, "aborted", label);
+    assert.equal(world.events.find((e) => e.event === "cancel" && e.label === label).at, stoppedAt);
+  }
+  assert.equal(result.cleanupClosed, true);
+  assert.equal(world.subs.size, 0);
 });
 
 test("a refused after-drop Pull stops every other watch, which records the abort", async () => {
@@ -1032,4 +1108,107 @@ test("stopping the source through the wire cancels every stream it opened", asyn
   wire.abortSource();
   assert.equal(cancelled.length, 3);
   wire.close();
+});
+
+test("the stream-deadline plan and its scope digest are the v1.2 values byte for byte", async () => {
+  const { scopeDigest } = await import("./pubsub-observation/admission.mjs");
+  const plan = makePlan("stream-deadline");
+  // sha256 of the plan in the v1.2 packet.json and authority-DRAFT.json (PUBSUB-STREAM-DEADLINE).
+  assert.equal(
+    createHash("sha256").update(JSON.stringify(plan)).digest("hex"),
+    "b43e4f6a7a5d8aec6681a0419a2fa142222208490a09c00306599f483f1798da",
+  );
+  // The v1.2 scope binds local run paths, so its E/V digests are recomputed offline by the packet's
+  // v12-scope-check; here the same projection and digest over a neutral scope carrying this plan
+  // equal the values computed with the base recorder (ab987c8d3).
+  const scope = {
+    taskId: "PUBSUB-OBSERVATION-A",
+    suite: "pubsub-observation-a-v1",
+    envelopeId: "PUBSUB-STREAM-DEADLINE-20261207",
+    sourceHead: "0".repeat(40),
+    descriptorSha256: "d".repeat(64),
+    packetSha256: "p".repeat(64),
+    project: "fireemu-oracle-idp",
+    runIds: ["aaaaaaaaaaaa", "bbbbbbbbbbbb"],
+    runOutputs: {
+      aaaaaaaaaaaa: "/runs/pubsub-observation-a-aaaaaaaaaaaa",
+      bbbbbbbbbbbb: "/runs/pubsub-observation-a-bbbbbbbbbbbb",
+    },
+    recoveryOutputs: {
+      aaaaaaaaaaaa: "/runs/pubsub-observation-a-aaaaaaaaaaaa-a2",
+      bbbbbbbbbbbb: "/runs/pubsub-observation-a-bbbbbbbbbbbb-a2",
+    },
+    expiresAt: "2026-12-21T00:00:00Z",
+    plan,
+    recoveryBindings: {},
+    previousAttempt: null,
+  };
+  const digest = (kind) => scopeDigest({ ...scope, kind, state: "APPROVED", decision: "APPROVE" });
+  assert.equal(digest("E"), "1fae03548e2ec32c6fbd05881d5b80818e87f88779ffe8bb2e83f35f656b6c1f");
+  assert.equal(digest("V"), "d73731f6faff768e31129d175a04d671838bf6629462b1a3f9f09ae355abc998");
+});
+
+test("every stream's times are on the cell's one clock, with the publishTime, and every opener precedes the publication", async () => {
+  const { result, rows } = await runOpenStream({ redeliveryMs: () => 65000 });
+  assert.equal(result.complete, true, result.reason);
+  const binding = rows.find((row) => row.event === "publication-binding");
+  assert.equal(binding.replyMs - binding.dispatchMs, 700);
+  for (const row of observations(rows)) {
+    assert.equal(row.openedBeforePublish, true, row.stream);
+    assert.ok(row.openedMs < row.openerWrittenByMs, row.stream);
+    assert.ok(row.openerWrittenByMs <= binding.dispatchMs, row.stream);
+    assert.equal(row.publishDispatchMs, binding.dispatchMs);
+    assert.equal(row.publishReplyMs, binding.replyMs);
+    assert.equal(row.publishTime, new Date(EPOCH + binding.dispatchMs + 700).toISOString());
+    assert.equal(row.receivesMs.length, 1 + row.redeliveriesSinceDeliveryMs.length);
+    assert.deepEqual(
+      row.receivesMs.slice(1).map((at) => at - row.receivesMs[0]),
+      row.redeliveriesSinceDeliveryMs,
+    );
+    assert.equal(row.end.atMs - row.receivesMs[0], row.end.sinceDeliveryMs);
+  }
+});
+
+test("an after-drop Pull without returnImmediately is bracketed from its dispatch to its reply", async (t) => {
+  // The service holds an empty Pull 20 s; the message becomes visible 25 s after the cut, while the
+  // second Pull is held, and that Pull's reply is the upper bound.
+  const { result, rows, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    cutMs: (label) => (label === "d3" ? 50000 : null),
+    visibleAfterCutMs: () => 25000,
+    pullHoldMs: 20000,
+  });
+  t.diagnostic(result.reason ?? "complete");
+  assert.equal(result.complete, true, result.reason);
+  const d3 = byStream(rows).d3;
+  const pulls = world.calls.filter((c) => c.method === "Pull");
+  assert.equal(pulls.length, 2);
+  for (const pull of pulls) assert.equal("returnImmediately" in pull.request, false);
+  assert.deepEqual(
+    d3.afterDrop.pulls.map((pull) => pull.hit),
+    [false, true],
+  );
+  assert.equal(d3.afterDrop.pulls[0].replyMs - d3.afterDrop.pulls[0].dispatchMs, 20700);
+  assert.equal(d3.afterDrop.visibleAfterMs, d3.afterDrop.cutSinceDeliveryMs);
+  assert.equal(d3.afterDrop.visibleByMs - d3.afterDrop.cutSinceDeliveryMs, 25000);
+});
+
+test("reaching the cell's frame cap stops the whole cell and cleans up", async () => {
+  // Every stream carries a frame of another message every second: 150 inbound frames in 10 s.
+  const { result, rows, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    foreignEveryMs: 1000,
+  });
+  assert.equal(result.complete, false);
+  assert.match(result.reason, /open-stream end not observed/);
+  const refused = world.events.find((e) => e.event === "frame-refused");
+  assert.ok(refused);
+  for (const label of streamLabels())
+    assert.ok(
+      world.events.find((e) => e.event === "cancel" && e.label === label).at <= refused.at,
+      label,
+    );
+  assert.equal(observations(rows).length, 15);
+  assert.equal(result.cleanupClosed, true);
+  assert.equal(world.subs.size, 0);
 });

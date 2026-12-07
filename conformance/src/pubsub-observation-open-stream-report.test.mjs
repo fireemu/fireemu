@@ -65,6 +65,17 @@ function capture() {
   return api;
 }
 
+// A stream opened at 1000 on the cell clock, its opener written by 1100, the publication dispatched
+// at 2500 and answered at 2600.
+const ON_CLOCK = {
+  openedMs: 1000,
+  openerWrittenByMs: 1100,
+  openedBeforePublish: true,
+  publishDispatchMs: 2500,
+  publishReplyMs: 2600,
+  publishTime: "2026-12-07T00:00:02.600Z",
+};
+
 test("a stream reduces to its delivery, redeliveries from frame arrival, intervals and end", () => {
   const c = capture();
   c.frame("a1", 2000.4, 1).frame("a1", 67100.2, 2).frame("a1", 131900.9, 3);
@@ -76,7 +87,10 @@ test("a stream reduces to its delivery, redeliveries from frame arrival, interva
     elapsedMs: 0,
     body: { subscription: "s" },
   });
-  c.observation("a1", { end: { kind: "window", code: null, sinceDeliveryMs: 240000 } });
+  c.observation("a1", {
+    end: { kind: "window", code: null, sinceDeliveryMs: 240000, atMs: 242500.2 },
+    ...ON_CLOCK,
+  });
   c.status("a1", 242010, 1, "Cancelled on client");
   c.result();
   const { cells } = reduceOpenStreamCapture(c.rows);
@@ -94,6 +108,15 @@ test("a stream reduces to its delivery, redeliveries from frame arrival, interva
       deliveryAttempts: [1, 2, 3],
       end: { kind: "window", code: null, details: null, sinceDeliveryMs: 240000 },
       afterDrop: null,
+      // From the publication's dispatch at 2500: frames arrive at 1000 + elapsedMs.
+      clock: {
+        openerWrittenByMs: -1400,
+        openedBeforePublish: true,
+        publishReplyMs: 100,
+        publishTime: "2026-12-07T00:00:02.600Z",
+        receivesMs: [500, 65600, 130401],
+        endMs: 240000,
+      },
     },
   ]);
 });
@@ -115,7 +138,13 @@ test("a server end keeps its code, details and time from the stream's status, an
       visibleAfterMs: 95020.7,
       visibleByMs: 107300.1,
       pullCapReached: true,
+      pulls: [
+        { dispatchMs: 80000.4, replyMs: 80700, hit: false },
+        { dispatchMs: 90000, replyMs: 90700, hit: false },
+        { dispatchMs: 100000, replyMs: 110500.5, hit: true },
+      ],
     },
+    ...ON_CLOCK,
   });
   c.result();
   const [stream] = reduceOpenStreamCapture(c.rows).cells.W1.streams;
@@ -134,7 +163,15 @@ test("a server end keeps its code, details and time from the stream's status, an
     visibleAfterMs: 95021,
     visibleByMs: 107300,
     pullCapReached: true,
+    pulls: [
+      { dispatchMs: 77500, replyMs: 78200, hit: false },
+      { dispatchMs: 87500, replyMs: 88200, hit: false },
+      { dispatchMs: 97500, replyMs: 108001, hit: true },
+    ],
   });
+  // The end is the status row's arrival on the cell clock: 1000 + 76500.6 - 2500.
+  assert.equal(stream.clock.endMs, 75001);
+  assert.deepEqual(stream.clock.receivesMs, [0]);
 });
 
 test("a stream without a delivery has no times, and a missing case result is not complete", () => {
@@ -157,6 +194,14 @@ test("a stream without a delivery has no times, and a missing case result is not
     deliveryAttempts: null,
     end: { kind: "no-delivery", code: null, details: null, sinceDeliveryMs: null },
     afterDrop: null,
+    clock: {
+      openerWrittenByMs: null,
+      openedBeforePublish: false,
+      publishReplyMs: null,
+      publishTime: null,
+      receivesMs: null,
+      endMs: null,
+    },
   });
 });
 

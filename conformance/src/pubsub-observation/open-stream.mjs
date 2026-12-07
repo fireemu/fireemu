@@ -2,9 +2,14 @@
 // StreamingPull stream that stays open (issue: open-stream redelivery timing). One cell, W1: one
 // topic, fifteen subscriptions (five conditions, three streams each), one publication, fifteen
 // streams opened one after another and then observed together. No stream ever writes after its
-// opener (no ACK, modack or keepalive). Each stream is watched for 240 s after its delivery and
-// cancelled unacknowledged; a stream the service ends earlier is read with unary Pull every 10 s
-// until the message is visible or its window ends. Every request goes through runCell's send/open,
+// opener (no ACK, modack or keepalive), and every opener is written before the one publication.
+// Each stream is watched for 240 s after its delivery and cancelled unacknowledged; a stream the
+// service ends earlier is read with unary Pull (maxMessages 1, no returnImmediately, never acked)
+// every 10 s until the message is received once or its window ends. A Pull that receives the message
+// starts a new lease of the subscription's ackDeadlineSeconds, so that subscription is not pulled
+// again. Every time is also kept on the meter's one monotonic clock (opener, each receive, the end,
+// each Pull's dispatch and reply, the publication), with the server's publishTime, so cut and
+// surviving streams of the cell compare on one axis. Every request goes through runCell's send/open,
 // so ownership checks, category caps, frame caps and cleanup are runCell's.
 
 export const OPEN_STREAM_VARIANT = "open-stream-redelivery";
@@ -33,12 +38,28 @@ export const OPEN_STREAM_LIMITS = Object.freeze({
   maxRedeliveries: 7,
   pollIntervalMs: 10000,
   pullCap: 96,
+  // Frames without an own message a stream may carry (the v1.2 production streams sent none).
+  spareFramesPerStream: 2,
 });
 export const streamLabels = () =>
   OPEN_STREAM_GROUPS.flatMap((group) =>
     Array.from({ length: STREAMS_PER_GROUP }, (_, index) => `${group.key}${index + 1}`),
   );
 const STREAM_COUNT = OPEN_STREAM_GROUPS.length * STREAMS_PER_GROUP;
+
+/** The worst case the frame caps bound; reaching a cap stops the whole cell. */
+export function openStreamFrameBudget() {
+  const own = 1 + OPEN_STREAM_LIMITS.maxRedeliveries;
+  const inbound = STREAM_COUNT * (own + OPEN_STREAM_LIMITS.spareFramesPerStream);
+  return {
+    streams: STREAM_COUNT,
+    ownFramesPerStream: own,
+    spareFramesPerStream: OPEN_STREAM_LIMITS.spareFramesPerStream,
+    inbound,
+    outbound: STREAM_COUNT,
+    derivation: `inbound ${STREAM_COUNT} streams x (1 delivery + ${OPEN_STREAM_LIMITS.maxRedeliveries} redeliveries + ${OPEN_STREAM_LIMITS.spareFramesPerStream} frames without an own message) = ${inbound}; outbound ${STREAM_COUNT} openers and nothing else`,
+  };
+}
 
 export function openStreamCategoryCaps(variant) {
   if (!isOpenStreamVariant(variant)) return null;
@@ -69,10 +90,13 @@ async function nextOwn(ctx, stream, published, timeoutMs) {
   }
 }
 
-async function observeStream(ctx, entry, published, shared) {
+async function observeStream(ctx, entry, publication, shared) {
   const { journal, meter, send } = ctx;
   const { label, group, subscription, stream } = entry;
+  const { published } = publication;
   const limits = OPEN_STREAM_LIMITS;
+  // Monotonic meter clock throughout: openedMs is the stream's dispatch (its frame and status rows
+  // carry elapsedMs from there), openerWrittenByMs is when open() returned with the opener written.
   const row = {
     event: "open-stream-observation",
     cellId: ctx.cell.id,
@@ -81,8 +105,15 @@ async function observeStream(ctx, entry, published, shared) {
     subscriptionSeconds: group.subscriptionSeconds,
     openerSeconds: group.openerSeconds,
     maxOutstandingMessages: group.maxOutstandingMessages,
+    openedMs: entry.openedMs,
+    openerWrittenByMs: entry.openerWrittenByMs,
+    publishDispatchMs: publication.dispatchMs,
+    publishReplyMs: publication.replyMs,
+    openedBeforePublish: entry.openerWrittenByMs <= publication.dispatchMs,
     delivered: false,
     deliveredAt: null,
+    publishTime: null,
+    receivesMs: [],
     deliveryAttempts: null,
     redeliveriesSinceDeliveryMs: null,
     end: null,
@@ -99,7 +130,12 @@ async function observeStream(ctx, entry, published, shared) {
     const [first] = await nextOwn(ctx, stream, published, limits.deliveryWaitMs);
     if (!first) {
       const { code } = ended();
-      row.end = { kind: shared.aborted ? "aborted" : "no-delivery", code, sinceDeliveryMs: null };
+      row.end = {
+        kind: shared.aborted ? "aborted" : "no-delivery",
+        code,
+        sinceDeliveryMs: null,
+        atMs: meter.clock(),
+      };
       return row;
     }
     const delivered = meter.clock();
@@ -107,6 +143,8 @@ async function observeStream(ctx, entry, published, shared) {
     Object.assign(row, {
       delivered: true,
       deliveredAt: ctx.now(),
+      publishTime: first.message?.publishTime ?? null,
+      receivesMs: [delivered],
       deliveryAttempts: [first.deliveryAttempt ?? null],
       redeliveriesSinceDeliveryMs: [],
     });
@@ -115,32 +153,43 @@ async function observeStream(ctx, entry, published, shared) {
       const at = meter.clock();
       if (items.length) {
         for (const item of items) {
+          row.receivesMs.push(at);
           row.redeliveriesSinceDeliveryMs.push(at - delivered);
           row.deliveryAttempts.push(item.deliveryAttempt ?? null);
         }
         if (row.redeliveriesSinceDeliveryMs.length >= limits.maxRedeliveries) {
-          row.end = { kind: "redelivery-cap", code: null, sinceDeliveryMs: at - delivered };
+          row.end = {
+            kind: "redelivery-cap",
+            code: null,
+            sinceDeliveryMs: at - delivered,
+            atMs: at,
+          };
           break;
         }
         continue;
       }
       const { code, serverEnded } = ended();
-      if (shared.aborted) row.end = { kind: "aborted", code, sinceDeliveryMs: at - delivered };
-      else if (serverEnded && at < until)
-        row.end = { kind: "server", code, sinceDeliveryMs: at - delivered };
-      else if (at >= until)
-        row.end = { kind: "window", code: null, sinceDeliveryMs: at - delivered };
-      else row.end = { kind: "unknown", code, sinceDeliveryMs: at - delivered };
+      const end = { code, sinceDeliveryMs: at - delivered, atMs: at };
+      if (shared.aborted) row.end = { kind: "aborted", ...end };
+      else if (serverEnded && at < until) row.end = { kind: "server", ...end };
+      else if (at >= until) row.end = { kind: "window", ...end, code: null };
+      else {
+        // A local end before the window (the cell's frame cap, a decode fault, the stream's own
+        // window): the whole cell stops; the caller cancels every stream and runCell cleans up.
+        row.end = { kind: "unknown", ...end };
+        throw new Error(`open-stream end not observed: ${label}`);
+      }
       break;
     }
     if (row.end.kind !== "server") return row;
     // After the service ended the stream (the finally below cancels it unacknowledged): unary Pull
-    // from the cut, every pollIntervalMs, until the message is visible or the watch ends. The stream
-    // is never reopened.
-    const cut = meter.clock();
+    // from the cut, every pollIntervalMs, until the message is received once or the watch ends. The
+    // stream is never reopened and nothing is acknowledged.
+    const cut = row.end.atMs;
     const afterDrop = {
       cutSinceDeliveryMs: cut - delivered,
       polls: 0,
+      pulls: [],
       visibleAfterMs: cut - delivered,
       visibleByMs: null,
       pullCapReached: false,
@@ -151,7 +200,7 @@ async function observeStream(ctx, entry, published, shared) {
       if (due >= until) break;
       const delay = due - meter.clock();
       if (delay > 0) await ctx.wait(delay);
-      if (shared.aborted) break;
+      if (shared.aborted || meter.clock() >= until) break;
       if (shared.pulls >= limits.pullCap) {
         afterDrop.pullCapReached = true;
         break;
@@ -159,13 +208,12 @@ async function observeStream(ctx, entry, published, shared) {
       shared.pulls++;
       afterDrop.polls++;
       const dispatch = meter.clock();
-      const reply = await send("target", "Pull", {
-        subscription,
-        maxMessages: 1,
-        returnImmediately: true,
-      });
+      const reply = await send("target", "Pull", { subscription, maxMessages: 1 });
       if (!reply.ok) throw new Error("after-drop poll refused");
-      if (ctx.selectOwn(reply.body, published).length) {
+      const hit = ctx.selectOwn(reply.body, published).length > 0;
+      afterDrop.pulls.push({ dispatchMs: dispatch, replyMs: meter.clock(), hit });
+      if (hit) {
+        // The received message is leased again for the subscription's deadline: stop here.
         afterDrop.visibleByMs = meter.clock() - delivered;
         break;
       }
@@ -180,7 +228,7 @@ async function observeStream(ctx, entry, published, shared) {
 
 /** Runs the open-stream cell inside runCell's protection; throws when a witness is missing. */
 export async function runOpenStreamCell(ctx) {
-  const { cell, runId, send, topic, journal } = ctx;
+  const { cell, runId, send, topic, journal, meter } = ctx;
   if (!isOpenStreamVariant(cell.variant)) throw new Error("undeclared open-stream variant");
   const prefix = topic.slice(0, topic.indexOf("/topics/"));
   const base = `${prefix}/subscriptions/fe${runId}-${cell.id.toLowerCase()}`;
@@ -209,6 +257,7 @@ export async function runOpenStreamCell(ctx) {
   for (const entry of entries)
     if (!(await send("get", "GetSubscription", { name: entry.subscription })).ok)
       throw new Error("setup read missing");
+  // All fifteen openers are written before the publication; nothing is staggered after it.
   for (const entry of entries) {
     entry.stream = await ctx.open({
       opener: {
@@ -222,18 +271,31 @@ export async function runOpenStreamCell(ctx) {
       windowMs: OPEN_STREAM_LIMITS.streamWindowMs,
     });
     ctx.track(entry.stream);
+    entry.openerWrittenByMs = meter.clock();
+    entry.openedMs = entry.stream.startedClock ?? null;
   }
   const data = encode(`${runId}:${cell.id}:open-stream`);
+  const dispatchMs = meter.clock();
   const reply = await send("publish", "Publish", { topic, messages: [{ data }] });
+  const replyMs = meter.clock();
   const ids = reply.body?.messageIds;
   if (!reply.ok || !Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string" || !ids[0])
     throw new Error("publication is not bound");
-  journal.write({ event: "publication-binding", cellId: cell.id, messageId: ids[0], data });
-  const published = new Map([[ids[0], data]]);
+  journal.write({
+    event: "publication-binding",
+    cellId: cell.id,
+    messageId: ids[0],
+    data,
+    dispatchMs,
+    replyMs,
+  });
+  if (entries.some((entry) => !(entry.openerWrittenByMs <= dispatchMs)))
+    throw new Error("an opener was not written before the publication");
+  const publication = { published: new Map([[ids[0], data]]), dispatchMs, replyMs };
   const shared = { pulls: 0, aborted: false };
   const results = await Promise.allSettled(
     entries.map((entry) =>
-      observeStream(ctx, entry, published, shared).catch((error) => {
+      observeStream(ctx, entry, publication, shared).catch((error) => {
         // One failure stops every watch: the streams are cancelled and no stream polls again.
         shared.aborted = true;
         for (const other of entries) other.stream.cancel("unacked-owned-delivery");
@@ -246,7 +308,4 @@ export async function runOpenStreamCell(ctx) {
   const rows = results.map((result) => result.value);
   const missing = rows.filter((row) => !row.delivered).map((row) => row.stream);
   if (missing.length) throw new Error(`open-stream delivery not observed: ${missing.join(",")}`);
-  const unknown = rows.filter((row) => ["unknown", "aborted"].includes(row.end.kind));
-  if (unknown.length)
-    throw new Error(`open-stream end not observed: ${unknown.map((row) => row.stream).join(",")}`);
 }

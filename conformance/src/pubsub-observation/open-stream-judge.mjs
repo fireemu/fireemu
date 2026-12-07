@@ -8,7 +8,11 @@
 //   deliveryAttempts of every delivery (null where the service sent none);
 //   end: the kind the cell recorded (window, redelivery-cap, server, no-delivery), and for a server
 //     end the code, details and time of the stream's status row;
-//   afterDrop: the unary Pull bracket after a server end, as the cell recorded it.
+//   afterDrop: the unary Pull bracket after a server end, as the cell recorded it, with each Pull's
+//     dispatch and reply;
+//   clock: the stream on the cell's one monotonic clock, in ms from the publication's dispatch: when
+//     its opener was written (at the latest), each receive (frame arrival), and its end (the status
+//     row for a server end), with the server's publishTime of the message.
 // Names, ack ids and message ids are not kept.
 import { OPEN_STREAM_CELLS, OPEN_STREAM_GROUPS } from "./open-stream.mjs";
 
@@ -35,6 +39,19 @@ function streamOf(rows, observation) {
   const status = own.findLast((row) => row.event === "stream-status");
   const server = observation.end?.kind === "server";
   const afterDrop = observation.afterDrop;
+  const origin = observation.publishDispatchMs;
+  const onClock = (value) =>
+    typeof value === "number" && typeof origin === "number" ? round(value - origin) : null;
+  const opened = observation.openedMs;
+  const arrival = (elapsedMs) => (typeof opened === "number" ? opened + elapsedMs : null);
+  const clock = {
+    openerWrittenByMs: onClock(observation.openerWrittenByMs),
+    openedBeforePublish: observation.openedBeforePublish === true,
+    publishReplyMs: onClock(observation.publishReplyMs),
+    publishTime: observation.publishTime ?? null,
+    receivesMs: delivered ? arrivals.map((item) => onClock(arrival(item.elapsedMs))) : null,
+    endMs: server && status ? onClock(arrival(status.elapsedMs)) : onClock(observation.end?.atMs),
+  };
   return {
     stream: observation.stream,
     group: observation.group,
@@ -63,8 +80,14 @@ function streamOf(rows, observation) {
           visibleAfterMs: round(afterDrop.visibleAfterMs),
           visibleByMs: round(afterDrop.visibleByMs),
           pullCapReached: afterDrop.pullCapReached === true,
+          pulls: (afterDrop.pulls ?? []).map((pull) => ({
+            dispatchMs: onClock(pull.dispatchMs),
+            replyMs: onClock(pull.replyMs),
+            hit: pull.hit === true,
+          })),
         }
       : null,
+    clock,
   };
 }
 

@@ -283,6 +283,9 @@ export async function openStream({
     openingWrites === 1 &&
     state.received === 0;
   const api = {
+    // The meter clock at dispatch: frame and status rows carry elapsedMs from here, so a cell that
+    // holds several streams can put every row on its one monotonic clock.
+    startedClock: monotonicStarted,
     write(body) {
       if (cancelled || draining || ended || disposed || state.terminal)
         throw new Error("closed stream cannot write");

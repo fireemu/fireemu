@@ -1,6 +1,11 @@
 // Every ceiling is per recording set; unused reservations are never reassigned.
 import { DEADLINE_CELLS, deadlineCategoryCaps } from "./deadline.mjs";
-import { OPEN_STREAM_CELLS, OPEN_STREAM_LIMITS, openStreamCategoryCaps } from "./open-stream.mjs";
+import {
+  OPEN_STREAM_CELLS,
+  OPEN_STREAM_LIMITS,
+  openStreamCategoryCaps,
+  openStreamFrameBudget,
+} from "./open-stream.mjs";
 export const SUITE = "pubsub-observation-a-v1";
 export const TASK = "PUBSUB-OBSERVATION-A";
 export const PROJECT = "fireemu-oracle-idp";
@@ -385,14 +390,15 @@ function openStreamPlan() {
     grpc: 0,
     streams: categories.stream,
   };
-  // Each stream may carry its delivery, seven redeliveries and two frames without own messages.
-  const framesPerCell = categories.stream * (1 + OPEN_STREAM_LIMITS.maxRedeliveries + 2);
+  // The frame caps bound the worst case of frameBudget (its derivation is in the plan); reaching
+  // one ends a stream locally, which stops the whole cell.
+  const frameBudget = openStreamFrameBudget();
   Object.assign(caps, {
     sourceRequests: requests,
     totalRequests: requests + caps.G7.requests,
-    framesPerCell,
-    framesOut: framesPerCell,
-    framesIn: framesPerCell,
+    framesPerCell: frameBudget.inbound,
+    framesOut: frameBudget.outbound,
+    framesIn: frameBudget.inbound,
     largePublishes: 0,
     smallPublishes: categories.publish,
     sourceWallMs: cells[0].cellMs,
@@ -403,7 +409,7 @@ function openStreamPlan() {
     order: cells.map((cell) => cell.id),
     concurrentCells: [],
     concurrentWithinCell: {
-      W1: "15 streams on 15 subscriptions of one topic, opened one after another and then observed together",
+      W1: "15 streams on 15 subscriptions of one topic, all opened (opener written) before the one publication and then observed together",
     },
     sourceRequestsPerRecording: caps.sourceRequests,
     recoveryRequestsPerRecording: caps.G7.requests,
@@ -417,6 +423,7 @@ function openStreamPlan() {
     caps,
     cells,
     streamWindowMs: OPEN_STREAM_LIMITS.streamWindowMs,
+    frameBudget,
     schedule,
   };
 }
