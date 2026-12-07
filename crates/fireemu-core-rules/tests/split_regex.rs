@@ -420,161 +420,161 @@ fn a_half_cut_by_a_split_is_held_as_a_half_cut_by_an_index() {
 /// A pairwise (PICT) table over profile, pattern (empty, `,*`, `\B`, a plain literal, a class),
 /// subject (ASCII, a pair standing alone, a pair whose low half a `\B` split leaves among text, a
 /// lone escape) and what the rule observes (a size, a whole part, a half, a list literal), seeded
-/// with the recorded rows and the strict-only choices.
+/// with the recorded rows and the strict-only choices: id, profile, condition, allowed.
+const SPLIT_PAIR_PICT: &[(&str, Profile, &str, bool)] = &[
+    (
+        "01",
+        Profile::Strict,
+        r#""é🔥x".split("").size() == 5"#,
+        true,
+    ),
+    (
+        "02",
+        Profile::Strict,
+        r#""é🔥x".split(",*").size() == 5"#,
+        true,
+    ),
+    (
+        "03",
+        Profile::Emulator,
+        r#""é🔥x".split("").size() == 5"#,
+        true,
+    ),
+    (
+        "04",
+        Profile::Strict,
+        r#""🔥ab".split("\\B").size() == 4"#,
+        false,
+    ),
+    (
+        "05",
+        Profile::Strict,
+        r#""é🔥x".split("")[2] == "é🔥x"[1]"#,
+        true,
+    ),
+    (
+        "06",
+        Profile::Strict,
+        r#""é🔥x".split("") == ["","é","\ud83d","\udd25","x"]"#,
+        false,
+    ),
+    (
+        "07",
+        Profile::Emulator,
+        r#""🔥ab".split(",*")[0] == """#,
+        true,
+    ),
+    (
+        "08",
+        Profile::Emulator,
+        r#""a\ud83db".split("[,;]")[0] == "a\ud83db""#,
+        true,
+    ),
+    (
+        "09",
+        Profile::Strict,
+        r#""é🔥x".split(",")[0] == "é🔥x""#,
+        true,
+    ),
+    (
+        "10",
+        Profile::Strict,
+        r#""a,b".split("[,;]") == ["a","b"]"#,
+        true,
+    ),
+    (
+        "11",
+        Profile::Strict,
+        r#""a\ud83db".split("")[0] == """#,
+        false,
+    ),
+    (
+        "12",
+        Profile::Emulator,
+        r#""🔥ab".split("[,;]") == ["🔥ab"]"#,
+        true,
+    ),
+    (
+        "13",
+        Profile::Emulator,
+        r#""é🔥x".split("[,;]")[0] == "é🔥x""#,
+        true,
+    ),
+    // `\B` holds at the start, after `é` and in the middle of the pair: the low half and
+    // `x` make the last part.
+    (
+        "14",
+        Profile::Emulator,
+        r#""é🔥x".split("\\B")[2] == "é🔥x"[1]"#,
+        true,
+    ),
+    (
+        "15",
+        Profile::Strict,
+        r#""🔥ab".split("")[1] == "🔥ab"[0]"#,
+        true,
+    ),
+    (
+        "16",
+        Profile::Strict,
+        r#""a\ud83db".split(",*") == ["","a","\ud83d","b"]"#,
+        false,
+    ),
+    (
+        "17",
+        Profile::Emulator,
+        r#""a,b".split("\\B") == ["a,b"]"#,
+        true,
+    ),
+    (
+        "18",
+        Profile::Strict,
+        r#""a\ud83db".split("\\B")[0] == "a\ud83db""#,
+        false,
+    ),
+    (
+        "19",
+        Profile::Emulator,
+        r#""a\ud83db".split(",").size() == 1"#,
+        true,
+    ),
+    (
+        "20",
+        Profile::Strict,
+        r#""a,b".split("").size() == 4"#,
+        true,
+    ),
+    // An index cuts the half out of a whole part.
+    (
+        "21",
+        Profile::Strict,
+        r#""🔥ab".split(",")[0][0] == "🔥ab"[0]"#,
+        true,
+    ),
+    (
+        "22",
+        Profile::Strict,
+        r#""a\ud83db".split("[,;]").size() == 1"#,
+        false,
+    ),
+    (
+        "23",
+        Profile::Strict,
+        r#""a,b".split(",") == ["a","b"]"#,
+        true,
+    ),
+    ("24", Profile::Strict, r#""a,b".split(",*")[0] == """#, true),
+    (
+        "25",
+        Profile::Emulator,
+        r#""a\ud83db".split(",*")[2] == "a\ud83db"[1]"#,
+        true,
+    ),
+];
+
 #[test]
 fn pict_rows_of_a_split_that_may_cut_a_pair() {
-    // id, profile, condition, allowed
-    let rows: [(&str, Profile, &str, bool); 25] = [
-        (
-            "01",
-            Profile::Strict,
-            r#""é🔥x".split("").size() == 5"#,
-            true,
-        ),
-        (
-            "02",
-            Profile::Strict,
-            r#""é🔥x".split(",*").size() == 5"#,
-            true,
-        ),
-        (
-            "03",
-            Profile::Emulator,
-            r#""é🔥x".split("").size() == 5"#,
-            true,
-        ),
-        (
-            "04",
-            Profile::Strict,
-            r#""🔥ab".split("\\B").size() == 4"#,
-            false,
-        ),
-        (
-            "05",
-            Profile::Strict,
-            r#""é🔥x".split("")[2] == "é🔥x"[1]"#,
-            true,
-        ),
-        (
-            "06",
-            Profile::Strict,
-            r#""é🔥x".split("") == ["","é","\ud83d","\udd25","x"]"#,
-            false,
-        ),
-        (
-            "07",
-            Profile::Emulator,
-            r#""🔥ab".split(",*")[0] == """#,
-            true,
-        ),
-        (
-            "08",
-            Profile::Emulator,
-            r#""a\ud83db".split("[,;]")[0] == "a\ud83db""#,
-            true,
-        ),
-        (
-            "09",
-            Profile::Strict,
-            r#""é🔥x".split(",")[0] == "é🔥x""#,
-            true,
-        ),
-        (
-            "10",
-            Profile::Strict,
-            r#""a,b".split("[,;]") == ["a","b"]"#,
-            true,
-        ),
-        (
-            "11",
-            Profile::Strict,
-            r#""a\ud83db".split("")[0] == """#,
-            false,
-        ),
-        (
-            "12",
-            Profile::Emulator,
-            r#""🔥ab".split("[,;]") == ["🔥ab"]"#,
-            true,
-        ),
-        (
-            "13",
-            Profile::Emulator,
-            r#""é🔥x".split("[,;]")[0] == "é🔥x""#,
-            true,
-        ),
-        // `\B` holds at the start, after `é` and in the middle of the pair: the low half and
-        // `x` make the last part.
-        (
-            "14",
-            Profile::Emulator,
-            r#""é🔥x".split("\\B")[2] == "é🔥x"[1]"#,
-            true,
-        ),
-        (
-            "15",
-            Profile::Strict,
-            r#""🔥ab".split("")[1] == "🔥ab"[0]"#,
-            true,
-        ),
-        (
-            "16",
-            Profile::Strict,
-            r#""a\ud83db".split(",*") == ["","a","\ud83d","b"]"#,
-            false,
-        ),
-        (
-            "17",
-            Profile::Emulator,
-            r#""a,b".split("\\B") == ["a,b"]"#,
-            true,
-        ),
-        (
-            "18",
-            Profile::Strict,
-            r#""a\ud83db".split("\\B")[0] == "a\ud83db""#,
-            false,
-        ),
-        (
-            "19",
-            Profile::Emulator,
-            r#""a\ud83db".split(",").size() == 1"#,
-            true,
-        ),
-        (
-            "20",
-            Profile::Strict,
-            r#""a,b".split("").size() == 4"#,
-            true,
-        ),
-        // An index cuts the half out of a whole part.
-        (
-            "21",
-            Profile::Strict,
-            r#""🔥ab".split(",")[0][0] == "🔥ab"[0]"#,
-            true,
-        ),
-        (
-            "22",
-            Profile::Strict,
-            r#""a\ud83db".split("[,;]").size() == 1"#,
-            false,
-        ),
-        (
-            "23",
-            Profile::Strict,
-            r#""a,b".split(",") == ["a","b"]"#,
-            true,
-        ),
-        ("24", Profile::Strict, r#""a,b".split(",*")[0] == """#, true),
-        (
-            "25",
-            Profile::Emulator,
-            r#""a\ud83db".split(",*")[2] == "a\ud83db"[1]"#,
-            true,
-        ),
-    ];
-    for (id, profile, condition, expected) in rows {
+    for &(id, profile, condition, expected) in SPLIT_PAIR_PICT {
         let mode = match profile {
             Profile::Emulator => EMULATOR,
             Profile::Strict => STRICT,
