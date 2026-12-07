@@ -8,6 +8,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.79.1] - 2026-12-07
+
 ### Fixed
 
 - Security Rules `split()` under the `strict` profile no longer fails the rule where an empty match falls just before a supplementary character: the split moves on one UTF-16 unit and cuts the pair, as production answered on 2026-12-07 and as the `emulator` profile already did, so `"é🔥x".split("").size() == 5` and `"a🔥b".split(",*").size() == 5` are true. Under `strict` a half cut out this way is held as a half cut out by an index is (equal to that half and not to a `"\ud83d"` escape), and a part that holds a half among other text fails the rule; production was not asked how such a half compares, so `strict` keeps the reading it already gave a half taken by an index.
@@ -1877,7 +1879,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.1...HEAD
+[0.79.1]: https://github.com/fireemu/fireemu/compare/v0.79.0...v0.79.1
 [0.79.0]: https://github.com/fireemu/fireemu/compare/v0.78.2...v0.79.0
 [0.78.2]: https://github.com/fireemu/fireemu/compare/v0.78.1...v0.78.2
 [0.78.1]: https://github.com/fireemu/fireemu/compare/v0.78.0...v0.78.1
