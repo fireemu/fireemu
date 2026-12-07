@@ -2583,7 +2583,7 @@ fn a_remote_peer_is_refused_the_rules_route_however_its_path_is_written() {
     // Review r11 M34: the refusal follows the router's own reading of the path, so no
     // spelling of the rules route reaches it from another host, under any profile and with
     // any credential; data and the other routes stay served.
-    use fireemu_adapter_database::rest::{Credentials, Peer};
+    use fireemu_adapter_database::rest::{Credentials, ParsedRequest, Peer};
     let strict = || Credentials {
         strict: true,
         id_tokens: None,
@@ -2614,7 +2614,7 @@ fn a_remote_peer_is_refused_the_rules_route_however_its_path_is_written() {
                 for credential in [&[("Authorization", "Bearer owner")][..], &[]] {
                     let request = request(method, target, credential, body);
                     let Handled::Response { response, .. } =
-                        db.handle_from(&request, None, NOW, Peer::Remote)
+                        db.handle_from(ParsedRequest::new(&request), NOW, Peer::Remote)
                     else {
                         panic!("stream")
                     };
@@ -2638,7 +2638,8 @@ fn a_remote_peer_is_refused_the_rules_route_however_its_path_is_written() {
         ] {
             for peer in [Peer::Remote, Peer::Loopback] {
                 let request = request("GET", target, OWNER, "");
-                let Handled::Response { response, .. } = db.handle_from(&request, None, NOW, peer)
+                let Handled::Response { response, .. } =
+                    db.handle_from(ParsedRequest::new(&request), NOW, peer)
                 else {
                     panic!("stream")
                 };
@@ -2656,14 +2657,15 @@ fn a_remote_peer_is_refused_the_rules_route_however_its_path_is_written() {
         ] {
             let request = request("GET", target, OWNER, "");
             let Handled::Response { response, .. } =
-                db.handle_from(&request, None, NOW, Peer::Remote)
+                db.handle_from(ParsedRequest::new(&request), NOW, Peer::Remote)
             else {
                 panic!("stream")
             };
             assert_ne!(response.status, 403, "{profile} {target}");
         }
         let local = request("GET", "//.settings/rules.json?ns=r", OWNER, "");
-        let Handled::Response { response, .. } = db.handle_from(&local, None, NOW, Peer::Loopback)
+        let Handled::Response { response, .. } =
+            db.handle_from(ParsedRequest::new(&local), NOW, Peer::Loopback)
         else {
             panic!("stream")
         };

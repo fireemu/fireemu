@@ -9,6 +9,7 @@
 //! stream whose range holds the child's key; a query stream here receives such a null only
 //! when its view changes, which matches the official emulator for a full limit window.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fireemu_core_database::hash::etag;
@@ -28,9 +29,10 @@ use fireemu_core_types::admission::EventAdmissionError;
 
 use crate::access::{Access, LoadedRules, WriteOp};
 pub use crate::access::{Credentials, IdTokenVerifier};
+use crate::body_text::decode_as_official;
 use crate::json_parse::{
     parse_member_union, parse_node, parse_noting_irregular, parse_official_members,
-    parse_with_keys_replacing, Read,
+    parse_with_keys_replacing, KeyAt, Read,
 };
 use crate::json_text::{
     output_json, priority_at, render, render_ordered, value_at, written_priority_at, Ordered,
@@ -788,30 +790,27 @@ impl Database {
 
     /// Handles one request at the server time `now_millis`.
     pub fn handle(&mut self, request: &HttpRequest, now_millis: i64) -> Handled {
-        let parsed = parse_body(request);
-        self.handle_parsed(request, parsed, now_millis)
+        self.handle_parsed(ParsedRequest::new(request), now_millis)
     }
 
-    /// Handles one request whose body was parsed beforehand with [`parse_body`], so the
-    /// parse can run outside the database lock.
-    pub fn handle_parsed(
-        &mut self,
-        request: &HttpRequest,
-        parsed: Option<ParsedBody>,
-        now_millis: i64,
-    ) -> Handled {
-        self.handle_from(request, parsed, now_millis, Peer::Loopback)
+    /// Handles one request whose body was parsed beforehand with [`ParsedRequest::new`], so
+    /// the parse can run outside the database lock.
+    pub fn handle_parsed(&mut self, request: ParsedRequest<'_>, now_millis: i64) -> Handled {
+        self.handle_from(request, now_millis, Peer::Loopback)
     }
 
     /// [`Database::handle_parsed`] for a request from `peer`: the rules route answers
     /// loopback peers only (ruling 17).
     pub fn handle_from(
         &mut self,
-        request: &HttpRequest,
-        parsed: Option<ParsedBody>,
+        request: ParsedRequest<'_>,
         now_millis: i64,
         peer: Peer,
     ) -> Handled {
+        let ParsedRequest {
+            request,
+            body: parsed,
+        } = request;
         let refused = (peer == Peer::Remote)
             .then(|| request::split_target(&request.target).0)
             .filter(|path| request::names_settings(path));
@@ -988,7 +987,7 @@ impl Database {
             "DELETE" => self.put(
                 &call,
                 Body {
-                    text: "null",
+                    refused_key: None,
                     json: Ok(Json::Null),
                     order: Vec::new(),
                     measured: None,
@@ -1009,7 +1008,7 @@ impl Database {
         }
     }
 
-    fn put(&mut self, call: &Call<'_>, body: Body<'_>) -> Result<Handled, Refusal> {
+    fn put(&mut self, call: &Call<'_>, body: Body) -> Result<Handled, Refusal> {
         let written_paths = [call.path.clone()];
         let before = self.before_write(&call.namespace, &written_paths);
         // A conditional write answers with the value it compares, so it needs the read as
@@ -1068,7 +1067,7 @@ impl Database {
                 call.access.principal(),
             )
         }
-        .map_err(|err| change_refusal(&err, || data_refusal(body.text)))?;
+        .map_err(|err| change_refusal(&err, || key_refusal(body.refused_key)))?;
         let tree = &self.namespace(&call.namespace).tree;
         // A write that passed if-none-match answers its ETag, as the official emulator and
         // production (RTDB-REST-20261104-01 etag-inm-put) do.
@@ -1091,7 +1090,7 @@ impl Database {
         ))
     }
 
-    fn post(&mut self, call: &Call<'_>, body: Body<'_>) -> Result<Handled, Refusal> {
+    fn post(&mut self, call: &Call<'_>, body: Body) -> Result<Handled, Refusal> {
         let measured = body.measured;
         let value = body.json.map_err(|_| Refusal::bad(PARSE_ERROR))?;
         let id = self
@@ -1124,7 +1123,7 @@ impl Database {
                 call.access.principal(),
             )
         }
-        .map_err(|err| change_refusal(&err, || data_refusal(body.text)))?;
+        .map_err(|err| change_refusal(&err, || key_refusal(body.refused_key)))?;
         let name = Json::object([("name", Json::String(id))]);
         // Asked for, the ETag is the new child's (the official emulator).
         let tag = call
@@ -1139,7 +1138,7 @@ impl Database {
         Ok(self.after_write(&call.namespace, response, &change, call.context.now_millis))
     }
 
-    fn patch(&mut self, call: &Call<'_>, body: Body<'_>) -> Result<Handled, Refusal> {
+    fn patch(&mut self, call: &Call<'_>, body: Body) -> Result<Handled, Refusal> {
         let entries = patch_entries(body.json, &body.order, &self.options.limits)?;
         let absolute: Vec<Path> = entries.iter().map(|e| call.path.join(&e.path)).collect();
         let before = self.before_write(&call.namespace, &absolute);
@@ -1913,9 +1912,41 @@ fn condition<'a>(request: &'a HttpRequest, method: &str) -> Result<Option<Condit
     })
 }
 
+/// A request and the parse of its body, made before the database lock by [`ParsedRequest::new`]
+/// and handed to [`Database::handle_parsed`]. The parse is made from the request it travels
+/// with, so the database never reads the parse of another request.
+#[derive(Debug)]
+pub struct ParsedRequest<'a> {
+    request: &'a HttpRequest,
+    body: Option<ParsedBody>,
+}
+
+impl<'a> ParsedRequest<'a> {
+    /// Parses the body of `request`, if it has one. Call it before taking the database lock.
+    /// A body that is not UTF-8 is decoded as the official emulator decodes it and parsed here
+    /// too, so the emulator profile reads it without decoding or parsing under the lock; the
+    /// strict profile refuses it there without reading it.
+    pub fn new(request: &'a HttpRequest) -> Self {
+        Self {
+            request,
+            body: parse_body(request),
+        }
+    }
+
+    /// The request.
+    pub fn request(&self) -> &'a HttpRequest {
+        self.request
+    }
+
+    /// Whether the body was parsed: every request with a body has it parsed.
+    pub fn body_is_parsed(&self) -> bool {
+        self.body.is_some()
+    }
+}
+
 /// A request body parsed ahead of the database lock.
 #[derive(Debug)]
-pub struct ParsedBody {
+struct ParsedBody {
     json: Result<Json, ParseError>,
     /// Whether a lone surrogate escape in a value was read as `?`. The emulator profile answers as the
     /// official emulator does; the strict profile refuses the body (production has not answered).
@@ -1929,6 +1960,12 @@ pub struct ParsedBody {
     /// Whether the body repeats a key or mixes `.value` or `.sv` with other members (see
     /// [`crate::json_parse::NotedBody::mixed`]).
     mixed: bool,
+    /// Whether the body is UTF-8. One that is not was decoded as the official emulator decodes
+    /// it ([`decode_as_official`]) and parsed above.
+    utf8: bool,
+    /// The line and column of the first key a write refuses (see [`key_refusal`]), located here
+    /// so a refused write does not parse its body again under the lock.
+    refused_key: Option<(usize, usize)>,
 }
 
 /// How the official emulator's REST parser reads an irregular body. The emulator profile
@@ -1945,11 +1982,15 @@ struct OfficialReading {
     measured: Option<Json>,
 }
 
-/// Parses the body of `request`, if it has a UTF-8 one. Call it before taking the database
-/// lock and pass the result to [`Database::handle_parsed`].
-pub fn parse_body(request: &HttpRequest) -> Option<ParsedBody> {
-    let text = std::str::from_utf8(&request.body).ok()?;
-    (!text.is_empty()).then(|| parse_ordered(text, reading(request)))
+/// Parses the body of `request`, if it has one (see [`ParsedRequest::new`]).
+fn parse_body(request: &HttpRequest) -> Option<ParsedBody> {
+    if request.body.is_empty() {
+        return None;
+    }
+    let text = decode_as_official(&request.body);
+    let mut parsed = parse_ordered(&text, reading(request));
+    parsed.utf8 = matches!(text, Cow::Borrowed(_));
+    Some(parsed)
 }
 
 /// How the body of `request` is read, by the method it is handled as (`X-HTTP-Method-Override`).
@@ -1975,7 +2016,9 @@ fn reading(request: &HttpRequest) -> Reading {
 /// Parses a body and, for an object, notes the order of its members: a `PATCH` notifies
 /// its entries in that order.
 fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
-    let record_keys = text.trim_start().starts_with('{');
+    // Keys are recorded wherever an object can be: the order of a PATCH's members and the
+    // position of a refused key.
+    let record_keys = text.trim_start().starts_with(['{', '[']);
     match parse_noting_irregular(text, Some('?'), record_keys) {
         Ok(read) => ParsedBody {
             official: read
@@ -1994,6 +2037,8 @@ fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
                 })
                 .flatten(),
             mixed: read.mixed,
+            utf8: true,
+            refused_key: first_refused_key(&read.keys),
             json: Ok(read.json),
             replaced_lone_surrogate: read.replaced,
             order: read
@@ -2009,6 +2054,8 @@ fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
             order: Vec::new(),
             official: None,
             mixed: false,
+            utf8: true,
+            refused_key: None,
         },
     }
 }
@@ -2162,9 +2209,9 @@ fn prepare_import_reading(
     })
 }
 
-/// A write body: its text, for refusal positions, and its parsed value.
-struct Body<'a> {
-    text: &'a str,
+/// A write body: its parsed value and the position of the first key a write refuses.
+struct Body {
+    refused_key: Option<(usize, usize)>,
     json: Result<Json, ParseError>,
     order: Vec<String>,
     /// What the official emulator measures for its path-length limit when that is more than
@@ -2172,34 +2219,32 @@ struct Body<'a> {
     measured: Option<Json>,
 }
 
-/// The body of `request`. `strict` is the strict profile, which refuses a value holding a lone surrogate escape
-/// (production has not answered it) where the emulator profile stores `?` for it, as the official emulator does.
-fn body(
-    request: &HttpRequest,
-    parsed: Option<ParsedBody>,
-    strict: bool,
-) -> Result<Body<'_>, Refusal> {
-    if request.body.is_empty() {
+/// The body of `request`, parsed by [`ParsedRequest::new`] (`None` when it has none). `strict` is
+/// the strict profile, which refuses a value holding a lone surrogate escape (production has not
+/// answered it) where the emulator profile stores `?` for it, as the official emulator does. It
+/// refuses a body that is not UTF-8 too, where the emulator profile reads it as the official
+/// emulator decodes it ([`decode_as_official`]): a malformed sequence inside a string is stored as
+/// U+FFFD, one elsewhere breaks the JSON.
+fn body(request: &HttpRequest, parsed: Option<ParsedBody>, strict: bool) -> Result<Body, Refusal> {
+    let Some(parsed) = parsed else {
         return Err(Refusal::bad("No data supplied."));
-    }
-    let reading = reading(request);
+    };
     // A PATCH answers every body it refuses with the PATCH text, one that is not UTF-8 included
     // (the official emulator, measured on loopback, 2026-12-07).
-    let text = std::str::from_utf8(&request.body).map_err(|_| {
-        Refusal::bad(if reading.values_from > 0 {
+    if strict && !parsed.utf8 {
+        return Err(Refusal::bad(if reading(request).values_from > 0 {
             PATCH_ERROR
         } else {
             PARSE_ERROR
-        })
-    })?;
-    let parsed = parsed.unwrap_or_else(|| parse_ordered(text, reading));
+        }));
+    }
     let (json, measured) = match parsed.official {
         _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
         Some(official) if !strict || parsed.mixed => (official.stored, official.measured),
         _ => (parsed.json, None),
     };
     Ok(Body {
-        text,
+        refused_key: parsed.refused_key,
         json,
         order: parsed.order,
         measured,
@@ -2635,17 +2680,28 @@ fn extra_key_bytes(json: &Json) -> Option<usize> {
 /// document order, that is empty or holds a forbidden character when there is one; the
 /// generic parse error otherwise.
 fn data_refusal(body: &str) -> Refusal {
-    let keys = parse_with_keys_replacing(body, '?')
-        .map(|(_, keys, _)| keys)
-        .unwrap_or_default();
-    let refused = keys.iter().find(|at| {
-        let special = matches!(at.key.as_str(), PRIORITY_KEY | VALUE_KEY | SERVER_VALUE_KEY);
-        !special && validate_key(&at.key).is_err()
-    });
+    let refused = parse_with_keys_replacing(body, '?')
+        .ok()
+        .and_then(|(_, keys, _)| first_refused_key(&keys));
+    key_refusal(refused)
+}
+
+/// The line and column of the first key of `keys` that a write refuses.
+fn first_refused_key(keys: &[KeyAt]) -> Option<(usize, usize)> {
+    keys.iter()
+        .find(|at| {
+            let special = matches!(at.key.as_str(), PRIORITY_KEY | VALUE_KEY | SERVER_VALUE_KEY);
+            !special && validate_key(&at.key).is_err()
+        })
+        .map(|at| (at.line, at.column))
+}
+
+/// The refusal of a write whose data the tree refused: the key at `refused` (line, column), or
+/// the parse text when no key is refused.
+fn key_refusal(refused: Option<(usize, usize)>) -> Refusal {
     match refused {
-        Some(at) => Refusal::bad(format!(
-            "Invalid data; couldn't parse key beginning at {}:{}. Key value can't be empty or contain $ # [ ] / or .",
-            at.line, at.column
+        Some((line, column)) => Refusal::bad(format!(
+            "Invalid data; couldn't parse key beginning at {line}:{column}. Key value can't be empty or contain $ # [ ] / or ."
         )),
         None => Refusal::bad(PARSE_ERROR),
     }

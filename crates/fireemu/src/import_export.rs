@@ -484,7 +484,8 @@ pub fn validate_import_manifest(dir: &Path, export_on_exit: Option<&Path>) -> Re
 ///
 /// `rtdb_lone_surrogates` says how a Realtime Database file reads a lone surrogate escape in a value: `?` as the
 /// official emulator stores it (the emulator profile), or a refusal before anything is installed (the strict
-/// profile). Other products ignore it.
+/// profile). It says the same of a file that is not UTF-8: decoded as the official emulator decodes it (each
+/// malformed sequence one U+FFFD), or refused. Other products ignore it.
 pub fn prepare(
     dir: &Path,
     products: Products,
@@ -2959,7 +2960,7 @@ fn read_database_section_within(
     let mut remaining_bytes = limit;
     let mut namespaces = Vec::with_capacity(files.len());
     for (namespace, path) in files {
-        let text = read_text_inside_budgeted(
+        let bytes = read_inside_budgeted(
             dir,
             &path,
             &mut remaining_bytes,
@@ -2968,6 +2969,16 @@ fn read_database_section_within(
             "Realtime Database files",
         )
         .map_err(|e| ArtifactError::new("database", &path, e))?;
+        // firebase-tools pipes the file's bytes to the official emulator as `PUT /.json`, which
+        // decodes them replacing each malformed sequence (the emulator profile); the strict
+        // profile refuses a file that is not UTF-8 (production has not answered it).
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) if lone_surrogates => {
+                fireemu_adapter_database::body_text::decode_as_official(err.as_bytes()).into_owned()
+            }
+            Err(_) => return Err(ArtifactError::new("database", &path, "it is not UTF-8")),
+        };
         // Checked and built here, so a file the import would refuse stops the start before
         // any section is installed (review RTDB-04 S4), and each file is parsed once.
         let import = fireemu_adapter_database::rest::prepare_import_as(
@@ -6180,6 +6191,159 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(refused.contains("database_export/lone.json"), "{refused}");
+    }
+
+    /// A database file whose bytes are not UTF-8 is decoded as the official emulator decodes the
+    /// `PUT /.json` firebase-tools pipes it to (each malformed sequence one U+FFFD) on the emulator
+    /// profile, so a sequence inside a string is stored as U+FFFD and one outside a string refuses
+    /// the file. The strict profile refuses the file (production has not answered it).
+    #[cfg(unix)]
+    #[test]
+    fn a_database_file_that_is_not_utf8_is_read_by_the_profile_before_anything_is_installed() {
+        let root = budget_dir("database-invalid-utf8");
+        let section_dir = root.path().join("database_export");
+        std::fs::create_dir_all(&section_dir).unwrap();
+        std::fs::write(section_dir.join("good.json"), r#"{"x":1}"#).unwrap();
+        std::fs::write(
+            section_dir.join("bytes.json"),
+            b"{\"a\":\"v\xff\",\"k\xed\xa0\x80\":\"\xe0\x80\xaf\"}",
+        )
+        .unwrap();
+        let section = fireemu_core_export::metadata::Section {
+            version: "4.11.2".to_owned(),
+            path: "database_export".to_owned(),
+            metadata_file: None,
+        };
+        let refused = super::read_database_section(root.path(), &section, false)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("database_export/bytes.json"), "{refused}");
+        assert!(refused.contains("it is not UTF-8"), "{refused}");
+        assert_eq!(
+            installed(super::read_database_section(root.path(), &section, true).unwrap()),
+            vec![
+                (
+                    "bytes".to_owned(),
+                    "{\"a\":\"v\u{fffd}\",\"k\u{fffd}\":\"\u{fffd}\u{fffd}\u{fffd}\"}".to_owned()
+                ),
+                ("good".to_owned(), r#"{"x":1}"#.to_owned()),
+            ]
+        );
+        // Outside a string the replacement breaks the JSON, as it does for the official emulator.
+        std::fs::write(section_dir.join("bytes.json"), b"{\"a\":1}\xff").unwrap();
+        let refused = super::read_database_section(root.path(), &section, true)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("database_export/bytes.json"), "{refused}");
+        assert!(refused.contains("couldn't parse JSON"), "{refused}");
+    }
+
+    /// The `PUT` rows measured on the official emulator (`invalid-utf8.official-4.11.2.tsv`)
+    /// through the startup reader: firebase-tools imports a file as a `PUT /.json` of its bytes,
+    /// so a file installs what the row stored, or is refused with the row's text. The rows whose
+    /// answer depends on the path written (`keylen-*`) are left to the REST tests.
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_reader_imports_the_measured_rows_as_the_official_emulator_puts_them() {
+        let table =
+            include_str!("../../fireemu-adapter-database/tests/invalid-utf8.official-4.11.2.tsv");
+        let root = budget_dir("database-invalid-utf8-rows");
+        let section_dir = root.path().join("database_export");
+        std::fs::create_dir_all(&section_dir).unwrap();
+        let section = fireemu_core_export::metadata::Section {
+            version: "4.11.2".to_owned(),
+            path: "database_export".to_owned(),
+            metadata_file: None,
+        };
+        let mut checked = 0;
+        for line in table.lines().skip(1) {
+            let [shape, sequence, method, _, body, status, result] =
+                <[&str; 7]>::try_from(line.split('\t').collect::<Vec<_>>()).unwrap();
+            if method != "PUT" || shape.starts_with("keylen") {
+                continue;
+            }
+            let label = format!("{shape} {sequence}");
+            let bytes: Vec<u8> = (0..body.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&body[at..at + 2], 16).unwrap())
+                .collect();
+            std::fs::write(section_dir.join("t1.json"), &bytes).unwrap();
+            let strict = super::read_database_section(root.path(), &section, false)
+                .unwrap_err()
+                .to_string();
+            assert!(strict.contains("it is not UTF-8"), "{label}: {strict}");
+            let emulator = super::read_database_section(root.path(), &section, true);
+            if status == "200" {
+                assert_eq!(
+                    installed(emulator.unwrap()),
+                    vec![("t1".to_owned(), result.to_owned())],
+                    "{label}"
+                );
+            } else {
+                let refused = emulator.unwrap_err().to_string();
+                assert!(
+                    refused.contains("database_export/t1.json"),
+                    "{label}: {refused}"
+                );
+                assert!(refused.contains(result), "{label}: {refused}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 88);
+    }
+
+    /// The six key-length `PUT` rows, which the HTTP answers above cover, read by the startup
+    /// reader: a file whose key is not UTF-8 is read as the file with the decoded key in UTF-8
+    /// (the coordinator's ruling for the emulator profile: a decoded key is measured as the valid
+    /// key of the same text), on both sides of the key-length limit.
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_reader_measures_a_decoded_key_as_the_valid_key_of_the_same_text() {
+        let table =
+            include_str!("../../fireemu-adapter-database/tests/invalid-utf8.official-4.11.2.tsv");
+        let root = budget_dir("database-invalid-utf8-keylen");
+        let section_dir = root.path().join("database_export");
+        std::fs::create_dir_all(&section_dir).unwrap();
+        let section = fireemu_core_export::metadata::Section {
+            version: "4.11.2".to_owned(),
+            path: "database_export".to_owned(),
+            metadata_file: None,
+        };
+        let read = |bytes: &[u8]| {
+            std::fs::write(section_dir.join("t1.json"), bytes).unwrap();
+            super::read_database_section(root.path(), &section, true).map_err(|err| err.to_string())
+        };
+        let (mut accepted, mut refused) = (0, 0);
+        for line in table.lines().skip(1) {
+            let [shape, sequence, method, _, body, _, _] =
+                <[&str; 7]>::try_from(line.split('\t').collect::<Vec<_>>()).unwrap();
+            if method != "PUT" || !shape.starts_with("keylen") {
+                continue;
+            }
+            let label = format!("{shape} {sequence}");
+            let bytes: Vec<u8> = (0..body.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&body[at..at + 2], 16).unwrap())
+                .collect();
+            let decoded = String::from_utf8_lossy(&bytes).into_owned();
+            assert_eq!(decoded.matches('\u{fffd}').count(), 1, "{label}");
+            match (read(&bytes), read(decoded.as_bytes())) {
+                (Ok(malformed), Ok(valid)) => {
+                    assert_eq!(installed(malformed), installed(valid), "{label}");
+                    accepted += 1;
+                }
+                (Err(malformed), Err(valid)) => {
+                    assert_eq!(malformed, valid, "{label}");
+                    refused += 1;
+                }
+                (malformed, valid) => panic!(
+                    "{label}: {:?} / {:?}",
+                    malformed.map(installed),
+                    valid.map(installed)
+                ),
+            }
+        }
+        assert_eq!((accepted, refused), (5, 1));
     }
 
     #[cfg(unix)]
