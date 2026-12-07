@@ -229,7 +229,10 @@ test("a linked worktree outside the checkout resolves to the checkout that owns 
   assert.throws(() => mainRepositoryRoot(inside), notFound);
   await writeFile(join(admin, "gitdir"), `${join(worktree, ".git")}\n`);
   // The named directory is not `<owner>/.git/worktrees/<name>`.
-  for (const stray of [join(root, ".git", "modules", "feature"), join(root, "git", "worktrees", "feature")]) {
+  for (const stray of [
+    join(root, ".git", "modules", "feature"),
+    join(root, "git", "worktrees", "feature"),
+  ]) {
     await mkdir(stray, { recursive: true });
     await writeFile(join(stray, "gitdir"), `${join(worktree, ".git")}\n`);
     await writeFile(join(worktree, ".git"), `gitdir: ${stray}\n`);
@@ -244,7 +247,10 @@ test("a linked worktree outside the checkout resolves to the checkout that owns 
   const fake = join(base, "fake");
   await mkdir(fake);
   await writeFile(join(fake, ".git"), "gitdir: nowhere\n");
-  await writeFile(join(worktree, ".git"), `gitdir: ${join(fake, ".git", "worktrees", "feature")}\n`);
+  await writeFile(
+    join(worktree, ".git"),
+    `gitdir: ${join(fake, ".git", "worktrees", "feature")}\n`,
+  );
   assert.throws(() => mainRepositoryRoot(inside), notFound);
   await writeFile(join(worktree, ".git"), `gitdir: ${admin}\n`);
   assert.equal(mainRepositoryRoot(inside), root);
