@@ -75,8 +75,7 @@ function virtualClock() {
 //   foreignFrameMs(label): when the stream carries one frame of another message, or null;
 //   noDelivery: labels whose stream never delivers; deliveryAttempt: send deliveryAttempt n+1;
 //   refusePull: true, or a label predicate, for a refused unary Pull;
-//   pullHoldMs: how long a Pull without returnImmediately waits for the message before an empty
-//     answer (the reply comes as soon as the message is visible);
+//   pullLatencyMs: extra time before every unary Pull's reply (the answer is read at the reply);
 //   foreignEveryMs: a frame of another message every so often on every stream, or null.
 function streamWorld({ clock, policy = {} }) {
   const {
@@ -92,7 +91,7 @@ function streamWorld({ clock, policy = {} }) {
     refuseCreate = null,
     refusePull = false,
     publishIds = ["m1"],
-    pullHoldMs = 0,
+    pullLatencyMs = 0,
     foreignEveryMs = null,
   } = policy;
   const topics = new Set(),
@@ -111,12 +110,7 @@ function streamWorld({ clock, policy = {} }) {
     async call(call) {
       calls.push({ ...call, at: clock.value });
       await clock.sleep(call.method.startsWith("Create") ? 2000 : 700);
-      if (call.method === "Pull" && call.request.returnImmediately !== true) {
-        const sub = subs.get(call.request.subscription);
-        const wake =
-          sub?.visibleAt !== null && sub?.visibleAt !== undefined ? sub.visibleAt : Infinity;
-        await clock.sleep(Math.max(0, Math.min(clock.value + pullHoldMs, wake) - clock.value));
-      }
+      if (call.method === "Pull") await clock.sleep(pullLatencyMs);
       const { method, request } = call;
       const missing = {
         ok: false,
@@ -629,6 +623,7 @@ test("a stream the service ends early is read with unary Pull every 10 s until t
   assert.deepEqual(pulls[0].request, {
     subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-c2-sub`,
     maxMessages: 1,
+    returnImmediately: true,
   });
   assert.deepEqual(
     c2.afterDrop.pulls.map((pull) => pull.hit),
@@ -667,12 +662,12 @@ test("polling after a cut stops at the window end when the message never shows",
   assert.equal(world.calls.find((c) => c.category.startsWith("cleanup")).at, lastWindowEnd);
 });
 
-test("no Pull is sent after the window end, even when a held Pull answers after it", async () => {
+test("no Pull is sent after the window end, even when a slow Pull answers after it", async () => {
   const { result, rows, world } = await runOpenStream({
     redeliveryMs: () => null,
     cutMs: (label) => (label === "e1" ? 200000 : null),
     visibleAfterCutMs: () => null,
-    pullHoldMs: 25000,
+    pullLatencyMs: 25000,
   });
   assert.equal(result.complete, true, result.reason);
   const until = byStream(rows).e1.receivesMs[0] + 240000;
@@ -1198,28 +1193,32 @@ test("every stream's times are on the cell's one clock, with the publishTime, an
   }
 });
 
-test("an after-drop Pull without returnImmediately is bracketed from its dispatch to its reply", async (t) => {
-  // The service holds an empty Pull 20 s; the message becomes visible 25 s after the cut, while the
-  // second Pull is held, and that Pull's reply is the upper bound.
+test("an after-drop Pull is the v1 request and is bracketed from its dispatch to its reply", async () => {
+  // Each Pull takes 5.7 s; the message becomes visible 25 s after the cut, so the third Pull
+  // (dispatched at cut + 20 s, answered at cut + 25.7 s) is the first hit.
   const { result, rows, world } = await runOpenStream({
     redeliveryMs: () => null,
     cutMs: (label) => (label === "d3" ? 50000 : null),
     visibleAfterCutMs: () => 25000,
-    pullHoldMs: 20000,
+    pullLatencyMs: 5000,
   });
-  t.diagnostic(result.reason ?? "complete");
   assert.equal(result.complete, true, result.reason);
   const d3 = byStream(rows).d3;
   const pulls = world.calls.filter((c) => c.method === "Pull");
-  assert.equal(pulls.length, 2);
-  for (const pull of pulls) assert.equal("returnImmediately" in pull.request, false);
+  // As the v1 recorder (dfd1c92b3) sent it on production.
+  for (const pull of pulls)
+    assert.deepEqual(pull.request, {
+      subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-d3-sub`,
+      maxMessages: 1,
+      returnImmediately: true,
+    });
   assert.deepEqual(
     d3.afterDrop.pulls.map((pull) => pull.hit),
-    [false, true],
+    [false, false, true],
   );
-  assert.equal(d3.afterDrop.pulls[0].replyMs - d3.afterDrop.pulls[0].dispatchMs, 20700);
-  assert.equal(d3.afterDrop.visibleAfterMs, d3.afterDrop.cutSinceDeliveryMs);
-  assert.equal(d3.afterDrop.visibleByMs - d3.afterDrop.cutSinceDeliveryMs, 25000);
+  for (const pull of d3.afterDrop.pulls) assert.equal(pull.replyMs - pull.dispatchMs, 5700);
+  assert.equal(d3.afterDrop.visibleAfterMs - d3.afterDrop.cutSinceDeliveryMs, 10000);
+  assert.equal(d3.afterDrop.visibleByMs - d3.afterDrop.cutSinceDeliveryMs, 25700);
 });
 
 test("reaching the cell's frame cap stops the whole cell and cleans up", async () => {

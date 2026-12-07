@@ -4,7 +4,7 @@
 // streams opened one after another and then observed together. No stream ever writes after its
 // opener (no ACK, modack or keepalive), and every opener is written before the one publication.
 // Each stream is watched for 240 s after its delivery and cancelled unacknowledged; a stream the
-// service ends earlier is read with unary Pull (maxMessages 1, no returnImmediately, never acked)
+// service ends earlier is read with unary Pull (maxMessages 1, returnImmediately, never acked)
 // every 10 s until the message is received once or its window ends. A Pull that receives the message
 // starts a new lease of the subscription's ackDeadlineSeconds, so that subscription is not pulled
 // again. Every time is also kept on the meter's one monotonic clock (opener, each receive, the end,
@@ -208,7 +208,11 @@ async function observeStream(ctx, entry, publication, shared) {
       shared.pulls++;
       afterDrop.polls++;
       const dispatch = meter.clock();
-      const reply = await send("target", "Pull", { subscription, maxMessages: 1 });
+      const reply = await send("target", "Pull", {
+        subscription,
+        maxMessages: 1,
+        returnImmediately: true,
+      });
       if (!reply.ok) throw new Error("after-drop poll refused");
       const hit = ctx.selectOwn(reply.body, published).length > 0;
       afterDrop.pulls.push({ dispatchMs: dispatch, replyMs: meter.clock(), hit });

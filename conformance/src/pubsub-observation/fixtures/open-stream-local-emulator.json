@@ -1,0 +1,607 @@
+{
+  "schema": 1,
+  "source": {
+    "evidenceKind": "local",
+    "profile": "emulator",
+    "version": "0.79.1",
+    "runId": "58cc6dadc1be",
+    "envelopeId": "PUBSUB-OPEN-STREAM-20261207",
+    "sourceHead": "dfd1c92b390d89eda06a619fd2d631150be31505",
+    "captureSha256": "f89c0d804552b40f6c2d6ee6871c8a01b9fe65f630d3f0211bfb0b2325bf6046"
+  },
+  "cells": {
+    "W1": {
+      "complete": true,
+      "streams": [
+        {
+          "stream": "b3",
+          "group": "b",
+          "subscriptionSeconds": 60,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9912,
+            19925,
+            29886,
+            39951,
+            49935,
+            59928,
+            69895
+          ],
+          "intervalsMs": [
+            9912,
+            10013,
+            9961,
+            10065,
+            9984,
+            9993,
+            9967
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 69897
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "e1",
+          "group": "e",
+          "subscriptionSeconds": 30,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "10",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9933,
+            19908,
+            29955,
+            39937,
+            49905,
+            59934,
+            69939
+          ],
+          "intervalsMs": [
+            9933,
+            9975,
+            10047,
+            9982,
+            9968,
+            10029,
+            10005
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 69940
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "a2",
+          "group": "a",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9911,
+            19955,
+            29947,
+            39931,
+            49964,
+            59957,
+            69974
+          ],
+          "intervalsMs": [
+            9911,
+            10044,
+            9992,
+            9984,
+            10033,
+            9993,
+            10017
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 69974
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "a3",
+          "group": "a",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9874,
+            19910,
+            29910,
+            39909,
+            49921,
+            59959,
+            69973
+          ],
+          "intervalsMs": [
+            9874,
+            10036,
+            10000,
+            9999,
+            10012,
+            10038,
+            10014
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 69974
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "e3",
+          "group": "e",
+          "subscriptionSeconds": 30,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "10",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            10008,
+            19984,
+            30015,
+            39983,
+            50003,
+            60041,
+            70091
+          ],
+          "intervalsMs": [
+            10008,
+            9976,
+            10031,
+            9968,
+            10020,
+            10038,
+            10050
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 70092
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "b1",
+          "group": "b",
+          "subscriptionSeconds": 60,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9916,
+            19924,
+            29878,
+            39919,
+            49925,
+            59918,
+            70012
+          ],
+          "intervalsMs": [
+            9916,
+            10008,
+            9954,
+            10041,
+            10006,
+            9993,
+            10094
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 70012
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "b2",
+          "group": "b",
+          "subscriptionSeconds": 60,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9912,
+            19917,
+            29901,
+            39937,
+            49914,
+            59919,
+            70071
+          ],
+          "intervalsMs": [
+            9912,
+            10005,
+            9984,
+            10036,
+            9977,
+            10005,
+            10152
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 70072
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "a1",
+          "group": "a",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9958,
+            20002,
+            30009,
+            39998,
+            49960,
+            59966,
+            70151
+          ],
+          "intervalsMs": [
+            9958,
+            10044,
+            10007,
+            9989,
+            9962,
+            10006,
+            10185
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 70152
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "e2",
+          "group": "e",
+          "subscriptionSeconds": 30,
+          "openerSeconds": 10,
+          "maxOutstandingMessages": "10",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            9920,
+            19871,
+            29895,
+            39875,
+            49900,
+            59937,
+            70103
+          ],
+          "intervalsMs": [
+            9920,
+            9951,
+            10024,
+            9980,
+            10025,
+            10037,
+            10166
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "end": {
+            "kind": "redelivery-cap",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 70103
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "c3",
+          "group": "c",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 60,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            59994,
+            120017,
+            179981,
+            240010
+          ],
+          "intervalsMs": [
+            59994,
+            60023,
+            59964,
+            60029
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "end": {
+            "kind": "window",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 240009
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "c1",
+          "group": "c",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 60,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            59970,
+            119994,
+            179981,
+            240032
+          ],
+          "intervalsMs": [
+            59970,
+            60024,
+            59987,
+            60051
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "end": {
+            "kind": "window",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 240031
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "d2",
+          "group": "d",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 120,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            119987,
+            239957
+          ],
+          "intervalsMs": [
+            119987,
+            119970
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3
+          ],
+          "end": {
+            "kind": "window",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 240039
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "c2",
+          "group": "c",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 60,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            59957,
+            119948,
+            179968,
+            239973
+          ],
+          "intervalsMs": [
+            59957,
+            59991,
+            60020,
+            60005
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "end": {
+            "kind": "window",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 240051
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "d3",
+          "group": "d",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 120,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            119950,
+            239944
+          ],
+          "intervalsMs": [
+            119950,
+            119994
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3
+          ],
+          "end": {
+            "kind": "window",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 240057
+          },
+          "afterDrop": null,
+          "clock": null
+        },
+        {
+          "stream": "d1",
+          "group": "d",
+          "subscriptionSeconds": 10,
+          "openerSeconds": 120,
+          "maxOutstandingMessages": "1",
+          "delivered": true,
+          "redeliveriesSinceDeliveryMs": [
+            119935,
+            239945
+          ],
+          "intervalsMs": [
+            119935,
+            120010
+          ],
+          "deliveryAttempts": [
+            1,
+            2,
+            3
+          ],
+          "end": {
+            "kind": "window",
+            "code": null,
+            "details": null,
+            "sinceDeliveryMs": 240070
+          },
+          "afterDrop": null,
+          "clock": null
+        }
+      ]
+    }
+  }
+}

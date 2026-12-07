@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import {
+  judgeOpenStream,
+  leaseBracket,
+  readProductionOpenStream,
   reduceOpenStreamCapture,
   reportOpenStream,
 } from "./pubsub-observation/open-stream-judge.mjs";
@@ -194,14 +198,8 @@ test("a stream without a delivery has no times, and a missing case result is not
     deliveryAttempts: null,
     end: { kind: "no-delivery", code: null, details: null, sinceDeliveryMs: null },
     afterDrop: null,
-    clock: {
-      openerWrittenByMs: null,
-      openedBeforePublish: false,
-      publishReplyMs: null,
-      publishTime: null,
-      receivesMs: null,
-      endMs: null,
-    },
+    // No publication was recorded for this stream, so it has no place on the cell clock.
+    clock: null,
   });
 });
 
@@ -456,4 +454,260 @@ test("a frame that arrives after the delivery wait does not make the stream deli
   assert.equal(stream.delivered, false);
   assert.equal(stream.redeliveriesSinceDeliveryMs, null);
   assert.equal(stream.deliveryAttempts, null);
+});
+
+const fixture = (name) =>
+  JSON.parse(
+    readFileSync(
+      new URL(`./pubsub-observation/fixtures/open-stream-${name}.json`, import.meta.url),
+      "utf8",
+    ),
+  );
+const V1_HEAD = "dfd1c92b390d89eda06a619fd2d631150be31505";
+
+test("a capture of the v1 recorder (no cell clock) reduces with this tool, its clock null", () => {
+  // The observation row exactly as the v1 recorder (dfd1c92b3) wrote it on production.
+  const c = capture();
+  c.frame("d1", 1500);
+  c.status("d1", 79500, 14, "The service was unable to fulfill your request. Please try again.");
+  c.add({
+    event: "open-stream-observation",
+    stream: "d1",
+    group: "d",
+    subscriptionSeconds: 10,
+    openerSeconds: 120,
+    maxOutstandingMessages: "1",
+    delivered: true,
+    deliveredAt: 1796655038877,
+    deliveryAttempts: [null],
+    redeliveriesSinceDeliveryMs: [],
+    end: { kind: "server", code: 14, sinceDeliveryMs: 77999.4 },
+    afterDrop: {
+      cutSinceDeliveryMs: 78000.2,
+      polls: 5,
+      visibleAfterMs: 118000.6,
+      visibleByMs: 121500.4,
+      pullCapReached: false,
+    },
+  });
+  c.result();
+  const [stream] = reduceOpenStreamCapture(c.rows).cells.W1.streams;
+  assert.equal(stream.clock, null);
+  assert.deepEqual(stream.end, {
+    kind: "server",
+    code: 14,
+    details: "The service was unable to fulfill your request. Please try again.",
+    sinceDeliveryMs: 78000,
+  });
+  assert.deepEqual(stream.afterDrop, {
+    cutSinceDeliveryMs: 78000,
+    polls: 5,
+    visibleAfterMs: 118001,
+    visibleByMs: 121500,
+    pullCapReached: false,
+    pulls: [],
+  });
+  assert.deepEqual(leaseBracket(stream), {
+    leaseStartMs: 0,
+    lowerMs: 118001,
+    upperMs: 121500,
+    streamDeadlineMs: 120000,
+    holdsStreamDeadline: true,
+    holdsSubscriptionDeadline: false,
+  });
+});
+
+test("the production fixture is the two closed recordings of the v1 recorder", () => {
+  const { recordings } = fixture("production");
+  assert.deepEqual(
+    recordings.map((recording) => recording.source),
+    [
+      {
+        evidenceKind: "production",
+        runId: "4fecb1138e60",
+        envelopeId: "PUBSUB-OPEN-STREAM-20261207",
+        sourceHead: V1_HEAD,
+        captureSha256: "d8542a1b4909ab36" + recordings[0].source.captureSha256.slice(16),
+      },
+      {
+        evidenceKind: "production",
+        runId: "3f45978665df",
+        envelopeId: "PUBSUB-OPEN-STREAM-20261207",
+        sourceHead: V1_HEAD,
+        captureSha256: "36fe095810c91351" + recordings[1].source.captureSha256.slice(16),
+      },
+    ],
+  );
+  for (const recording of recordings) {
+    assert.equal(recording.cells.W1.complete, true);
+    assert.equal(recording.cells.W1.streams.length, 15);
+    for (const stream of recording.cells.W1.streams) {
+      assert.equal(stream.clock, null, stream.stream);
+      assert.equal(stream.delivered, true, stream.stream);
+      // Every stream was ended by the service with code 14, 64.9 to 179.7 s after its delivery.
+      assert.equal(stream.end.kind, "server", stream.stream);
+      assert.equal(stream.end.code, 14, stream.stream);
+      assert.ok(stream.end.sinceDeliveryMs > 64000 && stream.end.sinceDeliveryMs < 180000);
+      assert.ok(stream.redeliveriesSinceDeliveryMs.length <= 1, stream.stream);
+    }
+  }
+});
+
+test("the production reading: no redelivery before 64 s, and leases expire at the stream deadline", () => {
+  const reading = readProductionOpenStream(fixture("production").recordings);
+  assert.deepEqual(reading.problems, []);
+  assert.equal(reading.streams, 30);
+  assert.equal(reading.redeliveredStreams, 7);
+  assert.equal(reading.earliestRedeliveryMs, 64761);
+  assert.equal(reading.noRedeliveryBeforeMs, 64000);
+  // Only the opener 120 s streams polled before the message was visible; each bracket holds the
+  // stream deadline and not the subscription's 10 s.
+  const bounded = reading.leases.filter((lease) => lease.bracket.lowerMs !== null);
+  assert.equal(reading.boundedLeases, 6);
+  assert.deepEqual(bounded.map((lease) => lease.stream).sort(), [
+    "d1",
+    "d1",
+    "d2",
+    "d2",
+    "d3",
+    "d3",
+  ]);
+  for (const { bracket } of bounded) {
+    assert.ok(bracket.lowerMs > 107000 && bracket.upperMs < 130000, JSON.stringify(bracket));
+    assert.equal(bracket.holdsStreamDeadline, true);
+    assert.equal(bracket.holdsSubscriptionDeadline, false);
+  }
+  assert.equal(reading.leases.length, 30);
+});
+
+test("the committed local runs of the v1 recorder judge as the reading says", () => {
+  const { recordings } = fixture("production");
+  for (const [name, profile, version] of [
+    ["local-strict", "strict", "0.79.1"],
+    ["local-emulator", "emulator", "0.79.1"],
+    ["local-official", "official", "15.28.2"],
+  ]) {
+    const local = fixture(name);
+    assert.equal(local.source.profile, profile);
+    assert.equal(local.source.version, version);
+    assert.equal(local.source.sourceHead, V1_HEAD);
+    const judged = judgeOpenStream(recordings, local);
+    assert.deepEqual(judged.problems, []);
+    const [early, lease] = judged.rules;
+    // Every target redelivers at the opener deadline: groups a, b, e at 10 s and c at 60 s come
+    // before 64 s; d's 120 s does not.
+    assert.equal(early.verdict, "diverges", name);
+    assert.deepEqual(early.early.map((stream) => stream.stream[0]).sort(), [
+      "a",
+      "a",
+      "a",
+      "b",
+      "b",
+      "b",
+      "c",
+      "c",
+      "c",
+      "e",
+      "e",
+      "e",
+    ]);
+    // No target ended a stream, so no after-drop bracket exists locally.
+    assert.equal(lease.verdict, "not-exercised", name);
+  }
+});
+
+// A reduced stream for the judge: delivered, with the given redeliveries and after-drop bracket.
+const reduced = (stream, redeliveries, afterDrop = null) => ({
+  stream,
+  group: stream[0],
+  subscriptionSeconds: 10,
+  openerSeconds: { a: 10, b: 10, c: 60, d: 120, e: 10 }[stream[0]],
+  delivered: true,
+  redeliveriesSinceDeliveryMs: redeliveries,
+  afterDrop,
+});
+const recording = (runId, streams, complete = true) => ({
+  source: { runId },
+  cells: { W1: { complete, streams } },
+});
+const drop = (polls, visibleAfterMs, visibleByMs) => ({ polls, visibleAfterMs, visibleByMs });
+
+test("leaseBracket starts the lease at the last receive and bounds it below only after an empty Pull", () => {
+  // A hit at the first Pull: the lease had ended by the reply.
+  assert.deepEqual(leaseBracket(reduced("a1", [65000], drop(1, 150000, 151500))), {
+    leaseStartMs: 65000,
+    lowerMs: null,
+    upperMs: 86500,
+    streamDeadlineMs: 10000,
+    holdsStreamDeadline: true,
+    holdsSubscriptionDeadline: true,
+  });
+  // An empty Pull first: the deadline must lie in (lower, upper].
+  const at = (lower, upper) => leaseBracket(reduced("d1", [], drop(2, lower, upper)));
+  assert.equal(at(119999, 120000).holdsStreamDeadline, true);
+  assert.equal(at(120000, 125000).holdsStreamDeadline, false);
+  assert.equal(at(110000, 119999).holdsStreamDeadline, false);
+  assert.equal(leaseBracket(reduced("d1", [], null)), null);
+  assert.equal(leaseBracket({ ...reduced("d1", [], drop(2, 1, 2)), delivered: false }), null);
+  assert.equal(leaseBracket(reduced("d1", [], drop(2, 1, null))), null);
+});
+
+test("judgeOpenStream: the early bound is the earliest production redelivery cut to the second", () => {
+  const production = [
+    recording("p1", [reduced("a1", [65900]), reduced("b1", [])]),
+    recording("p2", [reduced("a1", [64100]), reduced("d1", [], drop(3, 118000, 121000))]),
+  ];
+  const judge = (streams) => judgeOpenStream(production, recording("l", streams));
+  const [early] = judge([reduced("a1", [64000]), reduced("c1", [70000])]).rules;
+  assert.equal(early.noRedeliveryBeforeMs, 64000);
+  assert.equal(early.verdict, "matches");
+  const [diverging] = judge([reduced("a1", [63999]), reduced("c1", [70000, 10])]).rules;
+  assert.equal(diverging.verdict, "diverges");
+  assert.deepEqual(diverging.early, [
+    { stream: "a1", firstRedeliveryMs: 63999 },
+    { stream: "c1", firstRedeliveryMs: 70000 },
+  ]);
+  assert.equal(judge([]).rules[0].verdict, "not-exercised");
+  assert.equal(
+    judge([{ ...reduced("a1", [1]), delivered: false }]).rules[0].verdict,
+    "not-exercised",
+  );
+});
+
+test("judgeOpenStream: a local after-drop bracket matches only when it holds the stream deadline", () => {
+  const production = [
+    recording("p1", [reduced("a1", [65000]), reduced("d1", [], drop(3, 118000, 121000))]),
+  ];
+  const judge = (streams) => judgeOpenStream(production, recording("l", streams)).rules[1];
+  assert.equal(judge([reduced("d1", [], drop(2, 119000, 120500))]).verdict, "matches");
+  const diverging = judge([
+    reduced("d1", [], drop(2, 119000, 120500)),
+    reduced("c1", [], drop(3, 20000, 30000)),
+  ]);
+  assert.equal(diverging.verdict, "diverges");
+  assert.equal(diverging.leases.length, 2);
+  assert.equal(judge([reduced("a1", [])]).verdict, "not-exercised");
+});
+
+test("the production reading lists an incomplete cell, a lease off its deadline and no bounded lease", () => {
+  const off = readProductionOpenStream([
+    recording("p1", [reduced("d1", [], drop(1, 80000, 90000))], false),
+  ]);
+  assert.deepEqual(off.problems, [
+    "production p1 cell W1 is not complete",
+    "no production lease bracket has an empty Pull",
+    "production p1 d1 does not hold its stream deadline",
+  ]);
+  assert.equal(off.earliestRedeliveryMs, null);
+  assert.equal(off.noRedeliveryBeforeMs, null);
+  assert.deepEqual(readProductionOpenStream([{ source: {}, cells: {} }]).problems, [
+    "production null cell W1 is not complete",
+    "no production lease bracket has an empty Pull",
+  ]);
+  const judged = judgeOpenStream(
+    [recording("p1", [], false)],
+    recording("l", [reduced("a1", [5])]),
+  );
+  assert.equal(judged.problems[0], "production p1 cell W1 is not complete");
+  assert.equal(judged.rules[0].verdict, "not-exercised");
 });
