@@ -5415,9 +5415,14 @@ impl<'a> Evaluator<'a> {
     }
 
     /// `split()`: the separator is a regular expression (measured on the official emulator,
-    /// 2026-12-06). A split that cuts a surrogate pair, which the official emulator does after
-    /// an empty match just before one, fails the rule in production mode: production was not
-    /// recorded with it, and it fails the rule wherever else a lone surrogate appears.
+    /// 2026-12-06). After an empty match just before a surrogate pair the split moves on one
+    /// UTF-16 unit and cuts the pair, in both profiles: production answered so in the
+    /// FS-RULES-SPLIT recording (2026-12-07, `"é🔥x".split("").size() == 5` is true).
+    ///
+    /// The strict profile holds a half cut out of a pair as it holds one cut out by an index (a
+    /// [`RulesValue::Fragment`], production having answered `false` to `s[1] == "\ud83d"`), and
+    /// fails the rule where a part holds a cut half among other text, as a range does: the
+    /// recorded parts are each a half alone. The emulator profile keeps the lone unit.
     fn split_by(
         &mut self,
         subject: &[crate::value::Piece],
@@ -5425,19 +5430,21 @@ impl<'a> Evaluator<'a> {
         compiled_regex: Option<&Arc<crate::regex::Regex>>,
     ) -> Result<RulesValue, EvalError> {
         let regex = self.regex_for_text(separator, compiled_regex)?;
-        let split = regex
+        let parts = regex
             .split_pieces(subject)
             .map_err(|e| self.regex_failure(e))?;
-        if split.cut_pair && self.lone_surrogates == crate::ast::LoneSurrogates::Production {
-            return Err(soft("split() that cuts a surrogate pair"));
-        }
-        Ok(RulesValue::List(
-            split
-                .parts
-                .iter()
-                .map(|part| crate::value::string_from_pieces(part))
-                .collect(),
-        ))
+        let production = self.lone_surrogates == crate::ast::LoneSurrogates::Production;
+        parts
+            .iter()
+            .map(|part| match part.pieces.as_slice() {
+                _ if !(production && part.cut) => {
+                    Ok(crate::value::string_from_pieces(&part.pieces))
+                }
+                [crate::value::Piece::Lone(unit)] => Ok(RulesValue::Fragment(*unit)),
+                _ => Err(soft("a split part cuts a surrogate pair")),
+            })
+            .collect::<Result<_, _>>()
+            .map(RulesValue::List)
     }
 
     fn call_user(

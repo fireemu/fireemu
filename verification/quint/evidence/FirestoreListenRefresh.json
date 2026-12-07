@@ -758,7 +758,7 @@
     },
     "crates/fireemu-core-rules/src/eval.rs": {
       "kind": "sha256",
-      "value": "0e3ccb342d8da09ef0ab72c1a62006697dce90a049ff8606c560151d229606f2"
+      "value": "ccaca974a860975ab5e4d077e0f409b2e4a5b7a34ebbfe1773b37ea3c305af4f"
     },
     "crates/fireemu-core-rules/src/hash.rs": {
       "kind": "sha256",
@@ -778,7 +778,7 @@
     },
     "crates/fireemu-core-rules/src/regex.rs": {
       "kind": "sha256",
-      "value": "00372474e5d9054e5a28d340add85f7a426aed40e19d114062a2830e0bef7bff"
+      "value": "6e0acb880cba2a23d6f18bf2ccffd0cfa1998af391738bc3a6e4053f7b50b2fc"
     },
     "crates/fireemu-core-rules/src/runtime.rs": {
       "kind": "sha256",

@@ -7,8 +7,10 @@
 //! trailing empty strings are dropped, an all-empty result is `[""]`, and after an empty match
 //! the search moves on by one UTF-16 unit. Production splits by regular expression too (the
 //! Rules reference names the argument `re`, and the FS-RULES-SHAPES recording files `split()`
-//! under the `regex` program); its answers outside the lone-surrogate rows are not recorded, so
-//! both profiles follow the official emulator except where a split would cut a surrogate pair.
+//! under the `regex` program), and the FS-RULES-SPLIT recording (2026-12-07) answered as the
+//! official emulator on every row, a split that cuts a surrogate pair included. Both profiles
+//! follow the official emulator; the strict profile holds a half cut out of a pair as it holds
+//! one cut out by an index.
 
 use std::collections::BTreeMap;
 
@@ -202,12 +204,13 @@ const MEASURED: &[Row] = &[
     ("fire-dot", r#""🔥".split(".") == [""]"#, true, true),
     ("fire-a-dot-b", r#""a🔥b".split("a.b") == [""]"#, true, true),
     ("uni-dot", r#""é🔥x".split(".").size() == 1"#, true, true),
-    // After an empty match the official emulator moves on one UTF-16 unit and splits the pair.
-    // Production has no recorded answer for a split inside a pair; strict fails the rule.
-    ("uni-5", r#""é🔥x".split("").size() == 5"#, false, true),
+    // After an empty match the official emulator moves on one UTF-16 unit and splits the pair,
+    // as production does (FS-RULES-SPLIT, 2026-12-07, `sup-five`). Strict holds each half as a
+    // fragment cut out of the pair, which equals the half an index cuts out and not an escape.
+    ("uni-5", r#""é🔥x".split("").size() == 5"#, true, true),
     ("uni-4", r#""é🔥x".split("").size() == 4"#, false, false),
-    ("uni-0", r#""é🔥x".split("")[0] == """#, false, true),
-    ("uni-1", r#""é🔥x".split("")[1] == "é""#, false, true),
+    ("uni-0", r#""é🔥x".split("")[0] == """#, true, true),
+    ("uni-1", r#""é🔥x".split("")[1] == "é""#, true, true),
     ("uni-2", r#""é🔥x".split("")[2] == "🔥""#, false, false),
     (
         "uni-halves",
@@ -342,17 +345,295 @@ fn split_answers_as_the_official_emulator_measured() {
     }
 }
 
+/// The rows of the FS-RULES-SPLIT production recording (2026-12-07, two rounds that agree) where
+/// an empty match falls just before a supplementary character. Production answered them as the
+/// official emulator: the split moves on one UTF-16 unit, keeps the leading empty string and
+/// has five parts; no evaluation error. Both profiles carry production's answers.
+#[test]
+fn an_empty_match_before_a_pair_answers_as_production_recorded_in_both_profiles() {
+    // id, condition, production's answer (allowed)
+    let recorded: [(&str, &str, bool); 8] = [
+        ("sup-units", r#""é🔥x".split("").size() == 4"#, false),
+        ("sup-chars", r#""é🔥x".split("").size() == 3"#, false),
+        ("sup-five", r#""é🔥x".split("").size() == 5"#, true),
+        ("sup-any", r#""é🔥x".split("").size() > 0"#, true),
+        ("sup-star-units", r#""a🔥b".split(",*").size() == 4"#, false),
+        ("sup-star-chars", r#""a🔥b".split(",*").size() == 3"#, false),
+        ("sup-star-five", r#""a🔥b".split(",*").size() == 5"#, true),
+        ("sup-star-any", r#""a🔥b".split(",*").size() > 0"#, true),
+    ];
+    for (id, condition, production) in recorded {
+        assert_eq!(allowed(condition, STRICT), production, "strict {id}");
+        assert_eq!(allowed(condition, EMULATOR), production, "emulator {id}");
+    }
+}
+
+/// How each profile holds a half that a split cuts out of a pair. Production recorded only the
+/// number of parts (above); the strict profile holds a half alone as it holds one an index cuts
+/// out (a fragment, production `s[1] == "\ud83d"` false), and fails the rule where a part holds a
+/// half among other text, as a range that cuts a pair does. The emulator profile keeps the lone
+/// unit, as the official emulator does.
+#[test]
+fn a_half_cut_by_a_split_is_held_as_a_half_cut_by_an_index() {
+    // id, condition, strict, emulator
+    let rows: [(&str, &str, bool, bool); 6] = [
+        (
+            "as-index",
+            r#""é🔥x".split("")[2] == "é🔥x"[1] && "é🔥x".split("")[3] == "é🔥x"[2]"#,
+            true,
+            true,
+        ),
+        (
+            "not-the-other-half",
+            r#""é🔥x".split("")[2] == "é🔥x"[2]"#,
+            false,
+            false,
+        ),
+        (
+            "whole-parts-kept",
+            r#""é🔥x".split("")[4] == "x""#,
+            true,
+            true,
+        ),
+        ("escape", r#""é🔥x".split("")[2] == "\ud83d""#, false, true),
+        // `\B` holds before the pair, in its middle and between `a` and `b`, not before `a`:
+        // the parts are "", the high half, the low half with `a`, and `b`.
+        (
+            "among-text",
+            r#""🔥ab".split("\\B").size() == 4"#,
+            false,
+            true,
+        ),
+        (
+            "among-text-or",
+            r#""🔥ab".split("\\B").size() == 4 || true"#,
+            true,
+            true,
+        ),
+    ];
+    for (id, condition, strict, emulator) in rows {
+        assert_eq!(allowed(condition, STRICT), strict, "strict {id}");
+        assert_eq!(allowed(condition, EMULATOR), emulator, "emulator {id}");
+    }
+}
+
+/// A pairwise (PICT) table over profile, pattern (empty, `,*`, `\B`, a plain literal, a class),
+/// subject (ASCII, a pair standing alone, a pair whose low half a `\B` split leaves among text, a
+/// lone escape) and what the rule observes (a size, a whole part, a half, a list literal), seeded
+/// with the recorded rows and the strict-only choices.
+#[test]
+fn pict_rows_of_a_split_that_may_cut_a_pair() {
+    // id, profile, condition, allowed
+    let rows: [(&str, Profile, &str, bool); 25] = [
+        (
+            "01",
+            Profile::Strict,
+            r#""é🔥x".split("").size() == 5"#,
+            true,
+        ),
+        (
+            "02",
+            Profile::Strict,
+            r#""é🔥x".split(",*").size() == 5"#,
+            true,
+        ),
+        (
+            "03",
+            Profile::Emulator,
+            r#""é🔥x".split("").size() == 5"#,
+            true,
+        ),
+        (
+            "04",
+            Profile::Strict,
+            r#""🔥ab".split("\\B").size() == 4"#,
+            false,
+        ),
+        (
+            "05",
+            Profile::Strict,
+            r#""é🔥x".split("")[2] == "é🔥x"[1]"#,
+            true,
+        ),
+        (
+            "06",
+            Profile::Strict,
+            r#""é🔥x".split("") == ["","é","\ud83d","\udd25","x"]"#,
+            false,
+        ),
+        (
+            "07",
+            Profile::Emulator,
+            r#""🔥ab".split(",*")[0] == """#,
+            true,
+        ),
+        (
+            "08",
+            Profile::Emulator,
+            r#""a\ud83db".split("[,;]")[0] == "a\ud83db""#,
+            true,
+        ),
+        (
+            "09",
+            Profile::Strict,
+            r#""é🔥x".split(",")[0] == "é🔥x""#,
+            true,
+        ),
+        (
+            "10",
+            Profile::Strict,
+            r#""a,b".split("[,;]") == ["a","b"]"#,
+            true,
+        ),
+        (
+            "11",
+            Profile::Strict,
+            r#""a\ud83db".split("")[0] == """#,
+            false,
+        ),
+        (
+            "12",
+            Profile::Emulator,
+            r#""🔥ab".split("[,;]") == ["🔥ab"]"#,
+            true,
+        ),
+        (
+            "13",
+            Profile::Emulator,
+            r#""é🔥x".split("[,;]")[0] == "é🔥x""#,
+            true,
+        ),
+        // `\B` holds at the start, after `é` and in the middle of the pair: the low half and
+        // `x` make the last part.
+        (
+            "14",
+            Profile::Emulator,
+            r#""é🔥x".split("\\B")[2] == "é🔥x"[1]"#,
+            true,
+        ),
+        (
+            "15",
+            Profile::Strict,
+            r#""🔥ab".split("")[1] == "🔥ab"[0]"#,
+            true,
+        ),
+        (
+            "16",
+            Profile::Strict,
+            r#""a\ud83db".split(",*") == ["","a","\ud83d","b"]"#,
+            false,
+        ),
+        (
+            "17",
+            Profile::Emulator,
+            r#""a,b".split("\\B") == ["a,b"]"#,
+            true,
+        ),
+        (
+            "18",
+            Profile::Strict,
+            r#""a\ud83db".split("\\B")[0] == "a\ud83db""#,
+            false,
+        ),
+        (
+            "19",
+            Profile::Emulator,
+            r#""a\ud83db".split(",").size() == 1"#,
+            true,
+        ),
+        (
+            "20",
+            Profile::Strict,
+            r#""a,b".split("").size() == 4"#,
+            true,
+        ),
+        // An index cuts the half out of a whole part.
+        (
+            "21",
+            Profile::Strict,
+            r#""🔥ab".split(",")[0][0] == "🔥ab"[0]"#,
+            true,
+        ),
+        (
+            "22",
+            Profile::Strict,
+            r#""a\ud83db".split("[,;]").size() == 1"#,
+            false,
+        ),
+        (
+            "23",
+            Profile::Strict,
+            r#""a,b".split(",") == ["a","b"]"#,
+            true,
+        ),
+        ("24", Profile::Strict, r#""a,b".split(",*")[0] == """#, true),
+        (
+            "25",
+            Profile::Emulator,
+            r#""a\ud83db".split(",*")[2] == "a\ud83db"[1]"#,
+            true,
+        ),
+    ];
+    for (id, profile, condition, expected) in rows {
+        let mode = match profile {
+            Profile::Emulator => EMULATOR,
+            Profile::Strict => STRICT,
+        };
+        assert_eq!(
+            allowed(condition, mode),
+            expected,
+            "{id} {profile:?}: {condition}"
+        );
+    }
+}
+
+proptest! {
+    /// An empty pattern (or one that matches only empty here) cuts every pair into halves that
+    /// stand alone, so the two profiles count the same parts and agree on every whole part.
+    #[test]
+    fn both_profiles_count_the_parts_of_a_split_that_cuts_pairs(
+        subject in proptest::collection::vec(
+            prop_oneof![Just("a"), Just("é"), Just("🔥"), Just("😀"), Just("x")],
+            0..6,
+        ),
+        pattern in prop_oneof![Just(""), Just(",*"), Just("y*")],
+    ) {
+        let subject: String = subject.concat();
+        let units = subject.encode_utf16().count();
+        for parts in 0..=units + 2 {
+            let condition = format!("{subject:?}.split({pattern:?}).size() == {parts}");
+            prop_assert_eq!(
+                allowed(&condition, STRICT),
+                allowed(&condition, EMULATOR),
+                "{}",
+                condition
+            );
+        }
+        let last = format!("{subject:?}.split({pattern:?})[0] == \"\"");
+        prop_assert_eq!(allowed(&last, STRICT), allowed(&last, EMULATOR), "{}", last);
+    }
+}
+
 /// `"a🔥b".split(",*")`: the empty match before the pair moves the official search into the
 /// middle of it, where `,*` matches empty again. The halves are separate strings there.
 #[test]
-fn an_empty_match_before_a_pair_cuts_it_only_in_the_emulator_profile() {
+fn an_empty_match_before_a_pair_cuts_it_in_both_profiles() {
     let condition = r#""a🔥b".split(",*") == ["","a","\ud83d","\udd25","b"]"#;
     assert!(allowed(condition, EMULATOR));
     assert!(!allowed(condition, STRICT));
-    assert!(matches!(
-        decision(r#""a🔥b".split(",*").size() > 0"#, STRICT, None),
-        Decision::Deny(DenyReason::NoMatchingAllow)
-    ));
+    let halves = r#""a🔥b".split(",*")[2] == "a🔥b"[1] && "a🔥b".split(",*")[3] == "a🔥b"[2]"#;
+    assert!(allowed(halves, EMULATOR));
+    assert!(allowed(halves, STRICT));
+    for mode in [STRICT, EMULATOR] {
+        assert!(matches!(
+            decision(r#""a🔥b".split(",*").size() == 5"#, mode, None),
+            Decision::Allow
+        ));
+    }
+    // A half the strict profile holds as a fragment has size one and takes no other operation.
+    assert!(allowed(r#""a🔥b".split(",*")[2].size() == 1"#, STRICT));
+    assert!(!allowed(r#""a🔥b".split(",*")[2] + "" != "x""#, STRICT));
+    assert!(allowed(r#""a🔥b".split(",*")[2] + "" != "x""#, EMULATOR));
 }
 
 /// The official emulator compiles a literal pattern of `split()` with the ruleset, as it does
@@ -503,6 +784,9 @@ enum Profile {
 enum Expected {
     /// The rule loads and the split equals this list literal.
     List(&'static str),
+    /// The rule loads and the split has this many parts (strict: a half cut out of a pair is a
+    /// fragment, which no list literal writes).
+    Parts(usize),
     /// The rule loads and the split fails it.
     EvalError,
     /// The ruleset does not load.
@@ -511,7 +795,8 @@ enum Expected {
 
 /// A pairwise (PICT) table over profile, separator kind, subject kind and edge shape, seeded
 /// with the required rows. Each list was checked with `==` on the official emulator
-/// (2026-12-06). Strict fails the rule wherever a lone surrogate takes part or a pair is cut.
+/// (2026-12-06). Strict fails the rule wherever a lone surrogate takes part, and holds a half
+/// cut out of a pair as a fragment.
 const PICT: &[(&str, Profile, &str, Expected)] = &[
     (
         "01-emulator-metachar_class-ascii-none",
@@ -547,7 +832,7 @@ const PICT: &[(&str, Profile, &str, Expected)] = &[
         "06-strict-empty_pattern-supplementary-leading_empty",
         Profile::Strict,
         r#""a🔥,b;🔥".split("")"#,
-        Expected::EvalError,
+        Expected::Parts(9),
     ),
     (
         "07-emulator-invalid_literal-ascii-none",
@@ -736,6 +1021,13 @@ fn pict_rows_answer_as_the_official_emulator() {
             Expected::List(list) => {
                 assert!(allowed(&format!("{split} == {list}"), mode), "{id}");
                 assert!(!allowed(&format!("{split} != {list}"), mode), "{id}");
+            }
+            Expected::Parts(parts) => {
+                assert!(allowed(&format!("{split}.size() == {parts}"), mode), "{id}");
+                assert!(
+                    !allowed(&format!("{split}.size() != {parts}"), mode),
+                    "{id}"
+                );
             }
             Expected::EvalError => {
                 assert!(!allowed(&format!("{split}.size() >= 0"), mode), "{id}");

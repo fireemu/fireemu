@@ -1146,13 +1146,15 @@ impl Regex {
     /// Matches are found as [`Self::replace_all_pieces`] finds them, except that after an empty
     /// match just before a supplementary character the search moves on one UTF-16 unit, into
     /// the middle of the pair, where the pattern sees the low half as a lone unit (measured on
-    /// the official emulator, 2026-12-06: `"é🔥x".split("")` has five parts). A part may then
-    /// hold a half of the pair, and [`SplitParts::cut_pair`] says so.
-    pub(crate) fn split_pieces(&self, subject: &[Piece]) -> Result<SplitParts, RegexRuntimeError> {
+    /// the official emulator, 2026-12-06, and production, 2026-12-07: `"é🔥x".split("")` has
+    /// five parts). A part may then hold a half of the pair, and [`SplitPart::cut`] says so.
+    pub(crate) fn split_pieces(
+        &self,
+        subject: &[Piece],
+    ) -> Result<Vec<SplitPart>, RegexRuntimeError> {
         let mut elements: Vec<u32> = subject.iter().copied().map(element_of_piece).collect();
         let counters = MatchCounters::default();
-        let mut parts: Vec<Vec<Piece>> = Vec::new();
-        let mut cut_pair = false;
+        let mut parts: Vec<SplitPart> = Vec::new();
         let mut last = SplitPosition::at(0);
         let mut at = SplitPosition::at(0);
         while at.index <= subject.len() {
@@ -1161,8 +1163,7 @@ impl Regex {
                 at = SplitPosition::at(at.index + 1);
                 continue;
             };
-            cut_pair |= at.mid || end.mid;
-            parts.push(pieces_between(subject, last, at));
+            parts.push(SplitPart::between(subject, last, at));
             last = end;
             at = if end != at {
                 end
@@ -1175,18 +1176,18 @@ impl Regex {
                 SplitPosition::at(at.index + 1)
             };
         }
-        parts.push(pieces_between(
+        parts.push(SplitPart::between(
             subject,
             last,
             SplitPosition::at(subject.len()),
         ));
-        while parts.last().is_some_and(Vec::is_empty) {
+        while parts.last().is_some_and(|part| part.pieces.is_empty()) {
             parts.pop();
         }
         if parts.is_empty() {
-            parts.push(Vec::new());
+            parts.push(SplitPart::default());
         }
-        Ok(SplitParts { parts, cut_pair })
+        Ok(parts)
     }
 
     /// Where the first match that starts at `at` ends, if one does. In the middle of a pair the
@@ -1261,12 +1262,26 @@ impl Regex {
     }
 }
 
-/// The parts of a `split()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SplitParts {
-    pub(crate) parts: Vec<Vec<Piece>>,
-    /// Whether a match started or ended in the middle of a surrogate pair.
-    pub(crate) cut_pair: bool,
+/// One part of a `split()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SplitPart {
+    pub(crate) pieces: Vec<Piece>,
+    /// Whether the part begins or ends in the middle of a surrogate pair, so that it holds a
+    /// half cut out of the pair.
+    pub(crate) cut: bool,
+}
+
+impl SplitPart {
+    /// The pieces from `from` to `to`, with the half of a pair where either is in its middle.
+    fn between(subject: &[Piece], from: SplitPosition, to: SplitPosition) -> Self {
+        if from == to {
+            return Self::default();
+        }
+        Self {
+            pieces: pieces_between(subject, from, to),
+            cut: from.mid || to.mid,
+        }
+    }
 }
 
 /// The work counters one `split()` shares across its match attempts.
@@ -1316,11 +1331,9 @@ fn surrogate_halves(c: char) -> (u16, u16) {
     (units[0], units[1])
 }
 
-/// The pieces from `from` to `to`, with the half of a pair where either is in its middle.
+/// The pieces from `from` to `to` (not equal), with the half of a pair where either is in its
+/// middle.
 fn pieces_between(subject: &[Piece], from: SplitPosition, to: SplitPosition) -> Vec<Piece> {
-    if from == to {
-        return Vec::new();
-    }
     let mut part = Vec::new();
     let mut index = from.index;
     if from.mid {

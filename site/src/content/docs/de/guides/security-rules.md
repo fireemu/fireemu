@@ -97,7 +97,7 @@ Eine `OR`-Abfrage, die einen Zweig mit einem benannten Dokument mit einem Zweig 
 
 ### Strings in Rules
 
-Die Rules von Firestore und Storage indizieren und messen einen String nach UTF-16-Code-Units, wie es die Produktion tut: `"é🔥x".size()` ist 4 und `"é🔥x"[3] == "x"`. `lower()` und `upper()` ändern nur ASCII-Buchstaben, und Strings werden nie normalisiert. Reguläre Ausdrücke behandeln ein ergänzendes Zeichen weiterhin als ein Zeichen.
+Die Rules von Firestore und Storage indizieren und messen einen String nach UTF-16-Code-Units, wie es die Produktion tut: `"é🔥x".size()` ist 4 und `"é🔥x"[3] == "x"`. `lower()` und `upper()` ändern nur ASCII-Buchstaben, und Strings werden nie normalisiert. Reguläre Ausdrücke behandeln ein ergänzendes Zeichen weiterhin als ein Zeichen; nur rückt `split()` nach einem leeren Treffer direkt vor einem solchen Zeichen um eine UTF-16-Code-Unit weiter und teilt das Paar, in beiden Profilen, wie es die Produktion tut: `"é🔥x".split("").size()` ist 5.
 
 Eine Hälfte eines Surrogatpaars unterscheidet sich je nach Profil:
 

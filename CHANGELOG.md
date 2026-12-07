@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Security Rules `split()` under the `strict` profile no longer fails the rule where an empty match falls just before a supplementary character: the split moves on one UTF-16 unit and cuts the pair, as production answered on 2026-12-07 and as the `emulator` profile already did, so `"é🔥x".split("").size() == 5` and `"a🔥b".split(",*").size() == 5` are true. Under `strict` a half cut out this way is held as a half cut out by an index is (equal to that half and not to a `"\ud83d"` escape), and a part that holds a half among other text fails the rule.
+
 ## [0.79.0] - 2026-12-07
 
 ### Fixed
