@@ -514,6 +514,14 @@ impl Subscriber for SubscriberService {
         } else {
             usize::try_from(req.max_messages.max(0)).unwrap_or(0)
         };
+        // A missing subscription answers NOT_FOUND from the registry before the pull, which may
+        // wait for the dead-letter gate (the strict profile has already read it above).
+        if self.handle.paging_policy == crate::PagingPolicy::Emulator {
+            self.handle
+                .state()
+                .subscription_config(&name)
+                .map_err(|error| status(&error))?;
+        }
         // Both profiles: deliveryAttempt only with a dead-letter policy, as production and the
         // official emulator answer, read when the messages are leased.
         let pulled = self
@@ -2043,6 +2051,59 @@ mod stream_lease_tests {
             assert_eq!(data(&again[0]), b"m1", "{policy:?}: m1 redelivered at t=40");
             drop(tx);
             f.server.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod missing_subscription_pull_tests {
+    use super::*;
+    use fireemu_core_pubsub::PubSubState;
+    use fireemu_core_session::clock::VirtualClock;
+    use fireemu_core_types::time::LogicalInstant;
+
+    /// A unary Pull of a missing subscription answers `NOT_FOUND` from the registry, in both
+    /// profiles, without waiting for the dead-letter gate that a forwarding pass may hold.
+    #[test]
+    #[allow(deprecated)]
+    fn unary_pull_of_a_missing_subscription_answers_while_the_dead_letter_gate_is_held() {
+        for policy in [crate::PagingPolicy::Emulator, crate::PagingPolicy::Strict] {
+            let handle = PubSubHandle::new(
+                Arc::new(Mutex::new(PubSubState::new(99))),
+                Arc::new(Mutex::new(VirtualClock::new(
+                    LogicalInstant::from_unix_seconds(1_700_000_000),
+                ))),
+                None,
+            )
+            .with_paging_policy(policy);
+            let gate = handle.clone();
+            let held = gate.lock_dead_letter_gate().unwrap();
+            let service = SubscriberService::new(handle);
+            let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let answer = runtime.block_on(service.pull(Request::new(pb::PullRequest {
+                    subscription: "projects/demo-app/subscriptions/missing".to_owned(),
+                    max_messages: 1,
+                    return_immediately: false,
+                })));
+                let _ = answer_tx.send(answer.map(|_| ()).map_err(|status| status.code()));
+            });
+            let answer = answer_rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            worker.join().unwrap();
+            assert_eq!(
+                answer.expect("answered while the dead-letter gate was held"),
+                Err(tonic::Code::NotFound),
+                "{policy:?}"
+            );
+            // The registry's answer is the one the pull itself gives once the gate is free.
+            let missing = SubscriptionName::new("demo-app", "missing").unwrap();
+            let registry = gate.state().subscription_config(&missing).unwrap_err();
+            assert_eq!(registry, gate.pull(&missing, 1).unwrap_err(), "{policy:?}");
         }
     }
 }
