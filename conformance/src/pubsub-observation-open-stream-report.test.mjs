@@ -781,3 +781,26 @@ test("only frames of the bound publication count: a foreign message is not a del
   unbound.result();
   assert.equal(reduceOpenStreamCapture(unbound.rows).cells.W1.streams[0].delivered, false);
 });
+
+test("each cell counts only its own bound publication, by its id and data", () => {
+  const c = capture({ bound: false });
+  // Another cell's binding comes first in the capture; this cell's publication has its own data.
+  c.add({ event: "publication-binding", cellId: "L1", messageId: "m2", data: "y" });
+  c.binding("m1", "d1");
+  const own = { messageId: "m1", data: "d1" };
+  c.frame("a1", 2000, undefined, own).frame("a1", 12000, undefined, own);
+  // The same message in another cell's rows is not this cell's redelivery.
+  c.add({
+    event: "stream-frame",
+    cellId: "L1",
+    stream: "a1",
+    direction: "in",
+    elapsedMs: 5000,
+    body: { receivedMessages: [{ ackId: "ack-l1", message: own }] },
+  });
+  c.observation("a1", { end: { kind: "window", code: null, sinceDeliveryMs: 240000 } });
+  c.result();
+  const [stream] = reduceOpenStreamCapture(c.rows).cells.W1.streams;
+  assert.equal(stream.delivered, true);
+  assert.deepEqual(stream.redeliveriesSinceDeliveryMs, [10000]);
+});
