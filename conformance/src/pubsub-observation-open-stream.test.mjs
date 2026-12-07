@@ -993,7 +993,7 @@ test("a publication that is not bound to one message id stops the cell before an
   }
 });
 
-test("stopping the source through the wire cancels every stream it opened", async () => {
+test("stopping the source through the wire cancels every stream it opened", async (t) => {
   const plan = makePlan(SELECTION);
   const meter = createMeter({ now: () => 0, plan });
   meter.enter(plan.cells[0]);
@@ -1013,24 +1013,23 @@ test("stopping the source through the wire cancels every stream it opened", asyn
       },
     },
   });
-  const streams = [];
-  for (const label of ["a1", "a2", "a3"])
-    streams.push(
-      await wire.open({
-        cellId: "W1",
-        runId: RUN,
-        label,
-        windowMs: OPEN_STREAM_LIMITS.streamWindowMs,
-        opener: {
-          subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-${label}-sub`,
-          streamAckDeadlineSeconds: 10,
-          maxOutstandingMessages: "1",
-          maxOutstandingBytes: "1024",
-        },
-      }),
-    );
+  // Each stream is disposed after the test even when a later step fails.
+  for (const label of ["a1", "a2", "a3"]) {
+    const stream = await wire.open({
+      cellId: "W1",
+      runId: RUN,
+      label,
+      windowMs: OPEN_STREAM_LIMITS.streamWindowMs,
+      opener: {
+        subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-${label}-sub`,
+        streamAckDeadlineSeconds: 10,
+        maxOutstandingMessages: "1",
+        maxOutstandingBytes: "1024",
+      },
+    });
+    t.after(() => stream.dispose());
+  }
   wire.abortSource();
   assert.equal(cancelled.length, 3);
-  for (const stream of streams) stream.dispose();
   wire.close();
 });
