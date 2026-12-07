@@ -74,17 +74,17 @@ function condition(ruleset, collection) {
 
 // ---- the corpus -----------------------------------------------------------------------------
 
-test("the corpus is five programs of 66 get rows, valid and under the cap", () => {
+test("the corpus is five programs of 68 get rows, valid and under the cap", () => {
   assert.deepEqual(
     SPLIT_PROGRAMS.map((p) => p.id),
     NAMES.map((name) => `fs-rules-v1/split/${name}`),
   );
   assert.deepEqual(
     SPLIT_PROGRAMS.map((p) => rowsOf(p).length),
-    [41, 10, 4, 4, 7],
+    [41, 11, 4, 4, 8],
   );
   validateCorpus(SPLIT_PROGRAMS);
-  assert.ok(66 <= REQUEST_CAP);
+  assert.ok(68 <= REQUEST_CAP);
   for (const p of SPLIT_PROGRAMS) {
     assert.deepEqual(p.steps[0], { id: "publishes", publish: true }, p.id);
     assert.equal(p.ruleset, `split-${p.id.split("/").at(-1)}`);
@@ -101,6 +101,7 @@ test("every program starts with a true and a false control, and holds exactly th
   for (const name of NAMES) assert.deepEqual(ids(name).slice(0, 2), ["ctl-true", "ctl-false"]);
   assert.deepEqual(ids("dynamic").slice(2), [
     "bad-matches",
+    "bad-matches-not",
     "bad-matches-or-true",
     "bad-replace",
     "bad-replace-or-true",
@@ -115,6 +116,7 @@ test("every program starts with a true and a false control, and holds exactly th
     "service-get",
     "service-get-or-true",
     "service-exists",
+    "service-exists-not",
     "service-exists-or-true",
     "service-unreached",
   ]);
@@ -223,7 +225,8 @@ test("the split section of the corpus file is ASCII, every ruleset is version 2 
   assert.ok(!text.includes(SANDBOX_PROJECT));
   assert.ok(!/@[\w-]+\./.test(text));
   assert.ok(!/\/Users\/|\/home\//.test(text));
-  assert.ok(!/\d{9,}/.test(text));
+  // A project number, not the hexadecimal digest in a marker label.
+  assert.ok(!/(?<![0-9a-f])\d{9,}(?![0-9a-f])/.test(text));
 });
 
 test("the earlier families keep their digests, and FS3_CORPUS=split picks this one under its own ledger task", () => {
@@ -254,7 +257,7 @@ test("a recording leaves the sandbox as it found it, with the request counts the
   assert.deepEqual(out.cleanupErrors, []);
   assert.deepEqual(out.failures, []);
   assert.deepEqual(out.unknowns, []);
-  assert.equal(out.requests, 66);
+  assert.equal(out.requests, 68);
   assert.equal(out.harnessRequests, 848);
   assert.equal(out.publications.length, 5);
   assert.equal(world.releases.size, 0);

@@ -1124,7 +1124,7 @@ const SPLIT_STRINGS_CASES = [
   // The separator is a regular expression, or a literal.
   ["regex-sep", `${q("a1b22c")}.split(${q("[0-9]+")}) == [${q("a")}, ${q("b")}, ${q("c")}]`],
   ["literal-sep", `${q("a1b22c")}.split(${q("[0-9]+")}).size() == 1`],
-  ["dot-sep-regex", `${q("a.b")}.split(${q(".")}).size() == 2`],
+  ["dot-sep-literal", `${q("a.b")}.split(${q(".")}).size() == 2`],
   ["dot-sep-all", `${q("a.b")}.split(${q(".")}) == [${q("")}]`],
   // An empty match splits between characters, after a leading empty string (RE2J) or without one.
   ["empty-match", `${q("abc")}.split(${q("")}) == [${q("")}, ${q("a")}, ${q("b")}, ${q("c")}]`],
@@ -1164,6 +1164,8 @@ const SPLIT_DYNAMIC_CASES = [
   ["ctl-true", `${q("abc")}.matches(${S_DATA}.good)`],
   ["ctl-false", `${q("abd")}.matches(${S_DATA}.good)`],
   ["bad-matches", `${q("abc")}.matches(${S_DATA}.bad)`],
+  // True only when the call evaluated to false: `|| true` absorbs an error and a false alike.
+  ["bad-matches-not", `!(${q("abc")}.matches(${S_DATA}.bad))`],
   ["bad-matches-or-true", `${q("abc")}.matches(${S_DATA}.bad) || true`],
   ["bad-replace", `${q("abc")}.replace(${S_DATA}.bad, ${q("x")}) == ${q("abc")}`],
   ["bad-replace-or-true", `${q("abc")}.replace(${S_DATA}.bad, ${q("x")}) == ${q("abc")} || true`],
@@ -1192,6 +1194,8 @@ const SPLIT_SERVICE_CASES = [
   ["service-get", `firestore.get(${S_PATH}).data.a == 1`],
   ["service-get-or-true", `firestore.get(${S_PATH}).data.a == 1 || true`],
   ["service-exists", `firestore.exists(${S_PATH})`],
+  // True only when the call evaluated to false (the document exists, so a working call denies here).
+  ["service-exists-not", `!firestore.exists(${S_PATH})`],
   ["service-exists-or-true", `firestore.exists(${S_PATH}) || true`],
   ["service-unreached", `true || firestore.exists(${S_PATH})`],
 ];

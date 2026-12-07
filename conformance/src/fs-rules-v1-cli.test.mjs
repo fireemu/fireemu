@@ -223,7 +223,7 @@ test("split-report prints one line per row of the split family, none recorded ye
   const result = run(["split-report"]);
   assert.equal(result.status, 0, result.stderr);
   const lines = result.stdout.trimEnd().split("\n");
-  assert.equal(lines.length, 71);
+  assert.equal(lines.length, 73);
   assert.match(
     lines[0],
     /strings#publishes +missing \(official: compiled, fixes: compiled\) \[not recorded\]$/,
