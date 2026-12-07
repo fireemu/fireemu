@@ -33,7 +33,9 @@ cd tools/runner-python
 
 `pyproject.toml` configures it. mutmut first runs the tests clean and once with a forced failure (the
 control that proves a failing mutant is noticed), then one mutant at a time. The tests start the runner
-as a subprocess, so the harness passes `MUTANT_UNDER_TEST` to it. Do not edit `fireemu_runner/` during a
+as a subprocess, so the harness passes `MUTANT_UNDER_TEST` to it. The tests find the repository (the
+fixture codebase and the recorded corpora) above their own directory; a tool that copies only
+`tools/runner-python` to a temporary workspace names it with `FIREEMU_REPOSITORY_ROOT`. Do not edit `fireemu_runner/` during a
 run: mutmut mutates a copy (`mutants/`), but its test selection is built from the first pass.
 
 The last run (mutmut 3.8.1, Python 3.12, 1,282 mutants of `fireemu_runner/`): 1,223 killed, 38 more ended

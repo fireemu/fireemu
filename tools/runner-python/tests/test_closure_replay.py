@@ -6,7 +6,6 @@ frames; rebuilding transport inputs does not establish daemon or full-payload pa
 
 import datetime
 import json
-from pathlib import Path
 
 import firebase_admin
 import flask
@@ -16,10 +15,11 @@ from firebase_functions import eventarc_fn, firestore_fn, pubsub_fn, scheduler_f
 from google.auth.credentials import AnonymousCredentials
 from werkzeug.test import Client
 
+from conftest import REPOSITORY
 from fireemu_runner import dispatch
 from fireemu_runner.serve import RunnerRouter
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = REPOSITORY
 OBSERVATIONS = json.loads((ROOT / "conformance/functions-python/fixtures/observations.json").read_text())["observations"]
 SECOND = json.loads((ROOT / "conformance/functions-python/fixtures/observations-pass2.json").read_text())["observations"]
 TASKS_PASS = json.loads((ROOT / "conformance/functions-python/fixtures/observations-tasks-pass2.json").read_text())["observations"]

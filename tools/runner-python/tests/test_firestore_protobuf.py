@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pytest
+from conftest import REPOSITORY
 from firebase_functions import firestore_fn
 from fireemu_runner.events import firestore_cloud_event
 
@@ -40,7 +41,7 @@ def test_rust_documents_reach_the_real_sdk(profile, auth, monkeypatch):
     monkeypatch.setenv("FIRESTORE_EMULATOR_HOST", "127.0.0.1:1")
     if not firebase_admin._apps:
         firebase_admin.initialize_app(options={"projectId": "demo-proj"})
-    default_corpus = Path(__file__).resolve().parents[3] / "crates/fireemu-adapter-functions/tests/fixtures/firestore-protobuf.json"
+    default_corpus = REPOSITORY / "crates/fireemu-adapter-functions/tests/fixtures/firestore-protobuf.json"
     corpus = json.loads(Path(os.environ.get("FE_FIRESTORE_CORPUS", default_corpus)).read_text())
     for row in corpus:
         kind = row["kind"].split("-")[0]

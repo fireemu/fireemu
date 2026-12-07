@@ -7,16 +7,20 @@ from pathlib import Path
 RUNNER_DIR = Path(__file__).resolve().parent.parent
 
 
-def _find_fixture() -> Path:
-    # mutmut runs the tests from a copy of this directory (`mutants/`), one level deeper.
+def _find_repository() -> Path:
+    # A mutation run copies this directory alone to a temporary workspace and names the repository
+    # the copy came from, where the fixture codebase and the recorded corpora are.
+    named = os.environ.get("FIREEMU_REPOSITORY_ROOT")
+    if named:
+        return Path(named).resolve(strict=True)
     for parent in RUNNER_DIR.parents:
-        candidate = parent / "sdk-smoke-functions-python"
-        if candidate.is_dir():
-            return candidate
+        if (parent / "tools" / "sdk-smoke-functions-python").is_dir():
+            return parent
     raise RuntimeError("tools/sdk-smoke-functions-python not found above " + str(RUNNER_DIR))
 
 
-FIXTURE = _find_fixture()
+REPOSITORY = _find_repository()
+FIXTURE = REPOSITORY / "tools" / "sdk-smoke-functions-python"
 
 sys.path.insert(0, str(RUNNER_DIR))
 os.environ.setdefault("GCLOUD_PROJECT", "demo-proj")
