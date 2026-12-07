@@ -1128,6 +1128,44 @@ mod properties {
                 expected
             );
         }
+
+        /// A read of `<node>/.priority` is allowed exactly when some `.read` on the walk to
+        /// `<node>` is true or the `$wildcard` below the node, which `.priority` matches, is:
+        /// production answers so (RTDB-PRIORITY-20261207-01) as the official emulator does,
+        /// whichever dialect the rules are read in.
+        #[test]
+        fn priority_reads_are_judged_below_their_node_in_either_dialect(
+            grants in prop::collection::vec(
+                (prop::option::of(any::<bool>()), prop::option::of(any::<bool>())),
+                1..5,
+            ),
+            depth in 1usize..5,
+            jar_dialect in any::<bool>(),
+        ) {
+            let keys = ["a", "b", "c", "d", "e"];
+            let mut spec = RuleSpec::default();
+            for (level_at, (exact, wildcard)) in grants.iter().enumerate().rev() {
+                let mut level = RuleSpec::default();
+                level.read = exact.map(RuleSource::Bool);
+                level.children = std::mem::take(&mut spec.children);
+                let mut wild = RuleSpec::default();
+                wild.read = wildcard.map(RuleSource::Bool);
+                let mut holder = RuleSpec::default();
+                holder.children.insert(keys[level_at].to_owned(), level);
+                holder.children.insert("$w".to_owned(), wild);
+                spec = holder;
+            }
+            let rules = Rules::compile(&spec).unwrap().with_jar_dialect(jar_dialect);
+            let node = Path::from_keys(keys[..depth].iter().copied());
+            let auth = Json::Null;
+            let requester = Requester { auth: &auth, now: 0 };
+            let expected = (0..depth.min(grants.len())).any(|i| grants[i].0 == Some(true))
+                || grants.get(depth).is_some_and(|grant| grant.1 == Some(true));
+            prop_assert_eq!(
+                rules.can_read(None, &node.child(".priority"), None, &requester),
+                expected
+            );
+        }
     }
 }
 

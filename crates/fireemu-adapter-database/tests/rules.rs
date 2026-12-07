@@ -4003,15 +4003,14 @@ fn coverage_of_a_long_run_keeps_its_first_values_and_counts_the_rest() {
 }
 
 #[test]
-fn a_priority_read_is_judged_below_its_node_on_the_emulator_profile_and_at_it_on_strict() {
-    // (rules, path, the emulator profile's answer, the strict profile's answer)
+fn a_priority_read_is_judged_below_its_node_in_both_profiles_as_production_recorded() {
+    // (rules, path, the recorded answer)
     type Answer = (u16, &'static str);
-    // The emulator profile answers as the official emulator was measured to (review
-    // 2026-12-06 P2): a read of `<path>/.priority` walks the rules to a `.priority` child,
-    // which a `$wildcard` matches (bound to ".priority", with `data` holding the priority).
-    // Production's read is unrecorded; the strict profile judges the read at the node the
-    // priority belongs to, as every profile judges a priority write
-    // (`a_priority_write_is_judged_at_its_node`), so a rule below the node never grants it.
+    // A read of `<path>/.priority` walks the rules to a `.priority` child, which a `$wildcard`
+    // matches (bound to ".priority", with `data` holding the priority). Production answered
+    // every row so (RTDB-PRIORITY-20261207-01, rows `pr-<rules>-<u1|leaf|u2>`, two rounds), as
+    // the official emulator was measured to (review 2026-12-06 P2); both profiles follow it. A
+    // priority write is still judged at its node (`a_priority_write_is_judged_at_its_node`).
     let field = r#"{"rules":{"users":{"$uid":{"$field":{".read":true}}}}}"#;
     let uid = r#"{"rules":{"users":{"$uid":{".read":true}}}}"#;
     let named = r#"{"rules":{"users":{"$uid":{"$field":{".read":"$field === '.priority'"}}}}}"#;
@@ -4023,28 +4022,28 @@ fn a_priority_read_is_judged_below_its_node_on_the_emulator_profile_and_at_it_on
         "/users/u1/a/.priority",
         "/users/u2/.priority",
     );
-    let rows: [(&str, &str, Answer, Answer); 18] = [
-        (field, u1, (200, "7.0"), (401, "")),
-        (field, leaf, (200, r#""p""#), (200, r#""p""#)),
-        (field, u2, (200, "null"), (401, "")),
-        (uid, u1, (200, "7.0"), (200, "7.0")),
-        (uid, leaf, (200, r#""p""#), (200, r#""p""#)),
-        (uid, u2, (200, "null"), (200, "null")),
-        (named, u1, (200, "7.0"), (401, "")),
-        (named, leaf, (401, ""), (401, "")),
-        (named, u2, (200, "null"), (401, "")),
-        (value, u1, (200, "7.0"), (401, "")),
-        (value, leaf, (401, ""), (401, "")),
-        (value, u2, (401, ""), (401, "")),
-        (exists, u1, (200, "7.0"), (401, "")),
-        (exists, leaf, (200, r#""p""#), (200, r#""p""#)),
-        (exists, u2, (401, ""), (401, "")),
-        (closed, u1, (401, ""), (401, "")),
-        (closed, leaf, (401, ""), (401, "")),
-        (closed, u2, (401, ""), (401, "")),
+    let rows: [(&str, &str, Answer); 18] = [
+        (field, u1, (200, "7.0")),
+        (field, leaf, (200, r#""p""#)),
+        (field, u2, (200, "null")),
+        (uid, u1, (200, "7.0")),
+        (uid, leaf, (200, r#""p""#)),
+        (uid, u2, (200, "null")),
+        (named, u1, (200, "7.0")),
+        (named, leaf, (401, "")),
+        (named, u2, (200, "null")),
+        (value, u1, (200, "7.0")),
+        (value, leaf, (401, "")),
+        (value, u2, (401, "")),
+        (exists, u1, (200, "7.0")),
+        (exists, leaf, (200, r#""p""#)),
+        (exists, u2, (401, "")),
+        (closed, u1, (401, "")),
+        (closed, leaf, (401, "")),
+        (closed, u2, (401, "")),
     ];
     for strict in [false, true] {
-        for (rules, path, emulator, production) in rows {
+        for (rules, path, (status, body)) in rows {
             let mut db = Database::new(
                 RestOptions {
                     production_shapes: strict,
@@ -4060,7 +4059,6 @@ fn a_priority_read_is_judged_below_its_node_on_the_emulator_profile_and_at_it_on
                 OWNER,
                 r#"{"u1":{".priority":7,"a":{".value":1,".priority":"p"}}}"#,
             );
-            let (status, body) = if strict { production } else { emulator };
             let expected = if status == 401 {
                 (401, denied())
             } else {
@@ -4099,7 +4097,7 @@ fn a_priority_read_is_judged_below_its_node_on_the_emulator_profile_and_at_it_on
             r#"{"p":"/users/u1/.priority","h":""}"#,
         );
         let denied = replies.iter().any(|r| r.contains("permission_denied"));
-        assert_eq!(denied, strict, "strict={strict} {replies:?}");
+        assert!(!denied, "strict={strict} {replies:?}");
     }
 }
 
@@ -4108,8 +4106,8 @@ fn a_conditional_priority_write_and_a_priority_stream_read_as_a_priority_get() {
     // Measured on the official emulator with a write granted at `$uid` and a read only at
     // `$field`: a conditional PUT of `/users/u1/.priority` (whose read check walks to the
     // `.priority` child) answers 200 with the right ETag and 412 with another, and an event
-    // stream there opens. The strict profile judges the read at `/users/u1` (review
-    // 2026-12-06 P2), so both are refused.
+    // stream there opens. Both profiles judge these reads as a priority `GET`, which production
+    // judges below the node as the official emulator does (RTDB-PRIORITY-20261207-01).
     let rules = r#"{"rules":{"users":{"$uid":{".write":true,"$field":{".read":true}}}}}"#;
     for strict in [false, true] {
         let mut db = Database::new(
@@ -4146,22 +4144,16 @@ fn a_conditional_priority_write_and_a_priority_stream_read_as_a_priority_get() {
         let target = "/users/u1/.priority.json?ns=pr";
         let right = call(&mut db, "PUT", target, &[("if-match", tag.as_str())], "8");
         let wrong = call(&mut db, "PUT", target, &[("if-match", "xyz")], "9");
-        if strict {
-            assert_eq!(right, (401, denied()));
-            assert_eq!(wrong, (401, denied()));
-        } else {
-            assert_eq!(right, (200, "8".to_owned()));
-            assert_eq!(wrong.0, 412, "{wrong:?}");
-        }
+        assert_eq!(right, (200, "8".to_owned()), "strict={strict}");
+        assert_eq!(wrong.0, 412, "strict={strict} {wrong:?}");
         let stream = db.handle(
             &request("GET", target, &[("Accept", "text/event-stream")], ""),
             NOW,
         );
         match stream {
-            Handled::Stream { .. } => assert!(!strict, "strict opened a stream"),
+            Handled::Stream { .. } => {}
             Handled::Response { response, .. } => {
-                assert!(strict, "{response:?}");
-                assert_eq!(response.status, 401);
+                panic!("strict={strict} refused the stream: {response:?}")
             }
         }
     }

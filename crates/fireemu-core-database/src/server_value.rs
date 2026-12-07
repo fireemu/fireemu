@@ -96,6 +96,17 @@ fn child<'a>(node: Option<&'a Node>, key: &str) -> Option<&'a Node> {
     node?.child(key)
 }
 
+/// Whether `placeholder`, the value of a `.sv` member, names a server value: `"timestamp"` or
+/// `{"increment": <number>}`. Any other is refused when it is resolved.
+#[must_use]
+pub fn is_placeholder(placeholder: &Json) -> bool {
+    match placeholder {
+        Json::String(name) => name == "timestamp",
+        Json::Object(op) => op.len() == 1 && matches!(op.get("increment"), Some(Json::Number(_))),
+        _ => false,
+    }
+}
+
 fn resolve_placeholder(
     placeholder: &Json,
     existing: Option<&Node>,

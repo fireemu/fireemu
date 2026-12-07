@@ -995,8 +995,8 @@ impl Database {
                 },
             ),
             // The official emulator refuses a push below `.priority` before it validates
-            // the body (even an empty one) or reads the rules (review 2026-12-06 M4);
-            // production is unrecorded, so both profiles do.
+            // the body (even an empty one) or reads the rules (review 2026-12-06 M4), and so
+            // does production (RTDB-PRIORITY-20261207-01, rows `pp-*`).
             "POST" if call.path.is_priority() => Err(Refusal::bad("Invalid path")),
             "POST" => self.post(
                 &call,
@@ -1099,8 +1099,9 @@ impl Database {
             .next(u64::try_from(call.context.now_millis).unwrap_or(0));
         let child = call.path.child(&id);
         // The push child is longer than the parsed path: a body the official emulator finds
-        // too long there is refused as data before the rules (review 2026-12-06 L6;
-        // production unrecorded, so both profiles do).
+        // too long there is refused as data before the rules (review 2026-12-06 L6), and so
+        // does production (RTDB-PRIORITY-20261207-01, rows `lg-*`), a branch that a repeated
+        // key replaces included.
         if !push_fits(&value, &child, &self.options.limits)
             || measured.is_some_and(|measured| !push_fits(&measured, &child, &self.options.limits))
         {
@@ -1926,9 +1927,9 @@ pub struct ParsedBody {
     official: Option<OfficialReading>,
 }
 
-/// How the official emulator's REST parser reads an irregular body (the emulator profile
-/// answers with it; the strict profile keeps the last value of a repeated key and refuses the
-/// mixed members, production being unrecorded).
+/// How the official emulator's REST parser reads an irregular body. Both profiles answer with
+/// it: production answered every member-order and path-length row of RTDB-PRIORITY-20261207-01
+/// (two rounds) as the official emulator does.
 #[derive(Debug)]
 struct OfficialReading {
     /// The value it stores, or the refusal of the body.
@@ -2158,7 +2159,7 @@ fn body(
     let parsed = parsed.unwrap_or_else(|| parse_ordered(text, values_from(request)));
     let (json, measured) = match parsed.official {
         _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
-        Some(official) if !strict => (official.stored, Some(official.measured)),
+        Some(official) => (official.stored, Some(official.measured)),
         _ => (parsed.json, None),
     };
     Ok(Body {

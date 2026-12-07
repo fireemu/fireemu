@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use fireemu_core_database::node::{Assembly, Built, VALUE_KEY};
 use fireemu_core_database::path::PRIORITY_KEY;
-use fireemu_core_database::server_value::SERVER_VALUE_KEY;
+use fireemu_core_database::server_value::{is_placeholder, SERVER_VALUE_KEY};
 use fireemu_core_database::{Json, Leaf, Limits, Node, Number};
 
 /// A body that is not one JSON value.
@@ -107,7 +107,8 @@ pub fn parse_member_union(text: &str, with: char) -> Result<Json, ParseError> {
 /// - `.priority` keeps its last value;
 /// - `.value` and `.sv` make the object a leaf, the later of them winning. `.value` is refused
 ///   after a child that writes something, and when it is null, an object or an array; `.sv` is
-///   accepted after children, which are then dropped;
+///   accepted after children, which are then dropped, and refused when it names no server
+///   value (`"timestamp"` or `{"increment": <number>}`), whatever follows it;
 /// - a child is refused once the object is a leaf. One that writes nothing (a null, or an
 ///   object or array of nothing but such values) changes nothing, so it does not replace an
 ///   earlier child of the same key; any other replaces it.
@@ -130,6 +131,9 @@ impl OfficialObject {
                 }
                 self.leaf = Some((VALUE_KEY, value));
             }
+            // A `.sv` that names no server value is refused as it is read, even where a later
+            // member would replace it (measured: `{".sv":"bogus",".value":7}`).
+            SERVER_VALUE_KEY if !is_placeholder(&value) => return Err(ParseError),
             SERVER_VALUE_KEY => self.leaf = Some((SERVER_VALUE_KEY, value)),
             _ if self.leaf.is_some() => return Err(ParseError),
             _ if writes_nothing(&value) => {

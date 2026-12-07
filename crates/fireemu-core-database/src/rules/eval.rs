@@ -129,10 +129,6 @@ pub struct Scope<'a> {
 pub struct Dialect {
     /// Regular expressions: `\W`, `\D` and escaped letters as the official emulator reads them.
     pub regex: bool,
-    /// A read of `<path>/.priority` walks the rules to a `.priority` child of `<path>`, which a
-    /// `$wildcard` matches, as the official emulator reads it; otherwise the read is judged at
-    /// `<path>` (review 2026-12-06 P2).
-    pub priority_read_below_node: bool,
 }
 
 /// Which version of the tree a snapshot value reads: `root` and `data` read the tree before

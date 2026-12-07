@@ -2,10 +2,16 @@
 //! answers recorded from the official emulator (firebase-database-emulator v4.11.2, loopback,
 //! 2026-12-06): `member-order.official-4.11.2.tsv` holds every sequence of up to three members
 //! and `member-odd.official-4.11.2.tsv` repeated keys, odd metadata values and the path-length
-//! limit. The emulator profile answers as recorded; the strict profile keeps its own reading
-//! (production is unrecorded).
+//! limit; `member-sv.official-4.11.2.tsv` a `.sv` the official emulator refuses before a later
+//! member replaces it (loopback, 2026-12-07). Production answered every member-order and
+//! path-length row of RTDB-PRIORITY-20261207-01 (two rounds) as the official emulator does, so
+//! both profiles read bodies as recorded, except that the strict profile still refuses a value
+//! holding a lone surrogate escape.
 
 use fireemu_adapter_database::rest::{Database, Handled, HttpRequest, RestOptions};
+
+/// The emulator profile, then the strict one (`production_shapes`).
+const PROFILES: [bool; 2] = [false, true];
 
 const NOW: i64 = 1_700_000_000_000;
 const PARSE_ERROR: &str =
@@ -103,154 +109,287 @@ fn rows(table: &'static str) -> impl Iterator<Item = [&'static str; 3]> {
 
 #[test]
 fn members_are_read_in_order_as_the_official_emulator_reads_them() {
-    let mut db = open_database(false);
-    let mut checked = 0;
-    for (row, [members, status, stored]) in
-        rows(include_str!("member-order.official-4.11.2.tsv")).enumerate()
-    {
-        let object = format!(
-            "{{{}}}",
-            members
-                .chars()
-                .enumerate()
-                .map(|(index, kind)| member(kind, index))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let accepted = status == "200";
-        assert!(accepted || status == "400", "{members}: {status}");
-        for method in ["PUT", "POST"] {
-            for nested in [false, true] {
-                let label = format!("{members} {method} nested={nested} {object}");
-                let path = format!("/r{row}{method}{nested}");
-                let body = if nested {
-                    format!(r#"{{"w":{object},"keep":1}}"#)
-                } else {
-                    object.clone()
-                };
-                let (answered, answer) =
-                    call(&mut db, method, &format!("{path}.json?ns=t1"), &body);
-                if !accepted {
-                    assert_eq!((answered, answer.as_str()), (400, PARSE_ERROR), "{label}");
-                    assert_eq!(read(&mut db, &path, "", None), "null", "{label}");
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        let mut checked = 0;
+        for (row, [members, status, stored]) in
+            rows(include_str!("member-order.official-4.11.2.tsv")).enumerate()
+        {
+            let object = format!(
+                "{{{}}}",
+                members
+                    .chars()
+                    .enumerate()
+                    .map(|(index, kind)| member(kind, index))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let accepted = status == "200";
+            assert!(accepted || status == "400", "{members}: {status}");
+            for method in ["PUT", "POST"] {
+                for nested in [false, true] {
+                    let label = format!("{members} {method} nested={nested} {object}");
+                    let path = format!("/r{row}{method}{nested}");
+                    let body = if nested {
+                        format!(r#"{{"w":{object},"keep":1}}"#)
+                    } else {
+                        object.clone()
+                    };
+                    let (answered, answer) =
+                        call(&mut db, method, &format!("{path}.json?ns=t1"), &body);
+                    if !accepted {
+                        assert_eq!((answered, answer.as_str()), (400, PARSE_ERROR), "{label}");
+                        assert_eq!(read(&mut db, &path, "", None), "null", "{label}");
+                        checked += 1;
+                        continue;
+                    }
+                    assert_eq!(answered, 200, "{label}: {answer}");
+                    let expected = match (nested, stored) {
+                        (false, stored) => stored.to_owned(),
+                        (true, "null") => r#"{"keep":1}"#.to_owned(),
+                        (true, stored) => format!(r#"{{"keep":1,"w":{stored}}}"#),
+                    };
+                    let at = if method == "POST" {
+                        format!("{path}/{}", push_id(&answer))
+                    } else {
+                        path
+                    };
+                    assert_eq!(read(&mut db, &at, "", None), expected, "{label}");
                     checked += 1;
-                    continue;
                 }
-                assert_eq!(answered, 200, "{label}: {answer}");
-                let expected = match (nested, stored) {
-                    (false, stored) => stored.to_owned(),
-                    (true, "null") => r#"{"keep":1}"#.to_owned(),
-                    (true, stored) => format!(r#"{{"keep":1,"w":{stored}}}"#),
-                };
-                let at = if method == "POST" {
-                    format!("{path}/{}", push_id(&answer))
-                } else {
-                    path
-                };
-                assert_eq!(read(&mut db, &at, "", None), expected, "{label}");
-                checked += 1;
             }
         }
+        assert_eq!(checked, 399 * 4);
     }
-    assert_eq!(checked, 399 * 4);
 }
 
 #[test]
 fn repeated_keys_and_odd_metadata_are_read_as_the_official_emulator_reads_them() {
-    let mut db = open_database(false);
-    let mut bodies = 0;
-    for (row, [body, status, exported]) in
-        rows(include_str!("member-odd.official-4.11.2.tsv")).enumerate()
-    {
-        if body.starts_with("len ") {
-            continue;
-        }
-        bodies += 1;
-        for method in ["PUT", "POST", "PATCH"] {
-            let label = format!("{method} {body}");
-            let path = format!("/q{row}{method}");
-            let sent = if method == "PATCH" {
-                format!(r#"{{"k":{body}}}"#)
-            } else {
-                body.to_owned()
-            };
-            let (answered, answer) = call(&mut db, method, &format!("{path}.json?ns=t1"), &sent);
-            if status != "200" {
-                // The recording holds the status only; the text of a PATCH refusal is the
-                // emulator's own for a PATCH body.
-                assert_eq!(answered, 400, "{label}: {answer}");
-                if method != "PATCH" {
-                    assert_eq!(answer, PARSE_ERROR, "{label}");
-                }
-                assert_eq!(read(&mut db, &path, "", None), "null", "{label}");
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        let mut bodies = 0;
+        for (row, [body, status, exported]) in
+            rows(include_str!("member-odd.official-4.11.2.tsv")).enumerate()
+        {
+            if body.starts_with("len ") {
                 continue;
             }
-            assert_eq!(answered, 200, "{label}: {answer}");
-            let (expected, id) = match method {
-                "POST" => (format!(r#"{{"ID":{exported}}}"#), Some(push_id(&answer))),
-                "PATCH" => (format!(r#"{{"k":{exported}}}"#), None),
-                _ => (exported.to_owned(), None),
-            };
-            // Compared as values: the recording's members are sorted.
-            let stored = read(&mut db, &path, "&format=export", id.as_deref());
-            assert_eq!(
-                fireemu_adapter_database::json_parse::parse(&stored),
-                fireemu_adapter_database::json_parse::parse(&expected),
-                "{label}: {stored}"
-            );
+            bodies += 1;
+            for method in ["PUT", "POST", "PATCH"] {
+                let label = format!("{method} {body}");
+                let path = format!("/q{row}{method}");
+                let sent = if method == "PATCH" {
+                    format!(r#"{{"k":{body}}}"#)
+                } else {
+                    body.to_owned()
+                };
+                let (answered, answer) =
+                    call(&mut db, method, &format!("{path}.json?ns=t1"), &sent);
+                if status != "200" {
+                    // The recording holds the status only; the text of a PATCH refusal is the
+                    // emulator's own for a PATCH body.
+                    assert_eq!(answered, 400, "{label}: {answer}");
+                    if method != "PATCH" {
+                        assert_eq!(answer, PARSE_ERROR, "{label}");
+                    }
+                    assert_eq!(read(&mut db, &path, "", None), "null", "{label}");
+                    continue;
+                }
+                assert_eq!(answered, 200, "{label}: {answer}");
+                let (expected, id) = match method {
+                    "POST" => (format!(r#"{{"ID":{exported}}}"#), Some(push_id(&answer))),
+                    "PATCH" => (format!(r#"{{"k":{exported}}}"#), None),
+                    _ => (exported.to_owned(), None),
+                };
+                // Compared as values: the recording's members are sorted.
+                let stored = read(&mut db, &path, "&format=export", id.as_deref());
+                assert_eq!(
+                    fireemu_adapter_database::json_parse::parse(&stored),
+                    fireemu_adapter_database::json_parse::parse(&expected),
+                    "{label}: {stored}"
+                );
+            }
         }
+        assert_eq!(bodies, 35);
     }
-    assert_eq!(bodies, 35);
 }
 
 /// The path-length limit of a push counts a member that a later member of the same key
 /// replaces (or, being null, leaves in place): the official emulator measures while it reads.
 #[test]
 fn a_replaced_member_still_counts_for_the_push_length_limit() {
-    let mut db = open_database(false);
-    let parent = format!("/{}", "k".repeat(737));
-    let mut rows_checked = 0;
-    for [label, status, _] in rows(include_str!("member-odd.official-4.11.2.tsv")) {
-        let Some(case) = label.strip_prefix("len ") else {
-            continue;
-        };
-        let (shape, n) = case.split_once(" n=").expect("a length row");
-        let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n.parse().unwrap()));
-        let body = match shape {
-            "dup-first" => format!(r#"{{"a":{branch},"a":0}}"#),
-            "dup-last" => format!(r#"{{"a":0,"a":{branch}}}"#),
-            "plain" => format!(r#"{{"a":{branch}}}"#),
-            "dup-null" => format!(r#"{{"a":{branch},"a":null}}"#),
-            "other-key" => format!(r#"{{"a":{branch},"z":0}}"#),
-            other => panic!("unknown shape {other}"),
-        };
-        let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
-        assert_eq!(answered.to_string(), status, "{case}: {answer}");
-        rows_checked += 1;
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        let parent = format!("/{}", "k".repeat(737));
+        let mut rows_checked = 0;
+        for [label, status, _] in rows(include_str!("member-odd.official-4.11.2.tsv")) {
+            let Some(case) = label.strip_prefix("len ") else {
+                continue;
+            };
+            let (shape, n) = case.split_once(" n=").expect("a length row");
+            let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n.parse().unwrap()));
+            let body = match shape {
+                "dup-first" => format!(r#"{{"a":{branch},"a":0}}"#),
+                "dup-last" => format!(r#"{{"a":0,"a":{branch}}}"#),
+                "plain" => format!(r#"{{"a":{branch}}}"#),
+                "dup-null" => format!(r#"{{"a":{branch},"a":null}}"#),
+                "other-key" => format!(r#"{{"a":{branch},"z":0}}"#),
+                other => panic!("unknown shape {other}"),
+            };
+            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
+            assert_eq!(answered.to_string(), status, "{case}: {answer}");
+            rows_checked += 1;
+        }
+        assert_eq!(rows_checked, 45);
     }
-    assert_eq!(rows_checked, 45);
 }
 
-/// The strict profile does not take the official emulator's reading (production is unrecorded):
-/// a repeated key keeps its last value, a null one included, and `.value` or `.sv` beside
-/// another member is refused in any order.
+/// The member-order rows of RTDB-PRIORITY-20261207-01: a `PUT` of each body, read back as an
+/// export. Production answered them as the official emulator does (both rounds agree); `TS` is
+/// the server time. Both profiles answer as recorded.
 #[test]
-fn the_strict_profile_keeps_the_last_value_and_refuses_mixed_members() {
-    let mut db = open_database(true);
-    for (body, stored) in [
-        (r#"{"a":1,"a":null,"b":2}"#, Some(r#"{"b":2}"#)),
-        (r#"{"a":{"b":2},"a":0}"#, Some(r#"{"a":0}"#)),
-        (r#"{"x":null,".value":1}"#, None),
-        (r#"{".value":1,"x":null}"#, None),
-        (r#"{"x":1,".sv":"timestamp"}"#, None),
-    ] {
-        let (status, answer) = call(&mut db, "PUT", "/s.json?ns=t1", body);
-        match stored {
-            Some(stored) => {
-                assert_eq!(status, 200, "{body}: {answer}");
-                assert_eq!(read(&mut db, "/s", "", None), stored, "{body}");
+fn the_recorded_member_order_rows_answer_as_production_in_both_profiles() {
+    // (row, body, status, stored as an export; `None` when refused, which stores nothing)
+    let recorded: [(&str, &str, u16, Option<&str>); 11] = [
+        ("dup-leaf", r#"{"a":1,"a":2}"#, 200, Some(r#"{"a":2}"#)),
+        (
+            "dup-object",
+            r#"{"a":{"b":1},"a":{"c":2}}"#,
+            200,
+            Some(r#"{"a":{"c":2}}"#),
+        ),
+        (
+            "dup-object-leaf",
+            r#"{"a":{".priority":1,"b":2},"a":0}"#,
+            200,
+            Some(r#"{"a":0}"#),
+        ),
+        (
+            "null-then-value",
+            r#"{"x":null,".value":1}"#,
+            200,
+            Some("1"),
+        ),
+        ("value-then-null", r#"{".value":1,"x":null}"#, 400, None),
+        ("child-then-value", r#"{"x":1,".value":2}"#, 400, None),
+        ("value-then-child", r#"{".value":2,"x":1}"#, 400, None),
+        (
+            "child-then-sv",
+            r#"{"x":1,".sv":"timestamp"}"#,
+            200,
+            Some(r#""TS""#),
+        ),
+        ("sv-then-child", r#"{".sv":"timestamp","x":1}"#, 400, None),
+        ("sv-bogus-value", r#"{".sv":"bogus",".value":7}"#, 400, None),
+        (
+            "null-priority-only",
+            r#"{"c":{".priority":null},"d":1}"#,
+            200,
+            Some(r#"{"d":1}"#),
+        ),
+    ];
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        for (row, body, status, stored) in recorded {
+            let label = format!("strict={strict} mo-{row} {body}");
+            let path = format!("/mo/{row}");
+            let (answered, answer) = call(&mut db, "PUT", &format!("{path}.json?ns=t1"), body);
+            assert_eq!(answered, status, "{label}: {answer}");
+            if status == 400 {
+                assert_eq!(answer, PARSE_ERROR, "{label}");
             }
-            None => assert_eq!(status, 400, "{body}: {answer}"),
+            assert_eq!(
+                read(&mut db, &path, "&format=export", None),
+                stored.unwrap_or("null"),
+                "{label}"
+            );
+        }
+    }
+}
+
+/// A `.sv` that is not a server value is refused when it is read, even where a later member
+/// replaces it (`member-sv.official-4.11.2.tsv`, the official emulator on loopback, 2026-12-07;
+/// production refused `{".sv":"bogus",".value":7}` in RTDB-PRIORITY-20261207-01). The text of
+/// a `PATCH` refusal is the emulator's own for a `PATCH` body.
+#[test]
+fn a_member_that_is_not_a_server_value_is_refused_before_a_later_member_replaces_it() {
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        let mut bodies = 0;
+        for (row, [body, status, exported]) in
+            rows(include_str!("member-sv.official-4.11.2.tsv")).enumerate()
+        {
+            bodies += 1;
+            for method in ["PUT", "POST", "PATCH"] {
+                let label = format!("strict={strict} {method} {body}");
+                let path = format!("/v{row}{method}");
+                let sent = if method == "PATCH" {
+                    format!(r#"{{"k":{body}}}"#)
+                } else {
+                    body.to_owned()
+                };
+                let (answered, answer) =
+                    call(&mut db, method, &format!("{path}.json?ns=t1"), &sent);
+                if status != "200" {
+                    assert_eq!(answered, 400, "{label}: {answer}");
+                    if method != "PATCH" {
+                        assert_eq!(answer, PARSE_ERROR, "{label}");
+                    }
+                    assert_eq!(read(&mut db, &path, "", None), "null", "{label}");
+                    continue;
+                }
+                assert_eq!(answered, 200, "{label}: {answer}");
+                let (expected, id) = match method {
+                    "POST" => (format!(r#"{{"ID":{exported}}}"#), Some(push_id(&answer))),
+                    "PATCH" => (format!(r#"{{"k":{exported}}}"#), None),
+                    _ => (exported.to_owned(), None),
+                };
+                assert_eq!(
+                    read(&mut db, &path, "&format=export", id.as_deref()),
+                    expected,
+                    "{label}"
+                );
+            }
+        }
+        assert_eq!(bodies, 25);
+    }
+}
+
+/// The path-length rows of RTDB-PRIORITY-20261207-01: a `POST` whose generated child has a path
+/// of `total` bytes (keys joined by one separator each). Production answered as the official
+/// emulator: the limit is 768 bytes, a body that writes nothing (`null`) always gets a name, `{}`
+/// fits at 768, a member below the child does not, and a branch a repeated key replaces is
+/// measured (`replaced`). Both profiles answer as recorded.
+#[test]
+fn the_recorded_push_length_rows_answer_as_production_in_both_profiles() {
+    let recorded: [(usize, &str, &str, u16); 13] = [
+        (766, "member", r#"{"x":1}"#, 200),
+        (766, "null-member", r#"{"x":null}"#, 200),
+        (766, "replaced", r#"{"a":{"b":2},"a":0}"#, 400),
+        (768, "number", "1", 200),
+        (768, "null", "null", 200),
+        (768, "empty", "{}", 200),
+        (768, "null-member", r#"{"x":null}"#, 400),
+        (768, "member", r#"{"x":1}"#, 400),
+        (769, "number", "1", 400),
+        (769, "null", "null", 200),
+        (769, "empty", "{}", 400),
+        (769, "null-member", r#"{"x":null}"#, 400),
+        (769, "member", r#"{"x":1}"#, 400),
+    ];
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        for (total, row, body, status) in recorded {
+            let label = format!("strict={strict} lg-{total}-{row} {body}");
+            // The parent key, a separator and a 20-byte push id make `total` bytes.
+            let parent = format!("/{}", "k".repeat(total - 21));
+            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), body);
+            assert_eq!(answered, status, "{label}: {answer}");
+            if status == 200 {
+                push_id(&answer);
+            } else {
+                assert_eq!(answer, PARSE_ERROR, "{label}");
+            }
         }
     }
 }
@@ -259,43 +398,46 @@ fn the_strict_profile_keeps_the_last_value_and_refuses_mixed_members() {
 /// (`X-HTTP-Method-Override`) answers what the `PUT` answers.
 #[test]
 fn an_overridden_method_reads_the_body_as_the_method_it_becomes() {
-    for body in [
-        r#"{"x":null,".value":1}"#,
-        r#"{"a":1,"a":null}"#,
-        r#"{".value":1,"x":null}"#,
-    ] {
-        let mut direct = open_database(false);
-        let mut overridden = open_database(false);
-        let want = call(&mut direct, "PUT", "/o.json?ns=t1", body);
-        let got = call_as(
-            &mut overridden,
-            "PATCH",
-            "/o.json?ns=t1",
-            &[("X-HTTP-Method-Override", "PUT")],
-            body,
-        );
-        assert_eq!(got, want, "{body}");
-        // Without a pre-parsed body the request is read the same way.
-        let mut unparsed = open_database(false);
-        let request = HttpRequest {
-            method: "PATCH".to_owned(),
-            target: "/o.json?ns=t1".to_owned(),
-            headers: vec![("X-HTTP-Method-Override".to_owned(), "PUT".to_owned())],
-            body: body.as_bytes().to_vec(),
-        };
-        let Handled::Response { response, .. } = unparsed.handle_parsed(&request, None, NOW) else {
-            panic!("no response for {body}");
-        };
-        assert_eq!(
-            (response.status, String::from_utf8(response.body).unwrap()),
-            want,
-            "{body}"
-        );
-        assert_eq!(
-            read(&mut overridden, "/o", "", None),
-            read(&mut direct, "/o", "", None),
-            "{body}"
-        );
+    for strict in PROFILES {
+        for body in [
+            r#"{"x":null,".value":1}"#,
+            r#"{"a":1,"a":null}"#,
+            r#"{".value":1,"x":null}"#,
+        ] {
+            let mut direct = open_database(strict);
+            let mut overridden = open_database(strict);
+            let want = call(&mut direct, "PUT", "/o.json?ns=t1", body);
+            let got = call_as(
+                &mut overridden,
+                "PATCH",
+                "/o.json?ns=t1",
+                &[("X-HTTP-Method-Override", "PUT")],
+                body,
+            );
+            assert_eq!(got, want, "{body}");
+            // Without a pre-parsed body the request is read the same way.
+            let mut unparsed = open_database(strict);
+            let request = HttpRequest {
+                method: "PATCH".to_owned(),
+                target: "/o.json?ns=t1".to_owned(),
+                headers: vec![("X-HTTP-Method-Override".to_owned(), "PUT".to_owned())],
+                body: body.as_bytes().to_vec(),
+            };
+            let Handled::Response { response, .. } = unparsed.handle_parsed(&request, None, NOW)
+            else {
+                panic!("no response for {body}");
+            };
+            assert_eq!(
+                (response.status, String::from_utf8(response.body).unwrap()),
+                want,
+                "{body}"
+            );
+            assert_eq!(
+                read(&mut overridden, "/o", "", None),
+                read(&mut direct, "/o", "", None),
+                "{body}"
+            );
+        }
     }
 }
 
@@ -303,14 +445,17 @@ fn an_overridden_method_reads_the_body_as_the_method_it_becomes() {
 /// (not in the recorded table; the recorded control replaces the branch with `0`).
 #[test]
 fn a_branch_replaced_by_a_server_value_still_counts_for_the_push_length_limit() {
-    let parent = format!("/{}", "k".repeat(737));
-    for (n, status) in [(7, 200), (8, 400)] {
-        let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n));
-        for replacement in ["0", r#"{".sv":"timestamp"}"#, r#"{".value":0}"#] {
-            let mut db = open_database(false);
-            let body = format!(r#"{{"a":{branch},"a":{replacement}}}"#);
-            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
-            assert_eq!(answered, status, "n={n} {replacement}: {answer}");
+    for strict in PROFILES {
+        let parent = format!("/{}", "k".repeat(737));
+        for (n, status) in [(7, 200), (8, 400)] {
+            let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n));
+            for replacement in ["0", r#"{".sv":"timestamp"}"#, r#"{".value":0}"#] {
+                let mut db = open_database(strict);
+                let body = format!(r#"{{"a":{branch},"a":{replacement}}}"#);
+                let (answered, answer) =
+                    call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
+                assert_eq!(answered, status, "n={n} {replacement}: {answer}");
+            }
         }
     }
 }
@@ -321,29 +466,15 @@ fn a_branch_replaced_by_a_server_value_still_counts_for_the_push_length_limit() 
 /// branches of every shape.
 #[test]
 fn the_extra_recorded_cases_are_answered_as_the_official_emulator_answers_them() {
-    let parent = format!("/{}", "k".repeat(737));
-    let mut rows_checked = 0;
-    for [case, status, exported] in rows(include_str!("member-extra.official-4.11.2.tsv")) {
-        let mut db = open_database(false);
-        if let Some(body) = case.strip_prefix("patch-root ") {
-            call(&mut db, "PUT", "/r.json?ns=t1", r#"{"a":5,"b":6}"#);
-            let (answered, answer) = call(&mut db, "PATCH", "/r.json?ns=t1", body);
-            assert_eq!(answered.to_string(), status, "{case}: {answer}");
-            assert_eq!(
-                fireemu_adapter_database::json_parse::parse(&read(
-                    &mut db,
-                    "/r",
-                    "&format=export",
-                    None
-                ))
-                .unwrap(),
-                fireemu_adapter_database::json_parse::parse(exported).unwrap(),
-                "{case}"
-            );
-        } else if let Some(body) = case.strip_prefix("put ") {
-            let (answered, answer) = call(&mut db, "PUT", "/r.json?ns=t1", body);
-            assert_eq!(answered.to_string(), status, "{case}: {answer}");
-            if status == "200" {
+    for strict in PROFILES {
+        let parent = format!("/{}", "k".repeat(737));
+        let mut rows_checked = 0;
+        for [case, status, exported] in rows(include_str!("member-extra.official-4.11.2.tsv")) {
+            let mut db = open_database(strict);
+            if let Some(body) = case.strip_prefix("patch-root ") {
+                call(&mut db, "PUT", "/r.json?ns=t1", r#"{"a":5,"b":6}"#);
+                let (answered, answer) = call(&mut db, "PATCH", "/r.json?ns=t1", body);
+                assert_eq!(answered.to_string(), status, "{case}: {answer}");
                 assert_eq!(
                     fireemu_adapter_database::json_parse::parse(&read(
                         &mut db,
@@ -355,29 +486,46 @@ fn the_extra_recorded_cases_are_answered_as_the_official_emulator_answers_them()
                     fireemu_adapter_database::json_parse::parse(exported).unwrap(),
                     "{case}"
                 );
+            } else if let Some(body) = case.strip_prefix("put ") {
+                let (answered, answer) = call(&mut db, "PUT", "/r.json?ns=t1", body);
+                assert_eq!(answered.to_string(), status, "{case}: {answer}");
+                if status == "200" {
+                    assert_eq!(
+                        fireemu_adapter_database::json_parse::parse(&read(
+                            &mut db,
+                            "/r",
+                            "&format=export",
+                            None
+                        ))
+                        .unwrap(),
+                        fireemu_adapter_database::json_parse::parse(exported).unwrap(),
+                        "{case}"
+                    );
+                }
+            } else if let Some(length) = case.strip_prefix("len ") {
+                let (shape, n) = length.split_once(" n=").expect("a length row");
+                let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n.parse().unwrap()));
+                let body = match shape {
+                    "dup-sv" => format!(r#"{{"a":{branch},"a":{{".sv":"timestamp"}}}}"#),
+                    "dup-value" => format!(r#"{{"a":{branch},"a":{{".value":0}}}}"#),
+                    "arr-dup" => format!(r#"{{"a":[{branch}],"a":[0]}}"#),
+                    "arr-plain" => format!(r#"{{"a":[{branch}]}}"#),
+                    "obj-merge" => format!(r#"{{"a":{branch},"a":{{"c":1}}}}"#),
+                    "arr-longer" => format!(r#"{{"a":[0],"a":[0,{branch}]}}"#),
+                    "arr-scalar" => format!(r#"{{"a":[{branch}],"a":0}}"#),
+                    "sv-first" => format!(r#"{{"a":{{".sv":"timestamp"}},"a":{branch}}}"#),
+                    other => panic!("unknown shape {other}"),
+                };
+                let (answered, answer) =
+                    call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
+                assert_eq!(answered.to_string(), status, "{case}: {answer}");
+            } else {
+                panic!("unknown case {case}");
             }
-        } else if let Some(length) = case.strip_prefix("len ") {
-            let (shape, n) = length.split_once(" n=").expect("a length row");
-            let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n.parse().unwrap()));
-            let body = match shape {
-                "dup-sv" => format!(r#"{{"a":{branch},"a":{{".sv":"timestamp"}}}}"#),
-                "dup-value" => format!(r#"{{"a":{branch},"a":{{".value":0}}}}"#),
-                "arr-dup" => format!(r#"{{"a":[{branch}],"a":[0]}}"#),
-                "arr-plain" => format!(r#"{{"a":[{branch}]}}"#),
-                "obj-merge" => format!(r#"{{"a":{branch},"a":{{"c":1}}}}"#),
-                "arr-longer" => format!(r#"{{"a":[0],"a":[0,{branch}]}}"#),
-                "arr-scalar" => format!(r#"{{"a":[{branch}],"a":0}}"#),
-                "sv-first" => format!(r#"{{"a":{{".sv":"timestamp"}},"a":{branch}}}"#),
-                other => panic!("unknown shape {other}"),
-            };
-            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
-            assert_eq!(answered.to_string(), status, "{case}: {answer}");
-        } else {
-            panic!("unknown case {case}");
+            rows_checked += 1;
         }
-        rows_checked += 1;
+        assert_eq!(rows_checked, 96);
     }
-    assert_eq!(rows_checked, 96);
 }
 
 /// A third table of the official emulator's answers (`member-extra2.official-4.11.2.tsv`): a
@@ -386,72 +534,86 @@ fn the_extra_recorded_cases_are_answered_as_the_official_emulator_answers_them()
 /// three values or values of different kinds.
 #[test]
 fn the_three_fold_recorded_cases_are_answered_as_the_official_emulator_answers_them() {
-    let parent = format!("/{}", "k".repeat(737));
-    let export = |db: &mut Database| {
-        fireemu_adapter_database::json_parse::parse(&read(db, "/r", "&format=export", None))
-            .unwrap()
-    };
-    let mut rows_checked = 0;
-    let mut wrong: Vec<String> = Vec::new();
-    for [case, status, exported] in rows(include_str!("member-extra2.official-4.11.2.tsv")) {
-        let mut db = open_database(false);
-        if let Some(body) = case.strip_prefix("put ") {
-            let (answered, answer) = call(&mut db, "PUT", "/r.json?ns=t1", body);
-            if answered.to_string() != status {
-                wrong.push(format!("{case}: {answered} {answer}"));
-            } else if status == "200" {
-                let stored = export(&mut db);
-                if stored != fireemu_adapter_database::json_parse::parse(exported).unwrap() {
-                    wrong.push(format!("{case}: stored {stored:?}"));
+    for strict in PROFILES {
+        let parent = format!("/{}", "k".repeat(737));
+        let export = |db: &mut Database| {
+            fireemu_adapter_database::json_parse::parse(&read(db, "/r", "&format=export", None))
+                .unwrap()
+        };
+        let mut rows_checked = 0;
+        let mut wrong: Vec<String> = Vec::new();
+        for [case, status, exported] in rows(include_str!("member-extra2.official-4.11.2.tsv")) {
+            let mut db = open_database(strict);
+            if let Some(body) = case.strip_prefix("put ") {
+                let (answered, answer) = call(&mut db, "PUT", "/r.json?ns=t1", body);
+                // The strict profile refuses a value holding a lone surrogate escape, which
+                // production has not answered, wherever the member stands.
+                let lone = [
+                    "\\ud8", "\\ud9", "\\uda", "\\udb", "\\udc", "\\udd", "\\ude", "\\udf",
+                ]
+                .iter()
+                .any(|escape| body.contains(escape));
+                if strict && lone {
+                    if (answered, answer.as_str()) != (400, PARSE_ERROR) {
+                        wrong.push(format!("strict {case}: {answered} {answer}"));
+                    }
+                } else if answered.to_string() != status {
+                    wrong.push(format!("{case}: {answered} {answer}"));
+                } else if status == "200" {
+                    let stored = export(&mut db);
+                    if stored != fireemu_adapter_database::json_parse::parse(exported).unwrap() {
+                        wrong.push(format!("{case}: stored {stored:?}"));
+                    }
                 }
-            }
-        } else if let Some(overridden) = case.strip_prefix("override ") {
-            let (method, body) = overridden.split_once(' ').expect("a method and a body");
-            call(&mut db, "PUT", "/r.json?ns=t1", r#"{"a":5,"b":6}"#);
-            let (answered, answer) = call_as(
-                &mut db,
-                "POST",
-                "/r.json?ns=t1",
-                &[("X-HTTP-Method-Override", method)],
-                body,
-            );
-            assert_eq!(answered.to_string(), status, "{case}: {answer}");
-            assert_eq!(
-                export(&mut db),
-                fireemu_adapter_database::json_parse::parse(exported).unwrap(),
-                "{case}"
-            );
-        } else if let Some(length) = case.strip_prefix("len ") {
-            let (shape, n) = length.split_once(" n=").expect("a length row");
-            let n: usize = n.parse().unwrap();
-            let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n));
-            let body = match shape {
-                "obj3" => format!(r#"{{"a":{{"c":1}},"a":{branch},"a":0}}"#),
-                "obj3-nested" => {
-                    format!(r#"{{"a":{{"x":{{"c":1}}}},"a":{{"x":{branch}}},"a":0}}"#)
+            } else if let Some(overridden) = case.strip_prefix("override ") {
+                let (method, body) = overridden.split_once(' ').expect("a method and a body");
+                call(&mut db, "PUT", "/r.json?ns=t1", r#"{"a":5,"b":6}"#);
+                let (answered, answer) = call_as(
+                    &mut db,
+                    "POST",
+                    "/r.json?ns=t1",
+                    &[("X-HTTP-Method-Override", method)],
+                    body,
+                );
+                assert_eq!(answered.to_string(), status, "{case}: {answer}");
+                assert_eq!(
+                    export(&mut db),
+                    fireemu_adapter_database::json_parse::parse(exported).unwrap(),
+                    "{case}"
+                );
+            } else if let Some(length) = case.strip_prefix("len ") {
+                let (shape, n) = length.split_once(" n=").expect("a length row");
+                let n: usize = n.parse().unwrap();
+                let branch = format!(r#"{{"{}":1}}"#, "b".repeat(n));
+                let body = match shape {
+                    "obj3" => format!(r#"{{"a":{{"c":1}},"a":{branch},"a":0}}"#),
+                    "obj3-nested" => {
+                        format!(r#"{{"a":{{"x":{{"c":1}}}},"a":{{"x":{branch}}},"a":0}}"#)
+                    }
+                    "arr3-longer" => format!(r#"{{"a":[0],"a":[0,{branch}],"a":0}}"#),
+                    "arr3-same" => format!(r#"{{"a":[0],"a":[{branch}],"a":0}}"#),
+                    "arr3-first" => format!(r#"{{"a":[{branch},0],"a":[0],"a":0}}"#),
+                    "arr-then-obj" => format!(r#"{{"a":[{branch}],"a":{{"c":1}}}}"#),
+                    "obj-then-arr" => format!(r#"{{"a":{branch},"a":[0]}}"#),
+                    "value-then-obj" => format!(r#"{{"a":{{".value":0}},"a":{branch},"a":0}}"#),
+                    "long-other" => format!(
+                        r#"{{"a":{{"{}":1}},"a":{{".value":0}},"{}":0}}"#,
+                        "b".repeat(n),
+                        "z".repeat(n + 4)
+                    ),
+                    other => panic!("unknown shape {other}"),
+                };
+                let (answered, answer) =
+                    call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
+                if answered.to_string() != status {
+                    wrong.push(format!("{case}: {answered} {answer}"));
                 }
-                "arr3-longer" => format!(r#"{{"a":[0],"a":[0,{branch}],"a":0}}"#),
-                "arr3-same" => format!(r#"{{"a":[0],"a":[{branch}],"a":0}}"#),
-                "arr3-first" => format!(r#"{{"a":[{branch},0],"a":[0],"a":0}}"#),
-                "arr-then-obj" => format!(r#"{{"a":[{branch}],"a":{{"c":1}}}}"#),
-                "obj-then-arr" => format!(r#"{{"a":{branch},"a":[0]}}"#),
-                "value-then-obj" => format!(r#"{{"a":{{".value":0}},"a":{branch},"a":0}}"#),
-                "long-other" => format!(
-                    r#"{{"a":{{"{}":1}},"a":{{".value":0}},"{}":0}}"#,
-                    "b".repeat(n),
-                    "z".repeat(n + 4)
-                ),
-                other => panic!("unknown shape {other}"),
-            };
-            let (answered, answer) = call(&mut db, "POST", &format!("{parent}.json?ns=t1"), &body);
-            if answered.to_string() != status {
-                wrong.push(format!("{case}: {answered} {answer}"));
+            } else {
+                panic!("unknown case {case}");
             }
-        } else {
-            panic!("unknown case {case}");
+            rows_checked += 1;
         }
-        rows_checked += 1;
+        assert_eq!(wrong, Vec::<String>::new());
+        assert_eq!(rows_checked, 104);
     }
-    assert_eq!(wrong, Vec::<String>::new());
-    assert_eq!(rows_checked, 104);
 }
