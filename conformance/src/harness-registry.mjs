@@ -221,6 +221,14 @@ export const HARNESS_LANES = {
     extra: ({ data }) => data("fs-query-index.indexes.json"),
     guarded: ["conformance/fs-query-index.indexes.json"],
   },
+  // The `__name__` array-operand observation (lanes.mjs fs-query-name-operand, recorded 2026-12-07):
+  // the base lane's request layer and index file.
+  "fs-query-name-operand": {
+    fixture: "fs-query-name-operand-production.json",
+    files: ["fs-query-index/harness.mjs", "fs-query-index/session.mjs"],
+    extra: ({ data }) => data("fs-query-index.indexes.json"),
+    guarded: ["conformance/fs-query-index.indexes.json"],
+  },
   // The index-merge observation lane (lanes.mjs fs-query-index-merge): the same request layer,
   // with its own index file as the data its digest reads.
   "fs-query-index-merge": {
@@ -1265,6 +1273,8 @@ export function proposeUnreachedHops({
     const atBase = inputsAt(lane, base, { reader, dataReader, currentInputs });
     for (const from of recordedDigests(name, fixtureOf(lane))) {
       if (known.has(`${name}/${from}`)) continue;
+      // A lane recorded after the fix reproduces from the tree as it is and needs no hop.
+      if (rawDigest(lane, current, extraOf(lane, currentInputs)) === from) continue;
       if (rawDigest(lane, atBase.read, atBase.extra) !== from)
         throw new Error(`${name}: the recorded digest ${from} does not reproduce at ${base}`);
       hops.push({

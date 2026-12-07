@@ -744,6 +744,7 @@ test("the waived fixtures are exactly these, so a new waiver is a visible edit h
     "fs-query-index-merge6",
     "fs-query-index-merge7",
     "fs-query-index-merge8",
+    "fs-query-name-operand",
     "fs-rules",
     "pubsub-resource-names",
     "securetoken-body",
@@ -1666,7 +1667,8 @@ test("the recorded -1 rows of the checked-in fixtures all carry that evidence, a
 const APPROVED = {
   "fs-query-index-body-read-unreached": {
     session: "fs-query-index/session.mjs",
-    lanes: 10,
+    // Ten lanes recorded before the fix, and fs-query-name-operand, recorded after it (no hop).
+    lanes: 11,
     problems: bodyReadStageProblems,
   },
   "fs-ent-pipeline-body-read-unreached": {

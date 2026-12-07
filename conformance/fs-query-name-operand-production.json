@@ -1,0 +1,708 @@
+{
+  "version": 1,
+  "recordedAgainst": {
+    "target": "production Firestore REST v1 and gRPC google.firestore.v1, Standard edition, us-central1, database (default)",
+    "project": "demo-fs-query-index",
+    "indexes": "conformance/fs-query-index.indexes.json",
+    "note": "Two recordings per program. Run-window times, execution durations, page and transaction tokens (also where an answer echoes a token the request carried) and the project id are placeholders; the project id is recorded as demo-fs-query-index in every lane. Missing-index links keep their encoded index with the project id replaced. `second` holds the other recording of rows that differed."
+  },
+  "programs": {
+    "fs-query-name-operand/name/array-operand": {
+      "corpusDigest": "ffc2cd52588ccd3306473a955967dc0b7effb6ae63819b9f24455a064805c66c",
+      "harnessDigest": "95a9476ddad19718dfb34cc03ab2c4d7879a8a9b88b450cf1bf421ed304813a4",
+      "recordedAt": "2026-12-07T02:53:36.111Z",
+      "gitSha": "6411f150c5266e6f977b8b08e07a7bd68d5e9ed0",
+      "steps": {
+        "eq-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "2"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d2",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "eq-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "eq-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "eq-empty": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "eq-one-int": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "eq-nested": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ne-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "1"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d1",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            },
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "3"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d3",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "ne-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ne-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ne-empty": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ne-one-int": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ne-nested": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "lt-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "1"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d1",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "lt-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "lt-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "lt-empty": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "lt-one-int": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "lt-nested": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "le-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "1"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d1",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            },
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "2"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d2",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "le-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "le-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "le-empty": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "le-one-int": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "le-nested": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "gt-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "3"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d3",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "gt-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "gt-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "gt-empty": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "gt-one-int": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "gt-nested": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ge-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "2"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d2",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            },
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "3"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d3",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "ge-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ge-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ge-empty": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ge-one-int": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "ge-nested": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "in-one-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "2"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d2",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "in-two-refs": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "1"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d1",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            },
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "2"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d2",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "not-in-one-ref": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "1"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d1",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            },
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "3"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d3",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "not-in-two-refs": {
+          "status": 200,
+          "body": [
+            {
+              "document": {
+                "createTime": "<t1>",
+                "fields": {
+                  "n": {
+                    "integerValue": "3"
+                  }
+                },
+                "name": "projects/demo-fs-query-index/databases/(default)/documents/qna/d3",
+                "updateTime": "<t1>"
+              },
+              "readTime": "<t2>"
+            }
+          ]
+        },
+        "contains-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "the name __key__ is reserved",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "contains-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "the name __key__ is reserved",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "contains-any-one-ref": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "the name __key__ is reserved",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "contains-any-two-refs": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "the name __key__ is reserved",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "eq-one-ref-unordered": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "lt-one-ref-unordered": {
+          "status": 400,
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "message": "__key__ filter value must be a Key",
+                "status": "INVALID_ARGUMENT"
+              }
+            }
+          ]
+        },
+        "eq-one-ref-grpc": {
+          "transport": "grpc",
+          "code": 3,
+          "message": "__key__ filter value must be a Key",
+          "messages": []
+        },
+        "lt-one-ref-grpc": {
+          "transport": "grpc",
+          "code": 3,
+          "message": "__key__ filter value must be a Key",
+          "messages": []
+        }
+      }
+    }
+  }
+}
