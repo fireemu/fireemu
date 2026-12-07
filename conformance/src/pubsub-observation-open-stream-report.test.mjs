@@ -711,3 +711,25 @@ test("the production reading lists an incomplete cell, a lease off its deadline 
   assert.equal(judged.problems[0], "production p1 cell W1 is not complete");
   assert.equal(judged.rules[0].verdict, "not-exercised");
 });
+
+test("the cell clock keeps an opener written after the publication as not before it", () => {
+  const c = capture();
+  c.frame("a1", 1500);
+  c.observation("a1", {
+    end: { kind: "window", code: null, sinceDeliveryMs: 240000, atMs: 243000 },
+    ...ON_CLOCK,
+    openerWrittenByMs: 2700,
+    openedBeforePublish: false,
+  });
+  c.frame("a2", 1500);
+  const { openedBeforePublish: _dropped, ...withoutFlag } = ON_CLOCK;
+  c.observation("a2", {
+    end: { kind: "window", code: null, sinceDeliveryMs: 240000, atMs: 243000 },
+    ...withoutFlag,
+  });
+  c.result();
+  const [a1, a2] = reduceOpenStreamCapture(c.rows).cells.W1.streams;
+  assert.equal(a1.clock.openedBeforePublish, false);
+  assert.equal(a1.clock.openerWrittenByMs, 200);
+  assert.equal(a2.clock.openedBeforePublish, false);
+});
