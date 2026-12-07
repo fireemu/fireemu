@@ -572,3 +572,33 @@ def test_the_exact_messages_of_the_replacement_service(hooked, monkeypatch):
         )
     finally:
         firebase_admin.delete_app(app)
+
+
+# --- the session clock -------------------------------------------------------------------------------
+
+SESSION_SECONDS = 2_000_000_000
+
+
+@pytest.fixture
+def session_clock(hooked, monkeypatch):
+    from fireemu_runner.clock import RuntimeClock
+
+    monkeypatch.setattr(appcheck, "_ACTIVE_RUNTIME_CLOCK", RuntimeClock({"instantNanos": str(SESSION_SECONDS * 1_000_000_000)}))
+
+
+def refusal(value):
+    with pytest.raises(Exception) as caught:
+        verify(value)
+    return str(caught.value)
+
+
+def test_a_token_issued_at_the_session_instant_and_expiring_a_second_later_verifies(session_clock):
+    assert verify(token(claims={"iat": SESSION_SECONDS, "exp": SESSION_SECONDS + 1}))["sub"] == "1:1234567890:web:app"
+
+
+def test_a_token_issued_a_second_after_the_session_instant_is_not_yet_valid(session_clock):
+    assert "not yet valid (iat)" in refusal(token(claims={"iat": SESSION_SECONDS + 1, "exp": SESSION_SECONDS + 60}))
+
+
+def test_a_token_expiring_at_the_session_instant_has_expired(session_clock):
+    assert "Signature has expired" in refusal(token(claims={"iat": SESSION_SECONDS - 60, "exp": SESSION_SECONDS}))

@@ -36,7 +36,7 @@ def discovered():
     """The fixture codebase imported once by the SDK's own discovery (its `main.py` runs `initialize_app`)."""
     import firebase_admin
 
-    # mutmut runs the suite several times in one process, so the app a previous session made may exist.
+    # A mutation tool may run the suite several times in one process, so the app a previous session made may exist.
     if firebase_admin._DEFAULT_APP_NAME in firebase_admin._apps:
         firebase_admin.delete_app(firebase_admin.get_app())
     # The fixture declares a secret parameter; a second discovery in the same process would declare it twice.

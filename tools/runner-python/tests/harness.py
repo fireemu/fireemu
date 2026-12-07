@@ -48,12 +48,10 @@ class Runner:
             "METADATA_SERVER_DETECTION": "none",
             "PYTHONUNBUFFERED": "1",
         }
-        # mutmut selects the mutant under test through the environment, and the runner is a subprocess.
-        # While mutmut collects statistics the subprocess runs the original code; a forced failure and a
-        # mutant name are passed on as they are.
-        mutant = os.environ.get("MUTANT_UNDER_TEST")
-        if mutant is not None:
-            env["MUTANT_UNDER_TEST"] = "" if mutant == "stats" else mutant
+        # Targeted mutation observes a mutant inside the runner through a hook on PYTHONPATH and its
+        # own TMT_* variables; without a mutation run none of them is set and nothing is passed.
+        if any(key.startswith("TMT_") for key in os.environ):
+            env.update({key: value for key, value in os.environ.items() if key.startswith("TMT_") or key == "PYTHONPATH"})
         env.update(extra_env or {})
         self.process = subprocess.Popen(
             [sys.executable, str(SCRIPT), "--source", str(source), "--codebase", name, *(["--function", function] if function else [])],

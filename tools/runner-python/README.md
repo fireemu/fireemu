@@ -20,30 +20,36 @@ serve loop in process, so that mutation testing sees them.
 
 ## Mutation testing
 
-[mutmut](https://github.com/boxed/mutmut) 3.8.1 (chosen over cosmic-ray, pytest-gremlins, mutatest and
-MutPy; see the design memo, question 10) is pinned with hashes in `requirements-mutation.txt`, which is
-the SDK lock of the fixture plus mutmut:
+[targeted-mutation](https://pypi.org/project/targeted-mutation/) (TMT Python) 0.9.2 is pinned with hashes in
+`requirements-mutation.txt`, which is the SDK lock of the fixture plus the tool:
 
 ```sh
 python3 -m venv /tmp/runner-mutation
 /tmp/runner-mutation/bin/pip install --require-hashes -r tools/runner-python/requirements-mutation.txt
 cd tools/runner-python
-/tmp/runner-mutation/bin/mutmut run          # results: mutants/, readable with `mutmut results --all true`
+FIREEMU_REPOSITORY_ROOT="$(git rev-parse --show-toplevel)" /tmp/runner-mutation/bin/tmtpy analyze -j 6 --output /tmp/runner-mutation/report.txt
 ```
 
-`pyproject.toml` configures it. mutmut first runs the tests clean and once with a forced failure (the
-control that proves a failing mutant is noticed), then one mutant at a time. The tests start the runner
-as a subprocess, so the harness passes `MUTANT_UNDER_TEST` to it. The tests find the repository (the
-fixture codebase and the recorded corpora) above their own directory; a tool that copies only
-`tools/runner-python` to a temporary workspace names it with `FIREEMU_REPOSITORY_ROOT`. Do not edit `fireemu_runner/` during a
-run: mutmut mutates a copy (`mutants/`), but its test selection is built from the first pass.
+`pyproject.toml` (`[tool.tmt]`) names the package, turns on subprocess tracing and counts a hang as a kill.
+The tool runs the tests clean first, then one mutant at a time in a temporary copy of `tools/runner-python`.
+Two things in the tests exist for it:
 
-The last run (mutmut 3.8.1, Python 3.12, 1,282 mutants of `fireemu_runner/`): 1,223 killed, 38 more ended
-in a hang, 21 survived. The survivors are equivalent or immaterial (a codec alias such as `"UTF-8"`,
-`ensure_ascii=None`, a Flask endpoint name derived from the view function, an unbuffered versus buffered
-stream that is flushed after each frame, the digit counter of the frame header whose bound the length cap
-already enforces, the case of a header name) or are killed by a process-level test that mutmut's test
-selection does not see (the two `_QuietHandler` mutants: `test_the_http_server_logs_no_request_lines_on_stderr`).
+- The tests find the repository (the fixture codebase and the recorded corpora) above their own directory;
+  the copy has no repository above it, so `FIREEMU_REPOSITORY_ROOT` names it.
+- The tests start the runner as a subprocess with an environment of their own. During a mutation run the
+  harness passes `PYTHONPATH` and the tool's `TMT_*` variables on, so a mutant inside the runner process
+  is observed; outside a mutation run nothing is passed.
+
+Add `--since <rev>` to mutate only changed lines, a path (`fireemu_runner/framing.py`) for one module, and
+`--mutators full` for the complete operator set (about 3,000 mutants instead of about 100; hours).
+
+The last run (TMT Python 0.9.2, Python 3.12, default operators, 105 mutants of `fireemu_runner/`): 98
+killed, 7 survived, none left undecided. The survivors are equivalent:
+
+- `framing.py`: `str.find` answers -1 or an index of at least 1 at these call sites, so `>= 0`, `> 0` and
+  `>= 1` (and `< 0`, `<= 0`, `< 1`) decide alike; a scan that runs to the end of the text reaches the same
+  `IndexError` with `<` and `<=` (6 mutants).
+- `events.py`: cutting a six-digit fraction to six digits changes nothing (`> 6` against `>= 6`).
 
 ### Auth blocking tokens
 
