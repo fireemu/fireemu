@@ -1561,6 +1561,14 @@ async fn pull(
             .transpose()?
             .unwrap_or(100)
     };
+    // A missing subscription answers 404 from the registry before the pull, which may wait for
+    // the dead-letter gate (the strict profile has already read it above).
+    if handle.paging_policy == crate::PagingPolicy::Emulator {
+        handle
+            .state()
+            .subscription_config(&subscription)
+            .map_err(RestError::from_core)?;
+    }
     // Both profiles: production and the official emulator report deliveryAttempt only when the
     // subscription has a dead-letter policy, read when the messages are leased.
     let pulled = handle
@@ -2738,6 +2746,53 @@ mod filter_error_tests {
             prop_assert_eq!(details[0]["metadata"]["column"].as_str(),Some(column_text.as_str()));
             prop_assert_eq!(details[0]["metadata"]["token"].as_str(),Some(token.as_str()));
             let unrelated=format!("unrelated {message}");prop_assert!(filter_error_details(&unrelated).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod missing_subscription_pull_tests {
+    use super::*;
+
+    /// A unary REST pull of a missing subscription answers 404 from the registry, in both
+    /// profiles, without waiting for the dead-letter gate that a forwarding pass may hold.
+    #[test]
+    fn rest_pull_of_a_missing_subscription_answers_while_the_dead_letter_gate_is_held() {
+        for policy in [crate::PagingPolicy::Emulator, crate::PagingPolicy::Strict] {
+            let handle = PubSubHandle::new(
+                std::sync::Arc::new(std::sync::Mutex::new(PubSubState::new(1))),
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    fireemu_core_session::clock::VirtualClock::new(
+                        LogicalInstant::from_unix_seconds(0),
+                    ),
+                )),
+                None,
+            )
+            .with_paging_policy(policy);
+            let held = handle.lock_dead_letter_gate().unwrap();
+            let worker_handle = handle.clone();
+            let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let subscription = SubscriptionName::new("demo-app", "missing").unwrap();
+                let answer = runtime.block_on(pull(
+                    subscription,
+                    &json!({"maxMessages": 1, "returnImmediately": false}),
+                    &worker_handle,
+                ));
+                let _ = answer_tx.send(answer.map(|_| ()).map_err(|error| error.status));
+            });
+            let answer = answer_rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(held);
+            worker.join().unwrap();
+            assert_eq!(
+                answer.expect("answered while the dead-letter gate was held"),
+                Err(StatusCode::NOT_FOUND),
+                "{policy:?}"
+            );
         }
     }
 }

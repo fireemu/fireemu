@@ -5694,6 +5694,18 @@ async fn delivery_attempt_is_reported_only_with_a_dead_letter_policy_in_both_pro
     }
 }
 
+/// Waits until a waiting unary Pull has polled empty after `before`, so a change made next lands
+/// while the Pull waits.
+async fn until_unary_pull_waits(handle: &PubSubHandle, before: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while handle.unary_empty_polls() <= before {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unary Pull polled empty");
+}
+
 /// Sets or clears a subscription's dead-letter policy with `UpdateSubscription`.
 async fn set_dead_letter_policy(h: &Harness, subscription: &str, dead_letter_topic: Option<&str>) {
     h.subscriber()
@@ -5782,6 +5794,7 @@ async fn delivery_attempt_follows_the_dead_letter_policy_at_delivery_not_at_stre
                 set_dead_letter_policy(&h, &subscription, before).await;
                 let mut waiting = h.subscriber().await;
                 let name = subscription.clone();
+                let polls = h.handle.unary_empty_polls();
                 let pull = tokio::spawn(async move {
                     waiting
                         .pull(pb::PullRequest {
@@ -5794,7 +5807,7 @@ async fn delivery_attempt_follows_the_dead_letter_policy_at_delivery_not_at_stre
                         .into_inner()
                         .received_messages
                 });
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                until_unary_pull_waits(&h.handle, polls).await;
                 set_dead_letter_policy(&h, &subscription, during).await;
                 h.publisher()
                     .await
