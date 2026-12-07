@@ -10,6 +10,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
+- Pub/Sub: under the `emulator` profile, a message pulled from a subscription without a dead-letter policy (StreamingPull, unary gRPC `Pull` and REST `pull`) no longer carries `deliveryAttempt`; it is set only when the subscription has a dead-letter policy, as production answered on 2026-12-07 (30 streams) and as the official emulator does. The `strict` profile already behaved this way.
 - Realtime Database: under the `emulator` profile, a REST `PUT`, `POST` or `PATCH` body or a `--import` database file whose bytes are not UTF-8 is decoded as the official emulator decodes it, each malformed sequence one `U+FFFD` (a surrogate code point encoded in three bytes is one sequence): inside a string value or key it is stored as `U+FFFD`, anywhere else the body is refused with `400` as a JSON syntax error; it was refused whole. Key, path and string limits measure the decoded text, as for the official emulator; the 256 MB body limit counts the bytes received. The `strict` profile still refuses such a body or file, because production has not been asked.
 
 ## [0.79.1] - 2026-12-07

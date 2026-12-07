@@ -1220,7 +1220,7 @@
     },
     "crates/fireemu-adapter-pubsub/src/rest.rs": {
       "kind": "sha256",
-      "value": "f75e517415f1d94fe6bcd3c5537e35dca4a21bd87978788f05078a7468484d20"
+      "value": "b19b75df7b8ba55bc2776d1e55c600a271a4425e3e8328122e9f5c5a1cded775"
     },
     "crates/fireemu-adapter-pubsub/src/rest_json.rs": {
       "kind": "sha256",
@@ -1232,7 +1232,7 @@
     },
     "crates/fireemu-adapter-pubsub/src/subscriber.rs": {
       "kind": "sha256",
-      "value": "6576e070e96d15aeab2b0570fdd3e8639f79b580338d4677a98cd1981b79ee6e"
+      "value": "de8b6957bef8b215d24fffc7551131b4937607bf7a4edca86b601c71cce83060"
     },
     "crates/fireemu-adapter-support/Cargo.toml": {
       "kind": "sha256",

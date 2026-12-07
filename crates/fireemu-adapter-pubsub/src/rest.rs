@@ -1561,13 +1561,14 @@ async fn pull(
             .transpose()?
             .unwrap_or(100)
     };
-    let report_attempt = handle.paging_policy == crate::PagingPolicy::Emulator
-        || handle
-            .state()
-            .subscription_config(&subscription)
-            .map_err(RestError::from_core)?
-            .dead_letter_policy
-            .is_some();
+    // Both profiles: production and the official emulator report deliveryAttempt only when the
+    // subscription has a dead-letter policy.
+    let report_attempt = handle
+        .state()
+        .subscription_config(&subscription)
+        .map_err(RestError::from_core)?
+        .dead_letter_policy
+        .is_some();
     let received = handle
         .pull_unary(
             &subscription,
@@ -2573,7 +2574,8 @@ mod production_shape_tests {
                 handle.state().publish(&topic, vec![PubsubMessage {data:vec![b'x'], ..Default::default()}], LogicalInstant::from_unix_seconds(0)).unwrap();
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
                 let (_, response) = runtime.block_on(pull(subscription, &json!({"maxMessages":1}), &handle)).unwrap();
-                let report = policy == crate::PagingPolicy::Emulator || dead_letter;
+                // Both profiles: production and the official emulator report it only with a dead-letter policy.
+                let report = dead_letter;
                 prop_assert_eq!(response["receivedMessages"][0].get("deliveryAttempt").is_some(), report);
                 if report { prop_assert_eq!(&response["receivedMessages"][0]["deliveryAttempt"], &json!(1)); }
                 let received = ReceivedMessage {ack_id:"ack-0000000000000001".into(),message:std::sync::Arc::new(StoredMessage { message:PubsubMessage::default(),message_id:"22254029608272384".into(),publish_time:LogicalInstant::from_unix_seconds(0)}), delivery_attempt:attempt};
