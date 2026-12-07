@@ -573,3 +573,117 @@ test("the pairwise table of the coverage ledger judges as the reading rules say"
     );
   }
 });
+
+test("the reduction rounds to whole ms, reads only Pull rows and reads a missing case result as not complete", () => {
+  const c = capture();
+  c.add(1004, {
+    event: "lease-drop",
+    cellId: "L1",
+    subscription: "s/a",
+    subscriptionSeconds: 600,
+    streamSeconds: 10,
+    deliveredClock: 5000.4,
+    droppedClock: 5004.7,
+  });
+  c.pull("L1", "s/a", 4000, 4200, false, 1);
+  c.add(5000, {
+    event: "request-dispatch",
+    cellId: "L1",
+    requestId: 2,
+    method: "Acknowledge",
+    request: { subscription: "s/a" },
+  });
+  c.add(5100, {
+    event: "response",
+    cellId: "L1",
+    requestId: 2,
+    method: "Acknowledge",
+    reply: { ok: true, status: 200, body: {} },
+  });
+  c.pull("L1", "s/a", 7000, 7200, true, 3);
+  assert.deepEqual(reduceDeadlineCapture(c.rows).cells.L1, {
+    complete: false,
+    leases: [
+      { subscriptionSeconds: 600, streamSeconds: 10, visibleAfterMs: 3000, visibleByMs: 6200 },
+    ],
+  });
+});
+
+test("the stream's last status ends the watch", () => {
+  const c = capture();
+  c.bind("O5", "m").inbound("O5", 2000, ["m"]).status("O5", 30000, 14).status("O5", 76000, 14);
+  c.add(0, {
+    event: "opener-lease-observation",
+    cellId: "O5",
+    openerSeconds: 5,
+    subscriptionSeconds: 30,
+    delivered: true,
+    redeliveryMs: null,
+    terminal: { code: 14 },
+    windowExpired: false,
+  });
+  assert.equal(reduceDeadlineCapture(c.rows).cells.O5.observedUntilMs, 74000);
+});
+
+test("openStreamVerdict: a redelivery within the tolerance of the other side's watch is not comparable", () => {
+  const none = { redeliveryMs: null, observedUntilMs: 81000 };
+  assert.equal(
+    openStreamVerdict({ redeliveryMs: 80000, observedUntilMs: 80000 }, none, DEFAULT_TOLERANCE_MS),
+    "NOT_COMPARABLE",
+  );
+  assert.equal(
+    openStreamVerdict({ redeliveryMs: 78000, observedUntilMs: 78000 }, none, DEFAULT_TOLERANCE_MS),
+    "DIVERGES",
+  );
+});
+
+test("an L1 interval that holds neither deadline is not comparable", () => {
+  const production = fixture("stream-deadline-production.json");
+  const local = structuredClone(fixture("stream-deadline-local-strict.json"));
+  local.cells.L1.leases[0] = {
+    ...local.cells.L1.leases[0],
+    visibleAfterMs: 1000,
+    visibleByMs: 4000,
+  };
+  const row = judgeDeadline(production.recordings, local).rows.find(
+    (r) => r.id === "L1/sub600-stream10",
+  );
+  assert.equal(row.verdict, "NOT_COMPARABLE");
+});
+
+test("an incomplete cell is listed once although it has two rows", () => {
+  const local = structuredClone(fixture("stream-deadline-local-strict.json"));
+  local.cells.O1.complete = false;
+  local.cells.L2.complete = false;
+  const report = judgeDeadline(fixture("stream-deadline-production.json").recordings, local);
+  assert.deepEqual(report.problems, [
+    "local cell L2 is not complete",
+    "local cell O1 is not complete",
+  ]);
+});
+
+test("the two L2 messages are judged separately", () => {
+  const local = structuredClone(fixture("stream-deadline-local-strict.json"));
+  local.cells.L2.messages[1] = {
+    ...local.cells.L2.messages[1],
+    redeliveryMs: null,
+    observedUntilMs: 85000,
+  };
+  const verdict = Object.fromEntries(
+    judgeDeadline(fixture("stream-deadline-production.json").recordings, local).rows.map((r) => [
+      r.id,
+      r.verdict,
+    ]),
+  );
+  assert.equal(verdict["L2/before-update"], "DIVERGES");
+  assert.equal(verdict["L2/after-update"], "MATCH");
+});
+
+test("K1 diverges on the seek answer alone", () => {
+  const local = structuredClone(fixture("stream-deadline-local-strict.json"));
+  local.cells.K1.seekOk = false;
+  const row = judgeDeadline(fixture("stream-deadline-production.json").recordings, local).rows.find(
+    (r) => r.id === "K1/seek-order",
+  );
+  assert.equal(row.verdict, "DIVERGES");
+});
