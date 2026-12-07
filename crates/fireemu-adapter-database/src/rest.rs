@@ -1931,6 +1931,9 @@ pub struct ParsedBody {
     /// Whether the body repeats a key or mixes `.value` or `.sv` with other members (see
     /// [`crate::json_parse::NotedBody::mixed`]).
     mixed: bool,
+    /// The text of a body that is not UTF-8, decoded as the official emulator decodes it
+    /// ([`decode_as_official`]) and parsed above; `None` for a UTF-8 body.
+    decoded: Option<String>,
 }
 
 /// How the official emulator's REST parser reads an irregular body. The emulator profile
@@ -1947,11 +1950,23 @@ struct OfficialReading {
     measured: Option<Json>,
 }
 
-/// Parses the body of `request`, if it has a UTF-8 one. Call it before taking the database
-/// lock and pass the result to [`Database::handle_parsed`].
+/// Parses the body of `request`, if it has one. Call it before taking the database lock and
+/// pass the result to [`Database::handle_parsed`]. A body that is not UTF-8 is decoded as the
+/// official emulator decodes it and parsed here too, so the emulator profile reads it without
+/// decoding or parsing under the lock; the strict profile refuses it there without reading it.
 pub fn parse_body(request: &HttpRequest) -> Option<ParsedBody> {
-    let text = std::str::from_utf8(&request.body).ok()?;
-    (!text.is_empty()).then(|| parse_ordered(text, reading(request)))
+    if request.body.is_empty() {
+        return None;
+    }
+    let reading = reading(request);
+    Some(match decode_as_official(&request.body) {
+        Cow::Borrowed(text) => parse_ordered(text, reading),
+        Cow::Owned(text) => {
+            let mut parsed = parse_ordered(&text, reading);
+            parsed.decoded = Some(text);
+            parsed
+        }
+    })
 }
 
 /// How the body of `request` is read, by the method it is handled as (`X-HTTP-Method-Override`).
@@ -1996,6 +2011,7 @@ fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
                 })
                 .flatten(),
             mixed: read.mixed,
+            decoded: None,
             json: Ok(read.json),
             replaced_lone_surrogate: read.replaced,
             order: read
@@ -2011,6 +2027,7 @@ fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
             order: Vec::new(),
             official: None,
             mixed: false,
+            decoded: None,
         },
     }
 }
@@ -2187,17 +2204,27 @@ fn body(
         return Err(Refusal::bad("No data supplied."));
     }
     let reading = reading(request);
+    let mut parsed = parsed;
     let text = match std::str::from_utf8(&request.body) {
         Ok(text) => Cow::Borrowed(text),
-        Err(_) if !strict => decode_as_official(&request.body),
         // A PATCH answers every body it refuses with the PATCH text, one that is not UTF-8 included
         // (the official emulator, measured on loopback, 2026-12-07).
-        Err(_) => {
+        Err(_) if strict => {
             return Err(Refusal::bad(if reading.values_from > 0 {
                 PATCH_ERROR
             } else {
                 PARSE_ERROR
             }))
+        }
+        // Decoded and parsed by `parse_body` before the lock; a caller that did not parse it
+        // beforehand has it decoded here.
+        Err(_) => {
+            if let Some(text) = parsed.as_mut().and_then(|parsed| parsed.decoded.take()) {
+                Cow::Owned(text)
+            } else {
+                parsed = None;
+                decode_as_official(&request.body)
+            }
         }
     };
     let parsed = parsed.unwrap_or_else(|| parse_ordered(&text, reading));

@@ -1532,13 +1532,14 @@ fn bodies_are_parsed_before_the_lock_when_there_is_one() {
     use fireemu_adapter_database::rest::parse_body;
     assert!(parse_body(&request("PUT", "/a.json", &[], "1")).is_some());
     assert!(parse_body(&request("PUT", "/a.json", &[], "")).is_none());
+    // A body that is not UTF-8 is decoded and parsed beforehand too (`tests/invalid_utf8.rs`).
     assert!(parse_body(&HttpRequest {
         method: "PUT".to_owned(),
         target: "/a.json".to_owned(),
         headers: Vec::new(),
         body: vec![0xff],
     })
-    .is_none());
+    .is_some());
     // A body parsed beforehand is the one written.
     let mut db = db();
     let put = request("PUT", "/a.json?ns=pb", &[], "5");

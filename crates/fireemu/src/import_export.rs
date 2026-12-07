@@ -6238,6 +6238,60 @@ mod tests {
         assert!(refused.contains("couldn't parse JSON"), "{refused}");
     }
 
+    /// The `PUT` rows measured on the official emulator (`invalid-utf8.official-4.11.2.tsv`)
+    /// through the startup reader: firebase-tools imports a file as a `PUT /.json` of its bytes,
+    /// so a file installs what the row stored, or is refused with the row's text. The rows whose
+    /// answer depends on the path written (`keylen-*`) are left to the REST tests.
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_reader_imports_the_measured_rows_as_the_official_emulator_puts_them() {
+        let table =
+            include_str!("../../fireemu-adapter-database/tests/invalid-utf8.official-4.11.2.tsv");
+        let root = budget_dir("database-invalid-utf8-rows");
+        let section_dir = root.path().join("database_export");
+        std::fs::create_dir_all(&section_dir).unwrap();
+        let section = fireemu_core_export::metadata::Section {
+            version: "4.11.2".to_owned(),
+            path: "database_export".to_owned(),
+            metadata_file: None,
+        };
+        let mut checked = 0;
+        for line in table.lines().skip(1) {
+            let [shape, sequence, method, _, body, status, result] =
+                <[&str; 7]>::try_from(line.split('\t').collect::<Vec<_>>()).unwrap();
+            if method != "PUT" || shape.starts_with("keylen") {
+                continue;
+            }
+            let label = format!("{shape} {sequence}");
+            let bytes: Vec<u8> = (0..body.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&body[at..at + 2], 16).unwrap())
+                .collect();
+            std::fs::write(section_dir.join("t1.json"), &bytes).unwrap();
+            let strict = super::read_database_section(root.path(), &section, false)
+                .unwrap_err()
+                .to_string();
+            assert!(strict.contains("it is not UTF-8"), "{label}: {strict}");
+            let emulator = super::read_database_section(root.path(), &section, true);
+            if status == "200" {
+                assert_eq!(
+                    installed(emulator.unwrap()),
+                    vec![("t1".to_owned(), result.to_owned())],
+                    "{label}"
+                );
+            } else {
+                let refused = emulator.unwrap_err().to_string();
+                assert!(
+                    refused.contains("database_export/t1.json"),
+                    "{label}: {refused}"
+                );
+                assert!(refused.contains(result), "{label}: {refused}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 88);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_import_checks_the_limits_the_database_writes_with() {
