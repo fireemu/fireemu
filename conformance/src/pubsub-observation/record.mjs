@@ -11,6 +11,7 @@ import { createWire } from "./wire.mjs";
 import { createCredentials } from "./credentials.mjs";
 import { createJournal, writeExclusive } from "./journal.mjs";
 import { runCell, recoverA2 } from "./scenarios.mjs";
+import { refuseEndpointOverride } from "./loopback.mjs";
 
 export function parseArgs(args) {
   const result = { mode: "prepare" };
@@ -102,6 +103,8 @@ export async function main(args = process.argv.slice(2), deps = {}) {
     );
     return descriptor;
   }
+  // A dry-run endpoint override never reaches a recording, whatever host it names.
+  refuseEndpointOverride(deps.env ?? process.env);
   const admission = (deps.admit ?? admit)(options);
   const plan = validatePlan(admission.plan);
   const input = options.a2 ? recoveryInput(admission, options.runId) : null;
@@ -181,22 +184,25 @@ export async function main(args = process.argv.slice(2), deps = {}) {
   };
   signals.on("SIGINT", stop);
   signals.on("SIGTERM", stop);
-  const sleep = (ms) =>
-    new Promise((resolve, reject) => {
-      if (interrupted.signal.aborted) {
-        reject(new Error("source wait stopped"));
-        return;
-      }
-      const abort = () => {
-        clearTimeout(timer);
-        reject(new Error("source wait stopped"));
-      };
-      const timer = setTimeout(() => {
-        interrupted.signal.removeEventListener("abort", abort);
-        resolve();
-      }, ms);
-      interrupted.signal.addEventListener("abort", abort, { once: true });
-    });
+  // deps.sleep lets an offline run of the whole selection use a virtual clock.
+  const sleep =
+    deps.sleep ??
+    ((ms) =>
+      new Promise((resolve, reject) => {
+        if (interrupted.signal.aborted) {
+          reject(new Error("source wait stopped"));
+          return;
+        }
+        const abort = () => {
+          clearTimeout(timer);
+          reject(new Error("source wait stopped"));
+        };
+        const timer = setTimeout(() => {
+          interrupted.signal.removeEventListener("abort", abort);
+          resolve();
+        }, ms);
+        interrupted.signal.addEventListener("abort", abort, { once: true });
+      }));
   const results = [];
   let resourcesClosed = false,
     recordingComplete = false,
