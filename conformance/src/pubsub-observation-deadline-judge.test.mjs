@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   DEFAULT_TOLERANCE_MS,
@@ -8,6 +10,7 @@ import {
   openStreamVerdict,
   reduceDeadlineCapture,
 } from "./pubsub-observation/deadline-judge.mjs";
+import { main as fixtureMain, reduceCaptureFile } from "./pubsub-observation/deadline-fixture.mjs";
 import { between, forAll, pick } from "./fs-ent-pipeline/test-support.mjs";
 
 const fixture = (name) =>
@@ -686,4 +689,73 @@ test("K1 diverges on the seek answer alone", () => {
     (r) => r.id === "K1/seek-order",
   );
   assert.equal(row.verdict, "DIVERGES");
+});
+
+test("the fixture tool reduces a capture file with its provenance and writes a new file only", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deadline-fixture-"));
+  const c = capture();
+  c.add(0, { event: "run-start", runId: "r1", envelopeId: "E", sourceHead: "h" });
+  c.add(0, {
+    event: "ordered-seek-observation",
+    cellId: "K1",
+    before: [0],
+    after: [0],
+    seekOk: true,
+    publishMinusSeekTimeMs: 5000,
+  });
+  c.result("K1");
+  const path = join(dir, "capture.jsonl");
+  writeFileSync(path, `${c.rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+  const reduced = reduceCaptureFile(path, { evidenceKind: "local" });
+  assert.equal(reduced.source.runId, "r1");
+  assert.equal(reduced.source.envelopeId, "E");
+  assert.equal(reduced.source.sourceHead, "h");
+  assert.match(reduced.source.captureSha256, /^[0-9a-f]{64}$/);
+  assert.equal(reduced.source.evidenceKind, "local");
+  assert.deepEqual(reduced.cells.K1, {
+    complete: true,
+    seekOk: true,
+    before: [0],
+    after: [0],
+    marginMs: 5000,
+  });
+  const out = join(dir, "local.json");
+  assert.equal(
+    fixtureMain([
+      "local",
+      "--capture",
+      path,
+      "--profile",
+      "strict",
+      "--version",
+      "0",
+      "--out",
+      out,
+    ]),
+    0,
+  );
+  assert.equal(JSON.parse(readFileSync(out, "utf8")).source.profile, "strict");
+  assert.throws(
+    () =>
+      fixtureMain([
+        "local",
+        "--capture",
+        path,
+        "--profile",
+        "strict",
+        "--version",
+        "0",
+        "--out",
+        out,
+      ]),
+    /EEXIST/,
+  );
+  assert.throws(
+    () => fixtureMain(["production", "--capture", path, "--out", join(dir, "p.json")]),
+    /two --capture/,
+  );
+  assert.throws(() => fixtureMain(["other"]), /production, local or judge/);
+  const noStart = join(dir, "bare.jsonl");
+  writeFileSync(noStart, `${JSON.stringify(c.rows[1])}\n`);
+  assert.throws(() => reduceCaptureFile(noStart, {}), /no run-start row/);
 });
