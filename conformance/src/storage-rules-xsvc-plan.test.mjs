@@ -90,6 +90,9 @@ describe("the xsvc family plan", () => {
       assert.ok(XSVC_PLAN.objectName(id, P).startsWith(`${P}/`), id);
     for (const row of XSVC_PLAN.rows) {
       assert.equal(row.op, "meta");
+      assert.equal(XSVC_PLAN.objects[row.object].body, row.id);
+      // A planning note only: the false control is planned to deny, the calls are the question.
+      assert.equal(row.plan, row.control ? "deny" : "unknown", row.id);
       assert.equal(XSVC_PLAN.objectName(row.object, P), `${P}/${row.id}/x`);
     }
   });
@@ -240,6 +243,22 @@ describe("reading an xsvc run", () => {
       for (const row of XSVC_PLAN.rows.filter((r) => r.program === "bare"))
         extra[row.id] = { class: "not-evaluated", why };
       assert.equal(readXsvc(rowsOf(working, [1, 2], extra), XSVC_PLAN).programs.bare, "refused");
+    }
+  });
+
+  it("reads as refused only a skipped row whose reason starts with a refusal", () => {
+    for (const [cls, why] of [
+      ["not-evaluated", "after ruleset refused at create"],
+      ["deny", "ruleset refused at create"],
+    ]) {
+      const extra = {};
+      for (const row of XSVC_PLAN.rows.filter((r) => r.program === "v1"))
+        extra[row.id] = { class: cls, why };
+      assert.equal(
+        readXsvc(rowsOf(working, [1, 2], extra), XSVC_PLAN).programs.v1,
+        "evaluated",
+        `${cls}/${why}`,
+      );
     }
   });
 
