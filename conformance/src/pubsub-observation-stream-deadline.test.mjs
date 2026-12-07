@@ -498,3 +498,38 @@ test("the seek time lies after the subscription read and before the publication"
   assert.ok(time - at("GetSubscription") >= 3000, "settle after setup");
   assert.ok(at("Publish") - time >= 3000, "settle before publication");
 });
+
+test("the REST wire sends Seek as POST <subscription>:seek with the time only", async () => {
+  const { createWire } = await import("./pubsub-observation/wire.mjs");
+  const plan = makePlan(SELECTION),
+    meter = createMeter({ now: () => 0, plan });
+  meter.enter(plan.cells.find((cell) => cell.id === "K1"));
+  const sent = [];
+  const wire = createWire({
+    meter,
+    journal: { write() {} },
+    getToken: async () => "fake",
+    client: { close() {} },
+    fetch: async (url, init) => {
+      sent.push({ url, method: init.method, body: init.body?.toString() });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const subscription = `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-k1-sub`;
+  const reply = await wire.call({
+    category: "target",
+    transport: "rest",
+    service: "Subscriber",
+    method: "Seek",
+    request: { subscription, time: "2026-12-07T00:00:03.000Z" },
+    cellId: "K1",
+  });
+  assert.equal(reply.ok, true);
+  assert.deepEqual(sent, [
+    {
+      url: `https://pubsub.googleapis.com/v1/${subscription}:seek`,
+      method: "POST",
+      body: JSON.stringify({ time: "2026-12-07T00:00:03.000Z" }),
+    },
+  ]);
+});
