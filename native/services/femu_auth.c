@@ -1,0 +1,2923 @@
+#include "femu_services_internal.h"
+
+/* --- Auth Store Key Builders (Collision-Free Namespace Prefixes) --- */
+
+static femu_slice_t auth_uid_key(femu_arena_t *arena, femu_slice_t uid) {
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 4U + uid.len);
+  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, "uid/", 4U);
+  if (uid.len > 0U) memcpy(buf + 4U, uid.ptr, uid.len);
+  return femu_slice_from_bytes(buf, 4U + uid.len);
+}
+
+static femu_slice_t auth_email_key(femu_arena_t *arena, femu_slice_t email) {
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 6U + email.len);
+  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, "email/", 6U);
+  for (size_t i = 0U; i < email.len; i++) {
+    uint8_t c = email.ptr[i];
+    buf[6U + i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32U) : c;
+  }
+  return femu_slice_from_bytes(buf, 6U + email.len);
+}
+
+static femu_slice_t auth_phone_key(femu_arena_t *arena, femu_slice_t phone) {
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 6U + phone.len);
+  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, "phone/", 6U);
+  if (phone.len > 0U) memcpy(buf + 6U, phone.ptr, phone.len);
+  return femu_slice_from_bytes(buf, 6U + phone.len);
+}
+
+static femu_slice_t auth_idp_key(femu_arena_t *arena, femu_slice_t provider_id, femu_slice_t raw_id) {
+  femu_slice_t ep, er;
+  if (!femu_svc_percent_encode(provider_id, arena, &ep) ||
+      !femu_svc_percent_encode(raw_id, arena, &er)) {
+    return femu_slice_from_bytes(NULL, 0U);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 8U + ep.len + er.len);
+  (void)femu_sbuf_puts(&b, "idp/");
+  (void)femu_sbuf_put(&b, ep.ptr, ep.len);
+  (void)femu_sbuf_put_byte(&b, '/');
+  (void)femu_sbuf_put(&b, er.ptr, er.len);
+  femu_slice_t out;
+  if (!femu_sbuf_finish_arena(&b, &out)) return femu_slice_from_bytes(NULL, 0U);
+  return out;
+}
+
+static femu_slice_t auth_oob_key(femu_arena_t *arena, femu_slice_t code) {
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 4U + code.len);
+  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, "oob/", 4U);
+  if (code.len > 0U) memcpy(buf + 4U, code.ptr, code.len);
+  return femu_slice_from_bytes(buf, 4U + code.len);
+}
+
+static femu_slice_t auth_vcode_key(femu_arena_t *arena, femu_slice_t sinfo) {
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 6U + sinfo.len);
+  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, "vcode/", 6U);
+  if (sinfo.len > 0U) memcpy(buf + 6U, sinfo.ptr, sinfo.len);
+  return femu_slice_from_bytes(buf, 6U + sinfo.len);
+}
+
+static void auth_hash_password_hex(const femu_services_t *svc, femu_slice_t pw, char out_hex[65]) {
+  uint8_t mac[32];
+  femu_hmac_sha256(svc->jwt_secret, pw, mac);
+  static const char k_hex[] = "0123456789abcdef";
+  for (size_t i = 0U; i < 32U; i++) {
+    out_hex[i * 2U] = k_hex[mac[i] >> 4U];
+    out_hex[i * 2U + 1U] = k_hex[mac[i] & 0x0FU];
+  }
+  out_hex[64] = '\0';
+}
+
+static bool ascii_case_eq(femu_slice_t a, femu_slice_t b) {
+  if (a.len != b.len) return false;
+  for (size_t i = 0U; i < a.len; i++) {
+    uint8_t ca = a.ptr[i], cb = b.ptr[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (uint8_t)(ca + 32U);
+    if (cb >= 'A' && cb <= 'Z') cb = (uint8_t)(cb + 32U);
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+static bool valid_http_uri(femu_slice_t u) {
+  if (u.len > 7U && memcmp(u.ptr, "http://", 7U) == 0) return true;
+  if (u.len > 8U && memcmp(u.ptr, "https://", 8U) == 0) return true;
+  return false;
+}
+
+static bool valid_email_identifier(femu_slice_t s) {
+  if (s.len < 3U || s.len > 320U) return false;
+  size_t at = SIZE_MAX;
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    if (c <= 0x20U || c == 0x7FU) return false;
+    if (c == '@') {
+      if (at != SIZE_MAX) return false;
+      at = i;
+    }
+  }
+  return at != SIZE_MAX && at > 0U && at + 1U < s.len;
+}
+
+/* --- User Account Model & Serializer --- */
+
+typedef struct {
+  femu_slice_t provider_id;
+  femu_slice_t raw_id;
+  femu_slice_t email;
+  femu_slice_t display_name;
+  femu_slice_t photo_url;
+} auth_idp_info_t;
+
+#define FEMU_AUTH_MAX_PROVIDERS 16U
+
+typedef struct {
+  femu_slice_t uid;
+  femu_slice_t email;
+  bool email_verified;
+  femu_slice_t phone_number;
+  femu_slice_t display_name;
+  femu_slice_t photo_url;
+  femu_slice_t password_hash;
+  bool disabled;
+  uint64_t token_version;
+  const femu_json_val_t *custom_claims;
+  auth_idp_info_t providers[FEMU_AUTH_MAX_PROVIDERS];
+  size_t provider_count;
+} auth_user_rec_t;
+
+static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (ju == NULL || ju->kind != FEMU_JSON_OBJECT) return;
+  const femu_json_val_t *v;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("localId"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) out->uid = v->u.str_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("email"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) out->email = v->u.str_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("emailVerified"));
+  if (v != NULL && v->kind == FEMU_JSON_BOOL) out->email_verified = v->u.bool_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("phoneNumber"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) out->phone_number = v->u.str_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("displayName"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) out->display_name = v->u.str_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("photoUrl"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) out->photo_url = v->u.str_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("passwordHash"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) out->password_hash = v->u.str_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("disabled"));
+  if (v != NULL && v->kind == FEMU_JSON_BOOL) out->disabled = v->u.bool_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("tokenVersion"));
+  if (v != NULL && v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0LL) {
+    out->token_version = (uint64_t)v->u.int64_val;
+  }
+  v = femu_json_object_get(ju, femu_slice_from_cstr("customClaims"));
+  if (v != NULL && v->kind == FEMU_JSON_OBJECT) out->custom_claims = v;
+
+  v = femu_json_object_get(ju, femu_slice_from_cstr("providerUserInfo"));
+  if (v != NULL && v->kind == FEMU_JSON_ARRAY) {
+    for (size_t i = 0U; i < v->u.array_val.count && out->provider_count < FEMU_AUTH_MAX_PROVIDERS; i++) {
+      const femu_json_val_t *pi = &v->u.array_val.items[i];
+      if (pi->kind != FEMU_JSON_OBJECT) continue;
+      const femu_json_val_t *jp = femu_json_object_get(pi, femu_slice_from_cstr("providerId"));
+      const femu_json_val_t *jr = femu_json_object_get(pi, femu_slice_from_cstr("rawId"));
+      if (jp == NULL || jp->kind != FEMU_JSON_STRING || jr == NULL || jr->kind != FEMU_JSON_STRING) continue;
+      auth_idp_info_t *dst = &out->providers[out->provider_count++];
+      dst->provider_id = jp->u.str_val;
+      dst->raw_id = jr->u.str_val;
+      const femu_json_val_t *je = femu_json_object_get(pi, femu_slice_from_cstr("email"));
+      if (je != NULL && je->kind == FEMU_JSON_STRING) dst->email = je->u.str_val;
+      const femu_json_val_t *jd = femu_json_object_get(pi, femu_slice_from_cstr("displayName"));
+      if (jd != NULL && jd->kind == FEMU_JSON_STRING) dst->display_name = jd->u.str_val;
+      const femu_json_val_t *jph = femu_json_object_get(pi, femu_slice_from_cstr("photoUrl"));
+      if (jph != NULL && jph->kind == FEMU_JSON_STRING) dst->photo_url = jph->u.str_val;
+    }
+  }
+}
+
+static bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_slice_t *out_json) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 384U);
+  (void)femu_sbuf_puts(&b, "{\"localId\":");
+  (void)femu_sbuf_put_json_str(&b, u->uid);
+  (void)femu_sbuf_puts(&b, ",\"email\":");
+  (void)femu_sbuf_put_json_str(&b, u->email);
+  (void)femu_sbuf_puts(&b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
+  if (u->phone_number.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"phoneNumber\":");
+    (void)femu_sbuf_put_json_str(&b, u->phone_number);
+  }
+  (void)femu_sbuf_puts(&b, ",\"displayName\":");
+  (void)femu_sbuf_put_json_str(&b, u->display_name);
+  if (u->photo_url.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"photoUrl\":");
+    (void)femu_sbuf_put_json_str(&b, u->photo_url);
+  }
+  (void)femu_sbuf_puts(&b, ",\"passwordHash\":");
+  (void)femu_sbuf_put_json_str(&b, u->password_hash);
+  if (u->disabled) {
+    (void)femu_sbuf_puts(&b, ",\"disabled\":true");
+  }
+  if (u->token_version > 0ULL) {
+    char tvbuf[48];
+    int tvn = snprintf(tvbuf, sizeof(tvbuf), ",\"tokenVersion\":%" PRIu64, u->token_version);
+    (void)femu_sbuf_put(&b, tvbuf, (size_t)tvn);
+  }
+  if (u->provider_count > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"providerUserInfo\":[");
+    for (size_t i = 0U; i < u->provider_count; i++) {
+      if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
+      (void)femu_sbuf_puts(&b, "{\"providerId\":");
+      (void)femu_sbuf_put_json_str(&b, u->providers[i].provider_id);
+      (void)femu_sbuf_puts(&b, ",\"rawId\":");
+      (void)femu_sbuf_put_json_str(&b, u->providers[i].raw_id);
+      (void)femu_sbuf_puts(&b, ",\"federatedId\":");
+      (void)femu_sbuf_put_json_str(&b, u->providers[i].raw_id);
+      if (u->providers[i].email.len > 0U) {
+        (void)femu_sbuf_puts(&b, ",\"email\":");
+        (void)femu_sbuf_put_json_str(&b, u->providers[i].email);
+      }
+      if (u->providers[i].display_name.len > 0U) {
+        (void)femu_sbuf_puts(&b, ",\"displayName\":");
+        (void)femu_sbuf_put_json_str(&b, u->providers[i].display_name);
+      }
+      if (u->providers[i].photo_url.len > 0U) {
+        (void)femu_sbuf_puts(&b, ",\"photoUrl\":");
+        (void)femu_sbuf_put_json_str(&b, u->providers[i].photo_url);
+      }
+      (void)femu_sbuf_put_byte(&b, '}');
+    }
+    (void)femu_sbuf_put_byte(&b, ']');
+  }
+  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT) {
+    femu_slice_t cj;
+    if (femu_json_write(u->custom_claims, arena, &cj) != FEMU_JSON_OK) {
+      femu_sbuf_free(&b);
+      return false;
+    }
+    (void)femu_sbuf_puts(&b, ",\"customClaims\":");
+    (void)femu_sbuf_put(&b, cj.ptr, cj.len);
+    (void)femu_sbuf_puts(&b, ",\"customAttributes\":");
+    (void)femu_sbuf_put_json_str(&b, cj);
+  }
+  (void)femu_sbuf_put_byte(&b, '}');
+  return femu_sbuf_finish_arena(&b, out_json);
+}
+
+static bool load_user_by_uid(const femu_cow_btree_t *tree,
+                             femu_slice_t uid,
+                             femu_arena_t *arena,
+                             bool *out_found,
+                             auth_user_rec_t *out_rec,
+                             femu_slice_t *out_raw_copy) {
+  *out_found = false;
+  if (uid.len == 0U) return true;
+  femu_slice_t uk = auth_uid_key(arena, uid);
+  if (uk.ptr == NULL) return false;
+  femu_slice_t ref;
+  if (!femu_btree_get(tree, uk, &ref)) return true;
+  femu_slice_t copy = femu_svc_arena_dup(arena, ref);
+  if (ref.len > 0U && copy.ptr == NULL) return false;
+  femu_json_val_t ju;
+  if (femu_json_parse(copy, arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) return false;
+  parse_stored_user(&ju, out_rec);
+  if (out_raw_copy != NULL) *out_raw_copy = copy;
+  *out_found = true;
+  return true;
+}
+
+static bool alloc_unique_auto_uid(const femu_cow_btree_t *tree,
+                                  uint64_t start_seq,
+                                  femu_arena_t *arena,
+                                  femu_slice_t *out_uid,
+                                  uint64_t *out_next_seq) {
+  uint64_t seq = start_seq < 1ULL ? 1ULL : start_seq;
+  for (;;) {
+    char auto_uid[48];
+    int un = snprintf(auto_uid, sizeof(auto_uid), "user-%" PRIu64, seq);
+    femu_slice_t cand = femu_slice_from_bytes((const uint8_t *)auto_uid, (size_t)un);
+    femu_slice_t uk = auth_uid_key(arena, cand);
+    if (uk.ptr == NULL) return false;
+    femu_slice_t dummy;
+    if (!femu_btree_get(tree, uk, &dummy)) {
+      *out_uid = femu_svc_arena_dup(arena, cand);
+      if (out_uid->ptr == NULL) return false;
+      *out_next_seq = seq + 1ULL;
+      return true;
+    }
+    seq++;
+  }
+}
+
+static bool user_has_idp_provider(const auth_user_rec_t *u, femu_slice_t provider_id, femu_slice_t raw_id) {
+  for (size_t i = 0U; i < u->provider_count; i++) {
+    if (femu_slice_eq(u->providers[i].provider_id, provider_id) &&
+        femu_slice_eq(u->providers[i].raw_id, raw_id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool auth_compute_refresh_mac(const femu_services_t *svc,
+                                     femu_slice_t uid,
+                                     uint64_t token_version,
+                                     femu_arena_t *arena,
+                                     uint8_t out_mac[32]) {
+  uint8_t *msg = (uint8_t *)femu_arena_alloc(arena, 8U + uid.len);
+  if (msg == NULL) return false;
+  femu_tx_pack_u64_be(msg, token_version);
+  if (uid.len > 0U) memcpy(msg + 8U, uid.ptr, uid.len);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, 8U + uid.len), out_mac);
+  return true;
+}
+
+static bool issue_user_jwt_and_refresh(const femu_services_t *svc,
+                                       femu_slice_t project_id,
+                                       const auth_user_rec_t *u,
+                                       femu_slice_t sign_in_provider,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       femu_slice_t *out_id_tok,
+                                       femu_slice_t *out_refresh_tok) {
+  int64_t iat = femu_services_i128_to_ts(now).seconds;
+  int64_t exp = iat + 3600LL;
+  femu_sbuf_t pb;
+  femu_sbuf_init(&pb, arena, 320U);
+  (void)femu_sbuf_puts(&pb, "{\"sub\":");
+  (void)femu_sbuf_put_json_str(&pb, u->uid);
+  (void)femu_sbuf_puts(&pb, ",\"user_id\":");
+  (void)femu_sbuf_put_json_str(&pb, u->uid);
+  (void)femu_sbuf_puts(&pb, ",\"aud\":");
+  (void)femu_sbuf_put_json_str(&pb, project_id);
+  if (u->email.len > 0U) {
+    (void)femu_sbuf_puts(&pb, ",\"email\":");
+    (void)femu_sbuf_put_json_str(&pb, u->email);
+    (void)femu_sbuf_puts(&pb, u->email_verified ? ",\"email_verified\":true" : ",\"email_verified\":false");
+  }
+  if (u->phone_number.len > 0U) {
+    (void)femu_sbuf_puts(&pb, ",\"phone_number\":");
+    (void)femu_sbuf_put_json_str(&pb, u->phone_number);
+  }
+  if (sign_in_provider.len > 0U) {
+    (void)femu_sbuf_puts(&pb, ",\"firebase\":{\"sign_in_provider\":");
+    (void)femu_sbuf_put_json_str(&pb, sign_in_provider);
+    (void)femu_sbuf_put_byte(&pb, '}');
+  }
+  char tbuf[128];
+  int tn = (u->token_version > 0ULL)
+               ? snprintf(tbuf, sizeof(tbuf), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"femu_tver\":%" PRIu64,
+                          iat, exp, u->token_version)
+               : snprintf(tbuf, sizeof(tbuf), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64, iat, exp);
+  (void)femu_sbuf_put(&pb, tbuf, (size_t)tn);
+
+  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT) {
+    for (size_t i = 0U; i < u->custom_claims->u.object_val.count; i++) {
+      femu_slice_t ck = u->custom_claims->u.object_val.members[i].key;
+      if (femu_slice_eq(ck, femu_slice_from_cstr("sub")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("user_id")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("aud")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("iat")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("exp")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("femu_tver")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("firebase"))) {
+        continue;
+      }
+      femu_slice_t cv_json;
+      if (femu_json_write(u->custom_claims->u.object_val.members[i].value, arena, &cv_json) != FEMU_JSON_OK) {
+        femu_sbuf_free(&pb);
+        return false;
+      }
+      (void)femu_sbuf_put_byte(&pb, ',');
+      (void)femu_sbuf_put_json_str(&pb, ck);
+      (void)femu_sbuf_put_byte(&pb, ':');
+      (void)femu_sbuf_put(&pb, cv_json.ptr, cv_json.len);
+    }
+  }
+  (void)femu_sbuf_put_byte(&pb, '}');
+
+  femu_slice_t payload_json;
+  if (!femu_sbuf_finish_arena(&pb, &payload_json)) return false;
+  if (femu_jwt_encode_hs256(payload_json, svc->jwt_secret, arena, out_id_tok) != FEMU_CRYPTO_OK) {
+    return false;
+  }
+
+  uint8_t mac[32];
+  if (!auth_compute_refresh_mac(svc, u->uid, u->token_version, arena, mac)) {
+    return false;
+  }
+  femu_slice_t b64_uid, b64_mac;
+  if (femu_base64url_encode(u->uid, arena, &b64_uid) != FEMU_CRYPTO_OK ||
+      femu_base64url_encode(femu_slice_from_bytes(mac, 16U), arena, &b64_mac) != FEMU_CRYPTO_OK) {
+    return false;
+  }
+  femu_sbuf_t rb;
+  femu_sbuf_init(&rb, arena, 128U);
+  (void)femu_sbuf_puts(&rb, "rt.");
+  (void)femu_sbuf_put(&rb, b64_uid.ptr, b64_uid.len);
+  (void)femu_sbuf_put_byte(&rb, '.');
+  (void)femu_sbuf_put(&rb, b64_mac.ptr, b64_mac.len);
+  return femu_sbuf_finish_arena(&rb, out_refresh_tok);
+}
+
+static bool verify_id_token_uid(const femu_services_t *svc,
+                                femu_slice_t tok,
+                                femu_i128_t now,
+                                femu_arena_t *arena,
+                                femu_slice_t *out_uid,
+                                const char **out_err) {
+  femu_jwt_verified_t jv;
+  if (femu_jwt_decode_and_verify(tok, svc->jwt_secret, false, arena, &jv) != FEMU_CRYPTO_OK) {
+    *out_err = "INVALID_ID_TOKEN";
+    return false;
+  }
+  int64_t now_secs = femu_services_i128_to_ts(now).seconds;
+  const femu_json_val_t *jexp = femu_json_object_get(&jv.payload, femu_slice_from_cstr("exp"));
+  if (jexp != NULL && jexp->kind == FEMU_JSON_INT64 && now_secs >= jexp->u.int64_val) {
+    *out_err = "TOKEN_EXPIRED";
+    return false;
+  }
+  const femu_json_val_t *jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
+  if (jsub == NULL) jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("user_id"));
+  if (jsub == NULL || jsub->kind != FEMU_JSON_STRING || jsub->u.str_val.len == 0U) {
+    *out_err = "INVALID_ID_TOKEN";
+    return false;
+  }
+  uint64_t tok_ver = 0ULL;
+  const femu_json_val_t *jtver = femu_json_object_get(&jv.payload, femu_slice_from_cstr("femu_tver"));
+  if (jtver != NULL) {
+    if (jtver->kind != FEMU_JSON_INT64 || jtver->u.int64_val < 0LL) {
+      *out_err = "INVALID_ID_TOKEN";
+      return false;
+    }
+    tok_ver = (uint64_t)jtver->u.int64_val;
+  }
+  *out_uid = femu_svc_arena_dup(arena, jsub->u.str_val);
+  if (out_uid->ptr == NULL) return false;
+  bool u_found = false;
+  auth_user_rec_t u_chk;
+  if (!load_user_by_uid(&svc->auth_store, *out_uid, arena, &u_found, &u_chk, NULL)) {
+    return false;
+  }
+  if (!u_found) {
+    *out_err = "USER_NOT_FOUND";
+    return false;
+  }
+  if (u_chk.disabled) {
+    *out_err = "USER_DISABLED";
+    return false;
+  }
+  if (u_chk.token_version != tok_ver) {
+    *out_err = "TOKEN_EXPIRED";
+    return false;
+  }
+  return true;
+}
+
+static bool resolve_account_uid(const femu_services_t *svc,
+                                const femu_json_val_t *jb,
+                                bool admin_bypass,
+                                femu_i128_t now,
+                                femu_arena_t *arena,
+                                femu_slice_t *out_uid,
+                                const char **out_err_code) {
+  const femu_json_val_t *jlid = femu_json_object_get(jb, femu_slice_from_cstr("localId"));
+  const femu_json_val_t *jtok = femu_json_object_get(jb, femu_slice_from_cstr("idToken"));
+  femu_slice_t lid =
+      (jlid != NULL && jlid->kind == FEMU_JSON_STRING) ? jlid->u.str_val : femu_slice_from_cstr("");
+  bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+  femu_slice_t tok_uid = femu_slice_from_cstr("");
+
+  if (has_tok && !verify_id_token_uid(svc, jtok->u.str_val, now, arena, &tok_uid, out_err_code)) {
+    return false;
+  }
+  if (!admin_bypass) {
+    if (!has_tok) {
+      *out_err_code = lid.len > 0U ? "OPERATION_NOT_ALLOWED" : "MISSING_ID_TOKEN";
+      return false;
+    }
+    if (lid.len > 0U && !femu_slice_eq(lid, tok_uid)) {
+      *out_err_code = "OPERATION_NOT_ALLOWED";
+      return false;
+    }
+    *out_uid = tok_uid;
+    return true;
+  }
+  if (lid.len > 0U && has_tok && !femu_slice_eq(lid, tok_uid)) {
+    *out_err_code = "INVALID_ID_TOKEN";
+    return false;
+  }
+  femu_slice_t chosen = lid.len > 0U ? lid : tok_uid;
+  if (chosen.len == 0U) {
+    *out_err_code = "MISSING_LOCAL_ID";
+    return false;
+  }
+  *out_uid = femu_svc_arena_dup(arena, chosen);
+  return out_uid->ptr != NULL;
+}
+
+/* --- Range-Scan Collectors for Emulator Inspection & Admin Listing/Query --- */
+
+typedef struct {
+  femu_arena_t *arena;
+  femu_slice_t pfx;
+  femu_slice_t *keys;
+  femu_slice_t *vals;
+  size_t count;
+  size_t cap;
+  bool oom;
+} auth_scan_ctx_t;
+
+static bool auth_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx_raw) {
+  auth_scan_ctx_t *ctx = (auth_scan_ctx_t *)ctx_raw;
+  if (key.len <= ctx->pfx.len || memcmp(key.ptr, ctx->pfx.ptr, ctx->pfx.len) != 0) {
+    return false;
+  }
+  if (ctx->count >= ctx->cap) {
+    size_t ncap = ctx->cap == 0U ? 32U : ctx->cap * 2U;
+    femu_slice_t *nk = (femu_slice_t *)femu_arena_alloc(ctx->arena, ncap * sizeof(femu_slice_t));
+    femu_slice_t *nv = (femu_slice_t *)femu_arena_alloc(ctx->arena, ncap * sizeof(femu_slice_t));
+    if (nk == NULL || nv == NULL) {
+      ctx->oom = true;
+      return false;
+    }
+    if (ctx->count > 0U) {
+      memcpy(nk, ctx->keys, ctx->count * sizeof(femu_slice_t));
+      memcpy(nv, ctx->vals, ctx->count * sizeof(femu_slice_t));
+    }
+    ctx->keys = nk;
+    ctx->vals = nv;
+    ctx->cap = ncap;
+  }
+  ctx->keys[ctx->count] = femu_svc_arena_dup(ctx->arena, femu_slice_from_bytes(key.ptr + ctx->pfx.len, key.len - ctx->pfx.len));
+  ctx->vals[ctx->count] = femu_svc_arena_dup(ctx->arena, val);
+  if ((key.len > ctx->pfx.len && ctx->keys[ctx->count].ptr == NULL) ||
+      (val.len > 0U && ctx->vals[ctx->count].ptr == NULL)) {
+    ctx->oom = true;
+    return false;
+  }
+  ctx->count++;
+  return true;
+}
+
+typedef struct {
+  auth_user_rec_t rec;
+  femu_slice_t raw_json;
+  bool sort_by_email;
+  bool desc;
+} auth_query_row_t;
+
+static int cmp_auth_query_rows(const void *a, const void *b) {
+  const auth_query_row_t *ra = (const auth_query_row_t *)a;
+  const auth_query_row_t *rb = (const auth_query_row_t *)b;
+  int c = ra->sort_by_email ? femu_slice_cmp(ra->rec.email, rb->rec.email)
+                            : femu_slice_cmp(ra->rec.uid, rb->rec.uid);
+  if (c == 0) c = femu_slice_cmp(ra->rec.uid, rb->rec.uid);
+  return ra->desc ? -c : c;
+}
+
+/* --- OAuth IDP Assertion Parser (Raw JSON or 3-Segment JWT Payload) --- */
+
+static bool parse_idp_assertion(femu_slice_t raw_tok,
+                                femu_slice_t provider_id,
+                                femu_arena_t *arena,
+                                femu_slice_t *out_sub,
+                                femu_slice_t *out_email,
+                                bool *out_email_verified,
+                                femu_slice_t *out_dname,
+                                femu_slice_t *out_photo) {
+  *out_sub = femu_slice_from_cstr("");
+  *out_email = femu_slice_from_cstr("");
+  *out_email_verified = femu_slice_eq(provider_id, femu_slice_from_cstr("google.com"));
+  *out_dname = femu_slice_from_cstr("");
+  *out_photo = femu_slice_from_cstr("");
+
+  femu_slice_t json_sl = raw_tok;
+  if (raw_tok.len > 0U && raw_tok.ptr[0] != '{') {
+    /* Try 3-part JWT `header.payload.sig` */
+    size_t d1 = 0U;
+    while (d1 < raw_tok.len && raw_tok.ptr[d1] != '.') d1++;
+    if (d1 >= raw_tok.len) return false;
+    size_t d2 = d1 + 1U;
+    while (d2 < raw_tok.len && raw_tok.ptr[d2] != '.') d2++;
+    if (d2 >= raw_tok.len) return false;
+    if (femu_base64url_decode(femu_slice_from_bytes(raw_tok.ptr + d1 + 1U, d2 - d1 - 1U), arena, &json_sl) !=
+        FEMU_CRYPTO_OK) {
+      return false;
+    }
+  }
+  femu_json_val_t ja;
+  if (femu_json_parse(json_sl, arena, &ja) != FEMU_JSON_OK || ja.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  const femu_json_val_t *jsub = femu_json_object_get(&ja, femu_slice_from_cstr("sub"));
+  if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("rawId"));
+  if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("user_id"));
+  if (jsub == NULL || jsub->kind != FEMU_JSON_STRING || jsub->u.str_val.len == 0U) return false;
+  *out_sub = jsub->u.str_val;
+
+  const femu_json_val_t *jem = femu_json_object_get(&ja, femu_slice_from_cstr("email"));
+  if (jem != NULL && jem->kind == FEMU_JSON_STRING) *out_email = jem->u.str_val;
+  const femu_json_val_t *jev = femu_json_object_get(&ja, femu_slice_from_cstr("email_verified"));
+  if (jev == NULL) jev = femu_json_object_get(&ja, femu_slice_from_cstr("emailVerified"));
+  if (jev != NULL && jev->kind == FEMU_JSON_BOOL) *out_email_verified = jev->u.bool_val;
+
+  const femu_json_val_t *jdn = femu_json_object_get(&ja, femu_slice_from_cstr("displayName"));
+  if (jdn == NULL) jdn = femu_json_object_get(&ja, femu_slice_from_cstr("name"));
+  if (jdn != NULL && jdn->kind == FEMU_JSON_STRING) *out_dname = jdn->u.str_val;
+
+  const femu_json_val_t *jph = femu_json_object_get(&ja, femu_slice_from_cstr("photoUrl"));
+  if (jph == NULL) jph = femu_json_object_get(&ja, femu_slice_from_cstr("picture"));
+  if (jph != NULL && jph->kind == FEMU_JSON_STRING) *out_photo = jph->u.str_val;
+  return true;
+}
+
+/* --- Public Auth HTTP/1.1 Dispatcher --- */
+
+bool femu_auth_dispatch_http1(femu_services_t *svc,
+                              const femu_http1_req_t *req,
+                              const femu_rest_path_t *rp,
+                              const femu_qparams_t *qp,
+                              femu_slice_t default_project_id,
+                              bool admin_bypass,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_content_type,
+                              femu_slice_t *out_body) {
+  /* =========================================================================
+   * 1. Emulator Inspection & Account Wipe Routes:
+   *    `GET /emulator/v1/projects/{project}/[tenants/{t}/]{oobCodes,verificationCodes}`
+   *    `DELETE /emulator/v1/projects/{project}/[tenants/{t}/]accounts`
+   * ========================================================================= */
+  if (rp->custom_method.len == 0U &&
+      ((rp->segment_count == 5U &&
+        femu_slice_eq(rp->segments[0], femu_slice_from_cstr("emulator")) &&
+        femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
+        rp->segments[3].len > 0U) ||
+       (rp->segment_count == 7U &&
+        femu_slice_eq(rp->segments[0], femu_slice_from_cstr("emulator")) &&
+        femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
+        rp->segments[3].len > 0U &&
+        femu_slice_eq(rp->segments[4], femu_slice_from_cstr("tenants")) &&
+        rp->segments[5].len > 0U))) {
+    femu_slice_t leaf = rp->segments[rp->segment_count - 1U];
+
+    if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+        femu_slice_eq(leaf, femu_slice_from_cstr("oobCodes"))) {
+      auth_scan_ctx_t sc;
+      memset(&sc, 0, sizeof(sc));
+      sc.arena = arena;
+      sc.pfx = femu_slice_from_cstr("oob/");
+      (void)femu_btree_range_scan(&svc->auth_store,
+                                  (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("oob/")},
+                                  (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("oob0")},
+                                  false, 0U, 0U, auth_scan_cb, &sc);
+      if (sc.oom) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_sbuf_t rb;
+      femu_sbuf_init(&rb, arena, 256U);
+      (void)femu_sbuf_puts(&rb, "{\"oobCodes\":[");
+      size_t em = 0U;
+      for (size_t i = 0U; i < sc.count; i++) {
+        femu_json_val_t jo;
+        if (femu_json_parse(sc.vals[i], arena, &jo) != FEMU_JSON_OK || jo.kind != FEMU_JSON_OBJECT) continue;
+        const femu_json_val_t *jst = femu_json_object_get(&jo, femu_slice_from_cstr("state"));
+        if (jst != NULL && jst->kind == FEMU_JSON_INT64 && jst->u.int64_val != 1LL) continue;
+        const femu_json_val_t *jem = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
+        const femu_json_val_t *jrt = femu_json_object_get(&jo, femu_slice_from_cstr("requestType"));
+        const femu_json_val_t *jlk = femu_json_object_get(&jo, femu_slice_from_cstr("oobLink"));
+        if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
+        (void)femu_sbuf_puts(&rb, "{\"email\":");
+        (void)femu_sbuf_put_json_str(&rb, (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr(""));
+        (void)femu_sbuf_puts(&rb, ",\"oobCode\":");
+        (void)femu_sbuf_put_json_str(&rb, sc.keys[i]);
+        (void)femu_sbuf_puts(&rb, ",\"oobLink\":");
+        (void)femu_sbuf_put_json_str(&rb, (jlk != NULL && jlk->kind == FEMU_JSON_STRING) ? jlk->u.str_val : femu_slice_from_cstr(""));
+        (void)femu_sbuf_puts(&rb, ",\"requestType\":");
+        (void)femu_sbuf_put_json_str(&rb, (jrt != NULL && jrt->kind == FEMU_JSON_STRING) ? jrt->u.str_val : femu_slice_from_cstr(""));
+        (void)femu_sbuf_put_byte(&rb, '}');
+        em++;
+      }
+      (void)femu_sbuf_puts(&rb, "]}");
+      if (!femu_sbuf_finish_arena(&rb, out_body)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      return true;
+    }
+
+    if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+        femu_slice_eq(leaf, femu_slice_from_cstr("verificationCodes"))) {
+      auth_scan_ctx_t sc;
+      memset(&sc, 0, sizeof(sc));
+      sc.arena = arena;
+      sc.pfx = femu_slice_from_cstr("vcode/");
+      (void)femu_btree_range_scan(&svc->auth_store,
+                                  (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("vcode/")},
+                                  (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("vcode0")},
+                                  false, 0U, 0U, auth_scan_cb, &sc);
+      if (sc.oom) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_sbuf_t rb;
+      femu_sbuf_init(&rb, arena, 256U);
+      (void)femu_sbuf_puts(&rb, "{\"verificationCodes\":[");
+      size_t em = 0U;
+      for (size_t i = 0U; i < sc.count; i++) {
+        femu_json_val_t jv;
+        if (femu_json_parse(sc.vals[i], arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) continue;
+        const femu_json_val_t *jst = femu_json_object_get(&jv, femu_slice_from_cstr("state"));
+        if (jst != NULL && jst->kind == FEMU_JSON_INT64 && jst->u.int64_val != 1LL) continue;
+        const femu_json_val_t *jph = femu_json_object_get(&jv, femu_slice_from_cstr("phoneNumber"));
+        const femu_json_val_t *jcd = femu_json_object_get(&jv, femu_slice_from_cstr("code"));
+        if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
+        (void)femu_sbuf_puts(&rb, "{\"phoneNumber\":");
+        (void)femu_sbuf_put_json_str(&rb, (jph != NULL && jph->kind == FEMU_JSON_STRING) ? jph->u.str_val : femu_slice_from_cstr(""));
+        (void)femu_sbuf_puts(&rb, ",\"sessionInfo\":");
+        (void)femu_sbuf_put_json_str(&rb, sc.keys[i]);
+        (void)femu_sbuf_puts(&rb, ",\"code\":");
+        (void)femu_sbuf_put_json_str(&rb, (jcd != NULL && jcd->kind == FEMU_JSON_STRING) ? jcd->u.str_val : femu_slice_from_cstr(""));
+        (void)femu_sbuf_put_byte(&rb, '}');
+        em++;
+      }
+      (void)femu_sbuf_puts(&rb, "]}");
+      if (!femu_sbuf_finish_arena(&rb, out_body)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      return true;
+    }
+
+    if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&
+        femu_slice_eq(leaf, femu_slice_from_cstr("accounts"))) {
+      /* Adopt an empty CoW fork so `TestWorld` named snapshots in `svc->auth_store` remain intact! */
+      femu_cow_btree_t empty_auth;
+      femu_btree_init(&empty_auth);
+      femu_btree_adopt_fork(&svc->auth_store, &empty_auth);
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      *out_body = femu_slice_from_cstr("{}");
+      return true;
+    }
+  }
+
+  /* =========================================================================
+   * 2. Secure Token Refresh: `POST /securetoken.googleapis.com/v1/token` or `POST /v1/token`
+   * ========================================================================= */
+  if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) && rp->custom_method.len == 0U &&
+      ((rp->segment_count == 3U &&
+        femu_slice_eq(rp->segments[0], femu_slice_from_cstr("securetoken.googleapis.com")) &&
+        femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(rp->segments[2], femu_slice_from_cstr("token"))) ||
+       (rp->segment_count == 2U &&
+        femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(rp->segments[1], femu_slice_from_cstr("token"))))) {
+    femu_slice_t rtok = femu_slice_from_cstr("");
+    femu_json_val_t jb;
+    if (femu_json_parse(req->body, arena, &jb) == FEMU_JSON_OK && jb.kind == FEMU_JSON_OBJECT) {
+      const femu_json_val_t *jrt = femu_json_object_get(&jb, femu_slice_from_cstr("refresh_token"));
+      if (jrt == NULL) jrt = femu_json_object_get(&jb, femu_slice_from_cstr("refreshToken"));
+      if (jrt != NULL && jrt->kind == FEMU_JSON_STRING) rtok = jrt->u.str_val;
+    } else {
+      femu_qparams_t form_qp;
+      femu_svc_parse_qparams(req->body, arena, &form_qp);
+      (void)femu_svc_get_qparam(&form_qp, "refresh_token", &rtok);
+    }
+    if (rtok.len < 6U || memcmp(rtok.ptr, "rt.", 3U) != 0) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+    }
+    size_t dot2 = 3U;
+    while (dot2 < rtok.len && rtok.ptr[dot2] != '.') dot2++;
+    if (dot2 >= rtok.len) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t uid, mac_raw;
+    if (femu_base64url_decode(femu_slice_from_bytes(rtok.ptr + 3U, dot2 - 3U), arena, &uid) != FEMU_CRYPTO_OK ||
+        femu_base64url_decode(femu_slice_from_bytes(rtok.ptr + dot2 + 1U, rtok.len - dot2 - 1U), arena, &mac_raw) != FEMU_CRYPTO_OK ||
+        mac_raw.len != 16U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+    }
+    bool found = false;
+    auth_user_rec_t urec;
+    if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    uint8_t exp_mac[32];
+    if (!auth_compute_refresh_mac(svc, uid, found ? urec.token_version : 0ULL, arena, exp_mac)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+    }
+    if (!found) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+    }
+    if (urec.disabled) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t prov = urec.password_hash.len > 0U
+                            ? femu_slice_from_cstr("password")
+                            : (urec.provider_count > 0U ? urec.providers[0].provider_id
+                                                        : (urec.phone_number.len > 0U ? femu_slice_from_cstr("phone")
+                                                                                      : femu_slice_from_cstr("anonymous")));
+    femu_slice_t id_tok, new_rt;
+    if (!issue_user_jwt_and_refresh(svc, default_project_id, &urec, prov, now, arena, &id_tok, &new_rt)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 384U);
+    (void)femu_sbuf_puts(&rb, "{\"id_token\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"refresh_token\":");
+    (void)femu_sbuf_put_json_str(&rb, new_rt);
+    (void)femu_sbuf_puts(&rb, ",\"user_id\":");
+    (void)femu_sbuf_put_json_str(&rb, uid);
+    (void)femu_sbuf_puts(&rb, ",\"expires_in\":\"3600\",\"token_type\":\"Bearer\"}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* =========================================================================
+   * 3. Identity Toolkit Route Matching (EndUser & Project-Scoped Admin)
+   * ========================================================================= */
+  bool is_enduser_accounts =
+      ((rp->segment_count == 3U &&
+        femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
+        femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(rp->segments[2], femu_slice_from_cstr("accounts"))) ||
+       (rp->segment_count == 2U &&
+        femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(rp->segments[1], femu_slice_from_cstr("accounts"))));
+
+  bool is_project_accounts = false;
+  bool is_project_query_accounts = false;
+  femu_slice_t eff_proj = default_project_id;
+
+  if (rp->segment_count == 5U &&
+      femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
+      femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+      femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
+      rp->segments[3].len > 0U &&
+      femu_slice_eq(rp->segments[4], femu_slice_from_cstr("accounts"))) {
+    is_project_accounts = true;
+    eff_proj = rp->segments[3];
+  } else if (rp->segment_count == 4U &&
+             femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+             femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
+             rp->segments[2].len > 0U &&
+             femu_slice_eq(rp->segments[3], femu_slice_from_cstr("accounts"))) {
+    is_project_accounts = true;
+    eff_proj = rp->segments[2];
+  } else if (rp->segment_count == 4U &&
+             femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
+             femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+             femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
+             rp->segments[3].len > 0U &&
+             femu_slice_eq(rp->custom_method, femu_slice_from_cstr("queryAccounts"))) {
+    is_project_query_accounts = true;
+    eff_proj = rp->segments[3];
+  } else if (rp->segment_count == 3U &&
+             femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+             femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
+             rp->segments[2].len > 0U &&
+             femu_slice_eq(rp->custom_method, femu_slice_from_cstr("queryAccounts"))) {
+    is_project_query_accounts = true;
+    eff_proj = rp->segments[2];
+  }
+
+  if (!is_enduser_accounts && !is_project_accounts && !is_project_query_accounts) {
+    return false;
+  }
+
+  /* 3a. Admin `GET .../projects/{project}/accounts:batchGet` */
+  if (is_project_accounts && femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+      femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchGet"))) {
+    if (!admin_bypass) {
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t max_sl = femu_slice_from_cstr("");
+    bool has_max = femu_svc_get_qparam(qp, "maxResults", &max_sl);
+    uint64_t raw_max = 1000ULL;
+    if (has_max && !femu_svc_parse_u64_strict(max_sl, &raw_max)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
+    }
+    uint64_t clamped = FemuStorageAuthSpec_st_clamp_page_max(has_max, raw_max, 1000ULL);
+    if (clamped == 0ULL) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t cursor = femu_slice_from_cstr("");
+    bool has_cursor = femu_svc_get_qparam(qp, "nextPageToken", &cursor) && cursor.len > 0U;
+
+    auth_scan_ctx_t sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.arena = arena;
+    sc.pfx = femu_slice_from_cstr("uid/");
+    (void)femu_btree_range_scan(&svc->auth_store,
+                                (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")},
+                                (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")},
+                                false, 0U, 0U, auth_scan_cb, &sc);
+    if (sc.oom) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    size_t st = 0U;
+    if (has_cursor) {
+      while (st < sc.count && femu_slice_cmp(sc.keys[st], cursor) <= 0) st++;
+    }
+    size_t avail = sc.count > st ? (sc.count - st) : 0U;
+    size_t take = avail > (size_t)clamped ? (size_t)clamped : avail;
+    bool has_more = avail > take;
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 256U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[");
+    for (size_t i = 0U; i < take; i++) {
+      if (i > 0U) (void)femu_sbuf_put_byte(&rb, ',');
+      (void)femu_sbuf_put(&rb, sc.vals[st + i].ptr, sc.vals[st + i].len);
+    }
+    (void)femu_sbuf_put_byte(&rb, ']');
+    if (has_more && take > 0U) {
+      (void)femu_sbuf_puts(&rb, ",\"nextPageToken\":");
+      (void)femu_sbuf_put_json_str(&rb, sc.keys[st + take - 1U]);
+    }
+    (void)femu_sbuf_put_byte(&rb, '}');
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST")) || rp->custom_method.len == 0U) {
+    return false;
+  }
+
+  femu_json_val_t jb;
+  memset(&jb, 0, sizeof(jb));
+  if (req->body.len == 0U) {
+    jb.kind = FEMU_JSON_OBJECT;
+  } else if (femu_json_parse(req->body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                        "Malformed JSON", out_status, out_reason, out_content_type, out_body);
+  }
+
+  /* 3b. Admin `POST .../projects/{project}/accounts:query` & `:queryAccounts` */
+  if (is_project_query_accounts ||
+      (is_project_accounts && femu_slice_eq(rp->custom_method, femu_slice_from_cstr("query")))) {
+    if (!admin_bypass) {
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    bool ret_info = true;
+    const femu_json_val_t *jri = femu_json_object_get(&jb, femu_slice_from_cstr("returnUserInfo"));
+    if (jri != NULL && jri->kind == FEMU_JSON_BOOL) ret_info = jri->u.bool_val;
+
+    uint64_t qlim = 10000ULL, qoff = 0ULL;
+    const femu_json_val_t *jlim = femu_json_object_get(&jb, femu_slice_from_cstr("limit"));
+    const femu_json_val_t *joff = femu_json_object_get(&jb, femu_slice_from_cstr("offset"));
+    if (!ret_info && (jlim != NULL || joff != NULL)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
+    }
+    if (jlim != NULL) {
+      if (jlim->kind == FEMU_JSON_INT64 && jlim->u.int64_val >= 0LL) qlim = (uint64_t)jlim->u.int64_val;
+      else if (jlim->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(jlim->u.str_val, &qlim)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_LIMIT", out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    if (joff != NULL) {
+      if (joff->kind == FEMU_JSON_INT64 && joff->u.int64_val >= 0LL) qoff = (uint64_t)joff->u.int64_val;
+      else if (joff->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(joff->u.str_val, &qoff)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_OFFSET", out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    bool desc = false, sort_email = false;
+    const femu_json_val_t *jord = femu_json_object_get(&jb, femu_slice_from_cstr("order"));
+    if (jord != NULL && jord->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(jord->u.str_val, femu_slice_from_cstr("DESC"))) {
+      desc = true;
+    }
+    const femu_json_val_t *jsb = femu_json_object_get(&jb, femu_slice_from_cstr("sortBy"));
+    if (jsb != NULL && jsb->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(jsb->u.str_val, femu_slice_from_cstr("USER_EMAIL"))) {
+      sort_email = true;
+    }
+    const femu_json_val_t *jexpr = femu_json_object_get(&jb, femu_slice_from_cstr("expression"));
+    if (jexpr != NULL) {
+      if (jexpr->kind != FEMU_JSON_ARRAY || jexpr->u.array_val.count > 128U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
+      }
+      for (size_t e = 0U; e < jexpr->u.array_val.count; e++) {
+        const femu_json_val_t *cl = &jexpr->u.array_val.items[e];
+        if (cl->kind != FEMU_JSON_OBJECT) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
+        }
+        for (size_t m = 0U; m < cl->u.object_val.count; m++) {
+          femu_slice_t fk = cl->u.object_val.members[m].key;
+          const femu_json_val_t *fv = cl->u.object_val.members[m].value;
+          bool ok_field = femu_slice_eq(fk, femu_slice_from_cstr("email")) ||
+                          femu_slice_eq(fk, femu_slice_from_cstr("phoneNumber")) ||
+                          femu_slice_eq(fk, femu_slice_from_cstr("userId"));
+          if (!ok_field ||
+              (fv->kind != FEMU_JSON_NULL &&
+               (fv->kind != FEMU_JSON_STRING || fv->u.str_val.len > 4096U ||
+                femu_wire_has_strict_ctl(fv->u.str_val.ptr, fv->u.str_val.len)))) {
+            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                                "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
+          }
+        }
+      }
+    }
+
+    auth_scan_ctx_t sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.arena = arena;
+    sc.pfx = femu_slice_from_cstr("uid/");
+    (void)femu_btree_range_scan(&svc->auth_store,
+                                (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")},
+                                (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")},
+                                false, 0U, 0U, auth_scan_cb, &sc);
+    if (sc.oom) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    auth_query_row_t *rows = sc.count > 0U
+                                 ? (auth_query_row_t *)femu_arena_alloc(arena, sc.count * sizeof(auth_query_row_t))
+                                 : NULL;
+    if (sc.count > 0U && rows == NULL) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    size_t rcnt = 0U;
+    for (size_t i = 0U; i < sc.count; i++) {
+      femu_json_val_t ju;
+      if (femu_json_parse(sc.vals[i], arena, &ju) != FEMU_JSON_OK) continue;
+      auth_user_rec_t ur;
+      parse_stored_user(&ju, &ur);
+
+      bool match = true;
+      if (jexpr != NULL && jexpr->u.array_val.count > 0U) {
+        match = false;
+        for (size_t e = 0U; e < jexpr->u.array_val.count; e++) {
+          const femu_json_val_t *cl = &jexpr->u.array_val.items[e];
+          const femu_json_val_t *ce = femu_json_object_get(cl, femu_slice_from_cstr("email"));
+          const femu_json_val_t *cp = femu_json_object_get(cl, femu_slice_from_cstr("phoneNumber"));
+          const femu_json_val_t *cu = femu_json_object_get(cl, femu_slice_from_cstr("userId"));
+          bool item_match = false;
+          if (ce != NULL && ce->kind == FEMU_JSON_STRING && ce->u.str_val.len > 0U) {
+            item_match = (ur.email.len > 0U && ascii_case_eq(ur.email, ce->u.str_val));
+          } else if (cp != NULL && cp->kind == FEMU_JSON_STRING && cp->u.str_val.len > 0U) {
+            item_match = (ur.phone_number.len > 0U && femu_slice_eq(ur.phone_number, cp->u.str_val));
+          } else if (cu != NULL && cu->kind == FEMU_JSON_STRING && cu->u.str_val.len > 0U) {
+            item_match = femu_slice_eq(ur.uid, cu->u.str_val);
+          } else {
+            item_match = true;
+          }
+          if (item_match) {
+            match = true;
+            break;
+          }
+        }
+      }
+      if (!match) continue;
+      rows[rcnt].rec = ur;
+      rows[rcnt].raw_json = sc.vals[i];
+      rows[rcnt].sort_by_email = sort_email;
+      rows[rcnt].desc = desc;
+      rcnt++;
+    }
+    if (rcnt > 1U) {
+      qsort(rows, rcnt, sizeof(auth_query_row_t), cmp_auth_query_rows);
+    }
+    uint64_t win_st = 0ULL, win_cnt = 0ULL;
+    femu_auth_query_slice_window((uint64_t)rcnt, qoff, qlim, &win_st, &win_cnt);
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 256U);
+    char rc_hdr[64];
+    int rhn = snprintf(rc_hdr, sizeof(rc_hdr), "{\"recordsCount\":\"%zu\"", rcnt);
+    (void)femu_sbuf_put(&rb, rc_hdr, (size_t)rhn);
+    if (ret_info) {
+      (void)femu_sbuf_puts(&rb, ",\"userInfo\":[");
+      for (uint64_t i = 0ULL; i < win_cnt; i++) {
+        if (i > 0ULL) (void)femu_sbuf_put_byte(&rb, ',');
+        femu_slice_t rj = rows[(size_t)win_st + (size_t)i].raw_json;
+        (void)femu_sbuf_put(&rb, rj.ptr, rj.len);
+      }
+      (void)femu_sbuf_put_byte(&rb, ']');
+    }
+    (void)femu_sbuf_put_byte(&rb, '}');
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* Project-scoped `/projects/{project}/accounts:*` calls require `Bearer owner` */
+  if (is_project_accounts && !admin_bypass) {
+    return femu_services_reply_svc_err(
+        FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
+  }
+
+  femu_slice_t cm = rp->custom_method;
+
+  /* 3c. `accounts:signUp` (Email/Password, Anonymous `{}`, & `idToken` Anonymous Upgrade!) */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("signUp"))) {
+    const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    const femu_json_val_t *jpw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
+    const femu_json_val_t *jlid = femu_json_object_get(&jb, femu_slice_from_cstr("localId"));
+    const femu_json_val_t *jdn = femu_json_object_get(&jb, femu_slice_from_cstr("displayName"));
+    const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+
+    femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
+    bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+
+    if (has_tok) {
+      /* Upgrade existing anonymous account in-place! */
+      femu_slice_t up_uid;
+      const char *terr = "INVALID_ID_TOKEN";
+      if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &up_uid, &terr)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            terr, out_status, out_reason, out_content_type, out_body);
+      }
+      bool found = false;
+      auth_user_rec_t urec;
+      if (!load_user_by_uid(&svc->auth_store, up_uid, arena, &found, &urec, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      if (email.len == 0U || jpw == NULL || jpw->kind != FEMU_JSON_STRING || jpw->u.str_val.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t new_ek = auth_email_key(arena, email);
+      if (new_ek.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t ex_uid;
+      if (femu_btree_get(&svc->auth_store, new_ek, &ex_uid) && !femu_slice_eq(ex_uid, up_uid)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t old_email = urec.email;
+      urec.email = email;
+      if (jdn != NULL && jdn->kind == FEMU_JSON_STRING) urec.display_name = jdn->u.str_val;
+      char pwh[65];
+      auth_hash_password_hex(svc, jpw->u.str_val, pwh);
+      urec.password_hash = femu_slice_from_bytes((const uint8_t *)pwh, 64U);
+
+      femu_slice_t ujson, id_tok, ref_tok;
+      femu_slice_t uk = auth_uid_key(arena, up_uid);
+      if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
+          !issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_cow_btree_t staged;
+      femu_btree_fork_view(&svc->auth_store, &staged);
+      if (old_email.len > 0U) {
+        femu_slice_t oek = auth_email_key(arena, old_email);
+        if (oek.ptr == NULL || (!femu_slice_eq(oek, new_ek) && femu_btree_remove(&staged, oek, NULL) != FEMU_STORE_OK)) {
+          femu_btree_destroy(&staged);
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+      }
+      if (femu_btree_upsert(&staged, new_ek, up_uid, NULL) != FEMU_STORE_OK ||
+          femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_sbuf_t rb;
+      femu_sbuf_init(&rb, arena, 512U);
+      (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#SignupNewUserResponse\",\"localId\":");
+      (void)femu_sbuf_put_json_str(&rb, up_uid);
+      (void)femu_sbuf_puts(&rb, ",\"email\":");
+      (void)femu_sbuf_put_json_str(&rb, email);
+      (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+      (void)femu_sbuf_put_json_str(&rb, id_tok);
+      (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+      (void)femu_sbuf_put_json_str(&rb, ref_tok);
+      (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"}");
+      if (!femu_sbuf_finish_arena(&rb, out_body)) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_btree_adopt_fork(&svc->auth_store, &staged);
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      return true;
+    }
+
+    femu_slice_t ek = femu_slice_from_bytes(NULL, 0U);
+    if (email.len > 0U) {
+      ek = auth_email_key(arena, email);
+      if (ek.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t ex_uid;
+      if (femu_btree_get(&svc->auth_store, ek, &ex_uid)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+      }
+    }
+
+    femu_slice_t uid;
+    uint64_t next_seq_after = svc->next_uid_seq;
+    bool used_auto = false;
+    if (jlid != NULL && jlid->kind == FEMU_JSON_STRING && jlid->u.str_val.len > 0U) {
+      uid = jlid->u.str_val;
+    } else {
+      if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &uid, &next_seq_after)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      used_auto = true;
+    }
+    femu_slice_t uk = auth_uid_key(arena, uid);
+    if (uk.ptr == NULL) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t ex_u;
+    if (femu_btree_get(&svc->auth_store, uk, &ex_u)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+    }
+
+    char pw_hex[65] = {0};
+    bool has_pw = (jpw != NULL && jpw->kind == FEMU_JSON_STRING && jpw->u.str_val.len > 0U);
+    if (jpw != NULL && jpw->kind == FEMU_JSON_STRING) {
+      auth_hash_password_hex(svc, jpw->u.str_val, pw_hex);
+    }
+
+    auth_user_rec_t urec;
+    memset(&urec, 0, sizeof(urec));
+    uint64_t assigned_tv = svc->next_token_version;
+    urec.uid = uid;
+    urec.email = email;
+    urec.display_name = (jdn != NULL && jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_cstr("");
+    urec.password_hash = femu_slice_from_bytes((const uint8_t *)pw_hex, strlen(pw_hex));
+    urec.token_version = assigned_tv;
+
+    bool is_anon = (email.len == 0U && !has_pw);
+    femu_slice_t ujson, id_tok, ref_tok;
+    if (!serialize_stored_user(&urec, arena, &ujson) ||
+        !issue_user_jwt_and_refresh(svc,
+                                    eff_proj,
+                                    &urec,
+                                    is_anon ? femu_slice_from_cstr("anonymous") : femu_slice_from_cstr("password"),
+                                    now,
+                                    arena,
+                                    &id_tok,
+                                    &ref_tok)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 512U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#SignupNewUserResponse\",\"localId\":");
+    (void)femu_sbuf_put_json_str(&rb, uid);
+    if (!is_anon) {
+      (void)femu_sbuf_puts(&rb, ",\"email\":");
+      (void)femu_sbuf_put_json_str(&rb, email);
+    }
+    (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+        (email.len > 0U && femu_btree_upsert(&staged, ek, uid, NULL) != FEMU_STORE_OK)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    svc->next_token_version = assigned_tv + 1ULL;
+    if (used_auto) svc->next_uid_seq = next_seq_after;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3d. `accounts:signInWithPassword` */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithPassword"))) {
+    const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    const femu_json_val_t *jpw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
+    if (jem == NULL || jem->kind != FEMU_JSON_STRING || jpw == NULL || jpw->kind != FEMU_JSON_STRING) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_PASSWORD", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t uid_ref;
+    if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, jem->u.str_val), &uid_ref)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t uid = femu_svc_arena_dup(arena, uid_ref);
+    bool found = false;
+    auth_user_rec_t urec;
+    if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (!found) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+    }
+    char got_hex[65];
+    auth_hash_password_hex(svc, jpw->u.str_val, got_hex);
+    if (urec.password_hash.len != 64U ||
+        !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
+    }
+    if (urec.disabled) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t id_tok, ref_tok;
+    if (!issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 512U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyPasswordResponse\",\"registered\":true,\"localId\":");
+    (void)femu_sbuf_put_json_str(&rb, uid);
+    (void)femu_sbuf_puts(&rb, ",\"email\":");
+    (void)femu_sbuf_put_json_str(&rb, urec.email);
+    (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3e. `accounts:lookup` (EndUser `idToken` + Admin `localId` / `email` / `phoneNumber` arrays) */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("lookup"))) {
+    const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+    if (jtok != NULL) {
+      femu_slice_t tok_sl = femu_slice_from_cstr("");
+      if (jtok->kind == FEMU_JSON_STRING) tok_sl = jtok->u.str_val;
+      else if (jtok->kind == FEMU_JSON_ARRAY && jtok->u.array_val.count > 0U &&
+               jtok->u.array_val.items[0].kind == FEMU_JSON_STRING) {
+        tok_sl = jtok->u.array_val.items[0].u.str_val;
+      }
+      femu_slice_t uid = femu_slice_from_cstr("");
+      const char *terr = "INVALID_ID_TOKEN";
+      if (!verify_id_token_uid(svc, tok_sl, now, arena, &uid, &terr)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            terr, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t ujson;
+      if (!femu_btree_get(&svc->auth_store, auth_uid_key(arena, uid), &ujson)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_sbuf_t rb;
+      femu_sbuf_init(&rb, arena, 256U + ujson.len);
+      (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[");
+      (void)femu_sbuf_put(&rb, ujson.ptr, ujson.len);
+      (void)femu_sbuf_puts(&rb, "]}");
+      if (!femu_sbuf_finish_arena(&rb, out_body)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      return true;
+    }
+    if (!admin_bypass) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 256U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[");
+    size_t em = 0U;
+    const femu_json_val_t *jlids = femu_json_object_get(&jb, femu_slice_from_cstr("localId"));
+    if (jlids != NULL && jlids->kind == FEMU_JSON_ARRAY) {
+      for (size_t i = 0U; i < jlids->u.array_val.count; i++) {
+        if (jlids->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
+        femu_slice_t uj;
+        if (femu_btree_get(&svc->auth_store, auth_uid_key(arena, jlids->u.array_val.items[i].u.str_val), &uj)) {
+          if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
+          (void)femu_sbuf_put(&rb, uj.ptr, uj.len);
+          em++;
+        }
+      }
+    }
+    const femu_json_val_t *jems = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    if (jems != NULL && jems->kind == FEMU_JSON_ARRAY) {
+      for (size_t i = 0U; i < jems->u.array_val.count; i++) {
+        if (jems->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
+        femu_slice_t uid_r, uj;
+        if (femu_btree_get(&svc->auth_store, auth_email_key(arena, jems->u.array_val.items[i].u.str_val), &uid_r) &&
+            femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
+          if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
+          (void)femu_sbuf_put(&rb, uj.ptr, uj.len);
+          em++;
+        }
+      }
+    }
+    (void)femu_sbuf_puts(&rb, "]}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3f. `accounts:createAuthUri` */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("createAuthUri"))) {
+    const femu_json_val_t *jcu = femu_json_object_get(&jb, femu_slice_from_cstr("continueUri"));
+    if (jcu == NULL || jcu->kind != FEMU_JSON_STRING || jcu->u.str_val.len == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
+    }
+    if (!valid_http_uri(jcu->u.str_val)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *jpid = femu_json_object_get(&jb, femu_slice_from_cstr("providerId"));
+    if (jpid != NULL && jpid->kind == FEMU_JSON_STRING && jpid->u.str_val.len > 0U) {
+      return femu_services_reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED",
+                                          "Sign-in with IDP is not yet supported.",
+                                          out_status, out_reason, out_content_type, out_body);
+    }
+
+    char sid[48];
+    uint64_t sid_seq = svc->next_oob_seq;
+    int sn = snprintf(sid, sizeof(sid), "sess-%" PRIu64, sid_seq);
+    femu_slice_t sid_sl = femu_slice_from_bytes((const uint8_t *)sid, (size_t)sn);
+
+    const femu_json_val_t *jid = femu_json_object_get(&jb, femu_slice_from_cstr("identifier"));
+    if (jid == NULL || jid->kind != FEMU_JSON_STRING || jid->u.str_val.len == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
+    }
+    if (!valid_email_identifier(jid->u.str_val)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t uid_r;
+    bool reg = false;
+    auth_user_rec_t urec;
+    memset(&urec, 0, sizeof(urec));
+    if (femu_btree_get(&svc->auth_store, auth_email_key(arena, jid->u.str_val), &uid_r)) {
+      femu_slice_t uid_c = femu_svc_arena_dup(arena, uid_r);
+      if (!load_user_by_uid(&svc->auth_store, uid_c, arena, &reg, &urec, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    femu_sbuf_t pm;
+    femu_sbuf_init(&pm, arena, 128U);
+    size_t pc = 0U;
+    if (reg && urec.password_hash.len > 0U) {
+      (void)femu_sbuf_puts(&pm, "\"password\"");
+      pc++;
+    }
+    for (size_t i = 0U; reg && i < urec.provider_count; i++) {
+      if (pc > 0U) (void)femu_sbuf_put_byte(&pm, ',');
+      (void)femu_sbuf_put_json_str(&pm, urec.providers[i].provider_id);
+      pc++;
+    }
+    femu_slice_t pm_sl;
+    if (!femu_sbuf_finish_arena(&pm, &pm_sl)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 256U + pm_sl.len * 2U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#CreateAuthUriResponse\",\"registered\":");
+    (void)femu_sbuf_puts(&rb, reg ? "true" : "false");
+    (void)femu_sbuf_puts(&rb, ",\"sessionId\":");
+    (void)femu_sbuf_put_json_str(&rb, sid_sl);
+    (void)femu_sbuf_puts(&rb, ",\"allProviders\":[");
+    (void)femu_sbuf_put(&rb, pm_sl.ptr, pm_sl.len);
+    (void)femu_sbuf_puts(&rb, "],\"signinMethods\":[");
+    (void)femu_sbuf_put(&rb, pm_sl.ptr, pm_sl.len);
+    (void)femu_sbuf_puts(&rb, "]}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    svc->next_oob_seq = sid_seq + 1ULL;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3g. `accounts:signInWithIdp` (OAuth IDP sign-in, linking, & unverified-email `needConfirmation`) */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithIdp"))) {
+    const femu_json_val_t *jru = femu_json_object_get(&jb, femu_slice_from_cstr("requestUri"));
+    if (jru == NULL || jru->kind != FEMU_JSON_STRING || jru->u.str_val.len == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
+    }
+    if (!valid_http_uri(jru->u.str_val)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
+    }
+    /* Extract `query` and `#fragment` from `requestUri`, then merge `query < postBody < fragment` */
+    femu_slice_t ru = jru->u.str_val;
+    size_t qmark = SIZE_MAX, hash = SIZE_MAX;
+    for (size_t i = 0U; i < ru.len; i++) {
+      if (ru.ptr[i] == '#' && hash == SIZE_MAX) { hash = i; break; }
+      if (ru.ptr[i] == '?' && qmark == SIZE_MAX) qmark = i;
+    }
+    femu_qparams_t qp_uri, qp_post, qp_frag;
+    memset(&qp_uri, 0, sizeof(qp_uri));
+    memset(&qp_post, 0, sizeof(qp_post));
+    memset(&qp_frag, 0, sizeof(qp_frag));
+    if (qmark != SIZE_MAX) {
+      size_t qe = (hash != SIZE_MAX) ? hash : ru.len;
+      femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + qmark + 1U, qe - qmark - 1U), arena, &qp_uri);
+    }
+    const femu_json_val_t *jpb = femu_json_object_get(&jb, femu_slice_from_cstr("postBody"));
+    if (jpb != NULL && jpb->kind == FEMU_JSON_STRING && jpb->u.str_val.len > 0U) {
+      femu_svc_parse_qparams(jpb->u.str_val, arena, &qp_post);
+    }
+    if (hash != SIZE_MAX && hash + 1U < ru.len) {
+      femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + hash + 1U, ru.len - hash - 1U), arena, &qp_frag);
+    }
+
+    femu_slice_t provider_id = femu_slice_from_cstr("");
+    femu_slice_t idp_id_tok = femu_slice_from_cstr("");
+    femu_slice_t idp_acc_tok = femu_slice_from_cstr("");
+    const femu_qparams_t *layers[3] = {&qp_uri, &qp_post, &qp_frag};
+    for (size_t l = 0U; l < 3U; l++) {
+      femu_slice_t v;
+      if (femu_svc_get_qparam(layers[l], "providerId", &v) && v.len > 0U) provider_id = v;
+      if (femu_svc_get_qparam(layers[l], "id_token", &v) && v.len > 0U) idp_id_tok = v;
+      if (femu_svc_get_qparam(layers[l], "oauthIdToken", &v) && v.len > 0U) idp_id_tok = v;
+      if (femu_svc_get_qparam(layers[l], "access_token", &v) && v.len > 0U) idp_acc_tok = v;
+    }
+    femu_slice_t cred_tok = idp_id_tok.len > 0U ? idp_id_tok : idp_acc_tok;
+    if (provider_id.len == 0U || cred_tok.len == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_CREDENTIAL", out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_slice_t raw_sub, a_email, a_dname, a_photo;
+    bool a_ev = false;
+    if (!parse_idp_assertion(cred_tok, provider_id, arena, &raw_sub, &a_email, &a_ev, &a_dname, &a_photo)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_IDP_RESPONSE", out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_slice_t ikey = auth_idp_key(arena, provider_id, raw_sub);
+    if (ikey.ptr == NULL) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t existing_idp_uid_ref;
+    bool has_existing_idp = femu_btree_get(&svc->auth_store, ikey, &existing_idp_uid_ref);
+    femu_slice_t existing_idp_uid = femu_slice_from_cstr("");
+    auth_user_rec_t idp_owner_u;
+    memset(&idp_owner_u, 0, sizeof(idp_owner_u));
+    if (has_existing_idp) {
+      existing_idp_uid = femu_svc_arena_dup(arena, existing_idp_uid_ref);
+      if (existing_idp_uid_ref.len > 0U && existing_idp_uid.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      bool owner_found = false;
+      if (!load_user_by_uid(&svc->auth_store, existing_idp_uid, arena, &owner_found, &idp_owner_u, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!owner_found || !user_has_idp_provider(&idp_owner_u, provider_id, raw_sub)) {
+        has_existing_idp = false;
+        existing_idp_uid = femu_slice_from_cstr("");
+      }
+    }
+
+    const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+    bool has_session_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+    const femu_json_val_t *jret_cred = femu_json_object_get(&jb, femu_slice_from_cstr("returnIdpCredential"));
+    bool return_idp_cred = (jret_cred != NULL && jret_cred->kind == FEMU_JSON_BOOL && jret_cred->u.bool_val);
+
+    auth_user_rec_t target_u;
+    memset(&target_u, 0, sizeof(target_u));
+    bool is_new_user = false;
+    bool email_recycled = false;
+    bool assigned_new_tv = false;
+    uint64_t assigned_tv = svc->next_token_version;
+    femu_slice_t recycled_old_phone = femu_slice_from_cstr("");
+    auth_idp_info_t removed_provs[FEMU_AUTH_MAX_PROVIDERS];
+    size_t removed_prov_cnt = 0U;
+    uint64_t next_seq_after = svc->next_uid_seq;
+    bool used_auto_uid = false;
+
+    if (has_session_tok) {
+      femu_slice_t sess_uid;
+      const char *terr = "INVALID_ID_TOKEN";
+      if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            terr, out_status, out_reason, out_content_type, out_body);
+      }
+      if (has_existing_idp && !femu_slice_eq(existing_idp_uid, sess_uid)) {
+        if (return_idp_cred) {
+          femu_sbuf_t rb;
+          femu_sbuf_init(&rb, arena, 256U);
+          (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"errorMessage\":\"FEDERATED_USER_ID_ALREADY_LINKED\",\"providerId\":");
+          (void)femu_sbuf_put_json_str(&rb, provider_id);
+          (void)femu_sbuf_puts(&rb, ",\"federatedId\":");
+          (void)femu_sbuf_put_json_str(&rb, raw_sub);
+          if (a_email.len > 0U) {
+            (void)femu_sbuf_puts(&rb, ",\"email\":");
+            (void)femu_sbuf_put_json_str(&rb, a_email);
+          }
+          (void)femu_sbuf_put_byte(&rb, '}');
+          if (!femu_sbuf_finish_arena(&rb, out_body)) {
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          *out_status = 200U;
+          *out_reason = "OK";
+          *out_content_type = "application/json";
+          return true;
+        }
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "FEDERATED_USER_ID_ALREADY_LINKED",
+                                            out_status, out_reason, out_content_type, out_body);
+      }
+      bool found = false;
+      if (!load_user_by_uid(&svc->auth_store, sess_uid, arena, &found, &target_u, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+    } else if (has_existing_idp) {
+      target_u = idp_owner_u;
+    }
+
+    if (!has_session_tok && !has_existing_idp) {
+      femu_slice_t em_uid_ref;
+      femu_slice_t lookup_ek = a_email.len > 0U ? auth_email_key(arena, a_email) : femu_slice_from_cstr("");
+      if (a_email.len > 0U && lookup_ek.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (a_email.len > 0U && femu_btree_get(&svc->auth_store, lookup_ek, &em_uid_ref)) {
+        if (!a_ev) {
+          /* Unverified email collision -> `200 OK` `needConfirmation: true`, no tokens minted! */
+          femu_sbuf_t rb;
+          femu_sbuf_init(&rb, arena, 256U);
+          (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"needConfirmation\":true,\"email\":");
+          (void)femu_sbuf_put_json_str(&rb, a_email);
+          (void)femu_sbuf_puts(&rb, ",\"providerId\":");
+          (void)femu_sbuf_put_json_str(&rb, provider_id);
+          (void)femu_sbuf_puts(&rb, ",\"federatedId\":");
+          (void)femu_sbuf_put_json_str(&rb, raw_sub);
+          (void)femu_sbuf_put_byte(&rb, '}');
+          if (!femu_sbuf_finish_arena(&rb, out_body)) {
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          *out_status = 200U;
+          *out_reason = "OK";
+          *out_content_type = "application/json";
+          return true;
+        }
+        bool found = false;
+        if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, em_uid_ref), arena, &found, &target_u, NULL) || !found) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (!target_u.email_verified && !target_u.disabled) {
+          /* Verified IDP assertion onto an unverified account recycles old unverified credentials (`store.rs:4606-4612, 4653-4678`) */
+          email_recycled = true;
+          target_u.token_version = assigned_tv;
+          assigned_new_tv = true;
+          target_u.password_hash = femu_slice_from_cstr("");
+          recycled_old_phone = target_u.phone_number;
+          target_u.phone_number = femu_slice_from_cstr("");
+          for (size_t i = 0U; i < target_u.provider_count && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS; i++) {
+            removed_provs[removed_prov_cnt++] = target_u.providers[i];
+          }
+          target_u.provider_count = 0U;
+          target_u.email_verified = true;
+        }
+      } else {
+        if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &target_u.uid, &next_seq_after)) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        target_u.email = a_email;
+        target_u.email_verified = a_ev;
+        target_u.display_name = a_dname;
+        target_u.photo_url = a_photo;
+        target_u.token_version = assigned_tv;
+        assigned_new_tv = true;
+        is_new_user = true;
+        used_auto_uid = true;
+      }
+    }
+
+    if (target_u.disabled) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    }
+
+    bool claim_email = false;
+    if (target_u.email.len == 0U && a_email.len > 0U) {
+      femu_slice_t ex_em_uid;
+      femu_slice_t cek = auth_email_key(arena, a_email);
+      if (cek.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!femu_btree_get(&svc->auth_store, cek, &ex_em_uid)) {
+        target_u.email = a_email;
+        target_u.email_verified = a_ev;
+        claim_email = true;
+      }
+    } else if (a_ev && a_email.len > 0U && ascii_case_eq(target_u.email, a_email)) {
+      target_u.email_verified = true;
+    }
+    if (target_u.display_name.len == 0U && a_dname.len > 0U) target_u.display_name = a_dname;
+    if (target_u.photo_url.len == 0U && a_photo.len > 0U) target_u.photo_url = a_photo;
+
+    bool p_exists = false;
+    for (size_t i = 0U; i < target_u.provider_count; i++) {
+      if (femu_slice_eq(target_u.providers[i].provider_id, provider_id)) {
+        if (!femu_slice_eq(target_u.providers[i].raw_id, raw_sub) && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS) {
+          removed_provs[removed_prov_cnt++] = target_u.providers[i];
+        }
+        target_u.providers[i].raw_id = raw_sub;
+        if (a_email.len > 0U) target_u.providers[i].email = a_email;
+        if (a_dname.len > 0U) target_u.providers[i].display_name = a_dname;
+        if (a_photo.len > 0U) target_u.providers[i].photo_url = a_photo;
+        p_exists = true;
+        break;
+      }
+    }
+    if (!p_exists) {
+      if (target_u.provider_count >= FEMU_AUTH_MAX_PROVIDERS) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "PROVIDER_LIMIT_EXCEEDED",
+                                            out_status, out_reason, out_content_type, out_body);
+      }
+      auth_idp_info_t *np = &target_u.providers[target_u.provider_count++];
+      np->provider_id = provider_id;
+      np->raw_id = raw_sub;
+      np->email = a_email;
+      np->display_name = a_dname;
+      np->photo_url = a_photo;
+    }
+
+    femu_slice_t ujson, id_tok, ref_tok;
+    femu_slice_t uk = auth_uid_key(arena, target_u.uid);
+    if (uk.ptr == NULL || !serialize_stored_user(&target_u, arena, &ujson) ||
+        !issue_user_jwt_and_refresh(svc, eff_proj, &target_u, provider_id, now, arena, &id_tok, &ref_tok)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (recycled_old_phone.len > 0U) {
+      femu_slice_t opk = auth_phone_key(arena, recycled_old_phone);
+      if (opk.ptr == NULL || femu_btree_remove(&staged, opk, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    for (size_t i = 0U; i < removed_prov_cnt; i++) {
+      femu_slice_t oik = auth_idp_key(arena, removed_provs[i].provider_id, removed_provs[i].raw_id);
+      if (oik.ptr == NULL || femu_btree_remove(&staged, oik, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    femu_slice_t tek = ((is_new_user || claim_email) && target_u.email.len > 0U)
+                           ? auth_email_key(arena, target_u.email)
+                           : femu_slice_from_cstr("");
+    if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+        femu_btree_upsert(&staged, ikey, target_u.uid, NULL) != FEMU_STORE_OK ||
+        ((is_new_user || claim_email) && target_u.email.len > 0U &&
+         (tek.ptr == NULL || femu_btree_upsert(&staged, tek, target_u.uid, NULL) != FEMU_STORE_OK))) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 512U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"federatedId\":");
+    (void)femu_sbuf_put_json_str(&rb, raw_sub);
+    (void)femu_sbuf_puts(&rb, ",\"providerId\":");
+    (void)femu_sbuf_put_json_str(&rb, provider_id);
+    (void)femu_sbuf_puts(&rb, ",\"localId\":");
+    (void)femu_sbuf_put_json_str(&rb, target_u.uid);
+    if (target_u.email.len > 0U) {
+      (void)femu_sbuf_puts(&rb, ",\"email\":");
+      (void)femu_sbuf_put_json_str(&rb, target_u.email);
+      (void)femu_sbuf_puts(&rb, target_u.email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
+    }
+    if (email_recycled) {
+      (void)femu_sbuf_puts(&rb, ",\"emailRecycled\":true");
+    }
+    (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\",\"isNewUser\":");
+    (void)femu_sbuf_puts(&rb, is_new_user ? "true}" : "false}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    if (assigned_new_tv) svc->next_token_version = assigned_tv + 1ULL;
+    if (used_auto_uid) svc->next_uid_seq = next_seq_after;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3h. `accounts:sendOobCode` (EndUser & Admin `returnOobLink`) */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("sendOobCode"))) {
+    const femu_json_val_t *jret = femu_json_object_get(&jb, femu_slice_from_cstr("returnOobLink"));
+    bool want_link = (jret != NULL && jret->kind == FEMU_JSON_BOOL && jret->u.bool_val);
+    if (want_link && !admin_bypass) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INSUFFICIENT_PERMISSION", out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *jrt = femu_json_object_get(&jb, femu_slice_from_cstr("requestType"));
+    if (jrt == NULL || jrt->kind != FEMU_JSON_STRING) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t rtype = jrt->u.str_val;
+    uint8_t kind_id = 0U;
+    const char *mode_str = "resetPassword";
+    femu_slice_t email = femu_slice_from_cstr("");
+    femu_slice_t new_email = femu_slice_from_cstr("");
+    femu_slice_t orig_email = femu_slice_from_cstr("");
+    femu_slice_t target_uid = femu_slice_from_cstr("");
+    bool has_uid_tver = false;
+    bool has_orig_email = false;
+    uint64_t uid_tver = 0ULL;
+
+    const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    if (jem != NULL && jem->kind == FEMU_JSON_STRING) email = jem->u.str_val;
+    const femu_json_val_t *jnem = femu_json_object_get(&jb, femu_slice_from_cstr("newEmail"));
+    if (jnem != NULL && jnem->kind == FEMU_JSON_STRING) new_email = jnem->u.str_val;
+
+    if (femu_slice_eq(rtype, femu_slice_from_cstr("PASSWORD_RESET"))) {
+      kind_id = 1U;
+      mode_str = "resetPassword";
+      if (email.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t uid_r;
+      if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      target_uid = femu_svc_arena_dup(arena, uid_r);
+      bool found = false;
+      auth_user_rec_t ur;
+      if (!load_user_by_uid(&svc->auth_store, target_uid, arena, &found, &ur, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      if (ur.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      email = ur.email;
+      has_uid_tver = true;
+      uid_tver = ur.token_version;
+    } else if (femu_slice_eq(rtype, femu_slice_from_cstr("EMAIL_SIGNIN"))) {
+      kind_id = 2U;
+      mode_str = "signIn";
+      if (email.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+    } else if (femu_slice_eq(rtype, femu_slice_from_cstr("VERIFY_EMAIL"))) {
+      kind_id = 3U;
+      mode_str = "verifyEmail";
+      const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+      if (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U) {
+        const char *terr = "INVALID_ID_TOKEN";
+        if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &target_uid, &terr)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              terr, out_status, out_reason, out_content_type, out_body);
+        }
+      } else if (admin_bypass && email.len > 0U) {
+        femu_slice_t uid_r;
+        if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        }
+        target_uid = femu_svc_arena_dup(arena, uid_r);
+      } else {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
+      }
+      bool found = false;
+      auth_user_rec_t ur;
+      if (!load_user_by_uid(&svc->auth_store, target_uid, arena, &found, &ur, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      if (ur.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      if (ur.email.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      email = ur.email;
+      has_uid_tver = true;
+      uid_tver = ur.token_version;
+    } else if (femu_slice_eq(rtype, femu_slice_from_cstr("VERIFY_AND_CHANGE_EMAIL"))) {
+      kind_id = 4U;
+      mode_str = "verifyAndChangeEmail";
+      const char *terr = "INVALID_ID_TOKEN";
+      if (!resolve_account_uid(svc, &jb, admin_bypass, now, arena, &target_uid, &terr)) {
+        if (admin_bypass && email.len > 0U && strcmp(terr, "MISSING_LOCAL_ID") == 0) {
+          femu_slice_t uid_r;
+          if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
+            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                                "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+          }
+          target_uid = femu_svc_arena_dup(arena, uid_r);
+        } else {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              terr, out_status, out_reason, out_content_type, out_body);
+        }
+      }
+      if (new_email.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_NEW_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      bool found = false;
+      auth_user_rec_t ur;
+      if (!load_user_by_uid(&svc->auth_store, target_uid, arena, &found, &ur, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      if (ur.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t ex_u;
+      if (femu_btree_get(&svc->auth_store, auth_email_key(arena, new_email), &ex_u) &&
+          !femu_slice_eq(ex_u, target_uid)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+      }
+      orig_email = ur.email;
+      has_orig_email = true;
+      email = ur.email.len > 0U ? ur.email : new_email;
+      has_uid_tver = true;
+      uid_tver = ur.token_version;
+    } else {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
+    }
+
+    uint64_t seq = svc->next_oob_seq;
+    uint8_t msg[20] = {'o', 'o', 'b', kind_id};
+    femu_tx_pack_u64_be(msg + 4U, svc->db_incarnation);
+    femu_tx_pack_u64_be(msg + 12U, seq);
+    uint8_t mac[32];
+    femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+    char code_buf[64];
+    int cn = snprintf(code_buf, sizeof(code_buf), "oob-%" PRIu64 "-%02x%02x%02x%02x%02x%02x%02x%02x",
+                      seq, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]);
+    femu_slice_t oob_code = femu_slice_from_bytes((const uint8_t *)code_buf, (size_t)cn);
+
+    femu_slice_t host_hdr = femu_slice_from_cstr("localhost");
+    (void)femu_http1_get_header(req, "host", &host_hdr);
+    femu_sbuf_t lb;
+    femu_sbuf_init(&lb, arena, 160U);
+    (void)femu_sbuf_puts(&lb, "http://");
+    (void)femu_sbuf_put(&lb, host_hdr.ptr, host_hdr.len);
+    (void)femu_sbuf_puts(&lb, "/emulator/action?mode=");
+    (void)femu_sbuf_puts(&lb, mode_str);
+    (void)femu_sbuf_puts(&lb, "&oobCode=");
+    (void)femu_sbuf_put(&lb, oob_code.ptr, oob_code.len);
+    (void)femu_sbuf_puts(&lb, "&apiKey=fake-api-key");
+    femu_slice_t oob_link;
+    if (!femu_sbuf_finish_arena(&lb, &oob_link)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t ob;
+    femu_sbuf_init(&ob, arena, 256U);
+    char kh[32];
+    int khn = snprintf(kh, sizeof(kh), "{\"state\":1,\"kindId\":%u", (unsigned)kind_id);
+    (void)femu_sbuf_put(&ob, kh, (size_t)khn);
+    (void)femu_sbuf_puts(&ob, ",\"requestType\":");
+    (void)femu_sbuf_put_json_str(&ob, rtype);
+    (void)femu_sbuf_puts(&ob, ",\"email\":");
+    (void)femu_sbuf_put_json_str(&ob, email);
+    (void)femu_sbuf_puts(&ob, ",\"newEmail\":");
+    (void)femu_sbuf_put_json_str(&ob, new_email);
+    (void)femu_sbuf_puts(&ob, ",\"uid\":");
+    (void)femu_sbuf_put_json_str(&ob, target_uid);
+    if (has_uid_tver) {
+      char tvb[64];
+      int tvbn = snprintf(tvb, sizeof(tvb), ",\"hasUidTver\":true,\"uidTver\":%" PRIu64, uid_tver);
+      (void)femu_sbuf_put(&ob, tvb, (size_t)tvbn);
+    }
+    if (has_orig_email) {
+      (void)femu_sbuf_puts(&ob, ",\"hasOrigEmail\":true,\"origEmail\":");
+      (void)femu_sbuf_put_json_str(&ob, orig_email);
+    }
+    (void)femu_sbuf_puts(&ob, ",\"oobLink\":");
+    (void)femu_sbuf_put_json_str(&ob, oob_link);
+    (void)femu_sbuf_put_byte(&ob, '}');
+    femu_slice_t orec_sl;
+    femu_slice_t okey = auth_oob_key(arena, oob_code);
+    if (okey.ptr == NULL || !femu_sbuf_finish_arena(&ob, &orec_sl)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 256U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetOobConfirmationCodeResponse\",\"email\":");
+    (void)femu_sbuf_put_json_str(&rb, email);
+    if (want_link) {
+      (void)femu_sbuf_puts(&rb, ",\"oobCode\":");
+      (void)femu_sbuf_put_json_str(&rb, oob_code);
+      (void)femu_sbuf_puts(&rb, ",\"oobLink\":");
+      (void)femu_sbuf_put_json_str(&rb, oob_link);
+    }
+    (void)femu_sbuf_put_byte(&rb, '}');
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (femu_btree_upsert(&staged, okey, orec_sl, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    svc->next_oob_seq = seq + 1ULL;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3i. `accounts:resetPassword` (`checkActionCode` inspect without `newPassword` vs single-use `PASSWORD_RESET` consume!) */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("resetPassword"))) {
+    const femu_json_val_t *jc = femu_json_object_get(&jb, femu_slice_from_cstr("oobCode"));
+    if (jc == NULL || jc->kind != FEMU_JSON_STRING || jc->u.str_val.len == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *jnpw = femu_json_object_get(&jb, femu_slice_from_cstr("newPassword"));
+    bool inspect_only = (jnpw == NULL || jnpw->kind == FEMU_JSON_NULL);
+    if (!inspect_only && (jnpw->kind != FEMU_JSON_STRING || jnpw->u.str_val.len == 0U)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "WEAK_PASSWORD", out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_slice_t okey = auth_oob_key(arena, jc->u.str_val);
+    femu_slice_t oref;
+    uint8_t o_state = 0U, o_kind = 0U;
+    femu_json_val_t jo;
+    memset(&jo, 0, sizeof(jo));
+    if (okey.ptr != NULL && femu_btree_get(&svc->auth_store, okey, &oref)) {
+      femu_slice_t ocopy = femu_svc_arena_dup(arena, oref);
+      if (femu_json_parse(ocopy, arena, &jo) == FEMU_JSON_OK && jo.kind == FEMU_JSON_OBJECT) {
+        const femu_json_val_t *js = femu_json_object_get(&jo, femu_slice_from_cstr("state"));
+        const femu_json_val_t *jk = femu_json_object_get(&jo, femu_slice_from_cstr("kindId"));
+        if (js != NULL && js->kind == FEMU_JSON_INT64) o_state = (uint8_t)js->u.int64_val;
+        if (jk != NULL && jk->kind == FEMU_JSON_INT64) o_kind = (uint8_t)jk->u.int64_val;
+      }
+    }
+    /* In `checkActionCode` mode (`inspect_only`), accept any live OOB kind `1..=4` (`identity_toolkit.rs:14253-14257`);
+     * in consume mode (`!inspect_only`), restrict strictly to `PASSWORD_RESET` (`1U`). */
+    uint8_t req_kind = (inspect_only && o_kind >= 1U && o_kind <= 4U) ? o_kind : 1U;
+    uint8_t trc = FemuStorageAuthSpec_auth_oob_transition(o_state, inspect_only, req_kind, o_kind);
+    if (trc == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+
+    const femu_json_val_t *jem = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
+    const femu_json_val_t *jnem = femu_json_object_get(&jo, femu_slice_from_cstr("newEmail"));
+    const femu_json_val_t *jrt_s = femu_json_object_get(&jo, femu_slice_from_cstr("requestType"));
+    const femu_json_val_t *juid = femu_json_object_get(&jo, femu_slice_from_cstr("uid"));
+    const femu_json_val_t *jhtv = femu_json_object_get(&jo, femu_slice_from_cstr("hasUidTver"));
+    const femu_json_val_t *jtv = femu_json_object_get(&jo, femu_slice_from_cstr("uidTver"));
+    const femu_json_val_t *jhoe = femu_json_object_get(&jo, femu_slice_from_cstr("hasOrigEmail"));
+    const femu_json_val_t *joe = femu_json_object_get(&jo, femu_slice_from_cstr("origEmail"));
+    femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
+    femu_slice_t new_email = (jnem != NULL && jnem->kind == FEMU_JSON_STRING) ? jnem->u.str_val : femu_slice_from_cstr("");
+    femu_slice_t rtype_str = (jrt_s != NULL && jrt_s->kind == FEMU_JSON_STRING)
+                                 ? jrt_s->u.str_val
+                                 : femu_slice_from_cstr("PASSWORD_RESET");
+    femu_slice_t oob_uid = (juid != NULL && juid->kind == FEMU_JSON_STRING) ? juid->u.str_val : femu_slice_from_cstr("");
+    bool has_uid_tver = (jhtv != NULL && jhtv->kind == FEMU_JSON_BOOL && jhtv->u.bool_val &&
+                         jtv != NULL && jtv->kind == FEMU_JSON_INT64 && jtv->u.int64_val >= 0LL);
+    uint64_t uid_tver = has_uid_tver ? (uint64_t)jtv->u.int64_val : 0ULL;
+    bool has_orig_email = (jhoe != NULL && jhoe->kind == FEMU_JSON_BOOL && jhoe->u.bool_val &&
+                           joe != NULL && joe->kind == FEMU_JSON_STRING);
+    femu_slice_t orig_email = has_orig_email ? joe->u.str_val : femu_slice_from_cstr("");
+
+    if (trc == 1U) {
+      /* `checkActionCode` / `verifyPasswordResetCode`: reject codes whose bound account/epoch/email was recycled or changed */
+      if (has_uid_tver) {
+        femu_slice_t chk_uid = oob_uid;
+        if (o_kind == 1U || o_kind == 3U) {
+          femu_slice_t ek = auth_email_key(arena, email);
+          femu_slice_t cur_uid_ref;
+          if (ek.ptr == NULL) {
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (!femu_btree_get(&svc->auth_store, ek, &cur_uid_ref)) {
+            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                                "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+          }
+          chk_uid = femu_svc_arena_dup(arena, cur_uid_ref);
+        }
+        bool found = false;
+        auth_user_rec_t urec;
+        if (!load_user_by_uid(&svc->auth_store, chk_uid, arena, &found, &urec, NULL)) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (!found || (oob_uid.len > 0U && !femu_slice_eq(chk_uid, oob_uid)) || urec.token_version != uid_tver ||
+            (o_kind == 4U && has_orig_email && !ascii_case_eq(urec.email, orig_email))) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+        }
+      }
+      femu_sbuf_t rb;
+      femu_sbuf_init(&rb, arena, 224U);
+      (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#ResetPasswordResponse\",\"requestType\":");
+      (void)femu_sbuf_put_json_str(&rb, rtype_str);
+      if (o_kind != 2U) {
+        (void)femu_sbuf_puts(&rb, ",\"email\":");
+        (void)femu_sbuf_put_json_str(&rb, email);
+      }
+      if (new_email.len > 0U) {
+        (void)femu_sbuf_puts(&rb, ",\"newEmail\":");
+        (void)femu_sbuf_put_json_str(&rb, new_email);
+      }
+      (void)femu_sbuf_put_byte(&rb, '}');
+      if (!femu_sbuf_finish_arena(&rb, out_body)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      return true;
+    }
+
+    /* Consume `PASSWORD_RESET` (`trc == 2U`): resolve current owner of `email` (`identity_toolkit.rs:14291`)
+     * AND enforce bound `(oob_uid, uid_tver)` epoch + active status (`!urec.disabled`)! */
+    femu_slice_t ek = auth_email_key(arena, email);
+    if (ek.ptr == NULL) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t cur_uid_ref;
+    bool has_owner = (email.len > 0U && femu_btree_get(&svc->auth_store, ek, &cur_uid_ref));
+    femu_slice_t cur_uid = has_owner ? femu_svc_arena_dup(arena, cur_uid_ref) : femu_slice_from_cstr("");
+    if (has_owner && cur_uid_ref.len > 0U && cur_uid.ptr == NULL) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    bool found = false;
+    auth_user_rec_t urec;
+    if (has_owner && !load_user_by_uid(&svc->auth_store, cur_uid, arena, &found, &urec, NULL)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    bool epoch_invalid = (!has_owner || !found ||
+                          (oob_uid.len > 0U && !femu_slice_eq(cur_uid, oob_uid)) ||
+                          (has_uid_tver && urec.token_version != uid_tver));
+    if (epoch_invalid || urec.disabled) {
+      /* Spend the stale or disabled-account code (`identity_toolkit.rs:14295, 14308`) */
+      femu_cow_btree_t staged_rm;
+      femu_btree_fork_view(&svc->auth_store, &staged_rm);
+      if (femu_btree_remove(&staged_rm, okey, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged_rm);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_btree_adopt_fork(&svc->auth_store, &staged_rm);
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          epoch_invalid ? "INVALID_OOB_CODE" : "USER_DISABLED",
+                                          out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 192U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#ResetPasswordResponse\",\"email\":");
+    (void)femu_sbuf_put_json_str(&rb, email);
+    (void)femu_sbuf_puts(&rb, ",\"requestType\":\"PASSWORD_RESET\"}");
+    femu_slice_t rbody_sl;
+    if (!femu_sbuf_finish_arena(&rb, &rbody_sl)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    char pwh[65];
+    auth_hash_password_hex(svc, jnpw->u.str_val, pwh);
+    uint64_t assigned_tv = svc->next_token_version;
+    urec.password_hash = femu_slice_from_bytes((const uint8_t *)pwh, 64U);
+    urec.email_verified = true;
+    urec.token_version = assigned_tv;
+
+    femu_slice_t ujson;
+    femu_slice_t uk = auth_uid_key(arena, cur_uid);
+    if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+        femu_btree_remove(&staged, okey, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    svc->next_token_version = assigned_tv + 1ULL;
+    *out_body = rbody_sl;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3j. `accounts:signInWithEmailLink` */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithEmailLink"))) {
+    const femu_json_val_t *jc = femu_json_object_get(&jb, femu_slice_from_cstr("oobCode"));
+    const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    if (jc == NULL || jc->kind != FEMU_JSON_STRING || jc->u.str_val.len == 0U ||
+        jem == NULL || jem->kind != FEMU_JSON_STRING || jem->u.str_val.len == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t okey = auth_oob_key(arena, jc->u.str_val);
+    femu_slice_t oref;
+    uint8_t o_state = 0U, o_kind = 0U;
+    femu_json_val_t jo;
+    if (okey.ptr != NULL && femu_btree_get(&svc->auth_store, okey, &oref)) {
+      femu_slice_t ocopy = femu_svc_arena_dup(arena, oref);
+      if (femu_json_parse(ocopy, arena, &jo) == FEMU_JSON_OK && jo.kind == FEMU_JSON_OBJECT) {
+        const femu_json_val_t *js = femu_json_object_get(&jo, femu_slice_from_cstr("state"));
+        const femu_json_val_t *jk = femu_json_object_get(&jo, femu_slice_from_cstr("kindId"));
+        if (js != NULL && js->kind == FEMU_JSON_INT64) o_state = (uint8_t)js->u.int64_val;
+        if (jk != NULL && jk->kind == FEMU_JSON_INT64) o_kind = (uint8_t)jk->u.int64_val;
+      }
+    }
+    if (FemuStorageAuthSpec_auth_oob_transition(o_state, false, 2U /* EMAIL_SIGNIN */, o_kind) != 2U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *jo_em = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
+    if (jo_em == NULL || jo_em->kind != FEMU_JSON_STRING || !ascii_case_eq(jo_em->u.str_val, jem->u.str_val)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
+    }
+    auth_user_rec_t urec;
+    memset(&urec, 0, sizeof(urec));
+    bool is_new = false, used_auto = false;
+    uint64_t next_seq_after = svc->next_uid_seq;
+    femu_slice_t uid_r;
+    femu_slice_t lek = auth_email_key(arena, jem->u.str_val);
+    if (lek.ptr == NULL) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (femu_btree_get(&svc->auth_store, lek, &uid_r)) {
+      bool found = false;
+      if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, uid_r), arena, &found, &urec, NULL) || !found) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (urec.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+    } else {
+      if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      urec.email = jem->u.str_val;
+      urec.token_version = svc->next_token_version;
+      is_new = true;
+      used_auto = true;
+    }
+    urec.email_verified = true;
+    femu_slice_t ujson, id_tok, ref_tok;
+    femu_slice_t uk = auth_uid_key(arena, urec.uid);
+    femu_slice_t uek = auth_email_key(arena, urec.email);
+    if (uk.ptr == NULL || uek.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
+        !issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+        femu_btree_upsert(&staged, uek, urec.uid, NULL) != FEMU_STORE_OK ||
+        femu_btree_remove(&staged, okey, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 384U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#EmailLinkSigninResponse\",\"localId\":");
+    (void)femu_sbuf_put_json_str(&rb, urec.uid);
+    (void)femu_sbuf_puts(&rb, ",\"email\":");
+    (void)femu_sbuf_put_json_str(&rb, urec.email);
+    (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\",\"isNewUser\":");
+    (void)femu_sbuf_puts(&rb, is_new ? "true}" : "false}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    if (is_new) svc->next_token_version = urec.token_version + 1ULL;
+    if (used_auto) svc->next_uid_seq = next_seq_after;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3k. `accounts:sendVerificationCode` & `accounts:signInWithPhoneNumber` */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("sendVerificationCode"))) {
+    const femu_json_val_t *jph = femu_json_object_get(&jb, femu_slice_from_cstr("phoneNumber"));
+    if (jph == NULL || jph->kind != FEMU_JSON_STRING || jph->u.str_val.len < 3U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_PHONE_NUMBER", out_status, out_reason, out_content_type, out_body);
+    }
+    uint64_t seq = svc->next_oob_seq;
+    uint8_t msg[20] = {'v', 'c', 'o', 'd'};
+    femu_tx_pack_u64_be(msg + 4U, svc->db_incarnation);
+    femu_tx_pack_u64_be(msg + 12U, seq);
+    uint8_t mac[32];
+    femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+    uint32_t digits = 100000U + ((((uint32_t)mac[8] << 16U) | ((uint32_t)mac[9] << 8U) | (uint32_t)mac[10]) % 900000U);
+
+    char sinfo_buf[64], code_buf[16];
+    int sn = snprintf(sinfo_buf, sizeof(sinfo_buf), "vsess-%" PRIu64 "-%02x%02x%02x%02x",
+                      seq, mac[0], mac[1], mac[2], mac[3]);
+    int cn = snprintf(code_buf, sizeof(code_buf), "%06u", (unsigned)digits);
+    femu_slice_t sinfo = femu_slice_from_bytes((const uint8_t *)sinfo_buf, (size_t)sn);
+    femu_slice_t vcode = femu_slice_from_bytes((const uint8_t *)code_buf, (size_t)cn);
+
+    femu_sbuf_t vb;
+    femu_sbuf_init(&vb, arena, 160U);
+    (void)femu_sbuf_puts(&vb, "{\"state\":1,\"phoneNumber\":");
+    (void)femu_sbuf_put_json_str(&vb, jph->u.str_val);
+    (void)femu_sbuf_puts(&vb, ",\"code\":");
+    (void)femu_sbuf_put_json_str(&vb, vcode);
+    (void)femu_sbuf_put_byte(&vb, '}');
+    femu_slice_t vrec_sl;
+    femu_slice_t vkey = auth_vcode_key(arena, sinfo);
+    if (vkey.ptr == NULL || !femu_sbuf_finish_arena(&vb, &vrec_sl)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 192U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#IdentitytoolkitRelyingpartySendVerificationCodeResponse\",\"sessionInfo\":");
+    (void)femu_sbuf_put_json_str(&rb, sinfo);
+    (void)femu_sbuf_put_byte(&rb, '}');
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (femu_btree_upsert(&staged, vkey, vrec_sl, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    svc->next_oob_seq = seq + 1ULL;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithPhoneNumber"))) {
+    const femu_json_val_t *jsi = femu_json_object_get(&jb, femu_slice_from_cstr("sessionInfo"));
+    const femu_json_val_t *jcd = femu_json_object_get(&jb, femu_slice_from_cstr("code"));
+    if (jsi == NULL || jsi->kind != FEMU_JSON_STRING || jsi->u.str_val.len == 0U ||
+        jcd == NULL || jcd->kind != FEMU_JSON_STRING || jcd->u.str_val.len == 0U) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "MISSING_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t vkey = auth_vcode_key(arena, jsi->u.str_val);
+    femu_slice_t vref;
+    if (vkey.ptr == NULL || !femu_btree_get(&svc->auth_store, vkey, &vref)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "SESSION_EXPIRED", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_slice_t vcopy = femu_svc_arena_dup(arena, vref);
+    femu_json_val_t jv;
+    if (femu_json_parse(vcopy, arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *jst = femu_json_object_get(&jv, femu_slice_from_cstr("state"));
+    const femu_json_val_t *jexp_cd = femu_json_object_get(&jv, femu_slice_from_cstr("code"));
+    const femu_json_val_t *jph = femu_json_object_get(&jv, femu_slice_from_cstr("phoneNumber"));
+    if ((jst != NULL && jst->kind == FEMU_JSON_INT64 && jst->u.int64_val != 1LL) ||
+        jexp_cd == NULL || jexp_cd->kind != FEMU_JSON_STRING ||
+        jph == NULL || jph->kind != FEMU_JSON_STRING ||
+        !femu_ct_slice_eq(jexp_cd->u.str_val, jcd->u.str_val)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_slice_t phone = jph->u.str_val;
+    femu_slice_t pkey = auth_phone_key(arena, phone);
+    if (pkey.ptr == NULL) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+    bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+    auth_user_rec_t urec;
+    memset(&urec, 0, sizeof(urec));
+    bool is_new = false, used_auto = false;
+    uint64_t next_seq_after = svc->next_uid_seq;
+    femu_slice_t old_phone = femu_slice_from_cstr("");
+
+    if (has_tok) {
+      femu_slice_t sess_uid;
+      const char *terr = "INVALID_ID_TOKEN";
+      if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            terr, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t ex_puid;
+      if (femu_btree_get(&svc->auth_store, pkey, &ex_puid) && !femu_slice_eq(ex_puid, sess_uid)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+      }
+      bool found = false;
+      if (!load_user_by_uid(&svc->auth_store, sess_uid, arena, &found, &urec, NULL) || !found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      old_phone = urec.phone_number;
+      urec.phone_number = phone;
+    } else {
+      femu_slice_t puid_ref;
+      if (femu_btree_get(&svc->auth_store, pkey, &puid_ref)) {
+        bool found = false;
+        if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, puid_ref), arena, &found, &urec, NULL) || !found) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (urec.disabled) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        }
+      } else {
+        if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        urec.phone_number = phone;
+        urec.token_version = svc->next_token_version;
+        is_new = true;
+        used_auto = true;
+      }
+    }
+
+    femu_slice_t ujson, id_tok, ref_tok;
+    femu_slice_t uk = auth_uid_key(arena, urec.uid);
+    if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
+        !issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("phone"), now, arena, &id_tok, &ref_tok)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (old_phone.len > 0U && !femu_slice_eq(old_phone, phone)) {
+      femu_slice_t opk = auth_phone_key(arena, old_phone);
+      if (opk.ptr == NULL || femu_btree_remove(&staged, opk, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+        femu_btree_upsert(&staged, pkey, urec.uid, NULL) != FEMU_STORE_OK ||
+        femu_btree_remove(&staged, vkey, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 384U);
+    (void)femu_sbuf_puts(&rb, "{\"localId\":");
+    (void)femu_sbuf_put_json_str(&rb, urec.uid);
+    (void)femu_sbuf_puts(&rb, ",\"phoneNumber\":");
+    (void)femu_sbuf_put_json_str(&rb, phone);
+    (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\",\"isNewUser\":");
+    (void)femu_sbuf_puts(&rb, is_new ? "true}" : "false}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    if (is_new) svc->next_token_version = urec.token_version + 1ULL;
+    if (used_auto) svc->next_uid_seq = next_seq_after;
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3l. `accounts:update` (incl. `oobCode` `VERIFY_EMAIL` / `VERIFY_AND_CHANGE_EMAIL`, `deleteAttribute`, `deleteProvider`) */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("update"))) {
+    const femu_json_val_t *joob = femu_json_object_get(&jb, femu_slice_from_cstr("oobCode"));
+    if (joob != NULL && joob->kind == FEMU_JSON_STRING && joob->u.str_val.len > 0U) {
+      femu_slice_t okey = auth_oob_key(arena, joob->u.str_val);
+      femu_slice_t oref;
+      uint8_t o_state = 0U, o_kind = 0U;
+      femu_json_val_t jo;
+      if (okey.ptr != NULL && femu_btree_get(&svc->auth_store, okey, &oref)) {
+        femu_slice_t ocopy = femu_svc_arena_dup(arena, oref);
+        if (femu_json_parse(ocopy, arena, &jo) == FEMU_JSON_OK && jo.kind == FEMU_JSON_OBJECT) {
+          const femu_json_val_t *js = femu_json_object_get(&jo, femu_slice_from_cstr("state"));
+          const femu_json_val_t *jk = femu_json_object_get(&jo, femu_slice_from_cstr("kindId"));
+          if (js != NULL && js->kind == FEMU_JSON_INT64) o_state = (uint8_t)js->u.int64_val;
+          if (jk != NULL && jk->kind == FEMU_JSON_INT64) o_kind = (uint8_t)jk->u.int64_val;
+        }
+      }
+      if (o_state != 1U || (o_kind != 3U && o_kind != 4U)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      }
+      const femu_json_val_t *juid = femu_json_object_get(&jo, femu_slice_from_cstr("uid"));
+      const femu_json_val_t *jem_oob = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
+      const femu_json_val_t *jnem = femu_json_object_get(&jo, femu_slice_from_cstr("newEmail"));
+      const femu_json_val_t *jhtv = femu_json_object_get(&jo, femu_slice_from_cstr("hasUidTver"));
+      const femu_json_val_t *jtv = femu_json_object_get(&jo, femu_slice_from_cstr("uidTver"));
+      const femu_json_val_t *jhoe = femu_json_object_get(&jo, femu_slice_from_cstr("hasOrigEmail"));
+      const femu_json_val_t *joe = femu_json_object_get(&jo, femu_slice_from_cstr("origEmail"));
+      femu_slice_t uid = (juid != NULL && juid->kind == FEMU_JSON_STRING) ? juid->u.str_val : femu_slice_from_cstr("");
+      bool has_uid_tver = (jhtv != NULL && jhtv->kind == FEMU_JSON_BOOL && jhtv->u.bool_val &&
+                           jtv != NULL && jtv->kind == FEMU_JSON_INT64 && jtv->u.int64_val >= 0LL);
+      uint64_t uid_tver = has_uid_tver ? (uint64_t)jtv->u.int64_val : 0ULL;
+      bool has_orig_email = (jhoe != NULL && jhoe->kind == FEMU_JSON_BOOL && jhoe->u.bool_val &&
+                             joe != NULL && joe->kind == FEMU_JSON_STRING);
+      femu_slice_t orig_email = has_orig_email ? joe->u.str_val : femu_slice_from_cstr("");
+      bool found = false;
+      auth_user_rec_t urec;
+      if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      }
+      bool stale_email =
+          (o_kind == 3U && (jem_oob == NULL || jem_oob->kind != FEMU_JSON_STRING || jem_oob->u.str_val.len == 0U ||
+                            !ascii_case_eq(urec.email, jem_oob->u.str_val))) ||
+          (o_kind == 4U && has_orig_email && !ascii_case_eq(urec.email, orig_email));
+      if ((has_uid_tver && urec.token_version != uid_tver) || stale_email) {
+        femu_cow_btree_t staged_rm;
+        femu_btree_fork_view(&svc->auth_store, &staged_rm);
+        if (femu_btree_remove(&staged_rm, okey, NULL) != FEMU_STORE_OK) {
+          femu_btree_destroy(&staged_rm);
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        femu_btree_adopt_fork(&svc->auth_store, &staged_rm);
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      }
+      if (urec.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t old_email = urec.email;
+      if (o_kind == 4U && jnem != NULL && jnem->kind == FEMU_JSON_STRING && jnem->u.str_val.len > 0U) {
+        femu_slice_t ex_u;
+        femu_slice_t nek = auth_email_key(arena, jnem->u.str_val);
+        if (nek.ptr == NULL) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (femu_btree_get(&svc->auth_store, nek, &ex_u) && !femu_slice_eq(ex_u, uid)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+        }
+        urec.email = jnem->u.str_val;
+      }
+      urec.email_verified = true;
+      femu_slice_t ujson;
+      femu_slice_t uk = auth_uid_key(arena, uid);
+      femu_slice_t uek = urec.email.len > 0U ? auth_email_key(arena, urec.email) : femu_slice_from_cstr("");
+      if (uk.ptr == NULL || (urec.email.len > 0U && uek.ptr == NULL) || !serialize_stored_user(&urec, arena, &ujson)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_cow_btree_t staged;
+      femu_btree_fork_view(&svc->auth_store, &staged);
+      if (old_email.len > 0U && !ascii_case_eq(old_email, urec.email)) {
+        femu_slice_t oek = auth_email_key(arena, old_email);
+        if (oek.ptr == NULL || femu_btree_remove(&staged, oek, NULL) != FEMU_STORE_OK) {
+          femu_btree_destroy(&staged);
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+      }
+      if ((urec.email.len > 0U && femu_btree_upsert(&staged, uek, uid, NULL) != FEMU_STORE_OK) ||
+          femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+          femu_btree_remove(&staged, okey, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_sbuf_t rb;
+      femu_sbuf_init(&rb, arena, 256U);
+      (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#SetAccountInfoResponse\",\"localId\":");
+      (void)femu_sbuf_put_json_str(&rb, uid);
+      (void)femu_sbuf_puts(&rb, ",\"email\":");
+      (void)femu_sbuf_put_json_str(&rb, urec.email);
+      (void)femu_sbuf_puts(&rb, ",\"emailVerified\":true}");
+      if (!femu_sbuf_finish_arena(&rb, out_body)) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_btree_adopt_fork(&svc->auth_store, &staged);
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      return true;
+    }
+
+    bool has_admin_only =
+        (femu_json_object_get(&jb, femu_slice_from_cstr("customAttributes")) != NULL ||
+         femu_json_object_get(&jb, femu_slice_from_cstr("emailVerified")) != NULL ||
+         femu_json_object_get(&jb, femu_slice_from_cstr("mfa")) != NULL ||
+         femu_json_object_get(&jb, femu_slice_from_cstr("linkProviderUserInfo")) != NULL ||
+         femu_json_object_get(&jb, femu_slice_from_cstr("disableUser")) != NULL);
+    if (has_admin_only && !admin_bypass) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "OPERATION_NOT_ALLOWED", out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_slice_t uid = femu_slice_from_cstr("");
+    const char *auth_err = "INVALID_ID_TOKEN";
+    if (!resolve_account_uid(svc, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          auth_err, out_status, out_reason, out_content_type, out_body);
+    }
+    bool found = false;
+    auth_user_rec_t urec;
+    if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (!found) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_slice_t old_email = urec.email;
+    femu_slice_t old_phone = urec.phone_number;
+    auth_idp_info_t old_provs[FEMU_AUTH_MAX_PROVIDERS];
+    size_t old_prov_cnt = urec.provider_count;
+    if (old_prov_cnt > 0U) memcpy(old_provs, urec.providers, old_prov_cnt * sizeof(auth_idp_info_t));
+
+    const femu_json_val_t *jnew_em = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    if (jnew_em != NULL) {
+      if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t ex_u;
+      femu_slice_t nek = auth_email_key(arena, jnew_em->u.str_val);
+      if (nek.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (femu_btree_get(&svc->auth_store, nek, &ex_u) && !femu_slice_eq(ex_u, uid)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+      }
+      if (!ascii_case_eq(old_email, jnew_em->u.str_val)) {
+        urec.email_verified = false;
+      }
+      urec.email = jnew_em->u.str_val;
+    }
+
+    const femu_json_val_t *jdn = femu_json_object_get(&jb, femu_slice_from_cstr("displayName"));
+    if (jdn != NULL && jdn->kind == FEMU_JSON_STRING) urec.display_name = jdn->u.str_val;
+    const femu_json_val_t *jpu = femu_json_object_get(&jb, femu_slice_from_cstr("photoUrl"));
+    if (jpu != NULL && jpu->kind == FEMU_JSON_STRING) urec.photo_url = jpu->u.str_val;
+    const femu_json_val_t *jev = femu_json_object_get(&jb, femu_slice_from_cstr("emailVerified"));
+    if (jev != NULL && jev->kind == FEMU_JSON_BOOL) urec.email_verified = jev->u.bool_val;
+    const femu_json_val_t *jdis = femu_json_object_get(&jb, femu_slice_from_cstr("disableUser"));
+    if (jdis != NULL && jdis->kind == FEMU_JSON_BOOL) urec.disabled = jdis->u.bool_val;
+
+    char new_pw_hex[65] = {0};
+    const femu_json_val_t *jnew_pw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
+    if (jnew_pw != NULL && jnew_pw->kind == FEMU_JSON_STRING) {
+      auth_hash_password_hex(svc, jnew_pw->u.str_val, new_pw_hex);
+      urec.password_hash = femu_slice_from_bytes((const uint8_t *)new_pw_hex, 64U);
+    }
+
+    femu_json_val_t parsed_claims;
+    const femu_json_val_t *jca = femu_json_object_get(&jb, femu_slice_from_cstr("customAttributes"));
+    if (jca != NULL) {
+      if (jca->kind != FEMU_JSON_STRING ||
+          femu_json_parse(jca->u.str_val, arena, &parsed_claims) != FEMU_JSON_OK ||
+          parsed_claims.kind != FEMU_JSON_OBJECT) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_CUSTOM_ATTRIBUTES", out_status, out_reason, out_content_type, out_body);
+      }
+      urec.custom_claims = &parsed_claims;
+    }
+
+    const femu_json_val_t *jda = femu_json_object_get(&jb, femu_slice_from_cstr("deleteAttribute"));
+    if (jda != NULL && jda->kind == FEMU_JSON_ARRAY) {
+      for (size_t i = 0U; i < jda->u.array_val.count; i++) {
+        if (jda->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
+        femu_slice_t attr = jda->u.array_val.items[i].u.str_val;
+        if (femu_slice_eq(attr, femu_slice_from_cstr("DISPLAY_NAME"))) urec.display_name = femu_slice_from_cstr("");
+        else if (femu_slice_eq(attr, femu_slice_from_cstr("PHOTO_URL"))) urec.photo_url = femu_slice_from_cstr("");
+      }
+    }
+
+    const femu_json_val_t *jdp = femu_json_object_get(&jb, femu_slice_from_cstr("deleteProvider"));
+    if (jdp != NULL && jdp->kind == FEMU_JSON_ARRAY) {
+      for (size_t i = 0U; i < jdp->u.array_val.count; i++) {
+        if (jdp->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
+        femu_slice_t dp = jdp->u.array_val.items[i].u.str_val;
+        if (femu_slice_eq(dp, femu_slice_from_cstr("password"))) {
+          urec.password_hash = femu_slice_from_cstr("");
+        } else if (femu_slice_eq(dp, femu_slice_from_cstr("phone"))) {
+          urec.phone_number = femu_slice_from_cstr("");
+        } else {
+          size_t w = 0U;
+          for (size_t k = 0U; k < urec.provider_count; k++) {
+            if (!femu_slice_eq(urec.providers[k].provider_id, dp)) urec.providers[w++] = urec.providers[k];
+          }
+          urec.provider_count = w;
+        }
+      }
+    }
+
+    femu_slice_t nujson, id_tok, ref_tok;
+    femu_slice_t uk = auth_uid_key(arena, uid);
+    if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson) ||
+        !issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (old_email.len > 0U && (urec.email.len == 0U || !ascii_case_eq(old_email, urec.email))) {
+      femu_slice_t oek = auth_email_key(arena, old_email);
+      if (oek.ptr == NULL || femu_btree_remove(&staged, oek, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    if (old_phone.len > 0U && !femu_slice_eq(old_phone, urec.phone_number)) {
+      femu_slice_t opk = auth_phone_key(arena, old_phone);
+      if (opk.ptr == NULL || femu_btree_remove(&staged, opk, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    for (size_t i = 0U; i < old_prov_cnt; i++) {
+      bool still_there = false;
+      for (size_t k = 0U; k < urec.provider_count; k++) {
+        if (femu_slice_eq(old_provs[i].provider_id, urec.providers[k].provider_id) &&
+            femu_slice_eq(old_provs[i].raw_id, urec.providers[k].raw_id)) {
+          still_there = true;
+          break;
+        }
+      }
+      if (!still_there) {
+        femu_slice_t oik = auth_idp_key(arena, old_provs[i].provider_id, old_provs[i].raw_id);
+        if (oik.ptr == NULL || femu_btree_remove(&staged, oik, NULL) != FEMU_STORE_OK) {
+          femu_btree_destroy(&staged);
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+      }
+    }
+    femu_slice_t uek = urec.email.len > 0U ? auth_email_key(arena, urec.email) : femu_slice_from_cstr("");
+    if ((urec.email.len > 0U && (uek.ptr == NULL || femu_btree_upsert(&staged, uek, uid, NULL) != FEMU_STORE_OK)) ||
+        femu_btree_upsert(&staged, uk, nujson, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    femu_sbuf_t rb;
+    femu_sbuf_init(&rb, arena, 384U);
+    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#SetAccountInfoResponse\",\"localId\":");
+    (void)femu_sbuf_put_json_str(&rb, uid);
+    (void)femu_sbuf_puts(&rb, ",\"email\":");
+    (void)femu_sbuf_put_json_str(&rb, urec.email);
+    (void)femu_sbuf_puts(&rb, ",\"displayName\":");
+    (void)femu_sbuf_put_json_str(&rb, urec.display_name);
+    (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    (void)femu_sbuf_puts(&rb, "}");
+    if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    return true;
+  }
+
+  /* 3m. `accounts:delete` (Cleans `uid/`, `email/`, `phone/`, & all `idp/` indices atomically!) */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("delete"))) {
+    femu_slice_t uid = femu_slice_from_cstr("");
+    const char *auth_err = "INVALID_ID_TOKEN";
+    if (!resolve_account_uid(svc, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          auth_err, out_status, out_reason, out_content_type, out_body);
+    }
+    bool found = false;
+    auth_user_rec_t urec;
+    if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (!found) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+    }
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (urec.email.len > 0U) {
+      femu_slice_t ek = auth_email_key(arena, urec.email);
+      if (ek.ptr == NULL || femu_btree_remove(&staged, ek, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    if (urec.phone_number.len > 0U) {
+      femu_slice_t pk = auth_phone_key(arena, urec.phone_number);
+      if (pk.ptr == NULL || femu_btree_remove(&staged, pk, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    for (size_t i = 0U; i < urec.provider_count; i++) {
+      femu_slice_t ik = auth_idp_key(arena, urec.providers[i].provider_id, urec.providers[i].raw_id);
+      if (ik.ptr == NULL || femu_btree_remove(&staged, ik, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    femu_slice_t uk = auth_uid_key(arena, uid);
+    if (uk.ptr == NULL || femu_btree_remove(&staged, uk, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    *out_body = femu_slice_from_cstr("{\"kind\":\"identitytoolkit#DeleteAccountResponse\"}");
+    return true;
+  }
+
+  return false;
+}

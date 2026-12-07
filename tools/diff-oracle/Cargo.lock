@@ -54,6 +54,7 @@ dependencies = [
  "fireemu-core-firestore",
  "fireemu-core-rules",
  "fireemu-core-session",
+ "fireemu-core-storage",
  "fireemu-core-types",
  "fireemu-proto-firestore",
  "prost",
@@ -62,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-auth"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "fireemu-core-limits",
  "fireemu-core-types",
@@ -70,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-firestore"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "fireemu-core-limits",
  "fireemu-core-types",
@@ -78,14 +79,14 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-limits"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-rules"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "fireemu-core-limits",
  "fireemu-core-types",
@@ -93,21 +94,28 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-session"
-version = "0.79.0"
+version = "0.79.1"
+dependencies = [
+ "fireemu-core-types",
+]
+
+[[package]]
+name = "fireemu-core-storage"
+version = "0.79.1"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-types"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "crc32c",
 ]
 
 [[package]]
 name = "fireemu-proto-firestore"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "prost",
  "prost-types",

@@ -228,7 +228,12 @@ static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *
     c->wlen = rem;
     c->wpos = 0U;
   }
-  if (buf_append_ex(&c->wbuf, &c->wlen, &c->wcap, 16U * 1024U * 1024U, data, len) != APPEND_OK) {
+  if (buf_append_ex(&c->wbuf,
+                    &c->wlen,
+                    &c->wcap,
+                    (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U,
+                    data,
+                    len) != APPEND_OK) {
     conn_close(srv, c);
     return false;
   }
@@ -881,19 +886,52 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_s
   return true;
 }
 
+static bool is_privileged_data_route(const femu_http1_req_t *req,
+                                     femu_wire_err_t pe,
+                                     const femu_rest_path_t *rp) {
+  if ((req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
+      (req->path_raw.len > 14U && memcmp(req->path_raw.ptr, "/storage/v1/b/", 14U) == 0) ||
+      (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0) ||
+      (req->path_raw.len > 23U && memcmp(req->path_raw.ptr, "/download/storage/v1/b/", 23U) == 0)) {
+    return true;
+  }
+  if (pe != FEMU_WIRE_OK) {
+    return false;
+  }
+  if (femu_slice_eq(rp->custom_method, femu_slice_from_cstr("securityRules"))) {
+    return true;
+  }
+  /* Match ALL `/emulator/...` routes on decoded `rp->segments` (identical to `femu_auth_dispatch_http1`
+   * and `clear_scoped_documents`), preventing percent-encoded bypasses such as `/%65mulator/v1/projects/...`! */
+  if (rp->segment_count >= 1U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("emulator"))) {
+    return true;
+  }
+  /* Also classify project-scoped Auth Admin routes (`.../projects/{p}/accounts...` & `...:queryAccounts`) as privileged */
+  if ((rp->segment_count == 5U &&
+       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
+       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+       femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
+       femu_slice_eq(rp->segments[4], femu_slice_from_cstr("accounts"))) ||
+      (rp->segment_count == 4U &&
+       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
+       femu_slice_eq(rp->segments[3], femu_slice_from_cstr("accounts"))) ||
+      (rp->segment_count == 4U &&
+       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
+       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
+       femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
+       femu_slice_eq(rp->custom_method, femu_slice_from_cstr("queryAccounts"))) ||
+      (rp->segment_count == 3U &&
+       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
+       femu_slice_eq(rp->custom_method, femu_slice_from_cstr("queryAccounts")))) {
+    return true;
+  }
+  return false;
+}
+
 static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
-  if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
-    static const femu_http_header_t kCors[3] = {
-        {{(const uint8_t *)"Access-Control-Allow-Origin", 27U}, {(const uint8_t *)"*", 1U}},
-        {{(const uint8_t *)"Access-Control-Allow-Methods", 28U},
-         {(const uint8_t *)"GET, POST, PUT, PATCH, DELETE, OPTIONS", 38U}},
-        {{(const uint8_t *)"Access-Control-Allow-Headers", 28U},
-         {(const uint8_t *)"Authorization, Content-Type", 27U}}};
-    send_http1_slice(srv, c, 204U, "No Content", NULL, kCors, 3U, femu_slice_from_bytes(NULL, 0U), ka);
-    return;
-  }
-
   if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
       femu_slice_eq(req->path_raw, femu_slice_from_cstr("/"))) {
     send_http1_json(srv, c, 200U, "OK", "{\"status\":\"ok\",\"emulator\":\"firestore\"}", ka);
@@ -901,7 +939,37 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   }
 
   femu_rest_path_t rp;
+  memset(&rp, 0, sizeof(rp));
   femu_wire_err_t pe = femu_rest_split_and_decode_path(req->path_raw, &srv->scratch_arena, &rp);
+  if (pe == FEMU_WIRE_ERR_OOM) {
+    send_http1_json(srv, c, 500U, "Internal Server Error",
+                    "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+    return;
+  }
+  bool is_priv_route = is_privileged_data_route(req, pe, &rp);
+
+  if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
+    if (is_priv_route) {
+      if (!enforce_admission_or_reply(srv, c, req, false, true)) {
+        return;
+      }
+      send_http1_slice(srv, c, 204U, "No Content", NULL, NULL, 0U, femu_slice_from_bytes(NULL, 0U), ka);
+      return;
+    }
+    static const char kAllowHdrs[] =
+        "Authorization, Content-Type, X-Goog-Upload-Protocol, X-Goog-Upload-Command, "
+        "X-Goog-Upload-Offset, X-Goog-Upload-Header-Content-Type, "
+        "X-Goog-Upload-Header-Content-Length, X-Goog-Upload-Size-Received, "
+        "X-Firebase-Storage-Version, Content-Range";
+    static const femu_http_header_t kCors[3] = {
+        {{(const uint8_t *)"Access-Control-Allow-Origin", 27U}, {(const uint8_t *)"*", 1U}},
+        {{(const uint8_t *)"Access-Control-Allow-Methods", 28U},
+         {(const uint8_t *)"GET, POST, PUT, PATCH, DELETE, OPTIONS", 38U}},
+        {{(const uint8_t *)"Access-Control-Allow-Headers", 28U},
+         {(const uint8_t *)kAllowHdrs, sizeof(kAllowHdrs) - 1U}}};
+    send_http1_slice(srv, c, 204U, "No Content", NULL, kCors, 3U, femu_slice_from_bytes(NULL, 0U), ka);
+    return;
+  }
 
   /* Scoped `DELETE /emulator/v1/projects/{project}/databases/{database}/documents` */
   if (pe == FEMU_WIRE_OK && femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&
@@ -967,27 +1035,33 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
-  /* Privileged GCS JSON API routes (`/b/...` and `/upload/storage/v1/b/...`):
-   * enforce browser privileged-route guard before dispatching (and `femu_services.c` requires `Bearer owner`). */
-  if ((req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
-      (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0)) {
+  femu_http1_req_t dispatched_req = *req;
+  if (is_priv_route) {
     if (!enforce_admission_or_reply(srv, c, req, false, true)) {
       return;
     }
+    /* Map a verified `Authorization: Bearer <control_token>` on privileged routes to admin bypass */
+    if (request_token_matches(srv, req)) {
+      for (size_t hi = 0U; hi < dispatched_req.header_count; hi++) {
+        if (hdr_name_ieq(dispatched_req.headers[hi].name, "authorization")) {
+          dispatched_req.headers[hi].value = femu_slice_from_cstr("Bearer owner");
+        }
+      }
+    }
   }
 
-  /* Dispatch Milestone 4 Firestore v1 REST (incl. legacy `PUT`), Auth, & Storage (`%2F`) routes */
+  /* Dispatch Firestore v1 REST (incl. legacy `PUT`), Auth, & Storage (`%2F`) routes */
   {
     uint16_t st_code = 500U;
     const char *st_reason = "Internal Server Error";
     const char *st_ct = "application/json";
-    femu_http_header_t extra[4];
+    femu_http_header_t extra[12];
     size_t extra_cnt = 0U;
     femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
     femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
     uint64_t prev_mut = srv->services.mutation_seq;
     if (femu_services_dispatch_http1(&srv->services,
-                                     req,
+                                     &dispatched_req,
                                      femu_slice_from_cstr(srv->project_id),
                                      now,
                                      &srv->scratch_arena,
@@ -997,6 +1071,18 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                      extra,
                                      &extra_cnt,
                                      &rbody)) {
+      if (!is_priv_route && extra_cnt + 2U <= 12U) {
+        static const char kExposeHdrs[] =
+            "Location, Range, X-Goog-Upload-URL, X-Goog-Upload-Status, "
+            "X-Goog-Upload-Chunk-Granularity, X-Goog-Upload-Size-Received, "
+            "X-Goog-Upload-Control-URL";
+        extra[extra_cnt].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
+        extra[extra_cnt].value = femu_slice_from_cstr("*");
+        extra_cnt++;
+        extra[extra_cnt].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
+        extra[extra_cnt].value = femu_slice_from_cstr(kExposeHdrs);
+        extra_cnt++;
+      }
       send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
       if (srv->services.mutation_seq != prev_mut) {
         notify_active_h2_listen_streams(srv, c);
@@ -2373,9 +2459,32 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
+#define FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES ((size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 65536U)
+
+static bool is_storage_http1_head(const uint8_t *buf, size_t len) {
+  size_t sp = 0U;
+  while (sp < len && sp < 16U && buf[sp] != ' ' && buf[sp] != '\r' && buf[sp] != '\n') sp++;
+  if (sp >= len || buf[sp] != ' ') return false;
+  const uint8_t *p = buf + sp + 1U;
+  size_t rem = len - (sp + 1U);
+  if (rem >= 3U && memcmp(p, "/v0", 3U) == 0 &&
+      (rem == 3U || p[3] == '/' || p[3] == '?' || p[3] == ' ')) {
+    return true;
+  }
+  if (rem >= 3U && memcmp(p, "/b/", 3U) == 0) return true;
+  if (rem >= 14U && memcmp(p, "/storage/v1/b/", 14U) == 0) return true;
+  if (rem >= 21U && memcmp(p, "/upload/storage/v1/b/", 21U) == 0) return true;
+  if (rem >= 23U && memcmp(p, "/download/storage/v1/b/", 23U) == 0) return true;
+  return false;
+}
+
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
-  size_t max_body = c->is_control ? FEMU_CONTROL_MAX_BODY_BYTES : FEMU_FIRESTORE_MAX_REQUEST_BYTES;
   while (c->active && !c->close_after_write && c->rlen > 0U) {
+    bool is_st_head = !c->is_control && is_storage_http1_head(c->rbuf, c->rlen);
+    size_t max_body = c->is_control
+                          ? FEMU_CONTROL_MAX_BODY_BYTES
+                          : (is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES
+                                        : FEMU_FIRESTORE_MAX_REQUEST_BYTES);
     femu_arena_reset_state(&srv->scratch_arena);
     femu_http1_req_t req;
     femu_wire_err_t we = femu_http1_parse_request(
@@ -2395,12 +2504,18 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
-      send_http1_json(
-          srv, c, c->is_control ? 413U : 400U, c->is_control ? "Payload Too Large" : "Bad Request",
-          c->is_control
-              ? "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}"
-              : "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}",
-          false);
+      if (c->is_control) {
+        send_http1_json(srv, c, 413U, "Payload Too Large",
+                        "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
+      } else if (is_st_head) {
+        send_http1_json(srv, c, 413U, "Payload Too Large",
+                        "{\"error\":{\"code\":413,\"message\":\"Object too large\",\"errors\":[{\"reason\":\"uploadTooLarge\"}]}}",
+                        false);
+      } else {
+        send_http1_json(srv, c, 400U, "Bad Request",
+                        "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}",
+                        false);
+      }
       break;
     }
     if (we != FEMU_WIRE_OK) {
@@ -2428,9 +2543,6 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
 
 static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   uint8_t tmp[16384];
-  size_t max_buf =
-      c->is_control ? (FEMU_CONTROL_MAX_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 64U)
-                    : (FEMU_FIRESTORE_MAX_REQUEST_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U);
 
   /* Alternate bounded socket reads (at most 8 chunks per reactor turn for fairness) with protocol
    * parsing so arbitrarily many small pipelined HTTP/1.1 requests never hit single-request caps! */
@@ -2447,16 +2559,30 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       c->peer_eof = true;
       break;
     }
+    bool is_st_head = !c->is_control &&
+                      (c->rlen > 0U ? is_storage_http1_head(c->rbuf, c->rlen)
+                                    : is_storage_http1_head(tmp, (size_t)r));
+    size_t max_buf =
+        c->is_control
+            ? (FEMU_CONTROL_MAX_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 64U)
+            : ((is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
+               FEMU_HTTP1_MAX_HEADER_BYTES + 1024U);
     append_res_t ar = buf_append_ex(&c->rbuf, &c->rlen, &c->rcap, max_buf, tmp, (size_t)r);
     if (ar != APPEND_OK) {
       if (ar == APPEND_LIMIT && (c->proto == FEMU_CONN_PROTO_HTTP1 || c->is_control)) {
         femu_arena_reset_state(&srv->scratch_arena);
-        send_http1_json(
-            srv, c, c->is_control ? 413U : 400U, c->is_control ? "Payload Too Large" : "Bad Request",
-            c->is_control
-                ? "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}"
-                : "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}",
-            false);
+        if (c->is_control) {
+          send_http1_json(srv, c, 413U, "Payload Too Large",
+                          "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
+        } else if (is_st_head) {
+          send_http1_json(srv, c, 413U, "Payload Too Large",
+                          "{\"error\":{\"code\":413,\"message\":\"Object too large\",\"errors\":[{\"reason\":\"uploadTooLarge\"}]}}",
+                          false);
+        } else {
+          send_http1_json(srv, c, 400U, "Bad Request",
+                          "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}",
+                          false);
+        }
         if (c->active) conn_flush_writes(srv, c);
       } else {
         conn_close(srv, c);

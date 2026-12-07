@@ -27,9 +27,10 @@
 #define FEMU_CEL_DOC_READS_STORAGE      2U        /* Cross-service `firestore.get` in Storage rules */
 #define FEMU_CEL_MAX_PATH_SEGS          256U      /* Covers 3 prefix + 200 (100 col/doc pairs) + abstract segs */
 
-/* Query-proof path markers (`fireemu_core_rules::eval` `ABSTRACT_SEGMENT` & `ABSTRACT_PREFIX`) */
+/* Query-proof path markers (`fireemu_core_rules::eval` `ABSTRACT_SEGMENT`, `ABSTRACT_PREFIX`, `ABSTRACT_LIST_PREFIX`) */
 #define FEMU_CEL_ABSTRACT_SEGMENT       "fireemu-placeholder"
 #define FEMU_CEL_ABSTRACT_PREFIX        "fireemu-any-prefix"
+#define FEMU_CEL_ABSTRACT_LIST_PREFIX   "fireemu-list-prefix"
 
 typedef enum {
   FEMU_CEL_OK = 0,
@@ -254,6 +255,8 @@ femu_cel_err_t femu_cel_compile(femu_slice_t source,
                                 uint32_t *out_err_col);
 
 void femu_cel_destroy(femu_cel_ruleset_t *rules);
+
+uint8_t femu_cel_get_rules_version(const femu_cel_ruleset_t *rules);
 
 /* Convert a Firestore `femu_value_t` into a `femu_cel_val_t` inside `arena` */
 bool femu_cel_val_from_firestore(const femu_value_t *fv,

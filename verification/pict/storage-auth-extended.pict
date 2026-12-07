@@ -1,0 +1,14 @@
+# Milestone 6 combinatorial model: Storage (List, Metadata PATCH, Multipart, Resumable) & Auth (Anon, OAuth IDP, OOB/Phone, Admin Query)
+Endpoint: StorageList, StoragePatch, StorageMultipart, StorageResumable, AuthAnonUpgrade, AuthOAuthIdp, AuthOobAndPhone, AuthAdminListQuery
+DialectOrMode: FirebaseV0, GcsAdmin, EndUserAuth, AdminOwnerAuth
+RulesOrGuard: RulesV2Allow, RulesV1OrDeny, PrecondMatchOk, PrecondFailOrNotMod, TokenValid, TokenInvalidOrUnverified
+EdgeCase: NormalFlow, DelimOrPageBoundary, OffsetOrBoundaryEdge, MissingOrReplayEdge
+
+# Domain-specific constraints so every generated row maps to a concrete executable scenario
+IF [Endpoint] IN {"StorageList", "StoragePatch", "StorageMultipart", "StorageResumable"} THEN [DialectOrMode] IN {"FirebaseV0", "GcsAdmin"};
+IF [Endpoint] IN {"AuthAnonUpgrade", "AuthOAuthIdp"} THEN [DialectOrMode] = "EndUserAuth";
+IF [Endpoint] = "AuthOobAndPhone" THEN [DialectOrMode] IN {"EndUserAuth", "AdminOwnerAuth"};
+IF [Endpoint] = "AuthAdminListQuery" THEN [DialectOrMode] = "AdminOwnerAuth";
+IF [DialectOrMode] = "FirebaseV0" THEN [RulesOrGuard] IN {"RulesV2Allow", "RulesV1OrDeny"};
+IF [DialectOrMode] = "GcsAdmin" THEN [RulesOrGuard] IN {"PrecondMatchOk", "PrecondFailOrNotMod"};
+IF [DialectOrMode] IN {"EndUserAuth", "AdminOwnerAuth"} THEN [RulesOrGuard] IN {"TokenValid", "TokenInvalidOrUnverified"};

@@ -8160,6 +8160,2021 @@ static void test_m5_r4_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
+static bool m6_json_extract_string_field(const char *json,
+                                         const char *key,
+                                         char *out_buf,
+                                         size_t out_cap) {
+  char pat[128];
+  int pn = snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+  if (pn <= 0 || (size_t)pn >= sizeof(pat)) return false;
+  const char *p = strstr(json, pat);
+  if (p == NULL) return false;
+  p += (size_t)pn;
+  const char *e = strchr(p, '"');
+  if (e == NULL) return false;
+  size_t len = (size_t)(e - p);
+  if (len + 1U > out_cap) return false;
+  memcpy(out_buf, p, len);
+  out_buf[len] = '\0';
+  return true;
+}
+
+static bool m6_find_extra_hdr(const femu_http_header_t *xh,
+                              size_t xhc,
+                              const char *name_lc,
+                              femu_slice_t *out_val) {
+  size_t nlen = strlen(name_lc);
+  for (size_t i = 0U; i < xhc; i++) {
+    if (xh[i].name.len != nlen) continue;
+    bool eq = true;
+    for (size_t k = 0U; k < nlen; k++) {
+      uint8_t ca = xh[i].name.ptr[k], cb = (uint8_t)name_lc[k];
+      if (ca >= 'A' && ca <= 'Z') ca = (uint8_t)(ca + 32U);
+      if (cb >= 'A' && cb <= 'Z') cb = (uint8_t)(cb + 32U);
+      if (ca != cb) { eq = false; break; }
+    }
+    if (eq) {
+      *out_val = xh[i].value;
+      return true;
+    }
+  }
+  return false;
+}
+
+static uint16_t m6_dispatch_req(femu_services_t *svc,
+                                femu_arena_t *arena,
+                                femu_i128_t now,
+                                const char *method,
+                                const char *path,
+                                const char *query,
+                                const femu_http_header_t *hdrs,
+                                size_t hdr_cnt,
+                                femu_slice_t body,
+                                femu_http_header_t *out_xh,
+                                size_t *out_xhc,
+                                femu_slice_t *out_rbody) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr(method);
+  req.path_raw = femu_slice_from_cstr(path);
+  req.query_raw = femu_slice_from_cstr(query != NULL ? query : "");
+  for (size_t i = 0U; i < hdr_cnt; i++) req.headers[i] = hdrs[i];
+  req.header_count = hdr_cnt;
+  req.body = body;
+  uint16_t st = 500U;
+  const char *rsn = NULL, *ct = NULL;
+  CHECK(femu_services_dispatch_http1(
+      svc, &req, femu_slice_from_cstr("p1"), now, arena, &st, &rsn, &ct, out_xh, out_xhc, out_rbody));
+  return st;
+}
+
+static void run_pict_storage_auth_extended(void) {
+  FILE *fp = fopen("verification/pict/storage-auth-extended.tsv", "r");
+  CHECK(fp != NULL);
+  char line[512];
+  CHECK(fgets(line, sizeof(line), fp) != NULL); /* header */
+  size_t rows = 0U;
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 524288U));
+  const femu_i128_t now = femu_i128_from_sec_nanos(1788004860LL, 0U);
+
+  static const char kRulesV2Allow[] =
+      "rules_version = '2';\n"
+      "service firebase.storage {\n"
+      "  match /b/{bucket}/o {\n"
+      "    match /pub/{file} {\n"
+      "      allow get, list: if true;\n"
+      "      allow create, update, delete: if true;\n"
+      "    }\n"
+      "    match /rec/{allPaths=**} {\n"
+      "      allow read, write: if true;\n"
+      "    }\n"
+      "  }\n"
+      "}\n";
+
+  static const char kRulesV1[] =
+      "rules_version = '1';\n"
+      "service firebase.storage {\n"
+      "  match /b/{bucket}/o {\n"
+      "    match /{allPaths=**} {\n"
+      "      allow read, write: if false;\n"
+      "    }\n"
+      "  }\n"
+      "}\n";
+
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    char *cols[4] = {0};
+    char *p = line;
+    for (int i = 0; i < 4; i++) {
+      cols[i] = p;
+      char *tab = strpbrk(p, "\t\r\n");
+      if (tab != NULL) {
+        *tab = '\0';
+        p = tab + 1;
+      }
+    }
+    const char *ep = cols[0];
+    const char *dialect = cols[1];
+    const char *guard = cols[2];
+    const char *edge = cols[3];
+
+    femu_arena_reset_state(&arena);
+    femu_cow_btree_t ftree;
+    femu_btree_init(&ftree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &ftree));
+
+    femu_http_header_t owner_hdr[1] = {
+        {femu_slice_from_cstr("authorization"), femu_slice_from_cstr("Bearer owner")}};
+    femu_http_header_t xh[8];
+    size_t xhc = 0U;
+    femu_slice_t rbody = femu_slice_from_cstr("");
+
+    if (strncmp(ep, "Storage", 7U) == 0) {
+      const bool is_gcs = (strcmp(dialect, "GcsAdmin") == 0);
+      const bool v1_or_deny = (strcmp(guard, "RulesV1OrDeny") == 0);
+      const bool pre_fail = (strcmp(guard, "PrecondFailOrNotMod") == 0);
+
+      /* Seed 3 objects via privileged `Bearer owner` before setting rules */
+      const char *seed_names[3] = {"pub/a.txt", "pub/b.txt", "pub/sub/c.txt"};
+      for (int s = 0; s < 3; s++) {
+        char q[64];
+        snprintf(q, sizeof(q), "name=%s", seed_names[s]);
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/bkt/o", q, owner_hdr, 1U,
+                              femu_slice_from_cstr("seed"), xh, &xhc, &rbody) == 200U);
+      }
+
+      if (!is_gcs) {
+        uint32_t ln = 0U, cl = 0U;
+        const char *rsrc = v1_or_deny ? kRulesV1 : kRulesV2Allow;
+        CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(rsrc), &ln, &cl) == FEMU_CEL_OK);
+      }
+
+      if (strcmp(ep, "StorageList") == 0) {
+        if (!is_gcs) {
+          if (v1_or_deny) {
+            /* `rules_version = '1'` MUST refuse Storage `list` with `400`! */
+            uint16_t st = m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/bkt/o",
+                                          "prefix=pub/&delimiter=/", NULL, 0U,
+                                          femu_slice_from_cstr(""), xh, &xhc, &rbody);
+            CHECK(st == 400U);
+          } else if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+            CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/bkt/o",
+                                  "prefix=pub/&delimiter=/&maxResults=0", NULL, 0U,
+                                  femu_slice_from_cstr(""), xh, &xhc, &rbody) == 400U);
+          } else if (strcmp(edge, "MissingOrReplayEdge") == 0) {
+            CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/bkt/o",
+                                  "prefix=pub_no_slash&delimiter=/", NULL, 0U,
+                                  femu_slice_from_cstr(""), xh, &xhc, &rbody) == 400U);
+          } else {
+            /* `delimiter=/` single-segment wildcard `{file}` allows `prefix=pub/` + Base64 paging */
+            uint16_t st = m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/bkt/o",
+                                          "prefix=pub/&delimiter=/&maxResults=2", NULL, 0U,
+                                          femu_slice_from_cstr(""), xh, &xhc, &rbody);
+            CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"nextPageToken\":\"") != NULL);
+            char ptok[128];
+            CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "nextPageToken", ptok, sizeof(ptok)));
+            char q2[192];
+            snprintf(q2, sizeof(q2), "prefix=pub/&delimiter=/&maxResults=2&pageToken=%s", ptok);
+            st = m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/bkt/o", q2, NULL, 0U,
+                                 femu_slice_from_cstr(""), xh, &xhc, &rbody);
+            CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"pub/sub/\"") != NULL &&
+                  strstr((const char *)rbody.ptr, "nextPageToken") == NULL);
+          }
+        } else {
+          if (pre_fail && strcmp(edge, "MissingOrReplayEdge") == 0) {
+            /* Unprivileged caller on GCS `/b/...` -> `403` */
+            CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/b/bkt/o", "", NULL, 0U,
+                                  femu_slice_from_cstr(""), xh, &xhc, &rbody) == 403U);
+          } else if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+            uint16_t st = m6_dispatch_req(&svc, &arena, now, "GET", "/storage/v1/b/bkt/o",
+                                          "maxResults=0", owner_hdr, 1U,
+                                          femu_slice_from_cstr(""), xh, &xhc, &rbody);
+            CHECK(st == 200U && strcmp((const char *)rbody.ptr, "{\"kind\":\"storage#objects\"}") == 0);
+          } else {
+            uint16_t st = m6_dispatch_req(&svc, &arena, now, "GET", "/b/bkt/o",
+                                          "prefix=pub/&delimiter=/&maxResults=2", owner_hdr, 1U,
+                                          femu_slice_from_cstr(""), xh, &xhc, &rbody);
+            CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"nextPageToken\":\"pub/sub/\"") != NULL);
+          }
+        }
+      } else if (strcmp(ep, "StoragePatch") == 0) {
+        if (!is_gcs) {
+          if (strcmp(edge, "MissingOrReplayEdge") == 0 || v1_or_deny) {
+            const char *path = strcmp(edge, "MissingOrReplayEdge") == 0
+                                   ? "/v0/b/bkt/o/pub%2Fmissing.txt"
+                                   : "/v0/b/bkt/o/pub%2Fa.txt";
+            uint16_t st = m6_dispatch_req(&svc, &arena, now, "PATCH", path, "", NULL, 0U,
+                                          femu_slice_from_cstr("{\"metadata\":{\"k\":\"v\"}}"),
+                                          xh, &xhc, &rbody);
+            CHECK(st == 403U);
+          } else {
+            uint16_t st = m6_dispatch_req(&svc, &arena, now, "PATCH", "/v0/b/bkt/o/pub%2Fa.txt", "",
+                                          NULL, 0U,
+                                          femu_slice_from_cstr("{\"contentDisposition\":\"inline\",\"metadata\":{\"k1\":\"v1\"}}"),
+                                          xh, &xhc, &rbody);
+            CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"metageneration\":\"2\"") != NULL &&
+                  strstr((const char *)rbody.ptr, "\"k1\":\"v1\"") != NULL);
+          }
+        } else {
+          if (pre_fail) {
+            CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/b/bkt/o/pub%2Fa.txt",
+                                  "ifMetagenerationMatch=99", owner_hdr, 1U,
+                                  femu_slice_from_cstr("{\"cacheControl\":\"no-store\"}"),
+                                  xh, &xhc, &rbody) == 412U);
+            CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/b/bkt/o/pub%2Fa.txt",
+                                  "ifMetagenerationNotMatch=1", owner_hdr, 1U,
+                                  femu_slice_from_cstr("{\"cacheControl\":\"no-store\"}"),
+                                  xh, &xhc, &rbody) == 304U);
+          } else if (strcmp(edge, "MissingOrReplayEdge") == 0) {
+            CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/b/bkt/o/pub%2Fmissing.txt", "",
+                                  owner_hdr, 1U, femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 404U);
+          } else {
+            uint16_t st = m6_dispatch_req(&svc, &arena, now, "PATCH", "/storage/v1/b/bkt/o/pub%2Fa.txt",
+                                          "ifMetagenerationMatch=1", owner_hdr, 1U,
+                                          femu_slice_from_cstr("{\"cacheControl\":\"public\"}"),
+                                          xh, &xhc, &rbody);
+            CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"metageneration\":\"2\"") != NULL);
+          }
+        }
+      } else if (strcmp(ep, "StorageMultipart") == 0) {
+        if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+          /* Boundary > 70 bytes -> `400` */
+          femu_http_header_t bh[2] = {
+              {femu_slice_from_cstr("content-type"),
+               femu_slice_from_cstr("multipart/related; boundary=12345678901234567890123456789012345678901234567890123456789012345678901")},
+              owner_hdr[0]};
+          const char *mp_path = is_gcs ? "/upload/storage/v1/b/bkt/o" : "/v0/b/bkt/o";
+          CHECK(m6_dispatch_req(&svc, &arena, now, "POST", mp_path, "uploadType=multipart&name=pub/mp.txt",
+                                bh, is_gcs ? 2U : 1U, femu_slice_from_cstr("--x--"), xh, &xhc, &rbody) == 400U);
+        } else {
+          static const char kMpBody[] =
+              "--bnd123\r\n"
+              "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+              "{\"name\":\"pub/mp.txt\",\"contentType\":\"text/plain\",\"metadata\":{\"tag\":\"mp\"}}\r\n"
+              "--bnd123\r\n"
+              "Content-Type: text/plain\r\n\r\n"
+              "hello-multipart\r\n"
+              "--bnd123--";
+          femu_http_header_t bh[2] = {
+              {femu_slice_from_cstr("content-type"),
+               femu_slice_from_cstr("multipart/related; boundary=bnd123")},
+              owner_hdr[0]};
+          const char *mp_path = is_gcs ? "/upload/storage/v1/b/bkt/o" : "/v0/b/bkt/o";
+          const char *q = (is_gcs && pre_fail)
+                              ? "uploadType=multipart&name=pub/a.txt&ifGenerationMatch=0"
+                              : "uploadType=multipart";
+          uint16_t st = m6_dispatch_req(&svc, &arena, now, "POST", mp_path, q,
+                                        bh, is_gcs ? 2U : 1U,
+                                        femu_slice_from_bytes((const uint8_t *)kMpBody, sizeof(kMpBody) - 1U),
+                                        xh, &xhc, &rbody);
+          if (!is_gcs && v1_or_deny) CHECK(st == 403U);
+          else if (is_gcs && pre_fail) CHECK(st == 412U);
+          else CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"size\":\"15\"") != NULL);
+        }
+      } else if (strcmp(ep, "StorageResumable") == 0) {
+        if (!is_gcs) {
+          femu_http_header_t sh[3] = {
+              {femu_slice_from_cstr("x-goog-upload-protocol"), femu_slice_from_cstr("resumable")},
+              {femu_slice_from_cstr("x-goog-upload-command"), femu_slice_from_cstr("start")},
+              {femu_slice_from_cstr("x-goog-upload-header-content-type"), femu_slice_from_cstr("text/plain")}};
+          uint16_t st = m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/bkt/o",
+                                        "uploadType=resumable&name=pub/res.txt", sh, 3U,
+                                        femu_slice_from_cstr("{\"metadata\":{\"r\":\"1\"}}"),
+                                        xh, &xhc, &rbody);
+          CHECK(st == 200U);
+          femu_slice_t uurl;
+          CHECK(m6_find_extra_hdr(xh, xhc, "x-goog-upload-url", &uurl));
+          const char *uid_p = strstr((const char *)uurl.ptr, "upload_id=");
+          CHECK(uid_p != NULL);
+          uid_p += 10;
+          const char *uid_e = strchr(uid_p, '&');
+          size_t uid_l = uid_e != NULL ? (size_t)(uid_e - uid_p) : strlen(uid_p);
+          char uid_buf[64], q_up[128];
+          memcpy(uid_buf, uid_p, uid_l);
+          uid_buf[uid_l] = '\0';
+          snprintf(q_up, sizeof(q_up), "name=pub/res.txt&upload_id=%s", uid_buf);
+
+          if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+            femu_http_header_t uh[2] = {
+                {femu_slice_from_cstr("x-goog-upload-command"), femu_slice_from_cstr("upload")},
+                {femu_slice_from_cstr("x-goog-upload-offset"), femu_slice_from_cstr("5")}};
+            CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/bkt/o", q_up, uh, 2U,
+                                  femu_slice_from_cstr("abcd"), xh, &xhc, &rbody) == 400U);
+          }
+          femu_http_header_t fh[2] = {
+              {femu_slice_from_cstr("x-goog-upload-command"), femu_slice_from_cstr("upload, finalize")},
+              {femu_slice_from_cstr("x-goog-upload-offset"), femu_slice_from_cstr("0")}};
+          st = m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/bkt/o", q_up, fh, 2U,
+                               femu_slice_from_cstr("chunk-ok"), xh, &xhc, &rbody);
+          if (v1_or_deny) {
+            CHECK(st == 403U);
+          } else {
+            CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"size\":\"8\"") != NULL);
+          }
+        } else {
+          const char *q_init = pre_fail
+                                   ? "uploadType=resumable&name=pub/a.txt&ifGenerationMatch=0"
+                                   : "uploadType=resumable&name=pub/gcs_res.txt";
+          uint16_t st = m6_dispatch_req(&svc, &arena, now, "POST", "/upload/storage/v1/b/bkt/o",
+                                        q_init, owner_hdr, 1U, femu_slice_from_cstr("{}"),
+                                        xh, &xhc, &rbody);
+          if (pre_fail) {
+            CHECK(st == 412U);
+          } else {
+            CHECK(st == 200U);
+            femu_slice_t loc;
+            CHECK(m6_find_extra_hdr(xh, xhc, "location", &loc));
+            const char *uid_p = strstr((const char *)loc.ptr, "upload_id=");
+            CHECK(uid_p != NULL);
+            char q_put[128];
+            snprintf(q_put, sizeof(q_put), "uploadType=resumable&%s", uid_p);
+
+            if (strcmp(edge, "MissingOrReplayEdge") == 0) {
+              CHECK(m6_dispatch_req(&svc, &arena, now, "DELETE", "/upload/storage/v1/b/bkt/o",
+                                    q_put, owner_hdr, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 499U);
+            } else {
+              if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+                femu_http_header_t bad_rh[2] = {
+                    owner_hdr[0],
+                    {femu_slice_from_cstr("content-range"), femu_slice_from_cstr("bytes 4-7/8")}};
+                CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/bkt/o",
+                                      q_put, bad_rh, 2U, femu_slice_from_cstr("efgh"), xh, &xhc, &rbody) == 400U);
+              }
+              femu_http_header_t rh1[2] = {
+                  owner_hdr[0],
+                  {femu_slice_from_cstr("content-range"), femu_slice_from_cstr("bytes 0-3/8")}};
+              CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/bkt/o",
+                                    q_put, rh1, 2U, femu_slice_from_cstr("abcd"), xh, &xhc, &rbody) == 308U);
+              femu_http_header_t rh2[2] = {
+                  owner_hdr[0],
+                  {femu_slice_from_cstr("content-range"), femu_slice_from_cstr("bytes 4-7/8")}};
+              CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/bkt/o",
+                                    q_put, rh2, 2U, femu_slice_from_cstr("efgh"), xh, &xhc, &rbody) == 200U);
+            }
+          }
+        }
+      }
+    } else if (strcmp(ep, "AuthAnonUpgrade") == 0) {
+      /* Anonymous `signUp` `{}` */
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp",
+                            "", NULL, 0U, femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+      char anon_uid[64], anon_tok[1024];
+      CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", anon_uid, sizeof(anon_uid)));
+      CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", anon_tok, sizeof(anon_tok)));
+
+      if (strcmp(guard, "TokenValid") == 0) {
+        char up_body[1400];
+        int un = snprintf(up_body, sizeof(up_body),
+                          "{\"idToken\":\"%s\",\"email\":\"up@example.com\",\"password\":\"pw123456\"}",
+                          anon_tok);
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                              femu_slice_from_bytes((const uint8_t *)up_body, (size_t)un),
+                              xh, &xhc, &rbody) == 200U);
+        char up_uid[64];
+        CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", up_uid, sizeof(up_uid)));
+        CHECK(strcmp(anon_uid, up_uid) == 0);
+      } else if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+        char up_body[1400];
+        int un = snprintf(up_body, sizeof(up_body), "{\"idToken\":\"%s\"}", anon_tok);
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                              femu_slice_from_bytes((const uint8_t *)up_body, (size_t)un),
+                              xh, &xhc, &rbody) == 400U);
+      } else {
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                              femu_slice_from_cstr("{\"idToken\":\"bad.jwt.tok\",\"email\":\"x@y.z\",\"password\":\"pw\"}"),
+                              xh, &xhc, &rbody) == 400U);
+      }
+    } else if (strcmp(ep, "AuthOAuthIdp") == 0) {
+      if (strcmp(guard, "TokenInvalidOrUnverified") == 0) {
+        /* Pre-seed password user `alice@example.com`, then sign in with unverified GitHub assertion -> `needConfirmation:true`! */
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                              femu_slice_from_cstr("{\"email\":\"alice@example.com\",\"password\":\"pw123456\"}"),
+                              xh, &xhc, &rbody) == 200U);
+        static const char kUnverIdp[] =
+            "{\"requestUri\":\"http://localhost/cb\","
+            "\"postBody\":\"providerId=github.com&id_token=%7B%22sub%22%3A%22gh-1%22%2C%22email%22%3A%22alice%40example.com%22%2C%22email_verified%22%3Afalse%7D\"}";
+        uint16_t st = m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                                      femu_slice_from_cstr(kUnverIdp), xh, &xhc, &rbody);
+        CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"needConfirmation\":true") != NULL);
+      } else {
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:createAuthUri", "", NULL, 0U,
+                              femu_slice_from_cstr("{\"identifier\":\"bob@example.com\",\"continueUri\":\"https://localhost/cb\"}"),
+                              xh, &xhc, &rbody) == 200U);
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:createAuthUri", "", NULL, 0U,
+                              femu_slice_from_cstr("{\"providerId\":\"google.com\",\"continueUri\":\"https://localhost/cb\"}"),
+                              xh, &xhc, &rbody) == 501U);
+        static const char kVerIdp[] =
+            "{\"requestUri\":\"http://localhost/cb#id_token=%7B%22sub%22%3A%22g-42%22%2C%22email%22%3A%22g42%40example.com%22%7D\","
+            "\"postBody\":\"providerId=google.com\"}";
+        uint16_t st = m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                                      femu_slice_from_cstr(kVerIdp), xh, &xhc, &rbody);
+        CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"federatedId\":\"g-42\"") != NULL);
+        if (strcmp(edge, "MissingOrReplayEdge") == 0) {
+          /* Linking already-claimed `google.com/g-42` onto a second user without `returnIdpCredential` -> `400 FEDERATED_USER_ID_ALREADY_LINKED` */
+          CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                                femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+          char tok2[1024], link_b[1400];
+          CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", tok2, sizeof(tok2)));
+          snprintf(link_b, sizeof(link_b),
+                   "{\"idToken\":\"%s\",\"requestUri\":\"http://localhost/cb\","
+                   "\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22g-42%%22%%7D\"}",
+                   tok2);
+          CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                                femu_slice_from_cstr(link_b), xh, &xhc, &rbody) == 400U);
+          CHECK(strstr((const char *)rbody.ptr, "FEDERATED_USER_ID_ALREADY_LINKED") != NULL);
+        }
+      }
+    } else if (strcmp(ep, "AuthOobAndPhone") == 0) {
+      const bool is_admin = (strcmp(dialect, "AdminOwnerAuth") == 0);
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                            femu_slice_from_cstr("{\"email\":\"oob@example.com\",\"password\":\"oldpw1\"}"),
+                            xh, &xhc, &rbody) == 200U);
+      if (is_admin && strcmp(guard, "TokenInvalidOrUnverified") == 0) {
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", owner_hdr, 1U,
+                              femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"missing@example.com\",\"returnOobLink\":true}"),
+                              xh, &xhc, &rbody) == 400U);
+      } else if (!is_admin && strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+        /* EndUser passing `returnOobLink: true` without `Bearer owner` -> `400 INSUFFICIENT_PERMISSION` */
+        uint16_t st = m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", NULL, 0U,
+                                      femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"oob@example.com\",\"returnOobLink\":true}"),
+                                      xh, &xhc, &rbody);
+        CHECK(st == 400U && strstr((const char *)rbody.ptr, "INSUFFICIENT_PERMISSION") != NULL);
+      } else {
+        uint16_t st = m6_dispatch_req(
+            &svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "",
+            is_admin ? owner_hdr : NULL, is_admin ? 1U : 0U,
+            femu_slice_from_cstr(is_admin
+                                     ? "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"oob@example.com\",\"returnOobLink\":true}"
+                                     : "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"oob@example.com\"}"),
+            xh, &xhc, &rbody);
+        CHECK(st == 200U);
+        CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/emulator/v1/projects/p1/oobCodes", "",
+                              NULL, 0U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+        char oob[96], rp_in[160], rp_do[200];
+        CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", oob, sizeof(oob)));
+        snprintf(rp_in, sizeof(rp_in), "{\"oobCode\":\"%s\"}", oob);
+        /* Inspect-only `resetPassword` does NOT consume `oob` */
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                              femu_slice_from_cstr(rp_in), xh, &xhc, &rbody) == 200U);
+        snprintf(rp_do, sizeof(rp_do), "{\"oobCode\":\"%s\",\"newPassword\":\"newpw2\"}", oob);
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                              femu_slice_from_cstr(rp_do), xh, &xhc, &rbody) == 200U);
+        if (strcmp(edge, "MissingOrReplayEdge") == 0) {
+          /* Single-use: second consume MUST fail `400 INVALID_OOB_CODE`! */
+          CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                                femu_slice_from_cstr(rp_do), xh, &xhc, &rbody) == 400U);
+        }
+      }
+    } else if (strcmp(ep, "AuthAdminListQuery") == 0) {
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                            femu_slice_from_cstr("{\"localId\":\"u1\",\"email\":\"b@example.com\",\"password\":\"pw\"}"),
+                            xh, &xhc, &rbody) == 200U);
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                            femu_slice_from_cstr("{\"localId\":\"u2\",\"email\":\"a@example.com\",\"password\":\"pw\"}"),
+                            xh, &xhc, &rbody) == 200U);
+      if (strcmp(guard, "TokenInvalidOrUnverified") == 0) {
+        if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
+          CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/accounts:batchGet",
+                                "maxResults=0", owner_hdr, 1U, femu_slice_from_cstr(""),
+                                xh, &xhc, &rbody) == 400U);
+        } else {
+          CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/accounts:batchGet",
+                                "", NULL, 0U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 403U);
+        }
+      } else {
+        uint16_t st = m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/accounts:batchGet",
+                                      "maxResults=1", owner_hdr, 1U, femu_slice_from_cstr(""),
+                                      xh, &xhc, &rbody);
+        CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"nextPageToken\":\"u1\"") != NULL);
+        st = m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/p1:queryAccounts", "",
+                             owner_hdr, 1U,
+                             femu_slice_from_cstr("{\"sortBy\":\"USER_EMAIL\",\"order\":\"ASC\",\"limit\":1}"),
+                             xh, &xhc, &rbody);
+        CHECK(st == 200U && strstr((const char *)rbody.ptr, "\"recordsCount\":\"2\"") != NULL &&
+              strstr((const char *)rbody.ptr, "\"a@example.com\"") != NULL);
+      }
+    } else {
+      CHECK(false);
+    }
+
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&ftree);
+    rows++;
+  }
+
+  fclose(fp);
+  femu_arena_destroy(&arena);
+  CHECK(rows == 35U);
+}
+
+static void test_m6_e2e_storage_and_auth_endpoints(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 524288U));
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-m6";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+
+  char req[8192];
+  uint8_t resp[32768];
+
+  /* 0. CORS `OPTIONS` preflight exposes `X-Goog-Upload-*` and `Content-Range`, and browser `Origin`
+   *    blocks privileged `/storage/v1/b/` & `/emulator/v1/projects/` without control token! */
+  int n = snprintf(req, sizeof(req),
+                   "OPTIONS /v0/b/demo-m6.appspot.com/o HTTP/1.1\r\n"
+                   "Host: localhost\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n");
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "204 No Content") != NULL &&
+        strstr((const char *)resp, "X-Goog-Upload-Protocol") != NULL &&
+        strstr((const char *)resp, "Content-Range") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /emulator/v1/projects/demo-m6/oobCodes HTTP/1.1\r\n"
+               "Host: localhost\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "403 Forbidden") != NULL);
+
+  /* 1. Storage `uploadType=multipart`, `uploadType=resumable` (`/v0` & GCS `308`/`200`), metadata `PATCH`,
+   *    `rules_version = '2'` `Method::List` (`delimiter=/` vs `""`), and GCS `startOffset`/`endOffset`! */
+  static const char kM6Rules[] =
+      "rules_version = '2';\n"
+      "service firebase.storage {\n"
+      "  match /b/{bucket}/o {\n"
+      "    match /flat/{file} {\n"
+      "      allow get, list: if true;\n"
+      "      allow create, update: if request.resource.size <= 1024;\n"
+      "    }\n"
+      "    match /tree/{allPaths=**} {\n"
+      "      allow read, write: if true;\n"
+      "    }\n"
+      "  }\n"
+      "}\n";
+  n = snprintf(req, sizeof(req),
+               "PUT /v1/rules HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               srv.control_token, sizeof(kM6Rules) - 1U, kM6Rules);
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 1a. `/v0` `uploadType=multipart` creating `flat/one.txt` */
+  static const char kMpFlat[] =
+      "--m6b\r\nContent-Type: application/json\r\n\r\n"
+      "{\"name\":\"flat/one.txt\",\"contentType\":\"text/plain\",\"metadata\":{\"a\":\"1\",\"b\":\"2\"}}\r\n"
+      "--m6b\r\nContent-Type: text/plain\r\n\r\nhello-one\r\n--m6b--";
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/b1/o?uploadType=multipart HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: multipart/related; boundary=m6b\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kMpFlat) - 1U, kMpFlat);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"downloadTokens\":\"") != NULL);
+  char dl_tok1[64];
+  CHECK(m6_json_extract_string_field((const char *)resp, "downloadTokens", dl_tok1, sizeof(dl_tok1)));
+
+  /* 1b. `/v0` metadata `PATCH` merges custom `metadata`, deletes `"b":null`, increments `metageneration`, and keeps `downloadTokens`! */
+  static const char kPatchFlat[] = "{\"metadata\":{\"b\":null,\"c\":\"3\"}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v0/b/b1/o/flat%%2Fone.txt HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPatchFlat) - 1U, kPatchFlat);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"metageneration\":\"2\"") != NULL &&
+        strstr((const char *)resp, "\"a\":\"1\"") != NULL &&
+        strstr((const char *)resp, "\"c\":\"3\"") != NULL &&
+        strstr((const char *)resp, "\"b\":") == NULL &&
+        strstr((const char *)resp, dl_tok1) != NULL);
+
+  /* 1c. `/v0` `uploadType=resumable` (`start` -> `query` -> `upload` chunk 1 -> `upload, finalize` chunk 2) */
+  static const char kResMeta[] = "{\"contentType\":\"text/plain\",\"metadata\":{\"mode\":\"res\"}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/b1/o?uploadType=resumable&name=tree%%2Fsub%%2Ftwo.txt HTTP/1.1\r\n"
+               "Host: localhost:%u\r\nX-Goog-Upload-Protocol: resumable\r\n"
+               "X-Goog-Upload-Command: start\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               (unsigned)fport, sizeof(kResMeta) - 1U, kResMeta);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "x-goog-upload-status: active") != NULL);
+  const char *up_id_p = strstr((const char *)resp, "upload_id=");
+  CHECK(up_id_p != NULL);
+  up_id_p += 10;
+  const char *up_id_e = strpbrk(up_id_p, "&\r\n");
+  CHECK(up_id_e != NULL);
+  char up_id[64];
+  memcpy(up_id, up_id_p, (size_t)(up_id_e - up_id_p));
+  up_id[up_id_e - up_id_p] = '\0';
+
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/b1/o?name=tree%%2Fsub%%2Ftwo.txt&upload_id=%s HTTP/1.1\r\n"
+               "Host: localhost\r\nX-Goog-Upload-Command: upload\r\n"
+               "X-Goog-Upload-Offset: 0\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+               up_id);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "x-goog-upload-size-received: 5") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/b1/o?name=tree%%2Fsub%%2Ftwo.txt&upload_id=%s HTTP/1.1\r\n"
+               "Host: localhost\r\nX-Goog-Upload-Command: upload, finalize\r\n"
+               "X-Goog-Upload-Offset: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\n-world",
+               up_id);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"size\":\"11\"") != NULL);
+
+  /* 1d. `/v0` list wildcard proof: `/flat/{file}` allows `delimiter=/` (`200`), but DENIES recursive list without `delimiter=/` (`403`)!
+   *     Meanwhile `/tree/{allPaths=**}` allows recursive list WITHOUT `delimiter` (`200`)! */
+  n = snprintf(req, sizeof(req),
+               "GET /v0/b/b1/o?prefix=flat/&delimiter=/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"flat/one.txt\"") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v0/b/b1/o?prefix=flat/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "403 Forbidden") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v0/b/b1/o?prefix=tree/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"tree/sub/two.txt\"") != NULL);
+
+  // 1e. GCS Resumable upload (`Location` -> `PUT` `Content-Range` `308` -> probe `308` -> final `PUT` `200`)
+  n = snprintf(req, sizeof(req),
+               "POST /upload/storage/v1/b/b1/o?uploadType=resumable&name=tree%%2Fgcs.bin HTTP/1.1\r\n"
+               "Host: localhost:%u\r\nAuthorization: Bearer owner\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+               (unsigned)fport);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  const char *g_uid_p = strstr((const char *)resp, "upload_id=");
+  CHECK(g_uid_p != NULL);
+  g_uid_p += 10;
+  const char *g_uid_e = strpbrk(g_uid_p, "\r\n&");
+  char g_uid[64];
+  memcpy(g_uid, g_uid_p, (size_t)(g_uid_e - g_uid_p));
+  g_uid[g_uid_e - g_uid_p] = '\0';
+
+  n = snprintf(req, sizeof(req),
+               "PUT /upload/storage/v1/b/b1/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+               "Content-Range: bytes 0-2/*\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+               g_uid);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "308 Resume Incomplete") != NULL &&
+        strstr((const char *)resp, "Range: bytes=0-2") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "PUT /upload/storage/v1/b/b1/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+               "Content-Range: bytes */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+               g_uid);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "308 Resume Incomplete") != NULL &&
+        strstr((const char *)resp, "Range: bytes=0-2") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "PUT /upload/storage/v1/b/b1/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+               "Content-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef",
+               g_uid);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"size\":\"6\"") != NULL);
+
+  /* 2. Auth: Anonymous `signUp` + upgrade, OAuth IDP linking, OOB `EMAIL_SIGNIN` + `VERIFY_AND_CHANGE_EMAIL`,
+   *    Phone `sendVerificationCode` + `signInWithPhoneNumber`, Admin `batchGet`/`query`, and `DELETE .../accounts` + `:restore`! */
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  char u1_uid[64], u1_tok[1024];
+  CHECK(m6_json_extract_string_field((const char *)resp, "localId", u1_uid, sizeof(u1_uid)));
+  CHECK(m6_json_extract_string_field((const char *)resp, "idToken", u1_tok, sizeof(u1_tok)));
+
+  /* Upgrade anonymous `u1` to email/password, then link `google.com` IDP onto `u1` */
+  char body_buf[2048];
+  int bn = snprintf(body_buf, sizeof(body_buf),
+                    "{\"idToken\":\"%s\",\"email\":\"u1@example.com\",\"password\":\"secret123\"}", u1_tok);
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bn, body_buf);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, u1_uid) != NULL);
+  CHECK(m6_json_extract_string_field((const char *)resp, "idToken", u1_tok, sizeof(u1_tok)));
+
+  bn = snprintf(body_buf, sizeof(body_buf),
+                "{\"idToken\":\"%s\",\"requestUri\":\"http://localhost/cb\","
+                "\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22goog-u1%%22%%2C%%22email%%22%%3A%%22u1%%40example.com%%22%%7D\"}",
+                u1_tok);
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:signInWithIdp HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bn, body_buf);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"federatedId\":\"goog-u1\"") != NULL);
+
+  /* OOB `VERIFY_AND_CHANGE_EMAIL` via `accounts:sendOobCode` + `/oobCodes` + `accounts:update` */
+  bn = snprintf(body_buf, sizeof(body_buf),
+                "{\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\",\"idToken\":\"%s\",\"newEmail\":\"u1new@example.com\"}",
+                u1_tok);
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:sendOobCode HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bn, body_buf);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /emulator/v1/projects/demo-m6/oobCodes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  char chg_oob[96];
+  CHECK(m6_json_extract_string_field((const char *)resp, "oobCode", chg_oob, sizeof(chg_oob)));
+
+  bn = snprintf(body_buf, sizeof(body_buf), "{\"oobCode\":\"%s\"}", chg_oob);
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:update HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bn, body_buf);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"email\":\"u1new@example.com\"") != NULL);
+
+  /* Phone `sendVerificationCode` -> `/verificationCodes` -> `signInWithPhoneNumber` (single-use!) */
+  static const char kSendSms[] = "{\"phoneNumber\":\"+819012345678\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSendSms) - 1U, kSendSms);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  char sinfo[96];
+  CHECK(m6_json_extract_string_field((const char *)resp, "sessionInfo", sinfo, sizeof(sinfo)));
+
+  n = snprintf(req, sizeof(req),
+               "GET /emulator/v1/projects/demo-m6/verificationCodes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  char sms_code[16];
+  CHECK(m6_json_extract_string_field((const char *)resp, "code", sms_code, sizeof(sms_code)));
+
+  bn = snprintf(body_buf, sizeof(body_buf), "{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", sinfo, sms_code);
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:signInWithPhoneNumber HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", bn, body_buf);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"isNewUser\":true") != NULL);
+  /* Replaying the consumed `sessionInfo` + `code` MUST fail `400 INVALID_CODE`! */
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+
+  /* 3. Snapshot checkpoint `m6-snap`, start an unfinished resumable upload, wipe accounts via
+   *    `DELETE /emulator/v1/projects/demo-m6/accounts`, then `:restore` `m6-snap`:
+   *    - `accounts:batchGet` MUST see 0 accounts after `DELETE` and 2 accounts again after `:restore`!
+   *    - Unfinished upload session MUST be cleared on `:restore` (`404` on query)! */
+  static const char kSnapBody[] = "{\"name\":\"m6-snap\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               srv.control_token, sizeof(kSnapBody) - 1U, kSnapBody);
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /upload/storage/v1/b/b1/o?uploadType=resumable&name=tree%%2Ftemp.bin HTTP/1.1\r\n"
+               "Host: localhost:%u\r\nAuthorization: Bearer owner\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+               (unsigned)fport);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  const char *t_uid_p = strstr((const char *)resp, "upload_id=");
+  CHECK(t_uid_p != NULL);
+  t_uid_p += 10;
+  const char *t_uid_e = strpbrk(t_uid_p, "\r\n&");
+  char t_uid[64];
+  memcpy(t_uid, t_uid_p, (size_t)(t_uid_e - t_uid_p));
+  t_uid[t_uid_e - t_uid_p] = '\0';
+
+  n = snprintf(req, sizeof(req),
+               "DELETE /emulator/v1/projects/demo-m6/accounts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /identitytoolkit.googleapis.com/v1/projects/demo-m6/accounts:batchGet HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "\"users\":[]") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots/m6-snap:restore HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+               srv.control_token);
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Both accounts (`u1new@example.com` and `+819012345678`) are back, and `t_uid` upload session is wiped! */
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/projects/demo-m6/accounts:query HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "\"recordsCount\":\"2\"") != NULL &&
+        strstr((const char *)resp, "u1new@example.com") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "PUT /upload/storage/v1/b/b1/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+               "Content-Range: bytes */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+               t_uid);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+
+  femu_server_destroy(&srv);
+  femu_arena_destroy(&arena);
+}
+
+static void test_m6_r1_review_and_mutation_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 256U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700001000LL, 0U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+
+  /* 1. Mutation boundary survivors: GCS `startOffset`/`endOffset` exact inclusive/exclusive & `pageToken` cursors */
+  const char *objs[5] = {"a.txt", "b.txt", "c.txt", "d.txt", "e.txt"};
+  for (size_t i = 0U; i < 5U; i++) {
+    char q[64];
+    snprintf(q, sizeof(q), "name=%s", objs[i]);
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", q, &admin_h, 1U,
+                          femu_slice_from_cstr("x"), xh, &xhc, &rbody) == 200U);
+  }
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/b/b1/o", "startOffset=b.txt&endOffset=d.txt",
+                        &admin_h, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"a.txt\"") == NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"b.txt\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"c.txt\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"d.txt\"") == NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"e.txt\"") == NULL);
+
+  /* GCS `pageToken`: raw UTF-8 of FIRST unreturned entry (`>= after_cursor`) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/b/b1/o", "maxResults=2",
+                        &admin_h, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  char gcs_ptok[64];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "nextPageToken", gcs_ptok, sizeof(gcs_ptok)));
+  CHECK(strcmp(gcs_ptok, "c.txt") == 0);
+  char gcs_pq[96];
+  snprintf(gcs_pq, sizeof(gcs_pq), "maxResults=2&pageToken=%s", gcs_ptok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/b/b1/o", gcs_pq,
+                        &admin_h, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"b.txt\"") == NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"c.txt\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"d.txt\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"e.txt\"") == NULL);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "nextPageToken", gcs_ptok, sizeof(gcs_ptok)));
+  CHECK(strcmp(gcs_ptok, "e.txt") == 0);
+
+  /* Firebase `/v0` `pageToken`: standard Base64 of LAST returned entry (`> after_cursor`) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "maxResults=2",
+                        &admin_h, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  char fb_ptok[64];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "nextPageToken", fb_ptok, sizeof(fb_ptok)));
+  char fb_pq[96];
+  snprintf(fb_pq, sizeof(fb_pq), "maxResults=2&pageToken=%s", fb_ptok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", fb_pq,
+                        &admin_h, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"b.txt\"") == NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"c.txt\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"d.txt\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"name\":\"e.txt\"") == NULL);
+  /* `pageToken` past all entries (`start_idx == ecnt`) returns 0 items cleanly */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/b/b1/o", "pageToken=z.txt",
+                        &admin_h, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"items\"") == NULL);
+  femu_slice_t z_b64;
+  CHECK(femu_base64_std_encode(femu_slice_from_cstr("z.txt"), &arena, &z_b64) == FEMU_CRYPTO_OK);
+  char z_fbq[64];
+  snprintf(z_fbq, sizeof(z_fbq), "pageToken=%.*s", (int)z_b64.len, (const char *)z_b64.ptr);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", z_fbq,
+                        &admin_h, 1U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"items\":[]") != NULL);
+
+  /* 2. Mutation boundary survivors: `http://` & `https://` length boundaries & 3-part mock JWT base64url assertion */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:createAuthUri", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"identifier\":\"a@b.co\",\"continueUri\":\"http://x\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:createAuthUri", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"identifier\":\"a@b.co\",\"continueUri\":\"http://\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:createAuthUri", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"identifier\":\"a@b.co\",\"continueUri\":\"https://x\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:createAuthUri", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"identifier\":\"a@b.co\",\"continueUri\":\"https://\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:createAuthUri", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"identifier\":\"a@b.co\",\"continueUri\":\"ftp://localhost\"}"),
+                        xh, &xhc, &rbody) == 400U);
+
+  femu_slice_t jwt_pay_b64;
+  static const char kMockIdpPayload[] = "{\"sub\":\"jwt-sub-1\",\"email\":\"jwt1@example.com\",\"email_verified\":true}";
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(kMockIdpPayload), &arena, &jwt_pay_b64) == FEMU_CRYPTO_OK);
+  char jwt_idp_req[512];
+  int jn = snprintf(jwt_idp_req, sizeof(jwt_idp_req),
+                    "{\"requestUri\":\"https://localhost/cb\","
+                    "\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.%.*s.\"}",
+                    (int)jwt_pay_b64.len, (const char *)jwt_pay_b64.ptr);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)jwt_idp_req, (size_t)jn),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"federatedId\":\"jwt-sub-1\"") != NULL);
+  int jn_2part = snprintf(jwt_idp_req, sizeof(jwt_idp_req),
+                          "{\"requestUri\":\"https://localhost/cb\","
+                          "\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.%.*s\"}",
+                          (int)jwt_pay_b64.len, (const char *)jwt_pay_b64.ptr);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)jwt_idp_req, (size_t)jn_2part),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"requestUri\":\"https://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.a.sig\"}"),
+                        xh, &xhc, &rbody) == 400U);
+
+  /* Wipe accounts to test deterministic auto-UID skipping over custom `localId` accounts (`user-1`, `user-3`) */
+  femu_services_reset_all(&svc);
+  femu_arena_destroy(&arena);
+  CHECK(femu_arena_init(&arena, 256U * 1024U));
+
+  /* 3. Auto-UID collision avoidance across `signUp`, `signInWithIdp`, `signInWithEmailLink`, `signInWithPhoneNumber` */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"localId\":\"user-1\",\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"localId\":\"user-3\",\"email\":\"custom3@example.com\",\"password\":\"pw333333\"}"),
+                        xh, &xhc, &rbody) == 200U);
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  char got_uid[64];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
+  CHECK(strcmp(got_uid, "user-2") == 0);
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-old%22%2C%22email%22%3A%22g4%40example.com%22%7D\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  char u4_tok[1024];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", u4_tok, sizeof(u4_tok)));
+  CHECK(strcmp(got_uid, "user-4") == 0);
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"link5@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  char oob5[96];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", oob5, sizeof(oob5)));
+  char link_req[256];
+  snprintf(link_req, sizeof(link_req), "{\"email\":\"link5@example.com\",\"oobCode\":\"%s\"}", oob5);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
+                        femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
+  CHECK(strcmp(got_uid, "user-5") == 0);
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendVerificationCode", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"phoneNumber\":\"+819011112222\"}"), xh, &xhc, &rbody) == 200U);
+  char sinfo6[96], code6[32];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "sessionInfo", sinfo6, sizeof(sinfo6)));
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/emulator/v1/projects/demo-test/verificationCodes", "",
+                        NULL, 0U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "code", code6, sizeof(code6)));
+  char ph_req[256];
+  snprintf(ph_req, sizeof(ph_req), "{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", sinfo6, code6);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPhoneNumber", "", NULL, 0U,
+                        femu_slice_from_cstr(ph_req), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
+  CHECK(strcmp(got_uid, "user-6") == 0);
+
+  /* Verify `user-1` (`custom1@example.com`) was never overwritten! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
+                        xh, &xhc, &rbody) == 200U);
+
+  /* 4. IDP re-linking cleans stale `idp/` index + verified IDP recycles unverified password account (`emailRecycled:true`) */
+  char relink_req[1400];
+  snprintf(relink_req, sizeof(relink_req),
+           "{\"idToken\":\"%s\",\"requestUri\":\"http://localhost/cb\","
+           "\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22g-new%%22%%2C%%22email%%22%%3A%%22g4%%40example.com%%22%%7D\"}",
+           u4_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr(relink_req), xh, &xhc, &rbody) == 200U);
+  /* Signing in with `g-old` (and a different email) must NOT resolve `user-4` now! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-old%22%2C%22email%22%3A%22g-other%40example.com%22%7D\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
+  CHECK(strcmp(got_uid, "user-4") != 0);
+
+  /* Unverified password account recycled by verified IDP sign-in (`emailRecycled:true`):
+   * pre-recycle password, `idToken`, AND `refreshToken` must ALL be invalidated! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"recycle@example.com\",\"password\":\"unverified-pw\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  char rec_uid[64], pre_rec_idtok[1024], pre_rec_rtok[512], post_rec_idtok[1024], post_rec_rtok[512];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", rec_uid, sizeof(rec_uid)));
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", pre_rec_idtok, sizeof(pre_rec_idtok)));
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", pre_rec_rtok, sizeof(pre_rec_rtok)));
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-rec%22%2C%22email%22%3A%22recycle%40example.com%22%2C%22email_verified%22%3Atrue%7D\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"emailRecycled\":true") != NULL);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", post_rec_idtok, sizeof(post_rec_idtok)));
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", post_rec_rtok, sizeof(post_rec_rtok)));
+  CHECK(strcmp(got_uid, rec_uid) == 0);
+  /* Old unverified password, pre-recycle `idToken`, AND pre-recycle `refreshToken` must ALL fail! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"recycle@example.com\",\"password\":\"unverified-pw\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  char stale_lu[1200], stale_rt_req[640], fresh_rt_req[640];
+  snprintf(stale_lu, sizeof(stale_lu), "{\"idToken\":\"%s\"}", pre_rec_idtok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:lookup", "", NULL, 0U,
+                        femu_slice_from_cstr(stale_lu), xh, &xhc, &rbody) == 400U);
+  snprintf(stale_rt_req, sizeof(stale_rt_req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", pre_rec_rtok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_cstr(stale_rt_req), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_REFRESH_TOKEN") != NULL);
+  snprintf(fresh_rt_req, sizeof(fresh_rt_req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", post_rec_rtok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_cstr(fresh_rt_req), xh, &xhc, &rbody) == 200U);
+
+  /* Linking up to 16 distinct IDP providers succeeds; 17th fails `400 PROVIDER_LIMIT_EXCEEDED` without polluting `idp/`! */
+  for (size_t pi = 2U; pi <= 16U; pi++) {
+    char lreq[1400];
+    snprintf(lreq, sizeof(lreq),
+             "{\"idToken\":\"%s\",\"requestUri\":\"http://localhost/cb\","
+             "\"postBody\":\"providerId=p%zu.example.com&id_token=%%7B%%22sub%%22%%3A%%22sub-%zu%%22%%7D\"}",
+             post_rec_idtok, pi, pi);
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                          femu_slice_from_cstr(lreq), xh, &xhc, &rbody) == 200U);
+  }
+  char lreq17[1400];
+  snprintf(lreq17, sizeof(lreq17),
+           "{\"idToken\":\"%s\",\"requestUri\":\"http://localhost/cb\","
+           "\"postBody\":\"providerId=p17.example.com&id_token=%%7B%%22sub%%22%%3A%%22sub-17%%22%%7D\"}",
+           post_rec_idtok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr(lreq17), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "PROVIDER_LIMIT_EXCEEDED") != NULL);
+
+  /* 5. Email change resets `emailVerified` & invalidates pre-change `VERIFY_EMAIL` OOB code */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"VERIFY_EMAIL\",\"email\":\"link5@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  char voob[96];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", voob, sizeof(voob)));
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"user-5\",\"email\":\"link5-changed@example.com\",\"displayName\":\"Alice\",\"photoUrl\":\"http://p\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":[\"user-5\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"emailVerified\":false") != NULL);
+  char voob_req[192];
+  snprintf(voob_req, sizeof(voob_req), "{\"oobCode\":\"%s\"}", voob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(voob_req), xh, &xhc, &rbody) == 400U);
+
+  /* `deleteAttribute`, `deleteProvider`, and `disableUser` (`USER_DISABLED` on login & `/v1/token`) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"user-5\",\"deleteAttribute\":[\"DISPLAY_NAME\",\"PHOTO_URL\"]}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"displayName\":\"\"") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"user-4\",\"deleteProvider\":[\"google.com\"]}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  char c1_rt[512];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", c1_rt, sizeof(c1_rt)));
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"user-1\",\"disableUser\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
+                        xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL);
+  char rt_req[640];
+  snprintf(rt_req, sizeof(rt_req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", c1_rt);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_cstr(rt_req), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL);
+
+  /* 6. Admin `accounts:query` `expression` union, field priority (`email > phoneNumber > userId`), & validation */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"returnUserInfo\":false,\"limit\":1}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"expression\":[{\"unknownField\":\"x\"}]}"),
+                        xh, &xhc, &rbody) == 400U);
+  /* Item 1 prioritizes `email` over conflicting `userId`; Item 2 unions `phoneNumber` (`user-6`) => 2 matches! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"expression\":[{\"email\":\"custom1@example.com\",\"userId\":\"user-999\"},{\"phoneNumber\":\"+819011112222\"}]}"),
+                        xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"recordsCount\":\"2\"") != NULL);
+
+  /* 7. Storage `/v0` resumable declared total length, Rules denial (`FEMU_ST_UPLOAD_DENIED`), & `PATCH` `downloadTokens` merge */
+  uint32_t rl = 0U, rc = 0U;
+  static const char kCreateOnlySmall[] =
+      "rules_version = '2';\n"
+      "service firebase.storage {\n"
+      "  match /b/{bucket}/o {\n"
+      "    match /{allPaths=**} {\n"
+      "      allow read: if true;\n"
+      "      allow create: if request.resource.size <= 5;\n"
+      "      allow update: if true;\n"
+      "    }\n"
+      "  }\n"
+      "}\n";
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kCreateOnlySmall), &rl, &rc) == FEMU_CEL_OK);
+
+  femu_http_header_t st_decl_h[3] = {
+      {femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("resumable")},
+      {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("start")},
+      {femu_slice_from_cstr("X-Goog-Upload-Header-Content-Length"), femu_slice_from_cstr("5")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=decl.bin", st_decl_h, 3U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  femu_slice_t uurl = femu_slice_from_cstr("");
+  CHECK(m6_find_extra_hdr(xh, xhc, "x-goog-upload-url", &uurl));
+  const char *uid_p = strstr((const char *)uurl.ptr, "upload_id=");
+  CHECK(uid_p != NULL);
+  uid_p += 10;
+  const char *uid_e = strchr(uid_p, '&');
+  char duid[64];
+  memcpy(duid, uid_p, (size_t)(uid_e - uid_p));
+  duid[uid_e - uid_p] = '\0';
+  char duq[128];
+  snprintf(duq, sizeof(duq), "name=decl.bin&upload_id=%s&upload_protocol=resumable", duid);
+
+  femu_http_header_t up_fin_h[2] = {
+      {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("upload, finalize")},
+      {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("0")}};
+  /* Exceeding declared 5 bytes (`6` bytes) -> `400`, `received` stays `0` & `retained_upload_bytes` stays `2` (`"{}"` meta) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", duq, up_fin_h, 2U,
+                        femu_slice_from_cstr("123456"), xh, &xhc, &rbody) == 400U);
+  CHECK(svc.retained_upload_bytes == 2U);
+  /* Under declared 5 bytes (`4` bytes) -> `400`, `received` stays `0` & `retained_upload_bytes` stays `2` (no leaked capacity!) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", duq, up_fin_h, 2U,
+                        femu_slice_from_cstr("1234"), xh, &xhc, &rbody) == 400U);
+  CHECK(svc.retained_upload_bytes == 2U);
+  /* Exact declared 5 bytes -> `200` & `retained_upload_bytes == 0` (both chunk & metadata released!) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", duq, up_fin_h, 2U,
+                        femu_slice_from_cstr("12345"), xh, &xhc, &rbody) == 200U);
+  CHECK(svc.retained_upload_bytes == 0U);
+  char tok1[64];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "downloadTokens", tok1, sizeof(tok1)));
+
+  /* `PATCH` `firebaseStorageDownloadTokens` merges `tok2` with `tok1` and ignores `null` without wiping! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/v0/b/b1/o/decl.bin", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"metadata\":{\"k\":\"v\",\"firebaseStorageDownloadTokens\":\"tok-added\"}}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "firebaseStorageDownloadTokens") == NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/v0/b/b1/o/decl.bin", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"metadata\":{\"firebaseStorageDownloadTokens\":null}}"),
+                        xh, &xhc, &rbody) == 200U);
+  char dlq1[128];
+  snprintf(dlq1, sizeof(dlq1), "alt=media&token=%s", tok1);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/decl.bin", dlq1, NULL, 0U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/decl.bin", "alt=media&token=tok-added", NULL, 0U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+
+  /* Rules-denied `/v0` resumable upload transitions to `FEMU_ST_UPLOAD_DENIED` and replays `403` on empty `finalize` */
+  femu_http_header_t st_nodl_h[2] = {
+      {femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("resumable")},
+      {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("start")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=big.bin", st_nodl_h, 2U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_find_extra_hdr(xh, xhc, "x-goog-upload-url", &uurl));
+  uid_p = strstr((const char *)uurl.ptr, "upload_id=") + 10;
+  uid_e = strchr(uid_p, '&');
+  memcpy(duid, uid_p, (size_t)(uid_e - uid_p));
+  duid[uid_e - uid_p] = '\0';
+  snprintf(duq, sizeof(duq), "name=big.bin&upload_id=%s&upload_protocol=resumable", duid);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", duq, up_fin_h, 2U,
+                        femu_slice_from_cstr("123456"), xh, &xhc, &rbody) == 403U);
+  femu_slice_t st_hdr = femu_slice_from_cstr("");
+  CHECK(m6_find_extra_hdr(xh, xhc, "x-goog-upload-status", &st_hdr) &&
+        femu_slice_eq(st_hdr, femu_slice_from_cstr("final")));
+  CHECK(svc.retained_upload_bytes == 0U);
+  femu_http_header_t q_only_h = {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("query")};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", duq, &q_only_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_find_extra_hdr(xh, xhc, "x-goog-upload-status", &st_hdr) &&
+        femu_slice_eq(st_hdr, femu_slice_from_cstr("final")));
+  femu_http_header_t fin_only_h = {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("finalize")};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", duq, &fin_only_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 403U);
+
+  /* 8. GCS resumable conflicting total (`400`) & finalization `412` precondition failure NOT returning `200 {}` on probe */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/upload/storage/v1/b/b1/o",
+                        "uploadType=resumable&name=race.bin&ifGenerationMatch=0",
+                        &admin_h, 1U, femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  femu_slice_t gloc = femu_slice_from_cstr("");
+  CHECK(m6_find_extra_hdr(xh, xhc, "Location", &gloc));
+  const char *gp = strstr((const char *)gloc.ptr, "upload_id=") + 10;
+  char guid[64];
+  snprintf(guid, sizeof(guid), "%.*s", (int)(gloc.len - (size_t)(gp - (const char *)gloc.ptr)), gp);
+  char gq[128];
+  snprintf(gq, sizeof(gq), "uploadType=resumable&upload_id=%s", guid);
+
+  femu_http_header_t gch1[2] = {
+      admin_h, {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 0-1/4")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/b1/o", gq, gch1, 2U,
+                        femu_slice_from_cstr("ab"), xh, &xhc, &rbody) == 308U);
+  /* Conflicting total `5` vs `4` -> `400` */
+  femu_http_header_t gch_bad[2] = {
+      admin_h, {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 2-4/5")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/b1/o", gq, gch_bad, 2U,
+                        femu_slice_from_cstr("cde"), xh, &xhc, &rbody) == 400U);
+  /* Concurrent create of `race.bin` before finalization causes `412` at finalization, and probe returns `499`! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/upload/storage/v1/b/b1/o",
+                        "uploadType=media&name=race.bin", &admin_h, 1U,
+                        femu_slice_from_cstr("winner"), xh, &xhc, &rbody) == 200U);
+  femu_http_header_t gch2[2] = {
+      admin_h, {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 2-3/4")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/b1/o", gq, gch2, 2U,
+                        femu_slice_from_cstr("cd"), xh, &xhc, &rbody) == 412U);
+  CHECK(svc.retained_upload_bytes == 0U);
+  femu_http_header_t gprobe[2] = {
+      admin_h, {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes */*")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/b1/o", gq, gprobe, 2U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 499U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+
+  /* 9. Live loopback CORS headers & `/reset` upload_id / oobCode monotonicity */
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700001000LL, 0U);
+  cfg.require_control_auth = false;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t cport = srv.bound_http_port, fport = srv.bound_firestore_port;
+  char req[2048];
+  uint8_t resp[8192];
+
+  int n = snprintf(req, sizeof(req),
+                   "OPTIONS /v0/b/b1/o HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "204 No Content") != NULL &&
+        strstr((const char *)resp, "X-Goog-Upload-Header-Content-Length") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/b1/o?name=cors.txt HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Goog-Upload-Protocol: resumable\r\nX-Goog-Upload-Command: start\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "Access-Control-Allow-Origin: *") != NULL &&
+        strstr((const char *)resp, "Access-Control-Expose-Headers:") != NULL &&
+        strstr((const char *)resp, "X-Goog-Upload-URL") != NULL);
+  const char *u1p = strstr((const char *)resp, "upload_id=");
+  CHECK(u1p != NULL);
+  char pre_reset_up[64];
+  const char *u1e = strchr(u1p + 10, '&');
+  memcpy(pre_reset_up, u1p + 10, (size_t)(u1e - (u1p + 10)));
+  pre_reset_up[u1e - (u1p + 10)] = '\0';
+
+  /* Privileged `/b/...` route does NOT emit `Access-Control-Allow-Origin: *` */
+  n = snprintf(req, sizeof(req),
+               "GET /b/b1/o HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "Access-Control-Allow-Origin") == NULL);
+
+  /* `/v1/sessions/default/reset` keeps `upload_id` strictly non-repeating */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/b1/o?name=cors.txt HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Goog-Upload-Protocol: resumable\r\nX-Goog-Upload-Command: start\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  const char *u2p = strstr((const char *)resp, "upload_id=");
+  CHECK(u2p != NULL);
+  char post_reset_up[64];
+  const char *u2e = strchr(u2p + 10, '&');
+  memcpy(post_reset_up, u2p + 10, (size_t)(u2e - (u2p + 10)));
+  post_reset_up[u2e - (u2p + 10)] = '\0';
+  CHECK(strcmp(pre_reset_up, post_reset_up) != 0);
+
+  /* Transport body limit: Storage route allows > 11 MiB up to 16 MiB and rejects > 16 MiB+64 KiB with `413`,
+   * whereas Firestore route rejects > 11,534,336 B immediately on header parse with `400`! */
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/b1/o?name=huge.bin HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 20000000\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "413 Payload Too Large") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-test/databases/(default)/documents/c HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 12000000\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL &&
+        strstr((const char *)resp, "11534336") != NULL);
+
+  femu_server_destroy(&srv);
+}
+
+static size_t loopback_exchange_eof(femu_server_t *srv,
+                                    uint16_t port,
+                                    const uint8_t *req_bytes,
+                                    size_t req_len,
+                                    uint8_t *resp_buf,
+                                    size_t resp_cap) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  CHECK(femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+  (void)connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+
+  size_t sent = 0U;
+  size_t got = 0U;
+  for (int spin = 0; spin < 16384; spin++) {
+    bool progressed = false;
+    (void)femu_server_step(srv, 0);
+    if (sent < req_len) {
+      size_t chunk = req_len - sent;
+      if (chunk > 262144U) chunk = 262144U;
+      ssize_t w = write(fd, req_bytes + sent, chunk);
+      if (w > 0) {
+        sent += (size_t)w;
+        progressed = true;
+      }
+    }
+    (void)femu_server_step(srv, 0);
+    if (got + 1U < resp_cap) {
+      ssize_t r = read(fd, resp_buf + got, resp_cap - 1U - got);
+      if (r > 0) {
+        got += (size_t)r;
+        progressed = true;
+      } else if (r == 0 && sent == req_len) {
+        break;
+      }
+    }
+    if (!progressed) {
+      (void)femu_server_step(srv, 1);
+    }
+  }
+  close(fd);
+  (void)femu_server_step(srv, 0);
+  resp_buf[got] = '\0';
+  return got;
+}
+
+static void test_m6_r3_review_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 256U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700002000LL, 0U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+
+  uint32_t rl = 0U, rc = 0U;
+  static const char kAuthOnlyStorageRules[] =
+      "rules_version = '2';\n"
+      "service firebase.storage {\n"
+      "  match /b/{bucket}/o {\n"
+      "    match /{allPaths=**} {\n"
+      "      allow read, write: if request.auth != null;\n"
+      "    }\n"
+      "  }\n"
+      "}\n";
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kAuthOnlyStorageRules), &rl, &rc) == FEMU_CEL_OK);
+
+  /* 1. Pre-recycle OOB codes (`PASSWORD_RESET`, `VERIFY_EMAIL`, `VERIFY_AND_CHANGE_EMAIL`) & `idToken` on Storage/Auth
+   *    must ALL be invalidated when an unverified account is recycled via verified `signInWithIdp`! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"rec-oob@example.com\",\"password\":\"unv-pass-1\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  char pre_tok[1024], post_tok[1024], pre_pw_oob[96], pre_ve_oob[96], pre_vc_oob[96];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", pre_tok, sizeof(pre_tok)));
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"rec-oob@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", pre_pw_oob, sizeof(pre_pw_oob)));
+
+  char oob_req_buf[1400];
+  snprintf(oob_req_buf, sizeof(oob_req_buf),
+           "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\",\"returnOobLink\":true}", pre_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", pre_ve_oob, sizeof(pre_ve_oob)));
+
+  snprintf(oob_req_buf, sizeof(oob_req_buf),
+           "{\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\",\"idToken\":\"%s\",\"newEmail\":\"hijack@example.com\",\"returnOobLink\":true}",
+           pre_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", pre_vc_oob, sizeof(pre_vc_oob)));
+
+  /* Before recycle, `pre_tok` authorizes Storage `/v0` writes */
+  char bearer_pre[1100], bearer_post[1100];
+  snprintf(bearer_pre, sizeof(bearer_pre), "Bearer %s", pre_tok);
+  femu_http_header_t pre_auth_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(bearer_pre)};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=auth-check.txt", &pre_auth_h, 1U,
+                        femu_slice_from_cstr("ok"), xh, &xhc, &rbody) == 200U);
+
+  /* Verified IDP recycles `rec-oob@example.com` (`emailRecycled: true`) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-rec-oob%22%2C%22email%22%3A%22rec-oob%40example.com%22%2C%22email_verified%22%3Atrue%7D\"}"),
+                        xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"emailRecycled\":true") != NULL);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", post_tok, sizeof(post_tok)));
+  snprintf(bearer_post, sizeof(bearer_post), "Bearer %s", post_tok);
+  femu_http_header_t post_auth_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(bearer_post)};
+
+  /* `pre_tok` is now rejected on Storage & Firestore HTTP Bearer (`401 Unauthenticated`), while `post_tok` succeeds (`200`)! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &pre_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/databases/(default)/documents/c", "", &pre_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &post_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+
+  /* Pre-recycle `PASSWORD_RESET`, `VERIFY_EMAIL`, and `VERIFY_AND_CHANGE_EMAIL` codes MUST all fail `400 INVALID_OOB_CODE`! */
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", pre_pw_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\",\"newPassword\":\"attacker-pw\"}", pre_pw_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+  /* Attacker password MUST NOT work on the recycled account, and `post_tok` MUST remain valid! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"rec-oob@example.com\",\"password\":\"attacker-pw\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &post_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", pre_ve_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", pre_vc_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U);
+
+  /* 2. `resetPassword` `checkActionCode` (without `newPassword`) across all OOB kinds,
+   *    email-owner resolution after email change, and `USER_DISABLED` spending behavior! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"localId\":\"u-chg\",\"email\":\"chg-a@example.com\",\"password\":\"orig-pass\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  char uchg_tok[1024], ve_oob[96], vc_oob[96], pw_oob[96];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", uchg_tok, sizeof(uchg_tok)));
+
+  snprintf(oob_req_buf, sizeof(oob_req_buf),
+           "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\",\"returnOobLink\":true}", uchg_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", ve_oob, sizeof(ve_oob)));
+
+  snprintf(oob_req_buf, sizeof(oob_req_buf),
+           "{\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\",\"idToken\":\"%s\",\"newEmail\":\"chg-next@example.com\",\"returnOobLink\":true}",
+           uchg_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", vc_oob, sizeof(vc_oob)));
+
+  /* `checkActionCode` (`resetPassword` without `newPassword`) describes `VERIFY_EMAIL` and `VERIFY_AND_CHANGE_EMAIL` without consuming! */
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", ve_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"requestType\":\"VERIFY_EMAIL\"") != NULL &&
+        strstr((const char *)rbody.ptr, "\"email\":\"chg-a@example.com\"") != NULL);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", vc_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\"") != NULL &&
+        strstr((const char *)rbody.ptr, "\"email\":\"chg-a@example.com\"") != NULL &&
+        strstr((const char *)rbody.ptr, "\"newEmail\":\"chg-next@example.com\"") != NULL);
+  /* Offering `newPassword` on `VERIFY_EMAIL` is rejected `400 INVALID_OOB_CODE`, and `accounts:update` still applies `ve_oob`! */
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\",\"newPassword\":\"nope1234\"}", ve_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", ve_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U);
+
+  /* Issue `PASSWORD_RESET` for `chg-a@example.com`, then change `u-chg`'s email to `chg-b@example.com` (`emailVerified: false`) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"chg-a@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", pw_oob, sizeof(pw_oob)));
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"u-chg\",\"email\":\"chg-b@example.com\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  /* Consuming `pw_oob` MUST fail `400 INVALID_OOB_CODE` and MUST NOT modify `u-chg` at `chg-b@example.com`! */
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\",\"newPassword\":\"wrong-reset-pw\"}", pw_oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"chg-b@example.com\",\"password\":\"orig-pass\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":[\"u-chg\"]}"), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"emailVerified\":false") != NULL);
+
+  /* Password reset revokes pre-reset `idToken` on Storage/Auth, and disabled account refuses `resetPassword` with `USER_DISABLED` (spending code) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"chg-b@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  char pw_oob_b[96];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", pw_oob_b, sizeof(pw_oob_b)));
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\",\"newPassword\":\"reset-pass-2\"}", pw_oob_b);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U);
+  char bearer_uchg_old[1100];
+  snprintf(bearer_uchg_old, sizeof(bearer_uchg_old), "Bearer %s", uchg_tok);
+  femu_http_header_t uchg_old_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(bearer_uchg_old)};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &uchg_old_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/databases/(default)/documents/c", "", &uchg_old_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"chg-b@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  char pw_oob_dis[96];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", pw_oob_dis, sizeof(pw_oob_dis)));
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"u-chg\",\"disableUser\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", pw_oob_dis);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 200U);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\",\"newPassword\":\"dis-pass\"}", pw_oob_dis);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL);
+  /* Refused reset spent `pw_oob_dis`, so re-checking returns `400 INVALID_OOB_CODE`! */
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"oobCode\":\"%s\"}", pw_oob_dis);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+
+  /* 3. Delete-and-recreate with identical custom `localId`: old `refreshToken` and `idToken` NEVER resurrect! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"localId\":\"u-recreate\",\"email\":\"rec1@example.com\",\"password\":\"pass1111\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  char del_idtok[1024], del_rtok[512], new_idtok[1024];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", del_idtok, sizeof(del_idtok)));
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", del_rtok, sizeof(del_rtok)));
+
+  char bearer_del[1100];
+  snprintf(bearer_del, sizeof(bearer_del), "Bearer %s", del_idtok);
+  femu_http_header_t del_auth_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(bearer_del)};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &del_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+
+  /* Delete `u-recreate`: `del_idtok` is immediately rejected on Storage/Firestore (`401`) even BEFORE recreation! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:delete", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"u-recreate\"}"), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &del_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/databases/(default)/documents/c", "", &del_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+
+  /* Recreate `u-recreate` with the EXACT same `localId`: `del_rtok` & `del_idtok` MUST STILL fail! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"localId\":\"u-recreate\",\"email\":\"rec2@example.com\",\"password\":\"pass2222\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", new_idtok, sizeof(new_idtok)));
+
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", del_rtok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_REFRESH_TOKEN") != NULL);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"idToken\":\"%s\"}", del_idtok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:lookup", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "TOKEN_EXPIRED") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &del_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+
+  char bearer_new[1100];
+  snprintf(bearer_new, sizeof(bearer_new), "Bearer %s", new_idtok);
+  femu_http_header_t new_auth_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(bearer_new)};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &new_auth_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+
+  /* 4. Resumable `finalize` OOM failure (on both `/v0` and GCS when final chunk exceeds initial `4096` B buffer)
+   *    leaves `u->received`, `u->cap`, and `svc.retained_upload_bytes` completely intact for retry at the same offset! */
+  uint8_t chunk3k[3000];
+  memset(chunk3k, 'M', sizeof(chunk3k));
+  femu_http_header_t v0_st_h[3] = {
+      admin_h,
+      {femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("resumable")},
+      {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("start")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=retry-v0.bin", v0_st_h, 3U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  femu_slice_t uurl = femu_slice_from_cstr("");
+  CHECK(m6_find_extra_hdr(xh, xhc, "x-goog-upload-url", &uurl));
+  const char *up_p = strstr((const char *)uurl.ptr, "upload_id=") + 10;
+  const char *up_e = strchr(up_p, '&');
+  char v0_uid[64], v0_uq[128];
+  memcpy(v0_uid, up_p, (size_t)(up_e - up_p));
+  v0_uid[up_e - up_p] = '\0';
+  snprintf(v0_uq, sizeof(v0_uq), "name=retry-v0.bin&upload_id=%s&upload_protocol=resumable", v0_uid);
+
+  femu_http_header_t v0_c1_h[3] = {
+      admin_h,
+      {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("upload")},
+      {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("0")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", v0_uq, v0_c1_h, 3U,
+                        femu_slice_from_bytes(chunk3k, sizeof(chunk3k)), xh, &xhc, &rbody) == 200U);
+  size_t retained_before = svc.retained_upload_bytes;
+  CHECK(retained_before == 4096U + 2U);
+
+  femu_arena_t tiny_arena;
+  CHECK(femu_arena_init_bounded(&tiny_arena, 2048U, 2048U));
+  femu_http_header_t v0_c2_h[3] = {
+      admin_h,
+      {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("upload, finalize")},
+      {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("3000")}};
+  CHECK(m6_dispatch_req(&svc, &tiny_arena, now, "POST", "/v0/b/b1/o", v0_uq, v0_c2_h, 3U,
+                        femu_slice_from_bytes(chunk3k, sizeof(chunk3k)), xh, &xhc, &rbody) == 500U);
+  CHECK(svc.retained_upload_bytes == retained_before);
+  /* Retry at the EXACT same offset `3000` with normal arena succeeds and frees `retained_upload_bytes`! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", v0_uq, v0_c2_h, 3U,
+                        femu_slice_from_bytes(chunk3k, sizeof(chunk3k)), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"size\":\"6000\"") != NULL);
+  CHECK(svc.retained_upload_bytes == 0U);
+  femu_arena_destroy(&tiny_arena);
+
+  /* Same OOM-on-final-chunk test for GCS resumable upload (`bytes 3000-5999/6000`) */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/upload/storage/v1/b/b1/o",
+                        "uploadType=resumable&name=retry-gcs.bin", &admin_h, 1U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  femu_slice_t gloc = femu_slice_from_cstr("");
+  CHECK(m6_find_extra_hdr(xh, xhc, "Location", &gloc));
+  const char *gp = strstr((const char *)gloc.ptr, "upload_id=") + 10;
+  char g_uid[64], g_uq[128];
+  snprintf(g_uid, sizeof(g_uid), "%.*s", (int)(gloc.len - (size_t)(gp - (const char *)gloc.ptr)), gp);
+  snprintf(g_uq, sizeof(g_uq), "uploadType=resumable&upload_id=%s", g_uid);
+
+  femu_http_header_t g_c1_h[2] = {
+      admin_h, {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 0-2999/6000")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/b1/o", g_uq, g_c1_h, 2U,
+                        femu_slice_from_bytes(chunk3k, sizeof(chunk3k)), xh, &xhc, &rbody) == 308U);
+  CHECK(svc.retained_upload_bytes == 4096U + 2U);
+
+  CHECK(femu_arena_init_bounded(&tiny_arena, 2048U, 2048U));
+  femu_http_header_t g_c2_h[2] = {
+      admin_h, {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 3000-5999/6000")}};
+  CHECK(m6_dispatch_req(&svc, &tiny_arena, now, "PUT", "/upload/storage/v1/b/b1/o", g_uq, g_c2_h, 2U,
+                        femu_slice_from_bytes(chunk3k, sizeof(chunk3k)), xh, &xhc, &rbody) == 500U);
+  CHECK(svc.retained_upload_bytes == 4096U + 2U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PUT", "/upload/storage/v1/b/b1/o", g_uq, g_c2_h, 2U,
+                        femu_slice_from_bytes(chunk3k, sizeof(chunk3k)), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"size\":\"6000\"") != NULL);
+  CHECK(svc.retained_upload_bytes == 0U);
+  femu_arena_destroy(&tiny_arena);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+
+  /* 5. Live loopback HTTP/1.1 upload AND `?alt=media` download of an exact `16 MiB` (`16,777,216` B) Storage object! */
+  const size_t k16M = 16U * 1024U * 1024U;
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700002000LL, 0U);
+  cfg.require_control_auth = false;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t fport = srv.bound_firestore_port;
+
+  char up_hdr[256];
+  int uhn = snprintf(up_hdr, sizeof(up_hdr),
+                     "POST /v0/b/b1/o?name=exact16m.bin HTTP/1.1\r\n"
+                     "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+                     "Content-Type: application/octet-stream\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                     k16M);
+  uint8_t *up_req = (uint8_t *)malloc((size_t)uhn + k16M);
+  uint8_t *dl_resp = (uint8_t *)malloc(k16M + 65536U);
+  CHECK(up_req != NULL && dl_resp != NULL);
+  memcpy(up_req, up_hdr, (size_t)uhn);
+  for (size_t i = 0U; i < k16M; i++) {
+    up_req[(size_t)uhn + i] = (uint8_t)((i * 131U + 17U) & 0xFFU);
+  }
+  size_t up_rlen = loopback_exchange_eof(&srv, fport, up_req, (size_t)uhn + k16M, dl_resp, 16384U);
+  CHECK(up_rlen > 0U && strstr((const char *)dl_resp, "200 OK") != NULL &&
+        strstr((const char *)dl_resp, "\"size\":\"16777216\"") != NULL);
+
+  static const char kGet16M[] =
+      "GET /v0/b/b1/o/exact16m.bin?alt=media HTTP/1.1\r\n"
+      "Host: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n";
+  size_t dl_rlen = loopback_exchange_eof(&srv, fport, (const uint8_t *)kGet16M, sizeof(kGet16M) - 1U,
+                                         dl_resp, k16M + 65536U);
+  const uint8_t *hdr_end = (const uint8_t *)strstr((const char *)dl_resp, "\r\n\r\n");
+  CHECK(hdr_end != NULL && strstr((const char *)dl_resp, "200 OK") != NULL);
+  size_t body_off = (size_t)((hdr_end + 4) - dl_resp);
+  CHECK(dl_rlen - body_off == k16M);
+  CHECK(memcmp(dl_resp + body_off, up_req + (size_t)uhn, k16M) == 0);
+
+  free(dl_resp);
+  free(up_req);
+  femu_server_destroy(&srv);
+}
+
+static void test_m6_r4_review_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 256U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+
+  /* 1. `VERIFY_AND_CHANGE_EMAIL` codes invalidated when account email changes (either via another
+   *    change-email code or via direct `accounts:update`) in BOTH check and apply modes! */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"localId\":\"u-vc\",\"email\":\"vc-a@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  char uvc_tok[1024], vc1[96], vc2[96], vc3[96], buf[1400];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", uvc_tok, sizeof(uvc_tok)));
+
+  snprintf(buf, sizeof(buf),
+           "{\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\",\"idToken\":\"%s\",\"newEmail\":\"vc-b@example.com\",\"returnOobLink\":true}",
+           uvc_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", vc1, sizeof(vc1)));
+
+  snprintf(buf, sizeof(buf),
+           "{\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\",\"idToken\":\"%s\",\"newEmail\":\"vc-c@example.com\",\"returnOobLink\":true}",
+           uvc_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", vc2, sizeof(vc2)));
+
+  /* Apply `vc2` (`vc-a -> vc-c`): succeeds, and `vc1` (`vc-a -> vc-b`) is now rejected on BOTH check & apply! */
+  snprintf(buf, sizeof(buf), "{\"oobCode\":\"%s\"}", vc2);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 200U);
+
+  snprintf(buf, sizeof(buf), "{\"oobCode\":\"%s\"}", vc1);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+
+  /* Issue `vc3` (`vc-c -> vc-d`), then directly update email via `accounts:update` (`vc-c -> vc-e`):
+   * BOTH check & apply of `vc3` fail `400 INVALID_OOB_CODE` and leave `vc-e@example.com` intact! */
+  snprintf(buf, sizeof(buf),
+           "{\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\",\"idToken\":\"%s\",\"newEmail\":\"vc-d@example.com\",\"returnOobLink\":true}",
+           uvc_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", vc3, sizeof(vc3)));
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"u-vc\",\"email\":\"vc-e@example.com\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  snprintf(buf, sizeof(buf), "{\"oobCode\":\"%s\"}", vc3);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:resetPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":[\"u-vc\"]}"), xh, &xhc, &rbody) == 200U &&
+        strstr((const char *)rbody.ptr, "\"email\":\"vc-e@example.com\"") != NULL);
+
+  /* 2. Resumable upload metadata `64 KiB` cap, `retained_upload_bytes` accounting, terminal release, & slot eviction */
+  const size_t kBigMetaLen = 70000U;
+  char *big_meta = (char *)malloc(kBigMetaLen);
+  CHECK(big_meta != NULL);
+  memcpy(big_meta, "{\"metadata\":{\"pad\":\"", 20U);
+  memset(big_meta + 20U, 'x', kBigMetaLen - 23U);
+  memcpy(big_meta + kBigMetaLen - 3U, "\"}}", 3U);
+
+  femu_http_header_t v0_st_h[3] = {
+      admin_h,
+      {femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("resumable")},
+      {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("start")}};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=oversize-meta.bin", v0_st_h, 3U,
+                        femu_slice_from_bytes((const uint8_t *)big_meta, kBigMetaLen), xh, &xhc, &rbody) == 413U);
+  CHECK(svc.retained_upload_bytes == 0U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/upload/storage/v1/b/b1/o",
+                        "uploadType=resumable&name=oversize-meta.bin", &admin_h, 1U,
+                        femu_slice_from_bytes((const uint8_t *)big_meta, kBigMetaLen), xh, &xhc, &rbody) == 413U);
+  CHECK(svc.retained_upload_bytes == 0U);
+  free(big_meta);
+
+  static const char kSmallMeta[] = "{\"contentType\":\"text/plain\",\"metadata\":{\"k\":\"val\"}}";
+  const size_t kSmallMetaLen = sizeof(kSmallMeta) - 1U;
+  char first_evicted_uid[64] = {0};
+  for (size_t si = 0U; si <= FEMU_MAX_STORAGE_UPLOADS; si++) {
+    char qn[64];
+    snprintf(qn, sizeof(qn), "name=slot-%zu.txt", si);
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", qn, v0_st_h, 3U,
+                          femu_slice_from_bytes((const uint8_t *)kSmallMeta, kSmallMetaLen),
+                          xh, &xhc, &rbody) == 200U);
+    CHECK(svc.retained_upload_bytes == kSmallMetaLen);
+    femu_slice_t uurl = femu_slice_from_cstr("");
+    CHECK(m6_find_extra_hdr(xh, xhc, "x-goog-upload-url", &uurl));
+    const char *up_p = strstr((const char *)uurl.ptr, "upload_id=") + 10;
+    const char *up_e = strchr(up_p, '&');
+    char cur_uid[64], uq[128];
+    memcpy(cur_uid, up_p, (size_t)(up_e - up_p));
+    cur_uid[up_e - up_p] = '\0';
+    if (si == 0U) strcpy(first_evicted_uid, cur_uid);
+    snprintf(uq, sizeof(uq), "name=slot-%zu.txt&upload_id=%s&upload_protocol=resumable", si, cur_uid);
+    femu_http_header_t fin_h[3] = {
+        admin_h,
+        {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("upload, finalize")},
+        {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("0")}};
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", uq, fin_h, 3U,
+                          femu_slice_from_cstr("abc"), xh, &xhc, &rbody) == 200U);
+    /* Terminal transition (`FINAL`) MUST release BOTH chunk buffer AND metadata JSON (`retained_upload_bytes == 0`)! */
+    CHECK(svc.retained_upload_bytes == 0U);
+  }
+  /* After 33 completed uploads across 32 slots, slot 0 was recycled with a fresh `upload_id`,
+   * so querying `first_evicted_uid` MUST return `404 Not Found`! */
+  char evicted_q[128];
+  snprintf(evicted_q, sizeof(evicted_q), "name=slot-0.txt&upload_id=%s&upload_protocol=resumable", first_evicted_uid);
+  femu_http_header_t q_h = {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("query")};
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", evicted_q, &q_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 404U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+
+  /* 3. Live loopback browser privileged-route admission across percent-encoded `/emulator/...` & Admin Auth routes */
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  cfg.require_control_auth = false;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t fport = srv.bound_firestore_port;
+  char req[2048];
+  uint8_t resp[8192];
+
+  static const char kSeedSignup[] = "{\"email\":\" victim@example.com \",\"localId\":\"v1\",\"password\":\"secret11\"}";
+  int n = snprintf(req, sizeof(req),
+                   "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+                   "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   sizeof("{\"localId\":\"v1\",\"email\":\"victim@example.com\",\"password\":\"secret11\"}") - 1U,
+                   "{\"localId\":\"v1\",\"email\":\"victim@example.com\",\"password\":\"secret11\"}");
+  (void)kSeedSignup;
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char kSeedOob[] = "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"victim@example.com\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/accounts:sendOobCode HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedOob) - 1U, kSeedOob);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char kSeedSms[] = "{\"phoneNumber\":\"+819099998888\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/accounts:sendVerificationCode HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedSms) - 1U, kSeedSms);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Browser requests to percent-encoded `/emulator/...` and Admin Auth routes MUST all fail `403 Forbidden`
+   * without leaking `oobCode`/`code`, without emitting `Access-Control-Allow-Origin`, and without deleting `v1`! */
+  const char *blocked_reqs[] = {
+      "GET /%65mulator/v1/projects/demo-test/oobCodes HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+      "GET /%65mulator/v1/projects/demo-test/oobCodes HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n",
+      "GET /emulator/%761/%70rojects/demo-test/verificationCodes HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+      "DELETE /%65mulator/v1/%70rojects/demo-test/%61ccounts HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n",
+      "GET /v1/%70rojects/demo-test/accounts:batchGet HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n",
+      "OPTIONS /%65mulator/v1/projects/demo-test/accounts HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+  };
+  for (size_t bi = 0U; bi < sizeof(blocked_reqs) / sizeof(blocked_reqs[0]); bi++) {
+    rlen = loopback_exchange(&srv, fport, (const uint8_t *)blocked_reqs[bi], strlen(blocked_reqs[bi]), resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL);
+    CHECK(strstr((const char *)resp, "Access-Control-Allow-Origin") == NULL);
+    CHECK(strstr((const char *)resp, "oob-") == NULL);
+    CHECK(strstr((const char *)resp, "vsess-") == NULL);
+  }
+
+  /* Non-browser OPTIONS on `/%65mulator/...` returns `204` with NO `Access-Control-Allow-Origin` */
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /%%65mulator/v1/projects/demo-test/oobCodes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "204 No Content") != NULL &&
+        strstr((const char *)resp, "Access-Control-Allow-Origin") == NULL);
+
+  /* Loopback browser WITH valid `Authorization: Bearer <control_token>` succeeds (`200 OK`), and `v1` is still intact! */
+  n = snprintf(req, sizeof(req),
+               "GET /%%65mulator/v1/projects/demo-test/oobCodes HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:3000\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n",
+               srv.control_token);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "victim@example.com") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-test/accounts:batchGet HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:3000\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n",
+               srv.control_token);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"localId\":\"v1\"") != NULL);
+
+  femu_server_destroy(&srv);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -8200,9 +10215,14 @@ int main(void) {
   test_m5_mutation_boundary_edges();
   test_m5_r3_review_regressions();
   test_m5_r4_review_regressions();
+  run_pict_storage_auth_extended();
+  test_m6_e2e_storage_and_auth_endpoints();
+  test_m6_r1_review_and_mutation_regressions();
+  test_m6_r3_review_regressions();
+  test_m6_r4_review_regressions();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
-  printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 + 33 = 569 PICT rows + edge suites).\n");
+  printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 + 33 + 35 = 604 PICT rows + edge suites).\n");
   return 0;
 }

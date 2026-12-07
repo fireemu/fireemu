@@ -21,6 +21,12 @@ use fireemu_core_firestore::store::{
 use fireemu_core_firestore::value::{GeoPoint, Timestamp, Value};
 use fireemu_core_rules::eval::{
     evaluate_request, Decision, Method as RulesMethod, RequestContext, RulesService,
+    ABSTRACT_LIST_PREFIX, ABSTRACT_PREFIX, ABSTRACT_SEGMENT,
+};
+use fireemu_core_storage::name::{BucketName, ObjectName};
+use fireemu_core_storage::store::{
+    CustomMetadataPatch, MetadataPatch, NewMetadata, Precondition as StPrecondition,
+    StorageError as StError, StorageState,
 };
 use fireemu_core_rules::regex::Regex as RulesRegex;
 use fireemu_core_rules::runtime::LoadedRules;
@@ -2723,6 +2729,365 @@ fn run_diff_m5(c_cli: &str) {
     );
 }
 
+fn run_diff_m6(c_cli: &str) {
+    let now = LogicalInstant::from_unix_seconds(1_788_004_860);
+    let mut rust_st = StorageState::new(0x1234_5678);
+    let bkt = BucketName::try_new("bkt").unwrap();
+
+    let seeded = [
+        ("a.txt", b"alpha".as_slice()),
+        ("dir/c.txt", b"charlie".as_slice()),
+        ("dir/d.txt", b"delta".as_slice()),
+        ("dir/sub/e.txt", b"echo".as_slice()),
+        ("dir2/f.txt", b"foxtrot".as_slice()),
+        ("z.txt", b"zulu".as_slice()),
+    ];
+    for (nm, data) in &seeded {
+        let mut meta = NewMetadata::default();
+        meta.content_type = Some("text/plain".to_owned());
+        if *nm == "dir/c.txt" {
+            let mut cm = BTreeMap::new();
+            cm.insert("k1".to_owned(), "v1".to_owned());
+            cm.insert("k2".to_owned(), "v2".to_owned());
+            meta.custom = Some(cm);
+        }
+        rust_st
+            .put(
+                &bkt,
+                &ObjectName::try_new(*nm).unwrap(),
+                data.to_vec(),
+                meta,
+                StPrecondition::default(),
+                now,
+            )
+            .unwrap();
+    }
+
+    // Metadata PATCH on `dir/c.txt`: delete `k1`, update `k2` -> `"v2_new"`, add `k3` -> `"v3"`, bump `metageneration` 1 -> 2
+    let mut patch_map = BTreeMap::new();
+    patch_map.insert("k1".to_owned(), None);
+    patch_map.insert("k2".to_owned(), Some("v2_new".to_owned()));
+    patch_map.insert("k3".to_owned(), Some("v3".to_owned()));
+    let patch = MetadataPatch {
+        cache_control: Some(Some("public, max-age=60".to_owned())),
+        custom: Some(CustomMetadataPatch::Merge(patch_map)),
+        ..MetadataPatch::default()
+    };
+    let (r_patched, ()) = rust_st
+        .update_metadata_with_admission(
+            &bkt,
+            &ObjectName::try_new("dir/c.txt").unwrap(),
+            &patch,
+            StPrecondition {
+                if_metageneration_match: Some(1),
+                ..StPrecondition::default()
+            },
+            now,
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(r_patched.metageneration, 2);
+
+    // Precondition checks against `r_patched` (`generation == 2, metageneration == 2`)
+    let pre_412 = StPrecondition {
+        if_generation_match: Some(99),
+        ..StPrecondition::default()
+    };
+    assert!(matches!(
+        pre_412.check(Some(&r_patched)),
+        Err(StError::PreconditionFailed(_))
+    ));
+    let pre_304 = StPrecondition {
+        if_metageneration_not_match: Some(2),
+        ..StPrecondition::default()
+    };
+    assert!(matches!(
+        pre_304.check(Some(&r_patched)),
+        Err(StError::NotModified(_))
+    ));
+
+    // Reference GCS `list_matching_production` pages (`delimiter=/`, `maxResults=2`, and `startOffset`/`endOffset`)
+    let r_gcs_p1 = rust_st.list_matching_production(
+        &bkt,
+        "",
+        Some("/"),
+        None,
+        Some(2),
+        false,
+        &|_| true,
+    );
+    let r_gcs_p2 = rust_st.list_matching_production(
+        &bkt,
+        "",
+        Some("/"),
+        r_gcs_p1.next_page_token.as_deref(),
+        Some(2),
+        false,
+        &|_| true,
+    );
+    let r_gcs_offsets = rust_st.list_matching_production(
+        &bkt,
+        "",
+        None,
+        None,
+        Some(10),
+        false,
+        &|name| name >= "dir/" && name < "dir2/z",
+    );
+
+    // Reference Firebase `/v0` `list_after_where` pages (`prefix="dir/"`, `delimiter="/"`, `maxResults=2`)
+    let r_fb_p1 = rust_st.list_after_where(&bkt, "dir/", Some("/"), None, 2, &|_, _| true);
+    let r_fb_p2 = rust_st.list_after_where(
+        &bkt,
+        "dir/",
+        Some("/"),
+        r_fb_p1.next_page_token.as_deref(),
+        2,
+        &|_, _| true,
+    );
+
+    // Reference `fireemu-core-rules` Storage `Method::List` wildcard & `request.path` proofs
+    let st_rules_src = "\
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /dir/{single} {
+      allow get, list: if true;
+    }
+    match /rec/{allPaths=**} {
+      allow list: if request.path == /b/$(bucket)/o/rec;
+    }
+  }
+}";
+    let loaded_rules = LoadedRules::from_source(st_rules_src).unwrap();
+    let rs_st = loaded_rules.ruleset.as_ref().unwrap();
+    let eval_st_list = |prefix_no_slash: &str, delimiter: &str| -> bool {
+        let marker = if delimiter == "/" {
+            ABSTRACT_SEGMENT
+        } else if delimiter.is_empty() {
+            ABSTRACT_LIST_PREFIX
+        } else {
+            ABSTRACT_PREFIX
+        };
+        let path = if prefix_no_slash.is_empty() {
+            format!("/b/bkt/o/{marker}")
+        } else {
+            format!("/b/bkt/o/{prefix_no_slash}/{marker}")
+        };
+        let ctx = RequestContext {
+            service: RulesService::Storage,
+            method: RulesMethod::List,
+            path,
+            auth: None,
+            resource: Some(RulesValue::Null),
+            request_resource: None,
+            time_unix_nanos: 1_788_004_860_000_000_000,
+            abstract_path: true,
+            request_query: None,
+        };
+        evaluate_request(rs_st, &ctx).decision == Decision::Allow
+    };
+    let r_allow_dir_slash = eval_st_list("dir", "/");
+    let r_allow_dir_rec = eval_st_list("dir", "");
+    let r_allow_dir_dash = eval_st_list("dir", "-");
+    let r_allow_rec_nodelim = eval_st_list("rec", "");
+    let r_allow_rec_slash = eval_st_list("rec", "/");
+    assert_eq!(
+        (
+            r_allow_dir_slash,
+            r_allow_dir_rec,
+            r_allow_dir_dash,
+            r_allow_rec_nodelim,
+            r_allow_rec_slash
+        ),
+        (true, false, false, true, false)
+    );
+
+    // Drive `femu_cli diff-m6` over the identical sequence and verify 0 divergences!
+    let fb_p1_b64 = base64_standard(r_fb_p1.next_page_token.as_deref().unwrap().as_bytes());
+    let mut c_lines: Vec<String> = Vec::new();
+    // 0..=5: seed 6 objects (`dir/c.txt` via `uploadType=multipart` with `{"k1":"v1","k2":"v2"}` at `metageneration=1`)
+    for (nm, data) in &seeded {
+        if *nm == "dir/c.txt" {
+            let mp = format!(
+                "--b\r\nContent-Type: application/json\r\n\r\n{{\"name\":\"{nm}\",\"contentType\":\"text/plain\",\"metadata\":{{\"k1\":\"v1\",\"k2\":\"v2\"}}}}\r\n--b\r\nContent-Type: text/plain\r\n\r\n{}\r\n--b--",
+                std::str::from_utf8(data).unwrap()
+            );
+            c_lines.push(format!(
+                "POST\t/upload/storage/v1/b/bkt/o?uploadType=multipart\tBearer owner\t{}",
+                to_hex(mp.as_bytes())
+            ));
+        } else {
+            c_lines.push(format!(
+                "POST\t/upload/storage/v1/b/bkt/o?name={nm}&contentType=text/plain\tBearer owner\t{}",
+                to_hex(data)
+            ));
+        }
+    }
+    // 6: PATCH `dir/c.txt` (`ifMetagenerationMatch=1`) -> 200 (`metageneration == "2"`)
+    c_lines.push(format!(
+        "PATCH\t/storage/v1/b/bkt/o/dir%2Fc.txt?ifMetagenerationMatch=1\tBearer owner\t{}",
+        to_hex(b"{\"cacheControl\":\"public, max-age=60\",\"metadata\":{\"k1\":null,\"k2\":\"v2_new\",\"k3\":\"v3\"}}")
+    ));
+    // 7: Precondition fail `ifGenerationMatch=99` -> 412
+    c_lines.push(
+        "GET\t/storage/v1/b/bkt/o/dir%2Fc.txt?ifGenerationMatch=99\tBearer owner\t".to_owned(),
+    );
+    // 8: Precondition not-match hit `ifMetagenerationNotMatch=2` -> 304
+    c_lines.push(
+        "GET\t/storage/v1/b/bkt/o/dir%2Fc.txt?ifMetagenerationNotMatch=2\tBearer owner\t"
+            .to_owned(),
+    );
+    // 9: GCS list page 1 (`delimiter=/&maxResults=2`)
+    c_lines.push("GET\t/storage/v1/b/bkt/o?delimiter=/&maxResults=2\tBearer owner\t".to_owned());
+    // 10: GCS list page 2 (`delimiter=/&maxResults=2&pageToken=...`)
+    c_lines.push(format!(
+        "GET\t/storage/v1/b/bkt/o?delimiter=/&maxResults=2&pageToken={}\tBearer owner\t",
+        r_gcs_p1.next_page_token.as_deref().unwrap()
+    ));
+    // 11: GCS list with `startOffset=dir/&endOffset=dir2/z`
+    c_lines.push(
+        "GET\t/storage/v1/b/bkt/o?startOffset=dir/&endOffset=dir2/z&maxResults=10\tBearer owner\t"
+            .to_owned(),
+    );
+    // 12: Load `st_rules_src`
+    c_lines.push(format!("RULES\t{}", to_hex(st_rules_src.as_bytes())));
+    // 13: `/v0` list page 1 (`prefix=dir/&delimiter=/&maxResults=2`) -> 200
+    c_lines.push("GET\t/v0/b/bkt/o?prefix=dir/&delimiter=/&maxResults=2\t\t".to_owned());
+    // 14: `/v0` list page 2 (`prefix=dir/&delimiter=/&maxResults=2&pageToken=...`) -> 200
+    c_lines.push(format!(
+        "GET\t/v0/b/bkt/o?prefix=dir/&delimiter=/&maxResults=2&pageToken={fb_p1_b64}\t\t"
+    ));
+    // 15..=18: `/v0` list rules proofs (`dir/` no delim -> 403, `dir/` delim `-` -> 403, `rec/` no delim -> 200, `rec/` delim `/` -> 403)
+    c_lines.push("GET\t/v0/b/bkt/o?prefix=dir/\t\t".to_owned());
+    c_lines.push("GET\t/v0/b/bkt/o?prefix=dir/&delimiter=-\t\t".to_owned());
+    c_lines.push("GET\t/v0/b/bkt/o?prefix=rec/\t\t".to_owned());
+    c_lines.push("GET\t/v0/b/bkt/o?prefix=rec/&delimiter=/\t\t".to_owned());
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-m6")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-m6");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for l in &c_lines {
+            writeln!(stdin, "{l}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("wait diff-m6");
+    assert!(out.status.success(), "femu_cli diff-m6 failed");
+    let lines: Vec<String> = BufReader::new(&out.stdout[..])
+        .lines()
+        .map(|l| l.unwrap())
+        .collect();
+    assert_eq!(lines.len(), c_lines.len());
+
+    let parse_status_json = |idx: usize| -> (u16, Option<JsonValue>) {
+        let parts: Vec<&str> = lines[idx].split('\t').collect();
+        let code: u16 = parts[0].parse().unwrap();
+        let jv = if parts.len() > 1 && !parts[1].is_empty() {
+            let raw = from_hex_bytes(parts[1]);
+            let s = std::str::from_utf8(&raw).unwrap();
+            Some(parse_json_ref(s).unwrap())
+        } else {
+            None
+        };
+        (code, jv)
+    };
+
+    // Check PATCH (idx 6), 412 (idx 7), 304 (idx 8)
+    let (st6, j6) = parse_status_json(6);
+    assert_eq!(st6, 200);
+    let j6 = j6.unwrap();
+    assert_eq!(
+        j6.get("metageneration"),
+        Some(&JsonValue::String(r_patched.metageneration.to_string()))
+    );
+    assert_eq!(
+        j6.get("crc32c"),
+        Some(&JsonValue::String(r_patched.crc32c_base64()))
+    );
+    let m6 = j6.get("metadata").unwrap();
+    assert!(m6.get("k1").is_none());
+    assert_eq!(
+        m6.get("k2"),
+        Some(&JsonValue::String("v2_new".to_owned()))
+    );
+    assert_eq!(m6.get("k3"), Some(&JsonValue::String("v3".to_owned())));
+
+    assert_eq!(parse_status_json(7).0, 412);
+    assert_eq!(parse_status_json(8), (304, None));
+
+    // Compare GCS list pages (idx 9, 10, 11) against `StorageState::list_matching_production`
+    let extract_str_vec = |jv: &JsonValue, key: &str, subkey: Option<&str>| -> Vec<String> {
+        let Some(JsonValue::Array(arr)) = jv.get(key) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .map(|e| {
+                let v = match subkey {
+                    Some(sk) => e.get(sk).unwrap(),
+                    None => e,
+                };
+                match v {
+                    JsonValue::String(s) => s.clone(),
+                    _ => panic!(),
+                }
+            })
+            .collect()
+    };
+
+    for (idx, r_page) in [(9usize, &r_gcs_p1), (10usize, &r_gcs_p2), (11usize, &r_gcs_offsets)] {
+        let (code, jv) = parse_status_json(idx);
+        assert_eq!(code, 200);
+        let jv = jv.unwrap();
+        let c_pfxs = extract_str_vec(&jv, "prefixes", None);
+        let c_itms = extract_str_vec(&jv, "items", Some("name"));
+        let r_itms: Vec<String> = r_page.items.iter().map(|m| m.name.as_str().to_owned()).collect();
+        assert_eq!(c_pfxs, r_page.prefixes, "GCS prefixes mismatch on req {idx}");
+        assert_eq!(c_itms, r_itms, "GCS items mismatch on req {idx}");
+        let c_tok = match jv.get("nextPageToken") {
+            Some(JsonValue::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        assert_eq!(c_tok, r_page.next_page_token, "GCS nextPageToken mismatch on req {idx}");
+    }
+
+    // Compare Firebase `/v0` list pages (idx 13, 14) against `StorageState::list_after_where`
+    for (idx, r_page) in [(13usize, &r_fb_p1), (14usize, &r_fb_p2)] {
+        let (code, jv) = parse_status_json(idx);
+        assert_eq!(code, 200);
+        let jv = jv.unwrap();
+        let c_pfxs = extract_str_vec(&jv, "prefixes", None);
+        let c_itms = extract_str_vec(&jv, "items", Some("name"));
+        let r_itms: Vec<String> = r_page.items.iter().map(|m| m.name.as_str().to_owned()).collect();
+        assert_eq!(c_pfxs, r_page.prefixes, "/v0 prefixes mismatch on req {idx}");
+        assert_eq!(c_itms, r_itms, "/v0 items mismatch on req {idx}");
+        let c_tok = match jv.get("nextPageToken") {
+            Some(JsonValue::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let r_tok = r_page
+            .next_page_token
+            .as_ref()
+            .map(|t| base64_standard(t.as_bytes()));
+        assert_eq!(c_tok, r_tok, "/v0 nextPageToken mismatch on req {idx}");
+    }
+
+    // Compare Storage `Method::List` wildcard & `request.path` decisions (idx 13, 15..=18)
+    assert_eq!(parse_status_json(13).0 == 200, r_allow_dir_slash);
+    assert_eq!(parse_status_json(15).0 == 200, r_allow_dir_rec);
+    assert_eq!(parse_status_json(16).0 == 200, r_allow_dir_dash);
+    assert_eq!(parse_status_json(17).0 == 200, r_allow_rec_nodelim);
+    assert_eq!(parse_status_json(18).0 == 200, r_allow_rec_slash);
+
+    println!(
+        "[diff-oracle] Storage list (/v0 & GCS), preconditions (412/304), metadata PATCH, & Storage Rules Method::List proofs matched `fireemu_core_storage` & `fireemu_core_rules` 100% (0 divergences)."
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("diff");
@@ -2740,6 +3105,7 @@ fn main() {
             run_diff_re2(c_cli);
             run_diff_cel(c_cli);
             run_diff_m5(c_cli);
+            run_diff_m6(c_cli);
         }
         "bench" => {
             let iters: u64 = args

@@ -27,3 +27,4 @@ run_tlc_deadlock_checked "VirtualClockTimers" "VirtualClockTimers.tla" "VirtualC
 run_tlc_deadlock_checked "H2StreamMux" "H2StreamMux.tla" "H2StreamMux.cfg"
 run_tlc_deadlock_checked "CelRulesLifecycle" "CelRulesLifecycle.tla" "CelRulesLifecycle.cfg"
 run_tlc_deadlock_checked "FirestoreTxListen" "FirestoreTxListen.tla" "FirestoreTxListen.cfg"
+run_tlc_deadlock_checked "ResumableUploadOob" "ResumableUploadOob.tla" "ResumableUploadOob.cfg"

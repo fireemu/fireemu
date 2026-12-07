@@ -200,14 +200,61 @@ typedef struct {
 typedef struct femu_grpc_listen_stream femu_grpc_listen_stream_t;
 typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 
+/* --- Storage Resumable Upload Session State (`/v0` `X-Goog-Upload-*` & GCS `Content-Range`) --- */
+
+#define FEMU_MAX_STORAGE_UPLOADS              32U
+#define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)
+#define FEMU_MAX_STORAGE_META_JSON_BYTES      (64ULL * 1024ULL)
+#define FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES  (32ULL * 1024ULL * 1024ULL)
+
+typedef enum {
+  FEMU_ST_UPLOAD_FREE = 0,
+  FEMU_ST_UPLOAD_ACTIVE = 1,
+  FEMU_ST_UPLOAD_FINAL = 2,
+  FEMU_ST_UPLOAD_CANCELLED = 3,
+  FEMU_ST_UPLOAD_DENIED = 4
+} femu_st_upload_state_t;
+
+typedef struct {
+  femu_st_upload_state_t state;
+  bool is_gcs;
+  char upload_id[64];
+  size_t upload_id_len;
+  char bucket[224];
+  size_t bucket_len;
+  char obj_name[1025];
+  size_t obj_name_len;
+  char content_type[256];
+  size_t content_type_len;
+  char dl_token[128];
+  size_t dl_token_len;
+  char *meta_json;
+  size_t meta_json_len;
+  bool starter_admin_bypass;
+  char *starter_auth_hdr;
+  size_t starter_auth_hdr_len;
+  bool has_declared_total;
+  uint64_t declared_total;
+  bool has_gm, has_mm, has_gnm, has_mnm;
+  uint64_t gm, mm, gnm, mnm;
+  uint8_t *buf;
+  size_t received;
+  size_t cap;
+  char *final_resp_json;
+  size_t final_resp_json_len;
+} femu_storage_upload_t;
+
 /* --- Unified Stateful Services Container (CoW B+Tree backed for O(1) Snapshots) --- */
 
 typedef struct {
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
-  femu_cow_btree_t auth_store;       /* Users indexed by `"uid/{uid}"` & `"email/{lower_email}"` */
+  femu_cow_btree_t auth_store;       /* Users indexed by `"uid/..."`, `"email/..."`, `"phone/..."`, `"idp/..."`, `"oob/..."`, `"vcode/..."` */
   femu_cow_btree_t storage_store;    /* Objects indexed by `"obj/{bucket}/{name}"` */
   uint64_t next_uid_seq;
+  uint64_t next_oob_seq;
+  uint64_t next_token_version;
   uint64_t next_storage_gen;
+  uint64_t next_upload_seq;
   uint64_t db_incarnation;
   uint64_t mutation_seq;
   uint64_t next_tx_id;
@@ -222,10 +269,13 @@ typedef struct {
   femu_tx_history_entry_t history[FEMU_TX_HISTORY_SLOTS];
   size_t history_head;
   size_t history_count;
+  femu_storage_upload_t uploads[FEMU_MAX_STORAGE_UPLOADS];
+  size_t retained_upload_bytes;
   bool snap_valid[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t snap_name_len[FEMU_BTREE_MAX_SNAPSHOTS];
   char snap_name[FEMU_BTREE_MAX_SNAPSHOTS][FEMU_BTREE_MAX_SNAP_NAME_LEN];
   uint64_t snap_uid_seq[FEMU_BTREE_MAX_SNAPSHOTS];
+  uint64_t snap_oob_seq[FEMU_BTREE_MAX_SNAPSHOTS];
   uint64_t snap_storage_gen[FEMU_BTREE_MAX_SNAPSHOTS];
   bool snap_has_last_commit_ns[FEMU_BTREE_MAX_SNAPSHOTS];
   femu_i128_t snap_last_commit_ns[FEMU_BTREE_MAX_SNAPSHOTS];

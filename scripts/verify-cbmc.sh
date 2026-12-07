@@ -90,4 +90,9 @@ echo "[cbmc] verify_tx_agg.c (proof_tx_agg_and_pal_kernels) ..."
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 4 \
   --function proof_tx_agg_and_pal_kernels verification/cbmc/verify_tx_agg.c
 
+echo "[cbmc] verify_storage_auth.c (proof_storage_auth_and_pal_kernels) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 6 \
+  --function proof_storage_auth_and_pal_kernels verification/cbmc/verify_storage_auth.c
+
 echo "All CBMC proofs succeeded."

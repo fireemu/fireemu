@@ -29,3 +29,4 @@ check_smt "verification/smt/verify_crypto_equiv.smt2" 4
 check_smt "verification/smt/verify_clock_wire_equiv.smt2" 4
 check_smt "verification/smt/verify_re2_cel_equiv.smt2" 5
 check_smt "verification/smt/verify_tx_agg_equiv.smt2" 4
+check_smt "verification/smt/verify_storage_auth_equiv.smt2" 5

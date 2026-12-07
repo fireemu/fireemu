@@ -2246,6 +2246,10 @@ void femu_cel_destroy(femu_cel_ruleset_t *rs) {
   free(rs);
 }
 
+uint8_t femu_cel_get_rules_version(const femu_cel_ruleset_t *rs) {
+  return rs != NULL ? rs->rules_version : 2U;
+}
+
 /* --- Runtime Value Helpers & Exact Numeric / Collection Operations --- */
 
 static femu_cel_val_t make_soft_err(void) {
@@ -4296,6 +4300,19 @@ static uint8_t eval_match_tree(cel_vm_t *vm,
                                size_t req_seg_idx,
                                uint8_t rules_version);
 
+static bool cel_req_seg_is_abstract_pos(const cel_vm_t *vm, size_t req_idx) {
+  if (!vm->req->abstract_path) return false;
+  if (vm->req->service == FEMU_CEL_SERVICE_STORAGE) {
+    return req_idx + 1U == vm->req->path_seg_count;
+  }
+  return true;
+}
+
+static bool cel_seg_is_any_prefix(femu_slice_t rseg) {
+  return femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_PREFIX)) ||
+         femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_LIST_PREFIX));
+}
+
 static uint8_t match_pattern_step(cel_vm_t *vm,
                                   const cel_match_block_t *mb,
                                   uint32_t pat_idx,
@@ -4336,9 +4353,9 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
   if (ps->kind == CEL_PSEG_LITERAL) {
     if (req_idx < vm->req->path_seg_count) {
       femu_slice_t rseg = vm->req->path_segs[req_idx];
-      bool is_abs = vm->req->abstract_path &&
+      bool is_abs = cel_req_seg_is_abstract_pos(vm, req_idx) &&
                     (femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT)) ||
-                     femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_PREFIX)));
+                     cel_seg_is_any_prefix(rseg));
       if (!is_abs && femu_slice_eq(rseg, ps->text)) {
         return match_pattern_step(vm, mb, pat_idx + 1U, req_idx + 1U, saved_bind_cnt, rules_version);
       }
@@ -4350,12 +4367,11 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
     if (req_idx < vm->req->path_seg_count &&
         vm->match_bind_count < FEMU_CEL_MAX_PATH_CAPTURES + 4U) {
       femu_slice_t rseg = vm->req->path_segs[req_idx];
-      if (vm->req->abstract_path &&
-          femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_PREFIX))) {
-        return 0U; /* Multi-segment collection-group prefix only matches `{rest=**}` (`eval.rs:90`) */
+      bool abs_pos = cel_req_seg_is_abstract_pos(vm, req_idx);
+      if (abs_pos && cel_seg_is_any_prefix(rseg)) {
+        return 0U; /* Multi-segment collection-group / Storage list prefix only matches `{rest=**}` (`eval.rs:90`) */
       }
-      bool is_abs_seg = vm->req->abstract_path &&
-                        femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT));
+      bool is_abs_seg = abs_pos && femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT));
       uint32_t slot = vm->match_bind_count++;
       vm->match_binds[slot].name = ps->text;
       vm->match_binds[slot].val = is_abs_seg ? make_soft_err() : make_str_val(rseg);
@@ -4379,8 +4395,9 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
       if (vm->req->abstract_path) {
         for (size_t k = 0U; k < take; k++) {
           femu_slice_t s = vm->req->path_segs[req_idx + k];
-          if (femu_slice_eq(s, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT)) ||
-              femu_slice_eq(s, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_PREFIX))) {
+          if (cel_req_seg_is_abstract_pos(vm, req_idx + k) &&
+              (femu_slice_eq(s, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT)) ||
+               cel_seg_is_any_prefix(s))) {
             has_abs = true;
             break;
           }
@@ -4720,10 +4737,20 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   req_ents[rcnt].val = &req_vs[rcnt];
   rcnt++;
 
-  /* 3. `request.path` (undetermined under `abstract_path` query proofs, matching `eval.rs:97`) */
+  /* 3. `request.path` (undetermined under `abstract_path` query proofs, EXCEPT Storage `list`
+   *    without delimiter (`FEMU_CEL_ABSTRACT_LIST_PREFIX`) which exposes concrete prefix `Path`
+   *    without trailing `/`, matching `eval.rs:93-97` `STORAGE-RULES-S9`!) */
   memset(&req_vs[rcnt], 0, sizeof(req_vs[rcnt]));
   if (req->abstract_path) {
-    req_vs[rcnt] = make_soft_err();
+    if (req->service == FEMU_CEL_SERVICE_STORAGE && req->path_seg_count >= 1U &&
+        femu_slice_eq(req->path_segs[req->path_seg_count - 1U],
+                      femu_slice_from_cstr(FEMU_CEL_ABSTRACT_LIST_PREFIX))) {
+      req_vs[rcnt].kind = FEMU_CEL_VAL_PATH;
+      req_vs[rcnt].u.path_v.segs = req->path_segs;
+      req_vs[rcnt].u.path_v.count = req->path_seg_count - 1U;
+    } else {
+      req_vs[rcnt] = make_soft_err();
+    }
   } else {
     req_vs[rcnt].kind = FEMU_CEL_VAL_PATH;
     req_vs[rcnt].u.path_v.segs = req->path_segs;
@@ -4741,8 +4768,8 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   req_ents[rcnt].val = &req_vs[rcnt];
   rcnt++;
 
-  /* 5. `request.query` (`limit`, `offset`) */
-  {
+  /* 5. `request.query` (`limit`, `offset` on Firestore; absent on Storage per `storage.rs:2876`) */
+  if (req->service != FEMU_CEL_SERVICE_STORAGE) {
     femu_cel_kv_t *q_ents = (femu_cel_kv_t *)femu_arena_alloc(arena, 2U * sizeof(femu_cel_kv_t));
     femu_cel_val_t *q_vs = (femu_cel_val_t *)femu_arena_alloc(arena, 2U * sizeof(femu_cel_val_t));
     if (q_ents == NULL || q_vs == NULL) {

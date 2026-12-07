@@ -1,0 +1,292 @@
+#ifndef FEMU_SERVICES_INTERNAL_H
+#define FEMU_SERVICES_INTERNAL_H
+
+#include "femu_services.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "FemuStorageAuthSpec.h"
+#include "femu_crypto.h"
+#include "femu_storage_pal.h"
+#include "femu_tx_pal.h"
+
+/* --- Shared Heap-Backed Scratch Buffer (`femu_sbuf_t`) --- */
+
+typedef struct {
+  femu_arena_t *arena;
+  uint8_t *buf;
+  size_t len;
+  size_t cap;
+  bool oom;
+} femu_sbuf_t;
+
+static inline void femu_sbuf_init(femu_sbuf_t *b, femu_arena_t *arena, size_t init_cap) {
+  memset(b, 0, sizeof(*b));
+  b->arena = arena;
+  if (init_cap > 0U) {
+    b->buf = (uint8_t *)malloc(init_cap);
+    if (b->buf == NULL) b->oom = true;
+    else b->cap = init_cap;
+  }
+}
+
+static inline void femu_sbuf_free(femu_sbuf_t *b) {
+  free(b->buf);
+  b->buf = NULL;
+  b->len = 0U;
+  b->cap = 0U;
+}
+
+static inline bool femu_sbuf_put(femu_sbuf_t *b, const void *src, size_t n) {
+  if (b->oom) return false;
+  if (n == 0U) return true;
+  if (n > SIZE_MAX - b->len) {
+    b->oom = true;
+    return false;
+  }
+  size_t need = b->len + n;
+  if (need > b->cap) {
+    size_t ncap = b->cap == 0U ? 256U : b->cap;
+    while (ncap < need) {
+      if (ncap > SIZE_MAX / 2U) {
+        ncap = need;
+        break;
+      }
+      ncap *= 2U;
+    }
+    uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+    if (nb == NULL) {
+      b->oom = true;
+      return false;
+    }
+    b->buf = nb;
+    b->cap = ncap;
+  }
+  memcpy(b->buf + b->len, src, n);
+  b->len += n;
+  return true;
+}
+
+static inline bool femu_sbuf_puts(femu_sbuf_t *b, const char *s) {
+  return femu_sbuf_put(b, s, strlen(s));
+}
+
+static inline bool femu_sbuf_put_byte(femu_sbuf_t *b, uint8_t c) {
+  return femu_sbuf_put(b, &c, 1U);
+}
+
+static inline bool femu_sbuf_put_json_str(femu_sbuf_t *b, femu_slice_t s) {
+  femu_json_val_t jv;
+  memset(&jv, 0, sizeof(jv));
+  jv.kind = FEMU_JSON_STRING;
+  jv.u.str_val = s;
+  femu_slice_t encoded;
+  if (femu_json_write(&jv, b->arena, &encoded) != FEMU_JSON_OK) {
+    b->oom = true;
+    return false;
+  }
+  return femu_sbuf_put(b, encoded.ptr, encoded.len);
+}
+
+static inline bool femu_sbuf_finish_arena(femu_sbuf_t *b, femu_slice_t *out) {
+  if (b->oom) {
+    femu_sbuf_free(b);
+    return false;
+  }
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(b->arena, b->len + 1U);
+  if (dst == NULL) {
+    femu_sbuf_free(b);
+    return false;
+  }
+  if (b->len > 0U) memcpy(dst, b->buf, b->len);
+  dst[b->len] = '\0';
+  *out = femu_slice_from_bytes(dst, b->len);
+  femu_sbuf_free(b);
+  return true;
+}
+
+static inline femu_slice_t femu_svc_arena_dup(femu_arena_t *arena, femu_slice_t s) {
+  uint8_t *p = (uint8_t *)femu_arena_alloc(arena, s.len == 0U ? 1U : s.len);
+  if (p == NULL) return femu_slice_from_bytes(NULL, 0U);
+  if (s.len > 0U) memcpy(p, s.ptr, s.len);
+  return femu_slice_from_bytes(p, s.len);
+}
+
+/* --- Percent Encoding / Query Parameter Helpers --- */
+
+typedef struct {
+  femu_slice_t keys[32];
+  femu_slice_t vals[32];
+  size_t count;
+} femu_qparams_t;
+
+static inline int femu_svc_hex_nibble(uint8_t c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  return -1;
+}
+
+static inline bool femu_svc_percent_decode_ex(femu_slice_t in,
+                                              bool plus_as_space,
+                                              femu_arena_t *arena,
+                                              femu_slice_t *out) {
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, in.len == 0U ? 1U : in.len);
+  if (dst == NULL) return false;
+  size_t o = 0U;
+  for (size_t i = 0U; i < in.len; i++) {
+    if (in.ptr[i] == '%') {
+      if (i + 2U >= in.len) return false;
+      int hi = femu_svc_hex_nibble(in.ptr[i + 1U]);
+      int lo = femu_svc_hex_nibble(in.ptr[i + 2U]);
+      if (hi < 0 || lo < 0) return false;
+      dst[o++] = (uint8_t)((hi << 4) | lo);
+      i += 2U;
+    } else if (plus_as_space && in.ptr[i] == '+') {
+      dst[o++] = ' ';
+    } else {
+      dst[o++] = in.ptr[i];
+    }
+  }
+  if (o > 0U && !femu_utf8_validate(dst, o)) return false;
+  *out = femu_slice_from_bytes(dst, o);
+  return true;
+}
+
+static inline bool femu_svc_percent_encode(femu_slice_t in, femu_arena_t *arena, femu_slice_t *out) {
+  static const char k_hex[] = "0123456789ABCDEF";
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, in.len * 3U + 8U);
+  for (size_t i = 0U; i < in.len; i++) {
+    uint8_t c = in.ptr[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~') {
+      (void)femu_sbuf_put_byte(&b, c);
+    } else {
+      uint8_t esc[3] = {'%', (uint8_t)k_hex[c >> 4U], (uint8_t)k_hex[c & 0x0FU]};
+      (void)femu_sbuf_put(&b, esc, 3U);
+    }
+  }
+  return femu_sbuf_finish_arena(&b, out);
+}
+
+static inline void femu_svc_parse_qparams(femu_slice_t qraw, femu_arena_t *arena, femu_qparams_t *out) {
+  memset(out, 0, sizeof(*out));
+  size_t i = 0U;
+  while (i < qraw.len && out->count < 32U) {
+    size_t st = i;
+    while (i < qraw.len && qraw.ptr[i] != '&') i++;
+    femu_slice_t pair = femu_slice_from_bytes(qraw.ptr + st, i - st);
+    if (i < qraw.len && qraw.ptr[i] == '&') i++;
+    if (pair.len == 0U) continue;
+    size_t eq = 0U;
+    while (eq < pair.len && pair.ptr[eq] != '=') eq++;
+    femu_slice_t rk = femu_slice_from_bytes(pair.ptr, eq);
+    femu_slice_t rv = eq < pair.len ? femu_slice_from_bytes(pair.ptr + eq + 1U, pair.len - eq - 1U)
+                                    : femu_slice_from_bytes((const uint8_t *)"", 0U);
+    femu_slice_t dk = rk, dv = rv;
+    (void)femu_svc_percent_decode_ex(rk, true, arena, &dk);
+    (void)femu_svc_percent_decode_ex(rv, true, arena, &dv);
+    out->keys[out->count] = dk;
+    out->vals[out->count] = dv;
+    out->count++;
+  }
+}
+
+static inline bool femu_svc_get_qparam(const femu_qparams_t *qp, const char *name, femu_slice_t *out) {
+  for (size_t i = 0U; i < qp->count; i++) {
+    if (femu_slice_eq(qp->keys[i], femu_slice_from_cstr(name))) {
+      *out = qp->vals[i];
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline bool femu_svc_parse_u64_strict(femu_slice_t s, uint64_t *out) {
+  if (s.len == 0U) return false;
+  uint64_t v = 0ULL;
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    if (c < '0' || c > '9') return false;
+    uint64_t d = (uint64_t)(c - '0');
+    if (v > (UINT64_MAX - d) / 10ULL) return false;
+    v = v * 10ULL + d;
+  }
+  *out = v;
+  return true;
+}
+
+/* --- Cross-Module Bridges (`femu_services.c` <-> `femu_storage.c` / `femu_auth.c`) --- */
+
+bool femu_services_mint_uuid_v4(femu_arena_t *arena, femu_slice_t *out_tok);
+femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now);
+
+bool femu_services_reply_json_err(femu_arena_t *arena,
+                                  uint16_t code,
+                                  const char *reason,
+                                  const char *status_str,
+                                  const char *msg,
+                                  uint16_t *out_status,
+                                  const char **out_reason,
+                                  const char **out_ct,
+                                  femu_slice_t *out_body);
+
+bool femu_services_reply_svc_err(femu_svc_err_t err,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_ct,
+                                 femu_slice_t *out_body);
+
+bool femu_services_eval_storage_rules(femu_services_t *svc,
+                                      femu_slice_t default_project_id,
+                                      femu_cel_method_t method,
+                                      const femu_slice_t *path_segs,
+                                      size_t path_seg_count,
+                                      bool abstract_path,
+                                      const femu_cel_auth_t *auth,
+                                      femu_i128_t now,
+                                      bool has_existing_res,
+                                      const femu_cel_val_t *existing_res,
+                                      bool include_req_res,
+                                      bool has_req_res,
+                                      const femu_cel_val_t *req_res,
+                                      femu_arena_t *arena,
+                                      bool *out_allowed);
+
+void femu_storage_clear_uploads(femu_services_t *svc);
+
+bool femu_storage_dispatch_http1(femu_services_t *svc,
+                                 const femu_http1_req_t *req,
+                                 const femu_qparams_t *qp,
+                                 femu_slice_t default_project_id,
+                                 const femu_cel_auth_t *auth,
+                                 bool admin_bypass,
+                                 femu_slice_t raw_auth_hdr,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_http_header_t *out_extra_hdrs,
+                                 size_t *out_extra_hdr_count,
+                                 femu_slice_t *out_body);
+
+bool femu_auth_dispatch_http1(femu_services_t *svc,
+                              const femu_http1_req_t *req,
+                              const femu_rest_path_t *rp,
+                              const femu_qparams_t *qp,
+                              femu_slice_t default_project_id,
+                              bool admin_bypass,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_content_type,
+                              femu_slice_t *out_body);
+
+#endif

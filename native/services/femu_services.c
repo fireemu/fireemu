@@ -1,8 +1,10 @@
 #include "femu_tx_pal.h"
+#include "femu_storage_pal.h"
 
 #ifndef C2PULSE
 
 #include "femu_services.h"
+#include "femu_services_internal.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -13,6 +15,7 @@
 #include <unistd.h>
 
 #include "FemuPbWire.h"
+#include "FemuStorageAuthSpec.h"
 #include "FemuTxAggSpec.h"
 #include "femu_crypto.h"
 
@@ -141,7 +144,7 @@ static femu_slice_t svc_arena_dup(femu_arena_t *arena, femu_slice_t s) {
   return femu_slice_from_bytes(p, s.len);
 }
 
-static bool svc_mint_uuid_v4(femu_arena_t *arena, femu_slice_t *out_tok) {
+bool femu_services_mint_uuid_v4(femu_arena_t *arena, femu_slice_t *out_tok) {
   uint8_t b[16];
   if (!svc_csprng_bytes(b, sizeof(b))) return false;
   b[6] = (uint8_t)((b[6] & 0x0FU) | 0x40U); /* RFC 4122 version 4 */
@@ -169,6 +172,10 @@ static femu_timestamp_t i128_to_ts(femu_i128_t now) {
   ts.seconds = (int64_t)q;
   ts.nanos = (uint32_t)r;
   return ts;
+}
+
+femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now) {
+  return i128_to_ts(now);
 }
 
 /* --- Services Lifecycle & Unified O(1) CoW Snapshot Hooks --- */
@@ -280,7 +287,10 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   femu_btree_init(&svc->auth_store);
   femu_btree_init(&svc->storage_store);
   svc->next_uid_seq = 1ULL;
+  svc->next_oob_seq = 1ULL;
+  svc->next_token_version = 1ULL;
   svc->next_storage_gen = 1ULL;
+  svc->next_upload_seq = 1ULL;
   svc->db_incarnation = 1ULL;
   svc->mutation_seq = 0ULL;
   svc->next_tx_id = 1ULL;
@@ -297,6 +307,7 @@ bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store)
 
 void femu_services_destroy(femu_services_t *svc) {
   if (svc == NULL) return;
+  femu_storage_clear_uploads(svc);
   tx_clear_all_and_history(svc, false);
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     clear_snap_history_slot(svc, i);
@@ -344,6 +355,7 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
     svc->snap_name_len[slot] = (uint8_t)name.len;
     memcpy(svc->snap_name[slot], name.ptr, name.len);
     svc->snap_uid_seq[slot] = svc->next_uid_seq;
+    svc->snap_oob_seq[slot] = svc->next_oob_seq;
     svc->snap_storage_gen[slot] = svc->next_storage_gen;
     svc->snap_has_last_commit_ns[slot] = svc->has_last_commit_ns;
     svc->snap_last_commit_ns[slot] = svc->last_commit_ns;
@@ -382,7 +394,11 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   if (!auth_ok || !st_ok) return FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND;
   (void)femu_btree_restore(&svc->auth_store, name);
   (void)femu_btree_restore(&svc->storage_store, name);
+  femu_storage_clear_uploads(svc);
   svc->next_uid_seq = svc->snap_uid_seq[slot];
+  if (svc->next_oob_seq < svc->snap_oob_seq[slot]) {
+    svc->next_oob_seq = svc->snap_oob_seq[slot];
+  }
   svc->next_storage_gen = svc->snap_storage_gen[slot];
   svc->has_last_commit_ns = svc->snap_has_last_commit_ns[slot];
   svc->last_commit_ns = svc->snap_last_commit_ns[slot];
@@ -432,6 +448,7 @@ void femu_services_reset_all(femu_services_t *svc) {
   }
   (void)femu_btree_reset_state(&svc->auth_store);
   (void)femu_btree_reset_state(&svc->storage_store);
+  femu_storage_clear_uploads(svc);
   svc->next_uid_seq = 1ULL;
   svc->next_storage_gen = 1ULL;
   svc->has_last_commit_ns = false;
@@ -3718,6 +3735,47 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
     return false;
   }
 
+  /* When an Auth account exists for `sub` (or when `femu_tver` marks an Auth-issued HS256 JWT),
+   * reject deleted users, disabled accounts, and revoked credential epochs (`tokenVersion` bumped
+   * on unverified-account recycle, password reset, or delete-and-recreate with the same `localId`). */
+  if (femu_slice_eq(jv.alg, femu_slice_from_cstr("HS256"))) {
+    const femu_json_val_t *jtver = femu_json_object_get(&jv.payload, femu_slice_from_cstr("femu_tver"));
+    uint64_t tok_ver = 0ULL;
+    if (jtver != NULL) {
+      if (jtver->kind != FEMU_JSON_INT64 || jtver->u.int64_val < 0LL) return false;
+      tok_ver = (uint64_t)jtver->u.int64_val;
+    }
+    uint8_t *uk_buf = (uint8_t *)femu_arena_alloc(arena, 4U + jsub->u.str_val.len);
+    if (uk_buf == NULL) return false;
+    memcpy(uk_buf, "uid/", 4U);
+    memcpy(uk_buf + 4U, jsub->u.str_val.ptr, jsub->u.str_val.len);
+    femu_slice_t uref;
+    bool u_found = femu_btree_get(&svc->auth_store, femu_slice_from_bytes(uk_buf, 4U + jsub->u.str_val.len), &uref);
+    if (!u_found && jtver != NULL) {
+      return false; /* Deleted Auth account's issued JWT */
+    }
+    if (u_found) {
+      femu_slice_t ucopy = svc_arena_dup(arena, uref);
+      femu_json_val_t ju;
+      if ((uref.len > 0U && ucopy.ptr == NULL) || femu_json_parse(ucopy, arena, &ju) != FEMU_JSON_OK ||
+          ju.kind != FEMU_JSON_OBJECT) {
+        return false;
+      }
+      const femu_json_val_t *jdis = femu_json_object_get(&ju, femu_slice_from_cstr("disabled"));
+      if (jdis != NULL && jdis->kind == FEMU_JSON_BOOL && jdis->u.bool_val) {
+        return false;
+      }
+      uint64_t stored_ver = 0ULL;
+      const femu_json_val_t *jsver = femu_json_object_get(&ju, femu_slice_from_cstr("tokenVersion"));
+      if (jsver != NULL && jsver->kind == FEMU_JSON_INT64 && jsver->u.int64_val >= 0LL) {
+        stored_ver = (uint64_t)jsver->u.int64_val;
+      }
+      if (stored_ver != tok_ver) {
+        return false;
+      }
+    }
+  }
+
   /* Convert JWT payload JSON object into `femu_cel_val_t` Map for `request.auth.token` */
   femu_value_t fv_tok;
   femu_cel_val_t *cel_tok = (femu_cel_val_t *)femu_arena_alloc(arena, sizeof(femu_cel_val_t));
@@ -3732,187 +3790,7 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
   return true;
 }
 
-static bool issue_auth_tokens(const femu_services_t *svc,
-                              femu_slice_t project_id,
-                              femu_slice_t uid,
-                              femu_slice_t email,
-                              const femu_json_val_t *custom_claims,
-                              femu_i128_t now,
-                              femu_arena_t *arena,
-                              femu_slice_t *out_id_tok,
-                              femu_slice_t *out_refresh_tok) {
-  int64_t iat = i128_to_ts(now).seconds;
-  int64_t exp = iat + 3600LL;
-  svc_buf_t pb;
-  sbuf_init(&pb, arena, 256U);
-  if (!sbuf_puts(&pb, "{\"sub\":") || !sbuf_put_json_str(&pb, uid) ||
-      !sbuf_puts(&pb, ",\"user_id\":") || !sbuf_put_json_str(&pb, uid) ||
-      !sbuf_puts(&pb, ",\"aud\":") || !sbuf_put_json_str(&pb, project_id)) {
-    sbuf_free(&pb);
-    return false;
-  }
-  if (email.len > 0U) {
-    if (!sbuf_puts(&pb, ",\"email\":") || !sbuf_put_json_str(&pb, email)) {
-      sbuf_free(&pb);
-      return false;
-    }
-  }
-  char tbuf[96];
-  int tn = snprintf(tbuf, sizeof(tbuf), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64, iat, exp);
-  if (!sbuf_put(&pb, tbuf, (size_t)tn)) {
-    sbuf_free(&pb);
-    return false;
-  }
-  if (custom_claims != NULL && custom_claims->kind == FEMU_JSON_OBJECT) {
-    for (size_t i = 0U; i < custom_claims->u.object_val.count; i++) {
-      femu_slice_t ck = custom_claims->u.object_val.members[i].key;
-      if (femu_slice_eq(ck, femu_slice_from_cstr("sub")) ||
-          femu_slice_eq(ck, femu_slice_from_cstr("user_id")) ||
-          femu_slice_eq(ck, femu_slice_from_cstr("iat")) ||
-          femu_slice_eq(ck, femu_slice_from_cstr("exp"))) {
-        continue;
-      }
-      femu_slice_t cv_json;
-      if (femu_json_write(custom_claims->u.object_val.members[i].value, arena, &cv_json) != FEMU_JSON_OK) {
-        sbuf_free(&pb);
-        return false;
-      }
-      if (!sbuf_put_byte(&pb, ',') || !sbuf_put_json_str(&pb, ck) ||
-          !sbuf_put_byte(&pb, ':') || !sbuf_put(&pb, cv_json.ptr, cv_json.len)) {
-        sbuf_free(&pb);
-        return false;
-      }
-    }
-  }
-  if (!sbuf_put_byte(&pb, '}')) {
-    sbuf_free(&pb);
-    return false;
-  }
-
-  femu_slice_t payload_json;
-  if (!sbuf_finish_arena(&pb, &payload_json)) return false;
-  if (femu_jwt_encode_hs256(payload_json, svc->jwt_secret, arena, out_id_tok) != FEMU_CRYPTO_OK) {
-    return false;
-  }
-
-  /* Refresh token = `"rt." + base64url(uid) + "." + hex(hmac(secret, uid))` */
-  uint8_t mac[32];
-  femu_hmac_sha256(svc->jwt_secret, uid, mac);
-  femu_slice_t b64_uid, b64_mac;
-  if (femu_base64url_encode(uid, arena, &b64_uid) != FEMU_CRYPTO_OK ||
-      femu_base64url_encode(femu_slice_from_bytes(mac, 16U), arena, &b64_mac) != FEMU_CRYPTO_OK) {
-    return false;
-  }
-  svc_buf_t rb;
-  sbuf_init(&rb, arena, 128U);
-  if (!sbuf_puts(&rb, "rt.") || !sbuf_put(&rb, b64_uid.ptr, b64_uid.len) ||
-      !sbuf_put_byte(&rb, '.') || !sbuf_put(&rb, b64_mac.ptr, b64_mac.len)) {
-    sbuf_free(&rb);
-    return false;
-  }
-  return sbuf_finish_arena(&rb, out_refresh_tok);
-}
-
-static femu_slice_t lower_email_key(femu_arena_t *arena, femu_slice_t email) {
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 6U + email.len);
-  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
-  memcpy(buf, "email/", 6U);
-  for (size_t i = 0U; i < email.len; i++) {
-    uint8_t c = email.ptr[i];
-    buf[6U + i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32U) : c;
-  }
-  return femu_slice_from_bytes(buf, 6U + email.len);
-}
-
-static femu_slice_t uid_store_key(femu_arena_t *arena, femu_slice_t uid) {
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 4U + uid.len);
-  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
-  memcpy(buf, "uid/", 4U);
-  memcpy(buf + 4U, uid.ptr, uid.len);
-  return femu_slice_from_bytes(buf, 4U + uid.len);
-}
-
-static void hash_password_hex(const femu_services_t *svc, femu_slice_t pw, char out_hex[65]) {
-  uint8_t mac[32];
-  femu_hmac_sha256(svc->jwt_secret, pw, mac);
-  static const char k_hex[] = "0123456789abcdef";
-  for (size_t i = 0U; i < 32U; i++) {
-    out_hex[i * 2U] = k_hex[mac[i] >> 4U];
-    out_hex[i * 2U + 1U] = k_hex[mac[i] & 0x0FU];
-  }
-  out_hex[64] = '\0';
-}
-
 /* --- Query-String & REST StructuredQuery / Commit Parsers --- */
-
-typedef struct {
-  femu_slice_t keys[32];
-  femu_slice_t vals[32];
-  size_t count;
-} query_params_t;
-
-static int hex_nibble(uint8_t c) {
-  if (c >= '0' && c <= '9') return (int)(c - '0');
-  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-  return -1;
-}
-
-static bool svc_percent_decode(femu_slice_t in, femu_arena_t *arena, femu_slice_t *out) {
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, in.len == 0U ? 1U : in.len);
-  if (dst == NULL) return false;
-  size_t o = 0U;
-  for (size_t i = 0U; i < in.len; i++) {
-    if (in.ptr[i] == '%') {
-      if (i + 2U >= in.len) return false;
-      int hi = hex_nibble(in.ptr[i + 1U]);
-      int lo = hex_nibble(in.ptr[i + 2U]);
-      if (hi < 0 || lo < 0) return false;
-      dst[o++] = (uint8_t)((hi << 4) | lo);
-      i += 2U;
-    } else if (in.ptr[i] == '+') {
-      dst[o++] = ' ';
-    } else {
-      dst[o++] = in.ptr[i];
-    }
-  }
-  if (o > 0U && !femu_utf8_validate(dst, o)) return false;
-  *out = femu_slice_from_bytes(dst, o);
-  return true;
-}
-
-static void parse_query_params(femu_slice_t qraw, femu_arena_t *arena, query_params_t *out) {
-  memset(out, 0, sizeof(*out));
-  size_t i = 0U;
-  while (i < qraw.len && out->count < 32U) {
-    size_t st = i;
-    while (i < qraw.len && qraw.ptr[i] != '&') i++;
-    femu_slice_t pair = femu_slice_from_bytes(qraw.ptr + st, i - st);
-    if (i < qraw.len && qraw.ptr[i] == '&') i++;
-    if (pair.len == 0U) continue;
-    size_t eq = 0U;
-    while (eq < pair.len && pair.ptr[eq] != '=') eq++;
-    femu_slice_t rk = femu_slice_from_bytes(pair.ptr, eq);
-    femu_slice_t rv = eq < pair.len ? femu_slice_from_bytes(pair.ptr + eq + 1U, pair.len - eq - 1U)
-                                    : femu_slice_from_bytes((const uint8_t *)"", 0U);
-    femu_slice_t dk = rk, dv = rv;
-    (void)svc_percent_decode(rk, arena, &dk);
-    (void)svc_percent_decode(rv, arena, &dv);
-    out->keys[out->count] = dk;
-    out->vals[out->count] = dv;
-    out->count++;
-  }
-}
-
-static bool get_query_param(const query_params_t *qp, const char *name, femu_slice_t *out) {
-  for (size_t i = 0U; i < qp->count; i++) {
-    if (femu_slice_eq(qp->keys[i], femu_slice_from_cstr(name))) {
-      *out = qp->vals[i];
-      return true;
-    }
-  }
-  return false;
-}
 
 static bool parse_json_filter(const femu_json_val_t *jf,
                               femu_arena_t *arena,
@@ -4332,6 +4210,74 @@ static bool reply_svc_err(femu_svc_err_t err,
   }
 }
 
+bool femu_services_reply_json_err(femu_arena_t *arena,
+                                  uint16_t code,
+                                  const char *reason,
+                                  const char *status_str,
+                                  const char *msg,
+                                  uint16_t *out_status,
+                                  const char **out_reason,
+                                  const char **out_ct,
+                                  femu_slice_t *out_body) {
+  return reply_json_err(arena, code, reason, status_str, msg, out_status, out_reason, out_ct, out_body);
+}
+
+bool femu_services_reply_svc_err(femu_svc_err_t err,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_ct,
+                                 femu_slice_t *out_body) {
+  return reply_svc_err(err, arena, out_status, out_reason, out_ct, out_body);
+}
+
+bool femu_services_eval_storage_rules(femu_services_t *svc,
+                                      femu_slice_t default_project_id,
+                                      femu_cel_method_t method,
+                                      const femu_slice_t *path_segs,
+                                      size_t path_seg_count,
+                                      bool abstract_path,
+                                      const femu_cel_auth_t *auth,
+                                      femu_i128_t now,
+                                      bool has_existing_res,
+                                      const femu_cel_val_t *existing_res,
+                                      bool include_req_res,
+                                      bool has_req_res,
+                                      const femu_cel_val_t *req_res,
+                                      femu_arena_t *arena,
+                                      bool *out_allowed) {
+  if (svc->active_rules == NULL) {
+    *out_allowed = true;
+    return true;
+  }
+  svc_rules_lookup_ctx_t lctx = {svc, default_project_id, NULL, NULL, NULL};
+  femu_cel_eval_req_t ereq;
+  memset(&ereq, 0, sizeof(ereq));
+  ereq.service = FEMU_CEL_SERVICE_STORAGE;
+  ereq.method = method;
+  ereq.path_segs = path_segs;
+  ereq.path_seg_count = path_seg_count;
+  ereq.request_time = now;
+  if (auth != NULL) ereq.auth = *auth;
+  ereq.has_existing_resource = has_existing_res;
+  ereq.existing_resource = existing_res;
+  ereq.include_request_resource = include_req_res;
+  ereq.has_request_resource = has_req_res;
+  ereq.request_resource = req_res;
+  ereq.abstract_path = abstract_path;
+  ereq.max_doc_reads = FEMU_CEL_DOC_READS_STORAGE;
+  ereq.doc_lookup = svc_doc_lookup_cb;
+  ereq.doc_lookup_ctx = &lctx;
+
+  femu_cel_eval_res_t eres;
+  if (femu_cel_evaluate(svc->active_rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
+    *out_allowed = false;
+    return false;
+  }
+  *out_allowed = (eres.decision == FEMU_CEL_DECISION_ALLOW);
+  return true;
+}
+
 /* --- HTTP/1.1 Auth, Storage, Security Rules, & Firestore v1 Dispatcher --- */
 
 bool femu_services_handle_put_rules(femu_services_t *svc,
@@ -4379,126 +4325,6 @@ bool femu_services_handle_put_rules(femu_services_t *svc,
   *out_reason = "OK";
   *out_content_type = "application/json";
   *out_body = femu_slice_from_cstr("{\"status\":\"ok\"}");
-  return true;
-}
-
-static bool resolve_authorized_account_uid(const femu_services_t *svc,
-                                           const femu_json_val_t *jb,
-                                           bool admin_bypass,
-                                           femu_i128_t now,
-                                           femu_arena_t *arena,
-                                           femu_slice_t *out_uid,
-                                           const char **out_err_code) {
-  const femu_json_val_t *jlid = femu_json_object_get(jb, femu_slice_from_cstr("localId"));
-  const femu_json_val_t *jtok = femu_json_object_get(jb, femu_slice_from_cstr("idToken"));
-  femu_slice_t lid =
-      (jlid != NULL && jlid->kind == FEMU_JSON_STRING) ? jlid->u.str_val : femu_slice_from_cstr("");
-  bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
-  femu_slice_t tok_uid = femu_slice_from_cstr("");
-
-  if (has_tok) {
-    femu_jwt_verified_t jv;
-    /* Identity Toolkit ownership checks ALWAYS verify against this session's HS256 `jwt_secret` (`allow_alg_none = false`)! */
-    if (femu_jwt_decode_and_verify(jtok->u.str_val, svc->jwt_secret, false, arena, &jv) !=
-        FEMU_CRYPTO_OK) {
-      *out_err_code = "INVALID_ID_TOKEN";
-      return false;
-    }
-    int64_t now_secs = i128_to_ts(now).seconds;
-    const femu_json_val_t *jexp = femu_json_object_get(&jv.payload, femu_slice_from_cstr("exp"));
-    if (jexp != NULL && jexp->kind == FEMU_JSON_INT64 && now_secs >= jexp->u.int64_val) {
-      *out_err_code = "TOKEN_EXPIRED";
-      return false;
-    }
-    const femu_json_val_t *jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
-    if (jsub == NULL) jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("user_id"));
-    if (jsub == NULL || jsub->kind != FEMU_JSON_STRING || jsub->u.str_val.len == 0U) {
-      *out_err_code = "INVALID_ID_TOKEN";
-      return false;
-    }
-    tok_uid = jsub->u.str_val;
-  }
-
-  if (!admin_bypass) {
-    if (!has_tok) {
-      *out_err_code = lid.len > 0U ? "OPERATION_NOT_ALLOWED" : "MISSING_ID_TOKEN";
-      return false;
-    }
-    if (lid.len > 0U && !femu_slice_eq(lid, tok_uid)) {
-      *out_err_code = "OPERATION_NOT_ALLOWED";
-      return false;
-    }
-    *out_uid = svc_arena_dup(arena, tok_uid);
-    return out_uid->ptr != NULL;
-  }
-
-  if (lid.len > 0U && has_tok && !femu_slice_eq(lid, tok_uid)) {
-    *out_err_code = "INVALID_ID_TOKEN";
-    return false;
-  }
-  femu_slice_t chosen = lid.len > 0U ? lid : tok_uid;
-  if (chosen.len == 0U) {
-    *out_err_code = "MISSING_LOCAL_ID";
-    return false;
-  }
-  *out_uid = svc_arena_dup(arena, chosen);
-  return out_uid->ptr != NULL;
-}
-
-static bool build_storage_existing_resource(femu_slice_t bucket,
-                                            femu_slice_t obj_name,
-                                            const femu_json_val_t *ex_json,
-                                            femu_arena_t *arena,
-                                            femu_cel_val_t *out_map) {
-  femu_cel_kv_t *ents = (femu_cel_kv_t *)femu_arena_alloc(arena, 8U * sizeof(femu_cel_kv_t));
-  femu_cel_val_t *vs = (femu_cel_val_t *)femu_arena_alloc(arena, 8U * sizeof(femu_cel_val_t));
-  if (ents == NULL || vs == NULL) return false;
-  memset(vs, 0, 8U * sizeof(femu_cel_val_t));
-
-  int64_t gen_i = 0LL, sz_i = 0LL;
-  const femu_json_val_t *jgen = femu_json_object_get(ex_json, femu_slice_from_cstr("generation"));
-  if (jgen != NULL && jgen->kind == FEMU_JSON_STRING) {
-    (void)parse_i64_decimal_slice(jgen->u.str_val, &gen_i);
-  }
-  const femu_json_val_t *jsz = femu_json_object_get(ex_json, femu_slice_from_cstr("size"));
-  if (jsz != NULL && jsz->kind == FEMU_JSON_STRING) {
-    (void)parse_i64_decimal_slice(jsz->u.str_val, &sz_i);
-  }
-  const femu_json_val_t *jct = femu_json_object_get(ex_json, femu_slice_from_cstr("contentType"));
-  const femu_json_val_t *jcrc = femu_json_object_get(ex_json, femu_slice_from_cstr("crc32c"));
-  const femu_json_val_t *jet = femu_json_object_get(ex_json, femu_slice_from_cstr("etag"));
-
-  vs[0].kind = FEMU_CEL_VAL_STRING; vs[0].u.slice_v = obj_name;
-  vs[1].kind = FEMU_CEL_VAL_STRING; vs[1].u.slice_v = bucket;
-  vs[2].kind = FEMU_CEL_VAL_INT;    vs[2].u.int_v = gen_i;
-  vs[3].kind = FEMU_CEL_VAL_INT;    vs[3].u.int_v = 1LL;
-  vs[4].kind = FEMU_CEL_VAL_INT;    vs[4].u.int_v = sz_i;
-  vs[5].kind = FEMU_CEL_VAL_STRING;
-  vs[5].u.slice_v = (jct != NULL && jct->kind == FEMU_JSON_STRING)
-                        ? jct->u.str_val
-                        : femu_slice_from_cstr("application/octet-stream");
-  vs[6].kind = FEMU_CEL_VAL_STRING;
-  vs[6].u.slice_v = (jcrc != NULL && jcrc->kind == FEMU_JSON_STRING)
-                        ? jcrc->u.str_val
-                        : femu_slice_from_cstr("");
-  vs[7].kind = FEMU_CEL_VAL_STRING;
-  vs[7].u.slice_v = (jet != NULL && jet->kind == FEMU_JSON_STRING)
-                        ? jet->u.str_val
-                        : femu_slice_from_cstr("");
-
-  ents[0] = (femu_cel_kv_t){femu_slice_from_cstr("name"), &vs[0]};
-  ents[1] = (femu_cel_kv_t){femu_slice_from_cstr("bucket"), &vs[1]};
-  ents[2] = (femu_cel_kv_t){femu_slice_from_cstr("generation"), &vs[2]};
-  ents[3] = (femu_cel_kv_t){femu_slice_from_cstr("metageneration"), &vs[3]};
-  ents[4] = (femu_cel_kv_t){femu_slice_from_cstr("size"), &vs[4]};
-  ents[5] = (femu_cel_kv_t){femu_slice_from_cstr("contentType"), &vs[5]};
-  ents[6] = (femu_cel_kv_t){femu_slice_from_cstr("crc32c"), &vs[6]};
-  ents[7] = (femu_cel_kv_t){femu_slice_from_cstr("etag"), &vs[7]};
-
-  memset(out_map, 0, sizeof(*out_map));
-  out_map->kind = FEMU_CEL_VAL_MAP;
-  out_map->u.map_v.entries = ents;
-  out_map->u.map_v.count = 8U;
   return true;
 }
 
@@ -4796,7 +4622,7 @@ static bool parse_doc_fields_body(femu_slice_t body,
   return parse_doc_fields_body_ex(body, arena, out_fields_map, out_is_legacy_raw, NULL);
 }
 
-static bool extract_query_masks_and_precond(const query_params_t *qp,
+static bool extract_query_masks_and_precond(const femu_qparams_t *qp,
                                             const char *mask_key,
                                             femu_arena_t *arena,
                                             femu_fs_mask_t *out_mask,
@@ -4858,37 +4684,6 @@ static bool parse_json_precond(const femu_json_val_t *jcd, femu_fs_precond_t *ou
     }
   }
   return true;
-}
-
-static bool parse_storage_encoded_path(femu_slice_t path_raw,
-                                       femu_arena_t *arena,
-                                       femu_slice_t *out_bucket,
-                                       femu_slice_t *out_obj_name) {
-  /* Matches `/v0/b/{bucket}/o[/{encoded_obj_name}]`, `/b/{bucket}/o[...]`, `/upload/storage/v1/b/{bucket}/o[...]` */
-  static const char *const k_pfxs[] = {"/v0/b/", "/upload/storage/v1/b/", "/b/"};
-  for (size_t k = 0U; k < 3U; k++) {
-    size_t pl = strlen(k_pfxs[k]);
-    if (path_raw.len <= pl || memcmp(path_raw.ptr, k_pfxs[k], pl) != 0) continue;
-    size_t b_start = pl;
-    size_t b_end = b_start;
-    while (b_end < path_raw.len && path_raw.ptr[b_end] != '/') b_end++;
-    if (b_end == b_start || b_end + 2U > path_raw.len ||
-        path_raw.ptr[b_end] != '/' || path_raw.ptr[b_end + 1U] != 'o') {
-      continue;
-    }
-    if (b_end + 2U < path_raw.len && path_raw.ptr[b_end + 2U] != '/') {
-      continue;
-    }
-    *out_bucket = femu_slice_from_bytes(path_raw.ptr + b_start, b_end - b_start);
-    if (b_end + 2U == path_raw.len) {
-      *out_obj_name = femu_slice_from_cstr("");
-      return true;
-    }
-    femu_slice_t enc_obj = femu_slice_from_bytes(
-        path_raw.ptr + b_end + 3U, path_raw.len - (b_end + 3U));
-    return svc_percent_decode(enc_obj, arena, out_obj_name);
-  }
-  return false;
 }
 
 static bool reply_svc_err_stream(femu_svc_err_t err,
@@ -6214,23 +6009,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                   size_t *out_extra_hdr_count,
                                   femu_slice_t *out_body) {
   *out_extra_hdr_count = 0U;
-  (void)out_extra_hdrs;
 
-  femu_slice_t st_pre_bucket = femu_slice_from_cstr("");
-  femu_slice_t st_pre_obj = femu_slice_from_cstr("");
-  bool has_st_pre = parse_storage_encoded_path(req->path_raw, arena, &st_pre_bucket, &st_pre_obj);
-
-  femu_rest_path_t rp;
-  memset(&rp, 0, sizeof(rp));
-  femu_wire_err_t rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
-  if (rp_err == FEMU_WIRE_ERR_OOM) {
-    return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-  }
-  if (rp_err != FEMU_WIRE_OK && !has_st_pre) {
-    return false;
-  }
-  query_params_t qp;
-  parse_query_params(req->query_raw, arena, &qp);
+  femu_qparams_t qp;
+  femu_svc_parse_qparams(req->query_raw, arena, &qp);
 
   /* Note: Privileged rules hot-reload (`PUT /v1/rules` on Control port and
    * `PUT /emulator/v1/projects/...:securityRules` on Firestore port) is handled exclusively
@@ -6244,835 +6025,50 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     return reply_svc_err(FEMU_SVC_ERR_UNAUTHENTICATED, arena, out_status, out_reason, out_content_type, out_body);
   }
 
-  /* 2. Identity Toolkit Auth REST (`/identitytoolkit.googleapis.com/v1/accounts:*` or `/v1/accounts:*`) */
-  if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) && rp.custom_method.len > 0U &&
-      ((rp.segment_count == 3U &&
-        femu_slice_eq(rp.segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
-        femu_slice_eq(rp.segments[1], femu_slice_from_cstr("v1")) &&
-        femu_slice_eq(rp.segments[2], femu_slice_from_cstr("accounts"))) ||
-       (rp.segment_count == 2U &&
-        femu_slice_eq(rp.segments[0], femu_slice_from_cstr("v1")) &&
-        femu_slice_eq(rp.segments[1], femu_slice_from_cstr("accounts"))))) {
-    femu_json_val_t jb;
-    if (femu_json_parse(req->body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "Malformed JSON",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-
-    if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("signUp"))) {
-      const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
-      const femu_json_val_t *jpw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-      const femu_json_val_t *jlid = femu_json_object_get(&jb, femu_slice_from_cstr("localId"));
-      const femu_json_val_t *jdn = femu_json_object_get(&jb, femu_slice_from_cstr("displayName"));
-
-      femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
-      femu_slice_t ek = femu_slice_from_bytes(NULL, 0U);
-      if (email.len > 0U) {
-        ek = lower_email_key(arena, email);
-        if (ek.ptr == NULL) {
-          return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-        femu_slice_t existing_uid;
-        if (femu_btree_get(&svc->auth_store, ek, &existing_uid)) {
-          return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "EMAIL_EXISTS",
-                                out_status, out_reason, out_content_type, out_body);
-        }
-      }
-
-      char auto_uid[48];
-      femu_slice_t uid;
-      uint64_t next_seq = svc->next_uid_seq;
-      bool used_auto_uid = false;
-      if (jlid != NULL && jlid->kind == FEMU_JSON_STRING && jlid->u.str_val.len > 0U) {
-        uid = jlid->u.str_val;
-      } else {
-        int un = snprintf(auto_uid, sizeof(auto_uid), "user-%" PRIu64, next_seq);
-        uid = femu_slice_from_bytes((const uint8_t *)auto_uid, (size_t)un);
-        used_auto_uid = true;
-      }
-      femu_slice_t uk = uid_store_key(arena, uid);
-      if (uk.ptr == NULL) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      femu_slice_t ex_u;
-      if (femu_btree_get(&svc->auth_store, uk, &ex_u)) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "DUPLICATE_LOCAL_ID",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-
-      char pw_hex[65] = {0};
-      if (jpw != NULL && jpw->kind == FEMU_JSON_STRING) {
-        hash_password_hex(svc, jpw->u.str_val, pw_hex);
-      }
-      femu_slice_t dname = (jdn != NULL && jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_cstr("");
-
-      svc_buf_t urec;
-      sbuf_init(&urec, arena, 256U);
-      (void)sbuf_puts(&urec, "{\"localId\":");
-      (void)sbuf_put_json_str(&urec, uid);
-      (void)sbuf_puts(&urec, ",\"email\":");
-      (void)sbuf_put_json_str(&urec, email);
-      (void)sbuf_puts(&urec, ",\"displayName\":");
-      (void)sbuf_put_json_str(&urec, dname);
-      (void)sbuf_puts(&urec, ",\"passwordHash\":\"");
-      (void)sbuf_puts(&urec, pw_hex);
-      (void)sbuf_puts(&urec, "\"}");
-      femu_slice_t ujson;
-      if (!sbuf_finish_arena(&urec, &ujson)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-
-      femu_slice_t id_tok, ref_tok;
-      if (!issue_auth_tokens(svc, default_project_id, uid, email, NULL, now, arena, &id_tok, &ref_tok)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      svc_buf_t rb;
-      sbuf_init(&rb, arena, 512U);
-      (void)sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#SignupNewUserResponse\",\"localId\":");
-      (void)sbuf_put_json_str(&rb, uid);
-      (void)sbuf_puts(&rb, ",\"email\":");
-      (void)sbuf_put_json_str(&rb, email);
-      (void)sbuf_puts(&rb, ",\"idToken\":\"");
-      (void)sbuf_put(&rb, id_tok.ptr, id_tok.len);
-      (void)sbuf_puts(&rb, "\",\"refreshToken\":\"");
-      (void)sbuf_put(&rb, ref_tok.ptr, ref_tok.len);
-      (void)sbuf_puts(&rb, "\",\"expiresIn\":\"3600\"}");
-      if (!sbuf_finish_arena(&rb, out_body)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-
-      /* Stage both B+Tree indices into a CoW fork and adopt atomically after response formatting */
-      femu_cow_btree_t staged_auth;
-      femu_btree_fork_view(&svc->auth_store, &staged_auth);
-      if (femu_btree_upsert(&staged_auth, uk, ujson, NULL) != FEMU_STORE_OK ||
-          (email.len > 0U && femu_btree_upsert(&staged_auth, ek, uid, NULL) != FEMU_STORE_OK)) {
-        femu_btree_destroy(&staged_auth);
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      femu_btree_adopt_fork(&svc->auth_store, &staged_auth);
-      if (used_auto_uid) svc->next_uid_seq = next_seq + 1ULL;
-
-      *out_status = 200U;
-      *out_reason = "OK";
-      *out_content_type = "application/json";
-      return true;
-    }
-
-    if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("signInWithPassword"))) {
-      const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
-      const femu_json_val_t *jpw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-      if (jem == NULL || jem->kind != FEMU_JSON_STRING || jpw == NULL || jpw->kind != FEMU_JSON_STRING) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "MISSING_PASSWORD",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      femu_slice_t uid, ujson_ref;
-      if (!femu_btree_get(&svc->auth_store, lower_email_key(arena, jem->u.str_val), &uid) ||
-          !femu_btree_get(&svc->auth_store, uid_store_key(arena, uid), &ujson_ref)) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "EMAIL_NOT_FOUND",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      femu_slice_t ujson = svc_arena_dup(arena, ujson_ref);
-      femu_json_val_t ju;
-      if ((ujson_ref.len > 0U && ujson.ptr == NULL) ||
-          femu_json_parse(ujson, arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      const femu_json_val_t *jph = femu_json_object_get(&ju, femu_slice_from_cstr("passwordHash"));
-      char got_hex[65];
-      hash_password_hex(svc, jpw->u.str_val, got_hex);
-      if (jph == NULL || jph->kind != FEMU_JSON_STRING ||
-          !femu_ct_slice_eq(jph->u.str_val, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "INVALID_PASSWORD",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      const femu_json_val_t *jclaims = femu_json_object_get(&ju, femu_slice_from_cstr("customClaims"));
-      femu_slice_t id_tok, ref_tok;
-      if (!issue_auth_tokens(svc, default_project_id, uid, jem->u.str_val, jclaims, now, arena, &id_tok, &ref_tok)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      svc_buf_t rb;
-      sbuf_init(&rb, arena, 512U);
-      (void)sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyPasswordResponse\",\"registered\":true,\"localId\":");
-      (void)sbuf_put_json_str(&rb, uid);
-      (void)sbuf_puts(&rb, ",\"email\":");
-      (void)sbuf_put_json_str(&rb, jem->u.str_val);
-      (void)sbuf_puts(&rb, ",\"idToken\":\"");
-      (void)sbuf_put(&rb, id_tok.ptr, id_tok.len);
-      (void)sbuf_puts(&rb, "\",\"refreshToken\":\"");
-      (void)sbuf_put(&rb, ref_tok.ptr, ref_tok.len);
-      (void)sbuf_puts(&rb, "\",\"expiresIn\":\"3600\"}");
-      if (!sbuf_finish_arena(&rb, out_body)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      *out_status = 200U;
-      *out_reason = "OK";
-      *out_content_type = "application/json";
-      return true;
-    }
-
-    if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("lookup"))) {
-      const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
-      femu_slice_t uid = femu_slice_from_cstr("");
-      if (jtok != NULL && jtok->kind == FEMU_JSON_STRING) {
-        femu_jwt_verified_t jv;
-        if (femu_jwt_decode_and_verify(jtok->u.str_val, svc->jwt_secret, false, arena, &jv) != FEMU_CRYPTO_OK) {
-          return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "INVALID_ID_TOKEN",
-                                out_status, out_reason, out_content_type, out_body);
-        }
-        const femu_json_val_t *jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
-        if (jsub != NULL && jsub->kind == FEMU_JSON_STRING) uid = jsub->u.str_val;
-      }
-      femu_slice_t ujson;
-      if (uid.len == 0U || !femu_btree_get(&svc->auth_store, uid_store_key(arena, uid), &ujson)) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "USER_NOT_FOUND",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      svc_buf_t rb;
-      sbuf_init(&rb, arena, 256U);
-      (void)sbuf_puts(&rb, "{\"users\":[");
-      (void)sbuf_put(&rb, ujson.ptr, ujson.len);
-      (void)sbuf_puts(&rb, "]}");
-      if (!sbuf_finish_arena(&rb, out_body)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      *out_status = 200U;
-      *out_reason = "OK";
-      *out_content_type = "application/json";
-      return true;
-    }
-
-    if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("update"))) {
-      bool has_admin_only =
-          (femu_json_object_get(&jb, femu_slice_from_cstr("customAttributes")) != NULL ||
-           femu_json_object_get(&jb, femu_slice_from_cstr("emailVerified")) != NULL ||
-           femu_json_object_get(&jb, femu_slice_from_cstr("mfa")) != NULL ||
-           femu_json_object_get(&jb, femu_slice_from_cstr("linkProviderUserInfo")) != NULL ||
-           femu_json_object_get(&jb, femu_slice_from_cstr("disableUser")) != NULL);
-      if (has_admin_only && !admin_bypass) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "OPERATION_NOT_ALLOWED",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-
-      femu_slice_t uid = femu_slice_from_cstr("");
-      const char *auth_err = "INVALID_ID_TOKEN";
-      if (!resolve_authorized_account_uid(svc, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", auth_err,
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      femu_slice_t ujson_ref;
-      if (uid.len == 0U || !femu_btree_get(&svc->auth_store, uid_store_key(arena, uid), &ujson_ref)) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "USER_NOT_FOUND",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      /* Copy stored record into `arena` before zero-copy JSON parsing so `femu_btree_upsert`
-       * freeing a `refcount == 1` leaf never invalidates borrowed `email` / `customClaims` slices! */
-      femu_slice_t ujson = svc_arena_dup(arena, ujson_ref);
-      if (ujson_ref.len > 0U && ujson.ptr == NULL) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      femu_json_val_t ju;
-      if (femu_json_parse(ujson, arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      const femu_json_val_t *jem = femu_json_object_get(&ju, femu_slice_from_cstr("email"));
-      const femu_json_val_t *jnew_em = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
-      const femu_json_val_t *jdn = femu_json_object_get(&jb, femu_slice_from_cstr("displayName"));
-      if (jdn == NULL) jdn = femu_json_object_get(&ju, femu_slice_from_cstr("displayName"));
-      const femu_json_val_t *jph = femu_json_object_get(&ju, femu_slice_from_cstr("passwordHash"));
-      const femu_json_val_t *jnew_pw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-      const femu_json_val_t *jca = femu_json_object_get(&jb, femu_slice_from_cstr("customAttributes"));
-
-      femu_json_val_t parsed_claims;
-      const femu_json_val_t *claims_ptr = femu_json_object_get(&ju, femu_slice_from_cstr("customClaims"));
-      if (jca != NULL) {
-        if (jca->kind != FEMU_JSON_STRING ||
-            femu_json_parse(jca->u.str_val, arena, &parsed_claims) != FEMU_JSON_OK ||
-            parsed_claims.kind != FEMU_JSON_OBJECT) {
-          return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "INVALID_CUSTOM_ATTRIBUTES",
-                                out_status, out_reason, out_content_type, out_body);
-        }
-        claims_ptr = &parsed_claims;
-      }
-
-      femu_slice_t old_email =
-          (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
-      femu_slice_t email = old_email;
-      if (jnew_em != NULL) {
-        if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U) {
-          return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "INVALID_EMAIL",
-                                out_status, out_reason, out_content_type, out_body);
-        }
-        email = jnew_em->u.str_val;
-      }
-
-      femu_slice_t old_ek = femu_slice_from_bytes(NULL, 0U);
-      if (old_email.len > 0U) {
-        old_ek = lower_email_key(arena, old_email);
-        if (old_ek.ptr == NULL) {
-          return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-      }
-      femu_slice_t new_ek = femu_slice_from_bytes(NULL, 0U);
-      if (email.len > 0U) {
-        new_ek = lower_email_key(arena, email);
-        if (new_ek.ptr == NULL) {
-          return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-      }
-      if (jnew_em != NULL && (old_email.len == 0U || !femu_slice_eq(old_ek, new_ek))) {
-        femu_slice_t ex_uid;
-        if (femu_btree_get(&svc->auth_store, new_ek, &ex_uid) && !femu_slice_eq(ex_uid, uid)) {
-          return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "EMAIL_EXISTS",
-                                out_status, out_reason, out_content_type, out_body);
-        }
-      }
-
-      femu_slice_t dname = (jdn != NULL && jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_cstr("");
-      char new_pw_hex[65] = {0};
-      femu_slice_t pwh = (jph != NULL && jph->kind == FEMU_JSON_STRING) ? jph->u.str_val : femu_slice_from_cstr("");
-      if (jnew_pw != NULL && jnew_pw->kind == FEMU_JSON_STRING) {
-        hash_password_hex(svc, jnew_pw->u.str_val, new_pw_hex);
-        pwh = femu_slice_from_bytes((const uint8_t *)new_pw_hex, 64U);
-      }
-
-      svc_buf_t urec;
-      sbuf_init(&urec, arena, 256U);
-      (void)sbuf_puts(&urec, "{\"localId\":");
-      (void)sbuf_put_json_str(&urec, uid);
-      (void)sbuf_puts(&urec, ",\"email\":");
-      (void)sbuf_put_json_str(&urec, email);
-      (void)sbuf_puts(&urec, ",\"displayName\":");
-      (void)sbuf_put_json_str(&urec, dname);
-      (void)sbuf_puts(&urec, ",\"passwordHash\":");
-      (void)sbuf_put_json_str(&urec, pwh);
-      if (claims_ptr != NULL && claims_ptr->kind == FEMU_JSON_OBJECT) {
-        femu_slice_t cj;
-        if (femu_json_write(claims_ptr, arena, &cj) != FEMU_JSON_OK) {
-          sbuf_free(&urec);
-          return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-        (void)sbuf_puts(&urec, ",\"customClaims\":");
-        (void)sbuf_put(&urec, cj.ptr, cj.len);
-      }
-      (void)sbuf_put_byte(&urec, '}');
-      femu_slice_t nujson;
-      femu_slice_t uk = uid_store_key(arena, uid);
-      if (uk.ptr == NULL || !sbuf_finish_arena(&urec, &nujson)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-
-      femu_slice_t id_tok, ref_tok;
-      if (!issue_auth_tokens(svc, default_project_id, uid, email, claims_ptr, now, arena, &id_tok, &ref_tok)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      svc_buf_t rb;
-      sbuf_init(&rb, arena, 384U);
-      (void)sbuf_puts(&rb, "{\"localId\":");
-      (void)sbuf_put_json_str(&rb, uid);
-      (void)sbuf_puts(&rb, ",\"email\":");
-      (void)sbuf_put_json_str(&rb, email);
-      (void)sbuf_puts(&rb, ",\"displayName\":");
-      (void)sbuf_put_json_str(&rb, dname);
-      (void)sbuf_puts(&rb, ",\"idToken\":\"");
-      (void)sbuf_put(&rb, id_tok.ptr, id_tok.len);
-      (void)sbuf_puts(&rb, "\",\"refreshToken\":\"");
-      (void)sbuf_put(&rb, ref_tok.ptr, ref_tok.len);
-      (void)sbuf_puts(&rb, "\"}");
-      if (!sbuf_finish_arena(&rb, out_body)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-
-      femu_cow_btree_t staged_auth;
-      femu_btree_fork_view(&svc->auth_store, &staged_auth);
-      if (old_email.len > 0U && (email.len == 0U || !femu_slice_eq(old_ek, new_ek))) {
-        if (femu_btree_remove(&staged_auth, old_ek, NULL) != FEMU_STORE_OK) {
-          femu_btree_destroy(&staged_auth);
-          return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-      }
-      if (email.len > 0U &&
-          femu_btree_upsert(&staged_auth, new_ek, uid, NULL) != FEMU_STORE_OK) {
-        femu_btree_destroy(&staged_auth);
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (femu_btree_upsert(&staged_auth, uk, nujson, NULL) != FEMU_STORE_OK) {
-        femu_btree_destroy(&staged_auth);
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      femu_btree_adopt_fork(&svc->auth_store, &staged_auth);
-
-      *out_status = 200U;
-      *out_reason = "OK";
-      *out_content_type = "application/json";
-      return true;
-    }
-
-    if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("delete"))) {
-      femu_slice_t uid = femu_slice_from_cstr("");
-      const char *auth_err = "INVALID_ID_TOKEN";
-      if (!resolve_authorized_account_uid(svc, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", auth_err,
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      femu_slice_t ujson_ref;
-      if (uid.len == 0U || !femu_btree_get(&svc->auth_store, uid_store_key(arena, uid), &ujson_ref)) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "USER_NOT_FOUND",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      femu_slice_t ujson = svc_arena_dup(arena, ujson_ref);
-      femu_json_val_t ju;
-      if ((ujson_ref.len > 0U && ujson.ptr == NULL) ||
-          femu_json_parse(ujson, arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      femu_cow_btree_t staged_auth;
-      femu_btree_fork_view(&svc->auth_store, &staged_auth);
-      const femu_json_val_t *jem = femu_json_object_get(&ju, femu_slice_from_cstr("email"));
-      if (jem != NULL && jem->kind == FEMU_JSON_STRING && jem->u.str_val.len > 0U) {
-        femu_slice_t ek = lower_email_key(arena, jem->u.str_val);
-        if (ek.ptr == NULL || femu_btree_remove(&staged_auth, ek, NULL) != FEMU_STORE_OK) {
-          femu_btree_destroy(&staged_auth);
-          return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-      }
-      femu_slice_t uk = uid_store_key(arena, uid);
-      if (uk.ptr == NULL || femu_btree_remove(&staged_auth, uk, NULL) != FEMU_STORE_OK) {
-        femu_btree_destroy(&staged_auth);
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      femu_btree_adopt_fork(&svc->auth_store, &staged_auth);
-      *out_status = 200U;
-      *out_reason = "OK";
-      *out_content_type = "application/json";
-      *out_body = femu_slice_from_cstr("{\"kind\":\"identitytoolkit#DeleteAccountResponse\"}");
-      return true;
-    }
-  }
-
-  /* 3. Secure Token refresh endpoint: `POST /securetoken.googleapis.com/v1/token` */
-  if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) && rp.custom_method.len == 0U &&
-      rp.segment_count == 3U &&
-      femu_slice_eq(rp.segments[0], femu_slice_from_cstr("securetoken.googleapis.com")) &&
-      femu_slice_eq(rp.segments[1], femu_slice_from_cstr("v1")) &&
-      femu_slice_eq(rp.segments[2], femu_slice_from_cstr("token"))) {
-    femu_slice_t rtok = femu_slice_from_cstr("");
-    femu_json_val_t jb;
-    if (femu_json_parse(req->body, arena, &jb) == FEMU_JSON_OK && jb.kind == FEMU_JSON_OBJECT) {
-      const femu_json_val_t *jrt = femu_json_object_get(&jb, femu_slice_from_cstr("refresh_token"));
-      if (jrt == NULL) jrt = femu_json_object_get(&jb, femu_slice_from_cstr("refreshToken"));
-      if (jrt != NULL && jrt->kind == FEMU_JSON_STRING) rtok = jrt->u.str_val;
-    } else {
-      query_params_t form_qp;
-      parse_query_params(req->body, arena, &form_qp);
-      (void)get_query_param(&form_qp, "refresh_token", &rtok);
-    }
-    if (rtok.len < 6U || memcmp(rtok.ptr, "rt.", 3U) != 0) {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "INVALID_REFRESH_TOKEN",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-    size_t dot2 = 3U;
-    while (dot2 < rtok.len && rtok.ptr[dot2] != '.') dot2++;
-    if (dot2 >= rtok.len) {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "INVALID_REFRESH_TOKEN",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-    femu_slice_t uid, mac_raw;
-    if (femu_base64url_decode(femu_slice_from_bytes(rtok.ptr + 3U, dot2 - 3U), arena, &uid) != FEMU_CRYPTO_OK ||
-        femu_base64url_decode(femu_slice_from_bytes(rtok.ptr + dot2 + 1U, rtok.len - dot2 - 1U), arena, &mac_raw) != FEMU_CRYPTO_OK ||
-        mac_raw.len != 16U) {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "INVALID_REFRESH_TOKEN",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-    uint8_t exp_mac[32];
-    femu_hmac_sha256(svc->jwt_secret, uid, exp_mac);
-    femu_slice_t ujson_ref;
-    if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U)) ||
-        !femu_btree_get(&svc->auth_store, uid_store_key(arena, uid), &ujson_ref)) {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "USER_NOT_FOUND",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-    femu_slice_t ujson = svc_arena_dup(arena, ujson_ref);
-    femu_json_val_t ju;
-    if ((ujson_ref.len > 0U && ujson.ptr == NULL) ||
-        femu_json_parse(ujson, arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) {
-      return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
-    const femu_json_val_t *jem = femu_json_object_get(&ju, femu_slice_from_cstr("email"));
-    const femu_json_val_t *jclaims = femu_json_object_get(&ju, femu_slice_from_cstr("customClaims"));
-    femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
-    femu_slice_t id_tok = femu_slice_from_cstr("");
-    femu_slice_t new_rt = femu_slice_from_cstr("");
-    if (!issue_auth_tokens(svc, default_project_id, uid, email, jclaims, now, arena, &id_tok, &new_rt)) {
-      return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
-
-    svc_buf_t rb;
-    sbuf_init(&rb, arena, 384U);
-    (void)sbuf_puts(&rb, "{\"id_token\":\"");
-    (void)sbuf_put(&rb, id_tok.ptr, id_tok.len);
-    (void)sbuf_puts(&rb, "\",\"refresh_token\":\"");
-    (void)sbuf_put(&rb, new_rt.ptr, new_rt.len);
-    (void)sbuf_puts(&rb, "\",\"user_id\":");
-    (void)sbuf_put_json_str(&rb, uid);
-    (void)sbuf_puts(&rb, ",\"expires_in\":\"3600\",\"token_type\":\"Bearer\"}");
-    if (!sbuf_finish_arena(&rb, out_body)) {
-      return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
-    *out_status = 200U;
-    *out_reason = "OK";
-    *out_content_type = "application/json";
+  /* 1. Firebase Storage (`/v0/b/{bucket}/o[...]`) & GCS Admin (`/b/...`, `/storage/v1/b/...`, `/upload/...`, `/download/...`)
+   * Dispatched before `femu_rest_split_and_decode_path` because Storage object names use `%2F` inside a single path component. */
+  if (femu_storage_dispatch_http1(svc,
+                                  req,
+                                  &qp,
+                                  default_project_id,
+                                  &auth,
+                                  admin_bypass,
+                                  auth_hdr,
+                                  now,
+                                  arena,
+                                  out_status,
+                                  out_reason,
+                                  out_content_type,
+                                  out_extra_hdrs,
+                                  out_extra_hdr_count,
+                                  out_body)) {
     return true;
   }
 
-  /* 4. Firebase Storage (`/v0/b/{bucket}/o[/{name...}]`) & GCS Admin (`/upload/storage/v1/b/{bucket}/o` & `/b/{bucket}/o`) */
-  bool is_fb_storage = (req->path_raw.len > 6U && memcmp(req->path_raw.ptr, "/v0/b/", 6U) == 0 && has_st_pre);
-  bool is_gcs_upload = (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0 && has_st_pre);
-  bool is_gcs_obj = (req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0 && has_st_pre);
+  femu_rest_path_t rp;
+  memset(&rp, 0, sizeof(rp));
+  femu_wire_err_t rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
+  if (rp_err == FEMU_WIRE_ERR_OOM) {
+    return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  if (rp_err != FEMU_WIRE_OK) {
+    return false;
+  }
 
-  if (is_fb_storage || is_gcs_upload || is_gcs_obj) {
-    /* GCS JSON API (`/b/...`, `/upload/storage/v1/b/...`) skips Storage Rules and is therefore
-     * restricted to privileged Admin SDK callers (`Authorization: Bearer owner`)! */
-    if ((is_gcs_upload || is_gcs_obj) && !admin_bypass) {
-      return reply_svc_err(
-          FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
-    }
-    femu_slice_t bucket = st_pre_bucket;
-    femu_slice_t obj_name = st_pre_obj;
-    if (obj_name.len == 0U) {
-      (void)get_query_param(&qp, "name", &obj_name);
-    }
-    if (bucket.len == 0U || bucket.len > 222U) {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "Invalid bucket name",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-    for (size_t bi = 0U; bi < bucket.len; bi++) {
-      uint8_t bc = bucket.ptr[bi];
-      if (bc == '/' || bc < 0x20U || bc == 0x7FU) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "Invalid bucket name",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-    }
-    if (obj_name.len == 0U || obj_name.len > 1024U) {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "Invalid object name",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-    if (obj_name.ptr[0] == '/' || obj_name.ptr[obj_name.len - 1U] == '/') {
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                            "Object name must not contain empty path segments",
-                            out_status, out_reason, out_content_type, out_body);
-    }
-    for (size_t oi = 0U; oi < obj_name.len; oi++) {
-      uint8_t oc = obj_name.ptr[oi];
-      if (oc < 0x20U || oc == 0x7FU || (oc == '/' && oi + 1U < obj_name.len && obj_name.ptr[oi + 1U] == '/')) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                              "Object name contains invalid characters or empty segments",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-    }
-
-    /* Build Storage Rules path `["b", bucket, "o", seg1, seg2, ...]` without silent truncation */
-    femu_slice_t st_segs[128];
-    size_t st_scnt = 0U;
-    st_segs[st_scnt++] = femu_slice_from_cstr("b");
-    st_segs[st_scnt++] = bucket;
-    st_segs[st_scnt++] = femu_slice_from_cstr("o");
-    size_t p = 0U;
-    while (p < obj_name.len) {
-      if (st_scnt >= 128U) {
-        return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                              "Object path exceeds maximum segment depth",
-                              out_status, out_reason, out_content_type, out_body);
-      }
-      size_t st = p;
-      while (p < obj_name.len && obj_name.ptr[p] != '/') p++;
-      st_segs[st_scnt++] = femu_slice_from_bytes(obj_name.ptr + st, p - st);
-      if (p < obj_name.len && obj_name.ptr[p] == '/') p++;
-    }
-
-    svc_buf_t sk_buf;
-    sbuf_init(&sk_buf, arena, 16U + bucket.len + obj_name.len);
-    (void)sbuf_puts(&sk_buf, "obj/");
-    (void)sbuf_put(&sk_buf, bucket.ptr, bucket.len);
-    (void)sbuf_put_byte(&sk_buf, '/');
-    (void)sbuf_put(&sk_buf, obj_name.ptr, obj_name.len);
-    femu_slice_t skey;
-    if (!sbuf_finish_arena(&sk_buf, &skey)) {
-      return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
-
-    femu_slice_t existing_raw_ref;
-    bool ex_found = femu_btree_get(&svc->storage_store, skey, &existing_raw_ref);
-    femu_json_val_t ex_json;
-    memset(&ex_json, 0, sizeof(ex_json));
-    femu_cel_val_t ex_res_map;
-    memset(&ex_res_map, 0, sizeof(ex_res_map));
-    if (ex_found) {
-      femu_slice_t existing_raw = svc_arena_dup(arena, existing_raw_ref);
-      if (existing_raw_ref.len > 0U && existing_raw.ptr == NULL) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (femu_json_parse(existing_raw, arena, &ex_json) != FEMU_JSON_OK ||
-          !build_storage_existing_resource(bucket, obj_name, &ex_json, arena, &ex_res_map)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-    }
-
-    bool enforce_st_rules = is_fb_storage && !admin_bypass && svc->active_rules != NULL;
-
-    if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) ||
-        femu_slice_eq(req->method, femu_slice_from_cstr("PUT"))) {
-      femu_slice_t ct = femu_slice_from_cstr("application/octet-stream");
-      (void)femu_http1_get_header(req, "content-type", &ct);
-      femu_slice_t dl_tok = femu_slice_from_cstr("");
-      (void)get_query_param(&qp, "downloadTokens", &dl_tok);
-
-      /* Prepare `request.resource` map `{name, bucket, size, contentType}` for Storage Rules */
-      if (enforce_st_rules) {
-        femu_cel_kv_t r_ents[4];
-        femu_cel_val_t r_vs[4];
-        memset(r_vs, 0, sizeof(r_vs));
-        r_vs[0].kind = FEMU_CEL_VAL_STRING; r_vs[0].u.slice_v = obj_name;
-        r_vs[1].kind = FEMU_CEL_VAL_STRING; r_vs[1].u.slice_v = bucket;
-        r_vs[2].kind = FEMU_CEL_VAL_INT;    r_vs[2].u.int_v = (int64_t)req->body.len;
-        r_vs[3].kind = FEMU_CEL_VAL_STRING; r_vs[3].u.slice_v = ct;
-        r_ents[0] = (femu_cel_kv_t){femu_slice_from_cstr("name"), &r_vs[0]};
-        r_ents[1] = (femu_cel_kv_t){femu_slice_from_cstr("bucket"), &r_vs[1]};
-        r_ents[2] = (femu_cel_kv_t){femu_slice_from_cstr("size"), &r_vs[2]};
-        r_ents[3] = (femu_cel_kv_t){femu_slice_from_cstr("contentType"), &r_vs[3]};
-        femu_cel_val_t rq_map = {.kind = FEMU_CEL_VAL_MAP};
-        rq_map.u.map_v.entries = r_ents;
-        rq_map.u.map_v.count = 4U;
-
-        svc_rules_lookup_ctx_t lctx = {svc, default_project_id, NULL, NULL, NULL};
-        femu_cel_eval_req_t ereq;
-        memset(&ereq, 0, sizeof(ereq));
-        ereq.service = FEMU_CEL_SERVICE_STORAGE;
-        ereq.method = ex_found ? FEMU_CEL_METHOD_UPDATE : FEMU_CEL_METHOD_CREATE;
-        ereq.path_segs = st_segs;
-        ereq.path_seg_count = st_scnt;
-        ereq.request_time = now;
-        ereq.auth = auth;
-        ereq.has_existing_resource = ex_found;
-        ereq.existing_resource = ex_found ? &ex_res_map : NULL;
-        ereq.include_request_resource = true;
-        ereq.has_request_resource = true;
-        ereq.request_resource = &rq_map;
-        ereq.max_doc_reads = FEMU_CEL_DOC_READS_STORAGE;
-        ereq.doc_lookup = svc_doc_lookup_cb;
-        ereq.doc_lookup_ctx = &lctx;
-
-        femu_cel_eval_res_t eres;
-        if (femu_cel_evaluate(svc->active_rules, &ereq, arena, &eres) != FEMU_CEL_OK ||
-            eres.decision != FEMU_CEL_DECISION_ALLOW) {
-          return reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
-        }
-      }
-
-      uint32_t crc = femu_crc32c(req->body);
-      uint8_t crc_be[4] = {(uint8_t)(crc >> 24U), (uint8_t)(crc >> 16U), (uint8_t)(crc >> 8U), (uint8_t)crc};
-      femu_slice_t crc_b64, data_b64;
-      if (femu_base64_std_encode(femu_slice_from_bytes(crc_be, 4U), arena, &crc_b64) != FEMU_CRYPTO_OK ||
-          femu_base64_std_encode(req->body, arena, &data_b64) != FEMU_CRYPTO_OK) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (dl_tok.len == 0U && !svc_mint_uuid_v4(arena, &dl_tok)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      uint64_t gen = svc->next_storage_gen++;
-
-      svc_buf_t st_rec;
-      sbuf_init(&st_rec, arena, 256U + data_b64.len);
-      char meta_num[128];
-      int mn = snprintf(meta_num, sizeof(meta_num),
-                        ",\"generation\":\"%" PRIu64 "\",\"size\":\"%zu\",\"etag\":\"\\\"%08x\\\"\"",
-                        gen, req->body.len, crc);
-      (void)sbuf_puts(&st_rec, "{\"name\":");
-      (void)sbuf_put_json_str(&st_rec, obj_name);
-      (void)sbuf_puts(&st_rec, ",\"bucket\":");
-      (void)sbuf_put_json_str(&st_rec, bucket);
-      (void)sbuf_puts(&st_rec, ",\"contentType\":");
-      (void)sbuf_put_json_str(&st_rec, ct);
-      (void)sbuf_put(&st_rec, meta_num, (size_t)mn);
-      (void)sbuf_puts(&st_rec, ",\"crc32c\":\"");
-      (void)sbuf_put(&st_rec, crc_b64.ptr, crc_b64.len);
-      (void)sbuf_puts(&st_rec, "\",\"downloadTokens\":");
-      (void)sbuf_put_json_str(&st_rec, dl_tok);
-      (void)sbuf_puts(&st_rec, ",\"dataB64\":\"");
-      (void)sbuf_put(&st_rec, data_b64.ptr, data_b64.len);
-      (void)sbuf_puts(&st_rec, "\"}");
-
-      femu_slice_t rec_slice;
-      if (!sbuf_finish_arena(&st_rec, &rec_slice) ||
-          femu_btree_upsert(&svc->storage_store, skey, rec_slice, NULL) != FEMU_STORE_OK) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-
-      /* Return public metadata JSON (without internal `dataB64`) */
-      svc_buf_t pub;
-      sbuf_init(&pub, arena, 256U);
-      (void)sbuf_puts(&pub, "{\"name\":");
-      (void)sbuf_put_json_str(&pub, obj_name);
-      (void)sbuf_puts(&pub, ",\"bucket\":");
-      (void)sbuf_put_json_str(&pub, bucket);
-      (void)sbuf_puts(&pub, ",\"contentType\":");
-      (void)sbuf_put_json_str(&pub, ct);
-      (void)sbuf_put(&pub, meta_num, (size_t)mn);
-      (void)sbuf_puts(&pub, ",\"crc32c\":\"");
-      (void)sbuf_put(&pub, crc_b64.ptr, crc_b64.len);
-      (void)sbuf_puts(&pub, "\",\"downloadTokens\":");
-      (void)sbuf_put_json_str(&pub, dl_tok);
-      (void)sbuf_put_byte(&pub, '}');
-      if (!sbuf_finish_arena(&pub, out_body)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      *out_status = 200U;
-      *out_reason = "OK";
-      *out_content_type = "application/json";
-      return true;
-    }
-
-    if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
-      femu_slice_t alt = femu_slice_from_cstr("");
-      femu_slice_t q_tok = femu_slice_from_cstr("");
-      (void)get_query_param(&qp, "alt", &alt);
-      (void)get_query_param(&qp, "token", &q_tok);
-
-      bool tok_bypass = false;
-      if (ex_found && q_tok.len > 0U) {
-        const femu_json_val_t *jdt = femu_json_object_get(&ex_json, femu_slice_from_cstr("downloadTokens"));
-        if (jdt != NULL && jdt->kind == FEMU_JSON_STRING && femu_ct_slice_eq(jdt->u.str_val, q_tok)) {
-          tok_bypass = true;
-        }
-      }
-
-      if (enforce_st_rules && !tok_bypass) {
-        svc_rules_lookup_ctx_t lctx = {svc, default_project_id, NULL, NULL, NULL};
-        femu_cel_eval_req_t ereq;
-        memset(&ereq, 0, sizeof(ereq));
-        ereq.service = FEMU_CEL_SERVICE_STORAGE;
-        ereq.method = FEMU_CEL_METHOD_GET;
-        ereq.path_segs = st_segs;
-        ereq.path_seg_count = st_scnt;
-        ereq.request_time = now;
-        ereq.auth = auth;
-        ereq.has_existing_resource = ex_found;
-        ereq.existing_resource = ex_found ? &ex_res_map : NULL;
-        ereq.max_doc_reads = FEMU_CEL_DOC_READS_STORAGE;
-        ereq.doc_lookup = svc_doc_lookup_cb;
-        ereq.doc_lookup_ctx = &lctx;
-
-        femu_cel_eval_res_t eres;
-        if (femu_cel_evaluate(svc->active_rules, &ereq, arena, &eres) != FEMU_CEL_OK ||
-            eres.decision != FEMU_CEL_DECISION_ALLOW) {
-          return reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
-        }
-      }
-
-      if (!ex_found) {
-        return reply_svc_err(FEMU_SVC_ERR_NOT_FOUND, arena, out_status, out_reason, out_content_type, out_body);
-      }
-
-      if (femu_slice_eq(alt, femu_slice_from_cstr("media"))) {
-        const femu_json_val_t *jdb = femu_json_object_get(&ex_json, femu_slice_from_cstr("dataB64"));
-        const femu_json_val_t *jct = femu_json_object_get(&ex_json, femu_slice_from_cstr("contentType"));
-        femu_slice_t raw_bytes = femu_slice_from_bytes((const uint8_t *)"", 0U);
-        if (jdb != NULL && jdb->kind == FEMU_JSON_STRING && jdb->u.str_val.len > 0U) {
-          if (femu_base64_std_decode(jdb->u.str_val, arena, &raw_bytes) != FEMU_CRYPTO_OK) {
-            return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-          }
-        }
-        char *ct_cstr = "application/octet-stream";
-        if (jct != NULL && jct->kind == FEMU_JSON_STRING && jct->u.str_val.len > 0U) {
-          char *tmp_ct = (char *)femu_arena_alloc(arena, jct->u.str_val.len + 1U);
-          if (tmp_ct != NULL) {
-            memcpy(tmp_ct, jct->u.str_val.ptr, jct->u.str_val.len);
-            tmp_ct[jct->u.str_val.len] = '\0';
-            ct_cstr = tmp_ct;
-          }
-        }
-        *out_status = 200U;
-        *out_reason = "OK";
-        *out_content_type = ct_cstr;
-        *out_body = raw_bytes;
-        return true;
-      }
-
-      /* Metadata GET (strip internal `dataB64`) */
-      const femu_json_val_t *jct = femu_json_object_get(&ex_json, femu_slice_from_cstr("contentType"));
-      const femu_json_val_t *jgen = femu_json_object_get(&ex_json, femu_slice_from_cstr("generation"));
-      const femu_json_val_t *jsz = femu_json_object_get(&ex_json, femu_slice_from_cstr("size"));
-      const femu_json_val_t *jcrc = femu_json_object_get(&ex_json, femu_slice_from_cstr("crc32c"));
-      const femu_json_val_t *jdt = femu_json_object_get(&ex_json, femu_slice_from_cstr("downloadTokens"));
-      svc_buf_t pub;
-      sbuf_init(&pub, arena, 256U);
-      (void)sbuf_puts(&pub, "{\"name\":");
-      (void)sbuf_put_json_str(&pub, obj_name);
-      (void)sbuf_puts(&pub, ",\"bucket\":");
-      (void)sbuf_put_json_str(&pub, bucket);
-      if (jct != NULL && jct->kind == FEMU_JSON_STRING) {
-        (void)sbuf_puts(&pub, ",\"contentType\":");
-        (void)sbuf_put_json_str(&pub, jct->u.str_val);
-      }
-      if (jgen != NULL && jgen->kind == FEMU_JSON_STRING) {
-        (void)sbuf_puts(&pub, ",\"generation\":");
-        (void)sbuf_put_json_str(&pub, jgen->u.str_val);
-      }
-      if (jsz != NULL && jsz->kind == FEMU_JSON_STRING) {
-        (void)sbuf_puts(&pub, ",\"size\":");
-        (void)sbuf_put_json_str(&pub, jsz->u.str_val);
-      }
-      if (jcrc != NULL && jcrc->kind == FEMU_JSON_STRING) {
-        (void)sbuf_puts(&pub, ",\"crc32c\":");
-        (void)sbuf_put_json_str(&pub, jcrc->u.str_val);
-      }
-      if (jdt != NULL && jdt->kind == FEMU_JSON_STRING) {
-        (void)sbuf_puts(&pub, ",\"downloadTokens\":");
-        (void)sbuf_put_json_str(&pub, jdt->u.str_val);
-      }
-      (void)sbuf_put_byte(&pub, '}');
-      if (!sbuf_finish_arena(&pub, out_body)) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      *out_status = 200U;
-      *out_reason = "OK";
-      *out_content_type = "application/json";
-      return true;
-    }
-
-    if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
-      if (enforce_st_rules) {
-        svc_rules_lookup_ctx_t lctx = {svc, default_project_id, NULL, NULL, NULL};
-        femu_cel_eval_req_t ereq;
-        memset(&ereq, 0, sizeof(ereq));
-        ereq.service = FEMU_CEL_SERVICE_STORAGE;
-        ereq.method = FEMU_CEL_METHOD_DELETE;
-        ereq.path_segs = st_segs;
-        ereq.path_seg_count = st_scnt;
-        ereq.request_time = now;
-        ereq.auth = auth;
-        ereq.has_existing_resource = ex_found;
-        ereq.existing_resource = ex_found ? &ex_res_map : NULL;
-        ereq.max_doc_reads = FEMU_CEL_DOC_READS_STORAGE;
-        ereq.doc_lookup = svc_doc_lookup_cb;
-        ereq.doc_lookup_ctx = &lctx;
-        femu_cel_eval_res_t eres;
-        if (femu_cel_evaluate(svc->active_rules, &ereq, arena, &eres) != FEMU_CEL_OK ||
-            eres.decision != FEMU_CEL_DECISION_ALLOW) {
-          return reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
-        }
-      }
-      if (!ex_found) {
-        return reply_svc_err(FEMU_SVC_ERR_NOT_FOUND, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (femu_btree_remove(&svc->storage_store, skey, NULL) != FEMU_STORE_OK) {
-        return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      *out_status = 204U;
-      *out_reason = "No Content";
-      *out_content_type = NULL;
-      *out_body = femu_slice_from_bytes(NULL, 0U);
-      return true;
-    }
+  /* 2. Identity Toolkit Auth REST, Secure Token JWT refresh, & Auth Emulator Inspection / Wipe */
+  if (femu_auth_dispatch_http1(svc,
+                               req,
+                               &rp,
+                               &qp,
+                               default_project_id,
+                               admin_bypass,
+                               now,
+                               arena,
+                               out_status,
+                               out_reason,
+                               out_content_type,
+                               out_body)) {
+    return true;
   }
 
   /* 5. Firestore REST v1 (`/v1/projects/{project}/databases/{db}/documents...`) */
@@ -7653,7 +6649,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
         /* `CreateDocument`: `?documentId={id}` or auto-generated ID */
         femu_slice_t doc_id = femu_slice_from_cstr("");
-        if (!get_query_param(&qp, "documentId", &doc_id) || doc_id.len == 0U) {
+        if (!femu_svc_get_qparam(&qp, "documentId", &doc_id) || doc_id.len == 0U) {
           char auto_id[48];
           int an = snprintf(auto_id, sizeof(auto_id), "doc-%" PRIu64, svc->next_uid_seq++);
           doc_id = svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)auto_id, (size_t)an));
@@ -7696,7 +6692,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         sq.parent_doc = parent_rel;
         sq.collection_id = col_id;
         femu_slice_t ps_str;
-        if (get_query_param(&qp, "pageSize", &ps_str)) {
+        if (femu_svc_get_qparam(&qp, "pageSize", &ps_str)) {
           int64_t ps = 0LL;
           if (parse_i64_decimal_slice(ps_str, &ps) && ps > 0LL) {
             sq.has_limit = true;
@@ -7758,8 +6754,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
         femu_slice_t q_tx = femu_slice_from_cstr("");
         femu_slice_t q_rt = femu_slice_from_cstr("");
-        bool has_q_tx = get_query_param(&qp, "transaction", &q_tx) && q_tx.len > 0U;
-        bool has_q_rt = get_query_param(&qp, "readTime", &q_rt) && q_rt.len > 0U;
+        bool has_q_tx = femu_svc_get_qparam(&qp, "transaction", &q_tx) && q_tx.len > 0U;
+        bool has_q_rt = femu_svc_get_qparam(&qp, "readTime", &q_rt) && q_rt.len > 0U;
         if (has_q_tx && has_q_rt) {
           return reply_svc_err(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }

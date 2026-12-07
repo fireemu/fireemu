@@ -19,7 +19,7 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/extract.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-for module in FemuOrderSpec FemuPbWire FemuBTreeSpec FemuJsonEscape FemuCrypto FemuClockSpec FemuWireSpec FemuRe2Spec FemuCelSpec FemuTxAggSpec; do
+for module in FemuOrderSpec FemuPbWire FemuBTreeSpec FemuJsonEscape FemuCrypto FemuClockSpec FemuWireSpec FemuRe2Spec FemuCelSpec FemuTxAggSpec FemuStorageAuthSpec; do
   echo "[fstar] Verifying proof/fstar/$module.fst ..."
   "$fstar" --report_assumes error --z3rlimit 30 --warn_error -288 \
     --include proof/fstar --cache_checked_modules --cache_dir "$cache" \
@@ -91,3 +91,6 @@ extract_bundle "FemuCelSpec" "proof/fstar/FemuCelSpec.fst" "native/cel/generated
 
 extract_bundle "FemuTxAggSpec" "proof/fstar/FemuTxAggSpec.fst" "native/services/generated" \
   tx_i64_saturating_add tx_i64_checked_add tx_extremum_take_operand tx_write_seq_valid tx_is_expired
+
+extract_bundle "FemuStorageAuthSpec" "proof/fstar/FemuStorageAuthSpec.fst" "native/services/generated" \
+  st_check_precond st_resumable_chunk_step st_gcs_range_step st_clamp_page_max auth_oob_transition

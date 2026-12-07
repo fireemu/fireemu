@@ -1,0 +1,85 @@
+#ifndef FEMU_STORAGE_PAL_H
+#define FEMU_STORAGE_PAL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "pal.h"
+
+/* --- C-with-PAL Verified Storage & Auth Extended Kernels (Milestone 6) --- */
+
+/* RFC 2046 §5.1.1 MIME multipart boundary length check (`1..=70`, `storage.rs:60`) */
+static inline bool femu_storage_boundary_len_valid(uint64_t blen)
+  _ensures(return == (blen >= 1ULL && blen <= 70ULL))
+{
+  return blen >= 1ULL && blen <= 70ULL;
+}
+
+/* Storage `Method::List` requires `rules_version = '2'` (`storage.rs:2840`) */
+static inline bool femu_storage_rules_list_version_ok(uint8_t rules_version)
+  _ensures(return == (rules_version == 2U))
+{
+  return rules_version == 2U;
+}
+
+/* Firebase `/v0` list `prefix` validation (`storage.rs:4674-4686`):
+ * Either empty (`len == 0`), OR ends with `'/'` (`47`), does not start with `'/'`,
+ * and contains no consecutive `"//"` empty path segments. */
+static inline bool femu_storage_fb_prefix_valid(_array const uint8_t *buf, uint32_t len)
+  _requires(buf._length == len)
+  _ensures(len == 0U ==> return == true)
+  _ensures((len > 0U && return) ==> (buf[0U] != 47U && buf[len - 1U] == 47U))
+  _ensures((len > 0U && (buf[0U] == 47U || buf[len - 1U] != 47U)) ==> return == false)
+{
+  if (len == 0U) {
+    return true;
+  }
+  if (buf[0U] == 47U || buf[len - 1U] != 47U) {
+    return false;
+  }
+  bool ok = true;
+  uint32_t i = 0U;
+  while (i + 1U < len)
+    _invariant(i < len)
+  {
+    if (buf[i] == 47U && buf[i + 1U] == 47U) {
+      ok = false;
+    }
+    i = i + 1U;
+  }
+  return ok;
+}
+
+/* Checked `metageneration` increment on Storage `PATCH` (`cur_meta + 1`) */
+static inline bool femu_storage_next_metageneration(uint64_t cur_meta, _out uint64_t *out_next)
+  _ensures(return == (cur_meta < 18446744073709551615ULL))
+  _ensures(return ==> *out_next == cur_meta + 1ULL)
+{
+  if (cur_meta == 18446744073709551615ULL) {
+    *out_next = cur_meta;
+    return false;
+  }
+  *out_next = cur_meta + 1ULL;
+  return true;
+}
+
+/* Overflow-free Admin `accounts:query` `offset` + `limit` slice windowing */
+static inline void femu_auth_query_slice_window(uint64_t total,
+                                                uint64_t offset,
+                                                uint64_t limit,
+                                                _out uint64_t *out_start,
+                                                _out uint64_t *out_count)
+  _ensures(*out_start <= total && *out_count <= total - *out_start)
+  _ensures(offset >= total ==> (*out_start == total && *out_count == 0ULL))
+  _ensures(offset < total ==> (*out_start == offset &&
+                               *out_count == (limit < total - offset ? limit : total - offset)))
+{
+  uint64_t st = offset >= total ? total : offset;
+  uint64_t rem = total - st;
+  uint64_t cnt = limit < rem ? limit : rem;
+  *out_start = st;
+  *out_count = cnt;
+}
+
+#endif
