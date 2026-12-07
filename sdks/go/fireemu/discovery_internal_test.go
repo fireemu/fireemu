@@ -481,3 +481,22 @@ func TestAFIFOCandidateNeitherBlocksNorCounts(t *testing.T) {
 		t.Fatal("opening a FIFO candidate blocked")
 	}
 }
+
+func TestTimeoutOrDefaultKeepsEveryPositiveTimeout(t *testing.T) {
+	fallback := 30 * time.Second
+	cases := []struct {
+		configured, want time.Duration
+	}{
+		{0, fallback},
+		{-1, fallback},
+		{-time.Hour, fallback},
+		{1, 1},
+		{time.Second, time.Second},
+		{time.Hour, time.Hour},
+	}
+	for _, c := range cases {
+		if got := timeoutOrDefault(c.configured, fallback); got != c.want {
+			t.Errorf("timeoutOrDefault(%v, %v) = %v, want %v", c.configured, fallback, got, c.want)
+		}
+	}
+}

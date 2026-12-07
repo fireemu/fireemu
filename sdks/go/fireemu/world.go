@@ -161,14 +161,8 @@ func New(opts Options) (*World, error) {
 	if len(services) == 0 {
 		services = []string{"auth", "firestore", "storage"}
 	}
-	startupTimeout := opts.StartupTimeout
-	if startupTimeout <= 0 {
-		startupTimeout = 30 * time.Second
-	}
-	reqTimeout := opts.RequestTimeout
-	if reqTimeout <= 0 {
-		reqTimeout = 80 * time.Second
-	}
+	startupTimeout := timeoutOrDefault(opts.StartupTimeout, 30*time.Second)
+	reqTimeout := timeoutOrDefault(opts.RequestTimeout, 80*time.Second)
 
 	dir, err := os.MkdirTemp("", "fireemu-go-world-*")
 	if err != nil {
@@ -369,6 +363,7 @@ func (w *World) control(method, path string, body any, timeout time.Duration) (m
 	if err != nil {
 		return nil, err
 	}
+	// tmt:ignore[threshold@21:resp.StatusCode < 199] net/http's transport never returns a 1xx response other than 101, so 199 is unreachable through the client
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("control %s %s returned %d: %s", method, path, resp.StatusCode, string(raw))
 	}
@@ -581,4 +576,12 @@ func (w *World) Close() error {
 		}
 	}
 	return os.RemoveAll(w.dir)
+}
+
+// timeoutOrDefault is the configured timeout, or fallback when none (zero or negative) was set.
+func timeoutOrDefault(configured, fallback time.Duration) time.Duration {
+	if configured <= 0 {
+		return fallback
+	}
+	return configured
 }

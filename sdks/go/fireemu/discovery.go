@@ -14,11 +14,7 @@ const awaitIdleRequestMargin = 5 * time.Second
 // awaitIdleRequestTimeout is the HTTP timeout of one awaitIdle request: the world's request
 // timeout, or the requested wait plus awaitIdleRequestMargin when that is longer.
 func awaitIdleRequestTimeout(requestTimeout time.Duration, timeoutSeconds int) time.Duration {
-	wait := time.Duration(timeoutSeconds)*time.Second + awaitIdleRequestMargin
-	if wait > requestTimeout {
-		return wait
-	}
-	return requestTimeout
+	return max(requestTimeout, time.Duration(timeoutSeconds)*time.Second+awaitIdleRequestMargin)
 }
 
 // effectiveUID is os.Geteuid, replaceable in tests.

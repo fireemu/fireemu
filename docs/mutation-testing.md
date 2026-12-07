@@ -113,3 +113,16 @@ The UI pins `targeted-mutation` 0.11.8 in `ui/package.json` and `ui/pnpm-lock.ya
 For targeted Playwright analysis, supply a Playwright config with a managed `webServer` that serves the UI from TMT's temporary source copy. The ordinary Playwright config uses the daemon's prebuilt UI assets. For mutation runs, serve the copied sources through Vite, forward `/ui/api` to the local daemon, and provide the runtime bootstrap that the daemon normally injects. Select the relevant spec with `--test` and pass `--runner playwright --mutators targeted` to `pnpm -C ui mutation`.
 
 Check `operatorExecution` and `reachedTests` in the JSON report to confirm that the session reached the selected edits. If the report marks `sourceApplication` as `unconfirmed` or says every edit was unreached, verify that the browser receives the copied sources before acting on mutation verdicts. See the [upstream Playwright guide](https://github.com/t-k/targeted-mutation-ts/blob/v0.11.3/docs/analysis.md) for the daemon proxy configuration.
+
+## Test World SDKs: Go, Python and Swift
+
+The Test World helpers under `sdks/` use the targeted-mutation implementation of their own language. Each command runs from the SDK's directory, copies the sources to a temporary directory and leaves the checkout untouched. Exit code 0 means no unresolved gap; 2 means a survivor to read.
+
+| SDK | Tool | Command |
+| --- | --- | --- |
+| `sdks/go/fireemu` | `targeted-mutation-go` 0.9.9 (`go install github.com/t-k/targeted-mutation-go/cmd/targeted-mutation-go@v0.9.9`) | `targeted-mutation-go analyze ./...` |
+| `sdks/python/fireemu_testing` | `targeted-mutation` 0.9.1 from PyPI, in a virtual environment that also holds `pytest` and the SDK (`pip install 'targeted-mutation==0.9.1' 'pytest>=8,<10' -e .`) | `tmtpy analyze .` |
+| `sdks/swift` | `targeted-mutation-swift` 0.9.7 (release archive of `t-k/targeted-mutation-swift`) | `targeted-mutation-swift analyze . --timeout-as-killed` |
+
+The Swift run passes `--timeout-as-killed` because a mutant that never accepts the ready file makes the lifecycle tests wait for the startup timeout. A survivor that no test can tell apart (for example the exact instant of a deadline) carries a `tmt:ignore` comment with its reason on the line above; do not add one for a survivor a test could kill.
+
