@@ -2,7 +2,9 @@
 //! answers recorded from the official emulator (firebase-database-emulator v4.11.2, loopback,
 //! 2026-12-06): `member-order.official-4.11.2.tsv` holds every sequence of up to three members
 //! and `member-odd.official-4.11.2.tsv` repeated keys, odd metadata values and the path-length
-//! limit; `member-sv.official-4.11.2.tsv` a `.sv` the official emulator refuses before a later
+//! limit (its last 36 rows, repeated `.value`, `.priority` and `.sv` in plain and escaped
+//! spellings, at the root and nested, were measured on loopback on 2026-12-07 with PUT, POST and
+//! PATCH alike); `member-sv.official-4.11.2.tsv` a `.sv` the official emulator refuses before a later
 //! member replaces it (loopback, 2026-12-07). Production answered every member-order and
 //! path-length row of RTDB-PRIORITY-20261207-01 (two rounds) as the official emulator does, so
 //! both profiles read bodies as recorded, except that the strict profile still refuses a value
@@ -222,7 +224,7 @@ fn repeated_keys_and_odd_metadata_are_read_as_the_official_emulator_reads_them()
                 );
             }
         }
-        assert_eq!(bodies, 35);
+        assert_eq!(bodies, 71);
     }
 }
 
@@ -316,6 +318,38 @@ fn the_recorded_member_order_rows_answer_as_production_in_both_profiles() {
                 "{label}"
             );
         }
+    }
+}
+
+/// A body that is not UTF-8 is refused before it is read as JSON; a `PATCH` answers the PATCH
+/// text there too, as the official emulator does (the single byte 0xFF, measured on loopback,
+/// 2026-12-07), and `PUT` and `POST` the generic text.
+#[test]
+fn a_body_that_is_not_utf8_is_refused_with_the_text_of_its_method() {
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        for (method, text) in [
+            ("PATCH", PATCH_ERROR),
+            ("PUT", PARSE_ERROR),
+            ("POST", PARSE_ERROR),
+        ] {
+            let request = HttpRequest {
+                method: method.to_owned(),
+                target: "/u.json?ns=t1".to_owned(),
+                headers: Vec::new(),
+                body: vec![0xFF],
+            };
+            let Handled::Response { response, .. } = db.handle(&request, NOW) else {
+                panic!("stream");
+            };
+            let answer = String::from_utf8(response.body).unwrap();
+            assert_eq!(
+                (response.status, answer.as_str()),
+                (400, text),
+                "strict={strict} {method}"
+            );
+        }
+        assert_eq!(read(&mut db, "/u", "", None), "null", "strict={strict}");
     }
 }
 

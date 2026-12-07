@@ -1940,41 +1940,59 @@ pub struct ParsedBody {
 struct OfficialReading {
     /// The value it stores, or the refusal of the body.
     stored: Result<Json, ParseError>,
-    /// Every member it read, replaced ones included: what its path-length limit measures.
-    measured: Json,
+    /// Every member it read, replaced ones included: what its path-length limit measures. Only a
+    /// `POST` measures it (the push child), so it is computed for a `POST` only.
+    measured: Option<Json>,
 }
 
 /// Parses the body of `request`, if it has a UTF-8 one. Call it before taking the database
 /// lock and pass the result to [`Database::handle_parsed`].
 pub fn parse_body(request: &HttpRequest) -> Option<ParsedBody> {
     let text = std::str::from_utf8(&request.body).ok()?;
-    (!text.is_empty()).then(|| parse_ordered(text, values_from(request)))
+    (!text.is_empty()).then(|| parse_ordered(text, reading(request)))
 }
 
-/// The depth at which the written values of `request`'s body begin. The members of a PATCH
-/// body are the paths it writes; the values below them are read as any other value. The
-/// method is the one the request is handled as (`X-HTTP-Method-Override`).
-fn values_from(request: &HttpRequest) -> usize {
+/// How the body of `request` is read, by the method it is handled as (`X-HTTP-Method-Override`).
+#[derive(Clone, Copy)]
+struct Reading {
+    /// The depth at which the written values begin. The members of a PATCH body are the paths
+    /// it writes; the values below them are read as any other value.
+    values_from: usize,
+    /// Whether the body is pushed (`POST`), so its replaced members are measured.
+    pushed: bool,
+}
+
+fn reading(request: &HttpRequest) -> Reading {
     let method = request
         .header("X-HTTP-Method-Override")
         .unwrap_or(&request.method);
-    usize::from(method.eq_ignore_ascii_case("PATCH"))
+    Reading {
+        values_from: usize::from(method.eq_ignore_ascii_case("PATCH")),
+        pushed: method.eq_ignore_ascii_case("POST"),
+    }
 }
 
 /// Parses a body and, for an object, notes the order of its members: a `PATCH` notifies
-/// its entries in that order. `values_from` is the depth at which the written values begin.
-fn parse_ordered(text: &str, values_from: usize) -> ParsedBody {
+/// its entries in that order.
+fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
     let record_keys = text.trim_start().starts_with('{');
     match parse_noting_irregular(text, Some('?'), record_keys) {
         Ok(read) => ParsedBody {
             official: read
                 .irregular
-                .then(|| parse_member_union(text, '?').ok())
-                .flatten()
-                .map(|measured| OfficialReading {
-                    stored: parse_official_members(text, '?', values_from),
-                    measured,
-                }),
+                .then(|| {
+                    // The union of repeated members is computed only where it is measured.
+                    let measured = if reading.pushed {
+                        Some(parse_member_union(text, '?').ok()?)
+                    } else {
+                        None
+                    };
+                    Some(OfficialReading {
+                        stored: parse_official_members(text, '?', reading.values_from),
+                        measured,
+                    })
+                })
+                .flatten(),
             mixed: read.mixed,
             json: Ok(read.json),
             replaced_lone_surrogate: read.replaced,
@@ -2164,11 +2182,20 @@ fn body(
     if request.body.is_empty() {
         return Err(Refusal::bad("No data supplied."));
     }
-    let text = std::str::from_utf8(&request.body).map_err(|_| Refusal::bad(PARSE_ERROR))?;
-    let parsed = parsed.unwrap_or_else(|| parse_ordered(text, values_from(request)));
+    let reading = reading(request);
+    // A PATCH answers every body it refuses with the PATCH text, one that is not UTF-8 included
+    // (the official emulator, measured on loopback, 2026-12-07).
+    let text = std::str::from_utf8(&request.body).map_err(|_| {
+        Refusal::bad(if reading.values_from > 0 {
+            PATCH_ERROR
+        } else {
+            PARSE_ERROR
+        })
+    })?;
+    let parsed = parsed.unwrap_or_else(|| parse_ordered(text, reading));
     let (json, measured) = match parsed.official {
         _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
-        Some(official) if !strict || parsed.mixed => (official.stored, Some(official.measured)),
+        Some(official) if !strict || parsed.mixed => (official.stored, official.measured),
         _ => (parsed.json, None),
     };
     Ok(Body {

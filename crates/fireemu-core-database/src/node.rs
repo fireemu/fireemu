@@ -544,10 +544,15 @@ impl Assembly {
         (depth <= limits.max_depth && bytes <= limits.max_path_bytes).then_some((depth, bytes))
     }
 
-    /// Whether the object already holds a child `key`.
+    /// Whether the object already holds a member `key`: a child, or a `.priority` or `.value`
+    /// (each kept once, so a repeat would replace it).
     #[must_use]
     pub fn holds(&self, key: &str) -> bool {
-        self.children.contains_key(key)
+        match key {
+            PRIORITY_KEY => self.priority.is_some(),
+            VALUE_KEY => self.value.is_some(),
+            _ => self.children.contains_key(key),
+        }
     }
 
     /// Adds the member `key` of an object (the last of a repeated key stands).
