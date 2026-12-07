@@ -1,0 +1,4 @@
+RulesVersionAndPath: v2_exact_capture, v2_zero_len_glob, v1_nonempty_glob_only, reject_bad_version_err, reject_recursive_fn_err
+AuthAndMethod: anon_get, user_uid_create, custom_claim_update, bearer_owner_delete, unmatched_list
+LogicAndArith: or_absorbs_div_zero_left, or_absorbs_missing_key_right, and_absorbs_false_right, strict_ternary_cond, cross_num_int_float_eq, string_utf16_size_matches
+DocAccessAndMapDiff: no_doc_read, exists_and_get_cached, exceed_10_doc_reads_deny, map_diff_affected_keys

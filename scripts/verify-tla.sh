@@ -25,3 +25,4 @@ run_tlc_deadlock_checked "ArenaCheckpointWorld" "ArenaCheckpointWorld.tla" "Aren
 run_tlc_deadlock_checked "CowSnapshotStore" "CowSnapshotStore.tla" "CowSnapshotStore.cfg"
 run_tlc_deadlock_checked "VirtualClockTimers" "VirtualClockTimers.tla" "VirtualClockTimers.cfg"
 run_tlc_deadlock_checked "H2StreamMux" "H2StreamMux.tla" "H2StreamMux.cfg"
+run_tlc_deadlock_checked "CelRulesLifecycle" "CelRulesLifecycle.tla" "CelRulesLifecycle.cfg"

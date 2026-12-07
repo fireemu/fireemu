@@ -9,6 +9,7 @@ fireemu-core-types = { path = "../../../firebase-emulator/crates/fireemu-core-ty
 fireemu-core-session = { path = "../../../firebase-emulator/crates/fireemu-core-session" }
 fireemu-core-auth = { path = "../../../firebase-emulator/crates/fireemu-core-auth" }
 fireemu-core-firestore = { path = "../../../firebase-emulator/crates/fireemu-core-firestore" }
+fireemu-core-rules = { path = "../../../firebase-emulator/crates/fireemu-core-rules" }
 fireemu-proto-firestore = { path = "../../../firebase-emulator/crates/fireemu-proto-firestore" }
 prost = "0.13"
 prost-types = "0.13"

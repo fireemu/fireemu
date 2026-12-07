@@ -1365,4 +1365,26 @@ bool femu_btree_debug_check_invariants(const femu_cow_btree_t *tree) {
 }
 #endif
 
+void femu_btree_fork_view(const femu_cow_btree_t *src, femu_cow_btree_t *out_fork) {
+  if (out_fork == NULL) return;
+  memset(out_fork, 0, sizeof(*out_fork));
+  if (src == NULL) return;
+  out_fork->root = node_retain(src->root);
+  out_fork->entry_count = src->entry_count;
+  out_fork->commit_version = src->commit_version;
+}
+
+void femu_btree_adopt_fork(femu_cow_btree_t *dst, femu_cow_btree_t *fork_src) {
+  if (dst == NULL || fork_src == NULL) return;
+  femu_btree_node_t *new_root = fork_src->root;
+  size_t new_count = fork_src->entry_count;
+  fork_src->root = NULL;
+  fork_src->entry_count = 0U;
+  femu_btree_destroy(fork_src);
+  node_release(dst->root);
+  dst->root = new_root;
+  dst->entry_count = new_count;
+  dst->commit_version += 1ULL;
+}
+
 #endif /* !C2PULSE */

@@ -20,7 +20,7 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated"
+INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services"
 
 verify_kernel() {
   label=$1
@@ -90,4 +90,12 @@ verify_kernel "femu_event_loop" "native/io/femu_event_loop.c" \
 verify_kernel "femu_wire" "native/wire/femu_wire.c" \
   femu_wire_has_strict_ctl femu_wire_has_header_ctl femu_wire_is_h2_preface24 femu_h2_write_frame_header femu_grpc_write_frame_header
 
-echo "All 37 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."
+# 10. femu_re2.{h,c} (5 kernels)
+verify_kernel "femu_re2" "native/re2/femu_re2.c" \
+  femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert
+
+# 11. femu_cel.{h,c} (6 kernels)
+verify_kernel "femu_cel" "native/cel/femu_cel.c" \
+  femu_cel_budget_charge femu_cel_i64_div_safe femu_cel_i64_neg_safe femu_cel_rules_limits_valid femu_cel_stack_can_push femu_cel_step_kleene_binop
+
+echo "All 48 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

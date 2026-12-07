@@ -10,13 +10,23 @@ use std::time::Instant;
 use fireemu_core_auth::jwt::{base64url_decode, base64url_encode};
 use fireemu_core_firestore::field_path::{FieldPath, FieldPathError};
 use fireemu_core_firestore::path::DocumentPath;
+use fireemu_core_firestore::query::{
+    Direction, FieldOp, FilterExpr, OrderClause, Query, QueryScope,
+};
 use fireemu_core_firestore::size::document_name_size;
+use fireemu_core_firestore::store::{FirestoreState, Write as FsWrite, WriteOp};
 use fireemu_core_firestore::value::{GeoPoint, Timestamp, Value};
+use fireemu_core_rules::eval::{
+    evaluate_request, Decision, Method as RulesMethod, RequestContext, RulesService,
+};
+use fireemu_core_rules::regex::Regex as RulesRegex;
+use fireemu_core_rules::runtime::LoadedRules;
+use fireemu_core_rules::value::{AuthContext, RulesValue};
 use fireemu_core_session::clock::VirtualClock;
 use fireemu_core_session::host_guard::{admits as host_guard_admits_ref, HostPolicy};
 use fireemu_core_types::determinism::Clock;
 use fireemu_core_types::hash::{base64_standard, crc32c, Sha256};
-use fireemu_core_types::ids::DocumentId;
+use fireemu_core_types::ids::{CollectionId, DatabaseId, DocumentId, ProjectId};
 use fireemu_core_types::json::{parse as parse_json_ref, JsonValue};
 use fireemu_core_types::time::{LogicalDuration, LogicalInstant};
 use fireemu_proto_firestore::google::firestore::v1 as pb;
@@ -1394,6 +1404,172 @@ fn write_bench_fixtures_and_run_rust_bench(iters: u64) {
         sink_rfc,
         sink_wire
     );
+
+    // --- Milestone 4 Reference Benchmarks ---
+    // Rust Benchmark 9a & 9b: `fireemu_core_rules::regex::Regex::is_full_match` (email + pathological `^(a+)+b$` on 18 `'a'`s + `'!'`)
+    let re_email =
+        RulesRegex::new("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,12}$").unwrap();
+    let re_redos = RulesRegex::new("^(a+)+b$").unwrap();
+    let email_subj = "alice.verified_2026+fstar@fireemu-prod.example.org";
+    let redos_subj = "aaaaaaaaaaaaaaaaaa!";
+    let mut sink_re: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        if let Ok(m) = re_email.is_full_match(black_box(email_subj)) {
+            sink_re = sink_re.wrapping_add(usize::from(m));
+        }
+    }
+    let dt_re_email = t0.elapsed().as_nanos() as f64;
+
+    let redos_iters = (iters / 50).max(200);
+    // Note: backtracking on 18 `'a'`s hits the 200,000-step budget per call; cap wall-time loop to max(200, min(redos_iters, 500)) so `make bench` stays crisp!
+    let rust_redos_iters = redos_iters.min(400);
+    let t0 = Instant::now();
+    for _ in 0..rust_redos_iters {
+        if let Ok(m) = re_redos.is_full_match(black_box(redos_subj)) {
+            sink_re = sink_re.wrapping_add(usize::from(m));
+        }
+    }
+    let dt_re_redos = t0.elapsed().as_nanos() as f64;
+
+    // Rust Benchmark 10: `fireemu_core_rules::eval::evaluate_request`
+    let bench_rules_src = concat!(
+        "rules_version = '2';\n",
+        "service cloud.firestore {\n",
+        "  match /databases/{db}/documents {\n",
+        "    function validBio(b) {\n",
+        "      return b is string && b.size() <= 64 && b.matches('^[a-zA-Z0-9 _.-]+$');\n",
+        "    }\n",
+        "    match /users/{uid} {\n",
+        "      allow update: if request.auth != null && request.auth.uid == uid\n",
+        "        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bio', 'score'])\n",
+        "        && validBio(request.resource.data.bio) && request.resource.data.score >= resource.data.score;\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+    );
+    let loaded_rules = LoadedRules::from_source(bench_rules_src).unwrap();
+    let ruleset_ref = loaded_rules.ruleset.as_ref().unwrap();
+    let make_res_map = |bio: &str, score: i64| -> RulesValue {
+        let data = RulesValue::Map(BTreeMap::from([
+            ("bio".to_string(), RulesValue::String(bio.to_string())),
+            ("role".to_string(), RulesValue::String("member".to_string())),
+            ("score".to_string(), RulesValue::Int(score)),
+        ]));
+        RulesValue::Map(BTreeMap::from([
+            (
+                "__name__".to_string(),
+                RulesValue::Path(vec![
+                    "databases".to_string(),
+                    "(default)".to_string(),
+                    "documents".to_string(),
+                    "users".to_string(),
+                    "alice".to_string(),
+                ]),
+            ),
+            ("data".to_string(), data),
+            ("id".to_string(), RulesValue::String("alice".to_string())),
+        ]))
+    };
+    let rctx = RequestContext {
+        service: RulesService::Firestore,
+        method: RulesMethod::Update,
+        path: "/databases/(default)/documents/users/alice".to_string(),
+        auth: Some(AuthContext {
+            uid: "alice".to_string(),
+            token: BTreeMap::from([("sub".to_string(), RulesValue::String("alice".to_string()))]),
+        }),
+        resource: Some(make_res_map("old bio", 10)),
+        request_resource: Some(make_res_map("verified fstar bio", 42)),
+        time_unix_nanos: 1_788_004_860_000_000_000,
+        abstract_path: false,
+        request_query: None,
+    };
+    let cel_iters = (iters / 5).max(10_000);
+    let mut sink_cel: u64 = 0;
+    let t0 = Instant::now();
+    for _ in 0..cel_iters {
+        let rep = evaluate_request(black_box(ruleset_ref), black_box(&rctx));
+        if rep.decision == Decision::Allow {
+            sink_cel = sink_cel.wrapping_add(rep.expressions_evaluated);
+        }
+    }
+    let dt_cel = t0.elapsed().as_nanos() as f64;
+
+    // Rust Benchmark 11: `FirestoreState::run_query` (`where active == true && score >= 500`, `orderBy score DESC`, `limit 10`) over 64 docs
+    let mut fs_state = FirestoreState::new();
+    let proj = ProjectId::try_new("p1").unwrap();
+    let db = DatabaseId::default_database();
+    let now = LogicalInstant::from_unix_seconds(1_788_004_860);
+    let mut seed_writes = Vec::with_capacity(64);
+    for d in 0..64i64 {
+        let dp = DocumentPath::from_resource_name(&format!(
+            "projects/{}/databases/{}/documents/items/item_{d:03}",
+            proj.as_str(),
+            db.as_str()
+        ))
+        .unwrap();
+        let fields = BTreeMap::from([
+            ("active".to_string(), Value::Boolean(d % 3 != 0)),
+            ("score".to_string(), Value::Integer(d * 25)),
+        ]);
+        seed_writes.push(FsWrite {
+            op: WriteOp::Set {
+                path: dp,
+                fields,
+                update_mask: None,
+            },
+            precondition: None,
+            transforms: Vec::new(),
+        });
+    }
+    fs_state.commit(&seed_writes, None, now).unwrap();
+
+    let rust_query = Query {
+        scope: QueryScope::collection(None, CollectionId::try_new("items").unwrap()),
+        filter: Some(FilterExpr::And(vec![
+            FilterExpr::Field {
+                field: FieldPath::from_segments(["active"]).unwrap(),
+                op: FieldOp::Equal,
+                value: Value::Boolean(true),
+            },
+            FilterExpr::Field {
+                field: FieldPath::from_segments(["score"]).unwrap(),
+                op: FieldOp::GreaterThanOrEqual,
+                value: Value::Integer(500),
+            },
+        ])),
+        order_by: vec![OrderClause {
+            field: FieldPath::from_segments(["score"]).unwrap(),
+            direction: Direction::Descending,
+        }],
+        start_at: None,
+        end_at: None,
+        offset: 0,
+        limit: Some(10),
+        projection: None,
+        find_nearest: None,
+        production_refusals: false,
+    };
+    let q_iters = (iters / 100).max(1000);
+    let mut sink_q: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..q_iters {
+        let docs = fs_state.run_query(black_box(&rust_query), None).unwrap();
+        sink_q = sink_q.wrapping_add(docs.len());
+    }
+    let dt_query = t0.elapsed().as_nanos() as f64;
+
+    println!(
+        "BENCH_RUST_M4\tre2_email_ns={:.2}\tre2_redos18_ns={:.2}\tcel_eval_ns={:.2}\tquery_64docs_ns={:.2}\tsink={}/{}/{}",
+        dt_re_email / (iters as f64),
+        dt_re_redos / (rust_redos_iters as f64),
+        dt_cel / (cel_iters as f64),
+        dt_query / (q_iters as f64),
+        sink_re,
+        sink_cel,
+        sink_q
+    );
 }
 
 fn rest_split_and_decode_ref(raw: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>), &'static str> {
@@ -1783,6 +1959,303 @@ fn run_diff_wire(c_cli: &str) {
     );
 }
 
+fn run_diff_re2(c_cli: &str) {
+    let match_cases: Vec<(&str, &str)> = vec![
+        ("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,6}$", "alice+tag@example.org"),
+        ("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,6}$", "ALICE@example.org"),
+        ("(?i)^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,6}$", "ALICE@EXAMPLE.ORG"),
+        ("(?s)^a.b$", "a\nb"),
+        ("^a.b$", "a\nb"),
+        ("(?m)^foo$\\n^bar$", "foo\nbar"),
+        ("^\\Ahello\\z$", "hello"),
+        ("\\bword\\b", "word"),
+        ("\\bword\\b", "sword"),
+        ("a\\Bb", "ab"),
+        ("^\\Q[a-z]+(foo)\\E$", "[a-z]+(foo)"),
+        ("^[[:alpha:]]+[[:digit:]]{2,4}$", "FireEmu2026"),
+        ("^[[:^digit:]]+$", "abc_XYZ"),
+        ("^[[:^digit:]]+$", "abc9"),
+        ("^\\p{L}+_\\d+\\s+\\w+$", "Verified_42\tok_1"),
+        ("^\\P{Nd}+$", "no_digits_here"),
+        ("^(?:ab|cd){2,3}?e$", "abcde"),
+        ("^(a|ab)*c$", "ababc"),
+        ("^\\x41\\x{1F525}z$", "A🔥z"),
+        // Unsupported RE2 / invalid syntax must be rejected by BOTH compilers:
+        ("(a)\\1", "aa"),
+        ("(?=a)a", "a"),
+        ("(?!a)b", "b"),
+        ("(?<=a)b", "ab"),
+        ("(?<!a)b", "zb"),
+        ("[z-a]", "m"),
+        ("a{5,2}", "aaa"),
+        ("a{1001}", "a"),
+        ("(((((((((a)))))))))", "a"), // depth 9 > PARSE_DEPTH_BUDGET (8)
+        ("((((((((a))))))))", "a"),   // depth 8 == PARSE_DEPTH_BUDGET (8)
+        ("(unclosed", "unclosed"),
+    ];
+
+    let repl_cases: Vec<(&str, &str, &str)> = vec![
+        ("([a-z]+)=([0-9]+)", "a=12, b=345!", "$2:$1($$)"),
+        ("[0-9]+", "id-42-and-99", "#$0#"),
+        ("(a*?)", "aba", "[$1]"),
+        ("(a+)", "aaabaa", "<$1>"),
+        ("\\s+", "one   two\t\nthree", "_"),
+    ];
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-re2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-re2");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for &(pat, subj) in &match_cases {
+            writeln!(stdin, "MATCH\t{}\t{}", to_hex(pat.as_bytes()), to_hex(subj.as_bytes())).unwrap();
+        }
+        for &(pat, subj, rep) in &repl_cases {
+            writeln!(
+                stdin,
+                "REPL\t{}\t{}\t{}",
+                to_hex(pat.as_bytes()),
+                to_hex(subj.as_bytes()),
+                to_hex(rep.as_bytes())
+            )
+            .unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("wait diff-re2");
+    assert!(out.status.success(), "femu_cli diff-re2 failed");
+    let lines: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(|l| l.unwrap()).collect();
+    assert_eq!(lines.len(), match_cases.len() + repl_cases.len());
+
+    let mut idx = 0usize;
+    for &(pat, subj) in &match_cases {
+        let parts: Vec<&str> = lines[idx].split('\t').collect();
+        match RulesRegex::new(pat) {
+            Err(_) => assert_eq!(parts[1], "ERR", "RE2 expected compile ERR for {pat:?}"),
+            Ok(re) => {
+                let rm = re.is_full_match(subj).expect("rust regex match");
+                assert_eq!(parts[1], "OK", "RE2 expected OK for {pat:?}");
+                assert_eq!(parts[2] == "1", rm, "RE2 match divergence on ({pat:?}, {subj:?})");
+            }
+        }
+        idx += 1;
+    }
+    for &(pat, subj, rep) in &repl_cases {
+        let parts: Vec<&str> = lines[idx].split('\t').collect();
+        let re = RulesRegex::new(pat).unwrap();
+        let rr = re.replace_all(subj, rep).unwrap();
+        assert_eq!(parts[1], "OK", "RE2 replace expected OK for {pat:?}");
+        assert_eq!(parts[2], to_hex(rr.as_bytes()), "RE2 replace divergence on ({pat:?}, {subj:?}, {rep:?})");
+        idx += 1;
+    }
+    println!(
+        "[diff-oracle] {} RE2 Thompson/PikeVM compile + `is_full_match` + `replace_all` cases matched `fireemu_core_rules::regex` 100%.",
+        lines.len()
+    );
+}
+
+fn json_firestore_val_to_rules(jv: &JsonValue) -> RulesValue {
+    if jv.get("nullValue").is_some() {
+        return RulesValue::Null;
+    }
+    if let Some(b) = jv.get("booleanValue").and_then(JsonValue::as_bool) {
+        return RulesValue::Bool(b);
+    }
+    if let Some(s) = jv.get("integerValue").and_then(JsonValue::as_str) {
+        return RulesValue::Int(s.parse().unwrap());
+    }
+    if let Some(dv) = jv.get("doubleValue") {
+        let n = match dv {
+            JsonValue::Float(f) => *f,
+            JsonValue::Int(i) => *i as f64,
+            _ => 0.0,
+        };
+        return RulesValue::Float(n);
+    }
+    if let Some(s) = jv.get("stringValue").and_then(JsonValue::as_str) {
+        return RulesValue::String(s.to_string());
+    }
+    if let Some(JsonValue::Array(arr)) = jv.get("arrayValue").and_then(|a| a.get("values")) {
+        return RulesValue::List(arr.iter().map(json_firestore_val_to_rules).collect());
+    }
+    if let Some(JsonValue::Object(fields)) = jv.get("mapValue").and_then(|m| m.get("fields")) {
+        let mut out = BTreeMap::new();
+        for (k, v) in fields {
+            out.insert(k.clone(), json_firestore_val_to_rules(v));
+        }
+        return RulesValue::Map(out);
+    }
+    RulesValue::Map(BTreeMap::new())
+}
+
+fn wrap_firestore_resource_ref(path: &str, raw_json: &str) -> Option<RulesValue> {
+    if raw_json.is_empty() {
+        return None;
+    }
+    let jv = parse_json_ref(raw_json).unwrap();
+    let data = json_firestore_val_to_rules(&jv);
+    let segs: Vec<String> = path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let doc_id = segs.last().cloned().unwrap_or_default();
+    Some(RulesValue::Map(BTreeMap::from([
+        ("__name__".to_string(), RulesValue::Path(segs)),
+        ("data".to_string(), data),
+        ("id".to_string(), RulesValue::String(doc_id)),
+    ])))
+}
+
+fn run_diff_cel(c_cli: &str) {
+    // 1. Static compile / lint parity checks (valid v1/v2 + recursion + cycle + 12-let + 8-arg + v2 glob in v1)
+    let compile_cases: Vec<&str> = vec![
+        "rules_version = '3'; service cloud.firestore {}",
+        "rules_version = '1'; service cloud.firestore { match /users/{rest=**} { allow read: if true; } }",
+        "rules_version = '2'; service cloud.firestore { function f(x) { return f(x); } match /u/{id} { allow read: if f(1); } }",
+        "rules_version = '2'; service cloud.firestore { function a(x) { return b(x); } function b(x) { return a(x); } match /u/{id} { allow read: if a(1); } }",
+        "rules_version = '2'; service cloud.firestore { function f(a,b,c,d,e,f1,g,h) { return true; } }",
+        concat!(
+            "rules_version = '2'; service cloud.firestore { function f() { ",
+            "let l1=1; let l2=2; let l3=3; let l4=4; let l5=5; let l6=6; ",
+            "let l7=7; let l8=8; let l9=9; let l10=10; let l11=11; let l12=12; return l12 == 12; } }"
+        ),
+    ];
+
+    let active_ruleset_src = concat!(
+        "rules_version = '2';\n",
+        "service cloud.firestore {\n",
+        "  match /databases/{db}/documents {\n",
+        "    function helperOk(uid) {\n",
+        "      let one = 1;\n",
+        "      let eqCross = (one == 1.0) && !([1] == [1.0]);\n",
+        "      let utf16Ok = ('🔥a'.size() == 3) && ('🔥a'[0:2] == '🔥');\n",
+        "      let setOk = [1, 2, 2, 3].toSet().hasAll([1, 3].toSet());\n",
+        "      return eqCross && utf16Ok && setOk && request.auth != null && request.auth.uid == uid;\n",
+        "    }\n",
+        "    match /kleene/{mode} {\n",
+        "      allow get: if (mode == 'or_lhs_err' && ((1 / 0 == 0) || true))\n",
+        "                 || (mode == 'or_rhs_err' && (true || (1 / 0 == 0)))\n",
+        "                 || (mode == 'and_lhs_err' && !((1 / 0 == 0) && false))\n",
+        "                 || (mode == 'ternary_strict' && ((1 / 0 == 0) ? true : true));\n",
+        "    }\n",
+        "    match /users/{uid} {\n",
+        "      allow get: if helperOk(uid);\n",
+        "      allow delete: if request.resource.data.x == 1;\n", // `request.resource` absent on delete -> soft error -> deny!
+        "      allow update: if helperOk(uid)\n",
+        "        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bio', 'score'])\n",
+        "        && math.abs(-7) == 7 && hashing.sha256('abc').toHexString().size() == 64\n",
+        "        && duration.value(2, 'h').seconds() == 7200;\n",
+        "    }\n",
+        "    match /orgs/{org}/{rest=**} {\n",
+        "      allow list: if org == 'acme' && rest.size() >= 2;\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+    );
+
+    // (method_id, path, uid, existing_res_json, req_res_json)
+    let old_doc = "{\"mapValue\":{\"fields\":{\"bio\":{\"stringValue\":\"old\"},\"role\":{\"stringValue\":\"user\"},\"score\":{\"integerValue\":\"5\"}}}}";
+    let new_ok  = "{\"mapValue\":{\"fields\":{\"bio\":{\"stringValue\":\"new\"},\"role\":{\"stringValue\":\"user\"},\"score\":{\"integerValue\":\"9\"}}}}";
+    let new_bad = "{\"mapValue\":{\"fields\":{\"bio\":{\"stringValue\":\"new\"},\"role\":{\"stringValue\":\"admin\"},\"score\":{\"integerValue\":\"9\"}}}}";
+
+    let eval_cases: Vec<(u8, RulesMethod, &str, &str, &str, &str)> = vec![
+        (0, RulesMethod::Get, "/databases/(default)/documents/kleene/or_lhs_err", "", "", ""),
+        (0, RulesMethod::Get, "/databases/(default)/documents/kleene/or_rhs_err", "", "", ""),
+        (0, RulesMethod::Get, "/databases/(default)/documents/kleene/and_lhs_err", "", "", ""),
+        (0, RulesMethod::Get, "/databases/(default)/documents/kleene/ternary_strict", "", "", ""),
+        (0, RulesMethod::Get, "/databases/(default)/documents/users/alice", "alice", old_doc, ""),
+        (0, RulesMethod::Get, "/databases/(default)/documents/users/alice", "bob", old_doc, ""),
+        (0, RulesMethod::Get, "/databases/(default)/documents/users/alice", "", old_doc, ""),
+        (4, RulesMethod::Delete, "/databases/(default)/documents/users/alice", "alice", old_doc, ""),
+        (3, RulesMethod::Update, "/databases/(default)/documents/users/alice", "alice", old_doc, new_ok),
+        (3, RulesMethod::Update, "/databases/(default)/documents/users/alice", "alice", old_doc, new_bad),
+        (1, RulesMethod::List, "/databases/(default)/documents/orgs/acme/teams/core", "", "", ""),
+        (1, RulesMethod::List, "/databases/(default)/documents/orgs/other/teams/core", "", "", ""),
+    ];
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-cel")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-cel");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for src in &compile_cases {
+            writeln!(stdin, "COMPILE\t{}", to_hex(src.as_bytes())).unwrap();
+        }
+        writeln!(stdin, "COMPILE\t{}", to_hex(active_ruleset_src.as_bytes())).unwrap();
+        for &(m_id, _, path, uid, res_j, req_j) in &eval_cases {
+            writeln!(
+                stdin,
+                "EVAL\t0\t{}\t{}\t{}\t{}\t{}",
+                m_id,
+                to_hex(path.as_bytes()),
+                to_hex(uid.as_bytes()),
+                to_hex(res_j.as_bytes()),
+                to_hex(req_j.as_bytes())
+            )
+            .unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("wait diff-cel");
+    assert!(out.status.success(), "femu_cli diff-cel failed");
+    let lines: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(|l| l.unwrap()).collect();
+    assert_eq!(lines.len(), compile_cases.len() + 1 + eval_cases.len());
+
+    let mut cursor = 0usize;
+    for src in &compile_cases {
+        let ref_ok = LoadedRules::from_source(src).is_ok();
+        let parts: Vec<&str> = lines[cursor].split('\t').collect();
+        assert_eq!(parts[1] == "1", ref_ok, "CEL compile mismatch on:\n{src}");
+        cursor += 1;
+    }
+
+    let loaded = LoadedRules::from_source(active_ruleset_src).expect("rust compile active rules");
+    assert_eq!(lines[cursor], "COMPILE\t1", "C compile active rules");
+    cursor += 1;
+    let rs = loaded.ruleset.as_ref().unwrap();
+
+    for &(_, r_method, path, uid, res_j, req_j) in &eval_cases {
+        let auth = if uid.is_empty() {
+            None
+        } else {
+            Some(AuthContext {
+                uid: uid.to_string(),
+                token: BTreeMap::from([("sub".to_string(), RulesValue::String(uid.to_string()))]),
+            })
+        };
+        let rctx = RequestContext {
+            service: RulesService::Firestore,
+            method: r_method,
+            path: path.to_string(),
+            auth,
+            resource: wrap_firestore_resource_ref(path, res_j),
+            request_resource: wrap_firestore_resource_ref(path, req_j),
+            time_unix_nanos: 1_788_004_860_000_000_000,
+            abstract_path: false,
+            request_query: None,
+        };
+        let ref_allow = evaluate_request(rs, &rctx).decision == Decision::Allow;
+        let parts: Vec<&str> = lines[cursor].split('\t').collect();
+        assert_eq!(
+            parts[1] == "1",
+            ref_allow,
+            "CEL eval divergence on method={r_method:?} path={path} uid={uid}"
+        );
+        cursor += 1;
+    }
+
+    println!(
+        "[diff-oracle] {} CEL Security Rules static lint + Kleene 4-valued / UTF-16 / `map.diff()` / namespace evaluations matched `fireemu_core_rules` 100%.",
+        lines.len()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("diff");
@@ -1797,6 +2270,8 @@ fn main() {
             run_diff_crypto(c_cli);
             run_diff_clock(c_cli);
             run_diff_wire(c_cli);
+            run_diff_re2(c_cli);
+            run_diff_cel(c_cli);
         }
         "bench" => {
             let iters: u64 = args

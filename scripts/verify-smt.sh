@@ -27,3 +27,4 @@ check_smt "verification/smt/verify_simd_equiv.smt2" 5
 check_smt "verification/smt/verify_number_order_equiv.smt2" 6
 check_smt "verification/smt/verify_crypto_equiv.smt2" 4
 check_smt "verification/smt/verify_clock_wire_equiv.smt2" 4
+check_smt "verification/smt/verify_re2_cel_equiv.smt2" 5

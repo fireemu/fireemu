@@ -52,6 +52,7 @@ version = "0.1.0"
 dependencies = [
  "fireemu-core-auth",
  "fireemu-core-firestore",
+ "fireemu-core-rules",
  "fireemu-core-session",
  "fireemu-core-types",
  "fireemu-proto-firestore",
@@ -79,6 +80,14 @@ dependencies = [
 name = "fireemu-core-limits"
 version = "0.79.0"
 dependencies = [
+ "fireemu-core-types",
+]
+
+[[package]]
+name = "fireemu-core-rules"
+version = "0.79.0"
+dependencies = [
+ "fireemu-core-limits",
  "fireemu-core-types",
 ]
 

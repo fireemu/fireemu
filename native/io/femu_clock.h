@@ -177,6 +177,15 @@ static inline bool femu_i128_eq(femu_i128_t a, femu_i128_t b) {
   return a.hi == b.hi && a.lo == b.lo;
 }
 
+#ifndef C2PULSE
+static inline __int128 femu_i128_to_native(femu_i128_t v) {
+  unsigned __int128 u = ((unsigned __int128)(uint64_t)v.hi << 64) | (unsigned __int128)v.lo;
+  __int128 out;
+  __builtin_memcpy(&out, &u, sizeof(out));
+  return out;
+}
+#endif
+
 femu_i128_t femu_i128_from_sec_nanos(int64_t unix_secs, uint32_t subsec_nanos);
 bool femu_i128_checked_add(femu_i128_t a, femu_i128_t b, femu_i128_t *out);
 bool femu_i128_checked_sub(femu_i128_t a, femu_i128_t b, femu_i128_t *out);

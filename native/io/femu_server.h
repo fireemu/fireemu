@@ -9,6 +9,7 @@
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
 #include "femu_event_loop.h"
+#include "femu_services.h"
 #include "femu_wire.h"
 
 #ifndef FEMU_SERVER_MAX_CONNS
@@ -55,6 +56,8 @@ typedef struct {
   size_t path_len;
   char content_type[128];
   size_t content_type_len;
+  char auth_hdr[1024];
+  size_t auth_hdr_len;
 
   uint8_t *hdr_buf;
   size_t hdr_len;
@@ -134,6 +137,7 @@ typedef struct {
   femu_timer_queue_t timers;
   uint64_t fired_timers_total;
   femu_cow_btree_t store;
+  femu_services_t services;
   femu_arena_t scratch_arena;
   size_t inflight_h2_data_bytes;
 

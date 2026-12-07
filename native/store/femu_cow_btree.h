@@ -139,6 +139,13 @@ femu_store_err_t femu_btree_delete_checkpoint(femu_cow_btree_t *tree, femu_slice
 femu_store_err_t femu_btree_rebaseline(femu_cow_btree_t *tree);
 femu_store_err_t femu_btree_reset_state(femu_cow_btree_t *tree);
 
+/* O(1) Copy-on-Write staging fork & OOM-free atomic adoption for multi-write commits (`getAfter`):
+ * `femu_btree_fork_view` retains `src->root` (`refcount + 1`) without touching user snapshot slots;
+ * `femu_btree_adopt_fork` publishes `fork_src`'s root into `dst` (preserving `dst->snapshots` &
+ * `dst->baseline_root`) and destroys `fork_src`. */
+void femu_btree_fork_view(const femu_cow_btree_t *src, femu_cow_btree_t *out_fork);
+void femu_btree_adopt_fork(femu_cow_btree_t *dst, femu_cow_btree_t *fork_src);
+
 /* Bidirectional range scan with Unbounded / Included / Excluded start & end cursors.
  * `visitor` borrows key/value slices from `tree` and MUST NOT mutate or destroy `tree` during
  * the scan. Returns number of entries visited before completion or visitor early stop (`false`). */

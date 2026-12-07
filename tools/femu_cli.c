@@ -5,12 +5,15 @@
 #include <time.h>
 
 #include "femu_arena.h"
+#include "femu_cel.h"
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
+#include "femu_re2.h"
 #include "femu_server.h"
+#include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
 
@@ -579,6 +582,212 @@ static int cmd_bench(uint64_t iters) {
          sink_rfc,
          sink_wire);
 
+  /* --- Milestone 4 Reference Benchmarks --- */
+  /* Benchmark 9a & 9b: Linear-time Thompson/PikeVM regex full-match (email + pathological `(a+)+b` on 22 `'a'`s + `'!'`) */
+  femu_re2_prog_t re_email, re_redos;
+  (void)femu_re2_compile(
+      femu_slice_from_cstr("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,12}$"), &re_email);
+  (void)femu_re2_compile(femu_slice_from_cstr("^(a+)+b$"), &re_redos);
+
+  uint32_t vd[64] = {0}, vs[64], cl[64], nl[64], dpc[192], dsl[192];
+  uint8_t dkd[192], ebk[64] = {0};
+  int32_t dvl[192], ccaps[64 * FEMU_RE2_MAX_CAPTURE_SLOTS], ncaps[64 * FEMU_RE2_MAX_CAPTURE_SLOTS];
+  femu_re2_scratch_t re_sc = {
+      64U, vd, vs, cl, nl, dpc, dkd, dsl, dvl, ebk, ccaps, ncaps};
+
+  femu_slice_t email_subj = femu_slice_from_cstr("alice.verified_2026+fstar@fireemu-prod.example.org");
+  femu_slice_t redos_subj = femu_slice_from_cstr("aaaaaaaaaaaaaaaaaa!"); /* 18 'a's + '!' */
+  volatile size_t sink_re = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < iters; i++) {
+    bool m = false;
+    (void)femu_re2_is_full_match_with_scratch(&re_email, email_subj, &re_sc, &m);
+    sink_re += m ? 1U : 0U;
+  }
+  uint64_t dt_re_email = monotonic_ns() - t0;
+
+  uint64_t redos_iters = iters / 50ULL > 0ULL ? (iters / 50ULL) : 200ULL;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < redos_iters; i++) {
+    bool m = false;
+    (void)femu_re2_is_full_match_with_scratch(&re_redos, redos_subj, &re_sc, &m);
+    sink_re += m ? 1U : 0U;
+  }
+  uint64_t dt_re_redos = monotonic_ns() - t0;
+  femu_re2_destroy(&re_email);
+  femu_re2_destroy(&re_redos);
+
+  /* Benchmark 10: Flat bytecode CEL Security Rules evaluation (`auth.uid` + `map.diff().affectedKeys().hasOnly` + `matches`) */
+  static const char kBenchRules[] =
+      "rules_version = '2';\n"
+      "service cloud.firestore {\n"
+      "  match /databases/{db}/documents {\n"
+      "    function validBio(b) {\n"
+      "      return b is string && b.size() <= 64 && b.matches('^[a-zA-Z0-9 _.-]+$');\n"
+      "    }\n"
+      "    match /users/{uid} {\n"
+      "      allow update: if request.auth != null && request.auth.uid == uid\n"
+      "        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bio', 'score'])\n"
+      "        && validBio(request.resource.data.bio) && request.resource.data.score >= resource.data.score;\n"
+      "    }\n"
+      "  }\n"
+      "}\n";
+  femu_cel_ruleset_t *bench_rules = NULL;
+  (void)femu_cel_compile(
+      femu_slice_from_bytes((const uint8_t *)kBenchRules, sizeof(kBenchRules) - 1U),
+      &bench_rules,
+      NULL,
+      NULL);
+
+  femu_arena_t fix_arena;
+  (void)femu_arena_init(&fix_arena, 16384U);
+  femu_json_val_t jold, jnew;
+  (void)femu_json_parse(
+      femu_slice_from_cstr("{\"mapValue\":{\"fields\":{\"bio\":{\"stringValue\":\"old bio\"},\"role\":{\"stringValue\":\"member\"},\"score\":{\"integerValue\":\"10\"}}}}"),
+      &fix_arena,
+      &jold);
+  (void)femu_json_parse(
+      femu_slice_from_cstr("{\"mapValue\":{\"fields\":{\"bio\":{\"stringValue\":\"verified fstar bio\"},\"role\":{\"stringValue\":\"member\"},\"score\":{\"integerValue\":\"42\"}}}}"),
+      &fix_arena,
+      &jnew);
+  femu_value_t fold_v, fnew_v;
+  (void)femu_fs_json_to_value(&jold, &fix_arena, &fold_v);
+  (void)femu_fs_json_to_value(&jnew, &fix_arena, &fnew_v);
+  femu_cel_val_t res_old_cel, res_new_cel;
+  (void)femu_cel_make_firestore_resource(
+      femu_slice_from_cstr("(default)"), femu_slice_from_cstr("users/alice"), &fold_v, &fix_arena, &res_old_cel);
+  (void)femu_cel_make_firestore_resource(
+      femu_slice_from_cstr("(default)"), femu_slice_from_cstr("users/alice"), &fnew_v, &fix_arena, &res_new_cel);
+
+  femu_slice_t psegs[5] = {
+      femu_slice_from_cstr("databases"),
+      femu_slice_from_cstr("(default)"),
+      femu_slice_from_cstr("documents"),
+      femu_slice_from_cstr("users"),
+      femu_slice_from_cstr("alice")};
+  femu_cel_eval_req_t creq;
+  memset(&creq, 0, sizeof(creq));
+  creq.service = FEMU_CEL_SERVICE_FIRESTORE;
+  creq.method = FEMU_CEL_METHOD_UPDATE;
+  creq.path_segs = psegs;
+  creq.path_seg_count = 5U;
+  creq.request_time = femu_i128_from_sec_nanos(1788004860LL, 0U);
+  creq.auth.present = true;
+  creq.auth.uid = femu_slice_from_cstr("alice");
+  creq.has_existing_resource = true;
+  creq.existing_resource = &res_old_cel;
+  creq.include_request_resource = true;
+  creq.has_request_resource = true;
+  creq.request_resource = &res_new_cel;
+
+  uint64_t cel_iters = iters / 5ULL > 0ULL ? (iters / 5ULL) : 10000ULL;
+  volatile size_t sink_cel = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < cel_iters; i++) {
+    femu_arena_reset_state(&arena);
+    femu_cel_eval_res_t cres;
+    if (femu_cel_evaluate(bench_rules, &creq, &arena, &cres) == FEMU_CEL_OK &&
+        cres.decision == FEMU_CEL_DECISION_ALLOW) {
+      sink_cel += cres.expressions_evaluated;
+    }
+  }
+  uint64_t dt_cel = monotonic_ns() - t0;
+  femu_cel_destroy(bench_rules);
+
+  /* Benchmark 11: In-memory Firestore `StructuredQuery` (`where active == true && score >= 500`, `orderBy score DESC`, `limit 10`) over 64 docs */
+  femu_cow_btree_t qstore;
+  femu_btree_init(&qstore);
+  femu_services_t qsvc;
+  if (!femu_services_init(&qsvc, &qstore)) {
+    femu_btree_destroy(&qstore);
+    femu_arena_destroy(&arena);
+    return 1;
+  }
+  for (int d = 0; d < 64; d++) {
+    femu_arena_reset_state(&arena);
+    char dname[128], jtxt[256];
+    int dn = snprintf(dname, sizeof(dname), "projects/p1/databases/(default)/documents/items/item_%03d", d);
+    int jn = snprintf(
+        jtxt,
+        sizeof(jtxt),
+        "{\"mapValue\":{\"fields\":{\"active\":{\"booleanValue\":%s},\"score\":{\"integerValue\":\"%d\"}}}}",
+        (d % 3 != 0) ? "true" : "false",
+        d * 25);
+    femu_json_val_t jv;
+    femu_value_t fv;
+    femu_fs_doc_t out_d;
+    (void)femu_json_parse(femu_slice_from_bytes((const uint8_t *)jtxt, (size_t)jn), &arena, &jv);
+    (void)femu_fs_json_to_value(&jv, &arena, &fv);
+    (void)femu_fs_create_doc(&qsvc,
+                             femu_slice_from_bytes((const uint8_t *)dname, (size_t)dn),
+                             &fv,
+                             NULL,
+                             true,
+                             femu_i128_from_sec_nanos(1788004860LL, 0U),
+                             &arena,
+                             &out_d);
+  }
+  femu_query_filter_t qsubs[2];
+  memset(qsubs, 0, sizeof(qsubs));
+  qsubs[0].kind = FEMU_FILTER_FIELD;
+  qsubs[0].field_path = femu_slice_from_cstr("active");
+  qsubs[0].fop = FEMU_QOP_EQUAL;
+  qsubs[0].value.kind = FEMU_VAL_BOOL;
+  qsubs[0].value.u.bool_val = true;
+  qsubs[1].kind = FEMU_FILTER_FIELD;
+  qsubs[1].field_path = femu_slice_from_cstr("score");
+  qsubs[1].fop = FEMU_QOP_GREATER_THAN_OR_EQUAL;
+  qsubs[1].value.kind = FEMU_VAL_INT64;
+  qsubs[1].value.u.int64_val = 500;
+  femu_query_filter_t qroot;
+  memset(&qroot, 0, sizeof(qroot));
+  qroot.kind = FEMU_FILTER_AND;
+  qroot.subfilters = qsubs;
+  qroot.sub_count = 2U;
+  femu_query_order_t qord = {femu_slice_from_cstr("score"), true};
+  femu_structured_query_t sq;
+  memset(&sq, 0, sizeof(sq));
+  sq.collection_id = femu_slice_from_cstr("items");
+  sq.where = &qroot;
+  sq.order_by = &qord;
+  sq.order_count = 1U;
+  sq.has_limit = true;
+  sq.limit = 10U;
+
+  uint64_t q_iters = iters / 100ULL > 0ULL ? (iters / 100ULL) : 1000ULL;
+  volatile size_t sink_q = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < q_iters; i++) {
+    femu_arena_reset_state(&arena);
+    femu_fs_doc_t *qdocs = NULL;
+    size_t qcnt = 0U;
+    if (femu_fs_run_query(&qsvc,
+                          femu_slice_from_cstr("p1"),
+                          femu_slice_from_cstr("(default)"),
+                          &sq,
+                          NULL,
+                          true,
+                          femu_i128_from_sec_nanos(1788004860LL, 0U),
+                          &arena,
+                          &qdocs,
+                          &qcnt) == FEMU_SVC_OK) {
+      sink_q += qcnt;
+    }
+  }
+  uint64_t dt_query = monotonic_ns() - t0;
+  femu_services_destroy(&qsvc);
+  femu_btree_destroy(&qstore);
+  femu_arena_destroy(&fix_arena);
+
+  printf("BENCH_C_M4\tre2_email_ns=%.2f\tre2_redos18_ns=%.2f\tcel_eval_ns=%.2f\tquery_64docs_ns=%.2f\tsink=%zu/%zu/%zu\n",
+         (double)dt_re_email / (double)iters,
+         (double)dt_re_redos / (double)redos_iters,
+         (double)dt_cel / (double)cel_iters,
+         (double)dt_query / (double)q_iters,
+         sink_re,
+         sink_cel,
+         sink_q);
+
   free(wire_a);
   free(wire_b);
   femu_arena_destroy(&arena);
@@ -805,12 +1014,188 @@ int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "diff-wire") == 0) {
     return cmd_diff_wire();
   }
+  if (argc >= 2 && strcmp(argv[1], "diff-re2") == 0) {
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 65536U)) return 1;
+    char *line = NULL;
+    size_t cap = 0U;
+    uint8_t bpat[8192], bsubj[16384], brep[8192];
+    while (getline(&line, &cap, stdin) > 0) {
+      size_t len = strlen(line);
+      while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+      if (len == 0U) continue;
+      char *toks[5] = {0};
+      size_t nt = 0U;
+      char *p = line;
+      while (nt < 5U) {
+        toks[nt++] = p;
+        char *tab = strchr(p, '\t');
+        if (tab == NULL) break;
+        *tab = '\0';
+        p = tab + 1;
+      }
+      femu_arena_reset_state(&arena);
+      if (strcmp(toks[0], "MATCH") == 0 && nt == 3U) {
+        size_t pl = 0U, sl = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), bpat, sizeof(bpat), &pl) ||
+            !decode_hex(toks[2], strlen(toks[2]), bsubj, sizeof(bsubj), &sl)) return 2;
+        femu_re2_prog_t prog;
+        if (femu_re2_compile(femu_slice_from_bytes(bpat, pl), &prog) != FEMU_RE2_OK) {
+          printf("MATCH\tERR\n");
+        } else {
+          bool m = false;
+          femu_re2_err_t me = femu_re2_is_full_match(&prog, femu_slice_from_bytes(bsubj, sl), &m);
+          femu_re2_destroy(&prog);
+          if (me != FEMU_RE2_OK) {
+            printf("MATCH\tERR\n");
+          } else {
+            printf("MATCH\tOK\t%d\n", m ? 1 : 0);
+          }
+        }
+      } else if (strcmp(toks[0], "REPL") == 0 && nt == 4U) {
+        size_t pl = 0U, sl = 0U, rl = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), bpat, sizeof(bpat), &pl) ||
+            !decode_hex(toks[2], strlen(toks[2]), bsubj, sizeof(bsubj), &sl) ||
+            !decode_hex(toks[3], strlen(toks[3]), brep, sizeof(brep), &rl)) return 2;
+        femu_re2_prog_t prog;
+        if (femu_re2_compile(femu_slice_from_bytes(bpat, pl), &prog) != FEMU_RE2_OK) {
+          printf("REPL\tERR\n");
+        } else {
+          femu_slice_t out_s;
+          femu_re2_err_t re = femu_re2_replace_all(
+              &prog, femu_slice_from_bytes(bsubj, sl), femu_slice_from_bytes(brep, rl), &arena, &out_s);
+          femu_re2_destroy(&prog);
+          if (re != FEMU_RE2_OK) {
+            printf("REPL\tERR\n");
+          } else {
+            printf("REPL\tOK\t");
+            print_hex(out_s.ptr, out_s.len);
+            putchar('\n');
+          }
+        }
+      } else {
+        return 2;
+      }
+    }
+    free(line);
+    femu_arena_destroy(&arena);
+    return 0;
+  }
+  if (argc >= 2 && strcmp(argv[1], "diff-cel") == 0) {
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 131072U)) return 1;
+    femu_cel_ruleset_t *rules = NULL;
+    char *line = NULL;
+    size_t cap = 0U;
+    static uint8_t bsrc[300000], bpath[4096], buid[1024], bres[16384], breq[16384];
+    while (getline(&line, &cap, stdin) > 0) {
+      size_t len = strlen(line);
+      while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+      if (len == 0U) continue;
+      char *toks[8] = {0};
+      size_t nt = 0U;
+      char *p = line;
+      while (nt < 8U) {
+        toks[nt++] = p;
+        char *tab = strchr(p, '\t');
+        if (tab == NULL) break;
+        *tab = '\0';
+        p = tab + 1;
+      }
+      femu_arena_reset_state(&arena);
+      if (strcmp(toks[0], "COMPILE") == 0 && nt == 2U) {
+        size_t sl = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), bsrc, sizeof(bsrc), &sl)) return 2;
+        femu_cel_destroy(rules);
+        rules = NULL;
+        femu_cel_err_t ce = femu_cel_compile(femu_slice_from_bytes(bsrc, sl), &rules, NULL, NULL);
+        printf("COMPILE\t%d\n", ce == FEMU_CEL_OK ? 1 : 0);
+      } else if (strcmp(toks[0], "EVAL") == 0 && nt == 7U) {
+        int svc_id = atoi(toks[1]);
+        int m_id = atoi(toks[2]);
+        size_t pl = 0U, ul = 0U, rl = 0U, ql = 0U;
+        if (!decode_hex(toks[3], strlen(toks[3]), bpath, sizeof(bpath), &pl) ||
+            !decode_hex(toks[4], strlen(toks[4]), buid, sizeof(buid), &ul) ||
+            !decode_hex(toks[5], strlen(toks[5]), bres, sizeof(bres), &rl) ||
+            !decode_hex(toks[6], strlen(toks[6]), breq, sizeof(breq), &ql)) return 2;
+        femu_slice_t segs[128];
+        size_t nsegs = 0U;
+        size_t st = 0U;
+        while (st < pl && bpath[st] == '/') st++;
+        for (size_t i = st; i <= pl && nsegs < 128U; i++) {
+          if (i == pl || bpath[i] == '/') {
+            if (i > st) {
+              segs[nsegs++] = femu_slice_from_bytes(bpath + st, i - st);
+            }
+            st = i + 1U;
+          }
+        }
+        /* Relative doc path after `databases/{db}/documents/` for `resource` wrapper */
+        femu_slice_t db_id = nsegs >= 2U ? segs[1] : femu_slice_from_cstr("(default)");
+        femu_slice_t rel_doc = femu_slice_from_cstr("users/u1");
+        if (nsegs >= 4U) {
+          const uint8_t *rp_start = segs[3].ptr;
+          const uint8_t *rp_end = segs[nsegs - 1U].ptr + segs[nsegs - 1U].len;
+          rel_doc = femu_slice_from_bytes(rp_start, (size_t)(rp_end - rp_start));
+        }
+
+        femu_cel_val_t res_cel, req_cel;
+        bool has_res = false, has_req = false;
+        if (rl > 0U) {
+          femu_json_val_t jv;
+          femu_value_t fv;
+          if (femu_json_parse(femu_slice_from_bytes(bres, rl), &arena, &jv) == FEMU_JSON_OK &&
+              femu_fs_json_to_value(&jv, &arena, &fv) &&
+              femu_cel_make_firestore_resource(db_id, rel_doc, &fv, &arena, &res_cel)) {
+            has_res = true;
+          }
+        }
+        if (ql > 0U) {
+          femu_json_val_t jv;
+          femu_value_t fv;
+          if (femu_json_parse(femu_slice_from_bytes(breq, ql), &arena, &jv) == FEMU_JSON_OK &&
+              femu_fs_json_to_value(&jv, &arena, &fv) &&
+              femu_cel_make_firestore_resource(db_id, rel_doc, &fv, &arena, &req_cel)) {
+            has_req = true;
+          }
+        }
+
+        femu_cel_eval_req_t er;
+        memset(&er, 0, sizeof(er));
+        er.service = svc_id == 0 ? FEMU_CEL_SERVICE_FIRESTORE : FEMU_CEL_SERVICE_STORAGE;
+        er.method = (femu_cel_method_t)m_id;
+        er.path_segs = segs;
+        er.path_seg_count = nsegs;
+        er.request_time = femu_i128_from_sec_nanos(1788004860LL, 0U);
+        if (ul > 0U) {
+          er.auth.present = true;
+          er.auth.uid = femu_slice_from_bytes(buid, ul);
+        }
+        er.has_existing_resource = has_res;
+        er.existing_resource = has_res ? &res_cel : NULL;
+        er.include_request_resource = (m_id == 2 || m_id == 3);
+        er.has_request_resource = has_req;
+        er.request_resource = has_req ? &req_cel : NULL;
+
+        femu_cel_eval_res_t eres;
+        femu_cel_err_t ee = femu_cel_evaluate(rules, &er, &arena, &eres);
+        int allow = (ee == FEMU_CEL_OK && eres.decision == FEMU_CEL_DECISION_ALLOW) ? 1 : 0;
+        printf("EVAL\t%d\n", allow);
+      } else {
+        return 2;
+      }
+    }
+    femu_cel_destroy(rules);
+    free(line);
+    femu_arena_destroy(&arena);
+    return 0;
+  }
   if (argc >= 2 && strcmp(argv[1], "bench") == 0) {
     uint64_t iters = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 500000ULL;
     return cmd_bench(iters);
   }
   fprintf(stderr,
-          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|bench [iters]>\n",
+          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|bench [iters]>\n",
           argv[0]);
   return 1;
 }

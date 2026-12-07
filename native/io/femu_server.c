@@ -487,6 +487,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       srv->snap_clock_valid[i] = false;
     }
     (void)femu_btree_reset_state(&srv->store);
+    femu_services_reset_all(&srv->services);
     femu_timer_queue_init(&srv->timers);
     femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
     char rfc[FEMU_RFC3339_MAX_BYTES];
@@ -557,6 +558,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
+    if (femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
+      (void)femu_btree_delete_checkpoint(&srv->store, jname->u.str_val);
+      send_http1_json(srv, c, 500U, "Internal Server Error",
+                      "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+      return;
+    }
     save_snap_clock(srv, jname->u.str_val, cp);
     char body[256];
     snprintf(body, sizeof(body), "{\"name\":\"%.*s\",\"clock\":\"%s\"}",
@@ -599,7 +606,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
-      if (femu_btree_restore(&srv->store, sname) != FEMU_STORE_OK) {
+      if (femu_btree_restore(&srv->store, sname) != FEMU_STORE_OK ||
+          femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
         send_http1_json(srv, c, 500U, "Internal Server Error",
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
@@ -629,6 +637,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         return;
       }
       if (cidx >= 0) srv->snap_clock_valid[cidx] = false;
+      (void)femu_services_delete_checkpoint(&srv->services, sname);
       send_http1_json(srv, c, 200U, "OK", "{\"deleted\":true}", ka);
       return;
     }
@@ -749,35 +758,22 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
+  if (femu_slice_eq(m, femu_slice_from_cstr("PUT")) &&
+      femu_slice_eq(p, femu_slice_from_cstr("/v1/rules"))) {
+    uint16_t st_code = 500U;
+    const char *st_reason = "Internal Server Error";
+    const char *st_ct = "application/json";
+    femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
+    (void)femu_services_handle_put_rules(
+        &srv->services, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+    send_http1_slice(srv, c, st_code, st_reason, st_ct, NULL, 0U, rbody, ka);
+    return;
+  }
+
   send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
 }
 
 /* --- Firestore Port HTTP/1.1 REST Dispatcher --- */
-
-static bool build_doc_resource_from_rest(const femu_rest_path_t *rp,
-                                         femu_arena_t *arena,
-                                         femu_slice_t *out_resource) {
-  if (rp->segment_count < 7U || !femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) ||
-      !femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) ||
-      !femu_slice_eq(rp->segments[3], femu_slice_from_cstr("databases")) ||
-      !femu_slice_eq(rp->segments[5], femu_slice_from_cstr("documents"))) {
-    return false;
-  }
-  size_t total = 0U;
-  for (size_t i = 1U; i < rp->segment_count; i++) {
-    total += rp->segments[i].len + (i + 1U < rp->segment_count ? 1U : 0U);
-  }
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, total > 0U ? total : 1U);
-  if (dst == NULL) return false;
-  size_t pos = 0U;
-  for (size_t i = 1U; i < rp->segment_count; i++) {
-    memcpy(dst + pos, rp->segments[i].ptr, rp->segments[i].len);
-    pos += rp->segments[i].len;
-    if (i + 1U < rp->segment_count) dst[pos++] = '/';
-  }
-  *out_resource = femu_slice_from_bytes(dst, pos);
-  return true;
-}
 
 typedef struct {
   femu_arena_t *arena;
@@ -850,16 +846,10 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
 
   femu_rest_path_t rp;
   femu_wire_err_t pe = femu_rest_split_and_decode_path(req->path_raw, &srv->scratch_arena, &rp);
-  if (pe != FEMU_WIRE_OK) {
-    send_http1_json(srv, c, 400U, "Bad Request",
-                    "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"Invalid document path\"}}",
-                    ka);
-    return;
-  }
 
   /* Scoped `DELETE /emulator/v1/projects/{project}/databases/{database}/documents` */
-  if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) && rp.custom_method.len == 0U &&
-      rp.segment_count == 7U &&
+  if (pe == FEMU_WIRE_OK && femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&
+      rp.custom_method.len == 0U && rp.segment_count == 7U &&
       femu_slice_eq(rp.segments[0], femu_slice_from_cstr("emulator")) &&
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("v1")) &&
       femu_slice_eq(rp.segments[2], femu_slice_from_cstr("projects")) &&
@@ -880,48 +870,82 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
-  femu_slice_t doc_res;
-  femu_doc_path_view_t dview;
-  if (rp.custom_method.len == 0U && build_doc_resource_from_rest(&rp, &srv->scratch_arena, &doc_res) &&
-      femu_firestore_parse_document_path(doc_res, &dview) == FEMU_PATH_OK) {
-    if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
-      femu_slice_t val;
-      if (!femu_btree_get(&srv->store, doc_res, &val)) {
-        send_http1_json(srv, c, 404U, "Not Found",
-                        "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
-        return;
-      }
-      send_http1_slice(srv, c, 200U, "OK", "application/json", NULL, 0U, val, ka);
+  /* Privileged `/emulator/v1/projects/{project}[/databases/{db}]:securityRules` route:
+   * intercept ALL `:securityRules` requests regardless of segment length so none can ever
+   * fall through, enforcing browser privileged-route + control-token admission first! */
+  if (pe == FEMU_WIRE_OK && femu_slice_eq(rp.custom_method, femu_slice_from_cstr("securityRules"))) {
+    if (!enforce_admission_or_reply(srv, c, req, srv->require_control_auth, true)) {
       return;
     }
-    if (femu_slice_eq(req->method, femu_slice_from_cstr("PATCH")) ||
-        femu_slice_eq(req->method, femu_slice_from_cstr("PUT"))) {
-      femu_json_val_t jdoc;
-      femu_slice_t canon;
-      if (femu_json_parse(req->body, &srv->scratch_arena, &jdoc) != FEMU_JSON_OK ||
-          jdoc.kind != FEMU_JSON_OBJECT ||
-          femu_json_write(&jdoc, &srv->scratch_arena, &canon) != FEMU_JSON_OK) {
-        send_http1_json(srv, c, 400U, "Bad Request",
-                        "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
-        return;
-      }
-      if (femu_btree_upsert(&srv->store, doc_res, canon, NULL) != FEMU_STORE_OK) {
-        send_http1_json(srv, c, 500U, "Internal Server Error",
-                        "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
-        return;
-      }
-      send_http1_slice(srv, c, 200U, "OK", "application/json", NULL, 0U, canon, ka);
+    bool valid_sr_path =
+        ((rp.segment_count == 4U &&
+          femu_slice_eq(rp.segments[0], femu_slice_from_cstr("emulator")) &&
+          femu_slice_eq(rp.segments[1], femu_slice_from_cstr("v1")) &&
+          femu_slice_eq(rp.segments[2], femu_slice_from_cstr("projects")) &&
+          is_valid_project_id((const char *)rp.segments[3].ptr, rp.segments[3].len)) ||
+         (rp.segment_count == 6U &&
+          femu_slice_eq(rp.segments[0], femu_slice_from_cstr("emulator")) &&
+          femu_slice_eq(rp.segments[1], femu_slice_from_cstr("v1")) &&
+          femu_slice_eq(rp.segments[2], femu_slice_from_cstr("projects")) &&
+          is_valid_project_id((const char *)rp.segments[3].ptr, rp.segments[3].len) &&
+          femu_slice_eq(rp.segments[4], femu_slice_from_cstr("databases")) &&
+          rp.segments[5].len > 0U && rp.segments[5].len <= 63U &&
+          !femu_wire_has_strict_ctl(rp.segments[5].ptr, rp.segments[5].len)));
+    if (!valid_sr_path || !femu_slice_eq(req->method, femu_slice_from_cstr("PUT"))) {
+      send_http1_json(srv, c, 400U, "Bad Request",
+                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"Invalid securityRules route or method\"}}",
+                      ka);
       return;
     }
-    if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
-      if (femu_btree_remove(&srv->store, doc_res, NULL) != FEMU_STORE_OK) {
-        send_http1_json(srv, c, 500U, "Internal Server Error",
-                        "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
-        return;
-      }
-      send_http1_json(srv, c, 200U, "OK", "{}", ka);
+    uint16_t st_code = 500U;
+    const char *st_reason = "Internal Server Error";
+    const char *st_ct = "application/json";
+    femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
+    (void)femu_services_handle_put_rules(
+        &srv->services, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+    send_http1_slice(srv, c, st_code, st_reason, st_ct, NULL, 0U, rbody, ka);
+    return;
+  }
+
+  /* Privileged GCS JSON API routes (`/b/...` and `/upload/storage/v1/b/...`):
+   * enforce browser privileged-route guard before dispatching (and `femu_services.c` requires `Bearer owner`). */
+  if ((req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
+      (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0)) {
+    if (!enforce_admission_or_reply(srv, c, req, false, true)) {
       return;
     }
+  }
+
+  /* Dispatch Milestone 4 Firestore v1 REST (incl. legacy `PUT`), Auth, & Storage (`%2F`) routes */
+  {
+    uint16_t st_code = 500U;
+    const char *st_reason = "Internal Server Error";
+    const char *st_ct = "application/json";
+    femu_http_header_t extra[4];
+    size_t extra_cnt = 0U;
+    femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
+    femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+    if (femu_services_dispatch_http1(&srv->services,
+                                     req,
+                                     femu_slice_from_cstr(srv->project_id),
+                                     now,
+                                     &srv->scratch_arena,
+                                     &st_code,
+                                     &st_reason,
+                                     &st_ct,
+                                     extra,
+                                     &extra_cnt,
+                                     &rbody)) {
+      send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
+      return;
+    }
+  }
+
+  if (pe != FEMU_WIRE_OK) {
+    send_http1_json(srv, c, 400U, "Bad Request",
+                    "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"Invalid document path\"}}",
+                    ka);
+    return;
   }
 
   send_http1_json(srv, c, 400U, "Bad Request",
@@ -1322,65 +1346,32 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   }
 
   femu_slice_t path = femu_slice_from_bytes((const uint8_t *)st->path, st->path_len);
-  if (femu_slice_eq(path, femu_slice_from_cstr("/google.firestore.v1.Firestore/GetDocument"))) {
-    femu_slice_t doc_name;
-    bool has_extra = false;
-    femu_doc_path_view_t dview;
-    if (!pb_extract_field1_string(pb_msg, &doc_name, &has_extra) ||
-        femu_firestore_parse_document_path(doc_name, &dview) != FEMU_PATH_OK) {
-      send_trailers_only_and_close_stream(
-          srv, c, st, FEMU_GRPC_INVALID_ARGUMENT, "Invalid resource name");
-      return;
+  femu_slice_t auth_hdr = femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len);
+  femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  uint32_t gstatus = FEMU_GRPC_UNIMPLEMENTED;
+  const char *gmsg = "Method not implemented";
+  femu_slice_t pb_resp = femu_slice_from_bytes(NULL, 0U);
+  if (femu_services_dispatch_grpc_unary(&srv->services,
+                                        path,
+                                        auth_hdr,
+                                        pb_msg,
+                                        now,
+                                        &srv->scratch_arena,
+                                        &gstatus,
+                                        &gmsg,
+                                        &pb_resp)) {
+    (void)pb_extract_field1_string;
+    (void)encode_json_doc_to_pb;
+    if (gstatus == FEMU_GRPC_OK) {
+      send_ok_pb_or_wait_window(srv, c, st, pb_resp);
+    } else {
+      send_trailers_only_and_close_stream(srv, c, st, gstatus, gmsg);
     }
-    if (has_extra) {
-      send_trailers_only_and_close_stream(
-          srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Field masks and transactions arrive in Milestone 4");
-      return;
-    }
-    femu_slice_t stored;
-    if (!femu_btree_get(&srv->store, doc_name, &stored)) {
-      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_NOT_FOUND, "Document not found");
-      return;
-    }
-    femu_slice_t body_pb;
-    bool unimpl = false;
-    if (!encode_json_doc_to_pb(&srv->scratch_arena, doc_name, stored, &body_pb, &unimpl)) {
-      send_trailers_only_and_close_stream(
-          srv, c, st, unimpl ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INTERNAL,
-          unimpl ? "Composite nested fields in gRPC GetDocument arrive in Milestone 4"
-                 : "Failed to encode Document");
-      return;
-    }
-    send_ok_pb_or_wait_window(srv, c, st, body_pb);
-    return;
-  }
-
-  if (femu_slice_eq(path, femu_slice_from_cstr("/google.firestore.v1.Firestore/DeleteDocument"))) {
-    femu_slice_t doc_name;
-    bool has_precond = false;
-    femu_doc_path_view_t dview;
-    if (!pb_extract_field1_string(pb_msg, &doc_name, &has_precond) ||
-        femu_firestore_parse_document_path(doc_name, &dview) != FEMU_PATH_OK) {
-      send_trailers_only_and_close_stream(
-          srv, c, st, FEMU_GRPC_INVALID_ARGUMENT, "Invalid resource name");
-      return;
-    }
-    /* Reject `current_document` preconditions BEFORE touching `srv->store` (`firestore.proto:448`)! */
-    if (has_precond) {
-      send_trailers_only_and_close_stream(
-          srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Preconditions in DeleteDocument arrive in Milestone 4");
-      return;
-    }
-    if (femu_btree_remove(&srv->store, doc_name, NULL) != FEMU_STORE_OK) {
-      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "Store remove failed");
-      return;
-    }
-    send_ok_pb_or_wait_window(srv, c, st, femu_slice_from_bytes(NULL, 0U));
     return;
   }
 
   send_trailers_only_and_close_stream(
-      srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Method not implemented in Milestone 3");
+      srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Method not implemented");
 }
 
 static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
@@ -1423,7 +1414,8 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     return c->active;
   }
   if (hdrs.method.len >= sizeof(st->method) || hdrs.path.len >= sizeof(st->path) ||
-      hdrs.content_type.len >= sizeof(st->content_type)) {
+      hdrs.content_type.len >= sizeof(st->content_type) ||
+      hdrs.authorization.len >= sizeof(st->auth_hdr)) {
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INVALID_ARGUMENT, "Header too long");
     return c->active;
   }
@@ -1440,6 +1432,12 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   }
   st->content_type[hdrs.content_type.len] = '\0';
   st->content_type_len = hdrs.content_type.len;
+
+  if (hdrs.authorization.len > 0U) {
+    memcpy(st->auth_hdr, hdrs.authorization.ptr, hdrs.authorization.len);
+  }
+  st->auth_hdr[hdrs.authorization.len] = '\0';
+  st->auth_hdr_len = hdrs.authorization.len;
   st->has_content_length = hdrs.has_content_length;
   st->expected_content_length = hdrs.content_length;
 
@@ -2139,6 +2137,10 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
   femu_btree_init(&srv->store);
   femu_timer_queue_init(&srv->timers);
+  if (!femu_services_init(&srv->services, &srv->store)) {
+    femu_server_destroy(srv);
+    return false;
+  }
 
   femu_i128_t init_mono = os_monotonic_ns();
   if (cfg->pinned_clock) {
@@ -2247,6 +2249,7 @@ void femu_server_destroy(femu_server_t *srv) {
     femu_fd_close_safe(&srv->firestore_listen_fd);
   }
   femu_event_loop_destroy(&srv->loop);
+  femu_services_destroy(&srv->services);
   femu_btree_destroy(&srv->store);
   femu_arena_destroy(&srv->scratch_arena);
 }

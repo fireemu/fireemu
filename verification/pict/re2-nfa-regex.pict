@@ -1,0 +1,4 @@
+PatternKind: literal_exact, dot_and_quantifier, alternation_group, char_class_posix, unicode_prop_pl_pnd, quoted_q_e, redos_nested_star, reject_backref_err, reject_lookahead_err
+InlineFlags: none, ignore_case_i, dotall_s, multiline_m, negated_minus_i
+SubjectCase: empty, ascii_match, ascii_mismatch_partial, newline_inside, unicode_utf8_astral
+Operation: full_match, replace_all, split_re2j
