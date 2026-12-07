@@ -418,6 +418,8 @@ function startAcknowledging(t, name, env) {
     child.once("error", reject);
     child.once("exit", (code, signal) => resolve([code, signal]));
   });
+  // Signal lines start with "got "; match the line start, because the "ack" line holds a mkdtemp
+  // path whose random suffix can contain "got".
   const read = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
   t.after(() => stopOwned(Number(/pid (\d+)/.exec(read())?.[1]) || undefined, token));
   return { child, exited, read };
@@ -438,7 +440,7 @@ test(
     process.kill(child.pid, "SIGTERM");
     // The forward, were there one, takes milliseconds.
     await delay(700);
-    assert.equal(read().includes("got"), false, `the first signal stayed with the launcher: ${read()}`);
+    assert.equal(/^got /m.test(read()), false, `the first signal stayed with the launcher: ${read()}`);
     process.kill(child.pid, "SIGINT");
     const [code, killedBy] = await exited;
     assert.equal(killedBy, null);
@@ -477,7 +479,7 @@ test(
     utimesSync(acknowledgement, longAgo, longAgo);
     process.kill(child.pid, "SIGTERM");
     await delay(700);
-    assert.equal(read().includes("got"), false, `not forwarded: ${read()}`);
+    assert.equal(/^got /m.test(read()), false, `not forwarded: ${read()}`);
     process.kill(child.pid, "SIGINT");
     const [code] = await exited;
     assert.equal(code, 0);
