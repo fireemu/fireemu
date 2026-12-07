@@ -1,4 +1,5 @@
 // Every ceiling is per recording set; unused reservations are never reassigned.
+import { DEADLINE_CELLS, deadlineCategoryCaps } from "./deadline.mjs";
 export const SUITE = "pubsub-observation-a-v1";
 export const TASK = "PUBSUB-OBSERVATION-A";
 export const PROJECT = "fireemu-oracle-idp";
@@ -87,9 +88,11 @@ export function makePlan(selection = "full") {
       "closure-mandatory-gap",
       "closure-targeted-first-complement",
       "closure-targeted-independent-second",
+      "stream-deadline",
     ].includes(selection)
   )
     throw new Error("fixed observation selection required");
+  if (selection === "stream-deadline") return streamDeadlinePlan();
   if (
     ["closure-targeted-first-complement", "closure-targeted-independent-second"].includes(selection)
   ) {
@@ -307,13 +310,51 @@ export function makePlan(selection = "full") {
     ),
   };
 }
+// Stream leases and ordered seek (issue pubsub-stream-ack-deadline-and-ordered-seek): G4 REST cells
+// only; every ceiling is the sum of the declared cells' category caps.
+function streamDeadlinePlan() {
+  const plan = makePlan("full");
+  const cells = DEADLINE_CELLS.map(({ id, variant, cellMs }) => ({
+    id,
+    group: "G4",
+    transport: "rest",
+    variant,
+    reserve: false,
+    ...(cellMs ? { cellMs } : {}),
+  }));
+  const caps = structuredClone(CAPS);
+  caps.G1 = { ...caps.G1, requests: 0, rest: 0, grpc: 0, streams: 0 };
+  caps.G4 = { ...caps.G4, requests: 0, rest: 0, grpc: 0, streams: 0 };
+  let streamCells = 0;
+  caps.smallPublishes = 0;
+  caps.sourceWallMs = 0;
+  for (const cell of cells) {
+    const categories = categoryCaps("G4", cell.variant);
+    const requests = Object.values(categories).reduce((sum, count) => sum + count, 0);
+    caps.G4.requests += requests;
+    caps.G4.streams += categories.stream ?? 0;
+    caps.G4.rest += requests - (categories.stream ?? 0);
+    caps.smallPublishes += categories.publish ?? 0;
+    caps.sourceWallMs += cell.cellMs ?? caps.G4.cellMs;
+    if (categories.stream) streamCells++;
+  }
+  Object.assign(caps, {
+    sourceRequests: caps.G4.requests,
+    totalRequests: caps.G4.requests + caps.G7.requests,
+    framesOut: streamCells * 6,
+    framesIn: streamCells * 6,
+    largePublishes: 0,
+  });
+  return { ...plan, selection: "stream-deadline", groups: ["G4", "G7"], caps, cells };
+}
 export function validatePlan(value) {
   if (JSON.stringify(value) !== JSON.stringify(makePlan(value?.selection ?? "full")))
     throw new Error("fixed observation plan mismatch");
   return value;
 }
 export const categoryCaps = (group, variant) =>
-  group === "G1" && variant === "positive-deadline-extension"
+  (group === "G4" ? deadlineCategoryCaps(variant) : null) ??
+  (group === "G1" && variant === "positive-deadline-extension"
     ? { create: 2, get: 2, publish: 1, target: 5, cleanupDelete: 2, cleanupGet: 2 }
     : group === "G1" && variant === "publish-wire-eight"
       ? { create: 2, get: 2, publish: 2, target: 4, cleanupDelete: 2, cleanupGet: 2 }
@@ -331,4 +372,4 @@ export const categoryCaps = (group, variant) =>
                 cleanupGet: 2,
                 stream: 1,
               }
-            : { resourceRead: 6, unknownDeleteRead: 6 };
+            : { resourceRead: 6, unknownDeleteRead: 6 });

@@ -17,6 +17,7 @@ export const SOURCE_FILES = Object.freeze([
   ...[
     "admission",
     "credentials",
+    "deadline",
     "journal",
     "ledger",
     "metadata",

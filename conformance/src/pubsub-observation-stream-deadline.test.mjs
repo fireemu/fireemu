@@ -1,0 +1,500 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { makePlan, validatePlan, categoryCaps } from "./pubsub-observation/plan.mjs";
+import { createMeter } from "./pubsub-observation/meter.mjs";
+import { createLedger } from "./pubsub-observation/ledger.mjs";
+import { runCell } from "./pubsub-observation/scenarios.mjs";
+import { SOURCE_FILES } from "./pubsub-observation/admission.mjs";
+import {
+  DEADLINE_VARIANTS,
+  DROP_POLL_OFFSETS_MS,
+  LEASE_PAIR,
+  UPDATE,
+  OPENER_SUBSCRIPTION_SECONDS,
+} from "./pubsub-observation/deadline.mjs";
+
+const RUN = "123456abcdef";
+const EPOCH = Date.parse("2026-12-07T00:00:00Z");
+const SELECTION = "stream-deadline";
+
+// A virtual-time Pub/Sub: leases, StreamingPull flow control, Pull, ACK and seek. The policy says
+// how production might answer; each test checks that the recorder reports what the world did.
+function pubsubWorld({ clock, policy = {} }) {
+  const {
+    streamLease = (opener) => Math.min(600, Math.max(10, opener)),
+    afterDrop = "keep",
+    update = "later",
+    seek = "ok",
+  } = policy;
+  const topics = new Set(),
+    subs = new Map(),
+    tokens = new Map(),
+    calls = [],
+    callTimes = [],
+    frames = [];
+  let messageId = 0,
+    token = 0;
+  const lease = (message, holder, seconds) => {
+    message.deliveredAt = clock.value;
+    message.leaseUntil = clock.value + seconds * 1000;
+    message.holder = holder;
+    const ackId = `ack-${++token}`;
+    tokens.set(ackId, message);
+    return { ackId, message: { messageId: message.id, data: message.data } };
+  };
+  const world = {
+    calls,
+    callTimes,
+    frames,
+    subs,
+    now: () => EPOCH + clock.value,
+    async call(call) {
+      calls.push(call);
+      callTimes.push(world.now());
+      clock.value += call.method.startsWith("Create") ? 2000 : 700;
+      const { method, request } = call;
+      const missing = {
+        ok: false,
+        code: "NOT_FOUND",
+        status: 404,
+        body: { error: { status: "NOT_FOUND" } },
+      };
+      if (method === "CreateTopic") {
+        topics.add(request.name);
+        return { ok: true, code: "OK", status: 200, body: { name: request.name } };
+      }
+      if (method === "CreateSubscription") {
+        subs.set(request.name, { ...request, messages: [] });
+        return { ok: true, code: "OK", status: 200, body: { ...request } };
+      }
+      if (method === "GetTopic")
+        return topics.has(request.name)
+          ? { ok: true, code: "OK", status: 200, body: { name: request.name } }
+          : missing;
+      if (method === "GetSubscription") {
+        const sub = subs.get(request.name);
+        if (!sub) return missing;
+        const { messages: _messages, ...body } = sub;
+        return { ok: true, code: "OK", status: 200, body };
+      }
+      if (method === "DeleteTopic") {
+        topics.delete(request.name);
+        return { ok: true, code: "OK", status: 200, body: {} };
+      }
+      if (method === "DeleteSubscription") {
+        subs.delete(request.name);
+        return { ok: true, code: "OK", status: 200, body: {} };
+      }
+      if (method === "Publish") {
+        const ids = request.messages.map((item) => {
+          const id = String(++messageId);
+          for (const sub of subs.values())
+            if (sub.topic === request.topic)
+              sub.messages.push({
+                id,
+                data: item.data,
+                orderingKey: item.orderingKey ?? "",
+                publishedWall: world.now(),
+                acked: false,
+                leaseUntil: -Infinity,
+                holder: null,
+              });
+          return id;
+        });
+        return { ok: true, code: "OK", status: 200, body: { messageIds: ids } };
+      }
+      if (method === "Pull") {
+        const sub = subs.get(request.subscription);
+        const ready = sub.messages.filter((m) => !m.acked && m.leaseUntil <= clock.value);
+        const received = ready
+          .slice(0, request.maxMessages)
+          .map((m) => lease(m, "pull", sub.ackDeadlineSeconds));
+        return {
+          ok: true,
+          code: "OK",
+          status: 200,
+          body: received.length ? { receivedMessages: received } : {},
+        };
+      }
+      if (method === "Acknowledge") {
+        for (const id of request.ackIds) tokens.get(id).acked = true;
+        return { ok: true, code: "OK", status: 200, body: {} };
+      }
+      if (method === "Seek") {
+        if (seek === "refused")
+          return {
+            ok: false,
+            code: "FAILED_PRECONDITION",
+            status: 400,
+            body: { error: { status: "FAILED_PRECONDITION" } },
+          };
+        if (seek === "unimplemented")
+          return {
+            ok: false,
+            code: "UNIMPLEMENTED",
+            status: 501,
+            body: { error: { status: "UNIMPLEMENTED" } },
+          };
+        const at = Date.parse(request.time);
+        for (const m of subs.get(request.subscription).messages)
+          if (m.publishedWall >= at) {
+            m.acked = false;
+            m.leaseUntil = -Infinity;
+          }
+        return { ok: true, code: "OK", status: 200, body: {} };
+      }
+      throw new Error(`unmodelled ${method}`);
+    },
+    async open({ opener, meter }) {
+      meter.start("stream", "streams");
+      meter.frame("out", 16);
+      const sub = subs.get(opener.subscription);
+      const answer = streamLease(opener.streamAckDeadlineSeconds, sub.ackDeadlineSeconds);
+      const started = clock.value;
+      const self = {
+        seconds: typeof answer === "number" ? answer : null,
+        terminal: typeof answer === "number" ? null : { code: answer.refuse },
+        cancelled: false,
+      };
+      const held = () =>
+        sub.messages.filter((m) => m.holder === self && !m.acked && m.leaseUntil > clock.value);
+      const stream = {
+        async next(timeoutMs = 90000) {
+          for (;;) {
+            if (self.cancelled || self.terminal) return null;
+            const room = Number(opener.maxOutstandingMessages) - held().length;
+            const ready = sub.messages
+              .filter((m) => !m.acked && m.leaseUntil <= clock.value)
+              .slice(0, Math.max(0, room));
+            if (ready.length) {
+              meter.frame("in", 64);
+              const items = ready.map((m) => lease(m, self, self.seconds));
+              frames.push({
+                at: clock.value,
+                subscription: opener.subscription,
+                ids: items.map((i) => i.message.messageId),
+              });
+              return { receivedMessages: items };
+            }
+            const due = sub.messages
+              .filter((m) => !m.acked && m.leaseUntil > clock.value)
+              .map((m) => m.leaseUntil);
+            const limit = Math.min(clock.value + timeoutMs, started + 90000);
+            const next = Math.min(limit, ...due);
+            if (next <= clock.value) return null;
+            clock.value = next;
+            if (next === limit) return null;
+          }
+        },
+        write(body) {
+          meter.frame("out", 16);
+          for (const id of body.ackIds ?? []) tokens.get(id).acked = true;
+          if (body.streamAckDeadlineSeconds !== undefined && update !== "ignore") {
+            self.seconds = body.streamAckDeadlineSeconds;
+            if (update === "all")
+              for (const m of held()) m.leaseUntil = m.deliveredAt + self.seconds * 1000;
+          }
+        },
+        cancel() {
+          if (self.cancelled) return;
+          self.cancelled = true;
+          for (const m of held())
+            if (afterDrop === "subscription")
+              m.leaseUntil = m.deliveredAt + sub.ackDeadlineSeconds * 1000;
+            else if (afterDrop === "release") m.leaseUntil = clock.value;
+        },
+        dispose() {
+          stream.cancel();
+        },
+        state: () => ({ terminal: self.terminal, incomplete: false, windowExpired: false }),
+      };
+      return stream;
+    },
+  };
+  return world;
+}
+
+async function runDeadline(id, policy = {}) {
+  const clock = { value: 0 },
+    meter = createMeter({ now: () => clock.value, plan: makePlan(SELECTION) }),
+    cell = makePlan(SELECTION).cells.find((item) => item.id === id),
+    world = pubsubWorld({ clock, policy }),
+    rows = [];
+  meter.enter(cell);
+  const wire = {
+    now: world.now,
+    call: (call) => world.call(call),
+    open: (options) => world.open({ ...options, meter }),
+  };
+  const result = await runCell({
+    cell,
+    meter,
+    wire,
+    ledger: createLedger(),
+    runId: RUN,
+    journal: { write: (row) => rows.push(row) },
+    sleep: async (ms) => {
+      clock.value += ms;
+    },
+  });
+  return { result, rows, world, clock, cell };
+}
+const row = (rows, event) => rows.find((item) => item.event === event);
+const near = (actual, expected, slack, message) =>
+  assert.ok(actual !== null && Math.abs(actual - expected) <= slack, `${message}: ${actual}`);
+
+test("the stream-deadline selection declares its cells in order", () => {
+  const plan = makePlan(SELECTION);
+  assert.equal(plan.selection, SELECTION);
+  assert.equal(plan.recordings, 2);
+  assert.deepEqual(plan.groups, ["G4", "G7"]);
+  assert.deepEqual(
+    plan.cells.map((cell) => [cell.id, cell.variant, cell.cellMs ?? null]),
+    [
+      ["L1", "drop-lease-pair", 900000],
+      ["L2", "update-lease", null],
+      ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 601].map((n) => [`O${n}`, `opener-lease-${n}`, null]),
+      ["K1", "ordered-seek-time", null],
+    ],
+  );
+  assert.ok(plan.cells.every((cell) => cell.group === "G4" && cell.transport === "rest"));
+  assert.ok(plan.cells.every((cell) => cell.reserve === false));
+  assert.deepEqual(
+    DEADLINE_VARIANTS,
+    plan.cells.map((cell) => cell.variant),
+  );
+  assert.equal(validatePlan(plan), plan);
+});
+
+test("the stream-deadline ceilings are the sums of the cells' category caps", () => {
+  const plan = makePlan(SELECTION);
+  const sums = (cells, keys) =>
+    cells.reduce(
+      (sum, cell) =>
+        sum +
+        Object.entries(categoryCaps(cell.group, cell.variant))
+          .filter(([key]) => keys === null || keys.includes(key))
+          .reduce((n, [, v]) => n + v, 0),
+      0,
+    );
+  const streams = sums(plan.cells, ["stream"]);
+  const requests = sums(plan.cells, null);
+  assert.equal(streams, 13);
+  assert.equal(requests, 232);
+  assert.deepEqual(plan.caps.G4, {
+    requests,
+    rest: requests - streams,
+    grpc: 0,
+    streams,
+    cellMs: 180000,
+  });
+  assert.deepEqual(plan.caps.G1, { requests: 0, rest: 0, grpc: 0, streams: 0, cellMs: 120000 });
+  assert.equal(plan.caps.sourceRequests, 232);
+  assert.equal(plan.caps.totalRequests, 246);
+  const streamCells = plan.cells.filter((cell) => categoryCaps("G4", cell.variant).stream);
+  assert.equal(plan.caps.framesOut, streamCells.length * 6);
+  assert.equal(plan.caps.framesIn, streamCells.length * 6);
+  assert.equal(plan.caps.smallPublishes, sums(plan.cells, ["publish"]));
+  assert.equal(plan.caps.smallPublishes, 14);
+  assert.equal(plan.caps.largePublishes, 0);
+  assert.equal(
+    plan.caps.sourceWallMs,
+    plan.cells.reduce((sum, cell) => sum + (cell.cellMs ?? plan.caps.G4.cellMs), 0),
+  );
+  assert.equal(plan.caps.sourceWallMs, 3060000);
+  assert.deepEqual(categoryCaps("G4", "drop-lease-pair"), {
+    create: 3,
+    get: 3,
+    publish: 1,
+    stream: 2,
+    target: 72,
+    cleanupDelete: 3,
+    cleanupGet: 3,
+  });
+  assert.equal(DROP_POLL_OFFSETS_MS.length * 2, 72);
+  assert.equal(DROP_POLL_OFFSETS_MS.at(-1), 660000);
+  assert.deepEqual(categoryCaps("G4", "ordered-seek-time").target, 25);
+  assert.equal(categoryCaps("G4", "opener-lease-601").stream, 1);
+  // Existing selections keep their own caps.
+  assert.equal(categoryCaps("G4", "opening-frame").target, 6);
+});
+
+test("the stream-deadline module is a pinned recorder source", () => {
+  assert.ok(SOURCE_FILES.includes("conformance/src/pubsub-observation/deadline.mjs"));
+});
+
+test("L1 reports the stream lease kept after the client drops", async () => {
+  const { result, rows, world } = await runDeadline("L1");
+  assert.equal(result.complete, true, result.reason);
+  assert.equal(result.cleanupClosed, true);
+  assert.equal(world.subs.size, 0);
+  const observation = row(rows, "lease-pair-observation");
+  assert.deepEqual(
+    observation.leases.map((lease) => [lease.subscriptionSeconds, lease.streamSeconds]),
+    LEASE_PAIR.map((pair) => [pair.subscriptionSeconds, pair.streamSeconds]),
+  );
+  near(observation.leases[0].redeliveredSinceDeliveryMs, 10000, 4000, "10 s stream lease");
+  near(observation.leases[1].redeliveredSinceDeliveryMs, 600000, 35000, "600 s stream lease");
+  assert.equal(observation.boundSinceDropMs, 660000);
+  assert.ok(world.calls.filter((call) => call.method === "Pull").length <= 72);
+});
+
+test("L1 reports the subscription deadline when the drop falls back to it", async () => {
+  const { result, rows } = await runDeadline("L1", { afterDrop: "subscription" });
+  assert.equal(result.complete, true, result.reason);
+  const [first, second] = row(rows, "lease-pair-observation").leases;
+  near(first.redeliveredSinceDeliveryMs, 600000, 35000, "600 s subscription deadline");
+  near(second.redeliveredSinceDeliveryMs, 10000, 4000, "10 s subscription deadline");
+});
+
+test("L1 reports a release on drop as an immediate redelivery", async () => {
+  const { rows } = await runDeadline("L1", { afterDrop: "release" });
+  for (const lease of row(rows, "lease-pair-observation").leases)
+    assert.ok(lease.redeliveredSinceDropMs <= 6000, String(lease.redeliveredSinceDropMs));
+});
+
+test("L1 reports a lease longer than the bound as not redelivered", async () => {
+  const { result, rows, world } = await runDeadline("L1", {
+    streamLease: (opener) => (opener === 600 ? 700 : opener),
+  });
+  assert.equal(result.complete, true, result.reason);
+  const observation = row(rows, "lease-pair-observation");
+  assert.equal(observation.leases[1].redeliveredSinceDeliveryMs, null);
+  assert.equal(observation.lastPollOffsetMs, 660000);
+  const pulls = world.calls.filter((call) => call.method === "Pull");
+  assert.equal(
+    pulls.filter((call) => call.request.subscription.endsWith("-sub-b")).length,
+    DROP_POLL_OFFSETS_MS.length,
+  );
+});
+
+test("L2 separates an update that reaches later leases only from one that reaches outstanding leases", async () => {
+  const later = row(
+    (await runDeadline("L2", { update: "later" })).rows,
+    "update-lease-observation",
+  );
+  near(later.firstRedeliveryMs, UPDATE.openerSeconds * 1000, 1500, "outstanding keeps 10 s");
+  near(later.secondRedeliveryMs, UPDATE.updateSeconds * 1000, 1500, "later lease takes 30 s");
+  const all = row((await runDeadline("L2", { update: "all" })).rows, "update-lease-observation");
+  near(all.firstRedeliveryMs, UPDATE.updateSeconds * 1000, 1500, "outstanding moves to 30 s");
+  const ignored = await runDeadline("L2", { update: "ignore" });
+  assert.equal(ignored.result.complete, true, ignored.result.reason);
+  const none = row(ignored.rows, "update-lease-observation");
+  near(none.secondRedeliveryMs, 10000, 1500, "ignored update keeps 10 s");
+  assert.equal(later.subscriptionSeconds, UPDATE.subscriptionSeconds);
+});
+
+test("L2 stays within the stream frame cap", async () => {
+  const { result, world } = await runDeadline("L2", { update: "later" });
+  assert.equal(result.complete, true, result.reason);
+  assert.ok(world.frames.length <= 6);
+});
+
+test("opener cells report clamp, raw value, refusal and the 601 answer", async () => {
+  const clamp = row((await runDeadline("O5")).rows, "opener-lease-observation");
+  assert.equal(clamp.openerSeconds, 5);
+  assert.equal(clamp.subscriptionSeconds, OPENER_SUBSCRIPTION_SECONDS);
+  near(clamp.redeliveryMs, 10000, 1500, "clamped to 10 s");
+  const raw = row(
+    (await runDeadline("O5", { streamLease: (v) => v })).rows,
+    "opener-lease-observation",
+  );
+  near(raw.redeliveryMs, 5000, 1500, "raw 5 s");
+  const ignored = row(
+    (await runDeadline("O1", { streamLease: (_v, sub) => sub })).rows,
+    "opener-lease-observation",
+  );
+  near(ignored.redeliveryMs, 30000, 1500, "subscription deadline");
+  const refused = await runDeadline("O9", { streamLease: () => ({ refuse: 3 }) });
+  assert.equal(refused.result.complete, true, refused.result.reason);
+  const answer = row(refused.rows, "opener-lease-observation");
+  assert.equal(answer.delivered, false);
+  assert.deepEqual(answer.terminal, { code: 3 });
+  const high = await runDeadline("O601");
+  assert.equal(high.result.complete, true, high.result.reason);
+  assert.equal(row(high.rows, "opener-lease-observation").redeliveryMs, null);
+});
+
+test("an opener answer that is neither a delivery nor a terminal leaves the cell incomplete", async () => {
+  const clock = { value: 0 };
+  const { result } = await (async () => {
+    const meter = createMeter({ now: () => clock.value, plan: makePlan(SELECTION) }),
+      cell = makePlan(SELECTION).cells.find((item) => item.id === "O3"),
+      world = pubsubWorld({ clock });
+    meter.enter(cell);
+    const wire = {
+      now: world.now,
+      call: (call) => world.call(call),
+      open: async (options) => {
+        const stream = await world.open({ ...options, meter });
+        return { ...stream, next: async () => null };
+      },
+    };
+    return {
+      result: await runCell({
+        cell,
+        meter,
+        wire,
+        ledger: createLedger(),
+        runId: RUN,
+        journal: { write() {} },
+        sleep: async (ms) => {
+          clock.value += ms;
+        },
+      }),
+    };
+  })();
+  assert.equal(result.complete, false);
+  assert.equal(result.cleanupClosed, true);
+});
+
+test("K1 records the delivery order before and after seek to a time", async () => {
+  const { result, rows, world } = await runDeadline("K1");
+  assert.equal(result.complete, true, result.reason);
+  const observation = row(rows, "ordered-seek-observation");
+  assert.deepEqual(observation.before, [0, 1, 2]);
+  assert.deepEqual(observation.after, [0, 1, 2]);
+  assert.equal(observation.seekOk, true);
+  const create = world.calls.find((call) => call.method === "CreateSubscription").request;
+  assert.equal(create.enableMessageOrdering, true);
+  assert.equal(create.retainAckedMessages, true);
+  const publish = world.calls.find((call) => call.method === "Publish").request;
+  assert.deepEqual(
+    publish.messages.map((m) => m.orderingKey),
+    ["k", "k", "k"],
+  );
+  const seek = world.calls.find((call) => call.method === "Seek");
+  const published = world.calls.indexOf(world.calls.find((call) => call.method === "Publish"));
+  assert.ok(world.calls.indexOf(seek) > published);
+  assert.ok(Date.parse(seek.request.time) < EPOCH + 1e9);
+  assert.deepEqual(Object.keys(seek.request).toSorted(), ["subscription", "time"]);
+});
+
+test("K1 records a 5xx seek answer as unknown: the cell stops incomplete and cleans up", async () => {
+  const { result, rows, world } = await runDeadline("K1", { seek: "unimplemented" });
+  assert.equal(result.complete, false);
+  assert.equal(result.cleanupClosed, true);
+  assert.equal(row(rows, "ordered-seek-observation"), undefined);
+  assert.equal(world.subs.size, 0);
+});
+
+test("K1 records a refused seek and does not pull after it", async () => {
+  const { result, rows, world } = await runDeadline("K1", { seek: "refused" });
+  assert.equal(result.complete, true, result.reason);
+  const observation = row(rows, "ordered-seek-observation");
+  assert.equal(observation.seekOk, false);
+  assert.deepEqual(observation.after, []);
+  const answer = row(rows, "seek-answer");
+  assert.equal(answer.code, "FAILED_PRECONDITION");
+  assert.equal(answer.status, 400);
+  const seekIndex = world.calls.findIndex((call) => call.method === "Seek");
+  assert.equal(world.calls.slice(seekIndex).filter((call) => call.method === "Pull").length, 0);
+});
+
+test("the seek time lies after the subscription read and before the publication", async () => {
+  const { world } = await runDeadline("K1");
+  const at = (method) => world.callTimes[world.calls.findIndex((call) => call.method === method)];
+  const time = Date.parse(world.calls.find((call) => call.method === "Seek").request.time);
+  assert.ok(time - at("GetSubscription") >= 3000, "settle after setup");
+  assert.ok(at("Publish") - time >= 3000, "settle before publication");
+});
