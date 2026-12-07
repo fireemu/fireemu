@@ -71,7 +71,10 @@ function virtualClock() {
 //   cutMs(label): when the service ends the stream with `cutCode` after the open, or null;
 //   visibleAfterCutMs(label): when unary Pull sees the message after a cut, or null for never;
 //   cutSinceDeliveryMs(label): the same, timed from the stream's first delivery;
+//   ambiguousCreate: a subscription name suffix whose create succeeds but answers 503 (unknown);
 //   localEndMs(label): when the stream stops answering without a status (a local end), or null;
+//   selfCancelMs(label): when the stream cancels itself (its window timer, a frame or metadata cap)
+//     and then reads the client's own code 1 status, or null;
 //   foreignFrameMs(label): when the stream carries one frame of another message, or null;
 //   noDelivery: labels whose stream never delivers; deliveryAttempt: send deliveryAttempt n+1;
 //   refusePull: true, or a label predicate, for a refused unary Pull;
@@ -83,6 +86,8 @@ function streamWorld({ clock, policy = {} }) {
     cutMs = () => null,
     cutSinceDeliveryMs = () => null,
     localEndMs = () => null,
+    ambiguousCreate = null,
+    selfCancelMs = () => null,
     foreignFrameMs = () => null,
     cutCode = 14,
     visibleAfterCutMs = () => 5000,
@@ -131,6 +136,8 @@ function streamWorld({ clock, policy = {} }) {
             body: { error: { code: 403, status: "PERMISSION_DENIED" } },
           };
         subs.set(request.name, { ...request, visibleAt: null, pulled: false });
+        if (ambiguousCreate && request.name.endsWith(ambiguousCreate))
+          return { ok: false, unknown: true, code: "UNAVAILABLE", status: 503, body: {} };
         return ok({ ...request });
       }
       if (method === "GetTopic")
@@ -197,6 +204,7 @@ function streamWorld({ clock, policy = {} }) {
       const cut = cutMs(name),
         cutAfterDelivery = cutSinceDeliveryMs(name),
         localEnd = localEndMs(name),
+        selfCancel = selfCancelMs(name),
         foreign = foreignFrameMs(name);
       const self = {
         terminal: null,
@@ -242,6 +250,7 @@ function streamWorld({ clock, policy = {} }) {
                   ? self.first + cutAfterDelivery
                   : Infinity,
             endAt = localEnd === null ? Infinity : openedAt + localEnd,
+            selfCancelAt = selfCancel === null ? Infinity : openedAt + selfCancel,
             foreignAt =
               foreign !== null && !self.foreignSent
                 ? openedAt + foreign
@@ -249,9 +258,16 @@ function streamWorld({ clock, policy = {} }) {
                   ? (self.lastForeign ?? openedAt) + foreignEveryMs
                   : Infinity,
             due = nextDue(),
-            at = Math.min(limit, cutAt, endAt, foreignAt, due);
+            at = Math.min(limit, cutAt, endAt, selfCancelAt, foreignAt, due);
           await clock.sleep(at - clock.value);
           if (self.cancelled) return null;
+          if (at === selfCancelAt) {
+            self.cancelled = true;
+            self.cancelReason = "window-end";
+            self.terminal = { code: 1 };
+            events.push({ event: "self-cancel", at: clock.value, label: name });
+            return null;
+          }
           if (at === endAt) {
             self.localEnded = true;
             events.push({ event: "local-end", at: clock.value, label: name });
@@ -299,10 +315,13 @@ function streamWorld({ clock, policy = {} }) {
           throw new Error("the open-stream cell never writes after the opener");
         },
         cancel(reason) {
-          if (!self.cancelled)
+          if (!self.cancelled) {
             events.push({ event: "cancel", at: clock.value, label: name, reason });
+            self.cancelReason = reason;
+          }
           self.cancelled = true;
         },
+        localCancelReason: () => self.cancelReason ?? null,
         dispose() {
           events.push({ event: "dispose", at: clock.value, label: name });
           self.cancelled = true;
@@ -320,7 +339,8 @@ function streamWorld({ clock, policy = {} }) {
   return world;
 }
 
-async function runOpenStream(policy = {}) {
+// metered: every unary request is counted against the plan's category caps, as the real wire does.
+async function runOpenStream(policy = {}, { metered = false } = {}) {
   const clock = virtualClock(),
     plan = makePlan(SELECTION),
     meter = createMeter({ now: () => clock.value, plan }),
@@ -334,7 +354,10 @@ async function runOpenStream(policy = {}) {
       meter,
       wire: {
         now: world.now,
-        call: (call) => world.call(call),
+        call: (call) => {
+          if (metered) meter.start(call.category, call.transport);
+          return world.call(call);
+        },
         open: (options) => world.open({ ...options, meter }),
       },
       ledger: createLedger(),
@@ -396,20 +419,20 @@ test("the open-stream selection is one G4 cell whose ceilings are its category c
     stream: 15,
     target: 96,
     cleanupDelete: 16,
-    cleanupGet: 16,
+    cleanupGet: 17,
   });
   const sum = Object.values(caps).reduce((a, b) => a + b, 0);
-  assert.equal(sum, 176);
+  assert.equal(sum, 177);
   assert.deepEqual(plan.caps.G4, {
-    requests: 176,
-    rest: 161,
+    requests: 177,
+    rest: 162,
     grpc: 0,
     streams: 15,
     cellMs: 180000,
   });
   assert.equal(plan.caps.G1.requests, 0);
-  assert.equal(plan.caps.sourceRequests, 176);
-  assert.equal(plan.caps.totalRequests, 190);
+  assert.equal(plan.caps.sourceRequests, 177);
+  assert.equal(plan.caps.totalRequests, 191);
   assert.ok(plan.caps.totalRequests < 250);
   assert.equal(plan.caps.framesPerCell, 150);
   assert.equal(plan.caps.framesIn, 150);
@@ -433,7 +456,7 @@ test("the open-stream selection is one G4 cell whose ceilings are its category c
     concurrentWithinCell: {
       W1: "15 streams on 15 subscriptions of one topic, all opened (opener written) before the one publication and then observed together",
     },
-    sourceRequestsPerRecording: 176,
+    sourceRequestsPerRecording: 177,
     recoveryRequestsPerRecording: 14,
     sourceWallMsPerRecording: 600000,
     expectedWallMsPerRecording: 480000,
@@ -787,6 +810,17 @@ test("openStream keeps the 90 s window and unlabelled rows by default", async (t
   assert.ok(rows.every((r) => !("stream" in r)));
 });
 
+test("openStream names the client's own cancel reason and keeps it out of state()", async (t) => {
+  const { stream } = await realStream(t, { label: "a1" });
+  assert.equal(stream.localCancelReason(), null);
+  stream.cancel("frame-overflow-or-decode");
+  assert.equal(stream.localCancelReason(), "frame-overflow-or-decode");
+  stream.cancel("window-end");
+  assert.equal(stream.localCancelReason(), "frame-overflow-or-decode");
+  assert.equal("localCancelReason" in stream.state(), false);
+  assert.equal("cancelReason" in stream.state(), false);
+});
+
 test("openStream takes a longer window and labels every row of the stream", async (t) => {
   const { stream, rows, before, after } = await realStream(t, { windowMs: 275000, label: "c3" });
   // The dispatch on the meter clock, so rows' elapsedMs map onto the cell's one clock.
@@ -1037,6 +1071,57 @@ test("a server end exactly at the window end is a window end and starts no polli
   );
   assert.equal(byStream(rows).e2.afterDrop, null);
   assert.equal(world.calls.filter((c) => c.method === "Pull").length, 0);
+});
+
+test("cleanup closes when the last create is ambiguous: one extra read settles it", async () => {
+  const { result, world } = await runOpenStream(
+    { ambiguousCreate: "-w1-e3-sub" },
+    { metered: true },
+  );
+  assert.equal(result.complete, false);
+  assert.match(result.reason, /unknown answer stops the cell/);
+  // Fifteen settled resources read once after their delete; the ambiguous one is read before its
+  // delete as well.
+  const reads = world.calls.filter((c) => c.category === "cleanupGet");
+  assert.equal(reads.length, 17);
+  assert.equal(reads.filter((c) => c.request.name.endsWith("-w1-e3-sub")).length, 2);
+  assert.equal(result.cleanupClosed, true);
+  assert.equal(world.subs.size, 0);
+  assert.equal(world.calls.filter((c) => c.method === "DeleteTopic").length, 1);
+});
+
+test("a full cell with polls on every stream stays inside the plan's category caps", async () => {
+  // Every stream is cut early and its message shows only at the window end: the most Pulls.
+  const { result, meter, world } = await runOpenStream(
+    {
+      redeliveryMs: () => null,
+      cutSinceDeliveryMs: () => 1000,
+      visibleAfterCutMs: () => null,
+    },
+    { metered: true },
+  );
+  assert.equal(result.complete, true, result.reason);
+  assert.equal(result.cleanupClosed, true);
+  assert.equal(world.calls.filter((c) => c.method === "Pull").length, 96);
+  assert.doesNotThrow(() => meter.remaining(true));
+});
+
+test("a stream the client cancelled itself is not a server end even when a code 1 status follows", async () => {
+  const { result, rows, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    selfCancelMs: (label) => (label === "b2" ? 50000 : null),
+    visibleAfterCutMs: () => 0,
+  });
+  assert.equal(result.complete, false);
+  assert.match(result.reason, /open-stream end not observed: b2$/);
+  const b2 = byStream(rows).b2;
+  assert.equal(b2.end.kind, "unknown");
+  assert.equal(b2.end.code, 1);
+  assert.equal(b2.afterDrop, null);
+  assert.equal(world.calls.filter((c) => c.method === "Pull").length, 0);
+  for (const label of streamLabels().filter((l) => l !== "b2"))
+    assert.equal(byStream(rows)[label].end.kind, "aborted", label);
+  assert.equal(result.cleanupClosed, true);
 });
 
 test("a stream that stops without a status before the window end stops the whole cell", async () => {

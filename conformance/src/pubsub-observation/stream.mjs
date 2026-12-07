@@ -286,6 +286,9 @@ export async function openStream({
     // The meter clock at dispatch: frame and status rows carry elapsedMs from here, so a cell that
     // holds several streams can put every row on its one monotonic clock.
     startedClock: monotonicStarted,
+    // The reason of the client's own cancel (window end, frame or metadata cap, the caller), or null.
+    // A status that follows it is the client's, not the service's; state() stays unchanged.
+    localCancelReason: () => cancelReason,
     write(body) {
       if (cancelled || draining || ended || disposed || state.terminal)
         throw new Error("closed stream cannot write");

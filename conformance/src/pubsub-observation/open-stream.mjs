@@ -71,7 +71,9 @@ export function openStreamCategoryCaps(variant) {
     stream: STREAM_COUNT,
     target: OPEN_STREAM_LIMITS.pullCap,
     cleanupDelete: resources,
-    cleanupGet: resources,
+    // One read after each delete, and one more for the single create whose answer was unknown (it is
+    // read before its delete); the cell stops at the first unknown answer, so there is at most one.
+    cleanupGet: resources + 1,
   };
 }
 
@@ -119,11 +121,14 @@ async function observeStream(ctx, entry, publication, shared) {
     end: null,
     afterDrop: null,
   };
+  // A status after the client's own cancel (window end, frame or metadata cap) is not the service
+  // ending the stream: such an end is unknown and stops the cell (presend review Should 1).
   const ended = () => {
     const state = stream.state();
     return {
       code: state.terminal?.code ?? null,
-      serverEnded: Boolean(state.terminal || state.inboundEnded),
+      serverEnded:
+        Boolean(state.terminal || state.inboundEnded) && stream.localCancelReason() === null,
     };
   };
   try {
