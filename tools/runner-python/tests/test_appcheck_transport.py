@@ -564,3 +564,64 @@ def test_the_exact_reasons_a_fetch_gives_up(client_for):
     assert fetch_error(lambda h: answer(h, body=b" " * 1001)) == ("OSError", "the key set is larger than the bound")
     assert fetch_error(lambda h: answer(h, body=b"[]")) == ("ValueError", "the key set has no keys list")
     assert fetch_error(lambda h: answer(h, body=b'{"keys": 3}')) == ("ValueError", "the key set has no keys list")
+
+
+class _SteppedTime:
+    """The time module with a monotonic clock the test sets."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_keys_are_still_fresh_at_exactly_their_lifespan_and_stale_just_after(client_for, monkeypatch):
+    from fireemu_runner import appcheck
+
+    clock = _SteppedTime()
+    monkeypatch.setattr(appcheck, "time", clock)
+    server = JwksServer({KID: EMULATOR_KEY})
+    try:
+        client = client_for(server.url, lifespan=10, refresh_interval=0)
+        assert verifies(client, token())
+        clock.now = 1010.0
+        assert verifies(client, token())
+        assert server.requests == 1
+        clock.now = 1010.5
+        assert verifies(client, token())
+        assert server.requests == 2
+    finally:
+        server.close()
+
+
+def test_a_failed_fetch_is_tried_again_at_exactly_the_refresh_interval_and_not_before(client_for, monkeypatch):
+    from fireemu_runner import appcheck
+
+    clock = _SteppedTime()
+    monkeypatch.setattr(appcheck, "time", clock)
+    state = {"up": True, "requests": 0}
+
+    def reply(handler):
+        state["requests"] += 1
+        answer(handler, body=KEYS_BODY) if state["up"] else answer(handler, 503, b"{}")
+
+    server = Scripted(reply)
+    try:
+        client = client_for(server.url, lifespan=10, refresh_interval=5)
+        assert verifies(client, token())
+        state["up"] = False
+        clock.now = 1011.0
+        assert key_error(client, token()) == "the App Check keys could not be fetched"
+        state["up"] = True
+        clock.now = 1015.5
+        assert key_error(client, token()).startswith("unable to find a signing key")
+        assert state["requests"] == 2
+        clock.now = 1016.0
+        assert verifies(client, token())
+        assert state["requests"] == 3
+    finally:
+        server.close()

@@ -51,7 +51,7 @@ Use `--git-index` for tests that read the Git index and `--copy-fixture conforma
 | Selected Git- or SDK-dependent tests | Focused targeted-mutation run with `--git-index`, explicitly copied fixtures and an isolated test selection. Use the existing Git and SDK setup in cargo-mutants/nextest for the full suite. |
 | Platform-specific or feature-specific Rust tests | Run on the corresponding platform or with the corresponding Cargo features. |
 | Loom, Kani and Quint | Use their dedicated configurations and workflows. |
-| UI, Python runner and external SDK conformance | Use the existing targeted-mutation UI commands, mutmut and language-specific CI and conformance commands. |
+| UI, Python runner and external SDK conformance | Use the existing targeted-mutation UI commands, targeted-mutation for Python (`tools/runner-python/README.md`) and language-specific CI and conformance commands. |
 
 Since 0.9.0 the JSON report's counts reconcile (`mutants_run = mutants_killed + mutants_survived`, with a `survivor_breakdown`), and `evaluation` is `partial` when some mutants were not evaluated, for example source-only mutants without `--rebuild`. The wrapper reports that as `no-gaps-partial` with the counts under `not_evaluated` in `summary.json`; it is not the same claim as `no-gaps`, so state the counts in a checklist. A report whose counts do not add up is an error.
 

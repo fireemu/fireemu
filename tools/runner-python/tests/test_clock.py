@@ -81,3 +81,22 @@ class RuntimeClockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClockBoundaryTest(unittest.TestCase):
+    def test_a_negative_elapsed_time_is_refused_at_minus_one_and_zero_is_accepted(self):
+        with self.assertRaisesRegex(ValueError, "negative timer elapsed time"):
+            RuntimeClock({"elapsedNanos": "-1"})
+        clock = RuntimeClock({"elapsedNanos": "0"})
+        with self.assertRaisesRegex(ValueError, "negative timer elapsed time"):
+            clock.update({"revision": "1", "instantNanos": "5", "elapsedNanos": "-1"})
+        clock.update({"revision": "1", "instantNanos": "5", "elapsedNanos": "0"})
+        self.assertEqual(clock.current_instant_nanos(), 5)
+
+    def test_an_update_with_the_current_revision_is_applied_and_an_older_one_is_stale(self):
+        clock = RuntimeClock({"revision": "2", "instantNanos": "1"})
+        clock.update({"revision": "2", "instantNanos": "7", "elapsedNanos": "3"})
+        self.assertEqual(clock.current_instant_nanos(), 7)
+        with self.assertRaisesRegex(ValueError, "stale clock revision"):
+            clock.update({"revision": "1", "instantNanos": "9", "elapsedNanos": "3"})
+        self.assertEqual(clock.current_instant_nanos(), 7)
