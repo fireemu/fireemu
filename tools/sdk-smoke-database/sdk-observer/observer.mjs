@@ -5,8 +5,9 @@
 // rest (G7, packet 2: plain REST requests through the admin REST path, 2 rounds x 72 cases, no SDK, no browser),
 // rules (G8, packet 3: Rules leftovers and REST neighbours, 2 rounds x 70 cases as admin, anonymous and auth_variable_override requests),
 // tokens (G10, packet 5: invalid credentials as auth=, access_token= and Bearer, 2 rounds x 27 cases, generated tokens only),
-// rules-syntax (owner 2350: one Rules document per construct fireemu refuses, each with its anonymous and override reads and writes, 2 rounds x 43 cases).
-//   node --max-old-space-size=1024 observer.mjs --target production|emulator [--suite small|events|admin|events+admin|rest|rules|tokens|rules-load|rules-syntax] --run-id ID --prefix /p --direct-cap N --out <new dir> [--production-config <file>] [--continue-on-failure] | --print-manifest
+// rules-syntax (owner 2350: one Rules document per construct fireemu refuses, each with its anonymous and override reads and writes, 2 rounds x 43 cases),
+// priority (owner 2757: POST below `.priority`, pushes at the path-length limit, repeated and mixed members, and `.priority` reads under six Rules documents).
+//   node --max-old-space-size=1024 observer.mjs --target production|emulator [--suite small|events|admin|events+admin|rest|rules|tokens|rules-load|rules-syntax|priority] --run-id ID --prefix /p --direct-cap N --out <new dir> [--production-config <file>] [--continue-on-failure] | --print-manifest
 // The SDK comes from the parent package (tools/sdk-smoke-database/node_modules). --production-config names a file outside the
 // repository with the private inputs: principalSha256, legacyPacket, runtimeProposal and paths {owner, lease, recording}.
 // Restoration (prefix delete, Rules back byte-equal) runs in `finally`; the ledgers are never written by this script.
@@ -30,6 +31,7 @@ import { RULES_AREA, RULES_CASES, RULES_PROFILES, globalRules, runRulesProfile }
 import { RULES_LOAD_CASES, RULES_LOAD_PROFILES, runRulesLoadProfile } from './rules-load-suite.mjs';
 import { TOKENS_AREA, TOKENS_CASES, TOKENS_PROFILES, runTokensProfile, tokensRules } from './tokens-suite.mjs';
 import { RULES_SYNTAX_AREA, RULES_SYNTAX_CASES, RULES_SYNTAX_PROFILES, runRulesSyntaxProfile } from './rules-syntax-suite.mjs';
+import { PRIORITY_AREA, PRIORITY_CASES, PRIORITY_PROFILES, priorityRules, priorityTable } from './priority-suite.mjs';
 import tls from 'node:tls';
 import net from 'node:net';
 
@@ -43,6 +45,9 @@ const rulesPlan = RULES_PROFILES.map(name => ({ name, suite: 'rules', transport:
 const rulesLoadPlan = RULES_LOAD_PROFILES.map(name => ({ name, suite: 'rules-load', transport: 'rules-load' }));
 const tokensPlan = TOKENS_PROFILES.map(name => ({ name, suite: 'tokens', transport: 'tokens' }));
 const rulesSyntaxPlan = RULES_SYNTAX_PROFILES.map(name => ({ name, suite: 'rules-syntax', transport: 'rules-syntax' }));
+const priorityPlan = PRIORITY_PROFILES.map(name => ({ name, suite: 'priority', transport: 'priority' }));
+/** The suites whose profiles load their own Rules documents: no install before the first profile, and no further round after a failed one. */
+const SELF_LOADING = ['rules-syntax', 'priority'];
 export const SUITES = {
   small: { parts: ['small'], basis: '2196', capMax: 180, plan: PROFILES.map(([round, transport]) => ({ name: `r${round}-${transport}`, suite: 'small', transport })), profileMs: 90000, runMs: 600000 },
   events: { parts: ['events'], basis: '2217', capMax: 250, plan: eventsPlan, profileMs: 150000, runMs: 900000 },
@@ -53,12 +58,13 @@ export const SUITES = {
   'rules-load': { parts: ['rules-load'], basis: '2217', capMax: 60, plan: rulesLoadPlan, profileMs: 120000, runMs: 360000 },
   tokens: { parts: ['tokens'], basis: '2217', capMax: 100, plan: tokensPlan, profileMs: 120000, runMs: 360000 },   // 28 requests per profile (one install: at most 20 probes, 38 s of delays)
   'rules-syntax': { parts: ['rules-syntax'], basis: '2350', capMax: 160, plan: rulesSyntaxPlan, profileMs: 420000, runMs: 900000 },   // 52 requests per profile when every document loads at the first probe; at most 9 installs x 19 probe delays of 2 s (342 s)
+  priority: { parts: ['priority'], basis: '2757', capMax: 260, plan: priorityPlan, profileMs: 420000, runMs: 900000 },   // 77 requests per profile when every document loads at the first probe; at most 6 installs x 19 probe delays of 2 s (228 s)
 };
-const SUITE_CASES = { small: null, events: EVENT_CASES, admin: ADMIN_CASES, rest: REST_CASES, rules: RULES_CASES, tokens: TOKENS_CASES, 'rules-load': RULES_LOAD_CASES, 'rules-syntax': RULES_SYNTAX_CASES };
-const AREAS = { small: 'sdk-next', ...SUITE_AREAS, rest: REST_AREA, rules: RULES_AREA, tokens: TOKENS_AREA, 'rules-load': 'rules-load', 'rules-syntax': RULES_SYNTAX_AREA };
+const SUITE_CASES = { small: null, events: EVENT_CASES, admin: ADMIN_CASES, rest: REST_CASES, rules: RULES_CASES, tokens: TOKENS_CASES, 'rules-load': RULES_LOAD_CASES, 'rules-syntax': RULES_SYNTAX_CASES, priority: PRIORITY_CASES };
+const AREAS = { small: 'sdk-next', ...SUITE_AREAS, rest: REST_AREA, rules: RULES_AREA, tokens: TOKENS_AREA, 'rules-load': 'rules-load', 'rules-syntax': RULES_SYNTAX_AREA, priority: PRIORITY_AREA };
 /** The pause between two ready probes of the rules suite: production Rules take effect after a delay, a local emulator at once. */
 export const PROBE_DELAY_MS = { production: 2000, emulator: 100 };
-const REST_PARTS = ['rest', 'rules', 'tokens', 'rules-load', 'rules-syntax'];   // the plain-HTTP suites: their profiles abort the run at their deadline
+const REST_PARTS = ['rest', 'rules', 'tokens', 'rules-load', 'rules-syntax', 'priority'];   // the plain-HTTP suites: their profiles abort the run at their deadline
 /** The process backstop: above the suite's run deadline plus the bounded cleanup (small: 12 min as before). */
 export const backstopMs = suite => (Object.hasOwn(SUITES, suite) ? SUITES[suite].runMs : SUITES.small.runMs) + 2 * 60 * 1000;
 /** How many case rows a finished run of the suite holds. */
@@ -230,7 +236,9 @@ export const tokensProfile = ctx => runTokensProfile({ send: ctx.rest, url: ctx.
 export const rulesLoadProfile = ctx => runRulesLoadProfile({ send: ctx.rest, url: ctx.restUrl, baselineText: ctx.baselineText, canSend: () => ctx.counter.caps().direct - ctx.counter.used().direct >= 3, cancelled: () => ctx.cancelled === true, emit: row => ctx.journal.write({ ...row, profile: ctx.profile }) });
 /** One rules-syntax profile: the documents of the run's prefix, loaded one after another, each probed before its cases. */
 export const rulesSyntaxProfile = ctx => runRulesSyntaxProfile({ send: ctx.rest, url: ctx.restUrl, scope: ctx.scope, prefix: ctx.prefix, probeDelayMs: ctx.probeDelayMs, cancelled: () => ctx.cancelled === true, emit: row => ctx.journal.write({ ...row, profile: ctx.profile }) });
-const suiteProfiles = { events: { ws: eventsWsProfile, lp: eventsLpProfile }, admin: { admin: adminProfile }, rest: { rest: restProfile }, rules: { rules: rulesProfile }, tokens: { tokens: tokensProfile }, 'rules-load': { 'rules-load': rulesLoadProfile }, 'rules-syntax': { 'rules-syntax': rulesSyntaxProfile } };
+/** One priority profile: the admin rows, then one Rules document per read rule, each probed before its three reads. */
+export const priorityProfile = ctx => runRulesSyntaxProfile({ send: ctx.rest, url: ctx.restUrl, scope: ctx.scope, prefix: ctx.prefix, probeDelayMs: ctx.probeDelayMs, cancelled: () => ctx.cancelled === true, emit: row => ctx.journal.write({ ...row, profile: ctx.profile }), table: priorityTable(ctx.scope), rulesFor: priorityRules, area: PRIORITY_AREA, suite: 'priority' });
+const suiteProfiles = { events: { ws: eventsWsProfile, lp: eventsLpProfile }, admin: { admin: adminProfile }, rest: { rest: restProfile }, rules: { rules: rulesProfile }, tokens: { tokens: tokensProfile }, 'rules-load': { 'rules-load': rulesLoadProfile }, 'rules-syntax': { 'rules-syntax': rulesSyntaxProfile }, priority: { priority: priorityProfile } };
 
 // ---- the run -----------------------------------------------------------------------------------------------------------------------------------
 export async function run(opts, deps = {}) {
@@ -268,7 +276,7 @@ export async function run(opts, deps = {}) {
       return guard(o.adminMs + 2000, label, p);
     };
     const rulesUrl = urls.data('.settings/rules'), prefixUrl = urls.data(o.prefix.slice(1));
-    const want = suite === 'rules-load' || suite === 'rules-syntax' ? null : suite === 'small' ? packetRules(o.prefix) : suite === 'rest' ? restRules(o.prefix) : suite === 'rules' ? globalRules(o.prefix) : suite === 'tokens' ? tokensRules(o.prefix) : suiteRules(S.parts, o.prefix), installBody = JSON.stringify(want);
+    const want = suite === 'rules-load' || SELF_LOADING.includes(suite) ? null : suite === 'small' ? packetRules(o.prefix) : suite === 'rest' ? restRules(o.prefix) : suite === 'rules' ? globalRules(o.prefix) : suite === 'tokens' ? tokensRules(o.prefix) : suiteRules(S.parts, o.prefix), installBody = JSON.stringify(want);
     if (production) {
       const r = await rest('instance', 'GET', urls.instance), v = JSON.parse(r.text);
       if (r.status !== 200 || v.type !== 'USER_DATABASE' || v.state !== 'ACTIVE' || !v.name.endsWith(`/instances/${T.namespace}`)) throw new Error('instance is not ACTIVE');
@@ -280,7 +288,7 @@ export async function run(opts, deps = {}) {
       const pre = await rest('prefix-before', 'GET', prefixUrl);
       if (pre.status !== 200 || pre.text.trim() !== 'null') throw new Error('prefix is not null');
       state.touched = true;   // from the PUT on, the cleanup runs even if the answer never arrives
-      if (suite !== 'rules-syntax') {   // a rules-syntax profile loads its own documents; its seed and writes go under the prefix
+      if (!SELF_LOADING.includes(suite)) {   // a rules-syntax or priority profile loads its own documents; its seed and writes go under the prefix
         const put = await rest('rules-install', 'PUT', rulesUrl, { body: installBody });
         if (unknownStatus(put.status)) result.unverified.push('unknown mutation outcome: rules-install');   // below 200, 3xx or 5xx: the Rules may or may not have changed: exit 3, claims kept, A2
         const back = await rest('rules-installed', 'GET', rulesUrl);
@@ -290,7 +298,7 @@ export async function run(opts, deps = {}) {
     for (const { name: profile, suite: part, transport } of S.plan) {
       if (abortReason) break;
       const area = AREAS[part];
-      const ctx = { profile, scope: `${o.prefix}/${area}/${profile}`.slice(1), transport, databaseURL: urls.databaseURL, projectId: T.projectId, local: !production, target: T, journal, counter, abort: abortFn, caseMs: o.caseMs, closeMs: o.closeMs, closers: [], ...(part === 'admin' ? { adminToken } : {}), ...(REST_PARTS.includes(part) ? { rest, restUrl: urls.raw } : {}), ...(part === 'rules' ? { installBody } : {}), ...(part === 'rules-load' ? { baselineText: state.baselineText } : {}), ...(part === 'rules-syntax' ? { prefix: o.prefix } : {}), ...(part === 'rules' || part === 'tokens' || part === 'rules-syntax' ? { probeDelayMs: o.probeDelayMs ?? PROBE_DELAY_MS[production ? 'production' : 'emulator'] } : {}) };
+      const ctx = { profile, scope: `${o.prefix}/${area}/${profile}`.slice(1), transport, databaseURL: urls.databaseURL, projectId: T.projectId, local: !production, target: T, journal, counter, abort: abortFn, caseMs: o.caseMs, closeMs: o.closeMs, closers: [], ...(part === 'admin' ? { adminToken } : {}), ...(REST_PARTS.includes(part) ? { rest, restUrl: urls.raw } : {}), ...(part === 'rules' ? { installBody } : {}), ...(part === 'rules-load' ? { baselineText: state.baselineText } : {}), ...(SELF_LOADING.includes(part) ? { prefix: o.prefix } : {}), ...(part === 'rules' || part === 'tokens' || SELF_LOADING.includes(part) ? { probeDelayMs: o.probeDelayMs ?? PROBE_DELAY_MS[production ? 'production' : 'emulator'] } : {}) };
       let rows;
       const profilePromise = (async () => (part === 'small' ? d.profiles[transport](ctx) : d.suiteProfiles[part][transport](ctx)))(), drain = async () => { for (const close of ctx.closers.splice(0).reverse()) await withTimeout(o.closeMs, `close ${profile}`, close()).catch(() => result.unverified.push(`close ${profile}`)); };
       try { rows = await guard(o.profileMs, `profile ${profile}`, profilePromise); }
@@ -300,7 +308,7 @@ export async function run(opts, deps = {}) {
       for (const label of rows.flatMap(row => row.unknown ?? [])) result.unverified.push(`unknown ${REST_PARTS.includes(part) ? 'REST' : 'SDK'} mutation outcome: ${profile}/${label}`);   // a write, push or transaction that hit its deadline: like an unknown REST mutation it keeps the claims for the A2 read-back
       for (const label of rows.flatMap(row => row.unknownObservation ?? [])) (result.unknownObservations ??= []).push(`${profile}/${label}`);   // a GET whose answer cannot be judged: nothing changed, so no A2 read-back, but the case is not ok and is never counted
       result.cases.push(...rows.map(({ value, steps, ...row }) => ({ profile, ...row })));
-      if (rows.some(row => !row.ok) && (!o.continueOnFailure || part === 'rules-load' || part === 'rules-syntax')) break;   // the Rules in effect may be unknown: no further round
+      if (rows.some(row => !row.ok) && (!o.continueOnFailure || part === 'rules-load' || SELF_LOADING.includes(part))) break;   // the Rules in effect may be unknown: no further round
     }
     const partOf = name => S.plan.find(p => p.name === name)?.suite;
     const adminNames = S.plan.filter(p => p.suite === 'admin').map(p => p.name);
@@ -379,7 +387,7 @@ async function main(argv) {
   if (argv[0] === 'readback') return readbackCommand(argv);
   if (arg('--target') === 'production') productionEnvironment();
   const kind = arg('--target'), runId = arg('--run-id'), prefix = arg('--prefix'), directCap = Number(arg('--direct-cap')), suite = arg('--suite') ?? 'small';
-  if (!Object.hasOwn(SUITES, suite)) throw new Error('usage: --suite small|events|admin|events+admin|rest|rules|tokens|rules-load|rules-syntax');
+  if (!Object.hasOwn(SUITES, suite)) throw new Error('usage: --suite small|events|admin|events+admin|rest|rules|tokens|rules-load|rules-syntax|priority');
   const capMax = SUITES[suite].capMax;
   if (!['production', 'emulator'].includes(kind) || !/^[A-Za-z0-9-]{4,64}$/.test(runId ?? '') || !Number.isSafeInteger(directCap) || directCap < 20 || directCap > capMax) throw new Error(`usage: --target production|emulator --run-id ID --prefix /p --direct-cap 20..${capMax}`);
   packetRules(prefix);
