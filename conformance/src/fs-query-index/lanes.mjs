@@ -137,6 +137,19 @@ export const LANES = {
     harness: "src/fs-query-index",
     sources: ["src/fs-query-index", "src/fs-query-index-merge", "src/fs-query-index-merge8"],
   },
+  // A `__name__` filter with an array operand under the single-value operators (owner ledger
+  // 2757): the base lane's request layer, `(default)` database and index file, unchanged, with
+  // its own corpus, fixture and ledger task.
+  "fs-query-name-operand": {
+    id: "fs-query-name-operand",
+    taskId: "FS-QUERY-NAME-OPERAND",
+    corpus: "../fs-query-name-operand/corpus.mjs",
+    fixture: "fs-query-name-operand-production.json",
+    indexes: "fs-query-index.indexes.json",
+    localConfig: "fs-query-index.fireemu.json",
+    harness: "src/fs-query-index",
+    sources: ["src/fs-query-index", "src/fs-query-name-operand"],
+  },
   // FS-ENT-ORACLE O-1 (owner ledger 1468 Q1): pipeline semantics in the named Enterprise
   // database `entpipe1`, which this campaign creates and deletes in its own packet steps. No
   // index file: Enterprise runs pipelines without indexes, and the lane never deploys any. The
