@@ -42,7 +42,8 @@ function compose(rulesetId, label) {
     DIFFS_RULESETS[rulesetId] ??
     SHAPES_RULESETS[rulesetId] ??
     SHAPES_TWO_RULESETS[rulesetId] ??
-    UNICODE_RULESETS[rulesetId];
+    UNICODE_RULESETS[rulesetId] ??
+    SPLIT_RULESETS[rulesetId];
   if (!ruleset) throw new Error(`unknown ruleset ${rulesetId}`);
   return [
     ...(ruleset.version === 2 ? ["rules_version = '2';"] : []),
@@ -191,7 +192,8 @@ export function validateCorpus(programs, principals = PRINCIPALS) {
       !DIFFS_RULESET_IDS.includes(p.ruleset) &&
       !SHAPES_RULESET_IDS.includes(p.ruleset) &&
       !SHAPES_TWO_RULESET_IDS.includes(p.ruleset) &&
-      !UNICODE_RULESET_IDS.includes(p.ruleset)
+      !UNICODE_RULESET_IDS.includes(p.ruleset) &&
+      !SPLIT_RULESET_IDS.includes(p.ruleset)
     )
       throw new Error(`${p.id}: unknown ruleset ${p.ruleset}`);
     const stepIds = new Set();
@@ -1086,4 +1088,151 @@ export const UNICODE_PROGRAMS = [
       { doc: "fsr9-us-lq/d1", fields: { s: { stringValue: U_E_NFD } } },
     ],
   ),
+];
+
+// ---- FS-RULES: split and regular expressions ------------------------------------------------------
+//
+// The 2026-12-06 review changed string.split() to a regular-expression split, the scoped `i` and `s`
+// flags and `\Q...\E`, the answer to a pattern that does not compile, and firestore.get() in a
+// Firestore ruleset, from the official emulator and the RE2 syntax alone. This family records what
+// production answers. Every expression that production may refuse at publication stands in its own
+// ruleset, beside a true and a false control, because a ruleset is accepted or refused as a whole.
+// A row that may be an evaluation error has a twin that is true only when the expression evaluated,
+// so a refusal cannot be read as an error and an error cannot be read as a false comparison.
+
+const S_FIRE = "\u{1f525}";
+const S_E = "\u00e9";
+/** A backslash inside a rule string literal. */
+const BS = "\\\\";
+/** A line feed written as an escape in a rule string literal. */
+const NL = "\\n";
+const SPLIT_STRINGS_CASES = [
+  ["ctl-true", `${q("a,b")}.split(${q(",")}) == [${q("a")}, ${q("b")}]`],
+  ["ctl-false", `${q("a,b")}.split(${q(",")}) == [${q("a")}]`],
+  // Trailing empty strings: dropped (RE2J Pattern.split, limit 0) or kept.
+  ["trail-dropped", `${q("a,b,,")}.split(${q(",")}) == [${q("a")}, ${q("b")}]`],
+  ["trail-kept", `${q("a,b,,")}.split(${q(",")}).size() == 4`],
+  // Nothing but separators: one empty string, or none.
+  ["all-empty-one", `${q(",,")}.split(${q(",")}) == [${q("")}]`],
+  ["all-empty-none", `${q(",,")}.split(${q(",")}).size() == 0`],
+  ["all-empty-three", `${q(",,")}.split(${q(",")}).size() == 3`],
+  // A leading empty string is kept, or dropped.
+  ["lead-kept", `${q(",a")}.split(${q(",")}) == [${q("")}, ${q("a")}]`],
+  ["lead-dropped", `${q(",a")}.split(${q(",")}) == [${q("a")}]`],
+  ["empty-input-one", `${q("")}.split(${q(",")}) == [${q("")}]`],
+  ["empty-input-none", `${q("")}.split(${q(",")}).size() == 0`],
+  // The separator is a regular expression, or a literal.
+  ["regex-sep", `${q("a1b22c")}.split(${q("[0-9]+")}) == [${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["literal-sep", `${q("a1b22c")}.split(${q("[0-9]+")}).size() == 1`],
+  ["dot-sep-regex", `${q("a.b")}.split(${q(".")}).size() == 2`],
+  ["dot-sep-all", `${q("a.b")}.split(${q(".")}) == [${q("")}]`],
+  // An empty match splits between characters, after a leading empty string (RE2J) or without one.
+  ["empty-match", `${q("abc")}.split(${q("")}) == [${q("")}, ${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["empty-match-no-lead", `${q("abc")}.split(${q("")}) == [${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["empty-match-whole", `${q("abc")}.split(${q("")}).size() == 1`],
+  ["empty-match-three", `${q("abc")}.split(${q("")}).size() == 3`],
+  ["empty-match-four", `${q("abc")}.split(${q("")}).size() == 4`],
+  ["star-match", `${q("abc")}.split(${q("x*")}) == [${q("")}, ${q("a")}, ${q("b")}, ${q("c")}]`],
+  // An empty match before a supplementary character: by UTF-16 unit (5 parts with the leading empty
+  // string, 4 without), by character (4 or 3), or an error (then not even the last row is true).
+  ["sup-units", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() == 4`],
+  ["sup-chars", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() == 3`],
+  ["sup-five", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() == 5`],
+  ["sup-any", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() > 0`],
+  ["sup-star-units", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() == 4`],
+  ["sup-star-chars", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() == 3`],
+  ["sup-star-five", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() == 5`],
+  ["sup-star-any", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() > 0`],
+  // Flags and quoting (RE2 syntax).
+  ["flag-i", `${q("ABC")}.matches(${q("(?i)abc")})`],
+  ["flag-i-off", `${q("ABC")}.matches(${q("abc")})`],
+  ["flag-i-scoped", `${q("aBc")}.matches(${q("a(?i:b)c")})`],
+  ["flag-i-scoped-out", `${q("aBC")}.matches(${q("a(?i:b)c")})`],
+  ["flag-s", `${q(`a${NL}b`)}.matches(${q("(?s)a.b")})`],
+  ["flag-s-off", `${q(`a${NL}b`)}.matches(${q("a.b")})`],
+  ["flag-s-scoped", `${q(`a${NL}b`)}.matches(${q("a(?s:.)b")})`],
+  ["newline-size", `${q(`a${NL}b`)}.size() == 3`],
+  ["quote-literal", `${q("a.c")}.matches(${q(`${BS}Qa.c${BS}E`)})`],
+  ["quote-not-regex", `${q("abc")}.matches(${q(`${BS}Qa.c${BS}E`)})`],
+  ["split-flag-i", `${q("aXbxc")}.split(${q("(?i)x")}) == [${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["split-quote", `${q("a.b")}.split(${q(`${BS}Q.${BS}E`)}).size() == 2`],
+];
+
+/** The stored patterns, read by get() inside a rule, so no compiler can see them. */
+const S_DATA = "get(/databases/$(database)/documents/fsr9-rd-data/d1).data";
+const SPLIT_DYNAMIC_CASES = [
+  ["ctl-true", `${q("abc")}.matches(${S_DATA}.good)`],
+  ["ctl-false", `${q("abd")}.matches(${S_DATA}.good)`],
+  ["bad-matches", `${q("abc")}.matches(${S_DATA}.bad)`],
+  ["bad-matches-or-true", `${q("abc")}.matches(${S_DATA}.bad) || true`],
+  ["bad-replace", `${q("abc")}.replace(${S_DATA}.bad, ${q("x")}) == ${q("abc")}`],
+  ["bad-replace-or-true", `${q("abc")}.replace(${S_DATA}.bad, ${q("x")}) == ${q("abc")} || true`],
+  ["bad-split", `${q("abc")}.split(${S_DATA}.bad).size() > 0`],
+  ["bad-split-or-true", `${q("abc")}.split(${S_DATA}.bad).size() > 0 || true`],
+  ["good-replace", `${q("abc")}.replace(${S_DATA}.good, ${q("x")}) == ${q("x")}`],
+  ["good-split", `${q("abc")}.split(${S_DATA}.sep) == [${q("a")}, ${q("c")}]`],
+];
+const SPLIT_REPLACE_LITERAL_CASES = [
+  ["ctl-true", `${q("abc")}.replace(${q("b")}, ${q("x")}) == ${q("axc")}`],
+  ["ctl-false", `${q("abc")}.replace(${q("b")}, ${q("x")}) == ${q("abc")}`],
+  ["bad-replace", `${q("abc")}.replace(${q("(")}, ${q("x")}) == ${q("abc")}`],
+  ["bad-replace-or-true", `${q("abc")}.replace(${q("(")}, ${q("x")}) == ${q("abc")} || true`],
+];
+const SPLIT_SPLIT_LITERAL_CASES = [
+  ["ctl-true", `${q("a,b")}.split(${q(",")}).size() == 2`],
+  ["ctl-false", `${q("a,b")}.split(${q(",")}).size() == 3`],
+  ["bad-split", `${q("abc")}.split(${q("(")}).size() > 0`],
+  ["bad-split-or-true", `${q("abc")}.split(${q("(")}).size() > 0 || true`],
+];
+/** firestore.get() and firestore.exists() belong to Storage rulesets; here in a Firestore one. */
+const S_PATH = "/databases/(default)/documents/fsr9-rf-data/d1";
+const SPLIT_SERVICE_CASES = [
+  ["ctl-true", `get(/databases/$(database)/documents/fsr9-rf-data/d1).data.a == 1`],
+  ["ctl-false", `get(/databases/$(database)/documents/fsr9-rf-data/d1).data.a == 2`],
+  ["service-get", `firestore.get(${S_PATH}).data.a == 1`],
+  ["service-get-or-true", `firestore.get(${S_PATH}).data.a == 1 || true`],
+  ["service-exists", `firestore.exists(${S_PATH})`],
+  ["service-exists-or-true", `firestore.exists(${S_PATH}) || true`],
+  ["service-unreached", `true || firestore.exists(${S_PATH})`],
+];
+
+const splitRules = (prefix, cases) =>
+  cases.flatMap(([id, expr]) => rule("get", `${prefix}${id}`, expr));
+
+export const SPLIT_RULESETS = {
+  "split-strings": { version: 2, body: splitRules("fsr9-rs-", SPLIT_STRINGS_CASES) },
+  "split-dynamic": { version: 2, body: splitRules("fsr9-rd-", SPLIT_DYNAMIC_CASES) },
+  "split-replace-literal": {
+    version: 2,
+    body: splitRules("fsr9-rr-", SPLIT_REPLACE_LITERAL_CASES),
+  },
+  "split-split-literal": { version: 2, body: splitRules("fsr9-rl-", SPLIT_SPLIT_LITERAL_CASES) },
+  "split-service": { version: 2, body: splitRules("fsr9-rf-", SPLIT_SERVICE_CASES) },
+};
+export const SPLIT_RULESET_IDS = Object.keys(SPLIT_RULESETS);
+
+const splitProgram = (name, prefix, cases, seed = []) => ({
+  id: `fs-rules-v1/split/${name}`,
+  ruleset: `split-${name}`,
+  seed,
+  steps: [{ id: "publishes", publish: true }, ...cases.map(([id]) => getRow(`${prefix}${id}`, id))],
+});
+
+export const SPLIT_PROGRAMS = [
+  splitProgram("strings", "fsr9-rs-", SPLIT_STRINGS_CASES),
+  splitProgram("dynamic", "fsr9-rd-", SPLIT_DYNAMIC_CASES, [
+    {
+      doc: "fsr9-rd-data/d1",
+      fields: {
+        good: { stringValue: "a.c" },
+        bad: { stringValue: "(" },
+        sep: { stringValue: "b" },
+      },
+    },
+  ]),
+  splitProgram("replace-literal", "fsr9-rr-", SPLIT_REPLACE_LITERAL_CASES),
+  splitProgram("split-literal", "fsr9-rl-", SPLIT_SPLIT_LITERAL_CASES),
+  splitProgram("service", "fsr9-rf-", SPLIT_SERVICE_CASES, [
+    { doc: "fsr9-rf-data/d1", fields: { a: { integerValue: "1" } } },
+  ]),
 ];

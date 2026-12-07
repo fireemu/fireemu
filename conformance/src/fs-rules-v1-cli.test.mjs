@@ -101,7 +101,7 @@ test("preflight names the corpus family before it asks for the web config", () =
   assert.notEqual(result.status, 0);
   assert.match(
     result.stderr,
-    /FS3_CORPUS must be v1, bad-path, diffs, shapes, shapes2 or unicode, not nonsense/,
+    /FS3_CORPUS must be v1, bad-path, diffs, shapes, shapes2, unicode or split, not nonsense/,
   );
   assert.doesNotMatch(result.stderr, /FIREEMU_AUTH_SANDBOX_WEB_CONFIG/);
   const mixed = run(["preflight"], { FS3_CORPUS: "bad-path", FS3_PROGRAMS: "fs-rules-v1/path" });
@@ -189,7 +189,7 @@ test("shapes-report prints one line per shapes row from the checked-in fixture, 
   );
   assert.match(
     run(["nope"]).stderr,
-    /\|diffs-report\|shapes-report\|shapes2-report\|unicode-report$/m,
+    /\|diffs-report\|shapes-report\|shapes2-report\|unicode-report\|split-report$/m,
   );
 });
 
@@ -219,8 +219,24 @@ test("unicode-report prints one line per row of the Unicode family, none recorde
   assert.match(lines.at(-1), /^.* stored#lq-nfc +missing \(official: denied, fixes: denied\)/);
 });
 
+test("split-report prints one line per row of the split family, none recorded yet", () => {
+  const result = run(["split-report"]);
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trimEnd().split("\n");
+  assert.equal(lines.length, 71);
+  assert.match(
+    lines[0],
+    /strings#publishes +missing \(official: compiled, fixes: compiled\) \[not recorded\]$/,
+  );
+  assert.ok(lines.every((line) => line.startsWith("unknown        unknown        ")));
+  assert.match(
+    lines.at(-1),
+    /service#service-unreached +missing \(official: allowed, fixes: allowed\)/,
+  );
+});
+
 test("check runs the local side and refuses without a fireemu binary", () => {
-  for (const corpus of ["shapes", "shapes2", "unicode"]) {
+  for (const corpus of ["shapes", "shapes2", "unicode", "split"]) {
     const result = run(["check"], { FIREEMU_BIN: "/nonexistent/fireemu", FS3_CORPUS: corpus });
     assert.notEqual(result.status, 0, corpus);
     assert.match(result.stderr, /fireemu is not built/, corpus);
