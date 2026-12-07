@@ -5693,3 +5693,131 @@ async fn delivery_attempt_is_reported_only_with_a_dead_letter_policy_in_both_pro
         h.shutdown().await;
     }
 }
+
+/// Sets or clears a subscription's dead-letter policy with `UpdateSubscription`.
+async fn set_dead_letter_policy(h: &Harness, subscription: &str, dead_letter_topic: Option<&str>) {
+    h.subscriber()
+        .await
+        .update_subscription(pb::UpdateSubscriptionRequest {
+            subscription: Some(pb::Subscription {
+                name: subscription.to_owned(),
+                dead_letter_policy: dead_letter_topic.map(|topic| pb::DeadLetterPolicy {
+                    dead_letter_topic: topic.to_owned(),
+                    max_delivery_attempts: 5,
+                }),
+                ..Default::default()
+            }),
+            update_mask: Some(prost_types::FieldMask {
+                paths: vec!["dead_letter_policy".into()],
+            }),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn delivery_attempt_follows_the_dead_letter_policy_at_delivery_not_at_stream_open() {
+    use fireemu_adapter_pubsub::PagingPolicy::{Emulator, Strict};
+    for policy in [Strict, Emulator] {
+        let h = start_with_bridge_and_policy(None, policy).await;
+        let dead = format!("projects/demo-app/topics/late-dead-{policy:?}").to_lowercase();
+        h.publisher()
+            .await
+            .create_topic(pb::Topic {
+                name: dead.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let suffix = format!("late-{policy:?}").to_lowercase();
+        let (subscription, _) = setup_stream_credit(&h, &suffix, 0).await;
+        let topic = format!("projects/demo-app/topics/credit-{suffix}");
+        let (tx, mut responses) = open_credit_stream(&h, &subscription).await;
+        let mut subc = h.subscriber().await;
+        // The stream opened without a policy; one added before the publish counts the attempt.
+        for (round, (dead_letter_topic, expected)) in [(Some(dead.as_str()), 1), (None, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            set_dead_letter_policy(&h, &subscription, dead_letter_topic).await;
+            h.publisher()
+                .await
+                .publish(pb::PublishRequest {
+                    topic: topic.clone(),
+                    messages: vec![msg(b"late")],
+                })
+                .await
+                .unwrap();
+            let response =
+                tokio::time::timeout(std::time::Duration::from_secs(5), responses.message())
+                    .await
+                    .expect("the open stream delivers the publication")
+                    .unwrap()
+                    .unwrap();
+            let received = &response.received_messages[0];
+            assert_eq!(
+                received.delivery_attempt, expected,
+                "{policy:?} stream round {round}"
+            );
+            subc.acknowledge(pb::AcknowledgeRequest {
+                subscription: subscription.clone(),
+                ack_ids: vec![received.ack_id.clone()],
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        drop(responses);
+        // Strict unary Pull waits; a policy added while it waits counts the attempt it returns,
+        // and one removed while it waits does not.
+        if policy == Strict {
+            for (round, (before, during, expected)) in [
+                (None, Some(dead.as_str()), 1),
+                (Some(dead.as_str()), None, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                set_dead_letter_policy(&h, &subscription, before).await;
+                let mut waiting = h.subscriber().await;
+                let name = subscription.clone();
+                let pull = tokio::spawn(async move {
+                    waiting
+                        .pull(pb::PullRequest {
+                            subscription: name,
+                            max_messages: 1,
+                            return_immediately: false,
+                        })
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .received_messages
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                set_dead_letter_policy(&h, &subscription, during).await;
+                h.publisher()
+                    .await
+                    .publish(pb::PublishRequest {
+                        topic: topic.clone(),
+                        messages: vec![msg(b"waited")],
+                    })
+                    .await
+                    .unwrap();
+                let received = pull.await.unwrap();
+                assert_eq!(received.len(), 1, "unary round {round}");
+                assert_eq!(
+                    received[0].delivery_attempt, expected,
+                    "unary round {round}"
+                );
+                subc.acknowledge(pb::AcknowledgeRequest {
+                    subscription: subscription.clone(),
+                    ack_ids: vec![received[0].ack_id.clone()],
+                })
+                .await
+                .unwrap();
+            }
+        }
+        h.shutdown().await;
+    }
+}

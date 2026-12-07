@@ -12,7 +12,7 @@ import { between, forAll, pick } from "./fs-ent-pipeline/test-support.mjs";
 
 // A capture builder: rows of one W1 cell, the stream label on every stream row, elapsed times from
 // each stream's open.
-function capture() {
+function capture({ bound = true } = {}) {
   const rows = [];
   let n = 0;
   const api = {
@@ -21,7 +21,11 @@ function capture() {
       rows.push({ n: ++n, at: "2026-12-07T00:00:00.000Z", cellId: "W1", ...row });
       return api;
     },
-    frame(stream, elapsedMs, attempt) {
+    // The cell's one publication, as the recorder binds it before any stream delivers.
+    binding(messageId = "m1", data = "x") {
+      return api.add({ event: "publication-binding", messageId, data });
+    },
+    frame(stream, elapsedMs, attempt, message = { messageId: "m1", data: "x" }) {
       return api.add({
         event: "stream-frame",
         stream,
@@ -31,7 +35,7 @@ function capture() {
           receivedMessages: [
             {
               ackId: `ack-${stream}-${elapsedMs}`,
-              message: { messageId: "m1", data: "x" },
+              message,
               ...(attempt === undefined ? {} : { deliveryAttempt: attempt }),
             },
           ],
@@ -66,6 +70,7 @@ function capture() {
       return api.add({ event: "case-result", complete });
     },
   };
+  if (bound) api.binding();
   return api;
 }
 
@@ -512,8 +517,8 @@ test("a capture of the v1 recorder (no cell clock) reduces with this tool, its c
     lowerMs: 118001,
     upperMs: 121500,
     streamDeadlineMs: 120000,
-    holdsStreamDeadline: true,
-    holdsSubscriptionDeadline: false,
+    streamDeadline: "within",
+    subscriptionDeadline: "contradicted",
   });
 });
 
@@ -574,8 +579,8 @@ test("the production reading: no redelivery before 64 s, and leases expire at th
   ]);
   for (const { bracket } of bounded) {
     assert.ok(bracket.lowerMs > 107000 && bracket.upperMs < 130000, JSON.stringify(bracket));
-    assert.equal(bracket.holdsStreamDeadline, true);
-    assert.equal(bracket.holdsSubscriptionDeadline, false);
+    assert.equal(bracket.streamDeadline, "within");
+    assert.equal(bracket.subscriptionDeadline, "contradicted");
   }
   assert.equal(reading.leases.length, 30);
 });
@@ -639,14 +644,27 @@ test("leaseBracket starts the lease at the last receive and bounds it below only
     lowerMs: null,
     upperMs: 86500,
     streamDeadlineMs: 10000,
-    holdsStreamDeadline: true,
-    holdsSubscriptionDeadline: true,
+    // No empty Pull: the expiry is only bounded above, so the deadline is not read.
+    streamDeadline: "unbounded",
+    subscriptionDeadline: "unbounded",
   });
+  // A first-Pull hit before the deadline contradicts it although nothing bounds it below.
+  assert.equal(
+    leaseBracket(reduced("d1", [], drop(1, 49000, 50000))).streamDeadline,
+    "contradicted",
+  );
+  // Opener 120 s, subscription 10 s, server end at 130 s, first hit at 131 s.
+  assert.deepEqual(
+    (({ streamDeadline, subscriptionDeadline }) => ({ streamDeadline, subscriptionDeadline }))(
+      leaseBracket(reduced("d1", [], drop(1, 130000, 131000))),
+    ),
+    { streamDeadline: "unbounded", subscriptionDeadline: "unbounded" },
+  );
   // An empty Pull first: the deadline must lie in (lower, upper].
   const at = (lower, upper) => leaseBracket(reduced("d1", [], drop(2, lower, upper)));
-  assert.equal(at(119999, 120000).holdsStreamDeadline, true);
-  assert.equal(at(120000, 125000).holdsStreamDeadline, false);
-  assert.equal(at(110000, 119999).holdsStreamDeadline, false);
+  assert.equal(at(119999, 120000).streamDeadline, "within");
+  assert.equal(at(120000, 125000).streamDeadline, "contradicted");
+  assert.equal(at(110000, 119999).streamDeadline, "contradicted");
   assert.equal(leaseBracket(reduced("d1", [], null)), null);
   assert.equal(leaseBracket({ ...reduced("d1", [], drop(2, 1, 2)), delivered: false }), null);
   assert.equal(leaseBracket(reduced("d1", [], drop(2, 1, null))), null);
@@ -687,6 +705,16 @@ test("judgeOpenStream: a local after-drop bracket matches only when it holds the
   assert.equal(diverging.verdict, "diverges");
   assert.equal(diverging.leases.length, 2);
   assert.equal(judge([reduced("a1", [])]).verdict, "not-exercised");
+  // A first-Pull hit after the deadline bounds nothing below: not exercised, not matched.
+  const unbounded = judge([reduced("d1", [], drop(1, 130000, 131000))]);
+  assert.equal(unbounded.verdict, "not-exercised");
+  assert.equal(
+    judge([reduced("d1", [], drop(1, 130000, 131000)), reduced("d2", [], drop(2, 119000, 120500))])
+      .verdict,
+    "matches",
+  );
+  // A first-Pull hit before the deadline still diverges.
+  assert.equal(judge([reduced("d1", [], drop(1, 49000, 50000))]).verdict, "diverges");
 });
 
 test("the production reading lists an incomplete cell, a lease off its deadline and no bounded lease", () => {
@@ -732,4 +760,47 @@ test("the cell clock keeps an opener written after the publication as not before
   assert.equal(a1.clock.openedBeforePublish, false);
   assert.equal(a1.clock.openerWrittenByMs, 200);
   assert.equal(a2.clock.openedBeforePublish, false);
+});
+
+test("only frames of the bound publication count: a foreign message is not a delivery or redelivery", () => {
+  const c = capture();
+  // Another message (a foreign id, then the own id with other data) before the own delivery.
+  c.frame("a1", 1000, 3, { messageId: "m-other", data: "x" });
+  c.frame("a1", 1500, 4, { messageId: "m1", data: "other" });
+  c.frame("a1", 2000);
+  c.frame("a1", 12000);
+  c.observation("a1", { end: { kind: "window", code: null, sinceDeliveryMs: 240000 } });
+  c.result();
+  const [stream] = reduceOpenStreamCapture(c.rows).cells.W1.streams;
+  assert.deepEqual(stream.redeliveriesSinceDeliveryMs, [10000]);
+  assert.deepEqual(stream.deliveryAttempts, [null, null]);
+  // Without the binding row nothing is own.
+  const unbound = capture({ bound: false });
+  unbound.frame("a1", 2000);
+  unbound.observation("a1", { end: { kind: "window", code: null, sinceDeliveryMs: 240000 } });
+  unbound.result();
+  assert.equal(reduceOpenStreamCapture(unbound.rows).cells.W1.streams[0].delivered, false);
+});
+
+test("each cell counts only its own bound publication, by its id and data", () => {
+  const c = capture({ bound: false });
+  // Another cell's binding comes first in the capture; this cell's publication has its own data.
+  c.add({ event: "publication-binding", cellId: "L1", messageId: "m2", data: "y" });
+  c.binding("m1", "d1");
+  const own = { messageId: "m1", data: "d1" };
+  c.frame("a1", 2000, undefined, own).frame("a1", 12000, undefined, own);
+  // The same message in another cell's rows is not this cell's redelivery.
+  c.add({
+    event: "stream-frame",
+    cellId: "L1",
+    stream: "a1",
+    direction: "in",
+    elapsedMs: 5000,
+    body: { receivedMessages: [{ ackId: "ack-l1", message: own }] },
+  });
+  c.observation("a1", { end: { kind: "window", code: null, sinceDeliveryMs: 240000 } });
+  c.result();
+  const [stream] = reduceOpenStreamCapture(c.rows).cells.W1.streams;
+  assert.equal(stream.delivered, true);
+  assert.deepEqual(stream.redeliveriesSinceDeliveryMs, [10000]);
 });

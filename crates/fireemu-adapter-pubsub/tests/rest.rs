@@ -6296,3 +6296,93 @@ async fn ordered_seek_to_time_is_accepted_pict_rows() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn strict_rest_pull_reports_the_attempt_by_the_policy_when_the_wait_ends() {
+    let address = start().await;
+    let topic = "projects/demo-late/topics/source";
+    let dead = "projects/demo-late/topics/dead";
+    let source = "projects/demo-late/subscriptions/source";
+    for resource in [topic, dead] {
+        assert_eq!(
+            rest_request(address, "PUT", &format!("/v1/{resource}"), json!({}))
+                .await
+                .0,
+            200
+        );
+    }
+    assert_eq!(
+        rest_request(
+            address,
+            "PUT",
+            &format!("/v1/{source}"),
+            json!({"topic": topic})
+        )
+        .await
+        .0,
+        200
+    );
+    let with = json!({"deadLetterTopic": dead, "maxDeliveryAttempts": 5});
+    for (round, (before, during, expected)) in [
+        (Value::Null, with.clone(), Some(1)),
+        (with.clone(), Value::Null, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let patch = |policy: Value| {
+            let mut subscription = json!({"name": source});
+            if !policy.is_null() {
+                subscription["deadLetterPolicy"] = policy;
+            }
+            json!({"subscription": subscription, "updateMask": "deadLetterPolicy"})
+        };
+        let (status, body) =
+            rest_request(address, "PATCH", &format!("/v1/{source}"), patch(before)).await;
+        assert_eq!(status, 200, "{body}");
+        let pull_path = format!("/v1/{source}:pull");
+        let pull = tokio::spawn(async move {
+            rest_request(
+                address,
+                "POST",
+                &pull_path,
+                json!({"maxMessages": 1, "returnImmediately": false}),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (status, body) =
+            rest_request(address, "PATCH", &format!("/v1/{source}"), patch(during)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            rest_request(
+                address,
+                "POST",
+                &format!("/v1/{topic}:publish"),
+                json!({"messages": [{"data": "eA=="}]})
+            )
+            .await
+            .0,
+            200
+        );
+        let (status, body) = pull.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let received = &body["receivedMessages"][0];
+        assert_eq!(
+            received.get("deliveryAttempt").and_then(Value::as_u64),
+            expected,
+            "round {round}"
+        );
+        assert_eq!(
+            rest_request(
+                address,
+                "POST",
+                &format!("/v1/{source}:acknowledge"),
+                json!({"ackIds": [received["ackId"]]})
+            )
+            .await
+            .0,
+            200
+        );
+    }
+}
