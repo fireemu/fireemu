@@ -167,34 +167,34 @@ const SCOPE_RE = /^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/[A-Za-z0-9_-]+$/;
 /**
  * One profile. `send(label, method, url, {body, headers, record, anonymous})` is the observer's admin REST (counted, journalled,
  * never retried); `url(rel, query)` builds a request URL; `prefix` is the run prefix (with its leading slash) the documents are
- * built for. Returns the case rows (and a final failure row when the profile stopped on a probe); probe rows go to `emit` only.
+ * built for. `table`, `rulesFor`, `area` and `suite` default to this suite's; the priority suite passes its own. Returns the case rows (and a final failure row when the profile stopped on a probe); probe rows go to `emit` only.
  */
-export async function runRulesSyntaxProfile({ send, url, scope, prefix, emit = () => {}, cancelled = () => false, sleep = ms => new Promise(r => setTimeout(r, ms)), probeDelayMs = 2000, maxProbes = MAX_PROBES }) {
+export async function runRulesSyntaxProfile({ send, url, scope, prefix, emit = () => {}, cancelled = () => false, sleep = ms => new Promise(r => setTimeout(r, ms)), probeDelayMs = 2000, maxProbes = MAX_PROBES, table = TABLE, rulesFor = syntaxRules, area = RULES_SYNTAX_AREA, suite = 'rules-syntax' }) {
   if (typeof scope !== 'string' || !SCOPE_RE.test(scope)) throw Error('Invalid rules scope');
-  if (scope !== `${prefix?.slice(1)}/${RULES_SYNTAX_AREA}/${scope.split('/').at(-1)}`) throw Error('scope is not under the prefix');
+  if (scope !== `${prefix?.slice(1)}/${area}/${scope.split('/').at(-1)}`) throw Error('scope is not under the prefix');
   const rows = [], mask = text => maskText(text, { scope, pushIds: [] });
-  const done = row => { const full = { kind: 'case', suite: 'rules-syntax', ...row }; rows.push(full); emit(full); return full; };
+  const done = row => { const full = { kind: 'case', suite, ...row }; rows.push(full); emit(full); return full; };
   const stop = (id, outcome) => { rows.push({ id, ok: false, outcome }); return rows; };
   const probe = async docId => {   // 'ready' once it read 200; 'not-ready', 'unknown', 'not-sent' or 'cancelled' otherwise
     for (let attempt = 1; attempt <= maxProbes; attempt++) {
       if (cancelled()) return 'cancelled';
       let answer;
       try { answer = await send(`ready-${docId}-${attempt}`, 'GET', url(readyPath(scope, docId), ''), { headers: { ...FIXED_REQUEST_HEADERS }, record: true, anonymous: true }); }
-      catch (error) { const outcome = error instanceof CapExceeded ? 'not-sent' : 'unknown'; emit({ kind: 'probe', suite: 'rules-syntax', after: docId, attempt, outcome, ready: false }); return outcome; }
+      catch (error) { const outcome = error instanceof CapExceeded ? 'not-sent' : 'unknown'; emit({ kind: 'probe', suite, after: docId, attempt, outcome, ready: false }); return outcome; }
       const ready = answer.status === 200;
-      emit({ kind: 'probe', suite: 'rules-syntax', after: docId, attempt, outcome: 'answered', status: answer.status, ready });
+      emit({ kind: 'probe', suite, after: docId, attempt, outcome: 'answered', status: answer.status, ready });
       if (ready) return 'ready';
       if (attempt < maxProbes) await sleep(probeDelayMs);
     }
     return 'not-ready';
   };
   let loaded = null;   // the last document this profile loaded (200) and probed (200); a case runs only under its own document
-  for (const spec of TABLE) {
+  for (const spec of table) {
     if (cancelled()) return rows;
     const head = { id: spec.id, doc: spec.doc, identity: spec.identity };
     const isLoad = spec.id.startsWith('load-');
     if (!isLoad && spec.doc !== null && loaded !== spec.doc) { done({ ...head, ok: true, outcome: 'not-loaded' }); continue; }
-    const body = isLoad ? JSON.stringify(syntaxRules(prefix, spec.doc)) : spec.body;
+    const body = isLoad ? JSON.stringify(rulesFor(prefix, spec.doc)) : spec.body;
     const rel = isLoad ? '.settings/rules.json' : `${scope}${spec.path}`;
     const request = { method: spec.method, path: isLoad ? spec.path : `{scope}${spec.path}`, query: spec.query, requestBody: body ?? null };
     let answer;
