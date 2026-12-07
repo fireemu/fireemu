@@ -1409,7 +1409,7 @@
     },
     "verification/quint/evidence/cargo-authority.json": {
       "kind": "json-semantic",
-      "value": "826745223cb4b8b4e8bcf13044e60080f5cebb853ea410121297bc82dd442c37"
+      "value": "5a0af109123d59b55f6932da655a6903e1be020080e82afc0d5b937d42d05a7c"
     },
     "verification/quint/java/io/fireemu/verification/LoopbackServerProviderAgent.java": {
       "kind": "sha256",

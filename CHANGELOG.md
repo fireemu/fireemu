@@ -10,6 +10,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
+- Dependencies: `serde_json` is updated to 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (parsing deeply nested untrusted JSON could overflow the stack).
 - Realtime Database: under the `emulator` profile, a REST `PUT`, `POST` or `PATCH` body or a `--import` database file whose bytes are not UTF-8 is decoded as the official emulator decodes it, each malformed sequence one `U+FFFD` (a surrogate code point encoded in three bytes is one sequence): inside a string value or key it is stored as `U+FFFD`, anywhere else the body is refused with `400` as a JSON syntax error; it was refused whole. Key, path and string limits measure the decoded text, as for the official emulator; the 256 MB body limit counts the bytes received. The `strict` profile still refuses such a body or file, because production has not been asked.
 
 ## [0.79.1] - 2026-12-07
