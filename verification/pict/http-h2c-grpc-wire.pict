@@ -1,0 +1,4 @@
+WireProtocol: http1_rest, http1_smuggle_cl_te_err, http1_ctl_header_err, h2c_grpc_unary, h2c_bad_preface_err, h2c_even_stream_err
+HostHeaderCase: localhost_port, subdomain_localhost, ipv4_loopback, ipv6_loopback, reject_external_domain, reject_dup_host_h1
+PathAndMethodCase: root_health, rest_doc_with_pct3a_and_commit, rest_reject_pct2f_slash, rest_reject_bad_pct, grpc_exact_method_path
+GrpcFrameCase: uncompressed_ok, compressed_flag1_unimplemented, invalid_flag2_internal, oversize_11mib_plus1_invalid_arg, grpc_msg_pct_encode

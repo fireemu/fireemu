@@ -1,0 +1,153 @@
+#ifndef FEMU_SERVER_H
+#define FEMU_SERVER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_arena.h"
+#include "femu_clock.h"
+#include "femu_cow_btree.h"
+#include "femu_event_loop.h"
+#include "femu_wire.h"
+
+#ifndef FEMU_SERVER_MAX_CONNS
+#define FEMU_SERVER_MAX_CONNS 32U
+#endif
+
+#ifndef FEMU_H2_MAX_CONCURRENT_STREAMS
+#define FEMU_H2_MAX_CONCURRENT_STREAMS 8U
+#endif
+
+#ifndef FEMU_SERVER_MAX_H2_DATA_BYTES
+#define FEMU_SERVER_MAX_H2_DATA_BYTES (32U * 1024U * 1024U)
+#endif
+
+typedef struct {
+  uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
+  uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
+  const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
+  const char *ready_file;    /* Optional atomic `ready.json` path */
+  const char *control_token_override; /* Optional 64-hex token override (`--control-token`) */
+  bool owner_stdin;          /* Shut down cleanly when `STDIN_FILENO` reaches EOF */
+  bool pinned_clock;         /* `true` = start frozen at `clock_start`; `false` = follow monotonic */
+  femu_i128_t clock_start;
+  bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
+} femu_server_config_t;
+
+typedef struct {
+  bool active;
+  uint32_t sid;
+  bool headers_done;
+  bool trailers_mode;
+  bool end_stream_seen;
+  bool data_overflow;
+  bool data_oom;
+  bool has_content_length;
+  uint64_t expected_content_length;
+  int64_t peer_window;
+  int64_t local_window;
+  uint32_t consumed_pending;
+
+  char method[16];
+  size_t method_len;
+  char path[256];
+  size_t path_len;
+  char content_type[128];
+  size_t content_type_len;
+
+  uint8_t *hdr_buf;
+  size_t hdr_len;
+  size_t hdr_cap;
+
+  uint8_t *data_buf;
+  size_t data_len;
+  size_t data_cap;
+  size_t accounted_data_bytes;
+
+  /* Chunked / flow-controlled unary response `HEADERS` + `DATA` (`5 + pb_len`) + `TRAILERS` */
+  bool resp_waiting_window;
+  bool resp_headers_sent;
+  uint8_t *resp_wire;
+  size_t resp_wire_len;
+  size_t resp_wire_pos;
+} femu_h2_stream_t;
+
+typedef struct {
+  bool active;
+  int fd;
+  bool is_control;
+  bool peer_eof;
+  bool sent_100_continue;
+  femu_conn_proto_t proto;
+  bool h2_preface_done;
+  bool h2_client_settings_seen;
+  bool h2_closing;
+  uint32_t h2_last_client_sid;
+  uint32_t h2_continuation_sid; /* Non-zero while awaiting `CONTINUATION` on this stream */
+  bool h2_discard_continuation;
+  bool h2_discard_is_trailers;
+  uint32_t h2_discard_rst_err;
+  uint8_t *h2_discard_hdr_buf;
+  size_t h2_discard_hdr_len;
+  size_t h2_discard_hdr_cap;
+  uint32_t h2_peer_max_frame_size;
+  int64_t h2_peer_conn_window;
+  int64_t h2_peer_init_stream_window;
+  int64_t h2_local_conn_window;
+  uint32_t h2_conn_consumed_pending;
+  femu_hpack_table_t *h2_hpack;
+  femu_h2_stream_t h2_streams[FEMU_H2_MAX_CONCURRENT_STREAMS];
+
+  uint8_t *rbuf;
+  size_t rlen;
+  size_t rcap;
+
+  uint8_t *wbuf;
+  size_t wpos;
+  size_t wlen;
+  size_t wcap;
+  bool close_after_write;
+} femu_conn_t;
+
+typedef struct {
+  femu_event_loop_t loop;
+  int control_listen_fd;
+  int firestore_listen_fd;
+  int owner_stdin_fd;
+  uint16_t bound_http_port;
+  uint16_t bound_firestore_port;
+  bool require_control_auth;
+  bool stop_requested;
+  bool fatal_error;
+  char project_id[64];
+  char control_token[65];
+
+  femu_ready_file_t ready_file;
+  femu_vclock_t clock;
+  femu_vclock_checkpoint_t baseline_clock;
+  bool snap_clock_valid[FEMU_BTREE_MAX_SNAPSHOTS];
+  char snap_clock_name[FEMU_BTREE_MAX_SNAPSHOTS][FEMU_BTREE_MAX_SNAP_NAME_LEN];
+  uint8_t snap_clock_name_len[FEMU_BTREE_MAX_SNAPSHOTS];
+  femu_vclock_checkpoint_t snap_clocks[FEMU_BTREE_MAX_SNAPSHOTS];
+
+  femu_timer_queue_t timers;
+  uint64_t fired_timers_total;
+  femu_cow_btree_t store;
+  femu_arena_t scratch_arena;
+  size_t inflight_h2_data_bytes;
+
+  femu_conn_t conns[FEMU_SERVER_MAX_CONNS];
+} femu_server_t;
+
+bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
+void femu_server_destroy(femu_server_t *srv);
+
+/* Run one non-blocking reactor turn (`timeout_ms`: `0` = non-blocking, `>0` = bounded wait).
+ * Returns `false` when shutdown has been requested (e.g., `--owner-stdin` EOF) or fatal error. */
+bool femu_server_step(femu_server_t *srv, int timeout_ms);
+
+/* Run reactor loop until `srv->stop_requested` becomes true */
+int femu_server_run(femu_server_t *srv);
+
+#endif

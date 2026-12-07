@@ -1,14 +1,17 @@
 # targeted-mutation-c configuration (flat key = value format)
-build_cmd = "mkdir -p build && $CC -std=c11 -O2 -Wall -Wextra -Werror -DFEMU_TEST_ALLOC_COUNTERS=1 -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated native/base/femu_arena.c native/base/femu_utf8.c native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c native/store/femu_cow_btree.c native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c test/test_main.c -o build/tmt_test_bin"
+build_cmd = "mkdir -p build && $CC -std=c11 -O2 -Wall -Wextra -Werror -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated native/base/femu_arena.c native/base/femu_utf8.c native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c native/store/femu_cow_btree.c native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_server.c native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c tools/femu_cli.c -o build/femu_cli && $CC -std=c11 -O2 -Wall -Wextra -Werror -DFEMU_TEST_ALLOC_COUNTERS=1 -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated native/base/femu_arena.c native/base/femu_utf8.c native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c native/store/femu_cow_btree.c native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_server.c native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c test/test_main.c -o build/tmt_test_bin"
 test_cmd = "./build/tmt_test_bin"
 include = "native/base/*.c"
 include = "native/codec/*.c"
 include = "native/store/*.c"
 include = "native/json/*.c"
 include = "native/crypto/*.c"
+include = "native/io/*.c"
+include = "native/wire/*.c"
 exclude = "native/codec/generated/*"
 exclude = "native/json/generated/*"
 exclude = "native/crypto/generated/*"
+exclude = "native/wire/generated/*"
 deterministic = true
 timeout_as_killed = true
 jobs = 4

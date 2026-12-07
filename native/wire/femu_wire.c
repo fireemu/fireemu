@@ -1,0 +1,1825 @@
+#include "femu_wire.h"
+
+/* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
+
+bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
+  _requires(buf._length == len)
+  _ensures(len == 0 ==> !return)
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && buf._length == len)
+  {
+    uint8_t b = buf[i];
+    if (b < 32U || b == 127U) {
+      return true;
+    }
+    i = i + 1U;
+  }
+  return false;
+}
+
+bool femu_wire_has_header_ctl(_array const uint8_t *buf, size_t len)
+  _requires(buf._length == len)
+  _ensures(len == 0 ==> !return)
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && buf._length == len)
+  {
+    uint8_t b = buf[i];
+    if ((b < 32U && b != 9U) || b == 127U) {
+      return true;
+    }
+    i = i + 1U;
+  }
+  return false;
+}
+
+bool femu_wire_is_h2_preface24(_array const uint8_t *buf, size_t len)
+  _requires(buf._length == len)
+  _ensures(len < 24 ==> !return)
+{
+  if (len < 24U) {
+    return false;
+  }
+  return buf[0] == 80U && buf[1] == 82U && buf[2] == 73U && buf[3] == 32U &&
+         buf[4] == 42U && buf[5] == 32U && buf[6] == 72U && buf[7] == 84U &&
+         buf[8] == 84U && buf[9] == 80U && buf[10] == 47U && buf[11] == 50U &&
+         buf[12] == 46U && buf[13] == 48U && buf[14] == 13U && buf[15] == 10U &&
+         buf[16] == 13U && buf[17] == 10U && buf[18] == 83U && buf[19] == 77U &&
+         buf[20] == 13U && buf[21] == 10U && buf[22] == 13U && buf[23] == 10U;
+}
+
+void femu_h2_write_frame_header(_array uint8_t *out,
+                                uint32_t len24,
+                                uint8_t ftype,
+                                uint8_t flags,
+                                uint32_t stream_id31)
+  _requires(out._length == 9 && len24 <= 16777215U && stream_id31 <= 2147483647U)
+  _ensures(out[3] == ftype && out[4] == flags && out[5] < 128U)
+{
+  out[0] = (uint8_t)((len24 / 65536U) % 256U);
+  out[1] = (uint8_t)((len24 / 256U) % 256U);
+  out[2] = (uint8_t)(len24 % 256U);
+  out[3] = ftype;
+  out[4] = flags;
+  out[5] = (uint8_t)((stream_id31 / 16777216U) % 128U);
+  out[6] = (uint8_t)((stream_id31 / 65536U) % 256U);
+  out[7] = (uint8_t)((stream_id31 / 256U) % 256U);
+  out[8] = (uint8_t)(stream_id31 % 256U);
+}
+
+void femu_grpc_write_frame_header(_array uint8_t *out, uint8_t compressed, uint32_t msg_len)
+  _requires(out._length == 5 && compressed <= 1U)
+  _ensures(out[0] == compressed)
+{
+  out[0] = compressed;
+  out[1] = (uint8_t)((msg_len / 16777216U) % 256U);
+  out[2] = (uint8_t)((msg_len / 65536U) % 256U);
+  out[3] = (uint8_t)((msg_len / 256U) % 256U);
+  out[4] = (uint8_t)(msg_len % 256U);
+}
+
+#ifndef C2PULSE
+
+#include <string.h>
+
+#include "FemuWireSpec.h"
+
+static size_t write_u64_dec(uint8_t *dst, uint64_t val) {
+  uint8_t rev[20];
+  size_t n = 0U;
+  do {
+    rev[n++] = (uint8_t)('0' + (val % 10ULL));
+    val /= 10ULL;
+  } while (val > 0ULL);
+  for (size_t i = 0U; i < n; i++) {
+    dst[i] = rev[n - 1U - i];
+  }
+  return n;
+}
+
+static const uint8_t kH2Preface[24] = {
+    'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2',
+    '.', '0', '\r', '\n', '\r', '\n', 'S', 'M', '\r', '\n', '\r', '\n'};
+
+static uint8_t ascii_tolower(uint8_t c) {
+  return (c >= (uint8_t)'A' && c <= (uint8_t)'Z') ? (uint8_t)(c + 32U) : c;
+}
+
+static bool slice_ieq_cstr(femu_slice_t s, const char *lit) {
+  size_t n = strlen(lit);
+  if (s.len != n) {
+    return false;
+  }
+  for (size_t i = 0U; i < n; i++) {
+    if (ascii_tolower(s.ptr[i]) != ascii_tolower((uint8_t)lit[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool slice_has_iprefix(femu_slice_t s, const char *prefix) {
+  size_t n = strlen(prefix);
+  if (s.len < n) {
+    return false;
+  }
+  for (size_t i = 0U; i < n; i++) {
+    if (ascii_tolower(s.ptr[i]) != ascii_tolower((uint8_t)prefix[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* --- Connection Protocol Sniffer (`h2c` Prior Knowledge vs HTTP/1.x) --- */
+
+femu_conn_proto_t femu_wire_sniff_connection_proto(femu_slice_t buf) {
+  if (buf.len == 0U) {
+    return FEMU_CONN_PROTO_NEED_MORE;
+  }
+  if (buf.len >= 24U && femu_wire_is_h2_preface24(buf.ptr, buf.len)) {
+    return FEMU_CONN_PROTO_H2C;
+  }
+  /* Check whether `buf` is still a prefix of `"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"` */
+  size_t cmp_n = buf.len < 24U ? buf.len : 24U;
+  if (memcmp(buf.ptr, kH2Preface, cmp_n) == 0) {
+    return FEMU_CONN_PROTO_NEED_MORE;
+  }
+  /* If it started with `"PRI "` yet diverged from the 24-byte HTTP/2 preface, reject immediately */
+  if (buf.len >= 4U && memcmp(buf.ptr, "PRI ", 4U) == 0) {
+    return FEMU_CONN_PROTO_INVALID;
+  }
+  if (buf.ptr[0] < (uint8_t)'A' || buf.ptr[0] > (uint8_t)'Z') {
+    return FEMU_CONN_PROTO_INVALID;
+  }
+  return FEMU_CONN_PROTO_HTTP1;
+}
+
+/* --- DNS-Rebinding `Host` Guard (`fireemu_core_session::host_guard` exact parity) --- */
+
+static bool host_port_ok(const uint8_t *p, size_t n) {
+  if (n == 0U || n > 5U) {
+    return false;
+  }
+  uint32_t acc = 0U;
+  for (size_t i = 0U; i < n; i++) {
+    if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') {
+      return false;
+    }
+    acc = acc * 10U + (uint32_t)(p[i] - (uint8_t)'0');
+  }
+  return acc <= 65535U;
+}
+
+/* Strict Rust `std::net::Ipv4Addr::from_str` parser (no octal `010`, no hex `0x`, 4 decimal octets) */
+static bool is_strict_ipv4(const uint8_t *p, size_t n) {
+  size_t pos = 0U;
+  for (int part = 0; part < 4; part++) {
+    if (pos >= n || p[pos] < (uint8_t)'0' || p[pos] > (uint8_t)'9') {
+      return false;
+    }
+    size_t start = pos;
+    uint32_t val = 0U;
+    while (pos < n && p[pos] >= (uint8_t)'0' && p[pos] <= (uint8_t)'9') {
+      if (pos - start >= 3U) {
+        return false;
+      }
+      val = val * 10U + (uint32_t)(p[pos] - (uint8_t)'0');
+      pos += 1U;
+    }
+    if ((pos - start > 1U && p[start] == (uint8_t)'0') || val > 255U) {
+      return false;
+    }
+    if (part < 3) {
+      if (pos >= n || p[pos] != (uint8_t)'.') {
+        return false;
+      }
+      pos += 1U;
+    }
+  }
+  return pos == n;
+}
+
+/* Strict RFC 4291 IPv6 literal parser matching Rust `std::net::Ipv6Addr::from_str` */
+static bool is_strict_ipv6(const uint8_t *p, size_t n) {
+  if (n < 2U || n > 45U) {
+    return false;
+  }
+  size_t pos = 0U;
+  bool seen_double_colon = false;
+  uint32_t groups = 0U;
+
+  if (p[0] == (uint8_t)':') {
+    if (p[1] != (uint8_t)':') {
+      return false;
+    }
+    seen_double_colon = true;
+    pos = 2U;
+    if (pos == n) {
+      return true; /* `"::"` */
+    }
+  }
+
+  while (pos < n) {
+    if (groups >= 8U) {
+      return false;
+    }
+    /* Scan ahead to next `:` or end to check for trailing IPv4 dotted-quad */
+    size_t seg_end = pos;
+    bool has_dot = false;
+    while (seg_end < n && p[seg_end] != (uint8_t)':') {
+      if (p[seg_end] == (uint8_t)'.') {
+        has_dot = true;
+      }
+      seg_end++;
+    }
+    if (has_dot) {
+      if (seg_end != n || groups > 6U || (!seen_double_colon && groups != 6U)) {
+        return false;
+      }
+      if (!is_strict_ipv4(p + pos, seg_end - pos)) {
+        return false;
+      }
+      groups += 2U;
+      pos = n;
+      break;
+    }
+
+    size_t glen = seg_end - pos;
+    if (glen == 0U || glen > 4U) {
+      return false;
+    }
+    for (size_t k = 0U; k < glen; k++) {
+      uint8_t ch = p[pos + k];
+      if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
+        return false;
+      }
+    }
+    groups += 1U;
+    pos = seg_end;
+    if (pos == n) {
+      break;
+    }
+    /* `p[pos] == ':'` */
+    pos += 1U;
+    if (pos == n) {
+      return false; /* Trailing single `:` is invalid */
+    }
+    if (p[pos] == (uint8_t)':') {
+      if (seen_double_colon) {
+        return false;
+      }
+      seen_double_colon = true;
+      pos += 1U;
+      if (pos == n) {
+        break;
+      }
+    }
+  }
+
+  return seen_double_colon ? (groups < 8U) : (groups == 8U);
+}
+
+static bool ends_with_cstr(const char *s, size_t slen, const char *suffix) {
+  size_t suflen = strlen(suffix);
+  if (slen < suflen) {
+    return false;
+  }
+  return memcmp(s + (slen - suflen), suffix, suflen) == 0;
+}
+
+bool femu_host_guard_admits(bool is_http2,
+                            const femu_slice_t *host_headers,
+                            size_t host_count,
+                            bool allow_single_label) {
+  if (is_http2 || host_count == 0U) {
+    return true;
+  }
+  if (host_headers == NULL || host_count > 1U) {
+    return false;
+  }
+  femu_slice_t raw = host_headers[0];
+  if (raw.len == 0U || raw.ptr == NULL || !femu_utf8_validate(raw.ptr, raw.len)) {
+    return false;
+  }
+
+  /* Case 1: Bracketed IPv6 literal `[addr]` or `[addr]:port` */
+  if (raw.ptr[0] == (uint8_t)'[') {
+    const uint8_t *ket = (const uint8_t *)memchr(raw.ptr + 1, ']', raw.len - 1U);
+    if (ket == NULL) {
+      return false;
+    }
+    size_t addr_len = (size_t)(ket - (raw.ptr + 1));
+    if (!is_strict_ipv6(raw.ptr + 1, addr_len)) {
+      return false;
+    }
+    size_t rem = raw.len - 1U - addr_len - 1U;
+    if (rem == 0U) {
+      return true;
+    }
+    const uint8_t *suf = ket + 1;
+    return suf[0] == (uint8_t)':' && host_port_ok(suf + 1, rem - 1U);
+  }
+
+  /* Case 2: `host` or `host:port` */
+  const uint8_t *colon = (const uint8_t *)memchr(raw.ptr, ':', raw.len);
+  const uint8_t *host_ptr = raw.ptr;
+  size_t host_len = raw.len;
+  if (colon != NULL) {
+    host_len = (size_t)(colon - raw.ptr);
+    const uint8_t *port_ptr = colon + 1;
+    size_t port_len = raw.len - host_len - 1U;
+    if (!host_port_ok(port_ptr, port_len)) {
+      return false;
+    }
+  }
+
+  if (is_strict_ipv4(host_ptr, host_len)) {
+    return true;
+  }
+
+  /* Strip at most one trailing dot, enforce `1..=253` bytes and `[A-Za-z0-9-_]` non-empty labels */
+  if (host_len > 0U && host_ptr[host_len - 1U] == (uint8_t)'.') {
+    host_len -= 1U;
+  }
+  if (host_len == 0U || host_len > 253U) {
+    return false;
+  }
+  char lower[256];
+  bool label_empty = true;
+  bool has_dot = false;
+  for (size_t i = 0U; i < host_len; i++) {
+    uint8_t c = host_ptr[i];
+    if (c == (uint8_t)'.') {
+      if (label_empty) return false;
+      label_empty = true;
+      has_dot = true;
+      lower[i] = '.';
+    } else if ((c >= (uint8_t)'A' && c <= (uint8_t)'Z') ||
+               (c >= (uint8_t)'a' && c <= (uint8_t)'z') ||
+               (c >= (uint8_t)'0' && c <= (uint8_t)'9') ||
+               c == (uint8_t)'-' || c == (uint8_t)'_') {
+      label_empty = false;
+      lower[i] = (char)ascii_tolower(c);
+    } else {
+      return false;
+    }
+  }
+  if (label_empty) {
+    return false;
+  }
+  lower[host_len] = '\0';
+
+  if (host_len == 9U && memcmp(lower, "localhost", 9U) == 0) {
+    return true;
+  }
+  static const char *const kDefaultSuffixes[] = {
+      ".localhost",
+      ".internal",
+      ".firebaseio.com",
+      ".firebasedatabase.app",
+      ".cloudworkstations.dev",
+      ".test",
+      ".local",
+      ".home.arpa",
+      ".app.github.dev"};
+  for (size_t i = 0U; i < sizeof(kDefaultSuffixes) / sizeof(kDefaultSuffixes[0]); i++) {
+    if (ends_with_cstr(lower, host_len, kDefaultSuffixes[i])) {
+      return true;
+    }
+  }
+  if (allow_single_label && !has_dot) {
+    return true;
+  }
+  return false;
+}
+
+static bool is_ipv6_loopback_literal(const uint8_t *p, size_t n) {
+  if (!is_strict_ipv6(p, n)) {
+    return false;
+  }
+  /* In RFC 4291 text forms (including `::1` and `0:0:0:0:0:0:0:1`), `::1` is the sole IPv6
+   * loopback address (`0..0:1`, no IPv4-mapped suffix). Decode up to 8 hex groups around `::`. */
+  uint16_t head[8] = {0}, tail[8] = {0};
+  size_t n_head = 0U, n_tail = 0U;
+  bool in_tail = false;
+  size_t pos = 0U;
+  if (n >= 2U && p[0] == ':' && p[1] == ':') {
+    in_tail = true;
+    pos = 2U;
+  }
+  while (pos < n) {
+    size_t seg_end = pos;
+    uint32_t acc = 0U;
+    while (seg_end < n && p[seg_end] != ':') {
+      uint8_t ch = p[seg_end];
+      uint32_t d = 0U;
+      if (ch >= '0' && ch <= '9') d = (uint32_t)(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') d = 10U + (uint32_t)(ch - 'a');
+      else if (ch >= 'A' && ch <= 'F') d = 10U + (uint32_t)(ch - 'A');
+      else return false; /* Rejects dotted-quad forms like `::ffff:127.0.0.1` per `Ipv6Addr::is_loopback` */
+      acc = (acc << 4U) | d;
+      seg_end++;
+    }
+    if (!in_tail) head[n_head++] = (uint16_t)acc;
+    else tail[n_tail++] = (uint16_t)acc;
+    pos = seg_end;
+    if (pos < n) {
+      pos++; /* skip ':' */
+      if (pos < n && p[pos] == ':') {
+        in_tail = true;
+        pos++;
+      }
+    }
+  }
+  uint16_t full[8] = {0};
+  for (size_t i = 0U; i < n_head; i++) full[i] = head[i];
+  for (size_t i = 0U; i < n_tail; i++) full[8U - n_tail + i] = tail[i];
+  for (size_t i = 0U; i < 7U; i++) {
+    if (full[i] != 0U) return false;
+  }
+  return full[7] == 1U;
+}
+
+static bool authority_is_loopback_strict(const uint8_t *p, size_t n) {
+  if (n == 0U || memchr(p, '@', n) != NULL) {
+    return false;
+  }
+  if (p[0] == '[') {
+    const uint8_t *ket = (const uint8_t *)memchr(p + 1, ']', n - 1U);
+    if (ket == NULL) return false;
+    size_t alen = (size_t)(ket - (p + 1));
+    if (!is_ipv6_loopback_literal(p + 1, alen)) return false;
+    size_t rem = n - 1U - alen - 1U;
+    if (rem == 0U) return true;
+    return ket[1] == ':' && host_port_ok(ket + 2, rem - 1U);
+  }
+  const uint8_t *colon = (const uint8_t *)memchr(p, ':', n);
+  size_t hlen = n;
+  if (colon != NULL) {
+    hlen = (size_t)(colon - p);
+    if (!host_port_ok(colon + 1, n - hlen - 1U)) return false;
+  }
+  if (hlen == 9U) {
+    bool is_lh = true;
+    static const char kLh[] = "localhost";
+    for (size_t i = 0U; i < 9U; i++) {
+      uint8_t c = p[i];
+      if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32U);
+      if (c != (uint8_t)kLh[i]) {
+        is_lh = false;
+        break;
+      }
+    }
+    if (is_lh) return true;
+  }
+  /* IPv4 loopback (`127.0.0.0/8`) */
+  if (is_strict_ipv4(p, hlen) && hlen >= 4U && p[0] == '1' && p[1] == '2' && p[2] == '7' &&
+      p[3] == '.') {
+    return true;
+  }
+  return false;
+}
+
+bool femu_origin_is_loopback(femu_slice_t origin) {
+  if (origin.ptr == NULL || origin.len < 8U || !femu_utf8_validate(origin.ptr, origin.len)) {
+    return false;
+  }
+  size_t off = 0U;
+  if (origin.len >= 7U &&
+      (origin.ptr[0] == 'h' || origin.ptr[0] == 'H') &&
+      (origin.ptr[1] == 't' || origin.ptr[1] == 'T') &&
+      (origin.ptr[2] == 't' || origin.ptr[2] == 'T') &&
+      (origin.ptr[3] == 'p' || origin.ptr[3] == 'P') &&
+      origin.ptr[4] == ':' && origin.ptr[5] == '/' && origin.ptr[6] == '/') {
+    off = 7U;
+  } else if (origin.len >= 8U &&
+             (origin.ptr[0] == 'h' || origin.ptr[0] == 'H') &&
+             (origin.ptr[1] == 't' || origin.ptr[1] == 'T') &&
+             (origin.ptr[2] == 't' || origin.ptr[2] == 'T') &&
+             (origin.ptr[3] == 'p' || origin.ptr[3] == 'P') &&
+             (origin.ptr[4] == 's' || origin.ptr[4] == 'S') &&
+             origin.ptr[5] == ':' && origin.ptr[6] == '/' && origin.ptr[7] == '/') {
+    off = 8U;
+  } else {
+    return false;
+  }
+  const uint8_t *auth = origin.ptr + off;
+  size_t alen = origin.len - off;
+  if (alen > 0U && auth[alen - 1U] == '/') {
+    alen -= 1U;
+  }
+  for (size_t i = 0U; i < alen; i++) {
+    if (auth[i] == '/' || auth[i] == '?' || auth[i] == '#') {
+      return false;
+    }
+  }
+  return authority_is_loopback_strict(auth, alen);
+}
+
+/* --- Zero-Copy HTTP/1.1 Parser & Formatter --- */
+
+static bool is_tchar(uint8_t c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+    return true;
+  }
+  switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+static femu_slice_t trim_ows(const uint8_t *p, size_t n) {
+  size_t s = 0U;
+  while (s < n && (p[s] == (uint8_t)' ' || p[s] == (uint8_t)'\t')) s++;
+  size_t e = n;
+  while (e > s && (p[e - 1U] == (uint8_t)' ' || p[e - 1U] == (uint8_t)'\t')) e--;
+  return femu_slice_from_bytes(p + s, e - s);
+}
+
+static bool parse_u64_strict(femu_slice_t s, uint64_t *out) {
+  if (s.len == 0U || s.len > 20U) return false;
+  uint64_t acc = 0ULL;
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    if (c < (uint8_t)'0' || c > (uint8_t)'9') return false;
+    uint64_t d = (uint64_t)(c - (uint8_t)'0');
+    if (acc > (UINT64_MAX - d) / 10ULL) return false;
+    acc = acc * 10ULL + d;
+  }
+  *out = acc;
+  return true;
+}
+
+femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
+                                         size_t max_body_bytes,
+                                         bool allow_single_label_host,
+                                         femu_http1_req_t *out_req) {
+  if (out_req == NULL || (buf.len > 0U && buf.ptr == NULL)) {
+    return FEMU_WIRE_ERR_INVALID_INPUT;
+  }
+  memset(out_req, 0, sizeof(*out_req));
+
+  /* Locate `\r\n\r\n` within `FEMU_HTTP1_MAX_HEADER_BYTES` */
+  size_t scan_lim = buf.len < FEMU_HTTP1_MAX_HEADER_BYTES ? buf.len : FEMU_HTTP1_MAX_HEADER_BYTES;
+  size_t hdr_end = SIZE_MAX;
+  for (size_t i = 0U; i + 3U < scan_lim; i++) {
+    if (buf.ptr[i] == '\r' && buf.ptr[i + 1U] == '\n' &&
+        buf.ptr[i + 2U] == '\r' && buf.ptr[i + 3U] == '\n') {
+      hdr_end = i;
+      break;
+    }
+  }
+  if (hdr_end == SIZE_MAX) {
+    if (buf.len >= FEMU_HTTP1_MAX_HEADER_BYTES) {
+      return FEMU_WIRE_ERR_HEADER_TOO_LARGE;
+    }
+    return FEMU_WIRE_NEED_MORE;
+  }
+
+  /* Parse request-line: `METHOD SP request-target SP HTTP/1.{0|1}\r\n` */
+  const uint8_t *p = buf.ptr;
+  const uint8_t *line_end = (const uint8_t *)memchr(p, '\r', hdr_end + 1U);
+  if (line_end == NULL || (size_t)(line_end - p) > hdr_end || line_end[1] != '\n') {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  size_t rline_len = (size_t)(line_end - p);
+  if (femu_wire_has_strict_ctl(p, rline_len)) {
+    return FEMU_WIRE_ERR_CONTROL_CHAR;
+  }
+
+  const uint8_t *sp1 = (const uint8_t *)memchr(p, ' ', rline_len);
+  if (sp1 == NULL || sp1 == p) {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  size_t method_len = (size_t)(sp1 - p);
+  for (size_t i = 0U; i < method_len; i++) {
+    if (!is_tchar(p[i])) return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+
+  const uint8_t *target_start = sp1 + 1U;
+  size_t rem_line = rline_len - method_len - 1U;
+  const uint8_t *sp2 = (const uint8_t *)memchr(target_start, ' ', rem_line);
+  if (sp2 == NULL || sp2 == target_start) {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  size_t target_len = (size_t)(sp2 - target_start);
+  if (target_start[0] != (uint8_t)'/' && !(method_len == 7U && memcmp(p, "OPTIONS", 7U) == 0 &&
+                                           target_len == 1U && target_start[0] == (uint8_t)'*')) {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+
+  const uint8_t *ver = sp2 + 1U;
+  size_t ver_len = (size_t)(line_end - ver);
+  if (ver_len != 8U || memcmp(ver, "HTTP/1.", 7U) != 0 || (ver[7] != '0' && ver[7] != '1')) {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+
+  out_req->method = femu_slice_from_bytes(p, method_len);
+  out_req->target = femu_slice_from_bytes(target_start, target_len);
+  out_req->http_minor = (uint8_t)(ver[7] - '0');
+  out_req->keep_alive = (out_req->http_minor == 1U);
+
+  const uint8_t *qmark = (const uint8_t *)memchr(target_start, '?', target_len);
+  if (qmark == NULL) {
+    out_req->path_raw = out_req->target;
+    out_req->query_raw = femu_slice_from_bytes(NULL, 0U);
+  } else {
+    size_t plen = (size_t)(qmark - target_start);
+    out_req->path_raw = femu_slice_from_bytes(target_start, plen);
+    out_req->query_raw = femu_slice_from_bytes(qmark + 1U, target_len - plen - 1U);
+  }
+
+  /* Parse headers */
+  size_t cur = rline_len + 2U;
+  bool has_content_length = false;
+  uint64_t content_length = 0ULL;
+  bool has_transfer_encoding = false;
+  femu_slice_t hosts[2];
+  size_t host_count = 0U;
+
+  while (cur < hdr_end) {
+    const uint8_t *hp = buf.ptr + cur;
+    size_t hrem = hdr_end - cur;
+    const uint8_t *hend = (const uint8_t *)memchr(hp, '\r', hrem);
+    size_t hlen = hend != NULL ? (size_t)(hend - hp) : hrem;
+    if (hend != NULL && ((size_t)(hend - buf.ptr) + 1U >= buf.len || hend[1] != '\n')) {
+      return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    /* Reject obs-fold (`SP`/`HTAB` continuation line) per RFC 9112 §5.2 */
+    if (hlen == 0U || hp[0] == ' ' || hp[0] == '\t') {
+      return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    const uint8_t *colon = (const uint8_t *)memchr(hp, ':', hlen);
+    if (colon == NULL || colon == hp) {
+      return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    size_t nlen = (size_t)(colon - hp);
+    for (size_t i = 0U; i < nlen; i++) {
+      if (!is_tchar(hp[i])) return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    const uint8_t *raw_val = colon + 1U;
+    size_t raw_vlen = hlen - nlen - 1U;
+    if (femu_wire_has_header_ctl(raw_val, raw_vlen)) {
+      return FEMU_WIRE_ERR_CONTROL_CHAR;
+    }
+    if (out_req->header_count >= FEMU_HTTP1_MAX_HEADERS) {
+      return FEMU_WIRE_ERR_HEADER_TOO_LARGE;
+    }
+    femu_slice_t hname = femu_slice_from_bytes(hp, nlen);
+    femu_slice_t hval = trim_ows(raw_val, raw_vlen);
+    out_req->headers[out_req->header_count].name = hname;
+    out_req->headers[out_req->header_count].value = hval;
+    out_req->header_count += 1U;
+
+    if (slice_ieq_cstr(hname, "host")) {
+      if (host_count < 2U) {
+        hosts[host_count] = hval;
+      }
+      host_count += 1U;
+    } else if (slice_ieq_cstr(hname, "content-length")) {
+      uint64_t cl = 0ULL;
+      if (!parse_u64_strict(hval, &cl)) {
+        return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
+      }
+      if (has_content_length && cl != content_length) {
+        return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
+      }
+      /* Reject duplicate `Content-Length` headers outright to eliminate CL/CL ambiguity */
+      if (has_content_length) {
+        return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
+      }
+      has_content_length = true;
+      content_length = cl;
+    } else if (slice_ieq_cstr(hname, "transfer-encoding")) {
+      has_transfer_encoding = true;
+    } else if (slice_ieq_cstr(hname, "expect")) {
+      if (slice_ieq_cstr(hval, "100-continue")) {
+        out_req->expects_100_continue = true;
+      }
+    } else if (slice_ieq_cstr(hname, "connection")) {
+      size_t tp = 0U;
+      while (tp < hval.len) {
+        size_t te = tp;
+        while (te < hval.len && hval.ptr[te] != (uint8_t)',') te++;
+        femu_slice_t tok = trim_ows(hval.ptr + tp, te - tp);
+        if (slice_ieq_cstr(tok, "close")) {
+          out_req->keep_alive = false;
+        } else if (slice_ieq_cstr(tok, "keep-alive")) {
+          out_req->keep_alive = true;
+        }
+        tp = te + 1U;
+      }
+    }
+
+    cur += hlen + 2U;
+  }
+
+  /* HTTP/1.1 requires exactly one `Host` header; HTTP/1.0 allows 0 or 1 */
+  if (out_req->http_minor == 1U && host_count == 0U) {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  if (!femu_host_guard_admits(false, hosts, host_count, allow_single_label_host)) {
+    return FEMU_WIRE_ERR_HOST_FORBIDDEN;
+  }
+
+  /* Smuggling defense: reject `Transfer-Encoding` + `Content-Length` or unsupported chunked framing */
+  if (has_transfer_encoding) {
+    return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
+  }
+
+  if (content_length > (uint64_t)max_body_bytes) {
+    return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
+  }
+
+  size_t body_offset = hdr_end + 4U;
+  size_t want_body = (size_t)content_length;
+  if (buf.len - body_offset < want_body) {
+    return FEMU_WIRE_NEED_MORE;
+  }
+
+  out_req->body = femu_slice_from_bytes(buf.ptr + body_offset, want_body);
+  out_req->consumed_bytes = body_offset + want_body;
+  return FEMU_WIRE_OK;
+}
+
+bool femu_http1_get_header(const femu_http1_req_t *req,
+                           const char *lower_name,
+                           femu_slice_t *out_val) {
+  if (req == NULL || lower_name == NULL) return false;
+  for (size_t i = 0U; i < req->header_count; i++) {
+    if (slice_ieq_cstr(req->headers[i].name, lower_name)) {
+      if (out_val != NULL) *out_val = req->headers[i].value;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool femu_http1_format_response(femu_arena_t *arena,
+                                uint16_t status_code,
+                                const char *reason_phrase,
+                                const char *content_type,
+                                const femu_http_header_t *extra_headers,
+                                size_t extra_count,
+                                femu_slice_t body,
+                                bool keep_alive,
+                                femu_slice_t *out_wire) {
+  if (arena == NULL || reason_phrase == NULL || out_wire == NULL) {
+    return false;
+  }
+  size_t extra_bytes = 0U;
+  for (size_t i = 0U; i < extra_count; i++) {
+    if (femu_wire_has_strict_ctl(extra_headers[i].name.ptr, extra_headers[i].name.len) ||
+        femu_wire_has_header_ctl(extra_headers[i].value.ptr, extra_headers[i].value.len)) {
+      return false;
+    }
+    extra_bytes += extra_headers[i].name.len + extra_headers[i].value.len + 4U;
+  }
+  size_t rlen = strlen(reason_phrase);
+  size_t ct_len = content_type != NULL ? strlen(content_type) : 0U;
+  size_t head_cap = 160U + rlen + ct_len + extra_bytes;
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, head_cap + body.len);
+  if (dst == NULL) {
+    return false;
+  }
+  size_t pos = 0U;
+  memcpy(dst + pos, "HTTP/1.1 ", 9U);
+  pos += 9U;
+  pos += write_u64_dec(dst + pos, (uint64_t)status_code);
+  dst[pos++] = ' ';
+  memcpy(dst + pos, reason_phrase, rlen);
+  pos += rlen;
+  bool omit_cl = (status_code < 200U || status_code == 204U || status_code == 304U);
+  if (omit_cl && body.len > 0U) {
+    return false;
+  }
+  if (!omit_cl) {
+    memcpy(dst + pos, "\r\nContent-Length: ", 18U);
+    pos += 18U;
+    pos += write_u64_dec(dst + pos, (uint64_t)body.len);
+  }
+  if (keep_alive) {
+    memcpy(dst + pos, "\r\nConnection: keep-alive\r\n", 26U);
+    pos += 26U;
+  } else {
+    memcpy(dst + pos, "\r\nConnection: close\r\n", 21U);
+    pos += 21U;
+  }
+  if (content_type != NULL && ct_len > 0U) {
+    memcpy(dst + pos, "Content-Type: ", 14U);
+    pos += 14U;
+    memcpy(dst + pos, content_type, ct_len);
+    pos += ct_len;
+    dst[pos++] = '\r';
+    dst[pos++] = '\n';
+  }
+  for (size_t i = 0U; i < extra_count; i++) {
+    memcpy(dst + pos, extra_headers[i].name.ptr, extra_headers[i].name.len);
+    pos += extra_headers[i].name.len;
+    dst[pos++] = ':';
+    dst[pos++] = ' ';
+    memcpy(dst + pos, extra_headers[i].value.ptr, extra_headers[i].value.len);
+    pos += extra_headers[i].value.len;
+    dst[pos++] = '\r';
+    dst[pos++] = '\n';
+  }
+  dst[pos++] = '\r';
+  dst[pos++] = '\n';
+  if (body.len > 0U) {
+    memcpy(dst + pos, body.ptr, body.len);
+    pos += body.len;
+  }
+  *out_wire = femu_slice_from_bytes(dst, pos);
+  return true;
+}
+
+/* --- Firestore REST Path `:customMethod` Splitter & Segment Percent-Decoder --- */
+
+static int hex_val(uint8_t c) {
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  return -1;
+}
+
+femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
+                                                     uint8_t *dec_slab,
+                                                     size_t slab_cap,
+                                                     femu_rest_path_t *out_path) {
+  if (out_path == NULL || raw_path.len == 0U || raw_path.ptr == NULL) {
+    return FEMU_WIRE_ERR_INVALID_INPUT;
+  }
+  memset(out_path, 0, sizeof(*out_path));
+  if (raw_path.ptr[0] != (uint8_t)'/') {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  if (femu_wire_has_strict_ctl(raw_path.ptr, raw_path.len)) {
+    return FEMU_WIRE_ERR_CONTROL_CHAR;
+  }
+
+  /* Split `:customMethod` on the raw path's last segment BEFORE percent-decoding (`rest/mod.rs:2456`) */
+  size_t last_slash = 0U;
+  for (size_t i = 0U; i < raw_path.len; i++) {
+    if (raw_path.ptr[i] == (uint8_t)'/') {
+      last_slash = i;
+    }
+  }
+  size_t path_len = raw_path.len;
+  for (size_t i = raw_path.len; i > last_slash + 1U; i--) {
+    if (raw_path.ptr[i - 1U] == (uint8_t)':') {
+      size_t colon_idx = i - 1U;
+      size_t mlen = raw_path.len - colon_idx - 1U;
+      if (mlen == 0U) {
+        return FEMU_WIRE_ERR_BAD_REQUEST;
+      }
+      out_path->custom_method = femu_slice_from_bytes(raw_path.ptr + colon_idx + 1U, mlen);
+      path_len = colon_idx;
+      break;
+    }
+  }
+
+  /* Decode `'/'`-delimited segments after leading `'/'` into one contiguous shrinking slab
+   * (`sum(dlen) <= path_len`), eliminating per-segment alignment waste and O(segments) alloc calls. */
+  if (path_len == 1U) {
+    return FEMU_WIRE_OK;
+  }
+  if (dec_slab == NULL || slab_cap < path_len) {
+    return FEMU_WIRE_ERR_OOM;
+  }
+  size_t slab_off = 0U;
+  size_t pos = 1U;
+  while (pos <= path_len) {
+    size_t seg_end = pos;
+    while (seg_end < path_len && raw_path.ptr[seg_end] != (uint8_t)'/') {
+      seg_end++;
+    }
+    size_t raw_slen = seg_end - pos;
+    if (out_path->segment_count >= FEMU_REST_MAX_SEGMENTS) {
+      return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    uint8_t *dec = dec_slab + slab_off;
+    size_t dlen = 0U;
+    for (size_t k = 0U; k < raw_slen; k++) {
+      uint8_t ch = raw_path.ptr[pos + k];
+      if (ch == (uint8_t)'%') {
+        if (k + 2U >= raw_slen) {
+          return FEMU_WIRE_ERR_PERCENT_ENCODING;
+        }
+        int hi = hex_val(raw_path.ptr[pos + k + 1U]);
+        int lo = hex_val(raw_path.ptr[pos + k + 2U]);
+        if (hi < 0 || lo < 0) {
+          return FEMU_WIRE_ERR_PERCENT_ENCODING;
+        }
+        uint8_t byte = (uint8_t)((hi << 4) | lo);
+        /* Encoded slash `%2F`/`%2f` inside a path segment is strictly rejected (`rest/mod.rs:628`) */
+        if (byte == (uint8_t)'/') {
+          return FEMU_WIRE_ERR_ENCODED_SLASH;
+        }
+        if (byte == 0U) {
+          return FEMU_WIRE_ERR_CONTROL_CHAR;
+        }
+        dec[dlen++] = byte;
+        k += 2U;
+      } else {
+        /* Note: `'+'` is preserved literally in URL path segments (NOT converted to space) */
+        dec[dlen++] = ch;
+      }
+    }
+    if (!femu_utf8_validate(dec, dlen)) {
+      return FEMU_WIRE_ERR_INVALID_UTF8;
+    }
+    out_path->segments[out_path->segment_count++] = femu_slice_from_bytes(dec, dlen);
+    slab_off += dlen;
+    if (seg_end == path_len) {
+      break;
+    }
+    pos = seg_end + 1U;
+  }
+  return FEMU_WIRE_OK;
+}
+
+femu_wire_err_t femu_rest_split_and_decode_path(femu_slice_t raw_path,
+                                                femu_arena_t *arena,
+                                                femu_rest_path_t *out_path) {
+  if (arena == NULL || out_path == NULL || raw_path.len == 0U || raw_path.ptr == NULL) {
+    return FEMU_WIRE_ERR_INVALID_INPUT;
+  }
+  uint8_t *dec_slab = (uint8_t *)femu_arena_alloc(arena, raw_path.len);
+  if (dec_slab == NULL) {
+    memset(out_path, 0, sizeof(*out_path));
+    return FEMU_WIRE_ERR_OOM;
+  }
+  return femu_rest_split_and_decode_path_into(raw_path, dec_slab, raw_path.len, out_path);
+}
+
+/* --- Pulse-Backed HTTP/2 Frame, gRPC Frame, & `grpc-message` Percent-Encoding --- */
+
+femu_wire_err_t femu_h2_parse_frame_header(femu_slice_t buf, femu_h2_frame_hdr_t *out_hdr) {
+  if (out_hdr == NULL || (buf.len > 0U && buf.ptr == NULL)) {
+    return FEMU_WIRE_ERR_INVALID_INPUT;
+  }
+  if (buf.len < 9U) {
+    return FEMU_WIRE_NEED_MORE;
+  }
+  uint32_t flen = 0U, fsid = 0U, next = 0U;
+  uint8_t ftype = 0U, fflags = 0U;
+  uint8_t st = FemuWireSpec_h2_read_frame_header(
+      (uint8_t *)(uintptr_t)buf.ptr, 9U, 0U, 9U, &flen, &ftype, &fflags, &fsid, &next);
+  if (st != 0U) {
+    return FEMU_WIRE_NEED_MORE;
+  }
+  out_hdr->length = flen;
+  out_hdr->type = ftype;
+  out_hdr->flags = fflags;
+  out_hdr->stream_id = fsid;
+  return FEMU_WIRE_OK;
+}
+
+femu_wire_err_t femu_grpc_parse_message(femu_slice_t buf,
+                                        femu_slice_t *out_payload,
+                                        size_t *out_consumed) {
+  if (out_payload == NULL || out_consumed == NULL || (buf.len > 0U && buf.ptr == NULL)) {
+    return FEMU_WIRE_ERR_INVALID_INPUT;
+  }
+  *out_payload = femu_slice_from_bytes(NULL, 0U);
+  *out_consumed = 0U;
+  if (buf.len < 5U) {
+    return FEMU_WIRE_NEED_MORE;
+  }
+  uint32_t mlen = 0U, next = 0U;
+  uint8_t st = FemuWireSpec_grpc_read_frame_header(
+      (uint8_t *)(uintptr_t)buf.ptr, 5U, 0U, 5U, &mlen, &next);
+  if (st == 2U) {
+    return FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL;
+  }
+  if (st == 3U) {
+    return FEMU_WIRE_ERR_GRPC_BAD_FLAG;
+  }
+  if (st == 4U) {
+    return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
+  }
+  if (st != 0U) {
+    return FEMU_WIRE_NEED_MORE;
+  }
+  if (buf.len - 5U < (size_t)mlen) {
+    return FEMU_WIRE_NEED_MORE;
+  }
+  *out_payload = femu_slice_from_bytes(buf.ptr + 5U, (size_t)mlen);
+  *out_consumed = 5U + (size_t)mlen;
+  return FEMU_WIRE_OK;
+}
+
+bool femu_grpc_percent_encode_message(femu_slice_t msg,
+                                      femu_arena_t *arena,
+                                      femu_slice_t *out_encoded) {
+  if (arena == NULL || out_encoded == NULL || (msg.len > 0U && msg.ptr == NULL)) {
+    return false;
+  }
+  size_t out_cap = 0U;
+  for (size_t i = 0U; i < msg.len; i++) {
+    out_cap += FemuWireSpec_grpc_msg_needs_pct_encode(msg.ptr[i]) ? 3U : 1U;
+  }
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, out_cap > 0U ? out_cap : 1U);
+  if (dst == NULL) {
+    return false;
+  }
+  static const char kHexUpper[] = "0123456789ABCDEF";
+  size_t pos = 0U;
+  for (size_t i = 0U; i < msg.len; i++) {
+    uint8_t b = msg.ptr[i];
+    if (FemuWireSpec_grpc_msg_needs_pct_encode(b)) {
+      dst[pos++] = '%';
+      dst[pos++] = (uint8_t)kHexUpper[(b >> 4U) & 0xFU];
+      dst[pos++] = (uint8_t)kHexUpper[b & 0xFU];
+    } else {
+      dst[pos++] = b;
+    }
+  }
+  *out_encoded = femu_slice_from_bytes(dst, pos);
+  return true;
+}
+
+/* --- RFC 7541 HPACK Static Table (61 Entries) + Huffman Decoder + Request Header Block --- */
+
+typedef struct {
+  const char *name;
+  const char *value;
+} hpack_static_entry_t;
+
+static const hpack_static_entry_t kHpackStatic[62] = {
+    {"", ""},
+    {":authority", ""},
+    {":method", "GET"},
+    {":method", "POST"},
+    {":path", "/"},
+    {":path", "/index.html"},
+    {":scheme", "http"},
+    {":scheme", "https"},
+    {":status", "200"},
+    {":status", "204"},
+    {":status", "206"},
+    {":status", "304"},
+    {":status", "400"},
+    {":status", "404"},
+    {":status", "500"},
+    {"accept-charset", ""},
+    {"accept-encoding", "gzip, deflate"},
+    {"accept-language", ""},
+    {"accept-ranges", ""},
+    {"accept", ""},
+    {"access-control-allow-origin", ""},
+    {"age", ""},
+    {"allow", ""},
+    {"authorization", ""},
+    {"cache-control", ""},
+    {"content-disposition", ""},
+    {"content-encoding", ""},
+    {"content-language", ""},
+    {"content-length", ""},
+    {"content-location", ""},
+    {"content-range", ""},
+    {"content-type", ""},
+    {"cookie", ""},
+    {"date", ""},
+    {"etag", ""},
+    {"expect", ""},
+    {"expires", ""},
+    {"from", ""},
+    {"host", ""},
+    {"if-match", ""},
+    {"if-modified-since", ""},
+    {"if-none-match", ""},
+    {"if-range", ""},
+    {"if-unmodified-since", ""},
+    {"last-modified", ""},
+    {"link", ""},
+    {"location", ""},
+    {"max-forwards", ""},
+    {"proxy-authenticate", ""},
+    {"proxy-authorization", ""},
+    {"range", ""},
+    {"referer", ""},
+    {"refresh", ""},
+    {"retry-after", ""},
+    {"server", ""},
+    {"set-cookie", ""},
+    {"strict-transport-security", ""},
+    {"transfer-encoding", ""},
+    {"user-agent", ""},
+    {"vary", ""},
+    {"via", ""},
+    {"www-authenticate", ""}};
+
+/* RFC 7541 Appendix B Canonical Huffman Table (256 byte symbols + EOS 256) */
+typedef struct {
+  uint32_t code;
+  uint8_t nbits;
+} hpack_huff_sym_t;
+
+static const hpack_huff_sym_t kHpackHuff[257] = {
+    {0x1ff8U, 13}, {0x7fffd8U, 23}, {0xfffffe2U, 28}, {0xfffffe3U, 28},
+    {0xfffffe4U, 28}, {0xfffffe5U, 28}, {0xfffffe6U, 28}, {0xfffffe7U, 28},
+    {0xfffffe8U, 28}, {0xffffeaU, 24}, {0x3ffffffcU, 30}, {0xfffffe9U, 28},
+    {0xfffffeaU, 28}, {0x3ffffffdU, 30}, {0xfffffebU, 28}, {0xfffffecU, 28},
+    {0xfffffedU, 28}, {0xfffffeeU, 28}, {0xfffffefU, 28}, {0xffffff0U, 28},
+    {0xffffff1U, 28}, {0xffffff2U, 28}, {0x3ffffffeU, 30}, {0xffffff3U, 28},
+    {0xffffff4U, 28}, {0xffffff5U, 28}, {0xffffff6U, 28}, {0xffffff7U, 28},
+    {0xffffff8U, 28}, {0xffffff9U, 28}, {0xffffffaU, 28}, {0xffffffbU, 28},
+    {0x14U, 6}, {0x3f8U, 10}, {0x3f9U, 10}, {0xffaU, 12},
+    {0x1ff9U, 13}, {0x15U, 6}, {0xf8U, 8}, {0x7faU, 11},
+    {0x3faU, 10}, {0x3fbU, 10}, {0xf9U, 8}, {0x7fbU, 11},
+    {0xfaU, 8}, {0x16U, 6}, {0x17U, 6}, {0x18U, 6},
+    {0x0U, 5}, {0x1U, 5}, {0x2U, 5}, {0x19U, 6},
+    {0x1aU, 6}, {0x1bU, 6}, {0x1cU, 6}, {0x1dU, 6},
+    {0x1eU, 6}, {0x1fU, 6}, {0x5cU, 7}, {0xfbU, 8},
+    {0x7ffcU, 15}, {0x20U, 6}, {0xffbU, 12}, {0x3fcU, 10},
+    {0x1ffaU, 13}, {0x21U, 6}, {0x5dU, 7}, {0x5eU, 7},
+    {0x5fU, 7}, {0x60U, 7}, {0x61U, 7}, {0x62U, 7},
+    {0x63U, 7}, {0x64U, 7}, {0x65U, 7}, {0x66U, 7},
+    {0x67U, 7}, {0x68U, 7}, {0x69U, 7}, {0x6aU, 7},
+    {0x6bU, 7}, {0x6cU, 7}, {0x6dU, 7}, {0x6eU, 7},
+    {0x6fU, 7}, {0x70U, 7}, {0x71U, 7}, {0x72U, 7},
+    {0xfcU, 8}, {0x73U, 7}, {0xfdU, 8}, {0x1ffbU, 13},
+    {0x7fff0U, 19}, {0x1ffcU, 13}, {0x3ffcU, 14}, {0x22U, 6},
+    {0x7ffdU, 15}, {0x3U, 5}, {0x23U, 6}, {0x4U, 5},
+    {0x24U, 6}, {0x5U, 5}, {0x25U, 6}, {0x26U, 6},
+    {0x27U, 6}, {0x6U, 5}, {0x74U, 7}, {0x75U, 7},
+    {0x28U, 6}, {0x29U, 6}, {0x2aU, 6}, {0x7U, 5},
+    {0x2bU, 6}, {0x76U, 7}, {0x2cU, 6}, {0x8U, 5},
+    {0x9U, 5}, {0x2dU, 6}, {0x77U, 7}, {0x78U, 7},
+    {0x79U, 7}, {0x7aU, 7}, {0x7bU, 7}, {0x7ffeU, 15},
+    {0x7fcU, 11}, {0x3ffdU, 14}, {0x1ffdU, 13}, {0xffffffcU, 28},
+    {0xfffe6U, 20}, {0x3fffd2U, 22}, {0xfffe7U, 20}, {0xfffe8U, 20},
+    {0x3fffd3U, 22}, {0x3fffd4U, 22}, {0x3fffd5U, 22}, {0x7fffd9U, 23},
+    {0x3fffd6U, 22}, {0x7fffdaU, 23}, {0x7fffdbU, 23}, {0x7fffdcU, 23},
+    {0x7fffddU, 23}, {0x7fffdeU, 23}, {0xffffebU, 24}, {0x7fffdfU, 23},
+    {0xffffecU, 24}, {0xffffedU, 24}, {0x3fffd7U, 22}, {0x7fffe0U, 23},
+    {0xffffeeU, 24}, {0x7fffe1U, 23}, {0x7fffe2U, 23}, {0x7fffe3U, 23},
+    {0x7fffe4U, 23}, {0x1fffdcU, 21}, {0x3fffd8U, 22}, {0x7fffe5U, 23},
+    {0x3fffd9U, 22}, {0x7fffe6U, 23}, {0x7fffe7U, 23}, {0xffffefU, 24},
+    {0x3fffdaU, 22}, {0x1fffddU, 21}, {0xfffe9U, 20}, {0x3fffdbU, 22},
+    {0x3fffdcU, 22}, {0x7fffe8U, 23}, {0x7fffe9U, 23}, {0x1fffdeU, 21},
+    {0x7fffeaU, 23}, {0x3fffddU, 22}, {0x3fffdeU, 22}, {0xfffff0U, 24},
+    {0x1fffdfU, 21}, {0x3fffdfU, 22}, {0x7fffebU, 23}, {0x7fffecU, 23},
+    {0x1fffe0U, 21}, {0x1fffe1U, 21}, {0x3fffe0U, 22}, {0x1fffe2U, 21},
+    {0x7fffedU, 23}, {0x3fffe1U, 22}, {0x7fffeeU, 23}, {0x7fffefU, 23},
+    {0xfffeaU, 20}, {0x3fffe2U, 22}, {0x3fffe3U, 22}, {0x3fffe4U, 22},
+    {0x7ffff0U, 23}, {0x3fffe5U, 22}, {0x3fffe6U, 22}, {0x7ffff1U, 23},
+    {0x3ffffe0U, 26}, {0x3ffffe1U, 26}, {0xfffebU, 20}, {0x7fff1U, 19},
+    {0x3fffe7U, 22}, {0x7ffff2U, 23}, {0x3fffe8U, 22}, {0x1ffffecU, 25},
+    {0x3ffffe2U, 26}, {0x3ffffe3U, 26}, {0x3ffffe4U, 26}, {0x7ffffdeU, 27},
+    {0x7ffffdfU, 27}, {0x3ffffe5U, 26}, {0xfffff1U, 24}, {0x1ffffedU, 25},
+    {0x7fff2U, 19}, {0x1fffe3U, 21}, {0x3ffffe6U, 26}, {0x7ffffe0U, 27},
+    {0x7ffffe1U, 27}, {0x3ffffe7U, 26}, {0x7ffffe2U, 27}, {0xfffff2U, 24},
+    {0x1fffe4U, 21}, {0x1fffe5U, 21}, {0x3ffffe8U, 26}, {0x3ffffe9U, 26},
+    {0xffffffdU, 28}, {0x7ffffe3U, 27}, {0x7ffffe4U, 27}, {0x7ffffe5U, 27},
+    {0xfffecU, 20}, {0xfffff3U, 24}, {0xfffedU, 20}, {0x1fffe6U, 21},
+    {0x3fffe9U, 22}, {0x1fffe7U, 21}, {0x1fffe8U, 21}, {0x7ffff3U, 23},
+    {0x3fffeaU, 22}, {0x3fffebU, 22}, {0x1ffffeeU, 25}, {0x1ffffefU, 25},
+    {0xfffff4U, 24}, {0xfffff5U, 24}, {0x3ffffeaU, 26}, {0x7ffff4U, 23},
+    {0x3ffffebU, 26}, {0x7ffffe6U, 27}, {0x3ffffecU, 26}, {0x3ffffedU, 26},
+    {0x7ffffe7U, 27}, {0x7ffffe8U, 27}, {0x7ffffe9U, 27}, {0x7ffffeaU, 27},
+    {0x7ffffebU, 27}, {0xffffffeU, 28}, {0x7ffffecU, 27}, {0x7ffffedU, 27},
+    {0x7ffffeeU, 27}, {0x7ffffefU, 27}, {0x7fffff0U, 27}, {0x3ffffeeU, 26},
+    {0x3fffffffU, 30}};
+
+static bool hpack_huffman_decode(femu_slice_t src, femu_arena_t *arena, femu_slice_t *out_str) {
+  /* Every HPACK Huffman symbol is >= 5 bits, so decoded length is at most `src.len * 8 / 5 + 1` */
+  size_t max_out = (src.len * 8U) / 5U + 2U;
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, max_out);
+  if (dst == NULL) {
+    return false;
+  }
+  uint64_t bitbuf = 0ULL;
+  uint32_t nbits = 0U;
+  size_t out_len = 0U;
+
+  for (size_t i = 0U; i < src.len; i++) {
+    bitbuf = (bitbuf << 8U) | (uint64_t)src.ptr[i];
+    nbits += 8U;
+    while (nbits >= 5U) {
+      bool matched = false;
+      for (uint32_t sym = 0U; sym <= 256U; sym++) {
+        uint8_t slen = kHpackHuff[sym].nbits;
+        if (slen <= nbits) {
+          uint32_t top = (uint32_t)((bitbuf >> (nbits - slen)) & ((1ULL << slen) - 1ULL));
+          if (top == kHpackHuff[sym].code) {
+            if (sym == 256U) {
+              /* Explicit EOS inside stream is a COMPRESSION_ERROR per RFC 7541 §5.2 */
+              return false;
+            }
+            dst[out_len++] = (uint8_t)sym;
+            nbits -= slen;
+            if (nbits == 0U) {
+              bitbuf = 0ULL;
+            } else {
+              bitbuf &= (1ULL << nbits) - 1ULL;
+            }
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (!matched) {
+        if (nbits > 30U) {
+          return false;
+        }
+        break;
+      }
+    }
+  }
+
+  /* Remaining padding bits MUST be <= 7 bits and all `'1'`s (prefix of EOS) per RFC 7541 §5.2 */
+  if (nbits > 7U) {
+    return false;
+  }
+  if (nbits > 0U) {
+    uint64_t ones = (1ULL << nbits) - 1ULL;
+    if ((bitbuf & ones) != ones) {
+      return false;
+    }
+  }
+  *out_str = femu_slice_from_bytes(dst, out_len);
+  return true;
+}
+
+static femu_wire_err_t hpack_decode_string(const uint8_t *buf,
+                                           uint32_t limit,
+                                           uint32_t *pos,
+                                           femu_arena_t *arena,
+                                           femu_slice_t *out_s) {
+  if (*pos >= limit) {
+    return FEMU_WIRE_ERR_HPACK;
+  }
+  bool huffman = (buf[*pos] & 0x80U) != 0U;
+  uint32_t slen = 0U, next = 0U;
+  uint8_t st = FemuWireSpec_hpack_decode_prefix_u32(
+      (uint8_t *)(uintptr_t)buf, limit, *pos, limit, 7U, &slen, &next);
+  if (st != 0U || limit - next < slen) {
+    return FEMU_WIRE_ERR_HPACK;
+  }
+  femu_slice_t raw = femu_slice_from_bytes(buf + next, (size_t)slen);
+  *pos = next + slen;
+  if (huffman) {
+    if (!hpack_huffman_decode(raw, arena, out_s)) {
+      return FEMU_WIRE_ERR_HPACK;
+    }
+  } else {
+    *out_s = raw;
+  }
+  return FEMU_WIRE_OK;
+}
+
+void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes) {
+  if (tbl == NULL) return;
+  uint32_t cap = protocol_max_bytes > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES
+                     ? FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES
+                     : protocol_max_bytes;
+  tbl->protocol_max_bytes = cap;
+  tbl->max_bytes = cap;
+  tbl->used_bytes = 0U;
+  tbl->count = 0U;
+}
+
+static void hpack_dyn_evict_to(femu_hpack_table_t *dyn, uint32_t target_bytes) {
+  while (dyn->count > 0U && dyn->used_bytes > target_bytes) {
+    size_t last = dyn->count - 1U;
+    uint32_t esz = 32U + (uint32_t)dyn->entries[last].name_len + (uint32_t)dyn->entries[last].val_len;
+    dyn->used_bytes = dyn->used_bytes >= esz ? (dyn->used_bytes - esz) : 0U;
+    dyn->count -= 1U;
+  }
+}
+
+static bool hpack_lookup_index(uint32_t idx,
+                               const femu_hpack_table_t *dyn,
+                               femu_arena_t *arena,
+                               femu_slice_t *out_name,
+                               femu_slice_t *out_val) {
+  if (idx == 0U) {
+    return false;
+  }
+  if (idx <= 61U) {
+    *out_name = femu_slice_from_cstr(kHpackStatic[idx].name);
+    *out_val = femu_slice_from_cstr(kHpackStatic[idx].value);
+    return true;
+  }
+  size_t didx = (size_t)(idx - 62U);
+  if (dyn == NULL || didx >= dyn->count) {
+    return false;
+  }
+  /* Copy out of `dyn` into `arena` so subsequent dynamic-table insertions/evictions in the same
+   * header block can never invalidate returned slices! */
+  const femu_hpack_entry_t *ent = &dyn->entries[didx];
+  size_t total = (size_t)ent->name_len + (size_t)ent->val_len;
+  uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, total > 0U ? total : 1U);
+  if (copy == NULL) {
+    return false;
+  }
+  if (total > 0U) {
+    memcpy(copy, ent->data, total);
+  }
+  *out_name = femu_slice_from_bytes(copy, ent->name_len);
+  *out_val = femu_slice_from_bytes(copy + ent->name_len, ent->val_len);
+  return true;
+}
+
+static void hpack_dyn_insert(femu_hpack_table_t *dyn, femu_slice_t name, femu_slice_t val) {
+  if (dyn == NULL) return;
+  if (name.len > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES ||
+      val.len > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES - name.len) {
+    /* Entry larger than `max_bytes`: RFC 7541 §4.4 empties dynamic table without error */
+    dyn->count = 0U;
+    dyn->used_bytes = 0U;
+    return;
+  }
+  uint32_t entry_sz = 32U + (uint32_t)name.len + (uint32_t)val.len;
+  if (entry_sz > dyn->max_bytes) {
+    dyn->count = 0U;
+    dyn->used_bytes = 0U;
+    return;
+  }
+  hpack_dyn_evict_to(dyn, dyn->max_bytes - entry_sz);
+  if (dyn->count >= FEMU_HPACK_MAX_ENTRIES) {
+    size_t last = dyn->count - 1U;
+    uint32_t esz = 32U + (uint32_t)dyn->entries[last].name_len + (uint32_t)dyn->entries[last].val_len;
+    dyn->used_bytes = dyn->used_bytes >= esz ? (dyn->used_bytes - esz) : 0U;
+    dyn->count -= 1U;
+  }
+  if (dyn->count > 0U) {
+    memmove(&dyn->entries[1], &dyn->entries[0], dyn->count * sizeof(femu_hpack_entry_t));
+  }
+  femu_hpack_entry_t *dst = &dyn->entries[0];
+  dst->name_len = (uint16_t)name.len;
+  dst->val_len = (uint16_t)val.len;
+  if (name.len > 0U) {
+    memcpy(dst->data, name.ptr, name.len);
+  }
+  if (val.len > 0U) {
+    memcpy(dst->data + name.len, val.ptr, val.len);
+  }
+  dyn->used_bytes += entry_sz;
+  dyn->count += 1U;
+}
+
+typedef struct {
+  bool is_trailers;
+  bool protocol_err;
+  bool seen_regular;
+  bool seen_method;
+  bool seen_scheme;
+  bool seen_path;
+  bool seen_authority;
+  size_t decoded_list_bytes;
+} h2_hdr_parse_state_t;
+
+static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
+                                        h2_hdr_parse_state_t *st,
+                                        femu_slice_t name,
+                                        femu_slice_t val) {
+  if (name.len == 0U || femu_wire_has_strict_ctl(name.ptr, name.len) ||
+      femu_wire_has_header_ctl(val.ptr, val.len)) {
+    return FEMU_WIRE_ERR_H2_PROTOCOL;
+  }
+  /* Cap expanded header list size (`SETTINGS_MAX_HEADER_LIST_SIZE = 32 KiB`) against HPACK bombs */
+  if (name.len > FEMU_HTTP1_MAX_HEADER_BYTES || val.len > FEMU_HTTP1_MAX_HEADER_BYTES ||
+      32U + name.len + val.len > FEMU_HTTP1_MAX_HEADER_BYTES - st->decoded_list_bytes) {
+    return FEMU_WIRE_ERR_H2_PROTOCOL;
+  }
+  st->decoded_list_bytes += 32U + name.len + val.len;
+
+  /* RFC 9113 §8.2.1: HTTP/2 field names MUST be lowercase */
+  for (size_t i = 0U; i < name.len; i++) {
+    if (name.ptr[i] >= 'A' && name.ptr[i] <= 'Z') {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+  }
+  if (name.ptr[0] == ':') {
+    /* RFC 9113 §8.1.1: pseudo-headers MUST NOT appear in trailer sections or after regular fields */
+    if (st->is_trailers || st->seen_regular) {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+    if (femu_slice_eq(name, femu_slice_from_cstr(":method"))) {
+      if (st->seen_method || val.len == 0U) return FEMU_WIRE_ERR_H2_PROTOCOL;
+      st->seen_method = true;
+      out->method = val;
+    } else if (femu_slice_eq(name, femu_slice_from_cstr(":scheme"))) {
+      if (st->seen_scheme || val.len == 0U) return FEMU_WIRE_ERR_H2_PROTOCOL;
+      st->seen_scheme = true;
+      out->scheme = val;
+    } else if (femu_slice_eq(name, femu_slice_from_cstr(":path"))) {
+      if (st->seen_path || val.len == 0U || femu_wire_has_strict_ctl(val.ptr, val.len)) {
+        return FEMU_WIRE_ERR_H2_PROTOCOL;
+      }
+      st->seen_path = true;
+      out->path = val;
+    } else if (femu_slice_eq(name, femu_slice_from_cstr(":authority"))) {
+      if (st->seen_authority) return FEMU_WIRE_ERR_H2_PROTOCOL;
+      st->seen_authority = true;
+      out->authority = val;
+    } else {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+    return FEMU_WIRE_OK;
+  }
+
+  st->seen_regular = true;
+  /* RFC 9113 §8.2.1: regular field names MUST be lowercase HTTP `tchar` tokens */
+  for (size_t i = 0U; i < name.len; i++) {
+    if (!is_tchar(name.ptr[i])) {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+  }
+  /* RFC 9113 §8.2.2: connection-specific headers forbidden in HTTP/2 (`te` may only be `"trailers"`
+   * on request headers, and `proxy-connection` is forbidden alongside `connection` / `upgrade`) */
+  if (femu_slice_eq(name, femu_slice_from_cstr("connection")) ||
+      femu_slice_eq(name, femu_slice_from_cstr("proxy-connection")) ||
+      femu_slice_eq(name, femu_slice_from_cstr("transfer-encoding")) ||
+      femu_slice_eq(name, femu_slice_from_cstr("keep-alive")) ||
+      femu_slice_eq(name, femu_slice_from_cstr("upgrade"))) {
+    return FEMU_WIRE_ERR_H2_PROTOCOL;
+  }
+  if (femu_slice_eq(name, femu_slice_from_cstr("te"))) {
+    if (st->is_trailers || !femu_slice_eq(val, femu_slice_from_cstr("trailers"))) {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+    out->te = val;
+    return FEMU_WIRE_OK;
+  }
+  if (st->is_trailers) {
+    /* Disallow framing headers like `content-length` in trailer sections (`RFC 9110 §6.5.1`) */
+    if (femu_slice_eq(name, femu_slice_from_cstr("content-length"))) {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+    return FEMU_WIRE_OK;
+  }
+  if (femu_slice_eq(name, femu_slice_from_cstr("content-type"))) {
+    out->content_type = val;
+  } else if (femu_slice_eq(name, femu_slice_from_cstr("content-length"))) {
+    uint64_t cl = 0ULL;
+    if (!parse_u64_strict(trim_ows(val.ptr, val.len), &cl)) {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+    if (out->has_content_length && out->content_length != cl) {
+      return FEMU_WIRE_ERR_H2_PROTOCOL;
+    }
+    out->has_content_length = true;
+    out->content_length = cl;
+  } else if (femu_slice_eq(name, femu_slice_from_cstr("authorization"))) {
+    out->authorization = val;
+  } else if (out->extra_count < 32U) {
+    out->extras[out->extra_count].name = name;
+    out->extras[out->extra_count].value = val;
+    out->extra_count += 1U;
+  }
+  return FEMU_WIRE_OK;
+}
+
+static femu_wire_err_t hpack_decode_block_impl(femu_slice_t block,
+                                               femu_hpack_table_t *opt_dyn,
+                                               femu_arena_t *arena,
+                                               bool is_trailers,
+                                               femu_h2_req_headers_t *out_headers) {
+  if (arena == NULL || out_headers == NULL || block.len > (size_t)FEMU_HTTP1_MAX_HEADER_BYTES ||
+      (block.len > 0U && block.ptr == NULL)) {
+    return FEMU_WIRE_ERR_INVALID_INPUT;
+  }
+  memset(out_headers, 0, sizeof(*out_headers));
+  femu_hpack_table_t local_dyn;
+  femu_hpack_table_t *dyn = opt_dyn;
+  if (dyn == NULL) {
+    femu_hpack_table_init(&local_dyn, FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES);
+    dyn = &local_dyn;
+  }
+
+  uint32_t limit = (uint32_t)block.len;
+  uint32_t pos = 0U;
+  bool seen_any_header = false;
+  h2_hdr_parse_state_t hst;
+  memset(&hst, 0, sizeof(hst));
+  hst.is_trailers = is_trailers;
+
+  /* Decode the ENTIRE HPACK block even if `hst.protocol_err` latches mid-block so the connection
+   * dynamic table `dyn` remains 100% synchronized for sibling streams (`RFC 9113 §4.3 & §8.1.1`)!
+   * Once `hst.protocol_err || is_trailers` no longer needs persistent slices, roll back per-field
+   * `arena` allocations so repeated indexed opcodes cannot amplify memory. */
+  while (pos < limit) {
+    uint8_t b = block.ptr[pos];
+    bool discard_slices = hst.protocol_err || is_trailers;
+    const uint32_t kHpackFieldCkpt = 0x48504B30U;
+    bool has_cp = femu_arena_checkpoint(arena, kHpackFieldCkpt);
+
+    if ((b & 0x80U) != 0U) {
+      uint32_t idx = 0U, next = 0U;
+      if (FemuWireSpec_hpack_decode_prefix_u32(
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 7U, &idx, &next) != 0U) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      pos = next;
+      femu_slice_t name, val;
+      if (!hpack_lookup_index(idx, dyn, arena, &name, &val)) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      seen_any_header = true;
+      if (!hst.protocol_err && record_h2_header(out_headers, &hst, name, val) != FEMU_WIRE_OK) {
+        hst.protocol_err = true;
+        discard_slices = true;
+      }
+    } else if ((b & 0xC0U) == 0x40U) {
+      uint32_t idx = 0U, next = 0U;
+      if (FemuWireSpec_hpack_decode_prefix_u32(
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 6U, &idx, &next) != 0U) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      pos = next;
+      femu_slice_t name, dummy, val;
+      if (idx == 0U) {
+        femu_wire_err_t ne = hpack_decode_string(block.ptr, limit, &pos, arena, &name);
+        if (ne != FEMU_WIRE_OK) return ne;
+      } else if (!hpack_lookup_index(idx, dyn, arena, &name, &dummy)) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      femu_wire_err_t ve = hpack_decode_string(block.ptr, limit, &pos, arena, &val);
+      if (ve != FEMU_WIRE_OK) return ve;
+      hpack_dyn_insert(dyn, name, val);
+      seen_any_header = true;
+      if (!hst.protocol_err && record_h2_header(out_headers, &hst, name, val) != FEMU_WIRE_OK) {
+        hst.protocol_err = true;
+        discard_slices = true;
+      }
+    } else if ((b & 0xE0U) == 0x20U) {
+      if (seen_any_header) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      uint32_t new_sz = 0U, next = 0U;
+      if (FemuWireSpec_hpack_decode_prefix_u32(
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 5U, &new_sz, &next) != 0U ||
+          new_sz > dyn->protocol_max_bytes) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      dyn->max_bytes = new_sz;
+      hpack_dyn_evict_to(dyn, new_sz);
+      pos = next;
+    } else {
+      uint32_t idx = 0U, next = 0U;
+      if (FemuWireSpec_hpack_decode_prefix_u32(
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 4U, &idx, &next) != 0U) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      pos = next;
+      femu_slice_t name, dummy, val;
+      if (idx == 0U) {
+        femu_wire_err_t ne = hpack_decode_string(block.ptr, limit, &pos, arena, &name);
+        if (ne != FEMU_WIRE_OK) return ne;
+      } else if (!hpack_lookup_index(idx, dyn, arena, &name, &dummy)) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      femu_wire_err_t ve = hpack_decode_string(block.ptr, limit, &pos, arena, &val);
+      if (ve != FEMU_WIRE_OK) return ve;
+      seen_any_header = true;
+      if (!hst.protocol_err && record_h2_header(out_headers, &hst, name, val) != FEMU_WIRE_OK) {
+        hst.protocol_err = true;
+        discard_slices = true;
+      }
+    }
+
+    if (discard_slices && has_cp) {
+      (void)femu_arena_restore(arena, kHpackFieldCkpt);
+    }
+  }
+
+  if (hst.protocol_err) {
+    return FEMU_WIRE_ERR_H2_PROTOCOL;
+  }
+  if (!is_trailers && (!hst.seen_method || !hst.seen_scheme || !hst.seen_path)) {
+    return FEMU_WIRE_ERR_H2_PROTOCOL;
+  }
+  return FEMU_WIRE_OK;
+}
+
+femu_wire_err_t femu_hpack_decode_request_headers_ex(femu_slice_t block,
+                                                     femu_hpack_table_t *opt_dyn,
+                                                     femu_arena_t *arena,
+                                                     femu_h2_req_headers_t *out_headers) {
+  return hpack_decode_block_impl(block, opt_dyn, arena, false, out_headers);
+}
+
+femu_wire_err_t femu_hpack_decode_request_trailers(femu_slice_t block,
+                                                   femu_hpack_table_t *opt_dyn,
+                                                   femu_arena_t *arena) {
+  femu_h2_req_headers_t dummy;
+  return hpack_decode_block_impl(block, opt_dyn, arena, true, &dummy);
+}
+
+femu_wire_err_t femu_hpack_decode_request_headers(femu_slice_t block,
+                                                  femu_arena_t *arena,
+                                                  femu_h2_req_headers_t *out_headers) {
+  return femu_hpack_decode_request_headers_ex(block, NULL, arena, out_headers);
+}
+
+/* --- gRPC HTTP/2 Unary Response Encoder (`HEADERS` + `DATA` + `TRAILERS`) --- */
+
+static size_t hpack_write_prefix_int(uint8_t *dst, uint8_t first_mask_bits, uint8_t pbits, size_t val) {
+  size_t max_p = (1ULL << pbits) - 1U;
+  if (val < max_p) {
+    dst[0] = (uint8_t)(first_mask_bits | (uint8_t)val);
+    return 1U;
+  }
+  dst[0] = (uint8_t)(first_mask_bits | (uint8_t)max_p);
+  size_t pos = 1U;
+  val -= max_p;
+  while (val >= 128U) {
+    dst[pos++] = (uint8_t)(0x80U | (val & 0x7FU));
+    val >>= 7U;
+  }
+  dst[pos++] = (uint8_t)val;
+  return pos;
+}
+
+static size_t hpack_write_literal_without_index(uint8_t *dst, femu_slice_t name, femu_slice_t val) {
+  size_t pos = 0U;
+  dst[pos++] = 0x00U; /* Literal header field without indexing -- new name */
+  pos += hpack_write_prefix_int(dst + pos, 0x00U, 7U, name.len);
+  memcpy(dst + pos, name.ptr, name.len);
+  pos += name.len;
+  pos += hpack_write_prefix_int(dst + pos, 0x00U, 7U, val.len);
+  if (val.len > 0U) {
+    memcpy(dst + pos, val.ptr, val.len);
+    pos += val.len;
+  }
+  return pos;
+}
+
+bool femu_grpc_encode_unary_response(femu_arena_t *arena,
+                                     uint32_t stream_id,
+                                     uint32_t grpc_status,
+                                     femu_slice_t grpc_message,
+                                     const femu_slice_t *opt_pb_body,
+                                     femu_slice_t *out_frames) {
+  if (arena == NULL || out_frames == NULL || stream_id == 0U || stream_id > 2147483647U ||
+      (stream_id & 1U) == 0U || (grpc_message.len > 0U && grpc_message.ptr == NULL) ||
+      (opt_pb_body != NULL && opt_pb_body->len > 0U && opt_pb_body->ptr == NULL)) {
+    return false;
+  }
+  if (opt_pb_body != NULL && opt_pb_body->len > 16384U - 5U) {
+    /* Check BEFORE adding 5U to prevent `size_t` wrap and enforce `SETTINGS_MAX_FRAME_SIZE = 16384` */
+    return false;
+  }
+  femu_slice_t pct_msg = femu_slice_from_bytes(NULL, 0U);
+  if (grpc_message.len > 0U) {
+    if (!femu_grpc_percent_encode_message(grpc_message, arena, &pct_msg)) {
+      return false;
+    }
+  }
+  if (pct_msg.len > 16000U) {
+    /* Ensure encoded `HEADERS` / `TRAILERS` frame stays strictly within `16384` bytes */
+    return false;
+  }
+  uint8_t status_buf[20];
+  size_t slen = write_u64_dec(status_buf, (uint64_t)grpc_status);
+  femu_slice_t status_slice = femu_slice_from_bytes(status_buf, slen);
+
+  size_t body_wire_len = opt_pb_body != NULL ? (5U + opt_pb_body->len) : 0U;
+  size_t cap = 160U + pct_msg.len + (opt_pb_body != NULL ? (9U + body_wire_len + 96U) : 0U);
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, cap);
+  if (buf == NULL) {
+    return false;
+  }
+
+  static const femu_slice_t kContentTypeVal = {(const uint8_t *)"application/grpc", 16U};
+  static const femu_slice_t kGrpcStatusName = {(const uint8_t *)"grpc-status", 11U};
+  static const femu_slice_t kGrpcMsgName = {(const uint8_t *)"grpc-message", 12U};
+
+  size_t pos = 0U;
+  if (opt_pb_body == NULL) {
+    /* Trailers-Only single `HEADERS` frame (`END_HEADERS | END_STREAM`) */
+    size_t hstart = pos + 9U;
+    size_t hp = hstart;
+    buf[hp++] = 0x88U; /* Indexed `:status: 200` (static index 8) */
+    buf[hp++] = 0x0FU; /* Literal without indexing, static index 31 (`content-type`) */
+    buf[hp++] = 0x10U;
+    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
+    memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
+    hp += kContentTypeVal.len;
+    hp += hpack_write_literal_without_index(buf + hp, kGrpcStatusName, status_slice);
+    if (pct_msg.len > 0U) {
+      hp += hpack_write_literal_without_index(buf + hp, kGrpcMsgName, pct_msg);
+    }
+    femu_h2_write_frame_header(buf + pos,
+                               (uint32_t)(hp - hstart),
+                               FEMU_H2_FRAME_HEADERS,
+                               FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM,
+                               stream_id);
+    pos = hp;
+  } else {
+    /* 1. Initial `HEADERS` (`:status: 200`, `content-type: application/grpc`, `END_HEADERS`) */
+    size_t h1 = pos + 9U;
+    size_t hp = h1;
+    buf[hp++] = 0x88U;
+    buf[hp++] = 0x0FU;
+    buf[hp++] = 0x10U;
+    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
+    memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
+    hp += kContentTypeVal.len;
+    femu_h2_write_frame_header(
+        buf + pos, (uint32_t)(hp - h1), FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, stream_id);
+    pos = hp;
+
+    /* 2. `DATA` frame carrying 5-byte gRPC message header + Protobuf payload */
+    femu_h2_write_frame_header(
+        buf + pos, (uint32_t)body_wire_len, FEMU_H2_FRAME_DATA, 0U, stream_id);
+    pos += 9U;
+    femu_grpc_write_frame_header(buf + pos, 0U, (uint32_t)opt_pb_body->len);
+    pos += 5U;
+    if (opt_pb_body->len > 0U) {
+      memcpy(buf + pos, opt_pb_body->ptr, opt_pb_body->len);
+      pos += opt_pb_body->len;
+    }
+
+    /* 3. Trailing `HEADERS` (`grpc-status`, optional `grpc-message`, `END_HEADERS | END_STREAM`) */
+    size_t h2 = pos + 9U;
+    size_t tp = h2;
+    tp += hpack_write_literal_without_index(buf + tp, kGrpcStatusName, status_slice);
+    if (pct_msg.len > 0U) {
+      tp += hpack_write_literal_without_index(buf + tp, kGrpcMsgName, pct_msg);
+    }
+    femu_h2_write_frame_header(buf + pos,
+                               (uint32_t)(tp - h2),
+                               FEMU_H2_FRAME_HEADERS,
+                               FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM,
+                               stream_id);
+    pos = tp;
+  }
+
+  (void)slice_has_iprefix;
+  *out_frames = femu_slice_from_bytes(buf, pos);
+  return true;
+}
+
+bool femu_grpc_encode_response_headers(femu_arena_t *arena,
+                                       uint32_t stream_id,
+                                       femu_slice_t *out_frame) {
+  if (arena == NULL || out_frame == NULL || stream_id == 0U || stream_id > 2147483647U ||
+      (stream_id & 1U) == 0U) {
+    return false;
+  }
+  static const femu_slice_t kContentTypeVal = {(const uint8_t *)"application/grpc", 16U};
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 64U);
+  if (buf == NULL) return false;
+  size_t hp = 9U;
+  buf[hp++] = 0x88U;
+  buf[hp++] = 0x0FU;
+  buf[hp++] = 0x10U;
+  hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
+  memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
+  hp += kContentTypeVal.len;
+  femu_h2_write_frame_header(
+      buf, (uint32_t)(hp - 9U), FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, stream_id);
+  *out_frame = femu_slice_from_bytes(buf, hp);
+  return true;
+}
+
+bool femu_grpc_encode_response_trailers(femu_arena_t *arena,
+                                        uint32_t stream_id,
+                                        uint32_t grpc_status,
+                                        femu_slice_t grpc_message,
+                                        femu_slice_t *out_frame) {
+  if (arena == NULL || out_frame == NULL || stream_id == 0U || stream_id > 2147483647U ||
+      (stream_id & 1U) == 0U || (grpc_message.len > 0U && grpc_message.ptr == NULL)) {
+    return false;
+  }
+  femu_slice_t pct_msg = femu_slice_from_bytes(NULL, 0U);
+  if (grpc_message.len > 0U) {
+    if (!femu_grpc_percent_encode_message(grpc_message, arena, &pct_msg) || pct_msg.len > 16000U) {
+      return false;
+    }
+  }
+  uint8_t status_buf[20];
+  size_t slen = write_u64_dec(status_buf, (uint64_t)grpc_status);
+  femu_slice_t status_slice = femu_slice_from_bytes(status_buf, slen);
+  static const femu_slice_t kGrpcStatusName = {(const uint8_t *)"grpc-status", 11U};
+  static const femu_slice_t kGrpcMsgName = {(const uint8_t *)"grpc-message", 12U};
+
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 96U + pct_msg.len);
+  if (buf == NULL) return false;
+  size_t tp = 9U;
+  tp += hpack_write_literal_without_index(buf + tp, kGrpcStatusName, status_slice);
+  if (pct_msg.len > 0U) {
+    tp += hpack_write_literal_without_index(buf + tp, kGrpcMsgName, pct_msg);
+  }
+  femu_h2_write_frame_header(buf,
+                             (uint32_t)(tp - 9U),
+                             FEMU_H2_FRAME_HEADERS,
+                             FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM,
+                             stream_id);
+  *out_frame = femu_slice_from_bytes(buf, tp);
+  return true;
+}
+
+#endif /* !C2PULSE */

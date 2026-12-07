@@ -5,11 +5,14 @@
 #include <time.h>
 
 #include "femu_arena.h"
+#include "femu_clock.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
+#include "femu_server.h"
 #include "femu_slice.h"
+#include "femu_wire.h"
 
 static uint64_t monotonic_ns(void) {
   struct timespec ts;
@@ -531,13 +534,256 @@ static int cmd_bench(uint64_t iters) {
          sink_json,
          sink_crc);
 
+  /* --- Milestone 3 Reference Benchmarks --- */
+  /* Benchmark 7: RFC 3339 parse + canonical & protobuf-shortest UTC formatting */
+  static const char kTsIn[] = "2026-08-29T21:01:00.123456+09:00";
+  femu_slice_t ts_in = femu_slice_from_bytes((const uint8_t *)kTsIn, sizeof(kTsIn) - 1U);
+  volatile size_t sink_rfc = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < iters; i++) {
+    femu_i128_t inst;
+    char rfc1[FEMU_RFC3339_MAX_BYTES], rfc2[FEMU_RFC3339_MAX_BYTES];
+    size_t l1 = 0U, l2 = 0U;
+    if (femu_parse_rfc3339(ts_in, &inst, NULL) == FEMU_CLOCK_OK) {
+      (void)femu_format_rfc3339(inst, false, rfc1, &l1);
+      (void)femu_format_rfc3339(inst, true, rfc2, &l2);
+      sink_rfc += l1 + l2;
+    }
+  }
+  uint64_t dt_rfc = monotonic_ns() - t0;
+
+  /* Benchmark 8: Zero-copy HTTP/1.1 parse + Host guard + REST `:commit` path `%`-decode */
+  static const char kHttpReq[] =
+      "POST /v1/projects/demo-fireemu/databases/(default)/documents/users/alice%3A01:commit HTTP/1.1\r\n"
+      "Host: 127.0.0.1:8080\r\n"
+      "Content-Type: application/json\r\n"
+      "Content-Length: 13\r\n\r\n"
+      "{\"writes\":[]}";
+  femu_slice_t hreq_slice = femu_slice_from_bytes((const uint8_t *)kHttpReq, sizeof(kHttpReq) - 1U);
+  volatile size_t sink_wire = 0U;
+  t0 = monotonic_ns();
+  for (uint64_t i = 0ULL; i < iters; i++) {
+    femu_arena_reset_state(&arena);
+    femu_http1_req_t req;
+    femu_rest_path_t rp;
+    if (femu_http1_parse_request(hreq_slice, FEMU_FIRESTORE_MAX_REQUEST_BYTES, false, &req) == FEMU_WIRE_OK &&
+        femu_rest_split_and_decode_path(req.path_raw, &arena, &rp) == FEMU_WIRE_OK) {
+      sink_wire += rp.segment_count + rp.custom_method.len;
+    }
+  }
+  uint64_t dt_http_wire = monotonic_ns() - t0;
+
+  printf("BENCH_C_M3\trfc3339_roundtrip_ns=%.2f\thttp1_rest_wire_ns=%.2f\tsink=%zu/%zu\n",
+         (double)dt_rfc / (double)iters,
+         (double)dt_http_wire / (double)iters,
+         sink_rfc,
+         sink_wire);
+
   free(wire_a);
   free(wire_b);
   femu_arena_destroy(&arena);
   return 0;
 }
 
+static int cmd_diff_clock(void) {
+  char *line = NULL;
+  size_t cap = 0U;
+  uint8_t buf[4096];
+
+  femu_vclock_t vc;
+  femu_vclock_init_following(&vc, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U),
+                             femu_i128_zero());
+
+  while (getline(&line, &cap, stdin) > 0) {
+    size_t len = strlen(line);
+    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
+      line[--len] = '\0';
+    }
+    if (len == 0U) continue;
+    char *toks[6] = {0};
+    size_t nt = 0U;
+    char *p = line;
+    while (nt < 6U) {
+      toks[nt++] = p;
+      char *tab = strchr(p, '\t');
+      if (tab == NULL) break;
+      *tab = '\0';
+      p = tab + 1;
+    }
+    const char *op = toks[0];
+    if (strcmp(op, "RFC") == 0 && nt == 2U) {
+      size_t blen = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), buf, sizeof(buf), &blen)) return 2;
+      femu_i128_t inst;
+      if (femu_parse_rfc3339(femu_slice_from_bytes(buf, blen), &inst, NULL) != FEMU_CLOCK_OK) {
+        printf("RFC\tERR\n");
+      } else {
+        char f_std[FEMU_RFC3339_MAX_BYTES], f_pb[FEMU_RFC3339_MAX_BYTES];
+        bool ok1 = femu_format_rfc3339(inst, false, f_std, NULL) == FEMU_CLOCK_OK;
+        bool ok2 = femu_format_rfc3339(inst, true, f_pb, NULL) == FEMU_CLOCK_OK;
+        printf("RFC\tOK\t%" PRId64 "\t%" PRIu64 "\t%s\t%s\n",
+               inst.hi, inst.lo, ok1 ? f_std : "ERR", ok2 ? f_pb : "ERR");
+      }
+    } else if (strcmp(op, "VC_RESET") == 0 && nt == 3U) {
+      int64_t start_s = strtoll(toks[1], NULL, 10);
+      bool follow = atoi(toks[2]) != 0;
+      if (follow) {
+        femu_vclock_init_following(&vc, femu_i128_from_sec_nanos(start_s, 0U), femu_i128_zero());
+      } else {
+        femu_vclock_init_frozen(&vc, femu_i128_from_sec_nanos(start_s, 0U), true);
+      }
+      printf("VC_RESET\tOK\n");
+    } else if (strcmp(op, "VC_SAMPLE") == 0 && nt == 2U) {
+      int64_t reading_ns = strtoll(toks[1], NULL, 10);
+      femu_i128_t r128 = femu_i128_from_i64(reading_ns);
+      femu_i128_t now = femu_vclock_sample(&vc, r128);
+      femu_u128_t el = femu_vclock_elapsed_nanos(&vc, r128);
+      char rfc[FEMU_RFC3339_MAX_BYTES];
+      (void)femu_format_rfc3339(now, false, rfc, NULL);
+      printf("VC_SAMPLE\t%s\t%" PRIu64 "\t%u\t%" PRIu64 "\n",
+             rfc, vc.revision, vc.backwards_sets, el.lo);
+    } else if (strcmp(op, "VC_ADV") == 0 && nt == 3U) {
+      int64_t delta_ms = strtoll(toks[1], NULL, 10);
+      int64_t reading_ns = strtoll(toks[2], NULL, 10);
+      femu_i128_t r128 = femu_i128_from_i64(reading_ns);
+      femu_i128_t d;
+      (void)femu_i128_from_millis_checked(delta_ms, &d);
+      femu_clock_err_t e = femu_vclock_advance(&vc, d, r128);
+      femu_u128_t el = femu_vclock_elapsed_nanos(&vc, r128);
+      printf("VC_ADV\t%d\t%" PRIu64 "\t%u\t%" PRIu64 "\n",
+             e == FEMU_CLOCK_OK ? 1 : 0, vc.revision, vc.backwards_sets, el.lo);
+    } else if (strcmp(op, "VC_SET") == 0 && nt == 4U) {
+      int64_t target_s = strtoll(toks[1], NULL, 10);
+      bool allow_bwd = atoi(toks[2]) != 0;
+      int64_t reading_ns = strtoll(toks[3], NULL, 10);
+      femu_i128_t r128 = femu_i128_from_i64(reading_ns);
+      femu_clock_err_t e = femu_vclock_set(
+          &vc, femu_i128_from_sec_nanos(target_s, 0U), allow_bwd, r128);
+      femu_u128_t el = femu_vclock_elapsed_nanos(&vc, r128);
+      printf("VC_SET\t%d\t%" PRIu64 "\t%u\t%" PRIu64 "\n",
+             e == FEMU_CLOCK_OK ? 1 : 0, vc.revision, vc.backwards_sets, el.lo);
+    } else {
+      return 2;
+    }
+  }
+  free(line);
+  return 0;
+}
+
+static int cmd_diff_wire(void) {
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 65536U)) return 1;
+  char *line = NULL;
+  size_t cap = 0U;
+  uint8_t b1[8192], b2[8192];
+
+  while (getline(&line, &cap, stdin) > 0) {
+    size_t len = strlen(line);
+    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
+      line[--len] = '\0';
+    }
+    if (len == 0U) continue;
+    char *toks[6] = {0};
+    size_t nt = 0U;
+    char *p = line;
+    while (nt < 6U) {
+      toks[nt++] = p;
+      char *tab = strchr(p, '\t');
+      if (tab == NULL) break;
+      *tab = '\0';
+      p = tab + 1;
+    }
+    femu_arena_reset_state(&arena);
+    const char *op = toks[0];
+    if (strcmp(op, "HOST") == 0 && nt == 5U) {
+      bool is_h2 = atoi(toks[1]) != 0;
+      bool single_lbl = atoi(toks[2]) != 0;
+      int hcount = atoi(toks[3]);
+      size_t hl1 = 0U;
+      if (!decode_hex(toks[4], strlen(toks[4]), b1, sizeof(b1), &hl1)) return 2;
+      femu_slice_t hs[2];
+      hs[0] = femu_slice_from_bytes(b1, hl1);
+      hs[1] = hs[0];
+      bool ok = femu_host_guard_admits(is_h2, hs, (size_t)hcount, single_lbl);
+      printf("HOST\t%d\n", ok ? 1 : 0);
+    } else if (strcmp(op, "RESTPATH") == 0 && nt == 2U) {
+      size_t pl = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1), &pl)) return 2;
+      femu_rest_path_t rp;
+      femu_wire_err_t e = femu_rest_split_and_decode_path(femu_slice_from_bytes(b1, pl), &arena, &rp);
+      if (e != FEMU_WIRE_OK) {
+        printf("RESTPATH\tERR\t%d\n", (int)e);
+      } else {
+        printf("RESTPATH\tOK\t");
+        print_hex(rp.custom_method.ptr, rp.custom_method.len);
+        putchar('\t');
+        for (size_t i = 0U; i < rp.segment_count; i++) {
+          if (i > 0U) putchar(',');
+          print_hex(rp.segments[i].ptr, rp.segments[i].len);
+        }
+        putchar('\n');
+      }
+    } else if (strcmp(op, "GRPCMSG") == 0 && nt == 2U) {
+      size_t ml = 0U;
+      if (!decode_hex(toks[1], strlen(toks[1]), b2, sizeof(b2), &ml)) return 2;
+      femu_slice_t enc;
+      (void)femu_grpc_percent_encode_message(femu_slice_from_bytes(b2, ml), &arena, &enc);
+      printf("GRPCMSG\t%.*s\n", (int)enc.len, enc.len > 0U ? (const char *)enc.ptr : "");
+    } else {
+      return 2;
+    }
+  }
+  free(line);
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
+static int cmd_up(int argc, char **argv) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.http_port = 9099U;
+  cfg.firestore_port = 8080U;
+  cfg.project_id = "demo-fireemu";
+
+  for (int i = 2; i < argc; i++) {
+    if (strcmp(argv[i], "--firestore-port") == 0 && i + 1 < argc) {
+      cfg.firestore_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--http-port") == 0 && i + 1 < argc) {
+      cfg.http_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
+      cfg.ready_file = argv[++i];
+    } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
+      cfg.project_id = argv[++i];
+    } else if (strcmp(argv[i], "--owner-stdin") == 0) {
+      cfg.owner_stdin = true;
+    } else if (strcmp(argv[i], "--require-control-token") == 0) {
+      cfg.require_control_auth = true;
+    } else if (strcmp(argv[i], "--control-token") == 0 && i + 1 < argc) {
+      cfg.control_token_override = argv[++i];
+    } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+      ++i; /* Accepted for CLI parity with `fireemu up --only firestore` */
+    } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
+      ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
+    } else {
+      fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
+      return 2;
+    }
+  }
+
+  femu_server_t srv;
+  if (!femu_server_init(&srv, &cfg)) {
+    fprintf(stderr, "femu_cli up: failed to initialize server\n");
+    return 1;
+  }
+  int rc = femu_server_run(&srv);
+  femu_server_destroy(&srv);
+  return rc;
+}
+
 int main(int argc, char **argv) {
+  if (argc >= 2 && strcmp(argv[1], "up") == 0) {
+    return cmd_up(argc, argv);
+  }
   if (argc >= 2 && strcmp(argv[1], "diff-pb-order") == 0) {
     return cmd_diff_pb_order();
   }
@@ -553,10 +799,18 @@ int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "diff-crypto") == 0) {
     return cmd_diff_crypto();
   }
+  if (argc >= 2 && strcmp(argv[1], "diff-clock") == 0) {
+    return cmd_diff_clock();
+  }
+  if (argc >= 2 && strcmp(argv[1], "diff-wire") == 0) {
+    return cmd_diff_wire();
+  }
   if (argc >= 2 && strcmp(argv[1], "bench") == 0) {
     uint64_t iters = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 500000ULL;
     return cmd_bench(iters);
   }
-  fprintf(stderr, "Usage: %s <diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|bench [iters]>\n", argv[0]);
+  fprintf(stderr,
+          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|bench [iters]>\n",
+          argv[0]);
   return 1;
 }

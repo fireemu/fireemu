@@ -1,0 +1,457 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "femu_event_loop.h"
+
+#ifndef C2PULSE
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#define FEMU_USE_KQUEUE 1
+#include <sys/event.h>
+#include <sys/time.h>
+#elif defined(__linux__)
+#define FEMU_USE_EPOLL 1
+#include <sys/epoll.h>
+#endif
+
+bool femu_set_nonblocking_cloexec(int fd) {
+  if (fd < 0) return false;
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+    return false;
+  }
+  int fdfl = fcntl(fd, F_GETFD, 0);
+  if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) {
+    return false;
+  }
+  return true;
+}
+
+void femu_fd_close_safe(int *fd) {
+  if (fd != NULL && *fd >= 0) {
+    (void)close(*fd);
+    *fd = -1;
+  }
+}
+
+static void configure_tcp_nodelay_nosigpipe(int fd) {
+  int one = 1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
+#ifdef SO_NOSIGPIPE
+  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+#endif
+}
+
+int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port) {
+  /* Guard against embedded NUL or invalid out pointer */
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  if (!femu_set_nonblocking_cloexec(fd)) {
+    close(fd);
+    return -1;
+  }
+  if (requested_port != 0U) {
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+  }
+  configure_tcp_nodelay_nosigpipe(fd);
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(requested_port);
+
+  if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) < 0) {
+    close(fd);
+    return -1;
+  }
+  if (listen(fd, 128) < 0) {
+    close(fd);
+    return -1;
+  }
+
+  struct sockaddr_in bound;
+  socklen_t blen = (socklen_t)sizeof(bound);
+  memset(&bound, 0, sizeof(bound));
+  if (getsockname(fd, (struct sockaddr *)&bound, &blen) < 0) {
+    close(fd);
+    return -1;
+  }
+  if (out_bound_port != NULL) {
+    *out_bound_port = ntohs(bound.sin_port);
+  }
+  return fd;
+}
+
+int femu_tcp_accept_nonblocking(int listen_fd) {
+  struct sockaddr_in peer;
+  socklen_t plen = (socklen_t)sizeof(peer);
+  int cfd = accept(listen_fd, (struct sockaddr *)&peer, &plen);
+  if (cfd < 0) {
+    return -1;
+  }
+  if (!femu_set_nonblocking_cloexec(cfd)) {
+    close(cfd);
+    return -1;
+  }
+  configure_tcp_nodelay_nosigpipe(cfd);
+  return cfd;
+}
+
+/* --- Reactor Implementation --- */
+
+bool femu_event_loop_init(femu_event_loop_t *loop) {
+  if (loop == NULL) return false;
+  memset(loop, 0, sizeof(*loop));
+  loop->backend_fd = -1;
+#if defined(FEMU_USE_KQUEUE)
+  int kq = kqueue();
+  if (kq < 0) {
+    return false;
+  }
+  int fdfl = fcntl(kq, F_GETFD, 0);
+  if (fdfl >= 0) {
+    (void)fcntl(kq, F_SETFD, fdfl | FD_CLOEXEC);
+  }
+  loop->backend_fd = kq;
+  loop->initialized = true;
+  return true;
+#elif defined(FEMU_USE_EPOLL)
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  if (ep < 0) {
+    return false;
+  }
+  loop->backend_fd = ep;
+  loop->initialized = true;
+  return true;
+#else
+  loop->initialized = true;
+  return true;
+#endif
+}
+
+void femu_event_loop_destroy(femu_event_loop_t *loop) {
+  if (loop == NULL || !loop->initialized) return;
+  femu_fd_close_safe(&loop->backend_fd);
+  loop->poll_count = 0U;
+  loop->initialized = false;
+}
+
+bool femu_event_loop_add(femu_event_loop_t *loop, int fd, uint32_t mask, void *user_data) {
+  if (loop == NULL || fd < 0 || !femu_ev_mask_is_valid(mask)) {
+    return false;
+  }
+#if defined(FEMU_USE_KQUEUE)
+  struct kevent chg[2];
+  int n = 0;
+  if ((mask & FEMU_EV_READ) != 0U) {
+    EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, user_data);
+  }
+  if ((mask & FEMU_EV_WRITE) != 0U) {
+    EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, user_data);
+  }
+  return kevent(loop->backend_fd, chg, n, NULL, 0, NULL) == 0;
+#elif defined(FEMU_USE_EPOLL)
+  struct epoll_event ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.data.ptr = user_data;
+  if ((mask & FEMU_EV_READ) != 0U) ev.events |= EPOLLIN | EPOLLRDHUP;
+  if ((mask & FEMU_EV_WRITE) != 0U) ev.events |= EPOLLOUT;
+  return epoll_ctl(loop->backend_fd, EPOLL_CTL_ADD, fd, &ev) == 0;
+#else
+  if (loop->poll_count >= FEMU_EVENT_LOOP_MAX_FDS) return false;
+  size_t idx = loop->poll_count++;
+  loop->poll_fds[idx] = fd;
+  loop->poll_masks[idx] = mask;
+  loop->poll_udata[idx] = user_data;
+  return true;
+#endif
+}
+
+bool femu_event_loop_mod(femu_event_loop_t *loop, int fd, uint32_t mask, void *user_data) {
+  if (loop == NULL || fd < 0 || !femu_ev_mask_is_valid(mask)) {
+    return false;
+  }
+#if defined(FEMU_USE_KQUEUE)
+  struct kevent chg[2];
+  if ((mask & FEMU_EV_READ) != 0U) {
+    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, user_data);
+    (void)kevent(loop->backend_fd, &chg[0], 1, NULL, 0, NULL);
+  } else {
+    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    (void)kevent(loop->backend_fd, &chg[0], 1, NULL, 0, NULL);
+  }
+  if ((mask & FEMU_EV_WRITE) != 0U) {
+    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, user_data);
+    (void)kevent(loop->backend_fd, &chg[1], 1, NULL, 0, NULL);
+  } else {
+    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    (void)kevent(loop->backend_fd, &chg[1], 1, NULL, 0, NULL);
+  }
+  return true;
+#elif defined(FEMU_USE_EPOLL)
+  struct epoll_event ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.data.ptr = user_data;
+  if ((mask & FEMU_EV_READ) != 0U) ev.events |= EPOLLIN | EPOLLRDHUP;
+  if ((mask & FEMU_EV_WRITE) != 0U) ev.events |= EPOLLOUT;
+  return epoll_ctl(loop->backend_fd, EPOLL_CTL_MOD, fd, &ev) == 0;
+#else
+  for (size_t i = 0U; i < loop->poll_count; i++) {
+    if (loop->poll_fds[i] == fd) {
+      loop->poll_masks[i] = mask;
+      loop->poll_udata[i] = user_data;
+      return true;
+    }
+  }
+  return false;
+#endif
+}
+
+void femu_event_loop_del(femu_event_loop_t *loop, int fd) {
+  if (loop == NULL || fd < 0) return;
+#if defined(FEMU_USE_KQUEUE)
+  struct kevent chg[2];
+  EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+  EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+  (void)kevent(loop->backend_fd, chg, 2, NULL, 0, NULL);
+#elif defined(FEMU_USE_EPOLL)
+  (void)epoll_ctl(loop->backend_fd, EPOLL_CTL_DEL, fd, NULL);
+#else
+  for (size_t i = 0U; i < loop->poll_count; i++) {
+    if (loop->poll_fds[i] == fd) {
+      size_t last = loop->poll_count - 1U;
+      loop->poll_fds[i] = loop->poll_fds[last];
+      loop->poll_masks[i] = loop->poll_masks[last];
+      loop->poll_udata[i] = loop->poll_udata[last];
+      loop->poll_count -= 1U;
+      return;
+    }
+  }
+#endif
+}
+
+int femu_event_loop_wait(femu_event_loop_t *loop,
+                         femu_io_event_t *out_events,
+                         size_t max_events,
+                         int timeout_ms) {
+  if (loop == NULL || out_events == NULL || max_events == 0U) {
+    return -1;
+  }
+  size_t cap = max_events > FEMU_EVENT_LOOP_MAX_EVENTS ? FEMU_EVENT_LOOP_MAX_EVENTS : max_events;
+#if defined(FEMU_USE_KQUEUE)
+  struct kevent kev[FEMU_EVENT_LOOP_MAX_EVENTS];
+  struct timespec ts;
+  struct timespec *pts = NULL;
+  if (timeout_ms >= 0) {
+    ts.tv_sec = timeout_ms / 1000;
+    ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+    pts = &ts;
+  }
+  int n = kevent(loop->backend_fd, NULL, 0, kev, (int)cap, pts);
+  if (n < 0) {
+    return errno == EINTR ? 0 : -1;
+  }
+  for (int i = 0; i < n; i++) {
+    uint32_t m = 0U;
+    if (kev[i].filter == EVFILT_READ) m |= FEMU_EV_READ;
+    if (kev[i].filter == EVFILT_WRITE) m |= FEMU_EV_WRITE;
+    if ((kev[i].flags & EV_EOF) != 0U) m |= FEMU_EV_EOF;
+    if ((kev[i].flags & EV_ERROR) != 0U) m |= FEMU_EV_ERROR;
+    out_events[i].fd = (int)kev[i].ident;
+    out_events[i].events = m;
+    out_events[i].user_data = kev[i].udata;
+  }
+  return n;
+#elif defined(FEMU_USE_EPOLL)
+  struct epoll_event eev[FEMU_EVENT_LOOP_MAX_EVENTS];
+  int n = epoll_wait(loop->backend_fd, eev, (int)cap, timeout_ms);
+  if (n < 0) {
+    return errno == EINTR ? 0 : -1;
+  }
+  for (int i = 0; i < n; i++) {
+    uint32_t m = 0U;
+    if ((eev[i].events & EPOLLIN) != 0U) m |= FEMU_EV_READ;
+    if ((eev[i].events & EPOLLOUT) != 0U) m |= FEMU_EV_WRITE;
+    if ((eev[i].events & (EPOLLHUP | EPOLLRDHUP)) != 0U) m |= FEMU_EV_EOF;
+    if ((eev[i].events & EPOLLERR) != 0U) m |= FEMU_EV_ERROR;
+    out_events[i].fd = -1;
+    out_events[i].events = m;
+    out_events[i].user_data = eev[i].data.ptr;
+  }
+  return n;
+#else
+  struct pollfd pfds[FEMU_EVENT_LOOP_MAX_FDS];
+  for (size_t i = 0U; i < loop->poll_count; i++) {
+    pfds[i].fd = loop->poll_fds[i];
+    pfds[i].events = 0;
+    pfds[i].revents = 0;
+    if ((loop->poll_masks[i] & FEMU_EV_READ) != 0U) pfds[i].events |= POLLIN;
+    if ((loop->poll_masks[i] & FEMU_EV_WRITE) != 0U) pfds[i].events |= POLLOUT;
+  }
+  int rc = poll(pfds, (nfds_t)loop->poll_count, timeout_ms);
+  if (rc < 0) {
+    return errno == EINTR ? 0 : -1;
+  }
+  size_t out_n = 0U;
+  for (size_t i = 0U; i < loop->poll_count && out_n < cap; i++) {
+    if (pfds[i].revents == 0) continue;
+    uint32_t m = 0U;
+    if ((pfds[i].revents & POLLIN) != 0) m |= FEMU_EV_READ;
+    if ((pfds[i].revents & POLLOUT) != 0) m |= FEMU_EV_WRITE;
+    if ((pfds[i].revents & POLLHUP) != 0) m |= FEMU_EV_EOF;
+    if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) m |= FEMU_EV_ERROR;
+    out_events[out_n].fd = pfds[i].fd;
+    out_events[out_n].events = m;
+    out_events[out_n].user_data = loop->poll_udata[i];
+    out_n++;
+  }
+  return (int)out_n;
+#endif
+}
+
+/* --- Atomic `ready.json` Writer (`crates/fireemu/src/readiness.rs` exact parity) --- */
+
+static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
+  size_t off = 0U;
+  while (off < len) {
+    ssize_t w = write(fd, buf + off, len - off);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    off += (size_t)w;
+  }
+  return true;
+}
+
+bool femu_ready_file_publish(femu_ready_file_t *rf, const char *path, femu_slice_t json_bytes) {
+  if (rf == NULL || path == NULL || (json_bytes.len > 0U && json_bytes.ptr == NULL)) {
+    return false;
+  }
+  memset(rf, 0, sizeof(*rf));
+  size_t plen = strlen(path);
+  if (plen == 0U || plen >= sizeof(rf->path) - 32U) {
+    return false;
+  }
+  /* Reject control chars in file path (`50-input-canonicalization.md`) */
+  for (size_t i = 0U; i < plen; i++) {
+    uint8_t c = (uint8_t)path[i];
+    if (c < 0x20U || c == 0x7FU) {
+      return false;
+    }
+  }
+
+  char tmp_path[1088];
+  int n = snprintf(tmp_path, sizeof(tmp_path), "%s.ready-%ld", path, (long)getpid());
+  if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
+    return false;
+  }
+
+  /* Allocate ownership metadata BEFORE `link()` so `link()` is the final fallible operation! */
+  uint8_t *copy = (uint8_t *)malloc(json_bytes.len > 0U ? json_bytes.len : 1U);
+  if (copy == NULL) {
+    return false;
+  }
+  if (json_bytes.len > 0U) {
+    memcpy(copy, json_bytes.ptr, json_bytes.len);
+  }
+
+  int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    free(copy);
+    return false;
+  }
+  struct stat pub_st;
+  bool ok = write_all_fd(fd, json_bytes.ptr, json_bytes.len) && (fsync(fd) == 0) &&
+            (fstat(fd, &pub_st) == 0);
+  (void)close(fd);
+  if (!ok) {
+    (void)unlink(tmp_path);
+    free(copy);
+    return false;
+  }
+
+  /* `link()` atomically publishes without overwriting an existing file at `path` (`EEXIST`) */
+  if (link(tmp_path, path) != 0) {
+    (void)unlink(tmp_path);
+    free(copy);
+    return false;
+  }
+  (void)unlink(tmp_path);
+
+  memcpy(rf->path, path, plen + 1U);
+  rf->bytes = copy;
+  rf->len = json_bytes.len;
+  rf->dev = (uint64_t)pub_st.st_dev;
+  rf->ino = (uint64_t)pub_st.st_ino;
+  rf->active = true;
+  return true;
+}
+
+void femu_ready_file_withdraw(femu_ready_file_t *rf) {
+  if (rf == NULL || !rf->active) {
+    return;
+  }
+  /* Open non-blocking without following symlinks so FIFO/device replacement never hangs shutdown,
+   * and verify `(st_dev, st_ino)` + regular-file byte parity before and immediately prior to `unlink`. */
+  int open_flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+  open_flags |= O_NOFOLLOW;
+#endif
+  int fd = open(rf->path, open_flags);
+  if (fd >= 0) {
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_dev == rf->dev &&
+        (uint64_t)st.st_ino == rf->ino && (size_t)st.st_size == rf->len) {
+      bool same = true;
+      if (rf->len > 0U) {
+        uint8_t *check = (uint8_t *)malloc(rf->len);
+        if (check != NULL) {
+          size_t got = 0U;
+          while (got < rf->len) {
+            ssize_t r = read(fd, check + got, rf->len - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+          }
+          same = (got == rf->len) && (memcmp(check, rf->bytes, rf->len) == 0);
+          free(check);
+        } else {
+          same = false;
+        }
+      }
+      (void)close(fd);
+      struct stat lst;
+      if (same && lstat(rf->path, &lst) == 0 && S_ISREG(lst.st_mode) &&
+          (uint64_t)lst.st_dev == rf->dev && (uint64_t)lst.st_ino == rf->ino) {
+        (void)unlink(rf->path);
+      }
+    } else {
+      (void)close(fd);
+    }
+  }
+  free(rf->bytes);
+  rf->bytes = NULL;
+  rf->len = 0U;
+  rf->dev = 0ULL;
+  rf->ino = 0ULL;
+  rf->active = false;
+}
+
+#endif /* !C2PULSE */

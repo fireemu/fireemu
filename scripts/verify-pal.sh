@@ -20,7 +20,7 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated"
+INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated"
 
 verify_kernel() {
   label=$1
@@ -78,4 +78,16 @@ verify_kernel "femu_json" "native/json/femu_json.c" \
 verify_kernel "femu_crypto" "native/crypto/femu_crypto.c" \
   femu_b64url_encoded_len femu_b64url_decoded_len femu_sha256_rotr32 femu_crc32c_byte_sw femu_sha256_compress_block
 
-echo "All 26 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."
+# 7. femu_clock.{h,c} (5 kernels)
+verify_kernel "femu_clock" "native/io/femu_clock.c" \
+  femu_i128_cmp_limbs femu_u128_checked_add_limbs femu_is_leap_year_u32 femu_days_in_month_u32 femu_valid_rfc3339_fields
+
+# 8. femu_event_loop.{h,c} (1 kernel)
+verify_kernel "femu_event_loop" "native/io/femu_event_loop.c" \
+  femu_ev_mask_is_valid
+
+# 9. femu_wire.{h,c} (5 kernels)
+verify_kernel "femu_wire" "native/wire/femu_wire.c" \
+  femu_wire_has_strict_ctl femu_wire_has_header_ctl femu_wire_is_h2_preface24 femu_h2_write_frame_header femu_grpc_write_frame_header
+
+echo "All 37 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

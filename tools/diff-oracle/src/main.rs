@@ -12,9 +12,13 @@ use fireemu_core_firestore::field_path::{FieldPath, FieldPathError};
 use fireemu_core_firestore::path::DocumentPath;
 use fireemu_core_firestore::size::document_name_size;
 use fireemu_core_firestore::value::{GeoPoint, Timestamp, Value};
+use fireemu_core_session::clock::VirtualClock;
+use fireemu_core_session::host_guard::{admits as host_guard_admits_ref, HostPolicy};
+use fireemu_core_types::determinism::Clock;
 use fireemu_core_types::hash::{base64_standard, crc32c, Sha256};
 use fireemu_core_types::ids::DocumentId;
 use fireemu_core_types::json::{parse as parse_json_ref, JsonValue};
+use fireemu_core_types::time::{LogicalDuration, LogicalInstant};
 use fireemu_proto_firestore::google::firestore::v1 as pb;
 use fireemu_proto_firestore::google::r#type::LatLng;
 use prost::Message;
@@ -1355,6 +1359,428 @@ fn write_bench_fixtures_and_run_rust_bench(iters: u64) {
         sink_json,
         sink_crc
     );
+
+    // --- Milestone 3 Reference Benchmarks ---
+    // Rust Benchmark 7: `LogicalInstant::parse_rfc3339` + `to_rfc3339` + `to_rfc3339_protobuf`
+    let ts_in = "2026-08-29T21:01:00.123456+09:00";
+    let mut sink_rfc: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        if let Ok(inst) = LogicalInstant::parse_rfc3339(black_box(ts_in)) {
+            let s1 = inst.to_rfc3339().unwrap();
+            let s2 = inst.to_rfc3339_protobuf().unwrap();
+            sink_rfc = sink_rfc.wrapping_add(s1.len() + s2.len());
+        }
+    }
+    let dt_rfc = t0.elapsed().as_nanos() as f64;
+
+    // Rust Benchmark 8: Host guard + REST `:commit` path split + `%`-decode + UTF-8 check
+    let raw_path = "/v1/projects/demo-fireemu/databases/(default)/documents/users/alice%3A01:commit";
+    let policy = HostPolicy::default();
+    let mut sink_wire: usize = 0;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = host_guard_admits_ref(&policy, false, [black_box(&b"127.0.0.1:8080"[..])]);
+        if let Ok((segs, cm)) = rest_split_and_decode_ref(black_box(raw_path.as_bytes())) {
+            sink_wire = sink_wire.wrapping_add(segs.len() + cm.len());
+        }
+    }
+    let dt_rest_wire = t0.elapsed().as_nanos() as f64;
+
+    println!(
+        "BENCH_RUST_M3\trfc3339_roundtrip_ns={:.2}\trest_host_and_path_ns={:.2}\tsink={}/{}",
+        dt_rfc / (iters as f64),
+        dt_rest_wire / (iters as f64),
+        sink_rfc,
+        sink_wire
+    );
+}
+
+fn rest_split_and_decode_ref(raw: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>), &'static str> {
+    if raw.is_empty() || raw[0] != b'/' {
+        return Err("missing leading slash");
+    }
+    if raw.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err("ctl");
+    }
+    let last_slash = raw.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    let mut path_part = raw;
+    let mut custom_method = Vec::new();
+    if let Some(rel_colon) = raw[last_slash + 1..].iter().rposition(|&b| b == b':') {
+        let colon_idx = last_slash + 1 + rel_colon;
+        let m = &raw[colon_idx + 1..];
+        if m.is_empty() {
+            return Err("empty custom method");
+        }
+        custom_method = m.to_vec();
+        path_part = &raw[..colon_idx];
+    }
+    if path_part.len() == 1 {
+        return Ok((Vec::new(), custom_method));
+    }
+    let mut segs = Vec::new();
+    for raw_seg in path_part[1..].split(|&b| b == b'/') {
+        let mut dec = Vec::with_capacity(raw_seg.len());
+        let mut i = 0usize;
+        while i < raw_seg.len() {
+            let b = raw_seg[i];
+            if b == b'%' {
+                if i + 2 >= raw_seg.len() {
+                    return Err("pct eof");
+                }
+                let hi = (raw_seg[i + 1] as char).to_digit(16).ok_or("pct hex")?;
+                let lo = (raw_seg[i + 2] as char).to_digit(16).ok_or("pct hex")?;
+                let byte = ((hi << 4) | lo) as u8;
+                if byte == b'/' || byte == 0 {
+                    return Err("encoded slash or nul");
+                }
+                dec.push(byte);
+                i += 3;
+            } else {
+                dec.push(b);
+                i += 1;
+            }
+        }
+        std::str::from_utf8(&dec).map_err(|_| "utf8")?;
+        segs.push(dec);
+    }
+    Ok((segs, custom_method))
+}
+
+fn grpc_pct_encode_ref(msg: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(msg.len());
+    for &b in msg {
+        if b == b'%' || !(0x20..=0x7e).contains(&b) {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn run_diff_clock(c_cli: &str) {
+    let mut child = Command::new(c_cli)
+        .arg("diff-clock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-clock");
+
+    let mut rfc_cases: Vec<Vec<u8>> = vec![
+        b"1970-01-01T00:00:00Z".to_vec(),
+        b"0000-01-01T00:00:00.001Z".to_vec(),
+        b"0000-01-01T00:00:00+23:59".to_vec(),
+        b"1969-12-31T23:59:59.000001Z".to_vec(),
+        b"1969-12-31T23:59:59.999999999Z".to_vec(),
+        b"2000-02-29T12:34:56.789z".to_vec(),
+        b"2100-02-29T12:34:56Z".to_vec(),
+        b"2024-02-29T00:00:00-00:00".to_vec(),
+        b"2023-02-29T00:00:00Z".to_vec(),
+        b"2026-08-29T12:01:00Z".to_vec(),
+        b"2026-08-29t21:01:00.125+09:00".to_vec(),
+        b"2026-08-29T06:31:00.123456-05:30".to_vec(),
+        b"2026-06-30T23:59:60Z".to_vec(),
+        b"9999-12-31T23:59:59.999999999Z".to_vec(),
+        b"9999-12-31T23:59:59-23:59".to_vec(),
+        b"2026-08-29T12:00:00.Z".to_vec(),
+        b"2026-08-29T12:00:00.1234567890Z".to_vec(),
+        b"2026-08-29 12:00:00Z".to_vec(),
+        b"2026-13-01T00:00:00Z".to_vec(),
+        b"2026-00-01T00:00:00Z".to_vec(),
+        b"2026-08-00T00:00:00Z".to_vec(),
+        b"2026-08-29T24:00:00Z".to_vec(),
+        b"2026-08-29T12:60:00Z".to_vec(),
+        b"2026-08-29T12:00:00+24:00".to_vec(),
+        b"2026-08-29T12:00:00+00:60".to_vec(),
+        b"2026-08-29T12:00:00Z ".to_vec(),
+        b"".to_vec(),
+    ];
+
+    let mut rng: u64 = 0x517cc1b727220a95;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for _ in 0..300 {
+        let y = next_u64() % 10000;
+        let m = (next_u64() % 14) as u32;
+        let d = (next_u64() % 33) as u32;
+        let hh = (next_u64() % 26) as u32;
+        let mm = (next_u64() % 62) as u32;
+        let ss = (next_u64() % 62) as u32;
+        let frac_mode = next_u64() % 4;
+        let frac = match frac_mode {
+            0 => String::new(),
+            1 => format!(".{:03}", next_u64() % 1000),
+            2 => format!(".{:06}", next_u64() % 1_000_000),
+            _ => format!(".{:09}", next_u64() % 1_000_000_000),
+        };
+        let tz = match next_u64() % 3 {
+            0 => "Z".to_string(),
+            1 => format!("+{:02}:{:02}", next_u64() % 25, next_u64() % 61),
+            _ => format!("-{:02}:{:02}", next_u64() % 25, next_u64() % 61),
+        };
+        let sep = if (next_u64() & 1) == 0 { 'T' } else { 't' };
+        rfc_cases.push(format!("{y:04}-{m:02}-{d:02}{sep}{hh:02}:{mm:02}:{ss:02}{frac}{tz}").into_bytes());
+    }
+
+    // Shared simulated OS clock reading for `VirtualClock::following_with`
+    let sim_reading = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let sim_clone = sim_reading.clone();
+    let mut rust_vc = VirtualClock::following_with(
+        LogicalInstant::from_unix_seconds(1_788_004_860),
+        std::sync::Arc::new(move || i128::from(sim_clone.load(std::sync::atomic::Ordering::SeqCst))),
+        0,
+    );
+
+    #[derive(Clone)]
+    enum ClockOp {
+        Rfc(Vec<u8>),
+        Sample(i64),
+        Adv(i64, i64),
+        Set(i64, bool, i64),
+    }
+
+    let mut ops: Vec<ClockOp> = rfc_cases.into_iter().map(ClockOp::Rfc).collect();
+    let mut cur_r: i64 = 0;
+    for step in 0..120 {
+        // Occasionally jump simulated OS clock backwards to test `PeakDrift` clamping!
+        if step % 7 == 3 {
+            cur_r -= 25_000_000;
+        } else {
+            cur_r += (next_u64() % 80_000_000) as i64;
+        }
+        match next_u64() % 3 {
+            0 => ops.push(ClockOp::Sample(cur_r)),
+            1 => {
+                let dms = (next_u64() % 5000) as i64 - 500;
+                ops.push(ClockOp::Adv(dms, cur_r));
+            }
+            _ => {
+                let ts = 1_788_004_860 + ((next_u64() % 400) as i64 - 200);
+                let ab = (next_u64() & 1) != 0;
+                ops.push(ClockOp::Set(ts, ab, cur_r));
+            }
+        }
+    }
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for op in &ops {
+            match op {
+                ClockOp::Rfc(b) => writeln!(stdin, "RFC\t{}", to_hex(b)).unwrap(),
+                ClockOp::Sample(r) => writeln!(stdin, "VC_SAMPLE\t{r}").unwrap(),
+                ClockOp::Adv(dms, r) => writeln!(stdin, "VC_ADV\t{dms}\t{r}").unwrap(),
+                ClockOp::Set(ts, ab, r) => {
+                    writeln!(stdin, "VC_SET\t{ts}\t{}\t{r}", if *ab { 1 } else { 0 }).unwrap()
+                }
+            }
+        }
+    }
+
+    let out = child.wait_with_output().expect("wait diff-clock");
+    assert!(out.status.success(), "femu_cli diff-clock failed");
+    let reader = BufReader::new(&out.stdout[..]);
+    let lines: Vec<String> = reader.lines().map(|l| l.unwrap()).collect();
+    assert_eq!(lines.len(), ops.len());
+
+    for (idx, (op, line)) in ops.iter().zip(lines.iter()).enumerate() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        match op {
+            ClockOp::Rfc(raw) => {
+                let ref_res = std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|s| LogicalInstant::parse_rfc3339(s).ok());
+                match ref_res {
+                    None => assert_eq!(parts[1], "ERR", "RFC mismatch #{idx}: {:?}", String::from_utf8_lossy(raw)),
+                    Some(inst) => {
+                        assert_eq!(parts[1], "OK", "RFC false reject #{idx}: {:?}", String::from_utf8_lossy(raw));
+                        let hi: i64 = parts[2].parse().unwrap();
+                        let lo: u64 = parts[3].parse().unwrap();
+                        let c_nanos = ((hi as i128) << 64) | (lo as i128);
+                        assert_eq!(c_nanos, inst.as_nanos(), "RFC nanos #{idx}");
+                        let ref_std = inst.to_rfc3339().unwrap_or_else(|_| "ERR".to_string());
+                        let ref_pb = inst.to_rfc3339_protobuf().unwrap_or_else(|_| "ERR".to_string());
+                        assert_eq!(parts[4], ref_std, "to_rfc3339 #{idx}");
+                        assert_eq!(parts[5], ref_pb, "to_rfc3339_protobuf #{idx}");
+                    }
+                }
+            }
+            ClockOp::Sample(r) => {
+                sim_reading.store(*r, std::sync::atomic::Ordering::SeqCst);
+                let ref_now = rust_vc.now().to_rfc3339().unwrap();
+                assert_eq!(parts[1], ref_now, "VC_SAMPLE #{idx}");
+            }
+            ClockOp::Adv(dms, r) => {
+                sim_reading.store(*r, std::sync::atomic::Ordering::SeqCst);
+                let ref_ok = rust_vc.advance(LogicalDuration::from_millis(*dms)).is_ok();
+                assert_eq!(parts[1] == "1", ref_ok, "VC_ADV ok #{idx}");
+                assert_eq!(parts[2].parse::<u64>().unwrap(), rust_vc.snapshot().revision, "VC_ADV rev #{idx}");
+                assert_eq!(parts[4].parse::<u128>().unwrap(), rust_vc.snapshot().elapsed_nanos, "VC_ADV elapsed #{idx}");
+            }
+            ClockOp::Set(ts, ab, r) => {
+                sim_reading.store(*r, std::sync::atomic::Ordering::SeqCst);
+                let target = LogicalInstant::from_unix_seconds(*ts);
+                let ref_ok = if *ab {
+                    rust_vc.try_set_allow_backwards(target).is_ok()
+                } else {
+                    rust_vc.set(target).is_ok()
+                };
+                assert_eq!(parts[1] == "1", ref_ok, "VC_SET ok #{idx}");
+                assert_eq!(parts[2].parse::<u64>().unwrap(), rust_vc.snapshot().revision, "VC_SET rev #{idx}");
+                assert_eq!(parts[3].parse::<u32>().unwrap(), rust_vc.backwards_sets(), "VC_SET bwd #{idx}");
+                assert_eq!(parts[4].parse::<u128>().unwrap(), rust_vc.snapshot().elapsed_nanos, "VC_SET elapsed #{idx}");
+            }
+        }
+    }
+    println!(
+        "[diff-oracle] {} RFC 3339 + VirtualClock (`INV-TIME-001` & `PeakDrift`) ops matched reference `fireemu` 100%.",
+        ops.len()
+    );
+}
+
+fn run_diff_wire(c_cli: &str) {
+    let mut child = Command::new(c_cli)
+        .arg("diff-wire")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-wire");
+
+    let host_samples: Vec<(bool, bool, usize, &[u8])> = vec![
+        (false, false, 0, b""),
+        (false, false, 1, b"localhost"),
+        (false, false, 1, b"LOCALHOST.:8080"),
+        (false, false, 1, b"sub.localhost:9099"),
+        (false, false, 1, b"host.docker.internal:8080"),
+        (false, false, 1, b"internal"),
+        (false, true, 1, b"internal"),
+        (false, true, 1, b"firestore_svc:8080"),
+        (false, false, 1, b"firestore_svc:8080"),
+        (false, false, 1, b"ns.firebaseio.com"),
+        (false, false, 1, b"ns.firebasedatabase.app:443"),
+        (false, false, 1, b"preview.cloudworkstations.dev"),
+        (false, false, 1, b"codespace-8080.app.github.dev"),
+        (false, false, 1, b"box.home.arpa"),
+        (false, false, 1, b"my.local."),
+        (false, false, 1, b"unit.test"),
+        (false, false, 1, b"127.0.0.1:8080"),
+        (false, false, 1, b"10.0.2.2"),
+        (false, false, 1, b"010.0.0.1"),
+        (false, false, 1, b"256.0.0.1"),
+        (false, false, 1, b"[::1]:8080"),
+        (false, false, 1, b"[::]"),
+        (false, false, 1, b"[::ffff:127.0.0.1]:8080"),
+        (false, false, 1, b"[2001:db8::1]"),
+        (false, false, 1, b"[2001:db8:::1]"),
+        (false, false, 1, b"[::1]:70000"),
+        (false, false, 1, b"[::1]:"),
+        (false, false, 1, b"localhost:0"),
+        (false, false, 1, b"localhost:65535"),
+        (false, false, 1, b"localhost:65536"),
+        (false, false, 1, b"evil.example.com"),
+        (true, false, 1, b"evil.example.com"),
+        (false, false, 2, b"localhost"),
+        (true, false, 2, b"localhost"),
+        (false, false, 1, b"..localhost"),
+        (false, false, 1, b"localhost.."),
+    ];
+
+    let rest_paths: Vec<&[u8]> = vec![
+        b"/",
+        b"/v1/projects/p/databases/(default)/documents/users/alice",
+        b"/v1/projects/p/databases/(default)/documents/users/id%3A01:commit",
+        b"/v1/projects/p/databases/(default)/documents:runQuery",
+        b"/v1/projects/p/databases/(default)/documents/users/a+b%20c",
+        b"/v1/projects/p/databases/(default)/documents/users/a%2Fb",
+        b"/v1/projects/p/databases/(default)/documents/users/a%2fb",
+        b"/v1/projects/p/databases/(default)/documents/users/a%00b",
+        b"/v1/projects/p/databases/(default)/documents/users/bad%2",
+        b"/v1/projects/p/databases/(default)/documents/users/bad%ZZ",
+        b"/v1/projects/p/databases/(default)/documents/users/%FF",
+        b"/v1/projects/p/databases/(default)/documents/users/trailing:",
+        b"no_leading_slash",
+    ];
+
+    let grpc_msgs: Vec<Vec<u8>> = vec![
+        b"Request payload size exceeds the limit: 11534336 bytes.".to_vec(),
+        b"100% deterministic\nline2\t\x7f\x00\xff ~!".to_vec(),
+        (0u8..=255u8).collect(),
+    ];
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for &(is_h2, single_lbl, hc, hbytes) in &host_samples {
+            writeln!(
+                stdin,
+                "HOST\t{}\t{}\t{}\t{}",
+                if is_h2 { 1 } else { 0 },
+                if single_lbl { 1 } else { 0 },
+                hc,
+                to_hex(hbytes)
+            )
+            .unwrap();
+        }
+        for p in &rest_paths {
+            writeln!(stdin, "RESTPATH\t{}", to_hex(p)).unwrap();
+        }
+        for m in &grpc_msgs {
+            writeln!(stdin, "GRPCMSG\t{}", to_hex(m)).unwrap();
+        }
+    }
+
+    let out = child.wait_with_output().expect("wait diff-wire");
+    assert!(out.status.success(), "femu_cli diff-wire failed");
+    let lines: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(|l| l.unwrap()).collect();
+    assert_eq!(lines.len(), host_samples.len() + rest_paths.len() + grpc_msgs.len());
+
+    let mut cursor = 0usize;
+    for &(is_h2, single_lbl, hc, hbytes) in &host_samples {
+        let policy = HostPolicy::new(Vec::new(), single_lbl);
+        let iter: Vec<&[u8]> = (0..hc).map(|_| hbytes).collect();
+        let ref_ok = host_guard_admits_ref(&policy, is_h2, iter).is_ok();
+        let parts: Vec<&str> = lines[cursor].split('\t').collect();
+        assert_eq!(
+            parts[1] == "1",
+            ref_ok,
+            "HostGuard mismatch for {:?} (h2={is_h2}, single={single_lbl}, hc={hc})",
+            String::from_utf8_lossy(hbytes)
+        );
+        cursor += 1;
+    }
+
+    for &p in &rest_paths {
+        let ref_res = rest_split_and_decode_ref(p);
+        let parts: Vec<&str> = lines[cursor].split('\t').collect();
+        match ref_res {
+            Err(_) => assert_eq!(parts[1], "ERR", "RESTPATH expected ERR for {:?}", String::from_utf8_lossy(p)),
+            Ok((segs, cm)) => {
+                assert_eq!(parts[1], "OK", "RESTPATH expected OK for {:?}", String::from_utf8_lossy(p));
+                assert_eq!(parts[2], to_hex(&cm), "RESTPATH custom_method {:?}", String::from_utf8_lossy(p));
+                let seg_hex: String = segs.iter().map(|s| to_hex(s)).collect::<Vec<_>>().join(",");
+                assert_eq!(parts[3], seg_hex, "RESTPATH segments {:?}", String::from_utf8_lossy(p));
+            }
+        }
+        cursor += 1;
+    }
+
+    for m in &grpc_msgs {
+        let ref_enc = grpc_pct_encode_ref(m);
+        let parts: Vec<&str> = lines[cursor].split('\t').collect();
+        assert_eq!(parts[1], ref_enc, "GRPCMSG mismatch");
+        cursor += 1;
+    }
+
+    println!(
+        "[diff-oracle] {} HostGuard + REST `:customMethod`/`%2F` + `grpc-message` cases matched reference `fireemu` 100%.",
+        lines.len()
+    );
 }
 
 fn main() {
@@ -1369,6 +1795,8 @@ fn main() {
             run_diff_btree(c_cli);
             run_diff_json(c_cli);
             run_diff_crypto(c_cli);
+            run_diff_clock(c_cli);
+            run_diff_wire(c_cli);
         }
         "bench" => {
             let iters: u64 = args

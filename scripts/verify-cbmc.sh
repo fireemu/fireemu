@@ -14,7 +14,7 @@ if [ ! -x "$cbmc_bin" ]; then
 fi
 
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
-INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated"
+INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated"
 
 echo "[cbmc] verify_arena.c (proof_arena_lifecycle) ..."
 # shellcheck disable=SC2086
@@ -59,5 +59,20 @@ echo "[cbmc] verify_json_crypto.c (proof_json_escape_bounds) ..."
 # shellcheck disable=SC2086
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 4 \
   --function proof_json_escape_bounds verification/cbmc/verify_json_crypto.c
+
+echo "[cbmc] verify_clock_wire.c (proof_vclock_monotonic_and_timers) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 5 \
+  --function proof_vclock_monotonic_and_timers verification/cbmc/verify_clock_wire.c
+
+echo "[cbmc] verify_clock_wire.c (proof_h2_grpc_and_hpack_wire) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 7 \
+  --function proof_h2_grpc_and_hpack_wire verification/cbmc/verify_clock_wire.c
+
+echo "[cbmc] verify_clock_wire.c (proof_rest_path_and_pct_safety) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 6 \
+  --function proof_rest_path_and_pct_safety verification/cbmc/verify_clock_wire.c
 
 echo "All CBMC proofs succeeded."

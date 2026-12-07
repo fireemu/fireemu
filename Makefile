@@ -2,14 +2,17 @@ CC ?= cc
 CFLAGS ?= -std=c11 -O3 -Wall -Wextra -Werror
 CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated \
             -Inative/store -Inative/json -Inative/json/generated \
-            -Inative/crypto -Inative/crypto/generated
+            -Inative/crypto -Inative/crypto/generated \
+            -Inative/io -Inative/wire -Inative/wire/generated
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 STORE_SRCS := native/store/femu_cow_btree.c
 JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
-LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS)
+IO_SRCS := native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_server.c
+WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
+LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS)
 
 .PHONY: all build test diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all clean
 
@@ -25,7 +28,7 @@ build/femu_cli: $(LIB_SRCS) tools/femu_cli.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/femu_cli.c -o build/femu_cli
 
-test: build/test_main
+test: build/test_main build/femu_cli
 	./build/test_main
 
 diff-test: build/femu_cli

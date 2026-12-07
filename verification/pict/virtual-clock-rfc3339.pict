@@ -1,0 +1,4 @@
+Rfc3339Shape: utc_zero_frac, utc_3_digits, utc_9_digits, plus_offset_0900, minus_offset_0530, leap_day_2024_0229, reject_nonleap_2023_0229, reject_leap_sec_60, reject_year_gt_9999_fmt
+ClockMoveKind: advance_pos, advance_zero, set_forward, set_backwards_refused, set_backwards_allowed, wall_stepback_clamped
+TimerCase: no_timers, single_due, tie_deadline_fifo_order, future_not_due
+SnapshotAction: none, checkpoint_and_restore, session_reset_keeps_clock

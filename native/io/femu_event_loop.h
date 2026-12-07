@@ -1,0 +1,88 @@
+#ifndef FEMU_EVENT_LOOP_H
+#define FEMU_EVENT_LOOP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_slice.h"
+#include "pal.h"
+
+#define FEMU_EV_READ  1U
+#define FEMU_EV_WRITE 2U
+#define FEMU_EV_EOF   4U
+#define FEMU_EV_ERROR 8U
+
+#ifndef FEMU_EVENT_LOOP_MAX_EVENTS
+#define FEMU_EVENT_LOOP_MAX_EVENTS 64U
+#endif
+
+#ifndef FEMU_EVENT_LOOP_MAX_FDS
+#define FEMU_EVENT_LOOP_MAX_FDS 256U
+#endif
+
+typedef struct {
+  int fd;
+  uint32_t events;
+  void *user_data;
+} femu_io_event_t;
+
+typedef struct {
+  bool initialized;
+  int backend_fd; /* kqueue fd on BSD/macOS, epoll fd on Linux, -1 on poll fallback */
+  size_t poll_count;
+  int poll_fds[FEMU_EVENT_LOOP_MAX_FDS];
+  uint32_t poll_masks[FEMU_EVENT_LOOP_MAX_FDS];
+  void *poll_udata[FEMU_EVENT_LOOP_MAX_FDS];
+} femu_event_loop_t;
+
+typedef struct {
+  char path[1024];
+  uint8_t *bytes;
+  size_t len;
+  uint64_t dev;
+  uint64_t ino;
+  bool active;
+} femu_ready_file_t;
+
+/* --- C-with-PAL verified event mask validation kernel --- */
+
+static inline bool femu_ev_mask_is_valid(uint32_t mask)
+  _ensures(return == ((mask == 1U) || (mask == 2U) || (mask == 3U)))
+{
+  return (mask == 1U) || (mask == 2U) || (mask == 3U);
+}
+
+/* --- Non-blocking Reactor (`kqueue` / `epoll` / `poll`) --- */
+
+bool femu_event_loop_init(femu_event_loop_t *loop);
+void femu_event_loop_destroy(femu_event_loop_t *loop);
+
+bool femu_event_loop_add(femu_event_loop_t *loop, int fd, uint32_t mask, void *user_data);
+bool femu_event_loop_mod(femu_event_loop_t *loop, int fd, uint32_t mask, void *user_data);
+void femu_event_loop_del(femu_event_loop_t *loop, int fd);
+
+/* Wait up to `timeout_ms` (`< 0` = infinite, `0` = non-blocking poll).
+ * Returns number of ready events in `[0..max_events]`, or `-1` on fatal error. */
+int femu_event_loop_wait(femu_event_loop_t *loop,
+                         femu_io_event_t *out_events,
+                         size_t max_events,
+                         int timeout_ms);
+
+/* --- Non-blocking Loopback TCP Socket Helpers (`127.0.0.1`) --- */
+
+bool femu_set_nonblocking_cloexec(int fd);
+int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port);
+int femu_tcp_accept_nonblocking(int listen_fd);
+void femu_fd_close_safe(int *fd);
+
+/* --- Atomic `ready.json` Descriptor Publication (`readiness.rs` parity) ---
+ * Precondition: the parent directory of `path` should be owned by the invoking user (non-world-
+ * writable or sticky) so unprivileged processes cannot swap directory entries concurrently.
+ * `publish` stages `0600` temp bytes + `fsync` + `link()` as the final fallible step; `withdraw`
+ * opens with `O_NONBLOCK | O_NOFOLLOW` and checks `(st_dev, st_ino)` + exact byte parity. */
+
+bool femu_ready_file_publish(femu_ready_file_t *rf, const char *path, femu_slice_t json_bytes);
+void femu_ready_file_withdraw(femu_ready_file_t *rf);
+
+#endif

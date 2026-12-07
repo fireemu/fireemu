@@ -1,0 +1,283 @@
+#ifndef FEMU_WIRE_H
+#define FEMU_WIRE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_arena.h"
+#include "femu_slice.h"
+#include "pal.h"
+
+/* Fireemu protocol size bounds (`control.rs`, `serve.rs`) */
+#define FEMU_CONTROL_MAX_BODY_BYTES     (256U * 1024U)
+#define FEMU_FIRESTORE_MAX_REQUEST_BYTES (11U * 1024U * 1024U) /* 11,534,336 B */
+#define FEMU_HTTP1_MAX_HEADER_BYTES     (32U * 1024U)
+#define FEMU_HTTP1_MAX_HEADERS          64U
+#ifndef FEMU_REST_MAX_SEGMENTS
+#define FEMU_REST_MAX_SEGMENTS          216U /* Up to prefix + 100 (col, doc) pairs */
+#endif
+
+/* HTTP/2 RFC 9113 frame types & flags */
+#define FEMU_H2_FRAME_DATA          0x00U
+#define FEMU_H2_FRAME_HEADERS       0x01U
+#define FEMU_H2_FRAME_PRIORITY      0x02U
+#define FEMU_H2_FRAME_RST_STREAM    0x03U
+#define FEMU_H2_FRAME_SETTINGS      0x04U
+#define FEMU_H2_FRAME_PUSH_PROMISE  0x05U
+#define FEMU_H2_FRAME_PING          0x06U
+#define FEMU_H2_FRAME_GOAWAY        0x07U
+#define FEMU_H2_FRAME_WINDOW_UPDATE 0x08U
+#define FEMU_H2_FRAME_CONTINUATION  0x09U
+
+#define FEMU_H2_FLAG_END_STREAM     0x01U
+#define FEMU_H2_FLAG_ACK            0x01U /* On SETTINGS and PING */
+#define FEMU_H2_FLAG_END_HEADERS    0x04U
+#define FEMU_H2_FLAG_PADDED         0x08U
+#define FEMU_H2_FLAG_PRIORITY       0x20U
+
+/* HTTP/2 RFC 9113 error codes */
+#define FEMU_H2_NO_ERROR            0x00U
+#define FEMU_H2_PROTOCOL_ERROR      0x01U
+#define FEMU_H2_INTERNAL_ERROR      0x02U
+#define FEMU_H2_FLOW_CONTROL_ERROR  0x03U
+#define FEMU_H2_SETTINGS_TIMEOUT    0x04U
+#define FEMU_H2_STREAM_CLOSED       0x05U
+#define FEMU_H2_FRAME_SIZE_ERROR    0x06U
+#define FEMU_H2_REFUSED_STREAM      0x07U
+#define FEMU_H2_COMPRESSION_ERROR   0x09U
+
+/* Canonical gRPC status codes (`google.rpc.Code`) */
+#define FEMU_GRPC_OK                 0U
+#define FEMU_GRPC_INVALID_ARGUMENT   3U
+#define FEMU_GRPC_NOT_FOUND          5U
+#define FEMU_GRPC_ALREADY_EXISTS     6U
+#define FEMU_GRPC_PERMISSION_DENIED  7U
+#define FEMU_GRPC_RESOURCE_EXHAUSTED 8U
+#define FEMU_GRPC_FAILED_PRECONDITION 9U
+#define FEMU_GRPC_UNIMPLEMENTED      12U
+#define FEMU_GRPC_INTERNAL           13U
+#define FEMU_GRPC_UNAUTHENTICATED    16U
+
+typedef enum {
+  FEMU_WIRE_OK = 0,
+  FEMU_WIRE_NEED_MORE,
+  FEMU_WIRE_ERR_OOM,
+  FEMU_WIRE_ERR_INVALID_INPUT,
+  FEMU_WIRE_ERR_CONTROL_CHAR,
+  FEMU_WIRE_ERR_BAD_REQUEST,
+  FEMU_WIRE_ERR_HEADER_TOO_LARGE,
+  FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE,
+  FEMU_WIRE_ERR_SMUGGLING_HEADERS,
+  FEMU_WIRE_ERR_HOST_FORBIDDEN,
+  FEMU_WIRE_ERR_PERCENT_ENCODING,
+  FEMU_WIRE_ERR_ENCODED_SLASH,
+  FEMU_WIRE_ERR_INVALID_UTF8,
+  FEMU_WIRE_ERR_H2_PREFACE,
+  FEMU_WIRE_ERR_H2_PROTOCOL,
+  FEMU_WIRE_ERR_H2_FRAME_SIZE,
+  FEMU_WIRE_ERR_HPACK,
+  FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL,
+  FEMU_WIRE_ERR_GRPC_BAD_FLAG
+} femu_wire_err_t;
+
+typedef enum {
+  FEMU_CONN_PROTO_NEED_MORE = 0,
+  FEMU_CONN_PROTO_H2C,
+  FEMU_CONN_PROTO_HTTP1,
+  FEMU_CONN_PROTO_INVALID
+} femu_conn_proto_t;
+
+typedef struct {
+  femu_slice_t name;
+  femu_slice_t value;
+} femu_http_header_t;
+
+typedef struct {
+  femu_slice_t method;
+  femu_slice_t target;      /* Raw path + optional `?query` */
+  femu_slice_t path_raw;    /* Raw path before `?` */
+  femu_slice_t query_raw;   /* Raw query after `?` (empty if no `?`) */
+  uint8_t http_minor;       /* 0 for HTTP/1.0, 1 for HTTP/1.1 */
+  bool keep_alive;
+  bool expects_100_continue;/* Set when complete headers pass checks & carry `Expect: 100-continue` */
+  size_t header_count;
+  femu_http_header_t headers[FEMU_HTTP1_MAX_HEADERS];
+  femu_slice_t body;
+  size_t consumed_bytes;    /* Total bytes consumed from connection buffer */
+} femu_http1_req_t;
+
+typedef struct {
+  size_t segment_count;
+  femu_slice_t segments[FEMU_REST_MAX_SEGMENTS]; /* Percent-decoded UTF-8 segments */
+  femu_slice_t custom_method;                    /* Raw `:method` suffix (empty if none) */
+} femu_rest_path_t;
+
+typedef struct {
+  femu_slice_t method;       /* `:method` (e.g., `"POST"`) */
+  femu_slice_t scheme;       /* `:scheme` */
+  femu_slice_t path;         /* `:path` (e.g., `"/google.firestore.v1.Firestore/GetDocument"`) */
+  femu_slice_t authority;    /* `:authority` */
+  femu_slice_t content_type; /* `content-type` */
+  femu_slice_t te;           /* `te` */
+  femu_slice_t authorization;/* `authorization` */
+  bool has_content_length;
+  uint64_t content_length;
+  size_t extra_count;
+  femu_http_header_t extras[32];
+} femu_h2_req_headers_t;
+
+typedef struct {
+  uint32_t length;
+  uint8_t type;
+  uint8_t flags;
+  uint32_t stream_id;
+} femu_h2_frame_hdr_t;
+
+/* Connection-persistent RFC 7541 §4 HPACK dynamic table (`32 + name.len + val.len` byte eviction) */
+#define FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES 4096U
+#define FEMU_HPACK_MAX_ENTRIES             128U
+
+typedef struct {
+  uint16_t name_len;
+  uint16_t val_len;
+  uint8_t data[FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES];
+} femu_hpack_entry_t;
+
+typedef struct {
+  uint32_t protocol_max_bytes; /* Negotiated ceiling (`<= 4096`) */
+  uint32_t max_bytes;          /* Current active limit updated by `001xxxxx` */
+  uint32_t used_bytes;         /* Sum of `(32 + name_len + val_len)` across `[0..count)` */
+  size_t count;
+  femu_hpack_entry_t entries[FEMU_HPACK_MAX_ENTRIES];
+} femu_hpack_table_t;
+
+/* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
+
+/* Strict ASCII control / NUL detector (`0x00..0x1F` or `0x7F`, `50-input-canonicalization.md`) */
+bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
+  _requires(buf._length == len)
+  _ensures(len == 0 ==> !return);
+
+/* HTTP header field-value control detector: rejects `0x00..0x1F` (except HTAB `0x09`) and `0x7F` */
+bool femu_wire_has_header_ctl(_array const uint8_t *buf, size_t len)
+  _requires(buf._length == len)
+  _ensures(len == 0 ==> !return);
+
+/* Exact 24-byte HTTP/2 client connection preface check (`"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`) */
+bool femu_wire_is_h2_preface24(_array const uint8_t *buf, size_t len)
+  _requires(buf._length == len)
+  _ensures(len < 24 ==> !return);
+
+/* Write a 9-byte RFC 9113 HTTP/2 frame header with bit 31 of `stream_id` cleared */
+void femu_h2_write_frame_header(_array uint8_t *out,
+                                uint32_t len24,
+                                uint8_t ftype,
+                                uint8_t flags,
+                                uint32_t stream_id31)
+  _requires(out._length == 9 && len24 <= 16777215U && stream_id31 <= 2147483647U)
+  _ensures(out[3] == ftype && out[4] == flags && out[5] < 128U);
+
+/* Write a 5-byte gRPC length-prefixed message header */
+void femu_grpc_write_frame_header(_array uint8_t *out, uint8_t compressed, uint32_t msg_len)
+  _requires(out._length == 5 && compressed <= 1U)
+  _ensures(out[0] == compressed);
+
+/* --- Connection Preface Sniffer, Host Guard, HTTP/1.1, REST Path, & gRPC/h2c APIs --- */
+
+/* Auto-detect prior-knowledge `h2c` vs HTTP/1.x on the multiplexed Firestore port */
+femu_conn_proto_t femu_wire_sniff_connection_proto(femu_slice_t buf);
+
+/* Fireemu DNS-rebinding `Host` guard (`host_guard.rs` exact parity):
+ * skipped when `is_http2 == true`; rejects > 1 `Host` header, > 253B, or non-local hostnames. */
+bool femu_host_guard_admits(bool is_http2,
+                            const femu_slice_t *host_headers,
+                            size_t host_count,
+                            bool allow_single_label);
+
+/* Fireemu browser `Origin` loopback check (`fireemu_core_session::loopback::origin_is_local`):
+ * admits `http(s)://<loopback-authority>[/]` (`localhost`, `127.0.0.0/8`, `[::1]`, optional `:port`). */
+bool femu_origin_is_loopback(femu_slice_t origin);
+
+/* Zero-copy HTTP/1.1 request parser with `Host` guard and smuggling / body-size checks */
+femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
+                                         size_t max_body_bytes,
+                                         bool allow_single_label_host,
+                                         femu_http1_req_t *out_req);
+
+/* Lookup first header matching `lower_name` case-insensitively */
+bool femu_http1_get_header(const femu_http1_req_t *req,
+                           const char *lower_name,
+                           femu_slice_t *out_val);
+
+/* Format an HTTP/1.1 response into `arena` */
+bool femu_http1_format_response(femu_arena_t *arena,
+                                uint16_t status_code,
+                                const char *reason_phrase,
+                                const char *content_type,
+                                const femu_http_header_t *extra_headers,
+                                size_t extra_count,
+                                femu_slice_t body,
+                                bool keep_alive,
+                                femu_slice_t *out_wire);
+
+/* Split raw URL path on `:customMethod` BEFORE percent-decoding segments (`rest/mod.rs:597-669`) */
+femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
+                                                     uint8_t *dec_slab,
+                                                     size_t slab_cap,
+                                                     femu_rest_path_t *out_path);
+
+femu_wire_err_t femu_rest_split_and_decode_path(femu_slice_t raw_path,
+                                                femu_arena_t *arena,
+                                                femu_rest_path_t *out_path);
+
+/* Pulse-backed 9-byte HTTP/2 frame header & 5-byte gRPC message header decoders */
+femu_wire_err_t femu_h2_parse_frame_header(femu_slice_t buf, femu_h2_frame_hdr_t *out_hdr);
+
+femu_wire_err_t femu_grpc_parse_message(femu_slice_t buf,
+                                        femu_slice_t *out_payload,
+                                        size_t *out_consumed);
+
+/* Percent-encode `grpc-message` trailer (`production_status.rs:476-502` exact parity) */
+bool femu_grpc_percent_encode_message(femu_slice_t msg,
+                                      femu_arena_t *arena,
+                                      femu_slice_t *out_encoded);
+
+/* Decode an HPACK request header block (RFC 7541 static + connection dynamic table + Huffman) */
+void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes);
+
+femu_wire_err_t femu_hpack_decode_request_headers_ex(femu_slice_t block,
+                                                     femu_hpack_table_t *opt_dyn,
+                                                     femu_arena_t *arena,
+                                                     femu_h2_req_headers_t *out_headers);
+
+femu_wire_err_t femu_hpack_decode_request_headers(femu_slice_t block,
+                                                  femu_arena_t *arena,
+                                                  femu_h2_req_headers_t *out_headers);
+
+/* Decode an HTTP/2 request trailer block (`RFC 9113 §8.1`), keeping `opt_dyn` synchronized
+ * and rejecting `:pseudo`, uppercase, or connection-specific headers with `FEMU_WIRE_ERR_H2_PROTOCOL`. */
+femu_wire_err_t femu_hpack_decode_request_trailers(femu_slice_t block,
+                                                   femu_hpack_table_t *opt_dyn,
+                                                   femu_arena_t *arena);
+
+/* Encode unary gRPC HTTP/2 response frames (`HEADERS` + optional `DATA` + `TRAILERS`, or Trailers-Only) */
+bool femu_grpc_encode_unary_response(femu_arena_t *arena,
+                                     uint32_t stream_id,
+                                     uint32_t grpc_status,
+                                     femu_slice_t grpc_message,
+                                     const femu_slice_t *opt_pb_body,
+                                     femu_slice_t *out_frames);
+
+/* Encode split gRPC HTTP/2 response frames (`HEADERS` and `TRAILERS` independently of flow-controlled `DATA`) */
+bool femu_grpc_encode_response_headers(femu_arena_t *arena,
+                                       uint32_t stream_id,
+                                       femu_slice_t *out_frame);
+
+bool femu_grpc_encode_response_trailers(femu_arena_t *arena,
+                                        uint32_t stream_id,
+                                        uint32_t grpc_status,
+                                        femu_slice_t grpc_message,
+                                        femu_slice_t *out_frame);
+
+#endif

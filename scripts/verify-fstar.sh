@@ -19,7 +19,7 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/extract.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-for module in FemuOrderSpec FemuPbWire FemuBTreeSpec FemuJsonEscape FemuCrypto; do
+for module in FemuOrderSpec FemuPbWire FemuBTreeSpec FemuJsonEscape FemuCrypto FemuClockSpec FemuWireSpec; do
   echo "[fstar] Verifying proof/fstar/$module.fst ..."
   "$fstar" --report_assumes error --z3rlimit 30 --warn_error -288 \
     --include proof/fstar --cache_checked_modules --cache_dir "$cache" \
@@ -79,3 +79,6 @@ extract_bundle "FemuJsonEscape" "proof/fstar/FemuJsonEscape.fst" "native/json/ge
 
 extract_bundle "FemuCrypto" "proof/fstar/FemuCrypto.fst" "native/crypto/generated" \
   ct_memeq b64url_encode_sextet b64url_decode_byte b64std_encode_sextet b64std_decode_byte
+
+extract_bundle "FemuWireSpec" "proof/fstar/FemuWireSpec.fst" "native/wire/generated" \
+  grpc_msg_needs_pct_encode h2_read_frame_header grpc_read_frame_header hpack_decode_prefix_u32
