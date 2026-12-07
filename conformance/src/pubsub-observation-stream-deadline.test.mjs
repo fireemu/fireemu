@@ -362,6 +362,7 @@ test("the stream-deadline ceilings are the sums of the cells' category caps", ()
 
 test("the stream-deadline module is a pinned recorder source", () => {
   assert.ok(SOURCE_FILES.includes("conformance/src/pubsub-observation/deadline.mjs"));
+  assert.ok(SOURCE_FILES.includes("conformance/src/pubsub-observation/loopback.mjs"));
 });
 
 test("L1 reports the stream lease kept after the client drops", async () => {
@@ -815,6 +816,8 @@ test("the loopback endpoint override refuses every non-loopback host", async () 
     "127.0.0.1:8085@evil.example",
     "localhost.evil.example:80",
     "127.0.0.2:8085",
+    "evil127.0.0.1:8085",
+    ["127.0.0.1:8085"],
     "",
     undefined,
   ])
