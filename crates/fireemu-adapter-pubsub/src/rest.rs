@@ -1562,14 +1562,8 @@ async fn pull(
             .unwrap_or(100)
     };
     // Both profiles: production and the official emulator report deliveryAttempt only when the
-    // subscription has a dead-letter policy.
-    let report_attempt = handle
-        .state()
-        .subscription_config(&subscription)
-        .map_err(RestError::from_core)?
-        .dead_letter_policy
-        .is_some();
-    let received = handle
+    // subscription has a dead-letter policy, read when the messages are leased.
+    let pulled = handle
         .pull_unary(
             &subscription,
             max,
@@ -1580,10 +1574,11 @@ async fn pull(
         .await
         .map_err(RestError::from_core)?;
     let mut body = json!({});
-    if !received.is_empty() {
-        body["receivedMessages"] = json!(received
+    if !pulled.received.is_empty() {
+        body["receivedMessages"] = json!(pulled
+            .received
             .iter()
-            .map(|message| received_json(message, report_attempt, handle.paging_policy))
+            .map(|message| received_json(message, pulled.report_attempt, handle.paging_policy))
             .collect::<Vec<_>>());
     }
     Ok((StatusCode::OK, body))

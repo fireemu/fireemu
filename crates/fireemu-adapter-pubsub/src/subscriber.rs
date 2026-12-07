@@ -171,21 +171,21 @@ fn prepare_stream_response(
     max: usize,
     lease: Option<fireemu_core_types::time::LogicalDuration>,
     budget: &Arc<OutputBudget>,
-    report_attempt: bool,
     properties: Option<pb::streaming_pull_response::SubscriptionProperties>,
 ) -> Result<Option<QueuedResponse>, fireemu_core_pubsub::PubSubError> {
     let mut reservation = None;
-    let messages = handle.pull_admitted(subscription, max, lease, |messages| {
+    let pulled = handle.pull_admitted(subscription, max, lease, |messages| {
         reservation = budget.try_reserve(crate::convert::streaming_size_bound(messages));
         reservation.is_some()
     })?;
-    if messages.is_empty() {
+    if pulled.received.is_empty() {
         return Ok(None);
     }
+    // deliveryAttempt follows the dead-letter policy at this delivery, not at stream open.
     Ok(Some(QueuedResponse {
-        messages,
+        messages: pulled.received,
         subscription_properties: properties,
-        report_attempt,
+        report_attempt: pulled.report_attempt,
         policy: handle.paging_policy,
         _reservation: reservation.expect("nonempty batch admitted before leasing"),
     }))
@@ -515,24 +515,18 @@ impl Subscriber for SubscriberService {
             usize::try_from(req.max_messages.max(0)).unwrap_or(0)
         };
         // Both profiles: deliveryAttempt only with a dead-letter policy, as production and the
-        // official emulator answer.
-        let report_attempt = self
-            .handle
-            .state()
-            .subscription_config(&name)
-            .map_err(|error| status(&error))?
-            .dead_letter_policy
-            .is_some();
-        let received = self
+        // official emulator answer, read when the messages are leased.
+        let pulled = self
             .handle
             .pull_unary(&name, max, req.return_immediately)
             .await
             .map_err(|e| status(&e))?;
         Ok(Response::new(pb::PullResponse {
-            received_messages: received
+            received_messages: pulled
+                .received
                 .iter()
                 .map(|message| {
-                    received_to_proto(message, report_attempt, self.handle.paging_policy)
+                    received_to_proto(message, pulled.report_attempt, self.handle.paging_policy)
                 })
                 .collect(),
         }))
@@ -552,31 +546,24 @@ impl Subscriber for SubscriberService {
             .await?
             .ok_or_else(|| Status::invalid_argument("streaming pull opened with no request"))?;
         let name = SubscriptionName::parse(&first.subscription).map_err(|e| status(&e))?;
-        // Strict responses report subscription properties even when both flags are false.
-        // deliveryAttempt only with a dead-letter policy in both profiles, as production (30 streams of
-        // PUBSUB-OPEN-STREAM-20261207) and the official emulator answer. The emulator profile keeps
-        // reporting a missing subscription from inside the stream, as before.
-        let (report_attempt, subscription_properties) =
-            if self.handle.paging_policy == crate::PagingPolicy::Emulator {
-                let dead_letter = self
-                    .handle
-                    .state()
-                    .subscription_config(&name)
-                    .is_ok_and(|config| config.dead_letter_policy.is_some());
-                (dead_letter, None)
-            } else {
-                let state = self.handle.state();
-                let config = state
-                    .subscription_config(&name)
-                    .map_err(|error| status(&error))?;
-                (
-                    config.dead_letter_policy.is_some(),
-                    Some(pb::streaming_pull_response::SubscriptionProperties {
-                        exactly_once_delivery_enabled: false,
-                        message_ordering_enabled: config.enable_message_ordering,
-                    }),
-                )
-            };
+        // Strict responses report subscription properties even when both flags are false. The
+        // emulator profile reports a missing subscription from inside the stream. deliveryAttempt
+        // is decided per delivery (prepare_stream_response), in both profiles only with a
+        // dead-letter policy, as production (30 streams of PUBSUB-OPEN-STREAM-20261207) and the
+        // official emulator answer.
+        let subscription_properties = if self.handle.paging_policy == crate::PagingPolicy::Emulator
+        {
+            None
+        } else {
+            let state = self.handle.state();
+            let config = state
+                .subscription_config(&name)
+                .map_err(|error| status(&error))?;
+            Some(pb::streaming_pull_response::SubscriptionProperties {
+                exactly_once_delivery_enabled: false,
+                message_ordering_enabled: config.enable_message_ordering,
+            })
+        };
 
         // Proto3 has no scalar presence: omitted and explicit initial zero decode alike.
         // ACK-only follow-up frames may omit the deadline, so validate only the opener.
@@ -669,7 +656,7 @@ impl Subscriber for SubscriberService {
                             ready = false;
                             continue;
                         }
-                        match prepare_stream_response(&handle, &name, max, lease, &output_budget, report_attempt, subscription_properties) {
+                        match prepare_stream_response(&handle, &name, max, lease, &output_budget, subscription_properties) {
                             Ok(Some(response)) => {
                                 if message_limit.is_some() {
                                     outstanding_ack_ids.extend(response.messages.iter().map(|message| message.ack_id.clone()));
@@ -1403,7 +1390,7 @@ mod output_tests {
         let occupied = budget.try_reserve(2048).unwrap();
         let before = crate::convert::PAYLOAD_CLONED_BYTES.with(std::cell::Cell::get);
         assert!(
-            prepare_stream_response(&handle, &name, 100, None, &budget, true, None)
+            prepare_stream_response(&handle, &name, 100, None, &budget, None)
                 .unwrap()
                 .is_none()
         );
@@ -1412,7 +1399,7 @@ mod output_tests {
             before
         );
         drop(occupied);
-        let response = prepare_stream_response(&handle, &name, 100, None, &budget, true, None)
+        let response = prepare_stream_response(&handle, &name, 100, None, &budget, None)
             .unwrap()
             .unwrap();
         assert_eq!(response.messages[0].delivery_attempt, 1);

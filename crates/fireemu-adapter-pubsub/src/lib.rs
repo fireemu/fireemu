@@ -518,6 +518,25 @@ struct PushDeliveryTarget {
     ack_deadline: std::time::Duration,
 }
 
+/// Messages leased by one pull, with whether their delivery attempt is reported. The report is
+/// read from the subscription's configuration under the same state lock that leases the
+/// messages, so a dead-letter policy added or removed while a stream is open or a Pull waits
+/// applies to the next delivery (production and the official emulator report deliveryAttempt
+/// only with a policy).
+#[derive(Debug)]
+pub(crate) struct Pulled {
+    pub(crate) received: Vec<ReceivedMessage>,
+    pub(crate) report_attempt: bool,
+}
+
+impl Pulled {
+    fn reports_attempt(state: &PubSubState, subscription: &SubscriptionName) -> bool {
+        state
+            .subscription_config(subscription)
+            .is_ok_and(|config| config.dead_letter_policy.is_some())
+    }
+}
+
 impl PubSubHandle {
     /// Builds a handle over shared state, the clock and an optional Functions bridge.
     #[must_use]
@@ -950,6 +969,7 @@ impl PubSubHandle {
         max: usize,
     ) -> Result<Vec<ReceivedMessage>, PubSubError> {
         self.pull_batched(subscription, max, OrderedPullBatching::Mixed)
+            .map(|pulled| pulled.received)
     }
 
     fn pull_batched(
@@ -957,7 +977,7 @@ impl PubSubHandle {
         subscription: &SubscriptionName,
         max: usize,
         batching: OrderedPullBatching,
-    ) -> Result<Vec<ReceivedMessage>, PubSubError> {
+    ) -> Result<Pulled, PubSubError> {
         let times = self.lease_times();
         let _dead_letter = self.lock_dead_letter();
         self.pull_batched_locked(subscription, max, batching, times)
@@ -971,13 +991,18 @@ impl PubSubHandle {
         max: usize,
         batching: OrderedPullBatching,
         times: fireemu_core_pubsub::DeliveryTimes,
-    ) -> Result<Vec<ReceivedMessage>, PubSubError> {
-        let outcome = {
+    ) -> Result<Pulled, PubSubError> {
+        let (outcome, report_attempt) = {
             let mut state = self.state();
-            state.pull_with_dead_letters_batching(subscription, max, times, batching)?
+            let outcome =
+                state.pull_with_dead_letters_batching(subscription, max, times, batching)?;
+            (outcome, Pulled::reports_attempt(&state, subscription))
         };
         self.commit_dead_letters_locked(&outcome.dead_lettered);
-        Ok(outcome.received)
+        Ok(Pulled {
+            received: outcome.received,
+            report_attempt,
+        })
     }
 
     /// Atomically admits adapter output storage between broker selection and delivery leases.
@@ -988,24 +1013,28 @@ impl PubSubHandle {
         max: usize,
         lease: Option<fireemu_core_types::time::LogicalDuration>,
         admit: impl FnOnce(&[&StoredMessage]) -> bool,
-    ) -> Result<Vec<ReceivedMessage>, PubSubError> {
+    ) -> Result<Pulled, PubSubError> {
         #[cfg(test)]
         self.stream_pull_checks.fetch_add(1, Ordering::Relaxed);
         let _dead_letter = self.lock_dead_letter();
         let times = self.lease_times();
-        let outcome = {
+        let (outcome, report_attempt) = {
             let mut state = self.state();
-            state.pull_with_dead_letters_admitted(
+            let outcome = state.pull_with_dead_letters_admitted(
                 subscription,
                 max,
                 times,
                 OrderedPullBatching::Mixed,
                 lease,
                 admit,
-            )?
+            )?;
+            (outcome, Pulled::reports_attempt(&state, subscription))
         };
         self.commit_dead_letters_locked(&outcome.dead_lettered);
-        Ok(outcome.received)
+        Ok(Pulled {
+            received: outcome.received,
+            report_attempt,
+        })
     }
 
     /// Notifications drive delivery. A bounded safety recheck also handles a raw registry/clock
@@ -1063,7 +1092,7 @@ impl PubSubHandle {
         subscription: &SubscriptionName,
         max: usize,
         return_immediately: bool,
-    ) -> Result<Vec<ReceivedMessage>, PubSubError> {
+    ) -> Result<Pulled, PubSubError> {
         // Recorded production unary Pull separates unkeyed and keyed messages on ordered
         // subscriptions (H1 R11/N13). StreamingPull and push have no such evidence and stay mixed.
         let batching = if self.paging_policy == PagingPolicy::Strict {
@@ -1079,13 +1108,13 @@ impl PubSubHandle {
         let cadence = std::time::Duration::from_millis(25);
         let mut ticks = tokio::time::interval_at(started + cadence, cadence);
         loop {
-            let received = self.pull_batched(subscription, max, batching)?;
-            if !received.is_empty() {
-                return Ok(received);
+            let pulled = self.pull_batched(subscription, max, batching)?;
+            if !pulled.received.is_empty() {
+                return Ok(pulled);
             }
             tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(deadline) => return Ok(Vec::new()),
+                () = tokio::time::sleep_until(deadline) => return Ok(pulled),
                 _ = ticks.tick() => {}
             }
         }
@@ -1621,6 +1650,7 @@ impl PubSubHandle {
             let times = self.lease_times();
             let received = self
                 .pull_batched_locked(&work.subscription, 100, OrderedPullBatching::Mixed, times)
+                .map(|pulled| pulled.received)
                 .unwrap_or_default();
             (times, received)
         };
@@ -3222,7 +3252,10 @@ mod dispatch_tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(received, [] as [fireemu_core_pubsub::ReceivedMessage; 0]);
+        assert_eq!(
+            received.received,
+            [] as [fireemu_core_pubsub::ReceivedMessage; 0]
+        );
         assert!(started.elapsed() >= std::time::Duration::from_secs(20));
     }
 
@@ -3249,7 +3282,10 @@ mod dispatch_tests {
             .expect("an empty strict unary pull outlived its bound")
             .unwrap();
         let elapsed = started.elapsed();
-        assert_eq!(received, [] as [fireemu_core_pubsub::ReceivedMessage; 0]);
+        assert_eq!(
+            received.received,
+            [] as [fireemu_core_pubsub::ReceivedMessage; 0]
+        );
         assert!(elapsed >= bound, "returned after {elapsed:?}");
         assert!(
             elapsed <= bound + std::time::Duration::from_millis(25 + 1_000),
@@ -3593,7 +3629,8 @@ mod dispatch_tests {
         };
         let in_flight = handle
             .pull_batched(&subscription, 1, OrderedPullBatching::Mixed)
-            .unwrap();
+            .unwrap()
+            .received;
         assert_eq!(in_flight.len(), 1);
         handle
             .update_push_config(&subscription, fireemu_core_pubsub::PushConfig::default())
@@ -4021,7 +4058,8 @@ mod dispatch_tests {
                 )
                 .await
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .received,
                 [] as [fireemu_core_pubsub::ReceivedMessage; 0]
             );
             let missing = SubscriptionName::new("demo-app", "missing").unwrap();
@@ -4037,7 +4075,7 @@ mod dispatch_tests {
                 tokio::time::timeout(std::time::Duration::from_millis(100), &mut future).await;
             if policy == PagingPolicy::Emulator {
                 assert_eq!(
-                    result.unwrap().unwrap(),
+                    result.unwrap().unwrap().received,
                     [] as [fireemu_core_pubsub::ReceivedMessage; 0]
                 );
             } else {
@@ -4057,7 +4095,11 @@ mod dispatch_tests {
                 )
                 .unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let received = handle.pull_unary(&subscription, 1, true).await.unwrap();
+            let received = handle
+                .pull_unary(&subscription, 1, true)
+                .await
+                .unwrap()
+                .received;
             assert_eq!(received.len(), 1);
             assert_eq!(received[0].message.message.data, b"available");
         }
