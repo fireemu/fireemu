@@ -338,8 +338,8 @@ jobs:
           save-if: "false"
       - name: install pinned targeted-mutation
         run: |
-          cargo install targeted-mutation --version '=0.25.1' --locked
-          cargo tmt --version | tee /dev/stderr | grep -qx "cargo-tmt 0.25.1"
+          cargo install targeted-mutation --version '=0.27.0' --locked
+          cargo tmt --version | tee /dev/stderr | grep -qx "cargo-tmt 0.27.0"
       - name: fetch locked dependency graph for offline authority checks
         run: cargo fetch --locked
       - uses: pnpm/action-setup@v4.3.0

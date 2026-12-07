@@ -1,4 +1,4 @@
-# Known cargo-tmt (0.25.1) baseline findings for tools/ci/mutation-critical.txt.
+# Known cargo-tmt (0.27.0) baseline findings for tools/ci/mutation-critical.txt.
 # Format: one `<package>|<finding.id>` key per line. Lines starting with `#` are comments.
 # New critical findings outside this file fail `nightly` and `critical` heavy-verification runs (exit 2).
 # Remove entries as tests or code eliminate the corresponding gaps.

@@ -5,7 +5,7 @@
 Install the version used by the workspace campaign runner:
 
 ```bash
-cargo install targeted-mutation --version '=0.23.0' --locked
+cargo install targeted-mutation --version '=0.27.0' --locked
 ```
 
 Run mutation tests from an independent, credential-free checkout in a loopback-only sandbox. On a Fireemu development machine, use the local mutation sandbox and run its guard before executing mutants. Give direct invocations their own work directory. TMT sets both Cargo output directories inside it. Keep the paths outside the source checkout so reports and caches stay out of later scans.
@@ -81,7 +81,7 @@ Retain the tool version, source commit, selection diff, reviewed list, test argu
 
 ## Rust: scheduled runs on GitHub
 
-`heavy-verification.yml` runs targeted mutation testing (`cargo tmt` 0.23.0 via `tools/ci/tmt-ci-run.py`) on a schedule, on the default branch only. All three runs reuse the `mutants` package-matrix job and `tools/ci/tmt-summary.py` merge; they only choose which packages and scopes to analyse.
+`heavy-verification.yml` runs targeted mutation testing (`cargo tmt` 0.27.0 via `tools/ci/tmt-ci-run.py`) on a schedule, on the default branch only. All three runs reuse the `mutants` package-matrix job and `tools/ci/tmt-summary.py` merge; they only choose which packages and scopes to analyse.
 
 | Run | When | What is analysed | A new finding |
 | --- | --- | --- | --- |
@@ -108,7 +108,7 @@ pnpm -C ui mutation -- --since "$(git merge-base origin/main HEAD)" --undo-chang
 pnpm -C ui mutation -- src/lib/rtdbTree.ts --test src/lib/rtdbTree.test.ts --mutators full
 ```
 
-The UI pins `targeted-mutation` 0.11.3 in `ui/package.json` and `ui/pnpm-lock.yaml`. Rerun `pnpm -C ui mutation:sanity` after Vitest or dependency upgrades.
+The UI pins `targeted-mutation` 0.11.8 in `ui/package.json` and `ui/pnpm-lock.yaml`. Rerun `pnpm -C ui mutation:sanity` after Vitest or dependency upgrades.
 
 For targeted Playwright analysis, supply a Playwright config with a managed `webServer` that serves the UI from TMT's temporary source copy. The ordinary Playwright config uses the daemon's prebuilt UI assets. For mutation runs, serve the copied sources through Vite, forward `/ui/api` to the local daemon, and provide the runtime bootstrap that the daemon normally injects. Select the relevant spec with `--test` and pass `--runner playwright --mutators targeted` to `pnpm -C ui mutation`.
 
