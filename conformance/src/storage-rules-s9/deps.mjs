@@ -13,7 +13,7 @@ import { PROJECT, REQUEST_TIMEOUT_MS } from "./plan.mjs";
 // send even when the machine holds credentials (2026-11-11: a mutation pass of another lane reached
 // production through a work copy).
 export const LAUNCH_FLAG = "FIREEMU_STORAGE_RULES_LAUNCH";
-export const LAUNCH_FAMILIES = ["s9", "case"];
+export const LAUNCH_FAMILIES = ["s9", "case", "xsvc"];
 
 /** Throws unless the process environment holds the flag, for `family` when one is named, else for any known family. */
 export function requireLaunch(family) {

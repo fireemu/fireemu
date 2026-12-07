@@ -57,8 +57,8 @@ function execWith(tokens = []) {
 }
 
 describe("choosing the family", () => {
-  it("knows exactly the s9 and case families, and refuses any other name", () => {
-    assert.deepEqual(Object.keys(PLANS).toSorted(), ["case", "s9"]);
+  it("knows exactly the s9, case and xsvc families, and refuses any other name", () => {
+    assert.deepEqual(Object.keys(PLANS).toSorted(), ["case", "s9", "xsvc"]);
     assert.equal(planFor("case"), CASE_PLAN);
     assert.equal(planFor("s9"), S9_PLAN);
     for (const bad of ["", "S9", "cases", "__proto__", "constructor", undefined])

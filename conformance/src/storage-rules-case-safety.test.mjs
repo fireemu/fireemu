@@ -61,7 +61,7 @@ describe("this process", () => {
     assert.equal(process.env[LAUNCH_FLAG], undefined);
     assert.throws(() => requireLaunch(), /production sending needs/);
     assert.throws(() => requireLaunch("case"), /production sending needs/);
-    assert.deepEqual(LAUNCH_FAMILIES, ["s9", "case"]);
+    assert.deepEqual(LAUNCH_FAMILIES, ["s9", "case", "xsvc"]);
   });
 });
 
