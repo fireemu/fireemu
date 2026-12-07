@@ -345,7 +345,18 @@ function streamDeadlinePlan() {
     framesIn: streamCells * 6,
     largePublishes: 0,
   });
-  return { ...plan, selection: "stream-deadline", groups: ["G4", "G7"], caps, cells };
+  // Cells run one after another; only L1 holds two leases at once. The expected wall time assumes
+  // production setup calls of about 5 s each; sourceWallMs is the enforced bound.
+  const schedule = {
+    order: cells.map((cell) => cell.id),
+    concurrentCells: [],
+    concurrentWithinCell: { L1: "both leases are dropped together and polled alternately" },
+    sourceRequestsPerRecording: caps.sourceRequests,
+    recoveryRequestsPerRecording: caps.G7.requests,
+    sourceWallMsPerRecording: caps.sourceWallMs,
+    expectedWallMsPerRecording: 1800000,
+  };
+  return { ...plan, selection: "stream-deadline", groups: ["G4", "G7"], caps, cells, schedule };
 }
 export function validatePlan(value) {
   if (JSON.stringify(value) !== JSON.stringify(makePlan(value?.selection ?? "full")))

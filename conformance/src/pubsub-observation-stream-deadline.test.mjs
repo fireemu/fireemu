@@ -753,3 +753,122 @@ test("the L1 poll offsets are every 3 s to 45 s, then every 30 s from 60 s to 66
     ].map((seconds) => seconds * 1000),
   );
 });
+
+test("the stream-deadline plan states its schedule, wall time and requests per recording", () => {
+  const plan = makePlan(SELECTION);
+  assert.deepEqual(plan.schedule, {
+    order: plan.cells.map((cell) => cell.id),
+    concurrentCells: [],
+    concurrentWithinCell: { L1: "both leases are dropped together and polled alternately" },
+    sourceRequestsPerRecording: plan.caps.sourceRequests,
+    recoveryRequestsPerRecording: plan.caps.G7.requests,
+    sourceWallMsPerRecording: plan.caps.sourceWallMs,
+    expectedWallMsPerRecording: 1800000,
+  });
+  assert.equal(plan.schedule.sourceRequestsPerRecording, 232);
+  assert.equal(plan.schedule.sourceWallMsPerRecording, 3060000);
+});
+
+test("each recording creates fresh names and never reuses a name inside a recording", async () => {
+  const created = async (runId) => {
+    const names = [];
+    for (const cell of makePlan(SELECTION).cells) {
+      const clock = { value: 0 },
+        meter = createMeter({ now: () => clock.value, plan: makePlan(SELECTION) }),
+        world = pubsubWorld({ clock });
+      meter.enter(cell);
+      await runCell({
+        cell,
+        meter,
+        wire: {
+          now: world.now,
+          call: (call) => world.call(call),
+          open: (options) => world.open({ ...options, meter }),
+        },
+        ledger: createLedger(),
+        runId,
+        journal: { write: () => {} },
+        sleep: async (ms) => {
+          clock.value += ms;
+        },
+      });
+      for (const call of world.calls)
+        if (call.method.startsWith("Create")) names.push(call.request.name);
+    }
+    return names;
+  };
+  const first = await created("37d8d9944543"),
+    second = await created("c998f7bee30a");
+  assert.equal(first.length, 27);
+  assert.equal(new Set(first).size, first.length);
+  assert.equal(new Set(second).size, second.length);
+  assert.ok(first.every((name) => !second.includes(name)));
+  assert.ok(first.every((name) => name.includes("/fe37d8d9944543-")));
+});
+
+test("the loopback endpoint override refuses every non-loopback host", async () => {
+  const { loopbackEndpoint } = await import("./pubsub-observation/loopback.mjs");
+  for (const host of [
+    "pubsub.googleapis.com:443",
+    "10.0.0.1:8085",
+    "127.0.0.1",
+    "127.0.0.1:8085@evil.example",
+    "localhost.evil.example:80",
+    "127.0.0.2:8085",
+    "",
+    undefined,
+  ])
+    assert.throws(() => loopbackEndpoint(host), /loopback-only endpoint override/, String(host));
+  const seen = [];
+  const endpoint = loopbackEndpoint("127.0.0.1:8085", {
+    fetch: async (url) => {
+      seen.push(url);
+      return "ok";
+    },
+  });
+  assert.equal(
+    await endpoint.fetch("https://pubsub.googleapis.com/v1/projects/p/topics/t?x=1", {}),
+    "ok",
+  );
+  assert.deepEqual(seen, ["http://127.0.0.1:8085/v1/projects/p/topics/t?x=1"]);
+  assert.throws(() => endpoint.fetch("https://oauth2.googleapis.com/token"), /non-Pub\/Sub origin/);
+  for (const host of ["localhost:1", "[::1]:2"]) assert.equal(loopbackEndpoint(host).host, host);
+});
+
+test("record and A2 modes refuse an endpoint override before admission", async () => {
+  const { main } = await import("./pubsub-observation/record.mjs");
+  const args = (mode) => [
+    mode,
+    ...["authority", "descriptor", "packet", "E", "V", "lock", "out"].flatMap((key) => [
+      `--${key}`,
+      `/x/${key}`,
+    ]),
+    "--run-id",
+    "37d8d9944543",
+  ];
+  for (const mode of ["--record", "--a2"])
+    for (const env of [
+      { PUBSUB_EMULATOR_HOST: "127.0.0.1:8085" },
+      { PUBSUB_EMULATOR_HOST: "" },
+      { FIREEMU_PUBSUB_OBSERVATION_ENDPOINT: "127.0.0.1:8085" },
+    ])
+      await assert.rejects(
+        main(args(mode), {
+          env,
+          admit: () => {
+            throw new Error("admission reached");
+          },
+        }),
+        /endpoint override refused in record mode/,
+        `${mode} ${JSON.stringify(env)}`,
+      );
+  await assert.rejects(
+    main(args("--record"), {
+      env: {},
+      admit: () => {
+        throw new Error("admission reached");
+      },
+    }),
+    /admission reached/,
+  );
+});

@@ -20,6 +20,7 @@ export const SOURCE_FILES = Object.freeze([
     "deadline",
     "journal",
     "ledger",
+    "loopback",
     "metadata",
     "meter",
     "payload",

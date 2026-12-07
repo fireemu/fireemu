@@ -11,6 +11,7 @@ import { createWire } from "./wire.mjs";
 import { createCredentials } from "./credentials.mjs";
 import { createJournal, writeExclusive } from "./journal.mjs";
 import { runCell, recoverA2 } from "./scenarios.mjs";
+import { refuseEndpointOverride } from "./loopback.mjs";
 
 export function parseArgs(args) {
   const result = { mode: "prepare" };
@@ -102,6 +103,8 @@ export async function main(args = process.argv.slice(2), deps = {}) {
     );
     return descriptor;
   }
+  // A dry-run endpoint override never reaches a recording, whatever host it names.
+  refuseEndpointOverride(deps.env ?? process.env);
   const admission = (deps.admit ?? admit)(options);
   const plan = validatePlan(admission.plan);
   const input = options.a2 ? recoveryInput(admission, options.runId) : null;
