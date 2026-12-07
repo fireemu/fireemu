@@ -114,7 +114,7 @@ test("a server end keeps its code, details and time from the stream's status, an
       polls: 3,
       visibleAfterMs: 95020.7,
       visibleByMs: 107300.1,
-      pullCapReached: false,
+      pullCapReached: true,
     },
   });
   c.result();
@@ -133,7 +133,7 @@ test("a server end keeps its code, details and time from the stream's status, an
     polls: 3,
     visibleAfterMs: 95021,
     visibleByMs: 107300,
-    pullCapReached: false,
+    pullCapReached: true,
   });
 });
 
@@ -166,6 +166,7 @@ test("frames of other streams and other cells are not counted", () => {
   c.add({
     event: "stream-frame",
     cellId: "L1",
+    stream: "a1",
     direction: "in",
     elapsedMs: 5000,
     body: { receivedMessages: [{ ackId: "x", message: {} }] },
@@ -397,4 +398,17 @@ test("the fixture tool exits 1 when a reported recording is incomplete", async (
     main(["report", "--fixture", fixture, "--capture", paths[1]], () => {}),
     1,
   );
+});
+
+test("a frame that arrives after the delivery wait does not make the stream delivered", () => {
+  const c = capture();
+  c.frame("b3", 31500);
+  c.observation("b3", {
+    delivered: false,
+    end: { kind: "no-delivery", code: null, sinceDeliveryMs: null },
+  });
+  const [stream] = reduceOpenStreamCapture(c.rows).cells.W1.streams;
+  assert.equal(stream.delivered, false);
+  assert.equal(stream.redeliveriesSinceDeliveryMs, null);
+  assert.equal(stream.deliveryAttempts, null);
 });

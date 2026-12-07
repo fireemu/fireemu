@@ -133,10 +133,10 @@ async function observeStream(ctx, entry, published, shared) {
       else row.end = { kind: "unknown", code, sinceDeliveryMs: at - delivered };
       break;
     }
-    stream.cancel("unacked-owned-delivery");
     if (row.end.kind !== "server") return row;
-    // After the service ended the stream: unary Pull from the cut, every pollIntervalMs, until the
-    // message is visible or the watch ends. The stream is never reopened.
+    // After the service ended the stream (the finally below cancels it unacknowledged): unary Pull
+    // from the cut, every pollIntervalMs, until the message is visible or the watch ends. The stream
+    // is never reopened.
     const cut = meter.clock();
     const afterDrop = {
       cutSinceDeliveryMs: cut - delivered,
