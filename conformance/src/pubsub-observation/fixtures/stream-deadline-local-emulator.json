@@ -1,0 +1,165 @@
+{
+  "schema": 1,
+  "source": {
+    "evidenceKind": "local",
+    "profile": "emulator",
+    "version": "0.79.0",
+    "runId": "48f44cb36c3c",
+    "envelopeId": "PUBSUB-STREAM-DEADLINE-20261207",
+    "sourceHead": "bf3cb3691de1684ea2ee3c3a3f898cdc867548c8",
+    "captureSha256": "60c862c07889926d8cc81da91caea1b9e74ba079dcca0c3bf34a358de76a6507"
+  },
+  "cells": {
+    "L1": {
+      "complete": true,
+      "leases": [
+        {
+          "subscriptionSeconds": 600,
+          "streamSeconds": 10,
+          "visibleAfterMs": 9011,
+          "visibleByMs": 12021
+        },
+        {
+          "subscriptionSeconds": 10,
+          "streamSeconds": 600,
+          "visibleAfterMs": 599906,
+          "visibleByMs": 629923
+        }
+      ]
+    },
+    "L2": {
+      "complete": true,
+      "subscriptionSeconds": 120,
+      "messages": [
+        {
+          "message": "before-update",
+          "streamSeconds": 10,
+          "redeliveryMs": 9984,
+          "observedUntilMs": null
+        },
+        {
+          "message": "after-update",
+          "streamSeconds": 30,
+          "redeliveryMs": 29993,
+          "observedUntilMs": null
+        }
+      ],
+      "endCode": null
+    },
+    "O1": {
+      "complete": true,
+      "openerSeconds": 1,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 9994,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O2": {
+      "complete": true,
+      "openerSeconds": 2,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 10002,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O3": {
+      "complete": true,
+      "openerSeconds": 3,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 9999,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O4": {
+      "complete": true,
+      "openerSeconds": 4,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 9997,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O5": {
+      "complete": true,
+      "openerSeconds": 5,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 10016,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O6": {
+      "complete": true,
+      "openerSeconds": 6,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 10013,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O7": {
+      "complete": true,
+      "openerSeconds": 7,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 10003,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O8": {
+      "complete": true,
+      "openerSeconds": 8,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 10009,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O9": {
+      "complete": true,
+      "openerSeconds": 9,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": 10012,
+      "observedUntilMs": null,
+      "endCode": null
+    },
+    "O601": {
+      "complete": true,
+      "openerSeconds": 601,
+      "subscriptionSeconds": 30,
+      "accepted": true,
+      "refusalCode": null,
+      "redeliveryMs": null,
+      "observedUntilMs": 89996,
+      "endCode": 1
+    },
+    "K1": {
+      "complete": true,
+      "seekOk": true,
+      "before": [
+        0,
+        1,
+        2
+      ],
+      "after": [
+        0,
+        1,
+        2
+      ],
+      "marginMs": 30009
+    }
+  }
+}

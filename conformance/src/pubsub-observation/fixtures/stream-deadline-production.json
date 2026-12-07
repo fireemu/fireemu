@@ -1,0 +1,329 @@
+{
+  "schema": 1,
+  "recordings": [
+    {
+      "source": {
+        "evidenceKind": "production",
+        "runId": "5ec7d9d4a52a",
+        "envelopeId": "PUBSUB-STREAM-DEADLINE-20261207",
+        "sourceHead": "6a3d08d1e761394190c31695ea1bc78e19734f7c",
+        "captureSha256": "0eba9bb4724d9cc88807d1f821d89dee9abb1fa23e22d4064aa36fd860d0c632"
+      },
+      "cells": {
+        "L1": {
+          "complete": true,
+          "leases": [
+            {
+              "subscriptionSeconds": 600,
+              "streamSeconds": 10,
+              "visibleAfterMs": 7873,
+              "visibleByMs": 11271
+            },
+            {
+              "subscriptionSeconds": 10,
+              "streamSeconds": 600,
+              "visibleAfterMs": 598279,
+              "visibleByMs": 629465
+            }
+          ]
+        },
+        "L2": {
+          "complete": true,
+          "subscriptionSeconds": 120,
+          "messages": [
+            {
+              "message": "before-update",
+              "streamSeconds": 10,
+              "redeliveryMs": null,
+              "observedUntilMs": 85123
+            },
+            {
+              "message": "after-update",
+              "streamSeconds": 30,
+              "redeliveryMs": null,
+              "observedUntilMs": 82425
+            }
+          ],
+          "endCode": 14
+        },
+        "O1": {
+          "complete": true,
+          "openerSeconds": 1,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 83555,
+          "endCode": 14
+        },
+        "O2": {
+          "complete": true,
+          "openerSeconds": 2,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 68354,
+          "endCode": 14
+        },
+        "O3": {
+          "complete": true,
+          "openerSeconds": 3,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 71013,
+          "endCode": 14
+        },
+        "O4": {
+          "complete": true,
+          "openerSeconds": 4,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 88021,
+          "endCode": 1
+        },
+        "O5": {
+          "complete": true,
+          "openerSeconds": 5,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 87986,
+          "endCode": 1
+        },
+        "O6": {
+          "complete": true,
+          "openerSeconds": 6,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 88075,
+          "endCode": 1
+        },
+        "O7": {
+          "complete": true,
+          "openerSeconds": 7,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 88109,
+          "endCode": 1
+        },
+        "O8": {
+          "complete": true,
+          "openerSeconds": 8,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 88596,
+          "endCode": 1
+        },
+        "O9": {
+          "complete": true,
+          "openerSeconds": 9,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 88282,
+          "endCode": 1
+        },
+        "O601": {
+          "complete": true,
+          "openerSeconds": 601,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 87998,
+          "endCode": 1
+        },
+        "K1": {
+          "complete": true,
+          "seekOk": true,
+          "before": [
+            0,
+            1,
+            2
+          ],
+          "after": [
+            0,
+            1,
+            2
+          ],
+          "marginMs": 30593
+        }
+      }
+    },
+    {
+      "source": {
+        "evidenceKind": "production",
+        "runId": "b69833f192a1",
+        "envelopeId": "PUBSUB-STREAM-DEADLINE-20261207",
+        "sourceHead": "6a3d08d1e761394190c31695ea1bc78e19734f7c",
+        "captureSha256": "a3549e0bcb7bcc52c777ddf0089764a120b4bb5d2e4947d17bb7d2b35d6d7716"
+      },
+      "cells": {
+        "L1": {
+          "complete": true,
+          "leases": [
+            {
+              "subscriptionSeconds": 600,
+              "streamSeconds": 10,
+              "visibleAfterMs": 8142,
+              "visibleByMs": 11566
+            },
+            {
+              "subscriptionSeconds": 10,
+              "streamSeconds": 600,
+              "visibleAfterMs": 598151,
+              "visibleByMs": 629640
+            }
+          ]
+        },
+        "L2": {
+          "complete": true,
+          "subscriptionSeconds": 120,
+          "messages": [
+            {
+              "message": "before-update",
+              "streamSeconds": 10,
+              "redeliveryMs": null,
+              "observedUntilMs": 87917
+            },
+            {
+              "message": "after-update",
+              "streamSeconds": 30,
+              "redeliveryMs": null,
+              "observedUntilMs": 85323
+            }
+          ],
+          "endCode": 1
+        },
+        "O1": {
+          "complete": true,
+          "openerSeconds": 1,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": 65062,
+          "observedUntilMs": null,
+          "endCode": null
+        },
+        "O2": {
+          "complete": true,
+          "openerSeconds": 2,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 87992,
+          "endCode": 1
+        },
+        "O3": {
+          "complete": true,
+          "openerSeconds": 3,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": 64805,
+          "observedUntilMs": null,
+          "endCode": null
+        },
+        "O4": {
+          "complete": true,
+          "openerSeconds": 4,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": 66180,
+          "observedUntilMs": null,
+          "endCode": null
+        },
+        "O5": {
+          "complete": true,
+          "openerSeconds": 5,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 74418,
+          "endCode": 14
+        },
+        "O6": {
+          "complete": true,
+          "openerSeconds": 6,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 68575,
+          "endCode": 14
+        },
+        "O7": {
+          "complete": true,
+          "openerSeconds": 7,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": 66054,
+          "observedUntilMs": null,
+          "endCode": null
+        },
+        "O8": {
+          "complete": true,
+          "openerSeconds": 8,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 88587,
+          "endCode": 1
+        },
+        "O9": {
+          "complete": true,
+          "openerSeconds": 9,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 88617,
+          "endCode": 1
+        },
+        "O601": {
+          "complete": true,
+          "openerSeconds": 601,
+          "subscriptionSeconds": 30,
+          "accepted": true,
+          "refusalCode": null,
+          "redeliveryMs": null,
+          "observedUntilMs": 77051,
+          "endCode": 14
+        },
+        "K1": {
+          "complete": true,
+          "seekOk": true,
+          "before": [
+            0,
+            1,
+            2
+          ],
+          "after": [
+            0,
+            1,
+            2
+          ],
+          "marginMs": 30561
+        }
+      }
+    }
+  ]
+}
