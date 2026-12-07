@@ -1,7 +1,7 @@
-import { constants, lstatSync } from "node:fs";
+import { constants, lstatSync, readFileSync } from "node:fs";
 import { lstat, mkdir, open } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withAssembledRun } from "./assemble-run.mjs";
 import { createSingleAttemptHttpsTransport } from "./http-transport.mjs";
@@ -35,8 +35,9 @@ export function pinnedPaths(root) {
 }
 
 /**
- * The main checkout above `start`: the nearest ancestor whose `.git` is a directory. A linked worktree has a `.git` file, so
- * the walk continues past it to the checkout that owns it.
+ * The main checkout above `start`: the nearest ancestor whose `.git` is a directory. A linked worktree has a `.git` file
+ * that names its administrative directory in the checkout that owns it, wherever the worktree lives (it need not be below
+ * that checkout); a `.git` file that does not is passed over and the walk continues.
  */
 export function mainRepositoryRoot(start) {
   let current = resolve(start);
@@ -44,10 +45,32 @@ export function mainRepositoryRoot(start) {
     let stat = null;
     try { stat = lstatSync(join(current, ".git")); } catch (error) { if (error?.code !== "ENOENT") throw error; }
     if (stat?.isDirectory()) return current;
+    const owner = stat?.isFile() ? worktreeOwner(current) : null;
+    if (owner !== null) return owner;
     const parent = dirname(current);
     if (parent === current) refuse("main repository root not found");
     current = parent;
   }
+}
+
+/**
+ * The checkout that owns the linked worktree at `worktree`, or null when its `.git` file does not describe one: the file
+ * names `<owner>/.git/worktrees/<name>`, that directory's `gitdir` names the file back, and `<owner>/.git` is a directory.
+ */
+function worktreeOwner(worktree) {
+  const gitFile = join(worktree, ".git");
+  const text = (path) => { try { return readFileSync(path, "utf8"); } catch { return null; } };
+  const named = /^gitdir: (.+)\n$/.exec(text(gitFile) ?? "")?.[1];
+  if (named === undefined) return null;
+  const admin = resolve(worktree, named);
+  const worktrees = dirname(admin);
+  const gitDir = dirname(worktrees);
+  if (basename(worktrees) !== "worktrees" || basename(gitDir) !== ".git") return null;
+  const back = text(join(admin, "gitdir"));
+  if (back === null || resolve(admin, back.replace(/\n$/, "")) !== gitFile) return null;
+  let stat = null;
+  try { stat = lstatSync(gitDir); } catch { return null; }
+  return stat.isDirectory() ? dirname(gitDir) : null;
 }
 
 /** The owner ledger, read fresh on every call: a regular file of this user that nobody else can write, read without following a link. */

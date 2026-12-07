@@ -207,6 +207,49 @@ test("the main checkout is found above a linked worktree, whose .git is a file",
   );
 });
 
+test("a linked worktree outside the checkout resolves to the checkout that owns it, and only through a .git file that checkout confirms", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "storage-rules-entry-outside-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = join(base, "checkout");
+  const worktree = join(base, "elsewhere", "feature");
+  const admin = join(root, ".git", "worktrees", "feature");
+  await mkdir(admin, { recursive: true });
+  await mkdir(join(worktree, "conformance", "src", "storage-rules"), { recursive: true });
+  const inside = join(worktree, "conformance", "src", "storage-rules");
+  await writeFile(join(worktree, ".git"), `gitdir: ${admin}\n`);
+  await writeFile(join(admin, "gitdir"), `${join(worktree, ".git")}\n`);
+  assert.equal(mainRepositoryRoot(inside), root);
+  assert.equal(mainRepositoryRoot(worktree), root);
+  const notFound = /main repository root not found/;
+  // The administrative directory names another worktree's .git file.
+  await writeFile(join(admin, "gitdir"), `${join(base, "elsewhere", "other", ".git")}\n`);
+  assert.throws(() => mainRepositoryRoot(inside), notFound);
+  // It has no back reference at all.
+  await rm(join(admin, "gitdir"));
+  assert.throws(() => mainRepositoryRoot(inside), notFound);
+  await writeFile(join(admin, "gitdir"), `${join(worktree, ".git")}\n`);
+  // The named directory is not `<owner>/.git/worktrees/<name>`.
+  for (const stray of [join(root, ".git", "modules", "feature"), join(root, "git", "worktrees", "feature")]) {
+    await mkdir(stray, { recursive: true });
+    await writeFile(join(stray, "gitdir"), `${join(worktree, ".git")}\n`);
+    await writeFile(join(worktree, ".git"), `gitdir: ${stray}\n`);
+    assert.throws(() => mainRepositoryRoot(inside), notFound);
+  }
+  // The file is not a gitdir line.
+  for (const body of ["", `gitdir: ${admin}`, `${admin}\n`, `gitdir: ${admin}\nextra\n`]) {
+    await writeFile(join(worktree, ".git"), body);
+    assert.throws(() => mainRepositoryRoot(inside), notFound);
+  }
+  // The owner's .git is itself a file.
+  const fake = join(base, "fake");
+  await mkdir(fake);
+  await writeFile(join(fake, ".git"), "gitdir: nowhere\n");
+  await writeFile(join(worktree, ".git"), `gitdir: ${join(fake, ".git", "worktrees", "feature")}\n`);
+  assert.throws(() => mainRepositoryRoot(inside), notFound);
+  await writeFile(join(worktree, ".git"), `gitdir: ${admin}\n`);
+  assert.equal(mainRepositoryRoot(inside), root);
+});
+
 test("the real binding of this file resolves to a main checkout that has the runs directory the recordings use", async () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const root = mainRepositoryRoot(here);
