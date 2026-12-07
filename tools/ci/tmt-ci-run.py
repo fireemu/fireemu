@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "0.25.1"
+VERSION = "0.27.0"
 CRITICAL_ENTRY = re.compile(r"^crates/[A-Za-z0-9_./-]+\.rs$")
 
 

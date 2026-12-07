@@ -255,6 +255,7 @@ public final class TestWorld {
         timeout: TimeInterval
     ) throws -> [String: Any] {
         let deadline = Date().addingTimeInterval(timeout)
+        // tmt:ignore[comparison-boundary] the clock never reads the deadline's exact instant in a way a test can fix
         while Date() < deadline {
             if !process.isRunning {
                 let stderr = (try? String(contentsOf: stderrFile, encoding: .utf8)) ?? ""
@@ -440,6 +441,7 @@ public final class TestWorld {
         if process.isRunning {
             process.terminate()
             let deadline = Date().addingTimeInterval(5)
+            // tmt:ignore[comparison-boundary] the clock never reads the deadline's exact instant in a way a test can fix
             while process.isRunning && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.02)
             }

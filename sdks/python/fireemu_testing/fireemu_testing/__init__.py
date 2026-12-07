@@ -438,6 +438,7 @@ class TestWorld:
                 env=daemon_env,
             )
             deadline = time.monotonic() + self._startup_timeout_s
+            # tmt:ignore the clock never reads the deadline's exact instant in a way a test can fix
             while time.monotonic() < deadline:
                 if self._proc.poll() is not None:
                     self._stderr_file.flush()

@@ -199,4 +199,131 @@ final class TestWorldTests: XCTestCase {
             }
         }
     }
+
+    /// A mock daemon that writes a ready descriptor with the given pid expression and hosting URL.
+    private func writeMockDaemon(
+        in tmpDir: URL,
+        pid: String,
+        hostingUrl: String,
+        beforeReady: String = "",
+        afterReady: String = "sys.stdin.read()"
+    ) throws -> URL {
+        let serverScript = tmpDir.appendingPathComponent("mock_fireemu.py")
+        let py = """
+        import http.server, json, os, sys, threading
+        from pathlib import Path
+        args = sys.argv[1:]
+        ready_file = Path(args[args.index("--ready-file") + 1])
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _h(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                if n: self.rfile.read(n)
+                b = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            def do_GET(self): self._h()
+            def do_POST(self): self._h()
+            def do_DELETE(self): self._h()
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        port = s.server_address[1]
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        \(beforeReady)
+        ready_file.write_text(json.dumps({
+            "schemaVersion": 1,
+            "pid": \(pid),
+            "projectId": "demo-swift",
+            "controlUrl": f"http://127.0.0.1:{port}",
+            "controlToken": "mock-token",
+            "environment": {},
+            "hostingUrl": "\(hostingUrl)",
+        }))
+        \(afterReady)
+        s.shutdown()
+        """
+        try py.write(to: serverScript, atomically: true, encoding: .utf8)
+        let mockBin = tmpDir.appendingPathComponent("fireemu")
+        try "#!/bin/sh\nexec /usr/bin/python3 \"\(serverScript.path)\" \"$@\"\n"
+            .write(to: mockBin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+        return mockBin
+    }
+
+    private func options(_ mockBin: URL, startupTimeoutSeconds: TimeInterval = 30) -> TestWorldOptions {
+        TestWorldOptions(
+            binaryPath: mockBin.path,
+            projectId: "demo-swift",
+            services: ["firestore"],
+            noConfigDiscovery: true,
+            startupTimeoutSeconds: startupTimeoutSeconds
+        )
+    }
+
+    func testReadyPidMustBePositive() async throws {
+        // The daemon's pid is at least 1: a descriptor naming pid 0 or below is not ready, and pid 1 is.
+        for pid in ["0", "-1"] {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let mockBin = try writeMockDaemon(in: tmpDir, pid: pid, hostingUrl: "http://127.0.0.1:18085")
+            do {
+                _ = try await TestWorld(options: options(mockBin, startupTimeoutSeconds: 1.5))
+                XCTFail("pid \(pid) must not be ready")
+            } catch TestWorldError.startupTimedOut {
+            }
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let mockBin = try writeMockDaemon(in: tmpDir, pid: "1", hostingUrl: "http://127.0.0.1:18085")
+        try await withTestWorld(options: options(mockBin)) { world in
+            XCTAssertEqual(world.endpoints["hosting"]?.port, 18085)
+        }
+    }
+
+    func testAnEndpointWithoutAPortTakesItsSchemeDefault() async throws {
+        for (url, port) in [("https://example.test", 443), ("http://example.test", 80)] {
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let mockBin = try writeMockDaemon(in: tmpDir, pid: "os.getpid()", hostingUrl: url)
+            try await withTestWorld(options: options(mockBin)) { world in
+                XCTAssertEqual(world.endpoints["hosting"]?.port, port, url)
+                XCTAssertEqual(world.endpoints["hosting"]?.host, "example.test")
+            }
+        }
+    }
+
+    func testDisposeLetsTheDaemonExitAfterSigterm() async throws {
+        // A daemon that needs a moment after SIGTERM finishes its shutdown: dispose waits for it
+        // rather than killing it at once.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let marker = tmpDir.appendingPathComponent("clean-exit")
+        let mockBin = try writeMockDaemon(
+            in: tmpDir,
+            pid: "os.getpid()",
+            hostingUrl: "http://127.0.0.1:18085",
+            beforeReady: """
+            import signal, time
+            def _term(*_):
+                time.sleep(0.3)
+                Path("\(marker.path)").write_text("done")
+                os._exit(0)
+            signal.signal(signal.SIGTERM, _term)
+            """,
+            afterReady: "while True: time.sleep(60)"
+        )
+        let world = try await TestWorld(options: options(mockBin))
+        world.dispose()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+    }
 }

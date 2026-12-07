@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from fireemu_testing import create_test_world
@@ -75,7 +76,7 @@ MOCK_DAEMON_SCRIPT = textwrap.dedent(
 
     descriptor = {
         "schemaVersion": 1,
-        "pid": os.getpid(),
+        "pid": int(os.environ.get("MOCK_READY_PID", os.getpid())),
         "projectId": "demo-mock",
         "controlUrl": f"http://127.0.0.1:{port}",
         "controlToken": "mock-token",
@@ -176,6 +177,21 @@ class PythonTestWorldUnitTests(unittest.TestCase):
             launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR)
             with create_test_world(binary_path=launcher, services=("firestore",)) as world:
                 self.assertEqual(world.endpoints["firestore"].port, 18080)
+
+    def test_ready_pid_must_be_positive(self):
+        # The daemon's pid is at least 1: a descriptor naming pid 0 or below is not ready, and
+        # pid 1 is.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mock_bin = _write_mock_binary(Path(tmpdir))
+            for pid in ("0", "-1"):
+                with mock.patch.dict(os.environ, {"MOCK_READY_PID": pid}):
+                    with self.assertRaises(TimeoutError, msg=pid):
+                        create_test_world(
+                            binary_path=mock_bin, services=("firestore",), startup_timeout_s=1.5
+                        )
+            with mock.patch.dict(os.environ, {"MOCK_READY_PID": "1"}):
+                with create_test_world(binary_path=mock_bin, services=("firestore",)) as world:
+                    self.assertEqual(world.descriptor["pid"], 1)
 
     def test_validation_guards_and_boundaries(self):
         from fireemu_testing import _parse_endpoint
@@ -336,6 +352,8 @@ class ConfigDiscoveryTests(unittest.TestCase):
             self.assertFalse(_trusts_owner(502, euid=0, sudo_uid=bad), bad)
         self.assertFalse(_trusts_owner(4294967295, euid=0, sudo_uid="4294967296"))
         self.assertTrue(_trusts_owner(4294967295, euid=0, sudo_uid="4294967295"))
+        # Eleven digits never name a u32, even when the owner is given as the same number.
+        self.assertFalse(_trusts_owner(10000000000, euid=0, sudo_uid="10000000000"))
         # Rust reads any number of leading zeros; Python's int() limit must not refuse them.
         self.assertTrue(_trusts_owner(502, euid=0, sudo_uid="0" * 4301 + "502"))
         self.assertTrue(_trusts_owner(502, euid=0, sudo_uid="+" + "0" * 4301 + "502"))
