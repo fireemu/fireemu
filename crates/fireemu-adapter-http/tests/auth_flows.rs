@@ -1232,6 +1232,36 @@ fn email_link_sign_in_creates_a_verified_passwordless_user() {
 }
 
 #[test]
+fn an_email_link_account_restored_without_the_sign_in_flag_still_lists_email_link() {
+    // An export that lists the `emailLink` provider without `emailLinkSignin` restores an
+    // account attributed to the email link whose flag is unset; the core sign-in leaves the
+    // same state before the handler sets the flag.
+    let s = state();
+    s.store
+        .lock()
+        .unwrap()
+        .sign_in_with_email_link(
+            "restored@example.com",
+            LogicalInstant::from_unix_seconds(1_788_004_860),
+        )
+        .unwrap();
+    let (status, methods) = post(
+        &s,
+        &format!("{V1}/accounts:createAuthUri"),
+        &json!({"identifier": "restored@example.com", "continueUri": "http://localhost"}),
+    );
+    assert_eq!(status, 200, "{methods}");
+    assert_eq!(methods["registered"], true);
+    assert_eq!(methods["signinMethods"], json!(["emailLink"]));
+    assert_eq!(methods["allProviders"], json!(["emailLink"]));
+    // The lookup's `password` provider entry follows the same attribution.
+    let store = s.store.lock().unwrap();
+    let account = store.user_by_email("restored@example.com").unwrap();
+    assert!(!account.email_link_signin);
+    assert!(account.lists_password_provider());
+}
+
+#[test]
 fn email_link_codes_match_case_insensitively_and_store_canonical_email() {
     let s = state();
     let (status, issued) = admin(
