@@ -795,3 +795,71 @@ test("record and A2 modes refuse an endpoint override for the open-stream select
         /endpoint override refused in record mode/,
       );
 });
+
+// The pairwise table of the coverage ledger (condition of the watched stream, redeliveries before
+// its end, how it ends, the after-drop answer, whether the service sends deliveryAttempt).
+const PAIRWISE = `
+a	none	window	na	absent
+c	several	server14	visible	present
+e	cap	window	na	present
+d	one	serverOther	never	absent
+b	several	serverOther	visible	absent
+e	none	server14	never	present
+e	several	serverOther	never	absent
+c	one	window	na	absent
+d	cap	window	na	present
+d	several	server14	visible	absent
+a	cap	window	na	present
+b	cap	window	na	present
+a	one	server14	visible	present
+c	none	serverOther	never	present
+d	none	server14	visible	present
+b	none	server14	never	present
+b	one	serverOther	never	absent
+e	one	server14	visible	present
+a	several	window	na	absent
+c	cap	window	na	absent
+a	several	serverOther	never	absent
+`
+  .trim()
+  .split("\n")
+  .map((line) => line.split("\t"));
+
+test("the pairwise table of the coverage ledger is recorded as the world answered", async () => {
+  const intervals = { none: null, one: 130000, several: 45000, cap: 20000 };
+  const expectedCount = {
+    none: () => 0,
+    one: () => 1,
+    several: (cut) => (cut ? 3 : 5),
+    cap: () => 7,
+  };
+  for (const [group, redeliveries, end, afterDrop, attempt] of PAIRWISE) {
+    const target = `${group}2`;
+    const cut = end !== "window";
+    const { result, rows } = await runOpenStream({
+      redeliveryMs: () => intervals[redeliveries],
+      cutMs: (label) => (cut && label === target ? 150000 : null),
+      cutCode: end === "serverOther" ? 13 : 14,
+      visibleAfterCutMs: () => (afterDrop === "visible" ? 25000 : null),
+      deliveryAttempt: attempt === "present",
+    });
+    const name = `${group} ${redeliveries} ${end} ${afterDrop} ${attempt}`;
+    assert.equal(result.complete, true, `${name}: ${result.reason}`);
+    const row = byStream(rows)[target];
+    assert.equal(row.redeliveriesSinceDeliveryMs.length, expectedCount[redeliveries](cut), name);
+    assert.equal(
+      row.end.kind,
+      cut ? "server" : redeliveries === "cap" ? "redelivery-cap" : "window",
+      name,
+    );
+    assert.equal(row.end.code, cut ? (end === "serverOther" ? 13 : 14) : null, name);
+    if (!cut) assert.equal(row.afterDrop, null, name);
+    else if (afterDrop === "visible")
+      assert.equal(typeof row.afterDrop.visibleByMs, "number", name);
+    else assert.equal(row.afterDrop.visibleByMs, null, name);
+    assert.ok(
+      row.deliveryAttempts.every((value) => (attempt === "present" ? value > 0 : value === null)),
+      name,
+    );
+  }
+});
