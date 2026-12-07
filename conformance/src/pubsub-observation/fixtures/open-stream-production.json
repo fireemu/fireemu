@@ -1,0 +1,912 @@
+{
+  "schema": 1,
+  "recordings": [
+    {
+      "source": {
+        "evidenceKind": "production",
+        "runId": "4fecb1138e60",
+        "envelopeId": "PUBSUB-OPEN-STREAM-20261207",
+        "sourceHead": "dfd1c92b390d89eda06a619fd2d631150be31505",
+        "captureSha256": "d8542a1b4909ab366010f625449a1f43861cc9539bcecfc6b8eb36bab94062f3"
+      },
+      "cells": {
+        "W1": {
+          "complete": true,
+          "streams": [
+            {
+              "stream": "c1",
+              "group": "c",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 60,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 64972
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 64964,
+                "polls": 1,
+                "visibleAfterMs": 64964,
+                "visibleByMs": 66547,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "a1",
+              "group": "a",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 69991
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 69990,
+                "polls": 1,
+                "visibleAfterMs": 69990,
+                "visibleByMs": 71452,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "c3",
+              "group": "c",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 60,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 71315
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 71311,
+                "polls": 1,
+                "visibleAfterMs": 71311,
+                "visibleByMs": 72758,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "e1",
+              "group": "e",
+              "subscriptionSeconds": 30,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "10",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 79300
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 79289,
+                "polls": 1,
+                "visibleAfterMs": 79289,
+                "visibleByMs": 80731,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "c2",
+              "group": "c",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 60,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 85733
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 85734,
+                "polls": 1,
+                "visibleAfterMs": 85734,
+                "visibleByMs": 87170,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "b3",
+              "group": "b",
+              "subscriptionSeconds": 60,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 92356
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 92353,
+                "polls": 1,
+                "visibleAfterMs": 92353,
+                "visibleByMs": 93917,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "a2",
+              "group": "a",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 112155
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 112138,
+                "polls": 1,
+                "visibleAfterMs": 112138,
+                "visibleByMs": 113554,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "e3",
+              "group": "e",
+              "subscriptionSeconds": 30,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "10",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 113586
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 113586,
+                "polls": 1,
+                "visibleAfterMs": 113586,
+                "visibleByMs": 115019,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "d2",
+              "group": "d",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 120,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 77886
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 77878,
+                "polls": 5,
+                "visibleAfterMs": 107879,
+                "visibleByMs": 120358,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "d1",
+              "group": "d",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 120,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 110151
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 110146,
+                "polls": 2,
+                "visibleAfterMs": 110146,
+                "visibleByMs": 120802,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "d3",
+              "group": "d",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 120,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 87827
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 87819,
+                "polls": 5,
+                "visibleAfterMs": 117820,
+                "visibleByMs": 129298,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "e2",
+              "group": "e",
+              "subscriptionSeconds": 30,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "10",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [
+                65864
+              ],
+              "intervalsMs": [
+                65864
+              ],
+              "deliveryAttempts": [
+                null,
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 129959
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 129944,
+                "polls": 1,
+                "visibleAfterMs": 129944,
+                "visibleByMs": 131502,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "b2",
+              "group": "b",
+              "subscriptionSeconds": 60,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [
+                64761
+              ],
+              "intervalsMs": [
+                64761
+              ],
+              "deliveryAttempts": [
+                null,
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 142278
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 142276,
+                "polls": 1,
+                "visibleAfterMs": 142276,
+                "visibleByMs": 143858,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "b1",
+              "group": "b",
+              "subscriptionSeconds": 60,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [
+                65507
+              ],
+              "intervalsMs": [
+                65507
+              ],
+              "deliveryAttempts": [
+                null,
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 178269
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 178255,
+                "polls": 1,
+                "visibleAfterMs": 178255,
+                "visibleByMs": 179808,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "a3",
+              "group": "a",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [
+                64940
+              ],
+              "intervalsMs": [
+                64940
+              ],
+              "deliveryAttempts": [
+                null,
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 179664
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 179652,
+                "polls": 1,
+                "visibleAfterMs": 179652,
+                "visibleByMs": 181218,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "source": {
+        "evidenceKind": "production",
+        "runId": "3f45978665df",
+        "envelopeId": "PUBSUB-OPEN-STREAM-20261207",
+        "sourceHead": "dfd1c92b390d89eda06a619fd2d631150be31505",
+        "captureSha256": "36fe095810c913517e5fb09312f3fae9419e40bd62686857c79e94abf1bcc5a4"
+      },
+      "cells": {
+        "W1": {
+          "complete": true,
+          "streams": [
+            {
+              "stream": "e1",
+              "group": "e",
+              "subscriptionSeconds": 30,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "10",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 71256
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 71242,
+                "polls": 1,
+                "visibleAfterMs": 71242,
+                "visibleByMs": 72843,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "e2",
+              "group": "e",
+              "subscriptionSeconds": 30,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "10",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 76825
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 76813,
+                "polls": 1,
+                "visibleAfterMs": 76813,
+                "visibleByMs": 78445,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "b1",
+              "group": "b",
+              "subscriptionSeconds": 60,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 93647
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 93628,
+                "polls": 1,
+                "visibleAfterMs": 93628,
+                "visibleByMs": 95275,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "e3",
+              "group": "e",
+              "subscriptionSeconds": 30,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "10",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 96598
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 96586,
+                "polls": 1,
+                "visibleAfterMs": 96586,
+                "visibleByMs": 98196,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "b2",
+              "group": "b",
+              "subscriptionSeconds": 60,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 97183
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 97156,
+                "polls": 1,
+                "visibleAfterMs": 97156,
+                "visibleByMs": 98764,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "a2",
+              "group": "a",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 104353
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 104373,
+                "polls": 1,
+                "visibleAfterMs": 104373,
+                "visibleByMs": 106037,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "b3",
+              "group": "b",
+              "subscriptionSeconds": 60,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 109348
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 109314,
+                "polls": 1,
+                "visibleAfterMs": 109314,
+                "visibleByMs": 111053,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "c1",
+              "group": "c",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 60,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 109258
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 109236,
+                "polls": 1,
+                "visibleAfterMs": 109236,
+                "visibleByMs": 111020,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "c2",
+              "group": "c",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 60,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 113527
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 113494,
+                "polls": 1,
+                "visibleAfterMs": 113494,
+                "visibleByMs": 115115,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "d3",
+              "group": "d",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 120,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 81458
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 81428,
+                "polls": 5,
+                "visibleAfterMs": 111429,
+                "visibleByMs": 121986,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "d2",
+              "group": "d",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 120,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 115379
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 115349,
+                "polls": 2,
+                "visibleAfterMs": 115349,
+                "visibleByMs": 125986,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "d1",
+              "group": "d",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 120,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [],
+              "intervalsMs": [],
+              "deliveryAttempts": [
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 68569
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 68538,
+                "polls": 7,
+                "visibleAfterMs": 118540,
+                "visibleByMs": 129162,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "c3",
+              "group": "c",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 60,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [
+                65195
+              ],
+              "intervalsMs": [
+                65195
+              ],
+              "deliveryAttempts": [
+                null,
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 138785
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 138770,
+                "polls": 1,
+                "visibleAfterMs": 138770,
+                "visibleByMs": 140484,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "a1",
+              "group": "a",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [
+                66633
+              ],
+              "intervalsMs": [
+                66633
+              ],
+              "deliveryAttempts": [
+                null,
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 147247
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 147217,
+                "polls": 1,
+                "visibleAfterMs": 147217,
+                "visibleByMs": 148915,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            },
+            {
+              "stream": "a3",
+              "group": "a",
+              "subscriptionSeconds": 10,
+              "openerSeconds": 10,
+              "maxOutstandingMessages": "1",
+              "delivered": true,
+              "redeliveriesSinceDeliveryMs": [
+                65792
+              ],
+              "intervalsMs": [
+                65792
+              ],
+              "deliveryAttempts": [
+                null,
+                null
+              ],
+              "end": {
+                "kind": "server",
+                "code": 14,
+                "details": "The service was unable to fulfill your request. Please try again. [code=8a75]",
+                "sinceDeliveryMs": 175735
+              },
+              "afterDrop": {
+                "cutSinceDeliveryMs": 175708,
+                "polls": 1,
+                "visibleAfterMs": 175708,
+                "visibleByMs": 177443,
+                "pullCapReached": false,
+                "pulls": []
+              },
+              "clock": null
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

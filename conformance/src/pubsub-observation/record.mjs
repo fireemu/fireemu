@@ -151,7 +151,8 @@ export async function main(args = process.argv.slice(2), deps = {}) {
     return { journal, ledgerFd, ledger, meter, wire };
   });
   let signalled = false;
-  let activeStream;
+  // Every stream the source opened, so a signal cancels all of them.
+  const openStreams = new Set();
   const interrupted = new AbortController();
   const signals = deps.signals ?? process;
   const originalCall = wire.call,
@@ -164,16 +165,19 @@ export async function main(args = process.argv.slice(2), deps = {}) {
   wire.open = async (value) => {
     if (signalled) throw new Error("source signal stop");
     admission.check();
-    activeStream = await originalOpen(value);
-    if (signalled) activeStream.cancel("source-signal");
-    return activeStream;
+    const stream = await originalOpen(value);
+    openStreams.add(stream);
+    if (signalled) stream.cancel("source-signal");
+    return stream;
   };
   const stop = () => {
     signalled = true;
     interrupted.abort();
     for (const operation of [
       () => wire.abortSource?.(),
-      () => activeStream?.cancel("source-signal"),
+      () => {
+        for (const stream of openStreams) stream.cancel("source-signal");
+      },
       () => journal.write({ event: "signal-stop" }),
     ])
       try {

@@ -5606,3 +5606,90 @@ async fn a_lease_outstanding_at_a_switch_to_push_is_pushed_on_a_following_clock(
     stop.store(true, Ordering::Release);
     worker.join().unwrap();
 }
+
+/// Production (`PUBSUB-OPEN-STREAM-20261207`, 30 streams) and the official emulator 15.28.2 leave
+/// `deliveryAttempt` unset on a subscription without a dead-letter policy, on `StreamingPull` and on
+/// unary `Pull`; with a dead-letter policy it counts the deliveries. Both profiles follow that.
+#[tokio::test]
+#[allow(deprecated)] // return_immediately keeps the unary Pulls from waiting.
+async fn delivery_attempt_is_reported_only_with_a_dead_letter_policy_in_both_profiles() {
+    use fireemu_adapter_pubsub::PagingPolicy::{Emulator, Strict};
+    for policy in [Strict, Emulator] {
+        let h = start_with_bridge_and_policy(None, policy).await;
+        // StreamingPull without a dead-letter policy.
+        let (subscription, published) = setup_stream_credit(&h, "attempt-stream", 1).await;
+        let (tx, mut responses) = open_credit_stream(&h, &subscription).await;
+        let streamed = next_credit_delivery(&mut responses, &published).await;
+        assert_eq!(streamed.delivery_attempt, 0, "{policy:?} stream");
+        drop(tx);
+        drop(responses);
+        // Unary Pull without a dead-letter policy, first delivery and redelivery.
+        let (unary, _) = setup_stream_credit(&h, "attempt-unary", 1).await;
+        let mut subc = h.subscriber().await;
+        for round in 0..2 {
+            let received = subc
+                .pull(pb::PullRequest {
+                    subscription: unary.clone(),
+                    max_messages: 1,
+                    return_immediately: true,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .received_messages;
+            assert_eq!(received.len(), 1, "{policy:?} round {round}");
+            assert_eq!(received[0].delivery_attempt, 0, "{policy:?} round {round}");
+            subc.modify_ack_deadline(pb::ModifyAckDeadlineRequest {
+                subscription: unary.clone(),
+                ack_ids: vec![received[0].ack_id.clone()],
+                ack_deadline_seconds: 0,
+            })
+            .await
+            .unwrap();
+        }
+        // With a dead-letter policy the attempt counts, on unary Pull and on StreamingPull.
+        let (source_topic, _, source) =
+            setup_dead_letter_source(&h, &format!("attempt-{policy:?}").to_lowercase(), None).await;
+        let mut pubc = h.publisher().await;
+        pubc.publish(pb::PublishRequest {
+            topic: source_topic,
+            messages: vec![msg(b"counted")],
+        })
+        .await
+        .unwrap();
+        let received = subc
+            .pull(pb::PullRequest {
+                subscription: source.clone(),
+                max_messages: 1,
+                return_immediately: true,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .received_messages;
+        assert_eq!(
+            received[0].delivery_attempt, 1,
+            "{policy:?} dead letter unary"
+        );
+        subc.modify_ack_deadline(pb::ModifyAckDeadlineRequest {
+            subscription: source.clone(),
+            ack_ids: vec![received[0].ack_id.clone()],
+            ack_deadline_seconds: 0,
+        })
+        .await
+        .unwrap();
+        let (tx, mut responses) = open_credit_stream(&h, &source).await;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), responses.message())
+            .await
+            .expect("the dead-letter source redelivers on the stream")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.received_messages[0].delivery_attempt, 2,
+            "{policy:?} dead letter stream"
+        );
+        drop(tx);
+        drop(responses);
+        h.shutdown().await;
+    }
+}

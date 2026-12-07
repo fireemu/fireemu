@@ -1,5 +1,11 @@
 // Every ceiling is per recording set; unused reservations are never reassigned.
 import { DEADLINE_CELLS, deadlineCategoryCaps } from "./deadline.mjs";
+import {
+  OPEN_STREAM_CELLS,
+  OPEN_STREAM_LIMITS,
+  openStreamCategoryCaps,
+  openStreamFrameBudget,
+} from "./open-stream.mjs";
 export const SUITE = "pubsub-observation-a-v1";
 export const TASK = "PUBSUB-OBSERVATION-A";
 export const PROJECT = "fireemu-oracle-idp";
@@ -89,10 +95,12 @@ export function makePlan(selection = "full") {
       "closure-targeted-first-complement",
       "closure-targeted-independent-second",
       "stream-deadline",
+      "open-stream-redelivery",
     ].includes(selection)
   )
     throw new Error("fixed observation selection required");
   if (selection === "stream-deadline") return streamDeadlinePlan();
+  if (selection === "open-stream-redelivery") return openStreamPlan();
   if (
     ["closure-targeted-first-complement", "closure-targeted-independent-second"].includes(selection)
   ) {
@@ -358,13 +366,74 @@ function streamDeadlinePlan() {
   };
   return { ...plan, selection: "stream-deadline", groups: ["G4", "G7"], caps, cells, schedule };
 }
+// Open-stream redelivery timing (issue: open-stream redelivery timing): one G4 cell whose fifteen
+// streams run together; the ceilings are the cell's category caps and the frame cap per cell is
+// declared here because the cell holds fifteen streams.
+function openStreamPlan() {
+  const plan = makePlan("full");
+  const cells = OPEN_STREAM_CELLS.map(({ id, variant, cellMs }) => ({
+    id,
+    group: "G4",
+    transport: "rest",
+    variant,
+    reserve: false,
+    cellMs,
+  }));
+  const categories = categoryCaps("G4", cells[0].variant);
+  const requests = Object.values(categories).reduce((sum, count) => sum + count, 0);
+  const caps = structuredClone(CAPS);
+  caps.G1 = { ...caps.G1, requests: 0, rest: 0, grpc: 0, streams: 0 };
+  caps.G4 = {
+    ...caps.G4,
+    requests,
+    rest: requests - categories.stream,
+    grpc: 0,
+    streams: categories.stream,
+  };
+  // The frame caps bound the worst case of frameBudget (its derivation is in the plan); reaching
+  // one ends a stream locally, which stops the whole cell.
+  const frameBudget = openStreamFrameBudget();
+  Object.assign(caps, {
+    sourceRequests: requests,
+    totalRequests: requests + caps.G7.requests,
+    framesPerCell: frameBudget.inbound,
+    framesOut: frameBudget.outbound,
+    framesIn: frameBudget.inbound,
+    largePublishes: 0,
+    smallPublishes: categories.publish,
+    sourceWallMs: cells[0].cellMs,
+  });
+  // Setup is sequential (32 calls, about 100 s in production), then one watch of at most 270 s,
+  // then cleanup (32 calls, about 65 s); sourceWallMs is the enforced bound.
+  const schedule = {
+    order: cells.map((cell) => cell.id),
+    concurrentCells: [],
+    concurrentWithinCell: {
+      W1: "15 streams on 15 subscriptions of one topic, all opened (opener written) before the one publication and then observed together",
+    },
+    sourceRequestsPerRecording: caps.sourceRequests,
+    recoveryRequestsPerRecording: caps.G7.requests,
+    sourceWallMsPerRecording: caps.sourceWallMs,
+    expectedWallMsPerRecording: 480000,
+  };
+  return {
+    ...plan,
+    selection: "open-stream-redelivery",
+    groups: ["G4", "G7"],
+    caps,
+    cells,
+    streamWindowMs: OPEN_STREAM_LIMITS.streamWindowMs,
+    frameBudget,
+    schedule,
+  };
+}
 export function validatePlan(value) {
   if (JSON.stringify(value) !== JSON.stringify(makePlan(value?.selection ?? "full")))
     throw new Error("fixed observation plan mismatch");
   return value;
 }
 export const categoryCaps = (group, variant) =>
-  (group === "G4" ? deadlineCategoryCaps(variant) : null) ??
+  (group === "G4" ? (deadlineCategoryCaps(variant) ?? openStreamCategoryCaps(variant)) : null) ??
   (group === "G1" && variant === "positive-deadline-extension"
     ? { create: 2, get: 2, publish: 1, target: 5, cleanupDelete: 2, cleanupGet: 2 }
     : group === "G1" && variant === "publish-wire-eight"

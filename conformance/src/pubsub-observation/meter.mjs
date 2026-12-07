@@ -85,7 +85,10 @@ export function createMeter({ now = () => performance.now(), a2 = false, plan = 
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > caps.frameBytes)
         throw new Limit("frame byte cap exhausted");
       const total = direction === "out" ? framesOut : framesIn;
-      if (cell[direction] >= 6 || total >= caps[direction === "out" ? "framesOut" : "framesIn"])
+      if (
+        cell[direction] >= (caps.framesPerCell ?? 6) ||
+        total >= caps[direction === "out" ? "framesOut" : "framesIn"]
+      )
         throw new Limit("frame cap exhausted");
       cell[direction]++;
       if (direction === "out") framesOut++;

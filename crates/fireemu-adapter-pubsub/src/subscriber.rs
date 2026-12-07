@@ -514,14 +514,15 @@ impl Subscriber for SubscriberService {
         } else {
             usize::try_from(req.max_messages.max(0)).unwrap_or(0)
         };
-        let report_attempt = self.handle.paging_policy == crate::PagingPolicy::Emulator
-            || self
-                .handle
-                .state()
-                .subscription_config(&name)
-                .map_err(|error| status(&error))?
-                .dead_letter_policy
-                .is_some();
+        // Both profiles: deliveryAttempt only with a dead-letter policy, as production and the
+        // official emulator answer.
+        let report_attempt = self
+            .handle
+            .state()
+            .subscription_config(&name)
+            .map_err(|error| status(&error))?
+            .dead_letter_policy
+            .is_some();
         let received = self
             .handle
             .pull_unary(&name, max, req.return_immediately)
@@ -552,9 +553,17 @@ impl Subscriber for SubscriberService {
             .ok_or_else(|| Status::invalid_argument("streaming pull opened with no request"))?;
         let name = SubscriptionName::parse(&first.subscription).map_err(|e| status(&e))?;
         // Strict responses report subscription properties even when both flags are false.
+        // deliveryAttempt only with a dead-letter policy in both profiles, as production (30 streams of
+        // PUBSUB-OPEN-STREAM-20261207) and the official emulator answer. The emulator profile keeps
+        // reporting a missing subscription from inside the stream, as before.
         let (report_attempt, subscription_properties) =
             if self.handle.paging_policy == crate::PagingPolicy::Emulator {
-                (true, None)
+                let dead_letter = self
+                    .handle
+                    .state()
+                    .subscription_config(&name)
+                    .is_ok_and(|config| config.dead_letter_policy.is_some());
+                (dead_letter, None)
             } else {
                 let state = self.handle.state();
                 let config = state

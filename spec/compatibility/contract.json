@@ -2668,8 +2668,8 @@
               "precision": "exact-for-local-semantics"
             },
             {
-              "behaviour": "on a StreamingPull stream that stays open, fireemu redelivers an unacknowledged message to that stream when the stream deadline expires (10 to 600 seconds, as above), under both profiles. In the two production recordings of 2026-12-07 production did not redeliver at the stream deadline: no redelivery came before about 65 seconds, and most streams saw none within 90 seconds. Production's redelivery time on an open stream is not observed; a follow-up observation of open-stream redelivery timing is pending, and fireemu keeps the documented deadline until it is recorded",
-              "precision": "documented-not-observed"
+              "behaviour": "on a StreamingPull stream that stays open, fireemu redelivers an unacknowledged message to that stream each time the stream deadline expires (10 to 600 seconds, as above), under both profiles. Production does not follow a deadline here: in two production recordings of 2026-12-07 (30 streams; stream deadlines of 10, 60 and 120 seconds; subscription deadlines of 10, 30 and 60 seconds; flow control of 1 and 10 messages) 7 streams received one redelivery on the open stream, 64.8 to 66.6 seconds after the delivery whatever the deadlines, none received a second, none was redelivered earlier than 64 seconds, and the other 23 received none before the service ended every stream with code 14 (65 to 180 seconds after the delivery). After the stream ended, the message became visible to unary Pull when the stream deadline expired (the 120-second streams between 118.5 and 120.4 seconds), which fireemu matches. Production's sporadic redelivery on an open stream is not stated as a rule and is not modelled; fireemu keeps redelivering at the stream deadline",
+              "precision": "documented-divergence"
             },
             {
               "behaviour": "resource names, message attributes and ordering keys are rejected when they carry a NUL byte, which the official emulator admits; identifiers can never smuggle a NUL into a trace, a JSON document or a function payload",
