@@ -3,6 +3,7 @@ import { kindOf } from "./ledger.mjs";
 import { normalizeOutcome } from "../pubsub-production/outcome.mjs";
 import { PROJECT } from "./plan.mjs";
 import { boundaryPayload } from "./payload.mjs";
+import { isDeadlineVariant, runDeadlineCell } from "./deadline.mjs";
 
 export const owned = (name, runId) =>
   typeof name === "string" &&
@@ -561,6 +562,25 @@ export async function runCell({ cell, meter, wire, ledger, runId, journal, sleep
             throw new Error("publication ACK refused");
         }
         if (received.size !== 8) throw new Error("publication delivery incomplete");
+        complete = true;
+      } else if (isDeadlineVariant(cell.variant)) {
+        await runDeadlineCell({
+          cell,
+          runId,
+          topic,
+          subscription,
+          send,
+          setup,
+          wait,
+          open: (options) => wire.open(options),
+          track: (value) => {
+            stream = value;
+          },
+          journal,
+          meter,
+          selectOwn,
+          now: wire.now ?? Date.now,
+        });
         complete = true;
       } else if (cell.group === "G1") {
         const boundary = cell.variant.startsWith("request-") || cell.variant.startsWith("message-");

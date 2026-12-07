@@ -98,6 +98,7 @@ function route(method, request, routeName) {
     Pull: "pull",
     Acknowledge: "acknowledge",
     ModifyAckDeadline: "modifyAckDeadline",
+    Seek: "seek",
   }[method];
   if (!suffix) throw new Error("unlisted REST route");
   const { subscription: _subscription, ...body } = request;
