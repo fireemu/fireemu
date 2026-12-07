@@ -4062,15 +4062,14 @@ impl<'a> Evaluator<'a> {
                 )))
             }
         };
-        let service = self.service;
         self.read_document(path, matches!(name, "getAfter" | "existsAfter"), |doc| {
             match (name, doc) {
                 ("exists" | "existsAfter", doc) => Ok(RulesValue::Bool(doc.is_some())),
                 (_, Some(doc)) => Ok(doc.clone()),
-                // Production Firestore answers null for a missing document (FS-RULES, 2026-09-24);
-                // reading a member of it is the error. Storage rules keep the error.
-                (_, None) if service == RulesService::Firestore => Ok(RulesValue::Null),
-                (_, None) => Err(soft(format!("{name}() of a missing document"))),
+                // Production answers null for a missing document, in Firestore rules (FS-RULES,
+                // 2026-09-24) and in Storage rules through `firestore.get()` (2026-12-07);
+                // reading a member of it is the error.
+                (_, None) => Ok(RulesValue::Null),
             }
         })
     }

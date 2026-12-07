@@ -351,11 +351,11 @@ impl DocumentAccess for Access {
     }
 }
 
-/// The Firestore answers the FS-RULES lane observed (a missing document is null; in a read,
-/// `getAfter()` reads the current state) are Firestore's: Storage rules keep refusing
-/// `getAfter()`/`existsAfter()` and treating a missing document as an error.
+/// Storage rules refuse `getAfter()`/`existsAfter()`, and `firestore.get()` of a missing
+/// document is null there as in Firestore rules (production, 2026-12-07): `== null` allows and
+/// reading a member of it fails the rule.
 #[test]
-fn storage_rules_keep_their_answers_for_after_reads_and_missing_documents() {
+fn storage_rules_refuse_after_reads_and_read_a_missing_document_as_null() {
     let access = Access {
         before: BTreeMap::from([(
             "databases/(default)/documents/c/present".to_owned(),
@@ -389,10 +389,16 @@ fn storage_rules_keep_their_answers_for_after_reads_and_missing_documents() {
     for cond in [
         format!("getAfter({present}) != null"),
         format!("existsAfter({present})"),
-        format!("firestore.get({missing}) == null"),
+        format!("firestore.get({missing}) != null"),
+        format!("firestore.get({missing}).data.n == 1"),
+        format!("firestore.get({missing}).data.n != 1"),
     ] {
         assert!(!matches!(decide(&cond), Decision::Allow), "{cond}");
     }
+    assert!(matches!(
+        decide(&format!("firestore.get({missing}) == null")),
+        Decision::Allow
+    ));
 }
 
 #[test]

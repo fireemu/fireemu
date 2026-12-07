@@ -9,6 +9,10 @@
 //!
 //! The Rules reference agrees (Storage rules call Firestore through `firestore.`), and both
 //! profiles follow these answers.
+//!
+//! Production recorded the Storage side on 2026-12-07 (run sr-5198539d, two recordings): the same
+//! answers with and without a `rules_version` line, the bare calls fail the rule, and
+//! `firestore.get()` of a missing document is `null` (`== null` allows, its negation denies).
 
 use std::collections::BTreeMap;
 
@@ -117,6 +121,29 @@ fn rows() -> Vec<Row> {
         (Storage, format!("firestore.exists({PRESENT})"), true),
         (Storage, format!("!firestore.exists({MISSING})"), true),
         (Storage, format!("firestore.get({PRESENT}).data.on"), true),
+        // A missing document is null there too; reading a member of it fails the rule.
+        (Storage, format!("firestore.get({MISSING}) == null"), true),
+        (
+            Storage,
+            format!("!(firestore.get({MISSING}) == null)"),
+            false,
+        ),
+        (
+            Storage,
+            format!("firestore.get({MISSING}) == null || true"),
+            true,
+        ),
+        (Storage, format!("firestore.get({MISSING}).data.on"), false),
+        (
+            Storage,
+            format!("!(firestore.get({MISSING}).data.on)"),
+            false,
+        ),
+        (
+            Storage,
+            format!("firestore.get({MISSING}).data.on || true"),
+            true,
+        ),
         // Firestore rules have no such namespace.
         (Firestore, format!("firestore.exists({PRESENT})"), false),
         (Firestore, format!("!firestore.exists({MISSING})"), false),

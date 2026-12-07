@@ -193,9 +193,10 @@ fn storage_rules_keep_asking_the_access_for_every_path() {
         storage("!firestore.exists(/databases/(default)/documents/c)"),
         Decision::Allow
     );
+    // A missing document is null in Storage rules (production, 2026-12-07).
     assert_eq!(
         storage("firestore.get(/databases/other/documents/c/present) == null"),
-        Decision::Deny(DenyReason::NoMatchingAllow)
+        Decision::Allow
     );
     assert_eq!(
         storage("firestore.exists(/databases/(default)/documents/c/present)"),
