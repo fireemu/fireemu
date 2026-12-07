@@ -438,3 +438,123 @@ fn an_import_with_a_lone_surrogate_in_a_value_is_stored_as_a_question_mark_on_th
         .is_err());
     }
 }
+
+/// The bodies of the member tables (`member-*.official-4.11.2.tsv`) and the member-order rows of
+/// RTDB-PRIORITY-20261207-01: objects that repeat a key or mix `.value` / `.sv` with other
+/// members.
+fn member_bodies() -> Vec<String> {
+    let member = |kind: char, index: usize| match kind {
+        'N' => format!(r#""n{index}":null"#),
+        'C' => format!(r#""c{index}":{}"#, index + 1),
+        'V' => r#"".value":7"#.to_owned(),
+        'S' => r#"".sv":"timestamp""#.to_owned(),
+        'P' => r#"".priority":3"#.to_owned(),
+        'E' => format!(r#""e{index}":{{}}"#),
+        'W' => r#"".value":null"#.to_owned(),
+        other => panic!("unknown member kind {other}"),
+    };
+    let first_column = |table: &'static str| {
+        table
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut bodies: Vec<String> = first_column(include_str!("member-order.official-4.11.2.tsv"))
+        .into_iter()
+        .map(|members| {
+            let members: Vec<String> = members
+                .chars()
+                .enumerate()
+                .map(|(index, kind)| member(kind, index))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        })
+        .collect();
+    bodies.extend(
+        first_column(include_str!("member-odd.official-4.11.2.tsv"))
+            .into_iter()
+            .filter(|body| !body.starts_with("len ")),
+    );
+    bodies.extend(first_column(include_str!("member-sv.official-4.11.2.tsv")));
+    bodies.extend(
+        [
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":{"b":1},"a":{"c":2}}"#,
+            r#"{"a":{".priority":1,"b":2},"a":0}"#,
+            r#"{"x":null,".value":1}"#,
+            r#"{".value":1,"x":null}"#,
+            r#"{"x":1,".value":2}"#,
+            r#"{".value":2,"x":1}"#,
+            r#"{"x":1,".sv":"timestamp"}"#,
+            r#"{".sv":"timestamp","x":1}"#,
+            r#"{".sv":"bogus",".value":7}"#,
+            r#"{"c":{".priority":null},"d":1}"#,
+            r#"{"a":1,"a":null}"#,
+            // A lone surrogate escape in an irregular file: `?` on the emulator profile,
+            // refused by strict, as the request answers.
+            r#"{"s":"x\ud83d","b":1,"b":2}"#,
+            r#"{"s":"x\ud83d",".value":null}"#,
+        ]
+        .map(str::to_owned),
+    );
+    bodies
+}
+
+/// The data of namespace `t1` as `format=export` reads it.
+fn exported(db: &mut Database) -> String {
+    let request = HttpRequest {
+        method: "GET".to_owned(),
+        target: "/.json?ns=t1&format=export".to_owned(),
+        headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+        body: Vec::new(),
+    };
+    match db.handle(&request, NOW) {
+        Handled::Response { response, .. } => {
+            assert_eq!(response.status, 200);
+            String::from_utf8(response.body).unwrap()
+        }
+        Handled::Stream { .. } => panic!("stream"),
+    }
+}
+
+/// A startup import of a body reads its members as a `PUT /.json` of the same body does, in
+/// both profiles: the same refusal, or the same data installed.
+#[test]
+fn an_import_reads_members_as_the_rest_body_reader_does_in_both_profiles() {
+    let mut checked = 0;
+    for strict in [false, true] {
+        let options = || RestOptions {
+            production_shapes: strict,
+            ..RestOptions::default()
+        };
+        for body in member_bodies() {
+            let mut rest = Database::new(options(), 1);
+            let request = HttpRequest {
+                method: "PUT".to_owned(),
+                target: "/.json?ns=t1".to_owned(),
+                headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+                body: body.as_bytes().to_vec(),
+            };
+            let Handled::Response { response, .. } = rest.handle(&request, NOW) else {
+                panic!("stream for {body}");
+            };
+            let mut imported = Database::new(options(), 1);
+            let installed = prepare_import_as("t1", body.clone(), &Limits::default(), !strict)
+                .and_then(|import| imported.install_import(import, NOW));
+            let label = format!("strict={strict} {body}");
+            assert_eq!(
+                installed.is_ok(),
+                response.status == 200,
+                "{label}: import {installed:?}, PUT {} {}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            );
+            if installed.is_ok() {
+                assert_eq!(exported(&mut imported), exported(&mut rest), "{label}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 900, "{checked}");
+}

@@ -1922,14 +1922,20 @@ pub struct ParsedBody {
     replaced_lone_surrogate: bool,
     /// The members of an object body in the order they were sent.
     order: Vec<String>,
-    /// The official emulator's reading of a body that repeats a key or mixes `.value` or `.sv`
-    /// with other members; `None` for every other body, which it reads as `json`.
+    /// The official emulator's reading of a body that repeats a key, mixes `.value` or `.sv`
+    /// with other members or holds a null `.value`; `None` for every other body, which it
+    /// reads as `json`.
     official: Option<OfficialReading>,
+    /// Whether the body repeats a key or mixes `.value` or `.sv` with other members (see
+    /// [`crate::json_parse::NotedBody::mixed`]).
+    mixed: bool,
 }
 
-/// How the official emulator's REST parser reads an irregular body. Both profiles answer with
-/// it: production answered every member-order and path-length row of RTDB-PRIORITY-20261207-01
-/// (two rounds) as the official emulator does.
+/// How the official emulator's REST parser reads an irregular body. The emulator profile
+/// answers with it for every such body; the strict profile for the bodies that repeat a key or
+/// mix `.value` or `.sv` with other members, which production answered as the official
+/// emulator does in every member-order and path-length row of RTDB-PRIORITY-20261207-01 (two
+/// rounds). A null `.value` alone is unrecorded, so strict keeps reading it as a null.
 #[derive(Debug)]
 struct OfficialReading {
     /// The value it stores, or the refusal of the body.
@@ -1969,6 +1975,7 @@ fn parse_ordered(text: &str, values_from: usize) -> ParsedBody {
                     stored: parse_official_members(text, '?', values_from),
                     measured,
                 }),
+            mixed: read.mixed,
             json: Ok(read.json),
             replaced_lone_surrogate: read.replaced,
             order: read
@@ -1983,6 +1990,7 @@ fn parse_ordered(text: &str, values_from: usize) -> ParsedBody {
             replaced_lone_surrogate: false,
             order: Vec::new(),
             official: None,
+            mixed: false,
         },
     }
 }
@@ -2059,10 +2067,10 @@ pub fn prepare_import(
 /// the official emulator stores it (the emulator profile), or refuses the file before anything is installed (the
 /// strict profile, production has not answered it). A key that holds one is refused either way.
 ///
-/// The same switch says how a file that repeats a key or mixes `.value` or `.sv` with other
-/// members is read: as the official emulator reads it (the emulator profile), or keeping the
-/// last value and refusing the mixed members (the strict profile). [`prepare_import`] reads
-/// such a file as the official emulator does.
+/// A file that repeats a key or mixes `.value` or `.sv` with other members is read member by
+/// member as the official emulator reads it, in both profiles, as a `PUT /.json` of it is; the
+/// switch says only how a null `.value` alone is read (as the official emulator reads it, or,
+/// strict, as a null). [`prepare_import`] reads such a file as the official emulator does.
 pub fn prepare_import_as(
     namespace: &str,
     text: String,
@@ -2109,9 +2117,10 @@ fn prepare_import_reading(
     let read = parse_noting_irregular(&text, lone_surrogate_values.then_some('?'), false)
         .map_err(|_| PARSE_ERROR.to_owned())?;
     let json = read.json;
-    // A server value is resolved, and a body the official emulator reads member by member is
-    // read that way (the emulator profile), by the import request itself.
-    if has_server_value(&json) || (read.irregular && official_members) {
+    // A server value is resolved, and a body the official emulator's member-by-member reading
+    // can differ on is read, by the import request itself under the profile's own reading, so
+    // the file installs what a `PUT /.json` of it stores.
+    if has_server_value(&json) || read.irregular {
         drop(json);
         let options = RestOptions {
             limits: *limits,
@@ -2159,7 +2168,7 @@ fn body(
     let parsed = parsed.unwrap_or_else(|| parse_ordered(text, values_from(request)));
     let (json, measured) = match parsed.official {
         _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
-        Some(official) => (official.stored, Some(official.measured)),
+        Some(official) if !strict || parsed.mixed => (official.stored, Some(official.measured)),
         _ => (parsed.json, None),
     };
     Ok(Body {
@@ -2621,7 +2630,10 @@ fn patch_entries(
     order: &[String],
     limits: &Limits,
 ) -> Result<Vec<PatchEntry>, Refusal> {
-    let value = body.map_err(|_| Refusal::bad(PARSE_ERROR))?;
+    // The official emulator answers every PATCH body it refuses with the PATCH text, a body it
+    // cannot parse included (measured on loopback, 2026-12-07); production answered a PATCH
+    // array body and repeated paths with it.
+    let value = body.map_err(|_| Refusal::bad(PATCH_ERROR))?;
     let Json::Object(mut map) = value else {
         return Err(Refusal::bad(PATCH_ERROR));
     };

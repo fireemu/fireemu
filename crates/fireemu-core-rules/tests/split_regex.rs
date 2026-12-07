@@ -588,8 +588,10 @@ fn pict_rows_of_a_split_that_may_cut_a_pair() {
 }
 
 proptest! {
-    /// An empty pattern (or one that matches only empty here) cuts every pair into halves that
-    /// stand alone, so the two profiles count the same parts and agree on every whole part.
+    /// An empty pattern (or one that matches only empty here) matches before every UTF-16 unit,
+    /// pairs included (RE2J moves the search one unit on), so both profiles answer a leading
+    /// empty part and then one part per unit: a whole character, or a half that equals the
+    /// same half taken by an index.
     #[test]
     fn both_profiles_count_the_parts_of_a_split_that_cuts_pairs(
         subject in proptest::collection::vec(
@@ -600,17 +602,31 @@ proptest! {
     ) {
         let subject: String = subject.concat();
         let units = subject.encode_utf16().count();
-        for parts in 0..=units + 2 {
-            let condition = format!("{subject:?}.split({pattern:?}).size() == {parts}");
-            prop_assert_eq!(
-                allowed(&condition, STRICT),
-                allowed(&condition, EMULATOR),
-                "{}",
-                condition
-            );
+        let split = format!("{subject:?}.split({pattern:?})");
+        let mut conditions = vec![
+            (format!("{split}.size() == {}", units + 1), true),
+            (format!("{split}.size() == {units}"), false),
+            (format!("{split}[0] == \"\""), true),
+        ];
+        for unit in 0..units {
+            conditions.push((format!("{split}[{}] == {subject:?}[{unit}]", unit + 1), true));
         }
-        let last = format!("{subject:?}.split({pattern:?})[0] == \"\"");
-        prop_assert_eq!(allowed(&last, STRICT), allowed(&last, EMULATOR), "{}", last);
+        for (shown, mode) in [("strict", STRICT), ("emulator", EMULATOR)] {
+            for (condition, expected) in &conditions {
+                prop_assert_eq!(allowed(condition, mode), *expected, "{} {}", shown, condition);
+            }
+        }
+    }
+}
+
+/// The search moves into a pair after an empty match before it, but cuts the pair only when the
+/// pattern matches there: `^` does not, so the pair stays whole in both profiles (the guide's
+/// example).
+#[test]
+fn a_pair_stays_whole_when_the_pattern_does_not_match_inside_it() {
+    for mode in [STRICT, EMULATOR] {
+        assert!(allowed(r#""🔥x".split("^") == ["", "🔥x"]"#, mode));
+        assert!(allowed(r#""🔥x".split("^").size() == 2"#, mode));
     }
 }
 

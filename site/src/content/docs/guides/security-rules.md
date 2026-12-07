@@ -99,7 +99,7 @@ An `OR` query that mixes a branch naming one document with a branch naming none 
 
 ### Strings in rules
 
-Firestore and Storage Rules index and measure a string by UTF-16 code unit, as production does: `"é🔥x".size()` is 4 and `"é🔥x"[3] == "x"`. `lower()` and `upper()` change ASCII letters only, and strings are never normalized. Regular expressions still treat a supplementary character as one character, except that after an empty match just before one, `split()` moves on one UTF-16 unit and cuts the pair, in both profiles, as production does: `"é🔥x".split("").size()` is 5.
+Firestore and Storage Rules index and measure a string by UTF-16 code unit, as production does: `"é🔥x".size()` is 4 and `"é🔥x"[3] == "x"`. `lower()` and `upper()` change ASCII letters only, and strings are never normalized. Regular expressions still treat a supplementary character as one character, except that after an empty match just before one, `split()` moves on one UTF-16 unit, into the pair, and cuts the pair when the pattern matches there, in both profiles, as production does: `"é🔥x".split("").size()` is 5, while `"🔥x".split("^")` leaves the pair whole.
 
 Half of a surrogate pair differs by profile:
 

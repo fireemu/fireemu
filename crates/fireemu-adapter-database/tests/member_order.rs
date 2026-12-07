@@ -16,6 +16,9 @@ const PROFILES: [bool; 2] = [false, true];
 const NOW: i64 = 1_700_000_000_000;
 const PARSE_ERROR: &str =
     "{\n  \"error\" : \"Invalid data; couldn't parse JSON object, array, or value.\"\n}\n";
+/// The official emulator's answer to every `PATCH` body it refuses (measured on loopback,
+/// 2026-12-07: syntax errors, a non-object, and every member refusal of the member tables).
+const PATCH_ERROR: &str = "{\n  \"error\" : \"Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?\"\n}\n";
 
 fn open_database(strict: bool) -> Database {
     let mut db = Database::new(
@@ -124,8 +127,14 @@ fn members_are_read_in_order_as_the_official_emulator_reads_them() {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let accepted = status == "200";
-            assert!(accepted || status == "400", "{members}: {status}");
+            assert!(status == "200" || status == "400", "{members}: {status}");
+            // A null `.value` alone is unrecorded in production: the strict profile reads it
+            // as a null (`a_lone_null_value_is_a_null_under_strict_only`).
+            let (accepted, stored) = if strict && members == "W" {
+                (true, "null")
+            } else {
+                (status == "200", stored)
+            };
             for method in ["PUT", "POST"] {
                 for nested in [false, true] {
                     let label = format!("{members} {method} nested={nested} {object}");
@@ -186,12 +195,15 @@ fn repeated_keys_and_odd_metadata_are_read_as_the_official_emulator_reads_them()
                 let (answered, answer) =
                     call(&mut db, method, &format!("{path}.json?ns=t1"), &sent);
                 if status != "200" {
-                    // The recording holds the status only; the text of a PATCH refusal is the
-                    // emulator's own for a PATCH body.
+                    // The recording holds the status only; a PATCH refusal carries the
+                    // official emulator's PATCH text.
                     assert_eq!(answered, 400, "{label}: {answer}");
-                    if method != "PATCH" {
-                        assert_eq!(answer, PARSE_ERROR, "{label}");
-                    }
+                    let text = if method == "PATCH" {
+                        PATCH_ERROR
+                    } else {
+                        PARSE_ERROR
+                    };
+                    assert_eq!(answer, text, "{label}");
                     assert_eq!(read(&mut db, &path, "", None), "null", "{label}");
                     continue;
                 }
@@ -307,6 +319,144 @@ fn the_recorded_member_order_rows_answer_as_production_in_both_profiles() {
     }
 }
 
+/// The entity tag of `target`'s data.
+fn etag_of(db: &mut Database, target: &str) -> String {
+    let request = HttpRequest {
+        method: "GET".to_owned(),
+        target: target.to_owned(),
+        headers: vec![("X-Firebase-ETag".to_owned(), "true".to_owned())],
+        body: Vec::new(),
+    };
+    match db.handle(&request, NOW) {
+        Handled::Response { response, .. } => response
+            .headers
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value)
+            .expect("an ETag"),
+        Handled::Stream { .. } => panic!("stream"),
+    }
+}
+
+/// A conditional `PUT` checks its entity tag before it reads the body: a stale entity tag answers `412` even
+/// for a body that names no server value, and a matching one reaches the refusal.
+#[test]
+fn a_conditional_put_answers_a_stale_etag_before_a_body_it_refuses() {
+    for strict in PROFILES {
+        let mut db = open_database(strict);
+        call(&mut db, "PUT", "/c.json?ns=t1", "1");
+        let body = r#"{".sv":"bogus",".value":7}"#;
+        let stale = call_as(
+            &mut db,
+            "PUT",
+            "/c.json?ns=t1",
+            &[("if-match", "stale")],
+            body,
+        );
+        assert_eq!(stale.0, 412, "strict={strict}: {}", stale.1);
+        let etag = etag_of(&mut db, "/c.json?ns=t1");
+        let matching = call_as(
+            &mut db,
+            "PUT",
+            "/c.json?ns=t1",
+            &[("if-match", &etag)],
+            body,
+        );
+        assert_eq!(matching, (400, PARSE_ERROR.to_owned()), "strict={strict}");
+        assert_eq!(read(&mut db, "/c", "", None), "1", "strict={strict}");
+    }
+}
+
+/// `{".value":null}` alone repeats no key and mixes no member, and production has not answered
+/// it. The official emulator refuses it (`W` in `member-order.official-4.11.2.tsv`), which the
+/// emulator profile follows; the strict profile keeps v0.79.0's reading, a null, so a `PUT`
+/// deletes the node. Beside `.priority` it is refused in both profiles, and once a body repeats
+/// a key or mixes members it is read as the official emulator reads it, in both.
+#[test]
+fn a_lone_null_value_is_a_null_under_strict_only() {
+    // (method, body, emulator answer and export, strict answer and export)
+    let rows: [(&str, &str, u16, &str, u16, &str); 7] = [
+        (
+            "PUT",
+            r#"{".value":null}"#,
+            400,
+            r#"{"old":1}"#,
+            200,
+            "null",
+        ),
+        (
+            "POST",
+            r#"{".value":null}"#,
+            400,
+            r#"{"old":1}"#,
+            200,
+            r#"{"old":1}"#,
+        ),
+        (
+            "PUT",
+            r#"{"w":{".value":null},"keep":1}"#,
+            400,
+            r#"{"old":1}"#,
+            200,
+            r#"{"keep":1}"#,
+        ),
+        (
+            "PUT",
+            r#"{".priority":3,".value":null}"#,
+            400,
+            r#"{"old":1}"#,
+            400,
+            r#"{"old":1}"#,
+        ),
+        (
+            "PUT",
+            r#"{".value":null,".value":1}"#,
+            400,
+            r#"{"old":1}"#,
+            400,
+            r#"{"old":1}"#,
+        ),
+        (
+            "PUT",
+            r#"{"w":{".value":null},"keep":1,"keep":2}"#,
+            400,
+            r#"{"old":1}"#,
+            400,
+            r#"{"old":1}"#,
+        ),
+        (
+            "PUT",
+            r#"{"x":null,".value":null}"#,
+            400,
+            r#"{"old":1}"#,
+            400,
+            r#"{"old":1}"#,
+        ),
+    ];
+    for strict in PROFILES {
+        for (method, body, emulator, emulator_export, production, strict_export) in rows {
+            let mut db = open_database(strict);
+            call(&mut db, "PUT", "/r.json?ns=t1", r#"{"old":1}"#);
+            let label = format!("strict={strict} {method} {body}");
+            let (status, export) = if strict {
+                (production, strict_export)
+            } else {
+                (emulator, emulator_export)
+            };
+            let (answered, answer) = call(&mut db, method, "/r.json?ns=t1", body);
+            assert_eq!(answered, status, "{label}: {answer}");
+            if answered == 400 {
+                assert_eq!(answer, PARSE_ERROR, "{label}");
+            }
+            assert_eq!(
+                read(&mut db, "/r", "&format=export", None),
+                export,
+                "{label}"
+            );
+        }
+    }
+}
+
 /// A `.sv` that is not a server value is refused when it is read, even where a later member
 /// replaces it (`member-sv.official-4.11.2.tsv`, the official emulator on loopback, 2026-12-07;
 /// production refused `{".sv":"bogus",".value":7}` in RTDB-PRIORITY-20261207-01). The text of
@@ -332,9 +482,12 @@ fn a_member_that_is_not_a_server_value_is_refused_before_a_later_member_replaces
                     call(&mut db, method, &format!("{path}.json?ns=t1"), &sent);
                 if status != "200" {
                     assert_eq!(answered, 400, "{label}: {answer}");
-                    if method != "PATCH" {
-                        assert_eq!(answer, PARSE_ERROR, "{label}");
-                    }
+                    let text = if method == "PATCH" {
+                        PATCH_ERROR
+                    } else {
+                        PARSE_ERROR
+                    };
+                    assert_eq!(answer, text, "{label}");
                     assert_eq!(read(&mut db, &path, "", None), "null", "{label}");
                     continue;
                 }
