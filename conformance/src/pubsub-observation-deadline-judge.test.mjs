@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -691,8 +691,9 @@ test("K1 diverges on the seek answer alone", () => {
   assert.equal(row.verdict, "DIVERGES");
 });
 
-test("the fixture tool reduces a capture file with its provenance and writes a new file only", () => {
+test("the fixture tool reduces a capture file with its provenance and writes a new file only", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "deadline-fixture-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const c = capture();
   c.add(0, { event: "run-start", runId: "r1", envelopeId: "E", sourceHead: "h" });
   c.add(0, {
