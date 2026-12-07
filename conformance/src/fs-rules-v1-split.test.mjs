@@ -324,19 +324,11 @@ test("the three measured tables cover every row with an answer", () => {
   }
 });
 
-test("the emulator profile answers as the official emulator, and the strict profile differs only before a supplementary character", () => {
+test("both profiles answer as the official emulator, which is what production recorded", () => {
   assert.deepEqual(EMULATOR, OFFICIAL);
-  const differing = ALL_ROWS.filter((row) => STRICT[row] !== OFFICIAL[row]);
-  assert.deepEqual(differing, [
-    "strings#sup-five",
-    "strings#sup-any",
-    "strings#sup-star-five",
-    "strings#sup-star-any",
-  ]);
-  for (const row of differing) {
-    assert.equal(OFFICIAL[row], "allowed");
-    assert.equal(STRICT[row], "denied");
-  }
+  assert.deepEqual(STRICT, OFFICIAL);
+  for (const row of ["sup-five", "sup-any", "sup-star-five", "sup-star-any"])
+    assert.equal(STRICT[`strings#${row}`], "allowed");
 });
 
 test("the controls and the twins behave as named in the official table", () => {
@@ -397,7 +389,9 @@ test("the report compares each recorded answer with the official emulator and wi
       },
     },
   };
-  const rows = Object.fromEntries(splitReport(fixture).map((r) => [r.row, r]));
+  // A second table that differs from the official one on two rows, as 0.79.0's strict profile did.
+  const fixes = { ...STRICT, "strings#sup-any": "denied", "strings#sup-five": "denied" };
+  const rows = Object.fromEntries(splitReport(fixture, { fixes }).map((r) => [r.row, r]));
   assert.equal(rows["strings#publishes"].verdict, "agrees");
   assert.equal(rows["strings#ctl-true"].verdict, "agrees");
   assert.equal(rows["strings#sup-any"].verdict, "agrees");

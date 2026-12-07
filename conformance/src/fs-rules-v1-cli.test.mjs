@@ -219,19 +219,35 @@ test("unicode-report prints one line per row of the Unicode family, none recorde
   assert.match(lines.at(-1), /^.* stored#lq-nfc +missing \(official: denied, fixes: denied\)/);
 });
 
-test("split-report prints one line per row of the split family, none recorded yet", () => {
+test("split-report prints one line per row of the split family as production recorded it", () => {
   const result = run(["split-report"]);
   assert.equal(result.status, 0, result.stderr);
   const lines = result.stdout.trimEnd().split("\n");
   assert.equal(lines.length, 73);
   assert.match(
     lines[0],
-    /strings#publishes +missing \(official: compiled, fixes: compiled\) \[not recorded\]$/,
+    /^agrees {9}agrees {9}strings#publishes +compiled \(official: compiled, fixes: compiled\)$/,
   );
-  assert.ok(lines.every((line) => line.startsWith("unknown        unknown        ")));
+  // The literal `split("(")` ruleset is refused at publication, so its four rows are never evaluated.
+  const unevaluated = lines.filter((line) => line.startsWith("not-evaluated  not-evaluated  "));
+  assert.deepEqual(
+    unevaluated.map((line) => line.split(/ +/)[2]),
+    ["ctl-true", "ctl-false", "bad-split", "bad-split-or-true"].map(
+      (row) => `split-literal#${row}`,
+    ),
+  );
+  assert.equal(
+    lines.filter((line) => line.startsWith("agrees         agrees         ")).length,
+    69,
+  );
+  for (const row of ["sup-five", "sup-any", "sup-star-five", "sup-star-any"])
+    assert.ok(
+      lines.some((line) => new RegExp(`^agrees +agrees +strings#${row} +allowed `).test(line)),
+      row,
+    );
   assert.match(
     lines.at(-1),
-    /service#service-unreached +missing \(official: allowed, fixes: allowed\)/,
+    /service#service-unreached +allowed \(official: allowed, fixes: allowed\)$/,
   );
 });
 

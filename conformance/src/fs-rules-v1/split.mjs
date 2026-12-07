@@ -87,10 +87,10 @@ export const OFFICIAL = {
 };
 
 /**
- * What fireemu 0.79.0 (b43988e0e) answers in the strict profile, measured by
- * `FS3_CORPUS=split run.mjs local`. It differs from the official emulator only where an empty match
- * falls before a supplementary character: the strict profile makes that an evaluation error until
- * production is recorded, so every `sup-*` row is denied there.
+ * What the strict profile answers. fireemu 0.79.0 (b43988e0e) made an empty match before a
+ * supplementary character an evaluation error and so denied `sup-five`, `sup-any`, `sup-star-five`
+ * and `sup-star-any`; production, recorded 2026-12-07, answers every row as the official emulator
+ * does, and the strict profile follows it.
  */
 export const STRICT = {
   "strings#publishes": "compiled",
@@ -117,12 +117,12 @@ export const STRICT = {
   "strings#star-match": "allowed",
   "strings#sup-units": "denied",
   "strings#sup-chars": "denied",
-  "strings#sup-five": "denied",
-  "strings#sup-any": "denied",
+  "strings#sup-five": "allowed",
+  "strings#sup-any": "allowed",
   "strings#sup-star-units": "denied",
   "strings#sup-star-chars": "denied",
-  "strings#sup-star-five": "denied",
-  "strings#sup-star-any": "denied",
+  "strings#sup-star-five": "allowed",
+  "strings#sup-star-any": "allowed",
   "strings#flag-i": "allowed",
   "strings#flag-i-off": "denied",
   "strings#flag-i-scoped": "allowed",

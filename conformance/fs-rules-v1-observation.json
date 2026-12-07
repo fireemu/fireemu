@@ -2451,6 +2451,722 @@
           "end": "open"
         }
       }
+    },
+    "fs-rules-v1/split/dynamic": {
+      "corpusDigest": "9553721d8655b885fccd1d94e9ef234657cb7f0ae06f9b59ade57b3b1b343964",
+      "harnessDigest": "d80cfceba7a78b375a246a967e2d685387db0569da7e5f6744c3abfb213657da",
+      "recordedAt": "2026-12-07T01:59:40.161Z",
+      "gitSha": "4ab24c66c0eddbb505444287149b8be586e27090",
+      "steps": {
+        "publishes": {
+          "compiled": true
+        },
+        "ctl-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rd-ctl-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "ctl-false": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "bad-matches": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "bad-matches-not": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "bad-matches-or-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rd-bad-matches-or-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "bad-replace": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "bad-replace-or-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rd-bad-replace-or-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "bad-split": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "bad-split-or-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rd-bad-split-or-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "good-replace": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rd-good-replace/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "good-split": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rd-good-split/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        }
+      }
+    },
+    "fs-rules-v1/split/replace-literal": {
+      "corpusDigest": "559b6d5f02df36ad512693482b4fa2ffb66d4ee4cbb9d2317de717c9eedb1945",
+      "harnessDigest": "d80cfceba7a78b375a246a967e2d685387db0569da7e5f6744c3abfb213657da",
+      "recordedAt": "2026-12-07T01:59:40.161Z",
+      "gitSha": "4ab24c66c0eddbb505444287149b8be586e27090",
+      "steps": {
+        "publishes": {
+          "compiled": true
+        },
+        "ctl-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rr-ctl-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "ctl-false": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "bad-replace": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "bad-replace-or-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rr-bad-replace-or-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        }
+      }
+    },
+    "fs-rules-v1/split/service": {
+      "corpusDigest": "ffdc4996908fbec8c14b43c33daf44e9613c987b9e00bd7c61292037abaa99d2",
+      "harnessDigest": "d80cfceba7a78b375a246a967e2d685387db0569da7e5f6744c3abfb213657da",
+      "recordedAt": "2026-12-07T01:59:40.161Z",
+      "gitSha": "4ab24c66c0eddbb505444287149b8be586e27090",
+      "steps": {
+        "publishes": {
+          "compiled": true
+        },
+        "ctl-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rf-ctl-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "ctl-false": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "service-get": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "service-get-or-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rf-service-get-or-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "service-exists": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "service-exists-not": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "service-exists-or-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rf-service-exists-or-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "service-unreached": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rf-service-unreached/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        }
+      }
+    },
+    "fs-rules-v1/split/split-literal": {
+      "corpusDigest": "05c0b7a30f0d7f9a4dcaeff5a879e0167007b26cad3c25d55de4eec2d64db9ba",
+      "harnessDigest": "d80cfceba7a78b375a246a967e2d685387db0569da7e5f6744c3abfb213657da",
+      "recordedAt": "2026-12-07T01:59:40.161Z",
+      "gitSha": "4ab24c66c0eddbb505444287149b8be586e27090",
+      "steps": {
+        "publishes": {
+          "compiled": false
+        },
+        "ctl-true": {
+          "status": -1,
+          "unresolved": "ruleset split-split-literal did not compile"
+        },
+        "ctl-false": {
+          "status": -1,
+          "unresolved": "ruleset split-split-literal did not compile"
+        },
+        "bad-split": {
+          "status": -1,
+          "unresolved": "ruleset split-split-literal did not compile"
+        },
+        "bad-split-or-true": {
+          "status": -1,
+          "unresolved": "ruleset split-split-literal did not compile"
+        }
+      },
+      "diagnostics": {
+        "stage": "ruleset",
+        "status": 400,
+        "message": "The Ruleset provided does not compile. Please compile and test the Ruleset before attempting to create it."
+      }
+    },
+    "fs-rules-v1/split/strings": {
+      "corpusDigest": "3dbb8d28e829e35837fdef3c67d0dd682a7059f2c2d77c077c1b33a07c14705b",
+      "harnessDigest": "d80cfceba7a78b375a246a967e2d685387db0569da7e5f6744c3abfb213657da",
+      "recordedAt": "2026-12-07T01:59:40.161Z",
+      "gitSha": "4ab24c66c0eddbb505444287149b8be586e27090",
+      "steps": {
+        "publishes": {
+          "compiled": true
+        },
+        "ctl-true": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-ctl-true/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "ctl-false": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "trail-dropped": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-trail-dropped/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "trail-kept": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "all-empty-one": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-all-empty-one/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "all-empty-none": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "all-empty-three": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "lead-kept": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-lead-kept/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "lead-dropped": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "empty-input-one": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-empty-input-one/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "empty-input-none": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "regex-sep": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-regex-sep/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "literal-sep": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "dot-sep-literal": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "dot-sep-all": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-dot-sep-all/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "empty-match": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-empty-match/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "empty-match-no-lead": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "empty-match-whole": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "empty-match-three": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "empty-match-four": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-empty-match-four/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "star-match": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-star-match/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "sup-units": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "sup-chars": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "sup-five": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-sup-five/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "sup-any": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-sup-any/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "sup-star-units": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "sup-star-chars": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "sup-star-five": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-sup-star-five/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "sup-star-any": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-sup-star-any/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "flag-i": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-flag-i/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "flag-i-off": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "flag-i-scoped": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-flag-i-scoped/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "flag-i-scoped-out": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "flag-s": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-flag-s/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "flag-s-off": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "flag-s-scoped": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-flag-s-scoped/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "newline-size": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-newline-size/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "quote-literal": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-quote-literal/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "quote-not-regex": {
+          "status": 403,
+          "body": {
+            "error": {
+              "code": 403,
+              "message": "Missing or insufficient permissions.",
+              "status": "PERMISSION_DENIED"
+            }
+          }
+        },
+        "split-flag-i": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-split-flag-i/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        },
+        "split-quote": {
+          "status": 404,
+          "body": {
+            "error": {
+              "code": 404,
+              "message": "Document \"projects/demo-fs-rules/databases/(default)/documents/fsr9-rs-split-quote/x\" not found.",
+              "status": "NOT_FOUND"
+            }
+          }
+        }
+      }
     }
   }
 }
