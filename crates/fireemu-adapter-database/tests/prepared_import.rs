@@ -558,3 +558,36 @@ fn an_import_reads_members_as_the_rest_body_reader_does_in_both_profiles() {
     }
     assert!(checked > 900, "{checked}");
 }
+
+/// A file that spreads an object over many repeats of one key, each adding a member that
+/// begins with `.`, then replaces it with a scalar (the shape of the member-union issue). An
+/// import reads it in time linear in the file in both profiles: only a `POST` measures the
+/// union of the repeated members, so preparing and installing the import never builds it.
+#[test]
+fn an_import_of_a_wide_object_spread_over_a_repeated_key_takes_linear_time() {
+    let repeats = 20_000;
+    let mut text = String::from("{");
+    for index in 0..repeats {
+        write!(text, r#""a":{{".p{index}":1}},"#).unwrap();
+    }
+    text.push_str(r#""a":0}"#);
+    for strict in [false, true] {
+        let started = std::time::Instant::now();
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            1,
+        );
+        let installed = prepare_import_as("t1", text.clone(), &Limits::default(), !strict)
+            .and_then(|import| db.install_import(import, NOW));
+        let elapsed = started.elapsed();
+        assert!(installed.is_ok(), "strict={strict}: {installed:?}");
+        assert_eq!(exported(&mut db), r#"{"a":0}"#, "strict={strict}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "strict={strict}: {repeats} repeats took {elapsed:?}"
+        );
+    }
+}

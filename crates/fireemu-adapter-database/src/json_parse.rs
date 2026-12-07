@@ -129,6 +129,9 @@ struct OfficialObject {
 impl OfficialObject {
     fn add(&mut self, key: String, value: Json) -> Result<(), ParseError> {
         match key.as_str() {
+            // A `.priority` that cannot be a priority is refused as it is read, even where a
+            // later `.priority` would replace it (measured: `{".priority":true,".priority":7}`).
+            PRIORITY_KEY if !may_be_priority(&value) => return Err(ParseError),
             PRIORITY_KEY => self.priority = Some(value),
             VALUE_KEY => {
                 if self.written || matches!(value, Json::Null | Json::Object(_) | Json::Array(_)) {
@@ -161,6 +164,16 @@ impl OfficialObject {
             map.insert(PRIORITY_KEY.to_owned(), priority);
         }
         Json::Object(map)
+    }
+}
+
+/// Whether the official emulator's reader takes `value` as a `.priority` member: a null, a
+/// number, a string or a server value (measured: `true`, an array and `{"x":1}` are refused).
+fn may_be_priority(value: &Json) -> bool {
+    match value {
+        Json::Null | Json::Number(_) | Json::String(_) => true,
+        Json::Object(map) => map.contains_key(SERVER_VALUE_KEY),
+        _ => false,
     }
 }
 
