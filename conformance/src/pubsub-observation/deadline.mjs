@@ -38,12 +38,17 @@ export const UPDATE = Object.freeze({
   settleMs: 2000,
 });
 export const OPENER_SUBSCRIPTION_SECONDS = 30;
+// The seek time is the local clock; 30 s between it and the publication keeps it before the
+// publish times under clock skew or a coarse seek granularity on the service side. Post-seek Pulls
+// are 5 s apart so the replay window is about 25 s without more requests.
 export const SEEK = Object.freeze({
   settleMs: 3000,
+  publishAfterTimeMs: 30000,
   orderingKey: "k",
   messages: 3,
   pullsPerPhase: 6,
   pullGapMs: 2000,
+  seekPullGapMs: 5000,
 });
 const DELIVERY_WAIT_MS = 30000;
 const STREAM_WINDOW_MS = 90000;
@@ -299,7 +304,7 @@ async function orderedSeekTime(ctx) {
   );
   await ctx.wait(SEEK.settleMs);
   const time = new Date(ctx.now()).toISOString();
-  await ctx.wait(SEEK.settleMs);
+  await ctx.wait(SEEK.publishAfterTimeMs);
   const messages = Array.from({ length: SEEK.messages }, (_, index) => ({
     data: encode(`${ctx.runId}:${cell.id}:ordered${index}`),
     orderingKey: SEEK.orderingKey,
@@ -327,9 +332,11 @@ async function orderedSeekTime(ctx) {
   );
   const collect = async (phase) => {
     const order = [],
+      deliveries = [],
       seen = new Set();
+    let emptyPulls = 0;
     for (let attempt = 0; attempt < SEEK.pullsPerPhase && seen.size < SEEK.messages; attempt++) {
-      if (attempt > 0) await ctx.wait(SEEK.pullGapMs);
+      if (attempt > 0) await ctx.wait(phase === "seek" ? SEEK.seekPullGapMs : SEEK.pullGapMs);
       const pulled = await send("target", "Pull", {
         subscription,
         maxMessages: 10,
@@ -337,9 +344,17 @@ async function orderedSeekTime(ctx) {
       });
       if (!pulled.ok) throw new Error("ordered Pull refused");
       const items = ctx.selectOwn(pulled.body, published);
+      if (!items.length) emptyPulls++;
+      const receivedAt = new Date(ctx.now()).toISOString();
       for (const item of items) {
         order.push(ids.indexOf(item.message.messageId));
         seen.add(item.message.messageId);
+        const publishTime = item.message.publishTime;
+        deliveries.push({
+          index: ids.indexOf(item.message.messageId),
+          publishTime: typeof publishTime === "string" ? publishTime : null,
+          receivedAt,
+        });
       }
       if (items.length) {
         const acked = await send("target", "Acknowledge", {
@@ -349,10 +364,18 @@ async function orderedSeekTime(ctx) {
         if (!acked.ok) throw new Error("ordered ACK refused");
       }
     }
-    journal.write({ event: "ordered-delivery", cellId: cell.id, phase, order });
-    return order;
+    journal.write({
+      event: "ordered-delivery",
+      cellId: cell.id,
+      phase,
+      order,
+      deliveries,
+      emptyPulls,
+    });
+    return { order, deliveries };
   };
-  const before = await collect("publish");
+  const first = await collect("publish");
+  const before = first.order;
   if (new Set(before).size < SEEK.messages) throw new Error("ordered delivery incomplete");
   const seek = await send("target", "Seek", { subscription, time });
   journal.write({
@@ -363,7 +386,14 @@ async function orderedSeekTime(ctx) {
     status: seek.status ?? null,
     code: seek.code ?? null,
   });
-  const after = seek.ok ? await collect("seek") : [];
+  const after = seek.ok ? (await collect("seek")).order : [];
+  // The reading rule: below 1 s (or null) the after order is unreadable, not an answer.
+  const publishTimes = first.deliveries
+    .map((item) => Date.parse(item.publishTime ?? ""))
+    .filter(Number.isFinite);
+  const publishMinusSeekTimeMs = publishTimes.length
+    ? Math.min(...publishTimes) - Date.parse(time)
+    : null;
   journal.write({
     event: "ordered-seek-observation",
     cellId: cell.id,
@@ -371,6 +401,7 @@ async function orderedSeekTime(ctx) {
     before,
     after,
     seekOk: seek.ok,
+    publishMinusSeekTimeMs,
   });
 }
 

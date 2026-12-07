@@ -32,6 +32,8 @@ function pubsubWorld({ clock, policy = {} }) {
     publishAnswer = null,
     neverDeliver = null,
     noiseFrame = false,
+    publishTime = false,
+    seekEmptyPulls = 0,
   } = policy;
   const topics = new Set(),
     subs = new Map(),
@@ -41,14 +43,23 @@ function pubsubWorld({ clock, policy = {} }) {
     frames = [],
     events = [];
   let messageId = 0,
-    token = 0;
+    token = 0,
+    sought = false,
+    emptyAfterSeek = 0;
   const lease = (message, holder, seconds) => {
     message.deliveredAt = clock.value;
     message.leaseUntil = clock.value + seconds * 1000;
     message.holder = holder;
     const ackId = `ack-${++token}`;
     tokens.set(ackId, message);
-    return { ackId, message: { messageId: message.id, data: message.data } };
+    return {
+      ackId,
+      message: {
+        messageId: message.id,
+        data: message.data,
+        ...(publishTime ? { publishTime: new Date(message.publishedWall).toISOString() } : {}),
+      },
+    };
   };
   const world = {
     calls,
@@ -123,6 +134,10 @@ function pubsubWorld({ clock, policy = {} }) {
         });
         return { ok: true, code: "OK", status: 200, body: { messageIds: ids } };
       }
+      if (method === "Pull" && sought && emptyAfterSeek < seekEmptyPulls) {
+        emptyAfterSeek++;
+        return { ok: true, code: "OK", status: 200, body: {} };
+      }
       if (method === "Pull") {
         const sub = subs.get(request.subscription);
         const ready = sub.messages.filter(
@@ -157,6 +172,7 @@ function pubsubWorld({ clock, policy = {} }) {
             status: 501,
             body: { error: { status: "UNIMPLEMENTED" } },
           };
+        sought = true;
         const at = Date.parse(request.time);
         for (const m of subs.get(request.subscription).messages)
           if (m.publishedWall >= at) {
@@ -538,7 +554,42 @@ test("the seek time lies after the subscription read and before the publication"
   const at = (method) => world.callTimes[world.calls.findIndex((call) => call.method === method)];
   const time = Date.parse(world.calls.find((call) => call.method === "Seek").request.time);
   assert.ok(time - at("GetSubscription") >= 3000, "settle after setup");
-  assert.ok(at("Publish") - time >= 3000, "settle before publication");
+  assert.ok(at("Publish") - time >= 30000, "thirty seconds between the seek time and publication");
+});
+
+test("K1 waits five seconds between post-seek Pulls and journals publish times and empty Pulls", async () => {
+  const { rows, world } = await runDeadline("K1", { publishTime: true, seekEmptyPulls: 2 });
+  const seekIndex = world.calls.findIndex((call) => call.method === "Seek");
+  const pulls = world.calls
+    .map((call, index) => ({ call, at: world.callTimes[index], index }))
+    .filter((item) => item.call.method === "Pull" && item.index > seekIndex);
+  assert.equal(pulls.length, 3);
+  for (let i = 1; i < pulls.length; i++) assert.ok(pulls[i].at - pulls[i - 1].at >= 5000);
+  const phases = rows.filter((item) => item.event === "ordered-delivery");
+  assert.deepEqual(
+    phases.map((item) => [item.phase, item.emptyPulls]),
+    [
+      ["publish", 0],
+      ["seek", 2],
+    ],
+  );
+  const publishPhase = phases[0];
+  assert.equal(publishPhase.deliveries.length, 3);
+  for (const delivery of publishPhase.deliveries) {
+    assert.equal(typeof delivery.publishTime, "string");
+    assert.equal(typeof delivery.receivedAt, "string");
+  }
+  const observation = row(rows, "ordered-seek-observation");
+  assert.ok(
+    observation.publishMinusSeekTimeMs >= 30000,
+    String(observation.publishMinusSeekTimeMs),
+  );
+  assert.deepEqual(observation.after, [0, 1, 2]);
+});
+
+test("K1 reports a null publish margin when the service gives no publish time", async () => {
+  const { rows } = await runDeadline("K1");
+  assert.equal(row(rows, "ordered-seek-observation").publishMinusSeekTimeMs, null);
 });
 
 test("the REST wire sends Seek as POST <subscription>:seek with the time only", async () => {
@@ -592,7 +643,15 @@ test("the lease and seek constants are the ones the packet states", async () => 
   assert.equal(OPENER_SUBSCRIPTION_SECONDS, 30);
   assert.deepEqual(
     { ...SEEK },
-    { settleMs: 3000, orderingKey: "k", messages: 3, pullsPerPhase: 6, pullGapMs: 2000 },
+    {
+      settleMs: 3000,
+      publishAfterTimeMs: 30000,
+      orderingKey: "k",
+      messages: 3,
+      pullsPerPhase: 6,
+      pullGapMs: 2000,
+      seekPullGapMs: 5000,
+    },
   );
 });
 
@@ -874,4 +933,85 @@ test("record and A2 modes refuse an endpoint override before admission", async (
     }),
     /admission reached/,
   );
+});
+
+async function recordStreamDeadline(policy = {}) {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { EventEmitter } = await import("node:events");
+  const { main } = await import("./pubsub-observation/record.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "stream-deadline-main-"));
+  const out = join(dir, `pubsub-observation-a-${RUN}`);
+  const clock = { value: 0 },
+    world = pubsubWorld({ clock, policy });
+  let exitCode = 0;
+  try {
+    const summary = await main(
+      [
+        "--record",
+        ...["authority", "descriptor", "packet", "E", "V", "lock"].flatMap((key) => [
+          `--${key}`,
+          join(dir, key),
+        ]),
+        "--run-id",
+        RUN,
+        "--out",
+        out,
+      ],
+      {
+        env: {},
+        admit: () => ({
+          plan: makePlan(SELECTION),
+          check() {},
+          descriptor: { head: "0".repeat(40) },
+          descriptorSha256: "d".repeat(64),
+          scope: { envelopeId: "PUBSUB-STREAM-DEADLINE-TEST", packetSha256: "p".repeat(64) },
+          preflightUnusedRun: () => ({ unused: true }),
+        }),
+        createCredentials: () => async () => "fake",
+        createWire: ({ meter }) => ({
+          now: world.now,
+          call: (call) => world.call(call),
+          open: (options) => world.open({ ...options, meter }),
+          close() {},
+          abortSource() {},
+        }),
+        sleep: async (ms) => {
+          clock.value += ms;
+        },
+        signals: new EventEmitter(),
+        setExitCode: (code) => {
+          exitCode = code;
+        },
+      },
+    );
+    const written = JSON.parse(readFileSync(join(out, `summary-${RUN}.json`), "utf8"));
+    return { summary, written, exitCode, world };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("record mode runs the whole stream-deadline selection and writes a complete summary", async () => {
+  const { summary, written, exitCode, world } = await recordStreamDeadline();
+  assert.deepEqual(written, summary);
+  assert.equal(written.recordingComplete, true);
+  assert.equal(written.resourcesClosed, true);
+  assert.equal(exitCode, 0);
+  assert.deepEqual(written.recordingDomain, {
+    selection: SELECTION,
+    cellIds: makePlan(SELECTION).cells.map((cell) => cell.id),
+  });
+  assert.equal(written.results.length, 13);
+  assert.equal(world.subs.size, 0);
+  assert.ok(written.meter.requests <= makePlan(SELECTION).caps.sourceRequests);
+});
+
+test("record mode stops at an incomplete K1 and reports the recording incomplete", async () => {
+  const { written, exitCode } = await recordStreamDeadline({ seek: "unimplemented" });
+  assert.equal(written.recordingComplete, false);
+  assert.equal(written.resourcesClosed, true);
+  assert.equal(exitCode, 2);
+  assert.equal(written.results.at(-1).cellId, "K1");
 });

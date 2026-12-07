@@ -184,22 +184,25 @@ export async function main(args = process.argv.slice(2), deps = {}) {
   };
   signals.on("SIGINT", stop);
   signals.on("SIGTERM", stop);
-  const sleep = (ms) =>
-    new Promise((resolve, reject) => {
-      if (interrupted.signal.aborted) {
-        reject(new Error("source wait stopped"));
-        return;
-      }
-      const abort = () => {
-        clearTimeout(timer);
-        reject(new Error("source wait stopped"));
-      };
-      const timer = setTimeout(() => {
-        interrupted.signal.removeEventListener("abort", abort);
-        resolve();
-      }, ms);
-      interrupted.signal.addEventListener("abort", abort, { once: true });
-    });
+  // deps.sleep lets an offline run of the whole selection use a virtual clock.
+  const sleep =
+    deps.sleep ??
+    ((ms) =>
+      new Promise((resolve, reject) => {
+        if (interrupted.signal.aborted) {
+          reject(new Error("source wait stopped"));
+          return;
+        }
+        const abort = () => {
+          clearTimeout(timer);
+          reject(new Error("source wait stopped"));
+        };
+        const timer = setTimeout(() => {
+          interrupted.signal.removeEventListener("abort", abort);
+          resolve();
+        }, ms);
+        interrupted.signal.addEventListener("abort", abort, { once: true });
+      }));
   const results = [];
   let resourcesClosed = false,
     recordingComplete = false,
