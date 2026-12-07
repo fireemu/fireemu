@@ -9,6 +9,7 @@
 //! stream whose range holds the child's key; a query stream here receives such a null only
 //! when its view changes, which matches the official emulator for a full limit window.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fireemu_core_database::hash::etag;
@@ -28,6 +29,7 @@ use fireemu_core_types::admission::EventAdmissionError;
 
 use crate::access::{Access, LoadedRules, WriteOp};
 pub use crate::access::{Credentials, IdTokenVerifier};
+use crate::body_text::decode_as_official;
 use crate::json_parse::{
     parse_member_union, parse_node, parse_noting_irregular, parse_official_members,
     parse_with_keys_replacing, Read,
@@ -988,7 +990,7 @@ impl Database {
             "DELETE" => self.put(
                 &call,
                 Body {
-                    text: "null",
+                    text: Cow::Borrowed("null"),
                     json: Ok(Json::Null),
                     order: Vec::new(),
                     measured: None,
@@ -1068,7 +1070,7 @@ impl Database {
                 call.access.principal(),
             )
         }
-        .map_err(|err| change_refusal(&err, || data_refusal(body.text)))?;
+        .map_err(|err| change_refusal(&err, || data_refusal(&body.text)))?;
         let tree = &self.namespace(&call.namespace).tree;
         // A write that passed if-none-match answers its ETag, as the official emulator and
         // production (RTDB-REST-20261104-01 etag-inm-put) do.
@@ -1124,7 +1126,7 @@ impl Database {
                 call.access.principal(),
             )
         }
-        .map_err(|err| change_refusal(&err, || data_refusal(body.text)))?;
+        .map_err(|err| change_refusal(&err, || data_refusal(&body.text)))?;
         let name = Json::object([("name", Json::String(id))]);
         // Asked for, the ETag is the new child's (the official emulator).
         let tag = call
@@ -2164,7 +2166,7 @@ fn prepare_import_reading(
 
 /// A write body: its text, for refusal positions, and its parsed value.
 struct Body<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
     json: Result<Json, ParseError>,
     order: Vec<String>,
     /// What the official emulator measures for its path-length limit when that is more than
@@ -2174,6 +2176,8 @@ struct Body<'a> {
 
 /// The body of `request`. `strict` is the strict profile, which refuses a value holding a lone surrogate escape
 /// (production has not answered it) where the emulator profile stores `?` for it, as the official emulator does.
+/// It refuses a body that is not UTF-8 too, where the emulator profile decodes it as the official emulator does
+/// ([`decode_as_official`]): a malformed sequence inside a string is stored as U+FFFD, one elsewhere breaks the JSON.
 fn body(
     request: &HttpRequest,
     parsed: Option<ParsedBody>,
@@ -2183,16 +2187,20 @@ fn body(
         return Err(Refusal::bad("No data supplied."));
     }
     let reading = reading(request);
-    // A PATCH answers every body it refuses with the PATCH text, one that is not UTF-8 included
-    // (the official emulator, measured on loopback, 2026-12-07).
-    let text = std::str::from_utf8(&request.body).map_err(|_| {
-        Refusal::bad(if reading.values_from > 0 {
-            PATCH_ERROR
-        } else {
-            PARSE_ERROR
-        })
-    })?;
-    let parsed = parsed.unwrap_or_else(|| parse_ordered(text, reading));
+    let text = match std::str::from_utf8(&request.body) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) if !strict => decode_as_official(&request.body),
+        // A PATCH answers every body it refuses with the PATCH text, one that is not UTF-8 included
+        // (the official emulator, measured on loopback, 2026-12-07).
+        Err(_) => {
+            return Err(Refusal::bad(if reading.values_from > 0 {
+                PATCH_ERROR
+            } else {
+                PARSE_ERROR
+            }))
+        }
+    };
+    let parsed = parsed.unwrap_or_else(|| parse_ordered(&text, reading));
     let (json, measured) = match parsed.official {
         _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
         Some(official) if !strict || parsed.mixed => (official.stored, official.measured),

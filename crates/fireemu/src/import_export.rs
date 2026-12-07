@@ -484,7 +484,8 @@ pub fn validate_import_manifest(dir: &Path, export_on_exit: Option<&Path>) -> Re
 ///
 /// `rtdb_lone_surrogates` says how a Realtime Database file reads a lone surrogate escape in a value: `?` as the
 /// official emulator stores it (the emulator profile), or a refusal before anything is installed (the strict
-/// profile). Other products ignore it.
+/// profile). It says the same of a file that is not UTF-8: decoded as the official emulator decodes it (each
+/// malformed sequence one U+FFFD), or refused. Other products ignore it.
 pub fn prepare(
     dir: &Path,
     products: Products,
@@ -2959,7 +2960,7 @@ fn read_database_section_within(
     let mut remaining_bytes = limit;
     let mut namespaces = Vec::with_capacity(files.len());
     for (namespace, path) in files {
-        let text = read_text_inside_budgeted(
+        let bytes = read_inside_budgeted(
             dir,
             &path,
             &mut remaining_bytes,
@@ -2968,6 +2969,16 @@ fn read_database_section_within(
             "Realtime Database files",
         )
         .map_err(|e| ArtifactError::new("database", &path, e))?;
+        // firebase-tools pipes the file's bytes to the official emulator as `PUT /.json`, which
+        // decodes them replacing each malformed sequence (the emulator profile); the strict
+        // profile refuses a file that is not UTF-8 (production has not answered it).
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) if lone_surrogates => {
+                fireemu_adapter_database::body_text::decode_as_official(err.as_bytes()).into_owned()
+            }
+            Err(_) => return Err(ArtifactError::new("database", &path, "it is not UTF-8")),
+        };
         // Checked and built here, so a file the import would refuse stops the start before
         // any section is installed (review RTDB-04 S4), and each file is parsed once.
         let import = fireemu_adapter_database::rest::prepare_import_as(
@@ -6180,6 +6191,51 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(refused.contains("database_export/lone.json"), "{refused}");
+    }
+
+    /// A database file whose bytes are not UTF-8 is decoded as the official emulator decodes the
+    /// `PUT /.json` firebase-tools pipes it to (each malformed sequence one U+FFFD) on the emulator
+    /// profile, so a sequence inside a string is stored as U+FFFD and one outside a string refuses
+    /// the file. The strict profile refuses the file (production has not answered it).
+    #[cfg(unix)]
+    #[test]
+    fn a_database_file_that_is_not_utf8_is_read_by_the_profile_before_anything_is_installed() {
+        let root = budget_dir("database-invalid-utf8");
+        let section_dir = root.path().join("database_export");
+        std::fs::create_dir_all(&section_dir).unwrap();
+        std::fs::write(section_dir.join("good.json"), r#"{"x":1}"#).unwrap();
+        std::fs::write(
+            section_dir.join("bytes.json"),
+            b"{\"a\":\"v\xff\",\"k\xed\xa0\x80\":\"\xe0\x80\xaf\"}",
+        )
+        .unwrap();
+        let section = fireemu_core_export::metadata::Section {
+            version: "4.11.2".to_owned(),
+            path: "database_export".to_owned(),
+            metadata_file: None,
+        };
+        let refused = super::read_database_section(root.path(), &section, false)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("database_export/bytes.json"), "{refused}");
+        assert!(refused.contains("it is not UTF-8"), "{refused}");
+        assert_eq!(
+            installed(super::read_database_section(root.path(), &section, true).unwrap()),
+            vec![
+                (
+                    "bytes".to_owned(),
+                    "{\"a\":\"v\u{fffd}\",\"k\u{fffd}\":\"\u{fffd}\u{fffd}\u{fffd}\"}".to_owned()
+                ),
+                ("good".to_owned(), r#"{"x":1}"#.to_owned()),
+            ]
+        );
+        // Outside a string the replacement breaks the JSON, as it does for the official emulator.
+        std::fs::write(section_dir.join("bytes.json"), b"{\"a\":1}\xff").unwrap();
+        let refused = super::read_database_section(root.path(), &section, true)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("database_export/bytes.json"), "{refused}");
+        assert!(refused.contains("couldn't parse JSON"), "{refused}");
     }
 
     #[cfg(unix)]
