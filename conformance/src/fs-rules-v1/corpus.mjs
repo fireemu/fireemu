@@ -36,7 +36,14 @@ export const RULESETS = {
 export const RULESET_IDS = Object.keys(RULESETS);
 
 function compose(rulesetId, label) {
-  const ruleset = RULESETS[rulesetId] ?? BAD_PATH_RULESETS[rulesetId] ?? DIFFS_RULESETS[rulesetId];
+  const ruleset =
+    RULESETS[rulesetId] ??
+    BAD_PATH_RULESETS[rulesetId] ??
+    DIFFS_RULESETS[rulesetId] ??
+    SHAPES_RULESETS[rulesetId] ??
+    SHAPES_TWO_RULESETS[rulesetId] ??
+    UNICODE_RULESETS[rulesetId] ??
+    SPLIT_RULESETS[rulesetId];
   if (!ruleset) throw new Error(`unknown ruleset ${rulesetId}`);
   return [
     ...(ruleset.version === 2 ? ["rules_version = '2';"] : []),
@@ -52,6 +59,8 @@ function compose(rulesetId, label) {
     ...ruleset.body,
     "  }",
     "}",
+    // Declarations after `service` (FS-RULES shapes).
+    ...(ruleset.postamble ?? []),
     "",
   ].join("\n");
 }
@@ -180,7 +189,11 @@ export function validateCorpus(programs, principals = PRINCIPALS) {
     if (
       !RULESET_IDS.includes(p.ruleset) &&
       !BAD_PATH_RULESET_IDS.includes(p.ruleset) &&
-      !DIFFS_RULESET_IDS.includes(p.ruleset)
+      !DIFFS_RULESET_IDS.includes(p.ruleset) &&
+      !SHAPES_RULESET_IDS.includes(p.ruleset) &&
+      !SHAPES_TWO_RULESET_IDS.includes(p.ruleset) &&
+      !UNICODE_RULESET_IDS.includes(p.ruleset) &&
+      !SPLIT_RULESET_IDS.includes(p.ruleset)
     )
       throw new Error(`${p.id}: unknown ruleset ${p.ruleset}`);
     const stepIds = new Set();
@@ -478,5 +491,752 @@ export const DIFFS_PROGRAMS = [
   diffsProgram("fn-inner", [
     getRow("fsr9-fn-inner-true", "fn-inner-true"),
     getRow("fsr9-fn-inner-false", "fn-inner-false"),
+  ]),
+];
+
+// ---- FS-RULES: shapes decided without a production row ------------------------------------------
+//
+// The fixes that followed the differences recording (string indexing by UTF-16 unit, top-level
+// functions, query authorization with named documents and unconstrained `in`) decided some shapes
+// that no row recorded. This family records exactly those, each case beside an allowed and a
+// refused control in the same ruleset: string ranges and string functions over a supplementary
+// character and over a lone high-surrogate escape; a top-level function shadowed inside the
+// service and a function declared after it; query authorization with names, OR branches, limits
+// and cursors; membership, keys(), size() and get() on the query resource; a collection-group
+// query with a negated `in`. Rows are REST reads as in the differences family. The string and the
+// function rulesets each stand alone, because production accepts or refuses a ruleset as a whole.
+
+/**
+ * A lone high surrogate written as an escape in the rule source, and the replacement character. A
+ * character after the escape is never a hex digit, so the escape cannot be read as longer.
+ */
+const HI = "\\ud83d";
+const FFFD = "\\ufffd";
+const PAIR = "\u{1F525}";
+const UPPER = `A${PAIR}X`;
+const LOWER = `a${PAIR}x`;
+
+/** String ranges, lower() and upper(): id, expression (a `get` of `fsr9-t-<id>/x`). */
+const SHAPES_STRING_CASES = [
+  ["rng-ctl-true", '"abc"[0:2] == "ab"'],
+  ["rng-ctl-false", '"abc"[0:2] == "abc"'],
+  ["rng-02", `"${FIRE}"[0:2] == "é${PAIR}"`],
+  ["rng-03", `"${FIRE}"[0:3] == "é${PAIR}"`],
+  ["rng-13", `"${FIRE}"[1:3] == "${PAIR}"`],
+  ["rng-34", `"${FIRE}"[3:4] == "x"`],
+  ["rng-12-size", `"${FIRE}"[1:2].size() == 1`],
+  ["rng-hi", `"a${HI}z"[1:2] == "${HI}"`],
+  ["low-ctl-true", '"ABC".lower() == "abc"'],
+  ["low-ctl-false", '"ABC".lower() == "ABC"'],
+  ["low-fire", `"${UPPER}".lower() == "${LOWER}"`],
+  ["low-fire-size", `"${UPPER}".lower().size() == 4`],
+  ["low-hi", `"A${HI}".lower() == "a${HI}"`],
+  ["low-hi-size", `"A${HI}".lower().size() == 2`],
+  ["up-ctl-true", '"abc".upper() == "ABC"'],
+  ["up-ctl-false", '"abc".upper() == "abc"'],
+  ["up-fire", `"${LOWER}".upper() == "${UPPER}"`],
+  ["up-hi", `"a${HI}".upper() == "A${HI}"`],
+  ["hi-size", `"${HI}".size() == 1`],
+  ["hi-self", `"${HI}" == "${HI}"`],
+  ["hi-fffd", `"${HI}" == "${FFFD}"`],
+];
+
+/** split(), replace() and matches(), whose arguments are regular expressions. */
+const SHAPES_REGEX_CASES = [
+  ["split-ctl-true", '"a,b".split(",").size() == 2'],
+  ["split-ctl-false", '"a,b".split(",").size() == 3'],
+  ["split-fire", `"a${PAIR}b".split("${PAIR}").size() == 2`],
+  ["split-fire-by-hi", `"a${PAIR}b".split("${HI}").size() == 2`],
+  ["split-fire-by-hi-1", `"a${PAIR}b".split("${HI}").size() == 1`],
+  ["split-hi", `"a${HI}z".split("${HI}").size() == 2`],
+  ["rep-ctl-true", '"abc".replace("b", "x") == "axc"'],
+  ["rep-ctl-false", '"abc".replace("b", "x") == "abc"'],
+  ["rep-fire", `"a${PAIR}b".replace("${PAIR}", "x") == "axb"`],
+  ["rep-dot-fire", `"${PAIR}".replace(".", "x") == "x"`],
+  ["rep-dot-fire-xx", `"${PAIR}".replace(".", "x") == "xx"`],
+  ["rep-hi", `"a${HI}z".replace("${HI}", "x") == "axz"`],
+  ["m-ctl-true", '"abc".matches("a.c")'],
+  ["m-ctl-false", '"abc".matches("a.")'],
+  ["m-dot-fire", `"${PAIR}".matches(".")`],
+  ["m-dotdot-fire", `"${PAIR}".matches("..")`],
+  ["m-hi-dot", `"${HI}".matches(".")`],
+  ["m-hi-lit", `"a${HI}".matches("a${HI}")`],
+];
+
+/** Query rules: collection, condition (`{path=**}/` before the collection for a group rule). */
+const SHAPES_QUERY_RULES = [
+  ["fsr9-q-owner", "resource.data.owner == request.auth.uid"],
+  ["fsr9-q-nested-neg", '!("blocked" in resource.data.meta)'],
+  ["fsr9-q-nested-pos", '"a" in resource.data.meta'],
+  ["fsr9-q-keys-neg", '!resource.data.keys().hasAny(["blocked"])'],
+  ["fsr9-q-keys-pos", 'resource.data.keys().hasAll(["a"])'],
+  ["fsr9-q-size", "resource.data.size() > 0"],
+  ["fsr9-q-get-neg", 'resource.data.get("blocked", false) == false'],
+  ["fsr9-q-get-pos", 'resource.data.get("a", 0) == 1'],
+  ["{path=**}/fsr9-q-cg", '!("blocked" in resource.data)'],
+  ["{path=**}/fsr9-q-cg-has", '"blocked" in resource.data'],
+  // The negated `in` over a collection whose stored documents do hold the key.
+  ["{path=**}/fsr9-q-blk", '!("blocked" in resource.data)'],
+  // A container built from a field the query does not constrain, which the stored document lacks.
+  ["fsr9-q-sec-list", "[resource.data.secret] != null"],
+  ["fsr9-q-sec-map", '{"k": resource.data.secret} != null'],
+  ["fsr9-q-sec-bare", "resource.data.secret != null"],
+  ["fsr9-q-sec-owner", "[resource.data.owner] != null"],
+];
+
+export const SHAPES_RULESETS = {
+  "shapes-queries": {
+    version: 2,
+    body: SHAPES_QUERY_RULES.flatMap(([collection, condition]) =>
+      rule("list", collection, condition),
+    ),
+  },
+  "shapes-strings": {
+    version: 2,
+    body: SHAPES_STRING_CASES.flatMap(([id, expr]) => rule("get", `fsr9-t-${id}`, expr)),
+  },
+  "shapes-regex": {
+    version: 2,
+    body: SHAPES_REGEX_CASES.flatMap(([id, expr]) => rule("get", `fsr9-t-${id}`, expr)),
+  },
+  // pick() is declared at top level and again, with the other answer, inside the match.
+  "shapes-fn-shadow": {
+    version: 2,
+    preamble: functionDeclarations("", [
+      ["pick", "false"],
+      ["topOnly", "true"],
+    ]),
+    body: [
+      ...functionDeclarations("    ", [
+        ["pick", "true"],
+        ["innerOnly", "false"],
+      ]),
+      ...rule("get", "fsr9-fs-pick", "pick()"),
+      ...rule("get", "fsr9-fs-top-only", "topOnly()"),
+      ...rule("get", "fsr9-fs-inner-only", "innerOnly()"),
+    ],
+  },
+  // The functions are declared after the closing brace of service.
+  "shapes-fn-after": {
+    version: 2,
+    body: functionRules("fa", ["afterTrue", "afterFalse"]),
+    postamble: functionDeclarations("", [
+      ["afterTrue", "true"],
+      ["afterFalse", "false"],
+    ]),
+  },
+};
+export const SHAPES_RULESET_IDS = Object.keys(SHAPES_RULESETS);
+
+const either = (...filters) => ({ compositeFilter: { op: "OR", filters } });
+const ME = field("owner", "EQUAL", { stringValue: "UID(anon)" });
+const named = (doc) => field("__name__", "EQUAL", { referenceValue: `{docs}/fsr9-q-owner/${doc}` });
+const A_IS_1 = field("a", "EQUAL", { integerValue: "1" });
+const META_A_IS_1 = field("meta.a", "EQUAL", { integerValue: "1" });
+
+const queryRow = (id, from, where, extra = {}) => ({
+  id,
+  as: "anon",
+  rpc: "runQuery",
+  body: { structuredQuery: { from: [from], ...(where ? { where } : {}), ...extra } },
+});
+const ownerRow = (id, where, extra) => queryRow(id, { collectionId: "fsr9-q-owner" }, where, extra);
+/** A query of `collection` without a filter and with `filter`. */
+const pairRows = (id, collection, filter) => [
+  queryRow(`${id}-nofilter`, { collectionId: collection }),
+  queryRow(`${id}-filtered`, { collectionId: collection }, filter),
+];
+
+const shapesProgram = (name, steps, seed = []) => ({
+  id: `fs-rules-v1/shapes/${name}`,
+  ruleset: `shapes-${name}`,
+  seed,
+  steps: [{ id: "publishes", publish: true }, ...steps],
+});
+
+const N1 = { n: { integerValue: "1" } };
+const A1 = { a: { integerValue: "1" } };
+const META_A1 = { meta: { mapValue: { fields: A1 } } };
+const MINE = { owner: { stringValue: "UID(anon)" }, ...N1 };
+const notNull = (fieldPath) => ({ unaryFilter: { op: "IS_NOT_NULL", field: { fieldPath } } });
+
+export const SHAPES_PROGRAMS = [
+  shapesProgram(
+    "queries",
+    [
+      // Controls: the owner filter the rule proves, and a name the rule refuses.
+      ownerRow("owner-alone", ME),
+      ownerRow("name-foreign-alone", named("foreign")),
+      // Named documents without the owner filter.
+      ownerRow("name-own-alone", named("mine")),
+      ownerRow("two-names-own", both(named("mine"), named("mine2"))),
+      ownerRow("two-names-mixed", both(named("mine"), named("foreign"))),
+      ownerRow("or-named-unnamed", either(named("mine"), ME)),
+      ownerRow("or-foreign-unnamed", either(named("foreign"), ME)),
+      ownerRow("own-plus-unproven", both(named("mine"), field("n", "EQUAL", N1.n))),
+      // A name in an inequality (an equality on the name beside an inequality on another field
+      // is INVALID_ARGUMENT in both emulators: "Equality on key is not allowed if there are other
+      // inequality fields and key does not appear in inequalities").
+      ownerRow(
+        "name-own-range",
+        both(
+          field("__name__", "GREATER_THAN_OR_EQUAL", {
+            referenceValue: "{docs}/fsr9-q-owner/mine",
+          }),
+          field("__name__", "LESS_THAN_OR_EQUAL", { referenceValue: "{docs}/fsr9-q-owner/mine" }),
+        ),
+      ),
+      ownerRow("name-own-limit", named("mine"), { limit: 1 }),
+      ownerRow("name-own-cursor", named("mine"), {
+        orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
+        startAt: { values: [{ referenceValue: "{docs}/fsr9-q-owner/mine" }], before: true },
+      }),
+      // Membership, keys(), size() and get() on the query resource, without and with a filter.
+      ...pairRows("nested-neg", "fsr9-q-nested-neg", META_A_IS_1),
+      ...pairRows("nested-pos", "fsr9-q-nested-pos", META_A_IS_1),
+      ...pairRows("keys-neg", "fsr9-q-keys-neg", A_IS_1),
+      ...pairRows("keys-pos", "fsr9-q-keys-pos", A_IS_1),
+      ...pairRows("size", "fsr9-q-size", A_IS_1),
+      ...pairRows("get-neg", "fsr9-q-get-neg", A_IS_1),
+      ...pairRows("get-pos", "fsr9-q-get-pos", A_IS_1),
+      // A collection-group query under a negated `in`, its refused control and a plain query.
+      queryRow("cg-blocked-group", { collectionId: "fsr9-q-cg", allDescendants: true }),
+      queryRow("cg-has-group", { collectionId: "fsr9-q-cg-has", allDescendants: true }),
+      queryRow("cg-blocked-single", { collectionId: "fsr9-q-cg" }),
+      // The same negated `in` where the stored documents hold `blocked`: unfiltered, filtered
+      // `blocked != null` (the SDK's IS_NOT_NULL), as a group, and the refused control that
+      // constrains `blocked` (cg-blocked-single above is the allowed control).
+      queryRow("blk-stored-nofilter", { collectionId: "fsr9-q-blk" }),
+      queryRow("blk-not-null", { collectionId: "fsr9-q-blk" }, notNull("blocked")),
+      queryRow("blk-stored-group", { collectionId: "fsr9-q-blk", allDescendants: true }),
+      queryRow(
+        "blk-eq-true",
+        { collectionId: "fsr9-q-blk" },
+        field("blocked", "EQUAL", { booleanValue: true }),
+      ),
+      // `secret` is not constrained and not stored; owner == uid is. Bare read: refused control;
+      // a list of `owner`: allowed control.
+      queryRow("sec-list-owner", { collectionId: "fsr9-q-sec-list" }, ME),
+      queryRow("sec-map-owner", { collectionId: "fsr9-q-sec-map" }, ME),
+      queryRow("sec-bare-owner", { collectionId: "fsr9-q-sec-bare" }, ME),
+      queryRow("sec-owner-owner", { collectionId: "fsr9-q-sec-owner" }, ME),
+    ],
+    [
+      { doc: "fsr9-q-owner/mine", fields: { owner: { stringValue: "UID(anon)" }, ...N1 } },
+      { doc: "fsr9-q-owner/mine2", fields: { owner: { stringValue: "UID(anon)" }, ...N1 } },
+      { doc: "fsr9-q-owner/foreign", fields: { owner: { stringValue: "other-owner" }, ...N1 } },
+      { doc: "fsr9-q-nested-neg/d1", fields: META_A1 },
+      { doc: "fsr9-q-nested-pos/d1", fields: META_A1 },
+      { doc: "fsr9-q-keys-neg/d1", fields: A1 },
+      { doc: "fsr9-q-keys-pos/d1", fields: A1 },
+      { doc: "fsr9-q-size/d1", fields: A1 },
+      { doc: "fsr9-q-get-neg/d1", fields: A1 },
+      { doc: "fsr9-q-get-pos/d1", fields: A1 },
+      { doc: "fsr9-q-cg/c1", fields: N1 },
+      { doc: "fsr9-q-x/y/fsr9-q-cg/c2", fields: N1 },
+      { doc: "fsr9-q-cg-has/c1", fields: N1 },
+      { doc: "fsr9-q-blk/b1", fields: { blocked: { booleanValue: true } } },
+      { doc: "fsr9-q-x/y/fsr9-q-blk/b2", fields: { blocked: { booleanValue: true } } },
+      { doc: "fsr9-q-sec-list/s1", fields: MINE },
+      { doc: "fsr9-q-sec-map/s1", fields: MINE },
+      { doc: "fsr9-q-sec-bare/s1", fields: MINE },
+      { doc: "fsr9-q-sec-owner/s1", fields: MINE },
+    ],
+  ),
+  shapesProgram(
+    "strings",
+    SHAPES_STRING_CASES.map(([id]) => getRow(`fsr9-t-${id}`, id)),
+  ),
+  shapesProgram(
+    "regex",
+    SHAPES_REGEX_CASES.map(([id]) => getRow(`fsr9-t-${id}`, id)),
+  ),
+  shapesProgram("fn-shadow", [
+    getRow("fsr9-fs-pick", "fn-shadow-pick"),
+    getRow("fsr9-fs-top-only", "fn-shadow-top-only"),
+    getRow("fsr9-fs-inner-only", "fn-shadow-inner-only"),
+  ]),
+  shapesProgram("fn-after", [
+    getRow("fsr9-fa-true", "fn-after-true"),
+    getRow("fsr9-fa-false", "fn-after-false"),
+  ]),
+];
+
+// ---- FS-RULES: shapes, second family ------------------------------------------------------------
+//
+// The review of the query fix (rules-query-fix-sol-r3, Must 1) found three rules whose query
+// authorization the fix answers without a production row when the offending key is STORED in the
+// matching documents: a default (`get('blocked', false) == false`), a key list
+// (`!keys().hasAny(['blocked'])`) and a nested membership (`!('blocked' in resource.data.meta)`).
+// The first shapes family recorded those rules only over documents without the key, plus the
+// top-level negated `in` over documents with it. This family stores the key, and beside every
+// stored-key row it records the same rule over documents without the key. It also records the
+// exact key set and the cardinality (`hasOnly`, `size() == 1`) with and without an extra key, a
+// function called with `resource`, and a named document with an offset. Every row is a list query
+// on a field the rule does not name (`a`, `meta.a`) or on the owner. A shared pair of controls
+// (`true`, `false`) shows that the rows can tell an allowed list from a refused one; each case has
+// its own refused control that pins the key the rule forbids.
+//
+// The mixed named/unnamed OR query of the first family (`or-named-unnamed`) is not repeated: it
+// was answered 400 for a missing index, and the index it asks for is the single-field index
+// `__name__` ascending, which cannot be declared as a composite index.
+
+const SHAPES_TWO_QUERY_RULES = [
+  ["fsr9-p-ctl-true", "true"],
+  ["fsr9-p-ctl-false", "false"],
+  ["fsr9-p-get", "resource.data.get('blocked', false) == false"],
+  ["fsr9-p-get-absent", "resource.data.get('blocked', false) == false"],
+  ["fsr9-p-keys", "!resource.data.keys().hasAny(['blocked'])"],
+  ["fsr9-p-keys-absent", "!resource.data.keys().hasAny(['blocked'])"],
+  ["fsr9-p-meta", "!('blocked' in resource.data.meta)"],
+  ["fsr9-p-meta-absent", "!('blocked' in resource.data.meta)"],
+  ["fsr9-p-only-plain", "resource.data.keys().hasOnly(['a'])"],
+  ["fsr9-p-only-extra", "resource.data.keys().hasOnly(['a'])"],
+  ["fsr9-p-only-b", "resource.data.keys().hasOnly(['b'])"],
+  ["fsr9-p-size-plain", "resource.data.size() == 1"],
+  ["fsr9-p-size-extra", "resource.data.size() == 1"],
+  ["fsr9-p-size-zero", "resource.data.size() == 0"],
+  ["fsr9-p-own", "resource.data.owner == request.auth.uid"],
+];
+
+const functionWithArgument = (indent, name, value) => [
+  `${indent}function ${name}(r) {`,
+  `${indent}  return ${value};`,
+  `${indent}}`,
+];
+
+export const SHAPES_TWO_RULESETS = {
+  "shapes-two-queries": {
+    version: 2,
+    body: SHAPES_TWO_QUERY_RULES.flatMap(([collection, condition]) =>
+      rule("list", collection, condition),
+    ),
+  },
+  // f(r) is true for any non-null argument and g(r) for a null one; both are called with resource.
+  "shapes-two-fn": {
+    version: 2,
+    body: [
+      ...functionWithArgument("    ", "f", "r != null"),
+      ...functionWithArgument("    ", "g", "r == null"),
+      ...rule("list", "fsr9-p-fn-resource", "f(resource)"),
+      ...rule("list", "fsr9-p-fn-null", "g(resource)"),
+      ...rule("list", "fsr9-p-fn-arg", "f(request.auth)"),
+    ],
+  },
+};
+export const SHAPES_TWO_RULESET_IDS = Object.keys(SHAPES_TWO_RULESETS);
+
+const pRow = (id, collection, where, extra) =>
+  queryRow(id, { collectionId: collection }, where, extra);
+const BLOCKED = { blocked: { booleanValue: true } };
+const EXTRA = { extra: { booleanValue: true } };
+const BLOCKED_IS = (value) => field("blocked", "EQUAL", { booleanValue: value });
+const META_BLOCKED_IS_TRUE = field("meta.blocked", "EQUAL", { booleanValue: true });
+const ownName = (doc) => field("__name__", "EQUAL", { referenceValue: `{docs}/fsr9-p-own/${doc}` });
+
+const shapesTwoProgram = (name, steps, seed = []) => ({
+  id: `fs-rules-v1/shapes-two/${name}`,
+  ruleset: `shapes-two-${name}`,
+  seed,
+  steps: [{ id: "publishes", publish: true }, ...steps],
+});
+
+export const SHAPES_TWO_PROGRAMS = [
+  shapesTwoProgram(
+    "queries",
+    [
+      // Controls shared by every case: a list rule that is true and one that is false.
+      pRow("ctl-allow", "fsr9-p-ctl-true", A_IS_1),
+      pRow("ctl-deny", "fsr9-p-ctl-false", A_IS_1),
+      // get('blocked', false) == false: the key stored, the key absent, and the key pinned.
+      pRow("get-stored", "fsr9-p-get", A_IS_1),
+      pRow("get-absent", "fsr9-p-get-absent", A_IS_1),
+      pRow("get-allow", "fsr9-p-get", BLOCKED_IS(false)),
+      pRow("get-deny", "fsr9-p-get", BLOCKED_IS(true)),
+      // !keys().hasAny(['blocked'])
+      pRow("keys-stored", "fsr9-p-keys", A_IS_1),
+      pRow("keys-absent", "fsr9-p-keys-absent", A_IS_1),
+      pRow("keys-deny", "fsr9-p-keys", BLOCKED_IS(true)),
+      // !('blocked' in resource.data.meta), queried on meta.a
+      pRow("meta-stored", "fsr9-p-meta", META_A_IS_1),
+      pRow("meta-absent", "fsr9-p-meta-absent", META_A_IS_1),
+      pRow("meta-deny", "fsr9-p-meta", META_BLOCKED_IS_TRUE),
+      // The exact key set and the cardinality, with and without an extra key; `b` and `0` can
+      // never hold beside the constrained `a`.
+      pRow("only-plain", "fsr9-p-only-plain", A_IS_1),
+      pRow("only-extra", "fsr9-p-only-extra", A_IS_1),
+      pRow("only-b-deny", "fsr9-p-only-b", A_IS_1),
+      pRow("size-plain", "fsr9-p-size-plain", A_IS_1),
+      pRow("size-extra", "fsr9-p-size-extra", A_IS_1),
+      pRow("size-zero-deny", "fsr9-p-size-zero", A_IS_1),
+      // documentId() == the own document, skipping one: the allowed control is the owner filter,
+      // the refused control a name the rule refuses.
+      pRow("name-offset", "fsr9-p-own", ownName("mine"), { offset: 1 }),
+      pRow("owner-offset", "fsr9-p-own", ME, { offset: 1 }),
+      pRow("foreign-offset", "fsr9-p-own", ownName("foreign"), { offset: 1 }),
+    ],
+    [
+      { doc: "fsr9-p-ctl-true/d1", fields: A1 },
+      { doc: "fsr9-p-ctl-false/d1", fields: A1 },
+      { doc: "fsr9-p-get/d1", fields: { ...A1, ...BLOCKED } },
+      { doc: "fsr9-p-get-absent/d1", fields: A1 },
+      { doc: "fsr9-p-keys/d1", fields: { ...A1, ...BLOCKED } },
+      { doc: "fsr9-p-keys-absent/d1", fields: A1 },
+      {
+        doc: "fsr9-p-meta/d1",
+        fields: { meta: { mapValue: { fields: { ...A1, ...BLOCKED } } } },
+      },
+      { doc: "fsr9-p-meta-absent/d1", fields: META_A1 },
+      { doc: "fsr9-p-only-plain/d1", fields: A1 },
+      { doc: "fsr9-p-only-extra/d1", fields: { ...A1, ...EXTRA } },
+      { doc: "fsr9-p-only-b/d1", fields: A1 },
+      { doc: "fsr9-p-size-plain/d1", fields: A1 },
+      { doc: "fsr9-p-size-extra/d1", fields: { ...A1, ...EXTRA } },
+      { doc: "fsr9-p-size-zero/d1", fields: A1 },
+      { doc: "fsr9-p-own/mine", fields: { owner: { stringValue: "UID(anon)" }, ...N1 } },
+      { doc: "fsr9-p-own/mine2", fields: { owner: { stringValue: "UID(anon)" }, ...N1 } },
+      { doc: "fsr9-p-own/foreign", fields: { owner: { stringValue: "other-owner" }, ...N1 } },
+    ],
+  ),
+  shapesTwoProgram(
+    "fn",
+    [
+      pRow("fn-resource", "fsr9-p-fn-resource", A_IS_1),
+      pRow("fn-null-deny", "fsr9-p-fn-null", A_IS_1),
+      pRow("fn-arg-allow", "fsr9-p-fn-arg", A_IS_1),
+    ],
+    [
+      { doc: "fsr9-p-fn-resource/d1", fields: A1 },
+      { doc: "fsr9-p-fn-null/d1", fields: A1 },
+      { doc: "fsr9-p-fn-arg/d1", fields: A1 },
+    ],
+  ),
+];
+
+// ---- FS-RULES: Unicode strings --------------------------------------------------------------------
+//
+// Production already showed that size() and indexing of a string count UTF-16 code units (e-acute, fire and
+// `x` is 4 long). This family records what else a string function counts or rewrites: a
+// supplementary-plane ideograph, a base letter followed by a combining mark, an ideograph followed
+// by a variation selector from the supplementary plane, a joined (ZWJ) family and a skin-tone
+// emoji; whether a precomposed letter equals its decomposed spelling, in a literal and in a stored
+// field; the full case mapping where the length changes (sharp s, dotted capital I, the ligature
+// fi) and the locale-sensitive ones (capital I, final sigma), each beside a twin that is true only
+// under the simple, one-to-one mapping (a Rules error is a 403 too, so a refusal of the full-mapping
+// row alone could not tell a simple mapping from an error); and whether `.` of matches() stands
+// for one UTF-16 unit, one code point or one grapheme.
+//
+// Every case is a Rules expression in an `allow get` rule of its own collection, read with a REST
+// get of a document that does not exist: allowed is 404, refused is 403 (the shapes the differences
+// judge accepts). Each ruleset has a true and a false control. The same strings are also stored in
+// one document (`fsr9-us-data/d1`, written by the REST commit with the exact code points, never
+// normalized by the recorder) and read by the Rules function get() of that path, which yields the
+// stored value; a direct `get` of that document would answer 200 with a body, a shape no judge
+// accepts. Two list rows read the stored field through resource.data (the query fixes the string),
+// and two list rows only ask Firestore itself whether it matches the decomposed spelling.
+//
+// The source of this section is ASCII: every code point is written as an escape, so that no editor
+// or formatter can normalize it. The Rules text it builds holds the raw characters.
+
+const U_E_NFC = "\u00e9"; // e with acute, precomposed
+const U_E_NFD = "e\u0301"; // e, combining acute accent
+const U_GA_NFC = "\u304c"; // hiragana ga
+const U_GA_NFD = "\u304b\u3099"; // hiragana ka, combining voiced sound mark
+const U_KA_MARK = "\u304b\u309a"; // hiragana ka, combining semi-voiced sound mark (no precomposed form)
+const U_HFISH = "\u{29e3d}"; // a supplementary-plane ideograph (two UTF-16 units)
+const U_IVS = "\u8fbb\u{e0100}"; // a BMP ideograph, then a variation selector (U+E0100, two units)
+const U_ZWJ = "\u{1f468}\u200d\u{1f469}\u200d\u{1f467}"; // man, ZWJ, woman, ZWJ, girl (8 units)
+const U_SKIN = "\u{1f44d}\u{1f3fd}"; // thumbs up, medium skin tone (4 units)
+const U_FIRE = "\u{1f525}";
+const U_SHARP = "\u00df";
+const U_DOTTED = "\u0130";
+const U_FI = "\ufb01";
+const U_SIGMA_UP = "\u0391\u03a3"; // Greek capital alpha, capital sigma
+const U_SIGMA_LOW = "\u03b1\u03c2"; // alpha, final sigma
+const U_ALPHA_UP = "\u0391"; // Greek capital alpha
+const U_ALPHA_LOW = "\u03b1"; // Greek small alpha
+const U_E_UP = "\u00c9"; // E with acute, capital
+const U_SIGMA_SIMPLE = "\u03b1\u03c3"; // alpha, ordinary small sigma
+
+const q = (text) => `"${text}"`;
+const UNICODE_UNITS_CASES = [
+  ["ctl-true", `${q("abc")}.size() == 3`],
+  ["ctl-false", `${q("abc")}.size() == 4`],
+  ["hfish-2", `${q(U_HFISH)}.size() == 2`],
+  ["hfish-1", `${q(U_HFISH)}.size() == 1`],
+  ["kana-2", `${q(U_KA_MARK)}.size() == 2`],
+  ["ivs-3", `${q(U_IVS)}.size() == 3`],
+  ["zwj-8", `${q(U_ZWJ)}.size() == 8`],
+  ["zwj-5", `${q(U_ZWJ)}.size() == 5`],
+  ["skin-4", `${q(U_SKIN)}.size() == 4`],
+  ["e-eq", `${q(U_E_NFC)} == ${q(U_E_NFD)}`],
+  ["e-nfd-size", `${q(U_E_NFD)}.size() == 2`],
+  ["ga-eq", `${q(U_GA_NFC)} == ${q(U_GA_NFD)}`],
+];
+const UNICODE_CASE_CASES = [
+  ["ctl-true", `${q("abc")}.upper() == ${q("ABC")}`],
+  ["ctl-false", `${q("abc")}.upper() == ${q("abc")}`],
+  ["sharp-eq", `${q(U_SHARP)}.upper() == ${q("SS")}`],
+  ["sharp-simple", `${q(U_SHARP)}.upper() == ${q(U_SHARP)}`],
+  ["sharp-size", `${q(U_SHARP)}.upper().size() == 2`],
+  ["dotted-size", `${q(U_DOTTED)}.lower().size() == 2`],
+  ["dotted-simple", `${q(U_DOTTED)}.lower().size() == 1`],
+  ["dotted-same", `${q(U_DOTTED)}.lower() == ${q(U_DOTTED)}`],
+  ["fi-size", `${q(U_FI)}.upper().size() == 2`],
+  ["fi-simple", `${q(U_FI)}.upper().size() == 1`],
+  ["lower-i", `${q("I")}.lower() == ${q("i")}`],
+  ["sigma", `${q(U_SIGMA_UP)}.lower() == ${q(U_SIGMA_LOW)}`],
+  ["sigma-simple", `${q(U_SIGMA_UP)}.lower() == ${q(U_SIGMA_SIMPLE)}`],
+  // Whether a non-ASCII letter is mapped at all: unchanged, or a one-letter Greek / Latin mapping.
+  ["sigma-same", `${q(U_SIGMA_UP)}.lower() == ${q(U_SIGMA_UP)}`],
+  ["greek-lower", `${q(U_ALPHA_UP)}.lower() == ${q(U_ALPHA_LOW)}`],
+  ["acute-upper", `${q(U_E_NFC)}.upper() == ${q(U_E_UP)}`],
+];
+const UNICODE_REGEX_CASES = [
+  ["ctl-true", `${q("abc")}.matches(${q("a.c")})`],
+  ["ctl-false", `${q("abc")}.matches(${q("a.")})`],
+  ["fire-dot", `${q(U_FIRE)}.matches(${q(".")})`],
+  ["fire-dotdot", `${q(U_FIRE)}.matches(${q("..")})`],
+  ["fire-two", `${q(U_FIRE)}.matches(${q("^.{2}$")})`],
+  ["e-nfd-dot", `${q(U_E_NFD)}.matches(${q(".")})`],
+  ["zwj-dot", `${q(U_ZWJ)}.matches(${q(".")})`],
+  ["zwj-five", `${q(U_ZWJ)}.matches(${q("^.{5}$")})`],
+];
+
+/** The stored document, read by get() inside a rule. */
+const U_DATA = "get(/databases/$(database)/documents/fsr9-us-data/d1).data";
+const UNICODE_STORED_CASES = [
+  ["ctl-true", `${U_DATA}.ctl == ${q("abc")}`],
+  ["ctl-false", `${U_DATA}.ctl == ${q("abd")}`],
+  ["nfc-size", `${U_DATA}.nfc.size() == 1`],
+  ["nfd-size", `${U_DATA}.nfd.size() == 2`],
+  ["nfd-lit-eq", `${U_DATA}.nfd == ${q(U_E_NFD)}`],
+  ["nfd-nfc-lit-eq", `${U_DATA}.nfd == ${q(U_E_NFC)}`],
+  ["nfd-nfc-field-eq", `${U_DATA}.nfd == ${U_DATA}.nfc`],
+  ["hfish-size", `${U_DATA}.hfish.size() == 2`],
+  ["ivs-size", `${U_DATA}.ivs.size() == 3`],
+  ["zwj-size", `${U_DATA}.zwj.size() == 8`],
+  ["skin-size", `${U_DATA}.skin.size() == 4`],
+  ["sharp-upper-size", `${U_DATA}.sharp.upper().size() == 2`],
+  ["sharp-upper-simple", `${U_DATA}.sharp.upper().size() == 1`],
+  ["dotted-lower-size", `${U_DATA}.dotted.lower().size() == 2`],
+  ["dotted-lower-simple", `${U_DATA}.dotted.lower().size() == 1`],
+];
+
+const unicodeRules = (prefix, cases) =>
+  cases.flatMap(([id, expr]) => rule("get", `${prefix}${id}`, expr));
+
+export const UNICODE_RULESETS = {
+  "unicode-units": { version: 2, body: unicodeRules("fsr9-un-", UNICODE_UNITS_CASES) },
+  "unicode-case": { version: 2, body: unicodeRules("fsr9-uc-", UNICODE_CASE_CASES) },
+  "unicode-regex": { version: 2, body: unicodeRules("fsr9-ur-", UNICODE_REGEX_CASES) },
+  "unicode-stored": {
+    version: 2,
+    body: [
+      ...unicodeRules("fsr9-us-", UNICODE_STORED_CASES),
+      // Firestore alone: the rule is true, only the filter decides what comes back.
+      ...rule("list", "fsr9-us-q", "true"),
+      // The stored field through resource.data; the query fixes the string.
+      ...rule("list", "fsr9-us-lq", "resource.data.s.size() == 2"),
+    ],
+  },
+};
+export const UNICODE_RULESET_IDS = Object.keys(UNICODE_RULESETS);
+
+const unicodeProgram = (name, steps, seed = []) => ({
+  id: `fs-rules-v1/unicode/${name}`,
+  ruleset: `unicode-${name}`,
+  seed,
+  steps: [{ id: "publishes", publish: true }, ...steps],
+});
+const unicodeGetRows = (prefix, cases) => cases.map(([id]) => getRow(`${prefix}${id}`, id));
+const stringIs = (value) => field("s", "EQUAL", { stringValue: value });
+const uQuery = (id, collection, value) =>
+  queryRow(id, { collectionId: collection }, stringIs(value));
+
+export const UNICODE_PROGRAMS = [
+  unicodeProgram("units", unicodeGetRows("fsr9-un-", UNICODE_UNITS_CASES)),
+  unicodeProgram("case", unicodeGetRows("fsr9-uc-", UNICODE_CASE_CASES)),
+  unicodeProgram("regex", unicodeGetRows("fsr9-ur-", UNICODE_REGEX_CASES)),
+  unicodeProgram(
+    "stored",
+    [
+      ...unicodeGetRows("fsr9-us-", UNICODE_STORED_CASES),
+      uQuery("q-nfd", "fsr9-us-q", U_E_NFD),
+      uQuery("q-nfc", "fsr9-us-q", U_E_NFC),
+      uQuery("lq-nfd", "fsr9-us-lq", U_E_NFD),
+      uQuery("lq-nfc", "fsr9-us-lq", U_E_NFC),
+    ],
+    [
+      {
+        doc: "fsr9-us-data/d1",
+        fields: Object.fromEntries(
+          [
+            ["ctl", "abc"],
+            ["nfc", U_E_NFC],
+            ["nfd", U_E_NFD],
+            ["hfish", U_HFISH],
+            ["ivs", U_IVS],
+            ["zwj", U_ZWJ],
+            ["skin", U_SKIN],
+            ["sharp", U_SHARP],
+            ["dotted", U_DOTTED],
+          ].map(([key, value]) => [key, { stringValue: value }]),
+        ),
+      },
+      { doc: "fsr9-us-q/d1", fields: { s: { stringValue: U_E_NFD } } },
+      { doc: "fsr9-us-lq/d1", fields: { s: { stringValue: U_E_NFD } } },
+    ],
+  ),
+];
+
+// ---- FS-RULES: split and regular expressions ------------------------------------------------------
+//
+// The 2026-12-06 review changed string.split() to a regular-expression split, the scoped `i` and `s`
+// flags and `\Q...\E`, the answer to a pattern that does not compile, and firestore.get() in a
+// Firestore ruleset, from the official emulator and the RE2 syntax alone. This family records what
+// production answers. Every expression that production may refuse at publication stands in its own
+// ruleset, beside a true and a false control, because a ruleset is accepted or refused as a whole.
+// A row that may be an evaluation error has a twin that is true only when the expression evaluated,
+// so a refusal cannot be read as an error and an error cannot be read as a false comparison.
+
+const S_FIRE = "\u{1f525}";
+const S_E = "\u00e9";
+/** A backslash inside a rule string literal. */
+const BS = "\\\\";
+/** A line feed written as an escape in a rule string literal. */
+const NL = "\\n";
+const SPLIT_STRINGS_CASES = [
+  ["ctl-true", `${q("a,b")}.split(${q(",")}) == [${q("a")}, ${q("b")}]`],
+  ["ctl-false", `${q("a,b")}.split(${q(",")}) == [${q("a")}]`],
+  // Trailing empty strings: dropped (RE2J Pattern.split, limit 0) or kept.
+  ["trail-dropped", `${q("a,b,,")}.split(${q(",")}) == [${q("a")}, ${q("b")}]`],
+  ["trail-kept", `${q("a,b,,")}.split(${q(",")}).size() == 4`],
+  // Nothing but separators: one empty string, or none.
+  ["all-empty-one", `${q(",,")}.split(${q(",")}) == [${q("")}]`],
+  ["all-empty-none", `${q(",,")}.split(${q(",")}).size() == 0`],
+  ["all-empty-three", `${q(",,")}.split(${q(",")}).size() == 3`],
+  // A leading empty string is kept, or dropped.
+  ["lead-kept", `${q(",a")}.split(${q(",")}) == [${q("")}, ${q("a")}]`],
+  ["lead-dropped", `${q(",a")}.split(${q(",")}) == [${q("a")}]`],
+  ["empty-input-one", `${q("")}.split(${q(",")}) == [${q("")}]`],
+  ["empty-input-none", `${q("")}.split(${q(",")}).size() == 0`],
+  // The separator is a regular expression, or a literal.
+  ["regex-sep", `${q("a1b22c")}.split(${q("[0-9]+")}) == [${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["literal-sep", `${q("a1b22c")}.split(${q("[0-9]+")}).size() == 1`],
+  ["dot-sep-literal", `${q("a.b")}.split(${q(".")}).size() == 2`],
+  ["dot-sep-all", `${q("a.b")}.split(${q(".")}) == [${q("")}]`],
+  // An empty match splits between characters, after a leading empty string (RE2J) or without one.
+  ["empty-match", `${q("abc")}.split(${q("")}) == [${q("")}, ${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["empty-match-no-lead", `${q("abc")}.split(${q("")}) == [${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["empty-match-whole", `${q("abc")}.split(${q("")}).size() == 1`],
+  ["empty-match-three", `${q("abc")}.split(${q("")}).size() == 3`],
+  ["empty-match-four", `${q("abc")}.split(${q("")}).size() == 4`],
+  ["star-match", `${q("abc")}.split(${q("x*")}) == [${q("")}, ${q("a")}, ${q("b")}, ${q("c")}]`],
+  // An empty match before a supplementary character: by UTF-16 unit (5 parts with the leading empty
+  // string, 4 without), by character (4 or 3), or an error (then not even the last row is true).
+  ["sup-units", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() == 4`],
+  ["sup-chars", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() == 3`],
+  ["sup-five", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() == 5`],
+  ["sup-any", `${q(`${S_E}${S_FIRE}x`)}.split(${q("")}).size() > 0`],
+  ["sup-star-units", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() == 4`],
+  ["sup-star-chars", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() == 3`],
+  ["sup-star-five", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() == 5`],
+  ["sup-star-any", `${q(`a${S_FIRE}b`)}.split(${q(",*")}).size() > 0`],
+  // Flags and quoting (RE2 syntax).
+  ["flag-i", `${q("ABC")}.matches(${q("(?i)abc")})`],
+  ["flag-i-off", `${q("ABC")}.matches(${q("abc")})`],
+  ["flag-i-scoped", `${q("aBc")}.matches(${q("a(?i:b)c")})`],
+  ["flag-i-scoped-out", `${q("aBC")}.matches(${q("a(?i:b)c")})`],
+  ["flag-s", `${q(`a${NL}b`)}.matches(${q("(?s)a.b")})`],
+  ["flag-s-off", `${q(`a${NL}b`)}.matches(${q("a.b")})`],
+  ["flag-s-scoped", `${q(`a${NL}b`)}.matches(${q("a(?s:.)b")})`],
+  ["newline-size", `${q(`a${NL}b`)}.size() == 3`],
+  ["quote-literal", `${q("a.c")}.matches(${q(`${BS}Qa.c${BS}E`)})`],
+  ["quote-not-regex", `${q("abc")}.matches(${q(`${BS}Qa.c${BS}E`)})`],
+  ["split-flag-i", `${q("aXbxc")}.split(${q("(?i)x")}) == [${q("a")}, ${q("b")}, ${q("c")}]`],
+  ["split-quote", `${q("a.b")}.split(${q(`${BS}Q.${BS}E`)}).size() == 2`],
+];
+
+/** The stored patterns, read by get() inside a rule, so no compiler can see them. */
+const S_DATA = "get(/databases/$(database)/documents/fsr9-rd-data/d1).data";
+const SPLIT_DYNAMIC_CASES = [
+  ["ctl-true", `${q("abc")}.matches(${S_DATA}.good)`],
+  ["ctl-false", `${q("abd")}.matches(${S_DATA}.good)`],
+  ["bad-matches", `${q("abc")}.matches(${S_DATA}.bad)`],
+  // True only when the call evaluated to false: `|| true` absorbs an error and a false alike.
+  ["bad-matches-not", `!(${q("abc")}.matches(${S_DATA}.bad))`],
+  ["bad-matches-or-true", `${q("abc")}.matches(${S_DATA}.bad) || true`],
+  ["bad-replace", `${q("abc")}.replace(${S_DATA}.bad, ${q("x")}) == ${q("abc")}`],
+  ["bad-replace-or-true", `${q("abc")}.replace(${S_DATA}.bad, ${q("x")}) == ${q("abc")} || true`],
+  ["bad-split", `${q("abc")}.split(${S_DATA}.bad).size() > 0`],
+  ["bad-split-or-true", `${q("abc")}.split(${S_DATA}.bad).size() > 0 || true`],
+  ["good-replace", `${q("abc")}.replace(${S_DATA}.good, ${q("x")}) == ${q("x")}`],
+  ["good-split", `${q("abc")}.split(${S_DATA}.sep) == [${q("a")}, ${q("c")}]`],
+];
+const SPLIT_REPLACE_LITERAL_CASES = [
+  ["ctl-true", `${q("abc")}.replace(${q("b")}, ${q("x")}) == ${q("axc")}`],
+  ["ctl-false", `${q("abc")}.replace(${q("b")}, ${q("x")}) == ${q("abc")}`],
+  ["bad-replace", `${q("abc")}.replace(${q("(")}, ${q("x")}) == ${q("abc")}`],
+  ["bad-replace-or-true", `${q("abc")}.replace(${q("(")}, ${q("x")}) == ${q("abc")} || true`],
+];
+const SPLIT_SPLIT_LITERAL_CASES = [
+  ["ctl-true", `${q("a,b")}.split(${q(",")}).size() == 2`],
+  ["ctl-false", `${q("a,b")}.split(${q(",")}).size() == 3`],
+  ["bad-split", `${q("abc")}.split(${q("(")}).size() > 0`],
+  ["bad-split-or-true", `${q("abc")}.split(${q("(")}).size() > 0 || true`],
+];
+/** firestore.get() and firestore.exists() belong to Storage rulesets; here in a Firestore one. */
+const S_PATH = "/databases/(default)/documents/fsr9-rf-data/d1";
+const SPLIT_SERVICE_CASES = [
+  ["ctl-true", `get(/databases/$(database)/documents/fsr9-rf-data/d1).data.a == 1`],
+  ["ctl-false", `get(/databases/$(database)/documents/fsr9-rf-data/d1).data.a == 2`],
+  ["service-get", `firestore.get(${S_PATH}).data.a == 1`],
+  ["service-get-or-true", `firestore.get(${S_PATH}).data.a == 1 || true`],
+  ["service-exists", `firestore.exists(${S_PATH})`],
+  // True only when the call evaluated to false (the document exists, so a working call denies here).
+  ["service-exists-not", `!firestore.exists(${S_PATH})`],
+  ["service-exists-or-true", `firestore.exists(${S_PATH}) || true`],
+  ["service-unreached", `true || firestore.exists(${S_PATH})`],
+];
+
+const splitRules = (prefix, cases) =>
+  cases.flatMap(([id, expr]) => rule("get", `${prefix}${id}`, expr));
+
+export const SPLIT_RULESETS = {
+  "split-strings": { version: 2, body: splitRules("fsr9-rs-", SPLIT_STRINGS_CASES) },
+  "split-dynamic": { version: 2, body: splitRules("fsr9-rd-", SPLIT_DYNAMIC_CASES) },
+  "split-replace-literal": {
+    version: 2,
+    body: splitRules("fsr9-rr-", SPLIT_REPLACE_LITERAL_CASES),
+  },
+  "split-split-literal": { version: 2, body: splitRules("fsr9-rl-", SPLIT_SPLIT_LITERAL_CASES) },
+  "split-service": { version: 2, body: splitRules("fsr9-rf-", SPLIT_SERVICE_CASES) },
+};
+export const SPLIT_RULESET_IDS = Object.keys(SPLIT_RULESETS);
+
+const splitProgram = (name, prefix, cases, seed = []) => ({
+  id: `fs-rules-v1/split/${name}`,
+  ruleset: `split-${name}`,
+  seed,
+  steps: [{ id: "publishes", publish: true }, ...cases.map(([id]) => getRow(`${prefix}${id}`, id))],
+});
+
+export const SPLIT_PROGRAMS = [
+  splitProgram("strings", "fsr9-rs-", SPLIT_STRINGS_CASES),
+  splitProgram("dynamic", "fsr9-rd-", SPLIT_DYNAMIC_CASES, [
+    {
+      doc: "fsr9-rd-data/d1",
+      fields: {
+        good: { stringValue: "a.c" },
+        bad: { stringValue: "(" },
+        sep: { stringValue: "b" },
+      },
+    },
+  ]),
+  splitProgram("replace-literal", "fsr9-rr-", SPLIT_REPLACE_LITERAL_CASES),
+  splitProgram("split-literal", "fsr9-rl-", SPLIT_SPLIT_LITERAL_CASES),
+  splitProgram("service", "fsr9-rf-", SPLIT_SERVICE_CASES, [
+    { doc: "fsr9-rf-data/d1", fields: { a: { integerValue: "1" } } },
   ]),
 ];

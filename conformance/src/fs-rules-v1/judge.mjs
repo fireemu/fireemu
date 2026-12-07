@@ -20,6 +20,10 @@ import {
   HARNESS_CAP,
   PROGRAMS,
   programDigest,
+  SHAPES_PROGRAMS,
+  SHAPES_TWO_PROGRAMS,
+  SPLIT_PROGRAMS,
+  UNICODE_PROGRAMS,
 } from "./corpus.mjs";
 
 export const TASK_ID = "FS-3-V1-RULES";
@@ -29,9 +33,25 @@ export const TASK_ID_BAD_PATH = "FS-8-RULES-BAD-PATH";
 /** The ledger task of the FS-RULES differences corpus (five claimed differences from the official emulator). */
 export const TASK_ID_DIFFS = "FS-RULES-DIFFS";
 
+/** The ledger task of the FS-RULES shapes corpus (shapes the fixes decided without a production row). */
+export const TASK_ID_SHAPES = "FS-RULES-SHAPES";
+
+/** The ledger task of the second shapes family (stored keys, key sets, a function over resource, an offset). */
+export const TASK_ID_SHAPES_TWO = "FS-RULES-SHAPES-TWO";
+
+/** The ledger task of the Unicode family (string size, normalization, case mapping and regular expressions). */
+export const TASK_ID_UNICODE = "FS-RULES-UNICODE";
+
+/** The ledger task of the split family (split, regular-expression flags and quoting, patterns that do not compile, firestore.get()). */
+export const TASK_ID_SPLIT = "FS-RULES-SPLIT";
+
 const TASKS = [
   ["fs-rules-v1/bad-path/", TASK_ID_BAD_PATH],
   ["fs-rules-v1/diffs/", TASK_ID_DIFFS],
+  ["fs-rules-v1/shapes/", TASK_ID_SHAPES],
+  ["fs-rules-v1/shapes-two/", TASK_ID_SHAPES_TWO],
+  ["fs-rules-v1/unicode/", TASK_ID_UNICODE],
+  ["fs-rules-v1/split/", TASK_ID_SPLIT],
 ];
 const taskOf = (program) => TASKS.find(([prefix]) => program.id.startsWith(prefix))?.[1] ?? TASK_ID;
 
@@ -155,13 +175,19 @@ export function confirmedNoAuthRecording(env = process.env, now = Date.now()) {
   return new Date(at).toISOString();
 }
 
-/** The corpus family of FS3_CORPUS: `v1` (FS-3, the default), `bad-path` (FS-8) or `diffs`. */
+/** The corpus family of FS3_CORPUS: `v1` (FS-3, the default), `bad-path` (FS-8), `diffs`, `shapes`, `shapes2`, `unicode` or `split`. */
 export function corpusFor(env = process.env) {
   const family = env.FS3_CORPUS ?? "v1";
   if (family === "v1") return PROGRAMS;
   if (family === "bad-path") return BAD_PATH_PROGRAMS;
   if (family === "diffs") return DIFFS_PROGRAMS;
-  throw new Error(`FS3_CORPUS must be v1, bad-path or diffs, not ${family}`);
+  if (family === "shapes") return SHAPES_PROGRAMS;
+  if (family === "shapes2") return SHAPES_TWO_PROGRAMS;
+  if (family === "unicode") return UNICODE_PROGRAMS;
+  if (family === "split") return SPLIT_PROGRAMS;
+  throw new Error(
+    `FS3_CORPUS must be v1, bad-path, diffs, shapes, shapes2, unicode or split, not ${family}`,
+  );
 }
 
 /** Programs selected by id prefix in FS3_PROGRAMS (all of the chosen corpus when unset). */
@@ -192,9 +218,14 @@ export function fixtureText({ programs, recordings, meta, existing }) {
     const one = first.results[program.id];
     const two = second.results[program.id];
     if (!one || !two) continue;
-    const differing = Object.fromEntries(
-      Object.entries(two.steps).filter(([id, rec]) => !sameRecording(rec, one.steps[id])),
-    );
+    // A step that only one recording holds is a difference, not an agreement: the other
+    // recording is marked `{ absent: true }`, which no answer equals.
+    const differing = Object.fromEntries([
+      ...Object.entries(two.steps).filter(([id, rec]) => !sameRecording(rec, one.steps[id])),
+      ...Object.keys(one.steps)
+        .filter((id) => !Object.hasOwn(two.steps, id))
+        .map((id) => [id, { absent: true }]),
+    ]);
     fixture.programs[program.id] = {
       corpusDigest: programDigest(program),
       harnessDigest: meta.harness,

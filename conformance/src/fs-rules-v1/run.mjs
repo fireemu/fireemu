@@ -12,7 +12,13 @@
 //
 // FS3_CORPUS picks the corpus: `v1` (FS-3, the default), `bad-path` (FS-8, Rules get()/exists()
 // on a path that is not a document of this database) or `diffs` (five claimed differences from
-// the official emulator; `diffs-report` prints what production answered against the claims).
+// the official emulator; `diffs-report` prints what production answered against the claims) or
+// `shapes` (shapes the fixes decided without a production row; `shapes-report`) or `shapes2` (the
+// second family: stored keys, key sets, a function over resource, an offset; `shapes2-report`) or
+// `unicode` (string size, normalization, case mapping and regular expressions over supplementary
+// characters, combining marks and joined emoji, as literals and as stored fields; `unicode-report`)
+// or `split` (string.split(), regular-expression flags and quoting, patterns that do not compile and
+// firestore.get() in a Firestore ruleset; `split-report`).
 // One run never mixes the families.
 //
 // Production needs FIREEMU_AUTH_SANDBOX_WEB_CONFIG (the sandbox web app config JSON, kept outside
@@ -39,9 +45,17 @@ import {
   DIFFS_PROGRAMS,
   PRINCIPALS,
   PROGRAMS,
+  SHAPES_PROGRAMS,
+  SHAPES_TWO_PROGRAMS,
+  SPLIT_PROGRAMS,
+  UNICODE_PROGRAMS,
   validateCorpus,
 } from "./corpus.mjs";
 import { diffsReport } from "./diffs.mjs";
+import { shapesReport, shapesReportLine } from "./shapes.mjs";
+import { shapesTwoReport } from "./shapes-two.mjs";
+import { splitReport } from "./split.mjs";
+import { unicodeReport } from "./unicode.mjs";
 import { createGrpcAdapter } from "./grpc.mjs";
 import {
   brief,
@@ -339,7 +353,17 @@ async function check() {
   const profile = process.env.FS3_PROFILE ?? "strict";
   const local = await runLocal(programs, { profile });
   const rows = compareRows({ fixture, programs, local });
-  const known = new Set([...PROGRAMS, ...BAD_PATH_PROGRAMS, ...DIFFS_PROGRAMS].map((p) => p.id));
+  const known = new Set(
+    [
+      ...PROGRAMS,
+      ...BAD_PATH_PROGRAMS,
+      ...DIFFS_PROGRAMS,
+      ...SHAPES_PROGRAMS,
+      ...SHAPES_TWO_PROGRAMS,
+      ...UNICODE_PROGRAMS,
+      ...SPLIT_PROGRAMS,
+    ].map((p) => p.id),
+  );
   const orphans = Object.keys(fixture.programs ?? {}).filter((id) => !known.has(id));
   const summary = {};
   for (const { status } of rows) summary[status] = (summary[status] ?? 0) + 1;
@@ -364,6 +388,30 @@ async function diffsReportCommand() {
     console.log(
       `${r.verdict.padEnd(14)} ${r.row.padEnd(36)} ${r.answer}${r.documents === undefined ? "" : ` docs=${r.documents}`}${r.claim ? ` (official: ${r.claim})` : ""}${r.detail ? ` [${r.detail}]` : ""}`,
     );
+}
+
+/** What production answered for each FS-RULES shapes row, against the official emulator and fixed fireemu. */
+async function shapesReportCommand() {
+  const fixture = JSON.parse(await readFile(FIXTURE, "utf8"));
+  for (const r of shapesReport(fixture)) console.log(shapesReportLine(r));
+}
+
+/** What production answered for each row of the second shapes family. */
+async function shapesTwoReportCommand() {
+  const fixture = JSON.parse(await readFile(FIXTURE, "utf8"));
+  for (const r of shapesTwoReport(fixture)) console.log(shapesReportLine(r));
+}
+
+/** What production answered for each row of the split family. */
+async function splitReportCommand() {
+  const fixture = JSON.parse(await readFile(FIXTURE, "utf8"));
+  for (const r of splitReport(fixture)) console.log(shapesReportLine(r));
+}
+
+/** What production answered for each row of the Unicode family. */
+async function unicodeReportCommand() {
+  const fixture = JSON.parse(await readFile(FIXTURE, "utf8"));
+  for (const r of unicodeReport(fixture)) console.log(shapesReportLine(r));
 }
 
 async function exportComparison(out) {
@@ -401,6 +449,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exitCode = result.exitCode;
   } else if (mode === "check") await check();
   else if (mode === "diffs-report") await diffsReportCommand();
+  else if (mode === "shapes-report") await shapesReportCommand();
+  else if (mode === "shapes2-report") await shapesTwoReportCommand();
+  else if (mode === "unicode-report") await unicodeReportCommand();
+  else if (mode === "split-report") await splitReportCommand();
   else if (mode === "export-comparison") await exportComparison(process.argv[3]);
   else if (mode === "session-local") await sessionLocal();
   else if (mode === "session-official") await sessionOfficial();
@@ -424,7 +476,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     );
   } else {
     console.error(
-      "usage: run.mjs preflight|record-production|check|local|official|export-comparison|diffs-report",
+      "usage: run.mjs preflight|record-production|check|local|official|export-comparison|diffs-report|shapes-report|shapes2-report|unicode-report|split-report",
     );
     process.exitCode = 2;
   }
