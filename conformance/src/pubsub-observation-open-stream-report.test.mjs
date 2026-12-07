@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
+import { readFileSync as readFixtureFile } from "node:fs";
 import {
   judgeOpenStream,
   leaseBracket,
@@ -458,7 +458,7 @@ test("a frame that arrives after the delivery wait does not make the stream deli
 
 const fixture = (name) =>
   JSON.parse(
-    readFileSync(
+    readFixtureFile(
       new URL(`./pubsub-observation/fixtures/open-stream-${name}.json`, import.meta.url),
       "utf8",
     ),
@@ -564,7 +564,7 @@ test("the production reading: no redelivery before 64 s, and leases expire at th
   // stream deadline and not the subscription's 10 s.
   const bounded = reading.leases.filter((lease) => lease.bracket.lowerMs !== null);
   assert.equal(reading.boundedLeases, 6);
-  assert.deepEqual(bounded.map((lease) => lease.stream).sort(), [
+  assert.deepEqual(bounded.map((lease) => lease.stream).toSorted(), [
     "d1",
     "d1",
     "d2",
@@ -597,7 +597,7 @@ test("the committed local runs of the v1 recorder judge as the reading says", ()
     // Every target redelivers at the opener deadline: groups a, b, e at 10 s and c at 60 s come
     // before 64 s; d's 120 s does not.
     assert.equal(early.verdict, "diverges", name);
-    assert.deepEqual(early.early.map((stream) => stream.stream[0]).sort(), [
+    assert.deepEqual(early.early.map((stream) => stream.stream[0]).toSorted(), [
       "a",
       "a",
       "a",
