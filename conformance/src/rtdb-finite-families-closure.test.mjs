@@ -1020,28 +1020,63 @@ test("a tool pin holds as recorded or through a gapless chain of declared lineag
   const h = (n) => String(n).repeat(64).slice(0, 64);
   const commit = "a".repeat(40);
   const hop = (path, from, to) => ({ path, from: h(from), to: h(to), commit, reason: "declared" });
-  const record = (extra = {}) => ({ tool: [{ path: "t/a.mjs", sha256: h(1) }], [MANIFEST]: h(5), ...extra });
+  const record = (extra = {}) => ({
+    tool: [{ path: "t/a.mjs", sha256: h(1) }],
+    [MANIFEST]: h(5),
+    ...extra,
+  });
   const now = { "t/a.mjs": h(3), [MANIFEST]: h(5) };
   const currentOf = (path) => now[path];
   // A pin that still matches needs no hop; a chain of two hops that ends at the current bytes is accepted.
   checkToolPins(record({ tool: [{ path: "t/a.mjs", sha256: h(3) }] }), { currentOf });
-  checkToolPins(record({ toolLineage: [hop("t/a.mjs", 1, 2), hop("t/a.mjs", 2, 3)] }), { currentOf });
-  checkToolPins(record({ [MANIFEST]: h(4), toolLineage: [hop("t/a.mjs", 1, 3), hop(MANIFEST, 4, 5)] }), { currentOf });
+  checkToolPins(record({ toolLineage: [hop("t/a.mjs", 1, 2), hop("t/a.mjs", 2, 3)] }), {
+    currentOf,
+  });
+  checkToolPins(
+    record({ [MANIFEST]: h(4), toolLineage: [hop("t/a.mjs", 1, 3), hop(MANIFEST, 4, 5)] }),
+    { currentOf },
+  );
   const refused = [
     ["no hop for a changed file", record()],
-    ["a hop for a path the record does not pin", record({ toolLineage: [hop("t/a.mjs", 1, 3), hop("t/b.mjs", 1, 3)] })],
+    [
+      "a hop for a path the record does not pin",
+      record({ toolLineage: [hop("t/a.mjs", 1, 3), hop("t/b.mjs", 1, 3)] }),
+    ],
     ["a hop that does not start at the pin", record({ toolLineage: [hop("t/a.mjs", 2, 3)] })],
-    ["a gap between two hops", record({ toolLineage: [hop("t/a.mjs", 1, 2), hop("t/a.mjs", 4, 3)] })],
-    ["a chain that ends short of the current bytes", record({ toolLineage: [hop("t/a.mjs", 1, 2)] })],
-    ["a chain that runs past the current bytes", record({ toolLineage: [hop("t/a.mjs", 1, 3), hop("t/a.mjs", 3, 4)] })],
-    ["a hop without a full commit", record({ toolLineage: [{ ...hop("t/a.mjs", 1, 3), commit: "aedc82909" }] })],
+    [
+      "a gap between two hops",
+      record({ toolLineage: [hop("t/a.mjs", 1, 2), hop("t/a.mjs", 4, 3)] }),
+    ],
+    [
+      "a chain that ends short of the current bytes",
+      record({ toolLineage: [hop("t/a.mjs", 1, 2)] }),
+    ],
+    [
+      "a chain that runs past the current bytes",
+      record({ toolLineage: [hop("t/a.mjs", 1, 3), hop("t/a.mjs", 3, 4)] }),
+    ],
+    [
+      "a hop without a full commit",
+      record({ toolLineage: [{ ...hop("t/a.mjs", 1, 3), commit: "aedc82909" }] }),
+    ],
     ["a hop without a reason", record({ toolLineage: [{ ...hop("t/a.mjs", 1, 3), reason: "" }] })],
-    ["a manifest hop on a record without a manifest pin", { tool: [{ path: "t/a.mjs", sha256: h(3) }], toolLineage: [hop(MANIFEST, 4, 5)] }],
+    [
+      "a manifest hop on a record without a manifest pin",
+      { tool: [{ path: "t/a.mjs", sha256: h(3) }], toolLineage: [hop(MANIFEST, 4, 5)] },
+    ],
   ];
-  for (const [label, bad] of refused) assert.throws(() => checkToolPins(bad, { currentOf }), assert.AssertionError, label);
+  for (const [label, bad] of refused)
+    assert.throws(() => checkToolPins(bad, { currentOf }), assert.AssertionError, label);
   // An unchecked path is skipped only while it declares no hop.
   checkToolPins(record(), { currentOf, checked: (path) => path !== "t/a.mjs" });
-  assert.throws(() => checkToolPins(record({ toolLineage: [hop("t/a.mjs", 1, 2)] }), { currentOf, checked: () => false }), assert.AssertionError);
+  assert.throws(
+    () =>
+      checkToolPins(record({ toolLineage: [hop("t/a.mjs", 1, 2)] }), {
+        currentOf,
+        checked: () => false,
+      }),
+    assert.AssertionError,
+  );
 });
 
 test("the records changed by the priority suite declare their hops at aedc82909 and keep every pin they recorded", () => {
@@ -1052,9 +1087,14 @@ test("the records changed by the priority suite declare their hops at aedc82909 
     assert.ok(hops.length > 0, name);
     for (const hop of hops.filter((h) => h.path !== MANIFEST)) {
       assert.equal(hop.commit, PRIORITY, `${name} ${hop.path}`);
-      assert.equal(record.tool.find((t) => t.path === hop.path).sha256, hop.from, `${name} ${hop.path}`);
+      assert.equal(
+        record.tool.find((t) => t.path === hop.path).sha256,
+        hop.from,
+        `${name} ${hop.path}`,
+      );
       assert.match(hop.reason, /priority suite/);
     }
-    if (record[MANIFEST] !== undefined) assert.equal(hops.filter((h) => h.path === MANIFEST).at(-1).commit, PRIORITY, name);
+    if (record[MANIFEST] !== undefined)
+      assert.equal(hops.filter((h) => h.path === MANIFEST).at(-1).commit, PRIORITY, name);
   }
 });
