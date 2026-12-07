@@ -656,9 +656,13 @@ test("L1 drops both streams before the first poll and polls from the first drop"
 });
 
 test("L1 stops incomplete on a refused second subscription or a refused poll", async () => {
-  for (const policy of [{ refuseCreate: "-sub-b" }, { refusePull: "-sub-b" }]) {
+  for (const [policy, reason] of [
+    [{ refuseCreate: "-sub-b" }, "second subscription setup refused"],
+    [{ refusePull: "-sub-b" }, "lease poll refused"],
+  ]) {
     const { result, world } = await runDeadline("L1", policy);
     assert.equal(result.complete, false, JSON.stringify(policy));
+    assert.equal(result.reason, reason);
     assert.equal(result.cleanupClosed, true);
     assert.equal(world.subs.size, 0);
   }
@@ -738,4 +742,14 @@ test("deadline category caps apply to G4 only", () => {
     cleanupGet: 2,
   });
   assert.deepEqual(categoryCaps("G7", "update-lease"), { resourceRead: 6, unknownDeleteRead: 6 });
+});
+
+test("the L1 poll offsets are every 3 s to 45 s, then every 30 s from 60 s to 660 s", () => {
+  assert.deepEqual(
+    [...DROP_POLL_OFFSETS_MS],
+    [
+      3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 60, 90, 120, 150, 180, 210, 240, 270,
+      300, 330, 360, 390, 420, 450, 480, 510, 540, 570, 600, 630, 660,
+    ].map((seconds) => seconds * 1000),
+  );
 });
