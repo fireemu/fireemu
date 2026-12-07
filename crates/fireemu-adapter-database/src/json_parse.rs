@@ -53,6 +53,10 @@ pub struct NotedBody {
     /// Whether an object repeats a key, holds `.value` or `.sv` beside another member, or
     /// holds a null `.value`: the bodies [`parse_official_members`] can read differently.
     pub irregular: bool,
+    /// Whether an object repeats a key or holds `.value` or `.sv` beside another member: the
+    /// irregular bodies production was recorded reading as the official emulator does
+    /// (RTDB-PRIORITY-20261207-01). A null `.value` alone is not among them.
+    pub mixed: bool,
 }
 
 /// [`parse`] (or [`parse_replacing`] with a replacement; [`parse_with_keys_replacing`] when
@@ -73,6 +77,7 @@ pub fn parse_noting_irregular(
         keys: parser.keys,
         replaced: parser.replaced,
         irregular: parser.irregular,
+        mixed: parser.mixed,
     })
 }
 
@@ -424,6 +429,8 @@ struct Parser<'a> {
     members: Members,
     /// See [`NotedBody::irregular`].
     irregular: bool,
+    /// See [`NotedBody::mixed`].
+    mixed: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -443,6 +450,7 @@ impl<'a> Parser<'a> {
             mark: (0, 1, 1),
             members: Members::Last,
             irregular: false,
+            mixed: false,
         }
     }
 
@@ -606,6 +614,7 @@ impl<'a> Parser<'a> {
             } else if map.insert(key, value).is_some() {
                 // A repeated key keeps its last value.
                 self.irregular = true;
+                self.mixed = true;
             }
             self.skip_whitespace();
             match self.peek() {
@@ -618,7 +627,10 @@ impl<'a> Parser<'a> {
                     let leaf_members = usize::from(map.contains_key(VALUE_KEY))
                         + usize::from(map.contains_key(SERVER_VALUE_KEY));
                     let others = map.len() - usize::from(map.contains_key(PRIORITY_KEY));
-                    if (leaf_members > 0 && others > 1) || map.get(VALUE_KEY) == Some(&Json::Null) {
+                    if leaf_members > 0 && others > 1 {
+                        self.irregular = true;
+                        self.mixed = true;
+                    } else if map.get(VALUE_KEY) == Some(&Json::Null) {
                         self.irregular = true;
                     }
                     return Ok(Json::Object(map));

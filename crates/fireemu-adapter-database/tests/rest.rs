@@ -2861,6 +2861,9 @@ mod g10 {
 #[test]
 fn a_lone_surrogate_in_a_body_value_is_a_question_mark_on_the_emulator_profile_only() {
     let parse = error("Invalid data; couldn't parse JSON object, array, or value.");
+    let patch_text = error(
+        "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?",
+    );
     // (method, path, seed, body, the emulator profile's answer, the strict profile's status)
     type Row<'a> = (&'a str, &'a str, &'a str, &'a str, (u16, String), u16);
     let rows: Vec<Row<'_>> = vec![
@@ -3008,7 +3011,13 @@ fn a_lone_surrogate_in_a_body_value_is_a_question_mark_on_the_emulator_profile_o
             if strict {
                 assert_eq!(got.0, *strict_status, "strict {method} {path} {body}");
                 if *strict_status == 400 {
-                    assert_eq!(got.1, parse, "strict {method} {path} {body}");
+                    // A refused PATCH body carries the PATCH text, as every PATCH refusal does.
+                    let text = if *method == "PATCH" {
+                        &patch_text
+                    } else {
+                        &parse
+                    };
+                    assert_eq!(&got.1, text, "strict {method} {path} {body}");
                 }
             } else {
                 assert_eq!(&got, emulator, "{method} {path} {body}");

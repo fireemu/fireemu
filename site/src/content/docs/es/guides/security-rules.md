@@ -97,7 +97,7 @@ Una consulta `OR` que mezcla una rama que nombra un documento con una rama que n
 
 ### Cadenas en las reglas
 
-Las Rules de Firestore y Storage indexan y miden una cadena por unidad de código UTF-16, como hace producción: `"é🔥x".size()` es 4 y `"é🔥x"[3] == "x"`. `lower()` y `upper()` cambian solo letras ASCII, y las cadenas nunca se normalizan. Las expresiones regulares siguen tratando un carácter suplementario como un solo carácter, salvo que, tras una coincidencia vacía justo antes de uno, `split()` avanza una unidad UTF-16 y corta el par, en ambos perfiles, como hace producción: `"é🔥x".split("").size()` es 5.
+Las Rules de Firestore y Storage indexan y miden una cadena por unidad de código UTF-16, como hace producción: `"é🔥x".size()` es 4 y `"é🔥x"[3] == "x"`. `lower()` y `upper()` cambian solo letras ASCII, y las cadenas nunca se normalizan. Las expresiones regulares siguen tratando un carácter suplementario como un solo carácter, salvo que, tras una coincidencia vacía justo antes de uno, `split()` avanza una unidad UTF-16, dentro del par, y corta el par cuando el patrón coincide ahí, en ambos perfiles, como hace producción: `"é🔥x".split("").size()` es 5, mientras que `"🔥x".split("^")` deja el par entero.
 
 La mitad de un par surrogate difiere según el perfil:
 
