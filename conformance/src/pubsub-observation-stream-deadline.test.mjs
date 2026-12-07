@@ -57,7 +57,11 @@ function pubsubWorld({ clock, policy = {} }) {
       message: {
         messageId: message.id,
         data: message.data,
-        ...(publishTime ? { publishTime: new Date(message.publishedWall).toISOString() } : {}),
+        ...(publishTime === "number"
+          ? { publishTime: message.publishedWall }
+          : publishTime
+            ? { publishTime: new Date(message.publishedWall + message.order * 1000).toISOString() }
+            : {}),
       },
     };
   };
@@ -117,7 +121,7 @@ function pubsubWorld({ clock, policy = {} }) {
         return { ok: true, code: "OK", status: 200, body: {} };
       }
       if (method === "Publish") {
-        const ids = request.messages.map((item) => {
+        const ids = request.messages.map((item, order) => {
           const id = String(++messageId);
           for (const sub of subs.values())
             if (sub.topic === request.topic)
@@ -126,6 +130,7 @@ function pubsubWorld({ clock, policy = {} }) {
                 data: item.data,
                 orderingKey: item.orderingKey ?? "",
                 publishedWall: world.now(),
+                order,
                 acked: false,
                 leaseUntil: -Infinity,
                 holder: null,
@@ -590,6 +595,23 @@ test("K1 waits five seconds between post-seek Pulls and journals publish times a
 test("K1 reports a null publish margin when the service gives no publish time", async () => {
   const { rows } = await runDeadline("K1");
   assert.equal(row(rows, "ordered-seek-observation").publishMinusSeekTimeMs, null);
+  const numeric = await runDeadline("K1", { publishTime: "number" });
+  const deliveries = numeric.rows.find((item) => item.event === "ordered-delivery").deliveries;
+  assert.ok(deliveries.every((item) => item.publishTime === null));
+  assert.equal(row(numeric.rows, "ordered-seek-observation").publishMinusSeekTimeMs, null);
+});
+
+test("K1's publish margin is measured from the earliest publish time", async () => {
+  const { rows } = await runDeadline("K1", { publishTime: true });
+  const observation = row(rows, "ordered-seek-observation");
+  const times = rows
+    .find((item) => item.event === "ordered-delivery")
+    .deliveries.map((item) => Date.parse(item.publishTime));
+  assert.notEqual(Math.min(...times), Math.max(...times));
+  assert.equal(
+    observation.publishMinusSeekTimeMs,
+    Math.min(...times) - Date.parse(observation.time),
+  );
 });
 
 test("the REST wire sends Seek as POST <subscription>:seek with the time only", async () => {
