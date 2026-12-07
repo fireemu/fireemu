@@ -129,6 +129,22 @@
       "sha256": "55d0c9c1cc167b7eec811eb58120a0762577189816e3e5ca8ca9122b449270cf"
     }
   ],
+  "toolLineage": [
+    {
+      "path": "tools/sdk-smoke-database/sdk-observer/lib.mjs",
+      "from": "b571298d32823530a06456a87489cd3090ac3b7a4111418316664fb86e7edcbf",
+      "to": "fbb0222ac381d79fb2e06b8122e034887d9552295abe303b6b114d169d3e3f6b",
+      "commit": "aedc82909048173c7e7b6d8897381ae57cc3c0e4",
+      "reason": "Commit aedc82909 added the priority suite (owner 2757) to the RTDB observer; this record was not replayed. lib.mjs adds 'priority' to the suites checkApproval accepts, with its basis 2757; the approval fields expected for every other suite are unchanged."
+    },
+    {
+      "path": "tools/sdk-smoke-database/sdk-observer/observer.mjs",
+      "from": "fd1fbacd829502e9aad657a928ce61d1d2b62752000a6d55823ea5b01af353ee",
+      "to": "89597bfa8ede4b5a03282298f5a980a5c91eca2243a34b0f6e46f66636c96b82",
+      "commit": "aedc82909048173c7e7b6d8897381ae57cc3c0e4",
+      "reason": "Commit aedc82909 added the priority suite (owner 2757) to the RTDB observer; this record was not replayed. observer.mjs adds the priority plan, suite entry, cases, area and profile; SELF_LOADING = ['rules-syntax', 'priority'] replaces each former `=== 'rules-syntax'` test one for one, so every other suite's plan, Rules install, profile context and stop rule are unchanged."
+    }
+  ],
   "command": "node conformance/src/rtdb-release-replay.mjs local sdk-small --fireemu <binary> --out <dir> --export <file> (strict, as the release job runs it); node tools/sdk-smoke-database/rtdb-sdk-small.mjs local --fireemu <binary> --out <dir> --profile emulator --modules tools/sdk-smoke-database/node_modules, then conformance/src/rtdb-release-replay.mjs's adjudicate for the same export shape",
   "sdk": "firebase 12.18.0, firebase-admin 14.3.0, playwright 1.62.1 (headless Chromium)",
   "binding": {

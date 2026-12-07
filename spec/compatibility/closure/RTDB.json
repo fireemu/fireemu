@@ -1199,7 +1199,7 @@
         "fixtureSha256": "ed2b866ffa7d33ba76c3bab870a02293d2033a4a2587b01eb897affd88deb57f",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-small-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-small-comparison.json",
-        "comparisonSha256": "4841f0e916bfdbc4eca26bb2ec3e95873aa02a0c244ec3c5ddfb6820a97b3730",
+        "comparisonSha256": "54c132c9de3b92c5df23c41896d30463744c1954a5736048a63716c704f9a81b",
         "release": "closure-build",
         "sourceCommit": "d0e81b04377f08f7d32597e809eeca318b49af2a",
         "binarySha256": "28c8708cd9245eef82c4e4f315f7ddf63fade919800c31f5a873235e9e0a46f2",
@@ -1258,7 +1258,7 @@
         "fixtureSha256": "75a8e586267e6681d9f88085219920bc829a94d7600699557c08d91b85de2fe8",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-events-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-events-comparison.json",
-        "comparisonSha256": "cea2692bb110b9905c9e4d91590278ef871ba65221f3eb219fb16dfbb93b5cc6",
+        "comparisonSha256": "e2a3f3857bcff4e5417f8285061a27a646ba7e539d123ba8fb5933c8ef3b807d",
         "release": "closure-build",
         "sourceCommit": "d0e81b04377f08f7d32597e809eeca318b49af2a",
         "binarySha256": "28c8708cd9245eef82c4e4f315f7ddf63fade919800c31f5a873235e9e0a46f2",
@@ -1315,7 +1315,7 @@
         "fixtureSha256": "75a8e586267e6681d9f88085219920bc829a94d7600699557c08d91b85de2fe8",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-events-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-events-comparison.json",
-        "comparisonSha256": "cea2692bb110b9905c9e4d91590278ef871ba65221f3eb219fb16dfbb93b5cc6",
+        "comparisonSha256": "e2a3f3857bcff4e5417f8285061a27a646ba7e539d123ba8fb5933c8ef3b807d",
         "release": "closure-build",
         "sourceCommit": "d0e81b04377f08f7d32597e809eeca318b49af2a",
         "binarySha256": "28c8708cd9245eef82c4e4f315f7ddf63fade919800c31f5a873235e9e0a46f2",
@@ -1368,7 +1368,7 @@
         "fixtureSha256": "d3fb07dedd12c1a066c39ea167eda6ef948e3c43e2e4eb97ed8453eb5e16d7bb",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-rest-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-rest-comparison.json",
-        "comparisonSha256": "f083c362469c9ba961b56e433dbe01d38e91bb61868e50feb33d95cd5e443a0c",
+        "comparisonSha256": "b48b65c694d39770bd4bac81cfcc381f6787bc125a642068f9184242485d6cf8",
         "release": "closure-build",
         "sourceCommit": "d0e81b04377f08f7d32597e809eeca318b49af2a",
         "binarySha256": "28c8708cd9245eef82c4e4f315f7ddf63fade919800c31f5a873235e9e0a46f2",
@@ -1442,7 +1442,7 @@
         "fixtureSha256": "455517043f3628bf3930c8db9792bf297e077c07152726f76c27982f6d4ce49b",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-rules-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-rules-comparison.json",
-        "comparisonSha256": "189920a06501834dcf354661c37689dcd522429ad3d470c673ec2a30d95efaa8",
+        "comparisonSha256": "9e0477a034f2957356b4ba51cab909293e73e86371b3e1e7efe0acaa588e367b",
         "release": "closure-build",
         "sourceCommit": "d0e81b04377f08f7d32597e809eeca318b49af2a",
         "binarySha256": "28c8708cd9245eef82c4e4f315f7ddf63fade919800c31f5a873235e9e0a46f2",
@@ -1505,7 +1505,7 @@
         "fixtureSha256": "298f58e842e3982e42c0638017bfc285224867ac39359da7b65eb8b2b43c061b",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-rules-load-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-rules-load-comparison.json",
-        "comparisonSha256": "9f3d3c7f0abf75113698cb9f322f0155593addff0b99d619c1faf7204b79e623",
+        "comparisonSha256": "a577f45224469181d9a5b428fddc48269fa5a36a9a1231e6d62eedef6e75c729",
         "release": "closure-build",
         "sourceCommit": "d0e81b04377f08f7d32597e809eeca318b49af2a",
         "binarySha256": "28c8708cd9245eef82c4e4f315f7ddf63fade919800c31f5a873235e9e0a46f2",
@@ -1664,7 +1664,7 @@
         "fixtureSha256": "e146553efaa6c6888f8dee22ca7588d3e2e5c6a94014b1c56f69cee960ce10b3",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-rules-syntax-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-rules-syntax-comparison.json",
-        "comparisonSha256": "5559be81182cfeebc5b2459104bbdb2e75e35ff9d562518aa2a743c37771b6ec",
+        "comparisonSha256": "636ef49697de344c16ded1b358c37000d3850c8d31b4f2f81204558253a39101",
         "release": "syntax-closure-build",
         "sourceCommit": "f1f4949224bb4e2993a3523be6c956470d21e54f",
         "binarySha256": "73572d1346b4a5ad65b3c7350916fe9d5cfef7b3e1fabac246c14bbc58bcfaa8",
@@ -1745,7 +1745,7 @@
         "fixtureSha256": "877d31ba10797590672527623da0b07429ce614d7f1e8240f457bd1168e1e502",
         "comparisonTool": "tools/sdk-smoke-database/rtdb-sdk-tokens-judge.mjs",
         "comparisonPath": "spec/compatibility/closure/evidence/RTDB-sdk-tokens-comparison.json",
-        "comparisonSha256": "18472620ca4c525b4bf5d1beacbbeb300d33380ef961acb5adfde8b7c737b18e",
+        "comparisonSha256": "38c568b2599131cbb216099b688d8247a841a1f1a5909bfb64df125778b31dca",
         "release": "closure-build",
         "sourceCommit": "d0e81b04377f08f7d32597e809eeca318b49af2a",
         "binarySha256": "28c8708cd9245eef82c4e4f315f7ddf63fade919800c31f5a873235e9e0a46f2",
@@ -2035,7 +2035,7 @@
       },
       {
         "path": "spec/compatibility/closure/evidence/RTDB-sdk-small-comparison.json",
-        "sha256": "4841f0e916bfdbc4eca26bb2ec3e95873aa02a0c244ec3c5ddfb6820a97b3730",
+        "sha256": "54c132c9de3b92c5df23c41896d30463744c1954a5736048a63716c704f9a81b",
         "rows": 32,
         "summary": {
           "strict": {
@@ -2053,7 +2053,7 @@
       },
       {
         "path": "spec/compatibility/closure/evidence/RTDB-sdk-events-comparison.json",
-        "sha256": "cea2692bb110b9905c9e4d91590278ef871ba65221f3eb219fb16dfbb93b5cc6",
+        "sha256": "e2a3f3857bcff4e5417f8285061a27a646ba7e539d123ba8fb5933c8ef3b807d",
         "rows": 160,
         "summary": {
           "strict": {
@@ -2071,7 +2071,7 @@
       },
       {
         "path": "spec/compatibility/closure/evidence/RTDB-sdk-rest-comparison.json",
-        "sha256": "f083c362469c9ba961b56e433dbe01d38e91bb61868e50feb33d95cd5e443a0c",
+        "sha256": "b48b65c694d39770bd4bac81cfcc381f6787bc125a642068f9184242485d6cf8",
         "rows": 144,
         "summary": {
           "strict": {
@@ -2089,7 +2089,7 @@
       },
       {
         "path": "spec/compatibility/closure/evidence/RTDB-sdk-rules-comparison.json",
-        "sha256": "189920a06501834dcf354661c37689dcd522429ad3d470c673ec2a30d95efaa8",
+        "sha256": "9e0477a034f2957356b4ba51cab909293e73e86371b3e1e7efe0acaa588e367b",
         "rows": 140,
         "summary": {
           "strict": {
@@ -2107,7 +2107,7 @@
       },
       {
         "path": "spec/compatibility/closure/evidence/RTDB-sdk-tokens-comparison.json",
-        "sha256": "18472620ca4c525b4bf5d1beacbbeb300d33380ef961acb5adfde8b7c737b18e",
+        "sha256": "38c568b2599131cbb216099b688d8247a841a1f1a5909bfb64df125778b31dca",
         "rows": 54,
         "summary": {
           "strict": {
@@ -2125,7 +2125,7 @@
       },
       {
         "path": "spec/compatibility/closure/evidence/RTDB-sdk-rules-load-comparison.json",
-        "sha256": "9f3d3c7f0abf75113698cb9f322f0155593addff0b99d619c1faf7204b79e623",
+        "sha256": "a577f45224469181d9a5b428fddc48269fa5a36a9a1231e6d62eedef6e75c729",
         "rows": 14,
         "summary": {
           "strict": {
@@ -2161,7 +2161,7 @@
       },
       {
         "path": "spec/compatibility/closure/evidence/RTDB-sdk-rules-syntax-comparison.json",
-        "sha256": "5559be81182cfeebc5b2459104bbdb2e75e35ff9d562518aa2a743c37771b6ec",
+        "sha256": "636ef49697de344c16ded1b358c37000d3850c8d31b4f2f81204558253a39101",
         "rows": 86,
         "summary": {
           "strict": {

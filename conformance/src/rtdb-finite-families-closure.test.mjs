@@ -2,13 +2,57 @@
 // committed records only, performs no network request and starts no process.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url));
 const json = (path) => JSON.parse(read(path));
 const sha = (path) => createHash("sha256").update(read(path)).digest("hex");
 const exists = (path) => existsSync(new URL(`../../${path}`, import.meta.url));
+
+/** The lineage name of the observer manifest pin (`observerManifestSha256`). */
+const MANIFEST = "observerManifestSha256";
+const OBSERVER_DIR = "tools/sdk-smoke-database/sdk-observer";
+/** The observer manifest as `scriptManifest` computes it: every .mjs, .html and package.json of the directory. */
+const observerManifest = () => {
+  const dir = new URL(`../../${OBSERVER_DIR}/`, import.meta.url);
+  const files = readdirSync(dir)
+    .filter((name) => /\.(mjs|html)$|^package\.json$/.test(name))
+    .sort();
+  const lines = files.map((name) => `${sha(`${OBSERVER_DIR}/${name}`)}  ${name}\n`).join("");
+  return createHash("sha256").update(lines).digest("hex");
+};
+const currentPin = (path) => (path === MANIFEST ? observerManifest() : sha(path));
+
+/**
+ * Checks the tool pins of `record` (and its observer manifest pin, if it has one) that `checked`
+ * selects. A pin holds when the current sha256 equals it, or ends a chain of the record's declared
+ * `toolLineage` hops for that path that starts at the pin with no gap. A hop that names a path the
+ * record does not pin, starts anywhere but the pin or the previous hop's end, or leaves the chain
+ * ending anywhere but the current bytes, fails. `currentOf` reads the current sha256 of a path.
+ */
+export function checkToolPins(record, { checked = () => true, currentOf = currentPin } = {}) {
+  const pins = new Map(record.tool.map(({ path, sha256 }) => [path, sha256]));
+  if (record[MANIFEST] !== undefined) pins.set(MANIFEST, record[MANIFEST]);
+  const hops = record.toolLineage ?? [];
+  for (const hop of hops) {
+    assert.ok(pins.has(hop.path), `toolLineage names ${hop.path}, which the record does not pin`);
+    assert.match(hop.from, /^[0-9a-f]{64}$/, `${hop.path} from`);
+    assert.match(hop.to, /^[0-9a-f]{64}$/, `${hop.path} to`);
+    assert.match(hop.commit, /^[0-9a-f]{40}$/, `${hop.path} commit`);
+    assert.ok(typeof hop.reason === "string" && hop.reason.length > 0, `${hop.path} reason`);
+  }
+  for (const [path, pin] of pins) {
+    const chain = hops.filter((hop) => hop.path === path);
+    if (!checked(path) && chain.length === 0) continue;
+    let at = pin;
+    for (const hop of chain) {
+      assert.equal(hop.from, at, `${path}: a lineage hop that does not start where the chain is`);
+      at = hop.to;
+    }
+    assert.equal(currentOf(path), at, path);
+  }
+}
 
 const CLOSURE = "spec/compatibility/closure/RTDB.json";
 const V035 = {
@@ -182,6 +226,7 @@ test("the small SDK observer comparison binds the closure build in both profiles
   assert.match(comparison.binding.binarySha256, /^[0-9a-f]{64}$/);
   assert.equal(comparison.binding.productionRequests, 0);
   assert.equal(comparison.fixture.sha256, sha(comparison.fixture.path));
+  checkToolPins(comparison, { checked: (path) => path.startsWith("tools/sdk-smoke-database/") });
   for (const profile of ["strict", "emulator"]) {
     const run = comparison.profiles[profile];
     assert.equal(run.binarySha256, comparison.binding.binarySha256);
@@ -304,8 +349,7 @@ test("the SDK events and Admin SDK comparison binds the closure build in both pr
   assert.equal(comparison.binding.productionRequests, 0);
   assert.equal(comparison.fixture.path, EVENTS_FIXTURE);
   assert.equal(comparison.fixture.sha256, sha(EVENTS_FIXTURE));
-  for (const { path, sha256 } of comparison.tool)
-    if (path.startsWith("tools/sdk-smoke-database/")) assert.equal(sha(path), sha256, path);
+  checkToolPins(comparison, { checked: (path) => path.startsWith("tools/sdk-smoke-database/") });
   const cases = { events: 0, admin: 0 };
   for (const profile of ["strict", "emulator"]) {
     const run = comparison.profiles[profile];
@@ -440,8 +484,7 @@ test("every recording of 2026-11-04/05 binds its fixture, tools and the closure 
     assert.equal(evidence.production.requests.overflow, 0);
     assert.equal(evidence.production.requests.adc, 1);
     assert.equal(evidence.fixture.sha256, sha(evidence.fixture.path), spec.file);
-    for (const { path: toolPath, sha256 } of evidence.tool)
-      assert.equal(sha(toolPath), sha256, toolPath);
+    checkToolPins(evidence);
     assert.equal(evidence.binding.sourceCommit, V043.sourceCommit);
     assert.equal(evidence.binding.binarySha256, V043.binarySha256);
     assert.equal(evidence.binding.productionRequests, 0);
@@ -558,8 +601,7 @@ test("the Rules syntax recording of 2026-11-08 binds its fixture, tools, the jar
   assert.deepEqual(evidence.production.sandboxLedger, { booking: 1280, close: 1281 });
   assert.equal(evidence.production.observations, 86);
   assert.equal(evidence.fixture.sha256, sha(evidence.fixture.path));
-  for (const { path: toolPath, sha256 } of evidence.tool)
-    assert.equal(sha(toolPath), sha256, toolPath);
+  checkToolPins(evidence);
   for (const { path: toolPath, sha256 } of evidence.official.tool)
     assert.equal(sha(toolPath), sha256, toolPath);
   assert.equal(evidence.official.fixture.sha256, sha(evidence.official.fixture.path));
@@ -972,4 +1014,47 @@ test("each emulator-profile difference the RTDB record declares for the 2026-11 
     /\(2273, "RTDB closure REST emulator differences"/,
   );
   assert.doesNotMatch(known.restEmulatorFollowsOfficialEmulator.decisionRef, /2270/);
+});
+
+test("a tool pin holds as recorded or through a gapless chain of declared lineage hops, and nothing else", () => {
+  const h = (n) => String(n).repeat(64).slice(0, 64);
+  const commit = "a".repeat(40);
+  const hop = (path, from, to) => ({ path, from: h(from), to: h(to), commit, reason: "declared" });
+  const record = (extra = {}) => ({ tool: [{ path: "t/a.mjs", sha256: h(1) }], [MANIFEST]: h(5), ...extra });
+  const now = { "t/a.mjs": h(3), [MANIFEST]: h(5) };
+  const currentOf = (path) => now[path];
+  // A pin that still matches needs no hop; a chain of two hops that ends at the current bytes is accepted.
+  checkToolPins(record({ tool: [{ path: "t/a.mjs", sha256: h(3) }] }), { currentOf });
+  checkToolPins(record({ toolLineage: [hop("t/a.mjs", 1, 2), hop("t/a.mjs", 2, 3)] }), { currentOf });
+  checkToolPins(record({ [MANIFEST]: h(4), toolLineage: [hop("t/a.mjs", 1, 3), hop(MANIFEST, 4, 5)] }), { currentOf });
+  const refused = [
+    ["no hop for a changed file", record()],
+    ["a hop for a path the record does not pin", record({ toolLineage: [hop("t/a.mjs", 1, 3), hop("t/b.mjs", 1, 3)] })],
+    ["a hop that does not start at the pin", record({ toolLineage: [hop("t/a.mjs", 2, 3)] })],
+    ["a gap between two hops", record({ toolLineage: [hop("t/a.mjs", 1, 2), hop("t/a.mjs", 4, 3)] })],
+    ["a chain that ends short of the current bytes", record({ toolLineage: [hop("t/a.mjs", 1, 2)] })],
+    ["a chain that runs past the current bytes", record({ toolLineage: [hop("t/a.mjs", 1, 3), hop("t/a.mjs", 3, 4)] })],
+    ["a hop without a full commit", record({ toolLineage: [{ ...hop("t/a.mjs", 1, 3), commit: "aedc82909" }] })],
+    ["a hop without a reason", record({ toolLineage: [{ ...hop("t/a.mjs", 1, 3), reason: "" }] })],
+    ["a manifest hop on a record without a manifest pin", { tool: [{ path: "t/a.mjs", sha256: h(3) }], toolLineage: [hop(MANIFEST, 4, 5)] }],
+  ];
+  for (const [label, bad] of refused) assert.throws(() => checkToolPins(bad, { currentOf }), assert.AssertionError, label);
+  // An unchecked path is skipped only while it declares no hop.
+  checkToolPins(record(), { currentOf, checked: (path) => path !== "t/a.mjs" });
+  assert.throws(() => checkToolPins(record({ toolLineage: [hop("t/a.mjs", 1, 2)] }), { currentOf, checked: () => false }), assert.AssertionError);
+});
+
+test("the records changed by the priority suite declare their hops at aedc82909 and keep every pin they recorded", () => {
+  const PRIORITY = "aedc82909048173c7e7b6d8897381ae57cc3c0e4";
+  for (const name of ["events", "rest", "rules", "rules-load", "rules-syntax", "small", "tokens"]) {
+    const record = json(`spec/compatibility/closure/evidence/RTDB-sdk-${name}-comparison.json`);
+    const hops = record.toolLineage;
+    assert.ok(hops.length > 0, name);
+    for (const hop of hops.filter((h) => h.path !== MANIFEST)) {
+      assert.equal(hop.commit, PRIORITY, `${name} ${hop.path}`);
+      assert.equal(record.tool.find((t) => t.path === hop.path).sha256, hop.from, `${name} ${hop.path}`);
+      assert.match(hop.reason, /priority suite/);
+    }
+    if (record[MANIFEST] !== undefined) assert.equal(hops.filter((h) => h.path === MANIFEST).at(-1).commit, PRIORITY, name);
+  }
 });
