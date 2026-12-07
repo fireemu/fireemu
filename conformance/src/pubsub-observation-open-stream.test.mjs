@@ -662,6 +662,26 @@ test("polling after a cut stops at the window end when the message never shows",
   const delivered = e1.deliveredAt - EPOCH;
   assert.ok(pulls.every((c) => c.at < delivered + 240000));
   assert.ok(pulls.length >= 3 && pulls.length <= 5, `${pulls.length}`);
+  // No wait past the window end: cleanup starts when the last watch ends.
+  const lastWindowEnd = Math.max(...observations(rows).map((row) => row.receivesMs[0] + 240000));
+  assert.equal(world.calls.find((c) => c.category.startsWith("cleanup")).at, lastWindowEnd);
+});
+
+test("no Pull is sent after the window end, even when a held Pull answers after it", async () => {
+  const { result, rows, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    cutMs: (label) => (label === "e1" ? 200000 : null),
+    visibleAfterCutMs: () => null,
+    pullHoldMs: 25000,
+  });
+  assert.equal(result.complete, true, result.reason);
+  const until = byStream(rows).e1.receivesMs[0] + 240000;
+  const pulls = world.calls.filter((c) => c.method === "Pull");
+  assert.ok(pulls.length >= 2);
+  assert.ok(pulls.every((c) => c.at < until));
+  // The last Pull's reply came after the window end; nothing followed it.
+  const last = byStream(rows).e1.afterDrop.pulls.at(-1);
+  assert.ok(last.replyMs > until, `${last.replyMs} ${until}`);
 });
 
 test("the cut streams share the 96-Pull cap and the cap is reported", async () => {
@@ -731,7 +751,8 @@ test("every opened stream is cancelled and disposed by the cell", async () => {
 // The stream is disposed after the test even when an assertion fails, so no window timer is left.
 async function realStream(t, { windowMs, label, remaining = 400000 } = {}) {
   const rpc = new EventEmitter(),
-    rows = [];
+    rows = [],
+    before = performance.now();
   let deadline = null;
   rpc.write = () => true;
   rpc.end = () => {};
@@ -760,7 +781,7 @@ async function realStream(t, { windowMs, label, remaining = 400000 } = {}) {
   rpc.emit("data", Buffer.from(protos.google.pubsub.v1.StreamingPullResponse.encode({}).finish()));
   rpc.emit("metadata", new grpc.Metadata());
   t.after(() => stream.dispose());
-  return { stream, rows, deadline };
+  return { stream, rows, deadline, before, after: performance.now() };
 }
 
 test("openStream keeps the 90 s window and unlabelled rows by default", async (t) => {
@@ -772,7 +793,12 @@ test("openStream keeps the 90 s window and unlabelled rows by default", async (t
 });
 
 test("openStream takes a longer window and labels every row of the stream", async (t) => {
-  const { stream, rows } = await realStream(t, { windowMs: 275000, label: "c3" });
+  const { stream, rows, before, after } = await realStream(t, { windowMs: 275000, label: "c3" });
+  // The dispatch on the meter clock, so rows' elapsedMs map onto the cell's one clock.
+  assert.ok(
+    stream.startedClock >= before && stream.startedClock <= after,
+    `${stream.startedClock}`,
+  );
   assert.equal(stream.state().windowMs, 275000);
   assert.equal(stream.state().incomplete, false);
   assert.equal(rows.find((r) => r.event === "stream-dispatch").requestedWindowMs, 275000);
@@ -1149,7 +1175,7 @@ test("the stream-deadline plan and its scope digest are the v1.2 values byte for
 });
 
 test("every stream's times are on the cell's one clock, with the publishTime, and every opener precedes the publication", async () => {
-  const { result, rows } = await runOpenStream({ redeliveryMs: () => 65000 });
+  const { result, rows, world } = await runOpenStream({ redeliveryMs: () => 65000 });
   assert.equal(result.complete, true, result.reason);
   const binding = rows.find((row) => row.event === "publication-binding");
   assert.equal(binding.replyMs - binding.dispatchMs, 700);
@@ -1166,6 +1192,9 @@ test("every stream's times are on the cell's one clock, with the publishTime, an
       row.redeliveriesSinceDeliveryMs,
     );
     assert.equal(row.end.atMs - row.receivesMs[0], row.end.sinceDeliveryMs);
+    // The fake stream dispatches 50 ms before its open completes.
+    const open = world.events.find((e) => e.event === "open" && e.label === row.stream);
+    assert.equal(row.openedMs, open.at - 50);
   }
 });
 
