@@ -1,7 +1,11 @@
 import "./storage-signed-put/test-preload.mjs";
 
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
 
 import { LAUNCH_FAMILIES } from "./storage-rules-s9/deps.mjs";
 import {
@@ -199,7 +203,8 @@ describe("reading an xsvc run", () => {
     "v2-get-null": "allow",
     "v2-get-null-or-true": "allow",
   };
-  for (const g of GROUPS.filter((g) => g.program !== "v2")) working[`${g.id}-or-true`] = "allow";
+  for (const group of GROUPS.filter((g) => g.program !== "v2"))
+    working[`${group.id}-or-true`] = "allow";
 
   it("reads a working v2 call and erroring v1 and bare calls", () => {
     const reading = readXsvc(rowsOf(working), XSVC_PLAN);
@@ -290,5 +295,43 @@ describe("reading an xsvc run", () => {
     const got = readingOf(XSVC_PLAN, { rows: rowsOf(working) });
     assert.equal(got.reading.outcomes["v2-exists"], "false");
     assert.equal(got.reading.complete, true);
+  });
+
+  it("prints the table of several runs from their results, with the refused loads", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "xsvc-table-"));
+    after(() => rmSync(scratch, { recursive: true, force: true }));
+    const write = (name, rows, loads) => {
+      const dir = join(scratch, name);
+      mkdirSync(dir);
+      writeFileSync(join(dir, "results.json"), JSON.stringify({ rows, loads }));
+      return dir;
+    };
+    const extra = {};
+    for (const row of XSVC_PLAN.rows.filter((r) => r.program === "v1"))
+      extra[row.id] = { class: "not-evaluated", why: "ruleset refused at create" };
+    const refusedLoads = [1, 2].map((recording) => ({
+      recording,
+      id: "v1",
+      stage: "released-program",
+      compiled: false,
+      status: 400,
+    }));
+    const a = write("a", rowsOf(working), []);
+    const b = write("b", rowsOf(working, [1, 2], extra), refusedLoads);
+    const c = write("c", rowsOf(working, [1]), []);
+    const run = new URL("./storage-rules-s9/run.mjs", import.meta.url).pathname;
+    const out = spawnSync(
+      process.execPath,
+      [run, "table", "--plan", "xsvc", "--run", `a=${a}`, "--run", `b=${b}`, "--run", `c=${c}`],
+      { encoding: "utf8", env: { PATH: process.env.PATH } },
+    );
+    assert.equal(out.status, 0, out.stderr);
+    const lines = out.stdout.split("\n");
+    assert.equal(lines[0], "call\ta\tb\tc");
+    assert.ok(lines.includes("program v1\tevaluated\trefused\tevaluated"), out.stdout);
+    // A run with one recording is read as one recording, not as a run missing its second.
+    assert.ok(lines.includes("v2-exists\tfalse\tfalse\tfalse"), out.stdout);
+    assert.ok(lines.includes("v1-exists\terror\trefused\terror"), out.stdout);
+    assert.ok(out.stdout.includes("\nload\ta\tb\tc\nv1\t-\trefused/400\t-"), out.stdout);
   });
 });

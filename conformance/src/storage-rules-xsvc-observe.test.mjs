@@ -29,21 +29,23 @@ function documented(row) {
   return spec.role === "x" ? isGet : !isGet;
 }
 
-async function run({ refuseSource, recordings } = {}) {
+async function run({ refuseSource, recordings, local = false } = {}) {
   const fake = createWorld({
     plan: XSVC_PLAN,
-    project,
-    bucket,
-    baseline: baselineName,
+    project: local ? "demo-storage-xsvc" : project,
+    bucket: local ? XSVC_PLAN.localBucket : bucket,
+    baseline: local ? null : baselineName,
     lag: 0,
     allow: documented,
     ...(refuseSource ? { refuseSource } : {}),
   });
   const { report } = await observe({
     plan: XSVC_PLAN,
-    target,
+    target: local
+      ? { name: "local", bucket: XSVC_PLAN.localBucket, origin: "http://127.0.0.1:9199" }
+      : target,
     runId,
-    baseline: baselineName,
+    baseline: local ? "local" : baselineName,
     deps: { net: fake.net, adminHeaders: () => owner, sleep: noSleep },
     out: memoryOut(),
     recordings,
@@ -116,5 +118,25 @@ describe("the xsvc family in the fake world", () => {
     assert.equal(world.objects.size, 0);
     assert.deepEqual(world.release, { rulesetName: baselineName });
     assert.deepEqual([...world.rulesets.keys()].toSorted(), baselineRulesets);
+  });
+
+  it("reads a local setRules refusal (the official emulator's answer to a rule it cannot load) as refused", async () => {
+    const { report, world } = await run({
+      local: true,
+      refuseSource: (source) => source.includes("existsAfter("),
+    });
+    assert.equal(report.stopped, null, JSON.stringify(report.problems));
+    assert.deepEqual(
+      report.loads.map((load) => [load.recording, load.id, load.stage, load.compiled, load.status]),
+      [
+        [1, "bare", "released-program", false, 400],
+        [2, "bare", "released-program", false, 400],
+      ],
+    );
+    assert.equal(world.calls.filter((c) => new URL(c.url).pathname.startsWith("/v1/")).length, 0);
+    const reading = readXsvc(report.rows, XSVC_PLAN);
+    assert.deepEqual(reading.programs, { v2: "evaluated", v1: "evaluated", bare: "refused" });
+    assert.equal(reading.outcomes["bare-getafter-null"], "refused");
+    assert.equal(reading.outcomes["v1-exists"], "error");
   });
 });
