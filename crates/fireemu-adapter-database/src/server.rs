@@ -33,7 +33,7 @@ use tokio_stream::StreamExt as _;
 
 use crate::realtime::{split_frames, Opened, Prepared, Received, Session};
 use crate::rest::{
-    parse_body, refusal_response, Database, Handled, HttpRequest, HttpResponse, Peer, SseEvent,
+    refusal_response, Database, Handled, HttpRequest, HttpResponse, ParsedRequest, Peer, SseEvent,
 };
 use crate::target_escape::TargetEscaper;
 use crate::websocket::{
@@ -329,7 +329,7 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
         body: collected.to_bytes().into(),
     };
     // Parsing can take long for a large body; it does not need the database.
-    let parsed = parse_body(&request);
+    let parsed = ParsedRequest::new(&request);
     let _admitted = shared
         .config
         .admission
@@ -341,7 +341,7 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let peer = if remote { Peer::Remote } else { Peer::Loopback };
-    match database.handle_from(&request, parsed, now, peer) {
+    match database.handle_from(parsed, now, peer) {
         Handled::Response { response, events } => {
             deliver(shared, &mut database, events);
             full(response)

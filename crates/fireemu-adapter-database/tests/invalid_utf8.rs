@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use fireemu_adapter_database::body_text::decode_as_official;
-use fireemu_adapter_database::rest::{parse_body, Database, Handled, HttpRequest, RestOptions};
+use fireemu_adapter_database::rest::{Database, Handled, HttpRequest, ParsedRequest, RestOptions};
 use fireemu_adapter_database::server::{serve, ServerConfig};
 use proptest::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -298,8 +298,8 @@ fn the_string_limit_measures_the_decoded_text() {
 }
 
 /// The parse of a body that is not UTF-8 happens before the database lock, as for a valid body:
-/// [`parse_body`] decodes and parses it, and the database reads the parse it is given (here
-/// one made from another body, which shows that it does not parse again). The strict profile
+/// [`ParsedRequest::new`] decodes and parses it, and the database reads that parse, which
+/// travels with its request (no other request's parse can be handed in). The strict profile
 /// refuses the body under the lock without reading the parse.
 #[test]
 fn a_body_that_is_not_utf8_is_parsed_before_the_lock() {
@@ -310,13 +310,15 @@ fn a_body_that_is_not_utf8_is_parsed_before_the_lock() {
         body: body.to_vec(),
     };
     let sent = request(b"{\"k\":\"\xfe\xfe\"}");
+    let parsed = ParsedRequest::new(&sent);
+    assert!(parsed.body_is_parsed());
+    assert!(std::ptr::eq(parsed.request(), &raw const sent));
     for (strict, expected) in [
-        (false, (200, "{\"k\":\"\u{fffd}\"}".to_owned())),
+        (false, (200, "{\"k\":\"\u{fffd}\u{fffd}\"}".to_owned())),
         (true, (400, error_body(PARSE_TEXT))),
     ] {
         let mut db = database(strict);
-        let parsed = parse_body(&request(b"{\"k\":\"\xff\"}"));
-        match db.handle_parsed(&sent, parsed, NOW) {
+        match db.handle_parsed(ParsedRequest::new(&sent), NOW) {
             Handled::Response { response, .. } => assert_eq!(
                 (response.status, String::from_utf8(response.body).unwrap()),
                 expected
@@ -324,18 +326,8 @@ fn a_body_that_is_not_utf8_is_parsed_before_the_lock() {
             Handled::Stream { .. } => panic!("stream"),
         }
     }
-    // Without a parse made beforehand, or with the parse of a UTF-8 body, which cannot be the
-    // parse of this one, the database decodes and parses the body itself.
-    for parsed in [None, parse_body(&request(b"{\"k\":1}"))] {
-        let mut db = database(false);
-        match db.handle_parsed(&sent, parsed, NOW) {
-            Handled::Response { response, .. } => assert_eq!(
-                String::from_utf8(response.body).unwrap(),
-                "{\"k\":\"\u{fffd}\u{fffd}\"}"
-            ),
-            Handled::Stream { .. } => panic!("stream"),
-        }
-    }
+    let empty = request(b"");
+    assert!(!ParsedRequest::new(&empty).body_is_parsed());
 }
 
 async fn start(strict: bool, max_body_bytes: usize) -> String {

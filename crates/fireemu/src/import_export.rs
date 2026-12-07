@@ -6292,6 +6292,60 @@ mod tests {
         assert_eq!(checked, 88);
     }
 
+    /// The six key-length `PUT` rows, which the HTTP answers above cover, read by the startup
+    /// reader: a file whose key is not UTF-8 is read as the file with the decoded key in UTF-8
+    /// (the coordinator's ruling for the emulator profile: a decoded key is measured as the valid
+    /// key of the same text), on both sides of the key-length limit.
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_reader_measures_a_decoded_key_as_the_valid_key_of_the_same_text() {
+        let table =
+            include_str!("../../fireemu-adapter-database/tests/invalid-utf8.official-4.11.2.tsv");
+        let root = budget_dir("database-invalid-utf8-keylen");
+        let section_dir = root.path().join("database_export");
+        std::fs::create_dir_all(&section_dir).unwrap();
+        let section = fireemu_core_export::metadata::Section {
+            version: "4.11.2".to_owned(),
+            path: "database_export".to_owned(),
+            metadata_file: None,
+        };
+        let read = |bytes: &[u8]| {
+            std::fs::write(section_dir.join("t1.json"), bytes).unwrap();
+            super::read_database_section(root.path(), &section, true).map_err(|err| err.to_string())
+        };
+        let (mut accepted, mut refused) = (0, 0);
+        for line in table.lines().skip(1) {
+            let [shape, sequence, method, _, body, _, _] =
+                <[&str; 7]>::try_from(line.split('\t').collect::<Vec<_>>()).unwrap();
+            if method != "PUT" || !shape.starts_with("keylen") {
+                continue;
+            }
+            let label = format!("{shape} {sequence}");
+            let bytes: Vec<u8> = (0..body.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&body[at..at + 2], 16).unwrap())
+                .collect();
+            let decoded = String::from_utf8_lossy(&bytes).into_owned();
+            assert_eq!(decoded.matches('\u{fffd}').count(), 1, "{label}");
+            match (read(&bytes), read(decoded.as_bytes())) {
+                (Ok(malformed), Ok(valid)) => {
+                    assert_eq!(installed(malformed), installed(valid), "{label}");
+                    accepted += 1;
+                }
+                (Err(malformed), Err(valid)) => {
+                    assert_eq!(malformed, valid, "{label}");
+                    refused += 1;
+                }
+                (malformed, valid) => panic!(
+                    "{label}: {:?} / {:?}",
+                    malformed.map(installed),
+                    valid.map(installed)
+                ),
+            }
+        }
+        assert_eq!((accepted, refused), (5, 1));
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_import_checks_the_limits_the_database_writes_with() {

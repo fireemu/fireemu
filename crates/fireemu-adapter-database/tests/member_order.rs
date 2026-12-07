@@ -602,7 +602,7 @@ fn an_overridden_method_reads_the_body_as_the_method_it_becomes() {
                 body,
             );
             assert_eq!(got, want, "{body}");
-            // Without a pre-parsed body the request is read the same way.
+            // Handled without the server (the body parsed by `handle`), it is read the same way.
             let mut unparsed = open_database(strict);
             let request = HttpRequest {
                 method: "PATCH".to_owned(),
@@ -610,8 +610,7 @@ fn an_overridden_method_reads_the_body_as_the_method_it_becomes() {
                 headers: vec![("X-HTTP-Method-Override".to_owned(), "PUT".to_owned())],
                 body: body.as_bytes().to_vec(),
             };
-            let Handled::Response { response, .. } = unparsed.handle_parsed(&request, None, NOW)
-            else {
+            let Handled::Response { response, .. } = unparsed.handle(&request, NOW) else {
                 panic!("no response for {body}");
             };
             assert_eq!(

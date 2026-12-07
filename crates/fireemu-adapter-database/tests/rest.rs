@@ -290,6 +290,42 @@ fn settings_are_forbidden_without_an_administrator_credential() {
     );
 }
 
+/// The refused key a write names is located in the parse made before the lock, in every body
+/// that can hold an object: inside an array, nested, after valid keys, past a line break, and
+/// with a value the tree refuses before it (the first refused key is named).
+#[test]
+fn a_refused_key_is_located_in_every_body_that_can_hold_one() {
+    let key = |at: &str| {
+        error(&format!(
+            "Invalid data; couldn't parse key beginning at {at}. Key value can't be empty or contain $ # [ ] / or ."
+        ))
+    };
+    for strict in [false, true] {
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            1,
+        );
+        for method in ["PUT", "POST"] {
+            for (body, at) in [
+                ("[{\"a.b\":1}]", "1:3"),
+                ("\n [1,{\"a.b\":1}]", "2:6"),
+                ("[[{\"ok\":1,\"a#\":2}]]", "1:11"),
+                ("{\"ok\":{\"x\":1},\n\"a$\":1,\"b/\":2}", "2:1"),
+                ("{\"ok\":[{\"\":1}]}", "1:9"),
+            ] {
+                assert_eq!(
+                    call(&mut db, method, "/k.json?ns=rk", body),
+                    (400, key(at)),
+                    "{strict} {method} {body}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn write_bodies_are_checked() {
     let mut db = db();
@@ -1529,22 +1565,21 @@ fn a_priority_on_a_node_the_update_empties_is_dropped() {
 
 #[test]
 fn bodies_are_parsed_before_the_lock_when_there_is_one() {
-    use fireemu_adapter_database::rest::parse_body;
-    assert!(parse_body(&request("PUT", "/a.json", &[], "1")).is_some());
-    assert!(parse_body(&request("PUT", "/a.json", &[], "")).is_none());
+    use fireemu_adapter_database::rest::ParsedRequest;
+    assert!(ParsedRequest::new(&request("PUT", "/a.json", &[], "1")).body_is_parsed());
+    assert!(!ParsedRequest::new(&request("PUT", "/a.json", &[], "")).body_is_parsed());
     // A body that is not UTF-8 is decoded and parsed beforehand too (`tests/invalid_utf8.rs`).
-    assert!(parse_body(&HttpRequest {
+    assert!(ParsedRequest::new(&HttpRequest {
         method: "PUT".to_owned(),
         target: "/a.json".to_owned(),
         headers: Vec::new(),
         body: vec![0xff],
     })
-    .is_some());
+    .body_is_parsed());
     // A body parsed beforehand is the one written.
     let mut db = db();
     let put = request("PUT", "/a.json?ns=pb", &[], "5");
-    let parsed = parse_body(&put);
-    match db.handle_parsed(&put, parsed, NOW) {
+    match db.handle_parsed(ParsedRequest::new(&put), NOW) {
         Handled::Response { response, .. } => assert_eq!(response.body, b"5"),
         Handled::Stream { .. } => panic!("no stream expected"),
     }
