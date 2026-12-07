@@ -8,6 +8,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.79.0] - 2026-12-07
+
 ### Fixed
 
 - Fixed refreshing an Auth session whose `beforeSignIn` blocking function selected `sessionClaims` named like protocol claims (`email`, `sub`, `email_verified`, the empty name, ...): the refresh now applies the same reserved-name check as the sign-in instead of the Admin SDK list, so `securetoken` no longer answers `INVALID_REFRESH_TOKEN` and client SDKs no longer sign the user out after an hour.
@@ -1866,7 +1868,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.78.2...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.0...HEAD
+[0.79.0]: https://github.com/fireemu/fireemu/compare/v0.78.2...v0.79.0
 [0.78.2]: https://github.com/fireemu/fireemu/compare/v0.78.1...v0.78.2
 [0.78.1]: https://github.com/fireemu/fireemu/compare/v0.78.0...v0.78.1
 [0.78.0]: https://github.com/fireemu/fireemu/compare/v0.77.0...v0.78.0
