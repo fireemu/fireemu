@@ -14,7 +14,7 @@ if [ ! -x "$cbmc_bin" ]; then
 fi
 
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
-INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated"
+INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated"
 
 echo "[cbmc] verify_arena.c (proof_arena_lifecycle) ..."
 # shellcheck disable=SC2086
@@ -84,5 +84,10 @@ echo "[cbmc] verify_re2_cel.c (proof_cel_kleene_and_budget) ..."
 # shellcheck disable=SC2086
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 5 \
   --function proof_cel_kleene_and_budget verification/cbmc/verify_re2_cel.c
+
+echo "[cbmc] verify_tx_agg.c (proof_tx_agg_and_pal_kernels) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 4 \
+  --function proof_tx_agg_and_pal_kernels verification/cbmc/verify_tx_agg.c
 
 echo "All CBMC proofs succeeded."

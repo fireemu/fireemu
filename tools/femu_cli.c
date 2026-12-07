@@ -1190,12 +1190,71 @@ int main(int argc, char **argv) {
     femu_arena_destroy(&arena);
     return 0;
   }
+  if (argc >= 2 && strcmp(argv[1], "diff-m5") == 0) {
+    /* Execute scripted Firestore REST requests (`METHOD\tPATH\tHEX_BODY`) at `t = 1788004860s`
+     * and print `HTTP_STATUS\tHEX_RESP_BODY` so `diff-oracle` cross-checks `FieldTransform`s,
+     * `RunAggregationQuery`, `findNearest`, and transactions directly against `fireemu_core_firestore`! */
+    femu_cow_btree_t ftree;
+    femu_btree_init(&ftree);
+    femu_services_t svc;
+    if (!femu_services_init(&svc, &ftree)) return 1;
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 262144U)) return 1;
+    femu_i128_t now = femu_i128_from_sec_nanos(1788004860LL, 0U);
+
+    char *line = NULL;
+    size_t cap = 0U;
+    ssize_t n;
+    uint8_t body_buf[65536];
+    while ((n = getline(&line, &cap, stdin)) > 0) {
+      while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+      if (n == 0) continue;
+      char *t1 = strchr(line, '\t');
+      if (t1 == NULL) return 2;
+      *t1 = '\0';
+      char *t2 = strchr(t1 + 1, '\t');
+      if (t2 == NULL) return 2;
+      *t2 = '\0';
+      size_t blen = 0U;
+      if (!decode_hex(t2 + 1, strlen(t2 + 1), body_buf, sizeof(body_buf), &blen)) return 2;
+
+      femu_arena_reset_state(&arena);
+      femu_http1_req_t req;
+      memset(&req, 0, sizeof(req));
+      req.method = femu_slice_from_cstr(line);
+      const char *raw_path = t1 + 1;
+      const char *qmark = strchr(raw_path, '?');
+      if (qmark != NULL) {
+        req.path_raw = femu_slice_from_bytes((const uint8_t *)raw_path, (size_t)(qmark - raw_path));
+        req.query_raw = femu_slice_from_cstr(qmark + 1);
+      } else {
+        req.path_raw = femu_slice_from_cstr(raw_path);
+      }
+      req.body = femu_slice_from_bytes(body_buf, blen);
+
+      uint16_t st = 500U;
+      const char *rsn = NULL, *ct = NULL;
+      femu_http_header_t xh[4];
+      size_t xhc = 0U;
+      femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
+      (void)femu_services_dispatch_http1(
+          &svc, &req, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody);
+      printf("%u\t", (unsigned)st);
+      if (rbody.len > 0U) print_hex(rbody.ptr, rbody.len);
+      putchar('\n');
+    }
+    free(line);
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&ftree);
+    return 0;
+  }
   if (argc >= 2 && strcmp(argv[1], "bench") == 0) {
     uint64_t iters = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 500000ULL;
     return cmd_bench(iters);
   }
   fprintf(stderr,
-          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|bench [iters]>\n",
+          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|bench [iters]>\n",
           argv[0]);
   return 1;
 }

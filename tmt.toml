@@ -17,6 +17,7 @@ exclude = "native/crypto/generated/*"
 exclude = "native/wire/generated/*"
 exclude = "native/re2/generated/*"
 exclude = "native/cel/generated/*"
+exclude = "native/services/generated/*"
 deterministic = true
 timeout_as_killed = true
 jobs = 4

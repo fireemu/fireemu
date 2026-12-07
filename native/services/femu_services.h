@@ -23,6 +23,7 @@ typedef enum {
   FEMU_SVC_ERR_NOT_FOUND,
   FEMU_SVC_ERR_ALREADY_EXISTS,
   FEMU_SVC_ERR_FAILED_PRECONDITION,
+  FEMU_SVC_ERR_ABORTED,
   FEMU_SVC_ERR_PERMISSION_DENIED,
   FEMU_SVC_ERR_UNAUTHENTICATED,
   FEMU_SVC_ERR_RESOURCE_EXHAUSTED,
@@ -101,6 +102,25 @@ typedef struct {
   size_t value_count;
 } femu_query_cursor_t;
 
+typedef enum {
+  FEMU_DIST_UNSPECIFIED = 0,
+  FEMU_DIST_EUCLIDEAN = 1,
+  FEMU_DIST_COSINE = 2,
+  FEMU_DIST_DOT_PRODUCT = 3
+} femu_distance_measure_t;
+
+typedef struct {
+  bool present;
+  femu_slice_t vector_field;
+  const double *query_dims;
+  size_t query_dim_count;
+  femu_distance_measure_t measure;
+  uint32_t limit;                     /* `1..=1000` */
+  femu_slice_t distance_result_field; /* Optional output field name */
+  bool has_distance_threshold;
+  double distance_threshold;
+} femu_find_nearest_t;
+
 typedef struct {
   femu_slice_t parent_doc;    /* Empty for root, or relative doc path e.g. `"users/u1"` */
   femu_slice_t collection_id; /* e.g. `"users"` or `"posts"` */
@@ -114,7 +134,71 @@ typedef struct {
   bool has_limit;
   uint32_t limit;
   femu_fs_mask_t select_mask;
+  femu_find_nearest_t find_nearest;
 } femu_structured_query_t;
+
+typedef enum {
+  FEMU_AGG_COUNT = 1,
+  FEMU_AGG_SUM = 2,
+  FEMU_AGG_AVG = 3
+} femu_agg_op_t;
+
+typedef struct {
+  femu_agg_op_t op;
+  femu_slice_t alias;
+  bool has_up_to;          /* For `FEMU_AGG_COUNT` */
+  int64_t up_to;
+  femu_slice_t field_path; /* For `FEMU_AGG_SUM` / `FEMU_AGG_AVG` */
+} femu_aggregation_t;
+
+/* --- MVCC Snapshot-Isolated Transactions & Retained Read History --- */
+
+#define FEMU_MAX_ACTIVE_TX       64U
+#define FEMU_TX_HISTORY_SLOTS    16U
+#define FEMU_TX_TOKEN_BYTES      32U
+#define FEMU_TX_LIFETIME_SECS    270LL
+#define FEMU_TX_IDLE_SECS        60LL
+
+typedef enum {
+  FEMU_TX_SLOT_FREE = 0,
+  FEMU_TX_SLOT_ACTIVE_RW,
+  FEMU_TX_SLOT_ACTIVE_RO,
+  FEMU_TX_SLOT_ROLLED_BACK,
+  FEMU_TX_SLOT_TERMINATED
+} femu_tx_slot_state_t;
+
+typedef struct femu_tx_query_rec femu_tx_query_rec_t;
+
+typedef struct {
+  femu_tx_slot_state_t state;
+  uint64_t tx_id;
+  uint64_t db_hash64;
+  uint64_t incarnation;
+  femu_i128_t created_ns;
+  femu_i128_t last_used_ns;
+  bool snapshot_pinned;
+  femu_i128_t pinned_read_ns;
+  femu_cow_btree_t pinned_tree;
+  char **read_keys;
+  size_t *read_key_lens;
+  size_t read_key_count;
+  size_t read_key_cap;
+  femu_tx_query_rec_t *queries;
+  size_t query_count;
+  size_t query_cap;
+  bool has_tx_arena;
+  femu_arena_t tx_arena;
+} femu_tx_entry_t;
+
+typedef struct {
+  bool valid;
+  femu_i128_t commit_ns;
+  femu_cow_btree_t tree;
+} femu_tx_history_entry_t;
+
+/* Opaque per-stream state for bidirectional gRPC `Listen` and `Write` */
+typedef struct femu_grpc_listen_stream femu_grpc_listen_stream_t;
+typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 
 /* --- Unified Stateful Services Container (CoW B+Tree backed for O(1) Snapshots) --- */
 
@@ -124,8 +208,20 @@ typedef struct {
   femu_cow_btree_t storage_store;    /* Objects indexed by `"obj/{bucket}/{name}"` */
   uint64_t next_uid_seq;
   uint64_t next_storage_gen;
+  uint64_t db_incarnation;
+  uint64_t mutation_seq;
+  uint64_t next_tx_id;
+  uint64_t next_write_stream_seq;
   bool has_last_commit_ns;
   femu_i128_t last_commit_ns;
+  bool has_last_read_ns;
+  femu_i128_t last_read_ns;
+  femu_tx_entry_t txs[FEMU_MAX_ACTIVE_TX];
+  uint64_t rolled_back_ids[256];
+  size_t rolled_back_head;
+  femu_tx_history_entry_t history[FEMU_TX_HISTORY_SLOTS];
+  size_t history_head;
+  size_t history_count;
   bool snap_valid[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t snap_name_len[FEMU_BTREE_MAX_SNAPSHOTS];
   char snap_name[FEMU_BTREE_MAX_SNAPSHOTS][FEMU_BTREE_MAX_SNAP_NAME_LEN];
@@ -133,6 +229,11 @@ typedef struct {
   uint64_t snap_storage_gen[FEMU_BTREE_MAX_SNAPSHOTS];
   bool snap_has_last_commit_ns[FEMU_BTREE_MAX_SNAPSHOTS];
   femu_i128_t snap_last_commit_ns[FEMU_BTREE_MAX_SNAPSHOTS];
+  bool snap_has_last_read_ns[FEMU_BTREE_MAX_SNAPSHOTS];
+  femu_i128_t snap_last_read_ns[FEMU_BTREE_MAX_SNAPSHOTS];
+  femu_tx_history_entry_t snap_history[FEMU_BTREE_MAX_SNAPSHOTS][FEMU_TX_HISTORY_SLOTS];
+  size_t snap_history_head[FEMU_BTREE_MAX_SNAPSHOTS];
+  size_t snap_history_count[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
   bool allow_unsigned_tokens;        /* Opt-in (`false` by default) for `alg:"none"` mock rules tokens */
@@ -152,6 +253,7 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
 femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
 void femu_services_reset_all(femu_services_t *svc);
+void femu_services_bump_incarnation(femu_services_t *svc);
 
 /* Hot-reload Security Rules (`rules_version = '1' | '2'`, `cloud.firestore` & `firebase.storage`) */
 femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
@@ -235,6 +337,20 @@ femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
                                  femu_fs_doc_t **out_docs,
                                  size_t *out_count);
 
+femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
+                                             femu_slice_t project_id,
+                                             femu_slice_t database_id,
+                                             const femu_structured_query_t *query,
+                                             const femu_aggregation_t *aggs,
+                                             size_t agg_count,
+                                             const femu_cow_btree_t *read_tree_override,
+                                             const femu_cel_auth_t *auth,
+                                             bool bypass_rules,
+                                             femu_i128_t now,
+                                             femu_arena_t *arena,
+                                             femu_map_entry_t **out_agg_entries,
+                                             size_t *out_agg_count);
+
 /* --- Auth & Storage Programmatic Helpers + HTTP/1.1 & gRPC Dispatchers --- */
 
 /* Verify `Authorization: Bearer <jwt_or_owner>` header into `femu_cel_auth_t` (`*out_is_admin_bypass = true` for `"Bearer owner"`) */
@@ -268,5 +384,59 @@ bool femu_services_dispatch_grpc_unary(femu_services_t *svc,
                                        uint32_t *out_grpc_status,
                                        const char **out_grpc_msg,
                                        femu_slice_t *out_pb_resp);
+
+/* Dispatch unary OR server-streaming (`BatchGetDocuments`, `RunQuery`, `RunAggregationQuery`) RPC,
+ * producing 0, 1, or N 5-byte-framed gRPC messages in `*out_framed_heap` (caller `free()`s). */
+bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
+                                        femu_slice_t grpc_path,
+                                        femu_slice_t auth_header,
+                                        femu_slice_t pb_req,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        uint32_t *out_grpc_status,
+                                        const char **out_grpc_msg,
+                                        uint8_t **out_framed_heap,
+                                        size_t *out_framed_len,
+                                        bool *out_mutated);
+
+/* Bidirectional gRPC `Listen` & `Write` stream lifecycle and step handlers */
+bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,
+                                      bool *out_is_listen,
+                                      bool *out_is_write);
+
+femu_grpc_write_stream_t *femu_services_write_stream_create(const femu_services_t *svc);
+void femu_services_write_stream_destroy(femu_grpc_write_stream_t *ws);
+bool femu_services_write_stream_step(femu_services_t *svc,
+                                     femu_grpc_write_stream_t *ws,
+                                     femu_slice_t auth_header,
+                                     femu_slice_t pb_msg,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     uint32_t *out_grpc_status,
+                                     const char **out_grpc_msg,
+                                     uint8_t **out_framed_heap,
+                                     size_t *out_framed_len,
+                                     bool *out_mutated);
+
+femu_grpc_listen_stream_t *femu_services_listen_stream_create(const femu_services_t *svc);
+void femu_services_listen_stream_destroy(femu_grpc_listen_stream_t *ls);
+bool femu_services_listen_stream_step(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_slice_t auth_header,
+                                      femu_slice_t pb_msg,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint32_t *out_grpc_status,
+                                      const char **out_grpc_msg,
+                                      uint8_t **out_framed_heap,
+                                      size_t *out_framed_len);
+bool femu_services_listen_stream_sync(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint32_t *out_grpc_status,
+                                      const char **out_grpc_msg,
+                                      uint8_t **out_framed_heap,
+                                      size_t *out_framed_len);
 
 #endif

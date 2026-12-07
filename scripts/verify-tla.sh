@@ -26,3 +26,4 @@ run_tlc_deadlock_checked "CowSnapshotStore" "CowSnapshotStore.tla" "CowSnapshotS
 run_tlc_deadlock_checked "VirtualClockTimers" "VirtualClockTimers.tla" "VirtualClockTimers.cfg"
 run_tlc_deadlock_checked "H2StreamMux" "H2StreamMux.tla" "H2StreamMux.cfg"
 run_tlc_deadlock_checked "CelRulesLifecycle" "CelRulesLifecycle.tla" "CelRulesLifecycle.cfg"
+run_tlc_deadlock_checked "FirestoreTxListen" "FirestoreTxListen.tla" "FirestoreTxListen.cfg"

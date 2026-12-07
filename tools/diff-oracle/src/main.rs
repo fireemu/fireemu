@@ -11,10 +11,13 @@ use fireemu_core_auth::jwt::{base64url_decode, base64url_encode};
 use fireemu_core_firestore::field_path::{FieldPath, FieldPathError};
 use fireemu_core_firestore::path::DocumentPath;
 use fireemu_core_firestore::query::{
-    Direction, FieldOp, FilterExpr, OrderClause, Query, QueryScope,
+    Direction, DistanceMeasure, FieldOp, FilterExpr, FindNearest, OrderClause, Query, QueryScope,
 };
 use fireemu_core_firestore::size::document_name_size;
-use fireemu_core_firestore::store::{FirestoreState, Write as FsWrite, WriteOp};
+use fireemu_core_firestore::store::{
+    Aggregation, FieldTransform as FsFieldTransform, FirestoreState, TransformKind,
+    Write as FsWrite, WriteOp,
+};
 use fireemu_core_firestore::value::{GeoPoint, Timestamp, Value};
 use fireemu_core_rules::eval::{
     evaluate_request, Decision, Method as RulesMethod, RequestContext, RulesService,
@@ -2256,6 +2259,470 @@ fn run_diff_cel(c_cli: &str) {
     );
 }
 
+fn from_hex_bytes(hex: &str) -> Vec<u8> {
+    let bytes = hex.as_bytes();
+    assert!(bytes.len() % 2 == 0);
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
+        let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
+        out.push((hi << 4) | lo);
+    }
+    out
+}
+
+fn json_val_to_fs_value(j: &JsonValue) -> Value {
+    let JsonValue::Object(_) = j else {
+        panic!("expected Firestore Value JSON object, got {j:?}");
+    };
+    if j.get("nullValue").is_some() {
+        return Value::Null;
+    }
+    if let Some(JsonValue::Bool(b)) = j.get("booleanValue") {
+        return Value::Boolean(*b);
+    }
+    if let Some(JsonValue::String(s)) = j.get("integerValue") {
+        return Value::Integer(s.parse::<i64>().unwrap());
+    }
+    if let Some(dv) = j.get("doubleValue") {
+        return match dv {
+            JsonValue::Float(d) => Value::Double(*d),
+            JsonValue::Int(i) => Value::Double(*i as f64),
+            JsonValue::String(s) if s == "NaN" => Value::Double(f64::NAN),
+            JsonValue::String(s) if s == "Infinity" => Value::Double(f64::INFINITY),
+            JsonValue::String(s) if s == "-Infinity" => Value::Double(f64::NEG_INFINITY),
+            other => panic!("unexpected doubleValue {other:?}"),
+        };
+    }
+    if let Some(JsonValue::String(s)) = j.get("stringValue") {
+        return Value::String(s.clone());
+    }
+    if let Some(av) = j.get("arrayValue") {
+        let items = av
+            .get("values")
+            .and_then(|v| match v {
+                JsonValue::Array(arr) => Some(arr.iter().map(json_val_to_fs_value).collect()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        return Value::Array(items);
+    }
+    panic!("unhandled JSON value {j:?}");
+}
+
+fn assert_fs_values_match(c_val: &Value, r_val: &Value, ctx: &str) {
+    match (c_val, r_val) {
+        (Value::Double(cd), Value::Double(rd)) if cd.is_nan() && rd.is_nan() => {}
+        (Value::Double(cd), Value::Double(rd)) => {
+            assert!(
+                cd.to_bits() == rd.to_bits() || (cd - rd).abs() <= 1e-12,
+                "Double mismatch in {ctx}: C={cd:?} ({:#x}) vs Rust={rd:?} ({:#x})",
+                cd.to_bits(),
+                rd.to_bits()
+            );
+        }
+        (Value::Array(ca), Value::Array(ra)) => {
+            assert_eq!(ca.len(), ra.len(), "Array len mismatch in {ctx}: C={ca:?} vs Rust={ra:?}");
+            for (i, (ce, re)) in ca.iter().zip(ra.iter()).enumerate() {
+                assert_fs_values_match(ce, re, &format!("{ctx}[{i}]"));
+            }
+        }
+        _ => assert_eq!(c_val, r_val, "Value mismatch in {ctx}: C={c_val:?} vs Rust={r_val:?}"),
+    }
+}
+
+fn run_diff_m5(c_cli: &str) {
+    let mut rust_fs = FirestoreState::new();
+    let now = LogicalInstant::from_unix_seconds(1_788_004_860);
+
+    // 1. Seed document `tf/d1` with cross-type numeric tie candidates, arrays with NaN & Int(1), and i64::MAX - 1
+    let dp_tf = DocumentPath::from_resource_name(
+        "projects/p1/databases/(default)/documents/tf/d1",
+    )
+    .unwrap();
+    rust_fs
+        .commit(
+            &[FsWrite {
+                op: WriteOp::Set {
+                    path: dp_tf.clone(),
+                    fields: BTreeMap::from([
+                        ("max_tie".to_string(), Value::Integer(1)),
+                        ("min_tie".to_string(), Value::Double(-0.0)),
+                        ("max_nan".to_string(), Value::Integer(42)),
+                        ("sat_hi".to_string(), Value::Integer(i64::MAX - 1)),
+                        (
+                            "arr_u".to_string(),
+                            Value::Array(vec![
+                                Value::Integer(1),
+                                Value::Double(f64::NAN),
+                                Value::String("keep".to_string()),
+                            ]),
+                        ),
+                        (
+                            "arr_r".to_string(),
+                            Value::Array(vec![
+                                Value::Integer(1),
+                                Value::Double(1.0),
+                                Value::Double(f64::NAN),
+                                Value::Integer(2),
+                            ]),
+                        ),
+                    ]),
+                    update_mask: None,
+                },
+                precondition: None,
+                transforms: vec![],
+            }],
+            None,
+            now,
+        )
+        .unwrap();
+
+    // Apply all 6 transform edge cases in Rust `FirestoreState`
+    let tf_res_rust = rust_fs
+        .commit(
+            &[FsWrite {
+                op: WriteOp::Set {
+                    path: dp_tf.clone(),
+                    fields: BTreeMap::new(),
+                    update_mask: Some(vec![]),
+                },
+                precondition: None,
+                transforms: vec![
+                    FsFieldTransform {
+                        field: FieldPath::from_segments(["max_tie"]).unwrap(),
+                        kind: TransformKind::Maximum(Value::Double(1.0)),
+                    },
+                    FsFieldTransform {
+                        field: FieldPath::from_segments(["min_tie"]).unwrap(),
+                        kind: TransformKind::Minimum(Value::Integer(0)),
+                    },
+                    FsFieldTransform {
+                        field: FieldPath::from_segments(["max_nan"]).unwrap(),
+                        kind: TransformKind::Maximum(Value::Double(f64::NAN)),
+                    },
+                    FsFieldTransform {
+                        field: FieldPath::from_segments(["sat_hi"]).unwrap(),
+                        kind: TransformKind::Increment(Value::Integer(10)),
+                    },
+                    FsFieldTransform {
+                        field: FieldPath::from_segments(["arr_u"]).unwrap(),
+                        kind: TransformKind::AppendMissingElements(vec![
+                            Value::Double(1.0),
+                            Value::Double(f64::NAN),
+                            Value::Integer(9),
+                        ]),
+                    },
+                    FsFieldTransform {
+                        field: FieldPath::from_segments(["arr_r"]).unwrap(),
+                        kind: TransformKind::RemoveAllFromArray(vec![
+                            Value::Double(1.0),
+                            Value::Double(f64::NAN),
+                        ]),
+                    },
+                ],
+            }],
+            None,
+            now,
+        )
+        .unwrap();
+
+    // 2. Seed aggregation collection `aggs` in Rust `FirestoreState`:
+    //    - `a0`: missing `val` (must be excluded from `[COUNT, SUM(val)]` AND excluded before `limit`!)
+    //    - `a1`: `val = null` (included in `COUNT`, 0 numeric contributors)
+    //    - `a2`: `val = i64::MAX`
+    //    - `a3`: `val = 10` (triggers `i64 -> f64` overflow promotion in `SUM`!)
+    //    - `nancol/n1`: `val = NaN`
+    let seed_agg_docs: Vec<(&str, BTreeMap<String, Value>)> = vec![
+        ("projects/p1/databases/(default)/documents/aggs/a0", BTreeMap::from([("tag".to_string(), Value::Integer(1))])),
+        ("projects/p1/databases/(default)/documents/aggs/a1", BTreeMap::from([("val".to_string(), Value::Null)])),
+        ("projects/p1/databases/(default)/documents/aggs/a2", BTreeMap::from([("val".to_string(), Value::Integer(i64::MAX))])),
+        ("projects/p1/databases/(default)/documents/aggs/a3", BTreeMap::from([("val".to_string(), Value::Integer(10))])),
+        ("projects/p1/databases/(default)/documents/nullonly/z1", BTreeMap::from([("val".to_string(), Value::Null)])),
+        ("projects/p1/databases/(default)/documents/nancol/n1", BTreeMap::from([("val".to_string(), Value::Double(f64::NAN))])),
+    ];
+    let agg_writes: Vec<FsWrite> = seed_agg_docs
+        .iter()
+        .map(|(p, f)| FsWrite {
+            op: WriteOp::Set {
+                path: DocumentPath::from_resource_name(p).unwrap(),
+                fields: f.clone(),
+                update_mask: None,
+            },
+            precondition: None,
+            transforms: vec![],
+        })
+        .collect();
+    rust_fs.commit(&agg_writes, None, now).unwrap();
+
+    let q_aggs = Query {
+        scope: QueryScope::collection(None, CollectionId::try_new("aggs").unwrap()),
+        filter: None,
+        order_by: vec![],
+        start_at: None,
+        end_at: None,
+        offset: 0,
+        limit: None,
+        projection: None,
+        find_nearest: None,
+        production_refusals: true,
+    };
+    let q_aggs_lim2 = Query {
+        limit: Some(2),
+        ..q_aggs.clone()
+    };
+    let q_nullonly = Query {
+        scope: QueryScope::collection(None, CollectionId::try_new("nullonly").unwrap()),
+        ..q_aggs.clone()
+    };
+    let q_nancol = Query {
+        scope: QueryScope::collection(None, CollectionId::try_new("nancol").unwrap()),
+        ..q_aggs.clone()
+    };
+
+    let agg_spec = vec![
+        Aggregation::Count { up_to: Some(2) },
+        Aggregation::Count { up_to: None },
+        Aggregation::Sum(FieldPath::from_segments(["val"]).unwrap()),
+        Aggregation::Avg(FieldPath::from_segments(["val"]).unwrap()),
+    ];
+    let r_agg_all = rust_fs.run_aggregation(&q_aggs, &agg_spec, None).unwrap();
+    let r_agg_lim2 = rust_fs.run_aggregation(&q_aggs_lim2, &agg_spec, None).unwrap();
+    let r_agg_null = rust_fs.run_aggregation(&q_nullonly, &agg_spec, None).unwrap();
+    let r_agg_nan = rust_fs.run_aggregation(&q_nancol, &agg_spec, None).unwrap();
+
+    // 3. Seed vector `vecs` collection in Rust `FirestoreState` and run EUCLIDEAN, COSINE, DOT_PRODUCT `findNearest`!
+    let seed_vec_docs: Vec<(&str, Vec<f64>)> = vec![
+        ("projects/p1/databases/(default)/documents/vecs/v1", vec![1.0, 0.0]),
+        ("projects/p1/databases/(default)/documents/vecs/v2", vec![0.0, 1.0]),
+        ("projects/p1/databases/(default)/documents/vecs/v3", vec![1.0, 1.0]),
+        ("projects/p1/databases/(default)/documents/vecs/v4_tie", vec![1.0, 0.0]),
+        ("projects/p1/databases/(default)/documents/vecs/v5_dim3", vec![1.0, 0.0, 0.0]),
+    ];
+    let vec_writes: Vec<FsWrite> = seed_vec_docs
+        .iter()
+        .map(|(p, emb)| FsWrite {
+            op: WriteOp::Set {
+                path: DocumentPath::from_resource_name(p).unwrap(),
+                fields: BTreeMap::from([("emb".to_string(), Value::Vector(emb.clone()))]),
+                update_mask: None,
+            },
+            precondition: None,
+            transforms: vec![],
+        })
+        .collect();
+    rust_fs.commit(&vec_writes, None, now).unwrap();
+
+    let make_vec_q = |measure: DistanceMeasure, thresh: Option<f64>| Query {
+        scope: QueryScope::collection(None, CollectionId::try_new("vecs").unwrap()),
+        filter: None,
+        order_by: vec![],
+        start_at: None,
+        end_at: None,
+        offset: 0,
+        limit: None,
+        projection: None,
+        find_nearest: Some(FindNearest {
+            vector_field: FieldPath::from_segments(["emb"]).unwrap(),
+            query_vector: vec![1.0, 0.0],
+            distance_measure: measure,
+            limit: 3,
+            distance_result_field: Some(FieldPath::from_segments(["dist"]).unwrap()),
+            distance_threshold: thresh,
+        }),
+        production_refusals: true,
+    };
+    let r_vec_euc = {
+        let q = make_vec_q(DistanceMeasure::Euclidean, Some(1.1));
+        let (paths, _) = rust_fs.run_query_paths_with_stats(&q, None).unwrap();
+        paths
+    };
+    let r_vec_cos = {
+        let q = make_vec_q(DistanceMeasure::Cosine, Some(0.5));
+        let (paths, _) = rust_fs.run_query_paths_with_stats(&q, None).unwrap();
+        paths
+    };
+    let r_vec_dot = {
+        let q = make_vec_q(DistanceMeasure::DotProduct, Some(0.5));
+        let (paths, _) = rust_fs.run_query_paths_with_stats(&q, None).unwrap();
+        paths
+    };
+
+    // Now run the exact same sequence through `femu_cli diff-m5`!
+    let c_reqs: Vec<(&str, &str, String)> = vec![
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:commit",
+            format!(
+                "{{\"writes\":[{{\"update\":{{\"name\":\"projects/p1/databases/(default)/documents/tf/d1\",\"fields\":{{\"max_tie\":{{\"integerValue\":\"1\"}},\"min_tie\":{{\"doubleValue\":-0.0}},\"max_nan\":{{\"integerValue\":\"42\"}},\"sat_hi\":{{\"integerValue\":\"{}\"}},\"arr_u\":{{\"arrayValue\":{{\"values\":[{{\"integerValue\":\"1\"}},{{\"doubleValue\":\"NaN\"}},{{\"stringValue\":\"keep\"}}]}}}},\"arr_r\":{{\"arrayValue\":{{\"values\":[{{\"integerValue\":\"1\"}},{{\"doubleValue\":1.0}},{{\"doubleValue\":\"NaN\"}},{{\"integerValue\":\"2\"}}]}}}}}}}}}}]}}",
+                i64::MAX - 1
+            ),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:commit",
+            "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/tf/d1\",\"fieldTransforms\":[{\"fieldPath\":\"max_tie\",\"maximum\":{\"doubleValue\":1.0}},{\"fieldPath\":\"min_tie\",\"minimum\":{\"integerValue\":\"0\"}},{\"fieldPath\":\"max_nan\",\"maximum\":{\"doubleValue\":\"NaN\"}},{\"fieldPath\":\"sat_hi\",\"increment\":{\"integerValue\":\"10\"}},{\"fieldPath\":\"arr_u\",\"appendMissingElements\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":\"NaN\"},{\"integerValue\":\"9\"}]}},{\"fieldPath\":\"arr_r\",\"removeAllFromArray\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":\"NaN\"}]}}]}}]}".to_string(),
+        ),
+        (
+            "GET",
+            "/v1/projects/p1/databases/(default)/documents/tf/d1",
+            String::new(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:commit",
+            format!(
+                "{{\"writes\":[\
+                {{\"update\":{{\"name\":\"projects/p1/databases/(default)/documents/aggs/a0\",\"fields\":{{\"tag\":{{\"integerValue\":\"1\"}}}}}}}},\
+                {{\"update\":{{\"name\":\"projects/p1/databases/(default)/documents/aggs/a1\",\"fields\":{{\"val\":{{\"nullValue\":null}}}}}}}},\
+                {{\"update\":{{\"name\":\"projects/p1/databases/(default)/documents/aggs/a2\",\"fields\":{{\"val\":{{\"integerValue\":\"{}\"}}}}}}}},\
+                {{\"update\":{{\"name\":\"projects/p1/databases/(default)/documents/aggs/a3\",\"fields\":{{\"val\":{{\"integerValue\":\"10\"}}}}}}}},\
+                {{\"update\":{{\"name\":\"projects/p1/databases/(default)/documents/nullonly/z1\",\"fields\":{{\"val\":{{\"nullValue\":null}}}}}}}},\
+                {{\"update\":{{\"name\":\"projects/p1/databases/(default)/documents/nancol/n1\",\"fields\":{{\"val\":{{\"doubleValue\":\"NaN\"}}}}}}}}\
+                ]}}",
+                i64::MAX
+            ),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:runAggregationQuery",
+            "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"aggs\"}]},\"aggregations\":[{\"alias\":\"c_cap\",\"count\":{\"upTo\":\"2\"}},{\"alias\":\"c_all\",\"count\":{}},{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"val\"}}},{\"alias\":\"a\",\"avg\":{\"field\":{\"fieldPath\":\"val\"}}}]}}".to_string(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:runAggregationQuery",
+            "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"aggs\"}],\"limit\":2},\"aggregations\":[{\"alias\":\"c_cap\",\"count\":{\"upTo\":\"2\"}},{\"alias\":\"c_all\",\"count\":{}},{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"val\"}}},{\"alias\":\"a\",\"avg\":{\"field\":{\"fieldPath\":\"val\"}}}]}}".to_string(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:runAggregationQuery",
+            "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"nullonly\"}]},\"aggregations\":[{\"alias\":\"c_cap\",\"count\":{\"upTo\":\"2\"}},{\"alias\":\"c_all\",\"count\":{}},{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"val\"}}},{\"alias\":\"a\",\"avg\":{\"field\":{\"fieldPath\":\"val\"}}}]}}".to_string(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:runAggregationQuery",
+            "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"nancol\"}]},\"aggregations\":[{\"alias\":\"c_cap\",\"count\":{\"upTo\":\"2\"}},{\"alias\":\"c_all\",\"count\":{}},{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"val\"}}},{\"alias\":\"a\",\"avg\":{\"field\":{\"fieldPath\":\"val\"}}}]}}".to_string(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:commit",
+            "{\"writes\":[\
+            {\"update\":{\"name\":\"projects/p1/databases/(default)/documents/vecs/v1\",\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}},\
+            {\"update\":{\"name\":\"projects/p1/databases/(default)/documents/vecs/v2\",\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.0},{\"doubleValue\":1.0}]}}}}}}}},\
+            {\"update\":{\"name\":\"projects/p1/databases/(default)/documents/vecs/v3\",\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":1.0}]}}}}}}}},\
+            {\"update\":{\"name\":\"projects/p1/databases/(default)/documents/vecs/v4_tie\",\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}},\
+            {\"update\":{\"name\":\"projects/p1/databases/(default)/documents/vecs/v5_dim3\",\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0},{\"doubleValue\":0.0}]}}}}}}}}\
+            ]}".to_string(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:runQuery",
+            "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vecs\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":3,\"distanceResultField\":\"dist\",\"distanceThreshold\":1.1}}}".to_string(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:runQuery",
+            "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vecs\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},\"distanceMeasure\":\"COSINE\",\"limit\":3,\"distanceResultField\":\"dist\",\"distanceThreshold\":0.5}}}".to_string(),
+        ),
+        (
+            "POST",
+            "/v1/projects/p1/databases/(default)/documents:runQuery",
+            "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vecs\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},\"distanceMeasure\":\"DOT_PRODUCT\",\"limit\":3,\"distanceResultField\":\"dist\",\"distanceThreshold\":0.5}}}".to_string(),
+        ),
+    ];
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-m5")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-m5");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for (m, p, b) in &c_reqs {
+            writeln!(stdin, "{m}\t{p}\t{}", to_hex(b.as_bytes())).unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("wait diff-m5");
+    assert!(out.status.success(), "femu_cli diff-m5 failed");
+    let lines: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(|l| l.unwrap()).collect();
+    assert_eq!(lines.len(), c_reqs.len());
+
+    let parse_resp = |idx: usize| -> JsonValue {
+        let parts: Vec<&str> = lines[idx].split('\t').collect();
+        assert_eq!(parts[0], "200", "expected 200 on req {idx}, got {}", lines[idx]);
+        let raw = from_hex_bytes(parts[1]);
+        let s = std::str::from_utf8(&raw).expect("valid UTF-8 C JSON response");
+        parse_json_ref(s).expect("parse C JSON response")
+    };
+
+    // Compare `transformResults` (req 1) against `tf_res_rust.write_results[0].transform_results`
+    let j_tf_commit = parse_resp(1);
+    let Some(JsonValue::Array(wr_arr)) = j_tf_commit.get("writeResults") else { panic!() };
+    let Some(JsonValue::Array(tr_arr)) = wr_arr[0].get("transformResults") else { panic!() };
+    let r_trs = &tf_res_rust.write_results[0].transform_results;
+    assert_eq!(tr_arr.len(), r_trs.len());
+    for (i, (cj, rv)) in tr_arr.iter().zip(r_trs.iter()).enumerate() {
+        let cv = json_val_to_fs_value(cj);
+        assert_fs_values_match(&cv, rv, &format!("transformResults[{i}]"));
+    }
+
+    // Compare stored fields of `tf/d1` (req 2) against `rust_fs.get(&dp_tf)`
+    let j_tf_doc = parse_resp(2);
+    let Some(doc_fields) = j_tf_doc.get("fields") else { panic!() };
+    let r_doc = rust_fs.get(&dp_tf).unwrap();
+    for (rk, rv) in &r_doc.fields {
+        let cj = doc_fields.get(rk).unwrap();
+        let cv = json_val_to_fs_value(cj);
+        assert_fs_values_match(&cv, rv, &format!("stored tf/d1.{rk}"));
+    }
+
+    // Compare all 4 aggregation queries (reqs 4..=7) against `FirestoreState::run_aggregation`
+    let aliases = ["c_cap", "c_all", "s", "a"];
+    for (idx, (label, r_vals)) in [
+        (4usize, ("aggs_all", &r_agg_all)),
+        (5usize, ("aggs_lim2", &r_agg_lim2)),
+        (6usize, ("nullonly", &r_agg_null)),
+        (7usize, ("nancol", &r_agg_nan)),
+    ] {
+        let j_arr = parse_resp(idx);
+        let JsonValue::Array(items) = &j_arr else { panic!() };
+        assert_eq!(items.len(), 1);
+        let res_obj = items[0].get("result").unwrap();
+        let af_obj = res_obj.get("aggregateFields").unwrap();
+        for (ai, alias) in aliases.iter().enumerate() {
+            let cj = af_obj.get(alias).unwrap();
+            let cv = json_val_to_fs_value(cj);
+            assert_fs_values_match(&cv, &r_vals[ai], &format!("agg {label}.{alias}"));
+        }
+    }
+
+    // Compare all 3 `findNearest` queries (reqs 9..=11) against `FirestoreState`
+    for (idx, (label, r_paths)) in [
+        (9usize, ("findNearest(EUCLIDEAN)", &r_vec_euc)),
+        (10usize, ("findNearest(COSINE)", &r_vec_cos)),
+        (11usize, ("findNearest(DOT_PRODUCT)", &r_vec_dot)),
+    ] {
+        let j_arr = parse_resp(idx);
+        let JsonValue::Array(items) = &j_arr else { panic!() };
+        let c_names: Vec<String> = items
+            .iter()
+            .filter_map(|it| it.get("document"))
+            .filter_map(|d| d.get("name"))
+            .map(|n| match n {
+                JsonValue::String(s) => s.clone(),
+                _ => panic!(),
+            })
+            .collect();
+        let r_names: Vec<String> = r_paths.iter().map(DocumentPath::resource_name).collect();
+        assert_eq!(c_names, r_names, "{label} path ordering mismatch");
+    }
+
+    println!(
+        "[diff-oracle] FieldTransforms, RunAggregationQuery, & findNearest (EUCLIDEAN/COSINE/DOT_PRODUCT) matched `fireemu_core_firestore` 100% (0 divergences)."
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("diff");
@@ -2272,6 +2739,7 @@ fn main() {
             run_diff_wire(c_cli);
             run_diff_re2(c_cli);
             run_diff_cel(c_cli);
+            run_diff_m5(c_cli);
         }
         "bench" => {
             let iters: u64 = args

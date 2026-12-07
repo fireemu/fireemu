@@ -5922,6 +5922,2244 @@ static void test_m4_r4_review_regressions(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* --- Milestone 5 Protobuf & Multiplexed `h2c` Streaming Test Helpers --- */
+
+static size_t m5_put_varint(uint8_t *dst, uint64_t v) {
+  size_t n = 0U;
+  while (v >= 0x80ULL) {
+    dst[n++] = (uint8_t)(0x80U | (v & 0x7FU));
+    v >>= 7U;
+  }
+  dst[n++] = (uint8_t)v;
+  return n;
+}
+
+static size_t m5_pb_bytes(uint8_t *dst, uint32_t fno, const void *p, size_t len) {
+  size_t n = m5_put_varint(dst, ((uint64_t)fno << 3U) | 2ULL);
+  n += m5_put_varint(dst + n, (uint64_t)len);
+  if (len > 0U && p != NULL) {
+    memcpy(dst + n, p, len);
+    n += len;
+  }
+  return n;
+}
+
+static size_t m5_pb_cstr(uint8_t *dst, uint32_t fno, const char *s) {
+  return m5_pb_bytes(dst, fno, s, strlen(s));
+}
+
+static size_t m5_pb_varint_field(uint8_t *dst, uint32_t fno, uint64_t v) {
+  size_t n = m5_put_varint(dst, ((uint64_t)fno << 3U) | 0ULL);
+  n += m5_put_varint(dst + n, v);
+  return n;
+}
+
+static size_t m5_pb_f64_field(uint8_t *dst, uint32_t fno, double d) {
+  size_t n = m5_put_varint(dst, ((uint64_t)fno << 3U) | 1ULL);
+  uint64_t bits = 0ULL;
+  memcpy(&bits, &d, 8U);
+  for (size_t i = 0U; i < 8U; i++) {
+    dst[n++] = (uint8_t)((bits >> (8U * i)) & 0xFFU);
+  }
+  return n;
+}
+
+static size_t m5_pb_val_int(uint8_t *dst, int64_t v) {
+  return m5_pb_varint_field(dst, 2U, (uint64_t)v);
+}
+
+static size_t m5_pb_val_f64(uint8_t *dst, double d) {
+  return m5_pb_f64_field(dst, 3U, d);
+}
+
+static size_t m5_pb_val_vector(uint8_t *dst, const double *vals, size_t cnt) {
+  /* `Value { 6: MapValue { 1: entry("__type__", String("__vector__")), 1: entry("value", ArrayValue(vals)) } }` */
+  uint8_t arr_elems[256];
+  size_t ae = 0U;
+  for (size_t i = 0U; i < cnt; i++) {
+    uint8_t dv[16];
+    size_t dn = m5_pb_val_f64(dv, vals[i]);
+    ae += m5_pb_bytes(arr_elems + ae, 1U, dv, dn);
+  }
+  uint8_t av_val[272];
+  size_t avn = m5_pb_bytes(av_val, 9U, arr_elems, ae); /* Value.array_value = 9 */
+
+  uint8_t sv_vec[32];
+  size_t svn = m5_pb_cstr(sv_vec, 17U, "__vector__"); /* Value.string_value = 17 */
+
+  uint8_t e1[64], e2[300];
+  size_t e1n = m5_pb_cstr(e1, 1U, "__type__");
+  e1n += m5_pb_bytes(e1 + e1n, 2U, sv_vec, svn);
+  size_t e2n = m5_pb_cstr(e2, 1U, "value");
+  e2n += m5_pb_bytes(e2 + e2n, 2U, av_val, avn);
+
+  uint8_t mv[384];
+  size_t mvn = m5_pb_bytes(mv, 1U, e1, e1n);
+  mvn += m5_pb_bytes(mv + mvn, 1U, e2, e2n);
+  return m5_pb_bytes(dst, 6U, mv, mvn);
+}
+
+static size_t m5_pb_doc_single_field(uint8_t *dst,
+                                     const char *doc_name,
+                                     const char *field_key,
+                                     const uint8_t *val_pb,
+                                     size_t val_len) {
+  uint8_t entry[512];
+  size_t en = m5_pb_cstr(entry, 1U, field_key);
+  en += m5_pb_bytes(entry + en, 2U, val_pb, val_len);
+  size_t n = m5_pb_cstr(dst, 1U, doc_name);
+  n += m5_pb_bytes(dst + n, 2U, entry, en);
+  return n;
+}
+
+/* Persistent non-blocking `h2c` client socket helper for bidirectional streaming tests */
+static int m5_h2_open(femu_server_t *srv, uint16_t port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  CHECK(femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+  (void)connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+
+  uint8_t init_pkt[33];
+  memcpy(init_pkt, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24U);
+  femu_h2_write_frame_header(init_pkt + 24U, 0U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  size_t sent = 0U;
+  for (int spin = 0; spin < 80 && sent < sizeof(init_pkt); spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t w = write(fd, init_pkt + sent, sizeof(init_pkt) - sent);
+    if (w > 0) sent += (size_t)w;
+  }
+  CHECK(sent == sizeof(init_pkt));
+  (void)femu_server_step(srv, 1);
+  return fd;
+}
+
+static void m5_h2_write_all(int fd, femu_server_t *srv, const uint8_t *buf, size_t len) {
+  size_t sent = 0U;
+  for (int spin = 0; spin < 120 && sent < len; spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t w = write(fd, buf + sent, len - sent);
+    if (w > 0) sent += (size_t)w;
+  }
+  CHECK(sent == len);
+  (void)femu_server_step(srv, 1);
+}
+
+static void m5_h2_open_grpc_stream(int fd,
+                                   femu_server_t *srv,
+                                   uint32_t stream_id,
+                                   const char *grpc_path,
+                                   const char *bearer_auth) {
+  uint8_t hblock[512];
+  size_t hb = 0U;
+  hblock[hb++] = 0x83U; /* :method POST */
+  hblock[hb++] = 0x86U; /* :scheme http */
+  size_t plen = strlen(grpc_path);
+  hblock[hb++] = 0x04U; /* :path */
+  CHECK(plen < 127U);
+  hblock[hb++] = (uint8_t)plen;
+  memcpy(hblock + hb, grpc_path, plen);
+  hb += plen;
+  static const char kGrpcCt[] = "application/grpc";
+  hblock[hb++] = 0x0FU; /* static index 31 (content-type) */
+  hblock[hb++] = 0x10U;
+  hblock[hb++] = (uint8_t)(sizeof(kGrpcCt) - 1U);
+  memcpy(hblock + hb, kGrpcCt, sizeof(kGrpcCt) - 1U);
+  hb += sizeof(kGrpcCt) - 1U;
+  if (bearer_auth != NULL && bearer_auth[0] != '\0') {
+    static const char kAuthName[] = "authorization";
+    size_t alen = strlen(bearer_auth);
+    CHECK(alen < 127U);
+    hblock[hb++] = 0x00U; /* literal without indexing, new name */
+    hblock[hb++] = (uint8_t)(sizeof(kAuthName) - 1U);
+    memcpy(hblock + hb, kAuthName, sizeof(kAuthName) - 1U);
+    hb += sizeof(kAuthName) - 1U;
+    hblock[hb++] = (uint8_t)alen;
+    memcpy(hblock + hb, bearer_auth, alen);
+    hb += alen;
+  }
+  uint8_t frame[530];
+  femu_h2_write_frame_header(frame, (uint32_t)hb, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, stream_id);
+  memcpy(frame + 9U, hblock, hb);
+  m5_h2_write_all(fd, srv, frame, 9U + hb);
+}
+
+static void m5_h2_send_grpc_msg(int fd,
+                                femu_server_t *srv,
+                                uint32_t stream_id,
+                                const uint8_t *pb,
+                                size_t pb_len,
+                                bool end_stream) {
+  uint8_t pkt[2048];
+  CHECK(9U + 5U + pb_len <= sizeof(pkt));
+  femu_h2_write_frame_header(pkt,
+                             (uint32_t)(5U + pb_len),
+                             FEMU_H2_FRAME_DATA,
+                             end_stream ? FEMU_H2_FLAG_END_STREAM : 0U,
+                             stream_id);
+  femu_grpc_write_frame_header(pkt + 9U, 0U, (uint32_t)pb_len);
+  if (pb_len > 0U && pb != NULL) {
+    memcpy(pkt + 14U, pb, pb_len);
+  }
+  m5_h2_write_all(fd, srv, pkt, 14U + pb_len);
+}
+
+typedef struct {
+  size_t data_frame_count;
+  size_t grpc_msg_count;
+  uint8_t data_concat[16384];
+  size_t data_len;
+  bool got_end_stream;
+  int grpc_status; /* -1 if not yet seen */
+} m5_h2_stream_collect_t;
+
+/* Pump `srv` and read H2 frames for `target_stream_id` until `want_msgs` gRPC frames or `END_STREAM` */
+static void m5_h2_pump_collect(int fd,
+                               femu_server_t *srv,
+                               uint8_t *rx_acc,
+                               size_t *rx_acc_len,
+                               size_t rx_acc_cap,
+                               uint32_t target_stream_id,
+                               size_t want_msgs,
+                               bool wait_end_stream,
+                               m5_h2_stream_collect_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->grpc_status = -1;
+
+  for (int spin = 0; spin < 120; spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, rx_acc + *rx_acc_len, rx_acc_cap - *rx_acc_len);
+    if (r > 0) {
+      *rx_acc_len += (size_t)r;
+    }
+
+    size_t pos = 0U;
+    while (*rx_acc_len - pos >= 9U) {
+      femu_h2_frame_hdr_t fh;
+      CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(rx_acc + pos, *rx_acc_len - pos), &fh) ==
+            FEMU_WIRE_OK);
+      if (*rx_acc_len - pos < 9U + (size_t)fh.length) break;
+      const uint8_t *pl = rx_acc + pos + 9U;
+      if (fh.stream_id == target_stream_id) {
+        if (fh.type == FEMU_H2_FRAME_DATA) {
+          out->data_frame_count++;
+          CHECK(out->data_len + fh.length <= sizeof(out->data_concat));
+          memcpy(out->data_concat + out->data_len, pl, fh.length);
+          out->data_len += fh.length;
+          if ((fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) out->got_end_stream = true;
+        } else if (fh.type == FEMU_H2_FRAME_HEADERS) {
+          /* Scan HPACK literal `grpc-status` (`11, "grpc-status", vlen, "<digits>"`) */
+          for (size_t hp = 0U; hp + 13U <= (size_t)fh.length; hp++) {
+            if (pl[hp] == 11U && memcmp(pl + hp + 1U, "grpc-status", 11U) == 0) {
+              uint8_t vlen = pl[hp + 12U];
+              if (hp + 13U + (size_t)vlen <= (size_t)fh.length) {
+                int st = 0;
+                for (size_t k = 0U; k < (size_t)vlen; k++) {
+                  uint8_t c = pl[hp + 13U + k];
+                  if (c >= '0' && c <= '9') st = st * 10 + (int)(c - '0');
+                }
+                out->grpc_status = st;
+              }
+            }
+          }
+          if ((fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) out->got_end_stream = true;
+        }
+      }
+      pos += 9U + (size_t)fh.length;
+    }
+    if (pos > 0U) {
+      memmove(rx_acc, rx_acc + pos, *rx_acc_len - pos);
+      *rx_acc_len -= pos;
+    }
+
+    /* Count complete 5-byte-prefixed gRPC messages accumulated so far */
+    size_t gp = 0U, mc = 0U;
+    while (out->data_len - gp >= 5U) {
+      femu_slice_t msg;
+      size_t cons = 0U;
+      if (femu_grpc_parse_message(
+              femu_slice_from_bytes(out->data_concat + gp, out->data_len - gp), &msg, &cons) !=
+          FEMU_WIRE_OK) {
+        break;
+      }
+      mc++;
+      gp += cons;
+    }
+    out->grpc_msg_count = mc;
+    if (out->got_end_stream) break;
+    if (!wait_end_stream && want_msgs > 0U && mc >= want_msgs) break;
+  }
+}
+
+static void run_pict_firestore_tx_agg_vector(void) {
+  FILE *fp = fopen("verification/pict/firestore-tx-agg-vector.tsv", "r");
+  CHECK(fp != NULL);
+  char line[512];
+  CHECK(fgets(line, sizeof(line), fp) != NULL); /* header */
+  size_t rows = 0U;
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  const femu_i128_t now = femu_i128_from_sec_nanos(1788004860LL, 0U);
+
+  static const char kDenyAllRules[] =
+      "rules_version = '2';\n"
+      "service cloud.firestore {\n"
+      "  match /databases/{db}/documents/{p=**} {\n"
+      "    allow read, write: if false;\n"
+      "  }\n"
+      "}\n";
+
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    char *cols[4] = {0};
+    char *p = line;
+    for (int i = 0; i < 4; i++) {
+      cols[i] = p;
+      char *tab = strpbrk(p, "\t\r\n");
+      if (tab != NULL) {
+        *tab = '\0';
+        p = tab + 1;
+      }
+    }
+    const char *feat = cols[0];
+    const char *dcase = cols[1];
+    const char *guard = cols[2];
+    const char *trans = cols[3];
+    const bool is_grpc = (strcmp(trans, "gRPC") == 0);
+    const bool rules_deny = (strcmp(guard, "ReadOnlyOrRulesDeny") == 0);
+
+    femu_arena_reset_state(&arena);
+    femu_cow_btree_t ftree;
+    femu_btree_init(&ftree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &ftree));
+
+    /* Seed initial document `items/d1` before optionally enabling deny-all Security Rules */
+    femu_http1_req_t hreq;
+    memset(&hreq, 0, sizeof(hreq));
+    uint16_t st = 0U;
+    const char *rsn = NULL, *ct = NULL;
+    femu_http_header_t xh[4];
+    size_t xhc = 0U;
+    femu_slice_t rbody;
+
+    if (strcmp(dcase, "EmptyOrMissing") != 0) {
+      hreq.method = femu_slice_from_cstr("PATCH");
+      hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/items/d1");
+      if (strcmp(dcase, "CrossNumericTie") == 0) {
+        hreq.body = femu_slice_from_cstr(
+            "{\"fields\":{\"n\":{\"integerValue\":\"1\"},"
+            "\"arr\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}}}");
+      } else if (strcmp(dcase, "DoubleOrNaN") == 0) {
+        hreq.body = femu_slice_from_cstr(
+            "{\"fields\":{\"n\":{\"doubleValue\":\"NaN\"},"
+            "\"arr\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"NaN\"}]}}}}");
+      } else if (strcmp(dcase, "IntOverflowEdge") == 0) {
+        hreq.body = femu_slice_from_cstr(
+            "{\"fields\":{\"n\":{\"integerValue\":\"9223372036854775807\"},"
+            "\"arr\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"5\"}]}}}}");
+        CHECK(femu_services_dispatch_http1(
+            &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+        CHECK(st == 200U);
+        hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/items/d2");
+        hreq.body = femu_slice_from_cstr("{\"fields\":{\"n\":{\"integerValue\":\"10\"}}}");
+      } else if (strcmp(dcase, "DimOrNormEdge") == 0) {
+        hreq.body = femu_slice_from_cstr(
+            "{\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+            "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.0},{\"doubleValue\":0.0}]}}}}}}}");
+      } else {
+        hreq.body = femu_slice_from_cstr(
+            "{\"fields\":{\"n\":{\"integerValue\":\"10\"},"
+            "\"arr\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"10\"}]}},"
+            "\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+            "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}");
+      }
+      CHECK(femu_services_dispatch_http1(
+          &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+      CHECK(st == 200U);
+    }
+
+    if (rules_deny && strcmp(feat, "TransactionLifecycle") != 0) {
+      CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kDenyAllRules), NULL, NULL) ==
+            FEMU_CEL_OK);
+    }
+
+    if (strcmp(feat, "TransformMaxMin") == 0 || strcmp(feat, "TransformArray") == 0) {
+      const bool is_arr = (strcmp(feat, "TransformArray") == 0);
+      if (!is_grpc) {
+        hreq.method = femu_slice_from_cstr("POST");
+        hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:commit");
+        if (!is_arr) {
+          hreq.body = (strcmp(dcase, "DoubleOrNaN") == 0)
+                          ? femu_slice_from_cstr(
+                                "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/items/d1\","
+                                "\"fieldTransforms\":[{\"fieldPath\":\"n\",\"maximum\":{\"doubleValue\":5.0}}]}}]}")
+                          : femu_slice_from_cstr(
+                                "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/items/d1\","
+                                "\"fieldTransforms\":[{\"fieldPath\":\"n\",\"maximum\":{\"doubleValue\":1.0}}]}}]}");
+        } else {
+          hreq.body = (strcmp(dcase, "DoubleOrNaN") == 0)
+                          ? femu_slice_from_cstr(
+                                "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/items/d1\","
+                                "\"fieldTransforms\":[{\"fieldPath\":\"arr\",\"appendMissingElements\":{\"values\":[{\"doubleValue\":\"NaN\"}]}}]}}]}")
+                          : femu_slice_from_cstr(
+                                "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/items/d1\","
+                                "\"fieldTransforms\":[{\"fieldPath\":\"arr\",\"appendMissingElements\":{\"values\":[{\"doubleValue\":1.0},{\"integerValue\":\"99\"}]}}]}}]}");
+        }
+        CHECK(femu_services_dispatch_http1(
+            &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+        if (rules_deny) {
+          CHECK(st == 403U);
+        } else {
+          CHECK(st == 200U);
+          if (!is_arr && strcmp(dcase, "CrossNumericTie") == 0) {
+            /* Stored `Int(1)` tied with `Double(1.0)` MUST remain `integerValue: "1"`! */
+            CHECK(strstr((const char *)rbody.ptr, "\"integerValue\":\"1\"") != NULL);
+          }
+          if (is_arr) {
+            CHECK(strstr((const char *)rbody.ptr, "\"nullValue\":null") != NULL);
+          }
+        }
+      } else {
+        /* Build gRPC `CommitRequest { 1: database, 2: Write { 6: DocumentTransform { 1: doc, 2: FieldTransform } } }` */
+        uint8_t val_pb[32];
+        size_t vn = (strcmp(dcase, "DoubleOrNaN") == 0) ? m5_pb_val_f64(val_pb, NAN) : m5_pb_val_f64(val_pb, 1.0);
+        uint8_t ft_pb[96];
+        size_t ftn = m5_pb_cstr(ft_pb, 1U, is_arr ? "arr" : "n");
+        if (!is_arr) {
+          ftn += m5_pb_bytes(ft_pb + ftn, 4U, val_pb, vn); /* FieldTransform.maximum = 4 */
+        } else {
+          uint8_t av_pb[48];
+          size_t avn = m5_pb_bytes(av_pb, 1U, val_pb, vn);
+          ftn += m5_pb_bytes(ft_pb + ftn, 6U, av_pb, avn); /* FieldTransform.append_missing_elements = 6 */
+        }
+        uint8_t dt_pb[200];
+        size_t dtn = m5_pb_cstr(dt_pb, 1U, "projects/p1/databases/(default)/documents/items/d1");
+        dtn += m5_pb_bytes(dt_pb + dtn, 2U, ft_pb, ftn);
+        uint8_t wr_pb[220];
+        size_t wrn = m5_pb_bytes(wr_pb, 6U, dt_pb, dtn);
+        uint8_t req_pb[300];
+        size_t rqn = m5_pb_cstr(req_pb, 1U, "projects/p1/databases/(default)");
+        rqn += m5_pb_bytes(req_pb + rqn, 2U, wr_pb, wrn);
+
+        uint32_t gst = 99U;
+        const char *gmsg = NULL;
+        femu_slice_t gresp;
+        CHECK(femu_services_dispatch_grpc_unary(&svc,
+                                                femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"),
+                                                femu_slice_from_cstr(""),
+                                                femu_slice_from_bytes(req_pb, rqn),
+                                                now,
+                                                &arena,
+                                                &gst,
+                                                &gmsg,
+                                                &gresp));
+        CHECK(gst == (rules_deny ? FEMU_GRPC_PERMISSION_DENIED : FEMU_GRPC_OK));
+      }
+    } else if (strcmp(feat, "AggregationSumAvg") == 0) {
+      if (!is_grpc) {
+        hreq.method = femu_slice_from_cstr("POST");
+        hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:runAggregationQuery");
+        hreq.body = femu_slice_from_cstr(
+            "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+            "\"aggregations\":[{\"alias\":\"c\",\"count\":{}},"
+            "{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"n\"}}},"
+            "{\"alias\":\"a\",\"avg\":{\"field\":{\"fieldPath\":\"n\"}}}]}}");
+        CHECK(femu_services_dispatch_http1(
+            &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+        if (rules_deny) {
+          CHECK(st == 403U);
+        } else {
+          CHECK(st == 200U);
+          if (strcmp(dcase, "EmptyOrMissing") == 0) {
+            CHECK(strstr((const char *)rbody.ptr, "\"s\":{\"integerValue\":\"0\"}") != NULL &&
+                  strstr((const char *)rbody.ptr, "\"a\":{\"nullValue\":null}") != NULL);
+          } else if (strcmp(dcase, "IntOverflowEdge") == 0) {
+            CHECK(strstr((const char *)rbody.ptr, "\"doubleValue\":") != NULL);
+          }
+        }
+      } else {
+        /* Build gRPC `RunAggregationQueryRequest` (`from=[{2:"items"}]`, `aggregations=[3: {2: sum{1:{2:"n"}}, 7:"s"}]`) */
+        uint8_t col_pb[32];
+        size_t cn = m5_pb_cstr(col_pb, 2U, "items");
+        uint8_t sq_pb[48];
+        size_t sqn = m5_pb_bytes(sq_pb, 2U, col_pb, cn);
+        uint8_t fref_pb[16];
+        size_t fn = m5_pb_cstr(fref_pb, 2U, "n");
+        uint8_t sum_pb[24];
+        size_t sn = m5_pb_bytes(sum_pb, 1U, fref_pb, fn);
+        uint8_t agg_pb[48];
+        size_t an = m5_pb_bytes(agg_pb, 2U, sum_pb, sn);
+        an += m5_pb_cstr(agg_pb + an, 7U, "s");
+        uint8_t saq_pb[128];
+        size_t saqn = m5_pb_bytes(saq_pb, 1U, sq_pb, sqn);
+        saqn += m5_pb_bytes(saq_pb + saqn, 3U, agg_pb, an);
+        uint8_t req_pb[200];
+        size_t rqn = m5_pb_cstr(req_pb, 1U, "projects/p1/databases/(default)/documents");
+        rqn += m5_pb_bytes(req_pb + rqn, 2U, saq_pb, saqn);
+
+        uint32_t gst = 99U;
+        const char *gmsg = NULL;
+        uint8_t *framed = NULL;
+        size_t flen = 0U;
+        CHECK(femu_services_dispatch_grpc_framed(
+            &svc,
+            femu_slice_from_cstr("/google.firestore.v1.Firestore/RunAggregationQuery"),
+            femu_slice_from_cstr(""),
+            femu_slice_from_bytes(req_pb, rqn),
+            now,
+            &arena,
+            &gst,
+            &gmsg,
+            &framed,
+            &flen,
+            NULL));
+        free(framed);
+        CHECK(gst == (rules_deny ? FEMU_GRPC_PERMISSION_DENIED : FEMU_GRPC_OK));
+      }
+    } else if (strcmp(feat, "FindNearestVector") == 0) {
+      const bool expect_zero_cos_err = (!rules_deny && strcmp(dcase, "DimOrNormEdge") == 0);
+      if (!is_grpc) {
+        hreq.method = femu_slice_from_cstr("POST");
+        hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:runQuery");
+        hreq.body = femu_slice_from_cstr(
+            "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],"
+            "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+            "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+            "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},"
+            "\"distanceMeasure\":\"COSINE\",\"limit\":2,\"distanceResultField\":\"dist\"}}}");
+        CHECK(femu_services_dispatch_http1(
+            &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+        if (rules_deny) {
+          CHECK(st == 403U);
+        } else if (expect_zero_cos_err) {
+          CHECK(st == 400U && rbody.len > 0U && rbody.ptr[0] == '[');
+        } else {
+          CHECK(st == 200U);
+        }
+      } else {
+        double qv[2] = {1.0, 0.0};
+        uint8_t qv_pb[384];
+        size_t qvn = m5_pb_val_vector(qv_pb, qv, 2U);
+        uint8_t fref_pb[16];
+        size_t frn = m5_pb_cstr(fref_pb, 2U, "emb");
+        uint8_t lim_pb[8];
+        size_t limn = m5_pb_varint_field(lim_pb, 1U, 2ULL);
+        uint8_t fn_pb[440];
+        size_t fnn = m5_pb_bytes(fn_pb, 1U, fref_pb, frn);
+        fnn += m5_pb_bytes(fn_pb + fnn, 2U, qv_pb, qvn);
+        fnn += m5_pb_varint_field(fn_pb + fnn, 3U, 2ULL); /* COSINE = 2 */
+        fnn += m5_pb_bytes(fn_pb + fnn, 4U, lim_pb, limn);
+        fnn += m5_pb_cstr(fn_pb + fnn, 5U, "dist");
+        uint8_t col_pb[24];
+        size_t cn = m5_pb_cstr(col_pb, 2U, "items");
+        uint8_t sq_pb[480];
+        size_t sqn = m5_pb_bytes(sq_pb, 2U, col_pb, cn);
+        sqn += m5_pb_bytes(sq_pb + sqn, 9U, fn_pb, fnn);
+        uint8_t req_pb[560];
+        size_t rqn = m5_pb_cstr(req_pb, 1U, "projects/p1/databases/(default)/documents");
+        rqn += m5_pb_bytes(req_pb + rqn, 2U, sq_pb, sqn);
+
+        uint32_t gst = 99U;
+        const char *gmsg = NULL;
+        uint8_t *framed = NULL;
+        size_t flen = 0U;
+        CHECK(femu_services_dispatch_grpc_framed(&svc,
+                                                 femu_slice_from_cstr("/google.firestore.v1.Firestore/RunQuery"),
+                                                 femu_slice_from_cstr(""),
+                                                 femu_slice_from_bytes(req_pb, rqn),
+                                                 now,
+                                                 &arena,
+                                                 &gst,
+                                                 &gmsg,
+                                                 &framed,
+                                                 &flen,
+                                                 NULL));
+        free(framed);
+        if (rules_deny) {
+          CHECK(gst == FEMU_GRPC_PERMISSION_DENIED);
+        } else if (expect_zero_cos_err) {
+          CHECK(gst == FEMU_GRPC_FAILED_PRECONDITION);
+        } else {
+          CHECK(gst == FEMU_GRPC_OK);
+        }
+      }
+    } else if (strcmp(feat, "TransactionLifecycle") == 0) {
+      const bool want_ro = rules_deny;
+      const bool want_conflict = (strcmp(guard, "ConcurrentConflict") == 0);
+      const bool want_inc_reset = (strcmp(guard, "IncarnationReset") == 0);
+
+      if (!is_grpc) {
+        /* 1. `:beginTransaction` */
+        hreq.method = femu_slice_from_cstr("POST");
+        hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:beginTransaction");
+        hreq.body = want_ro ? femu_slice_from_cstr("{\"options\":{\"readOnly\":{}}}")
+                            : femu_slice_from_cstr("{\"options\":{\"readWrite\":{}}}");
+        CHECK(femu_services_dispatch_http1(
+            &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+        CHECK(st == 200U);
+        femu_json_val_t jtx;
+        CHECK(femu_json_parse(rbody, &arena, &jtx) == FEMU_JSON_OK);
+        femu_slice_t tx_b64 = femu_json_object_get(&jtx, femu_slice_from_cstr("transaction"))->u.str_val;
+
+        /* 2. Transactional `:batchGet` pins snapshot & records read key `items/d1` */
+        char bg_body[256];
+        int bgn = snprintf(bg_body, sizeof(bg_body),
+                           "{\"documents\":[\"projects/p1/databases/(default)/documents/items/d1\"],"
+                           "\"transaction\":\"%.*s\"}",
+                           (int)tx_b64.len, (const char *)tx_b64.ptr);
+        hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:batchGet");
+        hreq.body = femu_slice_from_bytes((const uint8_t *)bg_body, (size_t)bgn);
+        CHECK(femu_services_dispatch_http1(
+            &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+        CHECK(st == 200U);
+
+        if (want_conflict) {
+          /* External concurrent mutation on `items/d1`! */
+          hreq.method = femu_slice_from_cstr("PATCH");
+          hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/items/d1");
+          hreq.body = femu_slice_from_cstr("{\"fields\":{\"ext\":{\"integerValue\":\"777\"}}}");
+          CHECK(femu_services_dispatch_http1(
+              &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+          CHECK(st == 200U);
+        } else if (want_inc_reset) {
+          femu_services_bump_incarnation(&svc);
+        }
+
+        /* 3. `:commit` inside transaction */
+        char cm_body[384];
+        int cmn = snprintf(cm_body, sizeof(cm_body),
+                           "{\"transaction\":\"%.*s\",\"writes\":[{\"update\":{"
+                           "\"name\":\"projects/p1/databases/(default)/documents/items/d1\","
+                           "\"fields\":{\"tx_done\":{\"booleanValue\":true}}}}]}",
+                           (int)tx_b64.len, (const char *)tx_b64.ptr);
+        hreq.method = femu_slice_from_cstr("POST");
+        hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:commit");
+        hreq.body = femu_slice_from_bytes((const uint8_t *)cm_body, (size_t)cmn);
+        CHECK(femu_services_dispatch_http1(
+            &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+        if (want_ro) {
+          CHECK(st == 400U);
+        } else if (want_conflict || want_inc_reset) {
+          CHECK(st == 409U);
+        } else {
+          CHECK(st == 200U);
+        }
+      } else {
+        /* gRPC `BeginTransaction` -> `BatchGetDocuments(tx)` -> optional conflict/reset -> `Commit(tx)` */
+        uint8_t opts_pb[16];
+        size_t on = want_ro ? m5_pb_bytes(opts_pb, 2U, NULL, 0U) : m5_pb_bytes(opts_pb, 3U, NULL, 0U);
+        uint8_t bt_pb[96];
+        size_t btn = m5_pb_cstr(bt_pb, 1U, "projects/p1/databases/(default)");
+        btn += m5_pb_bytes(bt_pb + btn, 2U, opts_pb, on);
+        uint32_t gst = 99U;
+        const char *gmsg = NULL;
+        femu_slice_t gresp;
+        CHECK(femu_services_dispatch_grpc_unary(
+            &svc,
+            femu_slice_from_cstr("/google.firestore.v1.Firestore/BeginTransaction"),
+            femu_slice_from_cstr(""),
+            femu_slice_from_bytes(bt_pb, btn),
+            now,
+            &arena,
+            &gst,
+            &gmsg,
+            &gresp));
+        CHECK(gst == FEMU_GRPC_OK && gresp.len == 2U + FEMU_TX_TOKEN_BYTES && gresp.ptr[0] == 0x0AU);
+        uint8_t tok32[FEMU_TX_TOKEN_BYTES];
+        memcpy(tok32, gresp.ptr + 2U, FEMU_TX_TOKEN_BYTES);
+
+        uint8_t bg_pb[200];
+        size_t bgn = m5_pb_cstr(bg_pb, 1U, "projects/p1/databases/(default)");
+        bgn += m5_pb_cstr(bg_pb + bgn, 2U, "projects/p1/databases/(default)/documents/items/d1");
+        bgn += m5_pb_bytes(bg_pb + bgn, 4U, tok32, FEMU_TX_TOKEN_BYTES);
+        uint8_t *framed = NULL;
+        size_t flen = 0U;
+        CHECK(femu_services_dispatch_grpc_framed(
+            &svc,
+            femu_slice_from_cstr("/google.firestore.v1.Firestore/BatchGetDocuments"),
+            femu_slice_from_cstr(""),
+            femu_slice_from_bytes(bg_pb, bgn),
+            now,
+            &arena,
+            &gst,
+            &gmsg,
+            &framed,
+            &flen,
+            NULL));
+        free(framed);
+        CHECK(gst == FEMU_GRPC_OK);
+
+        if (want_conflict) {
+          hreq.method = femu_slice_from_cstr("PATCH");
+          hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/items/d1");
+          hreq.body = femu_slice_from_cstr("{\"fields\":{\"ext\":{\"integerValue\":\"888\"}}}");
+          CHECK(femu_services_dispatch_http1(
+              &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+          CHECK(st == 200U);
+        } else if (want_inc_reset) {
+          femu_services_bump_incarnation(&svc);
+        }
+
+        uint8_t iv[8], doc_pb[128], wr_pb[140], cm_pb[240];
+        size_t ivn = m5_pb_val_int(iv, 1LL);
+        size_t dn = m5_pb_doc_single_field(
+            doc_pb, "projects/p1/databases/(default)/documents/items/d1", "done", iv, ivn);
+        size_t wn = m5_pb_bytes(wr_pb, 1U, doc_pb, dn);
+        size_t cn = m5_pb_cstr(cm_pb, 1U, "projects/p1/databases/(default)");
+        cn += m5_pb_bytes(cm_pb + cn, 2U, wr_pb, wn);
+        cn += m5_pb_bytes(cm_pb + cn, 3U, tok32, FEMU_TX_TOKEN_BYTES);
+        CHECK(femu_services_dispatch_grpc_unary(&svc,
+                                                femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"),
+                                                femu_slice_from_cstr(""),
+                                                femu_slice_from_bytes(cm_pb, cn),
+                                                now,
+                                                &arena,
+                                                &gst,
+                                                &gmsg,
+                                                &gresp));
+        if (want_ro) {
+          CHECK(gst == FEMU_GRPC_INVALID_ARGUMENT);
+        } else if (want_conflict || want_inc_reset) {
+          CHECK(gst == FEMU_GRPC_ABORTED);
+        } else {
+          CHECK(gst == FEMU_GRPC_OK);
+        }
+      }
+    }
+
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&ftree);
+    rows++;
+  }
+  fclose(fp);
+  femu_arena_destroy(&arena);
+  CHECK(rows == 33U);
+}
+
+static void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 524288U));
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-m5";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+
+  char req[16384];
+  uint8_t resp[32768];
+
+  /* =========================================================================
+   * 1. All 6 `FieldTransform`s (`REQUEST_TIME`, `increment`, `maximum`, `minimum`,
+   *    `appendMissingElements`, `removeAllFromArray`) + `Write.verify`
+   * ========================================================================= */
+  static const char kSeedTf[] =
+      "{\"writes\":[{\"update\":{\"name\":\"projects/demo-m5/databases/(default)/documents/tfs/d1\","
+      "\"fields\":{\"max_tie\":{\"integerValue\":\"1\"},\"min_tie\":{\"doubleValue\":-0.0},"
+      "\"arr_u\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"doubleValue\":\"NaN\"}]}},"
+      "\"arr_r\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"doubleValue\":1.0},{\"doubleValue\":\"NaN\"},{\"stringValue\":\"ok\"}]}}}}},"
+      "{\"transform\":{\"document\":\"projects/demo-m5/databases/(default)/documents/tfs/d1\","
+      "\"fieldTransforms\":["
+      "{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"},"
+      "{\"fieldPath\":\"cnt\",\"increment\":{\"integerValue\":\"42\"}},"
+      "{\"fieldPath\":\"max_tie\",\"maximum\":{\"doubleValue\":1.0}},"
+      "{\"fieldPath\":\"min_tie\",\"minimum\":{\"integerValue\":\"0\"}},"
+      "{\"fieldPath\":\"arr_u\",\"appendMissingElements\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":\"NaN\"},{\"integerValue\":\"2\"}]}},"
+      "{\"fieldPath\":\"arr_r\",\"removeAllFromArray\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":\"NaN\"}]}}"
+      "]}}]}";
+  int n = snprintf(req, sizeof(req),
+                   "POST /v1/projects/demo-m5/databases/(default)/documents:commit HTTP/1.1\r\n"
+                   "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   sizeof(kSeedTf) - 1U, kSeedTf);
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "2026-08-29T12:01:00Z") != NULL &&
+        strstr((const char *)resp, "\"integerValue\":\"42\"") != NULL &&
+        strstr((const char *)resp, "\"integerValue\":\"1\"") != NULL &&
+        strstr((const char *)resp, "\"nullValue\":null") != NULL);
+
+  /* `Write.verify` outside a transaction MUST be rejected (`400 Bad Request`) */
+  static const char kVerifyNoTx[] =
+      "{\"writes\":[{\"verify\":\"projects/demo-m5/databases/(default)/documents/tfs/d1\","
+      "\"currentDocument\":{\"exists\":true}}]}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kVerifyNoTx) - 1U, kVerifyNoTx);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+
+  /* =========================================================================
+   * 2. Vector `findNearest` & `:runAggregationQuery` (including `findNearest` + `SUM(dist)`)
+   * ========================================================================= */
+  static const char kSeedVecs[] =
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"projects/demo-m5/databases/(default)/documents/vecs/a\",\"fields\":{\"tag\":{\"stringValue\":\"keep\"},\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":3.0},{\"doubleValue\":0.0}]}}}}}}}},"
+      "{\"update\":{\"name\":\"projects/demo-m5/databases/(default)/documents/vecs/b\",\"fields\":{\"tag\":{\"stringValue\":\"keep\"},\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.0},{\"doubleValue\":4.0}]}}}}}}}},"
+      "{\"update\":{\"name\":\"projects/demo-m5/databases/(default)/documents/vecs/c_dim3\",\"fields\":{\"tag\":{\"stringValue\":\"keep\"},\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0},{\"doubleValue\":0.0}]}}}}}}}}"
+      "]}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedVecs) - 1U, kSeedVecs);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Zero query vector with `COSINE` -> `400` 1-element JSON array `[{"error":...}]` */
+  static const char kZeroCos[] =
+      "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vecs\"}],"
+      "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+      "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.0},{\"doubleValue\":0.0}]}}}}},"
+      "\"distanceMeasure\":\"COSINE\",\"limit\":2}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kZeroCos) - 1U, kZeroCos);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  const char *zb = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL && zb != NULL && zb[4] == '[');
+
+  /* `:runAggregationQuery` over `findNearest(EUCLIDEAN)` summing `distanceResultField` (`0.0 + 5.0 = 5.0`) */
+  static const char kAggVec[] =
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vecs\"}],"
+      "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+      "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":3.0},{\"doubleValue\":0.0}]}}}}},"
+      "\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":2,\"distanceResultField\":\"dist\"}},"
+      "\"aggregations\":[{\"alias\":\"cnt\",\"count\":{}},{\"alias\":\"sum_d\",\"sum\":{\"field\":{\"fieldPath\":\"dist\"}}}]}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:runAggregationQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAggVec) - 1U, kAggVec);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"cnt\":{\"integerValue\":\"2\"}") != NULL &&
+        strstr((const char *)resp, "\"sum_d\":{\"doubleValue\":5") != NULL);
+
+  /* =========================================================================
+   * 3. MVCC Transactions: lazy snapshot pinning, phantom query conflict (`409`),
+   *    `ReadOnly { readTime }` history lookup, & `270s` TTL expiry
+   * ========================================================================= */
+  static const char kBeginRw[] = "{\"options\":{\"readWrite\":{}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBeginRw) - 1U, kBeginRw);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  const char *bjb = strstr((const char *)resp, "\r\n\r\n");
+  femu_json_val_t jbt;
+  CHECK(bjb != NULL && femu_json_parse(femu_slice_from_cstr(bjb + 4), &arena, &jbt) == FEMU_JSON_OK);
+  femu_slice_t tx1_raw = femu_json_object_get(&jbt, femu_slice_from_cstr("transaction"))->u.str_val;
+  char tx1_buf[128];
+  CHECK(tx1_raw.len < sizeof(tx1_buf));
+  memcpy(tx1_buf, tx1_raw.ptr, tx1_raw.len);
+  tx1_buf[tx1_raw.len] = '\0';
+  femu_slice_t tx1 = femu_slice_from_cstr(tx1_buf);
+
+  /* Commit `orders/o1` (`amt = 50`) BEFORE `tx1`'s first read: lazy snapshot MUST see `o1`! */
+  static const char kPutO1[] = "{\"fields\":{\"amt\":{\"integerValue\":\"50\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5/databases/(default)/documents/orders/o1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPutO1) - 1U, kPutO1);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* First read in `tx1`: `:runQuery` on `orders` where `amt >= 40` -> pins snapshot & records query hash! */
+  char rq_tx1[512];
+  int rqn = snprintf(rq_tx1, sizeof(rq_tx1),
+                     "{\"transaction\":\"%.*s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"orders\"}],"
+                     "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"amt\"},\"op\":\"GREATER_THAN_OR_EQUAL\","
+                     "\"value\":{\"integerValue\":\"40\"}}}}}",
+                     (int)tx1.len, (const char *)tx1.ptr);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               rqn, rq_tx1);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "orders/o1") != NULL);
+
+  /* Advance clock +10s (`2026-08-29T12:01:10Z`) and insert phantom `orders/o2` (`amt = 90`) outside `tx1`! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"seconds\":10}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  static const char kPutO2[] = "{\"fields\":{\"amt\":{\"integerValue\":\"90\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5/databases/(default)/documents/orders/o2 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPutO2) - 1U, kPutO2);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  /* Inside `tx1`, a second `:runQuery` still sees ONLY `orders/o1` (pinned snapshot!), NOT `orders/o2` */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               rqn, rq_tx1);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "orders/o1") != NULL && strstr((const char *)resp, "orders/o2") == NULL);
+
+  /* Committing `tx1` MUST fail with `409 Conflict` (`ABORTED`) due to phantom query result change! */
+  char cm_tx1[512];
+  int cmn = snprintf(cm_tx1, sizeof(cm_tx1),
+                     "{\"transaction\":\"%.*s\",\"writes\":[{\"verify\":\"projects/demo-m5/databases/(default)/documents/orders/o1\","
+                     "\"currentDocument\":{\"exists\":true}}]}",
+                     (int)tx1.len, (const char *)tx1.ptr);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               cmn, cm_tx1);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+
+  /* Historical `?readTime=2026-08-29T12:01:05Z` BEFORE `orders/o2` was created at `12:01:10Z` returns `404` for `o2` and `200` for `o1`! */
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m5/databases/(default)/documents/orders/o2?readTime=2026-08-29T12:01:05Z HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m5/databases/(default)/documents/orders/o1?readTime=2026-08-29T12:01:05Z HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Transaction `270s` TTL expiry: begin `tx_ttl`, advance clock `270s`, `:commit` -> `409 Conflict` */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBeginRw) - 1U, kBeginRw);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  bjb = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(bjb != NULL && femu_json_parse(femu_slice_from_cstr(bjb + 4), &arena, &jbt) == FEMU_JSON_OK);
+  femu_slice_t tx_ttl_raw = femu_json_object_get(&jbt, femu_slice_from_cstr("transaction"))->u.str_val;
+  char tx_ttl_buf[128];
+  CHECK(tx_ttl_raw.len < sizeof(tx_ttl_buf));
+  memcpy(tx_ttl_buf, tx_ttl_raw.ptr, tx_ttl_raw.len);
+  tx_ttl_buf[tx_ttl_raw.len] = '\0';
+  femu_slice_t tx_ttl = femu_slice_from_cstr(tx_ttl_buf);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"seconds\":270}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  cmn = snprintf(cm_tx1, sizeof(cm_tx1),
+                 "{\"transaction\":\"%.*s\",\"writes\":[]}",
+                 (int)tx_ttl.len, (const char *)tx_ttl.ptr);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               cmn, cm_tx1);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+
+  /* =========================================================================
+   * 4. Multiplexed `h2c` gRPC Server-Streaming, Bidirectional `Write` Stream,
+   *    and Cross-Connection Real-Time `Listen` Push Diffs + `:restore` Abort!
+   * ========================================================================= */
+  /* Seed `live/d1` (`v = 10`) before opening `Listen` stream */
+  static const char kSeedLive1[] = "{\"fields\":{\"v\":{\"integerValue\":\"10\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5/databases/(default)/documents/live/d1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedLive1) - 1U, kSeedLive1);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  /* Checkpoint `snap_live` via Control port so we can test `:restore` aborting open `Listen` at the end! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"name\":\"snap_live\"}",
+               srv.control_token);
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 4a. Persistent `h2c` connection #1: open Bidirectional `Listen` on stream 1 */
+  int listen_fd = m5_h2_open(&srv, fport);
+  uint8_t l_rx[32768];
+  size_t l_rx_len = 0U;
+  m5_h2_open_grpc_stream(listen_fd, &srv, 1U, "/google.firestore.v1.Firestore/Listen", NULL);
+
+  /* Build `ListenRequest { 1: db, 2: Target { 2: QueryTarget { 1: parent, 2: StructuredQuery(from="live", where v >= 10) }, 5: target_id=7 } }` */
+  uint8_t col_live[16], fref_v[16], val_10[16], ff_pb[48], wh_pb[64], sq_live[96], qt_pb[192], tgt_pb[224], lreq_pb[300];
+  size_t cln = m5_pb_cstr(col_live, 2U, "live");
+  size_t fvn = m5_pb_cstr(fref_v, 2U, "v");
+  size_t v10n = m5_pb_val_int(val_10, 10LL);
+  size_t ffn = m5_pb_bytes(ff_pb, 1U, fref_v, fvn);
+  ffn += m5_pb_varint_field(ff_pb + ffn, 2U, 4ULL); /* GREATER_THAN_OR_EQUAL = 4 */
+  ffn += m5_pb_bytes(ff_pb + ffn, 3U, val_10, v10n);
+  size_t whn = m5_pb_bytes(wh_pb, 2U, ff_pb, ffn);
+  size_t sqln = m5_pb_bytes(sq_live, 2U, col_live, cln);
+  sqln += m5_pb_bytes(sq_live + sqln, 3U, wh_pb, whn);
+  size_t qtn = m5_pb_cstr(qt_pb, 1U, "projects/demo-m5/databases/(default)/documents");
+  qtn += m5_pb_bytes(qt_pb + qtn, 2U, sq_live, sqln);
+  size_t tgn = m5_pb_bytes(tgt_pb, 2U, qt_pb, qtn);
+  tgn += m5_pb_varint_field(tgt_pb + tgn, 5U, 7ULL);
+  size_t lrn = m5_pb_cstr(lreq_pb, 1U, "projects/demo-m5/databases/(default)");
+  lrn += m5_pb_bytes(lreq_pb + lrn, 2U, tgt_pb, tgn);
+
+  m5_h2_send_grpc_msg(listen_fd, &srv, 1U, lreq_pb, lrn, false);
+  m5_h2_stream_collect_t lcol;
+  /* Expect 4 initial gRPC frames: `ADD`, `DocumentChange(live/d1)`, `CURRENT`, `NO_CHANGE` */
+  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 4U, false, &lcol);
+  CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 4U);
+
+  /* 4b. Persistent `h2c` connection #2: Bidirectional `Write` stream on stream 1 + Server-Streaming `BatchGetDocuments` on stream 3! */
+  int write_fd = m5_h2_open(&srv, fport);
+  uint8_t w_rx[32768];
+  size_t w_rx_len = 0U;
+  m5_h2_open_grpc_stream(write_fd, &srv, 1U, "/google.firestore.v1.Firestore/Write", NULL);
+
+  /* `Write` Frame 1: handshake `{ 1: "projects/demo-m5/databases/(default)" }` */
+  uint8_t whs_pb[96];
+  size_t whsn = m5_pb_cstr(whs_pb, 1U, "projects/demo-m5/databases/(default)");
+  m5_h2_send_grpc_msg(write_fd, &srv, 1U, whs_pb, whsn, false);
+  m5_h2_stream_collect_t wcol;
+  m5_h2_pump_collect(write_fd, &srv, w_rx, &w_rx_len, sizeof(w_rx), 1U, 1U, false, &wcol);
+  CHECK(!wcol.got_end_stream && wcol.grpc_msg_count == 1U);
+
+  /* Extract 16-byte `stream_token` (field 2 of `WriteResponse`) */
+  femu_slice_t hs_msg;
+  size_t hs_cons = 0U;
+  CHECK(femu_grpc_parse_message(femu_slice_from_bytes(wcol.data_concat, wcol.data_len), &hs_msg, &hs_cons) ==
+        FEMU_WIRE_OK);
+  uint8_t wtok1[16];
+  bool got_wtok1 = false;
+  for (size_t k = 0U; k + 18U <= hs_msg.len; k++) {
+    if (hs_msg.ptr[k] == 0x12U && hs_msg.ptr[k + 1U] == 16U) {
+      memcpy(wtok1, hs_msg.ptr + k + 2U, 16U);
+      got_wtok1 = true;
+      break;
+    }
+  }
+  CHECK(got_wtok1);
+
+  /* `Write` Frame 2: create `live/d2` (`v = 25`) over `write_fd` — this MUST ALSO push a live `DocumentChange` to `listen_fd`! */
+  uint8_t v25_pb[16], doc_d2[128], wr_d2[144], wreq2[200];
+  size_t v25n = m5_pb_val_int(v25_pb, 25LL);
+  size_t dd2n = m5_pb_doc_single_field(
+      doc_d2, "projects/demo-m5/databases/(default)/documents/live/d2", "v", v25_pb, v25n);
+  size_t wd2n = m5_pb_bytes(wr_d2, 1U, doc_d2, dd2n);
+  size_t wq2n = m5_pb_bytes(wreq2, 3U, wr_d2, wd2n);
+  wq2n += m5_pb_bytes(wreq2 + wq2n, 4U, wtok1, 16U);
+  m5_h2_send_grpc_msg(write_fd, &srv, 1U, wreq2, wq2n, false);
+  m5_h2_pump_collect(write_fd, &srv, w_rx, &w_rx_len, sizeof(w_rx), 1U, 1U, false, &wcol);
+  CHECK(!wcol.got_end_stream && wcol.grpc_msg_count == 1U);
+
+  /* Extract `wtok2` (seq 2), send Frame 3 acknowledging `wtok2`, then send stale `wtok1` (seq 1 < acked 2) -> `grpc-status: 9`! */
+  femu_slice_t wr2_msg;
+  CHECK(femu_grpc_parse_message(femu_slice_from_bytes(wcol.data_concat, wcol.data_len), &wr2_msg, &hs_cons) ==
+        FEMU_WIRE_OK);
+  CHECK(wr2_msg.len >= 18U && wr2_msg.ptr[0] == 0x12U && wr2_msg.ptr[1] == 16U);
+  uint8_t wtok2[16];
+  memcpy(wtok2, wr2_msg.ptr + 2U, 16U);
+
+  /* Check `listen_fd` immediately received 2 pushed gRPC messages (`DocumentChange(live/d2)` + `TargetChange(NO_CHANGE)`)! */
+  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
+  CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U);
+
+  /* Acknowledge `wtok2` with an empty keepalive `WriteRequest`, then replay retired `wtok1` -> `FAILED_PRECONDITION (9)` */
+  uint8_t wreq3[32];
+  size_t wq3n = m5_pb_bytes(wreq3, 4U, wtok2, 16U);
+  m5_h2_send_grpc_msg(write_fd, &srv, 1U, wreq3, wq3n, false);
+  m5_h2_pump_collect(write_fd, &srv, w_rx, &w_rx_len, sizeof(w_rx), 1U, 1U, false, &wcol);
+  CHECK(!wcol.got_end_stream && wcol.grpc_msg_count == 1U);
+
+  size_t wq_stale = m5_pb_bytes(wreq3, 4U, wtok1, 16U);
+  m5_h2_send_grpc_msg(write_fd, &srv, 1U, wreq3, wq_stale, false);
+  m5_h2_pump_collect(write_fd, &srv, w_rx, &w_rx_len, sizeof(w_rx), 1U, 0U, true, &wcol);
+  CHECK(wcol.got_end_stream && wcol.grpc_status == 9);
+
+  /* Multiplex Server-Streaming `BatchGetDocuments` on stream 3 of the SAME `write_fd` (`live/d1`, `live/d2`, `live/missing`) -> 3 gRPC frames! */
+  m5_h2_open_grpc_stream(write_fd, &srv, 3U, "/google.firestore.v1.Firestore/BatchGetDocuments", NULL);
+  uint8_t bg3_pb[320];
+  size_t bg3n = m5_pb_cstr(bg3_pb, 1U, "projects/demo-m5/databases/(default)");
+  bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/d1");
+  bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/d2");
+  bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/missing");
+  m5_h2_send_grpc_msg(write_fd, &srv, 3U, bg3_pb, bg3n, true);
+  m5_h2_pump_collect(write_fd, &srv, w_rx, &w_rx_len, sizeof(w_rx), 3U, 3U, true, &wcol);
+  CHECK(wcol.got_end_stream && wcol.grpc_status == 0 && wcol.grpc_msg_count == 3U);
+
+  /* Update `live/d2` to `v = 1` (leaving `v >= 10` filter) and delete `live/d1` via HTTP/1.1 -> `listen_fd` receives diffs! */
+  static const char kLeaveFilter[] = "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5/databases/(default)/documents/live/d2 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kLeaveFilter) - 1U, kLeaveFilter);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
+  CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U && lcol.data_concat[5] == 0x1AU); /* field 3: DocumentChange */
+
+  n = snprintf(req, sizeof(req),
+               "DELETE /v1/projects/demo-m5/databases/(default)/documents/live/d1 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
+  CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U && lcol.data_concat[5] == 0x22U); /* field 4: DocumentDelete */
+
+  /* Trigger Control `snapshots/snap_live:restore`: open `Listen` stream on `listen_fd` MUST immediately abort with `grpc-status: 10` (`ABORTED`)! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots/snap_live:restore HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+               srv.control_token);
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &lcol);
+  CHECK(lcol.got_end_stream && lcol.grpc_status == FEMU_GRPC_ABORTED);
+
+  /* Also verify `Listen` rejects `findNearest` targets with `grpc-status: 12` (`UNIMPLEMENTED`) on stream 3 of `listen_fd` */
+  m5_h2_open_grpc_stream(listen_fd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
+  double qv2[2] = {1.0, 0.0};
+  uint8_t qv_pb[384], fn_pb[440], sq_fn[480], qt_fn[560], tgt_fn[600], lreq_fn[680];
+  size_t qvn = m5_pb_val_vector(qv_pb, qv2, 2U);
+  size_t limn = m5_pb_varint_field(val_10, 1U, 2ULL);
+  size_t fnn = m5_pb_bytes(fn_pb, 1U, fref_v, fvn);
+  fnn += m5_pb_bytes(fn_pb + fnn, 2U, qv_pb, qvn);
+  fnn += m5_pb_varint_field(fn_pb + fnn, 3U, 1ULL);
+  fnn += m5_pb_bytes(fn_pb + fnn, 4U, val_10, limn);
+  size_t sqfnn = m5_pb_bytes(sq_fn, 2U, col_live, cln);
+  sqfnn += m5_pb_bytes(sq_fn + sqfnn, 9U, fn_pb, fnn);
+  size_t qtfnn = m5_pb_cstr(qt_fn, 1U, "projects/demo-m5/databases/(default)/documents");
+  qtfnn += m5_pb_bytes(qt_fn + qtfnn, 2U, sq_fn, sqfnn);
+  size_t tgfnn = m5_pb_bytes(tgt_fn, 2U, qt_fn, qtfnn);
+  tgfnn += m5_pb_varint_field(tgt_fn + tgfnn, 5U, 99ULL);
+  size_t lrfnn = m5_pb_cstr(lreq_fn, 1U, "projects/demo-m5/databases/(default)");
+  lrfnn += m5_pb_bytes(lreq_fn + lrfnn, 2U, tgt_fn, tgfnn);
+  m5_h2_send_grpc_msg(listen_fd, &srv, 3U, lreq_fn, lrfnn, false);
+  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 0U, true, &lcol);
+  CHECK(lcol.got_end_stream && lcol.grpc_status == FEMU_GRPC_UNIMPLEMENTED);
+
+  close(write_fd);
+  close(listen_fd);
+  (void)femu_server_step(&srv, 0);
+  femu_server_destroy(&srv);
+  femu_arena_destroy(&arena);
+}
+
+static void test_m5_r1_review_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-m5r1";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+
+  char req[16384];
+  uint8_t resp[32768];
+
+  /* 1. `RunAggregationQuery` + `SUM(x)` + `limit=1` with missing-field leading doc `a`:
+   *    Aggregation skips `a` and reads `b`; external update to `b.x` MUST abort `tx` (`409` / gRPC `10`)! */
+  static const char kSeedAggTx[] =
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"projects/demo-m5r1/databases/(default)/documents/aggtx/a\",\"fields\":{\"other\":{\"integerValue\":\"1\"}}}},"
+      "{\"update\":{\"name\":\"projects/demo-m5r1/databases/(default)/documents/aggtx/b\",\"fields\":{\"x\":{\"integerValue\":\"10\"}}}}"
+      "]}";
+  int n = snprintf(req, sizeof(req),
+                   "POST /v1/projects/demo-m5r1/databases/(default)/documents:commit HTTP/1.1\r\n"
+                   "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   sizeof(kSeedAggTx) - 1U, kSeedAggTx);
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Also verify `upTo: "0"` is rejected (`400`) and omitted alias after named alias becomes `"field_1"`! */
+  static const char kBadUpTo0[] =
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"aggtx\"}]},"
+      "\"aggregations\":[{\"alias\":\"c\",\"count\":{\"upTo\":\"0\"}}]}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:runAggregationQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBadUpTo0) - 1U, kBadUpTo0);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+
+  /* Start RW transaction via `newTransaction` on `:runAggregationQuery(SUM(x), limit=1)` with default alias `field_1` */
+  static const char kAggNewTx[] =
+      "{\"newTransaction\":{\"readWrite\":{}},"
+      "\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"aggtx\"}],\"limit\":1},"
+      "\"aggregations\":[{\"alias\":\"named_cnt\",\"count\":{}},{\"sum\":{\"field\":{\"fieldPath\":\"x\"}}}]}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:runAggregationQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAggNewTx) - 1U, kAggNewTx);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"field_1\":{\"integerValue\":\"10\"}") != NULL);
+  const char *jb_agg = strstr((const char *)resp, "\r\n\r\n");
+  femu_json_val_t jarr_agg;
+  CHECK(jb_agg != NULL && femu_json_parse(femu_slice_from_cstr(jb_agg + 4), &arena, &jarr_agg) == FEMU_JSON_OK);
+  femu_slice_t tx_agg_raw =
+      femu_json_object_get(&jarr_agg.u.array_val.items[0], femu_slice_from_cstr("transaction"))->u.str_val;
+  char tx_agg_buf[128];
+  memcpy(tx_agg_buf, tx_agg_raw.ptr, tx_agg_raw.len);
+  tx_agg_buf[tx_agg_raw.len] = '\0';
+
+  /* Concurrent external update to `aggtx/b.x` (`10 -> 99`) -> `tx_agg` commit MUST fail with `409 Conflict`! */
+  static const char kUpdB[] = "{\"fields\":{\"x\":{\"integerValue\":\"99\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r1/databases/(default)/documents/aggtx/b HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kUpdB) - 1U, kUpdB);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  char cm_agg[256];
+  int cmn = snprintf(cm_agg, sizeof(cm_agg), "{\"transaction\":\"%s\",\"writes\":[]}", tx_agg_buf);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               cmn, cm_agg);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+
+  /* 2. Non-transactional `Write.verify` on a MISSING document MUST return `400 Bad Request` (NEVER `404`)!
+   *    And no-op `maximum` transform (`maximum(1)` on `x == 99`) MUST preserve `updateTime`! */
+  static const char kVerifyMissingNoTx[] =
+      "{\"writes\":[{\"verify\":\"projects/demo-m5r1/databases/(default)/documents/aggtx/never_existed\","
+      "\"currentDocument\":{\"exists\":true}}]}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kVerifyMissingNoTx) - 1U, kVerifyMissingNoTx);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+
+  /* Advance clock +30s (`2026-08-29T12:01:30Z`), run no-op `maximum(5)` on `aggtx/b` (created at `12:01:00Z`),
+   * and verify `updateTime` remains `2026-08-29T12:01:00`! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"seconds\":30}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  static const char kNoopTf[] =
+      "{\"writes\":[{\"transform\":{\"document\":\"projects/demo-m5r1/databases/(default)/documents/aggtx/b\","
+      "\"fieldTransforms\":[{\"fieldPath\":\"x\",\"maximum\":{\"integerValue\":\"5\"}}]}}]}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kNoopTf) - 1U, kNoopTf);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"updateTime\":\"2026-08-29T12:01:00") != NULL);
+
+  /* 3. Snapshot `:restore` preserves CoW `readTime` history:
+   *    Create `hist/h1` at `12:01:30Z`, take snapshot `s_hist`, delete `hist/h1`, `:restore` `s_hist`,
+   *    then `GET hist/h1?readTime=2026-08-29T12:01:15Z` (BEFORE `h1` was created!) MUST return `404`! */
+  static const char kPutH1[] = "{\"fields\":{\"v\":{\"integerValue\":\"7\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r1/databases/(default)/documents/hist/h1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPutH1) - 1U, kPutH1);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"name\":\"s_hist\"}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  n = snprintf(req, sizeof(req),
+               "DELETE /v1/projects/demo-m5r1/databases/(default)/documents/hist/h1 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots/s_hist:restore HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m5r1/databases/(default)/documents/hist/h1?readTime=2026-08-29T12:01:15Z HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+
+  /* 4. `Rollback` idempotency across > 64 subsequent transactions AND `Rollback` TTL (`60s` idle -> `409`)! */
+  static const char kBeginRw[] = "{\"options\":{\"readWrite\":{}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBeginRw) - 1U, kBeginRw);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  const char *bjb = strstr((const char *)resp, "\r\n\r\n");
+  femu_json_val_t jbt;
+  CHECK(bjb != NULL && femu_json_parse(femu_slice_from_cstr(bjb + 4), &arena, &jbt) == FEMU_JSON_OK);
+  femu_slice_t rb_tok_raw = femu_json_object_get(&jbt, femu_slice_from_cstr("transaction"))->u.str_val;
+  char rb_tok[128];
+  memcpy(rb_tok, rb_tok_raw.ptr, rb_tok_raw.len);
+  rb_tok[rb_tok_raw.len] = '\0';
+
+  char rb_body[200];
+  int rbn = snprintf(rb_body, sizeof(rb_body), "{\"transaction\":\"%s\"}", rb_tok);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:rollback HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               rbn, rb_body);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Load rules denying `secret/{id}` while allowing `pubdocs/{id}` iff `resource.data.public == true` */
+  static const char kPubRules[] =
+      "{\"source\":\"rules_version = '2';\\n"
+      "service cloud.firestore {\\n"
+      "  match /databases/{db}/documents/pubdocs/{id} {\\n"
+      "    allow read: if resource == null || resource.data.public == true;\\n"
+      "    allow write: if true;\\n"
+      "  }\\n"
+      "  match /databases/{db}/documents/secret/{id} {\\n"
+      "    allow read, write: if false;\\n"
+      "  }\\n"
+      "}\\n\"}";
+  n = snprintf(req, sizeof(req),
+               "PUT /v1/rules HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               srv.control_token, sizeof(kPubRules) - 1U, kPubRules);
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Run 75 failed `newTransaction` `:batchGet` requests on `secret/s1` (`403`):
+   * None of them may leak a transaction slot, AND `rb_tok` idempotent `:rollback` still succeeds! */
+  static const char kFailNewTx[] =
+      "{\"newTransaction\":{\"readWrite\":{}},"
+      "\"documents\":[\"projects/demo-m5r1/databases/(default)/documents/secret/s1\"]}";
+  for (int k = 0; k < 75; k++) {
+    n = snprintf(req, sizeof(req),
+                 "POST /v1/projects/demo-m5r1/databases/(default)/documents:batchGet HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 sizeof(kFailNewTx) - 1U, kFailNewTx);
+    rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "403 Forbidden") != NULL);
+  }
+
+  /* After 75 failed `newTransaction`s, `:beginTransaction` MUST still succeed (`200 OK`)! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBeginRw) - 1U, kBeginRw);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  bjb = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(bjb != NULL && femu_json_parse(femu_slice_from_cstr(bjb + 4), &arena, &jbt) == FEMU_JSON_OK);
+  femu_slice_t exp_tok_raw = femu_json_object_get(&jbt, femu_slice_from_cstr("transaction"))->u.str_val;
+  char exp_tok[128];
+  memcpy(exp_tok, exp_tok_raw.ptr, exp_tok_raw.len);
+  exp_tok[exp_tok_raw.len] = '\0';
+
+  /* Advance clock `61s` (`> 60s` idle TTL): `:rollback` on expired `exp_tok` -> `409 Conflict`,
+   * while `:rollback` on previously rolled-back `rb_tok` -> `200 OK`! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"seconds\":61}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  int erbn = snprintf(rb_body, sizeof(rb_body), "{\"transaction\":\"%s\"}", exp_tok);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:rollback HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               erbn, rb_body);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+
+  rbn = snprintf(rb_body, sizeof(rb_body), "{\"transaction\":\"%s\"}", rb_tok);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r1/databases/(default)/documents:rollback HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               rbn, rb_body);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 5. `Listen` under Security Rules (`allow read: if resource.data.public == true`):
+   *    When `pubdocs/p1` flips `public: false` and adds `"classified_secret"`, `Listen` MUST emit
+   *    `DocumentRemove` (`0x32`, field 6) and NEVER leak `"classified_secret"` in wire bytes! */
+  static const char kPutPub[] =
+      "{\"fields\":{\"public\":{\"booleanValue\":true},\"title\":{\"stringValue\":\"hello\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r1/databases/(default)/documents/pubdocs/p1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPutPub) - 1U, kPutPub);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  int lfd = m5_h2_open(&srv, fport);
+  uint8_t l_rx[32768];
+  size_t l_rx_len = 0U;
+  m5_h2_open_grpc_stream(lfd, &srv, 1U, "/google.firestore.v1.Firestore/Listen", NULL);
+
+  /* QueryTarget on `pubdocs` where `public == true` (`op = EQUAL = 5`, `bool_val = true`) */
+  uint8_t col_pub[16], fref_pub[16], val_true[8], ff_pb[48], wh_pb[64], sq_pub[96], qt_pb[192], tgt_pb[224], lreq_pb[300];
+  size_t cpn = m5_pb_cstr(col_pub, 2U, "pubdocs");
+  size_t fpn = m5_pb_cstr(fref_pub, 2U, "public");
+  val_true[0] = 0x08U;
+  val_true[1] = 0x01U;
+  size_t ffn = m5_pb_bytes(ff_pb, 1U, fref_pub, fpn);
+  ffn += m5_pb_varint_field(ff_pb + ffn, 2U, 5ULL); /* EQUAL = 5 */
+  ffn += m5_pb_bytes(ff_pb + ffn, 3U, val_true, 2U);
+  size_t whn = m5_pb_bytes(wh_pb, 2U, ff_pb, ffn);
+  size_t sqpn = m5_pb_bytes(sq_pub, 2U, col_pub, cpn);
+  sqpn += m5_pb_bytes(sq_pub + sqpn, 3U, wh_pb, whn);
+  size_t qtn = m5_pb_cstr(qt_pb, 1U, "projects/demo-m5r1/databases/(default)/documents");
+  qtn += m5_pb_bytes(qt_pb + qtn, 2U, sq_pub, sqpn);
+  size_t tgn = m5_pb_bytes(tgt_pb, 2U, qt_pb, qtn);
+  tgn += m5_pb_varint_field(tgt_pb + tgn, 5U, 11ULL);
+  size_t lrn = m5_pb_cstr(lreq_pb, 1U, "projects/demo-m5r1/databases/(default)");
+  lrn += m5_pb_bytes(lreq_pb + lrn, 2U, tgt_pb, tgn);
+
+  m5_h2_send_grpc_msg(lfd, &srv, 1U, lreq_pb, lrn, false);
+  m5_h2_stream_collect_t lcol;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 4U, false, &lcol);
+  CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 4U);
+
+  /* Extract 16-byte DB+target-bound `resume_token` (`0x22, 0x10, <16 bytes>`) and verify reconnect skips initial docs! */
+  uint8_t rtok16[16];
+  bool found_rtok = false;
+  for (size_t k = 0U; k + 18U <= lcol.data_len; k++) {
+    if (lcol.data_concat[k] == 0x22U && lcol.data_concat[k + 1U] == 0x10U) {
+      memcpy(rtok16, lcol.data_concat + k + 2U, 16U);
+      found_rtok = true;
+    }
+  }
+  CHECK(found_rtok);
+
+  m5_h2_open_grpc_stream(lfd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
+  uint8_t tgt_res[256], lreq_res[320];
+  size_t tgrn = m5_pb_bytes(tgt_res, 2U, qt_pb, qtn);
+  tgrn += m5_pb_bytes(tgt_res + tgrn, 4U, rtok16, 16U); /* Target.resume_token = 4 */
+  tgrn += m5_pb_varint_field(tgt_res + tgrn, 5U, 12ULL);
+  size_t lrrn = m5_pb_cstr(lreq_res, 1U, "projects/demo-m5r1/databases/(default)");
+  lrrn += m5_pb_bytes(lreq_res + lrrn, 2U, tgt_res, tgrn);
+  m5_h2_send_grpc_msg(lfd, &srv, 3U, lreq_res, lrrn, false);
+  m5_h2_stream_collect_t rcol;
+  /* Reconnect with current `resume_token` emits 4 frames (`ADD`, `ExistenceFilter`, `CURRENT`, `NO_CHANGE`), 0 `DocumentChange`! */
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 4U, false, &rcol);
+  CHECK(!rcol.got_end_stream && rcol.grpc_msg_count == 4U);
+
+  /* Flip `pubdocs/p1` to `public: false` + `"TOP_SECRET_PAYLOAD"` -> stream 1 receives `DocumentRemove` (`0x32`) with NO secret bytes! */
+  static const char kMakePriv[] =
+      "{\"fields\":{\"public\":{\"booleanValue\":false},\"secret\":{\"stringValue\":\"TOP_SECRET_PAYLOAD\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r1/databases/(default)/documents/pubdocs/p1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kMakePriv) - 1U, kMakePriv);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
+  CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U && lcol.data_concat[5] == 0x32U); /* field 6: DocumentRemove */
+  for (size_t k = 0U; k + 18U <= lcol.data_len; k++) {
+    CHECK(memcmp(lcol.data_concat + k, "TOP_SECRET_PAYLOAD", 18U) != 0);
+  }
+
+  close(lfd);
+  (void)femu_server_step(&srv, 0);
+  femu_server_destroy(&srv);
+  femu_arena_destroy(&arena);
+}
+
+static void test_m5_r2_review_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-m5r2";
+  cfg.pinned_clock = true;
+  /* Start at `.900s` (`12:01:00.900000000Z`) to verify sub-second nanosecond TTL accuracy! */
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 900000000U);
+  cfg.require_control_auth = true;
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+
+  char req[16384];
+  uint8_t resp[32768];
+
+  /* 1. Sub-second nanosecond TTL: begin RW tx at `.900s`, advance `59500ms` (`59.5s < 60.0s`) -> STILL VALID! */
+  static const char kBeginRw[] = "{\"options\":{\"readWrite\":{}}}";
+  int n = snprintf(req, sizeof(req),
+                   "POST /v1/projects/demo-m5r2/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
+                   "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   sizeof(kBeginRw) - 1U, kBeginRw);
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  const char *bjb = strstr((const char *)resp, "\r\n\r\n");
+  femu_json_val_t jbt;
+  CHECK(bjb != NULL && femu_json_parse(femu_slice_from_cstr(bjb + 4), &arena, &jbt) == FEMU_JSON_OK);
+  femu_slice_t tx_sub_raw = femu_json_object_get(&jbt, femu_slice_from_cstr("transaction"))->u.str_val;
+  char tx_sub[128];
+  memcpy(tx_sub, tx_sub_raw.ptr, tx_sub_raw.len);
+  tx_sub[tx_sub_raw.len] = '\0';
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"millis\":59500}",
+               srv.control_token);
+  rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  char cm_sub[256];
+  int cmn = snprintf(cm_sub, sizeof(cm_sub), "{\"transaction\":\"%s\",\"writes\":[]}", tx_sub);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r2/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               cmn, cm_sub);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 2. `findNearest` + `SUM(score)` with `limit=1` when closest doc lacks `score`,
+   *    AND `select: ["stats.label"]` with `distanceResultField: "stats"` preserving `stats.label`,
+   *    AND `ReadWrite` `COSINE` tx conflict when a zero-norm vector is inserted (`409`, never `500`)! */
+  static const char kSeedV2[] =
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"projects/demo-m5r2/databases/(default)/documents/v2/near_no_score\","
+      "\"fields\":{\"stats\":{\"mapValue\":{\"fields\":{\"label\":{\"stringValue\":\"keep_me\"}}}},"
+      "\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}},"
+      "{\"update\":{\"name\":\"projects/demo-m5r2/databases/(default)/documents/v2/second_with_score\","
+      "\"fields\":{\"score\":{\"integerValue\":\"77\"},"
+      "\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.8},{\"doubleValue\":0.6}]}}}}}}}}"
+      "]}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r2/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedV2) - 1U, kSeedV2);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char kAggFnLim1[] =
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"v2\"}],"
+      "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+      "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},"
+      "\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1}},"
+      "\"aggregations\":[{\"alias\":\"c\",\"count\":{}},{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"score\"}}}]}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r2/databases/(default)/documents:runAggregationQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAggFnLim1) - 1U, kAggFnLim1);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"c\":{\"integerValue\":\"1\"}") != NULL &&
+        strstr((const char *)resp, "\"s\":{\"integerValue\":\"77\"}") != NULL);
+
+  static const char kSelectKeepLabel[] =
+      "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"v2\"}],"
+      "\"select\":{\"fields\":[{\"fieldPath\":\"stats.label\"}]},"
+      "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+      "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},"
+      "\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1,\"distanceResultField\":\"stats\"}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r2/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSelectKeepLabel) - 1U, kSelectKeepLabel);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"keep_me\"") != NULL);
+
+  /* Begin RW tx via `newTransaction` on `COSINE` `findNearest`, then insert zero-norm vector -> `409 Conflict`! */
+  static const char kCosNewTx[] =
+      "{\"newTransaction\":{\"readWrite\":{}},"
+      "\"structuredQuery\":{\"from\":[{\"collectionId\":\"v2\"}],"
+      "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+      "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},"
+      "\"distanceMeasure\":\"COSINE\",\"limit\":2}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r2/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kCosNewTx) - 1U, kCosNewTx);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  const char *jb_cos = strstr((const char *)resp, "\r\n\r\n");
+  femu_json_val_t jarr_cos;
+  CHECK(jb_cos != NULL && femu_json_parse(femu_slice_from_cstr(jb_cos + 4), &arena, &jarr_cos) == FEMU_JSON_OK);
+  femu_slice_t tx_cos_raw =
+      femu_json_object_get(&jarr_cos.u.array_val.items[0], femu_slice_from_cstr("transaction"))->u.str_val;
+  char tx_cos[128];
+  memcpy(tx_cos, tx_cos_raw.ptr, tx_cos_raw.len);
+  tx_cos[tx_cos_raw.len] = '\0';
+
+  static const char kAddZeroVec[] =
+      "{\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.0},{\"doubleValue\":0.0}]}}}}}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r2/databases/(default)/documents/v2/zero_cand HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAddZeroVec) - 1U, kAddZeroVec);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  cmn = snprintf(cm_sub, sizeof(cm_sub), "{\"transaction\":\"%s\",\"writes\":[]}", tx_cos);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r2/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               cmn, cm_sub);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+
+  /* 3. Subcollection `Listen` (`rooms/r1/msgs`) surviving `st->data_buf` free + stale `resume_token` `RESET` (`4`)
+   *    AND malformed `StructuredQuery` wire-type (`wt=3` start-group) returning `grpc-status: 3` immediately! */
+  int lfd = m5_h2_open(&srv, fport);
+  uint8_t l_rx[32768];
+  size_t l_rx_len = 0U;
+
+  /* Malformed `RunQuery` on stream 1 (`StructuredQuery` containing wire-type 3 start-group `0x53`) -> `grpc-status: 3` */
+  m5_h2_open_grpc_stream(lfd, &srv, 1U, "/google.firestore.v1.Firestore/RunQuery", NULL);
+  uint8_t bad_sq[4] = {0x53U}; /* field 10, wire-type 3 (unsupported start-group) */
+  uint8_t bad_rq[96];
+  size_t brqn = m5_pb_cstr(bad_rq, 1U, "projects/demo-m5r2/databases/(default)/documents");
+  brqn += m5_pb_bytes(bad_rq + brqn, 2U, bad_sq, 1U);
+  m5_h2_send_grpc_msg(lfd, &srv, 1U, bad_rq, brqn, true);
+  m5_h2_stream_collect_t bcol;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &bcol);
+  CHECK(bcol.got_end_stream && bcol.grpc_status == FEMU_GRPC_INVALID_ARGUMENT);
+
+  /* Subcollection `Listen` on stream 3 (`parent = .../documents/rooms/r1`, `collection_id = "msgs"`) */
+  m5_h2_open_grpc_stream(lfd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
+  uint8_t col_msgs[16], sq_msgs[32], qt_sub[160], tgt_sub[192], lreq_sub[272];
+  size_t cm_len = m5_pb_cstr(col_msgs, 2U, "msgs");
+  size_t sqm_len = m5_pb_bytes(sq_msgs, 2U, col_msgs, cm_len);
+  size_t qts_len = m5_pb_cstr(qt_sub, 1U, "projects/demo-m5r2/databases/(default)/documents/rooms/r1");
+  qts_len += m5_pb_bytes(qt_sub + qts_len, 2U, sq_msgs, sqm_len);
+  size_t tgs_len = m5_pb_bytes(tgt_sub, 2U, qt_sub, qts_len);
+  tgs_len += m5_pb_varint_field(tgt_sub + tgs_len, 5U, 21ULL);
+  size_t lrs_len = m5_pb_cstr(lreq_sub, 1U, "projects/demo-m5r2/databases/(default)");
+  lrs_len += m5_pb_bytes(lreq_sub + lrs_len, 2U, tgt_sub, tgs_len);
+  m5_h2_send_grpc_msg(lfd, &srv, 3U, lreq_sub, lrs_len, false);
+  m5_h2_stream_collect_t scol;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 3U, false, &scol);
+  CHECK(!scol.got_end_stream && scol.grpc_msg_count == 3U);
+
+  uint8_t rtok_t0[16];
+  bool got_rt0 = false;
+  for (size_t k = 0U; k + 18U <= scol.data_len; k++) {
+    if (scol.data_concat[k] == 0x22U && scol.data_concat[k + 1U] == 0x10U) {
+      memcpy(rtok_t0, scol.data_concat + k + 2U, 16U);
+      got_rt0 = true;
+    }
+  }
+  CHECK(got_rt0);
+
+  /* Insert `rooms/r1/msgs/m1` AND `rooms/r2/msgs/other` via HTTP/1.1:
+   * subcollection `parent_doc` (`"rooms/r1"`) MUST match ONLY `rooms/r1/msgs/m1`! */
+  static const char kPutM1[] = "{\"fields\":{\"txt\":{\"stringValue\":\"hi\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r2/databases/(default)/documents/rooms/r1/msgs/m1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPutM1) - 1U, kPutM1);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 2U, false, &scol);
+  CHECK(!scol.got_end_stream && scol.grpc_msg_count == 2U && scol.data_concat[5] == 0x1AU);
+
+  /* Delete `rooms/r1/msgs/m1`, then reconnect on stream 5 with stale `rtok_t0` -> emits `ADD`, `RESET(4)`, `ExistenceFilter`, `CURRENT`, `NO_CHANGE`! */
+  n = snprintf(req, sizeof(req),
+               "DELETE /v1/projects/demo-m5r2/databases/(default)/documents/rooms/r1/msgs/m1 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 2U, false, &scol);
+
+  m5_h2_open_grpc_stream(lfd, &srv, 5U, "/google.firestore.v1.Firestore/Listen", NULL);
+  uint8_t tgt_stale[224], lreq_stale[288];
+  size_t tgst_len = m5_pb_bytes(tgt_stale, 2U, qt_sub, qts_len);
+  tgst_len += m5_pb_bytes(tgt_stale + tgst_len, 4U, rtok_t0, 16U);
+  tgst_len += m5_pb_varint_field(tgt_stale + tgst_len, 5U, 22ULL);
+  size_t lrst_len = m5_pb_cstr(lreq_stale, 1U, "projects/demo-m5r2/databases/(default)");
+  lrst_len += m5_pb_bytes(lreq_stale + lrst_len, 2U, tgt_stale, tgst_len);
+  m5_h2_send_grpc_msg(lfd, &srv, 5U, lreq_stale, lrst_len, false);
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 5U, 5U, false, &scol);
+  CHECK(!scol.got_end_stream && scol.grpc_msg_count == 5U);
+
+  close(lfd);
+  (void)femu_server_step(&srv, 0);
+  femu_server_destroy(&srv);
+  femu_arena_destroy(&arena);
+}
+
+static void test_m5_mutation_boundary_edges(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  const femu_i128_t now = femu_i128_from_sec_nanos(1788004860LL, 0U);
+
+  femu_http1_req_t hreq;
+  memset(&hreq, 0, sizeof(hreq));
+  uint16_t st = 0U;
+  const char *rsn = NULL, *ct = NULL;
+  femu_http_header_t xh[4];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+
+  /* 1. Stored array contents after `appendMissingElements` & `removeAllFromArray` (including non-array overwrite,
+   *    empty `values` list, cross-type tie `Int(1) == Double(1.0)`, `NaN == NaN`, and nested `__bad__` rejection) */
+  hreq.method = femu_slice_from_cstr("POST");
+  hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:commit");
+  hreq.body = femu_slice_from_cstr(
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/mb/d1\","
+      "\"fields\":{\"not_arr\":{\"integerValue\":\"99\"},"
+      "\"u_arr\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"doubleValue\":\"NaN\"}]}},"
+      "\"r_arr\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"doubleValue\":1.0},{\"stringValue\":\"stay\"},{\"doubleValue\":\"NaN\"}]}}}}},"
+      "{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/mb/d1\","
+      "\"fieldTransforms\":["
+      "{\"fieldPath\":\"not_arr\",\"appendMissingElements\":{\"values\":[{\"stringValue\":\"fresh\"},{\"stringValue\":\"fresh\"}]}},"
+      "{\"fieldPath\":\"empty_arr\",\"appendMissingElements\":{}},"
+      "{\"fieldPath\":\"u_arr\",\"appendMissingElements\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":\"NaN\"},{\"integerValue\":\"2\"},{\"integerValue\":\"2\"}]}},"
+      "{\"fieldPath\":\"r_arr\",\"removeAllFromArray\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":\"NaN\"}]}}"
+      "]}}]}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 200U);
+
+  hreq.method = femu_slice_from_cstr("GET");
+  hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/mb/d1");
+  hreq.body = femu_slice_from_cstr("");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 200U);
+  femu_fs_doc_t mb_doc;
+  CHECK(femu_fs_get_doc(&svc,
+                        femu_slice_from_cstr("projects/p1/databases/(default)/documents/mb/d1"),
+                        NULL,
+                        true,
+                        now,
+                        &arena,
+                        &mb_doc) == FEMU_SVC_OK);
+  femu_value_t fdoc = mb_doc.fields_map;
+  for (size_t i = 0U; i < fdoc.u.map_val.count; i++) {
+    femu_slice_t k = fdoc.u.map_val.entries[i].key;
+    const femu_value_t *v = fdoc.u.map_val.entries[i].value;
+    if (femu_slice_eq(k, femu_slice_from_cstr("not_arr"))) {
+      CHECK(v->kind == FEMU_VAL_ARRAY && v->u.array_val.count == 1U &&
+            femu_slice_eq(v->u.array_val.items[0].u.slice_val, femu_slice_from_cstr("fresh")));
+    } else if (femu_slice_eq(k, femu_slice_from_cstr("empty_arr"))) {
+      CHECK(v->kind == FEMU_VAL_ARRAY && v->u.array_val.count == 0U);
+    } else if (femu_slice_eq(k, femu_slice_from_cstr("u_arr"))) {
+      CHECK(v->kind == FEMU_VAL_ARRAY && v->u.array_val.count == 3U &&
+            v->u.array_val.items[0].kind == FEMU_VAL_INT64 && v->u.array_val.items[0].u.int64_val == 1LL &&
+            v->u.array_val.items[2].kind == FEMU_VAL_INT64 && v->u.array_val.items[2].u.int64_val == 2LL);
+    } else if (femu_slice_eq(k, femu_slice_from_cstr("r_arr"))) {
+      CHECK(v->kind == FEMU_VAL_ARRAY && v->u.array_val.count == 1U &&
+            femu_slice_eq(v->u.array_val.items[0].u.slice_val, femu_slice_from_cstr("stay")));
+    }
+  }
+
+  /* Multi-segment invalid dunder field in `FieldTransform` (`a.__bad__`) -> `400` */
+  hreq.method = femu_slice_from_cstr("POST");
+  hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:commit");
+  hreq.body = femu_slice_from_cstr(
+      "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/mb/d1\","
+      "\"fieldTransforms\":[{\"fieldPath\":\"a.__bad__\",\"setToServerValue\":\"REQUEST_TIME\"}]}}]}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 400U);
+
+  /* 2. Aggregation boundaries: 5 aggs allowed (`200`), 6 aggs rejected (`400`), `upTo: "1"` (`== 1`),
+   *    multi-field `SUM(a) + AVG(b)` excluding partial docs, `orderBy __name__` + `SUM(a)` rejected (`400`),
+   *    `orderBy a, __name__` + `SUM(a)` allowed (`200`), and cursor arity check (`400`)! */
+  hreq.body = femu_slice_from_cstr(
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/mba/only_a\",\"fields\":{\"a\":{\"integerValue\":\"10\"}}}},"
+      "{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/mba/only_b\",\"fields\":{\"b\":{\"integerValue\":\"20\"}}}},"
+      "{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/mba/both_1\",\"fields\":{\"a\":{\"integerValue\":\"30\"},\"b\":{\"integerValue\":\"40\"}}}},"
+      "{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/mba/both_2\",\"fields\":{\"a\":{\"integerValue\":\"50\"},\"b\":{\"integerValue\":\"60\"}}}}"
+      "]}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 200U);
+
+  /* Exactly 5 aggregations (`upTo: "1"`, `COUNT`, `SUM(a)`, `SUM(b)`, `AVG(b)`) -> `200 OK`, only `both_1` & `both_2` counted! */
+  hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:runAggregationQuery");
+  hreq.body = femu_slice_from_cstr(
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mba\"}]},"
+      "\"aggregations\":["
+      "{\"alias\":\"c1\",\"count\":{\"upTo\":\"1\"}},"
+      "{\"alias\":\"ca\",\"count\":{}},"
+      "{\"alias\":\"sa\",\"sum\":{\"field\":{\"fieldPath\":\"a\"}}},"
+      "{\"alias\":\"sb\",\"sum\":{\"field\":{\"fieldPath\":\"b\"}}},"
+      "{\"alias\":\"ab\",\"avg\":{\"field\":{\"fieldPath\":\"b\"}}}"
+      "]}}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 200U &&
+        strstr((const char *)rbody.ptr, "\"c1\":{\"integerValue\":\"1\"}") != NULL &&
+        strstr((const char *)rbody.ptr, "\"ca\":{\"integerValue\":\"2\"}") != NULL &&
+        strstr((const char *)rbody.ptr, "\"sa\":{\"integerValue\":\"80\"}") != NULL &&
+        strstr((const char *)rbody.ptr, "\"sb\":{\"integerValue\":\"100\"}") != NULL);
+
+  /* 6 aggregations via programmatic `femu_fs_run_aggregation_query` -> `FEMU_SVC_ERR_INVALID_ARGUMENT` */
+  femu_structured_query_t sq6;
+  memset(&sq6, 0, sizeof(sq6));
+  sq6.collection_id = femu_slice_from_cstr("mba");
+  femu_aggregation_t aggs6[6];
+  memset(aggs6, 0, sizeof(aggs6));
+  for (size_t i = 0U; i < 6U; i++) aggs6[i].op = FEMU_AGG_COUNT;
+  femu_map_entry_t *aents = NULL;
+  size_t acnt = 0U;
+  CHECK(femu_fs_run_aggregation_query(&svc,
+                                      femu_slice_from_cstr("p1"),
+                                      femu_slice_from_cstr("(default)"),
+                                      &sq6,
+                                      aggs6,
+                                      6U,
+                                      NULL,
+                                      NULL,
+                                      true,
+                                      now,
+                                      &arena,
+                                      &aents,
+                                      &acnt) == FEMU_SVC_ERR_INVALID_ARGUMENT);
+
+  /* `orderBy: [__name__]` + `SUM(a)` -> `400`, whereas `orderBy: [a, __name__]` + `SUM(a)` -> `200`! */
+  hreq.body = femu_slice_from_cstr(
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mba\"}],"
+      "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},"
+      "\"aggregations\":[{\"alias\":\"sa\",\"sum\":{\"field\":{\"fieldPath\":\"a\"}}}]}}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 400U);
+
+  hreq.body = femu_slice_from_cstr(
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mba\"}],"
+      "\"orderBy\":[{\"field\":{\"fieldPath\":\"a\"}},{\"field\":{\"fieldPath\":\"__name__\"}}]},"
+      "\"aggregations\":[{\"alias\":\"sa\",\"sum\":{\"field\":{\"fieldPath\":\"a\"}}}]}}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 200U);
+
+  /* Cursor with 2 values on `orderBy: [a]` (1 explicit clause) -> `400` even when `SUM(b)` appends `b`! */
+  hreq.body = femu_slice_from_cstr(
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mba\"}],"
+      "\"orderBy\":[{\"field\":{\"fieldPath\":\"a\"}}],"
+      "\"startAt\":{\"values\":[{\"integerValue\":\"1\"},{\"integerValue\":\"2\"}]}},"
+      "\"aggregations\":[{\"alias\":\"sb\",\"sum\":{\"field\":{\"fieldPath\":\"b\"}}}]}}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 400U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+  femu_arena_destroy(&arena);
+}
+
+static void test_m5_r3_review_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-m5r3";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+
+  char req[4096];
+  uint8_t resp[16384];
+
+  /* 1. Mid-frame `Listen` reset preserves valid gRPC 5-byte Length-Prefixed-Message framing!
+   *    Advertise `SETTINGS_INITIAL_WINDOW_SIZE = 7` (`0x0004 = 7`) so only 7 bytes of the
+   *    first `ListenResponse` gRPC message (`5`-byte header + `2` payload bytes) are emitted,
+   *    leaving the rest of frame #1 plus frames #2 and #3 buffered in `ost->resp_wire`. */
+  int lfd = m5_h2_open(&srv, fport);
+  uint8_t s_win7[15];
+  femu_h2_write_frame_header(s_win7, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  s_win7[9] = 0x00U;
+  s_win7[10] = 0x04U; /* SETTINGS_INITIAL_WINDOW_SIZE */
+  s_win7[11] = 0x00U;
+  s_win7[12] = 0x00U;
+  s_win7[13] = 0x00U;
+  s_win7[14] = 0x07U; /* 7 bytes */
+  m5_h2_write_all(lfd, &srv, s_win7, sizeof(s_win7));
+  (void)femu_server_step(&srv, 2);
+
+  m5_h2_open_grpc_stream(lfd, &srv, 1U, "/google.firestore.v1.Firestore/Listen", NULL);
+  uint8_t col_pb[16], sq_pb[32], qt_pb[128], tgt_pb[160], lreq_pb[240];
+  size_t cn = m5_pb_cstr(col_pb, 2U, "items");
+  size_t sqn = m5_pb_bytes(sq_pb, 2U, col_pb, cn);
+  size_t qtn = m5_pb_cstr(qt_pb, 1U, "projects/demo-m5r3/databases/(default)/documents");
+  qtn += m5_pb_bytes(qt_pb + qtn, 2U, sq_pb, sqn);
+  size_t tgn = m5_pb_bytes(tgt_pb, 2U, qt_pb, qtn);
+  tgn += m5_pb_varint_field(tgt_pb + tgn, 5U, 1ULL);
+  size_t lrn = m5_pb_cstr(lreq_pb, 1U, "projects/demo-m5r3/databases/(default)");
+  lrn += m5_pb_bytes(lreq_pb + lrn, 2U, tgt_pb, tgn);
+  m5_h2_send_grpc_msg(lfd, &srv, 1U, lreq_pb, lrn, false);
+  for (int i = 0; i < 6; i++) (void)femu_server_step(&srv, 1);
+
+  /* Trigger control-plane `/v1/sessions/default/reset` while stream 1 is mid-frame (`resp_wire_pos == 7`)! */
+  int n = snprintf(req, sizeof(req),
+                   "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\n"
+                   "Authorization: Bearer %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                   srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  /* Replenish stream 1 window via `WINDOW_UPDATE` (`+4096`) -> stream 1 MUST complete ONLY the
+   * in-flight gRPC message #1 (zero truncated bytes, zero extra stale frames!) and emit `ABORTED`! */
+  uint8_t wu[13];
+  femu_h2_write_frame_header(wu, 4U, FEMU_H2_FRAME_WINDOW_UPDATE, 0U, 1U);
+  wu[9] = 0x00U;
+  wu[10] = 0x00U;
+  wu[11] = 0x10U;
+  wu[12] = 0x00U;
+  m5_h2_write_all(lfd, &srv, wu, sizeof(wu));
+
+  uint8_t l_rx[32768];
+  size_t l_rx_len = 0U;
+  m5_h2_stream_collect_t rcol;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &rcol);
+  CHECK(rcol.got_end_stream && rcol.grpc_status == FEMU_GRPC_ABORTED && rcol.grpc_msg_count == 1U);
+  femu_slice_t msg1;
+  size_t cons1 = 0U;
+  CHECK(femu_grpc_parse_message(femu_slice_from_bytes(rcol.data_concat, rcol.data_len), &msg1, &cons1) ==
+            FEMU_WIRE_OK &&
+        cons1 == rcol.data_len);
+
+  /* 2. Bidi stream `data_buf` capacity shrink & exact `srv.inflight_h2_data_bytes == sum(data_cap)`:
+   *    Restore normal initial window, open `Write` on stream 3, send a 24 KiB handshake message
+   *    concatenated with a 1-byte trailing fragment of the next gRPC message -> `inflight_h2_data_bytes`
+   *    MUST shrink from `>= 32768` down to `4096`! */
+  uint8_t s_win64k[15];
+  femu_h2_write_frame_header(s_win64k, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  s_win64k[9] = 0x00U;
+  s_win64k[10] = 0x04U;
+  s_win64k[11] = 0x00U;
+  s_win64k[12] = 0x00U;
+  s_win64k[13] = 0xFFU;
+  s_win64k[14] = 0xFFU;
+  m5_h2_write_all(lfd, &srv, s_win64k, sizeof(s_win64k));
+
+  m5_h2_open_grpc_stream(lfd, &srv, 3U, "/google.firestore.v1.Firestore/Write", NULL);
+  size_t big_pb_len = 0U;
+  uint8_t *big_pb = (uint8_t *)calloc(1U, 25000U);
+  CHECK(big_pb != NULL);
+  big_pb_len += m5_pb_cstr(big_pb, 1U, "projects/demo-m5r3/databases/(default)");
+  /* Pad with an unknown string field `99` (`(99 << 3) | 2 = 794 -> 0x9A 0x06`, length `24000 -> 0xC0 0xBB 0x01`) */
+  big_pb[big_pb_len++] = 0x9AU;
+  big_pb[big_pb_len++] = 0x06U;
+  big_pb[big_pb_len++] = 0xC0U;
+  big_pb[big_pb_len++] = 0xBBU;
+  big_pb[big_pb_len++] = 0x01U;
+  memset(big_pb + big_pb_len, 'x', 24000U);
+  big_pb_len += 24000U;
+
+  size_t g_wire_len = 5U + big_pb_len + 1U; /* + 1 trailing byte of next message! */
+  uint8_t *g_wire = (uint8_t *)calloc(1U, g_wire_len);
+  CHECK(g_wire != NULL);
+  femu_grpc_write_frame_header(g_wire, 0U, (uint32_t)big_pb_len);
+  memcpy(g_wire + 5U, big_pb, big_pb_len);
+  g_wire[5U + big_pb_len] = 0x00U; /* 1st byte of next gRPC frame */
+
+  /* Send in two <= 16384-byte HTTP/2 DATA frames */
+  size_t sent = 0U;
+  while (sent < g_wire_len) {
+    size_t chunk = g_wire_len - sent;
+    if (chunk > 16000U) chunk = 16000U;
+    uint8_t *df = (uint8_t *)malloc(9U + chunk);
+    CHECK(df != NULL);
+    femu_h2_write_frame_header(df, (uint32_t)chunk, FEMU_H2_FRAME_DATA, 0U, 3U);
+    memcpy(df + 9U, g_wire + sent, chunk);
+    m5_h2_write_all(lfd, &srv, df, 9U + chunk);
+    free(df);
+    sent += chunk;
+  }
+  free(g_wire);
+  free(big_pb);
+
+  m5_h2_stream_collect_t wcol;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 1U, false, &wcol);
+  CHECK(!wcol.got_end_stream && wcol.grpc_msg_count == 1U);
+  CHECK(srv.inflight_h2_data_bytes == 4096U);
+
+  close(lfd);
+  for (int i = 0; i < 6; i++) (void)femu_server_step(&srv, 1);
+  CHECK(srv.inflight_h2_data_bytes == 0U);
+
+  /* 3. `DOT_PRODUCT` step-by-step finite overflow exclusion (`[1e308, 1e308, -1e308] . [1, 1, 1]`) */
+  static const char kSeedDot[] =
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"projects/demo-m5r3/databases/(default)/documents/dp/overflow\","
+      "\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+      "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1e308},{\"doubleValue\":1e308},{\"doubleValue\":-1e308}]}}}}}}}},"
+      "{\"update\":{\"name\":\"projects/demo-m5r3/databases/(default)/documents/dp/finite\","
+      "\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+      "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":2.0},{\"doubleValue\":3.0}]}}}}}}}}"
+      "]}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r3/databases/(default)/documents:commit HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedDot) - 1U, kSeedDot);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  static const char kQueryDot[] =
+      "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"dp\"}],"
+      "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+      "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+      "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":1.0},{\"doubleValue\":1.0}]}}}}},"
+      "\"distanceMeasure\":\"DOT_PRODUCT\",\"limit\":5}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r3/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kQueryDot) - 1U, kQueryDot);
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "dp/finite") != NULL &&
+        strstr((const char *)resp, "dp/overflow") == NULL);
+
+  femu_server_destroy(&srv);
+  femu_arena_destroy(&arena);
+}
+
+static void test_m5_r4_review_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-m5r4";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+
+  char req[4096];
+  uint8_t resp[16384];
+
+  /* 1. Frozen-clock `readTime` snapshot consistency:
+   *    Read empty collection `fc` at frozen clock `t0`, extract `readTime`, then write `fc/d1`
+   *    at the SAME frozen clock -> re-reading with `readTime` MUST still return the pre-write
+   *    empty snapshot (`fc/d1` absent), whereas latest read returns `fc/d1`! */
+  static const char kReadFc[] = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"fc\"}]}}";
+  int n = snprintf(req, sizeof(req),
+                   "POST /v1/projects/demo-m5r4/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+                   "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   sizeof(kReadFc) - 1U, kReadFc);
+  size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  const char *rt_tag = strstr((const char *)resp, "\"readTime\":\"");
+  CHECK(rt_tag != NULL);
+  rt_tag += 12;
+  const char *rt_end = strchr(rt_tag, '"');
+  CHECK(rt_end != NULL);
+  char rt_t0[64];
+  size_t rt_len = (size_t)(rt_end - rt_tag);
+  CHECK(rt_len < sizeof(rt_t0));
+  memcpy(rt_t0, rt_tag, rt_len);
+  rt_t0[rt_len] = '\0';
+
+  static const char kWriteFc[] = "{\"fields\":{\"v\":{\"integerValue\":\"77\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r4/databases/(default)/documents/fc/d1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kWriteFc) - 1U, kWriteFc);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  char q_at_t0[256];
+  int qn = snprintf(q_at_t0, sizeof(q_at_t0),
+                    "{\"readTime\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"fc\"}]}}",
+                    rt_t0);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r4/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               qn, q_at_t0);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "fc/d1") == NULL);
+
+  /* 2. `findNearest` + `select` projection in `:runAggregationQuery` (`store.rs:5968, 6518`):
+   *    Project ONLY `keep` (excluding `secret_score`) -> `SUM(secret_score)` MUST be `0`! */
+  static const char kSeedVecProj[] =
+      "{\"fields\":{\"keep\":{\"integerValue\":\"5\"},\"secret_score\":{\"integerValue\":\"999\"},"
+      "\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+      "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r4/databases/(default)/documents/vp/d1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedVecProj) - 1U, kSeedVecProj);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  static const char kAggVecProj[] =
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vp\"}],"
+      "\"select\":{\"fields\":[{\"fieldPath\":\"keep\"}]},"
+      "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
+      "\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+      "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},"
+      "\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":5}},"
+      "\"aggregations\":[{\"alias\":\"sk\",\"sum\":{\"field\":{\"fieldPath\":\"keep\"}}},"
+      "{\"alias\":\"sh\",\"sum\":{\"field\":{\"fieldPath\":\"secret_score\"}}}]}}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/projects/demo-m5r4/databases/(default)/documents:runAggregationQuery HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAggVecProj) - 1U, kAggVecProj);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "\"sk\":{\"integerValue\":\"5\"}") != NULL &&
+        strstr((const char *)resp, "\"sh\":{\"integerValue\":\"0\"}") != NULL);
+
+  /* 3. Cross-query `Listen` `resume_token` rejection + mid-frame `memmove` compaction + `/reset`:
+   *    Seed `qb/doc_b`, obtain `resume_token` for `qa` (`0` docs), then open `qb` with `qa`'s token
+   *    (no writes in between!) -> `qb` MUST NOT skip `qb/doc_b`! Also verify `inflight_h2_data_bytes == 0`
+   *    when drained, AND mid-frame + live write `memmove` + `/reset` preserves valid gRPC framing! */
+  static const char kSeedQb[] = "{\"fields\":{\"x\":{\"integerValue\":\"1\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r4/databases/(default)/documents/qb/doc_b HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedQb) - 1U, kSeedQb);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  int lfd = m5_h2_open(&srv, fport);
+  uint8_t l_rx[32768];
+  size_t l_rx_len = 0U;
+
+  m5_h2_open_grpc_stream(lfd, &srv, 1U, "/google.firestore.v1.Firestore/Listen", NULL);
+  uint8_t col_qa[16], sq_qa[32], qt_qa[128], tgt_qa[160], lreq_qa[240];
+  size_t cqa = m5_pb_cstr(col_qa, 2U, "qa");
+  size_t sqqa = m5_pb_bytes(sq_qa, 2U, col_qa, cqa);
+  size_t qtqa = m5_pb_cstr(qt_qa, 1U, "projects/demo-m5r4/databases/(default)/documents");
+  qtqa += m5_pb_bytes(qt_qa + qtqa, 2U, sq_qa, sqqa);
+  size_t tgqa = m5_pb_bytes(tgt_qa, 2U, qt_qa, qtqa);
+  tgqa += m5_pb_varint_field(tgt_qa + tgqa, 5U, 1ULL);
+  size_t lrqa = m5_pb_cstr(lreq_qa, 1U, "projects/demo-m5r4/databases/(default)");
+  lrqa += m5_pb_bytes(lreq_qa + lrqa, 2U, tgt_qa, tgqa);
+  m5_h2_send_grpc_msg(lfd, &srv, 1U, lreq_qa, lrqa, false);
+
+  m5_h2_stream_collect_t qacol;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 3U, false, &qacol);
+  CHECK(!qacol.got_end_stream && qacol.grpc_msg_count == 3U && srv.inflight_h2_data_bytes == 0U);
+
+  uint8_t qa_rtok[16];
+  bool got_qa_rtok = false;
+  for (size_t k = 0U; k + 18U <= qacol.data_len; k++) {
+    if (qacol.data_concat[k] == 0x22U && qacol.data_concat[k + 1U] == 0x10U) {
+      memcpy(qa_rtok, qacol.data_concat + k + 2U, 16U);
+      got_qa_rtok = true;
+    }
+  }
+  CHECK(got_qa_rtok);
+
+  /* Pass `qa_rtok` to `qb` on stream 3 -> MUST emit `ADD`, `RESET`, `DocumentChange(qb/doc_b)`, `ExistenceFilter`, `CURRENT`, `NO_CHANGE` (6 msgs)! */
+  m5_h2_open_grpc_stream(lfd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
+  uint8_t col_qb[16], sq_qb[32], qt_qb[128], tgt_qb[192], lreq_qb[264];
+  size_t cqb = m5_pb_cstr(col_qb, 2U, "qb");
+  size_t sqqb = m5_pb_bytes(sq_qb, 2U, col_qb, cqb);
+  size_t qtqb = m5_pb_cstr(qt_qb, 1U, "projects/demo-m5r4/databases/(default)/documents");
+  qtqb += m5_pb_bytes(qt_qb + qtqb, 2U, sq_qb, sqqb);
+  size_t tgqb = m5_pb_bytes(tgt_qb, 2U, qt_qb, qtqb);
+  tgqb += m5_pb_bytes(tgt_qb + tgqb, 4U, qa_rtok, 16U);
+  tgqb += m5_pb_varint_field(tgt_qb + tgqb, 5U, 2ULL);
+  size_t lrqb = m5_pb_cstr(lreq_qb, 1U, "projects/demo-m5r4/databases/(default)");
+  lrqb += m5_pb_bytes(lreq_qb + lrqb, 2U, tgt_qb, tgqb);
+  m5_h2_send_grpc_msg(lfd, &srv, 3U, lreq_qb, lrqb, false);
+
+  m5_h2_stream_collect_t qbcol;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 6U, false, &qbcol);
+  CHECK(!qbcol.got_end_stream && qbcol.grpc_msg_count == 6U);
+
+  /* Shrink initial window to 7 bytes, open `qa` on stream 5 (emits 7 of 11 bytes of msg #1),
+   * trigger a live `qa/d1` write (causing `queue_framed_grpc_or_wait_window` `memmove` compaction!),
+   * THEN `/v1/sessions/default/reset` + `WINDOW_UPDATE` -> `resp_frame_rem` MUST still preserve
+   * exact 11-byte gRPC frame #1 and emit `ABORTED`! */
+  uint8_t s_win7[15];
+  femu_h2_write_frame_header(s_win7, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  s_win7[9] = 0x00U;
+  s_win7[10] = 0x04U;
+  s_win7[11] = 0x00U;
+  s_win7[12] = 0x00U;
+  s_win7[13] = 0x00U;
+  s_win7[14] = 0x07U;
+  m5_h2_write_all(lfd, &srv, s_win7, sizeof(s_win7));
+  (void)femu_server_step(&srv, 2);
+
+  m5_h2_open_grpc_stream(lfd, &srv, 5U, "/google.firestore.v1.Firestore/Listen", NULL);
+  m5_h2_send_grpc_msg(lfd, &srv, 5U, lreq_qa, lrqa, false);
+  for (int i = 0; i < 4; i++) (void)femu_server_step(&srv, 1);
+
+  /* Live write to `qa/d1` triggers `memmove` compaction while stream 5 is mid-frame (`resp_frame_rem == 4`)! */
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r4/databases/(default)/documents/qa/d1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedQb) - 1U, kSeedQb);
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+
+  uint8_t wu5[13];
+  femu_h2_write_frame_header(wu5, 4U, FEMU_H2_FRAME_WINDOW_UPDATE, 0U, 5U);
+  wu5[9] = 0x00U;
+  wu5[10] = 0x00U;
+  wu5[11] = 0x10U;
+  wu5[12] = 0x00U;
+  m5_h2_write_all(lfd, &srv, wu5, sizeof(wu5));
+
+  m5_h2_stream_collect_t s5col;
+  m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 5U, 0U, true, &s5col);
+  CHECK(s5col.got_end_stream && s5col.grpc_status == FEMU_GRPC_ABORTED && s5col.grpc_msg_count == 1U);
+  femu_slice_t s5m;
+  size_t s5c = 0U;
+  CHECK(femu_grpc_parse_message(femu_slice_from_bytes(s5col.data_concat, s5col.data_len), &s5m, &s5c) ==
+            FEMU_WIRE_OK &&
+        s5c == s5col.data_len);
+
+  close(lfd);
+  for (int i = 0; i < 6; i++) (void)femu_server_step(&srv, 1);
+  CHECK(srv.inflight_h2_data_bytes == 0U);
+  femu_server_destroy(&srv);
+  femu_arena_destroy(&arena);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -5955,9 +8193,16 @@ int main(void) {
   test_m4_r2_review_regressions();
   test_m4_r3_review_regressions();
   test_m4_r4_review_regressions();
+  run_pict_firestore_tx_agg_vector();
+  test_m5_e2e_tx_agg_vector_grpc_streaming();
+  test_m5_r1_review_regressions();
+  test_m5_r2_review_regressions();
+  test_m5_mutation_boundary_edges();
+  test_m5_r3_review_regressions();
+  test_m5_r4_review_regressions();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
-  printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 = 536 PICT rows + edge suites).\n");
+  printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 + 33 = 569 PICT rows + edge suites).\n");
   return 0;
 }

@@ -48,16 +48,20 @@
 #define FEMU_H2_COMPRESSION_ERROR   0x09U
 
 /* Canonical gRPC status codes (`google.rpc.Code`) */
-#define FEMU_GRPC_OK                 0U
-#define FEMU_GRPC_INVALID_ARGUMENT   3U
-#define FEMU_GRPC_NOT_FOUND          5U
-#define FEMU_GRPC_ALREADY_EXISTS     6U
-#define FEMU_GRPC_PERMISSION_DENIED  7U
-#define FEMU_GRPC_RESOURCE_EXHAUSTED 8U
+#define FEMU_GRPC_OK                  0U
+#define FEMU_GRPC_CANCELLED           1U
+#define FEMU_GRPC_INVALID_ARGUMENT    3U
+#define FEMU_GRPC_NOT_FOUND           5U
+#define FEMU_GRPC_ALREADY_EXISTS      6U
+#define FEMU_GRPC_PERMISSION_DENIED   7U
+#define FEMU_GRPC_RESOURCE_EXHAUSTED  8U
 #define FEMU_GRPC_FAILED_PRECONDITION 9U
-#define FEMU_GRPC_UNIMPLEMENTED      12U
-#define FEMU_GRPC_INTERNAL           13U
-#define FEMU_GRPC_UNAUTHENTICATED    16U
+#define FEMU_GRPC_ABORTED             10U
+#define FEMU_GRPC_OUT_OF_RANGE        11U
+#define FEMU_GRPC_UNIMPLEMENTED       12U
+#define FEMU_GRPC_INTERNAL            13U
+#define FEMU_GRPC_UNAVAILABLE         14U
+#define FEMU_GRPC_UNAUTHENTICATED     16U
 
 typedef enum {
   FEMU_WIRE_OK = 0,

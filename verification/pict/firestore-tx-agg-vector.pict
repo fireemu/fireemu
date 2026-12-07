@@ -1,0 +1,12 @@
+# Firestore Milestone 5 combinatorial model: FieldTransforms, Aggregations, FindNearest, & Transactions
+Feature: TransformMaxMin, TransformArray, AggregationSumAvg, FindNearestVector, TransactionLifecycle
+DataCase: EmptyOrMissing, IntNormal, IntOverflowEdge, DoubleOrNaN, CrossNumericTie, DimOrNormEdge
+GuardOrIso: CleanPass, ConcurrentConflict, IncarnationReset, ReadOnlyOrRulesDeny
+Transport: REST, gRPC
+
+# Domain-specific constraints so every generated row maps to a meaningful executable test scenario
+IF [Feature] = "TransformMaxMin" THEN [DataCase] IN {"EmptyOrMissing", "IntNormal", "DoubleOrNaN", "CrossNumericTie"};
+IF [Feature] = "TransformArray" THEN [DataCase] IN {"EmptyOrMissing", "IntNormal", "DoubleOrNaN", "CrossNumericTie"};
+IF [Feature] = "AggregationSumAvg" THEN [DataCase] IN {"EmptyOrMissing", "IntNormal", "IntOverflowEdge", "DoubleOrNaN"};
+IF [Feature] = "FindNearestVector" THEN [DataCase] IN {"EmptyOrMissing", "IntNormal", "DimOrNormEdge"} AND [GuardOrIso] IN {"CleanPass", "ReadOnlyOrRulesDeny"};
+IF [GuardOrIso] IN {"ConcurrentConflict", "IncarnationReset"} THEN [Feature] = "TransactionLifecycle";

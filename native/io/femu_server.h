@@ -46,6 +46,7 @@ typedef struct {
   bool data_oom;
   bool has_content_length;
   uint64_t expected_content_length;
+  uint64_t total_data_seen;
   int64_t peer_window;
   int64_t local_window;
   uint32_t consumed_pending;
@@ -68,12 +69,23 @@ typedef struct {
   size_t data_cap;
   size_t accounted_data_bytes;
 
-  /* Chunked / flow-controlled unary response `HEADERS` + `DATA` (`5 + pb_len`) + `TRAILERS` */
+  /* Chunked / flow-controlled gRPC response `HEADERS` + `DATA` + `TRAILERS` (unary, server-stream, & bidi) */
+  bool is_bidi;
+  bool bidi_is_listen;
+  bool bidi_close_after_data;
+  uint32_t bidi_close_status;
+  char bidi_close_msg[128];
+  femu_grpc_listen_stream_t *listen_state;
+  femu_grpc_write_stream_t *write_state;
+
   bool resp_waiting_window;
   bool resp_headers_sent;
   uint8_t *resp_wire;
   size_t resp_wire_len;
+  size_t resp_wire_cap;
   size_t resp_wire_pos;
+  size_t resp_frame_rem;
+  size_t accounted_resp_bytes;
 } femu_h2_stream_t;
 
 typedef struct {
