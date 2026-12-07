@@ -6263,10 +6263,7 @@ mod tests {
                 continue;
             }
             let label = format!("{shape} {sequence}");
-            let bytes: Vec<u8> = (0..body.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&body[at..at + 2], 16).unwrap())
-                .collect();
+            let bytes = fireemu_core_types::codec::hex_decode(body).unwrap();
             std::fs::write(section_dir.join("t1.json"), &bytes).unwrap();
             let strict = super::read_database_section(root.path(), &section, false)
                 .unwrap_err()
@@ -6321,10 +6318,7 @@ mod tests {
                 continue;
             }
             let label = format!("{shape} {sequence}");
-            let bytes: Vec<u8> = (0..body.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&body[at..at + 2], 16).unwrap())
-                .collect();
+            let bytes = fireemu_core_types::codec::hex_decode(body).unwrap();
             let decoded = String::from_utf8_lossy(&bytes).into_owned();
             assert_eq!(decoded.matches('\u{fffd}').count(), 1, "{label}");
             match (read(&bytes), read(decoded.as_bytes())) {
