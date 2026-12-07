@@ -52,7 +52,7 @@ function streamOf(rows, observation) {
   const onClock = (value) =>
     typeof value === "number" && typeof origin === "number" ? round(value - origin) : null;
   const opened = observation.openedMs;
-  const arrival = (elapsedMs) => (typeof opened === "number" ? opened + elapsedMs : null);
+  const onStream = (elapsedMs) => (typeof opened === "number" ? opened + elapsedMs : null);
   const clock =
     typeof origin !== "number"
       ? null
@@ -61,9 +61,9 @@ function streamOf(rows, observation) {
           openedBeforePublish: observation.openedBeforePublish === true,
           publishReplyMs: onClock(observation.publishReplyMs),
           publishTime: observation.publishTime ?? null,
-          receivesMs: delivered ? arrivals.map((item) => onClock(arrival(item.elapsedMs))) : null,
+          receivesMs: delivered ? arrivals.map((item) => onClock(onStream(item.elapsedMs))) : null,
           endMs:
-            server && status ? onClock(arrival(status.elapsedMs)) : onClock(observation.end?.atMs),
+            server && status ? onClock(onStream(status.elapsedMs)) : onClock(observation.end?.atMs),
         };
   return {
     stream: observation.stream,
