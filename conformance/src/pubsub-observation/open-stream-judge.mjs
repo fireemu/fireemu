@@ -24,21 +24,21 @@
 //     recordings).
 // Names, ack ids and message ids are not kept.
 import { OPEN_STREAM_CELLS, OPEN_STREAM_GROUPS } from "./open-stream.mjs";
+import { selectOwn } from "./scenarios.mjs";
 
 const round = (value) => (value === null || value === undefined ? null : Math.round(value));
 
-function streamOf(rows, observation) {
+function streamOf(rows, observation, published) {
   const own = rows.filter((row) => row.stream === observation.stream);
+  // Only items of the cell's bound publication count, as the cell selected them (selectOwn): a
+  // frame of another message is neither a delivery nor a redelivery.
   const arrivals = own
-    .filter(
-      (row) =>
-        row.event === "stream-frame" &&
-        row.direction === "in" &&
-        row.body?.receivedMessages?.length,
-    )
-    .map((row) => ({
+    .filter((row) => row.event === "stream-frame" && row.direction === "in")
+    .map((row) => ({ row, items: selectOwn(row.body, published) }))
+    .filter(({ items }) => items.length)
+    .map(({ row, items }) => ({
       elapsedMs: row.elapsedMs,
-      attempts: row.body.receivedMessages.map((item) => item.deliveryAttempt ?? null),
+      attempts: items.map((item) => item.deliveryAttempt ?? null),
     }));
   const delivered = observation.delivered === true && arrivals.length > 0;
   const first = delivered ? arrivals[0].elapsedMs : null;
@@ -111,11 +111,13 @@ export function reduceOpenStreamCapture(rows) {
     const cellRows = rows.filter((row) => row.cellId === id);
     if (!cellRows.length) continue;
     const result = cellRows.find((row) => row.event === "case-result");
+    const binding = cellRows.find((row) => row.event === "publication-binding");
+    const published = new Map(binding ? [[binding.messageId, binding.data]] : []);
     cells[id] = {
       complete: result?.complete === true,
       streams: cellRows
         .filter((row) => row.event === "open-stream-observation")
-        .map((observation) => streamOf(cellRows, observation)),
+        .map((observation) => streamOf(cellRows, observation, published)),
     };
   }
   return { cells };
@@ -192,14 +194,22 @@ export function leaseBracket(stream) {
   const lower =
     drop.polls > 1 && isNumber(drop.visibleAfterMs) ? drop.visibleAfterMs - start : null;
   const upper = drop.visibleByMs - start;
-  const holds = (deadlineMs) => (lower === null || deadlineMs > lower) && deadlineMs <= upper;
+  // within: an empty Pull bounds the expiry below and the deadline lies in (lower, upper];
+  // unbounded: no empty Pull, so only "expired by the hit" is read and the deadline is not after it;
+  // contradicted: the deadline lies outside what the bracket allows.
+  const reading = (deadlineMs) =>
+    deadlineMs > upper || (lower !== null && deadlineMs <= lower)
+      ? "contradicted"
+      : lower === null
+        ? "unbounded"
+        : "within";
   return {
     leaseStartMs: start,
     lowerMs: lower,
     upperMs: upper,
     streamDeadlineMs: stream.openerSeconds * 1000,
-    holdsStreamDeadline: holds(stream.openerSeconds * 1000),
-    holdsSubscriptionDeadline: holds(stream.subscriptionSeconds * 1000),
+    streamDeadline: reading(stream.openerSeconds * 1000),
+    subscriptionDeadline: reading(stream.subscriptionSeconds * 1000),
   };
 }
 
@@ -230,7 +240,7 @@ export function readProductionOpenStream(recordings) {
   const bounded = leases.filter((lease) => lease.bracket.lowerMs !== null);
   if (!bounded.length) problems.push("no production lease bracket has an empty Pull");
   for (const lease of leases)
-    if (!lease.bracket.holdsStreamDeadline)
+    if (lease.bracket.streamDeadline === "contradicted")
       problems.push(`production ${lease.runId} ${lease.stream} does not hold its stream deadline`);
   return {
     problems,
@@ -274,9 +284,11 @@ export function judgeOpenStream(recordings, local) {
       },
       {
         rule: "lease-at-stream-deadline",
+        // Only a bracket with an empty Pull before the hit reads the expiry; any contradiction
+        // diverges, even one from a first-Pull hit before the deadline.
         verdict: verdict(
-          leases.length > 0,
-          leases.some((lease) => !lease.bracket.holdsStreamDeadline),
+          leases.some((lease) => lease.bracket.streamDeadline !== "unbounded"),
+          leases.some((lease) => lease.bracket.streamDeadline === "contradicted"),
         ),
         leases,
       },
