@@ -8,6 +8,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.79.2] - 2026-12-08
+
 ### Fixed
 
 - Dependencies: `serde_json` is updated to 1.0.157, which fixes RUSTSEC-2026-0649 (a `RawValue` deserialized from a `Map` could hold content that is not one valid JSON value) and RUSTSEC-2026-0650 (parsing a `Value` from crafted untrusted input could overflow the stack).
@@ -1885,7 +1887,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.2...HEAD
+[0.79.2]: https://github.com/fireemu/fireemu/compare/v0.79.1...v0.79.2
 [0.79.1]: https://github.com/fireemu/fireemu/compare/v0.79.0...v0.79.1
 [0.79.0]: https://github.com/fireemu/fireemu/compare/v0.78.2...v0.79.0
 [0.78.2]: https://github.com/fireemu/fireemu/compare/v0.78.1...v0.78.2
