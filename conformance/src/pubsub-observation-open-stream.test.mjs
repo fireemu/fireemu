@@ -1,0 +1,797 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import test from "node:test";
+import grpc from "@grpc/grpc-js";
+import { protos } from "@google-cloud/pubsub";
+import { makePlan, validatePlan, categoryCaps } from "./pubsub-observation/plan.mjs";
+import { createMeter } from "./pubsub-observation/meter.mjs";
+import { createLedger } from "./pubsub-observation/ledger.mjs";
+import { runCell } from "./pubsub-observation/scenarios.mjs";
+import { SOURCE_FILES } from "./pubsub-observation/admission.mjs";
+import { openStream } from "./pubsub-observation/stream.mjs";
+import {
+  OPEN_STREAM_GROUPS,
+  OPEN_STREAM_LIMITS,
+  OPEN_STREAM_VARIANT,
+  openStreamCategoryCaps,
+  streamLabels,
+} from "./pubsub-observation/open-stream.mjs";
+
+const RUN = "123456abcdef";
+const EPOCH = Date.parse("2026-12-07T00:00:00Z");
+const SELECTION = "open-stream-redelivery";
+
+// Virtual time for concurrent tasks: every wait registers a timer; the pump lets all promise work
+// settle, then moves the clock to the earliest timer.
+function virtualClock() {
+  const clock = { value: 0, timers: [] };
+  let sequence = 0;
+  clock.sleep = (ms) =>
+    new Promise((resolve) =>
+      clock.timers.push({ at: clock.value + Math.max(0, ms), resolve, sequence: sequence++ }),
+    );
+  clock.run = async (promise) => {
+    const outcome = { done: false, value: undefined, failure: undefined };
+    promise.then(
+      (result) => {
+        outcome.done = true;
+        outcome.value = result;
+      },
+      (error) => {
+        outcome.done = true;
+        outcome.failure = error;
+      },
+    );
+    for (let idle = 0; ;) {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (outcome.done) break;
+      if (!clock.timers.length) {
+        if (++idle > 50) throw new Error("virtual clock deadlock");
+        continue;
+      }
+      idle = 0;
+      clock.timers.sort((a, b) => a.at - b.at || a.sequence - b.sequence);
+      const timer = clock.timers.shift();
+      clock.value = Math.max(clock.value, timer.at);
+      timer.resolve();
+    }
+    if (outcome.failure) throw outcome.failure;
+    return outcome.value;
+  };
+  return clock;
+}
+
+// One message per subscription. The policy says how the service answers; each test checks that the
+// recorder reports what this world did.
+//   redeliveryMs({ group, n, openerSeconds, subscriptionSeconds }): delay of the n-th redelivery
+//     after the previous delivery on the open stream, or null for none (default: the stream
+//     deadline clamped to 10..600, as fireemu does);
+//   cutMs(label): when the service ends the stream with `cutCode` after the open, or null;
+//   visibleAfterCutMs(label): when unary Pull sees the message after a cut, or null for never;
+//   noDelivery: labels whose stream never delivers; deliveryAttempt: send deliveryAttempt n+1.
+function streamWorld({ clock, policy = {} }) {
+  const {
+    redeliveryMs = ({ openerSeconds }) => Math.min(600, Math.max(10, openerSeconds)) * 1000,
+    cutMs = () => null,
+    cutCode = 14,
+    visibleAfterCutMs = () => 5000,
+    noDelivery = new Set(),
+    deliveryAttempt = false,
+    refuseCreate = null,
+    refusePull = false,
+  } = policy;
+  const topics = new Set(),
+    subs = new Map(),
+    calls = [],
+    events = [];
+  let published = null;
+  const groupOf = (name) => name.match(/-w1-([a-e])[1-3]-sub$/)?.[1];
+  const labelOf = (name) => name.match(/-w1-([a-e][1-3])-sub$/)?.[1];
+  const ok = (body = {}) => ({ ok: true, code: "OK", status: 200, body });
+  const world = {
+    calls,
+    events,
+    subs,
+    now: () => EPOCH + clock.value,
+    async call(call) {
+      calls.push({ ...call, at: clock.value });
+      await clock.sleep(call.method.startsWith("Create") ? 2000 : 700);
+      const { method, request } = call;
+      const missing = {
+        ok: false,
+        code: "NOT_FOUND",
+        status: 404,
+        body: { error: { status: "NOT_FOUND" } },
+      };
+      if (method === "CreateTopic") {
+        topics.add(request.name);
+        return ok({ name: request.name });
+      }
+      if (method === "CreateSubscription") {
+        if (refuseCreate && request.name.endsWith(refuseCreate))
+          return {
+            ok: false,
+            code: "PERMISSION_DENIED",
+            status: 403,
+            body: { error: { code: 403, status: "PERMISSION_DENIED" } },
+          };
+        subs.set(request.name, { ...request, visibleAt: null, pulled: false });
+        return ok({ ...request });
+      }
+      if (method === "GetTopic")
+        return topics.has(request.name) ? ok({ name: request.name }) : missing;
+      if (method === "GetSubscription") {
+        const sub = subs.get(request.name);
+        if (!sub) return missing;
+        const { visibleAt: _v, pulled: _p, ...body } = sub;
+        return ok(body);
+      }
+      if (method === "DeleteTopic") {
+        topics.delete(request.name);
+        return ok();
+      }
+      if (method === "DeleteSubscription") {
+        subs.delete(request.name);
+        return ok();
+      }
+      if (method === "Publish") {
+        published = { id: "m1", data: request.messages[0].data, at: clock.value };
+        return ok({ messageIds: ["m1"] });
+      }
+      if (method === "Pull") {
+        if (refusePull)
+          return {
+            ok: false,
+            code: "PERMISSION_DENIED",
+            status: 403,
+            body: { error: { code: 403, status: "PERMISSION_DENIED" } },
+          };
+        const sub = subs.get(request.subscription);
+        if (sub.visibleAt !== null && sub.visibleAt <= clock.value && !sub.pulled) {
+          sub.pulled = true;
+          return ok({
+            receivedMessages: [
+              { ackId: "pull-ack", message: { messageId: published.id, data: published.data } },
+            ],
+          });
+        }
+        return ok();
+      }
+      throw new Error(`unmodelled ${method}`);
+    },
+    async open({ opener, meter, label, windowMs }) {
+      meter.start("stream", "streams");
+      meter.frame("out", 16);
+      await clock.sleep(100);
+      const openedAt = clock.value;
+      const sub = subs.get(opener.subscription);
+      const name = labelOf(opener.subscription);
+      events.push({ event: "open", at: openedAt, opener, label, windowMs });
+      const cut = cutMs(name);
+      const self = { terminal: null, cancelled: false, deliveries: 0, last: null };
+      const nextDue = () => {
+        if (!published || noDelivery.has(name)) return Infinity;
+        if (self.deliveries === 0) return Math.max(openedAt, published.at) + 1000;
+        const delay = redeliveryMs({
+          group: groupOf(opener.subscription),
+          n: self.deliveries,
+          openerSeconds: opener.streamAckDeadlineSeconds,
+          subscriptionSeconds: sub.ackDeadlineSeconds,
+        });
+        return delay === null ? Infinity : self.last + delay;
+      };
+      const stream = {
+        async next(timeoutMs = 90000) {
+          if (self.cancelled || self.terminal) return null;
+          const limit = clock.value + timeoutMs,
+            cutAt = cut === null ? Infinity : openedAt + cut,
+            due = nextDue(),
+            at = Math.min(limit, cutAt, due);
+          await clock.sleep(at - clock.value);
+          if (self.cancelled) return null;
+          if (at === cutAt) {
+            self.terminal = { code: cutCode };
+            events.push({ event: "cut", at: clock.value, label: name });
+            const visible = visibleAfterCutMs(name);
+            if (visible !== null) sub.visibleAt = clock.value + visible;
+            return null;
+          }
+          if (at !== due) return null;
+          meter.frame("in", 64);
+          self.deliveries++;
+          self.last = clock.value;
+          events.push({ event: "deliver", at: clock.value, label: name, n: self.deliveries });
+          return {
+            receivedMessages: [
+              {
+                ackId: `ack-${name}-${self.deliveries}`,
+                message: { messageId: published.id, data: published.data },
+                ...(deliveryAttempt ? { deliveryAttempt: self.deliveries } : {}),
+              },
+            ],
+          };
+        },
+        write(body) {
+          events.push({ event: "write", at: clock.value, label: name, body });
+          throw new Error("the open-stream cell never writes after the opener");
+        },
+        cancel(reason) {
+          if (!self.cancelled)
+            events.push({ event: "cancel", at: clock.value, label: name, reason });
+          self.cancelled = true;
+        },
+        dispose() {
+          events.push({ event: "dispose", at: clock.value, label: name });
+          self.cancelled = true;
+        },
+        state: () => ({
+          terminal: self.terminal,
+          inboundEnded: Boolean(self.terminal),
+          incomplete: Boolean(self.terminal),
+          windowExpired: false,
+        }),
+      };
+      return stream;
+    },
+  };
+  return world;
+}
+
+async function runOpenStream(policy = {}) {
+  const clock = virtualClock(),
+    plan = makePlan(SELECTION),
+    meter = createMeter({ now: () => clock.value, plan }),
+    cell = plan.cells[0],
+    world = streamWorld({ clock, policy }),
+    rows = [];
+  meter.enter(cell);
+  const result = await clock.run(
+    runCell({
+      cell,
+      meter,
+      wire: {
+        now: world.now,
+        call: (call) => world.call(call),
+        open: (options) => world.open({ ...options, meter }),
+      },
+      ledger: createLedger(),
+      runId: RUN,
+      journal: { write: (row) => rows.push(row) },
+      sleep: (ms) => clock.sleep(ms),
+    }),
+  );
+  return { result, rows, world, clock, meter };
+}
+const observations = (rows) => rows.filter((row) => row.event === "open-stream-observation");
+const byStream = (rows) => Object.fromEntries(observations(rows).map((row) => [row.stream, row]));
+
+test("existing selections keep their plans byte for byte", () => {
+  const pinned = {
+    full: "c6c1b553dd73928b19f9af08022334a2daa071ff548ad5dca74d826af70cf231",
+    "s10-diagnostic": "c012a525d7ea591eabbb34a1dc20179e1c93d6ecaeda65431187895872ee8888",
+    residual: "a5a503404ac1f2cf78e063491f30e790153878f91d550c53b383f2899711a0bb",
+    "valid-stream-gap": "d8795f8a9cd428c0f08136f50c8c46e9253b1b7a6680282365a841a07ab50a64",
+    "invalid-path-gap": "2a23a4fff81e53c90e16ccbcc2a66e25324492138352138f83b63c83667c199f",
+    "s03-terminal-pair": "bd45e8f2012646712510cea9861f67a8704b9430e40e7f48ca71c599b90ec7fe",
+    "closure-mandatory-gap": "8101066a324e88ecd63fe1d5f9be8fbf62cbcafe7af84a7e12335583f28d47a8",
+    "closure-targeted-first-complement":
+      "878d5df6f5202d557622f34cd2e408e8f51fc200cb486f138e39c847e9355f48",
+    "closure-targeted-independent-second":
+      "6af88b64b62bbfa2fe7583b38d42ace510b70eb4c4cba576c2d405d94bc4d110",
+    "stream-deadline": "b43e4f6a7a5d8aec6681a0419a2fa142222208490a09c00306599f483f1798da",
+  };
+  for (const [selection, digest] of Object.entries(pinned))
+    assert.equal(
+      createHash("sha256")
+        .update(JSON.stringify(makePlan(selection)))
+        .digest("hex"),
+      digest,
+      selection,
+    );
+});
+
+test("the open-stream selection is one G4 cell whose ceilings are its category caps", () => {
+  const plan = validatePlan(makePlan(SELECTION));
+  assert.equal(plan.selection, SELECTION);
+  assert.deepEqual(plan.groups, ["G4", "G7"]);
+  assert.deepEqual(plan.cells, [
+    {
+      id: "W1",
+      group: "G4",
+      transport: "rest",
+      variant: OPEN_STREAM_VARIANT,
+      reserve: false,
+      cellMs: 600000,
+    },
+  ]);
+  const caps = categoryCaps("G4", OPEN_STREAM_VARIANT);
+  assert.deepEqual(caps, openStreamCategoryCaps(OPEN_STREAM_VARIANT));
+  assert.deepEqual(caps, {
+    create: 16,
+    get: 16,
+    publish: 1,
+    stream: 15,
+    target: 96,
+    cleanupDelete: 16,
+    cleanupGet: 16,
+  });
+  const sum = Object.values(caps).reduce((a, b) => a + b, 0);
+  assert.equal(sum, 176);
+  assert.deepEqual(plan.caps.G4, {
+    requests: 176,
+    rest: 161,
+    grpc: 0,
+    streams: 15,
+    cellMs: 180000,
+  });
+  assert.equal(plan.caps.G1.requests, 0);
+  assert.equal(plan.caps.sourceRequests, 176);
+  assert.equal(plan.caps.totalRequests, 190);
+  assert.ok(plan.caps.totalRequests < 250);
+  assert.equal(plan.caps.framesPerCell, 150);
+  assert.equal(plan.caps.framesIn, 150);
+  assert.equal(plan.caps.framesOut, 150);
+  assert.equal(plan.caps.smallPublishes, 1);
+  assert.equal(plan.caps.largePublishes, 0);
+  assert.equal(plan.caps.sourceWallMs, 600000);
+  assert.equal(plan.streamWindowMs, OPEN_STREAM_LIMITS.streamWindowMs);
+  assert.deepEqual(plan.schedule, {
+    order: ["W1"],
+    concurrentCells: [],
+    concurrentWithinCell: {
+      W1: "15 streams on 15 subscriptions of one topic, opened one after another and then observed together",
+    },
+    sourceRequestsPerRecording: 176,
+    recoveryRequestsPerRecording: 14,
+    sourceWallMsPerRecording: 600000,
+    expectedWallMsPerRecording: 480000,
+  });
+  assert.equal(categoryCaps("G1", OPEN_STREAM_VARIANT).stream, undefined);
+});
+
+test("the conditions and limits are the ones the packet states", () => {
+  assert.deepEqual(
+    OPEN_STREAM_GROUPS.map((g) => [
+      g.key,
+      g.subscriptionSeconds,
+      g.openerSeconds,
+      g.maxOutstandingMessages,
+    ]),
+    [
+      ["a", 10, 10, "1"],
+      ["b", 60, 10, "1"],
+      ["c", 10, 60, "1"],
+      ["d", 10, 120, "1"],
+      ["e", 30, 10, "10"],
+    ],
+  );
+  assert.deepEqual(streamLabels(), [
+    "a1",
+    "a2",
+    "a3",
+    "b1",
+    "b2",
+    "b3",
+    "c1",
+    "c2",
+    "c3",
+    "d1",
+    "d2",
+    "d3",
+    "e1",
+    "e2",
+    "e3",
+  ]);
+  assert.deepEqual(OPEN_STREAM_LIMITS, {
+    deliveryWaitMs: 30000,
+    windowAfterDeliveryMs: 240000,
+    streamWindowMs: 275000,
+    maxRedeliveries: 7,
+    pollIntervalMs: 10000,
+    pullCap: 96,
+  });
+});
+
+test("the open-stream module is a pinned recorder source", () => {
+  assert.ok(SOURCE_FILES.includes("conformance/src/pubsub-observation/open-stream.mjs"));
+});
+
+test("the meter keeps six frames a cell unless the plan declares another cap", () => {
+  const meterFor = (selection, cellId) => {
+    const plan = makePlan(selection);
+    const meter = createMeter({ now: () => 0, plan });
+    meter.enter(plan.cells.find((cell) => cell.id === cellId));
+    return meter;
+  };
+  const old = meterFor("stream-deadline", "O1");
+  for (let i = 0; i < 6; i++) old.frame("in", 1);
+  assert.throws(() => old.frame("in", 1), /frame cap exhausted/);
+  const wide = meterFor(SELECTION, "W1");
+  for (let i = 0; i < 150; i++) wide.frame("in", 1);
+  assert.throws(() => wide.frame("in", 1), /frame cap exhausted/);
+});
+
+test("every stream has its own subscription of one topic, created and read before any stream opens", async () => {
+  const { result, world } = await runOpenStream();
+  assert.equal(result.complete, true, result.reason);
+  assert.equal(result.cleanupClosed, true);
+  const creates = world.calls.filter((c) => c.method.startsWith("Create"));
+  assert.equal(creates.length, 16);
+  assert.equal(creates[0].request.name, `projects/fireemu-oracle-idp/topics/fe${RUN}-w1-topic`);
+  const subs = creates.slice(1).map((c) => c.request);
+  assert.deepEqual(
+    subs.map((s) => s.name),
+    streamLabels().map(
+      (label) => `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-${label}-sub`,
+    ),
+  );
+  for (const s of subs) {
+    const group = OPEN_STREAM_GROUPS.find((g) => g.key === s.name.match(/-w1-([a-e])\d-sub$/)[1]);
+    assert.equal(s.ackDeadlineSeconds, group.subscriptionSeconds);
+    assert.equal(s.topic, creates[0].request.name);
+  }
+  const firstOpen = world.events.find((e) => e.event === "open").at;
+  const reads = world.calls.filter((c) => c.method.startsWith("Get") && c.category === "get");
+  assert.equal(reads.length, 16);
+  assert.ok(reads.every((c) => c.at < firstOpen));
+  const publishes = world.calls.filter((c) => c.method === "Publish");
+  assert.equal(publishes.length, 1);
+  assert.ok(publishes.at(0).at >= world.events.findLast((e) => e.event === "open").at);
+});
+
+test("each opener carries its condition, the stream label and the long window, and nothing is written after it", async () => {
+  const { world } = await runOpenStream();
+  const opens = world.events.filter((e) => e.event === "open");
+  assert.equal(opens.length, 15);
+  for (const open of opens) {
+    const group = OPEN_STREAM_GROUPS.find((g) => g.key === open.label[0]);
+    assert.deepEqual(open.opener, {
+      subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-${open.label}-sub`,
+      streamAckDeadlineSeconds: group.openerSeconds,
+      maxOutstandingMessages: group.maxOutstandingMessages,
+      maxOutstandingBytes: "1024",
+    });
+    assert.equal(open.windowMs, OPEN_STREAM_LIMITS.streamWindowMs);
+  }
+  assert.equal(world.events.filter((e) => e.event === "write").length, 0);
+});
+
+test("a stream records every redelivery until 240 s after delivery, then the cell cancels it unacknowledged", async () => {
+  // A fixed 65 s period, whatever the deadlines.
+  const { result, rows, world } = await runOpenStream({ redeliveryMs: () => 65000 });
+  assert.equal(result.complete, true, result.reason);
+  const seen = byStream(rows);
+  assert.equal(Object.keys(seen).length, 15);
+  for (const label of streamLabels()) {
+    const row = seen[label];
+    assert.equal(row.delivered, true);
+    assert.deepEqual(row.redeliveriesSinceDeliveryMs, [65000, 130000, 195000]);
+    assert.equal(row.end.kind, "window");
+    assert.equal(row.end.code, null);
+    assert.equal(row.afterDrop, null);
+    const cancel = world.events.find((e) => e.event === "cancel" && e.label === label);
+    assert.equal(cancel.reason, "unacked-owned-delivery");
+    assert.equal(cancel.at - (row.deliveredAt - EPOCH), 240000);
+  }
+  assert.equal(world.calls.filter((c) => c.method === "Pull").length, 0);
+  assert.equal(world.calls.filter((c) => c.method === "Acknowledge").length, 0);
+});
+
+test("the streams are observed together: the cell takes one window, not fifteen", async () => {
+  const { result, clock } = await runOpenStream({ redeliveryMs: () => null });
+  assert.equal(result.complete, true, result.reason);
+  // Setup: 16 creates and 16 reads, 15 opens and one publish; one 240 s window; cleanup.
+  assert.ok(
+    clock.value < 16 * 2000 + 16 * 700 + 15 * 100 + 700 + 1000 + 240000 + 32 * 700 + 5000,
+    `${clock.value}`,
+  );
+});
+
+test("a stream stops at the seventh redelivery and says so", async () => {
+  const { rows, world } = await runOpenStream();
+  const a1 = byStream(rows).a1;
+  assert.deepEqual(
+    a1.redeliveriesSinceDeliveryMs,
+    [10000, 20000, 30000, 40000, 50000, 60000, 70000],
+  );
+  assert.equal(a1.end.kind, "redelivery-cap");
+  const d1 = byStream(rows).d1;
+  assert.deepEqual(d1.redeliveriesSinceDeliveryMs, [120000, 240000]);
+  assert.equal(d1.end.kind, "window");
+  assert.equal(world.events.filter((e) => e.event === "deliver" && e.label === "a1").length, 8);
+});
+
+test("deliveryAttempt is kept when the service sends it and null otherwise", async () => {
+  const withAttempt = byStream(
+    (await runOpenStream({ deliveryAttempt: true, redeliveryMs: () => 100000 })).rows,
+  );
+  assert.deepEqual(withAttempt.b2.deliveryAttempts, [1, 2, 3]);
+  const without = byStream((await runOpenStream({ redeliveryMs: () => 100000 })).rows);
+  assert.deepEqual(without.b2.deliveryAttempts, [null, null, null]);
+});
+
+test("a stream the service ends early is read with unary Pull every 10 s until the message is visible", async () => {
+  const { result, rows, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    cutMs: (label) => (label === "c2" ? 80000 : null),
+    visibleAfterCutMs: () => 25000,
+  });
+  assert.equal(result.complete, true, result.reason);
+  const c2 = byStream(rows).c2;
+  assert.equal(c2.end.kind, "server");
+  assert.equal(c2.end.code, 14);
+  const cutSinceDelivery = c2.end.sinceDeliveryMs;
+  assert.ok(cutSinceDelivery > 70000 && cutSinceDelivery < 80000, `${cutSinceDelivery}`);
+  const pulls = world.calls.filter((c) => c.method === "Pull");
+  assert.ok(pulls.every((c) => c.request.subscription.endsWith("-w1-c2-sub")));
+  assert.deepEqual(pulls[0].request, {
+    subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-w1-c2-sub`,
+    maxMessages: 1,
+    returnImmediately: true,
+  });
+  for (let i = 1; i < pulls.length; i++) assert.equal(pulls[i].at - pulls[i - 1].at, 10000);
+  assert.equal(pulls.length, 4);
+  assert.equal(c2.afterDrop.polls, 4);
+  assert.equal(c2.afterDrop.pullCapReached, false);
+  assert.ok(c2.afterDrop.visibleAfterMs < c2.afterDrop.visibleByMs);
+  assert.ok(c2.afterDrop.visibleAfterMs >= cutSinceDelivery);
+  // Only the cut stream polls; the others stay on their streams.
+  assert.equal(byStream(rows).c1.afterDrop, null);
+  assert.equal(world.events.filter((e) => e.event === "open" && e.label === "c2").length, 1);
+});
+
+test("polling after a cut stops at the window end when the message never shows", async () => {
+  const { result, rows, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    cutMs: (label) => (label === "e1" ? 200000 : null),
+    visibleAfterCutMs: () => null,
+  });
+  assert.equal(result.complete, true, result.reason);
+  const e1 = byStream(rows).e1;
+  assert.equal(e1.afterDrop.visibleByMs, null);
+  const pulls = world.calls.filter((c) => c.method === "Pull");
+  const delivered = e1.deliveredAt - EPOCH;
+  assert.ok(pulls.every((c) => c.at < delivered + 240000));
+  assert.ok(pulls.length >= 3 && pulls.length <= 5, `${pulls.length}`);
+});
+
+test("the cut streams share the 96-Pull cap and the cap is reported", async () => {
+  const { result, rows, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    cutMs: () => 20000,
+    visibleAfterCutMs: () => null,
+  });
+  assert.equal(result.complete, true, result.reason);
+  assert.equal(world.calls.filter((c) => c.method === "Pull").length, 96);
+  const capped = observations(rows).filter((row) => row.afterDrop?.pullCapReached);
+  assert.ok(capped.length > 0);
+  assert.equal(
+    observations(rows).reduce((n, row) => n + row.afterDrop.polls, 0),
+    96,
+  );
+});
+
+test("a refused after-drop Pull stops the cell incomplete and cleans up", async () => {
+  const { result, world } = await runOpenStream({
+    redeliveryMs: () => null,
+    cutMs: (label) => (label === "a1" ? 30000 : null),
+    refusePull: true,
+  });
+  assert.equal(result.complete, false);
+  assert.equal(result.cleanupClosed, true);
+  assert.equal(world.subs.size, 0);
+});
+
+test("a stream without a delivery makes the cell incomplete but still records every stream", async () => {
+  const { result, rows } = await runOpenStream({
+    noDelivery: new Set(["b3"]),
+    redeliveryMs: () => null,
+  });
+  assert.equal(result.complete, false);
+  assert.match(result.reason, /delivery not observed/);
+  assert.equal(observations(rows).length, 15);
+  assert.equal(byStream(rows).b3.delivered, false);
+  assert.equal(byStream(rows).b3.redeliveriesSinceDeliveryMs, null);
+});
+
+test("a refused subscription stops the cell before any stream opens", async () => {
+  const { result, world } = await runOpenStream({ refuseCreate: "-w1-c1-sub" });
+  assert.equal(result.complete, false);
+  assert.equal(world.events.filter((e) => e.event === "open").length, 0);
+  assert.equal(result.cleanupClosed, true);
+});
+
+test("every opened stream is cancelled and disposed by the cell", async () => {
+  const { world } = await runOpenStream({
+    redeliveryMs: () => null,
+    cutMs: (l) => (l === "a2" ? 1000 : null),
+  });
+  for (const label of streamLabels())
+    assert.ok(
+      world.events.some((e) => e.event === "dispose" && e.label === label),
+      label,
+    );
+});
+
+// The real stream adapter: window length, label and the unchanged default.
+async function realStream({ windowMs, label, remaining = 400000 } = {}) {
+  const rpc = new EventEmitter(),
+    rows = [];
+  let deadline = null;
+  rpc.write = () => true;
+  rpc.end = () => {};
+  rpc.cancel = () => {};
+  const stream = await openStream({
+    meter: { start() {}, frame() {}, clock: () => performance.now(), remaining: () => remaining },
+    client: {
+      makeBidiStreamRequest: (_path, _s, _d, _m, options) => {
+        deadline = options.deadline;
+        return rpc;
+      },
+    },
+    credential: async () => "offline-dummy",
+    journal: { write: (row) => rows.push(row), frame: (_raw, row) => rows.push(row) },
+    runId: "abcdef123456",
+    cellId: "W1",
+    opener: {
+      subscription: "projects/fireemu-oracle-idp/subscriptions/feabcdef123456-w1-a1-sub",
+      streamAckDeadlineSeconds: 10,
+      maxOutstandingMessages: "1",
+      maxOutstandingBytes: "1024",
+    },
+    ...(windowMs ? { windowMs } : {}),
+    ...(label ? { label } : {}),
+  });
+  rpc.emit("data", Buffer.from(protos.google.pubsub.v1.StreamingPullResponse.encode({}).finish()));
+  rpc.emit("metadata", new grpc.Metadata());
+  return { stream, rows, deadline };
+}
+
+test("openStream keeps the 90 s window and unlabelled rows by default", async () => {
+  const { stream, rows } = await realStream();
+  assert.equal(stream.state().windowMs, 90000);
+  assert.equal(stream.state().incomplete, false);
+  assert.equal(rows.find((r) => r.event === "stream-dispatch").requestedWindowMs, 90000);
+  assert.ok(rows.every((r) => !("stream" in r)));
+  stream.dispose();
+});
+
+test("openStream takes a longer window and labels every row of the stream", async () => {
+  const { stream, rows } = await realStream({ windowMs: 275000, label: "c3" });
+  assert.equal(stream.state().windowMs, 275000);
+  assert.equal(stream.state().incomplete, false);
+  assert.equal(rows.find((r) => r.event === "stream-dispatch").requestedWindowMs, 275000);
+  assert.equal(rows.find((r) => r.event === "stream-open-local").windowMs, 275000);
+  for (const r of rows) assert.equal(r.stream, "c3", r.event);
+  stream.dispose();
+});
+
+test("a window clipped by the cell's remaining time is incomplete against the requested one", async () => {
+  const { stream } = await realStream({ windowMs: 275000, remaining: 200000 });
+  assert.equal(stream.state().windowMs, 199999);
+  assert.equal(stream.state().incomplete, true);
+  stream.dispose();
+});
+
+async function recordOpenStream(policy = {}, onSignals) {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { main } = await import("./pubsub-observation/record.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "open-stream-main-"));
+  const out = join(dir, `pubsub-observation-a-${RUN}`);
+  const clock = virtualClock(),
+    world = streamWorld({ clock, policy }),
+    signals = new EventEmitter();
+  let exitCode = 0;
+  try {
+    const run = main(
+      [
+        "--record",
+        ...["authority", "descriptor", "packet", "E", "V", "lock"].flatMap((key) => [
+          `--${key}`,
+          join(dir, key),
+        ]),
+        "--run-id",
+        RUN,
+        "--out",
+        out,
+      ],
+      {
+        env: {},
+        admit: () => ({
+          plan: makePlan(SELECTION),
+          check() {},
+          descriptor: { head: "0".repeat(40) },
+          descriptorSha256: "d".repeat(64),
+          scope: { envelopeId: "PUBSUB-OPEN-STREAM-TEST", packetSha256: "p".repeat(64) },
+          preflightUnusedRun: () => ({ unused: true }),
+        }),
+        createCredentials: () => async () => "fake",
+        createWire: ({ meter }) => ({
+          now: world.now,
+          call: (call) => world.call(call),
+          open: (options) => world.open({ ...options, meter }),
+          close() {},
+          abortSource() {},
+        }),
+        sleep: (ms) => clock.sleep(ms),
+        signals,
+        setExitCode: (code) => {
+          exitCode = code;
+        },
+      },
+    );
+    onSignals?.(signals, clock, world);
+    const summary = await clock.run(run);
+    const written = JSON.parse(readFileSync(join(out, `summary-${RUN}.json`), "utf8"));
+    const capture = readFileSync(join(out, `capture-${RUN}.jsonl`), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    return { summary, written, exitCode, world, capture };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("record mode runs the open-stream selection and writes a complete summary", async () => {
+  const { written, exitCode, world, capture } = await recordOpenStream({
+    redeliveryMs: () => 65000,
+  });
+  assert.equal(written.recordingComplete, true);
+  assert.equal(written.resourcesClosed, true);
+  assert.equal(exitCode, 0);
+  assert.deepEqual(written.recordingDomain, { selection: SELECTION, cellIds: ["W1"] });
+  assert.equal(world.subs.size, 0);
+  assert.ok(written.meter.requests <= 176);
+  assert.equal(capture.filter((r) => r.event === "open-stream-observation").length, 15);
+});
+
+test("a signal during the window cancels every open stream", async () => {
+  const { written, world } = await recordOpenStream(
+    { redeliveryMs: () => null },
+    (signals, clock) => {
+      const fire = async () => {
+        while (clock.value < 120000) await clock.sleep(1000);
+        signals.emit("SIGTERM");
+      };
+      fire();
+    },
+  );
+  assert.equal(written.signalled, true);
+  assert.equal(written.recordingComplete, false);
+  const cancelled = new Set(world.events.filter((e) => e.event === "cancel").map((e) => e.label));
+  assert.equal(cancelled.size, 15);
+  assert.ok(
+    world.events.filter((e) => e.event === "cancel").every((e) => e.at <= 120000 + 1000),
+    "every stream is cancelled at the signal",
+  );
+  assert.equal(world.subs.size, 0);
+});
+
+test("record and A2 modes refuse an endpoint override for the open-stream selection before admission", async () => {
+  const { main } = await import("./pubsub-observation/record.mjs");
+  const args = (mode) => [
+    mode,
+    ...["authority", "descriptor", "packet", "E", "V", "lock", "out"].flatMap((key) => [
+      `--${key}`,
+      `/x/${key}`,
+    ]),
+    "--run-id",
+    "37d8d9944543",
+  ];
+  for (const mode of ["--record", "--a2"])
+    for (const env of [
+      { PUBSUB_EMULATOR_HOST: "127.0.0.1:8085" },
+      { FIREEMU_PUBSUB_OBSERVATION_ENDPOINT: "127.0.0.1:8085" },
+    ])
+      await assert.rejects(
+        main(args(mode), {
+          env,
+          admit: () => ({ plan: makePlan(SELECTION) }),
+        }),
+        /endpoint override refused in record mode/,
+      );
+});

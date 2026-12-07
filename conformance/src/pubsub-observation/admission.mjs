@@ -23,6 +23,7 @@ export const SOURCE_FILES = Object.freeze([
     "loopback",
     "metadata",
     "meter",
+    "open-stream",
     "payload",
     "plan",
     "record",

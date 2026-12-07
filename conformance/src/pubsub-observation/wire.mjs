@@ -142,8 +142,9 @@ export function createWire({
 } = {}) {
   let sequence = 0;
   const controllers = new Map();
-  let sourceStopped = false,
-    activeStream;
+  let sourceStopped = false;
+  // Every stream opened through this wire, so a source stop reaches all of them.
+  const openStreams = new Set();
   const controllerFor = (maintenance) => {
     if (sourceStopped && !maintenance) throw new Error("source stopped");
     const controller = new AbortController();
@@ -187,7 +188,7 @@ export function createWire({
     abortSource() {
       sourceStopped = true;
       for (const [controller, maintenance] of controllers) if (!maintenance) controller.abort();
-      activeStream?.cancel("source-signal");
+      for (const stream of openStreams) stream.cancel("source-signal");
     },
     async call(call) {
       const { category, transport, service, method, request, routeName, cellId, ownedListNames } =
@@ -454,9 +455,10 @@ export function createWire({
     },
     async open(options) {
       if (sourceStopped) throw new Error("source stopped");
-      activeStream = await openStream({ ...api, ...options });
-      if (sourceStopped) activeStream.cancel("source-signal");
-      return activeStream;
+      const stream = await openStream({ ...api, ...options });
+      openStreams.add(stream);
+      if (sourceStopped) stream.cancel("source-signal");
+      return stream;
     },
   };
   return api;

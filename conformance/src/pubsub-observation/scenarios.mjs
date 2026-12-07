@@ -4,6 +4,7 @@ import { normalizeOutcome } from "../pubsub-production/outcome.mjs";
 import { PROJECT } from "./plan.mjs";
 import { boundaryPayload } from "./payload.mjs";
 import { isDeadlineVariant, runDeadlineCell } from "./deadline.mjs";
+import { isOpenStreamVariant, runOpenStreamCell } from "./open-stream.mjs";
 
 export const owned = (name, runId) =>
   typeof name === "string" &&
@@ -38,6 +39,8 @@ export async function runCell({ cell, meter, wire, ledger, runId, journal, sleep
     reason = null,
     budgetOverrun = false,
     stream;
+  // Every stream a cell opened; most cells open one, the open-stream cell fifteen.
+  const streams = new Set();
   const send = async (
     category,
     method,
@@ -563,6 +566,24 @@ export async function runCell({ cell, meter, wire, ledger, runId, journal, sleep
         }
         if (received.size !== 8) throw new Error("publication delivery incomplete");
         complete = true;
+      } else if (isOpenStreamVariant(cell.variant)) {
+        await runOpenStreamCell({
+          cell,
+          runId,
+          topic,
+          send,
+          wait,
+          open: (options) => wire.open(options),
+          track: (value) => {
+            stream = value;
+            streams.add(value);
+          },
+          journal,
+          meter,
+          selectOwn,
+          now: wire.now ?? Date.now,
+        });
+        complete = true;
       } else if (isDeadlineVariant(cell.variant)) {
         await runDeadlineCell({
           cell,
@@ -809,7 +830,11 @@ export async function runCell({ cell, meter, wire, ledger, runId, journal, sleep
       try {
         if (cell.id === "S03") await stream?.disposeWithDiagnostics?.();
       } finally {
-        stream?.dispose();
+        try {
+          stream?.dispose();
+        } finally {
+          for (const other of streams) if (other !== stream) other.dispose();
+        }
       }
     },
     finalize: async () => {

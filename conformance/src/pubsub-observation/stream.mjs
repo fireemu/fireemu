@@ -16,7 +16,11 @@ export async function openStream({
   cellId,
   runId,
   opener,
+  // A longer requested window and a stream label are for cells that hold several streams.
+  windowMs: requestedWindowMs = 90000,
+  label,
 }) {
+  const labelled = label === undefined ? {} : { stream: label };
   meter.start("stream", "streams");
   const token = await credential(false);
   const metadata = new grpc.Metadata();
@@ -30,12 +34,13 @@ export async function openStream({
   journal.write({
     event: "stream-dispatch",
     cellId,
-    requestedWindowMs: 90000,
+    ...labelled,
+    requestedWindowMs,
     requestDeadlineAt: new Date(intentAt + initialRemaining).toISOString(),
     deadlineBasis: "conservative active-cell ceiling before persistence",
   });
   beforeDispatch();
-  const windowMs = Math.min(90000, meter.remaining() - 1);
+  const windowMs = Math.min(requestedWindowMs, meter.remaining() - 1);
   if (windowMs < 1) throw new Error("stream time exhausted before dispatch");
   const startedAt = now(),
     monotonicStarted = meter.clock();
@@ -62,7 +67,7 @@ export async function openStream({
   let openingWrites = 0,
     zeroPhase = 0,
     initialMetadataSeen = false,
-    captureFault = windowMs < 90000;
+    captureFault = windowMs < requestedWindowMs;
   const queue = [];
   let waiter,
     cancelled = false,
@@ -79,7 +84,7 @@ export async function openStream({
     windowMs,
     terminal: null,
     inboundEnded: false,
-    incomplete: windowMs < 90000,
+    incomplete: windowMs < requestedWindowMs,
     windowExpired: false,
     received: 0,
     preDispatchMs,
@@ -96,6 +101,7 @@ export async function openStream({
       journal.write({
         event: name,
         cellId,
+        ...labelled,
         elapsedMs: elapsed(),
         ...value,
         ...(draining && ["stream-status", "stream-error"].includes(name)
@@ -136,6 +142,7 @@ export async function openStream({
       journal.frame(Buffer.from(raw), {
         event: "stream-frame",
         cellId,
+        ...labelled,
         direction: "in",
         elapsedMs: elapsed(),
         body,
@@ -284,6 +291,7 @@ export async function openStream({
       journal.frame(raw, {
         event: "stream-frame",
         cellId,
+        ...labelled,
         direction: "out",
         elapsedMs: elapsed(),
         body,
