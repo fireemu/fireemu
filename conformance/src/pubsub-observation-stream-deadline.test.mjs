@@ -533,3 +533,23 @@ test("the REST wire sends Seek as POST <subscription>:seek with the time only", 
     },
   ]);
 });
+
+test("the lease and seek constants are the ones the packet states", async () => {
+  const { SEEK } = await import("./pubsub-observation/deadline.mjs");
+  assert.deepEqual(
+    LEASE_PAIR.map((pair) => ({ ...pair })),
+    [
+      { suffix: "", subscriptionSeconds: 600, streamSeconds: 10 },
+      { suffix: "-b", subscriptionSeconds: 10, streamSeconds: 600 },
+    ],
+  );
+  assert.deepEqual(
+    { ...UPDATE },
+    { subscriptionSeconds: 120, openerSeconds: 10, updateSeconds: 30 },
+  );
+  assert.equal(OPENER_SUBSCRIPTION_SECONDS, 30);
+  assert.deepEqual(
+    { ...SEEK },
+    { settleMs: 3000, orderingKey: "k", messages: 3, pullsPerPhase: 6, pullGapMs: 2000 },
+  );
+});
