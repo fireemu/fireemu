@@ -25,13 +25,21 @@ function pubsubWorld({ clock, policy = {} }) {
     afterDrop = "keep",
     update = "later",
     seek = "ok",
+    // Fault and noise options: a refused CREATE or Pull for a name suffix, a refused or unbound
+    // Publish, data that is never delivered, an empty frame before a stream's first delivery.
+    refuseCreate = null,
+    refusePull = null,
+    publishAnswer = null,
+    neverDeliver = null,
+    noiseFrame = false,
   } = policy;
   const topics = new Set(),
     subs = new Map(),
     tokens = new Map(),
     calls = [],
     callTimes = [],
-    frames = [];
+    frames = [],
+    events = [];
   let messageId = 0,
     token = 0;
   const lease = (message, holder, seconds) => {
@@ -46,6 +54,7 @@ function pubsubWorld({ clock, policy = {} }) {
     calls,
     callTimes,
     frames,
+    events,
     subs,
     now: () => EPOCH + clock.value,
     async call(call) {
@@ -63,6 +72,17 @@ function pubsubWorld({ clock, policy = {} }) {
         topics.add(request.name);
         return { ok: true, code: "OK", status: 200, body: { name: request.name } };
       }
+      const refused = {
+        ok: false,
+        code: "PERMISSION_DENIED",
+        status: 403,
+        body: { error: { code: 403, status: "PERMISSION_DENIED" } },
+      };
+      if (method === "CreateSubscription" && refuseCreate && request.name.endsWith(refuseCreate))
+        return refused;
+      if (method === "Pull" && refusePull && request.subscription.endsWith(refusePull))
+        return refused;
+      if (method === "Publish" && publishAnswer) return publishAnswer;
       if (method === "CreateSubscription") {
         subs.set(request.name, { ...request, messages: [] });
         return { ok: true, code: "OK", status: 200, body: { ...request } };
@@ -105,7 +125,9 @@ function pubsubWorld({ clock, policy = {} }) {
       }
       if (method === "Pull") {
         const sub = subs.get(request.subscription);
-        const ready = sub.messages.filter((m) => !m.acked && m.leaseUntil <= clock.value);
+        const ready = sub.messages.filter(
+          (m) => !m.acked && m.leaseUntil <= clock.value && !neverDeliver?.test(atob(m.data)),
+        );
         const received = ready
           .slice(0, request.maxMessages)
           .map((m) => lease(m, "pull", sub.ackDeadlineSeconds));
@@ -148,6 +170,8 @@ function pubsubWorld({ clock, policy = {} }) {
     async open({ opener, meter }) {
       meter.start("stream", "streams");
       meter.frame("out", 16);
+      clock.value += 1000;
+      events.push({ event: "open", at: clock.value, opener });
       const sub = subs.get(opener.subscription);
       const answer = streamLease(opener.streamAckDeadlineSeconds, sub.ackDeadlineSeconds);
       const started = clock.value;
@@ -158,14 +182,30 @@ function pubsubWorld({ clock, policy = {} }) {
       };
       const held = () =>
         sub.messages.filter((m) => m.holder === self && !m.acked && m.leaseUntil > clock.value);
+      let noisy = noiseFrame;
+      const drop = () => {
+        if (self.cancelled) return;
+        self.cancelled = true;
+        for (const m of held())
+          if (afterDrop === "subscription")
+            m.leaseUntil = m.deliveredAt + sub.ackDeadlineSeconds * 1000;
+          else if (afterDrop === "release") m.leaseUntil = clock.value;
+      };
       const stream = {
         async next(timeoutMs = 90000) {
           for (;;) {
             if (self.cancelled || self.terminal) return null;
             const room = Number(opener.maxOutstandingMessages) - held().length;
             const ready = sub.messages
-              .filter((m) => !m.acked && m.leaseUntil <= clock.value)
+              .filter(
+                (m) => !m.acked && m.leaseUntil <= clock.value && !neverDeliver?.test(atob(m.data)),
+              )
               .slice(0, Math.max(0, room));
+            if (ready.length && noisy) {
+              noisy = false;
+              meter.frame("in", 2);
+              return { receivedMessages: [] };
+            }
             if (ready.length) {
               meter.frame("in", 64);
               const items = ready.map((m) => lease(m, self, self.seconds));
@@ -177,7 +217,9 @@ function pubsubWorld({ clock, policy = {} }) {
               return { receivedMessages: items };
             }
             const due = sub.messages
-              .filter((m) => !m.acked && m.leaseUntil > clock.value)
+              .filter(
+                (m) => !m.acked && m.leaseUntil > clock.value && !neverDeliver?.test(atob(m.data)),
+              )
               .map((m) => m.leaseUntil);
             const limit = Math.min(clock.value + timeoutMs, started + 90000);
             const next = Math.min(limit, ...due);
@@ -188,6 +230,8 @@ function pubsubWorld({ clock, policy = {} }) {
         },
         write(body) {
           meter.frame("out", 16);
+          clock.value += 5;
+          events.push({ event: "write", at: clock.value, body });
           for (const id of body.ackIds ?? []) tokens.get(id).acked = true;
           if (body.streamAckDeadlineSeconds !== undefined && update !== "ignore") {
             self.seconds = body.streamAckDeadlineSeconds;
@@ -196,15 +240,12 @@ function pubsubWorld({ clock, policy = {} }) {
           }
         },
         cancel() {
-          if (self.cancelled) return;
-          self.cancelled = true;
-          for (const m of held())
-            if (afterDrop === "subscription")
-              m.leaseUntil = m.deliveredAt + sub.ackDeadlineSeconds * 1000;
-            else if (afterDrop === "release") m.leaseUntil = clock.value;
+          events.push({ event: "cancel", at: clock.value, subscription: opener.subscription });
+          drop();
         },
         dispose() {
-          stream.cancel();
+          events.push({ event: "dispose", at: clock.value, subscription: opener.subscription });
+          drop();
         },
         state: () => ({ terminal: self.terminal, incomplete: false, windowExpired: false }),
       };
@@ -545,11 +586,156 @@ test("the lease and seek constants are the ones the packet states", async () => 
   );
   assert.deepEqual(
     { ...UPDATE },
-    { subscriptionSeconds: 120, openerSeconds: 10, updateSeconds: 30 },
+    { subscriptionSeconds: 120, openerSeconds: 10, updateSeconds: 30, settleMs: 2000 },
   );
   assert.equal(OPENER_SUBSCRIPTION_SECONDS, 30);
   assert.deepEqual(
     { ...SEEK },
     { settleMs: 3000, orderingKey: "k", messages: 3, pullsPerPhase: 6, pullGapMs: 2000 },
   );
+});
+
+const opens = (world) => world.events.filter((item) => item.event === "open");
+const writes = (world) => world.events.filter((item) => item.event === "write");
+
+test("every stream opener carries the cell's deadline and flow-control fields", async () => {
+  const pair = await runDeadline("L1");
+  assert.deepEqual(
+    opens(pair.world).map((item) => item.opener),
+    LEASE_PAIR.map((lease) => ({
+      subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-l1-sub${lease.suffix}`,
+      streamAckDeadlineSeconds: lease.streamSeconds,
+      maxOutstandingMessages: "1",
+      maxOutstandingBytes: "1024",
+    })),
+  );
+  const update = await runDeadline("L2");
+  assert.deepEqual(opens(update.world)[0].opener, {
+    subscription: `projects/fireemu-oracle-idp/subscriptions/fe${RUN}-l2-sub`,
+    streamAckDeadlineSeconds: 10,
+    maxOutstandingMessages: "2",
+    maxOutstandingBytes: "1024",
+  });
+  const opener = await runDeadline("O7");
+  assert.equal(opens(opener.world)[0].opener.streamAckDeadlineSeconds, 7);
+});
+
+test("every opened stream is cancelled and then disposed by the cell", async () => {
+  for (const id of ["L1", "L2", "O4"]) {
+    const { world } = await runDeadline(id);
+    const subscriptions = opens(world).map((item) => item.opener.subscription);
+    for (const name of subscriptions) {
+      const mine = world.events.filter((item) => item.subscription === name);
+      assert.ok(
+        mine.some((item) => item.event === "cancel"),
+        `${id} ${name} cancel`,
+      );
+      assert.ok(
+        mine.some((item) => item.event === "dispose"),
+        `${id} ${name} dispose`,
+      );
+    }
+  }
+});
+
+test("L1 drops both streams before the first poll and polls from the first drop", async () => {
+  const { rows, world } = await runDeadline("L1", { afterDrop: "release" });
+  const cancels = world.events.filter((item) => item.event === "cancel");
+  const firstPull = world.callTimes[world.calls.findIndex((call) => call.method === "Pull")];
+  assert.ok(cancels.length >= 2);
+  assert.ok(cancels.every((item) => EPOCH + item.at <= firstPull));
+  const drop = rows.find((item) => item.event === "lease-drop");
+  assert.equal(firstPull - EPOCH - drop.droppedClock, DROP_POLL_OFFSETS_MS[0]);
+  const observation = row(rows, "lease-pair-observation");
+  assert.equal(observation.lastPollOffsetMs, DROP_POLL_OFFSETS_MS[0]);
+  const redeliveries = rows.filter((item) => item.event === "lease-redelivery");
+  for (const [index, lease] of observation.leases.entries()) {
+    assert.equal(lease.redeliveredSinceDeliveryMs, redeliveries[index].sinceDeliveryMs[1]);
+    assert.equal(lease.redeliveredSinceDropMs, redeliveries[index].sinceDropMs[1]);
+  }
+});
+
+test("L1 stops incomplete on a refused second subscription or a refused poll", async () => {
+  for (const policy of [{ refuseCreate: "-sub-b" }, { refusePull: "-sub-b" }]) {
+    const { result, world } = await runDeadline("L1", policy);
+    assert.equal(result.complete, false, JSON.stringify(policy));
+    assert.equal(result.cleanupClosed, true);
+    assert.equal(world.subs.size, 0);
+  }
+});
+
+test("an unbound publication stops each stream-deadline cell before any stream opens", async () => {
+  for (const id of ["L1", "L2", "O2"])
+    for (const publishAnswer of [
+      {
+        ok: false,
+        code: "PERMISSION_DENIED",
+        status: 403,
+        body: { error: { code: 403, status: "PERMISSION_DENIED" } },
+      },
+      { ok: true, code: "OK", status: 200, body: { messageIds: [] } },
+    ]) {
+      const { result, world } = await runDeadline(id, { publishAnswer });
+      assert.equal(result.complete, false, id);
+      assert.equal(result.cleanupClosed, true, id);
+      if (id !== "L2") assert.equal(opens(world).length, 0, id);
+    }
+});
+
+test("frames without own messages are skipped while waiting for a delivery", async () => {
+  for (const id of ["L1", "L2", "O6"]) {
+    const { result } = await runDeadline(id, { noiseFrame: true });
+    assert.equal(result.complete, true, `${id}: ${result.reason}`);
+  }
+  const opener = row(
+    (await runDeadline("O6", { noiseFrame: true })).rows,
+    "opener-lease-observation",
+  );
+  near(opener.redeliveryMs, 10000, 1500, "redelivery after a noise frame");
+});
+
+test("L2 waits after the update before publishing, ACKs each redelivery, and times from delivery", async () => {
+  const { rows, world, result } = await runDeadline("L2");
+  assert.equal(result.complete, true, result.reason);
+  const update = writes(world).find((item) => item.body.streamAckDeadlineSeconds !== undefined);
+  assert.deepEqual(update.body, { streamAckDeadlineSeconds: UPDATE.updateSeconds });
+  const publishes = world.calls
+    .map((call, index) => ({ call, at: world.callTimes[index] }))
+    .filter((item) => item.call.method === "Publish");
+  assert.ok(publishes[1].at - (EPOCH + update.at) >= 2000, "settle after the update");
+  const acks = writes(world).filter((item) => item.body.ackIds);
+  assert.equal(acks.flatMap((item) => item.body.ackIds).length, 2);
+  const observation = row(rows, "update-lease-observation");
+  const firstFrames = world.frames.filter((frame) => frame.ids.includes("1"));
+  assert.equal(observation.firstRedeliveryMs, firstFrames[1].at - firstFrames[0].at);
+});
+
+test("L2 without a post-update delivery is incomplete", async () => {
+  const { result } = await runDeadline("L2", { neverDeliver: /after-update/ });
+  assert.equal(result.complete, false);
+  assert.equal(result.cleanupClosed, true);
+});
+
+test("K1 acknowledges every delivery before the seek and stops when the first phase is short", async () => {
+  const { world } = await runDeadline("K1");
+  const seekIndex = world.calls.findIndex((call) => call.method === "Seek");
+  const acked = world.calls
+    .slice(0, seekIndex)
+    .filter((call) => call.method === "Acknowledge")
+    .flatMap((call) => call.request.ackIds);
+  assert.equal(acked.length, 3);
+  const short = await runDeadline("K1", { neverDeliver: /ordered2/ });
+  assert.equal(short.result.complete, false);
+  assert.equal(short.world.calls.filter((call) => call.method === "Seek").length, 0);
+});
+
+test("deadline category caps apply to G4 only", () => {
+  assert.deepEqual(categoryCaps("G1", "opener-lease-5"), {
+    create: 2,
+    get: 2,
+    target: 4,
+    cleanupDelete: 2,
+    cleanupGet: 2,
+  });
+  assert.deepEqual(categoryCaps("G7", "update-lease"), { resourceRead: 6, unknownDeleteRead: 6 });
 });

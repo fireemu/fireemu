@@ -33,6 +33,9 @@ export const UPDATE = Object.freeze({
   subscriptionSeconds: 120,
   openerSeconds: 10,
   updateSeconds: 30,
+  // The update frame and the next Publish travel on different connections; the wait keeps the
+  // second delivery after the service has read the update.
+  settleMs: 2000,
 });
 export const OPENER_SUBSCRIPTION_SECONDS = 30;
 export const SEEK = Object.freeze({
@@ -212,6 +215,7 @@ async function updateLease(ctx) {
   const firstDelivered = meter.clock();
   stream.write({ streamAckDeadlineSeconds: UPDATE.updateSeconds });
   const updated = meter.clock();
+  await ctx.wait(UPDATE.settleMs);
   const second = await publishOne(ctx, published, "after-update");
   let firstRedelivered = null,
     secondDelivered = null,
