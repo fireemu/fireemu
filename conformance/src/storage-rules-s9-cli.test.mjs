@@ -168,7 +168,7 @@ describe("storage rules s9 command line", () => {
       assert.match(report.startedAt, /^\d{4}-\d\d-\d\dT/);
       assert.equal(
         Object.keys(report.modules).length,
-        9,
+        11,
         "the local report carries the module pins",
       );
       assert.deepEqual(readdirSync(out).sort(), [

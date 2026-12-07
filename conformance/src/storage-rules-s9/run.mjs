@@ -1,14 +1,15 @@
 // Storage Rules observation: the 2026-11-08 sibling audit (family s9: S1-S4, S7-S10) and the
-// non-ASCII `lower()`/`upper()` observation (family case). Every command that sends names its family.
+// non-ASCII `lower()`/`upper()` observation (family case) and the Firestore calls of a Storage
+// ruleset (family xsvc). Every command that sends names its family.
 //
-//   node run.mjs record-production --plan <s9|case> --baseline <absent|projects/.../rulesets/ID> --out <new dir>
+//   node run.mjs record-production --plan <s9|case|xsvc> --baseline <absent|projects/.../rulesets/ID> --out <new dir>
 //                                                   coordinator only: ADC, project lock, sends
-//   node run.mjs record-local --plan <s9|case> [--origin http://127.0.0.1:PORT] --out <new dir> [--rows a,b] [--recordings N]
+//   node run.mjs record-local --plan <s9|case|xsvc> [--origin http://127.0.0.1:PORT] --out <new dir> [--rows a,b] [--recordings N]
 //                                                   against fireemu or the official Storage emulator
 //   node run.mjs readback --run-dir <dir>           the A2 read-back (reads only; the family is the run's own)
 //   node run.mjs recover --run-dir <dir>            coordinator only: finish a run that stopped (release back
 //                                                   to the baseline, own rulesets and objects deleted)
-//   node run.mjs table --plan <s9|case> --run label=dir [--run label=dir ...]
+//   node run.mjs table --plan <s9|case|xsvc> --run label=dir [--run label=dir ...]
 //
 // The recorder never writes a ledger row; it prints the run report for the coordinator.
 
@@ -24,15 +25,19 @@ import { installEgressGuard } from "../storage-signed-put/egress.mjs";
 import { renderLoads, renderTable } from "./judge.mjs";
 import { observe, readback } from "./observe.mjs";
 import { CASE_PLAN } from "./plan-case.mjs";
+import { XSVC_PLAN } from "./plan-xsvc.mjs";
 import { BUCKET, PROJECT, RECORDINGS, S9_PLAN, newRunId } from "./plan.mjs";
 import { readCase, renderReading } from "./reading.mjs";
+import { readXsvc, renderXsvc } from "./reading-xsvc.mjs";
 import { validateBaseline } from "./guard.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MODULES = [
   "plan.mjs",
   "plan-case.mjs",
+  "plan-xsvc.mjs",
   "reading.mjs",
+  "reading-xsvc.mjs",
   "guard.mjs",
   "judge.mjs",
   "wire.mjs",
@@ -48,7 +53,7 @@ const PRODUCTION_HOSTS = [
 ];
 
 /** The families of the observation; a command names one with `--plan`. */
-export const PLANS = Object.freeze({ s9: S9_PLAN, case: CASE_PLAN });
+export const PLANS = Object.freeze({ s9: S9_PLAN, case: CASE_PLAN, xsvc: XSVC_PLAN });
 
 export function planFor(id) {
   if (typeof id !== "string" || !Object.hasOwn(PLANS, id)) throw new Error(`unknown plan ${id}`);
@@ -183,8 +188,9 @@ export function tokenSource({ mint, now = Date.now, maxAgeMs = 40 * 60_000 }) {
   };
 }
 
-/** What the case family adds to a report: the verdict of its rows against the candidates (no table). */
+/** What the case and xsvc families add to a report: the reading of their rows (no table). */
 export function readingOf(plan, report) {
+  if (plan.id === "xsvc") return { reading: readXsvc(report.rows ?? [], plan) };
   if (plan.id !== "case") return {};
   const reading = readCase(report.rows ?? [], plan);
   return {
@@ -603,6 +609,18 @@ function tableCommand() {
     runs.push({ label, rows: results.rows, loads: results.loads });
   });
   if (runs.length === 0) throw new Error("--run label=dir is required");
+  if (plan.id === "xsvc") {
+    const text = `${renderXsvc(
+      runs.map((run) => ({
+        label: run.label,
+        reading: readXsvc(run.rows, plan, {
+          recordings: Math.max(1, ...run.rows.map((row) => row.recording)),
+        }),
+      })),
+    )}\n\n${renderLoads(runs)}`;
+    console.log(text);
+    return text;
+  }
   if (plan.id === "case") {
     const text = runs
       .map((run) => {

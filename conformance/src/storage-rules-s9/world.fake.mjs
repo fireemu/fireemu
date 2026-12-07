@@ -39,6 +39,7 @@ const noRelease = (project) =>
  * @param {(row: object, P: string) => boolean} [options.allow] whether the active program lets a row through
  * @param {Array<{match: (req: object) => boolean, answer: object|"transport"}>} [options.faults] one-shot answers
  * @param {Set<string>} [options.refuseNames] object names a create refuses with 400
+ * @param {(source: string) => boolean} [options.refuseSource] rule sources a ruleset create (or a local setRules) refuses with 400
  */
 export function createWorld({
   plan = S9_PLAN,
@@ -49,6 +50,7 @@ export function createWorld({
   allow = (row) => row.plan === "allow",
   faults = [],
   refuseNames = new Set(),
+  refuseSource = () => false,
 }) {
   const baselineRulesets = [
     {
@@ -167,7 +169,8 @@ export function createWorld({
     if (path === "/internal/setRules") {
       const body = JSON.parse(Buffer.from(request.body).toString("utf8"));
       const source = body.rules.files[0].content;
-      if (/allow [a-z, ]+: if ;/.test(source)) return reply(400, { error: "compile" });
+      if (/allow [a-z, ]+: if ;/.test(source) || refuseSource(source))
+        return reply(400, { error: "compile" });
       world.local.rulesSource = source;
       world.sources.push(source);
       const program = programOf(source);
@@ -265,7 +268,11 @@ export function createWorld({
       if (rest === "rulesets" && method === "POST") {
         const body = JSON.parse(Buffer.from(request.body).toString("utf8"));
         const content = body.source.files[0].content;
-        if (/allow [a-z, ]+: if ;/.test(content) || content.includes("COMPILE_ERROR"))
+        if (
+          /allow [a-z, ]+: if ;/.test(content) ||
+          content.includes("COMPILE_ERROR") ||
+          refuseSource(content)
+        )
           return reply(400, {
             error: { code: 400, message: "Compilation failed", status: "INVALID_ARGUMENT" },
           });
