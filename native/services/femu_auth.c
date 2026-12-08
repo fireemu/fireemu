@@ -850,11 +850,16 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
                                      uint64_t refresh_epoch,
                                      femu_arena_t *arena,
                                      uint8_t out_mac[32]) {
-  uint8_t *msg = (uint8_t *)femu_arena_alloc(arena, 8U + uid.len);
+  /* The purpose label, NUL included, keeps this MAC apart from the secret's other MACs (the password hash is
+   * HMAC(secret, password) over arbitrary bytes). */
+  static const char kLabel[] = "femu-refresh";
+  const size_t label_len = sizeof(kLabel);
+  uint8_t *msg = (uint8_t *)femu_arena_alloc(arena, label_len + 8U + uid.len);
   if (msg == NULL) return false;
-  femu_tx_pack_u64_be(msg, refresh_epoch);
-  if (uid.len > 0U) memcpy(msg + 8U, uid.ptr, uid.len);
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, 8U + uid.len), out_mac);
+  memcpy(msg, kLabel, label_len);
+  femu_tx_pack_u64_be(msg + label_len, refresh_epoch);
+  if (uid.len > 0U) memcpy(msg + label_len + 8U, uid.ptr, uid.len);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, label_len + 8U + uid.len), out_mac);
   return true;
 }
 

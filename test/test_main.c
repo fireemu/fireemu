@@ -15344,6 +15344,114 @@ static FEMU_TEST_NOINLINE void test_m8_id_token_emulator_profile(void) {
   femu_arena_destroy(&arena);
 }
 
+/* The refresh token's MAC is the session secret's under its own label (`femu-refresh` and a NUL before the epoch
+ * and the uid), so it never equals the secret's MAC of the same bytes for another purpose: the password hash is
+ * HMAC(secret, password), and a password spelling the epoch and the uid has a different MAC. A refresh token whose
+ * MAC, uid or epoch is altered in any way is INVALID_REFRESH_TOKEN and changes nothing. */
+static FEMU_TEST_NOINLINE void test_m8_refresh_token_mac(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  svc.project_id = femu_slice_from_cstr("p1");
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  static char rt[512];
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signUp",
+               "{\"localId\":\"mac-user\",\"email\":\"mac@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") ==
+        200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "refreshToken", rt, sizeof(rt)));
+  /* `rt.<b64url uid>.<epoch>.<b64url mac>` */
+  CHECK(strncmp(rt, "rt.", 3U) == 0);
+  char *uid_b64 = rt + 3;
+  char *dot2 = strchr(uid_b64, '.');
+  CHECK(dot2 != NULL);
+  char *epoch_text = dot2 + 1;
+  char *dot3 = strchr(epoch_text, '.');
+  CHECK(dot3 != NULL);
+  const char *mac_b64 = dot3 + 1;
+  femu_slice_t uid;
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)uid_b64, (size_t)(dot2 - uid_b64)), &arena, &uid) ==
+        FEMU_CRYPTO_OK);
+  CHECK(femu_slice_eq(uid, femu_slice_from_cstr("mac-user")));
+  uint64_t epoch = 0ULL;
+  for (const char *q = epoch_text; q < dot3; q++) {
+    CHECK(*q >= '0' && *q <= '9');
+    epoch = epoch * 10ULL + (uint64_t)(*q - '0');
+  }
+  uint8_t msg[64], mac[32];
+  for (size_t k = 0U; k < 8U; k++) msg[k] = (uint8_t)(epoch >> (56U - 8U * k));
+  memcpy(msg + 8U, uid.ptr, uid.len);
+  femu_slice_t unlabeled = femu_slice_from_bytes(msg, 8U + uid.len);
+  /* What a password of these very bytes would hash to (`auth_hash_password_hex`). */
+  femu_hmac_sha256(svc.jwt_secret, unlabeled, mac);
+  femu_slice_t unlabeled_b64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(mac, 16U), &arena, &unlabeled_b64) == FEMU_CRYPTO_OK);
+  CHECK(!femu_slice_eq(femu_slice_from_cstr(mac_b64), unlabeled_b64));
+  uint8_t labeled[96];
+  static const char kLabel[] = "femu-refresh";
+  memcpy(labeled, kLabel, sizeof(kLabel)); /* the label and its NUL */
+  memcpy(labeled + sizeof(kLabel), msg, 8U + uid.len);
+  femu_hmac_sha256(svc.jwt_secret, femu_slice_from_bytes(labeled, sizeof(kLabel) + 8U + uid.len), mac);
+  femu_slice_t labeled_b64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(mac, 16U), &arena, &labeled_b64) == FEMU_CRYPTO_OK);
+  CHECK(femu_slice_eq(femu_slice_from_cstr(mac_b64), labeled_b64));
+  CHECK(it_refresh(&c, rt) == 200U);
+
+  /* Altered tokens: a flipped MAC byte, a truncated MAC, another uid, the next epoch, a leading zero, zero padding to
+   * more than twenty digits, the unlabeled MAC, a 21-digit epoch, and one past 2^64 - 1. */
+  {
+    char other_uid_b64[64];
+    femu_slice_t ob;
+    CHECK(femu_base64url_encode(femu_slice_from_cstr("mac-userx"), &arena, &ob) == FEMU_CRYPTO_OK);
+    snprintf(other_uid_b64, sizeof(other_uid_b64), "%.*s", (int)ob.len, (const char *)ob.ptr);
+    CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts", "{\"localId\":\"mac-userx\",\"email\":\"macx@example.com\"}") ==
+          200U);
+    femu_slice_t mac_raw;
+    CHECK(femu_base64url_decode(femu_slice_from_cstr(mac_b64), &arena, &mac_raw) == FEMU_CRYPTO_OK && mac_raw.len == 16U);
+    uint8_t flipped[16];
+    memcpy(flipped, mac_raw.ptr, 16U);
+    flipped[7] ^= 0x01U;
+    femu_slice_t flipped_b64, short_b64;
+    CHECK(femu_base64url_encode(femu_slice_from_bytes(flipped, 16U), &arena, &flipped_b64) == FEMU_CRYPTO_OK);
+    CHECK(femu_base64url_encode(femu_slice_from_bytes(mac_raw.ptr, 15U), &arena, &short_b64) == FEMU_CRYPTO_OK);
+    char head[256];
+    snprintf(head, sizeof(head), "rt.%.*s.", (int)(dot2 - uid_b64), uid_b64);
+    const char *bad[8];
+    bad[0] = mf_fmt("%s%llu.%.*s", head, (unsigned long long)epoch, (int)flipped_b64.len, (const char *)flipped_b64.ptr);
+    bad[1] = mf_fmt("%s%llu.%.*s", head, (unsigned long long)epoch, (int)short_b64.len, (const char *)short_b64.ptr);
+    bad[2] = mf_fmt("rt.%s.%llu.%s", other_uid_b64, (unsigned long long)epoch, mac_b64);
+    bad[3] = mf_fmt("%s%llu.%s", head, (unsigned long long)(epoch + 1ULL), mac_b64);
+    static char b4[512], b5[512], b6[512];
+    snprintf(b4, sizeof(b4), "%s0%llu.%s", head, (unsigned long long)epoch, mac_b64);
+    snprintf(b5, sizeof(b5), "%s000000000000000000000%llu.%s", head, (unsigned long long)epoch, mac_b64);
+    snprintf(b6, sizeof(b6), "%s%llu.%.*s", head, (unsigned long long)epoch, (int)unlabeled_b64.len,
+             (const char *)unlabeled_b64.ptr);
+    static char b0[512], b1[512], b2[512], b3[512];
+    snprintf(b0, sizeof(b0), "%s", bad[0]);
+    snprintf(b1, sizeof(b1), "%s", bad[1]);
+    snprintf(b2, sizeof(b2), "%s", bad[2]);
+    snprintf(b3, sizeof(b3), "%s", bad[3]);
+    static char b7[512], b8[512];
+    snprintf(b7, sizeof(b7), "%s123456789012345678901.%s", head, mac_b64);
+    snprintf(b8, sizeof(b8), "%s18446744073709551616.%s", head, mac_b64);
+    const char *const all[] = {b0, b1, b2, b3, b4, b5, b6, b7, b8};
+    for (size_t i = 0U; i < sizeof(all) / sizeof(all[0]); i++) {
+      CHECK(it_refresh(&c, all[i]) == 400U && al_has(&c, "\"INVALID_REFRESH_TOKEN\""));
+    }
+  }
+  CHECK(it_refresh(&c, rt) == 200U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* The administrator's factors (reference `parse_phone_factors`, `check_phone_factors`, `set_phone_factors`):
  * `mfaInfo` of a created account and `mfa.enrollments` of an update are phone factors with new ids; an update's
  * list replaces every factor and an empty `mfa` clears them; the whole list is judged before anything changes. */
@@ -23010,6 +23118,7 @@ int main(void) {
   test_auth_origin_live();
   test_m8_mfa_totp();
   test_m8_id_token_emulator_profile();
+  test_m8_refresh_token_mac();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
