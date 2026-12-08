@@ -607,7 +607,7 @@ static bool alloc_unique_auto_uid(const femu_cow_btree_t *tree,
   uint64_t seq = start_seq < 1ULL ? 1ULL : start_seq;
   for (;;) {
     char auto_uid[48];
-    int un = snprintf(auto_uid, sizeof(auto_uid), "user-%" PRIu64, seq);
+    int un = snprintf(auto_uid, sizeof(auto_uid), "femuUser%020" PRIu64, seq);
     femu_slice_t cand = femu_slice_from_bytes((const uint8_t *)auto_uid, (size_t)un);
     femu_slice_t uk = auth_uid_key(arena, cand);
     if (uk.ptr == NULL) return false;
