@@ -6885,7 +6885,7 @@ static void fs_put_write_result_json(svc_buf_t *rb, const fs_staged_write_t *w) 
 
 #define FEMU_FS_DEFAULT_LIST_PAGE_SIZE 100U
 #define FEMU_FS_MAX_LIST_PAGE_SIZE 300U
-#define FEMU_FS_MAX_PAGE_TOKEN_BYTES 8192U
+#define FEMU_FS_MAX_PAGE_TOKEN_BYTES 16384U
 
 static uint32_t svc_err_to_grpc_code(femu_svc_err_t err, const char **out_msg);
 
@@ -6896,33 +6896,105 @@ static uint64_t fs_fnv1a(uint64_t h, femu_slice_t s) {
   return (h ^ 0x7CU) * 0x00000100000001B3ULL; /* field separator */
 }
 
+static bool pb_parse_array_value_msg(femu_slice_t pb, femu_arena_t *arena, femu_value_t *out_arr);
+
+/* The most bytes of order values a `ListDocuments` page token carries (`local.rs`
+ * MAX_TOKEN_CURSOR_BYTES). */
+#define FEMU_FS_MAX_TOKEN_CURSOR_BYTES 1536U
+
+/* The session a token belongs to: one issued before a reset or a wipe names another listing
+ * (the reference's epoch and database generation). */
+static uint64_t fs_fnv1a_session(uint64_t h, const femu_services_t *svc) {
+  uint8_t gen[8];
+  for (size_t i = 0U; i < 8U; i++) gen[i] = (uint8_t)(svc->db_incarnation >> (8U * i));
+  return fs_fnv1a(h, femu_slice_from_bytes(gen, sizeof(gen)));
+}
+
 /* A page token names the last entry of the page it follows and the listing it belongs to:
- * base64url(16 hex digits of the listing identity, '\n', the entry). It is client-supplied text:
- * anything that does not decode to exactly that for this listing is refused. */
-static bool fs_page_token_encode(uint64_t identity, femu_slice_t last, femu_arena_t *arena, femu_slice_t *out) {
+ * base64url(16 hex digits of the listing identity, '\n', the entry). An ordered `ListDocuments`
+ * page adds '\n' and base64url of a `Cursor` message holding the order values that entry had
+ * (`order_values`, an array, or NULL), so the next page continues after them whatever became of
+ * the document; values past the bound are left out. A token is client-supplied text: anything
+ * that does not decode to exactly that for this listing is refused. */
+static bool fs_page_token_encode(uint64_t identity,
+                                 femu_slice_t last,
+                                 const femu_value_t *order_values,
+                                 femu_arena_t *arena,
+                                 femu_slice_t *out) {
   svc_buf_t raw;
   sbuf_init(&raw, arena, last.len + 24U);
   char hex[20];
   int hn = snprintf(hex, sizeof(hex), "%016" PRIx64 "\n", identity);
   (void)sbuf_put(&raw, hex, (size_t)hn);
   (void)sbuf_put(&raw, last.ptr, last.len);
+  if (order_values != NULL && order_values->kind == FEMU_VAL_ARRAY && order_values->u.array_val.count > 0U) {
+    svc_buf_t cur;
+    sbuf_init(&cur, arena, 64U);
+    bool ok = true;
+    for (size_t i = 0U; ok && i < order_values->u.array_val.count; i++) {
+      svc_buf_t one;
+      sbuf_init(&one, arena, 32U);
+      ok = encode_pb_value(&one, &order_values->u.array_val.items[i], 0U) &&
+           sbuf_put_tag_len(&cur, 1U, one.len) && sbuf_put(&cur, one.buf, one.len);
+      sbuf_free(&one);
+    }
+    if (ok && cur.len > 0U && cur.len <= FEMU_FS_MAX_TOKEN_CURSOR_BYTES) {
+      femu_slice_t cur_b64;
+      if (femu_base64url_encode(femu_slice_from_bytes(cur.buf, cur.len), arena, &cur_b64) != FEMU_CRYPTO_OK) {
+        sbuf_free(&cur);
+        sbuf_free(&raw);
+        return false;
+      }
+      (void)sbuf_put_byte(&raw, '\n');
+      (void)sbuf_put(&raw, cur_b64.ptr, cur_b64.len);
+    }
+    sbuf_free(&cur);
+    if (!ok) {
+      sbuf_free(&raw);
+      return false;
+    }
+  }
   femu_slice_t raw_sl;
   if (!sbuf_finish_arena(&raw, &raw_sl)) return false;
   return femu_base64url_encode(raw_sl, arena, out) == FEMU_CRYPTO_OK;
 }
 
-static bool fs_page_token_decode(femu_slice_t token, uint64_t identity, femu_arena_t *arena, femu_slice_t *out_last) {
+/* `out_values` (may be NULL: the listing takes no order values, and a token that carries any is
+ * refused) receives the decoded order values as an array, with no items when the token has none. */
+static bool fs_page_token_decode(femu_slice_t token,
+                                 uint64_t identity,
+                                 femu_arena_t *arena,
+                                 femu_slice_t *out_last,
+                                 femu_value_t *out_values) {
+  if (out_values != NULL) {
+    memset(out_values, 0, sizeof(*out_values));
+    out_values->kind = FEMU_VAL_ARRAY;
+  }
   if (token.len == 0U || token.len > FEMU_FS_MAX_PAGE_TOKEN_BYTES) return false;
   femu_slice_t raw;
   if (femu_base64url_decode(token, arena, &raw) != FEMU_CRYPTO_OK) return false;
   char hex[20];
   int hn = snprintf(hex, sizeof(hex), "%016" PRIx64 "\n", identity);
   if (raw.len <= (size_t)hn || memcmp(raw.ptr, hex, (size_t)hn) != 0) return false;
+  size_t last_end = raw.len;
   for (size_t i = (size_t)hn; i < raw.len; i++) {
-    if (raw.ptr[i] < 0x20U || raw.ptr[i] == 0x7FU) return false;
+    if (raw.ptr[i] == '\n' && last_end == raw.len) {
+      last_end = i; /* the order values follow; base64url has no control character */
+    } else if (raw.ptr[i] < 0x20U || raw.ptr[i] == 0x7FU) {
+      return false;
+    }
   }
-  *out_last = femu_slice_from_bytes(raw.ptr + (size_t)hn, raw.len - (size_t)hn);
-  return true;
+  if (last_end == (size_t)hn) return false;
+  *out_last = femu_slice_from_bytes(raw.ptr + (size_t)hn, last_end - (size_t)hn);
+  if (last_end == raw.len) return true;
+  femu_slice_t cur_b64 = femu_slice_from_bytes(raw.ptr + last_end + 1U, raw.len - last_end - 1U);
+  femu_slice_t cur;
+  if (out_values == NULL || cur_b64.len == 0U || cur_b64.len > 2U * FEMU_FS_MAX_TOKEN_CURSOR_BYTES ||
+      femu_base64url_decode(cur_b64, arena, &cur) != FEMU_CRYPTO_OK || cur.len == 0U ||
+      cur.len > FEMU_FS_MAX_TOKEN_CURSOR_BYTES) {
+    return false;
+  }
+  return pb_parse_array_value_msg(cur, arena, out_values) && out_values->u.array_val.count > 0U;
 }
 
 /* `pageSize`: negative is refused, zero or absent is the default. */
@@ -7145,8 +7217,9 @@ static bool rest_list_documents(femu_services_t *svc,
   femu_svc_err_t shape_err = validate_structured_query(&sq, proj, db);
   if (shape_err != FEMU_SVC_OK) FS_LIST_FAIL(shape_err);
 
-  /* The listing a token belongs to: parent, collection, mask, order and `showMissing`. */
+  /* The listing a token belongs to: parent, collection, mask, order, `showMissing` and session. */
   uint64_t identity = fs_fnv1a(0xCBF29CE484222325ULL, femu_slice_from_cstr("ListDocuments"));
+  identity = fs_fnv1a_session(identity, svc);
   identity = fs_fnv1a(identity, proj);
   identity = fs_fnv1a(identity, db);
   identity = fs_fnv1a(identity, parent_rel);
@@ -7171,10 +7244,32 @@ static bool rest_list_documents(femu_services_t *svc,
   femu_slice_t col_prefix;
   if (!sbuf_finish_arena(&cb, &col_prefix)) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
 
+  /* The order a cursor follows: the explicit clauses, then `__name__` unless one of them is it. */
+  size_t cursor_arity = order_cnt;
+  for (size_t i = 0U; i < order_cnt; i++) {
+    if (femu_slice_eq(orders[i].field_path, femu_slice_from_cstr("__name__"))) break;
+    if (i + 1U == order_cnt) cursor_arity = order_cnt + 1U;
+  }
+
   bool has_after = false;
   femu_slice_t after = femu_slice_from_cstr("");
+  femu_value_t after_values;
+  memset(&after_values, 0, sizeof(after_values));
+  after_values.kind = FEMU_VAL_ARRAY;
   if (femu_svc_get_qparam(qp, "pageToken", &v) && v.len > 0U) {
-    if (!fs_page_token_decode(v, identity, arena, &after)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    if (!fs_page_token_decode(v, identity, arena, &after, order_cnt > 0U ? &after_values : NULL)) {
+      FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    }
+    /* Order values, when the token has them: one per clause of the order, ending in the name of
+     * the entry itself. */
+    size_t given = after_values.u.array_val.count;
+    if (given > 0U) {
+      const femu_value_t *last_value = &after_values.u.array_val.items[given - 1U];
+      if (given != cursor_arity || last_value->kind != FEMU_VAL_REFERENCE ||
+          !femu_slice_eq(last_value->u.slice_val, after)) {
+        FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+      }
+    }
     /* The entry must be a document name directly in this collection. */
     if (after.len <= col_prefix.len || memcmp(after.ptr, col_prefix.ptr, col_prefix.len) != 0) {
       FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
@@ -7216,10 +7311,20 @@ static bool rest_list_documents(femu_services_t *svc,
       authorize_query_from_constraints(svc, proj, db, &proof, rtree, auth, admin_bypass, now, arena);
   if (auth_err != FEMU_SVC_OK) FS_LIST_FAIL(auth_err);
 
+  /* A token with order values continues after them (`local.rs`: `page_query.start_at`); the proof
+   * above and the read a transaction records are of the listing without the cursor. */
+  femu_structured_query_t page_query = sq;
+  bool after_by_values = has_after && after_values.u.array_val.count > 0U;
+  if (after_by_values) {
+    page_query.start_at.present = true;
+    page_query.start_at.before = false;
+    page_query.start_at.values = after_values.u.array_val.items;
+    page_query.start_at.value_count = after_values.u.array_val.count;
+  }
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   femu_svc_err_t qerr =
-      femu_fs_run_query_ex(svc, proj, db, &sq, rtree, false, auth, true, now, arena, &docs, &dcnt, NULL);
+      femu_fs_run_query_ex(svc, proj, db, &page_query, rtree, false, auth, true, now, arena, &docs, &dcnt, NULL);
   if (qerr != FEMU_SVC_OK) FS_LIST_FAIL(qerr);
   if (rtx != NULL && !tx_record_query_read(svc, rtx, proj, db, &sq, now, arena)) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
 
@@ -7278,11 +7383,12 @@ static bool rest_list_documents(femu_services_t *svc,
   }
 
   size_t first = 0U;
-  if (has_after) {
+  if (has_after && !after_by_values) {
     if (order_cnt == 0U) {
       while (first < listed_cnt && femu_slice_cmp(listed[first].name, after) <= 0) first++;
     } else {
-      /* After the named document at its place in the order; one that left the result restarts. */
+      /* A token whose order values were past the bound: after the named document at its place in
+       * the order; one that left the result restarts (`local.rs` cursor_after_document). */
       for (size_t i = 0U; i < listed_cnt; i++) {
         if (femu_slice_eq(listed[i].name, after)) {
           first = i + 1U;
@@ -7319,7 +7425,30 @@ static bool rest_list_documents(femu_services_t *svc,
     /* A token only while something follows the page. */
     if (remaining > emit) {
       femu_slice_t tok;
-      if (!fs_page_token_encode(identity, listed[first + emit - 1U].name, arena, &tok)) {
+      const fs_listed_doc_t *last_entry = &listed[first + emit - 1U];
+      femu_value_t order_values;
+      memset(&order_values, 0, sizeof(order_values));
+      order_values.kind = FEMU_VAL_ARRAY;
+      if (order_cnt > 0U && last_entry->doc != NULL) {
+        femu_value_t *items = (femu_value_t *)femu_arena_alloc(arena, cursor_arity * sizeof(femu_value_t));
+        if (items == NULL) {
+          sbuf_free(&rb);
+          FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
+        }
+        size_t filled = 0U;
+        for (size_t i = 0U; i < cursor_arity; i++) {
+          femu_value_t name_tmp;
+          const femu_value_t *ov = resolve_doc_field_or_name(
+              last_entry->doc, i < order_cnt ? orders[i].field_path : femu_slice_from_cstr("__name__"), &name_tmp);
+          if (ov == NULL) break;
+          items[filled++] = *ov;
+        }
+        if (filled == cursor_arity) {
+          order_values.u.array_val.items = items;
+          order_values.u.array_val.count = filled;
+        }
+      }
+      if (!fs_page_token_encode(identity, last_entry->name, &order_values, arena, &tok)) {
         sbuf_free(&rb);
         FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
       }
@@ -7402,13 +7531,14 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   }
   /* A token is a cursor of collection ids; the reference continues it under another parent. */
   uint64_t identity = fs_fnv1a(0xCBF29CE484222325ULL, femu_slice_from_cstr("ListCollectionIds"));
+  identity = fs_fnv1a_session(identity, svc);
   bool has_after = false;
   femu_slice_t after = femu_slice_from_cstr("");
   const femu_json_val_t *jtok = femu_json_object_get(&jbody, femu_slice_from_cstr("pageToken"));
   if (jtok != NULL && jtok->kind != FEMU_JSON_NULL) {
     if (jtok->kind != FEMU_JSON_STRING) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     if (jtok->u.str_val.len > 0U) {
-      if (!fs_page_token_decode(jtok->u.str_val, identity, arena, &after)) {
+      if (!fs_page_token_decode(jtok->u.str_val, identity, arena, &after, NULL)) {
         FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
       }
       has_after = true;
@@ -7446,7 +7576,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
     (void)sbuf_put_byte(&rb, ']');
     if (remaining > emit) {
       femu_slice_t tok;
-      ok = fs_page_token_encode(identity, ids.ids[first + emit - 1U], arena, &tok);
+      ok = fs_page_token_encode(identity, ids.ids[first + emit - 1U], NULL, arena, &tok);
       if (ok) {
         (void)sbuf_puts(&rb, ",\"nextPageToken\":");
         (void)sbuf_put_json_str(&rb, tok);

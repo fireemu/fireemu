@@ -15646,6 +15646,243 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_list_documents(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* Re-encodes a page token with `tail` in place of everything after the document name (the order
+ * values), or with `name_suffix` appended to the name when `tail` is NULL. */
+static bool fsc_token_tamper(femu_arena_t *arena, const char *tok, const char *tail, const char *name_suffix,
+                             char *out, size_t out_cap) {
+  femu_slice_t raw;
+  if (femu_base64url_decode(femu_slice_from_cstr(tok), arena, &raw) != FEMU_CRYPTO_OK) return false;
+  size_t nl1 = 0U;
+  while (nl1 < raw.len && raw.ptr[nl1] != '\n') nl1++;
+  size_t nl2 = nl1 + 1U;
+  while (nl2 < raw.len && raw.ptr[nl2] != '\n') nl2++;
+  if (nl1 >= raw.len) return false;
+  char buf[8192];
+  size_t extra = strlen(tail != NULL ? tail : name_suffix);
+  if (raw.len + extra + 1U > sizeof(buf)) return false;
+  memcpy(buf, raw.ptr, nl2);
+  size_t n = nl2;
+  if (tail != NULL) {
+    memcpy(buf + n, tail, extra);
+    n += extra;
+  } else {
+    memcpy(buf + n, name_suffix, extra);
+    n += extra;
+    memcpy(buf + n, raw.ptr + nl2, raw.len - nl2);
+    n += raw.len - nl2;
+  }
+  femu_slice_t enc;
+  if (femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)buf, n), arena, &enc) != FEMU_CRYPTO_OK) return false;
+  if (enc.len + 1U > out_cap) return false;
+  memcpy(out, enc.ptr, enc.len);
+  out[enc.len] = '\0';
+  return true;
+}
+
+/* Walks an ordered listing by its tokens and writes the last path segment of every document, in
+ * the order served, as one string ("d1,d2,"). Stops after `max_pages`. */
+static void fsc_list_walk(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *path,
+                          const char *base_query, char *tok, size_t tok_cap, size_t max_pages, char *out,
+                          size_t out_cap) {
+  size_t w = strlen(out);
+  for (size_t page = 0U; page < max_pages; page++) {
+    char q[4096];
+    femu_slice_t rb;
+    if (tok[0] != '\0') {
+      snprintf(q, sizeof(q), "%s&pageToken=%s", base_query, tok);
+    } else {
+      snprintf(q, sizeof(q), "%s", base_query);
+    }
+    CHECK(fsc_req(svc, arena, now, "GET", path, q, "owner", "", &rb) == 200U);
+    for (size_t i = 0U; i + 8U <= rb.len; i++) {
+      if (memcmp(rb.ptr + i, "\"name\":\"", 8U) != 0) continue;
+      size_t st = i + 8U, en = st;
+      while (en < rb.len && rb.ptr[en] != '"') en++;
+      size_t seg = en;
+      while (seg > st && rb.ptr[seg - 1U] != '/') seg--;
+      if (w + (en - seg) + 2U < out_cap) {
+        memcpy(out + w, rb.ptr + seg, en - seg);
+        w += en - seg;
+        out[w++] = ',';
+        out[w] = '\0';
+      }
+    }
+    if (!fsc_json_str(rb, "nextPageToken", tok, tok_cap)) {
+      tok[0] = '\0';
+      return;
+    }
+  }
+}
+
+/* An ordered listing's token carries the order values its page ended on (`local.rs`
+ * list_page_token), so the next page continues after them whatever became of that document; a
+ * token issued before a reset belongs to another listing. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_list_page_tokens(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  char tok[4096] = "";
+  char seen[256] = "";
+  char body[4096];
+  char q[8192];
+
+#define FSC_PUT_N(doc, n) \
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pt/" doc, "", "owner", \
+                "{\"fields\":{\"n\":{\"integerValue\":\"" n "\"},\"g\":{\"stringValue\":\"same\"}}}", &rb) == 200U)
+  FSC_PUT_N("d1", "1");
+  FSC_PUT_N("d2", "2");
+  FSC_PUT_N("d3", "3");
+  FSC_PUT_N("d4", "4");
+  FSC_PUT_N("d5", "5");
+
+  /* The last document of a page is deleted: the next page still continues after its values. */
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,") == 0 && tok[0] != '\0');
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d2", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,d3,d4,d5,") == 0 && tok[0] == '\0');
+
+  /* It moves behind the cursor: the walk does not go back to the start. Ahead of it, the document
+   * is met again at its new place, and the walk still ends. */
+  FSC_PUT_N("d2", "2");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  FSC_PUT_N("d2", "0");
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,d3,d4,d5,") == 0 && tok[0] == '\0');
+  FSC_PUT_N("d2", "2");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  FSC_PUT_N("d2", "9");
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,d3,d4,d5,d2,") == 0 && tok[0] == '\0');
+  FSC_PUT_N("d2", "2");
+
+  /* Descending, two order fields, and equal values (the name breaks the tie in the last direction). */
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n%20desc&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d4", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n%20desc&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,d2,d1,") == 0);
+  FSC_PUT_N("d4", "4");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g%20desc&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d4", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g%20desc&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,d2,d1,") == 0);
+  FSC_PUT_N("d4", "4");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g,n%20desc&pageSize=3", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d3", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g,n%20desc&pageSize=3", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,d2,d1,") == 0);
+  FSC_PUT_N("d3", "3");
+
+  /* The token is client text: order values that do not decode, are too many or too few, name
+   * another document, or ride on an unordered listing are refused, as is anything after them. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "orderBy=n&pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  {
+    static const char *const kTails[] = {
+        "",                 /* no order values: continues by position */
+        "\n",               /* an empty values part */
+        "\n!!!!",           /* not base64 */
+        "\nAAAA",           /* not a cursor */
+        "\nCgIQAg",         /* one value where two are due */
+        "\nCgIQAgoCEAIKAhAC", /* three values */
+        "\nCgIQAgoCEAI",    /* the last value is not the document's name */
+        "\nCgIQAgoDKgF4",   /* a reference to another name */
+    };
+    char bad[4096];
+    for (size_t i = 0U; i < sizeof(kTails) / sizeof(kTails[0]); i++) {
+      CHECK(fsc_token_tamper(&arena, tok, kTails[i], NULL, bad, sizeof(bad)));
+      snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", bad);
+      CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == (i == 0U ? 200U : 400U));
+      if (i == 0U) {
+        CHECK(fsc_has(rb, "/pt/d3\"") && fsc_has(rb, "/pt/d4\""));
+      } else {
+        CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+      }
+    }
+    /* A name outside the collection, and a values part far past the bound. */
+    CHECK(fsc_token_tamper(&arena, tok, NULL, "/sub/x", bad, sizeof(bad)));
+    snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", bad);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+    char longtail[2800];
+    longtail[0] = '\n';
+    memset(longtail + 1U, 'A', sizeof(longtail) - 2U);
+    longtail[sizeof(longtail) - 1U] = '\0';
+    CHECK(fsc_token_tamper(&arena, tok, longtail, NULL, bad, sizeof(bad)));
+    snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", bad);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+    /* The values of an ordered token do not continue an unordered listing (another listing). */
+    snprintf(q, sizeof(q), "pageSize=2&pageToken=%s", tok);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+  }
+
+  /* Order values past the bound stay out of the token; such a page continues after its last
+   * document's place, and from the start once that document left the result. */
+  for (int i = 1; i <= 3; i++) {
+    char path[128];
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"fields\":{\"s\":{\"stringValue\":\"%d", i);
+    memset(body + n, 'x', 1600U);
+    n += 1600U;
+    snprintf(body + n, sizeof(body) - n, "\"}}}");
+    snprintf(path, sizeof(path), FSC_DOCS "/big/b%d", i);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", body, &rb) == 200U);
+  }
+  seen[0] = '\0';
+  tok[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/big", "orderBy=s&pageSize=1", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "b1,") == 0 && strlen(tok) < 400U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/big", "orderBy=s&pageSize=1", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "b1,b2,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/big/b2", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/big", "orderBy=s&pageSize=1", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "b1,b2,b1,") == 0);
+
+  /* A reset ends every listing: ordered, unordered and collection-id tokens are all refused. */
+  char tok_plain[1024];
+  char tok_ids[1024];
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "orderBy=n&pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok_plain, sizeof(tok_plain)));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{\"pageSize\":1}", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok_ids, sizeof(tok_ids)));
+  snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 200U);
+  snprintf(q, sizeof(q), "pageSize=2&pageToken=%s", tok_plain);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 200U);
+  snprintf(body, sizeof(body), "{\"pageSize\":1,\"pageToken\":\"%s\"}", tok_ids);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", body, &rb) == 200U);
+  femu_services_bump_incarnation(&svc);
+  snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  snprintf(q, sizeof(q), "pageSize=2&pageToken=%s", tok_plain);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", body, &rb) == 400U);
+  /* A token issued after the reset works. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "orderBy=n&pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 200U);
+  CHECK(fsc_has(rb, "/pt/d3\""));
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 /* `request.query` of a list carries the reference's nine keys (`rules.rs:2078` `query_value`):
  * the explicit order only, as a map from the canonical field path to "ASC" / "DESC". */
 #define FSC_RULES_QUERY_SHAPE \
@@ -17260,6 +17497,7 @@ int main(void) {
   test_fs_conformance_writes_and_gets();
   test_fs_conformance_document_size();
   test_fs_conformance_list_documents();
+  test_fs_conformance_list_page_tokens();
   test_fs_conformance_request_query_shape();
   test_fs_conformance_list_collection_ids();
   test_fs_conformance_batch_write();
