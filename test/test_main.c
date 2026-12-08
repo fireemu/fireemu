@@ -15602,6 +15602,133 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_list_documents(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* `request.query` of a list carries the reference's nine keys (`rules.rs:2078` `query_value`):
+ * the explicit order only, as a map from the canonical field path to "ASC" / "DESC". */
+#define FSC_RULES_QUERY_SHAPE \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { " \
+  "match /ob/{id} { allow list: if request.query.orderBy.keys() == ['n'] && request.query.orderBy['n'] == 'ASC'; } " \
+  "match /oq/{id} { allow list: if request.query.orderBy['`a-b`'] == 'DESC' && request.query.orderBy.size() == 2; } " \
+  "match /oe/{id} { allow list: if request.query.orderBy is map && request.query.orderBy.size() == 0; } " \
+  "match /lim/{id} { allow list: if request.query.limit == 2 && request.query.offset == 1; } " \
+  "match /kd/{id} { allow list: if request.query.kind == 'kd' && request.query.allDescendants == false && " \
+  "request.query.parent == null && request.query.distinct == false && request.query.selectOnlyKeys == false && " \
+  "request.query.groupBy.size() == 0 && request.query.limit == null && request.query.offset == 0 && " \
+  "request.query.keys().size() == 9; } " \
+  "match /top/{t}/sub/{id} { allow list: if request.query.parent == /databases/$(db)/documents/top/t1 && " \
+  "request.query.kind == 'sub' && request.query.allDescendants == false; } " \
+  "match /{path=**}/cg/{id} { allow list: if request.query.allDescendants == true && request.query.kind == 'cg'; } " \
+  "match /plain/{id} { allow list: if true; } " \
+  "match /shut/{id} { allow list: if false; } " \
+  "} }"
+
+static FEMU_TEST_NOINLINE void test_fs_conformance_request_query_shape(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+#define RQ_RUN(sq) \
+  fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", NULL, "{\"structuredQuery\":" sq "}", &rb)
+#define RQ_RUN_AT(parent, sq) \
+  fsc_req(&svc, &arena, now, "POST", FSC_DOCS parent ":runQuery", "", NULL, "{\"structuredQuery\":" sq "}", &rb)
+#define RQ_FROM(c) "\"from\":[{\"collectionId\":\"" c "\"}]"
+#define RQ_ORDER(f, d) "{\"field\":{\"fieldPath\":\"" f "\"},\"direction\":\"" d "\"}"
+#define RQ_GT(f) \
+  "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" f "\"},\"op\":\"GREATER_THAN\",\"value\":{\"integerValue\":\"0\"}}}"
+
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/ob/x", "", "owner",
+                "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_QUERY_SHAPE), NULL, NULL) == FEMU_CEL_OK);
+
+  /* orderBy: the explicit clauses, by canonical field path. */
+  CHECK(RQ_RUN("{" RQ_FROM("ob") ",\"orderBy\":[" RQ_ORDER("n", "ASCENDING") "]}") == 200U);
+  CHECK(fsc_has(rb, "/ob/x\""));
+  CHECK(RQ_RUN("{" RQ_FROM("ob") ",\"orderBy\":[" RQ_ORDER("n", "DESCENDING") "]}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("ob") ",\"orderBy\":[" RQ_ORDER("m", "ASCENDING") "]}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("ob") ",\"orderBy\":[" RQ_ORDER("n", "ASCENDING") "," RQ_ORDER("m", "ASCENDING") "]}") ==
+        403U);
+  CHECK(RQ_RUN("{" RQ_FROM("ob") "}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("oq") ",\"orderBy\":[" RQ_ORDER("z", "ASCENDING") "," RQ_ORDER("`a-b`", "DESCENDING") "]}") ==
+        200U);
+  CHECK(RQ_RUN("{" RQ_FROM("oq") ",\"orderBy\":[" RQ_ORDER("`a-b`", "ASCENDING") "," RQ_ORDER("z", "ASCENDING") "]}") ==
+        403U);
+  CHECK(RQ_RUN("{" RQ_FROM("oq") ",\"orderBy\":[" RQ_ORDER("`a-b`", "DESCENDING") "]}") == 403U);
+  /* A quoted simple segment is the plain name. */
+  CHECK(RQ_RUN("{" RQ_FROM("ob") ",\"orderBy\":[" RQ_ORDER("`n`", "ASCENDING") "]}") == 200U);
+
+  /* No explicit order is the empty map; the implied order of an inequality and of `__name__`
+   * is not part of it. */
+  CHECK(RQ_RUN("{" RQ_FROM("oe") "}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("oe") "," RQ_GT("n") "}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("oe") ",\"orderBy\":[" RQ_ORDER("n", "ASCENDING") "]}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("oe") ",\"orderBy\":[" RQ_ORDER("__name__", "ASCENDING") "]}") == 403U);
+
+  /* limit and offset. */
+  CHECK(RQ_RUN("{" RQ_FROM("lim") ",\"limit\":2,\"offset\":1}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("lim") ",\"limit\":3,\"offset\":1}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("lim") ",\"limit\":2}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("lim") ",\"offset\":1}") == 403U);
+
+  /* kind, parent, allDescendants and the constant keys. */
+  CHECK(RQ_RUN("{" RQ_FROM("kd") "}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("kd") ",\"limit\":1}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("kd") ",\"offset\":1}") == 403U);
+  CHECK(RQ_RUN("{\"select\":{\"fields\":[{\"fieldPath\":\"__name__\"}]}," RQ_FROM("kd") "}") == 200U);
+  CHECK(RQ_RUN_AT("/top/t1", "{" RQ_FROM("sub") "}") == 200U);
+  CHECK(RQ_RUN_AT("/top/t2", "{" RQ_FROM("sub") "}") == 403U);
+  CHECK(RQ_RUN("{\"from\":[{\"collectionId\":\"cg\",\"allDescendants\":true}]}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("cg") "}") == 403U);
+  CHECK(RQ_RUN_AT("/top/t1", "{" RQ_FROM("cg") "}") == 403U);
+
+  /* A branch that names one document is judged with the same `request.query`. */
+#define RQ_NAME_EQ(doc) \
+  "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"__name__\"},\"op\":\"EQUAL\"," \
+  "\"value\":{\"referenceValue\":\"" FSC_NAME doc "\"}}}"
+  CHECK(RQ_RUN("{" RQ_FROM("ob") "," RQ_NAME_EQ("/ob/x") ",\"orderBy\":[" RQ_ORDER("n", "ASCENDING") "]}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("ob") "," RQ_NAME_EQ("/ob/x") ",\"orderBy\":[" RQ_ORDER("n", "DESCENDING") "]}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("ob") "," RQ_NAME_EQ("/ob/x") "}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("kd") "," RQ_NAME_EQ("/kd/x") "}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("kd") "," RQ_NAME_EQ("/kd/x") ",\"limit\":1}") == 403U);
+
+  /* ListDocuments: the page size is the limit; `orderBy` is the explicit order. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/ob", "orderBy=n", NULL, "", &rb) == 200U);
+  CHECK(fsc_has(rb, "/ob/x\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/ob", "orderBy=n%20desc", NULL, "", &rb) == 403U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/ob", "", NULL, "", &rb) == 403U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/oe", "pageSize=5", NULL, "", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/oe", "orderBy=n", NULL, "", &rb) == 403U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/top/t1/sub", "", NULL, "", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/top/t2/sub", "", NULL, "", &rb) == 403U);
+
+  /* runAggregationQuery proves the inner query. */
+#define RQ_AGG(sq) \
+  fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", NULL, \
+          "{\"structuredAggregationQuery\":{\"structuredQuery\":" sq ",\"aggregations\":[{\"alias\":\"c\",\"count\":{}}]}}", &rb)
+  CHECK(RQ_AGG("{" RQ_FROM("ob") ",\"orderBy\":[" RQ_ORDER("n", "ASCENDING") "]}") == 200U);
+  CHECK(RQ_AGG("{" RQ_FROM("ob") ",\"orderBy\":[" RQ_ORDER("n", "DESCENDING") "]}") == 403U);
+  CHECK(RQ_AGG("{" RQ_FROM("ob") "}") == 403U);
+  CHECK(RQ_AGG("{" RQ_FROM("oe") "}") == 200U);
+
+  /* Rules that do not read `request.query` decide as before. */
+  CHECK(RQ_RUN("{" RQ_FROM("plain") ",\"orderBy\":[" RQ_ORDER("n", "DESCENDING") "],\"limit\":4,\"offset\":2}") == 200U);
+  CHECK(RQ_RUN("{" RQ_FROM("shut") ",\"orderBy\":[" RQ_ORDER("n", "ASCENDING") "]}") == 403U);
+  CHECK(RQ_RUN("{" RQ_FROM("nomatch") ",\"orderBy\":[" RQ_ORDER("n", "ASCENDING") "]}") == 403U);
+
+#undef RQ_AGG
+#undef RQ_NAME_EQ
+#undef RQ_GT
+#undef RQ_ORDER
+#undef RQ_FROM
+#undef RQ_RUN_AT
+#undef RQ_RUN
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_list_collection_ids(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -16103,6 +16230,7 @@ int main(void) {
   test_fs_conformance_query_validation();
   test_fs_conformance_writes_and_gets();
   test_fs_conformance_list_documents();
+  test_fs_conformance_request_query_shape();
   test_fs_conformance_list_collection_ids();
   test_fs_conformance_batch_write();
   test_fs_conformance_grpc_parity();

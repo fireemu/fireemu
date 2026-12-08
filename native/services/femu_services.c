@@ -1928,25 +1928,192 @@ static bool svc_doc_lookup_cb(void *user_ctx,
       vw.database_id, vw.relative_path, &fdoc.fields_map, arena, out_doc_map);
 }
 
-static femu_svc_err_t check_firestore_rules_ex(femu_services_t *svc,
-                                               const femu_doc_path_view_t *vw,
-                                               femu_cel_method_t method,
-                                               const femu_cel_auth_t *auth,
-                                               bool bypass_rules,
-                                               femu_i128_t now,
-                                               const femu_value_t *existing_fields,
-                                               bool include_req_res,
-                                               const femu_value_t *req_fields,
-                                               bool has_q_limit,
-                                               int64_t q_limit,
-                                               bool has_q_offset,
-                                               int64_t q_offset,
-                                               const femu_cow_btree_t *before_tree,
-                                               const femu_cow_btree_t *after_tree,
-                                               uint32_t max_doc_reads,
-                                               svc_read_budget_t *multi_budget,
-                                               bool fail_on_absent_resource_used,
-                                               femu_arena_t *arena) {
+/* --- `request.query` of a Firestore `list` (`rules.rs:2078` `query_value`) --- */
+
+static bool field_segment_is_simple(const uint8_t *seg, size_t len) {
+  if (len == 0U) return false;
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t c = seg[i];
+    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    bool digit = c >= '0' && c <= '9';
+    if (!(alpha || (digit && i > 0U))) return false;
+  }
+  return true;
+}
+
+/* Canonical dotted form of a field path (`field_path.rs:326` `canonical`): a simple segment
+ * (`[A-Za-z_][A-Za-z0-9_]*`) is written plain, any other in backticks with a backslash before
+ * each backtick and backslash. */
+static bool canonical_field_path(femu_slice_t fp, femu_arena_t *arena, femu_slice_t *out) {
+  /* Worst case: every byte escaped, plus two backticks per segment. */
+  size_t cap = 4U * fp.len + 4U;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, cap);
+  uint8_t *seg = (uint8_t *)femu_arena_alloc(arena, fp.len + 1U);
+  if (buf == NULL || seg == NULL) return false;
+  size_t o = 0U;
+  size_t i = 0U;
+  bool first = true;
+  while (i < fp.len) {
+    size_t sl = 0U;
+    if (fp.ptr[i] == '`') {
+      i++;
+      while (i < fp.len && fp.ptr[i] != '`') {
+        if (fp.ptr[i] == '\\' && i + 1U < fp.len) i++;
+        seg[sl++] = fp.ptr[i++];
+      }
+      if (i < fp.len) i++; /* closing backtick */
+    } else {
+      while (i < fp.len && fp.ptr[i] != '.') seg[sl++] = fp.ptr[i++];
+    }
+    if (i < fp.len && fp.ptr[i] == '.') i++;
+    if (!first) buf[o++] = '.';
+    first = false;
+    if (field_segment_is_simple(seg, sl)) {
+      memcpy(buf + o, seg, sl);
+      o += sl;
+    } else {
+      buf[o++] = '`';
+      for (size_t k = 0U; k < sl; k++) {
+        if (seg[k] == '`' || seg[k] == '\\') buf[o++] = '\\';
+        buf[o++] = seg[k];
+      }
+      buf[o++] = '`';
+    }
+  }
+  *out = femu_slice_from_bytes(buf, o);
+  return true;
+}
+
+/* Build the nine-key `request.query` map of a `list`. `orderBy` holds the explicit clauses
+ * only (the implied order of an inequality field and of `__name__` is not part of it), as a
+ * map from the canonical field path to "ASC" / "DESC"; a repeated field keeps its last
+ * direction. Entries are in key order, as the reference's `BTreeMap` iterates. */
+static bool build_request_query_value(femu_slice_t database_id,
+                                      const femu_structured_query_t *query,
+                                      femu_arena_t *arena,
+                                      femu_cel_val_t *out) {
+  enum { RQ_KEYS = 9 };
+  femu_cel_kv_t *ents = (femu_cel_kv_t *)femu_arena_alloc(arena, RQ_KEYS * sizeof(femu_cel_kv_t));
+  femu_cel_val_t *vals = (femu_cel_val_t *)femu_arena_alloc(arena, RQ_KEYS * sizeof(femu_cel_val_t));
+  size_t ocap = query->order_count > 0U ? query->order_count : 1U;
+  femu_cel_kv_t *o_ents = (femu_cel_kv_t *)femu_arena_alloc(arena, ocap * sizeof(femu_cel_kv_t));
+  femu_cel_val_t *o_vals = (femu_cel_val_t *)femu_arena_alloc(arena, ocap * sizeof(femu_cel_val_t));
+  if (ents == NULL || vals == NULL || o_ents == NULL || o_vals == NULL) return false;
+  memset(vals, 0, RQ_KEYS * sizeof(femu_cel_val_t));
+  memset(o_vals, 0, ocap * sizeof(femu_cel_val_t));
+
+  size_t ocnt = 0U;
+  for (size_t i = 0U; i < query->order_count; i++) {
+    femu_slice_t key;
+    if (!canonical_field_path(query->order_by[i].field_path, arena, &key)) return false;
+    size_t pos = 0U;
+    int c = 1;
+    while (pos < ocnt && (c = femu_slice_cmp(o_ents[pos].key, key)) < 0) pos++;
+    femu_cel_val_t *dir;
+    if (pos < ocnt && c == 0) {
+      dir = &o_vals[(size_t)(o_ents[pos].val - o_vals)];
+    } else {
+      for (size_t k = ocnt; k > pos; k--) o_ents[k] = o_ents[k - 1U];
+      dir = &o_vals[ocnt++];
+      o_ents[pos].key = key;
+      o_ents[pos].val = dir;
+    }
+    dir->kind = FEMU_CEL_VAL_STRING;
+    dir->u.slice_v = femu_slice_from_cstr(query->order_by[i].descending ? "DESC" : "ASC");
+  }
+
+  size_t n = 0U;
+  vals[n].kind = FEMU_CEL_VAL_BOOL;
+  vals[n].u.bool_v = query->all_descendants;
+  ents[n].key = femu_slice_from_cstr("allDescendants");
+  n++;
+  vals[n].kind = FEMU_CEL_VAL_BOOL;
+  vals[n].u.bool_v = false;
+  ents[n].key = femu_slice_from_cstr("distinct");
+  n++;
+  vals[n].kind = FEMU_CEL_VAL_MAP;
+  ents[n].key = femu_slice_from_cstr("groupBy");
+  n++;
+  vals[n].kind = FEMU_CEL_VAL_STRING;
+  vals[n].u.slice_v = query->collection_id;
+  ents[n].key = femu_slice_from_cstr("kind");
+  n++;
+  if (query->has_limit) {
+    vals[n].kind = FEMU_CEL_VAL_INT;
+    vals[n].u.int_v = (int64_t)query->limit;
+  } else {
+    vals[n].kind = FEMU_CEL_VAL_NULL;
+  }
+  ents[n].key = femu_slice_from_cstr("limit");
+  n++;
+  vals[n].kind = FEMU_CEL_VAL_INT;
+  vals[n].u.int_v = (int64_t)query->offset;
+  ents[n].key = femu_slice_from_cstr("offset");
+  n++;
+  vals[n].kind = FEMU_CEL_VAL_MAP;
+  vals[n].u.map_v.entries = ocnt > 0U ? o_ents : NULL;
+  vals[n].u.map_v.count = ocnt;
+  ents[n].key = femu_slice_from_cstr("orderBy");
+  n++;
+  /* `parent`: null at the root, else the parent document's path. */
+  vals[n].kind = FEMU_CEL_VAL_NULL;
+  if (query->parent_doc.len > 0U) {
+    size_t pcap = 4U;
+    for (size_t i = 0U; i < query->parent_doc.len; i++) {
+      if (query->parent_doc.ptr[i] == '/') pcap++;
+    }
+    femu_slice_t *psegs = (femu_slice_t *)femu_arena_alloc(arena, pcap * sizeof(femu_slice_t));
+    if (psegs == NULL) return false;
+    size_t pc = 0U;
+    psegs[pc++] = femu_slice_from_cstr("databases");
+    psegs[pc++] = database_id;
+    psegs[pc++] = femu_slice_from_cstr("documents");
+    size_t p = 0U;
+    while (p < query->parent_doc.len) {
+      size_t st = p;
+      while (p < query->parent_doc.len && query->parent_doc.ptr[p] != '/') p++;
+      if (p > st) psegs[pc++] = femu_slice_from_bytes(query->parent_doc.ptr + st, p - st);
+      if (p < query->parent_doc.len) p++;
+    }
+    vals[n].kind = FEMU_CEL_VAL_PATH;
+    vals[n].u.path_v.segs = psegs;
+    vals[n].u.path_v.count = pc;
+  }
+  ents[n].key = femu_slice_from_cstr("parent");
+  n++;
+  vals[n].kind = FEMU_CEL_VAL_BOOL;
+  vals[n].u.bool_v = false;
+  ents[n].key = femu_slice_from_cstr("selectOnlyKeys");
+  n++;
+  for (size_t i = 0U; i < n; i++) ents[i].val = &vals[i];
+
+  memset(out, 0, sizeof(*out));
+  out->kind = FEMU_CEL_VAL_MAP;
+  out->u.map_v.entries = ents;
+  out->u.map_v.count = n;
+  return true;
+}
+
+static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
+                                                  const femu_doc_path_view_t *vw,
+                                                  femu_cel_method_t method,
+                                                  const femu_cel_auth_t *auth,
+                                                  bool bypass_rules,
+                                                  femu_i128_t now,
+                                                  const femu_value_t *existing_fields,
+                                                  bool include_req_res,
+                                                  const femu_value_t *req_fields,
+                                                  bool has_q_limit,
+                                                  int64_t q_limit,
+                                                  bool has_q_offset,
+                                                  int64_t q_offset,
+                                                  const femu_cow_btree_t *before_tree,
+                                                  const femu_cow_btree_t *after_tree,
+                                                  uint32_t max_doc_reads,
+                                                  svc_read_budget_t *multi_budget,
+                                                  bool fail_on_absent_resource_used,
+                                                  const femu_cel_val_t *request_query,
+                                                  femu_arena_t *arena) {
   if (bypass_rules || svc->active_rules == NULL) {
     return FEMU_SVC_OK;
   }
@@ -1999,6 +2166,7 @@ static femu_svc_err_t check_firestore_rules_ex(femu_services_t *svc,
   ereq.query_limit = q_limit;
   ereq.has_query_offset = has_q_offset;
   ereq.query_offset = q_offset;
+  ereq.request_query = request_query; /* A `list` of a query; NULL keeps `limit` / `offset` */
   ereq.max_doc_reads = max_doc_reads;
   ereq.doc_lookup = svc_doc_lookup_cb;
   ereq.doc_lookup_ctx = &lctx;
@@ -2014,6 +2182,31 @@ static femu_svc_err_t check_firestore_rules_ex(femu_services_t *svc,
     return FEMU_SVC_ERR_PERMISSION_DENIED;
   }
   return eres.decision == FEMU_CEL_DECISION_ALLOW ? FEMU_SVC_OK : FEMU_SVC_ERR_PERMISSION_DENIED;
+}
+
+static femu_svc_err_t check_firestore_rules_ex(femu_services_t *svc,
+                                               const femu_doc_path_view_t *vw,
+                                               femu_cel_method_t method,
+                                               const femu_cel_auth_t *auth,
+                                               bool bypass_rules,
+                                               femu_i128_t now,
+                                               const femu_value_t *existing_fields,
+                                               bool include_req_res,
+                                               const femu_value_t *req_fields,
+                                               bool has_q_limit,
+                                               int64_t q_limit,
+                                               bool has_q_offset,
+                                               int64_t q_offset,
+                                               const femu_cow_btree_t *before_tree,
+                                               const femu_cow_btree_t *after_tree,
+                                               uint32_t max_doc_reads,
+                                               svc_read_budget_t *multi_budget,
+                                               bool fail_on_absent_resource_used,
+                                               femu_arena_t *arena) {
+  return check_firestore_rules_query(svc, vw, method, auth, bypass_rules, now, existing_fields,
+                                     include_req_res, req_fields, has_q_limit, q_limit, has_q_offset,
+                                     q_offset, before_tree, after_tree, max_doc_reads, multi_budget,
+                                     fail_on_absent_resource_used, NULL, arena);
 }
 
 static femu_svc_err_t check_firestore_rules(femu_services_t *svc,
@@ -2981,6 +3174,12 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
   svc_read_budget_t q_budget;
   memset(&q_budget, 0, sizeof(q_budget));
 
+  /* One `request.query` for every proof of this query (`rules.rs:1299`, `rules.rs:1472`). */
+  femu_cel_val_t request_query;
+  if (!build_request_query_value(database_id, query, arena, &request_query)) {
+    return FEMU_SVC_ERR_OOM;
+  }
+
   for (size_t b = 0U; b < bcnt; b++) {
     query_eq_plan_t plan;
     memset(&plan, 0, sizeof(plan));
@@ -2999,25 +3198,26 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
       if (!load_stored_doc(rtree, plan.exact_name, arena, &exists, &ex_doc)) {
         return FEMU_SVC_ERR_OOM;
       }
-      femu_svc_err_t rerr = check_firestore_rules_ex(svc,
-                                                     &vw,
-                                                     FEMU_CEL_METHOD_LIST,
-                                                     auth,
-                                                     false,
-                                                     now,
-                                                     exists ? &ex_doc.fields_map : NULL,
-                                                     false,
-                                                     NULL,
-                                                     query->has_limit,
-                                                     (int64_t)query->limit,
-                                                     query->offset > 0U,
-                                                     (int64_t)query->offset,
-                                                     read_tree_override,
-                                                     NULL,
-                                                     FEMU_CEL_DOC_READS_SINGLE,
-                                                     &q_budget,
-                                                     true, /* `rules.rs:1477`: missing doc + `resource` read -> deny */
-                                                     arena);
+      femu_svc_err_t rerr = check_firestore_rules_query(svc,
+                                                        &vw,
+                                                        FEMU_CEL_METHOD_LIST,
+                                                        auth,
+                                                        false,
+                                                        now,
+                                                        exists ? &ex_doc.fields_map : NULL,
+                                                        false,
+                                                        NULL,
+                                                        query->has_limit,
+                                                        (int64_t)query->limit,
+                                                        query->offset > 0U,
+                                                        (int64_t)query->offset,
+                                                        read_tree_override,
+                                                        NULL,
+                                                        FEMU_CEL_DOC_READS_SINGLE,
+                                                        &q_budget,
+                                                        true, /* `rules.rs:1477`: missing doc + `resource` read -> deny */
+                                                        &request_query,
+                                                        arena);
       if (rerr != FEMU_SVC_OK) return rerr;
       continue;
     }
@@ -3089,6 +3289,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
       ereq.query_limit = (int64_t)query->limit;
       ereq.has_query_offset = query->offset > 0U;
       ereq.query_offset = (int64_t)query->offset;
+      ereq.request_query = &request_query;
       ereq.abstract_path = true;
       ereq.max_doc_reads = FEMU_CEL_DOC_READS_SINGLE;
       ereq.doc_lookup = svc_doc_lookup_cb;
