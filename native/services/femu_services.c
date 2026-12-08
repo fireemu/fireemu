@@ -8723,20 +8723,23 @@ static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s) {
 
 static const char *fs_rq_order_direction(const femu_json_val_t *v, femu_arena_t *arena) {
   if (fs_jnull(v)) return NULL;
+  /* Decide before allocating: an accepted direction returns with nothing to free. */
+  if (v->kind == FEMU_JSON_STRING) {
+    if (fs_tc_enum_has_name(&kFsDirection, v->u.str_val)) return NULL;
+  } else if (v->kind == FEMU_JSON_INT64) {
+    if (v->u.int64_val >= 0 && v->u.int64_val <= 2) return NULL;
+  } else {
+    return "orderBy.direction must be a string or enum number";
+  }
   svc_buf_t b;
   sbuf_init(&b, arena, 64U);
   (void)sbuf_puts(&b, "unknown order direction ");
   if (v->kind == FEMU_JSON_STRING) {
-    if (fs_tc_enum_has_name(&kFsDirection, v->u.str_val)) return NULL;
     fs_put_rust_debug_str(&b, v->u.str_val);
-  } else if (v->kind == FEMU_JSON_INT64) {
-    if (v->u.int64_val >= 0 && v->u.int64_val <= 2) return NULL;
+  } else {
     char n[24];
     int k = snprintf(n, sizeof(n), "%lld", (long long)v->u.int64_val);
     (void)sbuf_put(&b, n, (size_t)k);
-  } else {
-    sbuf_free(&b);
-    return "orderBy.direction must be a string or enum number";
   }
   (void)sbuf_put_byte(&b, '\0');
   femu_slice_t text;

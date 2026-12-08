@@ -5,7 +5,7 @@
 #   sh scripts/verify-all.sh --no-cache すべて検証し直す（リリース前・ツール更新後）
 #
 # 形式検証（PICT / TLA+ / SMT / F* / PAL / CBMC）は互いに独立なので同時に走らせる。
-# ビルドを共有する make 系（test → test-asan → fuzz-replay → diff-test）は1本の列で順に実行する。
+# ビルドを共有する make 系（test → test-asan → test-leaks → fuzz-replay → diff-test）は1本の列で順に実行する。
 set -u
 cd "$(dirname "$0")/.."
 
@@ -56,7 +56,7 @@ run_layer() {
 }
 
 run_make_chain() {
-  for target in test test-asan fuzz-replay diff-test; do
+  for target in test test-asan test-leaks fuzz-replay diff-test; do
     run_layer "$target" make "$target"
     if ! grep -q '^ok' "$logs/$target.status"; then
       return 0 # 後続はビルドを共有するので、失敗したらそこで止める
@@ -83,7 +83,7 @@ done
 pids=""
 
 failed=0
-for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test; do
+for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan test-leaks fuzz-replay diff-test; do
   if [ ! -f "$logs/$name.status" ]; then
     printf '%-14s SKIPPED (an earlier build step failed)\n' "$name"
     failed=1
