@@ -11067,15 +11067,21 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     svc_buf_t wire;
     sbuf_init(&wire, arena, 256U);
 
-    if (dcnt == 0U || minted_tx || skipped > 0U) {
-      /* Heartbeat / `new_transaction` frame:
-       * `RunQueryResponse { 2?: transaction, 3: read_time, 4?: skipped_results }` */
+    /* Frames in the REST element order (reference `local.rs` query_responses): a new transaction
+     * is a dedicated first frame that carries nothing else; a skipped count leads the documents,
+     * or stands alone with the read time when no document follows. */
+    if (minted_tx) {
+      svc_buf_t txf;
+      sbuf_init(&txf, arena, 32U);
+      (void)sbuf_put_tag_len(&txf, 2U, FEMU_TX_TOKEN_BYTES);
+      (void)sbuf_put(&txf, new_tok, FEMU_TX_TOKEN_BYTES);
+      (void)sbuf_put_grpc_frame(&wire, txf.buf, txf.len);
+      sbuf_free(&txf);
+    }
+    if (dcnt == 0U || skipped > 0U) {
+      /* `RunQueryResponse { 3: read_time, 4?: skipped_results }` */
       svc_buf_t hb;
       sbuf_init(&hb, arena, 64U);
-      if (minted_tx) {
-        (void)sbuf_put_tag_len(&hb, 2U, FEMU_TX_TOKEN_BYTES);
-        (void)sbuf_put(&hb, new_tok, FEMU_TX_TOKEN_BYTES);
-      }
       (void)encode_pb_timestamp_msg(&hb, 3U, out_rts);
       if (skipped > 0U) {
         (void)sbuf_put_byte(&hb, 0x20U); /* field 4, varint */

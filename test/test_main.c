@@ -15872,6 +15872,81 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_batch_write(void) {
 }
 
 /* gRPC and REST share the mask grammar and the BatchGetDocuments order. */
+/* Runs a gRPC RunQuery over collection `g` with a read-write `new_transaction` (when asked) and
+ * an offset, and writes one decimal digit string per response frame: the sum of 1 (document),
+ * 2 (transaction), 4 (read_time), 8 (skipped_results) for the fields the frame carries. */
+static void fsc_grpc_run_query_shape(femu_services_t *svc,
+                                     femu_arena_t *arena,
+                                     femu_i128_t now,
+                                     const char *collection,
+                                     bool new_tx,
+                                     uint8_t offset,
+                                     char *out,
+                                     size_t out_cap) {
+  static const char kParent[] = FSC_NAME;
+  uint8_t pb[256];
+  size_t n = 0U;
+  size_t cl = strlen(collection);
+  out[0] = '\0';
+  pb[n++] = 0x0AU;
+  pb[n++] = (uint8_t)(sizeof(kParent) - 1U);
+  memcpy(pb + n, kParent, sizeof(kParent) - 1U);
+  n += sizeof(kParent) - 1U;
+  pb[n++] = 0x12U; /* structured_query */
+  pb[n++] = (uint8_t)(cl + 4U + (offset > 0U ? 2U : 0U));
+  pb[n++] = 0x12U; /* from */
+  pb[n++] = (uint8_t)(cl + 2U);
+  pb[n++] = 0x12U; /* collection_id */
+  pb[n++] = (uint8_t)cl;
+  memcpy(pb + n, collection, cl);
+  n += cl;
+  if (offset > 0U) {
+    pb[n++] = 0x30U; /* offset */
+    pb[n++] = offset;
+  }
+  if (new_tx) {
+    pb[n++] = 0x32U; /* new_transaction { read_write {} } */
+    pb[n++] = 0x02U;
+    pb[n++] = 0x1AU;
+    pb[n++] = 0x00U;
+  }
+  uint32_t gst = 99U;
+  const char *gmsg = NULL;
+  uint8_t *framed = NULL;
+  size_t framed_len = 0U;
+  bool mutated = false;
+  CHECK(femu_services_dispatch_grpc_framed(
+      svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/RunQuery"), femu_slice_from_cstr("Bearer owner"),
+      femu_slice_from_bytes(pb, n), now, arena, &gst, &gmsg, &framed, &framed_len, &mutated));
+  CHECK(gst == 0U);
+  size_t at = 0U, w = 0U;
+  while (gst == 0U && at + 5U <= framed_len) {
+    size_t flen = ((size_t)framed[at + 1U] << 24) | ((size_t)framed[at + 2U] << 16) | ((size_t)framed[at + 3U] << 8) |
+                  (size_t)framed[at + 4U];
+    size_t fp = at + 5U, fe = fp + flen;
+    CHECK(fe <= framed_len);
+    if (fe > framed_len) break;
+    unsigned mask = 0U;
+    while (fp < fe) {
+      uint8_t tag = framed[fp++];
+      unsigned fno = (unsigned)(tag >> 3), wt = (unsigned)(tag & 7U);
+      uint64_t v = 0U;
+      unsigned shift = 0U;
+      while (fp < fe) {
+        uint8_t b = framed[fp++];
+        v |= (uint64_t)(b & 0x7FU) << shift;
+        shift += 7U;
+        if ((b & 0x80U) == 0U) break;
+      }
+      if (wt == 2U) fp += (size_t)v;
+      if (fno >= 1U && fno <= 4U) mask |= 1U << (fno - 1U);
+    }
+    if (w + 4U < out_cap) w += (size_t)snprintf(out + w, out_cap - w, "%s%u", w > 0U ? "," : "", mask);
+    at = fe;
+  }
+  free(framed);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -15952,6 +16027,39 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
     }
     CHECK(wire.len > 0U && at_a > 0U && at_a < at_b && at_b < at_0);
     free(framed);
+  }
+
+  /* RunQuery frames in the REST element order (`local.rs` query_responses): a new transaction is
+   * its own leading frame, a skipped count leads the documents or stands alone with the read time. */
+  {
+    char shape[64];
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", false, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "5,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "none", false, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "4") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", false, 1U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "12,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", true, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,5,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "none", true, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,4") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", true, 1U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,12,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", true, 5U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,12") == 0);
+
+    /* The REST rows of the same requests. */
+    static const char kQ[] = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}],\"offset\":%d},"
+                             "\"newTransaction\":{\"readWrite\":{}}}";
+    char body[256];
+    snprintf(body, sizeof(body), kQ, "g", 1);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_count(rb, "{\"transaction\":\"") == 1U && fsc_count(rb, "\"skippedResults\":1}") == 1U &&
+          fsc_count(rb, "\"document\":") == 1U && fsc_count(rb, "\"readTime\":") == 2U);
+    snprintf(body, sizeof(body), kQ, "none", 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_count(rb, "{\"transaction\":\"") == 1U && fsc_count(rb, "\"readTime\":") == 1U &&
+          !fsc_has(rb, "\"document\":") && !fsc_has(rb, "skippedResults"));
   }
 
   femu_arena_destroy(&arena);
