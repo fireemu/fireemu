@@ -2752,6 +2752,13 @@ static bool is_storage_http1_head(const uint8_t *buf, size_t len) {
   return false;
 }
 
+/* `PUT /internal/setRules`, with or without a query: the one route of the Storage port that replaces the ruleset. */
+static bool is_storage_set_rules_head(const uint8_t *buf, size_t len) {
+  static const char k_head[] = "PUT /internal/setRules";
+  size_t n = sizeof(k_head) - 1U;
+  return len > n && memcmp(buf, k_head, n) == 0 && (buf[n] == ' ' || buf[n] == '?');
+}
+
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          c->rlen > 0U) {
@@ -2762,6 +2769,10 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
                           : (c->is_control ? FEMU_CONTROL_MAX_BODY_BYTES
                                            : (is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES
                                                          : FEMU_FIRESTORE_MAX_REQUEST_BYTES));
+    /* The Storage port's rules route is privileged and small: it gets the control port's bound, applied while the
+     * body arrives, so a caller cannot make this port buffer a ruleset the size of an object. */
+    bool is_st_set_rules = c->is_storage_port && is_storage_set_rules_head(c->rbuf, c->rlen);
+    if (is_st_set_rules) max_body = FEMU_CONTROL_MAX_BODY_BYTES;
     femu_arena_reset_state(&srv->scratch_arena);
     femu_http1_req_t req;
     /* Only the Storage port takes chunked bodies: the Admin SDK streams its uploads that way. */
@@ -2792,6 +2803,9 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       if (c->is_control || c->is_functions_port) {
         send_http1_json(srv, c, 413U, "Payload Too Large",
                         "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
+      } else if (is_st_set_rules) {
+        send_http1_slice(srv, c, 413U, "Payload Too Large", NULL, NULL, 0U,
+                         femu_slice_from_cstr("payload too large"), false);
       } else if (is_st_head) {
         send_http1_json(srv, c, 413U, "Payload Too Large",
                         "{\"error\":{\"code\":413,\"message\":\"Object too large\",\"errors\":[{\"reason\":\"uploadTooLarge\"}]}}",

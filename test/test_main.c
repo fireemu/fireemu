@@ -17514,6 +17514,16 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json",
                 "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"service firebase.storage {\"}]}}") == 400U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U); /* Old rules stay */
+  /* Only the exact path is the rules route. The listener's control-token and body-size checks compare the raw
+   * path, so another spelling of it must not reach the handler behind them. */
+  static const char *const kRulesAliases[] = {"/internal/setRule%73", "/internal/setRules/", "//internal/setRules",
+                                              "/%69nternal/setRules", "/internal//setRules"};
+  for (size_t i = 0U; i < sizeof(kRulesAliases) / sizeof(kRulesAliases[0]); i++) {
+    CHECK(sp_text(&w, "PUT", kRulesAliases[i], "", NULL, "application/json",
+                  "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
+                  "firebase.storage { match /b/{b}/o { match /{p=**} { allow read: if true; } } }\"}]}}") == 501U);
+    CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U);
+  }
   CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json",
                 "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
                 "firebase.storage { match /b/{b}/o { match /{p=**} { allow read: if true; } } }\"}]}}") == 200U);
@@ -18035,6 +18045,71 @@ static FEMU_TEST_NOINLINE void test_storage_port_chunked_uploads(void) {
   femu_server_destroy(&srv);
 }
 
+/* The Storage port's rules route is bounded like the control port (256 KiB), not like an object upload, and the
+ * bound applies while the body arrives rather than after it has been buffered. */
+static FEMU_TEST_NOINLINE void test_storage_port_set_rules_body_cap(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fireemu";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[8192];
+  char req[512];
+  /* Refused on the declared length alone: none of the body is sent. */
+  int n = snprintf(req, sizeof(req),
+                   "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: application/json\r\n"
+                   "Content-Length: %u\r\n\r\n",
+                   (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  size_t rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 413 ") && resp_has(resp, "Connection: close") &&
+        resp_has(resp, "\r\n\r\npayload too large"));
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 16000000\r\n\r\n",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 413 "));
+  /* A chunked body is refused at the chunk that would pass the bound. */
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 413 ") && resp_has(resp, "payload too large"));
+  CHECK(srv.services.storage_rules == NULL);
+  /* A body at the bound is still awaited, and an object upload of the same declared size is not refused. */
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %u\r\n\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen == 0U);
+  n = snprintf(req, sizeof(req),
+               "POST /upload/storage/v1/b/b1/o?uploadType=media&name=a.bin HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+               "Content-Length: %u\r\n\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen == 0U);
+  /* Only that route: a path that merely begins like it keeps the object bound. */
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRulesX HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %u\r\n\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen == 0U);
+  /* A ruleset of ordinary size still loads. */
+  static const char kRulesBody[] =
+      "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice firebase.storage { match "
+      "/b/{b}/o { match /{p=**} { allow read, write: if false; } } }\"}]}}";
+  char put[1024];
+  n = snprintf(put, sizeof(put),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: application/json\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               (unsigned)srv.bound_storage_port, sizeof(kRulesBody) - 1U, kRulesBody);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)put, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "200 OK") && srv.services.storage_rules != NULL);
+  femu_server_destroy(&srv);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -18119,6 +18194,7 @@ int main(void) {
   test_storage_port_live_listener();
   test_http1_chunked_request_body();
   test_storage_port_chunked_uploads();
+  test_storage_port_set_rules_body_cap();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif

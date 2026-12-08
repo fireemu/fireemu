@@ -5432,7 +5432,9 @@ static bool se_route(se_ctx_t *c) {
   bool get = se_is(method, "GET"), post = se_is(method, "POST"), put = se_is(method, "PUT");
   bool patch = se_is(method, "PATCH"), del = se_is(method, "DELETE");
 
-  if (put && p.count == 2U && se_seg_is(&p, 0U, "internal") && se_seg_is(&p, 1U, "setRules")) return se_set_rules(c);
+  /* The rules route is matched on the raw path, as the listener's control-token and body-size checks match it:
+   * a percent-encoded or slash-padded spelling must not reach the handler past those checks. */
+  if (put && se_is(c->req->path_raw, "/internal/setRules")) return se_set_rules(c);
 
   if (se_seg_is(&p, 0U, "v0")) {
     if (p.count == 1U && get) return se_reply_json(c, 200U, femu_slice_from_cstr("{\"emulator\":\"storage\"}"));
