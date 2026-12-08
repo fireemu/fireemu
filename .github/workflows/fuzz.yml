@@ -73,5 +73,5 @@ jobs:
           name: fuzz-findings-${{ matrix.os }}
           path: |
             fuzz/artifacts/
-            fuzz/target/*.log
+            fuzz/target/logs/
           if-no-files-found: warn

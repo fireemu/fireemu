@@ -30,19 +30,25 @@ else
   while IFS= read -r name; do targets+=("$name"); done < <(cargo fuzz list)
 fi
 
-cargo fuzz build
+# cargo-fuzz defaults to the triple it was itself built for, which for a prebuilt binary need not
+# be this machine's (a musl build on Linux, an x86_64 build on Apple silicon). Name the host.
+host="$(rustc -vV | sed -n 's/^host: //p')"
 
+cargo fuzz build --target "$host"
+
+logs="target/logs"
+mkdir -p "$logs"
 failed=()
 for target in "${targets[@]}"; do
   mkdir -p "corpus/$target" "seeds/$target"
   echo "-- fuzz: $target (${seconds}s)"
-  if ! cargo fuzz run "$target" "corpus/$target" "seeds/$target" -- \
+  if ! cargo fuzz run --target "$host" "$target" "corpus/$target" "seeds/$target" -- \
     -max_total_time="$seconds" -max_len=8192 -timeout=20 -rss_limit_mb=4096 -print_final_stats=1 \
-    2> "target/$target.log"; then
+    2> "$logs/$target.log"; then
     failed+=("$target")
-    tail -n 40 "target/$target.log"
+    tail -n 40 "$logs/$target.log"
   else
-    grep -E "stat::number_of_executed_units|stat::new_units_added" "target/$target.log" || true
+    grep -E "stat::number_of_executed_units|stat::new_units_added" "$logs/$target.log" || true
   fi
 done
 
