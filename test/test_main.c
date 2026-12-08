@@ -14380,6 +14380,39 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_other_first_factors(void) {
   CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", token, sizeof(token)));
   CHECK(strstr(al_token_claims(&arena, token), "\"sign_in_provider\":\"phone\"") != NULL);
 
+  /* 3. An identity provider (reference `sign_in_with_idp` through `finish_sign_in_with_attributes_and_credentials`):
+   *    the identity is linked to the account it names by its verified address, and the answer is the
+   *    assertion's own members with a pending credential and no token; the linked identity finds the account
+   *    again, and the finalize names the provider. */
+  femu_slice_t idp_payload;
+  CHECK(femu_base64url_encode(
+            femu_slice_from_cstr("{\"sub\":\"erin-google\",\"email\":\"erin@example.com\",\"email_verified\":true}"),
+            &arena, &idp_payload) == FEMU_CRYPTO_OK);
+  const char *idp_sign_in =
+      mf_fmt("{\"requestUri\":\"https://localhost/cb\",\"returnSecureToken\":true,"
+             "\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.%.*s.\"}",
+             (int)idp_payload.len, (const char *)idp_payload.ptr);
+  for (int round = 0; round < 2; round++) {
+    CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithIdp", idp_sign_in) == 200U);
+    CHECK(!al_has(&c, "idToken") && !al_has(&c, "refreshToken"));
+    CHECK(al_has(&c, "\"kind\":\"identitytoolkit#VerifyAssertionResponse\"") &&
+          al_has(&c, "\"federatedId\":\"erin-google\"") && al_has(&c, "\"providerId\":\"google.com\"") &&
+          al_has(&c, "\"localId\":\"erin\"") && al_has(&c, "\"isNewUser\":false") &&
+          al_has(&c, "\"phoneInfo\":\"+*******0171\""));
+  }
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending, sizeof(pending)));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"erin\"]}") == 200U);
+  CHECK(al_has(&c, "\"rawId\":\"erin-google\""));
+  CHECK(al_req(&c, false, "POST", "/v2/accounts/mfaSignIn:start",
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"erin-factor\",\"phoneSignInInfo\":{}}",
+                      pending)) == 200U);
+  mf_last_code(&c, code, session);
+  CHECK(al_req(&c, false, "POST", "/v2/accounts/mfaSignIn:finalize",
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending, session, code)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", token, sizeof(token)));
+  CHECK(strstr(al_token_claims(&arena, token), "\"sign_in_provider\":\"google.com\"") != NULL);
+
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);

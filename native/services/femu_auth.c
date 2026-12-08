@@ -3615,20 +3615,22 @@ static bool auth_commit_and_reply_tokens(femu_services_t *svc,
 
 /* A first factor verified for an account with enrolled factors: no token, a pending credential and the
  * factors with each number hidden but its last four digits. `prefix` opens the answer with the route's own
- * members; `consumed_key` (when not empty) is the first factor's code, spent with it. Refused when the account
- * already holds FEMU_AUTH_MAX_PENDING_PER_USER live pending sign-ins. */
-static bool auth_begin_second_factor(femu_services_t *svc,
-                                     auth_user_rec_t *u,
-                                     femu_slice_t provider,
-                                     femu_slice_t prefix,
-                                     femu_slice_t consumed_key,
-                                     femu_i128_t now,
-                                     femu_arena_t *arena,
-                                     uint16_t *out_status,
-                                     const char **out_reason,
-                                     const char **out_content_type,
-                                     femu_slice_t *out_body) {
+ * members; `staged` is a fork of the store holding the first factor's own changes (a spent code, a linked
+ * identity), adopted with the account or destroyed. Refused when the account already holds
+ * FEMU_AUTH_MAX_PENDING_PER_USER live pending sign-ins. */
+static bool auth_begin_second_factor_staged(femu_services_t *svc,
+                                            auth_user_rec_t *u,
+                                            femu_slice_t provider,
+                                            femu_slice_t prefix,
+                                            femu_cow_btree_t *staged,
+                                            femu_i128_t now,
+                                            femu_arena_t *arena,
+                                            uint16_t *out_status,
+                                            const char **out_reason,
+                                            const char **out_content_type,
+                                            femu_slice_t *out_body) {
   if (auth_live_pending_count(u, now) >= FEMU_AUTH_MAX_PENDING_PER_USER) {
+    femu_btree_destroy(staged);
     return auth_reply_invalid(arena, "QUOTA_EXCEEDED : too many pending second-factor sessions for this user", AUTH_OUT);
   }
   femu_slice_t key, cred, ujson;
@@ -3637,6 +3639,7 @@ static bool auth_begin_second_factor(femu_services_t *svc,
       !auth_pending_credential(u->uid, key, arena, &cred) ||
       !auth_pending_rebuild(u, femu_slice_from_cstr(""), key, provider, now, arena) ||
       !serialize_stored_user(u, arena, &ujson)) {
+    femu_btree_destroy(staged);
     return auth_reply_oom(arena, AUTH_OUT);
   }
   femu_sbuf_t b;
@@ -3651,20 +3654,38 @@ static bool auth_begin_second_factor(femu_services_t *svc,
   (void)femu_sbuf_puts(&b, ",\"mfaInfo\":");
   auth_put_mfa_info(&b, u->mfa_factors, true);
   (void)femu_sbuf_put_byte(&b, '}');
-  femu_cow_btree_t staged;
-  femu_btree_fork_view(&svc->auth_store, &staged);
-  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
-      (consumed_key.len > 0U && femu_btree_remove(&staged, consumed_key, NULL) != FEMU_STORE_OK) ||
-      !femu_sbuf_finish_arena(&b, out_body)) {
-    femu_btree_destroy(&staged);
+  if (femu_btree_upsert(staged, uk, ujson, NULL) != FEMU_STORE_OK || !femu_sbuf_finish_arena(&b, out_body)) {
+    femu_btree_destroy(staged);
     return auth_reply_oom(arena, AUTH_OUT);
   }
-  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  femu_btree_adopt_fork(&svc->auth_store, staged);
   svc->next_oob_seq++;
   *out_status = 200U;
   *out_reason = "OK";
   *out_content_type = "application/json";
   return true;
+}
+
+/* As `auth_begin_second_factor_staged`, with `consumed_key` (when not empty) the first factor's code, spent
+ * with it. */
+static bool auth_begin_second_factor(femu_services_t *svc,
+                                     auth_user_rec_t *u,
+                                     femu_slice_t provider,
+                                     femu_slice_t prefix,
+                                     femu_slice_t consumed_key,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body) {
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (consumed_key.len > 0U && femu_btree_remove(&staged, consumed_key, NULL) != FEMU_STORE_OK) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  return auth_begin_second_factor_staged(svc, u, provider, prefix, &staged, now, arena, AUTH_OUT);
 }
 
 /* --- `POST /v2/accounts/mfaEnrollment:{start,finalize,withdraw}` --- */
@@ -5455,6 +5476,48 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (used_auto_uid) {
       svc->next_uid_seq = next_seq_after;
       used_auto_uid = false;
+    }
+    /* An existing account with second factors stops at them (reference `finish_sign_in_with_attributes_and_credentials`,
+     * which every IdP result reaches, a link included): the identity is linked as the assertion asks, the answer is
+     * the assertion's own members with a pending credential, and the hooks run when the second factor completes. */
+    if (!is_new_user && target_u.mfa_factors != NULL) {
+      femu_cow_btree_t gate_staged;
+      femu_btree_fork_view(&svc->auth_store, &gate_staged);
+      bool staged_ok = true;
+      if (recycled_old_phone.len > 0U) {
+        femu_slice_t opk = auth_phone_key(arena, recycled_old_phone);
+        staged_ok = opk.ptr != NULL && femu_btree_remove(&gate_staged, opk, NULL) == FEMU_STORE_OK;
+      }
+      for (size_t i = 0U; staged_ok && i < removed_prov_cnt; i++) {
+        femu_slice_t oik = auth_idp_key(arena, removed_provs[i].provider_id, removed_provs[i].raw_id);
+        staged_ok = oik.ptr != NULL && femu_btree_remove(&gate_staged, oik, NULL) == FEMU_STORE_OK;
+      }
+      femu_slice_t gek = (claim_email && target_u.email.len > 0U) ? auth_email_key(arena, target_u.email)
+                                                                  : femu_slice_from_cstr("");
+      staged_ok = staged_ok && femu_btree_upsert(&gate_staged, ikey, target_u.uid, NULL) == FEMU_STORE_OK &&
+                  (gek.len == 0U || femu_btree_upsert(&gate_staged, gek, target_u.uid, NULL) == FEMU_STORE_OK);
+      femu_sbuf_t pb;
+      femu_sbuf_init(&pb, arena, 256U);
+      (void)femu_sbuf_puts(&pb, "{\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"federatedId\":");
+      (void)femu_sbuf_put_json_str(&pb, raw_sub);
+      (void)femu_sbuf_puts(&pb, ",\"providerId\":");
+      (void)femu_sbuf_put_json_str(&pb, provider_id);
+      if (target_u.email.len > 0U) {
+        (void)femu_sbuf_puts(&pb, target_u.email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
+      }
+      if (email_recycled) (void)femu_sbuf_puts(&pb, ",\"emailRecycled\":true");
+      (void)femu_sbuf_puts(&pb, ",\"isNewUser\":false");
+      femu_slice_t gate_prefix;
+      if (!staged_ok || !femu_sbuf_finish_arena(&pb, &gate_prefix)) {
+        femu_btree_destroy(&gate_staged);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      uint64_t gate_tv = svc->next_token_version;
+      if (assigned_new_tv) target_u.token_version = gate_tv;
+      bool answered = auth_begin_second_factor_staged(svc, &target_u, provider_id, gate_prefix, &gate_staged, now, arena,
+                                                      out_status, out_reason, out_content_type, out_body);
+      if (answered && *out_status == 200U && assigned_new_tv) svc->next_token_version = gate_tv + 1ULL;
+      return answered;
     }
     uint64_t idp_pre_tver = target_u.token_version;
     femu_slice_t ujson, id_tok, ref_tok;
