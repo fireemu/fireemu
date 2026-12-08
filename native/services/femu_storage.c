@@ -4141,8 +4141,9 @@ static bool se_json_to_cel(const femu_json_val_t *j, femu_arena_t *arena, femu_c
 }
 
 /* Resolves the caller from an `Authorization` value. `Bearer owner` is the owner; a token the Auth
- * emulator issued is its user; an unsigned (`alg: none`) token is the mock user it names, expiry
- * not checked, as the official emulator admits them; anything undecodable is anonymous.
+ * emulator issued is its user; an unsigned (`alg: none`) token is the mock user its `sub` names, expiry
+ * not checked, as the official emulator admits them, and is refused when it lacks `aud` or `sub`;
+ * anything undecodable is anonymous.
  * Returns `false` after writing the 401. */
 static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t header) {
   c->owner = false;
@@ -4176,14 +4177,17 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
       !se_is(jv.alg, "none") || jv.payload.kind != FEMU_JSON_OBJECT) {
     return true; /* Anonymous */
   }
+  /* A decoded unsigned token must name an audience (any project: the official emulator never reads which) and a
+   * subject. One that does not is refused, not demoted to an anonymous caller and not read through `user_id`:
+   * the reference answers 401 here, and rules written for signed-out callers must not admit it. An empty `sub`
+   * is a signed-in caller whose uid is empty. */
+  const femu_json_val_t *aud = femu_json_object_get(&jv.payload, femu_slice_from_cstr("aud"));
   const femu_json_val_t *sub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
-  if (sub == NULL || sub->kind != FEMU_JSON_STRING) {
-    sub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("user_id"));
-  }
   femu_cel_val_t *claims = (femu_cel_val_t *)femu_arena_alloc(c->arena, sizeof(femu_cel_val_t));
-  if (sub == NULL || sub->kind != FEMU_JSON_STRING || sub->u.str_val.len == 0U || claims == NULL ||
-      !se_json_to_cel(&jv.payload, c->arena, claims, 0U)) {
-    return true;
+  if (aud == NULL || aud->kind != FEMU_JSON_STRING || aud->u.str_val.len == 0U || sub == NULL ||
+      sub->kind != FEMU_JSON_STRING || claims == NULL || !se_json_to_cel(&jv.payload, c->arena, claims, 0U)) {
+    (void)se_rpc_err(c, 401U, femu_slice_from_cstr("invalid ID token: malformed token"), "UNAUTHENTICATED");
+    return false;
   }
   c->auth.present = true;
   c->auth.uid = sub->u.str_val;

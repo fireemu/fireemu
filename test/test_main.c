@@ -17415,8 +17415,8 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   /* Identity: unsigned mock tokens name a user on this port only; garbage is anonymous. */
   femu_slice_t h64, p64;
   CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\",\"typ\":\"JWT\"}"), &arena, &h64) == FEMU_CRYPTO_OK);
-  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"alice\",\"iat\":0,\"exp\":3600}"), &arena, &p64) ==
-        FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"alice\",\"aud\":\"demo-p1\",\"iat\":0,\"exp\":3600}"),
+                              &arena, &p64) == FEMU_CRYPTO_OK);
   char alice_bearer[512], alice_firebase[512];
   snprintf(alice_bearer, sizeof(alice_bearer), "Bearer %.*s.%.*s.", (int)h64.len, (const char *)h64.ptr, (int)p64.len,
            (const char *)p64.ptr);
@@ -17429,6 +17429,72 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "Bearer not-a-jwt", NULL, NULL) == 403U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "Basic abc", NULL, NULL) == 401U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "bearer owner", NULL, NULL) == 401U);
+  /* What an unsigned token must carry, measured on the reference's emulator profile: a string `aud` (any
+   * project) and a string `sub`. One without them is refused with 401 rather than read as anonymous or as the
+   * user its `user_id` names; expiry is not looked at; an empty `sub` is a signed-in caller with an empty uid.
+   * Anything that does not decode as an unsigned token (a signature, another algorithm, a payload that is not an
+   * object) is an anonymous caller. `want_user`/`want_anon`: status of a read only alice may make, and of a
+   * read only an anonymous caller may make. */
+  CHECK(femu_services_set_storage_rules(
+            &svc,
+            femu_slice_from_cstr("rules_version = '2';\nservice firebase.storage { match /b/{bucket}/o {\n"
+                                 "  match /users/{uid}/{f=**} { allow read: if request.auth != null && "
+                                 "request.auth.uid == uid; }\n"
+                                 "  match /anon/{f=**} { allow read: if request.auth == null; }\n"
+                                 "  match /signedin/{f=**} { allow read: if request.auth != null && "
+                                 "request.auth.uid == ''; }\n} }\n"),
+            NULL, NULL) == FEMU_CEL_OK);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=anon%2Fa.txt", "Bearer owner", "text/plain", "a") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=signedin%2Fa.txt", "Bearer owner", "text/plain", "a") == 200U);
+  static const struct {
+    const char *header;
+    const char *payload;
+    const char *signature;
+    uint16_t want_user;
+    uint16_t want_anon;
+  } kTokens[] = {
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "", 200U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\",\"iat\":1,\"exp\":2}", "", 200U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"other-project\"}", "", 200U, 403U},
+      {"{\"alg\":\"none\"}", "{\"sub\":\"alice\",\"user_id\":\"bob\",\"aud\":\"demo-p1\"}", "", 200U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"aud\":\"demo-p1\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"user_id\":\"alice\",\"aud\":\"demo-p1\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":7,\"user_id\":\"alice\",\"aud\":\"demo-p1\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":7}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"\",\"aud\":\"demo-p1\"}", "", 403U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "[1]", "", 403U, 200U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "c2ln", 403U, 200U},
+      {"{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "c2ln", 403U, 200U},
+      {"{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "c2ln", 403U, 200U},
+  };
+  for (size_t i = 0U; i < sizeof(kTokens) / sizeof(kTokens[0]); i++) {
+    femu_slice_t th, tp;
+    CHECK(femu_base64url_encode(femu_slice_from_cstr(kTokens[i].header), &arena, &th) == FEMU_CRYPTO_OK);
+    CHECK(femu_base64url_encode(femu_slice_from_cstr(kTokens[i].payload), &arena, &tp) == FEMU_CRYPTO_OK);
+    char authz[512];
+    for (int scheme = 0; scheme < 2; scheme++) {
+      snprintf(authz, sizeof(authz), "%s %.*s.%.*s.%s", scheme == 0 ? "Bearer" : "Firebase", (int)th.len,
+               (const char *)th.ptr, (int)tp.len, (const char *)tp.ptr, kTokens[i].signature);
+      CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", authz, NULL, NULL) == kTokens[i].want_user);
+      if (kTokens[i].want_user == 401U) {
+        CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"error\":{\"code\":401,\"message\":\"invalid ID token: "
+                                                         "malformed token\",\"status\":\"UNAUTHENTICATED\"}}")));
+      }
+      CHECK(sp_text(&w, "GET", "/v0/b/b1/o/anon%2Fa.txt", "", authz, NULL, NULL) == kTokens[i].want_anon);
+      /* A refused token does not write either. */
+      if (kTokens[i].want_user == 401U) {
+        CHECK(sp_text(&w, "DELETE", "/v0/b/b1/o/anon%2Fa.txt", "", authz, NULL, NULL) == 401U);
+      }
+    }
+  }
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"\",\"aud\":\"demo-p1\"}"), &arena, &p64) == FEMU_CRYPTO_OK);
+  char empty_sub[512];
+  snprintf(empty_sub, sizeof(empty_sub), "Bearer %.*s.%.*s.", (int)h64.len, (const char *)h64.ptr, (int)p64.len,
+           (const char *)p64.ptr);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/signedin%2Fa.txt", "", empty_sub, NULL, NULL) == 200U);
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kSpRules), NULL, NULL) == FEMU_CEL_OK);
   /* The shared data port still refuses the unsigned token. */
   femu_http_header_t unsigned_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(alice_bearer)};
   femu_http_header_t xh[12];
