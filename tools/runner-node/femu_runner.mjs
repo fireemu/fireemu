@@ -15,6 +15,8 @@ import timers from "node:timers";
 import { pathToFileURL } from "node:url";
 import { TextDecoder, format as utilFormat } from "node:util";
 
+import { instrumentCallables } from "./femu_callable_app_check.mjs";
+
 const {
   setTimeout: nativeSetTimeout,
   clearTimeout: nativeClearTimeout,
@@ -701,6 +703,10 @@ function describeV1Event(base, type, resource, schedule, retry) {
   return { ...base, ignored: { triggerType: "unknown", scope: "unsupported", reason: `unrecognised v1 event ${type}` } };
 }
 
+// The App Check options a callable declared, as observed by `instrumentCallables` while the user's code loaded.
+// `undefined` when the SDK was not instrumented or the export did not pass through it.
+let callableAppCheckOptionsOf = () => undefined;
+
 function describeFunction(name, entryPoint, fn) {
   // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
   if (fn.__femuTrigger && typeof fn.__femuTrigger === "object") {
@@ -745,8 +751,12 @@ function describeFunction(name, entryPoint, fn) {
         trigger: {
           type: "http",
           callable: true,
-          enforceAppCheck: Boolean(resolveVal(ep.callableTrigger.enforceAppCheck)),
-          consumeAppCheckToken: Boolean(resolveVal(ep.callableTrigger.consumeAppCheckToken)),
+          // What the code declared wins; `callableTrigger` is empty in current SDKs and only a fallback.
+          enforceAppCheck:
+            callableAppCheckOptionsOf(fn)?.enforceAppCheck ?? Boolean(resolveVal(ep.callableTrigger.enforceAppCheck)),
+          consumeAppCheckToken:
+            callableAppCheckOptionsOf(fn)?.consumeAppCheckToken ??
+            Boolean(resolveVal(ep.callableTrigger.consumeAppCheckToken)),
         },
       };
     }
@@ -1676,6 +1686,9 @@ async function main() {
   process.env.FIREBASE_DEBUG_MODE = "true";
   process.env.FIREBASE_DEBUG_FEATURES = JSON.stringify({ enableCors: true });
 
+  // Before the user's code loads: callable App Check options live only in the SDK wrapper's closure.
+  const callableInstrumentation = instrumentCallables(args.source);
+  callableAppCheckOptionsOf = callableInstrumentation.optionsOf;
   const modNs = await loadUserModule(args.source);
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
   const { functions: functionsMap, broken } = collectFunctions(modNs);
@@ -1694,6 +1707,19 @@ async function main() {
       continue;
     }
     specs.push(desc);
+  }
+
+  // A callable declared through an SDK this runner could not instrument may enforce App Check in its code while
+  // the manifest says it does not: say so rather than serve it silently open.
+  const realCallables = specs.filter((s) => s.trigger?.callable === true && !functionsMap.get(s.name)?.fn?.__femuTrigger);
+  if (!callableInstrumentation.supported && realCallables.length > 0 &&
+      !String(callableInstrumentation.reason).startsWith("firebase-functions is not installed")) {
+    emitLog(
+      "WARNING",
+      `enforceAppCheck / consumeAppCheckToken of ${realCallables.map((s) => s.name).join(", ")} could not be read ` +
+        `(${callableInstrumentation.reason}); only __endpoint.callableTrigger is honoured`,
+      false,
+    );
   }
 
   const manifest = {

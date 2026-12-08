@@ -19361,6 +19361,124 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   femu_server_destroy(&srv);
 }
 
+/* The runner reads `enforceAppCheck` and `consumeAppCheckToken` from where `firebase-functions` keeps them (the
+ * options `onCallHandler` receives; `__endpoint.callableTrigger` is empty), through a stand-in package with the SDK's
+ * module layout and call chain (`onCallHandler` -> `withInit` -> `wrapTraceContext`, reached through the module
+ * objects as the compiled SDK does). The callable's CORS answer and its Auth context are unchanged. */
+static FEMU_TEST_NOINLINE void test_appcheck_runner_reads_declared_callable_options(void) {
+  static const char *const k_dirs[] = {"node_modules", "node_modules/firebase-functions",
+                                       "node_modules/firebase-functions/lib", "node_modules/firebase-functions/lib/common",
+                                       "node_modules/firebase-functions/lib/common/providers",
+                                       "node_modules/firebase-functions/lib/v2",
+                                       "node_modules/firebase-functions/lib/v2/providers"};
+  static const char *const k_files[][2] = {
+      {"package.json", "{\"name\":\"ac-runner\",\"main\":\"index.js\"}\n"},
+      {"node_modules/firebase-functions/package.json",
+       "{\"name\":\"firebase-functions\",\"version\":\"7.3.2\",\"main\":\"lib/index.js\"}\n"},
+      {"node_modules/firebase-functions/lib/index.js", "module.exports = {};\n"},
+      {"node_modules/firebase-functions/lib/common/providers/https.js",
+       "exports.onCallHandler = function (opts, handler, version) {\n"
+       "  return async function callableWrapper(req, res) { res.status(500).end(); };\n"
+       "};\n"},
+      {"node_modules/firebase-functions/lib/v2/trace.js",
+       "exports.wrapTraceContext = function (handler) { return function traced(...a) { return handler(...a); }; };\n"},
+      {"node_modules/firebase-functions/lib/common/onInit.js",
+       "exports.withInit = function (func) { return function initialized(...a) { return func(...a); }; };\n"},
+      {"node_modules/firebase-functions/lib/v2/providers/https.js",
+       "const common = require('../../common/providers/https.js');\n"
+       "const trace = require('../trace.js');\n"
+       "const onInit = require('../../common/onInit.js');\n"
+       "exports.onCall = function (opts, handler) {\n"
+       "  if (typeof opts === 'function') { handler = opts; opts = {}; }\n"
+       "  let func = common.onCallHandler({ cors: { origin: true, methods: 'POST' }, enforceAppCheck: opts.enforceAppCheck,\n"
+       "    consumeAppCheckToken: opts.consumeAppCheckToken }, (req) => handler(req), 'gcfv2');\n"
+       "  func = trace.wrapTraceContext(onInit.withInit(func));\n"
+       "  func.__endpoint = { platform: 'gcfv2', labels: {}, callableTrigger: {} };\n"
+       "  func.run = onInit.withInit(handler);\n"
+       "  return func;\n"
+       "};\n"},
+      {"index.js",
+       "const { onCall } = require('firebase-functions/lib/v2/providers/https.js');\n"
+       "exports.acGuarded = onCall({ enforceAppCheck: true }, (req) => ({ appId: req.app ? req.app.appId : null }));\n"
+       "exports.acConsume = onCall({ consumeAppCheckToken: true }, (req) => ({ appId: req.app ? req.app.appId : null }));\n"
+       "exports.acPlain = onCall((req) => ({ uid: req.auth ? req.auth.uid : null, appId: req.app ? req.app.appId : null }));\n"},
+  };
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-ac-runner-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  char path[512];
+  for (size_t i = 0U; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++) {
+    snprintf(path, sizeof(path), "%s/%s", fn_dir, k_dirs[i]);
+    CHECK(mkdir(path, 0700) == 0);
+  }
+  for (size_t i = 0U; i < sizeof(k_files) / sizeof(k_files[0]); i++) m7_write_text_file(fn_dir, k_files[i][0], k_files[i][1]);
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ac";
+  cfg.functions_dir = fn_dir;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t cport = srv.bound_http_port, dport = srv.bound_firestore_port, fport = srv.bound_functions_port;
+  static char resp[65536];
+  static const char k_call[] = "{\"data\":{}}";
+
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/appCheck:mintToken", NULL, NULL,
+                 "{\"appId\":\"1:1:web:runner\"}", resp, sizeof(resp)) == 200U);
+  static char token[4096];
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", token, sizeof(token)));
+  char with_token[4200];
+  snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
+
+  /* `enforceAppCheck: true`, declared only in the options: no token and a bad token are refused, a valid one passes. */
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", NULL, NULL, k_call, resp, sizeof(resp)) == 401U);
+  CHECK(strstr(resp, "\"status\":\"UNAUTHENTICATED\"") != NULL);
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", "X-Firebase-AppCheck: not-a-token\r\n", NULL, k_call,
+                 resp, sizeof(resp)) == 401U);
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", with_token, NULL, k_call, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"appId\":\"1:1:web:runner\"") != NULL);
+  /* `consumeAppCheckToken: true`: a verified token reaches the unimplemented replay protection (501). */
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acConsume", with_token, NULL, k_call, resp, sizeof(resp)) == 501U);
+  CHECK(strstr(resp, "APP_CHECK_REPLAY_UNSUPPORTED") != NULL);
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acConsume", NULL, NULL, k_call, resp, sizeof(resp)) == 200U);
+  /* No options: admitted without a token, and the verified app still reaches the handler. */
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", NULL, NULL, k_call, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"appId\":null") != NULL);
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", with_token, NULL, k_call, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"appId\":\"1:1:web:runner\"") != NULL);
+
+  /* Unchanged: the CORS preflight and the Auth context of a callable. */
+  CHECK(ace_call(&srv, fport, "OPTIONS", "/demo-ac/us-central1/acPlain",
+                 "Origin: http://localhost:3000\r\nAccess-Control-Request-Method: POST\r\n", NULL, NULL, resp,
+                 sizeof(resp)) == 204U);
+  CHECK(strstr(resp, "http://localhost:3000") != NULL);
+  CHECK(ace_call(&srv, dport, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k", NULL, NULL,
+                 "{\"email\":\"runner@example.com\",\"password\":\"secret12\",\"returnSecureToken\":true}", resp,
+                 sizeof(resp)) == 200U);
+  static char id_token[4096], local_id[256];
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "idToken", id_token, sizeof(id_token)));
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "localId", local_id, sizeof(local_id)));
+  char bearer[4200];
+  snprintf(bearer, sizeof(bearer), "Authorization: Bearer %s\r\n", id_token);
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", bearer, NULL, k_call, resp, sizeof(resp)) == 200U);
+  char want_uid[300];
+  snprintf(want_uid, sizeof(want_uid), "\"uid\":\"%s\"", local_id);
+  CHECK(strstr(resp, want_uid) != NULL);
+
+  femu_server_destroy(&srv);
+  for (size_t i = sizeof(k_files) / sizeof(k_files[0]); i > 0U; i--) {
+    snprintf(path, sizeof(path), "%s/%s", fn_dir, k_files[i - 1U][0]);
+    (void)unlink(path);
+  }
+  for (size_t i = sizeof(k_dirs) / sizeof(k_dirs[0]); i > 0U; i--) {
+    snprintf(path, sizeof(path), "%s/%s", fn_dir, k_dirs[i - 1U]);
+    (void)rmdir(path);
+  }
+  (void)rmdir(fn_dir);
+}
+
 /* A configuration that leaves App Check disabled serves none of its routes and gates nothing. */
 static FEMU_TEST_NOINLINE void test_appcheck_server_disabled(void) {
   femu_server_config_t cfg;
@@ -19869,6 +19987,7 @@ int main(void) {
   test_appcheck_debug_token_management();
   test_appcheck_server_enforced();
   test_appcheck_server_disabled();
+  test_appcheck_runner_reads_declared_callable_options();
   test_http1_chunked_request_body();
   test_storage_port_chunked_uploads();
   test_storage_port_set_rules_body_cap();
