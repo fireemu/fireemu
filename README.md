@@ -93,6 +93,16 @@ make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
 
+### Reference conformance
+
+`tools/conformance/run-check.sh <script>` runs one script of the Rust reference's conformance suite (`~/work/firebase-emulator/conformance`) against this checkout's `femu_cli`, through the `exec` adapter `tools/conformance/femu-exec`. Runs are serialized across worktrees because the suite binds fixed ports. Scripts: `check` (SDK scenarios), `auth-probe:check`, `firestore:check`, `matrix:check`, `programs:check`, `storage-probe:check`.
+
+### Ports and trust
+
+- `--http-port` is the control plane. It also serves Identity Toolkit, Secure Token and `/emulator/v1/projects/...`, as the reference does; with `--require-control-token` the control and emulator-management routes still need the token.
+- `--firestore-port` serves Firestore (REST and gRPC) and, for older clients, Auth and Storage.
+- `--storage-port` serves Storage with the reference's emulator profile. Its GCS JSON API dialect (`/storage/v1`, `/upload`, `/download`, `copyTo`, `rewriteTo`, bucket listing) treats every caller as the owner and evaluates no rules, and it accepts unsigned (`alg: none`) ID tokens without checking `exp`, as the official emulator does. Any page served from another loopback origin can therefore read and write every object through it. The data port's Storage routes keep requiring `Bearer owner` for that dialect.
+
 ## Roadmap
 
 1. **Milestone 1 (Complete)**: Verification harness, `femu-base` (`femu_arena`, `femu_slice`, `femu_utf8`, resource paths), and `femu-codec` (`FemuPbWire`, `femu_order_key`, Firestore `Value` wire decoder).

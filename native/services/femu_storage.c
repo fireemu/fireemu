@@ -1769,6 +1769,26 @@ static bool parse_gcs_content_range(femu_slice_t cr,
          femu_svc_parse_u64_strict(femu_slice_from_bytes(lhs.ptr + dash + 1U, lhs.len - dash - 1U), out_end);
 }
 
+/* `bytes START-*`/`*` or `bytes START-*`/`TOTAL`: a span with no stated end, which carries the rest of the object. */
+static bool parse_gcs_open_ended_range(femu_slice_t cr, uint64_t *out_start, bool *out_has_total,
+                                       uint64_t *out_total) {
+  cr = trim_ascii_ws(cr);
+  if (cr.len < 7U || memcmp(cr.ptr, "bytes ", 6U) != 0) return false;
+  const uint8_t *p = cr.ptr + 6U;
+  size_t n = cr.len - 6U, slash = 0U;
+  while (slash < n && p[slash] != '/') slash++;
+  if (slash < 3U || slash + 1U >= n || p[slash - 1U] != '*' || p[slash - 2U] != '-') return false;
+  uint64_t start = 0ULL, total = 0ULL;
+  if (!femu_svc_parse_u64_strict(trim_ascii_ws(femu_slice_from_bytes(p, slash - 2U)), &start)) return false;
+  femu_slice_t rhs = femu_slice_from_bytes(p + slash + 1U, n - slash - 1U);
+  bool has_total = !femu_slice_eq(rhs, femu_slice_from_cstr("*"));
+  if (has_total && !femu_svc_parse_u64_strict(trim_ascii_ws(rhs), &total)) return false;
+  *out_start = start;
+  *out_has_total = has_total;
+  *out_total = total;
+  return true;
+}
+
 static bool token_matches_comma_list(femu_slice_t csv, femu_slice_t tok) {
   if (tok.len == 0U || csv.len == 0U) return false;
   size_t p = 0U;
@@ -4126,8 +4146,9 @@ static bool se_json_to_cel(const femu_json_val_t *j, femu_arena_t *arena, femu_c
 }
 
 /* Resolves the caller from an `Authorization` value. `Bearer owner` is the owner; a token the Auth
- * emulator issued is its user; an unsigned (`alg: none`) token is the mock user it names, expiry
- * not checked, as the official emulator admits them; anything undecodable is anonymous.
+ * emulator issued is its user; an unsigned (`alg: none`) token is the mock user its `sub` names, expiry
+ * not checked, as the official emulator admits them, and is refused when it lacks `aud` or `sub`;
+ * anything undecodable is anonymous.
  * Returns `false` after writing the 401. */
 static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t header) {
   c->owner = false;
@@ -4161,14 +4182,17 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
       !se_is(jv.alg, "none") || jv.payload.kind != FEMU_JSON_OBJECT) {
     return true; /* Anonymous */
   }
+  /* A decoded unsigned token must name an audience (any project: the official emulator never reads which) and a
+   * subject. One that does not is refused, not demoted to an anonymous caller and not read through `user_id`:
+   * the reference answers 401 here, and rules written for signed-out callers must not admit it. An empty `sub`
+   * is a signed-in caller whose uid is empty. */
+  const femu_json_val_t *aud = femu_json_object_get(&jv.payload, femu_slice_from_cstr("aud"));
   const femu_json_val_t *sub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
-  if (sub == NULL || sub->kind != FEMU_JSON_STRING) {
-    sub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("user_id"));
-  }
   femu_cel_val_t *claims = (femu_cel_val_t *)femu_arena_alloc(c->arena, sizeof(femu_cel_val_t));
-  if (sub == NULL || sub->kind != FEMU_JSON_STRING || sub->u.str_val.len == 0U || claims == NULL ||
-      !se_json_to_cel(&jv.payload, c->arena, claims, 0U)) {
-    return true;
+  if (aud == NULL || aud->kind != FEMU_JSON_STRING || aud->u.str_val.len == 0U || sub == NULL ||
+      sub->kind != FEMU_JSON_STRING || claims == NULL || !se_json_to_cel(&jv.payload, c->arena, claims, 0U)) {
+    (void)se_rpc_err(c, 401U, femu_slice_from_cstr("invalid ID token: malformed token"), "UNAUTHENTICATED");
+    return false;
   }
   c->auth.present = true;
   c->auth.uid = sub->u.str_val;
@@ -5183,7 +5207,10 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   bool has_range = se_hdr(c, "content-range", &range);
   bool probe = false, star_zero = false, has_total = false;
   uint64_t start = 0ULL, end = 0ULL, total = 0ULL;
-  if (has_range && !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total)) {
+  /* `bytes START-*`/`*` is how `@google-cloud/storage` streams an object of unknown length in one request. */
+  bool open_ended = has_range && parse_gcs_open_ended_range(range, &start, &has_total, &total);
+  if (has_range && !open_ended &&
+      !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total)) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("invalid Content-Range header"), "invalid");
   }
   if (u->state == FEMU_ST_UPLOAD_FINAL && (probe || star_zero)) {
@@ -5196,7 +5223,11 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   if (u->state != FEMU_ST_UPLOAD_ACTIVE) return se_plain_status(c, 400U);
   bool finalize = !has_range;
-  if (has_range && probe) {
+  if (open_ended) {
+    if (start != (uint64_t)u->received) {
+      return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
+    }
+  } else if (has_range && probe) {
     if (!(has_total && total == (uint64_t)u->received)) return se_gcs_incomplete(c, u);
     finalize = true;
   } else if (has_range && !star_zero) {
@@ -5216,6 +5247,8 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
       }
       finalize = (uint64_t)u->received == total;
     }
+    /* An open-ended range carries the rest of the object, whatever total it names. */
+    if (open_ended) finalize = true;
   }
   if (!finalize) return se_gcs_incomplete(c, u);
   se_obj_meta_t m;
@@ -5416,7 +5449,9 @@ static bool se_route(se_ctx_t *c) {
   bool get = se_is(method, "GET"), post = se_is(method, "POST"), put = se_is(method, "PUT");
   bool patch = se_is(method, "PATCH"), del = se_is(method, "DELETE");
 
-  if (put && p.count == 2U && se_seg_is(&p, 0U, "internal") && se_seg_is(&p, 1U, "setRules")) return se_set_rules(c);
+  /* The rules route is matched on the raw path, as the listener's control-token and body-size checks match it:
+   * a percent-encoded or slash-padded spelling must not reach the handler past those checks. */
+  if (put && se_is(c->req->path_raw, "/internal/setRules")) return se_set_rules(c);
 
   if (se_seg_is(&p, 0U, "v0")) {
     if (p.count == 1U && get) return se_reply_json(c, 200U, femu_slice_from_cstr("{\"emulator\":\"storage\"}"));
@@ -5544,7 +5579,14 @@ bool femu_storage_serve_http1(femu_services_t *svc,
 
   femu_slice_t origin = femu_slice_from_cstr("");
   bool has_origin = se_hdr(&c, "origin", &origin);
-  if (has_origin && !se_origin_is_local(origin)) return se_plain_text(&c, 403U, "forbidden origin");
+  /* Several `Origin` headers are refused outright: judging one of them would let the other through unjudged. */
+  size_t origin_count = 0U;
+  for (size_t i = 0U; i < req->header_count; i++) {
+    if (ascii_ieq_cstr(req->headers[i].name, "origin")) origin_count++;
+  }
+  if (origin_count > 1U || (has_origin && !se_origin_is_local(origin))) {
+    return se_plain_text(&c, 403U, "forbidden origin");
+  }
   if (se_is(req->method, "OPTIONS")) {
     femu_slice_t requested;
     bool rules_route = se_is(req->path_raw, "/internal/setRules");

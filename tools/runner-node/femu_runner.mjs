@@ -1228,17 +1228,23 @@ function decorateExpressLike(req, res, rawBody) {
   };
 }
 
+// The headers `cors({ origin: true, methods: "POST" })` sets, which is what the SDK's callable
+// wrapper runs under the emulator's `enableCors`: the request's Origin is reflected (and nothing
+// is set when there is none), a preflight allows POST and reflects the requested headers, and
+// `Vary` names every request field the answer depends on. No max-age is set.
+//
+// Node rejects a request whose header value holds CR, LF or NUL before this code runs, and
+// `setHeader` throws on any that remains, so a reflected value cannot start a new header line.
 function setCallableCors(req, res) {
-  const origin = req.headers.origin || "*";
-  res.setHeader("access-control-allow-origin", origin);
-  res.setHeader("vary", "Origin");
+  const origin = req.headers.origin;
+  if (origin) res.setHeader("access-control-allow-origin", origin);
   if (req.method === "OPTIONS") {
+    res.setHeader("vary", "Origin, Access-Control-Request-Headers");
     res.setHeader("access-control-allow-methods", "POST");
-    res.setHeader(
-      "access-control-allow-headers",
-      req.headers["access-control-request-headers"] || "Content-Type, Authorization, X-Firebase-AppCheck",
-    );
-    res.setHeader("access-control-max-age", "3600");
+    const requested = req.headers["access-control-request-headers"];
+    if (requested) res.setHeader("access-control-allow-headers", requested);
+  } else {
+    res.setHeader("vary", "Origin");
   }
 }
 
@@ -1659,6 +1665,16 @@ async function main() {
   const args = parseCliArgs(process.argv.slice(2));
   const vclock = createVirtualClock();
   vclock.install();
+
+  // The official emulator starts its runtime with `enableCors`, which makes `firebase-functions`
+  // wrap a default `onRequest` handler in `cors({ origin: true })` while respecting an explicit
+  // `cors: false`. `firebase-functions` reads FIREBASE_DEBUG_MODE once, when it is first required,
+  // so both are set before the user's code loads; a value from the user's dotenv files does not
+  // survive. `skipTokenVerification` is deliberately NOT set: callables are invoked through
+  // `handleCallableDirect` with the credentials the daemon verified, never through the SDK's
+  // token decoding.
+  process.env.FIREBASE_DEBUG_MODE = "true";
+  process.env.FIREBASE_DEBUG_FEATURES = JSON.stringify({ enableCors: true });
 
   const modNs = await loadUserModule(args.source);
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);

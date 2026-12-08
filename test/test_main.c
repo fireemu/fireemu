@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <float.h>
 #include <limits.h>
@@ -2435,6 +2436,39 @@ static FEMU_TEST_NOINLINE void run_pict_http_h2c_grpc_wire(void) {
   fclose(fp);
   femu_arena_destroy(&arena);
   CHECK(rows == 41U);
+}
+
+/* The uid an instance generates for its n-th generated account, computed here independently of the
+ * implementation: 28 characters of `[A-Za-z0-9]` (the reference's `random_id28`: ten base-62 digits per
+ * 64-bit word, least significant first) drawn from HMAC-SHA256 of the sequence number under the instance's
+ * CSPRNG secret. It cannot be predicted without the secret and is the same after a snapshot restore. */
+static void tu_generated_uid(const femu_services_t *svc, uint64_t seq, char out[29]) {
+  static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  uint8_t msg[21] = "femu-auto-uid";
+  uint8_t mac[32];
+  for (size_t i = 0U; i < 8U; i++) msg[13U + i] = (uint8_t)(seq >> (56U - 8U * i));
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  size_t n = 0U;
+  for (size_t w = 0U; w < 3U; w++) {
+    uint64_t word = 0ULL;
+    for (size_t i = 0U; i < 8U; i++) word = (word << 8U) | mac[w * 8U + i];
+    for (size_t d = 0U; d < 10U && n < 28U; d++) {
+      out[n++] = kAlphabet[word % 62ULL];
+      word /= 62ULL;
+    }
+  }
+  out[28] = '\0';
+}
+
+/* `fmt` with its one `%s` replaced by the n-th generated uid; the text lives until four later calls. */
+static const char *tu_body(const femu_services_t *svc, const char *fmt, uint64_t seq) {
+  static char bodies[4][512];
+  static size_t next = 0U;
+  char uid[29];
+  char *out = bodies[next++ % 4U];
+  tu_generated_uid(svc, seq, uid);
+  snprintf(out, sizeof(bodies[0]), fmt, uid);
+  return out;
 }
 
 /* Drive non-blocking loopback exchange against `femu_server_t` in the same process */
@@ -5338,13 +5372,13 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
-  /* Auto-generated UID #1 (`user-1`) -> restore `"cnt-s0"` -> next auto-UID MUST be `user-1` again! */
+  /* Auto-generated UID #1 (generated uid #1) -> restore `"cnt-s0"` -> next auto-UID MUST be generated uid #1 again! */
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "\"localId\":\"user-1\"") != NULL);
+  CHECK(strstr((const char *)resp, tu_body(&srv.services, "\"localId\":\"%s\"", 1)) != NULL);
 
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/snapshots/cnt-s0:restore HTTP/1.1\r\n"
@@ -5368,7 +5402,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
                sizeof(kSignA) - 1U, kSignA);
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "\"localId\":\"user-1\"") != NULL);
+  CHECK(strstr((const char *)resp, tu_body(&srv.services, "\"localId\":\"%s\"", 1)) != NULL);
   const char *body_a = strstr((const char *)resp, "\r\n\r\n");
   femu_json_val_t ja;
   CHECK(body_a != NULL && femu_json_parse(femu_slice_from_cstr(body_a + 4), &arena, &ja) == FEMU_JSON_OK);
@@ -5386,12 +5420,12 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
                sizeof(kSignB) - 1U, kSignB);
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
-  /* Admin sets custom claims on `user-1` */
-  static const char kAdminClaim[] = "{\"localId\":\"user-1\",\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\"}";
+  /* Admin sets custom claims on generated uid #1 */
+  const char *kAdminClaim = tu_body(&srv.services, "{\"localId\":\"%s\",\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\"}", 1);
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:update HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-               sizeof(kAdminClaim) - 1U, kAdminClaim);
+               strlen(kAdminClaim), kAdminClaim);
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
@@ -9617,24 +9651,24 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
                         femu_slice_from_cstr("{\"requestUri\":\"https://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.a.sig\"}"),
                         xh, &xhc, &rbody) == 400U);
 
-  /* Wipe accounts to test deterministic auto-UID skipping over custom `localId` accounts (`user-1`, `user-3`) */
+  /* Wipe accounts to test deterministic auto-UID skipping over custom `localId` accounts (generated uid #1, generated uid #3) */
   femu_services_reset_all(&svc);
   femu_arena_destroy(&arena);
   CHECK(femu_arena_init(&arena, 256U * 1024U));
 
   /* 3. Auto-UID collision avoidance across `signUp`, `signInWithIdp`, `signInWithEmailLink`, `signInWithPhoneNumber` */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
-                        femu_slice_from_cstr("{\"localId\":\"user-1\",\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}", 1)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
-                        femu_slice_from_cstr("{\"localId\":\"user-3\",\"email\":\"custom3@example.com\",\"password\":\"pw333333\"}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"custom3@example.com\",\"password\":\"pw333333\"}", 3)),
                         xh, &xhc, &rbody) == 200U);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
   char got_uid[64];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "user-2") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 2)) == 0);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-old%22%2C%22email%22%3A%22g4%40example.com%22%7D\"}"),
@@ -9642,7 +9676,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char u4_tok[1024];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", u4_tok, sizeof(u4_tok)));
-  CHECK(strcmp(got_uid, "user-4") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 4)) == 0);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"link5@example.com\",\"returnOobLink\":true}"),
@@ -9654,7 +9688,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
                         femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "user-5") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 5)) == 0);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendVerificationCode", "", NULL, 0U,
                         femu_slice_from_cstr("{\"phoneNumber\":\"+819011112222\"}"), xh, &xhc, &rbody) == 200U);
@@ -9668,9 +9702,9 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPhoneNumber", "", NULL, 0U,
                         femu_slice_from_cstr(ph_req), xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "user-6") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 6)) == 0);
 
-  /* Verify `user-1` (`custom1@example.com`) was never overwritten! */
+  /* Verify generated uid #1 (`custom1@example.com`) was never overwritten! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
                         xh, &xhc, &rbody) == 200U);
@@ -9683,12 +9717,12 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
            u4_tok);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr(relink_req), xh, &xhc, &rbody) == 200U);
-  /* Signing in with `g-old` (and a different email) must NOT resolve `user-4` now! */
+  /* Signing in with `g-old` (and a different email) must NOT resolve generated uid #4 now! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-old%22%2C%22email%22%3A%22g-other%40example.com%22%7D\"}"),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "user-4") != 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 4)) != 0);
 
   /* Unverified password account recycled by verified IDP sign-in (`emailRecycled:true`):
    * pre-recycle password, `idToken`, AND `refreshToken` must ALL be invalidated! */
@@ -9749,10 +9783,10 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char voob[96];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", voob, sizeof(voob)));
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"user-5\",\"email\":\"link5-changed@example.com\",\"displayName\":\"Alice\",\"photoUrl\":\"http://p\"}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"link5-changed@example.com\",\"displayName\":\"Alice\",\"photoUrl\":\"http://p\"}", 5)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:lookup", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":[\"user-5\"]}"), xh, &xhc, &rbody) == 200U);
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":[\"%s\"]}", 5)), xh, &xhc, &rbody) == 200U);
   CHECK(strstr((const char *)rbody.ptr, "\"emailVerified\":false") != NULL);
   char voob_req[192];
   snprintf(voob_req, sizeof(voob_req), "{\"oobCode\":\"%s\"}", voob);
@@ -9761,12 +9795,12 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
 
   /* `deleteAttribute`, `deleteProvider`, and `disableUser` (`USER_DISABLED` on login & `/v1/token`) */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"user-5\",\"deleteAttribute\":[\"DISPLAY_NAME\",\"PHOTO_URL\"]}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"deleteAttribute\":[\"DISPLAY_NAME\",\"PHOTO_URL\"]}", 5)),
                         xh, &xhc, &rbody) == 200U);
   /* A cleared attribute is absent from the answer (reference `account_update_answer`). */
   CHECK(strstr((const char *)rbody.ptr, "displayName") == NULL && strstr((const char *)rbody.ptr, "photoUrl") == NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"user-4\",\"deleteProvider\":[\"google.com\"]}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"deleteProvider\":[\"google.com\"]}", 4)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
@@ -9774,7 +9808,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char c1_rt[512];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", c1_rt, sizeof(c1_rt)));
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"user-1\",\"disableUser\":true}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"disableUser\":true}", 1)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
@@ -9793,9 +9827,9 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"expression\":[{\"unknownField\":\"x\"}]}"),
                         xh, &xhc, &rbody) == 400U);
-  /* Item 1 prioritizes `email` over conflicting `userId`; Item 2 unions `phoneNumber` (`user-6`) => 2 matches! */
+  /* Item 1 prioritizes `email` over conflicting `userId`; Item 2 unions `phoneNumber` (generated uid #6) => 2 matches! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"expression\":[{\"email\":\"custom1@example.com\",\"userId\":\"user-999\"},{\"phoneNumber\":\"+819011112222\"}]}"),
+                        femu_slice_from_cstr("{\"expression\":[{\"email\":\"custom1@example.com\",\"userId\":\"no-such-user-999\"},{\"phoneNumber\":\"+819011112222\"}]}"),
                         xh, &xhc, &rbody) == 200U &&
         strstr((const char *)rbody.ptr, "\"recordsCount\":\"2\"") != NULL);
 
@@ -13512,7 +13546,7 @@ static FEMU_TEST_NOINLINE void test_m8_update_validates_email_and_password(void)
       {"\"password\":\"secret\\u0001\"", true, true, "WEAK_PASSWORD"},
       {"\"password\":\"123456\"", false, false, NULL},
   };
-  char body[512];
+  char body[1024]; /* holds an ID token, which carries its issuer and authentication time */
   for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
     for (int admin = 0; admin < 2; admin++) {
       /* A password change ends earlier sessions, so each row starts from a fresh one. */
@@ -13573,9 +13607,16 @@ static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
   femu_slice_t rbody;
   femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
   femu_i128_t now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  /* The reference renders its route-miss envelope as production's static HTML 404 (`server.rs`). */
   static const char kNotFound[] =
-      "{\"error\":{\"code\":404,\"message\":\"Not Found\",\"errors\":[{\"message\":\"Not Found\","
-      "\"reason\":\"notFound\"}],\"status\":\"NOT_FOUND\"}}";
+      "<!DOCTYPE html><html lang=en><title>Error 404 (Not Found)</title><p>Not Found</p></html>";
+  static const char kInvalidEnvelope[] =
+      "{\"error\":{\"code\":400,\"message\":\"MISSING_PASSWORD\",\"errors\":[{\"message\":\"MISSING_PASSWORD\","
+      "\"domain\":\"global\",\"reason\":\"invalid\"}]}}";
+  /* 0. Every 400 is `identity_invalid`: a fixed global/invalid detail and no canonical status. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"nopass@example.com\"}"), xh, &xhc, &rbody) == 400U);
+  CHECK(rbody.len == sizeof(kInvalidEnvelope) - 1U && memcmp(rbody.ptr, kInvalidEnvelope, rbody.len) == 0);
 
   /* 1. An unknown method, on the end-user and on the project route, with and without the host segment. */
   static const char *const kUnknown[] = {
@@ -13633,6 +13674,303 @@ static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/emulator/v1/projects/p1/verificationCodes", "", NULL, 0U,
                         femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
   CHECK(strstr((const char *)rbody.ptr, "+15555550100") == NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* One request of the admin-lifecycle tests: status and body text (NUL-terminated by the dispatcher's arena). */
+typedef struct {
+  femu_services_t *svc;
+  femu_arena_t *arena;
+  femu_i128_t now;
+  femu_http_header_t xh[12];
+  size_t xhc;
+  femu_slice_t body;
+} al_ctx_t;
+
+static uint16_t al_req(al_ctx_t *c, bool admin, const char *method, const char *path, const char *body) {
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  return m6_dispatch_req(c->svc, c->arena, c->now, method, path, "", admin ? &admin_h : NULL, admin ? 1U : 0U,
+                         femu_slice_from_cstr(body), c->xh, &c->xhc, &c->body);
+}
+
+static bool al_has(const al_ctx_t *c, const char *needle) {
+  return c->body.len > 0U && strstr((const char *)c->body.ptr, needle) != NULL;
+}
+
+/* The claims text (the decoded second segment) of a token. */
+static const char *al_token_claims(femu_arena_t *arena, const char *token) {
+  const char *dot1 = strchr(token, '.');
+  CHECK(dot1 != NULL);
+  const char *dot2 = strchr(dot1 + 1, '.');
+  CHECK(dot2 != NULL);
+  femu_slice_t payload;
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)dot1 + 1, (size_t)(dot2 - dot1 - 1)), arena, &payload) ==
+        FEMU_CRYPTO_OK);
+  char *text = (char *)femu_arena_alloc(arena, payload.len + 1U);
+  CHECK(text != NULL);
+  memcpy(text, payload.ptr, payload.len);
+  text[payload.len] = '\0';
+  return text;
+}
+
+/* The Admin SDK's account management routes (reference `identity_toolkit.rs`: `admin_create`,
+ * `admin_batch_create`, `admin_batch_delete`, `create_session_cookie`, `emulator_route` config) and the
+ * refresh answer's `access_token`. Bulk creation and deletion and the session cookie are the administrator's. */
+static FEMU_TEST_NOINLINE void test_m8_admin_account_lifecycle(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  static const char kAccounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
+
+  /* 1. Create with every field; the answer names the account and its address. */
+  CHECK(al_req(&c, true, "POST", kAccounts,
+               "{\"localId\":\"alice\",\"email\":\"alice@example.com\",\"emailVerified\":true,\"password\":\"password123\","
+               "\"displayName\":\"Alice\",\"photoUrl\":\"https://example.com/a.png\",\"phoneNumber\":\"+1 (555) 555-0001\","
+               "\"disabled\":false}") == 200U);
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#SignupNewUserResponse\"") && al_has(&c, "\"localId\":\"alice\"") &&
+        al_has(&c, "\"email\":\"alice@example.com\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+15555550001\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"alice\"") && al_has(&c, "\"emailVerified\":true") &&
+        al_has(&c, "\"photoUrl\":\"https://example.com/a.png\"") && al_has(&c, "\"phoneNumber\":\"+15555550001\"") &&
+        al_has(&c, "\"providerId\":\"phone\"") && al_has(&c, "\"providerId\":\"password\"") &&
+        !al_has(&c, "lastLoginAt") && !al_has(&c, "password123"));
+  /* Without the administrator's credential the route creates nothing. */
+  CHECK(al_req(&c, false, "POST", kAccounts, "{\"localId\":\"mallory\"}") != 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"mallory\"]}") == 200U);
+  CHECK(!al_has(&c, "mallory"));
+  /* Refusals, each leaving the store as it was. */
+  static const struct {
+    const char *body;
+    const char *want;
+  } kRefused[] = {
+      {"{\"localId\":\"alice\",\"email\":\"other@example.com\"}", "DUPLICATE_LOCAL_ID"},
+      {"{\"email\":\"ALICE@example.com\"}", "EMAIL_EXISTS"},
+      {"{\"phoneNumber\":\"+15555550001\"}", "PHONE_NUMBER_EXISTS"},
+      {"{\"phoneNumber\":\"5555550001\"}", "INVALID_PHONE_NUMBER : Invalid format."},
+      {"{\"password\":\"password123\"}", "INVALID_ARGUMENT : password requires an email"},
+      {"{\"email\":\"weak@example.com\",\"password\":\"12345\"}", "WEAK_PASSWORD"},
+      {"{\"displayName\":\"a\\u0000b\"}", "INVALID_ARGUMENT : displayName must not contain control characters"},
+      {"{\"photoUrl\":\"a\\u001fb\"}", "INVALID_ARGUMENT : photoUrl must not contain control characters"},
+      {"{\"localId\":\"bad\\u0001id\"}", "INVALID_LOCAL_ID"},
+  };
+  size_t entries = svc.auth_store.entry_count;
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    CHECK(al_req(&c, true, "POST", kAccounts, kRefused[i].body) == 400U);
+    CHECK(al_has(&c, kRefused[i].want));
+    CHECK(svc.auth_store.entry_count == entries);
+  }
+  {
+    /* A uid longer than 256 UTF-16 units is the backend's failure and is not stored (`local_id_too_long`). */
+    static char long_id[512];
+    char u257[258];
+    memset(u257, 'u', 257U);
+    u257[257] = '\0';
+    snprintf(long_id, sizeof(long_id), "{\"localId\":\"%s\"}", u257);
+    CHECK(al_req(&c, true, "POST", kAccounts, long_id) == 500U);
+    CHECK(svc.auth_store.entry_count == entries);
+  }
+  /* A generated uid has the official shape. */
+  CHECK(al_req(&c, true, "POST", kAccounts, "{}") == 200U);
+  CHECK(al_has(&c, tu_body(c.svc, "\"localId\":\"%s\"", 1)) && al_has(&c, "\"email\":\"\""));
+
+  /* 2. The refresh answer carries the ID token as `access_token` too (the client SDK reads that member). */
+  static char refresh[512], id_token[4096], req[4600];
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"alice@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "refreshToken", refresh, sizeof(refresh)));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", id_token, sizeof(id_token)));
+  snprintf(req, sizeof(req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", refresh);
+  /* The ID token names its issuer and when the user authenticated (the client SDK refuses to read a token
+   * without `auth_time`); a refreshed token is issued later and keeps the authentication time. */
+  CHECK(strstr(al_token_claims(&arena, id_token), "\"iss\":\"https://securetoken.google.com/p1\"") != NULL);
+  CHECK(strstr(al_token_claims(&arena, id_token), "\"auth_time\":1700003000") != NULL);
+  c.now = femu_i128_from_sec_nanos(1700003100LL, 0U);
+  CHECK(al_req(&c, false, "POST", "/securetoken.googleapis.com/v1/token", req) == 200U);
+  CHECK(al_has(&c, "\"access_token\":\"") && al_has(&c, "\"project_id\":\"p1\""));
+  {
+    static char refreshed[4096];
+    CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "access_token", refreshed, sizeof(refreshed)));
+    CHECK(strstr(al_token_claims(&arena, refreshed), "\"auth_time\":1700003000") != NULL);
+    CHECK(strstr(al_token_claims(&arena, refreshed), "\"iat\":1700003100") != NULL);
+  }
+  c.now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  /* An account named by several identifiers of one lookup is reported once. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup",
+               "{\"localId\":[\"alice\",\"alice\"],\"email\":[\"alice@example.com\"],\"phoneNumber\":[\"+15555550001\"]}") == 200U);
+  {
+    const char *first = strstr((const char *)c.body.ptr, "\"localId\":\"alice\"");
+    CHECK(first != NULL && strstr(first + 1, "\"localId\":\"alice\"") == NULL);
+  }
+
+  /* 3. Import: a row is created with its federated identity, claims and phone factor; a row naming an
+   *    existing uid is refused by index and overwrites nothing; nobody but the administrator imports. */
+  static const char kImport[] =
+      "{\"users\":[{\"localId\":\"imp1\",\"email\":\"imp1@example.com\",\"emailVerified\":true,\"displayName\":\"Imported\","
+      "\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\",\"providerUserInfo\":[{\"providerId\":\"google.com\","
+      "\"rawId\":\"g-imp1\"}],\"mfaInfo\":[{\"mfaEnrollmentId\":\"imp1-factor\",\"phoneInfo\":\"+15555550077\"}]},"
+      "{\"localId\":\"alice\",\"email\":\"collides@example.com\"},"
+      "{\"email\":\"nolocalid@example.com\"},"
+      "{\"localId\":\"imp2\",\"email\":\"alice@example.com\"},"
+      "{\"localId\":\"imp3\",\"email\":\"imp3@example.com\",\"mfaInfo\":[{\"phoneInfo\":\"+15555550078\"}]}]}";
+  CHECK(al_req(&c, false, "POST", "/v1/projects/p1/accounts:batchCreate", kImport) != 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"imp1\"]}") == 200U);
+  CHECK(!al_has(&c, "imp1"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate", kImport) == 200U);
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#UploadAccountResponse\""));
+  CHECK(al_has(&c, "{\"index\":1,\"message\":\"localId belongs to an existing account - can not overwrite.\"}"));
+  CHECK(al_has(&c, "{\"index\":2,\"message\":\"localId is missing\"}"));
+  CHECK(al_has(&c, "{\"index\":3,\"message\":\"((Auth Emulator does not support importing duplicate email: alice@example.com))\"}"));
+  CHECK(al_has(&c, "{\"index\":4,\"message\":\"Second factor account requires email to be verified.\"}"));
+  CHECK(!al_has(&c, "\"index\":0"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"imp1\",\"imp2\",\"imp3\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"imp1\"") && al_has(&c, "\"providerId\":\"google.com\"") &&
+        al_has(&c, "\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\"") && !al_has(&c, "imp2") && !al_has(&c, "imp3"));
+  CHECK(al_has(&c, "\"mfaInfo\":[{\"mfaEnrollmentId\":\"imp1-factor\",\"displayName\":null,"
+                   "\"enrolledAt\":\"2023-11-14T23:03:20Z\",\"phoneInfo\":\"+15555550077\"}]"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"email\":[\"alice@example.com\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"alice\"") && al_has(&c, "\"displayName\":\"Alice\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate", "{\"users\":[]}") == 400U);
+  CHECK(al_has(&c, "MISSING_USER_ACCOUNT"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+               "{\"users\":[{\"localId\":\"d\"},{\"localId\":\"d\"}]}") == 400U);
+  CHECK(al_has(&c, "DUPLICATE_LOCAL_ID : d"));
+
+  /* 4. A session cookie: the session's claims under the cookie issuer and lifetime, unsigned. */
+  static const char kCookie[] = "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie";
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"validDuration\":\"3600\"}", id_token);
+  CHECK(al_req(&c, false, "POST", kCookie, req) != 200U);
+  CHECK(!al_has(&c, "sessionCookie"));
+  CHECK(al_req(&c, true, "POST", kCookie, req) == 200U);
+  {
+    static char cookie[4096];
+    CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "sessionCookie", cookie, sizeof(cookie)));
+    char *dot1 = strchr(cookie, '.');
+    CHECK(dot1 != NULL);
+    char *dot2 = strchr(dot1 + 1, '.');
+    CHECK(dot2 != NULL && dot2[1] == '\0'); /* no signature */
+    femu_slice_t header, payload;
+    CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)cookie, (size_t)(dot1 - cookie)), &arena, &header) ==
+          FEMU_CRYPTO_OK);
+    CHECK(femu_slice_eq(header, femu_slice_from_cstr("{\"alg\":\"none\"}")));
+    CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)dot1 + 1, (size_t)(dot2 - dot1 - 1)), &arena,
+                                &payload) == FEMU_CRYPTO_OK);
+    char *text = (char *)femu_arena_alloc(&arena, payload.len + 1U);
+    CHECK(text != NULL);
+    memcpy(text, payload.ptr, payload.len);
+    text[payload.len] = '\0';
+    CHECK(strstr(text, "\"iss\":\"https://session.firebase.google.com/p1\"") != NULL);
+    CHECK(strstr(text, "\"sub\":\"alice\"") != NULL && strstr(text, "\"iat\":1700003000") != NULL &&
+          strstr(text, "\"exp\":1700006600") != NULL && strstr(text, "\"sign_in_provider\":\"password\"") != NULL);
+  }
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"validDuration\":\"60\"}", id_token);
+  CHECK(al_req(&c, true, "POST", kCookie, req) == 400U && al_has(&c, "INVALID_DURATION"));
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"validDuration\":\"1209601\"}", id_token);
+  CHECK(al_req(&c, true, "POST", kCookie, req) == 400U && al_has(&c, "INVALID_DURATION"));
+  CHECK(al_req(&c, true, "POST", kCookie, "{\"validDuration\":\"3600\"}") == 400U && al_has(&c, "MISSING_ID_TOKEN"));
+  CHECK(al_req(&c, true, "POST", kCookie, "{\"idToken\":7}") == 400U && al_has(&c, "INVALID_ID_TOKEN"));
+  CHECK(al_req(&c, true, "POST", kCookie, "{\"idToken\":\"not-a-jwt\"}") == 400U && al_has(&c, "INVALID_ID_TOKEN"));
+
+  /* 5. Bulk deletion: an enabled account needs `force`; an unknown id is skipped silently. */
+  static const char kBatchDelete[] = "/v1/projects/p1/accounts:batchDelete";
+  CHECK(al_req(&c, false, "POST", kBatchDelete, "{\"localIds\":[\"alice\"],\"force\":true}") != 200U);
+  CHECK(al_req(&c, true, "POST", kBatchDelete, "{\"localIds\":[]}") == 400U && al_has(&c, "LOCAL_ID_LIST_EXCEEDS_LIMIT"));
+  CHECK(al_req(&c, true, "POST", kBatchDelete, "{\"localIds\":[\"nobody\",\"alice\"]}") == 200U);
+  CHECK(al_has(&c, "{\"index\":1,\"localId\":\"alice\",\"message\":\"NOT_DISABLED : Disable the account before batch deletion.\"}"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"alice\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"alice\""));
+  CHECK(al_req(&c, true, "POST", kBatchDelete, "{\"localIds\":[\"alice\",\"nobody\",\"imp1\"],\"force\":true}") == 200U);
+  CHECK(c.body.len == 2U && memcmp(c.body.ptr, "{}", 2U) == 0);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup",
+               "{\"localId\":[\"alice\",\"imp1\"],\"email\":[\"alice@example.com\"],\"phoneNumber\":[\"+15555550001\"]}") == 200U);
+  CHECK(!al_has(&c, "localId"));
+  /* The address, the number and the federated identity are free again. */
+  CHECK(al_req(&c, true, "POST", kAccounts, "{\"localId\":\"alice2\",\"email\":\"alice@example.com\",\"phoneNumber\":\"+15555550001\"}") ==
+        200U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* The emulator's project configuration and what improved email privacy hides (reference `emulator_route`,
+ * `sign_in_with_password`, `send_oob_code`, `create_auth_uri`, `update`). */
+static FEMU_TEST_NOINLINE void test_m8_email_privacy_config(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  static const char kConfig[] = "/emulator/v1/projects/p1/config";
+  static const char kOff[] =
+      "{\"signIn\":{\"allowDuplicateEmails\":false},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false}}";
+  static const char kOn[] =
+      "{\"signIn\":{\"allowDuplicateEmails\":false},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}";
+  static char id_token[4096], req[4600];
+
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signUp", "{\"email\":\"known@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", id_token, sizeof(id_token)));
+  CHECK(al_req(&c, false, "GET", kConfig, "") == 200U);
+  CHECK(c.body.len == sizeof(kOff) - 1U && memcmp(c.body.ptr, kOff, c.body.len) == 0);
+
+  /* Off: the answers tell a known address from an unknown one. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"known@example.com\",\"password\":\"wrong\"}") == 400U);
+  CHECK(al_has(&c, "INVALID_PASSWORD"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"ghost@example.com\"}") == 400U);
+  CHECK(al_has(&c, "EMAIL_NOT_FOUND"));
+
+  /* A value that is no boolean changes nothing; a boolean is applied and read back. */
+  CHECK(al_req(&c, false, "PATCH", kConfig, "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":\"yes\"}}") == 200U);
+  CHECK(c.body.len == sizeof(kOff) - 1U && memcmp(c.body.ptr, kOff, c.body.len) == 0);
+  CHECK(al_req(&c, false, "PATCH", kConfig, "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}") == 200U);
+  CHECK(c.body.len == sizeof(kOn) - 1U && memcmp(c.body.ptr, kOn, c.body.len) == 0);
+  CHECK(al_req(&c, false, "GET", kConfig, "") == 200U);
+  CHECK(c.body.len == sizeof(kOn) - 1U && memcmp(c.body.ptr, kOn, c.body.len) == 0);
+  CHECK(al_req(&c, false, "POST", kConfig, "{}") == 405U);
+
+  /* On: a wrong password and an unknown address are one answer; a reset for an unknown address is answered
+   * as sent and creates no code; the sign-in methods of an address are not told; a session cannot move its
+   * address without proving the new one. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"known@example.com\",\"password\":\"wrong\"}") == 400U);
+  CHECK(al_has(&c, "INVALID_LOGIN_CREDENTIALS") && !al_has(&c, "INVALID_PASSWORD"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"ghost@example.com\",\"password\":\"password123\"}") == 400U);
+  CHECK(al_has(&c, "INVALID_LOGIN_CREDENTIALS") && !al_has(&c, "EMAIL_NOT_FOUND"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"known@example.com\",\"password\":\"password123\"}") == 200U);
+  size_t entries = svc.auth_store.entry_count;
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"ghost@example.com\"}") == 200U);
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#GetOobConfirmationCodeResponse\"") && al_has(&c, "\"email\":\"ghost@example.com\""));
+  CHECK(svc.auth_store.entry_count == entries);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:createAuthUri",
+               "{\"identifier\":\"known@example.com\",\"continueUri\":\"http://localhost\"}") == 200U);
+  CHECK(al_has(&c, "sessionId") && !al_has(&c, "registered") && !al_has(&c, "signinMethods") && !al_has(&c, "allProviders"));
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"email\":\"moved@example.com\"}", id_token);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update", req) == 400U);
+  CHECK(al_has(&c, "OPERATION_NOT_ALLOWED : Please verify the new email before changing email."));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"email\":[\"known@example.com\"]}") == 200U);
+  CHECK(al_has(&c, "known@example.com"));
+
+  /* Wiping the accounts keeps the configuration (it belongs to the project, not to an account). */
+  CHECK(al_req(&c, false, "DELETE", "/emulator/v1/projects/p1/accounts", "") == 200U);
+  CHECK(al_req(&c, false, "GET", kConfig, "") == 200U);
+  CHECK(c.body.len == sizeof(kOn) - 1U && memcmp(c.body.ptr, kOn, c.body.len) == 0);
+  CHECK(al_req(&c, false, "PATCH", kConfig, "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false}}") == 200U);
+  CHECK(c.body.len == sizeof(kOff) - 1U && memcmp(c.body.ptr, kOff, c.body.len) == 0);
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
@@ -14507,6 +14845,208 @@ static FEMU_TEST_NOINLINE void test_m7_r3_no_data_port_service_before_functions_
   CHECK(strstr((const char *)resp, "blocked@startup.example") == NULL);
 
   femu_server_destroy(&srv);
+  char p[384];
+  snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
+  snprintf(p, sizeof(p), "%s/index.mjs", fn_dir); (void)unlink(p);
+  (void)rmdir(fn_dir);
+}
+
+/* Reference parity for the Functions port (`fireemu-adapter-functions/src/http.rs` `resolve_route`,
+ * `runtime.rs` `trigger_keys` / `http_timeout_response`, and the SDK's `cors` middleware):
+ * the two 404 shapes, the trigger-key listing, callable CORS, the debug-feature environment, and a
+ * timeout that answers without taking the shared worker down. */
+static const char *m7_http_body(const uint8_t *resp) {
+  const char *sep = strstr((const char *)resp, "\r\n\r\n");
+  return sep != NULL ? sep + 4 : "";
+}
+
+static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_timeout(void) {
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-m7-route-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  m7_write_text_file(fn_dir, "package.json", "{\"name\":\"route\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
+  static const char kIndexMjs[] =
+      "export const add = async (request) => ({ sum: request.data.a + request.data.b });\n"
+      "add.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: true } };\n"
+      "export const regional = (_req, res) => { res.status(200).json({ region: 'europe-west1' }); };\n"
+      "regional.__femuTrigger = { generation: 2, region: 'europe-west1', trigger: { type: 'http', callable: false } };\n"
+      "export const echo = (req, res) => {\n"
+      "  res.status(200).json({ method: req.method, pid: process.pid,\n"
+      "    debugMode: process.env.FIREBASE_DEBUG_MODE ?? null,\n"
+      "    debugFeatures: process.env.FIREBASE_DEBUG_FEATURES ?? null });\n"
+      "};\n"
+      "echo.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } };\n"
+      "export const slow = async (_req, _res) => { await new Promise(() => {}); };\n"
+      "slow.__femuTrigger = { generation: 2, timeoutSeconds: 1, trigger: { type: 'http', callable: false } };\n"
+      "export const onJob = async () => {};\n"
+      "onJob.__femuTrigger = { generation: 2, trigger: { type: 'pubsub', topic: 'jobs' } };\n";
+  m7_write_text_file(fn_dir, "index.mjs", kIndexMjs);
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-route";
+  cfg.functions_dir = fn_dir;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t fnport = srv.bound_functions_port;
+
+  char req[2048];
+  uint8_t resp[8192];
+  static const char kKeys[] =
+      "us-central1-add, us-central1-echo, us-central1-onJob-0, us-central1-slow, europe-west1-regional";
+  char want[512];
+
+  /* 1. A route whose function does not exist names the key it looked for and lists every key,
+   *    grouped by region in export order (an ES module namespace lists its exports by name, so
+   *    `regional` sits between `onJob` and `slow` there and is still listed after its region's
+   *    predecessors); an event trigger carries the reload generation. */
+  int n = snprintf(req, sizeof(req),
+                   "GET /demo-route/us-central1/nope HTTP/1.1\r\nHost: localhost\r\n"
+                   "Origin: https://evil.example\r\nConnection: close\r\n\r\n");
+  size_t rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+  CHECK(strcasestr((const char *)resp, "Content-Type: text/html; charset=utf-8\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin") == NULL);
+  snprintf(want, sizeof(want), "Function us-central1-nope does not exist, valid functions are: %s", kKeys);
+  CHECK(strcmp(m7_http_body(resp), want) == 0);
+
+  /* An existing function under another region is a different key. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/europe-west1/add HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  snprintf(want, sizeof(want), "Function europe-west1-add does not exist, valid functions are: %s", kKeys);
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL &&
+        strcmp(m7_http_body(resp), want) == 0);
+
+  /* An event trigger is listed but is not an HTTP route. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/onJob HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL &&
+        strstr(m7_http_body(resp), "Function us-central1-onJob does not exist") != NULL);
+
+  /* The route is matched on the raw path: an escaped CR/LF in the name stays escaped in the body and
+   * never reaches a header line, and an escaped name is not the function it would decode to. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/a%%0d%%0aX-Injected:%%201 HTTP/1.1\r\nHost: localhost\r\n"
+               "Connection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+  CHECK(strstr((const char *)resp, "\nX-Injected") == NULL);
+  CHECK(strstr(m7_http_body(resp), "Function us-central1-a%0d%0aX-Injected:%201 does not exist") != NULL);
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/%%65cho HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL &&
+        strstr(m7_http_body(resp), "Function us-central1-%65cho does not exist") != NULL);
+
+  /* 2. A path that is not a function route at all is the bare status text. */
+  static const char *const k_not_routes[] = {
+      "/demo-other/us-central1/add", "/add", "/demo-route/us-central1", "/demo-route//add", "/",
+  };
+  for (size_t i = 0U; i < sizeof(k_not_routes) / sizeof(k_not_routes[0]); i++) {
+    n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                 k_not_routes[i]);
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+    CHECK(strcasestr((const char *)resp, "Content-Type: text/plain; charset=utf-8\r\n") != NULL);
+    CHECK(strcmp(m7_http_body(resp), "Not Found") == 0);
+  }
+
+  /* A regional function answers at its own region only. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/europe-west1/regional HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"region\":\"europe-west1\"") != NULL);
+
+  /* 3. Callable CORS is what the SDK's `cors({origin: true, methods: "POST"})` answers: the preflight
+   *    reflects the origin and the requested headers, varies on both, and sets no max-age. */
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\r\nAccess-Control-Request-Method: POST\r\n"
+               "Access-Control-Request-Headers: content-type, x-custom\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "204 No Content") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin: https://app.example\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Vary: Origin, Access-Control-Request-Headers\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Methods: POST\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Headers: content-type, x-custom\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Max-Age") == NULL);
+
+  /* A preflight that names no headers allows none, and still varies on the request-headers field. */
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "204 No Content") != NULL);
+  CHECK(strcasestr((const char *)resp, "Vary: Origin, Access-Control-Request-Headers\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Headers") == NULL);
+
+  static const char kAddCall[] = "{\"data\":{\"a\":1,\"b\":2}}";
+  n = snprintf(req, sizeof(req),
+               "POST /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\r\nContent-Type: application/json\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAddCall) - 1U, kAddCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "{\"result\":{\"sum\":3}}") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin: https://app.example\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Vary: Origin\r\n") != NULL);
+
+  /* Without an Origin there is nothing to reflect (the middleware sets no wildcard). */
+  n = snprintf(req, sizeof(req),
+               "POST /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAddCall) - 1U, kAddCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin") == NULL);
+
+  /* Header injection: a bare LF inside a reflected header value is refused before any proxying. */
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\nX-Injected: 1\r\n"
+               "Access-Control-Request-Headers: a\nX-Injected: 2\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL);
+  CHECK(strcasestr((const char *)resp, "X-Injected") == NULL);
+
+  /* 4. The worker runs with the emulator profile's debug features, so `firebase-functions` wraps a
+   *    default `onRequest` handler in its CORS middleware; token verification is NOT skipped. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"debugMode\":\"true\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"debugFeatures\":\"{\\\"enableCors\\\":true}\"") != NULL);
+  const char *pid_at = strstr((const char *)resp, "\"pid\":");
+  CHECK(pid_at != NULL);
+  long worker_pid = pid_at != NULL ? strtol(pid_at + 6, NULL, 10) : 0L;
+  CHECK(worker_pid > 1L);
+
+  /* 5. A function that overruns `timeoutSeconds` is answered `500 {"code":"ECONNRESET"}` with no
+   *    content type, and the worker that hosts every other function keeps running. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "500 Internal Server Error") != NULL);
+  CHECK(strcasestr((const char *)resp, "Content-Type") == NULL);
+  CHECK(strcmp(m7_http_body(resp), "{\"code\":\"ECONNRESET\"}") == 0);
+
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  pid_at = strstr((const char *)resp, "\"pid\":");
+  CHECK(pid_at != NULL && strtol(pid_at + 6, NULL, 10) == worker_pid);
+
+  /* The worker (with the handler still pending in it) does not outlive the server. */
+  femu_server_destroy(&srv);
+  if (worker_pid > 1L) {
+    CHECK(kill((pid_t)worker_pid, 0) != 0 && errno == ESRCH);
+  }
   char p[384];
   snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
   snprintf(p, sizeof(p), "%s/index.mjs", fn_dir); (void)unlink(p);
@@ -15481,6 +16021,50 @@ static bool fsc_json_str(femu_slice_t body, const char *key, char *out, size_t o
   "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { " \
   "allow list: if request.query.limit <= 2; allow get, write: if true; } }"
 
+/* A document's size counts the segments after the namespace only (`size.rs` reference_size), also
+ * when the project or the database is itself named `documents`. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_document_size(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+
+  static const char *const kPaths[] = {
+      "/v1/projects/p1/databases/(default)/documents/c/d",
+      "/v1/projects/documents/databases/(default)/documents/c/d",
+      "/v1/projects/p1/databases/documents/documents/c/d",
+      "/v1/projects/documents/databases/documents/documents/c/d",
+  };
+  /* name 16 + (1+1) + (1+1) and document 32; `s` holds the longest string, 2 + 1048488. That
+   * leaves 34 bytes: `t` with 31 characters (2 + 32), or a reference to `c/d` (2 + 20) and `t`
+   * with 9 characters (2 + 10). One more character is one byte too many. */
+  const size_t longest = 1048487U;
+  char *body = (char *)malloc(longest + 512U);
+  CHECK(body != NULL);
+  for (size_t i = 0U; body != NULL && i < sizeof(kPaths) / sizeof(kPaths[0]); i++) {
+    for (size_t c = 0U; c < 4U; c++) {
+      bool with_ref = c >= 2U;
+      bool over = (c % 2U) == 1U;
+      size_t n = (size_t)snprintf(body, 64U, "{\"fields\":{\"s\":{\"stringValue\":\"");
+      memset(body + n, 'x', longest);
+      n += longest;
+      n += (size_t)snprintf(body + n, 400U, "\"},%s\"t\":{\"stringValue\":\"%.*s\"}}}",
+                            with_ref ? "\"r\":{\"referenceValue\":\"projects/documents/databases/documents/documents/c/d\"}," : "",
+                            (int)((with_ref ? 9U : 31U) + (over ? 1U : 0U)), "0123456789012345678901234567890123456789");
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", kPaths[i], "", "owner", body, &rb) == (over ? 400U : 200U));
+    }
+  }
+  free(body);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_list_documents(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -15597,6 +16181,243 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_list_documents(void) {
   CHECK(fsc_count(rb, "\"name\":") == 2U && fsc_has(rb, "nextPageToken"));
   CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "pageSize=3", NULL, "", &rb) == 403U);
   CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "", NULL, "", &rb) == 403U);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
+/* Re-encodes a page token with `tail` in place of everything after the document name (the order
+ * values), or with `name_suffix` appended to the name when `tail` is NULL. */
+static bool fsc_token_tamper(femu_arena_t *arena, const char *tok, const char *tail, const char *name_suffix,
+                             char *out, size_t out_cap) {
+  femu_slice_t raw;
+  if (femu_base64url_decode(femu_slice_from_cstr(tok), arena, &raw) != FEMU_CRYPTO_OK) return false;
+  size_t nl1 = 0U;
+  while (nl1 < raw.len && raw.ptr[nl1] != '\n') nl1++;
+  size_t nl2 = nl1 + 1U;
+  while (nl2 < raw.len && raw.ptr[nl2] != '\n') nl2++;
+  if (nl1 >= raw.len) return false;
+  char buf[8192];
+  size_t extra = strlen(tail != NULL ? tail : name_suffix);
+  if (raw.len + extra + 1U > sizeof(buf)) return false;
+  memcpy(buf, raw.ptr, nl2);
+  size_t n = nl2;
+  if (tail != NULL) {
+    memcpy(buf + n, tail, extra);
+    n += extra;
+  } else {
+    memcpy(buf + n, name_suffix, extra);
+    n += extra;
+    memcpy(buf + n, raw.ptr + nl2, raw.len - nl2);
+    n += raw.len - nl2;
+  }
+  femu_slice_t enc;
+  if (femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)buf, n), arena, &enc) != FEMU_CRYPTO_OK) return false;
+  if (enc.len + 1U > out_cap) return false;
+  memcpy(out, enc.ptr, enc.len);
+  out[enc.len] = '\0';
+  return true;
+}
+
+/* Walks an ordered listing by its tokens and writes the last path segment of every document, in
+ * the order served, as one string ("d1,d2,"). Stops after `max_pages`. */
+static void fsc_list_walk(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *path,
+                          const char *base_query, char *tok, size_t tok_cap, size_t max_pages, char *out,
+                          size_t out_cap) {
+  size_t w = strlen(out);
+  for (size_t page = 0U; page < max_pages; page++) {
+    char q[4096];
+    femu_slice_t rb;
+    if (tok[0] != '\0') {
+      snprintf(q, sizeof(q), "%s&pageToken=%s", base_query, tok);
+    } else {
+      snprintf(q, sizeof(q), "%s", base_query);
+    }
+    CHECK(fsc_req(svc, arena, now, "GET", path, q, "owner", "", &rb) == 200U);
+    for (size_t i = 0U; i + 8U <= rb.len; i++) {
+      if (memcmp(rb.ptr + i, "\"name\":\"", 8U) != 0) continue;
+      size_t st = i + 8U, en = st;
+      while (en < rb.len && rb.ptr[en] != '"') en++;
+      size_t seg = en;
+      while (seg > st && rb.ptr[seg - 1U] != '/') seg--;
+      if (w + (en - seg) + 2U < out_cap) {
+        memcpy(out + w, rb.ptr + seg, en - seg);
+        w += en - seg;
+        out[w++] = ',';
+        out[w] = '\0';
+      }
+    }
+    if (!fsc_json_str(rb, "nextPageToken", tok, tok_cap)) {
+      tok[0] = '\0';
+      return;
+    }
+  }
+}
+
+/* An ordered listing's token carries the order values its page ended on (`local.rs`
+ * list_page_token), so the next page continues after them whatever became of that document; a
+ * token issued before a reset belongs to another listing. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_list_page_tokens(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  char tok[4096] = "";
+  char seen[256] = "";
+  char body[4096];
+  char q[8192];
+
+#define FSC_PUT_N(doc, n) \
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pt/" doc, "", "owner", \
+                "{\"fields\":{\"n\":{\"integerValue\":\"" n "\"},\"g\":{\"stringValue\":\"same\"}}}", &rb) == 200U)
+  FSC_PUT_N("d1", "1");
+  FSC_PUT_N("d2", "2");
+  FSC_PUT_N("d3", "3");
+  FSC_PUT_N("d4", "4");
+  FSC_PUT_N("d5", "5");
+
+  /* The last document of a page is deleted: the next page still continues after its values. */
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,") == 0 && tok[0] != '\0');
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d2", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,d3,d4,d5,") == 0 && tok[0] == '\0');
+
+  /* It moves behind the cursor: the walk does not go back to the start. Ahead of it, the document
+   * is met again at its new place, and the walk still ends. */
+  FSC_PUT_N("d2", "2");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  FSC_PUT_N("d2", "0");
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,d3,d4,d5,") == 0 && tok[0] == '\0');
+  FSC_PUT_N("d2", "2");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  FSC_PUT_N("d2", "9");
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d1,d2,d3,d4,d5,d2,") == 0 && tok[0] == '\0');
+  FSC_PUT_N("d2", "2");
+
+  /* Descending, two order fields, and equal values (the name breaks the tie in the last direction). */
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n%20desc&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d4", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=n%20desc&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,d2,d1,") == 0);
+  FSC_PUT_N("d4", "4");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g%20desc&pageSize=2", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d4", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g%20desc&pageSize=2", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,d2,d1,") == 0);
+  FSC_PUT_N("d4", "4");
+  seen[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g,n%20desc&pageSize=3", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/pt/d3", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/pt", "orderBy=g,n%20desc&pageSize=3", tok, sizeof(tok), 8U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "d5,d4,d3,d2,d1,") == 0);
+  FSC_PUT_N("d3", "3");
+
+  /* The token is client text: order values that do not decode, are too many or too few, name
+   * another document, or ride on an unordered listing are refused, as is anything after them. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "orderBy=n&pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  {
+    static const char *const kTails[] = {
+        "",                 /* no order values: continues by position */
+        "\n",               /* an empty values part */
+        "\n!!!!",           /* not base64 */
+        "\nAAAA",           /* not a cursor */
+        "\nCgIQAg",         /* one value where two are due */
+        "\nCgIQAgoCEAIKAhAC", /* three values */
+        "\nCgIQAgoCEAI",    /* the last value is not the document's name */
+        "\nCgIQAgoDKgF4",   /* a reference to another name */
+    };
+    char bad[4096];
+    for (size_t i = 0U; i < sizeof(kTails) / sizeof(kTails[0]); i++) {
+      CHECK(fsc_token_tamper(&arena, tok, kTails[i], NULL, bad, sizeof(bad)));
+      snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", bad);
+      CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == (i == 0U ? 200U : 400U));
+      if (i == 0U) {
+        CHECK(fsc_has(rb, "/pt/d3\"") && fsc_has(rb, "/pt/d4\""));
+      } else {
+        CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+      }
+    }
+    /* A name outside the collection, and a values part far past the bound. */
+    CHECK(fsc_token_tamper(&arena, tok, NULL, "/sub/x", bad, sizeof(bad)));
+    snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", bad);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+    char longtail[2800];
+    longtail[0] = '\n';
+    memset(longtail + 1U, 'A', sizeof(longtail) - 2U);
+    longtail[sizeof(longtail) - 1U] = '\0';
+    CHECK(fsc_token_tamper(&arena, tok, longtail, NULL, bad, sizeof(bad)));
+    snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", bad);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+    /* The values of an ordered token do not continue an unordered listing (another listing). */
+    snprintf(q, sizeof(q), "pageSize=2&pageToken=%s", tok);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+  }
+
+  /* Order values past the bound stay out of the token; such a page continues after its last
+   * document's place, and from the start once that document left the result. */
+  for (int i = 1; i <= 3; i++) {
+    char path[128];
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"fields\":{\"s\":{\"stringValue\":\"%d", i);
+    memset(body + n, 'x', 1600U);
+    n += 1600U;
+    snprintf(body + n, sizeof(body) - n, "\"}}}");
+    snprintf(path, sizeof(path), FSC_DOCS "/big/b%d", i);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", body, &rb) == 200U);
+  }
+  seen[0] = '\0';
+  tok[0] = '\0';
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/big", "orderBy=s&pageSize=1", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "b1,") == 0 && strlen(tok) < 400U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/big", "orderBy=s&pageSize=1", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "b1,b2,") == 0);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/big/b2", "", "owner", "", &rb) == 200U);
+  fsc_list_walk(&svc, &arena, now, FSC_DOCS "/big", "orderBy=s&pageSize=1", tok, sizeof(tok), 1U, seen, sizeof(seen));
+  CHECK(strcmp(seen, "b1,b2,b1,") == 0);
+
+  /* A reset ends every listing: ordered, unordered and collection-id tokens are all refused. */
+  char tok_plain[1024];
+  char tok_ids[1024];
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "orderBy=n&pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok_plain, sizeof(tok_plain)));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{\"pageSize\":1}", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok_ids, sizeof(tok_ids)));
+  snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 200U);
+  snprintf(q, sizeof(q), "pageSize=2&pageToken=%s", tok_plain);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 200U);
+  snprintf(body, sizeof(body), "{\"pageSize\":1,\"pageToken\":\"%s\"}", tok_ids);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", body, &rb) == 200U);
+  femu_services_bump_incarnation(&svc);
+  snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  snprintf(q, sizeof(q), "pageSize=2&pageToken=%s", tok_plain);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", body, &rb) == 400U);
+  /* A token issued after the reset works. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", "orderBy=n&pageSize=2", "owner", "", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(q, sizeof(q), "orderBy=n&pageSize=2&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pt", q, "owner", "", &rb) == 200U);
+  CHECK(fsc_has(rb, "/pt/d3\""));
 
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
@@ -15867,12 +16688,119 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_batch_write(void) {
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", kTwo, &rb) == 200U);
   CHECK(fsc_has(rb, "\"status\":[{}]") && ftree.entry_count == 3U);
 
+  /* The reference puts no count limit on a batch; a document named twice anywhere in it refuses
+   * the whole request before anything lands, whatever the kinds of the two writes. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/x\",\"fields\":{}}},"
+                "{\"update\":{\"name\":\"" FSC_NAME "/bw/y\",\"fields\":{}}},"
+                "{\"delete\":\"" FSC_NAME "/bw/x\"}]}", &rb) == 400U);
+  CHECK(fsc_has(rb, "INVALID_ARGUMENT") && ftree.entry_count == 3U);
+  {
+    enum { kMany = 3000 };
+    femu_arena_t big;
+    CHECK(femu_arena_init(&big, 64U * 1048576U));
+    char *body = (char *)malloc((size_t)kMany * 96U + 64U);
+    CHECK(body != NULL);
+    for (int dup = 1; body != NULL && dup >= 0; dup--) {
+      size_t n = (size_t)snprintf(body, 32U, "{\"writes\":[");
+      for (int i = 0; i < kMany; i++) {
+        /* Descending names, so the duplicate pair is neither adjacent nor in sorted order. */
+        int id = (dup == 1 && i == kMany - 1) ? kMany : kMany - i;
+        n += (size_t)snprintf(body + n, 96U, "%s{\"update\":{\"name\":\"" FSC_NAME "/many/d%05d\",\"fields\":{}}}",
+                             i > 0 ? "," : "", id);
+      }
+      (void)snprintf(body + n, 8U, "]}");
+      CHECK(fsc_req(&svc, &big, now, "POST", FSC_DOCS ":batchWrite", "", "owner", body, &rb) == (dup == 1 ? 400U : 200U));
+      CHECK(ftree.entry_count == (dup == 1 ? 3U : 3U + (size_t)kMany));
+      if (dup == 0) {
+        CHECK(fsc_count(rb, "\"updateTime\"") == (size_t)kMany && !fsc_has(rb, "\"code\""));
+      }
+    }
+    free(body);
+    femu_arena_destroy(&big);
+  }
+
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&ftree);
 }
 
 /* gRPC and REST share the mask grammar and the BatchGetDocuments order. */
+/* Runs a gRPC RunQuery over collection `g` with a read-write `new_transaction` (when asked) and
+ * an offset, and writes one decimal digit string per response frame: the sum of 1 (document),
+ * 2 (transaction), 4 (read_time), 8 (skipped_results) for the fields the frame carries. */
+static void fsc_grpc_run_query_shape(femu_services_t *svc,
+                                     femu_arena_t *arena,
+                                     femu_i128_t now,
+                                     const char *collection,
+                                     bool new_tx,
+                                     uint8_t offset,
+                                     char *out,
+                                     size_t out_cap) {
+  static const char kParent[] = FSC_NAME;
+  uint8_t pb[256];
+  size_t n = 0U;
+  size_t cl = strlen(collection);
+  out[0] = '\0';
+  pb[n++] = 0x0AU;
+  pb[n++] = (uint8_t)(sizeof(kParent) - 1U);
+  memcpy(pb + n, kParent, sizeof(kParent) - 1U);
+  n += sizeof(kParent) - 1U;
+  pb[n++] = 0x12U; /* structured_query */
+  pb[n++] = (uint8_t)(cl + 4U + (offset > 0U ? 2U : 0U));
+  pb[n++] = 0x12U; /* from */
+  pb[n++] = (uint8_t)(cl + 2U);
+  pb[n++] = 0x12U; /* collection_id */
+  pb[n++] = (uint8_t)cl;
+  memcpy(pb + n, collection, cl);
+  n += cl;
+  if (offset > 0U) {
+    pb[n++] = 0x30U; /* offset */
+    pb[n++] = offset;
+  }
+  if (new_tx) {
+    pb[n++] = 0x32U; /* new_transaction { read_write {} } */
+    pb[n++] = 0x02U;
+    pb[n++] = 0x1AU;
+    pb[n++] = 0x00U;
+  }
+  uint32_t gst = 99U;
+  const char *gmsg = NULL;
+  uint8_t *framed = NULL;
+  size_t framed_len = 0U;
+  bool mutated = false;
+  CHECK(femu_services_dispatch_grpc_framed(
+      svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/RunQuery"), femu_slice_from_cstr("Bearer owner"),
+      femu_slice_from_bytes(pb, n), now, arena, &gst, &gmsg, &framed, &framed_len, &mutated));
+  CHECK(gst == 0U);
+  size_t at = 0U, w = 0U;
+  while (gst == 0U && at + 5U <= framed_len) {
+    size_t flen = ((size_t)framed[at + 1U] << 24) | ((size_t)framed[at + 2U] << 16) | ((size_t)framed[at + 3U] << 8) |
+                  (size_t)framed[at + 4U];
+    size_t fp = at + 5U, fe = fp + flen;
+    CHECK(fe <= framed_len);
+    if (fe > framed_len) break;
+    unsigned mask = 0U;
+    while (fp < fe) {
+      uint8_t tag = framed[fp++];
+      unsigned fno = (unsigned)(tag >> 3), wt = (unsigned)(tag & 7U);
+      uint64_t v = 0U;
+      unsigned shift = 0U;
+      while (fp < fe) {
+        uint8_t b = framed[fp++];
+        v |= (uint64_t)(b & 0x7FU) << shift;
+        shift += 7U;
+        if ((b & 0x80U) == 0U) break;
+      }
+      if (wt == 2U) fp += (size_t)v;
+      if (fno >= 1U && fno <= 4U) mask |= 1U << (fno - 1U);
+    }
+    if (w + 4U < out_cap) w += (size_t)snprintf(out + w, out_cap - w, "%s%u", w > 0U ? "," : "", mask);
+    at = fe;
+  }
+  free(framed);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -15955,9 +16883,213 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
     free(framed);
   }
 
+  /* RunQuery frames in the REST element order (`local.rs` query_responses): a new transaction is
+   * its own leading frame, a skipped count leads the documents or stands alone with the read time. */
+  {
+    char shape[64];
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", false, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "5,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "none", false, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "4") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", false, 1U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "12,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", true, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,5,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "none", true, 0U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,4") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", true, 1U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,12,5") == 0);
+    fsc_grpc_run_query_shape(&svc, &arena, now, "g", true, 5U, shape, sizeof(shape));
+    CHECK(strcmp(shape, "2,12") == 0);
+
+    /* The REST rows of the same requests. */
+    static const char kQ[] = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}],\"offset\":%d},"
+                             "\"newTransaction\":{\"readWrite\":{}}}";
+    char body[256];
+    snprintf(body, sizeof(body), kQ, "g", 1);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_count(rb, "{\"transaction\":\"") == 1U && fsc_count(rb, "\"skippedResults\":1}") == 1U &&
+          fsc_count(rb, "\"document\":") == 1U && fsc_count(rb, "\"readTime\":") == 2U);
+    snprintf(body, sizeof(body), kQ, "none", 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_count(rb, "{\"transaction\":\"") == 1U && fsc_count(rb, "\"readTime\":") == 1U &&
+          !fsc_has(rb, "\"document\":") && !fsc_has(rb, "skippedResults"));
+  }
+
+  /* gRPC refuses a control character in a collection id, a document id and a parent as REST does. */
+  {
+    static const char kParent[] = FSC_NAME;
+    static const char kBadParent[] = FSC_NAME "/g\x01/a";
+    for (int variant = 0; variant < 4; variant++) {
+      const char *parent = variant == 1 ? kBadParent : kParent;
+      const char *col = variant == 0 ? "g\x01" : "g";
+      uint8_t pb[256];
+      size_t n = 0U, pl = strlen(parent), cl = strlen(col);
+      const char *rpc = "/google.firestore.v1.Firestore/RunQuery";
+      pb[n++] = 0x0AU;
+      pb[n++] = (uint8_t)pl;
+      memcpy(pb + n, parent, pl);
+      n += pl;
+      if (variant < 2) {
+        pb[n++] = 0x12U; /* structured_query { from { collection_id } } */
+        pb[n++] = (uint8_t)(cl + 4U);
+        pb[n++] = 0x12U;
+        pb[n++] = (uint8_t)(cl + 2U);
+        pb[n++] = 0x12U;
+        pb[n++] = (uint8_t)cl;
+        memcpy(pb + n, col, cl);
+        n += cl;
+      } else {
+        /* CreateDocument: collection_id, document_id, an empty document */
+        const char *cid = variant == 2 ? "g\xC2\x85" : "g";
+        const char *did = variant == 2 ? "x" : "x\x7Fy";
+        rpc = "/google.firestore.v1.Firestore/CreateDocument";
+        pb[n++] = 0x12U;
+        pb[n++] = (uint8_t)strlen(cid);
+        memcpy(pb + n, cid, strlen(cid));
+        n += strlen(cid);
+        pb[n++] = 0x1AU;
+        pb[n++] = (uint8_t)strlen(did);
+        memcpy(pb + n, did, strlen(did));
+        n += strlen(did);
+        pb[n++] = 0x22U;
+        pb[n++] = 0x00U;
+      }
+      uint32_t gst = 99U;
+      const char *gmsg = NULL;
+      uint8_t *framed = NULL;
+      size_t framed_len = 0U;
+      bool mutated = false;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr(rpc), femu_slice_from_cstr("Bearer owner"),
+                                               femu_slice_from_bytes(pb, n), now, &arena, &gst, &gmsg, &framed,
+                                               &framed_len, &mutated));
+      CHECK(gst == 3U); /* INVALID_ARGUMENT */
+      free(framed);
+    }
+  }
+
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&ftree);
+}
+
+/* Listen: when a document leaves a query target's view, the rules are asked again whether the
+ * listener may still see it. That `list` check carries the target's nine-key `request.query`, so
+ * a rule reading `request.query.orderBy` still allows it and the document goes as a change that
+ * names the target in `removed_target_ids`, not as a `DocumentRemove`. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_listen_request_query(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fsl";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+  char req[4096];
+  uint8_t resp[8192];
+
+  static const char kRules[] =
+      "{\"source\":\"rules_version = '2';\\n"
+      "service cloud.firestore {\\n"
+      "  match /databases/{db}/documents/lo/{id} {\\n"
+      "    allow list: if request.query.orderBy['n'] == 'ASC';\\n"
+      "    allow write: if true;\\n"
+      "  }\\n"
+      "  match /databases/{db}/documents/lim/{id} {\\n"
+      "    allow list: if request.query.limit == 5 && request.query.keys().size() == 9;\\n"
+      "    allow write: if true;\\n"
+      "  }\\n"
+      "}\\n\"}";
+  int n = snprintf(req, sizeof(req),
+                   "PUT /v1/rules HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n"
+                   "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   srv.control_token, sizeof(kRules) - 1U, kRules);
+  size_t rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char *const kCols[] = {"lo", "lim"};
+  for (size_t c = 0U; c < 2U; c++) {
+    for (int d = 1; d <= 2; d++) {
+      char body[96];
+      int bn = snprintf(body, sizeof(body), "{\"fields\":{\"n\":{\"integerValue\":\"%d\"}}}", d * 10);
+      n = snprintf(req, sizeof(req),
+                   "PATCH /v1/projects/demo-fsl/databases/(default)/documents/%s/d%d HTTP/1.1\r\n"
+                   "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                   kCols[c], d, bn, body);
+      rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+  }
+
+  int lfd = m5_h2_open(&srv, fport);
+  uint8_t l_rx[32768];
+  size_t l_rx_len = 0U;
+  for (size_t c = 0U; c < 2U; c++) {
+    uint32_t stream_id = (uint32_t)(1U + 2U * c);
+    m5_h2_open_grpc_stream(lfd, &srv, stream_id, "/google.firestore.v1.Firestore/Listen", NULL);
+
+    /* QueryTarget: from `lo` where n >= 10 order by n ASC; from `lim` where n >= 10 limit 5. */
+    uint8_t col[16], fref[16], val_ten[4], ff[48], wh[64], ord[32], lim[8], sq[160], qt[256], tgt[288], lreq[360];
+    size_t cn = m5_pb_cstr(col, 2U, kCols[c]);
+    size_t fn = m5_pb_cstr(fref, 2U, "n");
+    val_ten[0] = 0x10U; /* integer_value */
+    val_ten[1] = 0x0AU;
+    size_t ffn = m5_pb_bytes(ff, 1U, fref, fn);
+    ffn += m5_pb_varint_field(ff + ffn, 2U, 4ULL); /* GREATER_THAN_OR_EQUAL */
+    ffn += m5_pb_bytes(ff + ffn, 3U, val_ten, 2U);
+    size_t whn = m5_pb_bytes(wh, 2U, ff, ffn);
+    size_t sqn = m5_pb_bytes(sq, 2U, col, cn);
+    sqn += m5_pb_bytes(sq + sqn, 3U, wh, whn);
+    if (c == 0U) {
+      size_t on = m5_pb_bytes(ord, 1U, fref, fn);
+      on += m5_pb_varint_field(ord + on, 2U, 1ULL); /* ASCENDING */
+      sqn += m5_pb_bytes(sq + sqn, 4U, ord, on);
+    } else {
+      size_t ln = m5_pb_varint_field(lim, 1U, 5ULL); /* Int32Value */
+      sqn += m5_pb_bytes(sq + sqn, 5U, lim, ln);
+    }
+    size_t qtn = m5_pb_cstr(qt, 1U, "projects/demo-fsl/databases/(default)/documents");
+    qtn += m5_pb_bytes(qt + qtn, 2U, sq, sqn);
+    size_t tgn = m5_pb_bytes(tgt, 2U, qt, qtn);
+    tgn += m5_pb_varint_field(tgt + tgn, 5U, 21ULL + c);
+    size_t lrn = m5_pb_cstr(lreq, 1U, "projects/demo-fsl/databases/(default)");
+    lrn += m5_pb_bytes(lreq + lrn, 2U, tgt, tgn);
+    m5_h2_send_grpc_msg(lfd, &srv, stream_id, lreq, lrn, false);
+
+    /* ADD, two documents, CURRENT, NO_CHANGE. */
+    m5_h2_stream_collect_t lcol;
+    m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), stream_id, 5U, false, &lcol);
+    CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 5U);
+
+    /* `d1` stops matching but still exists, and the rule still lets this query list it. */
+    static const char kLeave[] = "{\"fields\":{\"n\":{\"integerValue\":\"5\"}}}";
+    n = snprintf(req, sizeof(req),
+                 "PATCH /v1/projects/demo-fsl/databases/(default)/documents/%s/d1 HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 kCols[c], sizeof(kLeave) - 1U, kLeave);
+    rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), stream_id, 2U, false, &lcol);
+    CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U);
+    CHECK(lcol.data_concat[5] == 0x1AU); /* field 3: DocumentChange, not 0x32 DocumentRemove */
+    bool has_removed_ids = false;
+    for (size_t k = 5U; k + 2U <= lcol.data_len; k++) {
+      /* DocumentChange.removed_target_ids = 6, packed or not, holding this target's id */
+      if ((lcol.data_concat[k] == 0x30U && lcol.data_concat[k + 1U] == (uint8_t)(21U + c)) ||
+          (k + 3U <= lcol.data_len && lcol.data_concat[k] == 0x32U && lcol.data_concat[k + 1U] == 0x01U &&
+           lcol.data_concat[k + 2U] == (uint8_t)(21U + c))) {
+        has_removed_ids = true;
+      }
+    }
+    CHECK(has_removed_ids);
+  }
+
+  close(lfd);
+  (void)femu_server_step(&srv, 0);
+  femu_server_destroy(&srv);
 }
 
 static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
@@ -16113,6 +17245,75 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
                 "{\"options\":{\"readOnly\":{\"readTime\":\"2020-01-01T00:00:00Z\"}}}", &rb) == 400U);
   CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
+
+  /* The first `__name__` of the effective order must be its last clause (`query.rs` canonicalize,
+   * OrderAfterDocumentName); the emulator profile does not refuse other repeated fields. */
+#define FSC_OB(path) "{\"field\":{\"fieldPath\":\"" path "\"}}"
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("a") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("a") "," FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("a") "," FSC_OB("__name__") "," FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "GREATER_THAN", FSC_I("0")) ",\"orderBy\":[" FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("a") "," FSC_OB("__name__") "]}", &rb) == 200U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "]}", &rb) == 200U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("a") "," FSC_OB("a") "]}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner",
+                "{\"structuredAggregationQuery\":{\"structuredQuery\":{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("__name__") "]},"
+                "\"aggregations\":[{\"alias\":\"n\",\"count\":{}}]}}", &rb) == 400U);
+
+  /* Collection and document ids refuse C0/C1 control characters at every entry (`ids.rs`
+   * validate_path_segment); other non-ASCII text and the kindless empty id stay allowed. */
+  {
+    static const char *const kBadIds[] = {"co\\u0000l", "co\\u0001l", "co\\u001fl", "co\\u007fl", "co\\u0085l", "co\\u009fl"};
+    char body[512];
+    for (size_t i = 0U; i < sizeof(kBadIds) / sizeof(kBadIds[0]); i++) {
+      snprintf(body, sizeof(body), "{\"from\":[{\"collectionId\":\"%s\"}]}", kBadIds[i]);
+      CHECK(fsc_query(&svc, &arena, now, body, &rb) == 400U);
+      CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
+      snprintf(body, sizeof(body),
+               "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}]},"
+               "\"aggregations\":[{\"alias\":\"n\",\"count\":{}}]}}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", body, &rb) == 400U);
+      snprintf(body, sizeof(body), "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/%s/x\",\"fields\":{}}}]}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 400U);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", body, &rb) == 400U);
+      snprintf(body, sizeof(body), "{\"writes\":[{\"delete\":\"" FSC_NAME "/q/%s\"}]}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 400U);
+      snprintf(body, sizeof(body), "{\"documents\":[\"" FSC_NAME "/q/%s\"]}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchGet", "", "owner", body, &rb) == 400U);
+    }
+    CHECK(fsc_query(&svc, &arena, now, "{\"from\":[{\"collectionId\":\"co\\u00e9l\"}]}", &rb) == 200U);
+    CHECK(fsc_query(&svc, &arena, now, "{\"from\":[{\"collectionId\":\"\"}]}", &rb) == 200U);
+
+    static const char *const kBadSegs[] = {"c%01l", "c%1Fl", "c%7Fl", "c%C2%85l"};
+    char path[256];
+    for (size_t i = 0U; i < sizeof(kBadSegs) / sizeof(kBadSegs[0]); i++) {
+      snprintf(path, sizeof(path), FSC_DOCS "/%s", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U); /* ListDocuments */
+      CHECK(fsc_req(&svc, &arena, now, "POST", path, "documentId=x", "owner", "{}", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/%s/d/sub", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/q/%s/sub", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/%s/d:runQuery", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", path, "", "owner", "{\"structuredQuery\":{" FSC_Q_FROM "}}", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/q/%s:listCollectionIds", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", path, "", "owner", "{}", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/q/%s", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U);
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", "{}", &rb) == 400U);
+      CHECK(fsc_req(&svc, &arena, now, "DELETE", path, "", "owner", "", &rb) == 400U);
+      snprintf(path, sizeof(path), "documentId=%s", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/q", path, "owner", "{}", &rb) == 400U);
+    }
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/q", "documentId=x%00y", "owner", "{}", &rb) == 400U);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/q/a:listCollectionIds", "", "owner", "{}", &rb) == 200U);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/q/a/sub", "", "owner", "", &rb) == 200U);
+    /* Nothing was stored under a refused id. */
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/q", "", "owner", "", &rb) == 200U);
+    CHECK(fsc_count(rb, "\"name\":") == 3U);
+  }
 
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
@@ -16471,6 +17672,29 @@ static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
   CHECK(strcmp(sp_header(&w, "vary", hv, sizeof(hv)), "Origin") == 0);
   CHECK(sp_call(&w, "OPTIONS", "/v0/b/b2/o/l%2Fa.txt", "", &origin, 1U, femu_slice_from_cstr("")) == 204U);
   CHECK(strcmp(sp_header(&w, "access-control-allow-methods", hv, sizeof(hv)), "GET,HEAD,PUT,PATCH,POST,DELETE") == 0);
+  /* More than one `Origin` header is refused whatever the values are: a caller cannot pair a loopback origin
+   * with its real one, in either order, and the refusal reflects neither. */
+  femu_http_header_t two_origins[2] = {
+      {femu_slice_from_cstr("Origin"), femu_slice_from_cstr("http://localhost:5173")},
+      {femu_slice_from_cstr("origin"), femu_slice_from_cstr("https://evil.example")}};
+  static const char *const kOriginMethods[] = {"GET", "OPTIONS", "DELETE"};
+  for (size_t swap = 0U; swap < 3U; swap++) {
+    if (swap == 1U) {
+      femu_slice_t first = two_origins[0].value;
+      two_origins[0].value = two_origins[1].value;
+      two_origins[1].value = first;
+    } else if (swap == 2U) {
+      two_origins[0].value = femu_slice_from_cstr("http://localhost:5173");
+      two_origins[1].value = femu_slice_from_cstr("http://localhost:5173");
+    }
+    for (size_t mi = 0U; mi < 3U; mi++) {
+      CHECK(sp_call(&w, kOriginMethods[mi], "/v0/b/b2/o/l%2Fa.txt", "alt=media", two_origins, 2U,
+                    femu_slice_from_cstr("")) == 403U);
+      CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("forbidden origin")));
+      CHECK(sp_header(&w, "access-control-allow-origin", hv, sizeof(hv)) == NULL);
+    }
+  }
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o/l%2Fa.txt", "alt=media", NULL, NULL, NULL) == 200U); /* Not deleted */
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
@@ -16529,8 +17753,8 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   /* Identity: unsigned mock tokens name a user on this port only; garbage is anonymous. */
   femu_slice_t h64, p64;
   CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\",\"typ\":\"JWT\"}"), &arena, &h64) == FEMU_CRYPTO_OK);
-  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"alice\",\"iat\":0,\"exp\":3600}"), &arena, &p64) ==
-        FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"alice\",\"aud\":\"demo-p1\",\"iat\":0,\"exp\":3600}"),
+                              &arena, &p64) == FEMU_CRYPTO_OK);
   char alice_bearer[512], alice_firebase[512];
   snprintf(alice_bearer, sizeof(alice_bearer), "Bearer %.*s.%.*s.", (int)h64.len, (const char *)h64.ptr, (int)p64.len,
            (const char *)p64.ptr);
@@ -16543,6 +17767,72 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "Bearer not-a-jwt", NULL, NULL) == 403U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "Basic abc", NULL, NULL) == 401U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "bearer owner", NULL, NULL) == 401U);
+  /* What an unsigned token must carry, measured on the reference's emulator profile: a string `aud` (any
+   * project) and a string `sub`. One without them is refused with 401 rather than read as anonymous or as the
+   * user its `user_id` names; expiry is not looked at; an empty `sub` is a signed-in caller with an empty uid.
+   * Anything that does not decode as an unsigned token (a signature, another algorithm, a payload that is not an
+   * object) is an anonymous caller. `want_user`/`want_anon`: status of a read only alice may make, and of a
+   * read only an anonymous caller may make. */
+  CHECK(femu_services_set_storage_rules(
+            &svc,
+            femu_slice_from_cstr("rules_version = '2';\nservice firebase.storage { match /b/{bucket}/o {\n"
+                                 "  match /users/{uid}/{f=**} { allow read: if request.auth != null && "
+                                 "request.auth.uid == uid; }\n"
+                                 "  match /anon/{f=**} { allow read: if request.auth == null; }\n"
+                                 "  match /signedin/{f=**} { allow read: if request.auth != null && "
+                                 "request.auth.uid == ''; }\n} }\n"),
+            NULL, NULL) == FEMU_CEL_OK);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=anon%2Fa.txt", "Bearer owner", "text/plain", "a") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=signedin%2Fa.txt", "Bearer owner", "text/plain", "a") == 200U);
+  static const struct {
+    const char *header;
+    const char *payload;
+    const char *signature;
+    uint16_t want_user;
+    uint16_t want_anon;
+  } kTokens[] = {
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "", 200U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\",\"iat\":1,\"exp\":2}", "", 200U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"other-project\"}", "", 200U, 403U},
+      {"{\"alg\":\"none\"}", "{\"sub\":\"alice\",\"user_id\":\"bob\",\"aud\":\"demo-p1\"}", "", 200U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"aud\":\"demo-p1\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"user_id\":\"alice\",\"aud\":\"demo-p1\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":7,\"user_id\":\"alice\",\"aud\":\"demo-p1\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":7}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"\"}", "", 401U, 401U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"\",\"aud\":\"demo-p1\"}", "", 403U, 403U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "[1]", "", 403U, 200U},
+      {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "c2ln", 403U, 200U},
+      {"{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "c2ln", 403U, 200U},
+      {"{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}", "{\"sub\":\"alice\",\"aud\":\"demo-p1\"}", "c2ln", 403U, 200U},
+  };
+  for (size_t i = 0U; i < sizeof(kTokens) / sizeof(kTokens[0]); i++) {
+    femu_slice_t th, tp;
+    CHECK(femu_base64url_encode(femu_slice_from_cstr(kTokens[i].header), &arena, &th) == FEMU_CRYPTO_OK);
+    CHECK(femu_base64url_encode(femu_slice_from_cstr(kTokens[i].payload), &arena, &tp) == FEMU_CRYPTO_OK);
+    char authz[512];
+    for (int scheme = 0; scheme < 2; scheme++) {
+      snprintf(authz, sizeof(authz), "%s %.*s.%.*s.%s", scheme == 0 ? "Bearer" : "Firebase", (int)th.len,
+               (const char *)th.ptr, (int)tp.len, (const char *)tp.ptr, kTokens[i].signature);
+      CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", authz, NULL, NULL) == kTokens[i].want_user);
+      if (kTokens[i].want_user == 401U) {
+        CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"error\":{\"code\":401,\"message\":\"invalid ID token: "
+                                                         "malformed token\",\"status\":\"UNAUTHENTICATED\"}}")));
+      }
+      CHECK(sp_text(&w, "GET", "/v0/b/b1/o/anon%2Fa.txt", "", authz, NULL, NULL) == kTokens[i].want_anon);
+      /* A refused token does not write either. */
+      if (kTokens[i].want_user == 401U) {
+        CHECK(sp_text(&w, "DELETE", "/v0/b/b1/o/anon%2Fa.txt", "", authz, NULL, NULL) == 401U);
+      }
+    }
+  }
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"\",\"aud\":\"demo-p1\"}"), &arena, &p64) == FEMU_CRYPTO_OK);
+  char empty_sub[512];
+  snprintf(empty_sub, sizeof(empty_sub), "Bearer %.*s.%.*s.", (int)h64.len, (const char *)h64.ptr, (int)p64.len,
+           (const char *)p64.ptr);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/signedin%2Fa.txt", "", empty_sub, NULL, NULL) == 200U);
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kSpRules), NULL, NULL) == FEMU_CEL_OK);
   /* The shared data port still refuses the unsigned token. */
   femu_http_header_t unsigned_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(alice_bearer)};
   femu_http_header_t xh[12];
@@ -16628,6 +17918,16 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json",
                 "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"service firebase.storage {\"}]}}") == 400U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U); /* Old rules stay */
+  /* Only the exact path is the rules route. The listener's control-token and body-size checks compare the raw
+   * path, so another spelling of it must not reach the handler behind them. */
+  static const char *const kRulesAliases[] = {"/internal/setRule%73", "/internal/setRules/", "//internal/setRules",
+                                              "/%69nternal/setRules", "/internal//setRules"};
+  for (size_t i = 0U; i < sizeof(kRulesAliases) / sizeof(kRulesAliases[0]); i++) {
+    CHECK(sp_text(&w, "PUT", kRulesAliases[i], "", NULL, "application/json",
+                  "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
+                  "firebase.storage { match /b/{b}/o { match /{p=**} { allow read: if true; } } }\"}]}}") == 501U);
+    CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U);
+  }
   CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json",
                 "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
                 "firebase.storage { match /b/{b}/o { match /{p=**} { allow read: if true; } } }\"}]}}") == 200U);
@@ -16748,6 +18048,36 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("def")) == 400U);
   CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "upload_id=nope", NULL, NULL, "x") == 404U);
   CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "", NULL, NULL, "x") == 400U);
+  /* An open-ended range (`START-*`) carries the rest of the object: it must start where the session stands, and
+   * it finishes the upload. Malformed forms of it are refused and leave the session as it was. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fopen.bin", NULL,
+                "application/json", "{}") == 200U);
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  query = strchr(location, '?');
+  cr.value = femu_slice_from_cstr("bytes 0-1/*");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("ab")) == 308U);
+  static const char *const kBadOpenRanges[] = {"bytes -*/*",   "bytes x-*/*",  "bytes 2-*/",  "bytes 2-*/x",
+                                               "bytes 2-**/*", "bytes 2--*/*", "bytes 99999999999999999999-*/*"};
+  for (size_t i = 0U; i < sizeof(kBadOpenRanges) / sizeof(kBadOpenRanges[0]); i++) {
+    cr.value = femu_slice_from_cstr(kBadOpenRanges[i]);
+    CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
+    CHECK(sp_body_has(&w, "invalid Content-Range header"));
+  }
+  cr.value = femu_slice_from_cstr("bytes 0-*/*");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
+  CHECK(sp_body_has(&w, "upload offset mismatch, expected 2"));
+  cr.value = femu_slice_from_cstr("bytes 2-*/3");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
+  CHECK(sp_text(&w, "GET", "/b/b1/o/rs%2Fopen.bin", "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fopen.bin", NULL,
+                "application/json", "{}") == 200U);
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  query = strchr(location, '?');
+  cr.value = femu_slice_from_cstr("bytes 0-*/*");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abcd")) == 200U);
+  CHECK(sp_body_has(&w, "\"name\":\"rs/open.bin\"") && sp_body_has(&w, "\"size\":\"4\""));
+  CHECK(sp_text(&w, "GET", "/b/b1/o/rs%2Fopen.bin", "alt=media", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("abcd")));
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fb.bin", NULL, NULL, "") == 200U);
   CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
   query = strchr(location, '?');
@@ -18150,6 +19480,303 @@ static FEMU_TEST_NOINLINE void test_appcheck_rsa_primitives(void) {
   femu_rsa2048_wipe(&other);
 }
 
+/* The exact bytes `@google-cloud/storage` 7.22.0 sends for `file.save(..., {resumable: false})`: a multipart upload
+ * whose body is framed with `Transfer-Encoding: chunked`, one chunk per stream write. */
+static const char kSdkChunkedMultipart[] =
+    "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?uploadType=multipart&name=conf_public%2Fhello.txt "
+    "HTTP/1.1\r\nUser-Agent: gcloud-node-storage/7.22.0\r\n"
+    "x-goog-api-client: gl-node/24.14.0 gccl/7.22.0-CJS gccl-invocation-id/ae126c15-05c3-4dd3-a270-6f7ad3f44049\r\n"
+    "Content-Type: multipart/related; boundary=32637b11-61d4-4460-aab1-cbe0d23ff433\r\nAccept: */*\r\n"
+    "Accept-Encoding: gzip,deflate\r\nHost: 127.0.0.1:65267\r\nConnection: keep-alive\r\n"
+    "Transfer-Encoding: chunked\r\n\r\n"
+    "4a\r\n--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: application/json\r\n\r\n\r\n"
+    "40\r\n{\"metadata\":{\"origin\":\"conformance\"},\"contentType\":\"text/plain\"}\r\n"
+    "2\r\n\r\n\r\n"
+    "44\r\n--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: text/plain\r\n\r\n\r\n"
+    "11\r\nhello conformance\r\n"
+    "2\r\n\r\n\r\n"
+    "28\r\n--32637b11-61d4-4460-aab1-cbe0d23ff433--\r\n"
+    "0\r\n\r\n";
+
+static const char kSdkChunkedMultipartDecoded[] =
+    "--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: application/json\r\n\r\n"
+    "{\"metadata\":{\"origin\":\"conformance\"},\"contentType\":\"text/plain\"}\r\n"
+    "--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: text/plain\r\n\r\n"
+    "hello conformance\r\n"
+    "--32637b11-61d4-4460-aab1-cbe0d23ff433--";
+
+static femu_wire_err_t chunked_parse(const char *head_and_body, size_t max_body, femu_http1_req_t *req) {
+  return femu_http1_parse_request_ex(femu_slice_from_cstr(head_and_body), max_body, false, true, req);
+}
+
+static FEMU_TEST_NOINLINE void test_http1_chunked_request_body(void) {
+  femu_http1_req_t req;
+  size_t full = sizeof(kSdkChunkedMultipart) - 1U;
+  size_t want = sizeof(kSdkChunkedMultipartDecoded) - 1U;
+
+  /* The SDK's request parses only where chunked bodies are accepted, and decodes to the multipart document. */
+  CHECK(femu_http1_parse_request(femu_slice_from_bytes((const uint8_t *)kSdkChunkedMultipart, full), 1U << 20U, false,
+                                 &req) == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes((const uint8_t *)kSdkChunkedMultipart, full), 1U << 20U,
+                                    false, false, &req) == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(chunked_parse(kSdkChunkedMultipart, 1U << 20U, &req) == FEMU_WIRE_OK);
+  CHECK(req.body_chunked && req.consumed_bytes == full && req.chunked_decoded_len == want);
+  uint8_t decoded[512];
+  CHECK(femu_http1_dechunk(req.body, decoded) == want && memcmp(decoded, kSdkChunkedMultipartDecoded, want) == 0);
+  /* Decoding may reuse the buffer the framing arrived in. */
+  uint8_t inplace[1024];
+  memcpy(inplace, kSdkChunkedMultipart, full);
+  CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(inplace, full), 1U << 20U, false, true, &req) ==
+        FEMU_WIRE_OK);
+  uint8_t *body_start = inplace + (size_t)(req.body.ptr - inplace);
+  CHECK(femu_http1_dechunk(req.body, body_start) == want && memcmp(body_start, kSdkChunkedMultipartDecoded, want) == 0);
+
+  /* Every proper prefix is an incomplete request: never complete, never an error, never read past its end. */
+  for (size_t cut = 0U; cut < full; cut++) {
+    uint8_t *part = (uint8_t *)malloc(cut == 0U ? 1U : cut);
+    CHECK(part != NULL);
+    memcpy(part, kSdkChunkedMultipart, cut);
+    CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(part, cut), 1U << 20U, false, true, &req) ==
+          FEMU_WIRE_NEED_MORE);
+    free(part);
+  }
+  /* A second request behind the first is left in the buffer. */
+  char two[2048];
+  int tn = snprintf(two, sizeof(two), "%sGET /b HTTP/1.1\r\nHost: localhost\r\n\r\n", kSdkChunkedMultipart);
+  CHECK(tn > 0 && chunked_parse(two, 1U << 20U, &req) == FEMU_WIRE_OK && req.consumed_bytes == full);
+
+#define CH_HEAD "PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+  /* Chunk extensions and trailer fields are read and dropped; an empty body is a body. */
+  CHECK(chunked_parse(CH_HEAD "3;name=value\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n", 16U, &req) == FEMU_WIRE_OK);
+  CHECK(req.chunked_decoded_len == 3U && femu_http1_dechunk(req.body, decoded) == 3U && memcmp(decoded, "abc", 3U) == 0);
+  CHECK(chunked_parse(CH_HEAD "0\r\n\r\n", 16U, &req) == FEMU_WIRE_OK && req.chunked_decoded_len == 0U);
+  CHECK(chunked_parse(CH_HEAD "A\r\n0123456789\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_OK &&
+        req.chunked_decoded_len == 10U);
+
+  /* The decoded size is bounded as a declared length is, before the oversized chunk's bytes arrive. */
+  CHECK(chunked_parse(CH_HEAD "4\r\nabcd\r\n0\r\n\r\n", 4U, &req) == FEMU_WIRE_OK);
+  CHECK(chunked_parse(CH_HEAD "5\r\nabcde\r\n0\r\n\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "ffffffff\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "ffffffffffffffff\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\r\nffffffffffffffff\r\n", SIZE_MAX, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+
+  /* Malformed framing is refused rather than guessed at. */
+  CHECK(chunked_parse(CH_HEAD "10000000000000000\r\n", SIZE_MAX, &req) == FEMU_WIRE_ERR_BAD_REQUEST); /* 17 digits */
+  CHECK(chunked_parse(CH_HEAD "\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "3g\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "-3\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "0x3\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD " 3\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "3\nabc\n0\n\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);       /* Bare LF */
+  CHECK(chunked_parse(CH_HEAD "3\r\nabcd\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST); /* Data overruns */
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\rX0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "3;e=\x01\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "0\r\nno-colon\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "0\r\nX: a\x01z\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* A size line or a trailer section that never ends is cut off at a fixed length. */
+  {
+    size_t head_len = sizeof(CH_HEAD) - 1U;
+    size_t big = head_len + 2U * (size_t)FEMU_HTTP1_MAX_HEADER_BYTES;
+    uint8_t *raw = (uint8_t *)malloc(big);
+    CHECK(raw != NULL);
+    memcpy(raw, CH_HEAD, head_len);
+    memset(raw + head_len, '0', big - head_len);
+    CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(raw, big), SIZE_MAX, false, true, &req) ==
+          FEMU_WIRE_ERR_BAD_REQUEST);
+    memcpy(raw + head_len, "0\r\nX: ", 6U);
+    memset(raw + head_len + 6U, 'a', big - head_len - 6U);
+    CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(raw, big), SIZE_MAX, false, true, &req) ==
+          FEMU_WIRE_ERR_BAD_REQUEST);
+    free(raw);
+  }
+#undef CH_HEAD
+
+  /* Only a lone `chunked` coding without a declared length is taken; anything else stays a smuggling refusal. */
+#define SMUGGLE(headers) \
+  CHECK(chunked_parse("PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\n" headers "\r\n0\r\n\r\n", 16U, &req) == \
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS)
+  SMUGGLE("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n");
+  SMUGGLE("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n");
+  SMUGGLE("Transfer-Encoding: gzip\r\n");
+  SMUGGLE("Transfer-Encoding: gzip, chunked\r\n");
+  SMUGGLE("Transfer-Encoding: chunked, chunked\r\n");
+  SMUGGLE("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n");
+  SMUGGLE("Transfer-Encoding: identity\r\n");
+  SMUGGLE("Transfer-Encoding:\r\n");
+#undef SMUGGLE
+  CHECK(chunked_parse("PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n", 16U,
+                      &req) == FEMU_WIRE_OK);
+  CHECK(chunked_parse("PUT /b/x/o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 16U, &req) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+}
+
+static bool resp_has(const uint8_t *resp, const char *needle) { return strstr((const char *)resp, needle) != NULL; }
+
+static FEMU_TEST_NOINLINE void test_storage_port_chunked_uploads(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-conformance";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  static char req[160000];
+
+  /* `file.save(..., {resumable: false})` exactly as the Admin SDK sends it, then the object it stored. */
+  size_t rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)kSdkChunkedMultipart,
+                                  sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK") && resp_has(resp, "\"name\":\"conf_public/hello.txt\"") &&
+        resp_has(resp, "\"contentType\":\"text/plain\"") && resp_has(resp, "\"size\":\"17\"") &&
+        resp_has(resp, "\"metadata\":{\"origin\":\"conformance\"}"));
+  int n = snprintf(req, sizeof(req),
+                   "GET /b/demo-conformance.appspot.com/o/conf_public%%2Fhello.txt?alt=media HTTP/1.1\r\n"
+                   "Host: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                   (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK") && resp_has(resp, "\r\n\r\nhello conformance"));
+
+  /* Two requests on one connection: the bytes after the chunked body start the next request. */
+  n = snprintf(req, sizeof(req),
+               "%sGET /b/demo-conformance.appspot.com/o/conf_public%%2Fhello.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+               "Connection: close\r\n\r\n",
+               kSdkChunkedMultipart, (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  const char *second = rlen > 0U ? strstr((const char *)resp + 1, "HTTP/1.1 200 OK") : NULL;
+  CHECK(resp_has(resp, "HTTP/1.1 200 OK") && second != NULL && strstr(second, "\"kind\":\"storage#object\"") != NULL);
+
+  /* `file.save(..., {resumable: true})`: the session opens with a JSON body, and one PUT carries the whole object
+   * chunked under `Content-Range: bytes 0-*`/`*`, the form the SDK uses when it streams without a known total. */
+  n = snprintf(req, sizeof(req),
+               "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?name=conf_public%%2Fbig.bin&uploadType=resumable "
+               "HTTP/1.1\r\nX-Upload-Content-Type: application/octet-stream\r\nContent-Type: application/json\r\n"
+               "Content-Length: 2\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n{}",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK"));
+  const char *idp = strstr((const char *)resp, "upload_id=");
+  CHECK(idp != NULL);
+  char upload_id[96];
+  size_t idn = 0U;
+  for (idp += 10; *idp != '\0' && *idp != '\r' && *idp != '&' && idn + 1U < sizeof(upload_id); idp++) {
+    upload_id[idn++] = *idp;
+  }
+  upload_id[idn] = '\0';
+  enum { kBig = 70000, kFirst = 65536 };
+  n = snprintf(req, sizeof(req),
+               "PUT /upload/storage/v1/b/demo-conformance.appspot.com/o?name=conf_public%%2Fbig.bin&uploadType=resumable"
+               "&upload_id=%s HTTP/1.1\r\nContent-Range: bytes 0-*/*\r\nAccept: */*\r\nHost: 127.0.0.1:%u\r\n"
+               "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n",
+               upload_id, (unsigned)srv.bound_storage_port, (unsigned)kFirst);
+  size_t at = (size_t)n;
+  memset(req + at, 7, (size_t)kFirst);
+  at += (size_t)kFirst;
+  at += (size_t)snprintf(req + at, sizeof(req) - at, "\r\n%x\r\n", (unsigned)(kBig - kFirst));
+  memset(req + at, 7, (size_t)(kBig - kFirst));
+  at += (size_t)(kBig - kFirst);
+  memcpy(req + at, "\r\n0\r\n\r\n", 7U);
+  at += 7U;
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, at, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK") && resp_has(resp, "\"size\":\"70000\"") &&
+        resp_has(resp, "\"contentType\":\"application/octet-stream\""));
+
+  /* A body cut off mid-chunk, or malformed framing, stores nothing. */
+  static const char kCut[] =
+      "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?uploadType=media&name=cut.txt HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: text/plain\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "10\r\nonly-part";
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)kCut, sizeof(kCut) - 1U, resp, sizeof(resp));
+  CHECK(!resp_has(resp, "200 OK"));
+  static const char kBadFrame[] =
+      "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?uploadType=media&name=cut.txt HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: text/plain\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "zz\r\nonly-part\r\n0\r\n\r\n";
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)kBadFrame, sizeof(kBadFrame) - 1U, resp,
+                           sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  n = snprintf(req, sizeof(req),
+               "GET /b/demo-conformance.appspot.com/o/cut.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 404 "));
+
+  /* The other listeners keep refusing `Transfer-Encoding` outright. */
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)kSdkChunkedMultipart,
+                           sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)kSdkChunkedMultipart,
+                           sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  femu_server_destroy(&srv);
+}
+
+/* The Storage port's rules route is bounded like the control port (256 KiB), not like an object upload, and the
+ * bound applies while the body arrives rather than after it has been buffered. */
+static FEMU_TEST_NOINLINE void test_storage_port_set_rules_body_cap(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fireemu";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[8192];
+  char req[512];
+  /* Refused on the declared length alone: none of the body is sent. */
+  int n = snprintf(req, sizeof(req),
+                   "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: application/json\r\n"
+                   "Content-Length: %u\r\n\r\n",
+                   (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  size_t rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 413 ") && resp_has(resp, "Connection: close") &&
+        resp_has(resp, "\r\n\r\npayload too large"));
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 16000000\r\n\r\n",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 413 "));
+  /* A chunked body is refused at the chunk that would pass the bound. */
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 413 ") && resp_has(resp, "payload too large"));
+  CHECK(srv.services.storage_rules == NULL);
+  /* A body at the bound is still awaited, and an object upload of the same declared size is not refused. */
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %u\r\n\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen == 0U);
+  n = snprintf(req, sizeof(req),
+               "POST /upload/storage/v1/b/b1/o?uploadType=media&name=a.bin HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+               "Content-Length: %u\r\n\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen == 0U);
+  /* Only that route: a path that merely begins like it keeps the object bound. */
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRulesX HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %u\r\n\r\n",
+               (unsigned)srv.bound_storage_port, (unsigned)FEMU_CONTROL_MAX_BODY_BYTES + 1U);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen == 0U);
+  /* A ruleset of ordinary size still loads. */
+  static const char kRulesBody[] =
+      "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice firebase.storage { match "
+      "/b/{b}/o { match /{p=**} { allow read, write: if false; } } }\"}]}}";
+  char put[1024];
+  n = snprintf(put, sizeof(put),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: application/json\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               (unsigned)srv.bound_storage_port, sizeof(kRulesBody) - 1U, kRulesBody);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)put, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "200 OK") && srv.services.storage_rules != NULL);
+  femu_server_destroy(&srv);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -18204,6 +19831,7 @@ int main(void) {
   test_m7_r3_firestore_trigger_change_detection();
   test_m7_r3_blocking_auth_coverage_and_races();
   test_m7_r3_no_data_port_service_before_functions_ready();
+  test_m7_functions_port_reference_routing_cors_timeout();
   test_m7_bundled_tzdb_is_host_independent();
   test_m7_tzif_parser_bounds();
   test_m7_refused_new_account_is_kept();
@@ -18213,15 +19841,20 @@ int main(void) {
   test_m8_auth_route_refusals();
   test_m8_update_validates_email_and_password();
   test_m8_sign_in_with_custom_token();
+  test_m8_admin_account_lifecycle();
+  test_m8_email_privacy_config();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
   test_fs_conformance_writes_and_gets();
+  test_fs_conformance_document_size();
   test_fs_conformance_list_documents();
+  test_fs_conformance_list_page_tokens();
   test_fs_conformance_request_query_shape();
   test_fs_conformance_list_collection_ids();
   test_fs_conformance_batch_write();
   test_fs_conformance_grpc_parity();
+  test_fs_conformance_listen_request_query();
   test_fs_conformance_emulator_routes();
   test_storage_dedicated_ruleset();
   test_storage_port_firebase_dialect();
@@ -18236,6 +19869,9 @@ int main(void) {
   test_appcheck_debug_token_management();
   test_appcheck_server_enforced();
   test_appcheck_server_disabled();
+  test_http1_chunked_request_body();
+  test_storage_port_chunked_uploads();
+  test_storage_port_set_rules_body_cap();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
