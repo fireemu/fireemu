@@ -1301,6 +1301,8 @@ static bool fn_parse_posix_tz_footer(const char *footer, femu_fn_tzif_zone_t *z)
 
 /* Zones come only from the bundled database (femu_tzdb_bundle.c), looked up by exact name, so a
  * schedule evaluates the same on every host. `Factory` names no place and is refused. */
+static const femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_t *buf, size_t total);
+
 static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   if (!tz || tz[0] == '\0' || strcmp(tz, "Factory") == 0) return NULL;
   for (const femu_fn_tzif_zone_t *it = g_tzif_cache_head; it != NULL; it = it->next) {
@@ -1309,7 +1311,17 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
 
   const uint8_t *buf = NULL;
   size_t total = 0U;
-  if (!femu_tzdb_lookup(tz, &buf, &total) || total < 44U) return NULL;
+  if (!femu_tzdb_lookup(tz, &buf, &total)) return NULL;
+  return fn_tzif_zone_from_bytes(tz, buf, total);
+}
+
+bool femu_fn_tzif_bytes_usable(const char *name, const uint8_t *buf, size_t total) {
+  return name != NULL && buf != NULL && fn_tzif_zone_from_bytes(name, buf, total) != NULL;
+}
+
+/* Reads no byte past `total`: the 44-byte header is checked before any of it is read. */
+static const femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_t *buf, size_t total) {
+  if (total < 44U) return NULL;
   if (memcmp(buf, "TZif", 4U) != 0) {
     return NULL;
   }

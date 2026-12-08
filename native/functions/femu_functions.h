@@ -164,6 +164,9 @@ typedef enum {
 } femu_fn_tz_rule_t;
 
 typedef struct femu_fn_tzif_zone femu_fn_tzif_zone_t;
+/* Whether `buf[0..total)` is a TZif file the scheduler can use; a usable one is interned under `name`. The
+ * bundled database is the only caller in the product; this entry point is for tests of the parser. */
+bool femu_fn_tzif_bytes_usable(const char *name, const uint8_t *buf, size_t total);
 
 typedef struct {
   femu_fn_schedule_kind_t kind;

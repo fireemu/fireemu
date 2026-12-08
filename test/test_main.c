@@ -13930,6 +13930,35 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
 
 /* Zones come from the database bundled into the binary (the release the reference implementation bundles),
  * never from the host: the result must not change with TZDIR or with what /usr/share/zoneinfo holds. */
+/* The TZif parser reads nothing past its input. Each input is an exact-size heap block, so the sanitizer
+ * build catches a read past a truncated header or body (a 43-byte input is one byte short of the header). */
+static void test_m7_tzif_parser_bounds(void) {
+  const uint8_t *tokyo = NULL;
+  size_t tokyo_len = 0U;
+  CHECK(femu_tzdb_lookup("Asia/Tokyo", &tokyo, &tokyo_len));
+  CHECK(tokyo_len > 88U);
+  CHECK(femu_fn_tzif_bytes_usable("Test/Whole", tokyo, tokyo_len));
+  size_t usable_prefixes = 0U;
+  for (size_t len = 0U; len < tokyo_len; len++) {
+    uint8_t *cut = (uint8_t *)malloc(len > 0U ? len : 1U);
+    CHECK(cut != NULL);
+    memcpy(cut, tokyo, len);
+    char name[32];
+    snprintf(name, sizeof(name), "Test/Cut%zu", len);
+    bool usable = femu_fn_tzif_bytes_usable(name, len > 0U ? cut : cut + 1U, len);
+    if (len <= 44U) CHECK(!usable); /* a header alone describes no local time type */
+    if (usable) usable_prefixes++;
+    free(cut);
+  }
+  /* Only the version-1 block on its own could be a file; the version-2 header after it must be whole. */
+  CHECK(usable_prefixes < tokyo_len - 44U);
+  uint8_t header_only[44];
+  memset(header_only, 0, sizeof(header_only));
+  memcpy(header_only, "TZif", 4U);
+  CHECK(!femu_fn_tzif_bytes_usable("Test/HeaderOnly", header_only, sizeof(header_only)));
+  CHECK(!femu_fn_tzif_bytes_usable("Test/NotTzif", (const uint8_t *)"ZZif" "0123456789012345678901234567890123456789", 44U));
+}
+
 static void test_m7_bundled_tzdb_is_host_independent(void) {
   femu_fn_schedule_t sc;
   char err[128] = {0};
@@ -14048,6 +14077,7 @@ int main(void) {
   test_m7_r3_blocking_auth_coverage_and_races();
   test_m7_r3_no_data_port_service_before_functions_ready();
   test_m7_bundled_tzdb_is_host_independent();
+  test_m7_tzif_parser_bounds();
   test_m7_refused_new_account_is_kept();
   test_m7_blocking_auth_new_account_matrix();
   test_m7_account_timestamps();
