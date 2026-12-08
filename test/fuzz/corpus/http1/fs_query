@@ -1,0 +1,6 @@
+POST /v1/projects/demo-project/databases/(default)/documents:runQuery HTTP/1.1
+Host: localhost:8080
+Authorization: Bearer owner
+Content-Length: 214
+
+{"structuredQuery":{"from":[{"collectionId":"items"}],"where":{"fieldFilter":{"field":{"fieldPath":"score"},"op":"GREATER_THAN","value":{"integerValue":"1"}}},"orderBy":[{"field":{"fieldPath":"score"}}],"limit":5}}

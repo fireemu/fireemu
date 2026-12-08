@@ -5,7 +5,8 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
             -Inative/crypto -Inative/crypto/generated \
             -Inative/io -Inative/wire -Inative/wire/generated \
             -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated \
-            -Inative/services -Inative/services/generated
+            -Inative/services -Inative/services/generated \
+            -Inative/functions -Inative/functions/generated
 LDFLAGS ?= -lm
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
@@ -18,9 +19,16 @@ WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
 SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/generated/FemuStorageAuthSpec.c native/services/femu_services.c native/services/femu_storage.c native/services/femu_auth.c
-LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS)
+FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_functions_runtime.c
+LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 
-.PHONY: all build test diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all clean
+.PHONY: all build test test-asan fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
+
+# ASan+UBSan build of the full test suite (any report aborts the run).
+SAN_CFLAGS ?= -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
+# Sanitizer runtimes ship with the system clang on macOS; elsewhere use $(CC).
+SAN_CC ?= $(shell if [ -x /usr/bin/clang ]; then echo /usr/bin/clang; else echo $(CC); fi)
+FUZZ_SECONDS ?= 60
 
 all: build
 
@@ -36,6 +44,22 @@ build/femu_cli: $(LIB_SRCS) tools/femu_cli.c
 
 test: build/test_main build/femu_cli
 	./build/test_main
+
+build/test_main_asan: $(LIB_SRCS) test/test_main.c
+	@mkdir -p build
+	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS) -o build/test_main_asan
+
+# The live Functions E2E suites spawn build/femu_cli and the Node worker, so the release CLI must exist too.
+test-asan: build/test_main_asan build/femu_cli
+	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 ./build/test_main_asan
+
+# Replays the committed fuzz corpus (test/fuzz/corpus) under ASan+UBSan; needs only the system compiler.
+fuzz-replay:
+	sh scripts/run-fuzz.sh replay
+
+# Coverage-guided libFuzzer exploration of every target for FUZZ_SECONDS each (needs an LLVM with libFuzzer).
+fuzz:
+	sh scripts/run-fuzz.sh fuzz $(FUZZ_SECONDS)
 
 diff-test: build/femu_cli
 	sh scripts/run-diff-test.sh
@@ -64,7 +88,12 @@ verify-pict:
 verify-mutation:
 	sh scripts/verify-mutation.sh
 
-verify-all: verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test diff-test
+# Every layer in parallel, with content-addressed caches (pass VERIFY_ARGS=--no-cache to re-verify everything).
+verify-all:
+	sh scripts/verify-all.sh $(VERIFY_ARGS)
+
+# The same gates one after another (plain make dependencies; useful when debugging a single failing layer).
+verify-all-serial: verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test
 
 clean:
 	rm -rf build tools/diff-oracle/target

@@ -1,0 +1,7 @@
+POST /v0/b/demo-project.appspot.com/o?name=a%2Fb.txt&uploadType=media HTTP/1.1
+Host: localhost:8080
+Authorization: Bearer owner
+Content-Type: text/plain
+Content-Length: 5
+
+hello

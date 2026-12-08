@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+. scripts/verify-lib.sh
 
 if [ -x /usr/bin/clang ]; then
   PATH="/usr/bin:$PATH"
@@ -12,87 +13,128 @@ if [ ! -x "$cbmc_bin" ]; then
   echo "cbmc binary not found" >&2
   exit 1
 fi
+cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
 
+femu_verify_init cbmc build/cbmc-cache "$@"
+
+# 外部CDCL SATソルバ。FEMU_CBMC_SOLVER は auto（既定）/ cadical / kissat / builtin。
+# autoでは heavy=1 のハーネスだけを外部ソルバへ回し、軽いハーネスは内蔵MiniSATで解く
+# （小さいCNFではDIMACSの受け渡しとプロセス起動の方が高くつく）。
+solver_pref=${FEMU_CBMC_SOLVER:-auto}
+ext_solver_bin=""
+solver_id="builtin-minisat2"
+find_solver() {
+  for cand in "$(command -v "$1" 2>/dev/null || true)" "/opt/homebrew/bin/$1" "/usr/local/bin/$1" "/usr/bin/$1"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+case "$solver_pref" in
+  builtin) ;;
+  cadical|kissat)
+    ext_solver_bin=$(find_solver "$solver_pref") || { echo "$solver_pref not found" >&2; exit 1; }
+    solver_id="$solver_pref:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    ;;
+  auto)
+    if ext_solver_bin=$(find_solver cadical); then
+      solver_id="auto-cadical:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    elif ext_solver_bin=$(find_solver kissat); then
+      solver_id="auto-kissat:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    fi
+    ;;
+  *)
+    echo "Unsupported FEMU_CBMC_SOLVER=$solver_pref (expected auto|cadical|kissat|builtin)" >&2
+    exit 1
+    ;;
+esac
+
+CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
-INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated"
+INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
 
-echo "[cbmc] verify_arena.c (proof_arena_lifecycle) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 4 --function proof_arena_lifecycle verification/cbmc/verify_arena.c
+run_cbmc() {
+  solver_flags=$1
+  src=$2
+  fn=$3
+  extra_cpp=$4
+  cbmc_args=$5
+  # shellcheck disable=SC2086
+  "$cbmc_bin" $solver_flags $COMMON_FLAGS $INC_FLAGS $extra_cpp $cbmc_args --function "$fn" "$src"
+}
 
-echo "[cbmc] verify_utf8_path.c (proof_utf8_rfc3629_equiv) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --unwind 8 --function proof_utf8_rfc3629_equiv verification/cbmc/verify_utf8_path.c
+# harness <src> <fn> <heavy 0|1> <追加の-Dフラグ> <CBMC引数>
+harness() {
+  src=$1
+  fn=$2
+  heavy=$3
+  extra_cpp=$4
+  cbmc_args=$5
 
-echo "[cbmc] verify_utf8_path.c (proof_firestore_id_safety) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --unwind 8 --function proof_firestore_id_safety verification/cbmc/verify_utf8_path.c
+  solver_flags=""
+  eff_solver="builtin-minisat2"
+  if [ -n "$ext_solver_bin" ]; then
+    if [ "$solver_pref" != "auto" ] || [ "$heavy" = "1" ]; then
+      solver_flags="--external-sat-solver $ext_solver_bin"
+      eff_solver="$solver_id"
+    fi
+  fi
 
-echo "[cbmc] verify_order_key.c (proof_order_key_bounds) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --unwind 12 --function proof_order_key_bounds verification/cbmc/verify_order_key.c
+  # キャッシュキー: CBMCの版・ソルバ・全フラグ・関数名と、このハーネスの-Dフラグで
+  # プリプロセスした翻訳単位（取り込んだ実装とヘッダをすべて含む）のSHA-256。
+  digest=$(
+    {
+      printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nsrc=%s\nfn=%s\n' \
+        "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$src" "$fn"
+      # shellcheck disable=SC2086
+      "$cc_pre" -E -P $INC_FLAGS $extra_cpp "$src"
+    } | femu_sha256_stdin
+  )
+  femu_schedule "$fn" "$digest" run_cbmc "$solver_flags" "$src" "$fn" "$extra_cpp" "$cbmc_args"
+}
 
-echo "[cbmc] verify_cow_btree.c (proof_cow_btree_split_and_get) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 \
-  --unwindset upsert_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4 \
-  --function proof_cow_btree_split_and_get verification/cbmc/verify_cow_btree.c
+FEMU_SUMMARY_RE='^\*\* [0-9]+ of [0-9]+ failed'
 
-echo "[cbmc] verify_cow_btree.c (proof_cow_btree_snapshot_isolation) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 \
-  --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get.0:1,femu_btree_upsert.0:1 --unwind 6 \
-  --function proof_cow_btree_snapshot_isolation verification/cbmc/verify_cow_btree.c
+# 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_split_and_get 0 "" \
+  "--object-bits 12 --unwindset upsert_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_isolation 0 "" \
+  "--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get.0:1,femu_btree_upsert.0:1 --unwind 6"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
+  "--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
 
-echo "[cbmc] verify_cow_btree.c (proof_cow_btree_remove_rebalance) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 \
-  --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4 \
-  --function proof_cow_btree_remove_rebalance verification/cbmc/verify_cow_btree.c
+harness verification/cbmc/verify_arena.c proof_arena_lifecycle 0 "" "--object-bits 12 --unwind 4"
+harness verification/cbmc/verify_utf8_path.c proof_utf8_rfc3629_equiv 0 "" "--unwind 8"
+harness verification/cbmc/verify_utf8_path.c proof_firestore_id_safety 0 "" "--unwind 8"
+harness verification/cbmc/verify_order_key.c proof_order_key_bounds 0 "" "--unwind 12"
+harness verification/cbmc/verify_json_crypto.c proof_crypto_ct_and_b64url 0 "" "--object-bits 12 --unwind 5"
+harness verification/cbmc/verify_json_crypto.c proof_json_escape_bounds 0 "" "--object-bits 12 --unwind 4"
+harness verification/cbmc/verify_clock_wire.c proof_vclock_monotonic_and_timers 0 "" "--object-bits 12 --unwind 5"
+harness verification/cbmc/verify_clock_wire.c proof_h2_grpc_and_hpack_wire 0 "" "--object-bits 12 --unwind 7"
+harness verification/cbmc/verify_clock_wire.c proof_rest_path_and_pct_safety 0 "" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5"
+harness verification/cbmc/verify_re2_cel.c proof_cel_kleene_and_budget 0 "" "--object-bits 12 --unwind 5"
+harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--object-bits 12 --unwind 4"
+harness verification/cbmc/verify_storage_auth.c proof_storage_auth_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_functions.c proof_functions_outbox_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
 
-echo "[cbmc] verify_json_crypto.c (proof_crypto_ct_and_b64url) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 5 \
-  --function proof_crypto_ct_and_b64url verification/cbmc/verify_json_crypto.c
+# 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの帰納的な構成で、
+# 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める
+# （理由と合成の仕方は verify_functions.c の冒頭コメントを参照）。
+TWO_PHASE_CPP="-DCBMC_LINK_FUNCTIONS_C \
+-DFEMU_FN_ACTIVE_INIT_CAP=2U -DFEMU_FN_TX_INIT_CAP=1U \
+-DFEMU_FN_MAX_ACTIVE_RECORDS=2U -DFEMU_FN_MAX_HISTORY_RECORDS=2U \
+-DFEMU_FN_MAX_DEAD_LETTERS=2U -DFEMU_FN_MAX_LOG_RECORDS=2U \
+-DFEMU_FN_MAX_LOG_MSG_BYTES=16U -DFEMU_FN_LOOP_WARN_THRESHOLD=8U \
+-DFEMU_FN_MAX_PATTERN_SEGS=2U -DFEMU_FN_REC_ID_CAP=16U \
+-DFEMU_FN_REC_NAME_CAP=16U -DFEMU_FN_REC_TRIG_CAP=16U \
+-DFEMU_FN_REC_ERR_CAP=16U"
+TWO_PHASE_ARGS="--slice-formula --memory-leak-check --object-bits 12 --unwindset fn_append_lit.0:52,fn_copy_cstr.0:16,femu_fn_outbox_append_log.1:17,strlen.0:9 --unwind 3"
+for fn in proof_functions_outbox_stage_add_first proof_functions_outbox_stage_add_grow \
+          proof_functions_outbox_stage_commit proof_functions_outbox_stage_cap_boundary; do
+  harness verification/cbmc/verify_functions.c "$fn" 0 "$TWO_PHASE_CPP" "$TWO_PHASE_ARGS"
+done
 
-echo "[cbmc] verify_json_crypto.c (proof_json_escape_bounds) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 4 \
-  --function proof_json_escape_bounds verification/cbmc/verify_json_crypto.c
-
-echo "[cbmc] verify_clock_wire.c (proof_vclock_monotonic_and_timers) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 5 \
-  --function proof_vclock_monotonic_and_timers verification/cbmc/verify_clock_wire.c
-
-echo "[cbmc] verify_clock_wire.c (proof_h2_grpc_and_hpack_wire) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 7 \
-  --function proof_h2_grpc_and_hpack_wire verification/cbmc/verify_clock_wire.c
-
-echo "[cbmc] verify_clock_wire.c (proof_rest_path_and_pct_safety) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 6 \
-  --function proof_rest_path_and_pct_safety verification/cbmc/verify_clock_wire.c
-
-echo "[cbmc] verify_re2_cel.c (proof_re2_sparse_and_nfa) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 5 \
-  --function proof_re2_sparse_and_nfa verification/cbmc/verify_re2_cel.c
-
-echo "[cbmc] verify_re2_cel.c (proof_cel_kleene_and_budget) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 5 \
-  --function proof_cel_kleene_and_budget verification/cbmc/verify_re2_cel.c
-
-echo "[cbmc] verify_tx_agg.c (proof_tx_agg_and_pal_kernels) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 4 \
-  --function proof_tx_agg_and_pal_kernels verification/cbmc/verify_tx_agg.c
-
-echo "[cbmc] verify_storage_auth.c (proof_storage_auth_and_pal_kernels) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS --object-bits 12 --unwind 6 \
-  --function proof_storage_auth_and_pal_kernels verification/cbmc/verify_storage_auth.c
-
-echo "All CBMC proofs succeeded."
+femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

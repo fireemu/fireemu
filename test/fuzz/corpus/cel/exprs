@@ -1,0 +1,1 @@
+service cloud.firestore { match /databases/{d}/documents { match /a/{b} { allow read: if get(/databases/$(d)/documents/c/$(b)).data.n in [1, 2.5, 'x', null, true] && !(1 > 2 ? false : exists(/databases/$(d)/documents/c/x)) && timestamp.date(2026, 1, 1) < request.time && math.abs(-1) == 1 && 'a,b'.split(',')[0].matches('^a$'); } } }

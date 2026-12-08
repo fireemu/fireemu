@@ -1,0 +1,8 @@
+POST /v0/b/demo-project.appspot.com/o?name=r.bin HTTP/1.1
+Host: localhost:8080
+X-Goog-Upload-Protocol: resumable
+X-Goog-Upload-Command: start
+Authorization: Bearer owner
+Content-Length: 57
+
+{"name":"r.bin","contentType":"application/octet-stream"}

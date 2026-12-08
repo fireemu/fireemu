@@ -1,0 +1,1 @@
+{"fields":{"score":{"integerValue":"42"},"emb":{"mapValue":{"fields":{"__type__":{"stringValue":"__vector__"},"value":{"arrayValue":{"values":[{"doubleValue":0.25}]}}}}}}}

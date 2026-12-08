@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+. scripts/verify-lib.sh
+
+if [ -x /usr/bin/clang ]; then
+  PATH="/usr/bin:$PATH"
+  export PATH
+fi
 
 pal=${PAL_EXE:-$(command -v pal 2>/dev/null || echo "$HOME/.local/share/toolchains/pal/target/release/pal")}
 pal_root=${PAL_ROOT:-"$HOME/.local/share/toolchains/pal"}
@@ -15,44 +21,85 @@ if [ ! -d "$pal_root/pulse" ]; then
   exit 1
 fi
 
-cache=build/pal-proof
-mkdir -p "$cache"
-scratch=$(mktemp -d "$cache/run.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT
+femu_verify_init pal build/pal-proof "$@"
 
-INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated"
+INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
+PAL_CPP="-DC2PULSE -DFEMU_SCALAR_SCANS"
+FSTAR_FLAGS="--report_assumes error --z3rlimit 40 --warn_error -241-247-271-288"
 
-verify_kernel() {
+# ツール識別子: palバイナリ、PALのPulseサポートライブラリ、F*の版。
+TOOL_ID=$(
+  {
+    cat "$pal"
+    find "$pal_root/pulse" -type f \( -name '*.fst' -o -name '*.fsti' \) -print | LC_ALL=C sort | while IFS= read -r f; do
+      echo "$f"
+      cat "$f"
+    done
+    "$fstar" --version 2>/dev/null || true
+  } | femu_sha256_stdin
+)
+
+KERNEL_TOTAL=0
+
+run_kernel() {
   label=$1
-  src=$2
-  shift 2
-  out="$scratch/$label"
-  mkdir -p "$out"
-  echo "[pal] $label ($*) ..."
-  only_args=""
-  for fn in "$@"; do
-    only_args="$only_args --only-function $fn"
-  done
-  # shellcheck disable=SC2086
-  "$pal" -q --portable $INC -DC2PULSE -DFEMU_SCALAR_SCANS $only_args "$src" -o "$out"
+  shift 1
+  out="$FEMU_SCRATCH/$label"
+  # --no-cache のときは既存の .checked も使わず、空のディレクトリから検証し直す。
+  mod_cache="$FEMU_CACHE_DIR/fstar_$label"
+  if [ "$FEMU_NO_CACHE" = "1" ]; then
+    mod_cache="$FEMU_SCRATCH/checked_$label"
+  fi
+  mkdir -p "$mod_cache"
   for fn in "$@"; do
     verified=0
     for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
       if [ -f "$fst" ]; then
-        "$fstar" --report_assumes error --z3rlimit 40 --warn_error -241-247-271-288 \
-          --include "$pal_root/pulse" --include "$out" \
-          --cache_checked_modules --cache_dir "$cache" "$fst"
+        # shellcheck disable=SC2086
+        "$fstar" $FSTAR_FLAGS --include "$pal_root/pulse" --include "$out" \
+          --cache_checked_modules --cache_dir "$mod_cache" "$fst"
         verified=1
       fi
     done
     if [ "$verified" -eq 0 ]; then
       echo "[pal] ERROR: no generated .fst found for function '$fn' in $out" >&2
       /bin/ls -la "$out" >&2
-      exit 1
+      return 1
     fi
   done
-  echo "[pal] $label ... OK"
+  echo "pal-summary: $# kernels"
 }
+
+# verify_kernel <label> <src> <fn...>: 翻訳単位ごとに1ジョブ。
+# c2pulse変換は数十ミリ秒なので毎回ここで実行し、生成されたPulseモジュールの内容をキャッシュキーにする。
+# 同じ翻訳単位のカーネル以外の部分（サービス実装など）を変えてもキーは変わらない。
+# F*の .checked はモジュール別の --cache_dir に置き、並列ジョブが同じファイルを書き合わないようにする。
+verify_kernel() {
+  label=$1
+  src=$2
+  shift 2
+  KERNEL_TOTAL=$((KERNEL_TOTAL + $#))
+  out="$FEMU_SCRATCH/$label"
+  mkdir -p "$out"
+  only_args=""
+  for fn in "$@"; do
+    only_args="$only_args --only-function $fn"
+  done
+  # shellcheck disable=SC2086
+  "$pal" -q --portable $INC $PAL_CPP $only_args "$src" -o "$out"
+  digest=$(
+    {
+      printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$*"
+      for fst in "$out"/*.fst; do
+        basename "$fst"
+        cat "$fst"
+      done
+    } | femu_sha256_stdin
+  )
+  femu_schedule "$label" "$digest" run_kernel "$label" "$@"
+}
+
+FEMU_SUMMARY_RE='^pal-summary:'
 
 # 1. femu_arena.{h,c} (5 kernels)
 verify_kernel "femu_arena" "native/base/femu_arena.c" \
@@ -103,4 +150,8 @@ verify_kernel "femu_services" "native/services/femu_services.c" \
   femu_tx_pack_u64_be femu_tx_unpack_u64_be femu_agg_clamp_up_to femu_find_nearest_valid_limit femu_tx_incarnation_matches \
   femu_storage_boundary_len_valid femu_storage_rules_list_version_ok femu_storage_fb_prefix_valid femu_storage_next_metageneration femu_auth_query_slice_window
 
-echo "All 58 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."
+# 13. femu_functions_pal.h + femu_functions.c (5 kernels)
+verify_kernel "femu_functions" "native/functions/femu_functions.c" \
+  femu_fn_outbox_can_admit femu_fn_is_doc_pattern_arity femu_fn_dotenv_user_key_shaped femu_fn_blocking_claims_size_ok femu_fn_ring_slot_index
+
+femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

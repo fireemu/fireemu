@@ -1,0 +1,6 @@
+POST /identitytoolkit.googleapis.com/v1/projects/demo-project/accounts:query HTTP/1.1
+Host: localhost:8080
+Authorization: Bearer owner
+Content-Length: 36
+
+{"returnUserInfo":true,"limit":"10"}
