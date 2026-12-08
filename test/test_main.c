@@ -2552,6 +2552,22 @@ static FEMU_TEST_NOINLINE void test_m3_live_loopback_server_e2e(void) {
     rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
     CHECK(strstr((const char *)resp, "403 Forbidden") != NULL);
 
+    /* The emulator routes the control port now serves keep the control port's token requirement. */
+    n = snprintf(req, sizeof(req),
+                 "DELETE /emulator/v1/projects/demo-fireemu/databases/(default)/documents HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                 (unsigned)srv.bound_http_port);
+    memset(resp, 0, sizeof(resp));
+    rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "401 Unauthorized") != NULL);
+    n = snprintf(req, sizeof(req),
+                 "DELETE /emulator/v1/projects/demo-fireemu/accounts HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                 (unsigned)srv.bound_http_port);
+    memset(resp, 0, sizeof(resp));
+    rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "401 Unauthorized") != NULL);
+
     static const char kNulBody[] = "{\"email\":\"nul\\u0000@example.com\",\"password\":\"secret12\"}";
     n = snprintf(req, sizeof(req),
                  "POST /identitytoolkit.googleapis.com/v1/accounts:signUp?key=k HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
@@ -13454,6 +13470,90 @@ static FEMU_TEST_NOINLINE void test_m8_account_info_shape(void) {
   femu_arena_destroy(&arena);
 }
 
+/* `accounts:update` validates a new email and a new password as the reference does (`validate_email_update`,
+ * `validate_password_for`): what a sign-up refuses cannot be stored through an update, by the account's own
+ * session or by an administrator, and a refused update changes nothing. */
+static FEMU_TEST_NOINLINE void test_m8_update_validates_email_and_password(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  femu_i128_t now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"upd@example.com\",\"password\":\"secret12\"}"), xh, &xhc,
+                        &rbody) == 200U);
+  femu_json_val_t jr;
+  CHECK(femu_json_parse(rbody, &arena, &jr) == FEMU_JSON_OK);
+  femu_slice_t tok = femu_json_object_get(&jr, femu_slice_from_cstr("idToken"))->u.str_val;
+  femu_slice_t uid = femu_json_object_get(&jr, femu_slice_from_cstr("localId"))->u.str_val;
+
+  static const struct {
+    const char *member;
+    bool self_refused;
+    bool admin_refused;
+    const char *want;
+  } kCases[] = {
+      {"\"email\":\"a\\u0000b@example.com\"", true, true, "INVALID_EMAIL"},
+      {"\"email\":\"no-at-sign\"", true, true, "INVALID_EMAIL"},
+      {"\"email\":\"sp ace@example.com\"", true, true, "INVALID_EMAIL"},
+      {"\"email\":\"nb\\u00a0sp@example.com\"", true, true, "INVALID_EMAIL"},
+      {"\"password\":\"\"", true, true, "WEAK_PASSWORD"},
+      {"\"password\":\"12345\"", true, false, "WEAK_PASSWORD : Password should be at least 6 characters"},
+      {"\"password\":\"secret\\u0001\"", true, true, "WEAK_PASSWORD"},
+      {"\"password\":\"123456\"", false, false, NULL},
+  };
+  char body[512];
+  for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+    for (int admin = 0; admin < 2; admin++) {
+      /* A password change ends earlier sessions, so each row starts from a fresh one. */
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                            femu_slice_from_cstr("{\"email\":\"upd@example.com\",\"password\":\"secret12\"}"), xh,
+                            &xhc, &rbody) == 200U);
+      CHECK(femu_json_parse(rbody, &arena, &jr) == FEMU_JSON_OK);
+      tok = femu_json_object_get(&jr, femu_slice_from_cstr("idToken"))->u.str_val;
+      int bn = admin ? snprintf(body, sizeof(body), "{\"localId\":\"%.*s\",%s}", (int)uid.len, (const char *)uid.ptr,
+                                kCases[i].member)
+                     : snprintf(body, sizeof(body), "{\"idToken\":\"%.*s\",%s}", (int)tok.len, (const char *)tok.ptr,
+                                kCases[i].member);
+      CHECK(bn > 0 && (size_t)bn < sizeof(body));
+      bool refused = admin ? kCases[i].admin_refused : kCases[i].self_refused;
+      uint32_t st = m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", admin ? &admin_h : NULL,
+                                    admin ? 1U : 0U, femu_slice_from_bytes((const uint8_t *)body, (size_t)bn), xh,
+                                    &xhc, &rbody);
+      if (refused) {
+        CHECK(st == 400U && strstr((const char *)rbody.ptr, kCases[i].want) != NULL);
+        /* Nothing changed: the original credentials still sign in. */
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                              femu_slice_from_cstr("{\"email\":\"upd@example.com\",\"password\":\"secret12\"}"),
+                              xh, &xhc, &rbody) == 200U);
+      } else {
+        CHECK(st == 200U);
+        /* Put the original password back for the rows that follow. */
+        bn = snprintf(body, sizeof(body), "{\"localId\":\"%.*s\",\"password\":\"secret12\"}", (int)uid.len,
+                      (const char *)uid.ptr);
+        CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", &admin_h, 1U,
+                              femu_slice_from_bytes((const uint8_t *)body, (size_t)bn), xh, &xhc, &rbody) == 200U);
+      }
+    }
+  }
+  /* An empty email at sign-in reaches the `@` check without reading through a null pointer. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"\",\"password\":\"secret12\"}"), xh, &xhc,
+                        &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "INVALID_EMAIL") != NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* Refusals of routes this emulator does not serve in full (reference `identity_toolkit.rs`: `not_found`,
  * `verify_session_accepting_with_leeway` as `mfa_enrollment_start` calls it): an unknown `accounts:` method is
  * the official emulator's 404 envelope, and a second-factor enrollment is refused for its session before
@@ -15171,6 +15271,7 @@ int main(void) {
   test_m7_account_timestamps();
   test_m8_account_info_shape();
   test_m8_auth_route_refusals();
+  test_m8_update_validates_email_and_password();
   test_m8_sign_in_with_custom_token();
   test_m7_blocking_response_update_mask();
 #ifdef FEMU_TEST_ALLOC_COUNTERS

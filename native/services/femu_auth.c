@@ -2860,7 +2860,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       const char *refusal = NULL;
       if (jem == NULL || jem->kind != FEMU_JSON_STRING) {
         refusal = "MISSING_EMAIL";
-      } else if (memchr(jem->u.str_val.ptr, '@', jem->u.str_val.len) == NULL) {
+      } else if (jem->u.str_val.len == 0U || memchr(jem->u.str_val.ptr, '@', jem->u.str_val.len) == NULL) {
         refusal = "INVALID_EMAIL";
       } else if (jpw == NULL || jpw->kind != FEMU_JSON_STRING || jpw->u.str_val.len == 0U) {
         refusal = "MISSING_PASSWORD";
@@ -4757,7 +4757,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     bool email_changed = false;
     const femu_json_val_t *jnew_em = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
     if (jnew_em != NULL) {
-      if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U) {
+      /* Reference `validate_email_update`: the same storability a sign-up requires, for an administrator too. */
+      if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U ||
+          !auth_email_storable(jnew_em->u.str_val)) {
         return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                             "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
@@ -4790,6 +4792,26 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jnew_pw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
     bool password_changed = (jnew_pw != NULL && jnew_pw->kind == FEMU_JSON_STRING);
     if (password_changed) {
+      /* Reference `validate_password_for`: an account's own change meets the registration rule; an administrator
+       * may set a short password (`validate_admin_password`) but not an empty, over-long or control-bearing one. */
+      const char *pw_refusal = auth_registration_password_refusal(jnew_pw->u.str_val);
+      if (pw_refusal != NULL && admin_bypass && jnew_pw->u.str_val.len > 0U) {
+        bool only_short = true;
+        size_t units = 0U;
+        for (size_t pi = 0U; pi < jnew_pw->u.str_val.len; pi++) {
+          uint8_t b = jnew_pw->u.str_val.ptr[pi];
+          if ((b & 0xC0U) != 0x80U) units += (b >= 0xF0U) ? 2U : 1U;
+          if (b < 0x20U || b == 0x7FU ||
+              (b == 0xC2U && pi + 1U < jnew_pw->u.str_val.len && jnew_pw->u.str_val.ptr[pi + 1U] <= 0x9FU)) {
+            only_short = false;
+          }
+        }
+        if (only_short && units < 6U) pw_refusal = NULL;
+      }
+      if (pw_refusal != NULL) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            pw_refusal, out_status, out_reason, out_content_type, out_body);
+      }
       auth_hash_password_hex(svc, jnew_pw->u.str_val, new_pw_hex);
       urec.password_hash = femu_slice_from_bytes((const uint8_t *)new_pw_hex, 64U);
       auth_mark_password_set(&urec, now);

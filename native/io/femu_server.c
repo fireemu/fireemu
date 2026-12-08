@@ -2748,6 +2748,10 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
     } else if (c->is_control && !control_port_serves_auth(req.path_raw)) {
       handle_control_http1(srv, c, &req);
+    } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
+               memcmp(req.path_raw.ptr, "/emulator/", 10U) == 0 &&
+               !enforce_admission_or_reply(srv, c, &req, true, true)) {
+      /* Refused: the emulator-management routes keep this port's token requirement. */
     } else {
       handle_firestore_http1(srv, c, &req);
     }
