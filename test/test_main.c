@@ -18068,6 +18068,613 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_listings(void) {
   femu_btree_destroy(&ftree);
 }
 
+#define FSC_OP_TYPE "type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator"
+
+/* A REST query body with an unknown field-filter operator is refused in production's words, with
+ * the transcoder's `BadRequest` detail (reference `rest/mod.rs` query_parse_status). The detail
+ * lists every violation the transcoder finds in the body (`rest/transcode.rs`), and only this
+ * parse refusal takes that shape: every other one keeps the parser's own text. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_query_parse_refusals(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+
+  /* The recorded body of the reference's fixture, member for member. */
+  CHECK(fsc_query(&svc, &arena, now,
+                  "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"name\"},"
+                  "\"op\":\"NOT_A_REAL_OPERATOR\",\"value\":{\"stringValue\":\"x\"}}}}", &rb) == 400U);
+  CHECK(fsc_is(rb,
+               "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":"
+               "\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE "), \\\"NOT_A_REAL_OPERATOR\\\"\","
+               "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{"
+               "\"description\":\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE
+               "), \\\"NOT_A_REAL_OPERATOR\\\"\",\"field\":\"structured_query.where.field_filter.op\"}]}]}}]"));
+
+  /* Inside a composite filter the path names the element; a number that is no integer is unknown too. */
+  CHECK(fsc_query(&svc, &arena, now,
+                  "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":["
+                  "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"1\"}}},"
+                  "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"b\"},\"op\":1.5,\"value\":{\"integerValue\":\"1\"}}}]}}}",
+                  &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\"Invalid value at 'structured_query.where.composite_filter.filters[1].field_filter.op' ("
+                    FSC_OP_TYPE "), 1.5\""));
+  CHECK(fsc_has(rb, "\"field\":\"structured_query.where.composite_filter.filters[1].field_filter.op\""));
+
+  /* The aggregation method names its own request path. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner",
+                "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],"
+                "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"SIMILAR_TO\","
+                "\"value\":{\"integerValue\":\"1\"}}}},\"aggregations\":[{\"count\":{},\"alias\":\"n\"}]}}",
+                &rb) == 400U);
+  CHECK(rb.len > 0U && rb.ptr[0] == '[');
+  CHECK(fsc_has(rb, "\"message\":\"Invalid value at 'structured_aggregation_query.structured_query.where.field_filter.op' ("
+                    FSC_OP_TYPE "), \\\"SIMILAR_TO\\\"\""));
+  CHECK(fsc_has(rb, "\"field\":\"structured_aggregation_query.structured_query.where.field_filter.op\""));
+
+  /* Every violation of the body is listed, in key order, joined by newlines in the message: an
+   * unknown member of the root (no field), an unknown member below it, a second value of a oneof,
+   * a scalar of another type, an enum name, a timestamp, and the operator. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                "{\"explainOptions\":{\"analyze\":\"yes\",\"verbose\":true},"
+                "\"readTime\":\"yesterday\","
+                "\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],"
+                "\"limit\":{\"value\":2147483648},"
+                "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\","
+                "\"value\":{\"integerValue\":\"1\",\"stringValue\":\"a\"}}}}}",
+                &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\""
+                    "Invalid value at 'explain_options.analyze' (TYPE_BOOL), \\\"yes\\\"\\n"
+                    "Invalid JSON payload received. Unknown name \\\"verbose\\\" at 'explain_options': Cannot find field.\\n"
+                    "Invalid value at 'read_time' (type.googleapis.com/google.protobuf.Timestamp), Field 'readTime', "
+                    "Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.\\n"
+                    "Invalid value at 'structured_query.limit.value' (TYPE_INT32), 2147483648\\n"
+                    "Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE "), \\\"NOPE\\\"\\n"
+                    "Invalid value at 'structured_query.where.field_filter.value' (oneof), oneof field 'value_type' is "
+                    "already set. Cannot set 'stringValue'\""));
+  CHECK(fsc_count(rb, "\"description\":") == 6U && fsc_count(rb, "\"field\":") == 6U);
+  CHECK(fsc_has(rb, "\"field\":\"explain_options\"},") && fsc_has(rb, "\"field\":\"read_time\"}"));
+
+  /* A name the transcoder matches without regard to case is no violation, so the parser's own
+   * text stands; so does it for an enum number out of the int32 range. */
+  CHECK(fsc_query(&svc, &arena, now,
+                  "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
+                  "\"op\":\"equal\",\"value\":{\"integerValue\":\"1\"}}}}", &rb) == 400U);
+  CHECK(fsc_is(rb, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"unknown field filter operator\"}}]"));
+  CHECK(fsc_query(&svc, &arena, now,
+                  "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
+                  "\"op\":4294967296,\"value\":{\"integerValue\":\"1\"}}}}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\"unknown field filter operator\"") && !fsc_has(rb, "details"));
+
+  /* Other parse refusals are not the transcoder's: the first one the reference's parser meets, in
+   * its order (from, orderBy, select, findNearest, where, cursors, offset, limit), is worded as
+   * it words it, and an unknown operator after it does not change the shape. */
+  static const struct {
+    const char *query;
+    const char *message;
+  } kPlain[] = {
+      {"{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":true,"
+       "\"value\":{\"integerValue\":\"1\"}}}}",
+       "fieldFilter.op must be a string or enum number"},
+      {"{\"from\":{},\"where\":{\"fieldFilter\":{\"op\":\"NOPE\"}}}", "from must be an array"},
+      {"{\"from\":[1]}", "from elements must be objects"},
+      {"{\"from\":[{\"collectionId\":1}]}", "from.collectionId must be a string"},
+      {"{\"from\":[{\"allDescendants\":\"x\"}]}", "from.allDescendants must be a boolean"},
+      {"{\"orderBy\":{},\"where\":{\"fieldFilter\":{\"op\":\"NOPE\"}}}", "orderBy must be an array"},
+      {"{\"orderBy\":[1]}", "orderBy elements must be objects"},
+      {"{\"orderBy\":[{\"direction\":true}]}", "orderBy.direction must be a string or enum number"},
+      {"{\"orderBy\":[{\"field\":{}}]}", "field.fieldPath is required"},
+      {"{\"select\":1,\"where\":{\"fieldFilter\":{\"op\":\"NOPE\"}}}", "select must be an object"},
+      {"{\"select\":{\"fields\":1}}", "select.fields must be an array"},
+      {"{\"findNearest\":{\"extra\":1},\"where\":{\"fieldFilter\":{\"op\":\"NOPE\"}}}", "Payload isn't valid for request."},
+      {"{\"findNearest\":{\"distanceMeasure\":\"MANHATTAN\"}}", "unknown distance measure"},
+      {"{\"findNearest\":{\"distanceMeasure\":null}}", "findNearest.distanceMeasure must be a string or enum number"},
+      {"{\"findNearest\":{\"limit\":true}}", "findNearest.limit must be an int32"},
+      {"{\"findNearest\":{\"distanceResultField\":1}}", "findNearest.distanceResultField must be a string"},
+      {"{\"findNearest\":{\"distanceThreshold\":\"far\"}}", "findNearest.distanceThreshold must be a number"},
+      {"{\"where\":{\"compositeFilter\":1}}", "compositeFilter must be an object"},
+      {"{\"where\":{\"compositeFilter\":{\"op\":\"XOR\"}}}", "unknown composite filter operator"},
+      {"{\"where\":{\"compositeFilter\":{\"op\":null}}}", "compositeFilter.op must be a string or enum number"},
+      {"{\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":1}}}", "compositeFilter.filters must be an array"},
+      {"{\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[{\"unaryFilter\":{\"op\":\"IS_ODD\"}},"
+       "{\"fieldFilter\":{\"op\":\"NOPE\"}}]}}}",
+       "unknown unary filter operator"},
+      {"{\"where\":{\"unaryFilter\":{\"op\":1.5}}}", "unaryFilter.op must be a string or enum number"},
+      {"{\"where\":{\"unaryFilter\":{\"op\":\"IS_NULL\",\"field\":{\"fieldPath\":1}}}}", "field.fieldPath is required"},
+      {"{\"where\":{\"fieldFilter\":{\"field\":{},\"op\":\"NOPE\"}}}", "field.fieldPath is required"},
+      {"{\"startAt\":1}", "cursor must be an object"},
+      {"{\"startAt\":{\"values\":1}}", "cursor.values must be an array"},
+      {"{\"endAt\":{\"before\":1}}", "cursor.before must be a boolean"},
+      {"{\"offset\":\"x\"}", "offset must be an int32"},
+      {"{\"limit\":2147483648}", "limit must be an int32"},
+      {"1", "structuredQuery must be an object"},
+  };
+  for (size_t i = 0U; i < sizeof(kPlain) / sizeof(kPlain[0]); i++) {
+    char want[256];
+    snprintf(want, sizeof(want), "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"%s\"}}]",
+             kPlain[i].message);
+    CHECK(fsc_query(&svc, &arena, now, kPlain[i].query, &rb) == 400U);
+    if (!fsc_is(rb, want)) fprintf(stderr, "row %zu: %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
+    CHECK(fsc_is(rb, want));
+  }
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", "{\"extra\":1,\"structuredQuery\":{}}",
+                &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\"Payload isn't valid for request.\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\"only structured queries are supported\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\"Only structured aggregation queries are supported.\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner",
+                "{\"structuredAggregationQuery\":{\"aggregations\":1,\"structuredQuery\":{\"where\":{\"fieldFilter\":"
+                "{\"op\":\"NOPE\"}}}}}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\"aggregations must be an array\"") && !fsc_has(rb, "details"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner",
+                "{\"structuredAggregationQuery\":{\"aggregations\":[{\"count\":{\"upTo\":\"many\"}}]}}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"message\":\"count.upTo must be an int64\""));
+
+  /* What a violation echoes is bounded and escaped: a control character in an operator name
+   * reaches the response only as a JSON escape, and a long name is cut at 1024 bytes of its
+   * JSON form. A long unknown key is cut the same way. */
+  CHECK(fsc_query(&svc, &arena, now,
+                  "{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"A\\u0001B\\nC\"}}}", &rb) == 400U);
+  CHECK(fsc_has(rb, "), \\\"A\\\\u0001B\\\\nC\\\"\"") && !fsc_has(rb, "\x01") && !fsc_has(rb, "\n"));
+  {
+    enum { kLong = 5000 };
+    char *body = (char *)malloc((size_t)kLong * 2U + 512U);
+    CHECK(body != NULL);
+    size_t n = (size_t)snprintf(body, 256U, "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"op\":\"");
+    memset(body + n, 'x', (size_t)kLong);
+    n += (size_t)kLong;
+    n += (size_t)snprintf(body + n, 64U, "\",\"");
+    memset(body + n, 'k', (size_t)kLong);
+    n += (size_t)kLong;
+    (void)snprintf(body + n, 64U, "\":1}}}}");
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, &rb) == 400U);
+    free(body);
+    /* Two violations, each echoed twice (message and description): 1023 x after the opening
+     * quote, 1024 k. */
+    CHECK(fsc_count(rb, "\"description\":") == 2U && rb.len < 8U * 1024U);
+    CHECK(fsc_count(rb, "xx...") == 2U && fsc_count(rb, "kk...") == 2U);
+    size_t run = 0U, longest_x = 0U, longest_k = 0U;
+    for (size_t i = 0U; i < rb.len; i++) {
+      run = (i > 0U && rb.ptr[i] == rb.ptr[i - 1U]) ? run + 1U : 1U;
+      if (rb.ptr[i] == 'x' && run > longest_x) longest_x = run;
+      if (rb.ptr[i] == 'k' && run > longest_k) longest_k = run;
+    }
+    CHECK(longest_x == 1023U && longest_k == 1024U);
+  }
+  /* At most sixteen violations are listed. */
+  {
+    char body[1024];
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[");
+    for (int i = 0; i < 40; i++) n += (size_t)snprintf(body + n, sizeof(body) - n, "%s%d", i > 0 ? "," : "", i);
+    (void)snprintf(body + n, sizeof(body) - n, "],\"where\":{\"fieldFilter\":{\"op\":\"NOPE\"}}}}");
+    /* `from` holds no object, which the parser refuses first: its text, not the transcoder's. */
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, &rb) == 400U);
+    CHECK(fsc_has(rb, "\"message\":\"from elements must be objects\""));
+    n = (size_t)snprintf(body, sizeof(body), "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"op\":\"NOPE\"");
+    for (int i = 0; i < 40; i++) n += (size_t)snprintf(body + n, sizeof(body) - n, ",\"u%02d\":1", i);
+    (void)snprintf(body + n, sizeof(body) - n, "}}}}");
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, &rb) == 400U);
+    CHECK(fsc_count(rb, "\"description\":") == 16U && fsc_has(rb, "\\\"u14\\\"") && !fsc_has(rb, "\\\"u15\\\""));
+  }
+
+  /* A known operator is served, and a body only the transcoder would refuse is still served. */
+  CHECK(fsc_query(&svc, &arena, now,
+                  "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
+                  "\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"1\"}}}}", &rb) == 200U);
+  CHECK(ftree.entry_count == 0U);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
+/* Query bodies answered as the reference answers them under the emulator profile, recorded from
+ * the reference binary (`fireemu exec`, profile "emulator") on 2026-12-09: the whole message, and
+ * whether a `BadRequest` detail follows it. They pin the parser's order, the transcoder's paths,
+ * oneofs, wrappers, map entries and timestamps, and how a refusal echoes a number, a string and a
+ * key. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_query_refusal_reference_rows(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  static const struct {
+    const char *method;
+    const char *body;
+    const char *message;
+    bool details;
+  } kRows[] = {
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1e15,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1000000000000000.0",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1e16,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1e+16",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1e17,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1e+17",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1.5e16,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1.5e+16",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":12345678901234567.0,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1.2345678901234568e+16",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1e-5,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 0.00001",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1e-6,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1e-6",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":0.00001234,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 0.00001234",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":-2.5e-10,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), -2.5e-10",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":-1e21,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), -1e+21",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":9007199254740993,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "unknown field filter operator",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1.7976931348623157e308,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1.7976931348623157e+308",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":5e-324,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 5e-324",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":123.456,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 123.456",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":-0.5,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), -0.5",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1E+2,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 100.0",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":-9223372036854775809,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), -9.223372036854776e+18",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOT_A_REAL_OPERATOR\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOT_A_REAL_OPERATOR\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1.5,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1.5",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":0.1,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 0.1",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1e300,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1e+300",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":100.0,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 100.0",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":1.25e-7,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1.25e-7",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":123456789012345678901234567890,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), 1.2345678901234568e+29",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":-0.0,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), -0.0",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"equal\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "unknown field filter operator",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":4294967296,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "unknown field filter operator",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":true,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "fieldFilter.op must be a string or enum number",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":null,\"value\":{\"integerValue\":\"1\"}}}}}",
+       "fieldFilter.op must be a string or enum number",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\",\"stringValue\":\"a\",\"nullValue\":null}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value' (oneof), oneof field 'value_type' is already set. Cannot set 'nullValue'\nInvalid value at 'structured_query.where.field_filter.value' (oneof), oneof field 'value_type' is already set. Cannot set 'stringValue'",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"timestampValue\":\"0000-01-01T00:00:00Z\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value.timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), Field 'timestampValue', Timestamp value exceeds limits",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"timestampValue\":\"2020-01-01T00:00:00.1234567890Z\"}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value.timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), Field 'timestampValue', Timestamp value exceeds limits",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"timestampValue\":12}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value.timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), 12",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"bytesValue\":5,\"x\":1}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value.bytes_value' (TYPE_BYTES), 5\nInvalid JSON payload received. Unknown name \"x\" at 'structured_query.where.field_filter.value': Cannot find field.",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"mapValue\":{\"fields\":{\"k\":{\"integerValue\":\"x\"},\"j\":1,\"m\":{\"booleanValue\":\"true\"}}}}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value.map_value.fields[1].value.integer_value' (TYPE_INT64), \"x\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"Infinity\"},{\"doubleValue\":\"1e999\"},{\"doubleValue\":\"abc\"},null]}}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value.array_value.values[1].double_value' (TYPE_DOUBLE), \"1e999\"\nInvalid value at 'structured_query.where.field_filter.value.array_value.values[2].double_value' (TYPE_DOUBLE), \"abc\"\nInvalid value at 'structured_query.where.field_filter.value.array_value.values[3]' (type.googleapis.com/google.firestore.v1.Value), null",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"geoPointValue\":{\"latitude\":\"x\",\"longitude\":[1,{\"b\":2,\"a\":\"\\u0001\"}]}}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where.field_filter.value.geo_point_value.latitude' (TYPE_DOUBLE), \"x\"\nInvalid value at 'structured_query.where.field_filter.value.geo_point_value.longitude' (TYPE_DOUBLE), [1,{\"a\":\"\\u0001\",\"b\":2}]",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":{},\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "from must be an array",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"from\":[1],\"limit\":{\"value\":{\"value\":\"3\"}},\"offset\":\"7.0\",\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "from elements must be objects",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"limit\":{\"value\":1.0,\"x\":2},\"offset\":1e2,\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.limit.value' (TYPE_INT32), {\"value\":1.0,\"x\":2}\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"orderBy\":[{\"direction\":\"desc\",\"field\":{\"fieldPath\":\"a\"}},{\"direction\":7}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "unknown order direction \"desc\"",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"orderBy\":[{\"direction\":\"down\\u0001\\u007f\\u0085\\n\\\"'x\"}]}}",
+       "unknown order direction \"down\\u{1}\\u{7f}\\u{85}\\n\\\"'x\"",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"orderBy\":[{\"direction\":5}]}}",
+       "unknown order direction 5",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"orderBy\":[{\"direction\":1.5}]}}",
+       "orderBy.direction must be a string or enum number",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"select\":{\"fields\":[{\"fieldPath\":\"a\"},{\"x\":1}]},\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "field.fieldPath is required",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"compositeFilter\":{\"op\":\"and\",\"filters\":[{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},null,7,{\"unaryFilter\":{\"op\":\"is_null\",\"field\":{\"fieldPath\":\"z\"}}}]}}}}",
+       "unknown composite filter operator",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}]},\"fieldFilter\":{\"op\":\"NOPE\"}}}}",
+       "Invalid value at 'structured_query.where.composite_filter.filters[0].field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where' (oneof), oneof field 'filter_type' is already set. Cannot set 'fieldFilter'",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"unaryFilter\":{\"op\":\"IS_NULL\",\"field\":{\"fieldPath\":\"a\"}},\"fieldFilter\":{\"op\":\"NOPE\"}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value at 'structured_query.where' (oneof), oneof field 'filter_type' is already set. Cannot set 'unaryFilter'",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"startAt\":{\"values\":[{\"integerValue\":\"1\"}],\"before\":\"true\"},\"endAt\":{\"values\":{}}}}",
+       "Invalid value at 'structured_query.end_at.values' (type.googleapis.com/google.firestore.v1.Value), {}\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"distanceMeasure\":\"euclidean\",\"limit\":\"5\",\"distanceThreshold\":\"NaN\"}}}",
+       "unknown distance measure",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"findNearest\":{\"distanceThreshold\":\"inf\"},\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}",
+       "Invalid value at 'structured_query.find_nearest.distance_threshold.value' (TYPE_DOUBLE), \"inf\"\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"findNearest\":{\"distanceThreshold\":\"1e\"}}}",
+       "findNearest.distanceThreshold must be a number",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"findNearest\":{\"distanceResultField\":null}}}",
+       "findNearest.distanceResultField must be a string",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"findNearest\":{\"distanceMeasure\":5000000000}}}",
+       "findNearest.distanceMeasure must be a string or enum number",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"findNearest\":{\"limit\":{\"value\":\"x\"}}}}",
+       "findNearest.limit must be an int32",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}},\"newTransaction\":{\"readOnly\":{\"readTime\":\"2020-01-01T00:00:00+01:00\"},\"readWrite\":{}},\"explainOptions\":{\"analyze\":\"false\"},\"requestOptions\":{\"requestTags\":[\"a\",1]}}",
+       "Invalid value at 'new_transaction' (oneof), oneof field 'mode' is already set. Cannot set 'readWrite'\nInvalid value at 'request_options.request_tags[1]' (TYPE_STRING), 1\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}},\"transaction\":\"abc\",\"readTime\":\"2020-01-01T00:00:00Z\"}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}},\"readTime\":\"+0000-01-01T00:00:00Z\"}",
+       "Invalid value at 'read_time' (type.googleapis.com/google.protobuf.Timestamp), Field 'readTime', Timestamp value exceeds limits\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}},\"readTime\":\"12345-01-01T00:00:00Z\"}",
+       "Invalid value at 'read_time' (type.googleapis.com/google.protobuf.Timestamp), Field 'readTime', Timestamp value exceeds limits\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"from\":[{\"collectionId\":\"c\",\"allDescendants\":\"yes\"}]}}",
+       "from.allDescendants must be a boolean",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"from\":[{\"collectionId\":\"c\",\"allDescendants\":\"true\"}],\"limit\":2147483647,\"offset\":-2147483648}}",
+       "from.allDescendants must be a boolean",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"from\":[{\"collection_id\":\"c\",\"all_descendants\":true}],\"order_by\":[]}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}, \"structured_query\":{}}",
+       "Payload isn't valid for request.",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"x\\u0001y\":1}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid JSON payload received. Unknown name \"x\x01""y\" at 'structured_query': Cannot find field.",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"from\":[{\"collectionId\":\"c\"},{\"collectionId\":1}]}}",
+       "from.collectionId must be a string",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":null,\"op\":\"NOPE\"}}}}",
+       "field.fieldPath is required",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":null}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"functionValue\":{\"name\":1,\"args\":[{\"x\":1}],\"options\":{\"o\":{\"pipelineValue\":{\"stages\":[{\"name\":\"s\",\"options\":{\"a\":5,\"b\":{\"bad\":1}}}]}}}}}}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"\nInvalid JSON payload received. Unknown name \"x\" at 'structured_query.where.field_filter.value.function_value.args[0]': Cannot find field.\nInvalid value at 'structured_query.where.field_filter.value.function_value.name' (TYPE_STRING), 1\nInvalid JSON payload received. Unknown name \"bad\" at 'structured_query.where.field_filter.value.function_value.options[0].value.pipeline_value.stages[0].options[1].value': Cannot find field.",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":null}",
+       "structuredQuery must be an object",
+       false},
+      {"runQuery",
+       "[]",
+       "Payload isn't valid for request.",
+       false},
+      {"runAggregationQuery",
+       "{\"structuredAggregationQuery\":{\"aggregations\":[{\"count\":{\"upTo\":{\"value\":{\"value\":\"12\"}}},\"alias\":\"n\"},{\"sum\":{\"field\":{\"fieldPath\":\"a\"}}},{\"avg\":{\"field\":{}}}],\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}}",
+       "field.fieldPath is required",
+       false},
+      {"runAggregationQuery",
+       "{\"structuredAggregationQuery\":{\"aggregations\":[{\"count\":{\"upTo\":1.5}}],\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}}",
+       "count.upTo must be an int64",
+       false},
+      {"runAggregationQuery",
+       "{\"structuredAggregationQuery\":{\"aggregations\":[{\"count\":{\"upTo\":\"9223372036854775808\"},\"sum\":{},\"alias\":3}],\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}}",
+       "count.upTo must be an int64",
+       false},
+      {"runAggregationQuery",
+       "{\"structuredAggregationQuery\":{\"aggregations\":[{\"count\":{\"upTo\":{\"value\":\"9223372036854775807\"}}}],\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}},\"extra\":1}}",
+       "Invalid JSON payload received. Unknown name \"extra\" at 'structured_aggregation_query': Cannot find field.\nInvalid value at 'structured_aggregation_query.structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runAggregationQuery",
+       "{\"structuredAggregationQuery\":{\"aggregations\":{},\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}}}}",
+       "aggregations must be an array",
+       false},
+      {"runAggregationQuery",
+       "{\"structuredAggregationQuery\":{\"structuredQuery\":null}}",
+       "structuredQuery must be an object",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"offset\":1.5,\"limit\":2.0}}",
+       "Invalid value at 'structured_query.offset' (TYPE_INT32), 1.5\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runQuery",
+       "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}}},\"newTransaction\":{},\"readTime\":\"2020-01-01T00:00:00Z\"}",
+       "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'readTime'\nInvalid value at 'structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      {"runAggregationQuery",
+       "{\"structuredAggregationQuery\":{\"aggregations\":[{\"count\":{\"upTo\":\"7\"}}],\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\",\"value\":{\"integerValue\":\"1\"}}},\"offset\":\"9.5\"}}}",
+       "Invalid value at 'structured_aggregation_query.structured_query.offset' (TYPE_INT32), \"9.5\"\nInvalid value at 'structured_aggregation_query.structured_query.where.field_filter.op' (type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      /* A null enum other than NullValue is no value, so only the operator is named. */
+      {"runQuery",
+       "{\"structuredQuery\":{\"orderBy\":[{\"direction\":null,\"field\":{\"fieldPath\":\"a\"}}],"
+       "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"NOPE\"}}}}",
+       "Invalid value at 'structured_query.where.field_filter.op' "
+       "(type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \"NOPE\"",
+       true},
+      /* A wrapped int32 is read through its wrappers, so the refusal is the next one. */
+      {"runQuery",
+       "{\"structuredQuery\":{\"limit\":{\"value\":{\"value\":\"2\"}},\"orderBy\":[{\"direction\":\"sideways\"}]}}",
+       "unknown order direction \"sideways\"",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"offset\":{\"value\":3},\"orderBy\":[{\"direction\":\"sideways\"}]}}",
+       "unknown order direction \"sideways\"",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"findNearest\":{\"limit\":{\"value\":4},\"distanceMeasure\":\"sideways\"}}}",
+       "unknown distance measure",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"findNearest\":{\"limit\":{\"value\":4},\"distanceResultField\":null}}}",
+       "findNearest.distanceResultField must be a string",
+       false},
+      {"runQuery",
+       "{\"structuredQuery\":{\"offset\":{\"value\":{\"value\":\"3\"}},\"limit\":\"x\"}}",
+       "limit must be an int32",
+       false},
+  };
+  for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) {
+    char path[128];
+    snprintf(path, sizeof(path), FSC_DOCS ":%s", kRows[i].method);
+    femu_slice_t rb;
+    CHECK(fsc_req(&svc, &arena, now, "POST", path, "", "owner", kRows[i].body, &rb) == 400U);
+    femu_json_val_t jv;
+    memset(&jv, 0, sizeof(jv));
+    jv.kind = FEMU_JSON_STRING;
+    jv.u.str_val = femu_slice_from_cstr(kRows[i].message);
+    femu_slice_t escaped;
+    CHECK(femu_json_write(&jv, &arena, &escaped) == FEMU_JSON_OK);
+    char *want = (char *)malloc(escaped.len + 32U);
+    CHECK(want != NULL);
+    snprintf(want, escaped.len + 32U, "\"message\":%.*s%s", (int)escaped.len, (const char *)escaped.ptr,
+             kRows[i].details ? ",\"details\":[{" : "}}]");
+    bool ok = fsc_has(rb, want) && rb.len > 0U && rb.ptr[0] == '[';
+    if (!ok) fprintf(stderr, "reference row %zu: %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
+    CHECK(ok);
+    free(want);
+  }
+  /* A violation at the root names no field. */
+  {
+    femu_slice_t rb;
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                  "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"op\":\"NOPE\"}}},\"newTransaction\":{},"
+                  "\"readTime\":\"2020-01-01T00:00:00Z\"}",
+                  &rb) == 400U);
+    CHECK(fsc_has(rb, "{\"description\":\"Invalid value (oneof), oneof field 'consistency_selector' is already set. "
+                      "Cannot set 'readTime'\"},{\"description\":"));
+    CHECK(fsc_count(rb, "\"field\":") == 1U);
+  }
+  CHECK(ftree.entry_count == 0U);
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 /* Listen: when a document leaves a query target's view, the rules are asked again whether the
  * listener may still see it. That `list` check carries the target's nine-key `request.query`, so
  * a rule reading `request.query.orderBy` still allows it and the document goes as a change that
@@ -21274,6 +21881,8 @@ int main(void) {
   test_fs_conformance_grpc_parity();
   test_fs_conformance_error_messages();
   test_fs_conformance_grpc_listings();
+  test_fs_conformance_query_parse_refusals();
+  test_fs_conformance_query_refusal_reference_rows();
   test_fs_conformance_listen_request_query();
   test_fs_conformance_emulator_routes();
   test_storage_dedicated_ruleset();

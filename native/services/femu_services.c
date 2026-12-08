@@ -7871,6 +7871,1174 @@ static bool rest_batch_write(femu_services_t *svc,
 
 #undef FS_LIST_FAIL
 
+/* --- REST query bodies as the reference reads them (`rest/json.rs` structured_query_from_json
+ * and aggregation_query_from_json, `rest/mod.rs` query_parse_status, `rest/transcode.rs`) ---
+ *
+ * The reference parses a `:runQuery` / `:runAggregationQuery` body into its proto and refuses the
+ * first member it cannot read, in its own words. When that first refusal is an unknown field
+ * filter operator, the emulator profile answers as production's JSON transcoder would instead:
+ * every violation of the whole body against the request's proto schema, as a `BadRequest`. */
+
+/* The reference parser's refusal of an operator name or number that names no
+ * `FieldFilter.Operator`. */
+static const char kFsUnknownFieldOperator[] = "unknown field filter operator";
+/* A member the document value decoder refuses: answered with the generic text. */
+static const char kFsQueryValueRefused[] = "Invalid argument";
+static const char kFsQueryOom[] = "Out of memory";
+static const char kFsPayloadInvalid[] = "Payload isn't valid for request.";
+
+typedef struct {
+  const char *name;
+  int64_t number;
+} fs_tc_enum_value_t;
+
+typedef struct {
+  const char *type_url;
+  const fs_tc_enum_value_t *values;
+  size_t count;
+} fs_tc_enum_t;
+
+static const fs_tc_enum_value_t kFsFieldOperatorValues[] = {
+    {"OPERATOR_UNSPECIFIED", 0}, {"LESS_THAN", 1}, {"LESS_THAN_OR_EQUAL", 2}, {"GREATER_THAN", 3},
+    {"GREATER_THAN_OR_EQUAL", 4}, {"EQUAL", 5}, {"NOT_EQUAL", 6}, {"ARRAY_CONTAINS", 7},
+    {"IN", 8}, {"ARRAY_CONTAINS_ANY", 9}, {"NOT_IN", 10}};
+static const fs_tc_enum_value_t kFsCompositeOperatorValues[] = {{"OPERATOR_UNSPECIFIED", 0}, {"AND", 1}, {"OR", 2}};
+static const fs_tc_enum_value_t kFsUnaryOperatorValues[] = {
+    {"OPERATOR_UNSPECIFIED", 0}, {"IS_NAN", 2}, {"IS_NULL", 3}, {"IS_NOT_NAN", 4}, {"IS_NOT_NULL", 5}};
+static const fs_tc_enum_value_t kFsDirectionValues[] = {{"DIRECTION_UNSPECIFIED", 0}, {"ASCENDING", 1}, {"DESCENDING", 2}};
+static const fs_tc_enum_value_t kFsDistanceMeasureValues[] = {
+    {"DISTANCE_MEASURE_UNSPECIFIED", 0}, {"EUCLIDEAN", 1}, {"COSINE", 2}, {"DOT_PRODUCT", 3}};
+static const fs_tc_enum_value_t kFsNullValueValues[] = {{"NULL_VALUE", 0}};
+
+#define FS_TC_ENUM(values, url) {url, values, sizeof(values) / sizeof(values[0])}
+static const fs_tc_enum_t kFsFieldOperator =
+    FS_TC_ENUM(kFsFieldOperatorValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator");
+static const fs_tc_enum_t kFsCompositeOperator = FS_TC_ENUM(
+    kFsCompositeOperatorValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.CompositeFilter.Operator");
+static const fs_tc_enum_t kFsUnaryOperator =
+    FS_TC_ENUM(kFsUnaryOperatorValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.UnaryFilter.Operator");
+static const fs_tc_enum_t kFsDirection =
+    FS_TC_ENUM(kFsDirectionValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.Direction");
+static const fs_tc_enum_t kFsDistanceMeasure = FS_TC_ENUM(
+    kFsDistanceMeasureValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.FindNearest.DistanceMeasure");
+static const fs_tc_enum_t kFsNullValue = FS_TC_ENUM(kFsNullValueValues, "type.googleapis.com/google.protobuf.NullValue");
+#undef FS_TC_ENUM
+
+/* The name an enum value is spelled by exactly (prost `from_str_name`). */
+static bool fs_tc_enum_has_name(const fs_tc_enum_t *e, femu_slice_t name) {
+  for (size_t i = 0U; i < e->count; i++) {
+    if (femu_slice_eq(name, femu_slice_from_cstr(e->values[i].name))) return true;
+  }
+  return false;
+}
+
+static const femu_json_val_t *fs_jget(const femu_json_val_t *v, const char *key) {
+  return femu_json_object_get(v, femu_slice_from_cstr(key));
+}
+
+static bool fs_jnull(const femu_json_val_t *v) {
+  return v == NULL || v->kind == FEMU_JSON_NULL;
+}
+
+/* Rust's `str::parse` of a signed integer: an optional sign, then at least one ASCII digit,
+ * within `min..=max`. */
+static bool fs_rust_parse_int(femu_slice_t text, int64_t min, int64_t max, int64_t *out) {
+  size_t i = 0U;
+  bool neg = false;
+  if (text.len > 0U && (text.ptr[0] == '+' || text.ptr[0] == '-')) {
+    neg = text.ptr[0] == '-';
+    i = 1U;
+  }
+  if (i == text.len) return false;
+  uint64_t limit = neg ? (uint64_t)0 - (uint64_t)min : (uint64_t)max;
+  uint64_t acc = 0U;
+  for (; i < text.len; i++) {
+    if (text.ptr[i] < '0' || text.ptr[i] > '9') return false;
+    uint64_t d = (uint64_t)(text.ptr[i] - '0');
+    if (acc > (limit - d) / 10U) return false;
+    acc = acc * 10U + d;
+  }
+  *out = neg ? (int64_t)((uint64_t)0 - acc) : (int64_t)acc;
+  return true;
+}
+
+static bool fs_json_is_i32(const femu_json_val_t *v) {
+  return v->kind == FEMU_JSON_INT64 && v->u.int64_val >= INT32_MIN && v->u.int64_val <= INT32_MAX;
+}
+
+/* --- The reference parser's order and texts --- */
+
+static const char *fs_rq_field_reference(const femu_json_val_t *v) {
+  if (v == NULL) return NULL;
+  const femu_json_val_t *path = fs_jget(v, "fieldPath");
+  return path != NULL && path->kind == FEMU_JSON_STRING ? NULL : "field.fieldPath is required";
+}
+
+static const char *fs_rq_value(const femu_json_val_t *v, femu_arena_t *arena) {
+  femu_value_t decoded;
+  return femu_fs_json_to_value(v, arena, &decoded) ? NULL : kFsQueryValueRefused;
+}
+
+/* `int32`: a number, a decimal string, or `{"value": n}`; absent and null are no value. */
+static const char *fs_rq_int32(const femu_json_val_t *v, const char *refusal) {
+  while (v != NULL && v->kind == FEMU_JSON_OBJECT) v = fs_jget(v, "value");
+  if (fs_jnull(v)) return NULL;
+  int64_t n = 0;
+  if (v->kind == FEMU_JSON_INT64) return fs_json_is_i32(v) ? NULL : refusal;
+  if (v->kind == FEMU_JSON_STRING) return fs_rust_parse_int(v->u.str_val, INT32_MIN, INT32_MAX, &n) ? NULL : refusal;
+  return refusal;
+}
+
+static const char *fs_rq_cursor(const femu_json_val_t *v, femu_arena_t *arena) {
+  if (fs_jnull(v)) return NULL;
+  if (v->kind != FEMU_JSON_OBJECT) return "cursor must be an object";
+  const femu_json_val_t *values = fs_jget(v, "values");
+  if (!fs_jnull(values)) {
+    if (values->kind != FEMU_JSON_ARRAY) return "cursor.values must be an array";
+    for (size_t i = 0U; i < values->u.array_val.count; i++) {
+      const char *refusal = fs_rq_value(&values->u.array_val.items[i], arena);
+      if (refusal != NULL) return refusal;
+    }
+  }
+  const femu_json_val_t *before = fs_jget(v, "before");
+  if (!fs_jnull(before) && before->kind != FEMU_JSON_BOOL) return "cursor.before must be a boolean";
+  return NULL;
+}
+
+/* An enum member read as the reference reads `op`: a known name, or a number within int32. */
+static const char *fs_rq_enum(const femu_json_val_t *v,
+                              const fs_tc_enum_t *e,
+                              const char *unknown_name,
+                              const char *wrong_type) {
+  if (v == NULL) return NULL;
+  if (v->kind == FEMU_JSON_STRING) return fs_tc_enum_has_name(e, v->u.str_val) ? NULL : unknown_name;
+  if (v->kind == FEMU_JSON_INT64 && fs_json_is_i32(v)) return NULL;
+  return wrong_type;
+}
+
+static const char *fs_rq_filter(const femu_json_val_t *v, femu_arena_t *arena) {
+  const femu_json_val_t *composite = fs_jget(v, "compositeFilter");
+  if (composite != NULL) {
+    if (composite->kind != FEMU_JSON_OBJECT) return "compositeFilter must be an object";
+    const char *refusal = fs_rq_enum(fs_jget(composite, "op"), &kFsCompositeOperator, "unknown composite filter operator",
+                                     "compositeFilter.op must be a string or enum number");
+    if (refusal != NULL) return refusal;
+    const femu_json_val_t *filters = fs_jget(composite, "filters");
+    if (fs_jnull(filters)) return NULL;
+    if (filters->kind != FEMU_JSON_ARRAY) return "compositeFilter.filters must be an array";
+    for (size_t i = 0U; i < filters->u.array_val.count; i++) {
+      refusal = fs_rq_filter(&filters->u.array_val.items[i], arena);
+      if (refusal != NULL) return refusal;
+    }
+    return NULL;
+  }
+  const femu_json_val_t *field_filter = fs_jget(v, "fieldFilter");
+  if (field_filter != NULL) {
+    const char *refusal = fs_rq_field_reference(fs_jget(field_filter, "field"));
+    if (refusal != NULL) return refusal;
+    /* Any number that is no int32 names no operator, as an unknown name does. */
+    const femu_json_val_t *op = fs_jget(field_filter, "op");
+    if (op != NULL && (op->kind == FEMU_JSON_INT64 || op->kind == FEMU_JSON_DOUBLE)) {
+      if (!fs_json_is_i32(op)) return kFsUnknownFieldOperator;
+    } else {
+      refusal = fs_rq_enum(op, &kFsFieldOperator, kFsUnknownFieldOperator, "fieldFilter.op must be a string or enum number");
+      if (refusal != NULL) return refusal;
+    }
+    const femu_json_val_t *value = fs_jget(field_filter, "value");
+    return value != NULL ? fs_rq_value(value, arena) : NULL;
+  }
+  const femu_json_val_t *unary = fs_jget(v, "unaryFilter");
+  if (unary != NULL) {
+    const char *refusal = fs_rq_enum(fs_jget(unary, "op"), &kFsUnaryOperator, "unknown unary filter operator",
+                                     "unaryFilter.op must be a string or enum number");
+    if (refusal != NULL) return refusal;
+    return fs_rq_field_reference(fs_jget(unary, "field"));
+  }
+  return NULL;
+}
+
+/* Rust's `{:?}` of a string: quoted, with `\t \r \n \\ \" \0` and other control characters
+ * (`\u{7f}`) escaped. */
+static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s) {
+  static const char kHex[] = "0123456789abcdef";
+  (void)sbuf_put_byte(b, '"');
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t ch = s.ptr[i];
+    uint32_t cp = ch;
+    size_t width = 1U;
+    if (ch == 0xC2U && i + 1U < s.len && s.ptr[i + 1U] >= 0x80U && s.ptr[i + 1U] <= 0x9FU) {
+      cp = s.ptr[i + 1U]; /* a C1 control character */
+      width = 2U;
+    }
+    if (ch == '\t') (void)sbuf_puts(b, "\\t");
+    else if (ch == '\r') (void)sbuf_puts(b, "\\r");
+    else if (ch == '\n') (void)sbuf_puts(b, "\\n");
+    else if (ch == '\\') (void)sbuf_puts(b, "\\\\");
+    else if (ch == '"') (void)sbuf_puts(b, "\\\"");
+    else if (ch == 0U) (void)sbuf_puts(b, "\\0");
+    else if (cp < 0x20U || (cp >= 0x7FU && cp <= 0x9FU)) {
+      char esc[8];
+      int n = cp >= 0x10U ? snprintf(esc, sizeof(esc), "\\u{%c%c}", kHex[cp >> 4], kHex[cp & 0xFU])
+                          : snprintf(esc, sizeof(esc), "\\u{%c}", kHex[cp]);
+      (void)sbuf_put(b, esc, (size_t)n);
+      i += width - 1U;
+    } else {
+      (void)sbuf_put_byte(b, ch);
+    }
+  }
+  (void)sbuf_put_byte(b, '"');
+}
+
+static const char *fs_rq_order_direction(const femu_json_val_t *v, femu_arena_t *arena) {
+  if (fs_jnull(v)) return NULL;
+  svc_buf_t b;
+  sbuf_init(&b, arena, 64U);
+  (void)sbuf_puts(&b, "unknown order direction ");
+  if (v->kind == FEMU_JSON_STRING) {
+    if (fs_tc_enum_has_name(&kFsDirection, v->u.str_val)) return NULL;
+    fs_put_rust_debug_str(&b, v->u.str_val);
+  } else if (v->kind == FEMU_JSON_INT64) {
+    if (v->u.int64_val >= 0 && v->u.int64_val <= 2) return NULL;
+    char n[24];
+    int k = snprintf(n, sizeof(n), "%lld", (long long)v->u.int64_val);
+    (void)sbuf_put(&b, n, (size_t)k);
+  } else {
+    sbuf_free(&b);
+    return "orderBy.direction must be a string or enum number";
+  }
+  (void)sbuf_put_byte(&b, '\0');
+  femu_slice_t text;
+  if (!sbuf_finish_arena(&b, &text)) return kFsQueryOom;
+  return (const char *)text.ptr;
+}
+
+static const char *fs_rq_find_nearest(const femu_json_val_t *v, femu_arena_t *arena) {
+  static const char *const kKeys[] = {"vectorField", "queryVector", "distanceMeasure",
+                                      "limit", "distanceResultField", "distanceThreshold"};
+  if (v->kind != FEMU_JSON_OBJECT || !fs_json_keys_within(v, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
+    return kFsPayloadInvalid;
+  }
+  const char *refusal = fs_rq_field_reference(fs_jget(v, "vectorField"));
+  if (refusal != NULL) return refusal;
+  const femu_json_val_t *query_vector = fs_jget(v, "queryVector");
+  if (query_vector != NULL && (refusal = fs_rq_value(query_vector, arena)) != NULL) return refusal;
+  refusal = fs_rq_enum(fs_jget(v, "distanceMeasure"), &kFsDistanceMeasure, "unknown distance measure",
+                       "findNearest.distanceMeasure must be a string or enum number");
+  if (refusal != NULL) return refusal;
+  if ((refusal = fs_rq_int32(fs_jget(v, "limit"), "findNearest.limit must be an int32")) != NULL) return refusal;
+  const femu_json_val_t *result_field = fs_jget(v, "distanceResultField");
+  if (result_field != NULL && result_field->kind != FEMU_JSON_STRING) {
+    return "findNearest.distanceResultField must be a string";
+  }
+  const femu_json_val_t *threshold = fs_jget(v, "distanceThreshold");
+  if (threshold != NULL) {
+    double unused = 0.0;
+    bool number = threshold->kind == FEMU_JSON_INT64 || threshold->kind == FEMU_JSON_DOUBLE ||
+                  (threshold->kind == FEMU_JSON_STRING && fs_parse_double_text(threshold->u.str_val, &unused));
+    if (!number) return "findNearest.distanceThreshold must be a number";
+  }
+  return NULL;
+}
+
+static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t *arena) {
+  if (v->kind != FEMU_JSON_OBJECT) return "structuredQuery must be an object";
+  const femu_json_val_t *from = fs_jget(v, "from");
+  if (!fs_jnull(from)) {
+    if (from->kind != FEMU_JSON_ARRAY) return "from must be an array";
+    for (size_t i = 0U; i < from->u.array_val.count; i++) {
+      const femu_json_val_t *item = &from->u.array_val.items[i];
+      if (item->kind != FEMU_JSON_OBJECT) return "from elements must be objects";
+      const femu_json_val_t *id = fs_jget(item, "collectionId");
+      if (!fs_jnull(id) && id->kind != FEMU_JSON_STRING) return "from.collectionId must be a string";
+      const femu_json_val_t *all = fs_jget(item, "allDescendants");
+      if (!fs_jnull(all) && all->kind != FEMU_JSON_BOOL) return "from.allDescendants must be a boolean";
+    }
+  }
+  const char *refusal = NULL;
+  const femu_json_val_t *order_by = fs_jget(v, "orderBy");
+  if (!fs_jnull(order_by)) {
+    if (order_by->kind != FEMU_JSON_ARRAY) return "orderBy must be an array";
+    for (size_t i = 0U; i < order_by->u.array_val.count; i++) {
+      const femu_json_val_t *item = &order_by->u.array_val.items[i];
+      if (item->kind != FEMU_JSON_OBJECT) return "orderBy elements must be objects";
+      if ((refusal = fs_rq_order_direction(fs_jget(item, "direction"), arena)) != NULL) return refusal;
+      if ((refusal = fs_rq_field_reference(fs_jget(item, "field"))) != NULL) return refusal;
+    }
+  }
+  const femu_json_val_t *select = fs_jget(v, "select");
+  if (!fs_jnull(select)) {
+    if (select->kind != FEMU_JSON_OBJECT) return "select must be an object";
+    const femu_json_val_t *fields = fs_jget(select, "fields");
+    if (!fs_jnull(fields)) {
+      if (fields->kind != FEMU_JSON_ARRAY) return "select.fields must be an array";
+      for (size_t i = 0U; i < fields->u.array_val.count; i++) {
+        if ((refusal = fs_rq_field_reference(&fields->u.array_val.items[i])) != NULL) return refusal;
+      }
+    }
+  }
+  const femu_json_val_t *find_nearest = fs_jget(v, "findNearest");
+  if (!fs_jnull(find_nearest) && (refusal = fs_rq_find_nearest(find_nearest, arena)) != NULL) return refusal;
+  const femu_json_val_t *where = fs_jget(v, "where");
+  if (!fs_jnull(where) && (refusal = fs_rq_filter(where, arena)) != NULL) return refusal;
+  if ((refusal = fs_rq_cursor(fs_jget(v, "startAt"), arena)) != NULL) return refusal;
+  if ((refusal = fs_rq_cursor(fs_jget(v, "endAt"), arena)) != NULL) return refusal;
+  if ((refusal = fs_rq_int32(fs_jget(v, "offset"), "offset must be an int32")) != NULL) return refusal;
+  return fs_rq_int32(fs_jget(v, "limit"), "limit must be an int32");
+}
+
+static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_t *arena) {
+  const femu_json_val_t *aggregations = fs_jget(v, "aggregations");
+  const char *refusal = NULL;
+  if (!fs_jnull(aggregations)) {
+    if (aggregations->kind != FEMU_JSON_ARRAY) return "aggregations must be an array";
+    for (size_t i = 0U; i < aggregations->u.array_val.count; i++) {
+      const femu_json_val_t *a = &aggregations->u.array_val.items[i];
+      const femu_json_val_t *count = fs_jget(a, "count");
+      const femu_json_val_t *sum = fs_jget(a, "sum");
+      const femu_json_val_t *avg = fs_jget(a, "avg");
+      if (count != NULL) {
+        /* `upTo`: a wrapper's `{"value": ...}` at any depth; an empty one is no cap. */
+        const femu_json_val_t *up_to = fs_jget(count, "upTo");
+        while (up_to != NULL && up_to->kind == FEMU_JSON_OBJECT) up_to = fs_jget(up_to, "value");
+        int64_t n = 0;
+        if (!fs_jnull(up_to) && up_to->kind != FEMU_JSON_INT64 &&
+            !(up_to->kind == FEMU_JSON_STRING && fs_rust_parse_int(up_to->u.str_val, INT64_MIN, INT64_MAX, &n))) {
+          return "count.upTo must be an int64";
+        }
+      } else if (sum != NULL) {
+        refusal = fs_rq_field_reference(fs_jget(sum, "field"));
+      } else if (avg != NULL) {
+        refusal = fs_rq_field_reference(fs_jget(avg, "field"));
+      }
+      if (refusal != NULL) return refusal;
+    }
+  }
+  const femu_json_val_t *query = fs_jget(v, "structuredQuery");
+  return query != NULL ? fs_rq_structured_query(query, arena) : NULL;
+}
+
+/* The reference's first refusal of a `:runQuery` (or `:runAggregationQuery`) body, or NULL when
+ * its parser reads the body (`rest/mod.rs` run_query, run_aggregation_query). */
+static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, femu_arena_t *arena) {
+  static const char *const kQueryKeys[] = {"structuredQuery", "transaction", "newTransaction",
+                                           "readTime", "explainOptions", "requestOptions"};
+  static const char *const kAggregationKeys[] = {"structuredAggregationQuery", "transaction", "newTransaction",
+                                                 "readTime", "explainOptions", "requestOptions"};
+  const char *const *keys = aggregation ? kAggregationKeys : kQueryKeys;
+  if (body->kind != FEMU_JSON_OBJECT || !fs_json_keys_within(body, keys, 6U)) return kFsPayloadInvalid;
+  const femu_json_val_t *query = fs_jget(body, keys[0]);
+  if (query == NULL) {
+    return aggregation ? "Only structured aggregation queries are supported." : "only structured queries are supported";
+  }
+  return aggregation ? fs_rq_aggregation_query(query, arena) : fs_rq_structured_query(query, arena);
+}
+
+/* --- Production's JSON transcoder (`rest/transcode.rs` check_body), for the two query methods --- */
+
+typedef enum {
+  FS_TC_MESSAGE,
+  FS_TC_ENUM,
+  FS_TC_INT32,
+  FS_TC_INT64,
+  FS_TC_BOOL,
+  FS_TC_DOUBLE,
+  FS_TC_STR,
+  FS_TC_BYTES,
+  FS_TC_TIMESTAMP,
+  FS_TC_WRAP_INT32, /* `google.protobuf.Int32Value` and the like, written as a bare scalar */
+  FS_TC_WRAP_INT64,
+  FS_TC_WRAP_DOUBLE,
+  FS_TC_VALUE_MAP /* `map<string, Value>` */
+} fs_tc_kind_t;
+
+typedef struct fs_tc_schema fs_tc_schema_t;
+
+typedef struct {
+  const char *json;
+  const char *proto;
+  fs_tc_kind_t kind;
+  const fs_tc_schema_t *message; /* FS_TC_MESSAGE */
+  const fs_tc_enum_t *enumeration; /* FS_TC_ENUM */
+  bool repeated;
+  const char *oneof;
+} fs_tc_field_t;
+
+struct fs_tc_schema {
+  const char *type_url;
+  const fs_tc_field_t *fields;
+  size_t count;
+};
+
+#define FS_TC_F(json, proto, kind) {json, proto, kind, NULL, NULL, false, NULL}
+#define FS_TC_M(json, proto, schema) {json, proto, FS_TC_MESSAGE, &schema, NULL, false, NULL}
+#define FS_TC_E(json, proto, e) {json, proto, FS_TC_ENUM, NULL, &e, false, NULL}
+#define FS_TC_RM(json, proto, schema) {json, proto, FS_TC_MESSAGE, &schema, NULL, true, NULL}
+#define FS_TC_OF(json, proto, kind, oneof) {json, proto, kind, NULL, NULL, false, oneof}
+#define FS_TC_OM(json, proto, schema, oneof) {json, proto, FS_TC_MESSAGE, &schema, NULL, false, oneof}
+#define FS_TC_SCHEMA(name, url, fields) \
+  static const fs_tc_schema_t name = {url, fields, sizeof(fields) / sizeof(fields[0])}
+
+static const fs_tc_schema_t kTcValue;
+static const fs_tc_schema_t kTcFilter;
+
+static const fs_tc_field_t kTcLatLngFields[] = {FS_TC_F("latitude", "latitude", FS_TC_DOUBLE),
+                                                FS_TC_F("longitude", "longitude", FS_TC_DOUBLE)};
+FS_TC_SCHEMA(kTcLatLng, "type.googleapis.com/google.type.LatLng", kTcLatLngFields);
+static const fs_tc_field_t kTcArrayValueFields[] = {FS_TC_RM("values", "values", kTcValue)};
+FS_TC_SCHEMA(kTcArrayValue, "type.googleapis.com/google.firestore.v1.ArrayValue", kTcArrayValueFields);
+static const fs_tc_field_t kTcMapValueFields[] = {FS_TC_F("fields", "fields", FS_TC_VALUE_MAP)};
+FS_TC_SCHEMA(kTcMapValue, "type.googleapis.com/google.firestore.v1.MapValue", kTcMapValueFields);
+static const fs_tc_field_t kTcFunctionFields[] = {FS_TC_F("name", "name", FS_TC_STR),
+                                                  FS_TC_RM("args", "args", kTcValue),
+                                                  FS_TC_F("options", "options", FS_TC_VALUE_MAP)};
+FS_TC_SCHEMA(kTcFunction, "type.googleapis.com/google.firestore.v1.Function", kTcFunctionFields);
+static const fs_tc_field_t kTcStageFields[] = {FS_TC_F("name", "name", FS_TC_STR),
+                                               FS_TC_RM("args", "args", kTcValue),
+                                               FS_TC_F("options", "options", FS_TC_VALUE_MAP)};
+FS_TC_SCHEMA(kTcStage, "type.googleapis.com/google.firestore.v1.Pipeline.Stage", kTcStageFields);
+static const fs_tc_field_t kTcPipelineFields[] = {FS_TC_RM("stages", "stages", kTcStage)};
+FS_TC_SCHEMA(kTcPipeline, "type.googleapis.com/google.firestore.v1.Pipeline", kTcPipelineFields);
+static const fs_tc_field_t kTcValueFields[] = {
+    {"nullValue", "null_value", FS_TC_ENUM, NULL, &kFsNullValue, false, "value_type"},
+    FS_TC_OF("booleanValue", "boolean_value", FS_TC_BOOL, "value_type"),
+    FS_TC_OF("integerValue", "integer_value", FS_TC_INT64, "value_type"),
+    FS_TC_OF("doubleValue", "double_value", FS_TC_DOUBLE, "value_type"),
+    FS_TC_OF("timestampValue", "timestamp_value", FS_TC_TIMESTAMP, "value_type"),
+    FS_TC_OF("stringValue", "string_value", FS_TC_STR, "value_type"),
+    FS_TC_OF("bytesValue", "bytes_value", FS_TC_BYTES, "value_type"),
+    FS_TC_OF("referenceValue", "reference_value", FS_TC_STR, "value_type"),
+    FS_TC_OM("geoPointValue", "geo_point_value", kTcLatLng, "value_type"),
+    FS_TC_OM("arrayValue", "array_value", kTcArrayValue, "value_type"),
+    FS_TC_OM("mapValue", "map_value", kTcMapValue, "value_type"),
+    FS_TC_OF("fieldReferenceValue", "field_reference_value", FS_TC_STR, "value_type"),
+    FS_TC_OF("variableReferenceValue", "variable_reference_value", FS_TC_STR, "value_type"),
+    FS_TC_OM("functionValue", "function_value", kTcFunction, "value_type"),
+    FS_TC_OM("pipelineValue", "pipeline_value", kTcPipeline, "value_type"),
+};
+static const fs_tc_schema_t kTcValue = {"type.googleapis.com/google.firestore.v1.Value", kTcValueFields,
+                                        sizeof(kTcValueFields) / sizeof(kTcValueFields[0])};
+static const fs_tc_field_t kTcFieldReferenceFields[] = {FS_TC_F("fieldPath", "field_path", FS_TC_STR)};
+FS_TC_SCHEMA(kTcFieldReference, "type.googleapis.com/google.firestore.v1.StructuredQuery.FieldReference",
+             kTcFieldReferenceFields);
+static const fs_tc_field_t kTcProjectionFields[] = {FS_TC_RM("fields", "fields", kTcFieldReference)};
+FS_TC_SCHEMA(kTcProjection, "type.googleapis.com/google.firestore.v1.StructuredQuery.Projection", kTcProjectionFields);
+static const fs_tc_field_t kTcCollectionSelectorFields[] = {
+    FS_TC_F("collectionId", "collection_id", FS_TC_STR), FS_TC_F("allDescendants", "all_descendants", FS_TC_BOOL)};
+FS_TC_SCHEMA(kTcCollectionSelector, "type.googleapis.com/google.firestore.v1.StructuredQuery.CollectionSelector",
+             kTcCollectionSelectorFields);
+static const fs_tc_field_t kTcCompositeFilterFields[] = {FS_TC_E("op", "op", kFsCompositeOperator),
+                                                         FS_TC_RM("filters", "filters", kTcFilter)};
+FS_TC_SCHEMA(kTcCompositeFilter, "type.googleapis.com/google.firestore.v1.StructuredQuery.CompositeFilter",
+             kTcCompositeFilterFields);
+static const fs_tc_field_t kTcFieldFilterFields[] = {FS_TC_M("field", "field", kTcFieldReference),
+                                                     FS_TC_E("op", "op", kFsFieldOperator),
+                                                     FS_TC_M("value", "value", kTcValue)};
+FS_TC_SCHEMA(kTcFieldFilter, "type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter",
+             kTcFieldFilterFields);
+static const fs_tc_field_t kTcUnaryFilterFields[] = {FS_TC_E("op", "op", kFsUnaryOperator),
+                                                     FS_TC_OM("field", "field", kTcFieldReference, "operand_type")};
+FS_TC_SCHEMA(kTcUnaryFilter, "type.googleapis.com/google.firestore.v1.StructuredQuery.UnaryFilter",
+             kTcUnaryFilterFields);
+static const fs_tc_field_t kTcFilterFields[] = {
+    FS_TC_OM("compositeFilter", "composite_filter", kTcCompositeFilter, "filter_type"),
+    FS_TC_OM("fieldFilter", "field_filter", kTcFieldFilter, "filter_type"),
+    FS_TC_OM("unaryFilter", "unary_filter", kTcUnaryFilter, "filter_type"),
+};
+static const fs_tc_schema_t kTcFilter = {"type.googleapis.com/google.firestore.v1.StructuredQuery.Filter",
+                                         kTcFilterFields, sizeof(kTcFilterFields) / sizeof(kTcFilterFields[0])};
+static const fs_tc_field_t kTcOrderFields[] = {FS_TC_M("field", "field", kTcFieldReference),
+                                               FS_TC_E("direction", "direction", kFsDirection)};
+FS_TC_SCHEMA(kTcOrder, "type.googleapis.com/google.firestore.v1.StructuredQuery.Order", kTcOrderFields);
+static const fs_tc_field_t kTcCursorFields[] = {FS_TC_RM("values", "values", kTcValue),
+                                                FS_TC_F("before", "before", FS_TC_BOOL)};
+FS_TC_SCHEMA(kTcCursor, "type.googleapis.com/google.firestore.v1.Cursor", kTcCursorFields);
+static const fs_tc_field_t kTcFindNearestFields[] = {
+    FS_TC_M("vectorField", "vector_field", kTcFieldReference),
+    FS_TC_M("queryVector", "query_vector", kTcValue),
+    FS_TC_E("distanceMeasure", "distance_measure", kFsDistanceMeasure),
+    FS_TC_F("limit", "limit", FS_TC_WRAP_INT32),
+    FS_TC_F("distanceResultField", "distance_result_field", FS_TC_STR),
+    FS_TC_F("distanceThreshold", "distance_threshold", FS_TC_WRAP_DOUBLE),
+};
+FS_TC_SCHEMA(kTcFindNearest, "type.googleapis.com/google.firestore.v1.StructuredQuery.FindNearest",
+             kTcFindNearestFields);
+static const fs_tc_field_t kTcStructuredQueryFields[] = {
+    FS_TC_M("select", "select", kTcProjection),
+    FS_TC_RM("from", "from", kTcCollectionSelector),
+    FS_TC_M("where", "where", kTcFilter),
+    FS_TC_RM("orderBy", "order_by", kTcOrder),
+    FS_TC_M("startAt", "start_at", kTcCursor),
+    FS_TC_M("endAt", "end_at", kTcCursor),
+    FS_TC_F("offset", "offset", FS_TC_INT32),
+    FS_TC_F("limit", "limit", FS_TC_WRAP_INT32),
+    FS_TC_M("findNearest", "find_nearest", kTcFindNearest),
+};
+FS_TC_SCHEMA(kTcStructuredQuery, "type.googleapis.com/google.firestore.v1.StructuredQuery", kTcStructuredQueryFields);
+static const fs_tc_field_t kTcCountFields[] = {FS_TC_F("upTo", "up_to", FS_TC_WRAP_INT64)};
+FS_TC_SCHEMA(kTcCount, "type.googleapis.com/google.firestore.v1.StructuredAggregationQuery.Aggregation.Count",
+             kTcCountFields);
+static const fs_tc_field_t kTcFieldAggregationFields[] = {FS_TC_M("field", "field", kTcFieldReference)};
+FS_TC_SCHEMA(kTcSum, "type.googleapis.com/google.firestore.v1.StructuredAggregationQuery.Aggregation.Sum",
+             kTcFieldAggregationFields);
+FS_TC_SCHEMA(kTcAvg, "type.googleapis.com/google.firestore.v1.StructuredAggregationQuery.Aggregation.Avg",
+             kTcFieldAggregationFields);
+static const fs_tc_field_t kTcAggregationFields[] = {
+    FS_TC_OM("count", "count", kTcCount, "operator"),
+    FS_TC_OM("sum", "sum", kTcSum, "operator"),
+    FS_TC_OM("avg", "avg", kTcAvg, "operator"),
+    FS_TC_F("alias", "alias", FS_TC_STR),
+};
+FS_TC_SCHEMA(kTcAggregation, "type.googleapis.com/google.firestore.v1.StructuredAggregationQuery.Aggregation",
+             kTcAggregationFields);
+static const fs_tc_field_t kTcStructuredAggregationQueryFields[] = {
+    FS_TC_OM("structuredQuery", "structured_query", kTcStructuredQuery, "query_type"),
+    FS_TC_RM("aggregations", "aggregations", kTcAggregation),
+};
+FS_TC_SCHEMA(kTcStructuredAggregationQuery, "type.googleapis.com/google.firestore.v1.StructuredAggregationQuery",
+             kTcStructuredAggregationQueryFields);
+static const fs_tc_field_t kTcExplainOptionsFields[] = {FS_TC_F("analyze", "analyze", FS_TC_BOOL)};
+FS_TC_SCHEMA(kTcExplainOptions, "type.googleapis.com/google.firestore.v1.ExplainOptions", kTcExplainOptionsFields);
+static const fs_tc_field_t kTcReadOnlyFields[] = {
+    FS_TC_OF("readTime", "read_time", FS_TC_TIMESTAMP, "consistency_selector")};
+FS_TC_SCHEMA(kTcReadOnly, "type.googleapis.com/google.firestore.v1.TransactionOptions.ReadOnly", kTcReadOnlyFields);
+static const fs_tc_field_t kTcReadWriteFields[] = {FS_TC_F("retryTransaction", "retry_transaction", FS_TC_BYTES)};
+FS_TC_SCHEMA(kTcReadWrite, "type.googleapis.com/google.firestore.v1.TransactionOptions.ReadWrite", kTcReadWriteFields);
+static const fs_tc_field_t kTcTransactionOptionsFields[] = {FS_TC_OM("readOnly", "read_only", kTcReadOnly, "mode"),
+                                                            FS_TC_OM("readWrite", "read_write", kTcReadWrite, "mode")};
+FS_TC_SCHEMA(kTcTransactionOptions, "type.googleapis.com/google.firestore.v1.TransactionOptions",
+             kTcTransactionOptionsFields);
+static const fs_tc_field_t kTcRequestOptionsFields[] = {
+    {"requestTags", "request_tags", FS_TC_STR, NULL, NULL, true, NULL}};
+FS_TC_SCHEMA(kTcRequestOptions, "type.googleapis.com/google.firestore.v1.RequestOptions", kTcRequestOptionsFields);
+static const fs_tc_field_t kTcRunQueryFields[] = {
+    FS_TC_F("parent", "parent", FS_TC_STR),
+    FS_TC_OM("structuredQuery", "structured_query", kTcStructuredQuery, "query_type"),
+    FS_TC_OF("transaction", "transaction", FS_TC_BYTES, "consistency_selector"),
+    FS_TC_OM("newTransaction", "new_transaction", kTcTransactionOptions, "consistency_selector"),
+    FS_TC_OF("readTime", "read_time", FS_TC_TIMESTAMP, "consistency_selector"),
+    FS_TC_M("explainOptions", "explain_options", kTcExplainOptions),
+    FS_TC_M("requestOptions", "request_options", kTcRequestOptions),
+};
+FS_TC_SCHEMA(kTcRunQuery, "type.googleapis.com/google.firestore.v1.RunQueryRequest", kTcRunQueryFields);
+static const fs_tc_field_t kTcRunAggregationQueryFields[] = {
+    FS_TC_F("parent", "parent", FS_TC_STR),
+    FS_TC_OM("structuredAggregationQuery", "structured_aggregation_query", kTcStructuredAggregationQuery, "query_type"),
+    FS_TC_OF("transaction", "transaction", FS_TC_BYTES, "consistency_selector"),
+    FS_TC_OM("newTransaction", "new_transaction", kTcTransactionOptions, "consistency_selector"),
+    FS_TC_OF("readTime", "read_time", FS_TC_TIMESTAMP, "consistency_selector"),
+    FS_TC_M("explainOptions", "explain_options", kTcExplainOptions),
+    FS_TC_M("requestOptions", "request_options", kTcRequestOptions),
+};
+FS_TC_SCHEMA(kTcRunAggregationQuery, "type.googleapis.com/google.firestore.v1.RunAggregationQueryRequest",
+             kTcRunAggregationQueryFields);
+#undef FS_TC_F
+#undef FS_TC_M
+#undef FS_TC_E
+#undef FS_TC_RM
+#undef FS_TC_OF
+#undef FS_TC_OM
+#undef FS_TC_SCHEMA
+
+/* The most violations one refusal lists, and the most bytes of a value, key or path one
+ * violation echoes (a longer one ends in `...`), as in the reference. */
+#define FS_TC_MAX_VIOLATIONS 16U
+#define FS_TC_MAX_ECHO 1024U
+/* JSON nesting is at most 64 deep; a level adds at most a field, an index and a wrapper's `value`. */
+#define FS_TC_MAX_PATH 256U
+
+typedef struct {
+  const char *field; /* NULL: an index (or a map entry when `entry`) */
+  size_t index;
+  bool entry;
+} fs_tc_segment_t;
+
+typedef struct {
+  femu_arena_t *arena;
+  fs_tc_segment_t path[FS_TC_MAX_PATH];
+  size_t depth;
+  femu_slice_t fields[FS_TC_MAX_VIOLATIONS];
+  femu_slice_t descriptions[FS_TC_MAX_VIOLATIONS];
+  size_t count;
+  bool oom;
+} fs_tc_checker_t;
+
+/* Appends `text` within the echo bound: past it, the text is cut at a character boundary and
+ * ends in `...`, and nothing more is written (`transcode.rs` Bounded). */
+typedef struct {
+  svc_buf_t b;
+  size_t start;
+  bool cut;
+} fs_tc_bounded_t;
+
+static void fs_tc_bounded_put(fs_tc_bounded_t *w, const uint8_t *text, size_t len) {
+  if (w->cut) return;
+  size_t used = w->b.len - w->start;
+  size_t room = used < FS_TC_MAX_ECHO ? FS_TC_MAX_ECHO - used : 0U;
+  if (len <= room) {
+    (void)sbuf_put(&w->b, text, len);
+    return;
+  }
+  size_t end = room;
+  while (end > 0U && (text[end] & 0xC0U) == 0x80U) end--;
+  (void)sbuf_put(&w->b, text, end);
+  (void)sbuf_puts(&w->b, "...");
+  w->cut = true;
+}
+
+static void fs_tc_bounded_puts(fs_tc_bounded_t *w, const char *text) {
+  fs_tc_bounded_put(w, (const uint8_t *)text, strlen(text));
+}
+
+/* A finite double as the reference echoes it (serde_json's `Display`): the shortest digits that
+ * read back as the same double, in plain notation from 1e-5 below 1e16 (`100.0`, `0.00001`),
+ * otherwise in scientific notation with a signed exponent (`1e+16`, `1e-6`). */
+static size_t fs_format_f64_shortest(double v, char out[40]) {
+  if (v == 0.0) return (size_t)snprintf(out, 40U, "%s", signbit(v) ? "-0.0" : "0.0");
+  char sci[40];
+  for (int prec = 0; prec <= 16; prec++) {
+    (void)snprintf(sci, sizeof(sci), "%.*e", prec, v);
+    if (strtod(sci, NULL) == v) break;
+  }
+  char digits[24];
+  size_t nd = 0U;
+  const char *p = sci;
+  bool neg = *p == '-';
+  if (neg) p++;
+  while (*p != '\0' && *p != 'e') {
+    if (*p >= '0' && *p <= '9' && nd < sizeof(digits)) digits[nd++] = *p;
+    p++;
+  }
+  long e10 = *p == 'e' ? strtol(p + 1, NULL, 10) : 0L;
+  while (nd > 1U && digits[nd - 1U] == '0') nd--;
+  long length = (long)nd;
+  long k = e10 - (length - 1L);
+  long kk = length + k;
+  size_t n = 0U;
+  if (neg) out[n++] = '-';
+  if (k >= 0 && kk <= 16) {
+    for (long i = 0; i < length; i++) out[n++] = digits[i];
+    for (long i = 0; i < k; i++) out[n++] = '0';
+    out[n++] = '.';
+    out[n++] = '0';
+  } else if (kk > 0 && kk <= 16) {
+    for (long i = 0; i < length; i++) {
+      if (i == kk) out[n++] = '.';
+      out[n++] = digits[i];
+    }
+  } else if (kk > -5 && kk <= 0) {
+    out[n++] = '0';
+    out[n++] = '.';
+    for (long i = 0; i < -kk; i++) out[n++] = '0';
+    for (long i = 0; i < length; i++) out[n++] = digits[i];
+  } else {
+    out[n++] = digits[0];
+    if (length > 1) {
+      out[n++] = '.';
+      for (long i = 1; i < length; i++) out[n++] = digits[i];
+    }
+    n += (size_t)snprintf(out + n, 40U - n, kk - 1L >= 0 ? "e+%ld" : "e%ld", kk - 1L);
+  }
+  out[n] = '\0';
+  return n;
+}
+
+/* Compact JSON of `v` as serde_json writes it (members in key order), within the echo bound. */
+static void fs_tc_echo_json(fs_tc_bounded_t *w, const femu_json_val_t *v) {
+  if (w->cut) return;
+  switch (v->kind) {
+    case FEMU_JSON_NULL: fs_tc_bounded_puts(w, "null"); return;
+    case FEMU_JSON_BOOL: fs_tc_bounded_puts(w, v->u.bool_val ? "true" : "false"); return;
+    case FEMU_JSON_INT64: {
+      char n[24];
+      (void)snprintf(n, sizeof(n), "%lld", (long long)v->u.int64_val);
+      fs_tc_bounded_puts(w, n);
+      return;
+    }
+    case FEMU_JSON_DOUBLE: {
+      char n[40];
+      (void)fs_format_f64_shortest(v->u.double_val, n);
+      fs_tc_bounded_puts(w, n);
+      return;
+    }
+    case FEMU_JSON_STRING: {
+      svc_buf_t s;
+      sbuf_init(&s, w->b.arena, v->u.str_val.len + 8U);
+      (void)sbuf_put_json_str(&s, v->u.str_val);
+      if (s.oom) w->b.oom = true;
+      else fs_tc_bounded_put(w, s.buf, s.len);
+      sbuf_free(&s);
+      return;
+    }
+    case FEMU_JSON_ARRAY:
+      fs_tc_bounded_puts(w, "[");
+      for (size_t i = 0U; i < v->u.array_val.count && !w->cut; i++) {
+        if (i > 0U) fs_tc_bounded_puts(w, ",");
+        fs_tc_echo_json(w, &v->u.array_val.items[i]);
+      }
+      fs_tc_bounded_puts(w, "]");
+      return;
+    case FEMU_JSON_OBJECT:
+      fs_tc_bounded_puts(w, "{");
+      for (size_t i = 0U; i < v->u.object_val.count && !w->cut; i++) {
+        if (i > 0U) fs_tc_bounded_puts(w, ",");
+        femu_json_val_t key;
+        memset(&key, 0, sizeof(key));
+        key.kind = FEMU_JSON_STRING;
+        key.u.str_val = v->u.object_val.members[i].key;
+        fs_tc_echo_json(w, &key);
+        fs_tc_bounded_puts(w, ":");
+        fs_tc_echo_json(w, v->u.object_val.members[i].value);
+      }
+      fs_tc_bounded_puts(w, "}");
+      return;
+    default: return;
+  }
+}
+
+/* The path of the member being checked (`structured_query.where.filters[1]`), within the bound. */
+static void fs_tc_put_path(const fs_tc_checker_t *c, fs_tc_bounded_t *w) {
+  for (size_t i = 0U; i < c->depth && !w->cut; i++) {
+    const fs_tc_segment_t *s = &c->path[i];
+    if (s->field != NULL) {
+      if (w->b.len > w->start) fs_tc_bounded_puts(w, ".");
+      fs_tc_bounded_puts(w, s->field);
+    } else {
+      char idx[40];
+      (void)snprintf(idx, sizeof(idx), s->entry ? "[%zu].value" : "[%zu]", s->index);
+      fs_tc_bounded_puts(w, idx);
+    }
+  }
+}
+
+static bool fs_tc_full(const fs_tc_checker_t *c) {
+  return c->count >= FS_TC_MAX_VIOLATIONS;
+}
+
+static void fs_tc_bounded_init(fs_tc_bounded_t *w, femu_arena_t *arena) {
+  sbuf_init(&w->b, arena, 64U);
+  w->start = 0U;
+  w->cut = false;
+}
+
+/* Records a violation at the current path. `kind` selects its text:
+ * 0 `Invalid value at '<path>' (<type>), <value>`, 1 an unknown member `key`, 2 a second member
+ * `key` of `oneof`, 3 a refused timestamp of member `json` (`problem`). */
+typedef struct {
+  int kind;
+  const char *type_name;
+  const femu_json_val_t *value;
+  femu_slice_t key;
+  const char *oneof;
+  const char *json;
+  const char *problem;
+} fs_tc_violation_t;
+
+static void fs_tc_refuse(fs_tc_checker_t *c, const fs_tc_violation_t *v) {
+  if (fs_tc_full(c) || c->oom) return;
+  fs_tc_bounded_t path;
+  fs_tc_bounded_init(&path, c->arena);
+  fs_tc_put_path(c, &path);
+  femu_slice_t path_sl;
+  if (path.b.oom || !sbuf_finish_arena(&path.b, &path_sl)) {
+    c->oom = true;
+    return;
+  }
+  svc_buf_t d;
+  sbuf_init(&d, c->arena, 128U);
+  if (v->kind == 0 || v->kind == 3) {
+    (void)sbuf_puts(&d, "Invalid value at '");
+    (void)sbuf_put(&d, path_sl.ptr, path_sl.len);
+    (void)sbuf_puts(&d, "' (");
+    (void)sbuf_puts(&d, v->type_name);
+    (void)sbuf_puts(&d, "), ");
+    if (v->kind == 3) {
+      (void)sbuf_puts(&d, "Field '");
+      (void)sbuf_puts(&d, v->json);
+      (void)sbuf_puts(&d, "', ");
+      (void)sbuf_puts(&d, v->problem);
+    } else {
+      fs_tc_bounded_t echo;
+      fs_tc_bounded_init(&echo, c->arena);
+      fs_tc_echo_json(&echo, v->value);
+      if (echo.b.oom) d.oom = true;
+      else (void)sbuf_put(&d, echo.b.buf, echo.b.len);
+      sbuf_free(&echo.b);
+    }
+  } else {
+    fs_tc_bounded_t echo;
+    fs_tc_bounded_init(&echo, c->arena);
+    fs_tc_bounded_put(&echo, v->key.ptr, v->key.len);
+    if (v->kind == 1) {
+      (void)sbuf_puts(&d, "Invalid JSON payload received. Unknown name \"");
+      (void)sbuf_put(&d, echo.b.buf, echo.b.len);
+      (void)sbuf_put_byte(&d, '"');
+    } else {
+      (void)sbuf_puts(&d, "Invalid value");
+    }
+    if (path_sl.len > 0U) {
+      (void)sbuf_puts(&d, " at '");
+      (void)sbuf_put(&d, path_sl.ptr, path_sl.len);
+      (void)sbuf_put_byte(&d, '\'');
+    }
+    if (v->kind == 1) {
+      (void)sbuf_puts(&d, ": Cannot find field.");
+    } else {
+      (void)sbuf_puts(&d, " (oneof), oneof field '");
+      (void)sbuf_puts(&d, v->oneof);
+      (void)sbuf_puts(&d, "' is already set. Cannot set '");
+      (void)sbuf_put(&d, echo.b.buf, echo.b.len);
+      (void)sbuf_put_byte(&d, '\'');
+    }
+    if (echo.b.oom) d.oom = true;
+    sbuf_free(&echo.b);
+  }
+  femu_slice_t desc;
+  if (d.oom || !sbuf_finish_arena(&d, &desc)) {
+    c->oom = true;
+    return;
+  }
+  c->fields[c->count] = path_sl;
+  c->descriptions[c->count] = desc;
+  c->count++;
+}
+
+static const char *fs_tc_kind_name(const fs_tc_field_t *f) {
+  switch (f->kind) {
+    case FS_TC_INT32:
+    case FS_TC_WRAP_INT32: return "TYPE_INT32";
+    case FS_TC_INT64:
+    case FS_TC_WRAP_INT64: return "TYPE_INT64";
+    case FS_TC_DOUBLE:
+    case FS_TC_WRAP_DOUBLE: return "TYPE_DOUBLE";
+    case FS_TC_BOOL: return "TYPE_BOOL";
+    case FS_TC_STR: return "TYPE_STRING";
+    case FS_TC_BYTES: return "TYPE_BYTES";
+    case FS_TC_ENUM: return f->enumeration->type_url;
+    case FS_TC_TIMESTAMP: return "type.googleapis.com/google.protobuf.Timestamp";
+    case FS_TC_MESSAGE: return f->message->type_url;
+    case FS_TC_VALUE_MAP: return "type.googleapis.com/google.firestore.v1.MapValue.FieldsEntry";
+    default: return "";
+  }
+}
+
+static void fs_tc_refuse_value(fs_tc_checker_t *c, const fs_tc_field_t *f, const femu_json_val_t *value) {
+  fs_tc_violation_t v;
+  memset(&v, 0, sizeof(v));
+  v.kind = 0;
+  v.type_name = fs_tc_kind_name(f);
+  v.value = value;
+  fs_tc_refuse(c, &v);
+}
+
+static bool fs_tc_push(fs_tc_checker_t *c, const char *field, size_t index, bool entry) {
+  if (c->depth >= FS_TC_MAX_PATH) {
+    c->oom = true; /* deeper than the JSON parser lets a body be */
+    return false;
+  }
+  c->path[c->depth].field = field;
+  c->path[c->depth].index = index;
+  c->path[c->depth].entry = entry;
+  c->depth++;
+  return true;
+}
+
+/* An integer from a JSON number (a double with no fraction counts) or a decimal string. */
+static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max) {
+  int64_t n = 0;
+  if (v->kind == FEMU_JSON_INT64) {
+    n = v->u.int64_val;
+  } else if (v->kind == FEMU_JSON_DOUBLE) {
+    double d = v->u.double_val;
+    if (d != floor(d) || fabs(d) >= 9.0e18) return false;
+    n = (int64_t)d;
+  } else if (v->kind == FEMU_JSON_STRING) {
+    if (!fs_rust_parse_int(v->u.str_val, INT64_MIN, INT64_MAX, &n)) return false;
+  } else {
+    return false;
+  }
+  return n >= min && n <= max;
+}
+
+/* Whether the transcoder takes `v` for a scalar or enum member (`transcode.rs` check_scalar). */
+static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
+  switch (f->kind) {
+    case FS_TC_ENUM:
+      if (v->kind == FEMU_JSON_NULL || v->kind == FEMU_JSON_INT64) return true;
+      if (v->kind != FEMU_JSON_STRING) return false;
+      /* A name in any case (`eq_ignore_ascii_case`). */
+      for (size_t i = 0U; i < f->enumeration->count; i++) {
+        const char *name = f->enumeration->values[i].name;
+        bool same = strlen(name) == v->u.str_val.len;
+        for (size_t k = 0U; same && k < v->u.str_val.len; k++) {
+          uint8_t ch = v->u.str_val.ptr[k];
+          if (ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 32U);
+          same = ch == (uint8_t)name[k];
+        }
+        if (same) return true;
+      }
+      return false;
+    case FS_TC_INT32: return fs_tc_integer(v, INT32_MIN, INT32_MAX);
+    case FS_TC_INT64: return fs_tc_integer(v, INT64_MIN, INT64_MAX);
+    case FS_TC_BOOL:
+      return v->kind == FEMU_JSON_BOOL ||
+             (v->kind == FEMU_JSON_STRING &&
+              (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("true")) ||
+               femu_slice_eq(v->u.str_val, femu_slice_from_cstr("false"))));
+    case FS_TC_DOUBLE: {
+      if (v->kind == FEMU_JSON_INT64 || v->kind == FEMU_JSON_DOUBLE) return true;
+      if (v->kind != FEMU_JSON_STRING) return false;
+      femu_slice_t s = v->u.str_val;
+      if (femu_slice_eq(s, femu_slice_from_cstr("NaN")) || femu_slice_eq(s, femu_slice_from_cstr("Infinity")) ||
+          femu_slice_eq(s, femu_slice_from_cstr("-Infinity"))) {
+        return true;
+      }
+      double d = 0.0;
+      return fs_parse_double_text(s, &d) && isfinite(d);
+    }
+    case FS_TC_STR:
+    case FS_TC_BYTES: return v->kind == FEMU_JSON_STRING;
+    default: return false;
+  }
+}
+
+/* Why the transcoder refuses an RFC 3339 timestamp, if it does (`transcode.rs` timestamp_problem). */
+static const char *fs_tc_timestamp_problem(femu_slice_t text) {
+  const uint8_t *b = text.ptr;
+  size_t n = text.len;
+  bool offset_ok = (n > 0U && b[n - 1U] == 'Z') || (n > 6U && (b[n - 6U] == '+' || b[n - 6U] == '-') && b[n - 3U] == ':');
+  if (!offset_ok) {
+    return "Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.";
+  }
+  size_t year_len = 0U;
+  while (year_len < n && b[year_len] != '-') year_len++;
+  bool year_zero = false;
+  {
+    size_t i = 0U;
+    if (year_len > 0U && b[0] == '+') i = 1U;
+    bool digits = i < year_len;
+    bool all_zero = true;
+    for (size_t j = i; j < year_len; j++) {
+      if (b[j] < '0' || b[j] > '9') digits = false;
+      if (b[j] != '0') all_zero = false;
+    }
+    year_zero = digits && all_zero;
+  }
+  size_t fraction = 0U;
+  for (size_t i = 0U; i < n; i++) {
+    if (b[i] == '.') {
+      for (size_t j = i + 1U; j < n && b[j] >= '0' && b[j] <= '9'; j++) fraction++;
+      break;
+    }
+  }
+  if (year_len > 4U || year_zero || fraction > 9U) return "Timestamp value exceeds limits";
+  return NULL;
+}
+
+static void fs_tc_message(fs_tc_checker_t *c, const fs_tc_schema_t *schema, const femu_json_val_t *object);
+
+static void fs_tc_kind(fs_tc_checker_t *c, const fs_tc_field_t *f, const femu_json_val_t *v) {
+  switch (f->kind) {
+    case FS_TC_MESSAGE:
+      if (v->kind == FEMU_JSON_OBJECT) {
+        fs_tc_message(c, f->message, v);
+        return;
+      }
+      break;
+    case FS_TC_VALUE_MAP:
+      if (v->kind == FEMU_JSON_OBJECT) {
+        for (size_t i = 0U; i < v->u.object_val.count && !fs_tc_full(c) && !c->oom; i++) {
+          const femu_json_val_t *entry = v->u.object_val.members[i].value;
+          if (entry->kind != FEMU_JSON_OBJECT) continue;
+          if (!fs_tc_push(c, NULL, i, true)) return;
+          fs_tc_message(c, &kTcValue, entry);
+          c->depth--;
+        }
+        return;
+      }
+      break;
+    case FS_TC_WRAP_INT32:
+    case FS_TC_WRAP_INT64:
+    case FS_TC_WRAP_DOUBLE: {
+      /* A wrapper may also be spelled as its message, `{"value": ...}`. */
+      if (v->kind == FEMU_JSON_OBJECT && v->u.object_val.count == 1U &&
+          femu_slice_eq(v->u.object_val.members[0].key, femu_slice_from_cstr("value"))) {
+        fs_tc_kind(c, f, v->u.object_val.members[0].value);
+        return;
+      }
+      fs_tc_field_t inner = *f;
+      inner.kind = f->kind == FS_TC_WRAP_INT32 ? FS_TC_INT32 : f->kind == FS_TC_WRAP_INT64 ? FS_TC_INT64 : FS_TC_DOUBLE;
+      if (!fs_tc_push(c, "value", 0U, false)) return;
+      fs_tc_kind(c, &inner, v);
+      c->depth--;
+      return;
+    }
+    case FS_TC_TIMESTAMP:
+      if (v->kind == FEMU_JSON_STRING) {
+        const char *problem = fs_tc_timestamp_problem(v->u.str_val);
+        if (problem != NULL) {
+          fs_tc_violation_t t;
+          memset(&t, 0, sizeof(t));
+          t.kind = 3;
+          t.type_name = "type.googleapis.com/google.protobuf.Timestamp";
+          t.json = f->json;
+          t.problem = problem;
+          fs_tc_refuse(c, &t);
+        }
+        return;
+      }
+      break;
+    default:
+      if (fs_tc_scalar_ok(f, v)) return;
+      break;
+  }
+  fs_tc_refuse_value(c, f, v);
+}
+
+static void fs_tc_message(fs_tc_checker_t *c, const fs_tc_schema_t *schema, const femu_json_val_t *object) {
+  const char *oneofs[4];
+  size_t oneof_count = 0U;
+  for (size_t i = 0U; i < object->u.object_val.count; i++) {
+    if (fs_tc_full(c) || c->oom) break;
+    femu_slice_t key = object->u.object_val.members[i].key;
+    const femu_json_val_t *value = object->u.object_val.members[i].value;
+    const fs_tc_field_t *f = NULL;
+    for (size_t k = 0U; k < schema->count && f == NULL; k++) {
+      if (femu_slice_eq(key, femu_slice_from_cstr(schema->fields[k].json)) ||
+          femu_slice_eq(key, femu_slice_from_cstr(schema->fields[k].proto))) {
+        f = &schema->fields[k];
+      }
+    }
+    if (f == NULL) {
+      fs_tc_violation_t u;
+      memset(&u, 0, sizeof(u));
+      u.kind = 1;
+      u.key = key;
+      fs_tc_refuse(c, &u);
+      continue;
+    }
+    /* proto3 JSON: null is the default value, except for `NullValue`, whose only value it is. */
+    if (value->kind == FEMU_JSON_NULL && !(f->kind == FS_TC_ENUM && f->enumeration == &kFsNullValue)) continue;
+    if (f->oneof != NULL) {
+      bool seen = false;
+      for (size_t k = 0U; k < oneof_count; k++) seen = seen || strcmp(oneofs[k], f->oneof) == 0;
+      if (seen) {
+        fs_tc_violation_t o;
+        memset(&o, 0, sizeof(o));
+        o.kind = 2;
+        o.key = key;
+        o.oneof = f->oneof;
+        fs_tc_refuse(c, &o);
+        continue;
+      }
+      if (oneof_count < sizeof(oneofs) / sizeof(oneofs[0])) oneofs[oneof_count++] = f->oneof;
+    }
+    if (!fs_tc_push(c, f->proto, 0U, false)) return;
+    if (!f->repeated) {
+      fs_tc_kind(c, f, value);
+    } else if (value->kind == FEMU_JSON_ARRAY) {
+      for (size_t k = 0U; k < value->u.array_val.count && !fs_tc_full(c) && !c->oom; k++) {
+        if (!fs_tc_push(c, NULL, k, false)) return;
+        fs_tc_kind(c, f, &value->u.array_val.items[k]);
+        c->depth--;
+      }
+    } else {
+      fs_tc_refuse_value(c, f, value);
+    }
+    c->depth--;
+  }
+}
+
+/* The 400 a query body gets when its first refusal is an unknown field filter operator and the
+ * transcoder finds violations in it: production's `BadRequest`, every violation listed. Returns
+ * false when the transcoder takes the body. */
+static bool fs_reply_transcoder_refusal(const femu_json_val_t *body,
+                                        bool aggregation,
+                                        femu_arena_t *arena,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_ct,
+                                        femu_slice_t *out_body) {
+  fs_tc_checker_t *c = (fs_tc_checker_t *)femu_arena_alloc(arena, sizeof(fs_tc_checker_t));
+  if (c == NULL) {
+    (void)reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    return true;
+  }
+  memset(c, 0, sizeof(*c));
+  c->arena = arena;
+  fs_tc_message(c, aggregation ? &kTcRunAggregationQuery : &kTcRunQuery, body);
+  if (c->oom) {
+    (void)reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    return true;
+  }
+  if (c->count == 0U) return false;
+  svc_buf_t b;
+  sbuf_init(&b, arena, 512U);
+  (void)sbuf_puts(&b, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
+  svc_buf_t m;
+  sbuf_init(&m, arena, 256U);
+  for (size_t i = 0U; i < c->count; i++) {
+    if (i > 0U) (void)sbuf_put_byte(&m, '\n');
+    (void)sbuf_put(&m, c->descriptions[i].ptr, c->descriptions[i].len);
+  }
+  femu_slice_t message;
+  if (!sbuf_finish_arena(&m, &message)) b.oom = true;
+  else (void)sbuf_put_json_str(&b, message);
+  (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[");
+  for (size_t i = 0U; i < c->count; i++) {
+    if (i > 0U) (void)sbuf_put_byte(&b, ',');
+    (void)sbuf_puts(&b, "{\"description\":");
+    (void)sbuf_put_json_str(&b, c->descriptions[i]);
+    if (c->fields[i].len > 0U) {
+      (void)sbuf_puts(&b, ",\"field\":");
+      (void)sbuf_put_json_str(&b, c->fields[i]);
+    }
+    (void)sbuf_put_byte(&b, '}');
+  }
+  (void)sbuf_puts(&b, "]}]}}]");
+  if (!sbuf_finish_arena(&b, out_body)) {
+    (void)reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    return true;
+  }
+  *out_status = 400U;
+  *out_reason = "Bad Request";
+  *out_ct = "application/json";
+  return true;
+}
+
+/* Answers a `:runQuery` / `:runAggregationQuery` body the reference's parser refuses, in its
+ * words (`rest/mod.rs` query_parse_status); false when the parser reads it. */
+static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
+                                         bool aggregation,
+                                         femu_arena_t *arena,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_ct,
+                                         femu_slice_t *out_body) {
+  const char *refusal = fs_rq_body(body, aggregation, arena);
+  if (refusal == NULL) return false;
+  if (refusal == kFsQueryOom) {
+    return reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+  }
+  if (refusal == kFsQueryValueRefused) {
+    return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_ct, out_body);
+  }
+  if (refusal == kFsUnknownFieldOperator &&
+      fs_reply_transcoder_refusal(body, aggregation, arena, out_status, out_reason, out_ct, out_body)) {
+    return true;
+  }
+  femu_slice_t inner;
+  (void)reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", refusal, out_status, out_reason, out_ct, &inner);
+  svc_buf_t b;
+  sbuf_init(&b, arena, inner.len + 2U);
+  (void)sbuf_put_byte(&b, '[');
+  (void)sbuf_put(&b, inner.ptr, inner.len);
+  (void)sbuf_put_byte(&b, ']');
+  if (!sbuf_finish_arena(&b, out_body)) {
+    return reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+  }
+  return true;
+}
+
 /* --- Firestore REST route table (reference `rest/mod.rs` `classify` / `CUSTOM_METHODS`) --- */
 
 /* The plain-text 404 the reference answers for a path or method its route table does not hold. */
@@ -8141,6 +9309,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (jerr == FEMU_JSON_ERR_OOM) {
         return reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
+      if (jerr == FEMU_JSON_OK &&
+          fs_reply_query_parse_refusal(&jbody, false, arena, out_status, out_reason, out_content_type, out_body)) {
+        return true;
+      }
       if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -8248,6 +9420,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_json_err_t jerr = femu_json_parse(req->body, arena, &jbody);
       if (jerr == FEMU_JSON_ERR_OOM) {
         return reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (jerr == FEMU_JSON_OK &&
+          fs_reply_query_parse_refusal(&jbody, true, arena, out_status, out_reason, out_content_type, out_body)) {
+        return true;
       }
       if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
