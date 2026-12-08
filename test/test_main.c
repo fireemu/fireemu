@@ -17805,6 +17805,183 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   femu_arena_destroy(&arena);
 }
 
+/* --- App Check: the live server (routes on the control port, product gates, observations, reset) --- */
+
+#define ACE_PROJECT "demo-conformance"
+#define ACE_BUCKET  "demo-conformance.appspot.com"
+#define ACE_DOC     "/v1/projects/" ACE_PROJECT "/databases/(default)/documents/conf_appcheck/probe"
+#define ACE_SIGNUP  "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake-api-key"
+#define ACE_OBJECT  "/v0/b/" ACE_BUCKET "/o/conf_public%2Fprobe.txt"
+
+/* One request with `Connection: close`; returns the status code (0 when no status line came back). `headers` is
+ * zero or more complete `Name: value\r\n` lines. The response, NUL-terminated, is left in `resp`. */
+static uint16_t ace_call(femu_server_t *srv,
+                         uint16_t port,
+                         const char *method,
+                         const char *target,
+                         const char *headers,
+                         const char *content_type,
+                         const char *body,
+                         char *resp,
+                         size_t resp_cap) {
+  static char req[24576];
+  size_t body_len = body != NULL ? strlen(body) : 0U;
+  int n = snprintf(req, sizeof(req),
+                   "%s %s HTTP/1.1\r\nHost: localhost\r\n%sContent-Type: %s\r\nContent-Length: %zu\r\n"
+                   "Connection: close\r\n\r\n%s",
+                   method, target, headers != NULL ? headers : "", content_type != NULL ? content_type : "application/json",
+                   body_len, body != NULL ? body : "");
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  size_t got = loopback_exchange_eof(srv, port, (const uint8_t *)req, (size_t)n, (uint8_t *)resp, resp_cap);
+  resp[got < resp_cap ? got : resp_cap - 1U] = '\0';
+  unsigned status = 0U;
+  if (got < 12U || sscanf(resp, "HTTP/1.1 %u", &status) != 1) return 0U;
+  return (uint16_t)status;
+}
+
+static void ace_exchange(femu_server_t *srv, char *out_token, size_t cap) {
+  static char resp[16384];
+  CHECK(ace_call(srv, srv->bound_http_port, "POST", "/v1/projects/" ACE_PROJECT "/apps/" AC_APP ":exchangeDebugToken",
+                 NULL, NULL, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":false}", resp, sizeof(resp)) == 200U);
+  const char *body = strstr(resp, "\r\n\r\n");
+  CHECK(body != NULL && strstr(body, "\"ttl\":\"3600s\"") != NULL);
+  CHECK(m6_json_extract_string_field(body, "token", out_token, cap));
+}
+
+static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
+  static const char k_config[] =
+      "{\"schemaVersion\":1,\"profile\":\"emulator\",\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\","
+      "\"tokenTtlSeconds\":3600,\"apps\":[{\"projectId\":\"" ACE_PROJECT "\",\"projectNumber\":\"1234567890\","
+      "\"appId\":\"" AC_APP "\",\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]}],"
+      "\"services\":{\"auth\":\"enforced\",\"firestore\":\"enforced\",\"storage\":\"enforced\"}}}";
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = ACE_PROJECT;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  cfg.storage_port_enabled = true;
+  cfg.appcheck_config_json = k_config;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t cport = srv.bound_http_port, dport = srv.bound_firestore_port, sport = srv.bound_storage_port;
+  static char resp[65536];
+  char control[160];
+  snprintf(control, sizeof(control), "Authorization: Bearer %s\r\n", srv.control_token);
+
+  /* The exchange and the JWKS are served on the control port without a control token. */
+  static char token[4096];
+  ace_exchange(&srv, token, sizeof(token));
+  CHECK(ace_call(&srv, cport, "GET", "/v1/jwks", NULL, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"kty\":\"RSA\"") != NULL && strstr(resp, "\"alg\":\"RS256\"") != NULL &&
+        strstr(resp, "\"d\":") == NULL);
+  CHECK(ace_call(&srv, cport, "POST", "/v1beta/projects/" ACE_PROJECT "/apps/" AC_APP ":exchangeDebugToken", NULL, NULL,
+                 "{\"debugToken\":\"00000000-0000-4000-8000-000000000000\"}", resp, sizeof(resp)) == 403U);
+  CHECK(strstr(resp, "App attestation failed.") != NULL);
+  /* Debug-token management needs the control token on every method; listing never returns a secret. */
+  static const char k_tokens[] = "/emulator/v1/projects/" ACE_PROJECT "/apps/" AC_APP "/debugTokens";
+  CHECK(ace_call(&srv, cport, "GET", k_tokens, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(strstr(resp, "CONTROL_TOKEN_REQUIRED") != NULL);
+  CHECK(ace_call(&srv, cport, "POST", k_tokens, NULL, NULL, "{\"generate\":true}", resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, AC_SECRET) == NULL && strstr(resp, AC_DIGEST) == NULL);
+
+  char with_token[4200];
+  snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
+  static const char k_bad[] = "X-Firebase-AppCheck: not-a-token\r\n";
+  char folded[4300];
+  snprintf(folded, sizeof(folded), "X-Firebase-AppCheck: %s, not-a-token\r\n", token);
+  char twice[8400];
+  snprintf(twice, sizeof(twice), "X-Firebase-AppCheck: %sX-Firebase-AppCheck: %s\r\n", with_token + 21, token);
+
+  /* Firestore REST: the owner credential bypasses; otherwise missing, invalid, folded and repeated fields are
+   * denied with 403 PERMISSION_DENIED before any effect, and a valid token is admitted. */
+  CHECK(ace_call(&srv, dport, "PATCH", ACE_DOC, "Authorization: Bearer owner\r\n", NULL,
+                 "{\"fields\":{\"seeded\":{\"booleanValue\":true}}}", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(strstr(resp, "\"status\":\"PERMISSION_DENIED\"") != NULL);
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, k_bad, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, folded, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, twice, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, with_token, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, dport, "PATCH", ACE_DOC, k_bad, NULL, "{\"fields\":{\"seeded\":{\"booleanValue\":false}}}", resp,
+                 sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, dport, "DELETE", ACE_DOC, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, "Authorization: Bearer owner\r\n", NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "false") == NULL); /* The denied write changed nothing, the denied delete removed nothing */
+
+  /* Identity Toolkit on the control port: a denied sign-up creates no account, so the same email is still free. */
+  static const char k_signup[] = "{\"email\":\"ac-e2e@example.com\",\"password\":\"secret12\",\"returnSecureToken\":true}";
+  CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, NULL, NULL, k_signup, resp, sizeof(resp)) == 403U);
+  CHECK(strstr(resp, "\"status\":\"PERMISSION_DENIED\"") != NULL && strstr(resp, "APP_CHECK_REQUIRED") != NULL);
+  CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, k_bad, NULL, k_signup, resp, sizeof(resp)) == 403U);
+  CHECK(strstr(resp, "APP_CHECK_INVALID") != NULL);
+  CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, folded, NULL, k_signup, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, with_token, NULL, k_signup, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"idToken\"") != NULL);
+
+  /* Cloud Storage port: the JSON API with the owner credential bypasses, and so does server-side traffic (loopback
+   * `Host`, no browser evidence; `storageServerRequests` defaults to `loopback`). A browser-shaped JSON API request
+   * and the Firebase dialect are gated. */
+  CHECK(ace_call(&srv, sport, "POST", "/upload/storage/v1/b/" ACE_BUCKET "/o?uploadType=media&name=conf_public%2Fprobe.txt",
+                 "Authorization: Bearer owner\r\n", "text/plain", "probe", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, sport, "GET", "/storage/v1/b/" ACE_BUCKET "/o/conf_public%2Fprobe.txt", NULL, NULL, NULL, resp,
+                 sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, sport, "GET", "/storage/v1/b/" ACE_BUCKET "/o/conf_public%2Fprobe.txt",
+                 "Origin: http://localhost:3000\r\n", NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, sport, "GET", ACE_OBJECT, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(strstr(resp, "\"status\":\"PERMISSION_DENIED\"") != NULL);
+  CHECK(ace_call(&srv, sport, "GET", ACE_OBJECT, k_bad, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, sport, "GET", ACE_OBJECT, folded, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, sport, "GET", ACE_OBJECT, with_token, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, sport, "DELETE", ACE_OBJECT, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, sport, "GET", ACE_OBJECT, with_token, NULL, NULL, resp, sizeof(resp)) == 200U);
+
+  /* Observations: control token on every method; the body names the stable failure reasons, never a token. */
+  static const char k_obs[] = "/v1/sessions/default/appCheck/observations";
+  CHECK(ace_call(&srv, cport, "GET", k_obs, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"firestore\"") != NULL && strstr(resp, "\"storage\"") != NULL && strstr(resp, "\"auth\"") != NULL);
+  CHECK(strstr(resp, token) == NULL);
+  CHECK(ace_call(&srv, cport, "GET", "/v1/sessions/other/appCheck/observations", control, NULL, NULL, resp,
+                 sizeof(resp)) == 404U);
+
+  /* A reset rotates the project epoch: the earlier token stops verifying, a fresh exchange works. */
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/reset", control, NULL, "{}", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, with_token, NULL, k_signup, resp, sizeof(resp)) == 403U);
+  CHECK(strstr(resp, "APP_CHECK_INVALID") != NULL);
+  ace_exchange(&srv, token, sizeof(token));
+  snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
+  CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, with_token, NULL, k_signup, resp, sizeof(resp)) == 200U);
+
+  femu_server_destroy(&srv);
+}
+
+/* A configuration that leaves App Check disabled serves none of its routes and gates nothing. */
+static FEMU_TEST_NOINLINE void test_appcheck_server_disabled(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = ACE_PROJECT;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static char resp[16384];
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1/projects/" ACE_PROJECT "/apps/" AC_APP ":exchangeDebugToken",
+                 NULL, NULL, "{\"debugToken\":\"" AC_SECRET "\"}", resp, sizeof(resp)) != 200U);
+  CHECK(ace_call(&srv, srv.bound_http_port, "GET", "/v1/jwks", NULL, NULL, NULL, resp, sizeof(resp)) != 200U);
+  CHECK(ace_call(&srv, srv.bound_firestore_port, "GET", ACE_DOC, "X-Firebase-AppCheck: not-a-token\r\n", NULL, NULL,
+                 resp, sizeof(resp)) == 404U);
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", ACE_SIGNUP, "X-Firebase-AppCheck: not-a-token\r\n", NULL,
+                 "{\"returnSecureToken\":true}", resp, sizeof(resp)) == 200U);
+  femu_server_destroy(&srv);
+
+  /* A malformed `appCheck` section refuses to start rather than run with enforcement silently off. */
+  cfg.appcheck_config_json = "{\"appCheck\":{\"enabled\":false,\"services\":{\"firestore\":\"enforced\"}}}";
+  CHECK(!femu_server_init(&srv, &cfg));
+  cfg.appcheck_config_json = "{\"appCheck\":{\"enabled\":true,\"bogus\":1}}";
+  CHECK(!femu_server_init(&srv, &cfg));
+}
+
 static FEMU_TEST_NOINLINE void test_appcheck_rsa_primitives(void) {
   /* Known answer produced by OpenSSL (`openssl dgst -sha256 -sign`) with a key that was discarded: only the
    * public modulus and one signature are kept here. */
@@ -17982,6 +18159,8 @@ int main(void) {
   test_appcheck_verifier();
   test_appcheck_admission_and_observations();
   test_appcheck_debug_token_management();
+  test_appcheck_server_enforced();
+  test_appcheck_server_disabled();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif

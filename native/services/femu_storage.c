@@ -1,4 +1,5 @@
 #include "femu_services_internal.h"
+#include "femu_appcheck.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -1819,6 +1820,10 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
                              "Invalid percent-encoding or UTF-8 in object name",
                              out_status, out_reason, out_content_type, out_body);
+  }
+  if (!femu_appcheck_gate_storage_http1(svc->appcheck, req, default_project_id, is_gcs, admin_bypass, now, arena,
+                                        out_status, out_reason, out_content_type, out_body)) {
+    return true; /* App Check denied the request before the rules and any mutation */
   }
   if (is_gcs && !admin_bypass) {
     return femu_services_reply_svc_err(
@@ -4172,6 +4177,14 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
 }
 
 static bool se_principal(se_ctx_t *c, bool gcs) {
+  /* App Check first: before the Auth credential, the rules and any mutation. The JSON API bypasses only with the
+   * emulator's exact owner credential. */
+  femu_slice_t presented = femu_slice_from_cstr("");
+  bool owner_credential = se_hdr(c, "authorization", &presented) && se_is(presented, "Bearer owner");
+  if (!femu_appcheck_gate_storage_http1(c->svc->appcheck, c->req, c->project, gcs, owner_credential, c->now, c->arena,
+                                        c->status, c->reason, c->ct, c->body)) {
+    return false;
+  }
   if (gcs) {
     /* The official emulator serves the JSON API to the Admin SDK without credentials. */
     c->owner = true;

@@ -72,7 +72,7 @@ def main() -> int:
     profile = config.get("profile", "emulator")
     if profile != "emulator":
         note(f"C版にはプロファイルの切り替えが無い。`{profile}`の指定は反映されない")
-    for key in sorted(set(config) - {"schemaVersion", "profile", "firestore", "storage"}):
+    for key in sorted(set(config) - {"schemaVersion", "profile", "firestore", "storage", "appCheck"}):
         note(f"C版が解釈しない設定キー: {key}")
     firestore_cfg = config.get("firestore", {})
     for key in sorted(set(firestore_cfg) - {"rules"}):
@@ -83,6 +83,12 @@ def main() -> int:
 
     workdir = Path(tempfile.mkdtemp(prefix="femu-exec-"))
     ready_file = workdir / "ready.json"
+    # App Checkの節はそのまま`femu_cli up --app-check-config`へ渡す（検証はC版が参照実装の規則で行い、不正なら起動しない）。
+    app_check_cfg = config.get("appCheck")
+    if app_check_cfg is not None:
+        app_check_path = workdir / "app-check.json"
+        app_check_path.write_text(json.dumps({"appCheck": app_check_cfg}), encoding="utf-8")
+        up_args += ["--app-check-config", str(app_check_path)]
     runner = REPO / "tools" / "runner-node" / "femu_runner.mjs"
     daemon = subprocess.Popen([str(FEMU_CLI), "up", "--ready-file", str(ready_file),
                                "--runner-script", str(runner), *up_args],
@@ -120,6 +126,11 @@ def main() -> int:
         # 参照実装はAuthを制御ポートと同じソケットで受け、適合テストはこのホストへ制御APIも送る。
         env["FIREBASE_AUTH_EMULATOR_HOST"] = ready["controlUrl"].split("://", 1)[1].rstrip("/")
         env["FIREBASE_FIRESTORE_EMULATOR_ADDRESS"] = env.get("FIRESTORE_EMULATOR_HOST", "")
+        # 参照実装はApp Checkの交換・JWKSを制御ポートで受け、有効なときだけこのホストを子に渡す。
+        if isinstance(app_check_cfg, dict) and app_check_cfg.get("enabled") is True:
+            env["FIREEMU_APP_CHECK_EMULATOR_HOST"] = env["FIREBASE_AUTH_EMULATOR_HOST"]
+        else:
+            env.pop("FIREEMU_APP_CHECK_EMULATOR_HOST", None)
 
         rules = firestore_cfg.get("rules")
         if rules:

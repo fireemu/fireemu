@@ -344,6 +344,9 @@ typedef struct {
   femu_svc_auth_stage_event_fn_t on_auth_stage_event;
   femu_svc_trigger_batch_fn_t on_trigger_batch_commit;
   femu_svc_trigger_batch_fn_t on_trigger_batch_abort;
+
+  /* App Check (`femu_appcheck.h`), owned by the server; `NULL` admits everything. */
+  struct femu_appcheck *appcheck;
 } femu_services_t;
 
 bool femu_services_init_with_csprng(femu_services_t *svc,

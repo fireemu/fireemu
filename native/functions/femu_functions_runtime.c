@@ -27,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "femu_appcheck.h"
 #include "femu_crypto.h"
 #include "femu_json.h"
 
@@ -887,13 +888,6 @@ static bool rt_is_stopping(const femu_fn_runtime_t *rt) {
   return !rt || rt->shutting_down || (rt->srv && rt->srv->stop_requested);
 }
 
-static void rt_derive_appcheck_secret(const femu_fn_runtime_t *rt, uint8_t out_key[32]) {
-  static const char k_label[] = "fireemu-appcheck-hs256-v1";
-  femu_hmac_sha256(rt->srv->services.jwt_secret,
-                   femu_slice_from_bytes((const uint8_t *)k_label, sizeof(k_label) - 1U),
-                   out_key);
-}
-
 static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *reason) {
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
   rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
@@ -1539,76 +1533,33 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
       }
     }
 
-    /* Cryptographically verify `X-Firebase-AppCheck` against domain-separated HS256 secret
-     * `HMAC-SHA256(jwt_secret, "fireemu-appcheck-hs256-v1")`, `project_id`, virtual clock
-     * (`iat <= now < exp`), and current `rt->outbox.epoch`. */
+    /* `X-Firebase-AppCheck` goes through the one App Check verifier every product uses (RS256 with this process's
+     * key, project, audience, virtual clock, registered and enabled app, current project epoch). Zero values,
+     * several values, a folded or malformed value and any failed check all leave the request without an app. */
     bool appcheck_admitted = false;
-    if (appcheck_cnt == 1U && appcheck_val.len > 0U) {
-      uint8_t ac_key[32];
-      rt_derive_appcheck_secret(rt, ac_key);
-      femu_jwt_verified_t vjwt;
-      if (femu_jwt_decode_and_verify(
-              appcheck_val, femu_slice_from_bytes(ac_key, 32U), false, &arena, &vjwt) == FEMU_CRYPTO_OK &&
-          vjwt.payload.kind == FEMU_JSON_OBJECT) {
-        char exp_iss[128];
-        char exp_aud[128];
-        snprintf(exp_iss, sizeof(exp_iss), "https://firebaseappcheck.googleapis.com/%s", rt->srv->project_id);
-        snprintf(exp_aud, sizeof(exp_aud), "projects/%s", rt->srv->project_id);
-
-        const femu_json_val_t *jiss = femu_json_object_get(&vjwt.payload, femu_slice_from_cstr("iss"));
-        const femu_json_val_t *jaud = femu_json_object_get(&vjwt.payload, femu_slice_from_cstr("aud"));
-        const femu_json_val_t *jsub = femu_json_object_get(&vjwt.payload, femu_slice_from_cstr("sub"));
-        const femu_json_val_t *jiat = femu_json_object_get(&vjwt.payload, femu_slice_from_cstr("iat"));
-        const femu_json_val_t *jexp = femu_json_object_get(&vjwt.payload, femu_slice_from_cstr("exp"));
-        const femu_json_val_t *jepoch = femu_json_object_get(&vjwt.payload, femu_slice_from_cstr("fireemu_epoch"));
-
-        bool iss_ok = (jiss && jiss->kind == FEMU_JSON_STRING &&
-                       femu_slice_eq(jiss->u.str_val, femu_slice_from_cstr(exp_iss)));
-        bool aud_ok = false;
-        if (jaud && jaud->kind == FEMU_JSON_STRING) {
-          aud_ok = femu_slice_eq(jaud->u.str_val, femu_slice_from_cstr(exp_aud));
-        } else if (jaud && jaud->kind == FEMU_JSON_ARRAY) {
-          for (size_t ai = 0U; ai < jaud->u.array_val.count; ai++) {
-            const femu_json_val_t *el = &jaud->u.array_val.items[ai];
-            if (el->kind == FEMU_JSON_STRING &&
-                femu_slice_eq(el->u.str_val, femu_slice_from_cstr(exp_aud))) {
-              aud_ok = true;
-              break;
-            }
-          }
+    {
+      /* Only the count matters once there are several: two or more values are malformed. */
+      femu_slice_t presented[2] = {appcheck_val, appcheck_val};
+      femu_appcheck_decision_t acd;
+      femu_appcheck_admit(rt->srv->services.appcheck, FEMU_APPCHECK_SVC_FUNCTIONS,
+                          femu_slice_from_cstr(rt->srv->project_id), "http", femu_slice_from_cstr(def->name),
+                          FEMU_APPCHECK_BYPASS_NONE, presented, appcheck_cnt > 2U ? 2U : appcheck_cnt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()),
+                          &arena, &acd);
+      if (acd.has_identity) {
+        fn_dynbuf_t app_json;
+        fn_db_init(&app_json, acd.claims_json.len + acd.app_id.len + 64U);
+        fn_db_puts(&app_json, "{\"appId\":");
+        fn_db_put_json_str(&app_json, (const char *)acd.app_id.ptr, acd.app_id.len);
+        fn_db_puts(&app_json, ",\"token\":");
+        fn_db_append(&app_json, (const char *)acd.claims_json.ptr, acd.claims_json.len);
+        fn_db_puts(&app_json, "}");
+        if (!app_json.oom &&
+            femu_base64_std_encode(femu_slice_from_bytes((const uint8_t *)app_json.buf, app_json.len), &arena,
+                                   &verified_appcheck_b64) == FEMU_CRYPTO_OK) {
+          verified_appcheck_hdr = appcheck_val;
+          appcheck_admitted = true;
         }
-        bool sub_ok = (jsub && jsub->kind == FEMU_JSON_STRING && jsub->u.str_val.len > 0U);
-        femu_i128_t now_inst = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-        int64_t now_ms_s = rt_i128_to_epoch_ms(now_inst);
-        int64_t now_sec = now_ms_s >= 0 ? (now_ms_s / 1000) : ((now_ms_s - 999) / 1000);
-        bool time_ok = (jiat && jiat->kind == FEMU_JSON_INT64 &&
-                        jexp && jexp->kind == FEMU_JSON_INT64 &&
-                        jiat->u.int64_val <= now_sec &&
-                        now_sec < jexp->u.int64_val);
-        bool epoch_ok = (jepoch && jepoch->kind == FEMU_JSON_INT64 &&
-                         jepoch->u.int64_val >= 0 &&
-                         (uint64_t)jepoch->u.int64_val == rt->outbox.epoch);
-
-        if (iss_ok && aud_ok && sub_ok && time_ok && epoch_ok) {
-          femu_slice_t payload_json = femu_slice_from_cstr("{}");
-          (void)femu_json_write(&vjwt.payload, &arena, &payload_json);
-          fn_dynbuf_t app_json;
-          fn_db_init(&app_json, payload_json.len + jsub->u.str_val.len + 64U);
-          fn_db_puts(&app_json, "{\"appId\":");
-          fn_db_put_json_str(&app_json, (const char *)jsub->u.str_val.ptr, jsub->u.str_val.len);
-          fn_db_puts(&app_json, ",\"token\":");
-          fn_db_append(&app_json, (const char *)payload_json.ptr, payload_json.len);
-          fn_db_puts(&app_json, "}");
-          if (!app_json.oom &&
-              femu_base64_std_encode(
-                  femu_slice_from_bytes((const uint8_t *)app_json.buf, app_json.len),
-                  &arena,
-                  &verified_appcheck_b64) == FEMU_CRYPTO_OK) {
-            verified_appcheck_hdr = appcheck_val;
-            appcheck_admitted = true;
-          }
-          fn_db_free(&app_json);
-        }
+        fn_db_free(&app_json);
       }
     }
 
@@ -3451,7 +3402,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     return true;
   }
 
-  /* 9. `POST /v1/sessions/default/appCheck:mintToken` (signed HS256 App Check token for tests) */
+  /* 9. `POST /v1/sessions/default/appCheck:mintToken` (an RS256 App Check token for tests) */
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) && rp.segment_count == 4U &&
       femu_slice_eq(rp.segments[0], femu_slice_from_cstr("v1")) &&
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("sessions")) &&
@@ -3519,52 +3470,17 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     int64_t iat = now_sec + iat_off_sec;
     int64_t exp = iat + ttl_sec;
 
-    fn_dynbuf_t claims;
-    fn_db_init(&claims, 256U);
-    fn_db_puts(&claims, "{\"iss\":");
-    {
-      fn_dynbuf_t iss;
-      fn_db_init(&iss, proj_id.len + 64U);
-      fn_db_puts(&iss, "https://firebaseappcheck.googleapis.com/");
-      fn_db_append(&iss, (const char *)proj_id.ptr, proj_id.len);
-      if (iss.oom) claims.oom = true;
-      fn_db_put_json_str(&claims, iss.buf ? iss.buf : "", iss.len);
-      fn_db_free(&iss);
-    }
-    fn_db_puts(&claims, ",\"aud\":[");
-    {
-      fn_dynbuf_t aud;
-      fn_db_init(&aud, proj_id.len + 16U);
-      fn_db_puts(&aud, "projects/");
-      fn_db_append(&aud, (const char *)proj_id.ptr, proj_id.len);
-      if (aud.oom) claims.oom = true;
-      fn_db_put_json_str(&claims, aud.buf ? aud.buf : "", aud.len);
-      fn_db_free(&aud);
-    }
-    fn_db_puts(&claims, "],\"sub\":");
-    fn_db_put_json_str(&claims, (const char *)app_id.ptr, app_id.len);
-    fn_db_puts(&claims, ",\"app_id\":");
-    fn_db_put_json_str(&claims, (const char *)app_id.ptr, app_id.len);
-    fn_db_printf(&claims,
-                 ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"fireemu_epoch\":%" PRIu64 "}",
-                 iat,
-                 exp,
-                 rt->outbox.epoch);
-
-    uint8_t ac_key[32];
-    rt_derive_appcheck_secret(rt, ac_key);
+    /* Signed by the App Check module with this process's RS256 key, so the token verifies exactly like one the
+     * debug-token exchange issued (the app is registered on first use, in a project of its own if needed). */
     femu_slice_t jwt_tok = femu_slice_from_bytes(NULL, 0U);
-    if (claims.oom ||
-        femu_jwt_encode_hs256(femu_slice_from_bytes((const uint8_t *)claims.buf, claims.len),
-                              femu_slice_from_bytes(ac_key, 32U),
-                              &arena,
-                              &jwt_tok) != FEMU_CRYPTO_OK) {
-      fn_db_free(&claims);
+    if (!femu_appcheck_mint_test_token(rt->srv->services.appcheck, proj_id, app_id, iat, exp, &arena, &jwt_tok)) {
       femu_arena_destroy(&arena);
-      femu_server_send_conn_json(rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
+      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
+                                 "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"the App Check "
+                                 "registry refused this app or project\"}}",
+                                 ka);
       return true;
     }
-    fn_db_free(&claims);
 
     fn_dynbuf_t out;
     fn_db_init(&out, jwt_tok.len + app_id.len + 128U);

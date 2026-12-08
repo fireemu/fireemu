@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "FemuPbWire.h"
+#include "femu_appcheck.h"
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
@@ -575,6 +576,73 @@ static bool control_port_serves_auth(femu_slice_t path) {
   return false;
 }
 
+/* App Check lives with the services so every product gate reaches it. It is created even without a configuration:
+ * callables verify App Check tokens whatever the product modes are, and the control plane mints test tokens. */
+static bool init_appcheck(femu_server_t *srv, const char *config_json) {
+  srv->services.appcheck = femu_appcheck_create();
+  if (srv->services.appcheck == NULL) return false;
+  if (config_json == NULL) return true;
+  char err[256] = {0};
+  if (!femu_appcheck_configure(srv->services.appcheck, femu_slice_from_cstr(config_json), err, sizeof(err))) {
+    fprintf(stderr, "femu_server_init: invalid appCheck configuration: %s\n", err);
+    return false;
+  }
+  return true;
+}
+
+/* The App Check routes of the control port (reference `app_check.rs`): the exchange and the JWKS are public, the
+ * debug-token management routes check the control token themselves on every method. `false` leaves the request to
+ * the ordinary routing (not an App Check route, or App Check is not enabled). */
+static bool serve_appcheck_route(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  if (!femu_appcheck_is_served(srv->services.appcheck) || !femu_appcheck_is_route(req->path_raw)) return false;
+  uint16_t status = 500U;
+  const char *reason = "Internal Server Error";
+  femu_slice_t body = femu_slice_from_bytes(NULL, 0U);
+  femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  if (!femu_appcheck_handle_http1(srv->services.appcheck, req, request_token_matches(srv, req),
+                                  femu_slice_from_cstr(srv->project_id), now, &srv->scratch_arena, &status, &reason,
+                                  &body)) {
+    return false;
+  }
+  static const femu_http_header_t k_no_store[1] = {
+      {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+  send_http1_slice(srv, c, status, reason, "application/json", k_no_store, 1U, body, req->keep_alive);
+  return true;
+}
+
+/* `GET /v1/sessions/{session}/appCheck/observations` (reference `control.rs` `app_check_observations`): the body
+ * carries the stable failure reasons public responses collapse, so every method needs the control token. Only the
+ * `default` session exists here. `false` when the path is not this route. */
+static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  static const char k_prefix[] = "/v1/sessions/";
+  static const char k_suffix[] = "/appCheck/observations";
+  femu_slice_t p = req->path_raw;
+  size_t pn = sizeof(k_prefix) - 1U, sn = sizeof(k_suffix) - 1U;
+  if (p.len < pn + sn || memcmp(p.ptr, k_prefix, pn) != 0 || memcmp(p.ptr + p.len - sn, k_suffix, sn) != 0) {
+    return false;
+  }
+  bool ka = req->keep_alive;
+  if (!request_token_matches(srv, req)) {
+    send_http1_json(srv, c, 403U, "Forbidden",
+                    "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : App "
+                    "Check observations carry privileged failure reasons and need Authorization: Bearer <control token> "
+                    "on every method\"}}",
+                    ka);
+    return true;
+  }
+  femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
+  femu_slice_t body = femu_slice_from_bytes(NULL, 0U);
+  if (!femu_slice_eq(session, femu_slice_from_cstr("default"))) {
+    send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
+  } else if (!femu_appcheck_observations_json(srv->services.appcheck, session, femu_slice_from_cstr(srv->project_id),
+                                              &srv->scratch_arena, &body)) {
+    send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+  } else {
+    send_http1_slice(srv, c, 200U, "OK", "application/json", NULL, 0U, body, ka);
+  }
+  return true;
+}
+
 /* --- Control Plane HTTP/1.1 Dispatcher (`TestWorld` parity) --- */
 
 static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
@@ -628,6 +696,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         "{\"schemaVersion\":1,\"virtualClock\":true,\"snapshots\":true,\"h2cGrpc\":true,\"functions\":true}", ka);
     return;
   }
+
+  if (serve_appcheck_observations(srv, c, req)) return;
 
   femu_i128_t reading = os_monotonic_ns();
   if (femu_slice_eq(m, femu_slice_from_cstr("GET")) &&
@@ -2807,6 +2877,8 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
     } else if (c->is_storage_port) {
       handle_storage_port_http1(srv, c, &req);
+    } else if (c->is_control && serve_appcheck_route(srv, c, &req)) {
+      /* App Check exchange, JWKS or debug-token management, served before the control API */
     } else if (c->is_control && !control_port_serves_auth(req.path_raw)) {
       handle_control_http1(srv, c, &req);
     } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
@@ -3039,6 +3111,10 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     femu_server_destroy(srv);
     return false;
   }
+  if (!init_appcheck(srv, cfg->appcheck_config_json)) {
+    femu_server_destroy(srv);
+    return false;
+  }
 
   femu_i128_t init_mono = os_monotonic_ns();
   if (cfg->pinned_clock) {
@@ -3221,6 +3297,8 @@ void femu_server_destroy(femu_server_t *srv) {
     femu_fd_close_safe(&srv->storage_listen_fd);
   }
   femu_event_loop_destroy(&srv->loop);
+  femu_appcheck_destroy(srv->services.appcheck);
+  srv->services.appcheck = NULL;
   femu_services_destroy(&srv->services);
   femu_btree_destroy(&srv->store);
   femu_arena_destroy(&srv->scratch_arena);

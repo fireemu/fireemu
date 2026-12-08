@@ -39,6 +39,7 @@ typedef struct {
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
   bool storage_port_enabled; /* Open the dedicated Cloud Storage port (`--storage-port`) */
   uint16_t storage_port;     /* Its port (`0` = ephemeral) */
+  const char *appcheck_config_json; /* Optional configuration document carrying `appCheck` (`NULL` = disabled) */
 } femu_server_config_t;
 
 typedef struct {

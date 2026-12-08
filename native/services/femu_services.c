@@ -5,6 +5,7 @@
 
 #include "femu_services.h"
 #include "femu_services_internal.h"
+#include "femu_appcheck.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -489,6 +490,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   svc->db_incarnation++;
   svc->mutation_seq++;
   tx_clear_all_and_history(svc, false);
+  femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
   svc->history_head = svc->snap_history_head[slot];
   svc->history_count = svc->snap_history_count[slot];
   for (size_t j = 0U; j < FEMU_TX_HISTORY_SLOTS; j++) {
@@ -540,6 +542,7 @@ void femu_services_reset_all(femu_services_t *svc) {
   svc->db_incarnation++;
   svc->mutation_seq++;
   tx_clear_all_and_history(svc, true);
+  femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a reset stop verifying */
 }
 
 void femu_services_bump_incarnation(femu_services_t *svc) {
@@ -7652,6 +7655,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   }
 
   /* 2. Identity Toolkit Auth REST, Secure Token JWT refresh, & Auth Emulator Inspection / Wipe */
+  if (!femu_appcheck_gate_auth_http1(svc->appcheck, req, &rp, default_project_id, admin_bypass, now, arena, out_status,
+                                     out_reason, out_content_type, out_body)) {
+    return true; /* App Check denied the request before any Auth work */
+  }
   if (femu_auth_dispatch_http1(svc,
                                req,
                                &rp,
@@ -7680,6 +7687,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         (!fs_is_known_custom_method(rp.custom_method) ||
          !femu_slice_eq(req->method, femu_slice_from_cstr("POST")))) {
       return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
+    }
+    if (!femu_appcheck_gate_firestore_http1(svc->appcheck, req, proj, rp.custom_method, admin_bypass, now, arena,
+                                            out_status, out_reason, out_content_type, out_body)) {
+      return true; /* App Check denied the request before Security Rules and any effect */
     }
     if (!fs_database_id_is_valid(db)) {
       /* A name that cannot be a database id names no database (`decode.rs` `UnknownDatabase`). */

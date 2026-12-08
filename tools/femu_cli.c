@@ -991,6 +991,23 @@ static void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) 
   femu_arena_destroy(&arena);
 }
 
+/* Reads a configuration document carrying `appCheck` (at most 1 MiB, no NUL byte). `NULL` on any failure. */
+static char *read_appcheck_config(const char *path) {
+  FILE *fp = fopen(path, "rb");
+  if (fp == NULL) return NULL;
+  enum { k_max = 1024 * 1024 };
+  char *buf = (char *)malloc((size_t)k_max + 1U);
+  size_t n = buf != NULL ? fread(buf, 1U, (size_t)k_max + 1U, fp) : 0U;
+  bool failed = buf == NULL || ferror(fp) || n > (size_t)k_max || memchr(buf, '\0', n) != NULL;
+  fclose(fp);
+  if (failed) {
+    free(buf);
+    return NULL;
+  }
+  buf[n] = '\0';
+  return buf;
+}
+
 static int cmd_up(int argc, char **argv) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -1000,6 +1017,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.project_id = "demo-fireemu";
   const char *only_arg = NULL;
   char auto_fn_dir[512] = {0};
+  char *appcheck_config = NULL;
 
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--firestore-port") == 0 && i + 1 < argc) {
@@ -1029,10 +1047,20 @@ static int cmd_up(int argc, char **argv) {
       cfg.control_token_override = argv[++i];
     } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
       only_arg = argv[++i];
+    } else if (strcmp(argv[i], "--app-check-config") == 0 && i + 1 < argc) {
+      /* A JSON document with an `appCheck` section (the reference's configuration file shape) */
+      free(appcheck_config);
+      appcheck_config = read_appcheck_config(argv[++i]);
+      if (appcheck_config == NULL) {
+        fprintf(stderr, "femu_cli up: cannot read --app-check-config '%s'\n", argv[i]);
+        return 2;
+      }
+      cfg.appcheck_config_json = appcheck_config;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
       ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
+      free(appcheck_config);
       return 2;
     }
   }
@@ -1051,10 +1079,12 @@ static int cmd_up(int argc, char **argv) {
   femu_server_t srv;
   if (!femu_server_init(&srv, &cfg)) {
     fprintf(stderr, "femu_cli up: failed to initialize server\n");
+    free(appcheck_config);
     return 1;
   }
   int rc = femu_server_run(&srv);
   femu_server_destroy(&srv);
+  free(appcheck_config);
   return rc;
 }
 
