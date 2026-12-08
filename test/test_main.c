@@ -13646,6 +13646,268 @@ static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
   femu_arena_destroy(&arena);
 }
 
+/* One request of the admin-lifecycle tests: status and body text (NUL-terminated by the dispatcher's arena). */
+typedef struct {
+  femu_services_t *svc;
+  femu_arena_t *arena;
+  femu_i128_t now;
+  femu_http_header_t xh[12];
+  size_t xhc;
+  femu_slice_t body;
+} al_ctx_t;
+
+static uint16_t al_req(al_ctx_t *c, bool admin, const char *method, const char *path, const char *body) {
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  return m6_dispatch_req(c->svc, c->arena, c->now, method, path, "", admin ? &admin_h : NULL, admin ? 1U : 0U,
+                         femu_slice_from_cstr(body), c->xh, &c->xhc, &c->body);
+}
+
+static bool al_has(const al_ctx_t *c, const char *needle) {
+  return c->body.len > 0U && strstr((const char *)c->body.ptr, needle) != NULL;
+}
+
+/* The Admin SDK's account management routes (reference `identity_toolkit.rs`: `admin_create`,
+ * `admin_batch_create`, `admin_batch_delete`, `create_session_cookie`, `emulator_route` config) and the
+ * refresh answer's `access_token`. Bulk creation and deletion and the session cookie are the administrator's. */
+static FEMU_TEST_NOINLINE void test_m8_admin_account_lifecycle(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  static const char kAccounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
+
+  /* 1. Create with every field; the answer names the account and its address. */
+  CHECK(al_req(&c, true, "POST", kAccounts,
+               "{\"localId\":\"alice\",\"email\":\"alice@example.com\",\"emailVerified\":true,\"password\":\"password123\","
+               "\"displayName\":\"Alice\",\"photoUrl\":\"https://example.com/a.png\",\"phoneNumber\":\"+1 (555) 555-0001\","
+               "\"disabled\":false}") == 200U);
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#SignupNewUserResponse\"") && al_has(&c, "\"localId\":\"alice\"") &&
+        al_has(&c, "\"email\":\"alice@example.com\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+15555550001\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"alice\"") && al_has(&c, "\"emailVerified\":true") &&
+        al_has(&c, "\"photoUrl\":\"https://example.com/a.png\"") && al_has(&c, "\"phoneNumber\":\"+15555550001\"") &&
+        al_has(&c, "\"providerId\":\"phone\"") && al_has(&c, "\"providerId\":\"password\"") &&
+        !al_has(&c, "lastLoginAt") && !al_has(&c, "password123"));
+  /* Without the administrator's credential the route creates nothing. */
+  CHECK(al_req(&c, false, "POST", kAccounts, "{\"localId\":\"mallory\"}") != 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"mallory\"]}") == 200U);
+  CHECK(!al_has(&c, "mallory"));
+  /* Refusals, each leaving the store as it was. */
+  static const struct {
+    const char *body;
+    const char *want;
+  } kRefused[] = {
+      {"{\"localId\":\"alice\",\"email\":\"other@example.com\"}", "DUPLICATE_LOCAL_ID"},
+      {"{\"email\":\"ALICE@example.com\"}", "EMAIL_EXISTS"},
+      {"{\"phoneNumber\":\"+15555550001\"}", "PHONE_NUMBER_EXISTS"},
+      {"{\"phoneNumber\":\"5555550001\"}", "INVALID_PHONE_NUMBER : Invalid format."},
+      {"{\"password\":\"password123\"}", "INVALID_ARGUMENT : password requires an email"},
+      {"{\"email\":\"weak@example.com\",\"password\":\"12345\"}", "WEAK_PASSWORD"},
+      {"{\"displayName\":\"a\\u0000b\"}", "INVALID_ARGUMENT : displayName must not contain control characters"},
+      {"{\"photoUrl\":\"a\\u001fb\"}", "INVALID_ARGUMENT : photoUrl must not contain control characters"},
+      {"{\"localId\":\"bad\\u0001id\"}", "INVALID_LOCAL_ID"},
+  };
+  size_t entries = svc.auth_store.entry_count;
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    CHECK(al_req(&c, true, "POST", kAccounts, kRefused[i].body) == 400U);
+    CHECK(al_has(&c, kRefused[i].want));
+    CHECK(svc.auth_store.entry_count == entries);
+  }
+  {
+    /* A uid longer than 256 UTF-16 units is the backend's failure and is not stored (`local_id_too_long`). */
+    static char long_id[512];
+    char u257[258];
+    memset(u257, 'u', 257U);
+    u257[257] = '\0';
+    snprintf(long_id, sizeof(long_id), "{\"localId\":\"%s\"}", u257);
+    CHECK(al_req(&c, true, "POST", kAccounts, long_id) == 500U);
+    CHECK(svc.auth_store.entry_count == entries);
+  }
+  /* A generated uid has the official shape. */
+  CHECK(al_req(&c, true, "POST", kAccounts, "{}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"femuUser00000000000000000001\"") && al_has(&c, "\"email\":\"\""));
+
+  /* 2. The refresh answer carries the ID token as `access_token` too (the client SDK reads that member). */
+  static char refresh[512], id_token[4096], req[4600];
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"alice@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "refreshToken", refresh, sizeof(refresh)));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", id_token, sizeof(id_token)));
+  snprintf(req, sizeof(req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", refresh);
+  CHECK(al_req(&c, false, "POST", "/securetoken.googleapis.com/v1/token", req) == 200U);
+  CHECK(al_has(&c, "\"access_token\":\"") && al_has(&c, "\"project_id\":\"p1\""));
+
+  /* 3. Import: a row is created with its federated identity, claims and phone factor; a row naming an
+   *    existing uid is refused by index and overwrites nothing; nobody but the administrator imports. */
+  static const char kImport[] =
+      "{\"users\":[{\"localId\":\"imp1\",\"email\":\"imp1@example.com\",\"emailVerified\":true,\"displayName\":\"Imported\","
+      "\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\",\"providerUserInfo\":[{\"providerId\":\"google.com\","
+      "\"rawId\":\"g-imp1\"}],\"mfaInfo\":[{\"mfaEnrollmentId\":\"imp1-factor\",\"phoneInfo\":\"+15555550077\"}]},"
+      "{\"localId\":\"alice\",\"email\":\"collides@example.com\"},"
+      "{\"email\":\"nolocalid@example.com\"},"
+      "{\"localId\":\"imp2\",\"email\":\"alice@example.com\"},"
+      "{\"localId\":\"imp3\",\"email\":\"imp3@example.com\",\"mfaInfo\":[{\"phoneInfo\":\"+15555550078\"}]}]}";
+  CHECK(al_req(&c, false, "POST", "/v1/projects/p1/accounts:batchCreate", kImport) != 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"imp1\"]}") == 200U);
+  CHECK(!al_has(&c, "imp1"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate", kImport) == 200U);
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#UploadAccountResponse\""));
+  CHECK(al_has(&c, "{\"index\":1,\"message\":\"localId belongs to an existing account - can not overwrite.\"}"));
+  CHECK(al_has(&c, "{\"index\":2,\"message\":\"localId is missing\"}"));
+  CHECK(al_has(&c, "{\"index\":3,\"message\":\"((Auth Emulator does not support importing duplicate email: alice@example.com))\"}"));
+  CHECK(al_has(&c, "{\"index\":4,\"message\":\"Second factor account requires email to be verified.\"}"));
+  CHECK(!al_has(&c, "\"index\":0"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"imp1\",\"imp2\",\"imp3\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"imp1\"") && al_has(&c, "\"providerId\":\"google.com\"") &&
+        al_has(&c, "\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\"") && !al_has(&c, "imp2") && !al_has(&c, "imp3"));
+  CHECK(al_has(&c, "\"mfaInfo\":[{\"mfaEnrollmentId\":\"imp1-factor\",\"displayName\":null,"
+                   "\"enrolledAt\":\"2023-11-14T23:03:20Z\",\"phoneInfo\":\"+15555550077\"}]"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"email\":[\"alice@example.com\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"alice\"") && al_has(&c, "\"displayName\":\"Alice\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate", "{\"users\":[]}") == 400U);
+  CHECK(al_has(&c, "MISSING_USER_ACCOUNT"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+               "{\"users\":[{\"localId\":\"d\"},{\"localId\":\"d\"}]}") == 400U);
+  CHECK(al_has(&c, "DUPLICATE_LOCAL_ID : d"));
+
+  /* 4. A session cookie: the session's claims under the cookie issuer and lifetime, unsigned. */
+  static const char kCookie[] = "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie";
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"validDuration\":\"3600\"}", id_token);
+  CHECK(al_req(&c, false, "POST", kCookie, req) != 200U);
+  CHECK(!al_has(&c, "sessionCookie"));
+  CHECK(al_req(&c, true, "POST", kCookie, req) == 200U);
+  {
+    static char cookie[4096];
+    CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "sessionCookie", cookie, sizeof(cookie)));
+    char *dot1 = strchr(cookie, '.');
+    CHECK(dot1 != NULL);
+    char *dot2 = strchr(dot1 + 1, '.');
+    CHECK(dot2 != NULL && dot2[1] == '\0'); /* no signature */
+    femu_slice_t header, payload;
+    CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)cookie, (size_t)(dot1 - cookie)), &arena, &header) ==
+          FEMU_CRYPTO_OK);
+    CHECK(femu_slice_eq(header, femu_slice_from_cstr("{\"alg\":\"none\"}")));
+    CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)dot1 + 1, (size_t)(dot2 - dot1 - 1)), &arena,
+                                &payload) == FEMU_CRYPTO_OK);
+    char *text = (char *)femu_arena_alloc(&arena, payload.len + 1U);
+    CHECK(text != NULL);
+    memcpy(text, payload.ptr, payload.len);
+    text[payload.len] = '\0';
+    CHECK(strstr(text, "\"iss\":\"https://session.firebase.google.com/p1\"") != NULL);
+    CHECK(strstr(text, "\"sub\":\"alice\"") != NULL && strstr(text, "\"iat\":1700003000") != NULL &&
+          strstr(text, "\"exp\":1700006600") != NULL && strstr(text, "\"sign_in_provider\":\"password\"") != NULL);
+  }
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"validDuration\":\"60\"}", id_token);
+  CHECK(al_req(&c, true, "POST", kCookie, req) == 400U && al_has(&c, "INVALID_DURATION"));
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"validDuration\":\"1209601\"}", id_token);
+  CHECK(al_req(&c, true, "POST", kCookie, req) == 400U && al_has(&c, "INVALID_DURATION"));
+  CHECK(al_req(&c, true, "POST", kCookie, "{\"validDuration\":\"3600\"}") == 400U && al_has(&c, "MISSING_ID_TOKEN"));
+  CHECK(al_req(&c, true, "POST", kCookie, "{\"idToken\":7}") == 400U && al_has(&c, "INVALID_ID_TOKEN"));
+  CHECK(al_req(&c, true, "POST", kCookie, "{\"idToken\":\"not-a-jwt\"}") == 400U && al_has(&c, "INVALID_ID_TOKEN"));
+
+  /* 5. Bulk deletion: an enabled account needs `force`; an unknown id is skipped silently. */
+  static const char kBatchDelete[] = "/v1/projects/p1/accounts:batchDelete";
+  CHECK(al_req(&c, false, "POST", kBatchDelete, "{\"localIds\":[\"alice\"],\"force\":true}") != 200U);
+  CHECK(al_req(&c, true, "POST", kBatchDelete, "{\"localIds\":[]}") == 400U && al_has(&c, "LOCAL_ID_LIST_EXCEEDS_LIMIT"));
+  CHECK(al_req(&c, true, "POST", kBatchDelete, "{\"localIds\":[\"nobody\",\"alice\"]}") == 200U);
+  CHECK(al_has(&c, "{\"index\":1,\"localId\":\"alice\",\"message\":\"NOT_DISABLED : Disable the account before batch deletion.\"}"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"alice\"]}") == 200U);
+  CHECK(al_has(&c, "\"localId\":\"alice\""));
+  CHECK(al_req(&c, true, "POST", kBatchDelete, "{\"localIds\":[\"alice\",\"nobody\",\"imp1\"],\"force\":true}") == 200U);
+  CHECK(c.body.len == 2U && memcmp(c.body.ptr, "{}", 2U) == 0);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup",
+               "{\"localId\":[\"alice\",\"imp1\"],\"email\":[\"alice@example.com\"],\"phoneNumber\":[\"+15555550001\"]}") == 200U);
+  CHECK(!al_has(&c, "localId"));
+  /* The address, the number and the federated identity are free again. */
+  CHECK(al_req(&c, true, "POST", kAccounts, "{\"localId\":\"alice2\",\"email\":\"alice@example.com\",\"phoneNumber\":\"+15555550001\"}") ==
+        200U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* The emulator's project configuration and what improved email privacy hides (reference `emulator_route`,
+ * `sign_in_with_password`, `send_oob_code`, `create_auth_uri`, `update`). */
+static FEMU_TEST_NOINLINE void test_m8_email_privacy_config(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  static const char kConfig[] = "/emulator/v1/projects/p1/config";
+  static const char kOff[] =
+      "{\"signIn\":{\"allowDuplicateEmails\":false},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false}}";
+  static const char kOn[] =
+      "{\"signIn\":{\"allowDuplicateEmails\":false},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}";
+  static char id_token[4096], req[4600];
+
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signUp", "{\"email\":\"known@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", id_token, sizeof(id_token)));
+  CHECK(al_req(&c, false, "GET", kConfig, "") == 200U);
+  CHECK(c.body.len == sizeof(kOff) - 1U && memcmp(c.body.ptr, kOff, c.body.len) == 0);
+
+  /* Off: the answers tell a known address from an unknown one. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"known@example.com\",\"password\":\"wrong\"}") == 400U);
+  CHECK(al_has(&c, "INVALID_PASSWORD"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"ghost@example.com\"}") == 400U);
+  CHECK(al_has(&c, "EMAIL_NOT_FOUND"));
+
+  /* A value that is no boolean changes nothing; a boolean is applied and read back. */
+  CHECK(al_req(&c, false, "PATCH", kConfig, "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":\"yes\"}}") == 200U);
+  CHECK(c.body.len == sizeof(kOff) - 1U && memcmp(c.body.ptr, kOff, c.body.len) == 0);
+  CHECK(al_req(&c, false, "PATCH", kConfig, "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}") == 200U);
+  CHECK(c.body.len == sizeof(kOn) - 1U && memcmp(c.body.ptr, kOn, c.body.len) == 0);
+  CHECK(al_req(&c, false, "GET", kConfig, "") == 200U);
+  CHECK(c.body.len == sizeof(kOn) - 1U && memcmp(c.body.ptr, kOn, c.body.len) == 0);
+  CHECK(al_req(&c, false, "POST", kConfig, "{}") == 405U);
+
+  /* On: a wrong password and an unknown address are one answer; a reset for an unknown address is answered
+   * as sent and creates no code; the sign-in methods of an address are not told; a session cannot move its
+   * address without proving the new one. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"known@example.com\",\"password\":\"wrong\"}") == 400U);
+  CHECK(al_has(&c, "INVALID_LOGIN_CREDENTIALS") && !al_has(&c, "INVALID_PASSWORD"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"ghost@example.com\",\"password\":\"password123\"}") == 400U);
+  CHECK(al_has(&c, "INVALID_LOGIN_CREDENTIALS") && !al_has(&c, "EMAIL_NOT_FOUND"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword", "{\"email\":\"known@example.com\",\"password\":\"password123\"}") == 200U);
+  size_t entries = svc.auth_store.entry_count;
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"ghost@example.com\"}") == 200U);
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#GetOobConfirmationCodeResponse\"") && al_has(&c, "\"email\":\"ghost@example.com\""));
+  CHECK(svc.auth_store.entry_count == entries);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:createAuthUri",
+               "{\"identifier\":\"known@example.com\",\"continueUri\":\"http://localhost\"}") == 200U);
+  CHECK(al_has(&c, "sessionId") && !al_has(&c, "registered") && !al_has(&c, "signinMethods") && !al_has(&c, "allProviders"));
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"email\":\"moved@example.com\"}", id_token);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update", req) == 400U);
+  CHECK(al_has(&c, "OPERATION_NOT_ALLOWED : Please verify the new email before changing email."));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"email\":[\"known@example.com\"]}") == 200U);
+  CHECK(al_has(&c, "known@example.com"));
+
+  /* Wiping the accounts keeps the configuration (it belongs to the project, not to an account). */
+  CHECK(al_req(&c, false, "DELETE", "/emulator/v1/projects/p1/accounts", "") == 200U);
+  CHECK(al_req(&c, false, "GET", kConfig, "") == 200U);
+  CHECK(c.body.len == sizeof(kOn) - 1U && memcmp(c.body.ptr, kOn, c.body.len) == 0);
+  CHECK(al_req(&c, false, "PATCH", kConfig, "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false}}") == 200U);
+  CHECK(c.body.len == sizeof(kOff) - 1U && memcmp(c.body.ptr, kOff, c.body.len) == 0);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* `accounts:signInWithCustomToken` under the emulator profile (reference `identity_toolkit.rs`,
  * `sign_in_with_custom_token`, and `jwt.rs`, `decode_token` without a signer): the token is an unsigned JWT
  * (`alg: none`, empty signature) for the custom-token audience, or strict JSON; anything signed, an ID token
@@ -18247,6 +18509,8 @@ int main(void) {
   test_m8_auth_route_refusals();
   test_m8_update_validates_email_and_password();
   test_m8_sign_in_with_custom_token();
+  test_m8_admin_account_lifecycle();
+  test_m8_email_privacy_config();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();

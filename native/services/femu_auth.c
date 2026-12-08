@@ -172,6 +172,11 @@ typedef struct {
   int64_t valid_since_sec;
   /* Set by any custom-token sign-in (`identity_toolkit.rs`, `sign_in_with_custom_token`). */
   bool custom_auth;
+  /* Enrolled second factors as stored: an array of `{mfaEnrollmentId, displayName?, enrolledAt, phoneInfo}`
+   * (a phone factor) or `{..., totpSecret}` (a TOTP factor; the secret never leaves the store). */
+  const femu_json_val_t *mfa_factors;
+  /* When set (`ptr != NULL`), the JSON array text written instead of `mfa_factors`; empty for no factor. */
+  femu_slice_t mfa_factors_json;
 } auth_user_rec_t;
 
 /* A stored millisecond epoch: an optional minus sign (an instant before 1970) and decimal digits, as this
@@ -307,6 +312,8 @@ static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("customAuth"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->custom_auth = v->u.bool_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("mfaFactors"));
+  if (v != NULL && v->kind == FEMU_JSON_ARRAY && v->u.array_val.count > 0U) out->mfa_factors = v;
 
   v = femu_json_object_get(ju, femu_slice_from_cstr("providerUserInfo"));
   if (v != NULL && v->kind == FEMU_JSON_ARRAY) {
@@ -387,6 +394,20 @@ static bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena,
     (void)femu_sbuf_put(&b, tb, (size_t)tn);
   }
   if (u->custom_auth) (void)femu_sbuf_puts(&b, ",\"customAuth\":true");
+  if (u->mfa_factors_json.ptr != NULL) {
+    if (u->mfa_factors_json.len > 0U) {
+      (void)femu_sbuf_puts(&b, ",\"mfaFactors\":");
+      (void)femu_sbuf_put(&b, u->mfa_factors_json.ptr, u->mfa_factors_json.len);
+    }
+  } else if (u->mfa_factors != NULL) {
+    femu_slice_t factors_text;
+    if (femu_json_write(u->mfa_factors, arena, &factors_text) != FEMU_JSON_OK) {
+      femu_sbuf_free(&b);
+      return false;
+    }
+    (void)femu_sbuf_puts(&b, ",\"mfaFactors\":");
+    (void)femu_sbuf_put(&b, factors_text.ptr, factors_text.len);
+  }
   if (u->provider_count > 0U) {
     (void)femu_sbuf_puts(&b, ",\"providerUserInfo\":[");
     for (size_t i = 0U; i < u->provider_count; i++) {
@@ -531,6 +552,51 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u) {
   }
 }
 
+static femu_slice_t auth_json_str_member(const femu_json_val_t *obj, const char *name) {
+  const femu_json_val_t *v = obj != NULL && obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(name)) : NULL;
+  return (v != NULL && v->kind == FEMU_JSON_STRING) ? v->u.str_val : femu_slice_from_bytes(NULL, 0U);
+}
+
+/* A phone number as a pending-credential answer shows it (`obfuscate_phone_number`): the `+`, the last four
+ * digits, and `*` for every digit between. */
+static void auth_put_obfuscated_phone(femu_sbuf_t *b, femu_slice_t phone) {
+  (void)femu_sbuf_put_byte(b, '"');
+  for (size_t i = 0U; i < phone.len; i++) {
+    bool shown = i == 0U || i + 4U >= phone.len;
+    (void)femu_sbuf_put_byte(b, shown ? phone.ptr[i] : (uint8_t)'*');
+  }
+  (void)femu_sbuf_put_byte(b, '"');
+}
+
+/* `mfaInfo` (`identity_toolkit.rs`, `mfa_info`): every enrolled factor in enrollment order, a TOTP factor as
+ * an empty `totpInfo` (its secret is never part of an answer), a phone factor with its number, obfuscated in
+ * a pending-credential answer. */
+static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bool redacted) {
+  (void)femu_sbuf_put_byte(b, '[');
+  for (size_t i = 0U; factors != NULL && i < factors->u.array_val.count; i++) {
+    const femu_json_val_t *f = &factors->u.array_val.items[i];
+    femu_slice_t name = auth_json_str_member(f, "displayName");
+    femu_slice_t phone = auth_json_str_member(f, "phoneInfo");
+    if (i > 0U) (void)femu_sbuf_put_byte(b, ',');
+    (void)femu_sbuf_puts(b, "{\"mfaEnrollmentId\":");
+    (void)femu_sbuf_put_json_str(b, auth_json_str_member(f, "mfaEnrollmentId"));
+    (void)femu_sbuf_puts(b, ",\"displayName\":");
+    if (name.ptr != NULL) (void)femu_sbuf_put_json_str(b, name);
+    else (void)femu_sbuf_puts(b, "null");
+    (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
+    (void)femu_sbuf_put_json_str(b, auth_json_str_member(f, "enrolledAt"));
+    if (phone.ptr == NULL) {
+      (void)femu_sbuf_puts(b, ",\"totpInfo\":{}}");
+      continue;
+    }
+    (void)femu_sbuf_puts(b, ",\"phoneInfo\":");
+    if (redacted) auth_put_obfuscated_phone(b, phone);
+    else (void)femu_sbuf_put_json_str(b, phone);
+    (void)femu_sbuf_put_byte(b, '}');
+  }
+  (void)femu_sbuf_put_byte(b, ']');
+}
+
 /* One `users[]` element of a lookup, a download or a query. A member without a value is absent, the password
  * hash is the redacted marker, and the stored session epoch and parsed claims are not part of it. Returns
  * `false` only when out of memory. */
@@ -554,6 +620,10 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   auth_put_password_hash(b, u);
   auth_put_account_times(b, u);
   if (u->custom_auth) (void)femu_sbuf_puts(b, ",\"customAuth\":true");
+  if (u->mfa_factors != NULL) {
+    (void)femu_sbuf_puts(b, ",\"mfaInfo\":");
+    auth_put_mfa_info(b, u->mfa_factors, false);
+  }
   (void)femu_sbuf_put_byte(b, '}');
   return true;
 }
@@ -1524,6 +1594,17 @@ static femu_slice_t auth_id_token_sign_in_provider(const femu_services_t *svc, f
   return jp->u.str_val;
 }
 
+/* The claims of an ID token `verify_id_token_uid` already accepted. */
+static bool auth_id_token_claims(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out) {
+  femu_jwt_verified_t jv;
+  if (femu_jwt_decode_and_verify(tok, svc->jwt_secret, false, arena, &jv) != FEMU_CRYPTO_OK ||
+      jv.payload.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  *out = jv.payload;
+  return true;
+}
+
 /* `SetAccountInfoResponse` up to, and without, its closing brace (`account_update_answer`): the account's
  * address and verification, profile, providers and redacted password hash, and `newEmail` after the
  * session's own address change. */
@@ -2044,6 +2125,877 @@ static bool auth_mfa_enrollment_start(const femu_services_t *svc,
                                   out_content_type, out_body);
 }
 
+/* --- Shared Pieces of the Administrator's Account Routes --- */
+
+static bool auth_reply_oom(femu_arena_t *arena,
+                           uint16_t *out_status,
+                           const char **out_reason,
+                           const char **out_content_type,
+                           femu_slice_t *out_body) {
+  return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+}
+
+static bool auth_reply_json_ok(femu_sbuf_t *b,
+                               femu_arena_t *arena,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body) {
+  if (!femu_sbuf_finish_arena(b, out_body)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* Production's generic backend failure (`backend_internal_error`). */
+static bool auth_reply_backend_error(uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body) {
+  *out_status = 500U;
+  *out_reason = "Internal Server Error";
+  *out_content_type = "application/json";
+  *out_body = femu_slice_from_cstr(
+      "{\"error\":{\"code\":500,\"message\":\"Internal error encountered.\",\"errors\":[{\"message\":\"Internal error "
+      "encountered.\",\"domain\":\"global\",\"reason\":\"backendError\"}],\"status\":\"INTERNAL\"}}");
+  return true;
+}
+
+/* Whether text holds a control character (Rust's `char::is_control`: U+0000-001F and U+007F-009F). */
+static bool auth_has_control_character(femu_slice_t s) {
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    if (c < 0x20U || c == 0x7FU) return true;
+    if (c == 0xC2U && i + 1U < s.len && s.ptr[i + 1U] >= 0x80U && s.ptr[i + 1U] <= 0x9FU) return true;
+  }
+  return false;
+}
+
+static size_t auth_utf16_units(femu_slice_t s) {
+  size_t units = 0U;
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    if ((c & 0xC0U) == 0x80U) continue;
+    units += c >= 0xF0U ? 2U : 1U;
+  }
+  return units;
+}
+
+#define FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS 256U
+#define FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES 4096U
+
+/* E.164 as `validate_phone_number` reads it: `+` and 7 to 15 digits. */
+static bool auth_phone_is_e164(femu_slice_t phone) {
+  if (phone.len < 8U || phone.len > 16U || phone.ptr[0] != (uint8_t)'+') return false;
+  for (size_t i = 1U; i < phone.len; i++) {
+    if (phone.ptr[i] < (uint8_t)'0' || phone.ptr[i] > (uint8_t)'9') return false;
+  }
+  return true;
+}
+
+static uint8_t auth_keypad_digit(uint8_t upper) {
+  static const char kKeypad[] = "22233344455566677778889999";
+  return (uint8_t)kKeypad[upper - (uint8_t)'A'];
+}
+
+/* `normalize_phone_number`: a leading `+`, separators dropped, letters as their keypad digits, no leading
+ * zero, and E.164 afterwards. Returns `false` for a number that is none; `*out` is arena memory. */
+static bool auth_normalize_phone(femu_slice_t phone, femu_arena_t *arena, femu_slice_t *out, bool *out_oom) {
+  *out_oom = false;
+  if (phone.len < 2U || phone.len > 64U || phone.ptr[0] != (uint8_t)'+') return false;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, phone.len);
+  if (buf == NULL) {
+    *out_oom = true;
+    return false;
+  }
+  size_t n = 0U;
+  buf[n++] = (uint8_t)'+';
+  for (size_t i = 1U; i < phone.len; i++) {
+    uint8_t c = phone.ptr[i];
+    if (c >= (uint8_t)'0' && c <= (uint8_t)'9') buf[n++] = c;
+    else if (c == ' ' || c == '-' || c == '(' || c == ')' || c == '.' || c == '/') continue;
+    else if (c >= 'a' && c <= 'z') buf[n++] = auth_keypad_digit((uint8_t)(c - 32U));
+    else if (c >= 'A' && c <= 'Z') buf[n++] = auth_keypad_digit(c);
+    else return false;
+  }
+  *out = femu_slice_from_bytes(buf, n);
+  return n > 1U && buf[1] != (uint8_t)'0' && auth_phone_is_e164(*out);
+}
+
+/* A request member that must be a string when present: `*out` is NULL-pointed when absent or null. Returns
+ * `false` for any other type. */
+static bool auth_opt_str(const femu_json_val_t *obj, const char *name, femu_slice_t *out) {
+  *out = femu_slice_from_bytes(NULL, 0U);
+  const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
+  if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
+  if (v->kind != FEMU_JSON_STRING) return false;
+  *out = v->u.str_val.ptr != NULL ? v->u.str_val : femu_slice_from_cstr("");
+  return true;
+}
+
+static bool auth_opt_bool(const femu_json_val_t *obj, const char *name, bool fallback, bool *out) {
+  *out = fallback;
+  const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
+  if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
+  if (v->kind != FEMU_JSON_BOOL) return false;
+  *out = v->u.bool_val;
+  return true;
+}
+
+/* Writes the account and every index that names it into a staged tree. */
+static bool auth_staged_put_user(femu_cow_btree_t *staged, const auth_user_rec_t *u, femu_arena_t *arena) {
+  femu_slice_t record;
+  femu_slice_t key = auth_uid_key(arena, u->uid);
+  if (key.ptr == NULL || !serialize_stored_user(u, arena, &record) ||
+      femu_btree_upsert(staged, key, record, NULL) != FEMU_STORE_OK) {
+    return false;
+  }
+  if (u->email.len > 0U) {
+    key = auth_email_key(arena, u->email);
+    if (key.ptr == NULL || femu_btree_upsert(staged, key, u->uid, NULL) != FEMU_STORE_OK) return false;
+  }
+  if (u->phone_number.len > 0U) {
+    key = auth_phone_key(arena, u->phone_number);
+    if (key.ptr == NULL || femu_btree_upsert(staged, key, u->uid, NULL) != FEMU_STORE_OK) return false;
+  }
+  for (size_t i = 0U; i < u->provider_count; i++) {
+    key = auth_idp_key(arena, u->providers[i].provider_id, u->providers[i].raw_id);
+    if (key.ptr == NULL || femu_btree_upsert(staged, key, u->uid, NULL) != FEMU_STORE_OK) return false;
+  }
+  return true;
+}
+
+/* Removes the account and every index that names it from a staged tree. */
+static bool auth_staged_remove_user(femu_cow_btree_t *staged, const auth_user_rec_t *u, femu_arena_t *arena) {
+  femu_slice_t key;
+  if (u->email.len > 0U) {
+    key = auth_email_key(arena, u->email);
+    if (key.ptr == NULL || femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
+  }
+  if (u->phone_number.len > 0U) {
+    key = auth_phone_key(arena, u->phone_number);
+    if (key.ptr == NULL || femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
+  }
+  for (size_t i = 0U; i < u->provider_count; i++) {
+    key = auth_idp_key(arena, u->providers[i].provider_id, u->providers[i].raw_id);
+    if (key.ptr == NULL || femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
+  }
+  key = auth_uid_key(arena, u->uid);
+  return key.ptr != NULL && femu_btree_remove(staged, key, NULL) == FEMU_STORE_OK;
+}
+
+static bool auth_index_names(const femu_cow_btree_t *tree, femu_slice_t key, femu_slice_t *out_uid) {
+  return key.ptr != NULL && femu_btree_get(tree, key, out_uid);
+}
+
+/* --- Project Configuration of the Emulator (`emulator_route`, "config") --- */
+
+static const char kAuthConfigKey[] = "cfg/project";
+
+typedef struct {
+  bool allow_duplicate_emails;
+  bool improved_email_privacy;
+} auth_project_config_t;
+
+/* The stored configuration; both switches are off until a PATCH sets them. */
+static auth_project_config_t auth_load_project_config(const femu_cow_btree_t *tree) {
+  auth_project_config_t config = {false, false};
+  femu_slice_t stored;
+  if (femu_btree_get(tree, femu_slice_from_cstr(kAuthConfigKey), &stored) && stored.len == 2U) {
+    config.allow_duplicate_emails = stored.ptr[0] == (uint8_t)'1';
+    config.improved_email_privacy = stored.ptr[1] == (uint8_t)'1';
+  }
+  return config;
+}
+
+static const femu_json_val_t *auth_json_path2(const femu_json_val_t *obj, const char *outer, const char *inner) {
+  const femu_json_val_t *o = obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(outer)) : NULL;
+  return (o != NULL && o->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(o, femu_slice_from_cstr(inner)) : NULL;
+}
+
+/* `GET` and `PATCH /emulator/v1/projects/{p}/config`. A PATCH applies the switches the request names as
+ * booleans and answers the whole document; `client.permissions` is ignored, as the official emulator ignores
+ * it. `allowDuplicateEmails` is kept and answered; this emulator's accounts keep one owner per address. */
+static bool auth_emulator_config(femu_services_t *svc,
+                                 const femu_http1_req_t *req,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_slice_t *out_body) {
+  bool is_get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
+  if (!is_get && !femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"))) {
+    (void)auth_reply_invalid(arena, "METHOD_NOT_ALLOWED", out_status, out_reason, out_content_type, out_body);
+    *out_status = 405U;
+    *out_reason = "Method Not Allowed";
+    return true;
+  }
+  auth_project_config_t config = auth_load_project_config(&svc->auth_store);
+  if (!is_get) {
+    femu_json_val_t body;
+    memset(&body, 0, sizeof(body));
+    if (req->body.len > 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
+      return auth_reply_invalid(arena, "Malformed JSON", out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *dup = auth_json_path2(&body, "signIn", "allowDuplicateEmails");
+    const femu_json_val_t *privacy = auth_json_path2(&body, "emailPrivacyConfig", "enableImprovedEmailPrivacy");
+    if (dup != NULL && dup->kind == FEMU_JSON_BOOL) config.allow_duplicate_emails = dup->u.bool_val;
+    if (privacy != NULL && privacy->kind == FEMU_JSON_BOOL) config.improved_email_privacy = privacy->u.bool_val;
+    uint8_t stored[2] = {config.allow_duplicate_emails ? (uint8_t)'1' : (uint8_t)'0',
+                         config.improved_email_privacy ? (uint8_t)'1' : (uint8_t)'0'};
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&svc->auth_store, &staged);
+    if (femu_btree_upsert(&staged, femu_slice_from_cstr(kAuthConfigKey), femu_slice_from_bytes(stored, 2U), NULL) !=
+        FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 128U);
+  (void)femu_sbuf_puts(&b, config.allow_duplicate_emails ? "{\"signIn\":{\"allowDuplicateEmails\":true}"
+                                                         : "{\"signIn\":{\"allowDuplicateEmails\":false}");
+  (void)femu_sbuf_puts(&b, config.improved_email_privacy
+                               ? ",\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}"
+                               : ",\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false}}");
+  return auth_reply_json_ok(&b, arena, out_status, out_reason, out_content_type, out_body);
+}
+
+/* `DELETE /emulator/v1/projects/{p}/accounts`: every account, code and session goes; the project's
+ * configuration stays (`AuthStore::clear` leaves `config` alone). An empty fork is adopted so that named
+ * snapshots of the store stay intact. */
+static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
+  femu_slice_t config_key = femu_slice_from_cstr(kAuthConfigKey);
+  femu_slice_t stored;
+  bool has_config = femu_btree_get(&svc->auth_store, config_key, &stored);
+  femu_slice_t kept = has_config ? femu_svc_arena_dup(arena, stored) : femu_slice_from_bytes(NULL, 0U);
+  if (has_config && kept.ptr == NULL) return false;
+  femu_cow_btree_t empty_auth;
+  femu_btree_init(&empty_auth);
+  if (has_config && femu_btree_upsert(&empty_auth, config_key, kept, NULL) != FEMU_STORE_OK) {
+    femu_btree_destroy(&empty_auth);
+    return false;
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &empty_auth);
+  return true;
+}
+
+/* --- Admin `POST projects/{p}/accounts` (`admin_create`) --- */
+
+/* What an account creation request asks for, each text bounded and free of control characters. */
+typedef struct {
+  femu_slice_t uid, email, password, phone, display_name, photo_url;
+  bool email_verified, disabled;
+} auth_admin_create_request_t;
+
+/* Reads and judges the request in the reference's order. Returns the refusal's message, NULL when the
+ * request holds, or "" when out of memory. */
+static const char *auth_admin_create_parse(const femu_services_t *svc,
+                                           const femu_json_val_t *jb,
+                                           femu_arena_t *arena,
+                                           auth_admin_create_request_t *out) {
+  memset(out, 0, sizeof(*out));
+  femu_slice_t raw_phone;
+  if (!auth_opt_str(jb, "email", &out->email) || !auth_opt_str(jb, "password", &out->password) ||
+      !auth_opt_str(jb, "phoneNumber", &raw_phone) || !auth_opt_str(jb, "localId", &out->uid) ||
+      !auth_opt_str(jb, "displayName", &out->display_name) || !auth_opt_str(jb, "photoUrl", &out->photo_url) ||
+      !auth_opt_bool(jb, "emailVerified", false, &out->email_verified) ||
+      !auth_opt_bool(jb, "disabled", false, &out->disabled)) {
+    return "INVALID_ARGUMENT : a member has the wrong type";
+  }
+  if (out->password.ptr != NULL) {
+    const char *weak = auth_registration_password_refusal(out->password);
+    if (weak != NULL) return weak;
+    if (out->email.ptr == NULL) return "INVALID_ARGUMENT : password requires an email";
+  }
+  if (raw_phone.ptr != NULL) {
+    bool oom = false;
+    if (!auth_normalize_phone(raw_phone, arena, &out->phone, &oom)) return oom ? "" : "INVALID_PHONE_NUMBER : Invalid format.";
+    femu_slice_t owner;
+    if (auth_index_names(&svc->auth_store, auth_phone_key(arena, out->phone), &owner)) return "PHONE_NUMBER_EXISTS";
+  }
+  if (auth_has_control_character(out->display_name)) return "INVALID_ARGUMENT : displayName must not contain control characters";
+  if (auth_has_control_character(out->photo_url)) return "INVALID_ARGUMENT : photoUrl must not contain control characters";
+  if (out->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || out->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
+    return "INVALID_ARGUMENT : a profile member is too long";
+  }
+  if (out->email.ptr != NULL && !auth_email_storable(out->email)) return "INVALID_EMAIL";
+  return NULL;
+}
+
+/* The administrator creates an account with any of an address, a password, a number and a profile, enabled
+ * or not; it has not signed in. Nothing is stored unless every part holds. */
+static bool auth_admin_create(femu_services_t *svc,
+                              const femu_json_val_t *jb,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_content_type,
+                              femu_slice_t *out_body) {
+  auth_admin_create_request_t want;
+  const char *refusal = auth_admin_create_parse(svc, jb, arena, &want);
+  if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
+  if (auth_utf16_units(want.uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS) {
+    return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
+  }
+  if (auth_has_control_character(want.uid)) {
+    return auth_reply_invalid(arena, "INVALID_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+  }
+  auth_user_rec_t rec;
+  memset(&rec, 0, sizeof(rec));
+  uint64_t next_seq = svc->next_uid_seq;
+  bool generated = want.uid.len == 0U;
+  if (generated) {
+    if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &rec.uid, &next_seq)) {
+      return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+    }
+  } else {
+    femu_slice_t existing;
+    if (auth_index_names(&svc->auth_store, auth_uid_key(arena, want.uid), &existing)) {
+      return auth_reply_invalid(arena, "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+    }
+    rec.uid = want.uid;
+  }
+  femu_slice_t owner;
+  if (want.email.len > 0U && auth_index_names(&svc->auth_store, auth_email_key(arena, want.email), &owner)) {
+    return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+  }
+  char password_hex[65];
+  rec.email = want.email.ptr != NULL ? want.email : femu_slice_from_cstr("");
+  rec.email_verified = want.email.len > 0U && want.email_verified;
+  rec.phone_number = want.phone;
+  rec.display_name = want.display_name;
+  rec.photo_url = want.photo_url;
+  rec.disabled = want.disabled;
+  rec.token_version = svc->next_token_version;
+  auth_mark_created(&rec, now);
+  if (want.password.ptr != NULL) {
+    auth_hash_password_hex(svc, want.password, password_hex);
+    rec.password_hash = femu_slice_from_bytes((const uint8_t *)password_hex, 64U);
+    auth_mark_password_set(&rec, now);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 192U);
+  (void)femu_sbuf_puts(&b, "{\"kind\":\"identitytoolkit#SignupNewUserResponse\",\"localId\":");
+  (void)femu_sbuf_put_json_str(&b, rec.uid);
+  (void)femu_sbuf_puts(&b, ",\"email\":");
+  (void)femu_sbuf_put_json_str(&b, rec.email);
+  (void)femu_sbuf_put_byte(&b, '}');
+  femu_slice_t answer;
+  if (!femu_sbuf_finish_arena(&b, &answer)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (!auth_staged_put_user(&staged, &rec, arena)) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  }
+  if (!auth_stage_user_event(svc, 0U, &rec, now, arena)) {
+    femu_btree_destroy(&staged);
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type,
+                                       out_body);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  svc->next_token_version = rec.token_version + 1ULL;
+  if (generated) svc->next_uid_seq = next_seq;
+  auth_commit_user_event(svc);
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  *out_body = answer;
+  return true;
+}
+
+/* --- Admin `accounts:batchCreate` (`admin_batch_create`, emulator profile) --- */
+
+#define FEMU_AUTH_BATCH_MAX_ROWS 1000U
+
+static void auth_put_row_error(femu_sbuf_t *errors, size_t index, femu_slice_t local_id, const char *message) {
+  char head[48];
+  int n = snprintf(head, sizeof(head), "%s{\"index\":%zu", errors->len > 0U ? "," : "", index);
+  (void)femu_sbuf_put(errors, head, (size_t)n);
+  if (local_id.ptr != NULL) {
+    (void)femu_sbuf_puts(errors, ",\"localId\":");
+    (void)femu_sbuf_put_json_str(errors, local_id);
+  }
+  (void)femu_sbuf_puts(errors, ",\"message\":");
+  (void)femu_sbuf_put_json_str(errors, femu_slice_from_cstr(message));
+  (void)femu_sbuf_put_byte(errors, '}');
+}
+
+/* The request-level refusal of an import without `allowOverwrite`: two rows naming one uid (an absent or
+ * null uid counts as the empty one). Writes the message into `why`. */
+static bool auth_batch_duplicate_local_id(const femu_json_val_t *rows, char *why, size_t why_cap) {
+  for (size_t i = 0U; i < rows->u.array_val.count; i++) {
+    femu_slice_t a = auth_json_str_member(&rows->u.array_val.items[i], "localId");
+    for (size_t j = 0U; j < i; j++) {
+      femu_slice_t b = auth_json_str_member(&rows->u.array_val.items[j], "localId");
+      if (a.len != b.len || (a.len > 0U && memcmp(a.ptr, b.ptr, a.len) != 0)) continue;
+      snprintf(why, why_cap, "DUPLICATE_LOCAL_ID : %.*s", (int)(a.len > 128U ? 128U : a.len), (const char *)a.ptr);
+      return true;
+    }
+  }
+  return false;
+}
+
+/* The federated identities of an imported row; `password` and `phone` entries are derived, not stored. */
+static const char *auth_batch_row_providers(const femu_json_val_t *row, auth_user_rec_t *rec) {
+  const femu_json_val_t *items = femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo"));
+  if (items == NULL || items->kind != FEMU_JSON_ARRAY) return NULL;
+  for (size_t i = 0U; i < items->u.array_val.count; i++) {
+    const femu_json_val_t *item = &items->u.array_val.items[i];
+    femu_slice_t provider_id = auth_json_str_member(item, "providerId");
+    femu_slice_t raw_id = auth_json_str_member(item, "rawId");
+    if (femu_slice_eq(provider_id, femu_slice_from_cstr("password")) ||
+        femu_slice_eq(provider_id, femu_slice_from_cstr("phone"))) {
+      continue;
+    }
+    if (provider_id.len == 0U || raw_id.len == 0U) return "federatedId or (providerId & rawId) is required";
+    if (rec->provider_count == FEMU_AUTH_MAX_PROVIDERS) return "PROVIDER_LIMIT_EXCEEDED";
+    auth_idp_info_t *dst = &rec->providers[rec->provider_count++];
+    dst->provider_id = provider_id;
+    dst->raw_id = raw_id;
+    dst->email = auth_json_str_member(item, "email");
+    dst->display_name = auth_json_str_member(item, "displayName");
+    dst->photo_url = auth_json_str_member(item, "photoUrl");
+  }
+  return NULL;
+}
+
+/* One stored factor: `{"mfaEnrollmentId","displayName"?,"enrolledAt","phoneInfo"}`. */
+static void auth_put_stored_phone_factor(femu_sbuf_t *b,
+                                         femu_slice_t enrollment_id,
+                                         femu_slice_t display_name,
+                                         femu_i128_t enrolled_at,
+                                         femu_slice_t phone) {
+  char when[FEMU_RFC3339_MAX_BYTES];
+  size_t when_len = 0U;
+  if (femu_format_rfc3339(enrolled_at, false, when, &when_len) != FEMU_CLOCK_OK) when_len = 0U;
+  (void)femu_sbuf_puts(b, "{\"mfaEnrollmentId\":");
+  (void)femu_sbuf_put_json_str(b, enrollment_id);
+  if (display_name.ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"displayName\":");
+    (void)femu_sbuf_put_json_str(b, display_name);
+  }
+  (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
+  (void)femu_sbuf_put_json_str(b, femu_slice_from_bytes((const uint8_t *)when, when_len));
+  (void)femu_sbuf_puts(b, ",\"phoneInfo\":");
+  (void)femu_sbuf_put_json_str(b, phone);
+  (void)femu_sbuf_put_byte(b, '}');
+}
+
+/* The phone factors of an imported row (`batch_row_factors`): they need a verified address, default to the
+ * id `<uid>-mfa-<index>` and to the import's instant. A TOTP factor is not imported here. */
+static const char *auth_batch_row_factors(const femu_json_val_t *row,
+                                          femu_i128_t now,
+                                          femu_arena_t *arena,
+                                          auth_user_rec_t *rec) {
+  const femu_json_val_t *items = femu_json_object_get(row, femu_slice_from_cstr("mfaInfo"));
+  if (items == NULL || items->kind != FEMU_JSON_ARRAY || items->u.array_val.count == 0U) return NULL;
+  if (rec->email.len == 0U) return "Second factor account requires email to be presented.";
+  if (!rec->email_verified) return "Second factor account requires email to be verified.";
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 256U);
+  (void)femu_sbuf_put_byte(&b, '[');
+  for (size_t i = 0U; i < items->u.array_val.count; i++) {
+    const femu_json_val_t *item = &items->u.array_val.items[i];
+    femu_slice_t phone = auth_json_str_member(item, "phoneInfo");
+    femu_slice_t enrollment_id = auth_json_str_member(item, "mfaEnrollmentId");
+    femu_slice_t enrolled_text = auth_json_str_member(item, "enrolledAt");
+    femu_i128_t enrolled_at = now;
+    char default_id[200];
+    if (phone.ptr == NULL || !auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id) ||
+        enrollment_id.len > 128U || rec->uid.len > 128U) {
+      femu_sbuf_free(&b);
+      return phone.ptr == NULL ? "Importing TOTP MFA is not supported." : "Phone number format is invalid";
+    }
+    if (enrollment_id.len == 0U) {
+      int n = snprintf(default_id, sizeof(default_id), "%.*s-mfa-%zu", (int)rec->uid.len, (const char *)rec->uid.ptr, i);
+      enrollment_id = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)default_id, (size_t)n));
+    }
+    if (enrolled_text.ptr != NULL && femu_parse_rfc3339(enrolled_text, &enrolled_at, NULL) != FEMU_CLOCK_OK) enrolled_at = now;
+    if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
+    auth_put_stored_phone_factor(&b, enrollment_id, auth_json_str_member(item, "displayName"), enrolled_at, phone);
+  }
+  (void)femu_sbuf_put_byte(&b, ']');
+  return femu_sbuf_finish_arena(&b, &rec->mfa_factors_json) ? NULL : "";
+}
+
+/* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). A
+ * password hash in the row is not imported: this emulator cannot verify a foreign hash, so the account is
+ * created without a password. */
+static const char *auth_batch_row_user(const femu_json_val_t *row,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       auth_user_rec_t *rec) {
+  memset(rec, 0, sizeof(*rec));
+  if (row->kind != FEMU_JSON_OBJECT) return "localId is missing";
+  femu_slice_t claims_text;
+  if (!auth_opt_str(row, "localId", &rec->uid) || !auth_opt_str(row, "email", &rec->email) ||
+      !auth_opt_str(row, "phoneNumber", &rec->phone_number) || !auth_opt_str(row, "displayName", &rec->display_name) ||
+      !auth_opt_str(row, "photoUrl", &rec->photo_url) || !auth_opt_str(row, "customAttributes", &claims_text) ||
+      !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
+      !auth_opt_bool(row, "disabled", false, &rec->disabled)) {
+    return "INVALID_ARGUMENT : a member has the wrong type";
+  }
+  if (rec->uid.len == 0U) return "localId is missing";
+  if (auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || auth_has_control_character(rec->uid)) {
+    return "INVALID_LOCAL_ID";
+  }
+  if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
+  if (rec->email.ptr != NULL && rec->email.len > 0U && !auth_email_storable(rec->email)) return "email is invalid";
+  if (rec->phone_number.ptr != NULL && !auth_phone_is_e164(rec->phone_number)) return "phone number format is invalid";
+  if (auth_has_control_character(rec->display_name) || auth_has_control_character(rec->photo_url) ||
+      rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
+    return "INVALID_ARGUMENT : a profile member must not contain control characters";
+  }
+  if (claims_text.len > 0U) {
+    femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
+    femu_slice_t copy = femu_svc_arena_dup(arena, claims_text);
+    if (claims == NULL || copy.ptr == NULL) return "";
+    if (claims_text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES || femu_json_parse(copy, arena, claims) != FEMU_JSON_OK ||
+        claims->kind != FEMU_JSON_OBJECT) {
+      return "INVALID_CLAIMS";
+    }
+    for (size_t i = 0U; i < claims->u.object_val.count; i++) {
+      if (auth_custom_claim_name_reserved(claims->u.object_val.members[i].key)) return "FORBIDDEN_CLAIM";
+    }
+    rec->custom_claims = claims;
+  }
+  const char *refusal = auth_batch_row_providers(row, rec);
+  if (refusal == NULL) refusal = auth_batch_row_factors(row, now, arena, rec);
+  if (refusal != NULL) return refusal;
+  auth_mark_created(rec, now);
+  return NULL;
+}
+
+/* Why a row that parsed is still not imported, or NULL: its address, number or federated identity belongs to
+ * another account, or its uid exists and the request does not overwrite. */
+static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
+                                           const auth_user_rec_t *rec,
+                                           bool exists,
+                                           bool allow_overwrite,
+                                           femu_arena_t *arena,
+                                           char *why,
+                                           size_t why_cap) {
+  femu_slice_t owner;
+  if (rec->email.len > 0U && auth_index_names(tree, auth_email_key(arena, rec->email), &owner) &&
+      !femu_slice_eq(owner, rec->uid)) {
+    snprintf(why, why_cap, "((Auth Emulator does not support importing duplicate email: %.*s))",
+             (int)(rec->email.len > 320U ? 320U : rec->email.len), (const char *)rec->email.ptr);
+    return why;
+  }
+  if (exists && !allow_overwrite) return "localId belongs to an existing account - can not overwrite.";
+  if (rec->phone_number.len > 0U && auth_index_names(tree, auth_phone_key(arena, rec->phone_number), &owner) &&
+      !femu_slice_eq(owner, rec->uid)) {
+    return "PHONE_NUMBER_EXISTS";
+  }
+  for (size_t i = 0U; i < rec->provider_count; i++) {
+    if (auth_index_names(tree, auth_idp_key(arena, rec->providers[i].provider_id, rec->providers[i].raw_id), &owner) &&
+        !femu_slice_eq(owner, rec->uid)) {
+      return "FEDERATED_USER_ID_ALREADY_LINKED";
+    }
+  }
+  return NULL;
+}
+
+/* Imports the rows one by one into a staged tree; a refused row is reported by index and the others are
+ * still imported. No account event is staged for an import. */
+static bool auth_admin_batch_create(femu_services_t *svc,
+                                    const femu_json_val_t *jb,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena,
+                                    uint16_t *out_status,
+                                    const char **out_reason,
+                                    const char **out_content_type,
+                                    femu_slice_t *out_body) {
+  const femu_json_val_t *rows = femu_json_object_get(jb, femu_slice_from_cstr("users"));
+  bool allow_overwrite = false;
+  char why[420];
+  if (rows == NULL || rows->kind != FEMU_JSON_ARRAY || rows->u.array_val.count == 0U) {
+    return auth_reply_invalid(arena, "MISSING_USER_ACCOUNT", out_status, out_reason, out_content_type, out_body);
+  }
+  if (rows->u.array_val.count > FEMU_AUTH_BATCH_MAX_ROWS) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : at most 1000 users can be imported at once", out_status,
+                              out_reason, out_content_type, out_body);
+  }
+  if (!auth_opt_bool(jb, "allowOverwrite", false, &allow_overwrite)) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : allowOverwrite must be a boolean", out_status, out_reason,
+                              out_content_type, out_body);
+  }
+  if (!allow_overwrite && auth_batch_duplicate_local_id(rows, why, sizeof(why))) {
+    return auth_reply_invalid(arena, why, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_sbuf_t errors;
+  femu_sbuf_init(&errors, arena, 256U);
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  bool oom = false;
+  uint64_t token_version = svc->next_token_version;
+  for (size_t i = 0U; i < rows->u.array_val.count && !oom; i++) {
+    auth_user_rec_t rec, previous;
+    bool exists = false;
+    const char *refusal = auth_batch_row_user(&rows->u.array_val.items[i], now, arena, &rec);
+    if (refusal == NULL) {
+      oom = !load_user_by_uid(&staged, rec.uid, arena, &exists, &previous, NULL);
+      if (oom) break;
+      refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite, arena, why, sizeof(why));
+    }
+    if (refusal != NULL) {
+      oom = refusal[0] == '\0';
+      if (!oom) auth_put_row_error(&errors, i, femu_slice_from_bytes(NULL, 0U), refusal);
+      continue;
+    }
+    rec.token_version = token_version++;
+    oom = (exists && !auth_staged_remove_user(&staged, &previous, arena)) || !auth_staged_put_user(&staged, &rec, arena);
+  }
+  femu_slice_t error_rows;
+  bool has_errors = errors.len > 0U;
+  if (oom || !femu_sbuf_finish_arena(&errors, &error_rows)) {
+    if (oom) femu_sbuf_free(&errors);
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 96U + error_rows.len);
+  (void)femu_sbuf_puts(&b, "{\"kind\":\"identitytoolkit#UploadAccountResponse\"");
+  if (has_errors) {
+    (void)femu_sbuf_puts(&b, ",\"error\":[");
+    (void)femu_sbuf_put(&b, error_rows.ptr, error_rows.len);
+    (void)femu_sbuf_put_byte(&b, ']');
+  }
+  (void)femu_sbuf_put_byte(&b, '}');
+  if (!femu_sbuf_finish_arena(&b, out_body)) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  svc->next_token_version = token_version;
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* --- Admin `accounts:batchDelete` (`admin_batch_delete`) --- */
+
+/* Deletes up to 1000 accounts by uid. An enabled account is skipped with a row error unless `force` is set;
+ * an unknown uid is skipped silently; no account event is staged (production fires none for `deleteUsers`). */
+static bool auth_admin_batch_delete(femu_services_t *svc,
+                                    const femu_json_val_t *jb,
+                                    femu_arena_t *arena,
+                                    uint16_t *out_status,
+                                    const char **out_reason,
+                                    const char **out_content_type,
+                                    femu_slice_t *out_body) {
+  const femu_json_val_t *ids = femu_json_object_get(jb, femu_slice_from_cstr("localIds"));
+  const femu_json_val_t *jforce = femu_json_object_get(jb, femu_slice_from_cstr("force"));
+  bool force = jforce != NULL && jforce->kind == FEMU_JSON_BOOL && jforce->u.bool_val;
+  if (ids != NULL && ids->kind != FEMU_JSON_ARRAY) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : localIds must be an array of strings", out_status, out_reason,
+                              out_content_type, out_body);
+  }
+  if (ids == NULL || ids->u.array_val.count == 0U || ids->u.array_val.count > FEMU_AUTH_BATCH_MAX_ROWS) {
+    return auth_reply_invalid(arena, "LOCAL_ID_LIST_EXCEEDS_LIMIT", out_status, out_reason, out_content_type, out_body);
+  }
+  for (size_t i = 0U; i < ids->u.array_val.count; i++) {
+    if (ids->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : localIds must be an array of strings", out_status, out_reason,
+                                out_content_type, out_body);
+    }
+  }
+  femu_sbuf_t errors;
+  femu_sbuf_init(&errors, arena, 128U);
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  bool oom = false;
+  for (size_t i = 0U; i < ids->u.array_val.count && !oom; i++) {
+    femu_slice_t uid = ids->u.array_val.items[i].u.str_val;
+    auth_user_rec_t rec;
+    bool found = false;
+    oom = !load_user_by_uid(&staged, uid, arena, &found, &rec, NULL);
+    if (oom || !found) continue;
+    if (!rec.disabled && !force) {
+      auth_put_row_error(&errors, i, uid, "NOT_DISABLED : Disable the account before batch deletion.");
+      continue;
+    }
+    oom = !auth_staged_remove_user(&staged, &rec, arena);
+  }
+  femu_slice_t error_rows;
+  bool has_errors = errors.len > 0U;
+  if (oom || !femu_sbuf_finish_arena(&errors, &error_rows)) {
+    if (oom) femu_sbuf_free(&errors);
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 32U + error_rows.len);
+  (void)femu_sbuf_put_byte(&b, '{');
+  if (has_errors) {
+    (void)femu_sbuf_puts(&b, "\"errors\":[");
+    (void)femu_sbuf_put(&b, error_rows.ptr, error_rows.len);
+    (void)femu_sbuf_put_byte(&b, ']');
+  }
+  (void)femu_sbuf_put_byte(&b, '}');
+  if (!femu_sbuf_finish_arena(&b, out_body)) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* --- Admin `projects/{p}:createSessionCookie` (`create_session_cookie`, emulator profile) --- */
+
+#define FEMU_AUTH_SESSION_COOKIE_MIN_SECONDS 300LL
+#define FEMU_AUTH_SESSION_COOKIE_MAX_SECONDS 1209600LL
+
+/* The official emulator's `Number(validDuration) || two weeks` in whole seconds: zero, blank text and a
+ * value that is no number mean the maximum; a fraction is truncated. */
+static int64_t auth_session_cookie_duration(const femu_json_val_t *v) {
+  double number = 0.0;
+  if (v == NULL || v->kind == FEMU_JSON_NULL) return FEMU_AUTH_SESSION_COOKIE_MAX_SECONDS;
+  if (v->kind == FEMU_JSON_INT64) number = (double)v->u.int64_val;
+  else if (v->kind == FEMU_JSON_DOUBLE) number = v->u.double_val;
+  else if (v->kind == FEMU_JSON_BOOL) number = v->u.bool_val ? 1.0 : 0.0;
+  else if (v->kind == FEMU_JSON_STRING && v->u.str_val.len > 0U && v->u.str_val.len < 40U) {
+    char text[40];
+    char *end = NULL;
+    memcpy(text, v->u.str_val.ptr, v->u.str_val.len);
+    text[v->u.str_val.len] = '\0';
+    number = strtod(text, &end);
+    while (end != NULL && auth_is_ascii_space((uint8_t)*end)) end++;
+    if (end == NULL || *end != '\0') number = 0.0;
+  }
+  if (number != number || number == 0.0) return FEMU_AUTH_SESSION_COOKIE_MAX_SECONDS;
+  if (number > 1e15) return INT64_MAX;
+  if (number < -1e15) return INT64_MIN;
+  return (int64_t)number;
+}
+
+/* `<base64url(header)>.<base64url(payload)>.`: a token without a signature (`encode_payload_shaped`). */
+static bool auth_encode_unsigned_jwt(const char *header_json, femu_slice_t payload_json, femu_arena_t *arena, femu_slice_t *out) {
+  femu_slice_t header_b64, payload_b64;
+  if (femu_base64url_encode(femu_slice_from_cstr(header_json), arena, &header_b64) != FEMU_CRYPTO_OK ||
+      femu_base64url_encode(payload_json, arena, &payload_b64) != FEMU_CRYPTO_OK) {
+    return false;
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, header_b64.len + payload_b64.len + 4U);
+  (void)femu_sbuf_put(&b, header_b64.ptr, header_b64.len);
+  (void)femu_sbuf_put_byte(&b, '.');
+  (void)femu_sbuf_put(&b, payload_b64.ptr, payload_b64.len);
+  (void)femu_sbuf_put_byte(&b, '.');
+  return femu_sbuf_finish_arena(&b, out);
+}
+
+/* The claims of a session's ID token under the cookie issuer and lifetime. The emulator's private session
+ * epoch is not a claim of the cookie. */
+static bool auth_session_cookie_payload(const femu_json_val_t *claims,
+                                        femu_slice_t project_id,
+                                        int64_t issued_at,
+                                        int64_t lifetime,
+                                        femu_arena_t *arena,
+                                        femu_slice_t *out) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 512U);
+  (void)femu_sbuf_put_byte(&b, '{');
+  for (size_t i = 0U; i < claims->u.object_val.count; i++) {
+    femu_slice_t name = claims->u.object_val.members[i].key;
+    femu_slice_t value;
+    if (femu_slice_eq(name, femu_slice_from_cstr("iat")) || femu_slice_eq(name, femu_slice_from_cstr("exp")) ||
+        femu_slice_eq(name, femu_slice_from_cstr("iss")) || femu_slice_eq(name, femu_slice_from_cstr("femu_tver"))) {
+      continue;
+    }
+    if (femu_json_write(claims->u.object_val.members[i].value, arena, &value) != FEMU_JSON_OK) {
+      femu_sbuf_free(&b);
+      return false;
+    }
+    (void)femu_sbuf_put_json_str(&b, name);
+    (void)femu_sbuf_put_byte(&b, ':');
+    (void)femu_sbuf_put(&b, value.ptr, value.len);
+    (void)femu_sbuf_put_byte(&b, ',');
+  }
+  char times[96];
+  int n = snprintf(times, sizeof(times), "\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"iss\":", issued_at, issued_at + lifetime);
+  (void)femu_sbuf_put(&b, times, (size_t)n);
+  femu_sbuf_t iss;
+  femu_sbuf_init(&iss, arena, 64U + project_id.len);
+  (void)femu_sbuf_puts(&iss, "https://session.firebase.google.com/");
+  (void)femu_sbuf_put(&iss, project_id.ptr, project_id.len);
+  femu_slice_t issuer;
+  if (!femu_sbuf_finish_arena(&iss, &issuer)) {
+    femu_sbuf_free(&b);
+    return false;
+  }
+  (void)femu_sbuf_put_json_str(&b, issuer);
+  (void)femu_sbuf_put_byte(&b, '}');
+  return femu_sbuf_finish_arena(&b, out);
+}
+
+/* Re-issues a verified session's claims as an unsigned session cookie valid for 5 minutes to 2 weeks. */
+static bool auth_create_session_cookie(const femu_services_t *svc,
+                                       const femu_json_val_t *jb,
+                                       femu_slice_t project_id,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       const char **out_content_type,
+                                       femu_slice_t *out_body) {
+  int64_t lifetime = auth_session_cookie_duration(femu_json_object_get(jb, femu_slice_from_cstr("validDuration")));
+  const femu_json_val_t *jtok = femu_json_object_get(jb, femu_slice_from_cstr("idToken"));
+  const char *refusal = NULL;
+  femu_slice_t uid;
+  femu_json_val_t claims;
+  if (jtok == NULL || jtok->kind == FEMU_JSON_NULL) refusal = "MISSING_ID_TOKEN";
+  else if (jtok->kind != FEMU_JSON_STRING) refusal = "INVALID_ID_TOKEN";
+  else if (lifetime < FEMU_AUTH_SESSION_COOKIE_MIN_SECONDS || lifetime > FEMU_AUTH_SESSION_COOKIE_MAX_SECONDS) {
+    refusal = "INVALID_DURATION";
+  } else {
+    const char *token_err = "INVALID_ID_TOKEN";
+    if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &uid, &token_err)) refusal = token_err;
+    else if (!auth_id_token_claims(svc, jtok->u.str_val, arena, &claims)) refusal = "INVALID_ID_TOKEN";
+  }
+  if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
+  femu_slice_t payload, cookie;
+  if (!auth_session_cookie_payload(&claims, project_id, femu_services_i128_to_ts(now).seconds, lifetime, arena, &payload) ||
+      !auth_encode_unsigned_jwt("{\"alg\":\"none\"}", payload, arena, &cookie)) {
+    return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, cookie.len + 32U);
+  (void)femu_sbuf_puts(&b, "{\"sessionCookie\":");
+  (void)femu_sbuf_put_json_str(&b, cookie);
+  (void)femu_sbuf_put_byte(&b, '}');
+  return auth_reply_json_ok(&b, arena, out_status, out_reason, out_content_type, out_body);
+}
+
+/* Whether the path is `[identitytoolkit.googleapis.com/]v1/projects/{p}` with the given custom method; the
+ * project is written to `*out_project`. */
+static bool auth_is_project_method(const femu_rest_path_t *rp, const char *custom_method, femu_slice_t *out_project) {
+  size_t at = 0U;
+  if (!femu_slice_eq(rp->custom_method, femu_slice_from_cstr(custom_method))) return false;
+  if (rp->segment_count == 4U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) {
+    at = 1U;
+  } else if (rp->segment_count != 3U) {
+    return false;
+  }
+  if (!femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v1")) ||
+      !femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) || rp->segments[at + 2U].len == 0U) {
+    return false;
+  }
+  *out_project = rp->segments[at + 2U];
+  return true;
+}
+
 /* --- Public Auth HTTP/1.1 Dispatcher --- */
 
 bool femu_auth_dispatch_http1(femu_services_t *svc,
@@ -2077,6 +3029,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         femu_slice_eq(rp->segments[4], femu_slice_from_cstr("tenants")) &&
         rp->segments[5].len > 0U))) {
     femu_slice_t leaf = rp->segments[rp->segment_count - 1U];
+
+    if (rp->segment_count == 5U && femu_slice_eq(leaf, femu_slice_from_cstr("config"))) {
+      return auth_emulator_config(svc, req, arena, out_status, out_reason, out_content_type, out_body);
+    }
 
     if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
         femu_slice_eq(leaf, femu_slice_from_cstr("oobCodes"))) {
@@ -2171,10 +3127,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&
         femu_slice_eq(leaf, femu_slice_from_cstr("accounts"))) {
-      /* Adopt an empty CoW fork so `TestWorld` named snapshots in `svc->auth_store` remain intact! */
-      femu_cow_btree_t empty_auth;
-      femu_btree_init(&empty_auth);
-      femu_btree_adopt_fork(&svc->auth_store, &empty_auth);
+      if (!auth_wipe_accounts(svc, arena)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       *out_status = 200U;
       *out_reason = "OK";
       *out_content_type = "application/json";
@@ -2269,6 +3222,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&rb, new_rt);
     (void)femu_sbuf_puts(&rb, ",\"user_id\":");
     (void)femu_sbuf_put_json_str(&rb, uid);
+    /* The client SDK reads the ID token from `access_token` (`refresh`: both members carry it). */
+    (void)femu_sbuf_puts(&rb, ",\"access_token\":");
+    (void)femu_sbuf_put_json_str(&rb, id_tok);
+    (void)femu_sbuf_puts(&rb, ",\"project_id\":");
+    (void)femu_sbuf_put_json_str(&rb, default_project_id);
     (void)femu_sbuf_puts(&rb, ",\"expires_in\":\"3600\",\"token_type\":\"Bearer\"}");
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       femu_btree_destroy(&rt_staged);
@@ -2333,7 +3291,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     eff_proj = rp->segments[2];
   }
 
-  if (!is_enduser_accounts && !is_project_accounts && !is_project_query_accounts) {
+  bool is_session_cookie = auth_is_project_method(rp, "createSessionCookie", &eff_proj);
+  if (!is_enduser_accounts && !is_project_accounts && !is_project_query_accounts && !is_session_cookie) {
     return false;
   }
 
@@ -2403,7 +3362,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     return true;
   }
 
-  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST")) || rp->custom_method.len == 0U) {
+  bool is_admin_create = is_project_accounts && rp->custom_method.len == 0U;
+  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST")) || (rp->custom_method.len == 0U && !is_admin_create)) {
     return false;
   }
 
@@ -2413,6 +3373,24 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     jb.kind = FEMU_JSON_OBJECT;
   } else if (femu_json_parse(req->body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
     return auth_reply_invalid(arena, "Malformed JSON", out_status, out_reason, out_content_type, out_body);
+  }
+
+  /* The administrator's own routes: creation, the session cookie, import and bulk deletion. */
+  if (is_admin_create || is_session_cookie ||
+      (is_project_accounts && (femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchCreate")) ||
+                               femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchDelete"))))) {
+    if (!admin_bypass) {
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (is_admin_create) return auth_admin_create(svc, &jb, now, arena, out_status, out_reason, out_content_type, out_body);
+    if (is_session_cookie) {
+      return auth_create_session_cookie(svc, &jb, eff_proj, now, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchCreate"))) {
+      return auth_admin_batch_create(svc, &jb, now, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    return auth_admin_batch_delete(svc, &jb, arena, out_status, out_reason, out_content_type, out_body);
   }
 
   /* 3b. Admin `POST .../projects/{project}/accounts:query` & `:queryAccounts` */
@@ -2866,9 +3844,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
     }
+    /* With improved email privacy an unknown address and a wrong password are one answer
+     * (`verify_password_with_imports`); the password is hashed either way. */
+    bool private_answers = auth_load_project_config(&svc->auth_store).improved_email_privacy;
+    const char *unknown_email = private_answers ? "INVALID_LOGIN_CREDENTIALS" : "EMAIL_NOT_FOUND";
+    char got_hex[65];
+    auth_hash_password_hex(svc, jpw->u.str_val, got_hex);
     femu_slice_t uid_ref;
     if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, jem->u.str_val), &uid_ref)) {
-      return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, unknown_email, out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t uid = femu_svc_arena_dup(arena, uid_ref);
     bool found = false;
@@ -2877,16 +3861,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (!found) {
-      return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, unknown_email, out_status, out_reason, out_content_type, out_body);
     }
-    char got_hex[65];
-    auth_hash_password_hex(svc, jpw->u.str_val, got_hex);
-    if (urec.password_hash.len != 64U ||
-        !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
-      return auth_reply_invalid(arena, "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
-    }
+    /* The official emulator reports a disabled account before it checks the password. */
     if (urec.disabled) {
       return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    }
+    if (urec.password_hash.len != 64U ||
+        !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
+      return auth_reply_invalid(arena, private_answers ? "INVALID_LOGIN_CREDENTIALS" : "INVALID_PASSWORD", out_status,
+                                out_reason, out_content_type, out_body);
     }
     uint64_t pre_tver = urec.token_version;
     const femu_json_val_t *sess_claims = NULL;
@@ -3110,6 +4094,22 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     if (!valid_email_identifier(jid->u.str_val)) {
       return auth_reply_invalid(arena, "INVALID_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
+    }
+    /* Under improved email privacy the answer reveals nothing about the address (`create_auth_uri`). */
+    if (auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+      femu_sbuf_t hidden;
+      femu_sbuf_init(&hidden, arena, 128U);
+      (void)femu_sbuf_puts(&hidden, "{\"kind\":\"identitytoolkit#CreateAuthUriResponse\",\"sessionId\":");
+      (void)femu_sbuf_put_json_str(&hidden, sid_sl);
+      (void)femu_sbuf_put_byte(&hidden, '}');
+      if (!femu_sbuf_finish_arena(&hidden, out_body)) {
+        return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+      }
+      svc->next_oob_seq = sid_seq + 1ULL;
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      return true;
     }
     femu_slice_t uid_r;
     bool reg = false;
@@ -3664,6 +4664,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       femu_slice_t uid_r;
       if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
+        /* Improved email privacy: an unknown address is answered as if a mail had been sent, and no code
+         * is created, for the Admin link generator too (`send_oob_code`, `hidden`). */
+        if (auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+          femu_sbuf_t hidden;
+          femu_sbuf_init(&hidden, arena, 128U + email.len);
+          (void)femu_sbuf_puts(&hidden, "{\"kind\":\"identitytoolkit#GetOobConfirmationCodeResponse\",\"email\":");
+          (void)femu_sbuf_put_json_str(&hidden, email);
+          (void)femu_sbuf_put_byte(&hidden, '}');
+          return auth_reply_json_ok(&hidden, arena, out_status, out_reason, out_content_type, out_body);
+        }
         return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       target_uid = femu_svc_arena_dup(arena, uid_r);
@@ -4654,6 +5664,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     bool email_changed = false;
     const femu_json_val_t *jnew_em = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    /* Improved email privacy takes the address change away from the session itself: the new address has to
+     * be proved through an out-of-band code. The administrator's update stays (`update`, `self_service`). */
+    if (jnew_em != NULL && !admin_bypass && auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+      bool has_at = jnew_em->kind == FEMU_JSON_STRING && jnew_em->u.str_val.len > 0U &&
+                    memchr(jnew_em->u.str_val.ptr, '@', jnew_em->u.str_val.len) != NULL;
+      return auth_reply_invalid(arena,
+                                has_at ? "OPERATION_NOT_ALLOWED : Please verify the new email before changing email."
+                                       : "INVALID_EMAIL",
+                                out_status, out_reason, out_content_type, out_body);
+    }
     if (jnew_em != NULL) {
       /* Reference `validate_email_update`: the same storability a sign-up requires, for an administrator too. */
       if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U ||
