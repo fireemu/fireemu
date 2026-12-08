@@ -1608,6 +1608,63 @@ static FEMU_TEST_NOINLINE void test_crypto_sha1_hotp_base32(void) {
     CHECK(strcmp(hex, kHmac[i].hex) == 0);
   }
 
+  /* The rest of RFC 2202's SHA-1 cases (3, 4, 5, 7). */
+  {
+    static uint8_t kaa20[20], kdd50[50], k25[25], kcd50[50], k0c20[20];
+    memset(kaa20, 0xAA, sizeof(kaa20));
+    memset(kdd50, 0xDD, sizeof(kdd50));
+    for (size_t j = 0U; j < sizeof(k25); j++) k25[j] = (uint8_t)(j + 1U);
+    memset(kcd50, 0xCD, sizeof(kcd50));
+    memset(k0c20, 0x0C, sizeof(k0c20));
+    static const char kT7[] = "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data";
+    const struct {
+      femu_slice_t key;
+      femu_slice_t msg;
+      const char *hex;
+    } kRest[] = {
+        {{kaa20, 20U}, {kdd50, 50U}, "125d7342b9ac11cd91a39af48aa17b4f63f175d3"},
+        {{k25, 25U}, {kcd50, 50U}, "4c9007f4026250c6bc8414f9bf50c86c2d7235da"},
+        {{k0c20, 20U}, {(const uint8_t *)"Test With Truncation", 20U}, "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04"},
+        {{k80, 80U}, {(const uint8_t *)kT7, sizeof(kT7) - 1U}, "e8e99d0f45237d786d6bbaa7965c7808bbff1a91"},
+    };
+    for (size_t i = 0U; i < sizeof(kRest) / sizeof(kRest[0]); i++) {
+      femu_hmac_sha1(kRest[i].key, kRest[i].msg, dig);
+      for (size_t j = 0U; j < FEMU_SHA1_DIGEST_BYTES; j++) (void)snprintf(hex + 2U * j, 3U, "%02x", dig[j]);
+      CHECK(strcmp(hex, kRest[i].hex) == 0);
+    }
+  }
+  /* Keys either side of the 64-byte block (one shorter, one exactly, one hashed first), and messages around the
+   * padding edges (55 bytes fit one block with the length, 56 do not; 63, 64 and 65 straddle the block). Expected
+   * values from Python's hashlib and hmac. */
+  {
+    static uint8_t key65[65];
+    for (size_t j = 0U; j < sizeof(key65); j++) key65[j] = (uint8_t)j;
+    static const struct {
+      size_t key_len;
+      const char *hex;
+    } kKeys[] = {{63U, "e92f2e907c93794b9901cf1e357b695b363517c5"},
+                 {64U, "879dc82ca50b25b0f7bb9057993904f55678535b"},
+                 {65U, "e2c46fe6034444ba84368b8e6953f3c2d731d082"}};
+    for (size_t i = 0U; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
+      femu_hmac_sha1(femu_slice_from_bytes(key65, kKeys[i].key_len), femu_slice_from_cstr("what do ya want for nothing?"),
+                     dig);
+      for (size_t j = 0U; j < FEMU_SHA1_DIGEST_BYTES; j++) (void)snprintf(hex + 2U * j, 3U, "%02x", dig[j]);
+      CHECK(strcmp(hex, kKeys[i].hex) == 0);
+    }
+    static const struct {
+      size_t len;
+      const char *hex;
+    } kLens[] = {{55U, "c1c8bbdc22796e28c0e15163d20899b65621d65a"},  {56U, "c2db330f6083854c99d4b5bfb6e8f29f201be699"},
+                 {63U, "03f09f5b158a7a8cdad920bddc29b81c18a551f5"},  {64U, "0098ba824b5c16427bd7a1122a5a442a25ec644d"},
+                 {65U, "11655326c708d70319be2610e8a57d9a5b959d3b"},  {119U, "ee971065aaa017e0632a8ca6c77bb3bf8b1dfc56"},
+                 {128U, "ad5b3fdbcb526778c2839d2f151ea753995e26a0"}};
+    for (size_t i = 0U; i < sizeof(kLens) / sizeof(kLens[0]); i++) {
+      femu_sha1(femu_slice_from_bytes(million, kLens[i].len), dig);
+      for (size_t j = 0U; j < FEMU_SHA1_DIGEST_BYTES; j++) (void)snprintf(hex + 2U * j, 3U, "%02x", dig[j]);
+      CHECK(strcmp(hex, kLens[i].hex) == 0);
+    }
+  }
+
   femu_slice_t rfc_secret = femu_slice_from_cstr("12345678901234567890");
   static const uint32_t kHotp[10] = {755224U, 287082U, 359152U, 969429U, 338314U,
                                      254676U, 287922U, 162583U, 399871U, 520489U};
@@ -15344,6 +15401,66 @@ static FEMU_TEST_NOINLINE void test_m8_id_token_emulator_profile(void) {
   femu_arena_destroy(&arena);
 }
 
+/* Token shapes at the edges, as the reference reads them (`jwt.rs` `decode_token` without a signer: `alg` exactly
+ * `none` and an empty signature in exactly three segments; `unsigned_mock`: a string `aud`; `json.rs`: a repeated
+ * member's last value wins). Firestore and Identity Toolkit refuse the same shapes. */
+static FEMU_TEST_NOINLINE void test_m8_token_shapes(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  svc.project_id = femu_slice_from_cstr("p1");
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts", "{\"localId\":\"shape\",\"email\":\"shape@example.com\"}") == 200U);
+  static const char kClaims[] =
+      "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"shape\",\"iat\":1700003990,"
+      "\"exp\":1700007590,\"auth_time\":1700003990}";
+  static const char kNone[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+  const char *good = it_unsigned(&arena, kNone, kClaims);
+  CHECK(it_lookup(&c, good) == 200U);
+  CHECK(it_firestore_uid(&c, good, "shape"));
+  static const char *const kAlgs[] = {"{\"alg\":\"None\"}", "{\"alg\":\"NONE\"}", "{\"alg\":\" none\"}", "{\"alg\":\"none \"}",
+                                      "{\"alg\":\"\"}", "{\"alg\":[\"none\"]}"};
+  for (size_t i = 0U; i < sizeof(kAlgs) / sizeof(kAlgs[0]); i++) {
+    const char *tok = it_unsigned(&arena, kAlgs[i], kClaims);
+    CHECK(it_firestore_refused(&c, tok));
+    CHECK(it_lookup(&c, tok) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  }
+  static char four[2048], signed_none[2048];
+  snprintf(four, sizeof(four), "%s.", good);
+  snprintf(signed_none, sizeof(signed_none), "%sAA", good);
+  CHECK(it_firestore_refused(&c, four) && it_lookup(&c, four) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  CHECK(it_firestore_refused(&c, signed_none) && it_lookup(&c, signed_none) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  /* `aud` as an array, even of the project alone. */
+  const char *aud_array = it_unsigned(&arena, kNone,
+                                      "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":[\"p1\"],\"sub\":\"shape\","
+                                      "\"iat\":1700003990,\"exp\":1700007590,\"auth_time\":1700003990}");
+  CHECK(it_firestore_refused(&c, aud_array));
+  CHECK(it_lookup(&c, aud_array) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  /* A repeated `aud` or `sub`: the last one is the token's. */
+  CHECK(it_firestore_uid(&c, it_unsigned(&arena, kNone, "{\"aud\":\"other\",\"aud\":\"p1\",\"sub\":\"shape\"}"), "shape"));
+  CHECK(it_firestore_refused(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"aud\":\"other\",\"sub\":\"shape\"}")));
+  CHECK(it_firestore_uid(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"sub\":\"first\",\"sub\":\"second\"}"), "second"));
+  CHECK(it_firestore_refused(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"sub\":\"first\",\"sub\":7}")));
+  CHECK(it_lookup(&c, it_unsigned(&arena, kNone,
+                                  "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p2\",\"aud\":\"p1\",\"sub\":\"shape\","
+                                  "\"iat\":1700003990,\"exp\":1700007590,\"auth_time\":1700003990}")) == 200U);
+  CHECK(it_lookup(&c, it_unsigned(&arena, kNone,
+                                  "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"aud\":\"p2\",\"sub\":\"shape\","
+                                  "\"iat\":1700003990,\"exp\":1700007590,\"auth_time\":1700003990}")) == 400U &&
+        al_has(&c, "\"INVALID_ID_TOKEN\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* The refresh token's MAC is the session secret's under its own label (`femu-refresh` and a NUL before the epoch
  * and the uid), so it never equals the secret's MAC of the same bytes for another purpose: the password hash is
  * HMAC(secret, password), and a password spelling the epoch and the uid has a different MAC. A refresh token whose
@@ -23119,6 +23236,7 @@ int main(void) {
   test_m8_mfa_totp();
   test_m8_id_token_emulator_profile();
   test_m8_refresh_token_mac();
+  test_m8_token_shapes();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
