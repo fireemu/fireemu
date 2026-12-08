@@ -1,0 +1,277 @@
+#ifndef FEMU_APPCHECK_H
+#define FEMU_APPCHECK_H
+
+/* Firebase App Check for the emulator profile, following the reference `fireemu`
+ * (`crates/fireemu-core-app-check`, `crates/fireemu-adapter-http/src/app_check.rs`):
+ *
+ * - a project-scoped registry of apps, debug-token digests and project session epochs;
+ * - session tokens signed `RS256` with an RSA-2048 key that belongs to this process alone. The key is
+ *   generated from the operating-system CSPRNG on first use, is never written anywhere and never leaves
+ *   this module; only its public half is published (`GET /v1/jwks`);
+ * - one verifier and one admission decision that Firestore, Storage, Auth and callable Functions all ask,
+ *   so that the transports differ only in how a denial looks on the wire;
+ * - secret-free observations of every classified request.
+ *
+ * Nothing here is thread-safe; the server is a single-threaded reactor. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_arena.h"
+#include "femu_clock.h"
+#include "femu_slice.h"
+#include "femu_wire.h"
+
+/* The bounded sizes of the surface (reference `limits.rs`): hard input budgets, refused above. */
+#define FEMU_APPCHECK_MAX_APPS                   1024U
+#define FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP   128U
+#define FEMU_APPCHECK_MAX_APP_ID_BYTES           256U
+#define FEMU_APPCHECK_MAX_PROJECT_ID_BYTES       63U
+#define FEMU_APPCHECK_MAX_PROJECT_NUMBER_BYTES   32U
+#define FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES     128U
+#define FEMU_APPCHECK_MAX_TOKEN_BYTES            (16U * 1024U)
+#define FEMU_APPCHECK_MAX_EXCHANGE_BODY_BYTES    (16U * 1024U)
+#define FEMU_APPCHECK_DEFAULT_TOKEN_TTL_SECONDS  3600
+#define FEMU_APPCHECK_MIN_TOKEN_TTL_SECONDS      1800
+#define FEMU_APPCHECK_MAX_TOKEN_TTL_SECONDS      604800
+#define FEMU_APPCHECK_MAX_OBSERVATIONS_PER_PROJECT 256U
+#define FEMU_APPCHECK_MAX_OBSERVED_PROJECTS      256U
+#define FEMU_APPCHECK_MAX_COUNTER_KEYS_PER_PROJECT 1024U
+#define FEMU_APPCHECK_MAX_OPERATION_BYTES        96U
+
+typedef struct femu_appcheck femu_appcheck_t;
+
+/* `appCheck.services.*`: the baseline mode of one product. */
+typedef enum {
+  FEMU_APPCHECK_MODE_OFF = 0,    /* No parsing, no verification, nothing observed */
+  FEMU_APPCHECK_MODE_UNENFORCED, /* Classified and verified, never denied */
+  FEMU_APPCHECK_MODE_ENFORCED    /* A missing or invalid credential is denied */
+} femu_appcheck_mode_t;
+
+typedef enum {
+  FEMU_APPCHECK_SVC_AUTH = 0,
+  FEMU_APPCHECK_SVC_FIRESTORE,
+  FEMU_APPCHECK_SVC_STORAGE,
+  FEMU_APPCHECK_SVC_FUNCTIONS, /* Callables: always classified; the callable's own option decides */
+  FEMU_APPCHECK_SVC_EXCHANGE,  /* The debug-token exchange itself (label `app-check`) */
+  FEMU_APPCHECK_SVC_COUNT
+} femu_appcheck_service_t;
+
+/* The privileged credential a route verified before asking for a bypass. Never inferred from a path. */
+typedef enum {
+  FEMU_APPCHECK_BYPASS_NONE = 0,
+  FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER,
+  FEMU_APPCHECK_BYPASS_IDENTITY_TOOLKIT_ADMIN,
+  FEMU_APPCHECK_BYPASS_STORAGE_JSON_API,
+  FEMU_APPCHECK_BYPASS_STORAGE_DOWNLOAD_TOKEN,
+  FEMU_APPCHECK_BYPASS_CONTROL_API
+} femu_appcheck_bypass_t;
+
+/* Why a presented credential was refused. Internal and stable; public responses collapse them. */
+typedef enum {
+  FEMU_APPCHECK_FAIL_NONE = 0,
+  FEMU_APPCHECK_FAIL_MALFORMED,
+  FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM,
+  FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID,
+  FEMU_APPCHECK_FAIL_BAD_SIGNATURE,
+  FEMU_APPCHECK_FAIL_NOT_YET_VALID,
+  FEMU_APPCHECK_FAIL_EXPIRED,
+  FEMU_APPCHECK_FAIL_WRONG_ISSUER,
+  FEMU_APPCHECK_FAIL_WRONG_AUDIENCE,
+  FEMU_APPCHECK_FAIL_UNKNOWN_APP,
+  FEMU_APPCHECK_FAIL_APP_DISABLED,
+  FEMU_APPCHECK_FAIL_WRONG_PROJECT,
+  FEMU_APPCHECK_FAIL_WRONG_EPOCH
+} femu_appcheck_failure_t;
+
+typedef enum {
+  FEMU_APPCHECK_CRED_BYPASS = 0,
+  FEMU_APPCHECK_CRED_MISSING,
+  FEMU_APPCHECK_CRED_VALID,
+  FEMU_APPCHECK_CRED_INVALID
+} femu_appcheck_category_t;
+
+/* One request's decision under one policy snapshot. Slices live in the caller's arena or in the presented
+ * header value; nothing here carries the signing key, a digest or an epoch. */
+typedef struct {
+  bool allowed;
+  femu_appcheck_mode_t mode;
+  femu_appcheck_category_t category;
+  femu_appcheck_failure_t failure;
+  const char *public_reason; /* `NULL` when allowed, else `APP_CHECK_REQUIRED` or `APP_CHECK_INVALID` */
+  bool has_identity;         /* A verified token on an admitted request */
+  femu_slice_t app_id;       /* Verified `sub` */
+  femu_slice_t token;        /* The presented token, byte for byte */
+  femu_slice_t claims_json;  /* The verified payload as JSON text */
+} femu_appcheck_decision_t;
+
+/* --- Lifecycle and configuration --- */
+
+femu_appcheck_t *femu_appcheck_create(void);
+void femu_appcheck_destroy(femu_appcheck_t *ac);
+
+/* Loads the `appCheck` section of a configuration document. `config_json` is either that section or a
+ * whole document carrying it under `appCheck` (a document without one leaves App Check disabled).
+ * Validation follows the reference loader: unknown keys, an unsupported signing mode, an out-of-range TTL,
+ * a malformed digest, a binding conflict between apps, or a service mode other than `off` while
+ * `enabled` is false are all refused, and a refused document changes nothing. `err` receives one line. */
+bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char *err, size_t err_cap);
+
+/* Whether the exchange, the JWKS and the management routes are served (`appCheck.enabled`). */
+bool femu_appcheck_is_served(const femu_appcheck_t *ac);
+femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service);
+
+/* Reset and restore: every project gets a fresh epoch, so every token issued before the transition fails
+ * with `WRONG_EPOCH`, and the observations that described the replaced state are dropped. */
+void femu_appcheck_rotate_epochs(femu_appcheck_t *ac);
+
+/* The key ID of this process's signing key (`fireemu-app-check-` and 16 hexadecimal characters), or
+ * `NULL` when the key cannot be generated. Generates the key on first use. */
+const char *femu_appcheck_key_id(femu_appcheck_t *ac);
+
+/* --- Header classification, verification and admission --- */
+
+/* Verifies one presented token against `project_id`: framing, then header (`RS256`, `JWT`, this key's
+ * `kid`), then the signature, and only then any claim. */
+femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
+                                                   femu_slice_t token,
+                                                   femu_slice_t project_id,
+                                                   femu_i128_t now,
+                                                   femu_arena_t *arena,
+                                                   femu_slice_t *out_app_id,
+                                                   femu_slice_t *out_claims_json);
+
+/* Decides one request from every `X-Firebase-AppCheck` field instance its transport received (zero values:
+ * missing; several, a folded `a,b`, an empty, non-visible-ASCII or oversized value: malformed) and records
+ * one observation. A service whose mode is `off` does no work at all. `ac == NULL` admits. */
+void femu_appcheck_admit(femu_appcheck_t *ac,
+                         femu_appcheck_service_t service,
+                         femu_slice_t project_id,
+                         const char *transport,
+                         femu_slice_t operation,
+                         femu_appcheck_bypass_t bypass,
+                         const femu_slice_t *header_values,
+                         size_t header_value_count,
+                         femu_i128_t now,
+                         femu_arena_t *arena,
+                         femu_appcheck_decision_t *out_decision);
+
+/* `femu_appcheck_admit` over the header list of an HTTP/1.1 request. */
+void femu_appcheck_admit_http1(femu_appcheck_t *ac,
+                               femu_appcheck_service_t service,
+                               femu_slice_t project_id,
+                               femu_slice_t operation,
+                               femu_appcheck_bypass_t bypass,
+                               const femu_http1_req_t *req,
+                               femu_i128_t now,
+                               femu_arena_t *arena,
+                               femu_appcheck_decision_t *out_decision);
+
+/* --- Product entry gates: `true` admits; `false` means the denial has been written --- */
+
+/* Firestore REST. `owner` is the emulator's exact owner credential, already verified by the caller. */
+bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
+                                        const femu_http1_req_t *req,
+                                        femu_slice_t project_id,
+                                        femu_slice_t custom_method,
+                                        bool owner,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_content_type,
+                                        femu_slice_t *out_body);
+
+/* Firestore gRPC. The HTTP/2 layer does not hand over `x-firebase-appcheck` metadata, so a gRPC request
+ * presents no App Check credential: under `enforced` only the owner credential is admitted. */
+bool femu_appcheck_gate_firestore_grpc(femu_appcheck_t *ac,
+                                       femu_slice_t project_id,
+                                       bool owner,
+                                       const char *operation,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       uint32_t *out_grpc_status,
+                                       const char **out_grpc_msg);
+
+/* Identity Toolkit, Secure Token and the Auth emulator routes. A path that is none of them is admitted
+ * untouched. `admin_bypass` is the owner credential (or a control token the server mapped to it). */
+bool femu_appcheck_gate_auth_http1(femu_appcheck_t *ac,
+                                   const femu_http1_req_t *req,
+                                   const femu_rest_path_t *path,
+                                   femu_slice_t default_project_id,
+                                   bool admin_bypass,
+                                   femu_i128_t now,
+                                   femu_arena_t *arena,
+                                   uint16_t *out_status,
+                                   const char **out_reason,
+                                   const char **out_content_type,
+                                   femu_slice_t *out_body);
+
+/* Cloud Storage. `json_api` selects the JSON API dialect (its error envelope, and its privileged bypass:
+ * the owner credential, or the server-side request shape while `appCheck.storageServerRequests` is
+ * `loopback`). */
+bool femu_appcheck_gate_storage_http1(femu_appcheck_t *ac,
+                                      const femu_http1_req_t *req,
+                                      femu_slice_t project_id,
+                                      bool json_api,
+                                      bool owner,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint16_t *out_status,
+                                      const char **out_reason,
+                                      const char **out_content_type,
+                                      femu_slice_t *out_body);
+
+/* --- HTTP routes on the control listener --- */
+
+/* Whether `path` (without its query) is an exchange, JWKS or debug-token management route. */
+bool femu_appcheck_is_route(femu_slice_t path);
+
+/* Serves one App Check route. Returns `false` when `path` is not one or App Check is not served, so the
+ * caller's own routing answers. `control_token_ok` is the caller's constant-time verdict on
+ * `Authorization: Bearer <control token>`; the management routes require it for every method. */
+bool femu_appcheck_handle_http1(femu_appcheck_t *ac,
+                                const femu_http1_req_t *req,
+                                bool control_token_ok,
+                                femu_slice_t default_project_id,
+                                femu_i128_t now,
+                                femu_arena_t *arena,
+                                uint16_t *out_status,
+                                const char **out_reason,
+                                femu_slice_t *out_body);
+
+/* The body of `GET /v1/sessions/{session}/appCheck/observations` for one project. `false` on OOM. */
+bool femu_appcheck_observations_json(femu_appcheck_t *ac,
+                                     femu_slice_t session,
+                                     femu_slice_t project_id,
+                                     femu_arena_t *arena,
+                                     femu_slice_t *out_json);
+
+/* --- Token issue for the control plane's test route and for tests --- */
+
+/* Signs `payload_json` with this process's key: `{"alg":"RS256","kid":...,"typ":"JWT"}`. The caller owns
+ * what the claims say; nothing is registered. */
+bool femu_appcheck_sign_payload(femu_appcheck_t *ac,
+                                femu_slice_t payload_json,
+                                femu_arena_t *arena,
+                                femu_slice_t *out_token);
+
+/* `POST /v1/sessions/default/appCheck:mintToken`: a token for `app_id` in `project_id` with the given
+ * `iat` and `exp`, registering the app on first use (a privileged, control-plane-only shortcut around the
+ * debug-token exchange). `false` when the registry refuses the app or on OOM. */
+bool femu_appcheck_mint_test_token(femu_appcheck_t *ac,
+                                   femu_slice_t project_id,
+                                   femu_slice_t app_id,
+                                   int64_t iat_seconds,
+                                   int64_t exp_seconds,
+                                   femu_arena_t *arena,
+                                   femu_slice_t *out_token);
+
+/* The claim text of a project's current epoch (32 hexadecimal characters) into `out`, for tests that
+ * build claims by hand. `false` for a project without one. Never log the value. */
+bool femu_appcheck_project_epoch_text(const femu_appcheck_t *ac, femu_slice_t project_id, char out[33]);
+
+const char *femu_appcheck_failure_code(femu_appcheck_failure_t failure);
+
+#endif

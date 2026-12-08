@@ -18,6 +18,7 @@
 
 #include "FemuPbWire.h"
 #include "FemuWireSpec.h"
+#include "femu_appcheck.h"
 #include "femu_arena.h"
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
@@ -16888,6 +16889,922 @@ static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
 
 /* --- App Check: RSA-2048 / RS256 primitives --- */
 
+/* --- App Check: registry, exchange, JWKS, verifier, admission, management, observations --- */
+
+#define AC_DIGEST "05f74b7cc5a65141f960e5bceb0291194480025a6579fe21b0d051979d47ce57"
+#define AC_SECRET "deadbeef-0000-4000-8000-000000000001"
+#define AC_APP    "1:1234567890:web:conformance"
+#define AC_NOW_S  1767323045LL /* 2026-01-02T03:04:05Z */
+
+static const char k_ac_config[] =
+    "{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\",\"tokenTtlSeconds\":3600,"
+    "\"apps\":["
+    "{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\",\"enabled\":true,"
+    "\"debugTokenSha256\":[\"" AC_DIGEST "\"]},"
+    "{\"projectId\":\"demo-other\",\"projectNumber\":\"222\",\"appId\":\"1:222:web:other\","
+    "\"debugTokenSha256\":[\"" AC_DIGEST "\"]},"
+    "{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\",\"appId\":\"1:1234567890:web:off\",\"enabled\":false,"
+    "\"debugTokenSha256\":[\"" AC_DIGEST "\"]}],"
+    "\"services\":{\"auth\":\"enforced\",\"firestore\":\"enforced\",\"storage\":\"unenforced\"}}}";
+
+/* One request against the App Check routes; returns the status (0 when the module did not claim it). */
+static uint16_t ac_http(femu_appcheck_t *ac,
+                        femu_arena_t *arena,
+                        bool control_token_ok,
+                        const char *method,
+                        const char *path,
+                        const char *body,
+                        femu_slice_t *out_body) {
+  size_t blen = body != NULL ? strlen(body) : 0U;
+  size_t cap = strlen(method) + strlen(path) + blen + 160U;
+  char *raw = (char *)femu_arena_alloc(arena, cap);
+  CHECK(raw != NULL);
+  int n = snprintf(raw, cap, "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s", method, path, blen,
+                   body != NULL ? body : "");
+  CHECK(n > 0 && (size_t)n < cap);
+  femu_http1_req_t req;
+  CHECK(femu_http1_parse_request(femu_slice_from_bytes((const uint8_t *)raw, (size_t)n), 1U << 20U, false, &req) ==
+        FEMU_WIRE_OK);
+  uint16_t status = 0U;
+  const char *reason = "";
+  *out_body = femu_slice_from_cstr("");
+  if (!femu_appcheck_handle_http1(ac, &req, control_token_ok, femu_slice_from_cstr("demo-ac"),
+                                  femu_i128_from_sec_nanos(AC_NOW_S, 0U), arena, &status, &reason, out_body)) {
+    return 0U;
+  }
+  return status;
+}
+
+static bool ac_body_is(femu_slice_t body, const char *expected) {
+  return body.len == strlen(expected) && memcmp(body.ptr, expected, body.len) == 0;
+}
+
+static bool ac_body_has(femu_slice_t body, const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0U; i + n <= body.len; i++) {
+    if (memcmp(body.ptr + i, needle, n) == 0) return true;
+  }
+  return false;
+}
+
+/* The string member `key` of a JSON object body, copied into the arena. */
+static femu_slice_t ac_json_str(femu_arena_t *arena, femu_slice_t body, const char *key) {
+  femu_json_val_t doc;
+  CHECK(femu_json_parse(body, arena, &doc) == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT);
+  const femu_json_val_t *v = femu_json_object_get(&doc, femu_slice_from_cstr(key));
+  CHECK(v != NULL && v->kind == FEMU_JSON_STRING);
+  return v->u.str_val;
+}
+
+static femu_slice_t ac_exchange(femu_appcheck_t *ac, femu_arena_t *arena, const char *project, const char *app) {
+  char path[256];
+  snprintf(path, sizeof(path), "/v1/projects/%s/apps/%s:exchangeDebugToken", project, app);
+  femu_slice_t body;
+  CHECK(ac_http(ac, arena, false, "POST", path, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":false}", &body) == 200U);
+  return ac_json_str(arena, body, "token");
+}
+
+/* `header.payload.signature` from already encoded segments. */
+static femu_slice_t ac_join(femu_arena_t *arena, femu_slice_t h, femu_slice_t p, femu_slice_t s) {
+  size_t len = h.len + p.len + s.len + 2U;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, len + 1U);
+  CHECK(buf != NULL);
+  memcpy(buf, h.ptr, h.len);
+  buf[h.len] = '.';
+  memcpy(buf + h.len + 1U, p.ptr, p.len);
+  buf[h.len + 1U + p.len] = '.';
+  if (s.len > 0U) memcpy(buf + h.len + p.len + 2U, s.ptr, s.len);
+  return femu_slice_from_bytes(buf, len);
+}
+
+static femu_slice_t ac_b64(femu_arena_t *arena, const char *text) {
+  femu_slice_t out;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(text), arena, &out) == FEMU_CRYPTO_OK);
+  return out;
+}
+
+static void ac_split(femu_slice_t token, femu_slice_t seg[3]) {
+  size_t start = 0U, idx = 0U;
+  for (size_t i = 0U; i <= token.len; i++) {
+    if (i == token.len || token.ptr[i] == '.') {
+      CHECK(idx < 3U);
+      seg[idx++] = femu_slice_from_bytes(token.ptr + start, i - start);
+      start = i + 1U;
+    }
+  }
+  CHECK(idx == 3U);
+}
+
+static femu_appcheck_failure_t ac_verify(femu_appcheck_t *ac,
+                                         femu_arena_t *arena,
+                                         femu_slice_t token,
+                                         const char *project,
+                                         int64_t now_s) {
+  femu_slice_t app_id, claims;
+  return femu_appcheck_verify_token(ac, token, femu_slice_from_cstr(project), femu_i128_from_sec_nanos(now_s, 0U), arena,
+                                    &app_id, &claims);
+}
+
+/* Claims for `demo-ac` with one member replaced, signed by the instance key. */
+static femu_slice_t ac_forge(femu_appcheck_t *ac,
+                             femu_arena_t *arena,
+                             const char *iss,
+                             const char *aud_json,
+                             const char *sub,
+                             const char *epoch,
+                             int64_t iat,
+                             int64_t exp) {
+  char payload[768];
+  int n = snprintf(payload, sizeof(payload),
+                   "{\"aud\":%s,\"exp\":%lld,\"fireemu_epoch\":\"%s\",\"iat\":%lld,\"iss\":\"%s\",\"jti\":\"t-1\",\"sub\":\"%s\"}",
+                   aud_json, (long long)exp, epoch, (long long)iat, iss, sub);
+  CHECK(n > 0 && (size_t)n < sizeof(payload));
+  femu_slice_t token;
+  CHECK(femu_appcheck_sign_payload(ac, femu_slice_from_cstr(payload), arena, &token));
+  return token;
+}
+
+static FEMU_TEST_NOINLINE void test_appcheck_configuration(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  femu_appcheck_t *ac = femu_appcheck_create();
+  CHECK(ac != NULL);
+  char err[256];
+  femu_slice_t body;
+
+  /* Nothing is served, and no product is classified, until a configuration enables it. */
+  CHECK(!femu_appcheck_is_served(ac));
+  CHECK(ac_http(ac, &arena, true, "GET", "/v1/jwks", NULL, &body) == 0U);
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF);
+  CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr("{\"schemaVersion\":1,\"profile\":\"emulator\"}"), err, sizeof(err)));
+  CHECK(!femu_appcheck_is_served(ac));
+
+  static const char *const k_refused[] = {
+      "{\"appCheck\":[]}",
+      "{\"appCheck\":{\"enabled\":true,\"surprise\":1}}",
+      "{\"appCheck\":{\"enabled\":\"yes\"}}",
+      "{\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"hs256\"}}",
+      "{\"appCheck\":{\"enabled\":true,\"tokenSigning\":7}}",
+      "{\"appCheck\":{\"enabled\":true,\"tokenTtlSeconds\":1799}}",
+      "{\"appCheck\":{\"enabled\":true,\"tokenTtlSeconds\":604801}}",
+      "{\"appCheck\":{\"enabled\":true,\"tokenTtlSeconds\":\"3600\"}}",
+      "{\"appCheck\":{\"enabled\":true,\"debugTokens\":\"some\"}}",
+      "{\"appCheck\":{\"enabled\":true,\"storageServerRequests\":\"anyone\"}}",
+      "{\"appCheck\":{\"enabled\":true,\"services\":{\"functions\":\"enforced\"}}}",
+      "{\"appCheck\":{\"enabled\":true,\"services\":{\"auth\":\"on\"}}}",
+      "{\"appCheck\":{\"enabled\":true,\"services\":[]}}",
+      /* A non-off service mode is dangerously misleading while App Check is disabled. */
+      "{\"appCheck\":{\"enabled\":false,\"services\":{\"firestore\":\"enforced\"}}}",
+      "{\"appCheck\":{\"services\":{\"storage\":\"unenforced\"}}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":{}}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[7]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\",\"extra\":1}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\",\"enabled\":1}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"\",\"projectNumber\":\"1\",\"appId\":\"a\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"01\",\"appId\":\"a\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"0\",\"appId\":\"a\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1x\",\"appId\":\"a\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"\"}]}}",
+      /* The project number inside a standard app ID must be the app's project number. */
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"1:2:web:x\"}]}}",
+      /* NUL and control characters are never stored. */
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\\u0000b\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\\n\",\"projectNumber\":\"1\",\"appId\":\"a\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\\u007f\"}]}}",
+      /* Digests: exactly 64 lowercase hexadecimal characters. */
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\","
+      "\"debugTokenSha256\":[\"05F74B7CC5A65141F960E5BCEB0291194480025A6579FE21B0D051979D47CE57\"]}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\","
+      "\"debugTokenSha256\":[\"05f7\"]}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\","
+      "\"debugTokenSha256\":[5]}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\","
+      "\"debugTokenSha256\":\"" AC_DIGEST "\"}]}}",
+      /* Binding conflicts: a duplicate app, two numbers for one project, one number for two projects, one
+       * app ID in two projects. */
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\"},"
+      "{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\"},"
+      "{\"projectId\":\"p\",\"projectNumber\":\"2\",\"appId\":\"b\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\"},"
+      "{\"projectId\":\"q\",\"projectNumber\":\"1\",\"appId\":\"b\"}]}}",
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\"},"
+      "{\"projectId\":\"q\",\"projectNumber\":\"2\",\"appId\":\"a\"}]}}",
+      "not json",
+  };
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    err[0] = '\0';
+    if (femu_appcheck_configure(ac, femu_slice_from_cstr(k_refused[i]), err, sizeof(err))) {
+      fprintf(stderr, "accepted: %s\n", k_refused[i]);
+      CHECK(false);
+    }
+    CHECK(err[0] != '\0');
+    /* A refused document changes nothing. */
+    CHECK(!femu_appcheck_is_served(ac));
+    CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF);
+  }
+
+  /* An app ID one byte over the limit is refused; one at the limit is stored. */
+  {
+    char long_cfg[1024];
+    char app[FEMU_APPCHECK_MAX_APP_ID_BYTES + 2U];
+    memset(app, 'a', sizeof(app));
+    app[FEMU_APPCHECK_MAX_APP_ID_BYTES + 1U] = '\0';
+    snprintf(long_cfg, sizeof(long_cfg),
+             "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"%s\"}]}}", app);
+    CHECK(!femu_appcheck_configure(ac, femu_slice_from_cstr(long_cfg), err, sizeof(err)));
+    app[FEMU_APPCHECK_MAX_APP_ID_BYTES] = '\0';
+    snprintf(long_cfg, sizeof(long_cfg),
+             "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"%s\"}]}}", app);
+    CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr(long_cfg), err, sizeof(err)));
+    CHECK(femu_appcheck_is_served(ac));
+  }
+
+  /* The conformance baseline, given as the bare section too. */
+  CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  CHECK(femu_appcheck_is_served(ac));
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_AUTH) == FEMU_APPCHECK_MODE_ENFORCED);
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_ENFORCED);
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_UNENFORCED);
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FUNCTIONS) == FEMU_APPCHECK_MODE_UNENFORCED);
+  CHECK(femu_appcheck_configure(
+      ac, femu_slice_from_cstr("{\"enabled\":true,\"services\":{\"auth\":\"off\",\"firestore\":\"unenforced\"}}"), err,
+      sizeof(err)));
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_AUTH) == FEMU_APPCHECK_MODE_OFF);
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_UNENFORCED);
+  CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_OFF);
+  /* `enabled: false` written in a block turns everything off again. */
+  CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr("{\"appCheck\":{\"enabled\":false}}"), err, sizeof(err)));
+  CHECK(!femu_appcheck_is_served(ac));
+
+  femu_appcheck_destroy(ac);
+  femu_appcheck_destroy(NULL);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_appcheck_exchange_and_jwks(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  femu_appcheck_t *ac = femu_appcheck_create();
+  char err[256];
+  CHECK(ac != NULL && femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  femu_slice_t body;
+  static const char k_exchange[] = "/v1/projects/demo-ac/apps/" AC_APP ":exchangeDebugToken";
+  static const char k_failed[] =
+      "{\"error\":{\"code\":403,\"message\":\"App attestation failed.\",\"status\":\"PERMISSION_DENIED\"}}";
+
+  /* A registered secret: `token` and `ttl`, nothing else. */
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":false}", &body) ==
+        200U);
+  femu_json_val_t doc;
+  CHECK(femu_json_parse(body, &arena, &doc) == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT &&
+        doc.u.object_val.count == 2U);
+  femu_slice_t ttl = ac_json_str(&arena, body, "ttl");
+  CHECK(femu_slice_eq(ttl, femu_slice_from_cstr("3600s")));
+  femu_slice_t token = ac_json_str(&arena, body, "token");
+  CHECK(token.len <= FEMU_APPCHECK_MAX_TOKEN_BYTES);
+  CHECK(!ac_body_has(body, AC_SECRET) && !ac_body_has(body, AC_DIGEST));
+
+  /* The token: RS256 under this instance's key ID, with the reference's seven claims. */
+  femu_slice_t seg[3];
+  ac_split(token, seg);
+  femu_slice_t raw_header, raw_payload, raw_sig;
+  CHECK(femu_base64url_decode(seg[0], &arena, &raw_header) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_decode(seg[1], &arena, &raw_payload) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_decode(seg[2], &arena, &raw_sig) == FEMU_CRYPTO_OK && raw_sig.len == 256U);
+  const char *kid = femu_appcheck_key_id(ac);
+  CHECK(kid != NULL && strlen(kid) == 18U + 16U && strncmp(kid, "fireemu-app-check-", 18U) == 0);
+  char expect_header[128];
+  snprintf(expect_header, sizeof(expect_header), "{\"alg\":\"RS256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
+  CHECK(ac_body_is(raw_header, expect_header));
+  char epoch[33];
+  CHECK(femu_appcheck_project_epoch_text(ac, femu_slice_from_cstr("demo-ac"), epoch) && strlen(epoch) == 32U);
+  CHECK(!femu_appcheck_project_epoch_text(ac, femu_slice_from_cstr("demo-nobody"), epoch));
+  CHECK(femu_appcheck_project_epoch_text(ac, femu_slice_from_cstr("demo-ac"), epoch));
+  char expect_payload[512];
+  snprintf(expect_payload, sizeof(expect_payload),
+           "{\"aud\":[\"projects/1234567890\",\"projects/demo-ac\"],\"exp\":%lld,\"fireemu_epoch\":\"%s\",\"iat\":%lld,"
+           "\"iss\":\"https://firebaseappcheck.googleapis.com/1234567890\",\"jti\":\"%s-1\",\"sub\":\"" AC_APP "\"}",
+           (long long)(AC_NOW_S + 3600LL), epoch, (long long)AC_NOW_S, epoch);
+  CHECK(ac_body_is(raw_payload, expect_payload));
+  CHECK(ac_verify(ac, &arena, token, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+
+  /* A second exchange gets its own token ID. */
+  femu_slice_t second = ac_exchange(ac, &arena, "demo-ac", AC_APP);
+  CHECK(!femu_slice_eq(second, token));
+  /* The project number selects the project, `/v1beta` is the same route, an escaped app ID is decoded, and
+   * the proto field name is accepted. */
+  CHECK(ac_http(ac, &arena, false, "POST", "/v1/projects/1234567890/apps/" AC_APP ":exchangeDebugToken",
+                "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 200U);
+  CHECK(ac_http(ac, &arena, false, "POST",
+                "/v1beta/projects/demo-ac/apps/1%3A1234567890%3Aweb%3Aconformance:exchangeDebugToken",
+                "{\"debug_token\":\"DEADBEEF-0000-4000-8000-000000000001\",\"limited_use\":false}", &body) == 200U);
+
+  /* Unknown secret, malformed secret, unknown project, unknown app and disabled app: one public answer. */
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"00000000-0000-4000-8000-000000000000\"}",
+                &body) == 403U && ac_body_is(body, k_failed));
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"not-a-uuid\"}", &body) == 403U &&
+        ac_body_is(body, k_failed));
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"deadbeef-0000-1000-8000-000000000001\"}",
+                &body) == 403U && ac_body_is(body, k_failed));
+  CHECK(ac_http(ac, &arena, false, "POST", "/v1/projects/demo-nobody/apps/" AC_APP ":exchangeDebugToken",
+                "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 403U && ac_body_is(body, k_failed));
+  CHECK(ac_http(ac, &arena, false, "POST", "/v1/projects/demo-ac/apps/1:1234567890:web:nobody:exchangeDebugToken",
+                "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 403U && ac_body_is(body, k_failed));
+  CHECK(ac_http(ac, &arena, false, "POST", "/v1/projects/demo-ac/apps/1:1234567890:web:off:exchangeDebugToken",
+                "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 403U && ac_body_is(body, k_failed));
+  /* An app of another project is not reachable through this one. */
+  CHECK(ac_http(ac, &arena, false, "POST", "/v1/projects/demo-ac/apps/1:222:web:other:exchangeDebugToken",
+                "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 403U && ac_body_is(body, k_failed));
+
+  /* A limited-use request fails closed rather than issuing a reusable token. */
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":true}", &body) ==
+        501U);
+  CHECK(ac_body_is(body,
+                   "{\"error\":{\"code\":501,\"message\":\"limited-use App Check tokens need replay protection "
+                   "(APPCHECK-REPLAY-1), which this runtime does not implement\","
+                   "\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\",\"status\":\"UNIMPLEMENTED\"}}"));
+
+  /* Request validation. */
+  CHECK(ac_http(ac, &arena, false, "GET", k_exchange, NULL, &body) == 405U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "", &body) == 400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "[]", &body) == 400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\"} {}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\",\"extra\":1}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"limitedUse\":false}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":7}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":\"no\"}", &body) ==
+        400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange,
+                "{\"debugToken\":\"" AC_SECRET "\",\"debug_token\":\"00000000-0000-4000-8000-000000000000\"}", &body) ==
+        400U);
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange,
+                "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":false,\"limited_use\":true}", &body) == 400U);
+  {
+    size_t big_len = FEMU_APPCHECK_MAX_EXCHANGE_BODY_BYTES + 1U;
+    char *big = (char *)malloc(big_len + 1U);
+    CHECK(big != NULL);
+    memset(big, ' ', big_len);
+    memcpy(big, "{\"debugToken\":\"" AC_SECRET "\"}", strlen("{\"debugToken\":\"" AC_SECRET "\"}"));
+    big[big_len] = '\0';
+    CHECK(ac_http(ac, &arena, false, "POST", k_exchange, big, &body) == 400U);
+    big[big_len - 1U] = '\0'; /* exactly at the budget */
+    CHECK(ac_http(ac, &arena, false, "POST", k_exchange, big, &body) == 200U);
+    free(big);
+  }
+
+  /* JWKS: this instance's one public key, RFC 7517, and nothing private. */
+  CHECK(ac_http(ac, &arena, false, "GET", "/v1/jwks", NULL, &body) == 200U);
+  CHECK(femu_json_parse(body, &arena, &doc) == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT &&
+        doc.u.object_val.count == 1U);
+  const femu_json_val_t *keys = femu_json_object_get(&doc, femu_slice_from_cstr("keys"));
+  CHECK(keys != NULL && keys->kind == FEMU_JSON_ARRAY && keys->u.array_val.count == 1U);
+  const femu_json_val_t *jwk = &keys->u.array_val.items[0];
+  CHECK(jwk->kind == FEMU_JSON_OBJECT && jwk->u.object_val.count == 6U);
+  static const char *const k_fields[6] = {"alg", "e", "kid", "kty", "n", "use"};
+  static const char *const k_values[6] = {"RS256", "AQAB", NULL, "RSA", NULL, "sig"};
+  for (size_t i = 0U; i < 6U; i++) {
+    const femu_json_val_t *f = femu_json_object_get(jwk, femu_slice_from_cstr(k_fields[i]));
+    CHECK(f != NULL && f->kind == FEMU_JSON_STRING);
+    if (k_values[i] != NULL) CHECK(femu_slice_eq(f->u.str_val, femu_slice_from_cstr(k_values[i])));
+  }
+  CHECK(femu_slice_eq(femu_json_object_get(jwk, femu_slice_from_cstr("kid"))->u.str_val, femu_slice_from_cstr(kid)));
+  femu_slice_t n_raw;
+  CHECK(femu_base64url_decode(femu_json_object_get(jwk, femu_slice_from_cstr("n"))->u.str_val, &arena, &n_raw) ==
+        FEMU_CRYPTO_OK && n_raw.len == 256U);
+  /* The published modulus verifies the issued token. */
+  CHECK(femu_rsa2048_verify_pkcs1_sha256(n_raw.ptr, femu_slice_from_bytes(token.ptr, seg[0].len + 1U + seg[1].len),
+                                         raw_sig));
+  CHECK(ac_http(ac, &arena, false, "GET", "/v1beta/jwks", NULL, &body) == 200U);
+  CHECK(ac_http(ac, &arena, false, "POST", "/v1/jwks", "{}", &body) == 405U);
+  CHECK(ac_http(ac, &arena, false, "DELETE", "/v1/jwks", NULL, &body) == 405U);
+
+  /* Not App Check routes. */
+  CHECK(!femu_appcheck_is_route(femu_slice_from_cstr("/v1/projects/demo-ac/apps/x:exchangeToken")));
+  CHECK(!femu_appcheck_is_route(femu_slice_from_cstr("/v1/projects//apps/x:exchangeDebugToken")));
+  CHECK(!femu_appcheck_is_route(femu_slice_from_cstr("/v1/projects/demo-ac/apps/:exchangeDebugToken")));
+  CHECK(!femu_appcheck_is_route(femu_slice_from_cstr("/v1/jwks/")));
+  CHECK(!femu_appcheck_is_route(femu_slice_from_cstr("/emulator/v1/projects/demo-ac/accounts")));
+  CHECK(!femu_appcheck_is_route(femu_slice_from_cstr("/emulator/v1/projects/demo-ac/apps/a/debugTokens/x/y")));
+  CHECK(!femu_appcheck_is_route(femu_slice_from_cstr("/emulator/v1/projects/demo-ac/apps/a/debugTokens/")));
+  CHECK(femu_appcheck_is_route(femu_slice_from_cstr("/emulator/v1/projects/demo-ac/apps/a/debugTokens")));
+  CHECK(femu_appcheck_is_route(femu_slice_from_cstr("/emulator/v1/projects/demo-ac/apps/a/debugTokens/dbg-0")));
+  CHECK(femu_appcheck_is_route(femu_slice_from_cstr("/v1beta/jwks")));
+
+  /* `debugTokens: "any"`: a well-formed UUIDv4 exchanges for any standard app ID of the served project. */
+  femu_appcheck_t *open = femu_appcheck_create();
+  CHECK(open != NULL &&
+        femu_appcheck_configure(open, femu_slice_from_cstr("{\"enabled\":true,\"debugTokens\":\"any\"}"), err, sizeof(err)));
+  CHECK(ac_http(open, &arena, false, "POST", "/v1/projects/demo-ac/apps/1:555:web:fresh:exchangeDebugToken",
+                "{\"debugToken\":\"11111111-2222-4333-8444-555555555555\"}", &body) == 200U);
+  femu_slice_t open_token = ac_json_str(&arena, body, "token");
+  CHECK(ac_verify(open, &arena, open_token, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(ac_http(open, &arena, false, "POST", "/v1/projects/555/apps/1:555:web:second:exchangeDebugToken",
+                "{\"debugToken\":\"11111111-2222-4333-8444-555555555555\"}", &body) == 200U);
+  /* Not a UUIDv4, not a standard app ID, a foreign project, or another project number: refused. */
+  CHECK(ac_http(open, &arena, false, "POST", "/v1/projects/demo-ac/apps/1:555:web:fresh:exchangeDebugToken",
+                "{\"debugToken\":\"nope\"}", &body) == 403U && ac_body_is(body, k_failed));
+  CHECK(ac_http(open, &arena, false, "POST", "/v1/projects/demo-ac/apps/custom-app:exchangeDebugToken",
+                "{\"debugToken\":\"11111111-2222-4333-8444-555555555555\"}", &body) == 403U);
+  CHECK(ac_http(open, &arena, false, "POST", "/v1/projects/demo-foreign/apps/1:556:web:x:exchangeDebugToken",
+                "{\"debugToken\":\"11111111-2222-4333-8444-555555555555\"}", &body) == 403U);
+  CHECK(ac_http(open, &arena, false, "POST", "/v1/projects/demo-ac/apps/1:777:web:x:exchangeDebugToken",
+                "{\"debugToken\":\"11111111-2222-4333-8444-555555555555\"}", &body) == 403U);
+  /* The other instance's key does not verify this instance's token, and the reverse. */
+  CHECK(ac_verify(ac, &arena, open_token, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID);
+  CHECK(ac_verify(open, &arena, token, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID);
+  CHECK(strcmp(femu_appcheck_key_id(open), kid) != 0);
+  femu_appcheck_destroy(open);
+
+  femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_appcheck_verifier(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  femu_appcheck_t *ac = femu_appcheck_create();
+  char err[256];
+  CHECK(ac != NULL && femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  femu_slice_t token = ac_exchange(ac, &arena, "demo-ac", AC_APP);
+  femu_slice_t other = ac_exchange(ac, &arena, "demo-other", "1:222:web:other");
+  const char *kid = femu_appcheck_key_id(ac);
+  CHECK(kid != NULL);
+
+  femu_slice_t app_id, claims;
+  CHECK(femu_appcheck_verify_token(ac, token, femu_slice_from_cstr("demo-ac"), femu_i128_from_sec_nanos(AC_NOW_S, 0U),
+                                   &arena, &app_id, &claims) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(femu_slice_eq(app_id, femu_slice_from_cstr(AC_APP)) && ac_body_has(claims, "\"sub\":\"" AC_APP "\""));
+
+  /* Time: iat <= now < exp. */
+  CHECK(ac_verify(ac, &arena, token, "demo-ac", AC_NOW_S + 3599LL) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(ac_verify(ac, &arena, token, "demo-ac", AC_NOW_S + 3600LL) == FEMU_APPCHECK_FAIL_EXPIRED);
+  CHECK(ac_verify(ac, &arena, token, "demo-ac", AC_NOW_S - 1LL) == FEMU_APPCHECK_FAIL_NOT_YET_VALID);
+
+  /* Another project's token, in both directions, and a project the registry does not know. */
+  CHECK(ac_verify(ac, &arena, other, "demo-other", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(ac_verify(ac, &arena, other, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_PROJECT);
+  CHECK(ac_verify(ac, &arena, token, "demo-other", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_PROJECT);
+  CHECK(ac_verify(ac, &arena, token, "demo-nobody", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_PROJECT);
+
+  /* Framing. */
+  static const char *const k_malformed[] = {"not-a-token", "", "a.b", "a.b.c.d", "a..c", ".b.c", "a.b.", "!!.!!.!!"};
+  for (size_t i = 0U; i < sizeof(k_malformed) / sizeof(k_malformed[0]); i++) {
+    CHECK(ac_verify(ac, &arena, femu_slice_from_cstr(k_malformed[i]), "demo-ac", AC_NOW_S) ==
+          FEMU_APPCHECK_FAIL_MALFORMED);
+  }
+  {
+    size_t big_len = FEMU_APPCHECK_MAX_TOKEN_BYTES + 1U;
+    uint8_t *big = (uint8_t *)malloc(big_len);
+    CHECK(big != NULL);
+    memset(big, 'A', big_len);
+    memcpy(big, token.ptr, token.len);
+    CHECK(ac_verify(ac, &arena, femu_slice_from_bytes(big, big_len), "demo-ac", AC_NOW_S) ==
+          FEMU_APPCHECK_FAIL_MALFORMED);
+    free(big);
+  }
+
+  femu_slice_t seg[3];
+  ac_split(token, seg);
+  char header[160];
+
+  /* Algorithm confusion. `none`: an unsigned token never verifies, with or without a signature segment. */
+  snprintf(header, sizeof(header), "{\"alg\":\"none\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, header), seg[1], femu_slice_from_cstr("")), "demo-ac",
+                  AC_NOW_S) == FEMU_APPCHECK_FAIL_MALFORMED);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, header), seg[1], seg[2]), "demo-ac", AC_NOW_S) ==
+        FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, header), seg[1], femu_slice_from_cstr("AA")), "demo-ac",
+                  AC_NOW_S) == FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM);
+  /* HS256 keyed with the public key (its modulus, and the JWKS text): refused before any MAC is computed. */
+  {
+    femu_slice_t jwks;
+    CHECK(ac_http(ac, &arena, false, "GET", "/v1/jwks", NULL, &jwks) == 200U);
+    femu_json_val_t doc;
+    CHECK(femu_json_parse(jwks, &arena, &doc) == FEMU_JSON_OK);
+    const femu_json_val_t *jwk = &femu_json_object_get(&doc, femu_slice_from_cstr("keys"))->u.array_val.items[0];
+    femu_slice_t n_raw;
+    CHECK(femu_base64url_decode(femu_json_object_get(jwk, femu_slice_from_cstr("n"))->u.str_val, &arena, &n_raw) ==
+          FEMU_CRYPTO_OK);
+    snprintf(header, sizeof(header), "{\"alg\":\"HS256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
+    femu_slice_t h64 = ac_b64(&arena, header);
+    femu_slice_t unsigned_part = ac_join(&arena, h64, seg[1], femu_slice_from_cstr(""));
+    femu_slice_t keys[2] = {n_raw, jwks};
+    for (size_t k = 0U; k < 2U; k++) {
+      uint8_t mac[32];
+      femu_hmac_sha256(keys[k], femu_slice_from_bytes(unsigned_part.ptr, unsigned_part.len - 1U), mac);
+      femu_slice_t mac64;
+      CHECK(femu_base64url_encode(femu_slice_from_bytes(mac, 32U), &arena, &mac64) == FEMU_CRYPTO_OK);
+      femu_slice_t forged = ac_join(&arena, h64, seg[1], mac64);
+      CHECK(ac_verify(ac, &arena, forged, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM);
+      /* The shared HS256 verifier would have accepted exactly this token with that key. */
+      femu_jwt_verified_t hv;
+      CHECK(femu_jwt_decode_and_verify(forged, keys[k], false, &arena, &hv) == FEMU_CRYPTO_OK);
+    }
+  }
+  snprintf(header, sizeof(header), "{\"alg\":\"RS512\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, header), seg[1], seg[2]), "demo-ac", AC_NOW_S) ==
+        FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM);
+  snprintf(header, sizeof(header), "{\"alg\":\"RS256\",\"kid\":\"%s\"}", kid);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, header), seg[1], seg[2]), "demo-ac", AC_NOW_S) ==
+        FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM);
+  snprintf(header, sizeof(header), "{\"alg\":\"RS256\",\"kid\":\"%s\",\"typ\":\"at+jwt\"}", kid);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, header), seg[1], seg[2]), "demo-ac", AC_NOW_S) ==
+        FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, "{\"kid\":\"x\",\"typ\":\"JWT\"}"), seg[1], seg[2]),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_MALFORMED);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, "[]"), seg[1], seg[2]), "demo-ac", AC_NOW_S) ==
+        FEMU_APPCHECK_FAIL_MALFORMED);
+  CHECK(ac_verify(ac, &arena,
+                  ac_join(&arena, ac_b64(&arena, "{\"alg\":\"RS256\",\"kid\":\"fireemu-app-check-0000000000000000\",\"typ\":\"JWT\"}"),
+                          seg[1], seg[2]),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"), seg[1], seg[2]),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID);
+
+  /* Signature: a re-encoded header, a changed payload, a truncated or foreign signature. */
+  snprintf(header, sizeof(header), "{\"typ\":\"JWT\",\"alg\":\"RS256\",\"kid\":\"%s\"}", kid);
+  CHECK(ac_verify(ac, &arena, ac_join(&arena, ac_b64(&arena, header), seg[1], seg[2]), "demo-ac", AC_NOW_S) ==
+        FEMU_APPCHECK_FAIL_BAD_SIGNATURE);
+  {
+    femu_slice_t other_seg[3];
+    ac_split(other, other_seg);
+    CHECK(ac_verify(ac, &arena, ac_join(&arena, seg[0], other_seg[1], seg[2]), "demo-ac", AC_NOW_S) ==
+          FEMU_APPCHECK_FAIL_BAD_SIGNATURE);
+    CHECK(ac_verify(ac, &arena, ac_join(&arena, seg[0], seg[1], other_seg[2]), "demo-ac", AC_NOW_S) ==
+          FEMU_APPCHECK_FAIL_BAD_SIGNATURE);
+    CHECK(ac_verify(ac, &arena, ac_join(&arena, seg[0], seg[1], femu_slice_from_bytes(seg[2].ptr, seg[2].len - 4U)),
+                    "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_BAD_SIGNATURE);
+    CHECK(ac_verify(ac, &arena, ac_join(&arena, seg[0], seg[1], femu_slice_from_cstr("AAAA")), "demo-ac", AC_NOW_S) ==
+          FEMU_APPCHECK_FAIL_BAD_SIGNATURE);
+  }
+
+  /* Claims, each checked only under a valid signature. */
+  char epoch[33];
+  CHECK(femu_appcheck_project_epoch_text(ac, femu_slice_from_cstr("demo-ac"), epoch));
+  static const char k_iss[] = "https://firebaseappcheck.googleapis.com/1234567890";
+  static const char k_aud[] = "[\"projects/1234567890\",\"projects/demo-ac\"]";
+  CHECK(ac_verify(ac, &arena, ac_forge(ac, &arena, k_iss, k_aud, AC_APP, epoch, AC_NOW_S, AC_NOW_S + 60LL), "demo-ac",
+                  AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(ac_verify(ac, &arena,
+                  ac_forge(ac, &arena, "https://firebaseappcheck.googleapis.com/999", k_aud, AC_APP, epoch, AC_NOW_S,
+                           AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_ISSUER);
+  CHECK(ac_verify(ac, &arena,
+                  ac_forge(ac, &arena, "https://firebaseappcheck.googleapis.com/222", k_aud, AC_APP, epoch, AC_NOW_S,
+                           AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_PROJECT);
+  CHECK(ac_verify(ac, &arena,
+                  ac_forge(ac, &arena, "https://firebaseappcheck.googleapis.com/demo-ac", k_aud, AC_APP, epoch, AC_NOW_S,
+                           AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_ISSUER);
+  CHECK(ac_verify(ac, &arena,
+                  ac_forge(ac, &arena, k_iss, "[\"projects/1234567890\"]", AC_APP, epoch, AC_NOW_S, AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_AUDIENCE);
+  CHECK(ac_verify(ac, &arena, ac_forge(ac, &arena, k_iss, "[\"projects/demo-ac\"]", AC_APP, epoch, AC_NOW_S, AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_AUDIENCE);
+  CHECK(ac_verify(ac, &arena,
+                  ac_forge(ac, &arena, k_iss, "\"projects/demo-ac\"", AC_APP, epoch, AC_NOW_S, AC_NOW_S + 60LL), "demo-ac",
+                  AC_NOW_S) == FEMU_APPCHECK_FAIL_MALFORMED);
+  CHECK(ac_verify(ac, &arena,
+                  ac_forge(ac, &arena, k_iss, k_aud, "1:1234567890:web:nobody", epoch, AC_NOW_S, AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNKNOWN_APP);
+  CHECK(ac_verify(ac, &arena, ac_forge(ac, &arena, k_iss, k_aud, "1:222:web:other", epoch, AC_NOW_S, AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_PROJECT);
+  CHECK(ac_verify(ac, &arena, ac_forge(ac, &arena, k_iss, k_aud, "1:1234567890:web:off", epoch, AC_NOW_S, AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_APP_DISABLED);
+  CHECK(ac_verify(ac, &arena, ac_forge(ac, &arena, k_iss, k_aud, "", epoch, AC_NOW_S, AC_NOW_S + 60LL), "demo-ac",
+                  AC_NOW_S) == FEMU_APPCHECK_FAIL_MALFORMED);
+  CHECK(ac_verify(ac, &arena,
+                  ac_forge(ac, &arena, k_iss, k_aud, AC_APP, "00000000000000000000000000000000", AC_NOW_S, AC_NOW_S + 60LL),
+                  "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_EPOCH);
+  CHECK(ac_verify(ac, &arena, ac_forge(ac, &arena, k_iss, k_aud, AC_APP, epoch, AC_NOW_S, AC_NOW_S), "demo-ac", AC_NOW_S) ==
+        FEMU_APPCHECK_FAIL_MALFORMED);
+  CHECK(ac_verify(ac, &arena, ac_forge(ac, &arena, k_iss, k_aud, AC_APP, epoch, AC_NOW_S + 1LL, AC_NOW_S + 60LL), "demo-ac",
+                  AC_NOW_S) == FEMU_APPCHECK_FAIL_NOT_YET_VALID);
+  {
+    femu_slice_t t;
+    CHECK(femu_appcheck_sign_payload(ac, femu_slice_from_cstr("[1]"), &arena, &t));
+    CHECK(ac_verify(ac, &arena, t, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_MALFORMED);
+    CHECK(femu_appcheck_sign_payload(ac, femu_slice_from_cstr("{\"iat\":\"1\",\"exp\":2}"), &arena, &t));
+    CHECK(ac_verify(ac, &arena, t, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_MALFORMED);
+  }
+
+  /* A reset rotates every epoch: tokens issued before it are refused, new ones verify. */
+  femu_appcheck_rotate_epochs(ac);
+  CHECK(ac_verify(ac, &arena, token, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_EPOCH);
+  CHECK(ac_verify(ac, &arena, other, "demo-other", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_EPOCH);
+  char epoch2[33];
+  CHECK(femu_appcheck_project_epoch_text(ac, femu_slice_from_cstr("demo-ac"), epoch2) && strcmp(epoch, epoch2) != 0);
+  femu_slice_t fresh = ac_exchange(ac, &arena, "demo-ac", AC_APP);
+  CHECK(ac_verify(ac, &arena, fresh, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+
+  /* The control plane's test mint: registers the app on first use, in the project it names. */
+  femu_slice_t minted;
+  CHECK(femu_appcheck_mint_test_token(ac, femu_slice_from_cstr("demo-ac"), femu_slice_from_cstr("1:777:web:minted"),
+                                      AC_NOW_S, AC_NOW_S + 600LL, &arena, &minted));
+  CHECK(ac_verify(ac, &arena, minted, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(ac_verify(ac, &arena, minted, "demo-ac", AC_NOW_S + 600LL) == FEMU_APPCHECK_FAIL_EXPIRED);
+  CHECK(femu_appcheck_mint_test_token(ac, femu_slice_from_cstr("demo-fresh"), femu_slice_from_cstr("1:99:web:bad"),
+                                      AC_NOW_S, AC_NOW_S + 600LL, &arena, &minted));
+  CHECK(ac_verify(ac, &arena, minted, "demo-fresh", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(ac_verify(ac, &arena, minted, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_WRONG_PROJECT);
+  /* Control characters and oversized identifiers are not stored. */
+  CHECK(!femu_appcheck_mint_test_token(ac, femu_slice_from_cstr("demo-ac"), femu_slice_from_bytes((const uint8_t *)"a\0b", 3U),
+                                       AC_NOW_S, AC_NOW_S + 600LL, &arena, &minted));
+  CHECK(!femu_appcheck_mint_test_token(ac, femu_slice_from_cstr("demo\nac"), femu_slice_from_cstr("app"), AC_NOW_S,
+                                       AC_NOW_S + 600LL, &arena, &minted));
+  CHECK(!femu_appcheck_mint_test_token(ac, femu_slice_from_cstr(""), femu_slice_from_cstr("app"), AC_NOW_S,
+                                       AC_NOW_S + 600LL, &arena, &minted));
+
+  femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
+static void ac_admit(femu_appcheck_t *ac,
+                     femu_arena_t *arena,
+                     femu_appcheck_service_t service,
+                     femu_appcheck_bypass_t bypass,
+                     const femu_slice_t *values,
+                     size_t count,
+                     femu_appcheck_decision_t *out) {
+  femu_appcheck_admit(ac, service, femu_slice_from_cstr("demo-ac"), "http", femu_slice_from_cstr("get"), bypass, values,
+                      count, femu_i128_from_sec_nanos(AC_NOW_S, 0U), arena, out);
+}
+
+static FEMU_TEST_NOINLINE void test_appcheck_admission_and_observations(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  femu_appcheck_t *ac = femu_appcheck_create();
+  char err[256];
+  CHECK(ac != NULL && femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  femu_slice_t token = ac_exchange(ac, &arena, "demo-ac", AC_APP);
+  femu_appcheck_decision_t d;
+
+  /* No module at all admits (a caller that holds none does no App Check work). */
+  femu_appcheck_admit(NULL, FEMU_APPCHECK_SVC_FIRESTORE, femu_slice_from_cstr("demo-ac"), "http",
+                      femu_slice_from_cstr("get"), FEMU_APPCHECK_BYPASS_NONE, NULL, 0U,
+                      femu_i128_from_sec_nanos(AC_NOW_S, 0U), &arena, &d);
+  CHECK(d.allowed && !d.has_identity && d.public_reason == NULL);
+
+  /* Enforced (Firestore). */
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, NULL, 0U, &d);
+  CHECK(!d.allowed && d.category == FEMU_APPCHECK_CRED_MISSING && strcmp(d.public_reason, "APP_CHECK_REQUIRED") == 0 &&
+        !d.has_identity);
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &token, 1U, &d);
+  CHECK(d.allowed && d.category == FEMU_APPCHECK_CRED_VALID && d.has_identity && d.public_reason == NULL &&
+        femu_slice_eq(d.app_id, femu_slice_from_cstr(AC_APP)) && femu_slice_eq(d.token, token) &&
+        d.mode == FEMU_APPCHECK_MODE_ENFORCED);
+  femu_slice_t bad = femu_slice_from_cstr("not-a-token");
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &bad, 1U, &d);
+  CHECK(!d.allowed && d.category == FEMU_APPCHECK_CRED_INVALID && d.failure == FEMU_APPCHECK_FAIL_MALFORMED &&
+        strcmp(d.public_reason, "APP_CHECK_INVALID") == 0);
+  /* Several instances, a folded value, an empty value, whitespace, non-ASCII, a control character and an
+   * oversized value are malformed: never the first or the last of them. */
+  femu_slice_t two[2] = {token, token};
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, two, 2U, &d);
+  CHECK(!d.allowed && d.failure == FEMU_APPCHECK_FAIL_MALFORMED && !d.has_identity);
+  {
+    char folded[2048];
+    int fn = snprintf(folded, sizeof(folded), "%.*s, not-a-token", (int)token.len, (const char *)token.ptr);
+    CHECK(fn > 0 && (size_t)fn < sizeof(folded));
+    femu_slice_t fv = femu_slice_from_bytes((const uint8_t *)folded, (size_t)fn);
+    ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &fv, 1U, &d);
+    CHECK(!d.allowed && d.failure == FEMU_APPCHECK_FAIL_MALFORMED);
+    fn = snprintf(folded, sizeof(folded), "%.*s,%.*s", (int)token.len, (const char *)token.ptr, (int)token.len,
+                  (const char *)token.ptr);
+    fv = femu_slice_from_bytes((const uint8_t *)folded, (size_t)fn);
+    ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &fv, 1U, &d);
+    CHECK(!d.allowed && d.failure == FEMU_APPCHECK_FAIL_MALFORMED);
+    fn = snprintf(folded, sizeof(folded), "%.*s ", (int)token.len, (const char *)token.ptr);
+    fv = femu_slice_from_bytes((const uint8_t *)folded, (size_t)fn);
+    ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &fv, 1U, &d);
+    CHECK(!d.allowed && d.failure == FEMU_APPCHECK_FAIL_MALFORMED);
+    folded[token.len] = '\0';
+    fv = femu_slice_from_bytes((const uint8_t *)folded, token.len + 1U); /* a trailing NUL */
+    ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &fv, 1U, &d);
+    CHECK(!d.allowed && d.failure == FEMU_APPCHECK_FAIL_MALFORMED);
+    folded[token.len] = (char)0xC3;
+    ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &fv, 1U, &d);
+    CHECK(!d.allowed && d.failure == FEMU_APPCHECK_FAIL_MALFORMED);
+  }
+  femu_slice_t empty = femu_slice_from_cstr("");
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_NONE, &empty, 1U, &d);
+  CHECK(!d.allowed && d.category == FEMU_APPCHECK_CRED_INVALID && d.failure == FEMU_APPCHECK_FAIL_MALFORMED);
+  /* A privileged credential bypasses, and the presented value is not even parsed. */
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER, &bad, 1U, &d);
+  CHECK(d.allowed && d.category == FEMU_APPCHECK_CRED_BYPASS && !d.has_identity);
+
+  /* Unenforced (Storage): never denied, and no identity for a missing or invalid credential. */
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_STORAGE, FEMU_APPCHECK_BYPASS_NONE, NULL, 0U, &d);
+  CHECK(d.allowed && d.category == FEMU_APPCHECK_CRED_MISSING && !d.has_identity && d.public_reason == NULL);
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_STORAGE, FEMU_APPCHECK_BYPASS_NONE, &bad, 1U, &d);
+  CHECK(d.allowed && d.category == FEMU_APPCHECK_CRED_INVALID && !d.has_identity);
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_STORAGE, FEMU_APPCHECK_BYPASS_NONE, &token, 1U, &d);
+  CHECK(d.allowed && d.has_identity);
+  /* Callables are always classified. */
+  ac_admit(ac, &arena, FEMU_APPCHECK_SVC_FUNCTIONS, FEMU_APPCHECK_BYPASS_NONE, &bad, 1U, &d);
+  CHECK(d.allowed && !d.has_identity && d.category == FEMU_APPCHECK_CRED_INVALID);
+
+  /* Observations: per project, secret-free, with privileged reasons and bounded counters. */
+  femu_slice_t obs;
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr("demo-ac"), &arena, &obs));
+  femu_json_val_t doc;
+  CHECK(femu_json_parse(obs, &arena, &doc) == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT);
+  CHECK(ac_body_has(obs, "\"session\":\"default\"") && ac_body_has(obs, "\"project\":\"demo-ac\""));
+  CHECK(ac_body_has(obs, "\"policyGeneration\":1"));
+  CHECK(ac_body_has(obs, "{\"service\":\"app-check\",\"transport\":\"http\",\"operation\":\"exchangeDebugToken\","
+                         "\"mode\":\"off\",\"category\":\"valid\",\"reason\":null,\"appId\":\"" AC_APP "\","
+                         "\"at\":\"2026-01-02T03:04:05.000000000Z\",\"policyGeneration\":1,\"admitted\":true}"));
+  CHECK(ac_body_has(obs, "{\"service\":\"firestore\",\"transport\":\"http\",\"operation\":\"get\",\"mode\":\"enforced\","
+                         "\"category\":\"missing\",\"reason\":null,\"appId\":\"unknown\","
+                         "\"at\":\"2026-01-02T03:04:05.000000000Z\",\"policyGeneration\":1,\"admitted\":false}"));
+  CHECK(ac_body_has(obs, "\"category\":\"invalid\",\"reason\":\"APP_CHECK_MALFORMED\",\"appId\":\"unknown\""));
+  CHECK(ac_body_has(obs, "\"category\":\"bypass\",\"reason\":null,\"appId\":\"unknown\""));
+  CHECK(ac_body_has(obs, "{\"service\":\"firestore\",\"appId\":\"unknown\",\"function\":null,\"category\":\"invalid\","
+                         "\"outcome\":\"denied\",\"count\":8}"));
+  CHECK(ac_body_has(obs, "{\"service\":\"functions\",\"appId\":\"unknown\",\"function\":\"get\",\"category\":\"invalid\","
+                         "\"outcome\":\"admitted\",\"count\":1}"));
+  CHECK(ac_body_has(obs, "{\"service\":\"storage\",\"appId\":\"" AC_APP "\",\"function\":null,\"category\":\"valid\","
+                         "\"outcome\":\"admitted\",\"count\":1}"));
+  /* No token, no secret, no digest, no epoch, no key material. */
+  char epoch[33];
+  CHECK(femu_appcheck_project_epoch_text(ac, femu_slice_from_cstr("demo-ac"), epoch));
+  CHECK(!ac_body_has(obs, epoch) && !ac_body_has(obs, AC_SECRET) && !ac_body_has(obs, AC_DIGEST) &&
+        !ac_body_has(obs, "eyJ") && !ac_body_has(obs, "not-a-token"));
+  /* Another project's ring is its own. */
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr("demo-other"), &arena,
+                                        &obs));
+  CHECK(ac_body_has(obs, "\"counters\":[]") && ac_body_has(obs, "\"observations\":[]"));
+
+  /* The ring is bounded; the counters keep counting what it dropped. */
+  for (size_t i = 0U; i < FEMU_APPCHECK_MAX_OBSERVATIONS_PER_PROJECT + 50U; i++) {
+    ac_admit(ac, &arena, FEMU_APPCHECK_SVC_AUTH, FEMU_APPCHECK_BYPASS_NONE, NULL, 0U, &d);
+  }
+  femu_arena_reset_state(&arena);
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr("demo-ac"), &arena, &obs));
+  CHECK(femu_json_parse(obs, &arena, &doc) == FEMU_JSON_OK);
+  CHECK(femu_json_object_get(&doc, femu_slice_from_cstr("observations"))->u.array_val.count ==
+        FEMU_APPCHECK_MAX_OBSERVATIONS_PER_PROJECT);
+  CHECK(ac_body_has(obs, "{\"service\":\"auth\",\"appId\":\"unknown\",\"function\":null,\"category\":\"missing\","
+                         "\"outcome\":\"denied\",\"count\":306}"));
+  CHECK(!ac_body_has(obs, "\"service\":\"app-check\",\"transport\""));
+
+  /* A caller-chosen project name opens no unbounded set of rings, and an unusable one opens none. */
+  for (uint32_t i = 0U; i < FEMU_APPCHECK_MAX_OBSERVED_PROJECTS + 40U; i++) {
+    char name[32];
+    snprintf(name, sizeof(name), "junk-%u", i);
+    femu_appcheck_admit(ac, FEMU_APPCHECK_SVC_AUTH, femu_slice_from_cstr(name), "http", femu_slice_from_cstr("signUp"),
+                        FEMU_APPCHECK_BYPASS_NONE, NULL, 0U, femu_i128_from_sec_nanos(AC_NOW_S, 0U), &arena, &d);
+    CHECK(!d.allowed);
+  }
+  femu_arena_reset_state(&arena);
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr("junk-0"), &arena, &obs));
+  CHECK(ac_body_has(obs, "\"observations\":[]")); /* evicted: least recently used unregistered project */
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr("demo-ac"), &arena, &obs));
+  CHECK(ac_body_has(obs, "\"count\":306")); /* a registered project is never displaced */
+  {
+    char long_name[80];
+    memset(long_name, 'p', 64U);
+    long_name[64] = '\0';
+    femu_appcheck_admit(ac, FEMU_APPCHECK_SVC_AUTH, femu_slice_from_cstr(long_name), "http",
+                        femu_slice_from_cstr("signUp"), FEMU_APPCHECK_BYPASS_NONE, NULL, 0U,
+                        femu_i128_from_sec_nanos(AC_NOW_S, 0U), &arena, &d);
+    CHECK(!d.allowed);
+    CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr(long_name), &arena,
+                                          &obs));
+    CHECK(ac_body_has(obs, "\"observations\":[]"));
+  }
+
+  /* A reset drops what described the replaced state and bumps the generation. */
+  femu_appcheck_rotate_epochs(ac);
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr("demo-ac"), &arena, &obs));
+  CHECK(ac_body_has(obs, "\"policyGeneration\":2") && ac_body_has(obs, "\"counters\":[]") &&
+        ac_body_has(obs, "\"observations\":[]"));
+
+  femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  femu_appcheck_t *ac = femu_appcheck_create();
+  char err[256];
+  CHECK(ac != NULL && femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  femu_slice_t body;
+  static const char k_tokens[] = "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens";
+  static const char k_guard[] =
+      "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : App Check debug-token management needs "
+      "Authorization: Bearer <control token>\",\"status\":\"PERMISSION_DENIED\"}}";
+
+  /* Every method needs the control token, and a refused call registers nothing. */
+  CHECK(ac_http(ac, &arena, false, "GET", k_tokens, NULL, &body) == 403U && ac_body_is(body, k_guard));
+  CHECK(ac_http(ac, &arena, false, "POST", k_tokens, "{\"generate\":true}", &body) == 403U && ac_body_is(body, k_guard));
+  CHECK(ac_http(ac, &arena, false, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
+                &body) == 403U && ac_body_is(body, k_guard));
+  CHECK(ac_http(ac, &arena, false, "PUT", k_tokens, "{}", &body) == 403U);
+  CHECK(ac_http(ac, &arena, true, "GET", k_tokens, NULL, &body) == 200U && ac_body_is(body, "{\"debugTokens\":[]}"));
+
+  /* Generate: the raw secret is returned exactly once. */
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"displayName\":\"ci\"}", &body) == 200U);
+  femu_slice_t secret = ac_json_str(&arena, body, "debugToken");
+  femu_slice_t token_id = ac_json_str(&arena, body, "tokenId");
+  femu_slice_t prefix = ac_json_str(&arena, body, "digestPrefix");
+  CHECK(secret.len == 36U && secret.ptr[14] == '4' && prefix.len == 8U);
+  CHECK(femu_slice_eq(token_id, femu_slice_from_cstr("dbg-0")));
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "displayName"), femu_slice_from_cstr("ci")));
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "createdAt"), femu_slice_from_cstr("2026-01-02T03:04:05.000000000Z")));
+  {
+    uint8_t digest[32];
+    femu_sha256(secret, digest);
+    char hex[9];
+    snprintf(hex, sizeof(hex), "%02x%02x%02x%02x", digest[0], digest[1], digest[2], digest[3]);
+    CHECK(femu_slice_eq(prefix, femu_slice_from_cstr(hex)));
+  }
+  char secret_text[40];
+  memcpy(secret_text, secret.ptr, 36U);
+  secret_text[36] = '\0';
+  /* The list shows the prefix: never the secret, never the whole digest. */
+  CHECK(ac_http(ac, &arena, true, "GET", k_tokens, NULL, &body) == 200U);
+  CHECK(ac_body_has(body, "\"tokenId\":\"dbg-0\"") && ac_body_has(body, "\"displayName\":\"ci\"") &&
+        ac_body_has(body, "\"digestPrefix\":\"") && !ac_body_has(body, secret_text) && !ac_body_has(body, "debugToken\":"));
+  /* The generated secret exchanges; a second generated one differs. */
+  char exchange_body[96];
+  snprintf(exchange_body, sizeof(exchange_body), "{\"debugToken\":\"%s\"}", secret_text);
+  static const char k_exchange[] = "/v1/projects/demo-ac/apps/" AC_APP ":exchangeDebugToken";
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, exchange_body, &body) == 200U);
+  femu_slice_t issued = ac_json_str(&arena, body, "token");
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true}", &body) == 200U);
+  CHECK(!femu_slice_eq(ac_json_str(&arena, body, "debugToken"), secret));
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "tokenId"), femu_slice_from_cstr("dbg-1")));
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "displayName"), femu_slice_from_cstr("debug token")));
+  /* A supplied secret is canonicalized, so its upper-case spelling exchanges too. */
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"debugToken\":\"ABCDEF01-2345-4678-9ABC-DEF012345678\"}", &body) ==
+        200U);
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "debugToken"), femu_slice_from_cstr("abcdef01-2345-4678-9abc-def012345678")));
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"abcdef01-2345-4678-9abc-def012345678\"}", &body) ==
+        200U);
+
+  /* Validation. */
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "[]", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"debugToken\":\"" AC_SECRET "\"}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":1}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"other\":1}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"debugToken\":\"not-a-uuid\"}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"displayName\":\"\"}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"displayName\":\"a\\u0000b\"}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"displayName\":\"a\\nb\"}", &body) == 400U);
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"displayName\":\"a\\u0085b\"}", &body) == 400U);
+  {
+    char name_body[256];
+    char name[FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES + 2U];
+    memset(name, 'n', sizeof(name));
+    name[FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES + 1U] = '\0';
+    snprintf(name_body, sizeof(name_body), "{\"generate\":true,\"displayName\":\"%s\"}", name);
+    CHECK(ac_http(ac, &arena, true, "POST", k_tokens, name_body, &body) == 400U);
+  }
+  /* An unconfigured app reads exactly like an unknown project. */
+  static const char k_not_configured[] =
+      "{\"error\":{\"code\":404,\"message\":\"no such App Check app in this project's static configuration\","
+      "\"status\":\"NOT_FOUND\"}}";
+  CHECK(ac_http(ac, &arena, true, "GET", "/emulator/v1/projects/demo-ac/apps/nobody/debugTokens", NULL, &body) == 404U &&
+        ac_body_is(body, k_not_configured));
+  CHECK(ac_http(ac, &arena, true, "POST", "/emulator/v1/projects/demo-nobody/apps/" AC_APP "/debugTokens",
+                "{\"generate\":true}", &body) == 404U && ac_body_is(body, k_not_configured));
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/1:222:web:other/debugTokens/dbg-0", NULL,
+                &body) == 404U && ac_body_is(body, k_not_configured));
+  CHECK(ac_http(ac, &arena, true, "DELETE", k_tokens, NULL, &body) == 405U);
+  CHECK(ac_http(ac, &arena, true, "GET", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL, &body) ==
+        405U);
+  CHECK(ac_http(ac, &arena, true, "PATCH", k_tokens, "{}", &body) == 405U);
+
+  /* Delete stops future exchanges; it does not revoke a token already issued. */
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-9", NULL,
+                &body) == 404U);
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
+                &body) == 200U && ac_body_is(body, "{\"deleted\":true,\"tokenId\":\"dbg-0\"}"));
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, exchange_body, &body) == 403U);
+  CHECK(ac_verify(ac, &arena, issued, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
+                &body) == 404U);
+
+  /* At most 128 digests per app, static and dynamic together (one static and two dynamic exist). */
+  for (uint32_t i = 3U; i < FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP; i++) {
+    femu_arena_reset_state(&arena);
+    CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true}", &body) == 200U);
+  }
+  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true}", &body) == 429U);
+  CHECK(ac_body_has(body, "\"status\":\"RESOURCE_EXHAUSTED\""));
+  /* The static secret still exchanges with the set full. */
+  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 200U);
+
+  femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_appcheck_rsa_primitives(void) {
   /* Known answer produced by OpenSSL (`openssl dgst -sha256 -sign`) with a key that was discarded: only the
    * public modulus and one signature are kept here. */
@@ -17060,6 +17977,11 @@ int main(void) {
   test_storage_port_json_api_dialect();
   test_storage_port_live_listener();
   test_appcheck_rsa_primitives();
+  test_appcheck_configuration();
+  test_appcheck_exchange_and_jwks();
+  test_appcheck_verifier();
+  test_appcheck_admission_and_observations();
+  test_appcheck_debug_token_management();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
