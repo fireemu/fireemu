@@ -169,6 +169,7 @@ typedef struct {
   bool has_limit;
   uint32_t limit;
   femu_fs_mask_t select_mask;
+  bool select_present;        /* A projection was given; with no paths it drops every field */
   femu_find_nearest_t find_nearest;
 } femu_structured_query_t;
 
@@ -297,6 +298,10 @@ typedef struct {
   bool has_last_commit_ns;
   femu_i128_t last_commit_ns;
   bool has_last_read_ns;
+  /* The instant the databases came to exist: the earliest request time this service has seen.
+   * A `read_time` before it is INVALID_ARGUMENT rather than "too old". */
+  bool has_fs_created_ns;
+  femu_i128_t fs_created_ns;
   femu_i128_t last_read_ns;
   femu_tx_entry_t txs[FEMU_MAX_ACTIVE_TX];
   uint64_t rolled_back_ids[256];

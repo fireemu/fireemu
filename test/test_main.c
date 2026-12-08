@@ -15297,6 +15297,185 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
   femu_btree_destroy(&ftree);
 }
 
+static uint16_t fsc_query(femu_services_t *svc,
+                          femu_arena_t *arena,
+                          femu_i128_t now,
+                          const char *structured_query_json,
+                          femu_slice_t *out_rbody) {
+  char body[4096];
+  int n = snprintf(body, sizeof(body), "{\"structuredQuery\":%s}", structured_query_json);
+  CHECK(n > 0 && (size_t)n < sizeof(body));
+  return fsc_req(svc, arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", body, out_rbody);
+}
+
+static size_t fsc_count(femu_slice_t body, const char *needle) {
+  size_t nl = strlen(needle);
+  size_t cnt = 0U;
+  for (size_t i = 0U; nl > 0U && i + nl <= body.len; i++) {
+    if (memcmp(body.ptr + i, needle, nl) == 0) cnt++;
+  }
+  return cnt;
+}
+
+static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/q/a", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"s\":{\"stringValue\":\"x\"},"
+                "\"tags\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"red\"}]}}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/q/b", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"2\"},\"s\":{\"nullValue\":null},"
+                "\"tags\":{\"arrayValue\":{\"values\":[{\"nullValue\":null}]}}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/q/c", "", "owner",
+                "{\"fields\":{\"a\":{\"doubleValue\":\"NaN\"},\"s\":{\"stringValue\":\"y\"}}}", &rb) == 200U);
+
+#define FSC_Q_FROM "\"from\":[{\"collectionId\":\"q\"}]"
+#define FSC_FF(path, op, val) \
+  "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" path "\"},\"op\":\"" op "\",\"value\":" val "}}"
+#define FSC_AND(a, b) "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" a "," b "]}}"
+#define FSC_OR(a, b) "{\"compositeFilter\":{\"op\":\"OR\",\"filters\":[" a "," b "]}}"
+#define FSC_ARR1(v) "{\"arrayValue\":{\"values\":[" v "]}}"
+#define FSC_I(n) "{\"integerValue\":\"" n "\"}"
+
+  /* Array operand shape (reference `query.rs` canonicalize_filter). */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "IN", "{\"arrayValue\":{\"values\":[]}}") "}", &rb) == 400U);
+  CHECK(rb.ptr[0] == '[' && fsc_has(rb, "INVALID_ARGUMENT"));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "IN", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "NOT_IN", "{\"arrayValue\":{}}") "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("tags", "ARRAY_CONTAINS_ANY", FSC_I("1")) "}", &rb) == 400U);
+
+  /* At most 30 disjunctions: 30 IN values pass, 31 do not; AND multiplies. */
+  {
+    char q[4096];
+    for (int cnt = 30; cnt <= 31; cnt++) {
+      size_t p = (size_t)snprintf(q, sizeof(q), "{" FSC_Q_FROM ",\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
+                                                "\"op\":\"IN\",\"value\":{\"arrayValue\":{\"values\":[");
+      for (int i = 0; i < cnt; i++) {
+        p += (size_t)snprintf(q + p, sizeof(q) - p, "%s{\"integerValue\":\"%d\"}", i > 0 ? "," : "", i);
+      }
+      p += (size_t)snprintf(q + p, sizeof(q) - p, "]}}}}}");
+      CHECK(fsc_query(&svc, &arena, now, q, &rb) == (cnt == 30 ? 200U : 400U));
+    }
+  }
+  CHECK(fsc_query(&svc, &arena, now,
+                  "{" FSC_Q_FROM ",\"where\":"
+                  FSC_AND(FSC_FF("a", "IN", "{\"arrayValue\":{\"values\":[" FSC_I("1") "," FSC_I("2") "," FSC_I("3") "," FSC_I("4") "," FSC_I("5") "," FSC_I("6") "]}}"),
+                          FSC_FF("s", "IN", "{\"arrayValue\":{\"values\":[" FSC_I("1") "," FSC_I("2") "," FSC_I("3") "," FSC_I("4") "," FSC_I("5") "," FSC_I("6") "]}}"))
+                  "}", &rb) == 400U);
+
+  /* Negation and NOT_IN combinations count over the whole tree. */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_AND(FSC_FF("a", "NOT_IN", FSC_ARR1(FSC_I("1"))), FSC_FF("a", "NOT_IN", FSC_ARR1(FSC_I("2")))) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_AND(FSC_FF("a", "NOT_EQUAL", FSC_I("1")), FSC_FF("a", "NOT_IN", FSC_ARR1(FSC_I("2")))) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_AND(FSC_FF("a", "NOT_IN", FSC_ARR1(FSC_I("1"))), FSC_FF("a", "IN", FSC_ARR1(FSC_I("2")))) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_AND(FSC_FF("a", "NOT_IN", FSC_ARR1(FSC_I("1"))), FSC_OR(FSC_FF("s", "EQUAL", FSC_I("2")), FSC_FF("s", "EQUAL", FSC_I("3")))) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_AND(FSC_FF("a", "NOT_EQUAL", FSC_I("1")), "{\"unaryFilter\":{\"field\":{\"fieldPath\":\"s\"},\"op\":\"IS_NOT_NULL\"}}") "}", &rb) == 400U);
+  /* Structurally identical siblings are one filter. */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_AND(FSC_FF("a", "NOT_EQUAL", FSC_I("1")), FSC_FF("a", "NOT_EQUAL", FSC_I("1"))) "}", &rb) == 200U);
+  /* One array-contains per disjunction; separate OR branches are separate disjunctions. */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_AND(FSC_FF("tags", "ARRAY_CONTAINS", FSC_I("1")), FSC_FF("tags", "ARRAY_CONTAINS", FSC_I("2"))) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_OR(FSC_FF("tags", "ARRAY_CONTAINS", FSC_I("1")), FSC_FF("tags", "ARRAY_CONTAINS", FSC_I("2"))) "}", &rb) == 200U);
+
+  /* Field paths (reference `field_path.rs` FieldPath::parse). */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a..b", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a-b", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a.", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__x__", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("`a-b`.c_1", "EQUAL", FSC_I("1")) "}", &rb) == 200U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("`a-b`x", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("`a", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a\\u0001", "EQUAL", FSC_I("1")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[{\"field\":{\"fieldPath\":\"\"},\"direction\":\"ASCENDING\"}]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"select\":{\"fields\":[{\"fieldPath\":\"a..b\"}]}}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{\"from\":[{\"collectionId\":\"a/b\"}]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{\"from\":[{\"collectionId\":\"__x__\"}]}", &rb) == 400U);
+
+  /* `__name__` operands must be references into the request's database. */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__name__", "GREATER_THAN", "{\"stringValue\":\"q/a\"}") "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__name__", "EQUAL", "{\"stringValue\":\"q/a\"}") "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__name__", "IN", FSC_ARR1("{\"stringValue\":\"q/a\"}")) "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__name__", "EQUAL", "{\"referenceValue\":\"projects/p1/databases/other/documents/q/a\"}") "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__name__", "EQUAL", "{\"referenceValue\":\"projects/p2/databases/(default)/documents/q/a\"}") "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__name__", "EQUAL", "{\"referenceValue\":\"" FSC_NAME "/q/a\"}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 1U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("__name__", "IN", FSC_ARR1("{\"referenceValue\":\"" FSC_NAME "/q/b\"}")) "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 1U);
+
+  /* Timestamps outside 0001-01-01..9999-12-31 are refused in a filter and in a write. */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "EQUAL", "{\"timestampValue\":\"0000-01-01T00:00:00Z\"}") "}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "EQUAL", "{\"timestampValue\":\"0001-01-01T00:00:00Z\"}") "}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/q/ts", "", "owner",
+                "{\"fields\":{\"t\":{\"timestampValue\":\"0000-12-31T23:59:59Z\"}}}", &rb) == 400U);
+
+  /* `__name__` must close the effective ordering: an inequality on another field that is not
+   * ordered explicitly would be appended after it. */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "LESS_THAN", FSC_I("3")) ",\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"DESCENDING\"}]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}},{\"field\":{\"fieldPath\":\"a\"}}]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "LESS_THAN", FSC_I("3")) ",\"orderBy\":[{\"field\":{\"fieldPath\":\"a\"}},{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"DESCENDING\"}]}", &rb) == 200U);
+
+  /* Null operands match nothing; null candidates are skipped by IN and poison NOT_IN
+   * (reference `store.rs` eval_filter). */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("s", "EQUAL", "{\"nullValue\":null}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 0U && fsc_count(rb, "\"readTime\"") == 1U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("s", "NOT_EQUAL", "{\"nullValue\":null}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 0U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("tags", "ARRAY_CONTAINS", "{\"nullValue\":null}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 0U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("s", "IN", "{\"arrayValue\":{\"values\":[{\"stringValue\":\"y\"},{\"nullValue\":null}]}}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 1U && fsc_has(rb, "/q/c\""));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("s", "NOT_IN", "{\"arrayValue\":{\"values\":[{\"stringValue\":\"x\"},{\"nullValue\":null}]}}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 0U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("s", "NOT_IN", FSC_ARR1("{\"stringValue\":\"x\"}")) "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 1U && fsc_has(rb, "/q/c\""));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("tags", "ARRAY_CONTAINS_ANY", "{\"arrayValue\":{\"values\":[{\"nullValue\":null}]}}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 0U);
+  /* `!= NaN` keeps every present non-null value, NaN included. */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "NOT_EQUAL", "{\"doubleValue\":\"NaN\"}") "}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 3U);
+
+  /* Response rows: a skipped count leads, an empty projection drops every field, and a new
+   * transaction is its own leading element (reference `local.rs` query_responses). */
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"offset\":1,\"limit\":1}", &rb) == 200U);
+  CHECK(memcmp(rb.ptr, "[{\"readTime\":\"", 14U) == 0 && fsc_has(rb, "\",\"skippedResults\":1},{\"document\":"));
+  CHECK(fsc_count(rb, "\"document\"") == 1U && fsc_has(rb, "/q/b\""));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"offset\":10}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 0U && fsc_has(rb, "\"skippedResults\":3}]"));
+  CHECK(fsc_query(&svc, &arena, now, "{\"from\":[{\"collectionId\":\"none\"}],\"offset\":10}", &rb) == 200U);
+  CHECK(!fsc_has(rb, "skippedResults") && fsc_count(rb, "\"readTime\"") == 1U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"select\":{\"fields\":[]}}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 3U && !fsc_has(rb, "\"fields\""));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"select\":{}}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 3U && !fsc_has(rb, "\"fields\""));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"select\":{\"fields\":[{\"fieldPath\":\"__name__\"}]}}", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"document\"") == 3U && !fsc_has(rb, "\"fields\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                "{\"structuredQuery\":{" FSC_Q_FROM ",\"limit\":1},\"newTransaction\":{\"readOnly\":{}}}", &rb) == 200U);
+  CHECK(memcmp(rb.ptr, "[{\"transaction\":\"", 17U) == 0 && fsc_has(rb, "\"},{\"document\":"));
+  CHECK(fsc_count(rb, "\"readTime\"") == 1U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"none\"}]},\"newTransaction\":{\"readOnly\":{}}}", &rb) == 200U);
+  CHECK(memcmp(rb.ptr, "[{\"transaction\":\"", 17U) == 0 && fsc_has(rb, "\"},{\"readTime\":\""));
+
+  /* A read time before the database existed is INVALID_ARGUMENT, also for a read-only transaction. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                "{\"structuredQuery\":{" FSC_Q_FROM "},\"readTime\":\"2000-01-01T00:00:00Z\"}", &rb) == 400U);
+  CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
+                "{\"options\":{\"readOnly\":{\"readTime\":\"2020-01-01T00:00:00Z\"}}}", &rb) == 400U);
+  CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_emulator_routes(void) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -15406,6 +15585,7 @@ int main(void) {
   test_m8_sign_in_with_custom_token();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
+  test_fs_conformance_query_validation();
   test_fs_conformance_emulator_routes();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
