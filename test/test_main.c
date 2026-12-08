@@ -14515,7 +14515,8 @@ static FEMU_TEST_NOINLINE void test_m7_r3_no_data_port_service_before_functions_
 
 /* Reference parity for the Functions port (`fireemu-adapter-functions/src/http.rs` `resolve_route`,
  * `runtime.rs` `trigger_keys` / `http_timeout_response`, and the SDK's `cors` middleware):
- * the two 404 shapes, the trigger-key listing, callable CORS and the debug-feature environment. */
+ * the two 404 shapes, the trigger-key listing, callable CORS, the debug-feature environment, and a
+ * timeout that answers without taking the shared worker down. */
 static const char *m7_http_body(const uint8_t *resp) {
   const char *sep = strstr((const char *)resp, "\r\n\r\n");
   return sep != NULL ? sep + 4 : "";
@@ -14686,6 +14687,22 @@ static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_tim
   CHECK(pid_at != NULL);
   long worker_pid = pid_at != NULL ? strtol(pid_at + 6, NULL, 10) : 0L;
   CHECK(worker_pid > 1L);
+
+  /* 5. A function that overruns `timeoutSeconds` is answered `500 {"code":"ECONNRESET"}` with no
+   *    content type, and the worker that hosts every other function keeps running. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "500 Internal Server Error") != NULL);
+  CHECK(strcasestr((const char *)resp, "Content-Type") == NULL);
+  CHECK(strcmp(m7_http_body(resp), "{\"code\":\"ECONNRESET\"}") == 0);
+
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  pid_at = strstr((const char *)resp, "\"pid\":");
+  CHECK(pid_at != NULL && strtol(pid_at + 6, NULL, 10) == worker_pid);
 
   /* The worker (with the handler still pending in it) does not outlive the server. */
   femu_server_destroy(&srv);

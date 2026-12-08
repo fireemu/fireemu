@@ -39,6 +39,7 @@ typedef struct {
   char client_origin[256];
   size_t client_origin_len;
   char function_name[128];
+  uint32_t timeout_ms;
   uint64_t deadline_mono_ms;
 
   uint8_t *req_buf;
@@ -1541,6 +1542,33 @@ static void rt_append_trigger_keys(const femu_fn_registry_t *reg, fn_dynbuf_t *o
   }
 }
 
+/* Answers a function that overran `timeoutSeconds` the way the official emulator does: a bare
+ * `500` whose body is `{"code":"ECONNRESET"}` and which has no `Content-Type`
+ * (`runtime.rs` `http_timeout_response`). Only the upstream connection is dropped: one worker
+ * hosts the whole codebase, so stopping it would abort every other function's in-flight work. */
+static void rt_timeout_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint64_t now_v_ms) {
+  static const char k_body[] = "{\"code\":\"ECONNRESET\"}";
+  femu_conn_t *c = px->client_conn;
+  bool ka = px->client_keep_alive;
+  char msg[512];
+  int mlen = snprintf(msg,
+                      sizeof(msg),
+                      "Your function \"%s\" timed out after ~%us. To configure this timeout, see\n"
+                      "      https://firebase.google.com/docs/functions/manage-functions#set_timeout_and_memory_allocation.",
+                      px->function_name,
+                      (unsigned)(px->timeout_ms / 1000U));
+  if (mlen > 0) {
+    size_t msg_len = (size_t)mlen < sizeof(msg) ? (size_t)mlen : sizeof(msg) - 1U;
+    femu_fn_outbox_append_log(&rt->outbox, now_v_ms, "WARN", px->function_name, "", msg, msg_len);
+  }
+  rt_proxy_close_slot(rt, px);
+  if (c && c->active) {
+    c->paused_fn_proxy = false;
+    rt_send_http_text(rt, c, 500U, "Internal Server Error", NULL, k_body, sizeof(k_body) - 1U, ka);
+    femu_server_resume_conn(rt->srv, c);
+  }
+}
+
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
                                                  femu_conn_t *client_conn,
                                                  const femu_http1_req_t *req) {
@@ -1913,6 +1941,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     px->client_origin_len = saved_orig_len;
   }
   snprintf(px->function_name, sizeof(px->function_name), "%s", def->name);
+  px->timeout_ms = def->timeout_ms;
   px->deadline_mono_ms = rt_mono_ms() + (uint64_t)def->timeout_ms;
   px->req_buf = (uint8_t *)ureq.buf;
   px->req_len = ureq.len;
@@ -2905,8 +2934,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   /* 3. Check active HTTP/Callable proxy deadlines */
   for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
     if (rt->proxies[i].active && now_m_ms >= rt->proxies[i].deadline_mono_ms) {
-      rt_recover_after_worker_death(rt, "HTTP function execution timed out");
-      break;
+      rt_timeout_http_proxy(rt, &rt->proxies[i], now_v_ms);
     }
   }
 
