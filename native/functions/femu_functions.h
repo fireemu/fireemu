@@ -272,9 +272,11 @@ typedef struct {
   femu_fn_retry_policy_t retry_policy;
   femu_fn_trigger_kind_t kind;
 
-  /* Callable options */
+  /* Callable options. `app_check_undetermined`: the runner could not read the options the code declared; both
+   * flags are then set, so the callable is never served as one that needs no App Check (fail closed). */
   bool enforce_app_check;
   bool consume_app_check_token;
+  bool app_check_undetermined;
 
   /* Firestore trigger options */
   femu_fn_fs_event_t fs_event;

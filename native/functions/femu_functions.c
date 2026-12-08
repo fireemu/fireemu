@@ -2244,6 +2244,13 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
         const femu_json_val_t *con = fn_jget(trig, "consumeAppCheckToken");
         def->enforce_app_check = (enf && enf->kind == FEMU_JSON_BOOL && enf->u.bool_val);
         def->consume_app_check_token = (con && con->kind == FEMU_JSON_BOOL && con->u.bool_val);
+        /* Absent means `false`; any value other than a boolean (the runner writes "undetermined") is not
+         * evidence of `false`, so the callable is treated as enforcing and consuming. */
+        if ((enf && enf->kind != FEMU_JSON_BOOL) || (con && con->kind != FEMU_JSON_BOOL)) {
+          def->app_check_undetermined = true;
+          def->enforce_app_check = true;
+          def->consume_app_check_token = true;
+        }
       }
     } else if (strcmp(ttype, "firestore") == 0) {
       def->kind = FEMU_FN_TRIG_FIRESTORE;

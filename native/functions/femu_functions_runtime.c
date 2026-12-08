@@ -766,6 +766,53 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   return true;
 }
 
+/* With App Check enabled, refuses a discovered codebase whose callable App Check contract cannot be honoured, as the
+ * reference daemon does (`check_callable_app_check`, specification 13.4): the runner must report that it could read
+ * the declared options, and no callable's options may be undetermined. Returns true (and the reason in `err`) to
+ * refuse. Without App Check an undetermined callable is still served, fail-closed (it enforces and consumes). */
+static bool rt_refuse_callable_app_check(const femu_fn_runtime_t *rt,
+                                         const femu_fn_registry_t *reg,
+                                         const femu_json_val_t *hello,
+                                         char *err,
+                                         size_t err_cap) {
+  if (!femu_appcheck_is_served(rt->srv->services.appcheck)) return false;
+  const femu_json_val_t *report = femu_json_object_get(hello, femu_slice_from_cstr("appCheck"));
+  const femu_json_val_t *instr =
+      (report && report->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(report, femu_slice_from_cstr("instrumentation")) : NULL;
+  if (!instr || instr->kind != FEMU_JSON_STRING) {
+    snprintf(err, err_cap,
+             "the functions runner did not report its callable App Check support; App Check cannot be enabled for "
+             "callables");
+    return true;
+  }
+  if (!femu_slice_eq(instr->u.str_val, femu_slice_from_cstr("ok"))) {
+    snprintf(err, err_cap, "the functions runner could not read the callable App Check options: %.*s",
+             (int)(instr->u.str_val.len > 160U ? 160U : instr->u.str_val.len), (const char *)instr->u.str_val.ptr);
+    return true;
+  }
+  char names[96]; /* keeps the whole message within the 256-byte startup error */
+  size_t used = 0U;
+  bool any = false;
+  names[0] = '\0';
+  for (uint32_t i = 0U; i < reg->count; i++) {
+    const femu_fn_def_t *def = &reg->defs[i];
+    if (def->kind != FEMU_FN_TRIG_CALLABLE || !def->app_check_undetermined) continue;
+    int n = snprintf(names + used, sizeof(names) - used, "%s%s", any ? ", " : "", def->name);
+    any = true;
+    if (n < 0 || (size_t)n >= sizeof(names) - used) {
+      used = sizeof(names) - 1U;
+      break;
+    }
+    used += (size_t)n;
+  }
+  if (!any) return false;
+  snprintf(err, err_cap,
+           "consumeAppCheckToken could not be determined for callable(s) %s; App Check for callables fails closed "
+           "rather than assuming false",
+           names);
+  return true;
+}
+
 static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload, size_t len) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 8192U)) return;
@@ -802,7 +849,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
                                                 default_bucket,
                                                 (int64_t)rt_now_virtual_ms(rt),
                                                 merr,
-                                                sizeof(merr))) {
+                                                sizeof(merr)) &&
+            !rt_refuse_callable_app_check(rt, &next_reg, &root, merr, sizeof(merr))) {
           if (rt->ever_discovered) {
             for (uint32_t ni = 0U; ni < next_reg.count; ni++) {
               if (next_reg.defs[ni].kind == FEMU_FN_TRIG_SCHEDULE) {

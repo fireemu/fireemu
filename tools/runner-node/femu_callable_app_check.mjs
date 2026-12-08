@@ -11,13 +11,18 @@
 //   v2 onCall  ->  onCallHandler -> withInit -> wrapTraceContext
 //   v1 onCall  ->  onCallHandler -> wrapTraceContext
 //
-// Only the CommonJS build is instrumented. A codebase that imports the ESM build of `firebase-functions`, an
-// SDK outside the supported majors, or a layout without the three patchable functions gets `supported: false`
-// with a reason, and the runner falls back to what `__endpoint.callableTrigger` says.
+// The CommonJS build is patched in place. The ES module build (`lib/esm/...mjs`, which an ES module codebase
+// imports) cannot be patched from outside, so a loader hook (`femu_callable_app_check_loader.mjs`) rewrites
+// the same three functions in those modules' source and reports to a registry on `globalThis`.
+//
+// Everything here is bounded by the supported majors plus structural checks. When any of them fails the answer
+// is "undetermined", never a guess: the runner marks such a callable `undetermined`, and the C runtime refuses
+// to start Functions with App Check enabled, and otherwise refuses every call to it.
 
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, register } from "node:module";
 import { dirname, join, parse as parsePath } from "node:path";
+import { pathToFileURL } from "node:url";
 
 /// `firebase-functions` majors whose callable internals this instrumentation is written for.
 const SUPPORTED_MAJORS = [6, 7];
@@ -27,6 +32,15 @@ const MODULES = {
   trace: ["lib/v2/trace.js", "wrapTraceContext"],
   onInit: ["lib/common/onInit.js", "withInit"],
 };
+
+/// The same three modules in the ES module build, transformed by the loader hook.
+const ESM_MODULES = {
+  commonHttps: "lib/esm/common/providers/https.mjs",
+  trace: "lib/esm/v2/trace.mjs",
+  onInit: "lib/esm/common/onInit.mjs",
+};
+
+const REGISTRY_SYMBOL = Symbol.for("femu.callableAppCheck");
 
 function packageRootOf(entry) {
   let dir = dirname(entry);
@@ -45,7 +59,7 @@ function packageRootOf(entry) {
 }
 
 function unsupported(reason) {
-  return { supported: false, reason, version: null, optionsOf: () => undefined };
+  return { supported: false, reason, version: null, optionsOf: () => undefined, sdkInstalled: true };
 }
 
 /// Whether `name` is an own, replaceable function-valued data property of `target`.
@@ -68,7 +82,10 @@ export function instrumentCallables(sourceDir) {
     root = packageRootOf(require.resolve("firebase-functions"));
     version = String(JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version ?? "");
   } catch (e) {
-    return unsupported(`firebase-functions is not installed in ${sourceDir}: ${e?.message ?? e}`);
+    return {
+      ...unsupported(`firebase-functions is not installed in ${sourceDir}: ${e?.message ?? e}`),
+      sdkInstalled: false,
+    };
   }
   const major = Number.parseInt(version.split(".")[0], 10);
   if (!SUPPORTED_MAJORS.includes(major)) {
@@ -93,9 +110,7 @@ export function instrumentCallables(sourceDir) {
     if (typeof to === "function" && !options.has(to) && options.has(from)) options.set(to, options.get(from));
   };
 
-  const originalOnCallHandler = loaded.commonHttps.onCallHandler;
-  loaded.commonHttps.onCallHandler = function onCallHandler(opts, handler, version_) {
-    const fn = originalOnCallHandler.call(this, opts, handler, version_);
+  const observe = (fn, opts) => {
     if (typeof fn === "function" && !options.has(fn)) {
       options.set(
         fn,
@@ -106,6 +121,11 @@ export function instrumentCallables(sourceDir) {
       );
     }
     return fn;
+  };
+
+  const originalOnCallHandler = loaded.commonHttps.onCallHandler;
+  loaded.commonHttps.onCallHandler = function onCallHandler(opts, handler, version_) {
+    return observe(originalOnCallHandler.call(this, opts, handler, version_), opts);
   };
   const originalWrapTrace = loaded.trace.wrapTraceContext;
   loaded.trace.wrapTraceContext = function wrapTraceContext(handler) {
@@ -120,5 +140,54 @@ export function instrumentCallables(sourceDir) {
     return fn;
   };
 
-  return { supported: true, reason: null, version, optionsOf: (fn) => options.get(fn) };
+  // The ES module build: the loader hook reports each target module as transformed or not.
+  const esmLoaded = new Set();
+  const esmFailed = new Map();
+  Object.defineProperty(globalThis, REGISTRY_SYMBOL, {
+    value: Object.freeze({
+      observe,
+      carry,
+      moduleLoaded(name) {
+        esmLoaded.add(name);
+      },
+      moduleFailed(name, reason) {
+        esmFailed.set(name, reason);
+      },
+    }),
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  });
+  const esmTargets = Object.fromEntries(
+    Object.entries(ESM_MODULES).map(([name, relative]) => [pathToFileURL(join(root, relative)).href, name]),
+  );
+  try {
+    register(new URL("./femu_callable_app_check_loader.mjs", import.meta.url), { data: { targets: esmTargets } });
+  } catch (e) {
+    esmFailed.set("loader", e?.message ?? String(e));
+  }
+  const esmStatus = () => {
+    if (esmFailed.size > 0) {
+      return `failed: ${[...esmFailed.entries()].map(([name, reason]) => `${name} (${reason})`).join(", ")}`;
+    }
+    if (esmLoaded.size === 0) return "not-loaded";
+    if (esmLoaded.size !== Object.keys(ESM_MODULES).length) return `partial: ${[...esmLoaded].sort().join(", ")}`;
+    return "instrumented";
+  };
+
+  return {
+    get supported() {
+      const status = esmStatus();
+      return status === "not-loaded" || status === "instrumented";
+    },
+    get reason() {
+      const status = esmStatus();
+      return status === "not-loaded" || status === "instrumented"
+        ? null
+        : `firebase-functions ${version} ESM callable instrumentation ${status}`;
+    },
+    version,
+    sdkInstalled: true,
+    optionsOf: (fn) => options.get(fn),
+  };
 }

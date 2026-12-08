@@ -706,6 +706,26 @@ function describeV1Event(base, type, resource, schedule, retry) {
 // The App Check options a callable declared, as observed by `instrumentCallables` while the user's code loaded.
 // `undefined` when the SDK was not instrumented or the export did not pass through it.
 let callableAppCheckOptionsOf = () => undefined;
+// Whether `firebase-functions` resolves from the codebase. Every SDK keeps `enforceAppCheck` and
+// `consumeAppCheckToken` in the callable wrapper's closure, so with an SDK installed an unobserved callable's
+// options are unknown, whatever `__endpoint.callableTrigger` says.
+let callableSdkInstalled = false;
+
+// The manifest value of a callable's App Check options. Observed options win. A callable declared through an
+// installed SDK that was not observed (an SDK or build the instrumentation could not hook) is `undetermined`
+// on both fields, never a guessed `false`: the runtime then refuses to serve it as one that needs no App Check.
+// Without an SDK the endpoint object is the only declaration there is (stand-in codebases), so it is read.
+function callableAppCheck(fn, ep) {
+  const observed = callableAppCheckOptionsOf(fn);
+  if (observed) {
+    return { enforceAppCheck: observed.enforceAppCheck, consumeAppCheckToken: observed.consumeAppCheckToken };
+  }
+  if (callableSdkInstalled) return { enforceAppCheck: "undetermined", consumeAppCheckToken: "undetermined" };
+  return {
+    enforceAppCheck: Boolean(resolveVal(ep.callableTrigger.enforceAppCheck)),
+    consumeAppCheckToken: Boolean(resolveVal(ep.callableTrigger.consumeAppCheckToken)),
+  };
+}
 
 function describeFunction(name, entryPoint, fn) {
   // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
@@ -748,16 +768,7 @@ function describeFunction(name, entryPoint, fn) {
     if (ep.callableTrigger) {
       return {
         ...base,
-        trigger: {
-          type: "http",
-          callable: true,
-          // What the code declared wins; `callableTrigger` is empty in current SDKs and only a fallback.
-          enforceAppCheck:
-            callableAppCheckOptionsOf(fn)?.enforceAppCheck ?? Boolean(resolveVal(ep.callableTrigger.enforceAppCheck)),
-          consumeAppCheckToken:
-            callableAppCheckOptionsOf(fn)?.consumeAppCheckToken ??
-            Boolean(resolveVal(ep.callableTrigger.consumeAppCheckToken)),
-        },
+        trigger: { type: "http", callable: true, ...callableAppCheck(fn, ep) },
       };
     }
     if (ep.blockingTrigger) {
@@ -1689,6 +1700,7 @@ async function main() {
   // Before the user's code loads: callable App Check options live only in the SDK wrapper's closure.
   const callableInstrumentation = instrumentCallables(args.source);
   callableAppCheckOptionsOf = callableInstrumentation.optionsOf;
+  callableSdkInstalled = callableInstrumentation.sdkInstalled;
   const modNs = await loadUserModule(args.source);
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
   const { functions: functionsMap, broken } = collectFunctions(modNs);
@@ -1709,15 +1721,15 @@ async function main() {
     specs.push(desc);
   }
 
-  // A callable declared through an SDK this runner could not instrument may enforce App Check in its code while
-  // the manifest says it does not: say so rather than serve it silently open.
-  const realCallables = specs.filter((s) => s.trigger?.callable === true && !functionsMap.get(s.name)?.fn?.__femuTrigger);
-  if (!callableInstrumentation.supported && realCallables.length > 0 &&
-      !String(callableInstrumentation.reason).startsWith("firebase-functions is not installed")) {
+  // A callable whose App Check options could not be read is served fail-closed; say which and why.
+  const undetermined = specs.filter((s) => s.trigger?.callable === true && s.trigger.consumeAppCheckToken === "undetermined");
+  if (undetermined.length > 0) {
     emitLog(
       "WARNING",
-      `enforceAppCheck / consumeAppCheckToken of ${realCallables.map((s) => s.name).join(", ")} could not be read ` +
-        `(${callableInstrumentation.reason}); only __endpoint.callableTrigger is honoured`,
+      `enforceAppCheck / consumeAppCheckToken of callable(s) ${undetermined.map((s) => s.name).join(", ")} could not ` +
+        `be read (${callableInstrumentation.reason ?? "the callable was not declared through onCallHandler"}); ` +
+        "with App Check enabled Functions does not start, otherwise every call is refused (401 UNAUTHENTICATED " +
+        "without a verified App Check token, 501 UNIMPLEMENTED with one)",
       false,
     );
   }
@@ -1802,6 +1814,8 @@ async function main() {
     runner: "node",
     httpPort,
     manifest,
+    // As the reference runner reports it: "ok", or why the callable App Check options cannot be read.
+    appCheck: { instrumentation: callableInstrumentation.supported ? "ok" : callableInstrumentation.reason },
   });
 }
 
