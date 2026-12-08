@@ -168,4 +168,38 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
                                              femu_arena_t *arena,
                                              femu_jwt_verified_t *out_verified);
 
+/* Operating-system CSPRNG (`arc4random_buf` on the BSDs and macOS, `/dev/urandom` elsewhere). Returns `false`
+ * when the source cannot be read; `out` then holds nothing a caller may use. */
+bool femu_crypto_random_bytes(uint8_t *out, size_t len);
+
+/* RSA-2048 with the public exponent 65537 and RSASSA-PKCS1-v1_5 over SHA-256 (RFC 8017 sections 8.2 and 9.2),
+ * the `RS256` of RFC 7518. Big-endian octet strings on the wire; `d` and the modulus are kept as
+ * little-endian 64-bit limbs.
+ * - The private exponentiation runs a fixed sequence of Montgomery operations per exponent bit and selects
+ *   without branching, and a signature is checked with the public key before it is returned. This limits
+ *   timing differences; it does not claim resistance to a local process-level side channel.
+ * - `femu_rsa2048_generate` draws both primes from `femu_crypto_random_bytes` (Miller-Rabin with random
+ *   bases) and wipes them; `femu_rsa2048_wipe` clears a key that is no longer needed. */
+#define FEMU_RSA2048_BYTES 256U
+#define FEMU_RSA2048_LIMBS 32U
+
+typedef struct {
+  uint64_t n[FEMU_RSA2048_LIMBS];
+  uint64_t d[FEMU_RSA2048_LIMBS];
+} femu_rsa2048_key_t;
+
+bool femu_rsa2048_generate(femu_rsa2048_key_t *out_key);
+void femu_rsa2048_wipe(femu_rsa2048_key_t *key);
+void femu_rsa2048_public_modulus(const femu_rsa2048_key_t *key, uint8_t out_n_be[FEMU_RSA2048_BYTES]);
+
+bool femu_rsa2048_sign_pkcs1_sha256(const femu_rsa2048_key_t *key,
+                                    femu_slice_t message,
+                                    uint8_t out_sig[FEMU_RSA2048_BYTES]);
+
+/* `true` only for a 256-byte signature below the modulus whose public operation yields exactly the
+ * PKCS#1 v1.5 encoding of SHA-256(`message`). The modulus must be odd with its top bit set. */
+bool femu_rsa2048_verify_pkcs1_sha256(const uint8_t n_be[FEMU_RSA2048_BYTES],
+                                      femu_slice_t message,
+                                      femu_slice_t signature);
+
 #endif
