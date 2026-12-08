@@ -1,0 +1,77 @@
+name: fuzz
+
+# Coverage-guided fuzzing (libFuzzer through cargo-fuzz, AddressSanitizer on) of the readers that
+# take bytes from a client or from an import directory. See docs/fuzzing.md.
+#
+# - Triggers: a nightly schedule and manual dispatch. No push or pull_request trigger: a bounded
+#   random search is not a merge gate, and a finding is fixed like any other defect report.
+# - No caches. Each run starts from the committed seeds in fuzz/seeds, so a branch dispatch can
+#   never leave inputs behind for a later run on main.
+# - The fuzz package pins its own nightly in fuzz/rust-toolchain.toml; the shipped workspace keeps
+#   the stable release.
+on:
+  schedule:
+    - cron: '47 2 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        type: number
+        default: 300
+        description: Seconds per target (10 to 3600)
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  libfuzzer:
+    name: libfuzzer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Every target on Linux; on macOS only the ACL calls, which exist nowhere else.
+          - os: ubuntu-24.04
+            targets: ''
+          - os: macos-latest
+            targets: fd_acl
+    env:
+      RUSTC_WRAPPER: ''
+      SECONDS_PER_TARGET: ${{ inputs.seconds || 300 }}
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly-2026-08-21 # Keep in sync with fuzz/rust-toolchain.toml.
+      - uses: taiki-e/install-action@v2.87.30
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Run the fuzz targets
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -euo pipefail
+          case "$SECONDS_PER_TARGET" in
+            '' | *[!0-9]*) echo "seconds must be a whole number" >&2; exit 2 ;;
+          esac
+          if [ "$SECONDS_PER_TARGET" -lt 10 ] || [ "$SECONDS_PER_TARGET" -gt 3600 ]; then
+            echo "seconds must be between 10 and 3600" >&2
+            exit 2
+          fi
+          # shellcheck disable=SC2086 # TARGETS is a fixed, space-separated list from the matrix.
+          tools/ci/fuzz-run.sh "$SECONDS_PER_TARGET" $TARGETS
+      - uses: actions/upload-artifact@v7.0.2
+        if: failure()
+        with:
+          name: fuzz-findings-${{ matrix.os }}
+          path: |
+            fuzz/artifacts/
+            fuzz/target/*.log
+          if-no-files-found: warn

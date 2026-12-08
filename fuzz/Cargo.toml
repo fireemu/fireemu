@@ -1,0 +1,108 @@
+# Coverage-guided fuzz targets (libFuzzer through cargo-fuzz, AddressSanitizer on by default).
+#
+# This package is its own workspace on purpose: cargo-fuzz needs a nightly compiler and
+# `fuzz_target!` expands to a `#[no_mangle]` symbol, which the main workspace's
+# `unsafe_code = "forbid"` would refuse. Nothing here is built by `cargo build --workspace`
+# or shipped. See docs/fuzzing.md.
+[package]
+name = "fireemu-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+fireemu-adapter-database = { path = "../crates/fireemu-adapter-database" }
+fireemu-adapter-grpc = { path = "../crates/fireemu-adapter-grpc" }
+fireemu-adapter-logging = { path = "../crates/fireemu-adapter-logging" }
+fireemu-core-auth = { path = "../crates/fireemu-core-auth" }
+fireemu-core-export = { path = "../crates/fireemu-core-export" }
+fireemu-core-rules = { path = "../crates/fireemu-core-rules" }
+fireemu-core-types = { path = "../crates/fireemu-core-types" }
+fireemu-fd-acl = { path = "../crates/fireemu-fd-acl" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rules_parse"
+path = "fuzz_targets/rules_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules_regex"
+path = "fuzz_targets/rules_regex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtdb_rules"
+path = "fuzz_targets/rtdb_rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtdb_json"
+path = "fuzz_targets/rtdb_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "firestore_rest_json"
+path = "fuzz_targets/firestore_rest_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core_json"
+path = "fuzz_targets/core_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "export_archives"
+path = "fuzz_targets/export_archives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtdb_websocket"
+path = "fuzz_targets/rtdb_websocket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "logging_wire"
+path = "fuzz_targets/logging_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_tokens"
+path = "fuzz_targets/auth_tokens.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fd_acl"
+path = "fuzz_targets/fd_acl.rs"
+test = false
+doc = false
+bench = false

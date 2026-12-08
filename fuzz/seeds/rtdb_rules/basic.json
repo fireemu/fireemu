@@ -1,0 +1,1 @@
+{"rules":{".read":"auth != null",".indexOn":["a"],"users":{"$uid":{".write":"$uid === auth.uid && newData.child(\"n\").isNumber()",".validate":"newData.hasChildren([\"n\"]) && data.val() !== now"}}}}

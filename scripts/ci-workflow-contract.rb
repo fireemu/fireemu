@@ -544,3 +544,27 @@ assert(locked_uses?(workflow_lock, "storage-spill-memory.yml"), "storage-spill-m
 spill_steps = spill_memory.dig("jobs", "measure", "steps")
 assert(spill_steps.any? { |step| step["run"].to_s.include?("tools/bench/spill_memory.py") }, "storage-spill-memory.yml must run tools/bench/spill_memory.py")
 assert(spill_memory.dig("jobs", "measure", "timeout-minutes"), "storage-spill-memory.yml must declare a timeout")
+
+# The fuzz workflow is a bounded random search, not a merge gate: it runs on a schedule and by hand,
+# reads only the committed seeds (no cache a branch dispatch could leave inputs in), and its targets
+# and the documented table name the same set.
+fuzz = load_workflow("fuzz.yml")
+fuzz_trigger = fuzz["on"] || fuzz[true]
+assert(fuzz_trigger.keys.sort == %w[schedule workflow_dispatch], "fuzz.yml must run on a schedule and by dispatch only: no push, no PR trigger")
+assert(fuzz["permissions"] == { "contents" => "read" }, "fuzz.yml must default to contents: read only")
+fuzz_source = File.read(File.join(ROOT, ".github", "workflows", "fuzz.yml"))
+assert(!fuzz_source.match?(/actions\/cache|Swatinem\/rust-cache/), "fuzz.yml must not read or write caches")
+assert(locked_uses?(workflow_lock, "fuzz.yml"), "fuzz.yml actions must run at commits the workflow lockfile fixes")
+assert(fuzz.dig("jobs", "libfuzzer", "timeout-minutes"), "fuzz.yml must declare a timeout")
+assert(fuzz.dig("jobs", "libfuzzer", "steps").any? { |step| step["run"].to_s.include?("tools/ci/fuzz-run.sh") }, "fuzz.yml must run tools/ci/fuzz-run.sh")
+fuzz_nightly = File.read(File.join(ROOT, "fuzz", "rust-toolchain.toml"))[/^channel = "([^"]+)"/, 1]
+assert(fuzz_nightly && fuzz_source.include?("toolchain: #{fuzz_nightly} "), "fuzz.yml must install the nightly fuzz/rust-toolchain.toml pins")
+fuzz_bins = File.read(File.join(ROOT, "fuzz", "Cargo.toml")).scan(/^name = "([a-z_]+)"\npath = "fuzz_targets\/([a-z_]+)\.rs"/)
+assert(!fuzz_bins.empty? && fuzz_bins.all? { |name, file| name == file }, "every fuzz bin must be named after its file")
+fuzz_files = Dir.glob("*.rs", base: File.join(ROOT, "fuzz", "fuzz_targets")).map { |file| File.basename(file, ".rs") }.sort
+assert(fuzz_bins.map(&:first).sort == fuzz_files, "fuzz/Cargo.toml must list exactly the files in fuzz/fuzz_targets")
+fuzz_documented = File.read(File.join(ROOT, "docs", "fuzzing.md")).scan(/^\| `([a-z_]+)` \|/).flatten.sort
+assert(fuzz_documented == fuzz_files, "docs/fuzzing.md must list exactly the fuzz targets")
+fuzz_files.each do |target|
+  assert(!Dir.glob("*", base: File.join(ROOT, "fuzz", "seeds", target)).empty?, "fuzz target #{target} must have at least one committed seed")
+end

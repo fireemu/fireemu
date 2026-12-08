@@ -1,0 +1,4 @@
+# cargo-fuzz needs -Zsanitizer and sancov, so the fuzz package pins a nightly of its own. The
+# shipped workspace stays on the stable release in the root rust-toolchain.toml.
+[toolchain]
+channel = "nightly-2026-08-21"

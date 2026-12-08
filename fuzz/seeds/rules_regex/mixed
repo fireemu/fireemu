@@ -1,0 +1,2 @@
+(a|b)*c{2,3}\Qx.y\E[^\d]+?
+aabccx.yzz

@@ -1,0 +1,1 @@
+{"fields":{"a":{"integerValue":"1"},"b":{"mapValue":{"fields":{"c":{"arrayValue":{"values":[{"nullValue":null},{"doubleValue":1e-3},{"bytesValue":"AA=="}]}}}}},"t":{"timestampValue":"2026-01-01T00:00:00Z"}}}

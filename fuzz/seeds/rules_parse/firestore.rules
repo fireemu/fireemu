@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function own(uid) { return request.auth != null && request.auth.uid == uid; }
+    match /users/{uid}/{rest=**} {
+      allow read: if own(uid) || resource.data.tags.hasAny(['a', 'b']);
+      allow write: if request.resource.data.keys().hasOnly(['n']) && request.resource.data.n is int && request.time < timestamp.date(2030, 1, 1);
+    }
+  }
+}

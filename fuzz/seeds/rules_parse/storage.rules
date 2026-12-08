@@ -1,0 +1,5 @@
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} { allow read, write: if request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches('image/.*'); }
+  }
+}

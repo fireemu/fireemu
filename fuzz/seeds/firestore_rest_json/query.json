@@ -1,0 +1,1 @@
+{"structuredQuery":{"from":[{"collectionId":"c"}],"where":{"fieldFilter":{"field":{"fieldPath":"a"},"op":"EQUAL","value":{"stringValue":"\u0000x"}}},"limit":3}}
