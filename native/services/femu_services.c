@@ -2028,6 +2028,8 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
+static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b);
+
 femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
                                   femu_slice_t doc_name,
                                   const femu_value_t *fields_map,
@@ -2132,6 +2134,13 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
   if (perr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return perr;
+  }
+  /* A write that leaves the stored fields identical is not a change: the document keeps its update time,
+   * no commit is recorded and no trigger event is staged (`store.rs` commit staging, `stored_fields_eq`). */
+  if (exists && stored_values_exact_eq(&cur.fields_map, &merged)) {
+    femu_btree_destroy(&staged_tree);
+    if (out_doc != NULL) *out_doc = cur;
+    return FEMU_SVC_OK;
   }
   if (svc->on_fs_stage_mutated != NULL &&
       !svc->on_fs_stage_mutated(
@@ -5482,6 +5491,8 @@ typedef struct {
   bool had_existing;
   femu_fs_doc_t before_doc;
   femu_fs_doc_t after_doc;
+  femu_slice_t doc_name;
+  bool changed; /* This write altered the stored document (drives trigger staging) */
 } fs_staged_write_t;
 
 /* Exact stored-value equality (`store.rs:4860-4868`):
@@ -5690,6 +5701,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
 
+    staged[i].doc_name = op->doc_name;
     if (!load_stored_doc(
             out_final_tree, op->doc_name, arena, &staged[i].had_existing, &staged[i].before_doc)) {
       femu_btree_destroy(out_final_tree);
@@ -5717,6 +5729,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
           return FEMU_SVC_ERR_OOM;
         }
         actual_mut = true;
+        staged[i].changed = true;
       }
     } else if (op->kind == FEMU_WOP_VERIFY) {
       staged[i].is_verify = true;
@@ -5786,7 +5799,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       staged[i].after_doc.name = op->doc_name;
       staged[i].after_doc.fields_map = merged;
       staged[i].after_doc.create_time = staged[i].had_existing ? staged[i].before_doc.create_time : commit_ts;
-      bool unchanged = (op->kind == FEMU_WOP_TRANSFORM) && staged[i].had_existing &&
+      bool unchanged = staged[i].had_existing &&
                        stored_values_exact_eq(&staged[i].before_doc.fields_map, &merged);
       if (unchanged) {
         staged[i].after_doc.update_time = staged[i].before_doc.update_time;
@@ -5794,6 +5807,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       } else {
         staged[i].after_doc.update_time = commit_ts;
         staged[i].update_time = commit_ts;
+        staged[i].changed = true;
         if (!save_stored_doc(out_final_tree, &staged[i].after_doc, arena)) {
           femu_btree_destroy(out_final_tree);
           return FEMU_SVC_ERR_OOM;
@@ -5863,36 +5877,34 @@ static bool try_commit_staged_write_batch(femu_services_t *svc,
                                           femu_tx_entry_t *tx) {
   if (has_mutation) {
     if (svc->on_fs_stage_mutated != NULL && staged != NULL) {
+      /* One change per document, from its pre-commit state to its final state (`store.rs` stages writes in
+       * a per-path map: `before` is read once, later writes to the same path see the working copy). */
       for (size_t i = 0U; i < wcnt; i++) {
-        if (staged[i].is_verify) continue;
-        if (staged[i].is_delete) {
-          if (staged[i].had_existing) {
-            if (!svc->on_fs_stage_mutated(svc->trigger_ctx,
-                                          staged[i].before_doc.name,
-                                          &staged[i].before_doc,
-                                          NULL,
-                                          auth,
-                                          admin_bypass,
-                                          commit_ns)) {
-              if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
-              femu_btree_destroy(final_tree);
-              return false;
-            }
-          }
-        } else if (!staged[i].had_existing ||
-                   staged[i].after_doc.update_time.seconds != staged[i].before_doc.update_time.seconds ||
-                   staged[i].after_doc.update_time.nanos != staged[i].before_doc.update_time.nanos) {
-          if (!svc->on_fs_stage_mutated(svc->trigger_ctx,
-                                        staged[i].after_doc.name,
-                                        staged[i].had_existing ? &staged[i].before_doc : NULL,
-                                        &staged[i].after_doc,
-                                        auth,
-                                        admin_bypass,
-                                        commit_ns)) {
-            if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
-            femu_btree_destroy(final_tree);
-            return false;
-          }
+        femu_slice_t name = staged[i].doc_name;
+        bool first_for_doc = true;
+        for (size_t k = 0U; k < i && first_for_doc; k++) {
+          if (femu_slice_eq(staged[k].doc_name, name)) first_for_doc = false;
+        }
+        if (!first_for_doc) continue;
+        bool changed = false;
+        size_t last = i;
+        for (size_t k = i; k < wcnt; k++) {
+          if (!femu_slice_eq(staged[k].doc_name, name)) continue;
+          changed = changed || staged[k].changed;
+          if (!staged[k].is_verify) last = k;
+        }
+        const femu_fs_doc_t *before = staged[i].had_existing ? &staged[i].before_doc : NULL;
+        const femu_fs_doc_t *after = NULL;
+        if (!staged[last].is_verify && !staged[last].is_delete) {
+          after = &staged[last].after_doc;
+        } else if (staged[last].is_verify) {
+          after = before;
+        }
+        if (!changed || (before == NULL && after == NULL)) continue;
+        if (!svc->on_fs_stage_mutated(svc->trigger_ctx, name, before, after, auth, admin_bypass, commit_ns)) {
+          if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+          femu_btree_destroy(final_tree);
+          return false;
         }
       }
     }

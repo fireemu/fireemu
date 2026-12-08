@@ -31,6 +31,11 @@ static int hex_nibble(char c) {
   return -1;
 }
 
+/* Seconds from an oracle script are multiplied by 1000 below; refuse values whose product leaves int64. */
+static bool diff_sec_fits_ms(int64_t sec) {
+  return sec >= INT64_MIN / 1000LL && sec <= INT64_MAX / 1000LL;
+}
+
 static bool decode_hex(const char *hex, size_t hex_len, uint8_t *out, size_t max_out, size_t *out_len) {
   if ((hex_len & 1U) != 0U || hex_len / 2U > max_out) {
     return false;
@@ -1510,6 +1515,7 @@ int main(int argc, char **argv) {
         b1[l1] = '\0';
         int32_t off_sec = (int32_t)strtol(toks[2], NULL, 10);
         int64_t after_sec = strtoll(toks[3], NULL, 10);
+        if (!diff_sec_fits_ms(after_sec)) return 2;
         femu_fn_schedule_t sch;
         if (!femu_fn_schedule_parse((const char *)b1, "UTC", &sch, NULL, 0U)) {
           printf("ERR\n");
@@ -1532,6 +1538,7 @@ int main(int argc, char **argv) {
         int64_t from_sec = strtoll(toks[3], NULL, 10);
         int64_t to_sec = strtoll(toks[4], NULL, 10);
         uint32_t max_runs = (uint32_t)strtoul(toks[5], NULL, 10);
+        if (!diff_sec_fits_ms(from_sec) || !diff_sec_fits_ms(to_sec)) return 2;
         femu_fn_schedule_t sch;
         if (!femu_fn_schedule_parse((const char *)b1, "UTC", &sch, NULL, 0U)) {
           printf("ERR\n");

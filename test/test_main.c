@@ -5694,7 +5694,9 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   memcpy(ut1_buf, ut1_s.ptr, ut1_s.len);
   ut1_buf[ut1_s.len] = '\0';
 
-  /* REST `:commit` with `"updateMask":{}` at the SAME `now` preserves `keep` & `drop` and advances `updateTime`! */
+  /* REST `:commit` with `"updateMask":{}` touches no field: `keep` & `drop` are preserved and, being a no-op,
+   * the write keeps the document's `updateTime` (reference `store.rs`: "A no-op Set keeps the existing update
+   * time", pinned by `commit_times_are_strictly_monotonic_and_no_op_writes_keep_update_time`). */
   hreq.method = femu_slice_from_cstr("POST");
   hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:commit");
   hreq.body = femu_slice_from_cstr(
@@ -5703,6 +5705,16 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
+  CHECK(strstr((const char *)rbody.ptr, ut1_buf) != NULL);
+
+  /* A real change at the SAME pinned `now` still moves `updateTime` strictly forward. */
+  hreq.body = femu_slice_from_cstr(
+      "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/i1\","
+      "\"fields\":{\"touched\":{\"booleanValue\":true}}},\"updateMask\":{\"fieldPaths\":[\"touched\"]}}]}");
+  CHECK(femu_services_dispatch_http1(
+      &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
+  CHECK(st == 200U);
+  CHECK(strstr((const char *)rbody.ptr, ut1_buf) == NULL);
 
   /* Retry with stale `ut1_buf` precondition MUST fail (`400 FAILED_PRECONDITION`) because `updateTime` advanced! */
   char stale_q[128];
@@ -12156,6 +12168,137 @@ static size_t m7_keepalive_read_one_http_resp(femu_server_t *srv, int fd, uint8_
   return len;
 }
 
+/* Round 3: Firestore trigger staging must follow real document changes (reference `store.rs` commit staging):
+ * a write that leaves the stored fields identical stages nothing and keeps `updateTime`; several writes to one
+ * document in one commit stage ONE change from the pre-commit state to the final state. */
+typedef struct {
+  uint32_t calls;
+  bool had_before;
+  bool had_after;
+  int64_t before_x;
+  int64_t after_x;
+} r3_fs_stage_log_t;
+
+static int64_t r3_doc_x(const femu_fs_doc_t *doc) {
+  for (size_t i = 0U; i < doc->fields_map.u.map_val.count; i++) {
+    const femu_map_entry_t *e = &doc->fields_map.u.map_val.entries[i];
+    if (e->key.len == 1U && e->key.ptr[0] == 'x') return e->value->u.int64_val;
+  }
+  return -1;
+}
+
+static bool r3_fs_stage_recorder(void *ctx,
+                                 femu_slice_t doc_name,
+                                 const femu_fs_doc_t *before_opt,
+                                 const femu_fs_doc_t *after_opt,
+                                 const femu_cel_auth_t *auth_opt,
+                                 bool is_admin_bypass,
+                                 femu_i128_t commit_ns) {
+  (void)doc_name;
+  (void)auth_opt;
+  (void)is_admin_bypass;
+  (void)commit_ns;
+  r3_fs_stage_log_t *log = (r3_fs_stage_log_t *)ctx;
+  log->calls++;
+  log->had_before = before_opt != NULL;
+  log->had_after = after_opt != NULL;
+  log->before_x = before_opt != NULL ? r3_doc_x(before_opt) : -1;
+  log->after_x = after_opt != NULL ? r3_doc_x(after_opt) : -1;
+  return true;
+}
+
+static uint16_t r3_fs_rest(femu_services_t *svc,
+                           femu_arena_t *arena,
+                           femu_i128_t now,
+                           const char *method,
+                           const char *path,
+                           const char *body,
+                           femu_slice_t *out_body) {
+  femu_http1_req_t hreq;
+  memset(&hreq, 0, sizeof(hreq));
+  hreq.method = femu_slice_from_cstr(method);
+  hreq.path_raw = femu_slice_from_cstr(path);
+  hreq.query_raw = femu_slice_from_cstr("");
+  hreq.body = femu_slice_from_cstr(body);
+  uint16_t st = 0U;
+  const char *rsn = NULL, *ct = NULL;
+  femu_http_header_t xh[4];
+  size_t xhc = 0U;
+  CHECK(femu_services_dispatch_http1(svc, &hreq, femu_slice_from_cstr("p1"), now, arena, &st, &rsn, &ct, xh, &xhc, out_body));
+  return st;
+}
+
+#define R3_DOC "projects/p1/databases/(default)/documents/items/d1"
+#define R3_UPDATE_X(v) "{\"update\":{\"name\":\"" R3_DOC "\",\"fields\":{\"x\":{\"integerValue\":\"" v "\"}}}}"
+
+static FEMU_TEST_NOINLINE void test_m7_r3_firestore_trigger_change_detection(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  r3_fs_stage_log_t log;
+  memset(&log, 0, sizeof(log));
+  svc.trigger_ctx = &log;
+  svc.on_fs_stage_mutated = r3_fs_stage_recorder;
+  femu_i128_t now = femu_i128_from_sec_nanos(1700000000LL, 0U);
+  femu_slice_t body;
+  const char *doc_path = "/v1/projects/p1/databases/(default)/documents/items/d1";
+  const char *commit_path = "/v1/projects/p1/databases/(default)/documents:commit";
+
+  /* Create x=0: one `created` change. */
+  CHECK(r3_fs_rest(&svc, &arena, now, "PATCH", doc_path, "{\"fields\":{\"x\":{\"integerValue\":\"0\"}}}", &body) == 200U);
+  CHECK(log.calls == 1U && !log.had_before && log.had_after && log.after_x == 0);
+  const char *ut = strstr((const char *)body.ptr, "\"updateTime\":\"");
+  CHECK(ut != NULL);
+  char first_update_time[64];
+  size_t utn = strcspn(ut + 14, "\"");
+  CHECK(utn < sizeof(first_update_time));
+  memcpy(first_update_time, ut + 14, utn);
+  first_update_time[utn] = '\0';
+
+  /* Same-value single PATCH one second later: nothing staged, `updateTime` kept. */
+  now = femu_i128_from_sec_nanos(1700000001LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "PATCH", doc_path, "{\"fields\":{\"x\":{\"integerValue\":\"0\"}}}", &body) == 200U);
+  CHECK(log.calls == 1U);
+  CHECK(strstr((const char *)body.ptr, first_update_time) != NULL);
+
+  /* Same-value commit `update`: nothing staged, `updateTime` kept. */
+  now = femu_i128_from_sec_nanos(1700000002LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "POST", commit_path, "{\"writes\":[" R3_UPDATE_X("0") "]}", &body) == 200U);
+  CHECK(log.calls == 1U);
+  CHECK(strstr((const char *)body.ptr, first_update_time) != NULL);
+
+  /* x=0 -> 1 -> 2 in one commit: ONE change, before x=0, after x=2. */
+  now = femu_i128_from_sec_nanos(1700000003LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "POST", commit_path,
+                   "{\"writes\":[" R3_UPDATE_X("1") "," R3_UPDATE_X("2") "]}", &body) == 200U);
+  CHECK(log.calls == 2U && log.had_before && log.had_after && log.before_x == 0 && log.after_x == 2);
+
+  /* update then delete in one commit: ONE `deleted` change carrying the pre-commit document (x=2). */
+  now = femu_i128_from_sec_nanos(1700000004LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "POST", commit_path,
+                   "{\"writes\":[" R3_UPDATE_X("5") ",{\"delete\":\"" R3_DOC "\"}]}", &body) == 200U);
+  CHECK(log.calls == 3U && log.had_before && !log.had_after && log.before_x == 2);
+
+  /* create then delete of an absent document: before and after both absent -> nothing staged. */
+  now = femu_i128_from_sec_nanos(1700000005LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "POST", commit_path,
+                   "{\"writes\":[" R3_UPDATE_X("7") ",{\"delete\":\"" R3_DOC "\"}]}", &body) == 200U);
+  CHECK(log.calls == 3U);
+
+  /* create then update of an absent document: ONE `created` change with the final fields. */
+  now = femu_i128_from_sec_nanos(1700000006LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "POST", commit_path,
+                   "{\"writes\":[" R3_UPDATE_X("8") "," R3_UPDATE_X("9") "]}", &body) == 200U);
+  CHECK(log.calls == 4U && !log.had_before && log.had_after && log.after_x == 9);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   /* 1. Full IANA TZif v1/v2/v3 + POSIX.1-2017 recurring TZ footer (`zone.rs` parity) + Groc/overflow bounds */
   {
@@ -12800,6 +12943,7 @@ int main(void) {
   test_m7_mutation_boundary_edges();
   test_m7_r1_review_regressions();
   test_m7_r2_review_regressions();
+  test_m7_r3_firestore_trigger_change_detection();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
