@@ -1024,40 +1024,82 @@ const localSecrets = (() => {
   }
 })();
 
-let envChain = Promise.resolve();
+// `process.env` is shared by every invocation in this worker, so a secret placed there for one function is
+// readable by whatever else runs meanwhile. Invocations therefore enter the environment through one queue:
+//   - a function bound to at least one local secret runs alone (its secrets set, all others hidden);
+//   - functions bound to none may overlap each other, with every local secret hidden, and a queued
+//     secret-bound invocation waits for that whole group to finish before it starts.
+// With no local secrets at all there is nothing to protect and invocations run without queueing.
+let functionEnvironmentQueue = Promise.resolve();
+const sharedInvocations = new Set();
+let activeSharedEnvironments = 0;
+let sharedSavedSecrets;
+
+function hideLocalSecrets() {
+  const saved = new Map();
+  for (const [name] of localSecrets) {
+    saved.set(
+      name,
+      Object.prototype.hasOwnProperty.call(process.env, name) ? process.env[name] : undefined,
+    );
+    delete process.env[name];
+  }
+  return saved;
+}
+
+function restoreLocalSecrets(saved) {
+  for (const [name, value] of saved) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+}
 
 function withScopedExecution(spec, invocationId, taskFn) {
-  const boundSecrets = Array.isArray(spec.secrets) ? spec.secrets : [];
-  const runScoped = async () => {
-    const saved = new Map();
-    for (const key of boundSecrets) {
-      saved.set(key, process.env[key]);
-      if (localSecrets.has(key)) {
-        process.env[key] = localSecrets.get(key);
-      }
+  const boundSecrets = (Array.isArray(spec.secrets) ? spec.secrets : []).filter((name) =>
+    localSecrets.has(name),
+  );
+  const runInvocation = () =>
+    invocationAls.run({ functionName: spec.name, invocationId: invocationId || "" }, taskFn);
+  if (localSecrets.size === 0) return runInvocation();
+
+  const shared = boundSecrets.length === 0;
+  const run = async () => {
+    let saved;
+    if (shared) {
+      if (activeSharedEnvironments === 0) sharedSavedSecrets = hideLocalSecrets();
+      activeSharedEnvironments += 1;
+    } else {
+      saved = hideLocalSecrets();
+      for (const name of boundSecrets) process.env[name] = localSecrets.get(name);
     }
     try {
-      return await invocationAls.run(
-        { functionName: spec.name, invocationId: invocationId || "" },
-        taskFn,
-      );
+      return await runInvocation();
     } finally {
-      for (const [key, prev] of saved.entries()) {
-        if (prev === undefined) delete process.env[key];
-        else process.env[key] = prev;
+      if (shared) {
+        activeSharedEnvironments -= 1;
+        if (activeSharedEnvironments === 0) {
+          restoreLocalSecrets(sharedSavedSecrets);
+          sharedSavedSecrets = undefined;
+        }
+      } else {
+        restoreLocalSecrets(saved);
       }
     }
   };
 
-  if (boundSecrets.length === 0) {
-    return invocationAls.run(
-      { functionName: spec.name, invocationId: invocationId || "" },
-      taskFn,
-    );
+  const previous = functionEnvironmentQueue;
+  if (shared) {
+    const result = previous.then(run);
+    sharedInvocations.add(result);
+    const forget = () => sharedInvocations.delete(result);
+    void result.then(forget, forget);
+    return result;
   }
-  const next = envChain.then(runScoped, runScoped);
-  envChain = next.catch(() => {});
-  return next;
+  const pendingShared = [...sharedInvocations];
+  sharedInvocations.clear();
+  const result = Promise.allSettled([previous, ...pendingShared]).then(run);
+  functionEnvironmentQueue = result.catch(() => {});
+  return result;
 }
 
 // --- Built-in Express-Compatible Request/Response Adapter on `node:http` ---

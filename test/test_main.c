@@ -10392,6 +10392,31 @@ static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
   CHECK(rows == 51U);
 }
 
+static size_t m7_keepalive_read_one_http_resp(femu_server_t *srv, int fd, uint8_t *buf, size_t cap);
+
+static int m7_connect_loopback(uint16_t port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  CHECK(femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+  (void)connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+  return fd;
+}
+
+static void m7_send_all(femu_server_t *srv, int fd, const char *bytes, size_t len) {
+  size_t sent = 0U;
+  for (int spin = 0; spin < 4096 && sent < len; spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t w = write(fd, bytes + sent, len - sent);
+    if (w > 0) sent += (size_t)w;
+  }
+  CHECK(sent == len);
+}
+
 static void m7_write_text_file(const char *dir, const char *rel_name, const char *content) {
   char path[1024];
   snprintf(path, sizeof(path), "%s/%s", dir, rel_name);
@@ -10498,6 +10523,37 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "  res.status(200).json({ secret: process.env.API_SECRET || null });\n"
       "};\n"
       "secretHttp.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  secrets: ['API_SECRET'],\n"
+      "  trigger: { type: 'http', callable: false },\n"
+      "};\n"
+      "\n"
+      "function fsDocExists(docPath) {\n"
+      "  const [host, portStr] = process.env.FIRESTORE_EMULATOR_HOST.split(':');\n"
+      "  const proj = process.env.GCLOUD_PROJECT;\n"
+      "  return new Promise((resolve, reject) => {\n"
+      "    const req = http.request({\n"
+      "      host,\n"
+      "      port: Number(portStr),\n"
+      "      method: 'GET',\n"
+      "      path: `/v1/projects/${proj}/databases/(default)/documents/${docPath}`,\n"
+      "      headers: { 'Authorization': 'Bearer owner' },\n"
+      "    }, (res) => {\n"
+      "      res.resume();\n"
+      "      res.on('end', () => resolve(res.statusCode === 200));\n"
+      "    });\n"
+      "    req.on('error', reject);\n"
+      "    req.end();\n"
+      "  });\n"
+      "}\n"
+      "\n"
+      "export const slowSecretHttp = async (_req, res) => {\n"
+      "  for (let i = 0; i < 5000; i++) {\n"
+      "    if (await fsDocExists('barrier/go')) break;\n"
+      "  }\n"
+      "  res.status(200).json({ secret: process.env.API_SECRET || null });\n"
+      "};\n"
+      "slowSecretHttp.__femuTrigger = {\n"
       "  generation: 2,\n"
       "  secrets: ['API_SECRET'],\n"
       "  trigger: { type: 'http', callable: false },\n"
@@ -10705,6 +10761,40 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "GET /demo-m7/us-central1/secretHttp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"secret\":\"top-secret-42\"") != NULL);
+
+  /* 3b. Round 3: a function WITHOUT the secret must not observe it while a secret-bound invocation is
+   *     still running in the same worker. `slowSecretHttp` holds its invocation open until `barrier/go`
+   *     exists; `helloHttp` arrives in between on a second connection. */
+  {
+    int fd_secret = m7_connect_loopback(fnport);
+    int fd_plain = m7_connect_loopback(fnport);
+    static const char kSlowReq[] =
+        "GET /demo-m7/us-central1/slowSecretHttp HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    static const char kPlainReq[] =
+        "GET /demo-m7/us-central1/helloHttp HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    m7_send_all(&srv, fd_secret, kSlowReq, sizeof(kSlowReq) - 1U);
+    for (int step = 0; step < 300; step++) (void)femu_server_step(&srv, 1);
+    m7_send_all(&srv, fd_plain, kPlainReq, sizeof(kPlainReq) - 1U);
+    for (int step = 0; step < 300; step++) (void)femu_server_step(&srv, 1);
+
+    static const char kBarrier[] = "{\"fields\":{\"go\":{\"booleanValue\":true}}}";
+    n = snprintf(req, sizeof(req),
+                 "PATCH /v1/projects/demo-m7/databases/(default)/documents/barrier/go HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Type: application/json\r\n"
+                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 sizeof(kBarrier) - 1U, kBarrier);
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+    rlen = m7_keepalive_read_one_http_resp(&srv, fd_secret, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "\"secret\":\"top-secret-42\"") != NULL);
+    rlen = m7_keepalive_read_one_http_resp(&srv, fd_plain, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(strstr((const char *)resp, "\"leakedSecret\":null") != NULL);
+    close(fd_secret);
+    close(fd_plain);
+    (void)femu_server_step(&srv, 0);
+  }
 
   n = snprintf(req, sizeof(req),
                "GET /demo-m7/us-central1/helloHttp HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n");
