@@ -14311,6 +14311,73 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_phone_second_factor(void) {
   femu_arena_destroy(&arena);
 }
 
+/* Every first factor of an account with a second factor stops at it (reference `finish_sign_in`: an email-link
+ * and a phone sign-in too). The first factor's credential is spent, the answer keeps the route's own members
+ * and no token, and the second factor's finalize names the first factor's provider. */
+static FEMU_TEST_NOINLINE void test_m8_mfa_other_first_factors(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  static char oob[96], pending[256], code[16], session[96], token[4096];
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+               "{\"users\":[{\"localId\":\"erin\",\"email\":\"erin@example.com\",\"emailVerified\":true,"
+               "\"phoneNumber\":\"+15555550170\","
+               "\"mfaInfo\":[{\"mfaEnrollmentId\":\"erin-factor\",\"phoneInfo\":\"+15555550171\"}]}]}") == 200U);
+
+  /* 1. An email link: the code is spent, the answer is the link's own and a pending credential. */
+  CHECK(al_req(&c, true, "POST", "/v1/accounts:sendOobCode",
+               "{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"erin@example.com\",\"returnOobLink\":true}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "oobCode", oob, sizeof(oob)));
+  const char *link = mf_fmt("{\"email\":\"erin@example.com\",\"oobCode\":\"%s\"}", oob);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithEmailLink", link) == 200U);
+  CHECK(!al_has(&c, "idToken") && !al_has(&c, "refreshToken"));
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#EmailLinkSigninResponse\"") && al_has(&c, "\"isNewUser\":false") &&
+        al_has(&c, "\"localId\":\"erin\"") && al_has(&c, "\"phoneInfo\":\"+*******0171\""));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending, sizeof(pending)));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithEmailLink", link) == 400U);
+  CHECK(al_has(&c, "INVALID_OOB_CODE"));
+  CHECK(al_req(&c, false, "POST", "/v2/accounts/mfaSignIn:start",
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"erin-factor\",\"phoneSignInInfo\":{}}",
+                      pending)) == 200U);
+  mf_last_code(&c, code, session);
+  CHECK(al_req(&c, false, "POST", "/v2/accounts/mfaSignIn:finalize",
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending, session, code)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", token, sizeof(token)));
+  CHECK(strstr(al_token_claims(&arena, token), "\"sign_in_provider\":\"password\"") != NULL);
+  CHECK(strstr(al_token_claims(&arena, token), "\"second_factor_identifier\":\"erin-factor\"") != NULL);
+
+  /* 2. A phone number: the code is spent, the answer names the number and a pending credential. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:sendVerificationCode", "{\"phoneNumber\":\"+15555550170\"}") == 200U);
+  mf_last_code(&c, code, session);
+  const char *phone_sign_in = mf_fmt("{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", session, code);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPhoneNumber", phone_sign_in) == 200U);
+  CHECK(!al_has(&c, "idToken") && al_has(&c, "\"phoneNumber\":\"+15555550170\"") && al_has(&c, "\"isNewUser\":false"));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending, sizeof(pending)));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPhoneNumber", phone_sign_in) == 400U);
+  CHECK(al_req(&c, false, "POST", "/v2/accounts/mfaSignIn:start",
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"erin-factor\",\"phoneSignInInfo\":{}}",
+                      pending)) == 200U);
+  mf_last_code(&c, code, session);
+  CHECK(al_req(&c, false, "POST", "/v2/accounts/mfaSignIn:finalize",
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending, session, code)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", token, sizeof(token)));
+  CHECK(strstr(al_token_claims(&arena, token), "\"sign_in_provider\":\"phone\"") != NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* `accounts:signInWithCustomToken` under the emulator profile (reference `identity_toolkit.rs`,
  * `sign_in_with_custom_token`, and `jwt.rs`, `decode_token` without a signer): the token is an unsigned JWT
  * (`alg: none`, empty signature) for the custom-token audience, or strict JSON; anything signed, an ID token
@@ -20296,6 +20363,7 @@ int main(void) {
   test_m8_admin_account_lifecycle();
   test_m8_email_privacy_config();
   test_m8_mfa_phone_second_factor();
+  test_m8_mfa_other_first_factors();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();

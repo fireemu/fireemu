@@ -3529,11 +3529,13 @@ static bool auth_commit_and_reply_tokens(femu_services_t *svc,
 
 /* A first factor verified for an account with enrolled factors: no token, a pending credential and the
  * factors with each number hidden but its last four digits. `prefix` opens the answer with the route's own
- * members. Refused when the account already holds FEMU_AUTH_MAX_PENDING_PER_USER live pending sign-ins. */
+ * members; `consumed_key` (when not empty) is the first factor's code, spent with it. Refused when the account
+ * already holds FEMU_AUTH_MAX_PENDING_PER_USER live pending sign-ins. */
 static bool auth_begin_second_factor(femu_services_t *svc,
                                      auth_user_rec_t *u,
                                      femu_slice_t provider,
-                                     const char *prefix,
+                                     femu_slice_t prefix,
+                                     femu_slice_t consumed_key,
                                      femu_i128_t now,
                                      femu_arena_t *arena,
                                      uint16_t *out_status,
@@ -3553,7 +3555,7 @@ static bool auth_begin_second_factor(femu_services_t *svc,
   }
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 512U);
-  (void)femu_sbuf_puts(&b, prefix);
+  (void)femu_sbuf_put(&b, prefix.ptr, prefix.len);
   (void)femu_sbuf_puts(&b, ",\"localId\":");
   (void)femu_sbuf_put_json_str(&b, u->uid);
   auth_put_optional_str(&b, ",\"email\":", u->email);
@@ -3565,7 +3567,9 @@ static bool auth_begin_second_factor(femu_services_t *svc,
   (void)femu_sbuf_put_byte(&b, '}');
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
-  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK || !femu_sbuf_finish_arena(&b, out_body)) {
+  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+      (consumed_key.len > 0U && femu_btree_remove(&staged, consumed_key, NULL) != FEMU_STORE_OK) ||
+      !femu_sbuf_finish_arena(&b, out_body)) {
     femu_btree_destroy(&staged);
     return auth_reply_oom(arena, AUTH_OUT);
   }
@@ -4802,9 +4806,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     /* Enrolled second factors: the sign-in continues at `mfaSignIn`, where beforeSignIn runs. */
     if (urec.mfa_factors != NULL) {
-      return auth_begin_second_factor(svc, &urec, femu_slice_from_cstr("password"),
-                                      "{\"kind\":\"identitytoolkit#VerifyPasswordResponse\",\"registered\":true", now,
-                                      arena, AUTH_OUT);
+      return auth_begin_second_factor(
+          svc, &urec, femu_slice_from_cstr("password"),
+          femu_slice_from_cstr("{\"kind\":\"identitytoolkit#VerifyPasswordResponse\",\"registered\":true"),
+          femu_slice_from_bytes(NULL, 0U), now, arena, AUTH_OUT);
     }
     uint64_t pre_tver = urec.token_version;
     const femu_json_val_t *sess_claims = NULL;
@@ -6042,6 +6047,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       if (urec.disabled) {
         return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
+      /* Enrolled second factors: the link proves the address and is spent; the sign-in continues at
+       * `mfaSignIn`, where beforeSignIn runs. */
+      if (urec.mfa_factors != NULL) {
+        urec.email_verified = true;
+        return auth_begin_second_factor(
+            svc, &urec, femu_slice_from_cstr("password"),
+            femu_slice_from_cstr("{\"kind\":\"identitytoolkit#EmailLinkSigninResponse\",\"isNewUser\":false"), okey,
+            now, arena, AUTH_OUT);
+      }
     } else {
       if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -6297,6 +6311,17 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         }
         if (urec.disabled) {
           return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        }
+        /* Enrolled second factors: the code is spent; the sign-in continues at `mfaSignIn`. */
+        if (urec.mfa_factors != NULL) {
+          femu_sbuf_t pb;
+          femu_sbuf_init(&pb, arena, 64U);
+          (void)femu_sbuf_puts(&pb, "{\"phoneNumber\":");
+          (void)femu_sbuf_put_json_str(&pb, phone);
+          (void)femu_sbuf_puts(&pb, ",\"isNewUser\":false");
+          femu_slice_t prefix;
+          if (!femu_sbuf_finish_arena(&pb, &prefix)) return auth_reply_oom(arena, AUTH_OUT);
+          return auth_begin_second_factor(svc, &urec, femu_slice_from_cstr("phone"), prefix, vkey, now, arena, AUTH_OUT);
         }
       } else {
         if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
