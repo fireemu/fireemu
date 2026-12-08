@@ -17635,6 +17635,439 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_error_messages(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* Appends a varint field (wire type 0). */
+static size_t fsc_pb_varint(uint8_t *pb, size_t n, uint8_t field_no, uint64_t v) {
+  pb[n++] = (uint8_t)(field_no << 3);
+  do {
+    uint8_t b = (uint8_t)(v & 0x7FU);
+    v >>= 7;
+    pb[n++] = (uint8_t)(v != 0U ? (b | 0x80U) : b);
+  } while (v != 0U);
+  return n;
+}
+
+/* The `index`-th occurrence of field `field_no` in a protobuf message: the payload of a
+ * length-delimited field, or the value of a varint one. False when there is no such occurrence
+ * or the message does not decode. */
+static bool fsc_pb_get(const uint8_t *msg, size_t len, unsigned field_no, size_t index, const uint8_t **out,
+                       size_t *out_len, uint64_t *out_varint) {
+  size_t at = 0U, seen = 0U;
+  while (at < len) {
+    uint64_t key = 0U;
+    unsigned shift = 0U;
+    for (;;) {
+      if (at >= len || shift > 63U) return false;
+      uint8_t b = msg[at++];
+      key |= (uint64_t)(b & 0x7FU) << shift;
+      shift += 7U;
+      if ((b & 0x80U) == 0U) break;
+    }
+    unsigned wt = (unsigned)(key & 7U);
+    uint64_t v = 0U;
+    shift = 0U;
+    if (wt == 0U || wt == 2U) {
+      for (;;) {
+        if (at >= len || shift > 63U) return false;
+        uint8_t b = msg[at++];
+        v |= (uint64_t)(b & 0x7FU) << shift;
+        shift += 7U;
+        if ((b & 0x80U) == 0U) break;
+      }
+    } else {
+      return false;
+    }
+    if (wt == 2U && v > len - at) return false;
+    if ((unsigned)(key >> 3) == field_no) {
+      if (seen == index) {
+        if (out != NULL) *out = wt == 2U ? msg + at : NULL;
+        if (out_len != NULL) *out_len = wt == 2U ? (size_t)v : 0U;
+        if (out_varint != NULL) *out_varint = wt == 0U ? v : 0U;
+        return true;
+      }
+      seen++;
+    }
+    if (wt == 2U) at += (size_t)v;
+  }
+  return false;
+}
+
+/* The message of a unary gRPC answer: its one frame, header checked. */
+static bool fsc_grpc_msg(const uint8_t *framed, size_t framed_len, const uint8_t **out, size_t *out_len) {
+  if (framed == NULL || framed_len < 5U || framed[0] != 0U) return false;
+  size_t flen = ((size_t)framed[1] << 24) | ((size_t)framed[2] << 16) | ((size_t)framed[3] << 8) | (size_t)framed[4];
+  if (flen != framed_len - 5U) return false;
+  *out = framed + 5U;
+  *out_len = flen;
+  return true;
+}
+
+/* The strings of field `field_no` (or, with `inner_no` > 0, of field `inner_no` of each such
+ * message), joined by ','. */
+static void fsc_pb_join(const uint8_t *msg, size_t len, unsigned field_no, unsigned inner_no, char *out,
+                        size_t cap) {
+  size_t w = 0U;
+  out[0] = '\0';
+  const uint8_t *p = NULL;
+  size_t pl = 0U;
+  for (size_t i = 0U; fsc_pb_get(msg, len, field_no, i, &p, &pl, NULL); i++) {
+    if (inner_no > 0U && !fsc_pb_get(p, pl, inner_no, 0U, &p, &pl, NULL)) {
+      p = NULL;
+      pl = 0U;
+    }
+    int k = snprintf(out + w, cap - w, "%s%.*s", i > 0U ? "," : "", (int)pl, p != NULL ? (const char *)p : "");
+    if (k < 0 || (size_t)k >= cap - w) return;
+    w += (size_t)k;
+  }
+}
+
+/* ListCollectionIds, ListDocuments and BatchWrite over gRPC are the REST operations of the same
+ * names (reference `service.rs`), with the same authorization: ListCollectionIds and BatchWrite
+ * are for the owner alone while a ruleset is loaded, whatever it allows (`rules.rs`
+ * require_owner), and ListDocuments is a `list` query the rules judge, the page size as its
+ * limit. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_listings(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  uint8_t pb[1024];
+  size_t n;
+  const char *gmsg = NULL;
+  uint8_t *framed = NULL;
+  size_t framed_len = 0U;
+  const uint8_t *msg = NULL;
+  size_t msg_len = 0U;
+  char got[512];
+  bool mutated = false;
+
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/lb/b", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"2\"},\"z\":{\"stringValue\":\"zz\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/lb/a", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"z\":{\"stringValue\":\"zz\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/la/x", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/lb/a/sub/s", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/lb/m/sub/t", "", "owner", "{}", &rb) == 200U);
+
+  /* ListCollectionIds (`1: parent, 2: page_size, 3: page_token, 4: read_time`): sorted ids. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 0U, got, sizeof(got));
+  CHECK(strcmp(got, "la,lb") == 0);
+  CHECK(!fsc_pb_get(msg, msg_len, 2U, 0U, NULL, NULL, NULL));
+  free(framed);
+  /* The same listing over REST. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"collectionIds\":[\"la\",\"lb\"]}"));
+  /* Paged: one id and a token, which the next call continues. An int32 is the low 32 bits of
+   * its varint, as protobuf decoders read it: 2^32 + 1 asks for one. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_varint(pb, n, 2U, (UINT64_C(1) << 32) | 1U);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 0U, got, sizeof(got));
+  CHECK(strcmp(got, "la") == 0);
+  char token[256];
+  fsc_pb_join(msg, msg_len, 2U, 0U, token, sizeof(token));
+  CHECK(token[0] != '\0');
+  free(framed);
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_varint(pb, n, 2U, 1U);
+  n = fsc_pb_str(pb, n, 3U, token);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 0U, got, sizeof(got));
+  CHECK(strcmp(got, "lb") == 0 && !fsc_pb_get(msg, msg_len, 2U, 0U, NULL, NULL, NULL));
+  free(framed);
+  /* Below a document; an empty answer is an empty message. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME "/lb/a");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 0U, got, sizeof(got));
+  CHECK(strcmp(got, "sub") == 0);
+  free(framed);
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME "/lb/b");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len) && msg_len == 0U);
+  free(framed);
+  /* A negative page size, a collection as the parent, a forged token, a control character. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_varint(pb, n, 2U, UINT64_MAX);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        3U);
+  free(framed);
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME "/lb");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        3U);
+  free(framed);
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_str(pb, n, 3U, "bGI");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        3U);
+  free(framed);
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME "/lb/a\x01");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+        3U);
+  CHECK(gmsg != NULL && strchr(gmsg, '\x01') == NULL);
+  free(framed);
+
+  /* ListDocuments (`1: parent, 2: collection_id, 3: page_size, 4: page_token, 6: order_by,
+   * 7: mask, 8: transaction, 10: read_time, 12: show_missing`). */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_str(pb, n, 2U, "lb");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 1U, got, sizeof(got));
+  CHECK(strcmp(got, FSC_NAME "/lb/a," FSC_NAME "/lb/b") == 0);
+  {
+    /* A document carries its fields and times (`2: fields, 3: create_time, 4: update_time`). */
+    const uint8_t *doc = NULL;
+    size_t doc_len = 0U;
+    CHECK(fsc_pb_get(msg, msg_len, 1U, 0U, &doc, &doc_len, NULL));
+    CHECK(fsc_pb_get(doc, doc_len, 2U, 1U, NULL, NULL, NULL) && fsc_pb_get(doc, doc_len, 3U, 0U, NULL, NULL, NULL) &&
+          fsc_pb_get(doc, doc_len, 4U, 0U, NULL, NULL, NULL));
+  }
+  CHECK(!fsc_pb_get(msg, msg_len, 2U, 0U, NULL, NULL, NULL));
+  free(framed);
+  /* `show_missing` adds the missing parent `lb/m`, in name order; a mask keeps only its paths. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_str(pb, n, 2U, "lb");
+  {
+    static const uint8_t kMask[] = {0x0AU, 0x01U, 'a'};
+    n = fsc_pb_bytes(pb, n, 7U, kMask, sizeof(kMask));
+  }
+  n = fsc_pb_varint(pb, n, 12U, 1U);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 1U, got, sizeof(got));
+  CHECK(strcmp(got, FSC_NAME "/lb/a," FSC_NAME "/lb/b," FSC_NAME "/lb/m") == 0);
+  {
+    const uint8_t *doc = NULL;
+    size_t doc_len = 0U;
+    CHECK(fsc_pb_get(msg, msg_len, 1U, 0U, &doc, &doc_len, NULL));
+    CHECK(fsc_pb_get(doc, doc_len, 2U, 0U, NULL, NULL, NULL) && !fsc_pb_get(doc, doc_len, 2U, 1U, NULL, NULL, NULL));
+    CHECK(fsc_pb_get(msg, msg_len, 1U, 2U, &doc, &doc_len, NULL));
+    CHECK(!fsc_pb_get(doc, doc_len, 2U, 0U, NULL, NULL, NULL) && !fsc_pb_get(doc, doc_len, 4U, 0U, NULL, NULL, NULL));
+  }
+  free(framed);
+  /* Ordered and paged: `a desc` puts `lb/b` first, and the token continues with `lb/a`. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_str(pb, n, 2U, "lb");
+  n = fsc_pb_varint(pb, n, 3U, (UINT64_C(1) << 32) | 1U);
+  n = fsc_pb_str(pb, n, 6U, "a desc");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 1U, got, sizeof(got));
+  CHECK(strcmp(got, FSC_NAME "/lb/b") == 0);
+  fsc_pb_join(msg, msg_len, 2U, 0U, token, sizeof(token));
+  CHECK(token[0] != '\0');
+  free(framed);
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_str(pb, n, 2U, "lb");
+  n = fsc_pb_varint(pb, n, 3U, 1U);
+  n = fsc_pb_str(pb, n, 4U, token);
+  n = fsc_pb_str(pb, n, 6U, "a desc");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+  CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+  fsc_pb_join(msg, msg_len, 1U, 1U, got, sizeof(got));
+  CHECK(strcmp(got, FSC_NAME "/lb/a") == 0 && !fsc_pb_get(msg, msg_len, 2U, 0U, NULL, NULL, NULL));
+  free(framed);
+  /* The token is the listing's, whichever transport issued it: REST continues it. */
+  {
+    char q[400];
+    snprintf(q, sizeof(q), "pageSize=1&orderBy=a%%20desc&pageToken=%s", token);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/lb", q, "owner", "", &rb) == 200U);
+    CHECK(fsc_has(rb, "\"name\":\"" FSC_NAME "/lb/a\"") && !fsc_has(rb, "/lb/b\""));
+  }
+  /* Refusals: an order with `show_missing`, a negative page size, a bad collection id, an id
+   * with a control character, another listing's token. */
+  {
+    static const struct {
+      const char *col;
+      uint64_t page_size;
+      const char *order;
+      bool show_missing;
+      const char *token;
+    } kBad[] = {
+        {"lb", 0U, "a", true, NULL},
+        {"lb", UINT64_MAX, NULL, false, NULL},
+        {"__x__", 0U, NULL, false, NULL},
+        {"l\x01" "b", 0U, NULL, false, NULL},
+        {"la", 0U, NULL, false, "token"},
+    };
+    for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+      n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+      n = fsc_pb_str(pb, n, 2U, kBad[i].col);
+      if (kBad[i].page_size != 0U) n = fsc_pb_varint(pb, n, 3U, kBad[i].page_size);
+      if (kBad[i].token != NULL) n = fsc_pb_str(pb, n, 4U, kBad[i].token[0] == 't' ? token : kBad[i].token);
+      if (kBad[i].order != NULL) n = fsc_pb_str(pb, n, 6U, kBad[i].order);
+      if (kBad[i].show_missing) n = fsc_pb_varint(pb, n, 12U, 1U);
+      uint32_t st = fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len,
+                             NULL);
+      if (st != 3U) fprintf(stderr, "ListDocuments refusal %zu: %u\n", i, st);
+      CHECK(st == 3U);
+      CHECK(gmsg != NULL && strchr(gmsg, '\x01') == NULL);
+      free(framed);
+    }
+  }
+  /* A transaction (raw bytes, `8`) and a read time (`10`) are both a consistency. */
+  {
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":beginTransaction", "", "owner", "{}", &rb) == 200U);
+    char tx_b64[128];
+    CHECK(fsc_json_str(rb, "transaction", tx_b64, sizeof(tx_b64)));
+    femu_slice_t tx_raw;
+    CHECK(femu_base64_std_decode(femu_slice_from_cstr(tx_b64), &arena, &tx_raw) == FEMU_CRYPTO_OK);
+    n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+    n = fsc_pb_str(pb, n, 2U, "lb");
+    n = fsc_pb_bytes(pb, n, 8U, tx_raw.ptr, tx_raw.len);
+    CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+          0U);
+    CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+    fsc_pb_join(msg, msg_len, 1U, 1U, got, sizeof(got));
+    CHECK(strcmp(got, FSC_NAME "/lb/a," FSC_NAME "/lb/b") == 0);
+    free(framed);
+    /* A read time before the database existed is refused as REST refuses it. */
+    static const uint8_t kTs[] = {0x08U, 0x01U}; /* seconds: 1 */
+    n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+    n = fsc_pb_str(pb, n, 2U, "lb");
+    n = fsc_pb_bytes(pb, n, 10U, kTs, sizeof(kTs));
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/lb", "readTime=1970-01-01T00:00:01Z", "owner", "", &rb) ==
+          400U);
+    CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+          3U);
+    free(framed);
+  }
+  /* Without a collection id the reference lists every collection below the parent; that listing
+   * is not served here. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 12U);
+  free(framed);
+
+  /* BatchWrite (`1: database, 2: writes`): each write its own commit and status. */
+  static const char kDb[] = "projects/p1/databases/(default)";
+  {
+    uint8_t w1[128], w2[128], doc[96], pre[8];
+    size_t dn = fsc_pb_str(doc, 0U, 1U, FSC_NAME "/bw/a");
+    size_t w1n = fsc_pb_bytes(w1, 0U, 1U, doc, dn); /* update */
+    size_t w2n = fsc_pb_str(w2, 0U, 2U, FSC_NAME "/bw/none"); /* delete */
+    size_t pn = fsc_pb_varint(pre, 0U, 1U, 1U); /* exists: true */
+    w2n = fsc_pb_bytes(w2, w2n, 4U, pre, pn);
+    n = fsc_pb_str(pb, 0U, 1U, kDb);
+    n = fsc_pb_bytes(pb, n, 2U, w1, w1n);
+    n = fsc_pb_bytes(pb, n, 2U, w2, w2n);
+    CHECK(fsc_grpc(&svc, &arena, now, "BatchWrite", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, &mutated) ==
+          0U);
+    CHECK(mutated);
+    CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len));
+    const uint8_t *p = NULL;
+    size_t pl = 0U;
+    uint64_t code = 0U;
+    /* The first write landed (an update time), the second did not (an empty result, NOT_FOUND). */
+    CHECK(fsc_pb_get(msg, msg_len, 1U, 0U, &p, &pl, NULL) && fsc_pb_get(p, pl, 1U, 0U, NULL, NULL, NULL));
+    CHECK(fsc_pb_get(msg, msg_len, 1U, 1U, &p, &pl, NULL) && pl == 0U);
+    CHECK(fsc_pb_get(msg, msg_len, 2U, 0U, &p, &pl, NULL) && pl == 0U);
+    CHECK(fsc_pb_get(msg, msg_len, 2U, 1U, &p, &pl, NULL) && fsc_pb_get(p, pl, 1U, 0U, NULL, NULL, &code) &&
+          code == 5U && fsc_pb_get(p, pl, 2U, 0U, NULL, NULL, NULL));
+    CHECK(!fsc_pb_get(msg, msg_len, 1U, 2U, NULL, NULL, NULL));
+    free(framed);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/bw/a", "", "owner", "", &rb) == 200U);
+    /* The same document twice refuses the whole request; so does another database. */
+    size_t before = ftree.entry_count;
+    w1n = fsc_pb_bytes(w1, 0U, 1U, doc, fsc_pb_str(doc, 0U, 1U, FSC_NAME "/bw/c"));
+    n = fsc_pb_str(pb, 0U, 1U, kDb);
+    n = fsc_pb_bytes(pb, n, 2U, w1, w1n);
+    n = fsc_pb_bytes(pb, n, 2U, w1, w1n);
+    CHECK(fsc_grpc(&svc, &arena, now, "BatchWrite", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, &mutated) ==
+          3U);
+    CHECK(!mutated && ftree.entry_count == before);
+    free(framed);
+    n = fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/other");
+    n = fsc_pb_bytes(pb, n, 2U, w1, w1n);
+    CHECK(fsc_grpc(&svc, &arena, now, "BatchWrite", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, &mutated) ==
+          3U);
+    CHECK(!mutated && ftree.entry_count == before);
+    free(framed);
+    /* No writes: an empty answer. */
+    n = fsc_pb_str(pb, 0U, 1U, kDb);
+    CHECK(fsc_grpc(&svc, &arena, now, "BatchWrite", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+    CHECK(fsc_grpc_msg(framed, framed_len, &msg, &msg_len) && msg_len == 0U);
+    free(framed);
+  }
+
+  /* Without a ruleset anyone may call ListCollectionIds and BatchWrite. */
+  CHECK(svc.active_rules == NULL);
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+  free(framed);
+  {
+    uint8_t w[96], doc[96];
+    size_t wn = fsc_pb_bytes(w, 0U, 1U, doc, fsc_pb_str(doc, 0U, 1U, FSC_NAME "/bw/anyone"));
+    n = fsc_pb_str(pb, 0U, 1U, kDb);
+    n = fsc_pb_bytes(pb, n, 2U, w, wn);
+    CHECK(fsc_grpc(&svc, &arena, now, "BatchWrite", NULL, pb, n, &gmsg, &framed, &framed_len, &mutated) == 0U);
+    CHECK(mutated);
+    free(framed);
+  }
+
+  /* Rules. ListCollectionIds and BatchWrite are the owner's alone, whatever the rules allow. */
+  static const char *const kRules[] = {FSC_RULES_CLOSED, FSC_RULES_OPEN};
+  for (size_t r = 0U; r < 2U; r++) {
+    CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kRules[r]), NULL, NULL) == FEMU_CEL_OK);
+    n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+    CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 7U);
+    CHECK(gmsg != NULL && strcmp(gmsg, "Missing or insufficient permissions.") == 0);
+    free(framed);
+    CHECK(fsc_grpc(&svc, &arena, now, "ListCollectionIds", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) ==
+          0U);
+    free(framed);
+    uint8_t w[96], doc[96];
+    size_t wn = fsc_pb_bytes(w, 0U, 1U, doc, fsc_pb_str(doc, 0U, 1U, FSC_NAME "/bw/r"));
+    n = fsc_pb_str(pb, 0U, 1U, kDb);
+    n = fsc_pb_bytes(pb, n, 2U, w, wn);
+    size_t before = ftree.entry_count;
+    CHECK(fsc_grpc(&svc, &arena, now, "BatchWrite", NULL, pb, n, &gmsg, &framed, &framed_len, &mutated) == 7U);
+    CHECK(!mutated && ftree.entry_count == before);
+    CHECK(gmsg != NULL && strcmp(gmsg, "Missing or insufficient permissions.") == 0);
+    free(framed);
+  }
+  /* ListDocuments is a query the rules judge: open rules let anyone list. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  n = fsc_pb_str(pb, n, 2U, "lb");
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+  free(framed);
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 7U);
+  CHECK(gmsg != NULL && strcmp(gmsg, "Missing or insufficient permissions.") == 0);
+  free(framed);
+  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+  free(framed);
+  /* The page size is the limit the rules see (`request.query.limit <= 2`). */
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_LIMIT), NULL, NULL) == FEMU_CEL_OK);
+  {
+    size_t base = n;
+    n = fsc_pb_varint(pb, base, 3U, 2U);
+    CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 0U);
+    free(framed);
+    n = fsc_pb_varint(pb, base, 3U, 3U);
+    CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 7U);
+    free(framed);
+    CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", NULL, pb, base, &gmsg, &framed, &framed_len, NULL) == 7U);
+    free(framed);
+  }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 /* Listen: when a document leaves a query target's view, the rules are asked again whether the
  * listener may still see it. That `list` check carries the target's nine-key `request.query`, so
  * a rule reading `request.query.orderBy` still allows it and the document goes as a change that
@@ -20840,6 +21273,7 @@ int main(void) {
   test_fs_conformance_batch_write();
   test_fs_conformance_grpc_parity();
   test_fs_conformance_error_messages();
+  test_fs_conformance_grpc_listings();
   test_fs_conformance_listen_request_query();
   test_fs_conformance_emulator_routes();
   test_storage_dedicated_ruleset();
