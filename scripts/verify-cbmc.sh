@@ -84,24 +84,35 @@ harness() {
 
   # キャッシュキー: CBMCの版・ソルバ・全フラグ・関数名と、このハーネスの-Dフラグで
   # プリプロセスした翻訳単位（取り込んだ実装とヘッダをすべて含む）のSHA-256。
+  # プリプロセスに失敗したらキーを作らずに止める（途中までの出力からキーを作ると、
+  # ソースを変えても同じキーになり得る）。
+  pp_file="$FEMU_SCRATCH/pp_${fn}.i"
+  # shellcheck disable=SC2086
+  if ! "$cc_pre" -E -P $INC_FLAGS $extra_cpp "$src" >"$pp_file"; then
+    echo "[cbmc] ERROR: preprocessing $src for $fn failed; cannot derive a cache key" >&2
+    exit 1
+  fi
   digest=$(
     {
       printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nsrc=%s\nfn=%s\n' \
         "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$src" "$fn"
-      # shellcheck disable=SC2086
-      "$cc_pre" -E -P $INC_FLAGS $extra_cpp "$src"
+      cat "$pp_file"
     } | femu_sha256_stdin
   )
+  rm -f "$pp_file"
   femu_schedule "$fn" "$digest" run_cbmc "$solver_flags" "$src" "$fn" "$extra_cpp" "$cbmc_args"
 }
 
 FEMU_SUMMARY_RE='^\*\* [0-9]+ of [0-9]+ failed'
 
 # 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_split_and_get 0 "" \
-  "--object-bits 12 --unwindset upsert_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_isolation 0 "" \
-  "--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get.0:1,femu_btree_upsert.0:1 --unwind 6"
+BTREE_UPSERT_ARGS="--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
+BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get.0:1,femu_btree_upsert.0:1 --unwind 6"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_split 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_leaf 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_empty 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_remove 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
   "--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
 
@@ -120,9 +131,9 @@ harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--o
 harness verification/cbmc/verify_storage_auth.c proof_storage_auth_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_outbox_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
 
-# 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの帰納的な構成で、
+# 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める
-# （理由と合成の仕方は verify_functions.c の冒頭コメントを参照）。
+# （理由と保証範囲は verify_functions.c のコメントを参照）。
 TWO_PHASE_CPP="-DCBMC_LINK_FUNCTIONS_C \
 -DFEMU_FN_ACTIVE_INIT_CAP=2U -DFEMU_FN_TX_INIT_CAP=1U \
 -DFEMU_FN_MAX_ACTIVE_RECORDS=2U -DFEMU_FN_MAX_HISTORY_RECORDS=2U \
@@ -133,7 +144,8 @@ TWO_PHASE_CPP="-DCBMC_LINK_FUNCTIONS_C \
 -DFEMU_FN_REC_ERR_CAP=16U"
 TWO_PHASE_ARGS="--slice-formula --memory-leak-check --object-bits 12 --unwindset fn_append_lit.0:52,fn_copy_cstr.0:16,femu_fn_outbox_append_log.1:17,strlen.0:9 --unwind 3"
 for fn in proof_functions_outbox_stage_add_first proof_functions_outbox_stage_add_grow \
-          proof_functions_outbox_stage_commit proof_functions_outbox_stage_cap_boundary; do
+          proof_functions_outbox_stage_add_active_grow proof_functions_outbox_stage_commit \
+          proof_functions_outbox_stage_commit_append proof_functions_outbox_stage_cap_boundary; do
   harness verification/cbmc/verify_functions.c "$fn" 0 "$TWO_PHASE_CPP" "$TWO_PHASE_ARGS"
 done
 

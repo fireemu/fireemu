@@ -17,105 +17,178 @@
 
 uint8_t nondet_u8(void);
 
-/* Harness 1: Symbolic 3-key leaf split -> height-2 internal root -> get -> full OOM preservation -> destroy */
-void proof_cow_btree_split_and_get(void) {
+/* Harnesses 1x / 2x are inductive: each performs ONE mutating operation (under `--malloc-may-fail`) on a tree
+ * that the harness builds directly from `node_alloc` / `kv_alloc`, the way harness 3 does.
+ *
+ * Chaining several upserts in one harness makes CBMC merge the success and OOM paths after every call, so each
+ * later call is unwound over a union of tree shapes: the former 3-upsert harness produced 18M variables /
+ * 68M clauses (160 s) and the 5-operation snapshot harness 10M / 40M (131 s). One operation per harness from
+ * a concrete shape covers the same transitions (empty -> leaf -> full leaf -> split; CoW after checkpoint) with
+ * a symbolic insert position, which the ascending-only chain did not have. */
+static femu_btree_node_t *harness_leaf(const uint8_t *k0, const uint8_t *v0, const uint8_t *k1, const uint8_t *v1) {
+  femu_btree_node_t *leaf = node_alloc(true, 1U);
+  __CPROVER_assume(leaf != NULL);
+  femu_btree_kv_t *kv0 = kv_alloc(femu_slice_from_bytes(k0, 1U), femu_slice_from_bytes(v0, 1U));
+  __CPROVER_assume(kv0 != NULL);
+  leaf->count = 1U;
+  leaf->prefixes[0U] = kv0->key_prefix_be;
+  leaf->keys[0U] = kv0;
+  if (k1 != NULL) {
+    femu_btree_kv_t *kv1 = kv_alloc(femu_slice_from_bytes(k1, 1U), femu_slice_from_bytes(v1, 1U));
+    __CPROVER_assume(kv1 != NULL);
+    leaf->count = 2U;
+    leaf->prefixes[1U] = kv1->key_prefix_be;
+    leaf->keys[1U] = kv1;
+  }
+  return leaf;
+}
+
+static void harness_tree(femu_cow_btree_t *tree, femu_btree_node_t *root, size_t entries) {
+  femu_btree_init(tree);
+  tree->root = root;
+  tree->entry_count = entries;
+  tree->commit_version = 1ULL;
+}
+
+static void harness_expect(femu_cow_btree_t *tree, const uint8_t *key, uint8_t val) {
+  femu_slice_t got;
+  assert(femu_btree_get(tree, femu_slice_from_bytes(key, 1U), &got));
+  assert(got.len == 1U && got.ptr[0U] == val);
+}
+
+/* Harness 1a: upsert into an empty tree, then into the resulting 1-key leaf is covered by 1b. */
+void proof_cow_btree_upsert_empty(void) {
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
+  uint8_t k = nondet_u8();
+  uint8_t v = 11U;
+  bool changed = false;
+  femu_store_err_t e = femu_btree_upsert(&tree, femu_slice_from_bytes(&k, 1U), femu_slice_from_bytes(&v, 1U), &changed);
+  if (e != FEMU_STORE_OK) {
+    assert(e == FEMU_STORE_ERR_OOM && !changed);
+    assert(tree.entry_count == 0U && tree.commit_version == 0ULL);
+    assert(!femu_btree_get(&tree, femu_slice_from_bytes(&k, 1U), NULL));
+  } else {
+    assert(changed && tree.entry_count == 1U);
+    assert(tree.root != NULL && tree.root->is_leaf && tree.root->height == 1U && tree.root->count == 1U);
+    harness_expect(&tree, &k, v);
+  }
+  femu_btree_destroy(&tree);
+  assert(tree.root == NULL);
+}
 
+/* Harness 1b: upsert a symbolic key into a 1-key leaf: before / after the existing key, or overwriting it. */
+void proof_cow_btree_upsert_leaf(void) {
+  uint8_t k0 = nondet_u8();
+  uint8_t k = nondet_u8();
+  uint8_t v0 = 11U, v = 22U;
+  femu_cow_btree_t tree;
+  harness_tree(&tree, harness_leaf(&k0, &v0, NULL, NULL), 1U);
+
+  bool changed = false;
+  femu_store_err_t e = femu_btree_upsert(&tree, femu_slice_from_bytes(&k, 1U), femu_slice_from_bytes(&v, 1U), &changed);
+  if (e != FEMU_STORE_OK) {
+    assert(e == FEMU_STORE_ERR_OOM && !changed);
+    assert(tree.entry_count == 1U && tree.commit_version == 1ULL);
+    harness_expect(&tree, &k0, v0);
+  } else {
+    assert(changed);
+    assert(tree.entry_count == (k == k0 ? 1U : 2U));
+    assert(tree.root->is_leaf && tree.root->height == 1U);
+    harness_expect(&tree, &k, v);
+    if (k != k0) harness_expect(&tree, &k0, v0);
+  }
+  femu_btree_destroy(&tree);
+  assert(tree.root == NULL);
+}
+
+/* Harness 1c: upsert a symbolic third key into a FULL leaf (`MAX_KEYS == 2`): the leaf splits into a height-2
+ * internal root whichever of the three positions the new key lands in; OOM at any allocation preserves the tree. */
+void proof_cow_btree_upsert_split(void) {
   uint8_t k0 = nondet_u8();
   uint8_t k1 = nondet_u8();
-  uint8_t k2 = nondet_u8();
-  __CPROVER_assume(k0 < k1 && k1 < k2);
+  uint8_t k = nondet_u8();
+  __CPROVER_assume(k0 < k1 && k != k0 && k != k1);
+  uint8_t v0 = 11U, v1 = 22U, v = 33U;
+  femu_cow_btree_t tree;
+  harness_tree(&tree, harness_leaf(&k0, &v0, &k1, &v1), 2U);
 
-  uint8_t keys[3] = {k0, k1, k2};
-  uint8_t vals[3] = {11U, 22U, 33U};
-
-  for (uint32_t i = 0U; i < 3U; i++) {
-    size_t prev_cnt = tree.entry_count;
-    uint64_t prev_ver = tree.commit_version;
-    bool changed = false;
-    femu_store_err_t e = femu_btree_upsert(
-        &tree, femu_slice_from_bytes(&keys[i], 1U), femu_slice_from_bytes(&vals[i], 1U), &changed);
-    if (e != FEMU_STORE_OK) {
-      assert(e == FEMU_STORE_ERR_OOM);
-      assert(!changed);
-      assert(tree.entry_count == prev_cnt);
-      assert(tree.commit_version == prev_ver);
-      for (uint32_t j = 0U; j < i; j++) {
-        femu_slice_t pres;
-        assert(femu_btree_get(&tree, femu_slice_from_bytes(&keys[j], 1U), &pres));
-        assert(pres.len == 1U && pres.ptr[0U] == vals[j]);
-      }
-      femu_btree_destroy(&tree);
-      return;
-    }
-    assert(changed);
-    assert(tree.entry_count == prev_cnt + 1U);
+  bool changed = false;
+  femu_store_err_t e = femu_btree_upsert(&tree, femu_slice_from_bytes(&k, 1U), femu_slice_from_bytes(&v, 1U), &changed);
+  if (e != FEMU_STORE_OK) {
+    assert(e == FEMU_STORE_ERR_OOM && !changed);
+    assert(tree.entry_count == 2U && tree.commit_version == 1ULL);
+    assert(tree.root->is_leaf && tree.root->count == 2U);
+    assert(!femu_btree_get(&tree, femu_slice_from_bytes(&k, 1U), NULL));
+  } else {
+    assert(changed && tree.entry_count == 3U);
+    assert(tree.root != NULL && !tree.root->is_leaf && tree.root->height == 2U);
+    harness_expect(&tree, &k, v);
   }
+  harness_expect(&tree, &k0, v0);
+  harness_expect(&tree, &k1, v1);
+  femu_btree_destroy(&tree);
+  assert(tree.root == NULL);
+}
 
-  assert(tree.root != NULL && !tree.root->is_leaf && tree.root->height == 2U);
-  for (uint32_t i = 0U; i < 3U; i++) {
-    femu_slice_t got;
-    assert(femu_btree_get(&tree, femu_slice_from_bytes(&keys[i], 1U), &got));
-    assert(got.len == 1U && got.ptr[0U] == vals[i]);
+/* Harness 2a: snapshot name capacity guard (`MAX_SNAP_NAME_LEN == 4`), then CoW overwrite after a checkpoint
+ * and restore: the snapshot keeps the original value whether the overwrite succeeded or hit OOM. */
+void proof_cow_btree_snapshot_overwrite(void) {
+  uint8_t k0 = nondet_u8();
+  uint8_t k1 = nondet_u8();
+  __CPROVER_assume(k0 < k1);
+  uint8_t v0 = 10U, v1 = 20U, v_new = 99U;
+  femu_cow_btree_t tree;
+  harness_tree(&tree, harness_leaf(&k0, &v0, &k1, &v1), 2U);
+
+  /* Overlong snapshot name (`len == 5 > FEMU_BTREE_MAX_SNAP_NAME_LEN`) MUST fail closed */
+  assert(femu_btree_checkpoint(&tree, femu_slice_from_cstr("s1234")) == FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
+  /* Exact `FEMU_BTREE_MAX_SNAP_NAME_LEN` (`4` bytes) MUST succeed */
+  assert(femu_btree_checkpoint(&tree, femu_slice_from_cstr("s123")) == FEMU_STORE_OK);
+
+  bool chg = false;
+  if (femu_btree_upsert(&tree, femu_slice_from_bytes(&k0, 1U), femu_slice_from_bytes(&v_new, 1U), &chg) ==
+      FEMU_STORE_OK) {
+    harness_expect(&tree, &k0, v_new);
+  } else {
+    harness_expect(&tree, &k0, v0);
   }
+  harness_expect(&tree, &k1, v1);
+
+  /* Restore `"s123"`: original snapshot keys and values MUST be untouched by the CoW mutation */
+  assert(femu_btree_restore(&tree, femu_slice_from_cstr("s123")) == FEMU_STORE_OK);
+  assert(tree.entry_count == 2U);
+  harness_expect(&tree, &k0, v0);
+  harness_expect(&tree, &k1, v1);
 
   femu_btree_destroy(&tree);
   assert(tree.root == NULL);
 }
 
-/* Harness 2: Snapshot name capacity guard (`MAX_SNAP_NAME_LEN=4`), CoW overwrite/remove, & restore isolation */
-void proof_cow_btree_snapshot_isolation(void) {
-  femu_cow_btree_t tree;
-  femu_btree_init(&tree);
-
-  /* Overlong snapshot name (`len == 5 > FEMU_BTREE_MAX_SNAP_NAME_LEN`) MUST fail closed */
-  assert(femu_btree_checkpoint(&tree, femu_slice_from_cstr("s1234")) ==
-         FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
-
+/* Harness 2b: CoW remove after a checkpoint, then restore. */
+void proof_cow_btree_snapshot_remove(void) {
   uint8_t k0 = nondet_u8();
   uint8_t k1 = nondet_u8();
   __CPROVER_assume(k0 < k1);
-
-  uint8_t v0 = 10U;
-  uint8_t v1 = 20U;
-  uint8_t v_new = 99U;
-
-  if (femu_btree_upsert(&tree, femu_slice_from_bytes(&k0, 1U), femu_slice_from_bytes(&v0, 1U), NULL) !=
-      FEMU_STORE_OK) {
-    femu_btree_destroy(&tree);
-    return;
-  }
-  if (femu_btree_upsert(&tree, femu_slice_from_bytes(&k1, 1U), femu_slice_from_bytes(&v1, 1U), NULL) !=
-      FEMU_STORE_OK) {
-    femu_btree_destroy(&tree);
-    return;
-  }
-
-  /* Exact `FEMU_BTREE_MAX_SNAP_NAME_LEN` (`4` bytes) MUST succeed */
+  uint8_t v0 = 10U, v1 = 20U;
+  femu_cow_btree_t tree;
+  harness_tree(&tree, harness_leaf(&k0, &v0, &k1, &v1), 2U);
   assert(femu_btree_checkpoint(&tree, femu_slice_from_cstr("s123")) == FEMU_STORE_OK);
-
-  bool chg = false;
-  if (femu_btree_upsert(
-          &tree, femu_slice_from_bytes(&k0, 1U), femu_slice_from_bytes(&v_new, 1U), &chg) ==
-      FEMU_STORE_OK) {
-    femu_slice_t got;
-    assert(femu_btree_get(&tree, femu_slice_from_bytes(&k0, 1U), &got));
-    assert(got.len == 1U && got.ptr[0U] == v_new);
-  }
 
   bool rem = false;
   if (femu_btree_remove(&tree, femu_slice_from_bytes(&k1, 1U), &rem) == FEMU_STORE_OK) {
-    assert(rem);
+    assert(rem && tree.entry_count == 1U);
     assert(!femu_btree_get(&tree, femu_slice_from_bytes(&k1, 1U), NULL));
+  } else {
+    assert(!rem && tree.entry_count == 2U);
+    harness_expect(&tree, &k1, v1);
   }
+  harness_expect(&tree, &k0, v0);
 
-  /* Restore `"s123"`: original snapshot keys and values MUST be untouched by CoW mutations */
   assert(femu_btree_restore(&tree, femu_slice_from_cstr("s123")) == FEMU_STORE_OK);
   assert(tree.entry_count == 2U);
-  femu_slice_t snap_v;
-  assert(femu_btree_get(&tree, femu_slice_from_bytes(&k0, 1U), &snap_v) && snap_v.ptr[0U] == v0);
-  assert(femu_btree_get(&tree, femu_slice_from_bytes(&k1, 1U), &snap_v) && snap_v.ptr[0U] == v1);
+  harness_expect(&tree, &k0, v0);
+  harness_expect(&tree, &k1, v1);
 
   femu_btree_destroy(&tree);
   assert(tree.root == NULL);

@@ -22,7 +22,26 @@ done
 
 mkdir -p build
 logs=$(mktemp -d build/verify-all.XXXXXX)
-trap 'rm -rf "$logs"' EXIT
+pids=""
+
+kill_tree() {
+  for child in $(ps -ax -o pid=,ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
+    kill_tree "$child"
+  done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+# 終了・中断時に、走っている層（とその下の検証プロセス）を残さず止める。
+cleanup() {
+  trap - EXIT INT TERM
+  for pid in $pids; do
+    kill_tree "$pid"
+  done
+  rm -rf "$logs"
+}
+trap 'cleanup' EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 t_start=$(date +%s)
 
 run_layer() {
@@ -49,7 +68,6 @@ run_make_chain() {
 FEMU_VERIFY_JOBS=${FEMU_VERIFY_JOBS:-6}
 export FEMU_VERIFY_JOBS
 
-pids=""
 run_layer verify-pict sh scripts/verify-pict.sh &
 pids="$pids $!"
 for layer in tla smt fstar pal cbmc; do
@@ -62,6 +80,7 @@ pids="$pids $!"
 for pid in $pids; do
   wait "$pid" || true
 done
+pids=""
 
 failed=0
 for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test; do

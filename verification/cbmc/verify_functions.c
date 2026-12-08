@@ -131,7 +131,7 @@ void proof_functions_outbox_and_pal_kernels(void) {
 }
 
 #ifdef CBMC_LINK_FUNCTIONS_C
-/* Two-phase atomic Outbox staging (`femu_fn_outbox_tx_t`), proved inductively: one operation per harness,
+/* Two-phase atomic Outbox staging (`femu_fn_outbox_tx_t`): bounded scenario proofs, one operation per harness,
  * each starting from a staging state that the harness builds with constant-size heap objects.
  *
  * Why not "call stage_add twice, then abort/commit" in one harness: after the first call returns, CBMC merges
@@ -140,13 +140,20 @@ void proof_functions_outbox_and_pal_kernels(void) {
  * structs, and propositional reduction does not finish (measured: > 9 min, > 29 GB). `__CPROVER_assume(s1)` does
  * not help because assumptions do not prune symbolic execution.
  *
- * The harnesses compose as follows (all compiled with `FEMU_FN_MAX_ACTIVE_RECORDS=2`, `FEMU_FN_TX_INIT_CAP=1`,
- * `FEMU_FN_ACTIVE_INIT_CAP=2`, under `--malloc-may-fail --malloc-fail-null --memory-leak-check`):
- *   add_first   : empty tx        --stage_add--> count 0 (failed) or 1, live outbox untouched, then abort
- *   add_grow    : tx{count 1,cap 1} --stage_add--> count 1 (failed, first record intact) or 2 (array grown,
- *                 first record preserved), establishes `active_cap >= active_count + tx.count`, then abort
- *   commit      : tx{count 2} + `active_cap >= 2` --stage_commit--> exact counters / bytes / sequence ids
- *   cap_boundary: active_count 1 + tx{count 1} at `MAX == 2` --stage_add--> must be rejected, nothing changes */
+ * Scope. Everything is compiled with `FEMU_FN_MAX_ACTIVE_RECORDS=2`, `FEMU_FN_TX_INIT_CAP=1`,
+ * `FEMU_FN_ACTIVE_INIT_CAP=2`, under `--malloc-may-fail --malloc-fail-null --memory-leak-check`. Each harness
+ * checks exactly the listed start state; together they exercise every statement of stage_add / stage_abort /
+ * stage_commit / ensure_active_cap at queue sizes 0..2. They are NOT a general induction up to the production
+ * limits (4096 records, 3+ staged records): the unbounded admission arithmetic is proved separately by the PAL
+ * kernel `femu_fn_outbox_can_admit`, and larger queues are covered by the unit / PICT / differential suites.
+ *   add_first        : empty tx, empty live queue --stage_add--> count 0 (failed) or 1; live queue untouched; abort
+ *   add_grow         : tx{count 1,cap 1} --stage_add--> count 1 (failed, first record intact) or 2 (staging array
+ *                      grown, first record preserved); reserves `active_cap >= active_count + tx.count`; abort
+ *   add_active_grow  : live queue {count 1,cap 1} + empty tx --stage_add--> live array grown `1 -> 2` with the
+ *                      live record preserved, or untouched on OOM
+ *   commit           : tx{count 2} + empty live queue with `active_cap 2` --stage_commit--> exact counters / bytes / ids
+ *   commit_append    : tx{count 1} + live queue {count 1} --stage_commit--> appended after the live record
+ *   cap_boundary     : live count 1 + tx{count 1} at `MAX == 2` --stage_add--> rejected, nothing changes */
 static void harness_def(femu_fn_def_t *def) {
   memset(def, 0, sizeof(*def));
   def->name[0] = 'f';
@@ -311,6 +318,85 @@ void proof_functions_outbox_stage_commit(void) {
   assert(ob.active[0].state == FEMU_FN_EV_PENDING && ob.active[1].state == FEMU_FN_EV_PENDING);
 
   ob.active_bytes = 0ULL;
+  femu_fn_outbox_destroy(&ob);
+}
+
+/* 3b. `stage_commit` appends after an existing live record without disturbing it. */
+void proof_functions_outbox_stage_commit_append(void) {
+  femu_fn_outbox_t ob;
+  harness_outbox_cap2(&ob);
+  harness_record(&ob.active[0], 's');
+  ob.active[0].seq_id = 1ULL;
+  ob.active[0].epoch = 1ULL;
+  ob.active_count = 1U;
+  ob.pending_count = 1U;
+  ob.next_seq_id = 2ULL;
+  uint64_t init_bytes = nondet_u64();
+  __CPROVER_assume(init_bytes >= 2ULL && init_bytes <= FEMU_FN_MAX_ACTIVE_BYTES - 2ULL);
+  ob.active_bytes = init_bytes;
+  char *live_json = ob.active[0].event_json;
+
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  tx.items = (femu_fn_event_record_t *)malloc(1U * sizeof(femu_fn_event_record_t));
+  __CPROVER_assume(tx.items != NULL);
+  harness_record(&tx.items[0], 'a');
+  tx.count = 1U;
+  tx.cap = 1U;
+  tx.bytes = 2ULL;
+  char *staged_json = tx.items[0].event_json;
+
+  femu_fn_outbox_stage_commit(&ob, &tx);
+
+  assert(tx.count == 0U && tx.bytes == 0ULL && tx.cap == 0U && tx.items == NULL);
+  assert(ob.active_count == 2U && ob.pending_count == 2U && ob.active_count <= ob.active_cap);
+  assert(ob.active_bytes == init_bytes + 2ULL && ob.next_seq_id == 3ULL);
+  assert(ob.active[0].seq_id == 1ULL && ob.active[0].event_json == live_json && ob.active[0].event_id[0] == 's');
+  assert(ob.active[1].seq_id == 2ULL && ob.active[1].event_json == staged_json && ob.active[1].event_id[0] == 'a');
+
+  ob.active_bytes = 0ULL;
+  femu_fn_outbox_destroy(&ob);
+}
+
+/* 3c. `stage_add` with a non-empty live queue whose array is full (`count 1, cap 1`): reserving room for the
+ *     staged record grows the live array `1 -> 2` and must carry the live record over (or leave it on OOM). */
+void proof_functions_outbox_stage_add_active_grow(void) {
+  femu_fn_def_t def;
+  harness_def(&def);
+
+  femu_fn_outbox_t ob;
+  femu_fn_outbox_init(&ob);
+  ob.active = (femu_fn_event_record_t *)malloc(1U * sizeof(femu_fn_event_record_t));
+  __CPROVER_assume(ob.active != NULL);
+  ob.active_cap = 1U;
+  harness_record(&ob.active[0], 's');
+  ob.active[0].seq_id = 1ULL;
+  ob.active[0].epoch = 1ULL;
+  ob.active_count = 1U;
+  ob.pending_count = 1U;
+  ob.active_bytes = 2ULL;
+  ob.next_seq_id = 2ULL;
+  char *live_json = ob.active[0].event_json;
+
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  bool ok = femu_fn_outbox_stage_add(&ob, &tx, &def, "f", "a", "{}", 2U, NULL, 0U, 200ULL);
+
+  if (ok) {
+    assert(tx.count == 1U && tx.bytes == 2ULL);
+    assert(ob.active_cap >= ob.active_count + tx.count);
+  } else {
+    assert(tx.count == 0U && tx.bytes == 0ULL);
+  }
+  /* The live record survives the array move (or the failed attempt), and no live counter changes. */
+  assert(ob.active != NULL && ob.active_cap >= 1U);
+  assert(ob.active[0].event_json == live_json && ob.active[0].event_json_len == 2U);
+  assert(ob.active[0].seq_id == 1ULL && ob.active[0].event_id[0] == 's');
+  assert(ob.active_count == 1U && ob.pending_count == 1U);
+  assert(ob.active_bytes == 2ULL && ob.next_seq_id == 2ULL);
+
+  femu_fn_outbox_stage_abort(&tx);
+  assert(tx.count == 0U && tx.items == NULL);
   femu_fn_outbox_destroy(&ob);
 }
 

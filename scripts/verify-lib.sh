@@ -53,11 +53,36 @@ femu_verify_init() {
   FEMU_JOBS=$(femu_detect_jobs)
   mkdir -p "$FEMU_CACHE_DIR"
   FEMU_SCRATCH=$(mktemp -d "${FEMU_CACHE_DIR}/run.XXXXXX")
-  trap 'rm -rf "$FEMU_SCRATCH"' EXIT
+  # 検証手順そのもの（呼び出し元スクリプトとこのライブラリ）もキャッシュキーに入れる。
+  # 判定処理やフラグの組み立てを直したのに、古い成功証跡で CACHED になるのを防ぐ。
+  FEMU_SCRIPT_ID=$(cat "$0" scripts/verify-lib.sh | femu_sha256_stdin)
+  trap 'femu_cleanup' EXIT
+  trap 'femu_cleanup; exit 130' INT
+  trap 'femu_cleanup; exit 143' TERM
   FEMU_JOB_COUNT=0
   FEMU_PIDS=""
   FEMU_ACTIVE=0
   FEMU_T_START=$(date +%s)
+}
+
+# pid とその子孫をすべて終了させる（PID単位。ジョブのサブシェルの下にいる cbmc / fstar / java まで届かせる）。
+femu_kill_tree() {
+  for child in $(ps -ax -o pid=,ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
+    femu_kill_tree "$child"
+  done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+# 終了・中断時の後始末。実行中のジョブを残さず止めてから作業ディレクトリを消す。
+femu_cleanup() {
+  trap - EXIT INT TERM
+  for pid in ${FEMU_PIDS:-}; do
+    femu_kill_tree "$pid"
+  done
+  for pid in ${FEMU_PIDS:-}; do
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf "$FEMU_SCRATCH"
 }
 
 # バックグラウンドのサブシェルで実行される1ジョブ。結果は連番の .log / .rc に分けて書く。
@@ -72,6 +97,7 @@ femu_run_job() {
   stamp=""
   short_dig="nocache"
   if [ "$digest" != "-" ]; then
+    digest=$(printf '%s\n%s\n' "$digest" "$FEMU_SCRIPT_ID" | femu_sha256_stdin)
     stamp="${FEMU_CACHE_DIR}/${label}@${digest}.ok"
     short_dig=$(printf '%.12s' "$digest")
   fi
