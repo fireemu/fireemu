@@ -686,25 +686,6 @@ static bool auth_is_ascii_space(uint8_t c) {
   return c == (uint8_t)' ' || (c >= 9U && c <= 13U);
 }
 
-/* A text member of a blocking answer (`blocking_string`): a string, a number or boolean as its text,
- * anything else (absent, null, array, object) clears it. Returns `false` only when out of memory. */
-static bool auth_blocking_string(const femu_json_val_t *v, femu_arena_t *arena, femu_slice_t *out) {
-  *out = femu_slice_from_cstr("");
-  if (v == NULL) return true;
-  if (v->kind == FEMU_JSON_STRING) {
-    *out = v->u.str_val;
-    return true;
-  }
-  if (v->kind == FEMU_JSON_BOOL) {
-    *out = femu_slice_from_cstr(v->u.bool_val ? "true" : "false");
-    return true;
-  }
-  if (v->kind == FEMU_JSON_INT64 || v->kind == FEMU_JSON_DOUBLE) {
-    return femu_json_write(v, arena, out) == FEMU_JSON_OK;
-  }
-  return true;
-}
-
 /* JavaScript truthiness of a member (`blocking_truthy`). */
 static bool auth_blocking_truthy(const femu_json_val_t *v) {
   if (v == NULL) return false;
@@ -718,16 +699,122 @@ static bool auth_blocking_truthy(const femu_json_val_t *v) {
   }
 }
 
-/* Length of `JSON.stringify(v)` in UTF-16 units: the compact text, each code point one unit and each
- * four-byte one two. */
+/* A finite double as `String(number)` writes it (ECMAScript Number::toString): the shortest digits that
+ * read back as the same value, plain between 1e-6 and 1e21, exponent form outside. */
+static size_t auth_js_number_text(double d, char out[40]) {
+  if (d == 0.0) {
+    out[0] = '0';
+    out[1] = '\0';
+    return 1U;
+  }
+  char sci[40];
+  int prec = 0;
+  for (; prec < 17; prec++) {
+    snprintf(sci, sizeof(sci), "%.*e", prec, d);
+    if (strtod(sci, NULL) == d) break;
+  }
+  snprintf(sci, sizeof(sci), "%.*e", prec, d);
+  /* sci = [-]D[.DDD]e[+-]XX */
+  const char *p = sci;
+  size_t o = 0U;
+  if (*p == '-') out[o++] = *p++;
+  char digits[20];
+  size_t k = 0U;
+  for (; *p != 'e' && *p != '\0'; p++) {
+    if (*p != '.' && k < sizeof(digits)) digits[k++] = *p;
+  }
+  int n = atoi(p + 1) + 1; /* the value is 0.DIGITS x 10^n */
+  if (k <= (size_t)(n > 0 ? n : 0) && n <= 21) {
+    for (size_t i = 0U; i < k; i++) out[o++] = digits[i];
+    for (int i = (int)k; i < n; i++) out[o++] = '0';
+  } else if (n > 0 && n <= 21) {
+    for (size_t i = 0U; i < k; i++) {
+      if ((int)i == n) out[o++] = '.';
+      out[o++] = digits[i];
+    }
+  } else if (n > -6 && n <= 0) {
+    out[o++] = '0';
+    out[o++] = '.';
+    for (int i = n; i < 0; i++) out[o++] = '0';
+    for (size_t i = 0U; i < k; i++) out[o++] = digits[i];
+  } else {
+    out[o++] = digits[0];
+    if (k > 1U) {
+      out[o++] = '.';
+      for (size_t i = 1U; i < k; i++) out[o++] = digits[i];
+    }
+    o += (size_t)snprintf(out + o, 40U - o, "e%c%d", n - 1 < 0 ? '-' : '+', n - 1 < 0 ? 1 - n : n - 1);
+  }
+  out[o] = '\0';
+  return o;
+}
+
+/* Length of `JSON.stringify(v)` in UTF-16 units: the compact text with numbers as JavaScript writes them,
+ * each code point one unit and each four-byte one two. */
 static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena, size_t *out_len) {
-  femu_slice_t text;
-  if (femu_json_write(v, arena, &text) != FEMU_JSON_OK) return false;
   size_t n = 0U;
-  for (size_t i = 0U; i < text.len; i++) {
-    if ((text.ptr[i] & 0xC0U) != 0x80U) n += text.ptr[i] >= 0xF0U ? 2U : 1U;
+  switch (v->kind) {
+    case FEMU_JSON_DOUBLE: {
+      char text[40];
+      n = auth_js_number_text(v->u.double_val, text);
+      break;
+    }
+    case FEMU_JSON_ARRAY:
+      n = 2U + (v->u.array_val.count > 1U ? v->u.array_val.count - 1U : 0U);
+      for (size_t i = 0U; i < v->u.array_val.count; i++) {
+        size_t item = 0U;
+        if (!auth_js_stringify_len(&v->u.array_val.items[i], arena, &item)) return false;
+        n += item;
+      }
+      break;
+    case FEMU_JSON_OBJECT:
+      n = 2U + (v->u.object_val.count > 1U ? v->u.object_val.count - 1U : 0U);
+      for (size_t i = 0U; i < v->u.object_val.count; i++) {
+        femu_json_val_t key_val;
+        memset(&key_val, 0, sizeof(key_val));
+        key_val.kind = FEMU_JSON_STRING;
+        key_val.u.str_val = v->u.object_val.members[i].key;
+        size_t kl = 0U, vl = 0U;
+        if (!auth_js_stringify_len(&key_val, arena, &kl) ||
+            !auth_js_stringify_len(v->u.object_val.members[i].value, arena, &vl)) {
+          return false;
+        }
+        n += kl + 1U + vl;
+      }
+      break;
+    default: {
+      femu_slice_t text;
+      if (femu_json_write(v, arena, &text) != FEMU_JSON_OK) return false;
+      for (size_t i = 0U; i < text.len; i++) {
+        if ((text.ptr[i] & 0xC0U) != 0x80U) n += text.ptr[i] >= 0xF0U ? 2U : 1U;
+      }
+      break;
+    }
   }
   *out_len = n;
+  return true;
+}
+
+/* A text member of a blocking answer (`blocking_string`): a string, a number or boolean as its text,
+ * anything else (absent, null, array, object) clears it. Returns `false` only when out of memory. */
+static bool auth_blocking_string(const femu_json_val_t *v, femu_arena_t *arena, femu_slice_t *out) {
+  *out = femu_slice_from_cstr("");
+  if (v == NULL) return true;
+  if (v->kind == FEMU_JSON_STRING) {
+    *out = v->u.str_val;
+    return true;
+  }
+  if (v->kind == FEMU_JSON_BOOL) {
+    *out = femu_slice_from_cstr(v->u.bool_val ? "true" : "false");
+    return true;
+  }
+  if (v->kind == FEMU_JSON_INT64) return femu_json_write(v, arena, out) == FEMU_JSON_OK;
+  if (v->kind == FEMU_JSON_DOUBLE) {
+    char text[40];
+    size_t n = auth_js_number_text(v->u.double_val, text);
+    *out = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)text, n));
+    return out->ptr != NULL;
+  }
   return true;
 }
 
@@ -2140,23 +2227,24 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     /* Every completed sign-in is stored: it moves lastLoginAt and lastRefreshAt. */
     auth_mark_signed_in(&urec, now);
+    /* Staged here, adopted only once the response is built (`finish_token_response`). */
+    femu_cow_btree_t staged_u;
     {
       femu_slice_t nujson;
       femu_slice_t uk = auth_uid_key(arena, uid);
       if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      femu_cow_btree_t staged_u;
       femu_btree_fork_view(&svc->auth_store, &staged_u);
       if (femu_btree_upsert(&staged_u, uk, nujson, NULL) != FEMU_STORE_OK) {
         femu_btree_destroy(&staged_u);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      femu_btree_adopt_fork(&svc->auth_store, &staged_u);
     }
     femu_slice_t id_tok, ref_tok;
     if (!issue_user_jwt_and_refresh_ex(
             svc, eff_proj, &urec, sess_claims, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+      femu_btree_destroy(&staged_u);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_sbuf_t rb;
@@ -2177,8 +2265,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&rb, ref_tok);
     (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"}");
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      femu_btree_destroy(&staged_u);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    femu_btree_adopt_fork(&svc->auth_store, &staged_u);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -4009,6 +4099,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     }
 
+    /* An end user's update answers fresh tokens, and that issuance is recorded; an admin's is not one
+     * (the reference answers an admin no token). */
+    if (!admin_bypass) auth_mark_token_issued(&urec, now);
     femu_slice_t nujson, id_tok, ref_tok;
     femu_slice_t uk = auth_uid_key(arena, uid);
     if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson) ||

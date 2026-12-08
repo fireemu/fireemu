@@ -12735,6 +12735,8 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
                         femu_slice_from_cstr(kReq), xh, &xhc, &rbody) == 200U);
   char refresh[512];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", refresh, sizeof(refresh)));
+  static char id_token[4096];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", id_token, sizeof(id_token)));
   lk = ts_lookup(&svc, &arena, t3, kLook);
   CHECK(strstr(lk, "\"createdAt\":\"1700003000123\"") != NULL);
   CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
@@ -12754,6 +12756,18 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
   lk = ts_lookup(&svc, &arena, t3, kLook);
   CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.005Z\"") != NULL);
 
+  /* 3b. The account's own update answers fresh tokens, which is an issuance (and not a sign-in). */
+  {
+    femu_i128_t t2b = femu_i128_from_sec_nanos(1700003150LL, 0U);
+    static char own[4300];
+    snprintf(own, sizeof(own), "{\"idToken\":\"%s\",\"displayName\":\"Mine\"}", id_token);
+    CHECK(m6_dispatch_req(&svc, &arena, t2b, "POST", "/v1/accounts:update", "", NULL, 0U,
+                          femu_slice_from_cstr(own), xh, &xhc, &rbody) == 200U);
+    lk = ts_lookup(&svc, &arena, t3, kLook);
+    CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
+    CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:50.000Z\"") != NULL);
+  }
+
   /* 4. An admin update keeps all three. */
   char uid[96];
   CHECK(m6_json_extract_string_field(lk, "localId", uid, sizeof(uid)));
@@ -12765,7 +12779,7 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
   CHECK(strstr(lk, "Renamed") != NULL);
   CHECK(strstr(lk, "\"createdAt\":\"1700003000123\"") != NULL);
   CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
-  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.005Z\"") != NULL);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:50.000Z\"") != NULL);
 
   /* 5. Deleting it reports the creation and the last sign-in, each cut to the whole second. */
   snprintf(upd, sizeof(upd), "{\"localId\":\"%s\"}", uid);
@@ -12858,6 +12872,13 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
     memset(fits + n, 'a', 992U);
     snprintf(fits + n + 992U, sizeof(fits) - n - 992U, "\"},\"updateMask\":\"customClaims\"}}");
   }
+  /* Numbers count as JavaScript writes them: {"k":"a…","n":0.1} of exactly 1000 characters fits. */
+  static char dbl[1400];
+  {
+    size_t n = (size_t)snprintf(dbl, sizeof(dbl), "{\"userRecord\":{\"customClaims\":{\"k\":\"");
+    memset(dbl + n, 'a', 984U);
+    snprintf(dbl + n + 984U, sizeof(dbl) - n - 984U, "\",\"n\":0.1},\"updateMask\":\"customClaims\"}}");
+  }
   const struct {
     int kind; /* which hook answers */
     const char *answer;
@@ -12903,6 +12924,13 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
        "\"role\":\"vip\"", NULL},
       {0, big, 400U, "((The customClaims payload should not exceed 1000 characters.))", NULL, NULL},
       {0, fits, 200U, NULL, "\"k\":\"aaaa", NULL},
+      {0, dbl, 200U, NULL, "\"k\":\"aaaa", NULL},
+      {0, "{\"userRecord\":{\"displayName\":0.1,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"0.1\"", NULL},
+      {0, "{\"userRecord\":{\"displayName\":1e21,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"1e+21\"", NULL},
+      {0, "{\"userRecord\":{\"displayName\":-12.5,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"-12.5\"", NULL},
+      {0, "{\"userRecord\":{\"displayName\":1.5e-7,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"1.5e-7\"", NULL},
+      {0, "{\"userRecord\":{\"displayName\":0.000015,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"0.000015\"", NULL},
+      {0, "{\"userRecord\":{\"displayName\":123456789012345680000,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"123456789012345680000\"", NULL},
       {1, "{\"userRecord\":{\"customClaims\":{\"a\":1},\"sessionClaims\":{\"b\":2},\"updateMask\":\"customClaims,sessionClaims\"}}",
        200U, NULL, "\"a\":1", NULL},
   };
@@ -13957,6 +13985,17 @@ static void test_m7_tzif_parser_bounds(void) {
   memcpy(header_only, "TZif", 4U);
   CHECK(!femu_fn_tzif_bytes_usable("Test/HeaderOnly", header_only, sizeof(header_only)));
   CHECK(!femu_fn_tzif_bytes_usable("Test/NotTzif", (const uint8_t *)"ZZif" "0123456789012345678901234567890123456789", 44U));
+  /* Probing keeps nothing: another zone's bytes under a bundled name do not replace that zone. */
+  const uint8_t *utc = NULL;
+  size_t utc_len = 0U;
+  CHECK(femu_tzdb_lookup("Etc/UTC", &utc, &utc_len));
+  CHECK(femu_fn_tzif_bytes_usable("Asia/Seoul", utc, utc_len));
+  femu_fn_schedule_t probe_sched;
+  char probe_err[128];
+  CHECK(femu_fn_schedule_parse("0 0 * * *", "Asia/Seoul", &probe_sched, probe_err, sizeof(probe_err)));
+  int64_t probe_next = 0;
+  CHECK(femu_fn_schedule_next_after(&probe_sched, 1700000000000LL, &probe_next));
+  CHECK(probe_next % 86400000LL == 15LL * 3600000LL); /* midnight in Seoul is 15:00 UTC */
 }
 
 static void test_m7_bundled_tzdb_is_host_independent(void) {
