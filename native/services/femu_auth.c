@@ -568,19 +568,23 @@ static void auth_apply_blocking_delta(auth_user_rec_t *u, const auth_blocking_de
 
 /* Returns `true` if allowed (modifying `u` / `*out_session_claims` / `*out_delta` per returned overrides);
  * returns `false` and writes Identity Toolkit blocking error response if rejected or malformed. */
-static bool auth_run_blocking_hook(femu_services_t *svc,
-                                   uint8_t blocking_kind,
-                                   auth_user_rec_t *u,
-                                   femu_slice_t ctx_json,
-                                   femu_i128_t now,
-                                   femu_arena_t *arena,
-                                   const femu_json_val_t **out_session_claims,
-                                   bool *out_modified_user,
-                                   auth_blocking_delta_t *out_delta,
-                                   uint16_t *out_status,
-                                   const char **out_reason,
-                                   const char **out_content_type,
-                                   femu_slice_t *out_body) {
+static bool auth_run_blocking_hook_classified(femu_services_t *svc,
+                                              uint8_t blocking_kind,
+                                              auth_user_rec_t *u,
+                                              femu_slice_t ctx_json,
+                                              femu_i128_t now,
+                                              femu_arena_t *arena,
+                                              const femu_json_val_t **out_session_claims,
+                                              bool *out_modified_user,
+                                              auth_blocking_delta_t *out_delta,
+                                              bool *out_function_refused,
+                                              uint16_t *out_status,
+                                              const char **out_reason,
+                                              const char **out_content_type,
+                                              femu_slice_t *out_body) {
+  /* `*out_function_refused` tells a refusal by the function itself (it threw, or answered nothing usable)
+   * from a response this side could not apply; only the former keeps a newly created account. */
+  if (out_function_refused) *out_function_refused = false;
   if (out_modified_user) *out_modified_user = false;
   if (out_delta) memset(out_delta, 0, sizeof(*out_delta));
   if (svc->on_auth_blocking == NULL) return true;
@@ -628,6 +632,7 @@ static bool auth_run_blocking_hook(femu_services_t *svc,
                                        out_reason,
                                        out_content_type,
                                        out_body);
+    if (out_function_refused) *out_function_refused = true;
     return false;
   }
 
@@ -647,6 +652,7 @@ static bool auth_run_blocking_hook(femu_services_t *svc,
         out_reason,
         out_content_type,
         out_body);
+    if (out_function_refused) *out_function_refused = true;
     return false;
   }
 
@@ -767,6 +773,92 @@ static bool auth_run_blocking_hook(femu_services_t *svc,
     }
     if (out_delta) *out_delta = delta;
   }
+  return true;
+}
+
+static bool auth_run_blocking_hook(femu_services_t *svc,
+                                   uint8_t blocking_kind,
+                                   auth_user_rec_t *u,
+                                   femu_slice_t ctx_json,
+                                   femu_i128_t now,
+                                   femu_arena_t *arena,
+                                   const femu_json_val_t **out_session_claims,
+                                   bool *out_modified_user,
+                                   auth_blocking_delta_t *out_delta,
+                                   uint16_t *out_status,
+                                   const char **out_reason,
+                                   const char **out_content_type,
+                                   femu_slice_t *out_body) {
+  return auth_run_blocking_hook_classified(svc, blocking_kind, u, ctx_json, now, arena, out_session_claims,
+                                           out_modified_user, out_delta, NULL,
+                                           out_status, out_reason, out_content_type, out_body);
+}
+
+/* beforeSignIn's refusal of a sign-in that created its account. Identity Platform creates the account
+ * before it runs beforeSignIn, so the account is kept and only the session is withheld (reference
+ * `identity_toolkit.rs`: `new_account_refusal`, `keep_refused_new_account`). */
+typedef struct {
+  bool refused;
+  uint16_t status;
+  const char *reason;
+  const char *content_type;
+  femu_slice_t body;
+} auth_new_account_refusal_t;
+
+/* Runs beforeSignIn. Returns `false` when the request ends here with the response already written. A
+ * refusal by the function of a NEW account returns `true` with `refusal->refused` set: the caller goes on
+ * to create the account and then answers with `auth_reply_kept_new_account`. */
+static bool auth_run_before_sign_in(femu_services_t *svc,
+                                    bool is_new_account,
+                                    auth_user_rec_t *u,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena,
+                                    const femu_json_val_t **out_session_claims,
+                                    auth_blocking_delta_t *out_delta,
+                                    auth_new_account_refusal_t *refusal,
+                                    uint16_t *out_status,
+                                    const char **out_reason,
+                                    const char **out_content_type,
+                                    femu_slice_t *out_body) {
+  memset(refusal, 0, sizeof(*refusal));
+  bool function_refused = false;
+  if (auth_run_blocking_hook_classified(
+          svc, 1U, u,
+          femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+          now, arena, out_session_claims, NULL, out_delta, &function_refused,
+          out_status, out_reason, out_content_type, out_body)) {
+    return true;
+  }
+  if (!is_new_account || !function_refused) return false;
+  refusal->refused = true;
+  refusal->status = *out_status;
+  refusal->reason = *out_reason;
+  refusal->content_type = *out_content_type;
+  refusal->body = *out_body;
+  return true;
+}
+
+/* A new account is created but gets no session when beforeSignIn refused it or a hook's response disabled it. */
+static bool auth_new_account_kept_without_session(bool is_new_account,
+                                                  const auth_new_account_refusal_t *refusal,
+                                                  const auth_user_rec_t *u) {
+  return is_new_account && (refusal->refused || u->disabled);
+}
+
+static bool auth_reply_kept_new_account(const auth_new_account_refusal_t *refusal,
+                                        femu_arena_t *arena,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_content_type,
+                                        femu_slice_t *out_body) {
+  if (!refusal->refused) {
+    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                        "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+  }
+  *out_status = refusal->status;
+  *out_reason = refusal->reason;
+  *out_content_type = refusal->content_type;
+  *out_body = refusal->body;
   return true;
 }
 
@@ -1644,6 +1736,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     bool is_anon = (email.len == 0U && !has_pw);
     const femu_json_val_t *sess_claims = NULL;
+    auth_new_account_refusal_t su_refusal;
+    memset(&su_refusal, 0, sizeof(su_refusal));
     /* Identity Platform runs no blocking function for anonymous sign-up (`identity_toolkit.rs`:
      * `runs_hooks = !matches!(sign_in_method, Some("anonymous" | "custom"))`, where a sign-up without a
      * string `password` is "anonymous"). */
@@ -1663,28 +1757,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                                   out_body)) {
         return true;
       }
-      if (urec.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
-      }
-      if (!auth_run_blocking_hook(svc,
-                                  1U, /* beforeSignIn */
-                                  &urec,
-                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
-                                  now,
-                                  arena,
-                                  &sess_claims,
-                                  NULL,
-                                  NULL,
-                                  out_status,
-                                  out_reason,
-                                  out_content_type,
-                                  out_body)) {
+      /* beforeSignIn runs even when beforeCreate's response disabled the account; whether the new account
+       * gets a session is decided after it is created (below). */
+      if (!auth_run_before_sign_in(svc, true, &urec, now, arena, &sess_claims, NULL, &su_refusal,
+                                   out_status, out_reason, out_content_type, out_body)) {
         return true;
-      }
-      if (urec.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
     }
 
@@ -1751,6 +1828,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     svc->next_token_version = assigned_tv + 1ULL;
     auth_commit_user_event(svc);
+    if (auth_new_account_kept_without_session(true, &su_refusal, &urec)) {
+      return auth_reply_kept_new_account(&su_refusal, arena, out_status, out_reason, out_content_type, out_body);
+    }
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -1944,6 +2024,20 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         if (jems->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
         femu_slice_t uid_r, uj;
         if (femu_btree_get(&svc->auth_store, auth_email_key(arena, jems->u.array_val.items[i].u.str_val), &uid_r) &&
+            femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
+          if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
+          (void)femu_sbuf_put(&rb, uj.ptr, uj.len);
+          em++;
+        }
+      }
+    }
+    const femu_json_val_t *jphs = femu_json_object_get(&jb, femu_slice_from_cstr("phoneNumber"));
+    if (jphs != NULL && jphs->kind == FEMU_JSON_ARRAY) {
+      for (size_t i = 0U; i < jphs->u.array_val.count; i++) {
+        if (jphs->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
+        femu_slice_t uid_r, uj;
+        femu_slice_t pk = auth_phone_key(arena, jphs->u.array_val.items[i].u.str_val);
+        if (pk.ptr != NULL && femu_btree_get(&svc->auth_store, pk, &uid_r) &&
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
           if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
           (void)femu_sbuf_put(&rb, uj.ptr, uj.len);
@@ -2322,22 +2416,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return true;
       }
     }
-    if (!auth_run_blocking_hook(svc,
-                                1U, /* beforeSignIn */
-                                &target_u,
-                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
-                                now,
-                                arena,
-                                &idp_sess_claims,
-                                NULL,
-                                &idp_delta,
-                                out_status,
-                                out_reason,
-                                out_content_type,
-                                out_body)) {
+    auth_new_account_refusal_t idp_refusal;
+    if (!auth_run_before_sign_in(svc, is_new_user, &target_u, now, arena, &idp_sess_claims, &idp_delta, &idp_refusal,
+                                 out_status, out_reason, out_content_type, out_body)) {
       return true;
     }
-    if (target_u.disabled) {
+    if (!is_new_user && target_u.disabled) {
       return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                           "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
@@ -2531,6 +2615,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (assigned_new_tv) svc->next_token_version = assigned_tv + 1ULL;
     if (used_auto_uid) svc->next_uid_seq = next_seq_after;
     if (is_new_user) auth_commit_user_event(svc);
+    if (auth_new_account_kept_without_session(is_new_user, &idp_refusal, &target_u)) {
+      return auth_reply_kept_new_account(&idp_refusal, arena, out_status, out_reason, out_content_type, out_body);
+    }
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -3054,15 +3141,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                                 out_status, out_reason, out_content_type, out_body)) {
       return true;
     }
-    if (!auth_run_blocking_hook(svc,
-                                1U, /* beforeSignIn */
-                                &urec,
-                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
-                                now, arena, &el_sess_claims, NULL, &el_delta,
-                                out_status, out_reason, out_content_type, out_body)) {
+    auth_new_account_refusal_t el_refusal;
+    if (!auth_run_before_sign_in(svc, is_new, &urec, now, arena, &el_sess_claims, &el_delta, &el_refusal,
+                                 out_status, out_reason, out_content_type, out_body)) {
       return true;
     }
-    if (urec.disabled) {
+    if (!is_new && urec.disabled) {
       return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                           "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
@@ -3147,6 +3231,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (is_new) svc->next_token_version = urec.token_version + 1ULL;
     if (used_auto) svc->next_uid_seq = next_seq_after;
     if (is_new) auth_commit_user_event(svc);
+    if (auth_new_account_kept_without_session(is_new, &el_refusal, &urec)) {
+      return auth_reply_kept_new_account(&el_refusal, arena, out_status, out_reason, out_content_type, out_body);
+    }
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -3337,22 +3424,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return true;
       }
     }
-    if (!auth_run_blocking_hook(svc,
-                                1U, /* beforeSignIn */
-                                &urec,
-                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
-                                now,
-                                arena,
-                                &ph_sess_claims,
-                                NULL,
-                                &ph_delta,
-                                out_status,
-                                out_reason,
-                                out_content_type,
-                                out_body)) {
+    auth_new_account_refusal_t ph_refusal;
+    if (!auth_run_before_sign_in(svc, is_new, &urec, now, arena, &ph_sess_claims, &ph_delta, &ph_refusal,
+                                 out_status, out_reason, out_content_type, out_body)) {
       return true;
     }
-    if (urec.disabled) {
+    if (!is_new && urec.disabled) {
       return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                           "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
@@ -3469,6 +3546,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (is_new) svc->next_token_version = urec.token_version + 1ULL;
     if (used_auto) svc->next_uid_seq = next_seq_after;
     if (is_new) auth_commit_user_event(svc);
+    if (auth_new_account_kept_without_session(is_new, &ph_refusal, &urec)) {
+      return auth_reply_kept_new_account(&ph_refusal, arena, out_status, out_reason, out_content_type, out_body);
+    }
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";

@@ -12399,7 +12399,22 @@ typedef struct {
   uint32_t calls[4];
   int reject_kind;              /* -1 = allow everything */
   const char *reentrant_update; /* `accounts:update` body issued (as owner) while beforeSignIn runs */
+  const char *overrides[4];     /* response body per hook kind; NULL answers `{}` */
+  bool sign_in_saw_disabled;    /* the user record handed to the last beforeSignIn was disabled */
+  uint32_t staged_creates;      /* user-created events staged / committed through the trigger callbacks */
+  uint32_t committed_batches;
 } r3_blocking_stub_t;
+
+static bool r3_auth_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now) {
+  (void)user_record_json;
+  (void)now;
+  if (kind == 0U) ((r3_blocking_stub_t *)ctx)->staged_creates++;
+  return true;
+}
+
+static void r3_trigger_batch_commit_stub(void *ctx) {
+  ((r3_blocking_stub_t *)ctx)->committed_batches++;
+}
 
 static bool r3_blocking_stub(void *ctx,
                              uint8_t blocking_kind,
@@ -12412,10 +12427,16 @@ static bool r3_blocking_stub(void *ctx,
                              size_t err_msg_cap,
                              char *out_overrides_json,
                              size_t overrides_cap) {
-  (void)user_record_json;
   (void)event_context_json;
   r3_blocking_stub_t *stub = (r3_blocking_stub_t *)ctx;
   if (blocking_kind < 4U) stub->calls[blocking_kind]++;
+  if (blocking_kind == 1U) {
+    static const char kDisabled[] = "\"disabled\":true";
+    stub->sign_in_saw_disabled = false;
+    for (size_t i = 0U; i + sizeof(kDisabled) - 1U <= user_record_json.len; i++) {
+      if (memcmp(user_record_json.ptr + i, kDisabled, sizeof(kDisabled) - 1U) == 0) stub->sign_in_saw_disabled = true;
+    }
+  }
   if (blocking_kind == 1U && stub->reentrant_update != NULL) {
     femu_http_header_t owner = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
     femu_http_header_t xh[12];
@@ -12433,8 +12454,180 @@ static bool r3_blocking_stub(void *ctx,
     snprintf(out_err_msg, err_msg_cap, "refused by policy");
     return false;
   }
-  snprintf(out_overrides_json, overrides_cap, "{}");
+  snprintf(out_overrides_json, overrides_cap, "%s",
+           (blocking_kind < 4U && stub->overrides[blocking_kind] != NULL) ? stub->overrides[blocking_kind] : "{}");
   return true;
+}
+
+static bool r4_account_exists(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *lookup_body,
+                              bool *out_disabled) {
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  CHECK(m6_dispatch_req(svc, arena, now, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr(lookup_body), xh, &xhc, &rbody) == 200U);
+  if (out_disabled) *out_disabled = strstr((const char *)rbody.ptr, "\"disabled\":true") != NULL;
+  return strstr((const char *)rbody.ptr, "\"localId\"") != NULL;
+}
+
+/* A sign-in that creates its account and is then refused keeps the account and answers no session
+ * (reference `identity_toolkit.rs`, `new_account_refusal` / `keep_refused_new_account`: Identity Platform
+ * creates the account before it runs beforeSignIn). The same holds when a hook's response disables the new
+ * account (USER_DISABLED). A refusing beforeCreate still creates nothing, and an existing account that a
+ * hook response would disable is refused without being changed. */
+static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
+  femu_arena_t arena, reentrant_arena;
+  CHECK(femu_arena_init(&arena, 1024U * 1024U));
+  CHECK(femu_arena_init(&reentrant_arena, 64U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700002000LL, 0U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  bool disabled = false;
+
+  r3_blocking_stub_t stub;
+  memset(&stub, 0, sizeof(stub));
+  stub.svc = &svc;
+  stub.reentrant_arena = &reentrant_arena;
+  stub.now = now;
+  stub.reject_kind = 1; /* beforeSignIn refuses */
+  svc.trigger_ctx = &stub;
+  svc.on_auth_blocking = r3_blocking_stub;
+  svc.on_auth_stage_event = r3_auth_stage_event_stub;
+  svc.on_trigger_batch_commit = r3_trigger_batch_commit_stub;
+
+  /* 1. Password sign-up refused at beforeSignIn: the refusal is answered, no token, the account exists. */
+  static const char kPwReq[] = "{\"email\":\"kept@example.com\",\"password\":\"pw123456\"}";
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr(kPwReq), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "BLOCKING_FUNCTION_ERROR_RESPONSE") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "refused by policy") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "idToken") == NULL && strstr((const char *)rbody.ptr, "refreshToken") == NULL);
+  CHECK(stub.calls[0] == 1U && stub.calls[1] == 1U);
+  CHECK(r4_account_exists(&svc, &arena, now, "{\"email\":[\"kept@example.com\"]}", &disabled) && !disabled);
+  CHECK(stub.staged_creates == 1U && stub.committed_batches == 1U);
+  /* A second sign-up finds the address taken and runs no hook; the password works once sign-in is allowed. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr(kPwReq), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "EMAIL_EXISTS") != NULL);
+  CHECK(stub.calls[0] == 1U && stub.calls[1] == 1U);
+  stub.reject_kind = -1;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(kPwReq), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "idToken") != NULL);
+  CHECK(stub.calls[0] == 1U && stub.calls[1] == 2U);
+
+  /* 2. beforeCreate refuses: nothing is created and beforeSignIn does not run. */
+  stub.reject_kind = 0;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"none@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(stub.calls[0] == 2U && stub.calls[1] == 2U);
+  CHECK(!r4_account_exists(&svc, &arena, now, "{\"email\":[\"none@example.com\"]}", NULL));
+  CHECK(stub.staged_creates == 1U);
+  stub.reject_kind = -1;
+
+  /* 3. beforeCreate's response disables the new account: beforeSignIn still runs (and sees it disabled),
+   *    the request is USER_DISABLED, and the disabled account is kept. */
+  stub.overrides[0] = "{\"userRecord\":{\"disabled\":true}}";
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"dis-create@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL && strstr((const char *)rbody.ptr, "idToken") == NULL);
+  CHECK(stub.calls[0] == 3U && stub.calls[1] == 3U && stub.sign_in_saw_disabled);
+  CHECK(r4_account_exists(&svc, &arena, now, "{\"email\":[\"dis-create@example.com\"]}", &disabled) && disabled);
+  CHECK(stub.staged_creates == 2U && stub.committed_batches == 2U);
+  stub.overrides[0] = NULL;
+
+  /* 4. beforeSignIn's response disables the new account: USER_DISABLED, the disabled account is kept. */
+  stub.overrides[1] = "{\"userRecord\":{\"disabled\":true}}";
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"dis-signin@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL && strstr((const char *)rbody.ptr, "idToken") == NULL);
+  CHECK(!stub.sign_in_saw_disabled);
+  CHECK(r4_account_exists(&svc, &arena, now, "{\"email\":[\"dis-signin@example.com\"]}", &disabled) && disabled);
+  CHECK(stub.staged_creates == 3U);
+  /* An EXISTING account that the response would disable is refused and left as it was. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(kPwReq), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL);
+  CHECK(r4_account_exists(&svc, &arena, now, "{\"email\":[\"kept@example.com\"]}", &disabled) && !disabled);
+  stub.overrides[1] = NULL;
+
+  /* 5. Email-link sign-in that creates its account, refused at beforeSignIn: kept, and the code is spent. */
+  stub.reject_kind = 1;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"link-kept@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  char oob[96], link_req[256];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", oob, sizeof(oob)));
+  snprintf(link_req, sizeof(link_req), "{\"email\":\"link-kept@example.com\",\"oobCode\":\"%s\"}", oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
+                        femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "refused by policy") != NULL && strstr((const char *)rbody.ptr, "idToken") == NULL);
+  CHECK(r4_account_exists(&svc, &arena, now, "{\"email\":[\"link-kept@example.com\"]}", &disabled) && !disabled);
+  CHECK(stub.staged_creates == 4U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
+                        femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
+
+  /* 6. Federated sign-in that creates its account, refused at beforeSignIn: kept with its provider link,
+   *    so the next sign-in with the same identity finds the account instead of creating another. */
+  femu_slice_t jwt_pay_b64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"kept-sub\",\"email\":\"idp-kept@example.com\",\"email_verified\":true}"),
+                              &arena, &jwt_pay_b64) == FEMU_CRYPTO_OK);
+  char idp_req[512];
+  int idp_n = snprintf(idp_req, sizeof(idp_req),
+                       "{\"requestUri\":\"https://localhost/cb\","
+                       "\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.%.*s.\"}",
+                       (int)jwt_pay_b64.len, (const char *)jwt_pay_b64.ptr);
+  uint32_t creates_before = stub.calls[0];
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)idp_req, (size_t)idp_n), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "refused by policy") != NULL && strstr((const char *)rbody.ptr, "idToken") == NULL);
+  CHECK(stub.calls[0] == creates_before + 1U);
+  CHECK(r4_account_exists(&svc, &arena, now, "{\"email\":[\"idp-kept@example.com\"]}", &disabled) && !disabled);
+  CHECK(stub.staged_creates == 5U);
+  stub.reject_kind = -1;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)idp_req, (size_t)idp_n), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"isNewUser\":false") != NULL);
+  CHECK(stub.calls[0] == creates_before + 1U && stub.staged_creates == 5U);
+
+  /* 7. Phone sign-in that creates its account, refused at beforeSignIn: kept, and the code is spent. */
+  stub.reject_kind = 1;
+  char sinfo[96], code[32], phone_req[256];
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendVerificationCode", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"phoneNumber\":\"+819012349999\"}"), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "sessionInfo", sinfo, sizeof(sinfo)));
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/emulator/v1/projects/p1/verificationCodes", "",
+                        NULL, 0U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  const char *entry = strstr((const char *)rbody.ptr, sinfo);
+  CHECK(entry != NULL);
+  const char *obj = entry;
+  while (obj > (const char *)rbody.ptr && *obj != '{') obj--;
+  CHECK(m6_json_extract_string_field(obj, "code", code, sizeof(code)));
+  snprintf(phone_req, sizeof(phone_req), "{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", sinfo, code);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPhoneNumber", "", NULL, 0U,
+                        femu_slice_from_cstr(phone_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "refused by policy") != NULL && strstr((const char *)rbody.ptr, "idToken") == NULL);
+  CHECK(r4_account_exists(&svc, &arena, now, "{\"phoneNumber\":[\"+819012349999\"]}", &disabled) && !disabled);
+  CHECK(stub.staged_creates == 6U && stub.committed_batches == 6U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPhoneNumber", "", NULL, 0U,
+                        femu_slice_from_cstr(phone_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "refused by policy") == NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&reentrant_arena);
+  femu_arena_destroy(&arena);
 }
 
 static FEMU_TEST_NOINLINE void test_m7_r3_blocking_auth_coverage_and_races(void) {
@@ -13338,6 +13531,7 @@ int main(void) {
   test_m7_r3_blocking_auth_coverage_and_races();
   test_m7_r3_no_data_port_service_before_functions_ready();
   test_m7_bundled_tzdb_is_host_independent();
+  test_m7_refused_new_account_is_kept();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
