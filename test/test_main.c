@@ -15455,6 +15455,295 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_writes_and_gets(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* Copies the string value of `"key":"..."` (first occurrence) out of a JSON body. */
+static bool fsc_json_str(femu_slice_t body, const char *key, char *out, size_t out_cap) {
+  char pat[64];
+  int pn = snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+  for (size_t i = 0U; i + (size_t)pn <= body.len; i++) {
+    if (memcmp(body.ptr + i, pat, (size_t)pn) != 0) continue;
+    size_t st = i + (size_t)pn;
+    size_t en = st;
+    while (en < body.len && body.ptr[en] != '"') en++;
+    if (en - st >= out_cap) return false;
+    memcpy(out, body.ptr + st, en - st);
+    out[en - st] = '\0';
+    return true;
+  }
+  return false;
+}
+
+#define FSC_RULES_OPEN \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { allow read, write: if true; } }"
+#define FSC_RULES_CLOSED \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { allow read, write: if false; } }"
+#define FSC_RULES_LIMIT \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { " \
+  "allow list: if request.query.limit <= 2; allow get, write: if true; } }"
+
+static FEMU_TEST_NOINLINE void test_fs_conformance_list_documents(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  char tok[256];
+  char q[400];
+
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/a", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"stringValue\":\"x\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/b", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"2\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/c", "", "owner",
+                "{\"fields\":{\"z\":{\"integerValue\":\"9\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/missing-parent/sub/x", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"3\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/a/sub/y", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"4\"}}}", &rb) == 200U);
+
+  /* Pages: a token only while a document follows; the last page has none. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "pageSize=1", "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 1U && fsc_has(rb, "/prj/a\"") && fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(q, sizeof(q), "pageSize=1&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", q, "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 1U && fsc_has(rb, "/prj/b\"") && fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(q, sizeof(q), "pageSize=1&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", q, "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 1U && fsc_has(rb, "/prj/c\"") && !fsc_has(rb, "nextPageToken"));
+  /* A token belongs to the listing that issued it. */
+  snprintf(q, sizeof(q), "pageSize=1&showMissing=true&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", q, "owner", "", &rb) == 400U);
+  snprintf(q, sizeof(q), "pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/other", q, "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "pageToken=not-a-token", "owner", "", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "pageToken=AAAA", "owner", "", &rb) == 400U);
+
+  /* Page size: negative and non-numeric are refused. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "pageSize=-1", "owner", "", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "pageSize=abc", "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "pageSize=0", "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 3U);
+
+  /* Mask applies to every listed document; a malformed one is refused. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "mask.fieldPaths=a", "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 3U && !fsc_has(rb, "stringValue") && !fsc_has(rb, "\"z\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "mask.fieldPaths=a..b", "owner", "", &rb) == 400U);
+
+  /* orderBy: `field [asc|desc]`, comma separated; documents without the field are left out. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "orderBy=a%20desc", "owner", "", &rb) == 200U);
+  {
+    char *copy = (char *)malloc(rb.len + 1U);
+    CHECK(copy != NULL);
+    memcpy(copy, rb.ptr, rb.len);
+    copy[rb.len] = '\0';
+    const char *pb = strstr(copy, "/prj/b\"");
+    const char *pa = strstr(copy, "/prj/a\"");
+    CHECK(pa != NULL && pb != NULL && pb < pa && strstr(copy, "/prj/c\"") == NULL);
+    free(copy);
+  }
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "orderBy=a%20desc&pageSize=1", "owner", "", &rb) == 200U);
+  CHECK(fsc_has(rb, "/prj/b\"") && fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(q, sizeof(q), "orderBy=a%%20desc&pageSize=1&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", q, "owner", "", &rb) == 200U);
+  CHECK(fsc_has(rb, "/prj/a\"") && !fsc_has(rb, "nextPageToken"));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "orderBy=a%20sideways", "owner", "", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "orderBy=a-b", "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "orderBy=a%20asc%20x", "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "orderBy=a,,b", "owner", "", &rb) == 400U);
+
+  /* showMissing: a name with descendants and no document is listed by name alone, in name order. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "showMissing=true", "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 4U && fsc_has(rb, "{\"name\":\"" FSC_NAME "/prj/missing-parent\"}]"));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "showMissing=1&pageSize=3", "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 3U && fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(q, sizeof(q), "showMissing=true&pageSize=3&pageToken=%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", q, "owner", "", &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"documents\":[{\"name\":\"" FSC_NAME "/prj/missing-parent\"}]}"));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "showMissing=false", "owner", "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 3U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "showMissing=maybe", "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/prj", "showMissing=true&orderBy=a", "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/empty", "", "owner", "", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+
+  /* A listing at a read time sees the documents of that time. */
+  femu_i128_t later = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 10, 0U);
+  CHECK(fsc_req(&svc, &arena, later, "PATCH", FSC_DOCS "/prj/b", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"77\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj/c", "", "owner", "", &rb) == 200U);
+  char ut[64];
+  CHECK(fsc_json_str(rb, "updateTime", ut, sizeof(ut)));
+  snprintf(q, sizeof(q), "readTime=%s", ut);
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", q, "owner", "", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"integerValue\":\"2\"") && !fsc_has(rb, "\"integerValue\":\"77\""));
+  snprintf(q, sizeof(q), "readTime=%s&transaction=AAAA", ut);
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", q, "owner", "", &rb) == 400U);
+
+  /* Rules: the listing, the missing names included, goes through the `list` check; the page size
+   * is the limit the rules see. */
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "", NULL, "", &rb) == 403U);
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "showMissing=true", NULL, "", &rb) == 403U);
+  CHECK(!fsc_has(rb, "missing-parent"));
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "", "owner", "", &rb) == 200U);
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_LIMIT), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "pageSize=2", NULL, "", &rb) == 200U);
+  CHECK(fsc_count(rb, "\"name\":") == 2U && fsc_has(rb, "nextPageToken"));
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "pageSize=3", NULL, "", &rb) == 403U);
+  CHECK(fsc_req(&svc, &arena, later, "GET", FSC_DOCS "/prj", "", NULL, "", &rb) == 403U);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_conformance_list_collection_ids(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  char tok[256];
+  char body[400];
+
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj-x/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/abc/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/missing-parent/sub/x", "", "owner", "{\"fields\":{}}",
+                &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/prj/missing-parent/sub2/x/deep/y", "", "owner",
+                "{\"fields\":{}}", &rb) == 200U);
+
+  /* Ids in order; a collection is listed when any document lives below it. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"collectionIds\":[\"abc\",\"prj\",\"prj-x\"]}"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/prj/missing-parent:listCollectionIds", "", "owner", "{}",
+                &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"collectionIds\":[\"sub\",\"sub2\"]}"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/prj/a:listCollectionIds", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+
+  /* Paging. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{\"pageSize\":2}",
+                &rb) == 200U);
+  CHECK(fsc_has(rb, "\"collectionIds\":[\"abc\",\"prj\"]") && fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(body, sizeof(body), "{\"pageSize\":2,\"pageToken\":\"%s\"}", tok);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", body, &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"collectionIds\":[\"prj-x\"]}"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{\"pageSize\":3}",
+                &rb) == 200U);
+  CHECK(!fsc_has(rb, "nextPageToken"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{\"pageSize\":-1}",
+                &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{\"pageSize\":\"x\"}",
+                &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner",
+                "{\"pageToken\":\"not-a-token\"}", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{\"unknown\":1}",
+                &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/prj:listCollectionIds", "", "owner", "{}", &rb) == 400U);
+
+  /* Without a ruleset anyone may list; with one, only the owner (reference `rules.rs`
+   * require_owner), whatever the rules allow. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", NULL, "{}", &rb) == 200U);
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_OPEN), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", NULL, "{}", &rb) == 403U);
+  CHECK(fsc_has(rb, "\"PERMISSION_DENIED\"") && !fsc_has(rb, "collectionIds"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/prj/missing-parent:listCollectionIds", "", NULL, "{}",
+                &rb) == 403U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"abc\""));
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_conformance_batch_write(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", "{\"writes\":[]}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+
+  /* Each write is its own commit: one failing leaves the others applied and carries its status. */
+  static const char kMixed[] =
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"" FSC_NAME "/bw/a\",\"fields\":{\"a\":{\"integerValue\":\"1\"}}}},"
+      "{\"update\":{\"name\":\"" FSC_NAME "/bw/b\",\"fields\":{\"a\":{\"integerValue\":\"2\"}}},"
+      "\"currentDocument\":{\"exists\":true}},"
+      "{\"delete\":\"" FSC_NAME "/bw/none\"}]}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", kMixed, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"writeResults\":[{\"updateTime\":\"") && fsc_has(rb, "\"},{},{}]"));
+  CHECK(fsc_has(rb, "\"status\":[{},{\"code\":5,\"message\":\"") && fsc_has(rb, "\"},{}]}"));
+  CHECK(ftree.entry_count == 1U);
+
+  /* Whole-request refusals: a document named twice, an unknown key, a transaction, a write that
+   * does not decode, a document of another database. Nothing lands. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/c\",\"fields\":{}}},"
+                "{\"delete\":\"" FSC_NAME "/bw/c\"}]}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[],\"transaction\":\"AAAA\"}", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/d\",\"fields\":{}}},{\"bogus\":1}]}",
+                &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/d\",\"fields\":{}}},"
+                "{\"update\":{\"name\":\"projects/p1/databases/other/documents/bw/e\",\"fields\":{}}}]}",
+                &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/d\",\"fields\":{}}},"
+                "{\"transform\":{\"document\":\"" FSC_NAME "/bw/e\",\"fieldTransforms\":["
+                "{\"fieldPath\":\"a\\u0000b\",\"increment\":{\"integerValue\":\"1\"}}]}}]}", &rb) == 400U);
+  CHECK(ftree.entry_count == 1U);
+  /* A stored value is validated per write. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/n\",\"fields\":{\"a\":{\"arrayValue\":"
+                "{\"values\":[{\"arrayValue\":{\"values\":[]}}]}}}}}]}", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"status\":[{\"code\":3,"));
+  CHECK(ftree.entry_count == 1U);
+
+  /* Without a ruleset anyone may batch-write; with one, only the owner, whatever the rules allow. */
+  static const char kOne[] =
+      "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/open\",\"fields\":{}}}]}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", NULL, kOne, &rb) == 200U);
+  CHECK(ftree.entry_count == 2U);
+  static const char kTwo[] =
+      "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/ruled\",\"fields\":{}}}]}";
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_OPEN), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", NULL, kTwo, &rb) == 403U);
+  CHECK(fsc_has(rb, "\"PERMISSION_DENIED\"") && ftree.entry_count == 2U);
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", NULL, kTwo, &rb) == 403U);
+  CHECK(ftree.entry_count == 2U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", kTwo, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"status\":[{}]") && ftree.entry_count == 3U);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -15725,6 +16014,9 @@ int main(void) {
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
   test_fs_conformance_writes_and_gets();
+  test_fs_conformance_list_documents();
+  test_fs_conformance_list_collection_ids();
+  test_fs_conformance_batch_write();
   test_fs_conformance_emulator_routes();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
