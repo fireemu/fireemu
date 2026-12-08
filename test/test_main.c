@@ -20639,6 +20639,145 @@ static FEMU_TEST_NOINLINE void test_m8_storage_port_id_tokens(void) {
   femu_arena_destroy(&arena);
 }
 
+/* gRPC status of one framed Firestore call as `token`'s bearer. */
+static uint32_t aud_grpc(femu_services_t *svc, femu_arena_t *arena, const char *rpc, const char *token, const uint8_t *pb,
+                         size_t pb_len) {
+  char hdr[1024];
+  snprintf(hdr, sizeof(hdr), "Bearer %s", token);
+  uint32_t st = 99U;
+  const char *msg = NULL;
+  uint8_t *framed = NULL;
+  size_t flen = 0U;
+  CHECK(femu_services_dispatch_grpc_framed(svc, femu_slice_from_cstr(rpc), femu_slice_from_cstr(hdr),
+                                           femu_slice_from_bytes(pb, pb_len), femu_i128_from_sec_nanos(1700004000LL, 0U),
+                                           arena, &st, &msg, &framed, &flen, NULL));
+  free(framed);
+  return st;
+}
+
+/* gRPC status of a Listen stream's first request (`database`, and a documents target) as `token`'s bearer. */
+static uint32_t aud_listen(femu_services_t *svc, femu_arena_t *arena, const char *database, const char *doc,
+                           const char *token) {
+  uint8_t docs[256], target[300], req[700];
+  size_t dn = m5_pb_cstr(docs, 2U, doc);
+  size_t tn = m5_pb_bytes(target, 3U, docs, dn);
+  tn += m5_pb_varint_field(target + tn, 5U, 1U);
+  size_t rn = m5_pb_cstr(req, 1U, database);
+  rn += m5_pb_bytes(req + rn, 2U, target, tn);
+  char hdr[1024];
+  snprintf(hdr, sizeof(hdr), "Bearer %s", token);
+  femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(svc);
+  CHECK(ls != NULL);
+  uint32_t st = 99U;
+  const char *msg = NULL;
+  uint8_t *framed = NULL;
+  size_t flen = 0U;
+  CHECK(femu_services_listen_stream_step(svc, ls, femu_slice_from_cstr(hdr), femu_slice_from_bytes(req, rn),
+                                         femu_i128_from_sec_nanos(1700004000LL, 0U), arena, &st, &msg, &framed, &flen));
+  free(framed);
+  femu_services_listen_stream_destroy(ls);
+  return st;
+}
+
+/* An unsigned token is taken for the project the request names, not the emulator's default one (reference
+ * `rules.rs` `principal_from_authorization_with_project`, `rest/mod.rs` `principal`, `service.rs` `caller` and
+ * `principal_for_project`, `streams.rs` `refresh_principal`, `jwt.rs` `unsigned_mock`): a token minted for
+ * `other-proj` reads and writes `other-proj` over REST, gRPC and Listen and is refused (401, UNAUTHENTICATED) on the
+ * default project; a token of the default project is refused on `other-proj`, writing nothing. Storage's `/v0` on
+ * this port serves the emulator's project's buckets, so it takes that project's tokens. */
+static FEMU_TEST_NOINLINE void test_m8_token_audience_per_project(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  svc.project_id = femu_slice_from_cstr("p1");
+  static const char kRules[] =
+      "rules_version = '2';\n"
+      "service cloud.firestore {\n"
+      "  match /databases/{db}/documents/{p=**} {\n"
+      "    allow read, write: if request.auth != null && request.auth.uid == 'u1';\n"
+      "  }\n"
+      "}\n";
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kRules), NULL, NULL) == FEMU_CEL_OK);
+  static const char kNone[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+  const char *tok_other = it_unsigned(&arena, kNone, "{\"aud\":\"other-proj\",\"sub\":\"u1\"}");
+  const char *tok_p1 = it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"sub\":\"u1\"}");
+  femu_http_header_t xh[16];
+  size_t xhc = 0U;
+  femu_slice_t body;
+  femu_i128_t now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  static char h_other[1024], h_p1[1024];
+  snprintf(h_other, sizeof(h_other), "Bearer %s", tok_other);
+  snprintf(h_p1, sizeof(h_p1), "Bearer %s", tok_p1);
+  femu_http_header_t ho = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(h_other)};
+  femu_http_header_t hp = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(h_p1)};
+  femu_http_header_t owner = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  static const char kOther[] = "/v1/projects/other-proj/databases/(default)/documents/c/d";
+  static const char kOwn[] = "/v1/projects/p1/databases/(default)/documents/c/d";
+  static const char kFields[] = "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}";
+
+  /* REST. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", kOther, "", &hp, 1U, femu_slice_from_cstr(kFields), xh, &xhc, &body) ==
+        401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", kOther, "", &owner, 1U, femu_slice_from_cstr(""), xh, &xhc, &body) == 404U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", kOther, "", &ho, 1U, femu_slice_from_cstr(kFields), xh, &xhc, &body) ==
+        200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", kOther, "", &ho, 1U, femu_slice_from_cstr(""), xh, &xhc, &body) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", kOwn, "", &ho, 1U, femu_slice_from_cstr(""), xh, &xhc, &body) == 401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", kOwn, "", &ho, 1U, femu_slice_from_cstr(kFields), xh, &xhc, &body) ==
+        401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", kOwn, "", &owner, 1U, femu_slice_from_cstr(""), xh, &xhc, &body) == 404U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", kOwn, "", &hp, 1U, femu_slice_from_cstr(kFields), xh, &xhc, &body) ==
+        200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/other-proj/databases/(default)/documents:runQuery", "", &ho, 1U,
+                        femu_slice_from_cstr("{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}"), xh, &xhc, &body) ==
+        200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/other-proj/databases/(default)/documents:runQuery", "", &hp, 1U,
+                        femu_slice_from_cstr("{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}"), xh, &xhc, &body) ==
+        401U);
+
+  /* gRPC: the request's resource names the project. */
+  {
+    uint8_t pb[200];
+    size_t n = m5_pb_cstr(pb, 1U, "projects/other-proj/databases/(default)/documents/c/d");
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/GetDocument", tok_other, pb, n) == FEMU_GRPC_OK);
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/GetDocument", tok_p1, pb, n) == 16U);
+    n = m5_pb_cstr(pb, 1U, "projects/p1/databases/(default)/documents/c/d");
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/GetDocument", tok_p1, pb, n) == FEMU_GRPC_OK);
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/GetDocument", tok_other, pb, n) == 16U);
+    /* `UpdateDocument` names it inside its document. */
+    uint8_t doc[200], upd[260];
+    size_t dn = m5_pb_cstr(doc, 1U, "projects/other-proj/databases/(default)/documents/c/e");
+    size_t un = m5_pb_bytes(upd, 1U, doc, dn);
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/UpdateDocument", tok_p1, upd, un) == 16U);
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/UpdateDocument", tok_other, upd, un) == FEMU_GRPC_OK);
+    /* `Commit` names its database. */
+    n = m5_pb_cstr(pb, 1U, "projects/other-proj/databases/(default)");
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/Commit", tok_p1, pb, n) == 16U);
+    CHECK(aud_grpc(&svc, &arena, "/google.firestore.v1.Firestore/Commit", tok_other, pb, n) == FEMU_GRPC_OK);
+  }
+
+  /* Listen: the stream's database. */
+  CHECK(aud_listen(&svc, &arena, "projects/other-proj/databases/(default)",
+                   "projects/other-proj/databases/(default)/documents/c/d", tok_other) == FEMU_GRPC_OK);
+  CHECK(aud_listen(&svc, &arena, "projects/other-proj/databases/(default)",
+                   "projects/other-proj/databases/(default)/documents/c/d", tok_p1) == 16U);
+  CHECK(aud_listen(&svc, &arena, "projects/p1/databases/(default)", "projects/p1/databases/(default)/documents/c/d",
+                   tok_other) == 16U);
+
+  /* Storage on this port: its buckets are the emulator's project's. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &ho, 1U, femu_slice_from_cstr(""), xh, &xhc, &body) ==
+        401U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &hp, 1U, femu_slice_from_cstr(""), xh, &xhc, &body) !=
+        401U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   femu_arena_t arena;
   femu_cow_btree_t fs_store;
@@ -22892,6 +23031,7 @@ int main(void) {
   test_storage_port_firebase_dialect();
   test_storage_port_rules_and_identity();
   test_m8_storage_port_id_tokens();
+  test_m8_token_audience_per_project();
   test_storage_port_json_api_dialect();
   test_storage_port_live_listener();
   test_appcheck_rsa_primitives();
