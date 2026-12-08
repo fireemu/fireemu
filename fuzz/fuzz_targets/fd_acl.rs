@@ -27,7 +27,10 @@ fn run(data: &[u8]) {
         let _ = fd_has_extended_acl(file.as_fd());
         let _ = clear_extended_acl(file.as_fd());
     }
-    assert!(matches!(fd_has_extended_acl(file.as_fd()), Ok(false)), "an ACL survived the clear");
+    assert!(
+        matches!(fd_has_extended_acl(file.as_fd()), Ok(false)),
+        "an ACL survived the clear"
+    );
     drop(file);
     let _ = std::fs::remove_file(&path);
 }
