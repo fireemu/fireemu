@@ -16221,6 +16221,22 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
                 "{\"options\":{\"readOnly\":{\"readTime\":\"2020-01-01T00:00:00Z\"}}}", &rb) == 400U);
   CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
 
+  /* The first `__name__` of the effective order must be its last clause (`query.rs` canonicalize,
+   * OrderAfterDocumentName); the emulator profile does not refuse other repeated fields. */
+#define FSC_OB(path) "{\"field\":{\"fieldPath\":\"" path "\"}}"
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("a") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("a") "," FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("a") "," FSC_OB("__name__") "," FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "GREATER_THAN", FSC_I("0")) ",\"orderBy\":[" FSC_OB("__name__") "]}", &rb) == 400U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("a") "," FSC_OB("__name__") "]}", &rb) == 200U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "]}", &rb) == 200U);
+  CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("a") "," FSC_OB("a") "]}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner",
+                "{\"structuredAggregationQuery\":{\"structuredQuery\":{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("__name__") "]},"
+                "\"aggregations\":[{\"alias\":\"n\",\"count\":{}}]}}", &rb) == 400U);
+
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&ftree);

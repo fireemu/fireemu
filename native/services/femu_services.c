@@ -3813,9 +3813,16 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
     eff_orders[eff_cnt].field_path = femu_slice_from_cstr("__name__");
     eff_orders[eff_cnt].descending = last_desc;
     eff_cnt++;
-  } else if (!femu_slice_eq(eff_orders[eff_cnt - 1U].field_path, femu_slice_from_cstr("__name__"))) {
-    /* "order by clause cannot contain more fields after the key" (`query.rs` effective_order_by) */
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  } else {
+    /* "order by clause cannot contain more fields after the key": the first `__name__` of the
+     * effective order must be its last clause, so a second `__name__` is refused as well
+     * (`query.rs` canonicalize, OrderAfterDocumentName). */
+    size_t first_name = 0U;
+    while (first_name < eff_cnt &&
+           !femu_slice_eq(eff_orders[first_name].field_path, femu_slice_from_cstr("__name__"))) {
+      first_name++;
+    }
+    if (first_name + 1U < eff_cnt) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
 
   if ((query->start_at.present && query->start_at.value_count > eff_cnt) ||
