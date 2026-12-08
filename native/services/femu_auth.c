@@ -129,7 +129,70 @@ typedef struct {
   const femu_json_val_t *custom_claims;
   auth_idp_info_t providers[FEMU_AUTH_MAX_PROVIDERS];
   size_t provider_count;
+  /* Millisecond epochs. An account an admin created, or one imported without them, has no sign-in and no
+   * token issuance; a record stored before these existed has no creation time either. */
+  bool has_created_at;
+  int64_t created_at_ms;
+  bool has_last_login_at;
+  int64_t last_login_at_ms;
+  bool has_last_refresh_at;
+  int64_t last_refresh_at_ms;
 } auth_user_rec_t;
+
+/* A stored millisecond epoch: decimal digits only (what this file writes), within int64. */
+static bool auth_parse_millis(femu_slice_t s, int64_t *out) {
+  if (s.len == 0U || s.len > 18U) return false;
+  int64_t v = 0;
+  for (size_t i = 0U; i < s.len; i++) {
+    if (s.ptr[i] < (uint8_t)'0' || s.ptr[i] > (uint8_t)'9') return false;
+    v = v * 10 + (int64_t)(s.ptr[i] - (uint8_t)'0');
+  }
+  *out = v;
+  return true;
+}
+
+static int64_t auth_instant_millis(femu_i128_t at) {
+  femu_timestamp_t ts = femu_services_i128_to_ts(at);
+  return ts.seconds * 1000LL + (int64_t)(ts.nanos / 1000000);
+}
+
+/* `lastRefreshAt` as the official emulator writes it (`new Date().toISOString()`): RFC 3339 with exactly
+ * three fraction digits. Returns the length written, 0 when the instant cannot be formatted. */
+static size_t auth_format_millis_rfc3339(int64_t ms, char out[FEMU_RFC3339_MAX_BYTES + 8U]) {
+  int64_t sec = ms / 1000LL;
+  int64_t frac = ms % 1000LL;
+  if (frac < 0) {
+    frac += 1000LL;
+    sec -= 1LL;
+  }
+  char whole[FEMU_RFC3339_MAX_BYTES];
+  size_t wl = 0U;
+  if (femu_format_rfc3339(femu_i128_from_sec_nanos(sec, 0U), false, whole, &wl) != FEMU_CLOCK_OK ||
+      wl < 2U || whole[wl - 1U] != 'Z') {
+    return 0U;
+  }
+  int n = snprintf(out, FEMU_RFC3339_MAX_BYTES + 8U, "%.*s.%03dZ", (int)(wl - 1U), whole, (int)frac);
+  return n > 0 ? (size_t)n : 0U;
+}
+
+static void auth_mark_created(auth_user_rec_t *u, femu_i128_t now) {
+  u->has_created_at = true;
+  u->created_at_ms = auth_instant_millis(now);
+}
+
+/* A token issuance never moves `lastRefreshAt` backwards (`store.rs`, `record_token_issuance`). */
+static void auth_mark_token_issued(auth_user_rec_t *u, femu_i128_t now) {
+  int64_t ms = auth_instant_millis(now);
+  if (!u->has_last_refresh_at || ms > u->last_refresh_at_ms) u->last_refresh_at_ms = ms;
+  u->has_last_refresh_at = true;
+}
+
+/* A completed sign-in (`record_sign_in`), which always issues a token as well. */
+static void auth_mark_signed_in(auth_user_rec_t *u, femu_i128_t now) {
+  u->has_last_login_at = true;
+  u->last_login_at_ms = auth_instant_millis(now);
+  auth_mark_token_issued(u, now);
+}
 
 static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   memset(out, 0, sizeof(*out));
@@ -157,6 +220,22 @@ static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("customClaims"));
   if (v != NULL && v->kind == FEMU_JSON_OBJECT) out->custom_claims = v;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("createdAt"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) {
+    out->has_created_at = auth_parse_millis(v->u.str_val, &out->created_at_ms);
+  }
+  v = femu_json_object_get(ju, femu_slice_from_cstr("lastLoginAt"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) {
+    out->has_last_login_at = auth_parse_millis(v->u.str_val, &out->last_login_at_ms);
+  }
+  v = femu_json_object_get(ju, femu_slice_from_cstr("lastRefreshAt"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) {
+    femu_i128_t at;
+    if (femu_parse_rfc3339(v->u.str_val, &at, NULL) == FEMU_CLOCK_OK) {
+      out->has_last_refresh_at = true;
+      out->last_refresh_at_ms = auth_instant_millis(at);
+    }
+  }
 
   v = femu_json_object_get(ju, femu_slice_from_cstr("providerUserInfo"));
   if (v != NULL && v->kind == FEMU_JSON_ARRAY) {
@@ -206,6 +285,25 @@ static bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena,
     char tvbuf[48];
     int tvn = snprintf(tvbuf, sizeof(tvbuf), ",\"tokenVersion\":%" PRIu64, u->token_version);
     (void)femu_sbuf_put(&b, tvbuf, (size_t)tvn);
+  }
+  if (u->has_created_at) {
+    char tb[48];
+    int tn = snprintf(tb, sizeof(tb), ",\"createdAt\":\"%" PRId64 "\"", u->created_at_ms);
+    (void)femu_sbuf_put(&b, tb, (size_t)tn);
+  }
+  if (u->has_last_login_at) {
+    char tb[48];
+    int tn = snprintf(tb, sizeof(tb), ",\"lastLoginAt\":\"%" PRId64 "\"", u->last_login_at_ms);
+    (void)femu_sbuf_put(&b, tb, (size_t)tn);
+  }
+  if (u->has_last_refresh_at) {
+    char rfc[FEMU_RFC3339_MAX_BYTES + 8U];
+    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, rfc);
+    if (rl > 0U) {
+      (void)femu_sbuf_puts(&b, ",\"lastRefreshAt\":\"");
+      (void)femu_sbuf_put(&b, rfc, rl);
+      (void)femu_sbuf_put_byte(&b, '"');
+    }
   }
   if (u->provider_count > 0U) {
     (void)femu_sbuf_puts(&b, ",\"providerUserInfo\":[");
@@ -444,16 +542,28 @@ static bool issue_user_jwt_and_refresh(const femu_services_t *svc,
       svc, project_id, u, NULL, sign_in_provider, now, arena, out_id_tok, out_refresh_tok);
 }
 
+static void auth_format_whole_second(int64_t ms, char out[FEMU_RFC3339_MAX_BYTES]) {
+  int64_t sec = ms / 1000LL;
+  if (ms % 1000LL < 0) sec -= 1LL;
+  if (femu_format_rfc3339(femu_i128_from_sec_nanos(sec, 0U), false, out, NULL) != FEMU_CLOCK_OK) {
+    strcpy(out, "1970-01-01T00:00:00Z");
+  }
+}
+
+/* `metadata.creationTime` and `metadata.lastSignInTime` are cut to the whole second, and the latter is
+ * absent while the account never signed in (reference `events.rs`, `user_record_json`). `signing_in` is the
+ * view a blocking function gets: the sign-in in progress counts as the last one, and so does the creation. */
 static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
+                                             bool signing_in,
                                              femu_i128_t now,
                                              femu_arena_t *arena,
                                              femu_slice_t *out_json) {
-  femu_timestamp_t ts = femu_services_i128_to_ts(now);
-  femu_i128_t whole_sec = femu_i128_from_sec_nanos(ts.seconds, 0U);
-  char rfc_sec[FEMU_RFC3339_MAX_BYTES];
-  if (femu_format_rfc3339(whole_sec, false, rfc_sec, NULL) != FEMU_CLOCK_OK) {
-    strcpy(rfc_sec, "1970-01-01T00:00:00Z");
-  }
+  int64_t now_ms = auth_instant_millis(now);
+  char rfc_created[FEMU_RFC3339_MAX_BYTES];
+  char rfc_signed_in[FEMU_RFC3339_MAX_BYTES];
+  auth_format_whole_second(u->has_created_at ? u->created_at_ms : now_ms, rfc_created);
+  bool has_signed_in = signing_in || u->has_last_login_at;
+  auth_format_whole_second(signing_in ? now_ms : u->last_login_at_ms, rfc_signed_in);
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"uid\":");
@@ -473,9 +583,11 @@ static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
   else (void)femu_sbuf_puts(&b, "null");
   (void)femu_sbuf_puts(&b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
   (void)femu_sbuf_puts(&b, ",\"metadata\":{\"creationTime\":");
-  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_sec));
-  (void)femu_sbuf_puts(&b, ",\"lastSignInTime\":");
-  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_sec));
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_created));
+  if (has_signed_in) {
+    (void)femu_sbuf_puts(&b, ",\"lastSignInTime\":");
+    (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_signed_in));
+  }
   (void)femu_sbuf_puts(&b, "},\"providerData\":[");
   bool first_p = true;
   if (u->email.len > 0U && u->password_hash.len > 0U) {
@@ -530,7 +642,7 @@ static bool auth_stage_user_event(femu_services_t *svc,
                                   femu_arena_t *arena) {
   if (svc->on_auth_stage_event == NULL) return true;
   femu_slice_t uev_json;
-  if (!serialize_auth_event_user_record(u, now, arena, &uev_json)) return false;
+  if (!serialize_auth_event_user_record(u, false, now, arena, &uev_json)) return false;
   if (!svc->on_auth_stage_event(svc->trigger_ctx, kind, uev_json, now)) {
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     return false;
@@ -590,7 +702,7 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   if (svc->on_auth_blocking == NULL) return true;
 
   femu_slice_t uev_json = femu_slice_from_cstr("{}");
-  if (u != NULL && !serialize_auth_event_user_record(u, now, arena, &uev_json)) {
+  if (u != NULL && !serialize_auth_event_user_record(u, true, now, arena, &uev_json)) {
     (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     return false;
   }
@@ -1282,6 +1394,19 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (!issue_user_jwt_and_refresh(svc, default_project_id, &urec, prov, now, arena, &id_tok, &new_rt)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    /* The issuance is recorded with the response (`finish_token_response`). */
+    auth_mark_token_issued(&urec, now);
+    femu_slice_t rt_ujson;
+    femu_slice_t rt_uk = auth_uid_key(arena, uid);
+    if (rt_uk.ptr == NULL || !serialize_stored_user(&urec, arena, &rt_ujson)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    femu_cow_btree_t rt_staged;
+    femu_btree_fork_view(&svc->auth_store, &rt_staged);
+    if (femu_btree_upsert(&rt_staged, rt_uk, rt_ujson, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&rt_staged);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_sbuf_t rb;
     femu_sbuf_init(&rb, arena, 384U);
     (void)femu_sbuf_puts(&rb, "{\"id_token\":");
@@ -1292,8 +1417,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&rb, uid);
     (void)femu_sbuf_puts(&rb, ",\"expires_in\":\"3600\",\"token_type\":\"Bearer\"}");
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
+      femu_btree_destroy(&rt_staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    femu_btree_adopt_fork(&svc->auth_store, &rt_staged);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -1642,6 +1769,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       auth_hash_password_hex(svc, jpw->u.str_val, pwh);
       urec.password_hash = femu_slice_from_bytes((const uint8_t *)pwh, 64U);
 
+      auth_mark_signed_in(&urec, now);
       femu_slice_t ujson, id_tok, ref_tok;
       femu_slice_t uk = auth_uid_key(arena, up_uid);
       if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
@@ -1781,6 +1909,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     assigned_tv = svc->next_token_version;
     urec.token_version = assigned_tv;
+    auth_mark_created(&urec, now);
+    /* An account an admin creates has not signed in (`lastSignInTime` absent in its events). */
+    if (!admin_bypass) auth_mark_signed_in(&urec, now);
 
     femu_slice_t ujson, id_tok, ref_tok;
     if (!serialize_stored_user(&urec, arena, &ujson) ||
@@ -1919,7 +2050,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       urec = live_u;
     }
-    if (mod_user) {
+    /* Every completed sign-in is stored: it moves lastLoginAt and lastRefreshAt. */
+    auth_mark_signed_in(&urec, now);
+    {
       femu_slice_t nujson;
       femu_slice_t uk = auth_uid_key(arena, uid);
       if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson)) {
@@ -2547,6 +2680,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       assigned_tv = svc->next_token_version;
       target_u.token_version = assigned_tv;
     }
+    if (is_new_user) auth_mark_created(&target_u, now);
+    auth_mark_signed_in(&target_u, now);
     if (uk.ptr == NULL || !serialize_stored_user(&target_u, arena, &ujson) ||
         !issue_user_jwt_and_refresh_ex(
             svc, eff_proj, &target_u, idp_sess_claims, provider_id, now, arena, &id_tok, &ref_tok)) {
@@ -3190,6 +3325,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     }
 
+    if (is_new) auth_mark_created(&urec, now);
+    auth_mark_signed_in(&urec, now);
     femu_slice_t ujson, id_tok, ref_tok;
     femu_slice_t uk = auth_uid_key(arena, urec.uid);
     femu_slice_t uek = auth_email_key(arena, urec.email);
@@ -3498,6 +3635,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     }
 
+    if (is_new) auth_mark_created(&urec, now);
+    auth_mark_signed_in(&urec, now);
     femu_slice_t ujson, id_tok, ref_tok;
     femu_slice_t uk = auth_uid_key(arena, urec.uid);
     if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||

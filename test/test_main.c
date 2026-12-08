@@ -12665,6 +12665,157 @@ static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
   femu_arena_destroy(&arena);
 }
 
+/* Account timestamps (reference `store.rs`: `created_at`, `record_sign_in`, `record_token_issuance`,
+ * `record_refused_sign_up_issuance`; lookup shape in `identity_toolkit.rs`): `createdAt` and `lastLoginAt`
+ * are millisecond epoch strings, `lastRefreshAt` is RFC 3339 with exactly three fraction digits and never
+ * moves backwards. An account an admin created has signed in never, so it carries neither of the last two,
+ * and its trigger events carry no `lastSignInTime`. */
+typedef struct {
+  char create_json[1536];
+  char delete_json[1536];
+} ts_event_capture_t;
+
+static bool ts_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now) {
+  (void)now;
+  ts_event_capture_t *cap = (ts_event_capture_t *)ctx;
+  char *dst = kind == 0U ? cap->create_json : cap->delete_json;
+  size_t n = user_record_json.len < 1535U ? user_record_json.len : 1535U;
+  memcpy(dst, user_record_json.ptr, n);
+  dst[n] = '\0';
+  return true;
+}
+
+static const char *ts_lookup(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *lookup_body) {
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  CHECK(m6_dispatch_req(svc, arena, now, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr(lookup_body), xh, &xhc, &rbody) == 200U);
+  return (const char *)rbody.ptr;
+}
+
+static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
+  femu_arena_t arena, reentrant_arena;
+  CHECK(femu_arena_init(&arena, 1024U * 1024U));
+  CHECK(femu_arena_init(&reentrant_arena, 64U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  ts_event_capture_t cap;
+  memset(&cap, 0, sizeof(cap));
+  svc.trigger_ctx = &cap;
+  svc.on_auth_stage_event = ts_stage_event_stub;
+
+  /* 1700003000 is 2023-11-14T23:03:20Z. */
+  femu_i128_t t0 = femu_i128_from_sec_nanos(1700003000LL, 123456789U);
+  femu_i128_t t1 = femu_i128_from_sec_nanos(1700003060LL, 0U);
+  femu_i128_t t2 = femu_i128_from_sec_nanos(1700003120LL, 5999999U);
+  femu_i128_t t3 = femu_i128_from_sec_nanos(1700003180LL, 0U);
+  static const char kReq[] = "{\"email\":\"ts@example.com\",\"password\":\"pw123456\"}";
+  static const char kLook[] = "{\"email\":[\"ts@example.com\"]}";
+
+  /* 1. Sign-up: created, signed in and issued a token at the same instant. */
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr(kReq), xh, &xhc, &rbody) == 200U);
+  const char *lk = ts_lookup(&svc, &arena, t3, kLook);
+  CHECK(strstr(lk, "\"createdAt\":\"1700003000123\"") != NULL);
+  CHECK(strstr(lk, "\"lastLoginAt\":\"1700003000123\"") != NULL);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:03:20.123Z\"") != NULL);
+  CHECK(strstr(cap.create_json, "\"creationTime\":\"2023-11-14T23:03:20Z\"") != NULL);
+  CHECK(strstr(cap.create_json, "\"lastSignInTime\":\"2023-11-14T23:03:20Z\"") != NULL);
+
+  /* 2. A later password sign-in moves lastLoginAt and lastRefreshAt, not createdAt. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr(kReq), xh, &xhc, &rbody) == 200U);
+  char refresh[512];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", refresh, sizeof(refresh)));
+  lk = ts_lookup(&svc, &arena, t3, kLook);
+  CHECK(strstr(lk, "\"createdAt\":\"1700003000123\"") != NULL);
+  CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:04:20.000Z\"") != NULL);
+
+  /* 3. A token refresh moves only lastRefreshAt (cut to the millisecond, not rounded). */
+  char form[640];
+  int fn = snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s", refresh);
+  CHECK(m6_dispatch_req(&svc, &arena, t2, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)form, (size_t)fn), xh, &xhc, &rbody) == 200U);
+  lk = ts_lookup(&svc, &arena, t3, kLook);
+  CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.005Z\"") != NULL);
+  /* An issuance stamped earlier does not move it back. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)form, (size_t)fn), xh, &xhc, &rbody) == 200U);
+  lk = ts_lookup(&svc, &arena, t3, kLook);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.005Z\"") != NULL);
+
+  /* 4. An admin update keeps all three. */
+  char uid[96];
+  CHECK(m6_json_extract_string_field(lk, "localId", uid, sizeof(uid)));
+  char upd[256];
+  snprintf(upd, sizeof(upd), "{\"localId\":\"%s\",\"displayName\":\"Renamed\"}", uid);
+  CHECK(m6_dispatch_req(&svc, &arena, t3, "POST", "/v1/projects/p1/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr(upd), xh, &xhc, &rbody) == 200U);
+  lk = ts_lookup(&svc, &arena, t3, kLook);
+  CHECK(strstr(lk, "Renamed") != NULL);
+  CHECK(strstr(lk, "\"createdAt\":\"1700003000123\"") != NULL);
+  CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.005Z\"") != NULL);
+
+  /* 5. Deleting it reports the creation and the last sign-in, each cut to the whole second. */
+  snprintf(upd, sizeof(upd), "{\"localId\":\"%s\"}", uid);
+  CHECK(m6_dispatch_req(&svc, &arena, t3, "POST", "/v1/projects/p1/accounts:delete", "", &admin_h, 1U,
+                        femu_slice_from_cstr(upd), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr(cap.delete_json, "\"creationTime\":\"2023-11-14T23:03:20Z\"") != NULL);
+  CHECK(strstr(cap.delete_json, "\"lastSignInTime\":\"2023-11-14T23:04:20Z\"") != NULL);
+
+  /* 6. An account an admin created never signed in. */
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:signUp", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"adm1\",\"email\":\"adm@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  lk = ts_lookup(&svc, &arena, t3, "{\"localId\":[\"adm1\"]}");
+  CHECK(strstr(lk, "\"createdAt\":\"1700003000123\"") != NULL);
+  CHECK(strstr(lk, "lastLoginAt") == NULL && strstr(lk, "lastRefreshAt") == NULL);
+  CHECK(strstr(cap.create_json, "\"uid\":\"adm1\"") != NULL);
+  CHECK(strstr(cap.create_json, "\"creationTime\":\"2023-11-14T23:03:20Z\"") != NULL);
+  CHECK(strstr(cap.create_json, "lastSignInTime") == NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, t3, "POST", "/v1/projects/p1/accounts:delete", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"adm1\"}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr(cap.delete_json, "\"uid\":\"adm1\"") != NULL);
+  CHECK(strstr(cap.delete_json, "\"creationTime\":\"2023-11-14T23:03:20Z\"") != NULL);
+  CHECK(strstr(cap.delete_json, "lastSignInTime") == NULL);
+
+  /* 7. A new account that beforeSignIn refused keeps its sign-in and issuance time although it got no token
+   *    (`keep_refused_new_account` -> `record_refused_sign_up_issuance`). */
+  r3_blocking_stub_t stub;
+  memset(&stub, 0, sizeof(stub));
+  stub.svc = &svc;
+  stub.reentrant_arena = &reentrant_arena;
+  stub.now = t1;
+  stub.reject_kind = 1;
+  svc.trigger_ctx = &stub;
+  svc.on_auth_blocking = r3_blocking_stub;
+  svc.on_auth_stage_event = r3_auth_stage_event_stub;
+  svc.on_trigger_batch_commit = r3_trigger_batch_commit_stub;
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"refused-ts@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  lk = ts_lookup(&svc, &arena, t3, "{\"email\":[\"refused-ts@example.com\"]}");
+  CHECK(strstr(lk, "\"createdAt\":\"1700003060000\"") != NULL);
+  CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:04:20.000Z\"") != NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+  femu_arena_destroy(&reentrant_arena);
+}
+
 /* Exhaustive matrix for the rule above: 4 sign-in paths x {new, existing} account x beforeCreate outcome
  * (new accounts only) x beforeSignIn outcome = 80 cases, each on a fresh service. */
 typedef enum { R4_PATH_PASSWORD = 0, R4_PATH_IDP, R4_PATH_EMAIL_LINK, R4_PATH_PHONE, R4_PATH_COUNT } r4_path_t;
@@ -13758,6 +13909,7 @@ int main(void) {
   test_m7_bundled_tzdb_is_host_independent();
   test_m7_refused_new_account_is_kept();
   test_m7_blocking_auth_new_account_matrix();
+  test_m7_account_timestamps();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
