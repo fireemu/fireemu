@@ -508,6 +508,11 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass);
 
+/* Whether a decoded path is an Admin route of Identity Toolkit (the owner credential's, refused to a page on another
+ * origin), and whether it is any Identity Toolkit or Secure Token route. */
+bool femu_auth_is_admin_route(const femu_rest_path_t *rp);
+bool femu_auth_is_identity_route(const femu_rest_path_t *rp);
+
 /* An ID token presented to a callable, verified as the reference's callable verifier does (strict, against the
  * account): `true` with the subject and the claims when it is a token of an enabled account of `project` that is
  * neither expired nor revoked. */

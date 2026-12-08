@@ -1201,28 +1201,24 @@ static bool is_privileged_data_route(const femu_http1_req_t *req,
   if (rp->segment_count >= 1U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("emulator"))) {
     return true;
   }
-  /* Also classify project-scoped Auth Admin routes (`.../projects/{p}/accounts...` & `...:queryAccounts`) as privileged */
-  if ((rp->segment_count == 5U &&
-       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
-       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
-       femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
-       femu_slice_eq(rp->segments[4], femu_slice_from_cstr("accounts"))) ||
-      (rp->segment_count == 4U &&
-       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
-       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
-       femu_slice_eq(rp->segments[3], femu_slice_from_cstr("accounts"))) ||
-      (rp->segment_count == 4U &&
-       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
-       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v1")) &&
-       femu_slice_eq(rp->segments[2], femu_slice_from_cstr("projects")) &&
-       femu_slice_eq(rp->custom_method, femu_slice_from_cstr("queryAccounts"))) ||
-      (rp->segment_count == 3U &&
-       femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
-       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
-       femu_slice_eq(rp->custom_method, femu_slice_from_cstr("queryAccounts")))) {
+  /* Every Admin route of Identity Toolkit (`femu_auth_is_admin_route`): the owner credential's. */
+  if (femu_auth_is_admin_route(rp)) {
     return true;
   }
   return false;
+}
+
+/* Whether the request's `Origin` forbids it (reference `loopback.rs`, `parse_origin_headers`): more than one, or one
+ * that is not a loopback origin (`null` and an empty value included). No `Origin` does not. */
+static bool origin_forbidden(const femu_http1_req_t *req) {
+  size_t count = 0U;
+  bool local = true;
+  for (size_t i = 0U; i < req->header_count; i++) {
+    if (!hdr_name_ieq(req->headers[i].name, "origin")) continue;
+    count += 1U;
+    if (!femu_origin_is_loopback(req->headers[i].value)) local = false;
+  }
+  return count > 1U || !local;
 }
 
 static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
@@ -1242,6 +1238,15 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
   bool is_priv_route = is_privileged_data_route(req, pe, &rp);
+
+  /* A page on another site never drives Auth, preflight included: the reference's Auth server answers such a request
+   * 403 before any route (`server.rs`, `parse_origin_headers`), so the owner credential an end-user route takes as
+   * the administrator's (`owner_on_end_user_route`) cannot be sent from it. */
+  if (pe == FEMU_WIRE_OK && femu_auth_is_identity_route(&rp) && origin_forbidden(req)) {
+    send_http1_slice(srv, c, 403U, "Forbidden", "text/plain; charset=utf-8", NULL, 0U,
+                     femu_slice_from_cstr("forbidden origin"), ka);
+    return;
+  }
 
   if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
     if (is_priv_route) {
