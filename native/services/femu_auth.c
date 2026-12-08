@@ -62,6 +62,31 @@ static femu_slice_t auth_vcode_key(femu_arena_t *arena, femu_slice_t sinfo) {
   return femu_slice_from_bytes(buf, 6U + sinfo.len);
 }
 
+/* Identity Toolkit's `BadRequestError` (`api_error.rs`, `identity_invalid`): the message twice, once in a
+ * fixed global/invalid detail, and no canonical `status`. Every 400 this API answers has this shape. */
+static bool auth_reply_invalid(femu_arena_t *arena,
+                               const char *message,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 192U);
+  femu_slice_t text = femu_slice_from_cstr(message);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
+  (void)femu_sbuf_put_json_str(&b, text);
+  (void)femu_sbuf_puts(&b, ",\"errors\":[{\"message\":");
+  (void)femu_sbuf_put_json_str(&b, text);
+  (void)femu_sbuf_puts(&b, ",\"domain\":\"global\",\"reason\":\"invalid\"}]}}");
+  if (!femu_sbuf_finish_arena(&b, out_body)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  *out_status = 400U;
+  *out_reason = "Bad Request";
+  *out_content_type = "application/json";
+  return true;
+}
+
 static void auth_hash_password_hex(const femu_services_t *svc, femu_slice_t pw, char out_hex[65]) {
   uint8_t mac[32];
   femu_hmac_sha256(svc->jwt_secret, pw, mac);
@@ -1325,7 +1350,7 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   if (why[0] != '\0') {
     char msg[224];
     snprintf(msg, sizeof(msg), "BLOCKING_FUNCTION_ERROR_RESPONSE : ((%s))", why);
-    (void)femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", msg,
+    (void)auth_reply_invalid(arena, msg,
                                        out_status, out_reason, out_content_type, out_body);
     return false;
   }
@@ -1422,8 +1447,7 @@ static bool auth_reply_kept_new_account(const auth_new_account_refusal_t *refusa
                                         const char **out_content_type,
                                         femu_slice_t *out_body) {
   if (!refusal->refused) {
-    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                        "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
   }
   *out_status = refusal->status;
   *out_reason = refusal->reason;
@@ -1859,7 +1883,7 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
     if (claims_refusal[0] != '\0') refusal = claims_refusal;
   }
   if (refusal != NULL) {
-    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", refusal, out_status,
+    return auth_reply_invalid(arena, refusal, out_status,
                                         out_reason, out_content_type, out_body);
   }
 
@@ -1877,7 +1901,7 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
     auth_mark_created(&urec, now);
   }
   if (urec.disabled) {
-    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "USER_DISABLED", out_status,
+    return auth_reply_invalid(arena, "USER_DISABLED", out_status,
                                         out_reason, out_content_type, out_body);
   }
   urec.custom_auth = true;
@@ -1933,10 +1957,11 @@ static bool auth_reply_not_found(uint16_t *out_status,
                                  femu_slice_t *out_body) {
   *out_status = 404U;
   *out_reason = "Not Found";
-  *out_content_type = "application/json";
+  /* The reference builds the `identity_not_found` envelope and its server renders exactly that envelope as
+   * the static HTML page production answers an unknown method with (`server.rs`). */
+  *out_content_type = "text/html; charset=UTF-8";
   *out_body = femu_slice_from_cstr(
-      "{\"error\":{\"code\":404,\"message\":\"Not Found\",\"errors\":[{\"message\":\"Not Found\","
-      "\"reason\":\"notFound\"}],\"status\":\"NOT_FOUND\"}}");
+      "<!DOCTYPE html><html lang=en><title>Error 404 (Not Found)</title><p>Not Found</p></html>");
   return true;
 }
 
@@ -1997,7 +2022,7 @@ static bool auth_mfa_enrollment_start(const femu_services_t *svc,
   if (body.len == 0U) {
     jb.kind = FEMU_JSON_OBJECT;
   } else if (femu_json_parse(body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
-    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "Malformed JSON",
+    return auth_reply_invalid(arena, "Malformed JSON",
                                         out_status, out_reason, out_content_type, out_body);
   }
   const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
@@ -2012,7 +2037,7 @@ static bool auth_mfa_enrollment_start(const femu_services_t *svc,
     if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &uid, &token_err)) refusal = token_err;
   }
   if (refusal != NULL) {
-    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", refusal, out_status,
+    return auth_reply_invalid(arena, refusal, out_status,
                                         out_reason, out_content_type, out_body);
   }
   return auth_reply_unimplemented("second factor enrollment is not implemented", arena, out_status, out_reason,
@@ -2181,21 +2206,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       (void)femu_svc_get_qparam(&form_qp, "refresh_token", &rtok);
     }
     if (rtok.len < 6U || memcmp(rtok.ptr, "rt.", 3U) != 0) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
     }
     size_t dot2 = 3U;
     while (dot2 < rtok.len && rtok.ptr[dot2] != '.') dot2++;
     if (dot2 >= rtok.len) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t uid, mac_raw;
     if (femu_base64url_decode(femu_slice_from_bytes(rtok.ptr + 3U, dot2 - 3U), arena, &uid) != FEMU_CRYPTO_OK ||
         femu_base64url_decode(femu_slice_from_bytes(rtok.ptr + dot2 + 1U, rtok.len - dot2 - 1U), arena, &mac_raw) != FEMU_CRYPTO_OK ||
         mac_raw.len != 16U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
     }
     bool found = false;
     auth_user_rec_t urec;
@@ -2207,16 +2229,13 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
     }
     if (!found) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
     }
     if (urec.disabled) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t prov = urec.password_hash.len > 0U
                             ? femu_slice_from_cstr("password")
@@ -2329,13 +2348,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     bool has_max = femu_svc_get_qparam(qp, "maxResults", &max_sl);
     uint64_t raw_max = 1000ULL;
     if (has_max && !femu_svc_parse_u64_strict(max_sl, &raw_max)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
     }
     uint64_t clamped = FemuStorageAuthSpec_st_clamp_page_max(has_max, raw_max, 1000ULL);
     if (clamped == 0ULL) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t cursor = femu_slice_from_cstr("");
     bool has_cursor = femu_svc_get_qparam(qp, "nextPageToken", &cursor) && cursor.len > 0U;
@@ -2395,8 +2412,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (req->body.len == 0U) {
     jb.kind = FEMU_JSON_OBJECT;
   } else if (femu_json_parse(req->body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
-    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                        "Malformed JSON", out_status, out_reason, out_content_type, out_body);
+    return auth_reply_invalid(arena, "Malformed JSON", out_status, out_reason, out_content_type, out_body);
   }
 
   /* 3b. Admin `POST .../projects/{project}/accounts:query` & `:queryAccounts` */
@@ -2414,21 +2430,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jlim = femu_json_object_get(&jb, femu_slice_from_cstr("limit"));
     const femu_json_val_t *joff = femu_json_object_get(&jb, femu_slice_from_cstr("offset"));
     if (!ret_info && (jlim != NULL || joff != NULL)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
     }
     if (jlim != NULL) {
       if (jlim->kind == FEMU_JSON_INT64 && jlim->u.int64_val >= 0LL) qlim = (uint64_t)jlim->u.int64_val;
       else if (jlim->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(jlim->u.str_val, &qlim)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_LIMIT", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_LIMIT", out_status, out_reason, out_content_type, out_body);
       }
     }
     if (joff != NULL) {
       if (joff->kind == FEMU_JSON_INT64 && joff->u.int64_val >= 0LL) qoff = (uint64_t)joff->u.int64_val;
       else if (joff->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(joff->u.str_val, &qoff)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_OFFSET", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_OFFSET", out_status, out_reason, out_content_type, out_body);
       }
     }
     bool desc = false, sort_email = false;
@@ -2445,14 +2458,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jexpr = femu_json_object_get(&jb, femu_slice_from_cstr("expression"));
     if (jexpr != NULL) {
       if (jexpr->kind != FEMU_JSON_ARRAY || jexpr->u.array_val.count > 128U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
       }
       for (size_t e = 0U; e < jexpr->u.array_val.count; e++) {
         const femu_json_val_t *cl = &jexpr->u.array_val.items[e];
         if (cl->kind != FEMU_JSON_OBJECT) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
         }
         for (size_t m = 0U; m < cl->u.object_val.count; m++) {
           femu_slice_t fk = cl->u.object_val.members[m].key;
@@ -2464,8 +2475,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
               (fv->kind != FEMU_JSON_NULL &&
                (fv->kind != FEMU_JSON_STRING || fv->u.str_val.len > 4096U ||
                 femu_wire_has_strict_ctl(fv->u.str_val.ptr, fv->u.str_val.len)))) {
-            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                                "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
+            return auth_reply_invalid(arena, "INVALID_EXPRESSION", out_status, out_reason, out_content_type, out_body);
           }
         }
       }
@@ -2583,24 +2593,20 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
      * verified. An administrator's creation may carry an email without a password. */
     if (!admin_bypass && (has_tok || jem != NULL || jpw != NULL)) {
       if (email.len == 0U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       if (!pw_is_string || jpw->u.str_val.len == 0U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_PASSWORD", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_PASSWORD", out_status, out_reason, out_content_type, out_body);
       }
     }
     if (!has_tok) {
       if (email.len > 0U && !auth_email_storable(email)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       const char *pw_refusal =
           (!admin_bypass && pw_is_string) ? auth_registration_password_refusal(jpw->u.str_val) : NULL;
       if (pw_refusal != NULL) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            pw_refusal, out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, pw_refusal, out_status, out_reason, out_content_type, out_body);
       }
     }
 
@@ -2609,8 +2615,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_slice_t up_uid;
       const char *terr = "INVALID_ID_TOKEN";
       if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &up_uid, &terr)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            terr, out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
       auth_user_rec_t urec;
@@ -2618,19 +2623,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       if (email.len == 0U || jpw == NULL || jpw->kind != FEMU_JSON_STRING || jpw->u.str_val.len == 0U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       /* The session is authenticated before its password and address are judged (reference order). */
       {
         const char *pw_refusal = auth_registration_password_refusal(jpw->u.str_val);
         if (pw_refusal != NULL || !auth_email_storable(email)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              pw_refusal != NULL ? pw_refusal : "INVALID_EMAIL", out_status,
+          return auth_reply_invalid(arena, pw_refusal != NULL ? pw_refusal : "INVALID_EMAIL", out_status,
                                               out_reason, out_content_type, out_body);
         }
       }
@@ -2640,8 +2642,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       femu_slice_t ex_uid;
       if (femu_btree_get(&svc->auth_store, new_ek, &ex_uid) && !femu_slice_eq(ex_uid, up_uid)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t old_email = urec.email;
       urec.email = email;
@@ -2702,8 +2703,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       femu_slice_t ex_uid;
       if (femu_btree_get(&svc->auth_store, ek, &ex_uid)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
     }
 
@@ -2725,8 +2725,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     femu_slice_t ex_u;
     if (femu_btree_get(&svc->auth_store, uk, &ex_u)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
     }
 
     char pw_hex[65] = {0};
@@ -2781,12 +2780,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     {
       femu_slice_t ex_u2;
       if (femu_btree_get(&svc->auth_store, uk, &ex_u2)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
       }
       if (email.len > 0U && femu_btree_get(&svc->auth_store, ek, &ex_u2)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
     }
     assigned_tv = svc->next_token_version;
@@ -2866,14 +2863,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         refusal = "MISSING_PASSWORD";
       }
       if (refusal != NULL) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            refusal, out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
     }
     femu_slice_t uid_ref;
     if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, jem->u.str_val), &uid_ref)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t uid = femu_svc_arena_dup(arena, uid_ref);
     bool found = false;
@@ -2882,19 +2877,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (!found) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
     }
     char got_hex[65];
     auth_hash_password_hex(svc, jpw->u.str_val, got_hex);
     if (urec.password_hash.len != 64U ||
         !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
     }
     if (urec.disabled) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
     uint64_t pre_tver = urec.token_version;
     const femu_json_val_t *sess_claims = NULL;
@@ -2924,23 +2916,19 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!still_found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       if (live_u.token_version != pre_tver ||
           live_u.password_hash.len != 64U ||
           !femu_ct_slice_eq(live_u.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
       }
       if (live_u.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       auth_apply_blocking_delta(&live_u, &pw_delta);
       if (live_u.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       urec = live_u;
     }
@@ -3007,13 +2995,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_slice_t uid = femu_slice_from_cstr("");
       const char *terr = "INVALID_ID_TOKEN";
       if (!verify_id_token_uid(svc, tok_sl, now, arena, &uid, &terr)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            terr, out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ujson;
       if (!femu_btree_get(&svc->auth_store, auth_uid_key(arena, uid), &ujson)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       femu_sbuf_t rb;
       femu_sbuf_init(&rb, arena, 256U + ujson.len);
@@ -3033,8 +3019,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return true;
     }
     if (!admin_bypass) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
     }
     femu_sbuf_t rb;
     femu_sbuf_init(&rb, arena, 256U);
@@ -3102,12 +3087,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (femu_slice_eq(cm, femu_slice_from_cstr("createAuthUri"))) {
     const femu_json_val_t *jcu = femu_json_object_get(&jb, femu_slice_from_cstr("continueUri"));
     if (jcu == NULL || jcu->kind != FEMU_JSON_STRING || jcu->u.str_val.len == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "MISSING_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
     }
     if (!valid_http_uri(jcu->u.str_val)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
     }
     const femu_json_val_t *jpid = femu_json_object_get(&jb, femu_slice_from_cstr("providerId"));
     if (jpid != NULL && jpid->kind == FEMU_JSON_STRING && jpid->u.str_val.len > 0U) {
@@ -3123,12 +3106,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     const femu_json_val_t *jid = femu_json_object_get(&jb, femu_slice_from_cstr("identifier"));
     if (jid == NULL || jid->kind != FEMU_JSON_STRING || jid->u.str_val.len == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "MISSING_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
     }
     if (!valid_email_identifier(jid->u.str_val)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t uid_r;
     bool reg = false;
@@ -3182,12 +3163,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithIdp"))) {
     const femu_json_val_t *jru = femu_json_object_get(&jb, femu_slice_from_cstr("requestUri"));
     if (jru == NULL || jru->kind != FEMU_JSON_STRING || jru->u.str_val.len == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "MISSING_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
     }
     if (!valid_http_uri(jru->u.str_val)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
     }
     /* Extract `query` and `#fragment` from `requestUri`, then merge `query < postBody < fragment` */
     femu_slice_t ru = jru->u.str_val;
@@ -3225,15 +3204,13 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     femu_slice_t cred_tok = idp_id_tok.len > 0U ? idp_id_tok : idp_acc_tok;
     if (provider_id.len == 0U || cred_tok.len == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_CREDENTIAL", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_CREDENTIAL", out_status, out_reason, out_content_type, out_body);
     }
 
     femu_slice_t raw_sub, a_email, a_dname, a_photo;
     bool a_ev = false;
     if (!parse_idp_assertion(cred_tok, provider_id, arena, &raw_sub, &a_email, &a_ev, &a_dname, &a_photo)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_IDP_RESPONSE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_IDP_RESPONSE", out_status, out_reason, out_content_type, out_body);
     }
 
     femu_slice_t ikey = auth_idp_key(arena, provider_id, raw_sub);
@@ -3282,8 +3259,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_slice_t sess_uid;
       const char *terr = "INVALID_ID_TOKEN";
       if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            terr, out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       if (has_existing_idp && !femu_slice_eq(existing_idp_uid, sess_uid)) {
         if (return_idp_cred) {
@@ -3306,8 +3282,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           *out_content_type = "application/json";
           return true;
         }
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "FEDERATED_USER_ID_ALREADY_LINKED",
+        return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED",
                                             out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
@@ -3315,8 +3290,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
     } else if (has_existing_idp) {
       target_u = idp_owner_u;
@@ -3382,8 +3356,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
 
     if (target_u.disabled) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
 
     bool claim_email = false;
@@ -3420,8 +3393,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     if (!p_exists) {
       if (target_u.provider_count >= FEMU_AUTH_MAX_PROVIDERS) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "PROVIDER_LIMIT_EXCEEDED",
+        return auth_reply_invalid(arena, "PROVIDER_LIMIT_EXCEEDED",
                                             out_status, out_reason, out_content_type, out_body);
       }
       auth_idp_info_t *np = &target_u.providers[target_u.provider_count++];
@@ -3465,24 +3437,20 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return true;
     }
     if (!is_new_user && target_u.disabled) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
     if (is_new_user) {
       femu_slice_t ex_chk;
       if (uk.ptr != NULL && femu_btree_get(&svc->auth_store, uk, &ex_chk)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
       }
       if (femu_btree_get(&svc->auth_store, ikey, &ex_chk)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
       }
       if (target_u.email.len > 0U && !email_recycled) {
         femu_slice_t ek_chk = auth_email_key(arena, target_u.email);
         if (ek_chk.ptr != NULL && femu_btree_get(&svc->auth_store, ek_chk, &ex_chk)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
         }
       }
     } else {
@@ -3493,37 +3461,31 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!still_found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       if (live_u.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       if (live_u.token_version != idp_pre_tver) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ik_owner;
       bool ik_live = femu_btree_get(&svc->auth_store, ikey, &ik_owner);
       if (ik_live && !femu_slice_eq(ik_owner, live_u.uid)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
       }
       /* The user was chosen BY this federated identity. If it was unlinked while the hook ran, the same
        * request would no longer resolve to this user, so it must not link the identity back and sign in
        * (the reference re-runs the request on the live store and compares the resulting uid). */
       if (resolved_by_idp_index && (!ik_live || !user_has_idp_provider(&live_u, provider_id, raw_sub))) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
       }
       removed_prov_cnt = 0U;
       recycled_old_phone = femu_slice_from_cstr("");
       claim_email = false;
       if (email_recycled) {
         if (live_u.email_verified || !ascii_case_eq(live_u.email, a_email)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
         }
         live_u.password_hash = femu_slice_from_cstr("");
         recycled_old_phone = live_u.phone_number;
@@ -3568,8 +3530,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       if (!p_ex2) {
         if (live_u.provider_count >= FEMU_AUTH_MAX_PROVIDERS) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "PROVIDER_LIMIT_EXCEEDED",
+          return auth_reply_invalid(arena, "PROVIDER_LIMIT_EXCEEDED",
                                               out_status, out_reason, out_content_type, out_body);
         }
         auth_idp_info_t *np = &live_u.providers[live_u.provider_count++];
@@ -3581,8 +3542,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       auth_apply_blocking_delta(&live_u, &idp_delta);
       if (live_u.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       target_u = live_u;
     }
@@ -3674,13 +3634,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jret = femu_json_object_get(&jb, femu_slice_from_cstr("returnOobLink"));
     bool want_link = (jret != NULL && jret->kind == FEMU_JSON_BOOL && jret->u.bool_val);
     if (want_link && !admin_bypass) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INSUFFICIENT_PERMISSION", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INSUFFICIENT_PERMISSION", out_status, out_reason, out_content_type, out_body);
     }
     const femu_json_val_t *jrt = femu_json_object_get(&jb, femu_slice_from_cstr("requestType"));
     if (jrt == NULL || jrt->kind != FEMU_JSON_STRING) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "MISSING_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t rtype = jrt->u.str_val;
     uint8_t kind_id = 0U;
@@ -3702,13 +3660,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       kind_id = 1U;
       mode_str = "resetPassword";
       if (email.len == 0U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t uid_r;
       if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       target_uid = femu_svc_arena_dup(arena, uid_r);
       bool found = false;
@@ -3717,12 +3673,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       if (ur.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       email = ur.email;
       has_uid_tver = true;
@@ -3731,8 +3685,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       kind_id = 2U;
       mode_str = "signIn";
       if (email.len == 0U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
     } else if (femu_slice_eq(rtype, femu_slice_from_cstr("VERIFY_EMAIL"))) {
       kind_id = 3U;
@@ -3741,19 +3694,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       if (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U) {
         const char *terr = "INVALID_ID_TOKEN";
         if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &target_uid, &terr)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              terr, out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
         }
       } else if (admin_bypass && email.len > 0U) {
         femu_slice_t uid_r;
         if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
         }
         target_uid = femu_svc_arena_dup(arena, uid_r);
       } else {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
       auth_user_rec_t ur;
@@ -3761,16 +3711,13 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       if (ur.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       if (ur.email.len == 0U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       email = ur.email;
       has_uid_tver = true;
@@ -3783,18 +3730,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         if (admin_bypass && email.len > 0U && strcmp(terr, "MISSING_LOCAL_ID") == 0) {
           femu_slice_t uid_r;
           if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
-            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                                "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+            return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
           }
           target_uid = femu_svc_arena_dup(arena, uid_r);
         } else {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              terr, out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
         }
       }
       if (new_email.len == 0U) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "MISSING_NEW_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "MISSING_NEW_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
       auth_user_rec_t ur;
@@ -3802,18 +3746,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       if (ur.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ex_u;
       if (femu_btree_get(&svc->auth_store, auth_email_key(arena, new_email), &ex_u) &&
           !femu_slice_eq(ex_u, target_uid)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       orig_email = ur.email;
       has_orig_email = true;
@@ -3821,8 +3762,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       has_uid_tver = true;
       uid_tver = ur.token_version;
     } else {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
     }
 
     if (!auth_run_blocking_hook(svc,
@@ -3931,14 +3871,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (femu_slice_eq(cm, femu_slice_from_cstr("resetPassword"))) {
     const femu_json_val_t *jc = femu_json_object_get(&jb, femu_slice_from_cstr("oobCode"));
     if (jc == NULL || jc->kind != FEMU_JSON_STRING || jc->u.str_val.len == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "MISSING_OOB_CODE", out_status, out_reason, out_content_type, out_body);
     }
     const femu_json_val_t *jnpw = femu_json_object_get(&jb, femu_slice_from_cstr("newPassword"));
     bool inspect_only = (jnpw == NULL || jnpw->kind == FEMU_JSON_NULL);
     if (!inspect_only && (jnpw->kind != FEMU_JSON_STRING || jnpw->u.str_val.len == 0U)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "WEAK_PASSWORD", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "WEAK_PASSWORD", out_status, out_reason, out_content_type, out_body);
     }
 
     femu_slice_t okey = auth_oob_key(arena, jc->u.str_val);
@@ -3960,8 +3898,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     uint8_t req_kind = (inspect_only && o_kind >= 1U && o_kind <= 4U) ? o_kind : 1U;
     uint8_t trc = FemuStorageAuthSpec_auth_oob_transition(o_state, inspect_only, req_kind, o_kind);
     if (trc == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
     }
 
     const femu_json_val_t *jem = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
@@ -3996,8 +3933,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
             return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
           }
           if (!femu_btree_get(&svc->auth_store, ek, &cur_uid_ref)) {
-            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                                "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+            return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
           }
           chk_uid = femu_svc_arena_dup(arena, cur_uid_ref);
         }
@@ -4008,8 +3944,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         }
         if (!found || (oob_uid.len > 0U && !femu_slice_eq(chk_uid, oob_uid)) || urec.token_version != uid_tver ||
             (o_kind == 4U && has_orig_email && !ascii_case_eq(urec.email, orig_email))) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
         }
       }
       femu_sbuf_t rb;
@@ -4063,8 +3998,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       femu_btree_adopt_fork(&svc->auth_store, &staged_rm);
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          epoch_invalid ? "INVALID_OOB_CODE" : "USER_DISABLED",
+      return auth_reply_invalid(arena, epoch_invalid ? "INVALID_OOB_CODE" : "USER_DISABLED",
                                           out_status, out_reason, out_content_type, out_body);
     }
 
@@ -4113,8 +4047,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
     if (jc == NULL || jc->kind != FEMU_JSON_STRING || jc->u.str_val.len == 0U ||
         jem == NULL || jem->kind != FEMU_JSON_STRING || jem->u.str_val.len == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t okey = auth_oob_key(arena, jc->u.str_val);
     femu_slice_t oref;
@@ -4130,13 +4063,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     }
     if (FemuStorageAuthSpec_auth_oob_transition(o_state, false, 2U /* EMAIL_SIGNIN */, o_kind) != 2U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
     }
     const femu_json_val_t *jo_em = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
     if (jo_em == NULL || jo_em->kind != FEMU_JSON_STRING || !ascii_case_eq(jo_em->u.str_val, jem->u.str_val)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
     }
     auth_user_rec_t urec;
     memset(&urec, 0, sizeof(urec));
@@ -4153,8 +4084,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (urec.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
     } else {
       if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
@@ -4193,22 +4123,19 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return true;
     }
     if (!is_new && urec.disabled) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
     {
       femu_slice_t live_ref;
       if (!femu_btree_get(&svc->auth_store, okey, &live_ref)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
       }
       bool email_live = femu_btree_get(&svc->auth_store, lek, &live_ref);
       if (is_new) {
         femu_slice_t uk_chk = auth_uid_key(arena, urec.uid);
         femu_slice_t ex_chk;
         if (email_live || (uk_chk.ptr != NULL && femu_btree_get(&svc->auth_store, uk_chk, &ex_chk))) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
         }
         urec.token_version = svc->next_token_version;
       } else {
@@ -4219,18 +4146,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         }
         if (!still_found || !email_live || !femu_slice_eq(live_ref, live_u.uid) ||
             !ascii_case_eq(live_u.email, jem->u.str_val)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
         }
         if (live_u.token_version != el_pre_tver) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
         }
         live_u.email_verified = true;
         auth_apply_blocking_delta(&live_u, &el_delta);
         if (live_u.disabled) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
         }
         urec = live_u;
       }
@@ -4292,8 +4216,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (femu_slice_eq(cm, femu_slice_from_cstr("sendVerificationCode"))) {
     const femu_json_val_t *jph = femu_json_object_get(&jb, femu_slice_from_cstr("phoneNumber"));
     if (jph == NULL || jph->kind != FEMU_JSON_STRING || jph->u.str_val.len < 3U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_PHONE_NUMBER", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_PHONE_NUMBER", out_status, out_reason, out_content_type, out_body);
     }
     if (!auth_run_blocking_hook(svc,
                                 3U, /* beforeSendSms */
@@ -4365,14 +4288,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jcd = femu_json_object_get(&jb, femu_slice_from_cstr("code"));
     if (jsi == NULL || jsi->kind != FEMU_JSON_STRING || jsi->u.str_val.len == 0U ||
         jcd == NULL || jcd->kind != FEMU_JSON_STRING || jcd->u.str_val.len == 0U) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_CODE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "MISSING_CODE", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t vkey = auth_vcode_key(arena, jsi->u.str_val);
     femu_slice_t vref;
     if (vkey.ptr == NULL || !femu_btree_get(&svc->auth_store, vkey, &vref)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "SESSION_EXPIRED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "SESSION_EXPIRED", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t vcopy = femu_svc_arena_dup(arena, vref);
     femu_json_val_t jv;
@@ -4386,8 +4307,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         jexp_cd == NULL || jexp_cd->kind != FEMU_JSON_STRING ||
         jph == NULL || jph->kind != FEMU_JSON_STRING ||
         !femu_ct_slice_eq(jexp_cd->u.str_val, jcd->u.str_val)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
     }
 
     femu_slice_t phone = jph->u.str_val;
@@ -4409,18 +4329,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_slice_t sess_uid;
       const char *terr = "INVALID_ID_TOKEN";
       if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            terr, out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ex_puid;
       if (femu_btree_get(&svc->auth_store, pkey, &ex_puid) && !femu_slice_eq(ex_puid, sess_uid)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
       if (!load_user_by_uid(&svc->auth_store, sess_uid, arena, &found, &urec, NULL) || !found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
       old_phone = urec.phone_number;
       urec.phone_number = phone;
@@ -4433,8 +4350,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (urec.disabled) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
         }
       } else {
         if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
@@ -4478,23 +4394,20 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return true;
     }
     if (!is_new && urec.disabled) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
     /* Re-verify SMS verification code & phone/UID/account liveness after Blocking Auth hooks */
     {
       femu_slice_t vlive;
       if (!femu_btree_get(&svc->auth_store, vkey, &vlive)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
       }
       if (is_new) {
         femu_slice_t ex_chk;
         femu_slice_t uk_chk = auth_uid_key(arena, urec.uid);
         if ((uk_chk.ptr != NULL && femu_btree_get(&svc->auth_store, uk_chk, &ex_chk)) ||
             femu_btree_get(&svc->auth_store, pkey, &ex_chk)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
         }
         urec.token_version = svc->next_token_version;
       } else {
@@ -4503,8 +4416,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           const char *terr2 = "INVALID_ID_TOKEN";
           if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &sess_uid2, &terr2) ||
               !femu_slice_eq(sess_uid2, urec.uid)) {
-            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                                terr2, out_status, out_reason, out_content_type, out_body);
+            return auth_reply_invalid(arena, terr2, out_status, out_reason, out_content_type, out_body);
           }
         }
         bool still_found = false;
@@ -4513,34 +4425,28 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (!still_found) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
         }
         if (live_u.disabled) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
         }
         if (live_u.token_version != ph_pre_tver) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
         }
         femu_slice_t pk_owner;
         bool pk_live = femu_btree_get(&svc->auth_store, pkey, &pk_owner);
         if (pk_live && !femu_slice_eq(pk_owner, live_u.uid)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
         }
         /* Same rule as federated sign-in: a number removed while the hook ran must not be set back. */
         if (resolved_by_phone_index && (!pk_live || !femu_slice_eq(live_u.phone_number, phone))) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
         }
         old_phone = live_u.phone_number;
         live_u.phone_number = phone;
         auth_apply_blocking_delta(&live_u, &ph_delta);
         if (live_u.disabled) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
         }
         urec = live_u;
       }
@@ -4623,8 +4529,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         }
       }
       if (o_state != 1U || (o_kind != 3U && o_kind != 4U)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
       }
       const femu_json_val_t *juid = femu_json_object_get(&jo, femu_slice_from_cstr("uid"));
       const femu_json_val_t *jem_oob = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
@@ -4646,8 +4551,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (!found) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
       }
       bool stale_email =
           (o_kind == 3U && (jem_oob == NULL || jem_oob->kind != FEMU_JSON_STRING || jem_oob->u.str_val.len == 0U ||
@@ -4661,12 +4565,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_btree_adopt_fork(&svc->auth_store, &staged_rm);
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
       }
       if (urec.disabled) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t old_email = urec.email;
       if (o_kind == 4U && jnem != NULL && jnem->kind == FEMU_JSON_STRING && jnem->u.str_val.len > 0U) {
@@ -4676,8 +4578,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (femu_btree_get(&svc->auth_store, nek, &ex_u) && !femu_slice_eq(ex_u, uid)) {
-          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                              "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+          return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
         }
         urec.email = jnem->u.str_val;
       }
@@ -4728,15 +4629,13 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
          femu_json_object_get(&jb, femu_slice_from_cstr("linkProviderUserInfo")) != NULL ||
          femu_json_object_get(&jb, femu_slice_from_cstr("disableUser")) != NULL);
     if (has_admin_only && !admin_bypass) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "OPERATION_NOT_ALLOWED", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED", out_status, out_reason, out_content_type, out_body);
     }
 
     femu_slice_t uid = femu_slice_from_cstr("");
     const char *auth_err = "INVALID_ID_TOKEN";
     if (!resolve_account_uid(svc, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          auth_err, out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, auth_err, out_status, out_reason, out_content_type, out_body);
     }
     bool found = false;
     auth_user_rec_t urec;
@@ -4744,8 +4643,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (!found) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
     }
 
     femu_slice_t old_email = urec.email;
@@ -4760,8 +4658,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       /* Reference `validate_email_update`: the same storability a sign-up requires, for an administrator too. */
       if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U ||
           !auth_email_storable(jnew_em->u.str_val)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ex_u;
       femu_slice_t nek = auth_email_key(arena, jnew_em->u.str_val);
@@ -4769,8 +4666,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (femu_btree_get(&svc->auth_store, nek, &ex_u) && !femu_slice_eq(ex_u, uid)) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       if (!ascii_case_eq(old_email, jnew_em->u.str_val)) {
         urec.email_verified = false;
@@ -4809,8 +4705,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         if (only_short && units < 6U) pw_refusal = NULL;
       }
       if (pw_refusal != NULL) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            pw_refusal, out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, pw_refusal, out_status, out_reason, out_content_type, out_body);
       }
       auth_hash_password_hex(svc, jnew_pw->u.str_val, new_pw_hex);
       urec.password_hash = femu_slice_from_bytes((const uint8_t *)new_pw_hex, 64U);
@@ -4823,8 +4718,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       if (jca->kind != FEMU_JSON_STRING ||
           femu_json_parse(jca->u.str_val, arena, &parsed_claims) != FEMU_JSON_OK ||
           parsed_claims.kind != FEMU_JSON_OBJECT) {
-        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                            "INVALID_CUSTOM_ATTRIBUTES", out_status, out_reason, out_content_type, out_body);
+        return auth_reply_invalid(arena, "INVALID_CUSTOM_ATTRIBUTES", out_status, out_reason, out_content_type, out_body);
       }
       urec.custom_claims = &parsed_claims;
     }
@@ -4962,8 +4856,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     femu_slice_t uid = femu_slice_from_cstr("");
     const char *auth_err = "INVALID_ID_TOKEN";
     if (!resolve_account_uid(svc, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          auth_err, out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, auth_err, out_status, out_reason, out_content_type, out_body);
     }
     bool found = false;
     auth_user_rec_t urec;
@@ -4971,8 +4864,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (!found) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
     }
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);

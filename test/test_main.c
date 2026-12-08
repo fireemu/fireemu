@@ -13573,9 +13573,16 @@ static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
   femu_slice_t rbody;
   femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
   femu_i128_t now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  /* The reference renders its route-miss envelope as production's static HTML 404 (`server.rs`). */
   static const char kNotFound[] =
-      "{\"error\":{\"code\":404,\"message\":\"Not Found\",\"errors\":[{\"message\":\"Not Found\","
-      "\"reason\":\"notFound\"}],\"status\":\"NOT_FOUND\"}}";
+      "<!DOCTYPE html><html lang=en><title>Error 404 (Not Found)</title><p>Not Found</p></html>";
+  static const char kInvalidEnvelope[] =
+      "{\"error\":{\"code\":400,\"message\":\"MISSING_PASSWORD\",\"errors\":[{\"message\":\"MISSING_PASSWORD\","
+      "\"domain\":\"global\",\"reason\":\"invalid\"}]}}";
+  /* 0. Every 400 is `identity_invalid`: a fixed global/invalid detail and no canonical status. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"nopass@example.com\"}"), xh, &xhc, &rbody) == 400U);
+  CHECK(rbody.len == sizeof(kInvalidEnvelope) - 1U && memcmp(rbody.ptr, kInvalidEnvelope, rbody.len) == 0);
 
   /* 1. An unknown method, on the end-user and on the project route, with and without the host segment. */
   static const char *const kUnknown[] = {
