@@ -41,12 +41,40 @@ schedule_tlc() {
   femu_schedule "$name" "$digest" run_tlc "$name" "$workers"
 }
 
+# 不具合版の設定（`<モデル>.<不具合>.cfg`）では、名前を挙げた不変条件が破れることを確かめる。
+# モデルが不具合を見分けられることの確認で、破れなければ失敗にする。
+run_tlc_expect_violation() {
+  name=$1
+  variant=$2
+  invariant=$3
+  out=$("$tla_bin" -workers "$TLC_WORKERS_LIGHT" -metadir "$FEMU_SCRATCH/meta-$name-$variant" \
+    -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || true
+  if ! printf '%s\n' "$out" | grep -q "Invariant $invariant is violated"; then
+    printf '%s\n' "$out"
+    echo "$name.$variant: expected $invariant to be violated" >&2
+    return 1
+  fi
+  echo "tla-summary: $name.$variant violates $invariant as expected"
+}
+
+schedule_tlc_violation() {
+  name=$1
+  variant=$2
+  invariant=$3
+  digest=$({ printf 'tla=%s\nexpect=%s\n' "$TLA_ID" "$invariant"
+             cat "verification/tla/$name.tla" "verification/tla/$name.$variant.cfg"; } | femu_sha256_stdin)
+  femu_schedule "$name.$variant" "$digest" run_tlc_expect_violation "$name" "$variant" "$invariant"
+}
+
 FEMU_SUMMARY_RE='^tla-summary:'
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
             FirestoreTxListen FunctionsOutboxLifecycle BlockingAuthRevalidation RunnerSecretEnvQueue \
-            BlockingAuthNewAccount; do
+            BlockingAuthNewAccount FirestoreTxLocks; do
   schedule_tlc "$name" "$TLC_WORKERS_LIGHT"
 done
+schedule_tlc_violation FirestoreTxLocks optimistic ReadLocksHonoured
+schedule_tlc_violation FirestoreTxLocks no_cancel WaitRecordsBelongToWaiters
+schedule_tlc_violation FirestoreTxLocks no_deadlock NoWaitCycle
 
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
