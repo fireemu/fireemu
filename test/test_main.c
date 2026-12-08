@@ -14297,7 +14297,14 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_phone_second_factor(void) {
                       pending)) == 400U);
   CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
 
-  /* 15. The emulator lists the codes oldest first, also once the sequence passes a power of ten. */
+  /* 15. No account holds a TOTP factor, so the emulator's TOTP list is empty (reference `emulator_totp_codes`;
+   *     it reveals codes by default). */
+  CHECK(al_req(&c, false, "GET", "/emulator/v1/projects/p1/totpCodes", "") == 200U);
+  CHECK(c.body.len == 16U && memcmp(c.body.ptr, "{\"totpCodes\":[]}", 16U) == 0);
+  CHECK(al_req(&c, false, "GET", "/emulator/v1/projects/p1/tenants/t1/totpCodes", "") == 200U);
+  CHECK(al_has(&c, "{\"totpCodes\":[]}"));
+
+  /* 16. The emulator lists the codes oldest first, also once the sequence passes a power of ten. */
   for (size_t i = 0U; i < 12U; i++) {
     CHECK(al_req(&c, false, "POST", "/v1/accounts:sendVerificationCode",
                  mf_fmt("{\"phoneNumber\":\"+1555666%04zu\"}", i)) == 200U);

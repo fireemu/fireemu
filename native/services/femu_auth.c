@@ -4044,6 +4044,17 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return auth_emulator_config(svc, req, arena, out_status, out_reason, out_content_type, out_body);
     }
 
+    /* The current code of every TOTP factor and enrollment (`emulator_totp_codes`, revealed by default): no
+     * account here holds one. */
+    if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+        femu_slice_eq(leaf, femu_slice_from_cstr("totpCodes"))) {
+      *out_status = 200U;
+      *out_reason = "OK";
+      *out_content_type = "application/json";
+      *out_body = femu_slice_from_cstr("{\"totpCodes\":[]}");
+      return true;
+    }
+
     if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
         femu_slice_eq(leaf, femu_slice_from_cstr("oobCodes"))) {
       auth_scan_ctx_t sc;
