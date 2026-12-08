@@ -109,6 +109,8 @@ typedef struct {
   femu_http_header_t headers[FEMU_HTTP1_MAX_HEADERS];
   femu_slice_t body;
   size_t consumed_bytes;    /* Total bytes consumed from connection buffer */
+  bool body_chunked;        /* `body` is still `Transfer-Encoding: chunked` framing (see `femu_http1_dechunk`) */
+  size_t chunked_decoded_len; /* Decoded body length when `body_chunked` */
 } femu_http1_req_t;
 
 typedef struct {
@@ -208,6 +210,21 @@ femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
                                          size_t max_body_bytes,
                                          bool allow_single_label_host,
                                          femu_http1_req_t *out_req);
+
+/* As `femu_http1_parse_request`, and when `accept_chunked` a request whose only body framing is a lone
+ * `Transfer-Encoding: chunked` (no `Content-Length`, HTTP/1.1) is taken instead of refused. Its framing is validated
+ * in full, the decoded size is held to `max_body_bytes`, and `body` is left as the raw framing with `body_chunked`
+ * set. Every other use of `Transfer-Encoding` remains `FEMU_WIRE_ERR_SMUGGLING_HEADERS`. */
+femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
+                                            size_t max_body_bytes,
+                                            bool allow_single_label_host,
+                                            bool accept_chunked,
+                                            femu_http1_req_t *out_req);
+
+/* Decode chunked framing that `femu_http1_parse_request_ex` accepted into `dst` (at least `chunked_decoded_len`
+ * bytes; may be `raw.ptr` itself to decode in place). Returns the decoded length, 0 for framing that does not
+ * validate. */
+size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst);
 
 /* Lookup first header matching `lower_name` case-insensitively */
 bool femu_http1_get_header(const femu_http1_req_t *req,

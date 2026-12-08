@@ -2764,8 +2764,16 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
                                                          : FEMU_FIRESTORE_MAX_REQUEST_BYTES));
     femu_arena_reset_state(&srv->scratch_arena);
     femu_http1_req_t req;
-    femu_wire_err_t we = femu_http1_parse_request(
-        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, false, &req);
+    /* Only the Storage port takes chunked bodies: the Admin SDK streams its uploads that way. */
+    femu_wire_err_t we = femu_http1_parse_request_ex(
+        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, false, c->is_storage_port, &req);
+    if (we == FEMU_WIRE_OK && req.body_chunked) {
+      /* Decode in place: the decoded body is never longer than its framing, and nothing else points into it. */
+      uint8_t *body_at = c->rbuf + (size_t)(req.body.ptr - c->rbuf);
+      size_t body_len = femu_http1_dechunk(req.body, body_at);
+      req.body = femu_slice_from_bytes(body_at, body_len);
+      req.body_chunked = false;
+    }
     if (we == FEMU_WIRE_NEED_MORE) {
       if (req.http_minor == 1U && req.expects_100_continue && !c->sent_100_continue) {
         c->sent_100_continue = true;

@@ -17611,6 +17611,36 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("def")) == 400U);
   CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "upload_id=nope", NULL, NULL, "x") == 404U);
   CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "", NULL, NULL, "x") == 400U);
+  /* An open-ended range (`START-*`) carries the rest of the object: it must start where the session stands, and
+   * it finishes the upload. Malformed forms of it are refused and leave the session as it was. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fopen.bin", NULL,
+                "application/json", "{}") == 200U);
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  query = strchr(location, '?');
+  cr.value = femu_slice_from_cstr("bytes 0-1/*");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("ab")) == 308U);
+  static const char *const kBadOpenRanges[] = {"bytes -*/*",   "bytes x-*/*",  "bytes 2-*/",  "bytes 2-*/x",
+                                               "bytes 2-**/*", "bytes 2--*/*", "bytes 99999999999999999999-*/*"};
+  for (size_t i = 0U; i < sizeof(kBadOpenRanges) / sizeof(kBadOpenRanges[0]); i++) {
+    cr.value = femu_slice_from_cstr(kBadOpenRanges[i]);
+    CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
+    CHECK(sp_body_has(&w, "invalid Content-Range header"));
+  }
+  cr.value = femu_slice_from_cstr("bytes 0-*/*");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
+  CHECK(sp_body_has(&w, "upload offset mismatch, expected 2"));
+  cr.value = femu_slice_from_cstr("bytes 2-*/3");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
+  CHECK(sp_text(&w, "GET", "/b/b1/o/rs%2Fopen.bin", "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fopen.bin", NULL,
+                "application/json", "{}") == 200U);
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  query = strchr(location, '?');
+  cr.value = femu_slice_from_cstr("bytes 0-*/*");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abcd")) == 200U);
+  CHECK(sp_body_has(&w, "\"name\":\"rs/open.bin\"") && sp_body_has(&w, "\"size\":\"4\""));
+  CHECK(sp_text(&w, "GET", "/b/b1/o/rs%2Fopen.bin", "alt=media", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("abcd")));
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fb.bin", NULL, NULL, "") == 200U);
   CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
   query = strchr(location, '?');
@@ -17750,6 +17780,238 @@ static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
   (void)unlink(ready_path);
 }
 
+/* The exact bytes `@google-cloud/storage` 7.22.0 sends for `file.save(..., {resumable: false})`: a multipart upload
+ * whose body is framed with `Transfer-Encoding: chunked`, one chunk per stream write. */
+static const char kSdkChunkedMultipart[] =
+    "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?uploadType=multipart&name=conf_public%2Fhello.txt "
+    "HTTP/1.1\r\nUser-Agent: gcloud-node-storage/7.22.0\r\n"
+    "x-goog-api-client: gl-node/24.14.0 gccl/7.22.0-CJS gccl-invocation-id/ae126c15-05c3-4dd3-a270-6f7ad3f44049\r\n"
+    "Content-Type: multipart/related; boundary=32637b11-61d4-4460-aab1-cbe0d23ff433\r\nAccept: */*\r\n"
+    "Accept-Encoding: gzip,deflate\r\nHost: 127.0.0.1:65267\r\nConnection: keep-alive\r\n"
+    "Transfer-Encoding: chunked\r\n\r\n"
+    "4a\r\n--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: application/json\r\n\r\n\r\n"
+    "40\r\n{\"metadata\":{\"origin\":\"conformance\"},\"contentType\":\"text/plain\"}\r\n"
+    "2\r\n\r\n\r\n"
+    "44\r\n--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: text/plain\r\n\r\n\r\n"
+    "11\r\nhello conformance\r\n"
+    "2\r\n\r\n\r\n"
+    "28\r\n--32637b11-61d4-4460-aab1-cbe0d23ff433--\r\n"
+    "0\r\n\r\n";
+
+static const char kSdkChunkedMultipartDecoded[] =
+    "--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: application/json\r\n\r\n"
+    "{\"metadata\":{\"origin\":\"conformance\"},\"contentType\":\"text/plain\"}\r\n"
+    "--32637b11-61d4-4460-aab1-cbe0d23ff433\r\nContent-Type: text/plain\r\n\r\n"
+    "hello conformance\r\n"
+    "--32637b11-61d4-4460-aab1-cbe0d23ff433--";
+
+static femu_wire_err_t chunked_parse(const char *head_and_body, size_t max_body, femu_http1_req_t *req) {
+  return femu_http1_parse_request_ex(femu_slice_from_cstr(head_and_body), max_body, false, true, req);
+}
+
+static FEMU_TEST_NOINLINE void test_http1_chunked_request_body(void) {
+  femu_http1_req_t req;
+  size_t full = sizeof(kSdkChunkedMultipart) - 1U;
+  size_t want = sizeof(kSdkChunkedMultipartDecoded) - 1U;
+
+  /* The SDK's request parses only where chunked bodies are accepted, and decodes to the multipart document. */
+  CHECK(femu_http1_parse_request(femu_slice_from_bytes((const uint8_t *)kSdkChunkedMultipart, full), 1U << 20U, false,
+                                 &req) == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes((const uint8_t *)kSdkChunkedMultipart, full), 1U << 20U,
+                                    false, false, &req) == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(chunked_parse(kSdkChunkedMultipart, 1U << 20U, &req) == FEMU_WIRE_OK);
+  CHECK(req.body_chunked && req.consumed_bytes == full && req.chunked_decoded_len == want);
+  uint8_t decoded[512];
+  CHECK(femu_http1_dechunk(req.body, decoded) == want && memcmp(decoded, kSdkChunkedMultipartDecoded, want) == 0);
+  /* Decoding may reuse the buffer the framing arrived in. */
+  uint8_t inplace[1024];
+  memcpy(inplace, kSdkChunkedMultipart, full);
+  CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(inplace, full), 1U << 20U, false, true, &req) ==
+        FEMU_WIRE_OK);
+  uint8_t *body_start = inplace + (size_t)(req.body.ptr - inplace);
+  CHECK(femu_http1_dechunk(req.body, body_start) == want && memcmp(body_start, kSdkChunkedMultipartDecoded, want) == 0);
+
+  /* Every proper prefix is an incomplete request: never complete, never an error, never read past its end. */
+  for (size_t cut = 0U; cut < full; cut++) {
+    uint8_t *part = (uint8_t *)malloc(cut == 0U ? 1U : cut);
+    CHECK(part != NULL);
+    memcpy(part, kSdkChunkedMultipart, cut);
+    CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(part, cut), 1U << 20U, false, true, &req) ==
+          FEMU_WIRE_NEED_MORE);
+    free(part);
+  }
+  /* A second request behind the first is left in the buffer. */
+  char two[2048];
+  int tn = snprintf(two, sizeof(two), "%sGET /b HTTP/1.1\r\nHost: localhost\r\n\r\n", kSdkChunkedMultipart);
+  CHECK(tn > 0 && chunked_parse(two, 1U << 20U, &req) == FEMU_WIRE_OK && req.consumed_bytes == full);
+
+#define CH_HEAD "PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+  /* Chunk extensions and trailer fields are read and dropped; an empty body is a body. */
+  CHECK(chunked_parse(CH_HEAD "3;name=value\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n", 16U, &req) == FEMU_WIRE_OK);
+  CHECK(req.chunked_decoded_len == 3U && femu_http1_dechunk(req.body, decoded) == 3U && memcmp(decoded, "abc", 3U) == 0);
+  CHECK(chunked_parse(CH_HEAD "0\r\n\r\n", 16U, &req) == FEMU_WIRE_OK && req.chunked_decoded_len == 0U);
+  CHECK(chunked_parse(CH_HEAD "A\r\n0123456789\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_OK &&
+        req.chunked_decoded_len == 10U);
+
+  /* The decoded size is bounded as a declared length is, before the oversized chunk's bytes arrive. */
+  CHECK(chunked_parse(CH_HEAD "4\r\nabcd\r\n0\r\n\r\n", 4U, &req) == FEMU_WIRE_OK);
+  CHECK(chunked_parse(CH_HEAD "5\r\nabcde\r\n0\r\n\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "ffffffff\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "ffffffffffffffff\r\n", 4U, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\r\nffffffffffffffff\r\n", SIZE_MAX, &req) == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+
+  /* Malformed framing is refused rather than guessed at. */
+  CHECK(chunked_parse(CH_HEAD "10000000000000000\r\n", SIZE_MAX, &req) == FEMU_WIRE_ERR_BAD_REQUEST); /* 17 digits */
+  CHECK(chunked_parse(CH_HEAD "\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "3g\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "-3\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "0x3\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD " 3\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "3\nabc\n0\n\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);       /* Bare LF */
+  CHECK(chunked_parse(CH_HEAD "3\r\nabcd\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST); /* Data overruns */
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\rX0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "3;e=\x01\r\nabc\r\n0\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "0\r\nno-colon\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(chunked_parse(CH_HEAD "0\r\nX: a\x01z\r\n\r\n", 16U, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* A size line or a trailer section that never ends is cut off at a fixed length. */
+  {
+    size_t head_len = sizeof(CH_HEAD) - 1U;
+    size_t big = head_len + 2U * (size_t)FEMU_HTTP1_MAX_HEADER_BYTES;
+    uint8_t *raw = (uint8_t *)malloc(big);
+    CHECK(raw != NULL);
+    memcpy(raw, CH_HEAD, head_len);
+    memset(raw + head_len, '0', big - head_len);
+    CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(raw, big), SIZE_MAX, false, true, &req) ==
+          FEMU_WIRE_ERR_BAD_REQUEST);
+    memcpy(raw + head_len, "0\r\nX: ", 6U);
+    memset(raw + head_len + 6U, 'a', big - head_len - 6U);
+    CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(raw, big), SIZE_MAX, false, true, &req) ==
+          FEMU_WIRE_ERR_BAD_REQUEST);
+    free(raw);
+  }
+#undef CH_HEAD
+
+  /* Only a lone `chunked` coding without a declared length is taken; anything else stays a smuggling refusal. */
+#define SMUGGLE(headers) \
+  CHECK(chunked_parse("PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\n" headers "\r\n0\r\n\r\n", 16U, &req) == \
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS)
+  SMUGGLE("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n");
+  SMUGGLE("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n");
+  SMUGGLE("Transfer-Encoding: gzip\r\n");
+  SMUGGLE("Transfer-Encoding: gzip, chunked\r\n");
+  SMUGGLE("Transfer-Encoding: chunked, chunked\r\n");
+  SMUGGLE("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n");
+  SMUGGLE("Transfer-Encoding: identity\r\n");
+  SMUGGLE("Transfer-Encoding:\r\n");
+#undef SMUGGLE
+  CHECK(chunked_parse("PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n", 16U,
+                      &req) == FEMU_WIRE_OK);
+  CHECK(chunked_parse("PUT /b/x/o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 16U, &req) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+}
+
+static bool resp_has(const uint8_t *resp, const char *needle) { return strstr((const char *)resp, needle) != NULL; }
+
+static FEMU_TEST_NOINLINE void test_storage_port_chunked_uploads(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-conformance";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  static char req[160000];
+
+  /* `file.save(..., {resumable: false})` exactly as the Admin SDK sends it, then the object it stored. */
+  size_t rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)kSdkChunkedMultipart,
+                                  sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK") && resp_has(resp, "\"name\":\"conf_public/hello.txt\"") &&
+        resp_has(resp, "\"contentType\":\"text/plain\"") && resp_has(resp, "\"size\":\"17\"") &&
+        resp_has(resp, "\"metadata\":{\"origin\":\"conformance\"}"));
+  int n = snprintf(req, sizeof(req),
+                   "GET /b/demo-conformance.appspot.com/o/conf_public%%2Fhello.txt?alt=media HTTP/1.1\r\n"
+                   "Host: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                   (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK") && resp_has(resp, "\r\n\r\nhello conformance"));
+
+  /* Two requests on one connection: the bytes after the chunked body start the next request. */
+  n = snprintf(req, sizeof(req),
+               "%sGET /b/demo-conformance.appspot.com/o/conf_public%%2Fhello.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+               "Connection: close\r\n\r\n",
+               kSdkChunkedMultipart, (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  const char *second = rlen > 0U ? strstr((const char *)resp + 1, "HTTP/1.1 200 OK") : NULL;
+  CHECK(resp_has(resp, "HTTP/1.1 200 OK") && second != NULL && strstr(second, "\"kind\":\"storage#object\"") != NULL);
+
+  /* `file.save(..., {resumable: true})`: the session opens with a JSON body, and one PUT carries the whole object
+   * chunked under `Content-Range: bytes 0-*`/`*`, the form the SDK uses when it streams without a known total. */
+  n = snprintf(req, sizeof(req),
+               "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?name=conf_public%%2Fbig.bin&uploadType=resumable "
+               "HTTP/1.1\r\nX-Upload-Content-Type: application/octet-stream\r\nContent-Type: application/json\r\n"
+               "Content-Length: 2\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n{}",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK"));
+  const char *idp = strstr((const char *)resp, "upload_id=");
+  CHECK(idp != NULL);
+  char upload_id[96];
+  size_t idn = 0U;
+  for (idp += 10; *idp != '\0' && *idp != '\r' && *idp != '&' && idn + 1U < sizeof(upload_id); idp++) {
+    upload_id[idn++] = *idp;
+  }
+  upload_id[idn] = '\0';
+  enum { kBig = 70000, kFirst = 65536 };
+  n = snprintf(req, sizeof(req),
+               "PUT /upload/storage/v1/b/demo-conformance.appspot.com/o?name=conf_public%%2Fbig.bin&uploadType=resumable"
+               "&upload_id=%s HTTP/1.1\r\nContent-Range: bytes 0-*/*\r\nAccept: */*\r\nHost: 127.0.0.1:%u\r\n"
+               "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n",
+               upload_id, (unsigned)srv.bound_storage_port, (unsigned)kFirst);
+  size_t at = (size_t)n;
+  memset(req + at, 7, (size_t)kFirst);
+  at += (size_t)kFirst;
+  at += (size_t)snprintf(req + at, sizeof(req) - at, "\r\n%x\r\n", (unsigned)(kBig - kFirst));
+  memset(req + at, 7, (size_t)(kBig - kFirst));
+  at += (size_t)(kBig - kFirst);
+  memcpy(req + at, "\r\n0\r\n\r\n", 7U);
+  at += 7U;
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, at, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 200 OK") && resp_has(resp, "\"size\":\"70000\"") &&
+        resp_has(resp, "\"contentType\":\"application/octet-stream\""));
+
+  /* A body cut off mid-chunk, or malformed framing, stores nothing. */
+  static const char kCut[] =
+      "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?uploadType=media&name=cut.txt HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: text/plain\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "10\r\nonly-part";
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)kCut, sizeof(kCut) - 1U, resp, sizeof(resp));
+  CHECK(!resp_has(resp, "200 OK"));
+  static const char kBadFrame[] =
+      "POST /upload/storage/v1/b/demo-conformance.appspot.com/o?uploadType=media&name=cut.txt HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: text/plain\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "zz\r\nonly-part\r\n0\r\n\r\n";
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)kBadFrame, sizeof(kBadFrame) - 1U, resp,
+                           sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  n = snprintf(req, sizeof(req),
+               "GET /b/demo-conformance.appspot.com/o/cut.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 404 "));
+
+  /* The other listeners keep refusing `Transfer-Encoding` outright. */
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)kSdkChunkedMultipart,
+                           sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)kSdkChunkedMultipart,
+                           sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  femu_server_destroy(&srv);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -17832,6 +18094,8 @@ int main(void) {
   test_storage_port_rules_and_identity();
   test_storage_port_json_api_dialect();
   test_storage_port_live_listener();
+  test_http1_chunked_request_body();
+  test_storage_port_chunked_uploads();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif

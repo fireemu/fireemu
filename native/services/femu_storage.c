@@ -1768,6 +1768,26 @@ static bool parse_gcs_content_range(femu_slice_t cr,
          femu_svc_parse_u64_strict(femu_slice_from_bytes(lhs.ptr + dash + 1U, lhs.len - dash - 1U), out_end);
 }
 
+/* `bytes START-*`/`*` or `bytes START-*`/`TOTAL`: a span with no stated end, which carries the rest of the object. */
+static bool parse_gcs_open_ended_range(femu_slice_t cr, uint64_t *out_start, bool *out_has_total,
+                                       uint64_t *out_total) {
+  cr = trim_ascii_ws(cr);
+  if (cr.len < 7U || memcmp(cr.ptr, "bytes ", 6U) != 0) return false;
+  const uint8_t *p = cr.ptr + 6U;
+  size_t n = cr.len - 6U, slash = 0U;
+  while (slash < n && p[slash] != '/') slash++;
+  if (slash < 3U || slash + 1U >= n || p[slash - 1U] != '*' || p[slash - 2U] != '-') return false;
+  uint64_t start = 0ULL, total = 0ULL;
+  if (!femu_svc_parse_u64_strict(trim_ascii_ws(femu_slice_from_bytes(p, slash - 2U)), &start)) return false;
+  femu_slice_t rhs = femu_slice_from_bytes(p + slash + 1U, n - slash - 1U);
+  bool has_total = !femu_slice_eq(rhs, femu_slice_from_cstr("*"));
+  if (has_total && !femu_svc_parse_u64_strict(trim_ascii_ws(rhs), &total)) return false;
+  *out_start = start;
+  *out_has_total = has_total;
+  *out_total = total;
+  return true;
+}
+
 static bool token_matches_comma_list(femu_slice_t csv, femu_slice_t tok) {
   if (tok.len == 0U || csv.len == 0U) return false;
   size_t p = 0U;
@@ -5170,7 +5190,10 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   bool has_range = se_hdr(c, "content-range", &range);
   bool probe = false, star_zero = false, has_total = false;
   uint64_t start = 0ULL, end = 0ULL, total = 0ULL;
-  if (has_range && !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total)) {
+  /* `bytes START-*`/`*` is how `@google-cloud/storage` streams an object of unknown length in one request. */
+  bool open_ended = has_range && parse_gcs_open_ended_range(range, &start, &has_total, &total);
+  if (has_range && !open_ended &&
+      !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total)) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("invalid Content-Range header"), "invalid");
   }
   if (u->state == FEMU_ST_UPLOAD_FINAL && (probe || star_zero)) {
@@ -5183,7 +5206,11 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   if (u->state != FEMU_ST_UPLOAD_ACTIVE) return se_plain_status(c, 400U);
   bool finalize = !has_range;
-  if (has_range && probe) {
+  if (open_ended) {
+    if (start != (uint64_t)u->received) {
+      return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
+    }
+  } else if (has_range && probe) {
     if (!(has_total && total == (uint64_t)u->received)) return se_gcs_incomplete(c, u);
     finalize = true;
   } else if (has_range && !star_zero) {
@@ -5203,6 +5230,8 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
       }
       finalize = (uint64_t)u->received == total;
     }
+    /* An open-ended range carries the rest of the object, whatever total it names. */
+    if (open_ended) finalize = true;
   }
   if (!finalize) return se_gcs_incomplete(c, u);
   se_obj_meta_t m;

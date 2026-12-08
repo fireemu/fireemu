@@ -557,10 +557,116 @@ static bool parse_u64_strict(femu_slice_t s, uint64_t *out) {
   return true;
 }
 
+/* Longest chunk-size line (size, extensions, CRLF) accepted. */
+#define FEMU_HTTP1_MAX_CHUNK_LINE_BYTES 256U
+
+static int hex_digit_value(uint8_t c) {
+  if (c >= (uint8_t)'0' && c <= (uint8_t)'9') return (int)(c - (uint8_t)'0');
+  if (c >= (uint8_t)'a' && c <= (uint8_t)'f') return (int)(c - (uint8_t)'a') + 10;
+  if (c >= (uint8_t)'A' && c <= (uint8_t)'F') return (int)(c - (uint8_t)'A') + 10;
+  return -1;
+}
+
+/* Find the CRLF ending the line that starts at `p`. `FEMU_WIRE_NEED_MORE` while it may still arrive within
+ * `max_line` bytes; a bare CR or LF, or a line longer than `max_line`, is malformed. */
+static femu_wire_err_t chunked_line_end(const uint8_t *p, size_t len, size_t max_line, size_t *out_line_len) {
+  size_t lim = len < max_line ? len : max_line;
+  for (size_t i = 0U; i < lim; i++) {
+    if (p[i] == (uint8_t)'\n') return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (p[i] == (uint8_t)'\r') {
+      if (i + 1U >= len) return FEMU_WIRE_NEED_MORE;
+      if (p[i + 1U] != (uint8_t)'\n') return FEMU_WIRE_ERR_BAD_REQUEST;
+      *out_line_len = i;
+      return FEMU_WIRE_OK;
+    }
+  }
+  return len >= max_line ? FEMU_WIRE_ERR_BAD_REQUEST : FEMU_WIRE_NEED_MORE;
+}
+
+/* Walk RFC 9112 section 7.1 chunked framing in `p[0..len)`: `chunk-size [;ext] CRLF data CRLF` repeated, a zero
+ * chunk, optional trailer fields, and a final CRLF. Decoded bytes go to `dst` when it is not NULL (`dst` may be `p`:
+ * the write position never passes the read position). The decoded size is refused past `max_body` as soon as a
+ * chunk declares it, before that chunk's bytes are awaited. */
+static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_body, uint8_t *dst,
+                                    size_t *out_consumed, size_t *out_decoded) {
+  size_t pos = 0U, decoded = 0U;
+  for (;;) {
+    size_t line_len = 0U;
+    femu_wire_err_t le = chunked_line_end(p + pos, len - pos, FEMU_HTTP1_MAX_CHUNK_LINE_BYTES, &line_len);
+    if (le != FEMU_WIRE_OK) return le;
+    const uint8_t *line = p + pos;
+    uint64_t size = 0ULL;
+    size_t digits = 0U;
+    while (digits < line_len && hex_digit_value(line[digits]) >= 0) {
+      if (digits >= 16U) return FEMU_WIRE_ERR_BAD_REQUEST;
+      size = (size << 4U) | (uint64_t)hex_digit_value(line[digits]);
+      digits++;
+    }
+    if (digits == 0U) return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (digits < line_len) {
+      /* Chunk extensions are skipped, never interpreted. */
+      if (line[digits] != (uint8_t)';' || femu_wire_has_header_ctl(line + digits, line_len - digits)) {
+        return FEMU_WIRE_ERR_BAD_REQUEST;
+      }
+    }
+    pos += line_len + 2U;
+    if (size == 0ULL) break;
+    if (size > (uint64_t)(max_body - decoded)) return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
+    size_t n = (size_t)size;
+    size_t avail = len - pos;
+    if (avail < n || avail - n < 2U) {
+      /* Data and its CRLF are not all here yet; refuse already what can be seen to be wrong. */
+      if (avail > n && p[pos + n] != (uint8_t)'\r') return FEMU_WIRE_ERR_BAD_REQUEST;
+      return FEMU_WIRE_NEED_MORE;
+    }
+    if (p[pos + n] != (uint8_t)'\r' || p[pos + n + 1U] != (uint8_t)'\n') return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (dst != NULL) memmove(dst + decoded, p + pos, n);
+    decoded += n;
+    pos += n + 2U;
+  }
+  /* Trailer section: field lines up to an empty line, bounded like a header block and then dropped. */
+  size_t trailer_start = pos;
+  for (;;) {
+    size_t used = pos - trailer_start;
+    if (used >= FEMU_HTTP1_MAX_HEADER_BYTES) return FEMU_WIRE_ERR_BAD_REQUEST;
+    size_t line_len = 0U;
+    femu_wire_err_t le = chunked_line_end(p + pos, len - pos, FEMU_HTTP1_MAX_HEADER_BYTES - used, &line_len);
+    if (le != FEMU_WIRE_OK) return le;
+    const uint8_t *line = p + pos;
+    pos += line_len + 2U;
+    if (line_len == 0U) break;
+    const uint8_t *colon = (const uint8_t *)memchr(line, ':', line_len);
+    if (colon == NULL || colon == line) return FEMU_WIRE_ERR_BAD_REQUEST;
+    size_t name_len = (size_t)(colon - line);
+    for (size_t i = 0U; i < name_len; i++) {
+      if (!is_tchar(line[i])) return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    if (femu_wire_has_header_ctl(colon + 1U, line_len - name_len - 1U)) return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  *out_consumed = pos;
+  *out_decoded = decoded;
+  return FEMU_WIRE_OK;
+}
+
+size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst) {
+  if (raw.ptr == NULL || dst == NULL) return 0U;
+  size_t consumed = 0U, decoded = 0U;
+  if (chunked_walk(raw.ptr, raw.len, raw.len, dst, &consumed, &decoded) != FEMU_WIRE_OK) return 0U;
+  return decoded;
+}
+
 femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
                                          size_t max_body_bytes,
                                          bool allow_single_label_host,
                                          femu_http1_req_t *out_req) {
+  return femu_http1_parse_request_ex(buf, max_body_bytes, allow_single_label_host, false, out_req);
+}
+
+femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
+                                            size_t max_body_bytes,
+                                            bool allow_single_label_host,
+                                            bool accept_chunked,
+                                            femu_http1_req_t *out_req) {
   if (out_req == NULL || (buf.len > 0U && buf.ptr == NULL)) {
     return FEMU_WIRE_ERR_INVALID_INPUT;
   }
@@ -641,6 +747,8 @@ femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
   bool has_content_length = false;
   uint64_t content_length = 0ULL;
   bool has_transfer_encoding = false;
+  size_t transfer_encoding_count = 0U;
+  femu_slice_t transfer_encoding = femu_slice_from_bytes(NULL, 0U);
   femu_slice_t hosts[2];
   size_t host_count = 0U;
 
@@ -699,6 +807,8 @@ femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
       content_length = cl;
     } else if (slice_ieq_cstr(hname, "transfer-encoding")) {
       has_transfer_encoding = true;
+      transfer_encoding_count += 1U;
+      transfer_encoding = hval;
     } else if (slice_ieq_cstr(hname, "expect")) {
       if (slice_ieq_cstr(hval, "100-continue")) {
         out_req->expects_100_continue = true;
@@ -731,7 +841,20 @@ femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
 
   /* Smuggling defense: reject `Transfer-Encoding` + `Content-Length` or unsupported chunked framing */
   if (has_transfer_encoding) {
-    return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
+    if (!accept_chunked || has_content_length || transfer_encoding_count != 1U || out_req->http_minor != 1U ||
+        !slice_ieq_cstr(transfer_encoding, "chunked")) {
+      return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
+    }
+    size_t chunked_offset = hdr_end + 4U;
+    size_t chunked_consumed = 0U, chunked_decoded = 0U;
+    femu_wire_err_t ce = chunked_walk(buf.ptr + chunked_offset, buf.len - chunked_offset, max_body_bytes, NULL,
+                                      &chunked_consumed, &chunked_decoded);
+    if (ce != FEMU_WIRE_OK) return ce;
+    out_req->body = femu_slice_from_bytes(buf.ptr + chunked_offset, chunked_consumed);
+    out_req->body_chunked = true;
+    out_req->chunked_decoded_len = chunked_decoded;
+    out_req->consumed_bytes = chunked_offset + chunked_consumed;
+    return FEMU_WIRE_OK;
   }
 
   if (content_length > (uint64_t)max_body_bytes) {
