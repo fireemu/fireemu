@@ -13454,6 +13454,369 @@ static FEMU_TEST_NOINLINE void test_m8_account_info_shape(void) {
   femu_arena_destroy(&arena);
 }
 
+/* Refusals of routes this emulator does not serve in full (reference `identity_toolkit.rs`: `not_found`,
+ * `verify_session_accepting_with_leeway` as `mfa_enrollment_start` calls it): an unknown `accounts:` method is
+ * the official emulator's 404 envelope, and a second-factor enrollment is refused for its session before
+ * anything else is looked at. */
+static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  femu_i128_t now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  static const char kNotFound[] =
+      "{\"error\":{\"code\":404,\"message\":\"Not Found\",\"errors\":[{\"message\":\"Not Found\","
+      "\"reason\":\"notFound\"}],\"status\":\"NOT_FOUND\"}}";
+
+  /* 1. An unknown method, on the end-user and on the project route, with and without the host segment. */
+  static const char *const kUnknown[] = {
+      "/v1/accounts:definitelyNotAMethod",
+      "/identitytoolkit.googleapis.com/v1/accounts:definitelyNotAMethod",
+      "/v1/projects/p1/accounts:definitelyNotAMethod",
+      /* A known name in another case is another name. */
+      "/v1/accounts:SignUp",
+  };
+  for (size_t i = 0U; i < sizeof(kUnknown) / sizeof(kUnknown[0]); i++) {
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", kUnknown[i], "", &admin_h, 1U, femu_slice_from_cstr("{}"),
+                          xh, &xhc, &rbody) == 404U);
+    CHECK(rbody.len == sizeof(kNotFound) - 1U && memcmp(rbody.ptr, kNotFound, rbody.len) == 0);
+  }
+  /* It created nothing. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/p1/accounts:query", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"recordsCount\":\"0\"") != NULL);
+
+  /* 2. Second-factor enrollment: no token, a null token, a token of another type, a token that is none. */
+  static const struct {
+    const char *path;
+    const char *body;
+    const char *want;
+  } kMfa[] = {
+      {"/v2/accounts/mfaEnrollment:start", "{\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550100\"}}", "MISSING_ID_TOKEN"},
+      {"/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start", "{}", "MISSING_ID_TOKEN"},
+      {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":null}", "MISSING_ID_TOKEN"},
+      {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":7}", "INVALID_ID_TOKEN"},
+      {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":\"\"}", "INVALID_ID_TOKEN"},
+      {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":\"not-a-jwt\"}", "INVALID_ID_TOKEN"},
+  };
+  for (size_t i = 0U; i < sizeof(kMfa) / sizeof(kMfa[0]); i++) {
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", kMfa[i].path, "", NULL, 0U, femu_slice_from_cstr(kMfa[i].body),
+                          xh, &xhc, &rbody) == 400U);
+    CHECK(strstr((const char *)rbody.ptr, kMfa[i].want) != NULL);
+  }
+  /* The administrator's credential is no session either. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v2/accounts/mfaEnrollment:start", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "MISSING_ID_TOKEN") != NULL);
+
+  /* 3. With a session the enrollment itself is not served: said so, and nothing is enrolled or sent. */
+  static char id_token[4096];
+  static char req[4400];
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"mfa@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", id_token, sizeof(id_token)));
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550100\"}}", id_token);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v2/accounts/mfaEnrollment:start", "", NULL, 0U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 501U);
+  CHECK(strstr((const char *)rbody.ptr, "\"status\":\"NOT_IMPLEMENTED\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "sessionInfo") == NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/emulator/v1/projects/p1/verificationCodes", "", NULL, 0U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "+15555550100") == NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* `accounts:signInWithCustomToken` under the emulator profile (reference `identity_toolkit.rs`,
+ * `sign_in_with_custom_token`, and `jwt.rs`, `decode_token` without a signer): the token is an unsigned JWT
+ * (`alg: none`, empty signature) for the custom-token audience, or strict JSON; anything signed, an ID token
+ * of this emulator included, is no custom token. The user is `uid` (else `user_id`), created on first use
+ * without a blocking function, and the developer claims ride in the session's ID token only. */
+#define CT_AUDIENCE "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit"
+
+/* `{"token":"<b64url(header)>.<b64url(payload)>.<signature>"}` */
+static const char *ct_request(femu_arena_t *arena, const char *header_json, const char *payload_json, const char *signature) {
+  femu_slice_t h, p;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(header_json), arena, &h) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(payload_json), arena, &p) == FEMU_CRYPTO_OK);
+  size_t cap = h.len + p.len + strlen(signature) + 32U;
+  char *out = (char *)femu_arena_alloc(arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "{\"token\":\"%.*s.%.*s.%s\"}", (int)h.len, (const char *)h.ptr, (int)p.len, (const char *)p.ptr, signature);
+  return out;
+}
+
+static const char *ct_unsigned(femu_arena_t *arena, const char *payload_json) {
+  return ct_request(arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", payload_json, "");
+}
+
+typedef struct {
+  size_t creates;
+  size_t blocking_calls;
+} ct_hooks_t;
+
+static bool ct_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now) {
+  (void)user_record_json;
+  (void)now;
+  if (kind == 0U) ((ct_hooks_t *)ctx)->creates++;
+  return true;
+}
+
+static FEMU_TEST_NOINLINE void test_m8_sign_in_with_custom_token(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  femu_i128_t t0 = femu_i128_from_sec_nanos(1700003000LL, 250000000U);
+  femu_i128_t t1 = femu_i128_from_sec_nanos(1700003060LL, 0U);
+  ct_hooks_t hooks;
+  memset(&hooks, 0, sizeof(hooks));
+  svc.trigger_ctx = &hooks;
+  svc.on_auth_stage_event = ct_stage_event_stub;
+  static const char kPath[] = "/v1/accounts:signInWithCustomToken";
+
+  /* An ID token of this emulator, to offer as a custom token below. */
+  static char id_token[4096];
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"ct@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", id_token, sizeof(id_token)));
+  CHECK(hooks.creates == 1U);
+  static char id_token_req[4200];
+  snprintf(id_token_req, sizeof(id_token_req), "{\"token\":\"%s\"}", id_token);
+
+  /* 129 and 128 characters; the 128 are two-byte ones, so the bound is in characters and not in bytes. */
+  static char long_uid[512], fit_uid[512], long_claims[2048], fit_claims[2048];
+  {
+    char u129[130], u128[257], fill[1001];
+    memset(u129, 'u', 129U);
+    u129[129] = '\0';
+    for (size_t i = 0U; i < 128U; i++) memcpy(u128 + 2U * i, "\xc3\xa9", 2U);
+    u128[256] = '\0';
+    snprintf(long_uid, sizeof(long_uid), "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"%s\"}", u129);
+    snprintf(fit_uid, sizeof(fit_uid), "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"%s\"}", u128);
+    /* `{"k":"<n>"}` is n + 8 bytes: 993 is one over the 1000 bytes claims may take, 992 fits. */
+    memset(fill, 'c', 1000U);
+    fill[1000] = '\0';
+    snprintf(long_claims, sizeof(long_claims), "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"big\",\"claims\":{\"k\":\"%.993s\"}}", fill);
+    snprintf(fit_claims, sizeof(fit_claims), "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"big\",\"claims\":{\"k\":\"%.992s\"}}", fill);
+  }
+
+  /* 1. Refusals. None of them creates an account. */
+  const struct {
+    const char *body;
+    const char *want;
+  } refused[] = {
+      {"{}", "\"MISSING_CUSTOM_TOKEN\""},
+      {"{\"token\":\"\"}", "\"MISSING_CUSTOM_TOKEN\""},
+      {"{\"token\":null}", "\"MISSING_CUSTOM_TOKEN\""},
+      {"{\"token\":7}", "\"MISSING_CUSTOM_TOKEN\""},
+      {"{\"token\":\"not-a-custom-token\",\"returnSecureToken\":true}", "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {"{\"token\":\"a.b\"}", "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {"{\"token\":\"a.b.c.d\"}", "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {"{\"token\":\"{not json\"}",
+       "INVALID_CUSTOM_TOKEN : ((Auth Emulator only accepts strict JSON or JWTs as fake custom tokens.))"},
+      {"{\"token\":\"  {\\\"uid\\\":\\\"x\\\",}\"}",
+       "INVALID_CUSTOM_TOKEN : ((Auth Emulator only accepts strict JSON or JWTs as fake custom tokens.))"},
+      /* Signed tokens: this emulator's own ID token, and one that only claims a signature. */
+      {id_token_req, "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {ct_request(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", "c2ln"),
+       "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {ct_request(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", ""),
+       "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {ct_request(&arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", "c2ln"),
+       "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {ct_request(&arena, "{\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", ""),
+       "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      {ct_request(&arena, "{\"alg\":\"none\"}", "[\"forged\"]", ""), "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      /* An unsigned token made for another audience: another API, another project's ID tokens, none. */
+      {ct_unsigned(&arena, "{\"aud\":\"https://securetoken.googleapis.com/google.identity.securetoken.v1.SecureToken\",\"uid\":\"forged\"}"),
+       "\"INVALID_CUSTOM_TOKEN : wrong audience\""},
+      {ct_unsigned(&arena, "{\"aud\":\"other-project\",\"uid\":\"forged\"}"), "\"INVALID_CUSTOM_TOKEN : wrong audience\""},
+      {ct_unsigned(&arena, "{\"aud\":[\"" CT_AUDIENCE "\"],\"uid\":\"forged\"}"), "\"INVALID_CUSTOM_TOKEN : wrong audience\""},
+      {ct_unsigned(&arena, "{\"uid\":\"forged\"}"), "\"INVALID_CUSTOM_TOKEN : wrong audience\""},
+      /* The user. */
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\"}"), "\"MISSING_IDENTIFIER\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"\"}"), "\"MISSING_IDENTIFIER\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":{\"a\":1}}"), "\"MISSING_IDENTIFIER\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":true,\"user_id\":\"forged\"}"), "\"MISSING_IDENTIFIER\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"sub\":\"forged\"}"), "\"MISSING_IDENTIFIER\""},
+      {ct_unsigned(&arena, long_uid), "\"INVALID_LOCAL_ID\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"for\\u0000ged\"}"), "\"INVALID_LOCAL_ID\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"for\\u0001ged\"}"), "\"INVALID_LOCAL_ID\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"for\\nged\"}"), "\"INVALID_LOCAL_ID\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"for\\u007fged\"}"), "\"INVALID_LOCAL_ID\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"for\\u0085ged\"}"), "\"INVALID_LOCAL_ID\""},
+      {"{\"token\":\"{\\\"uid\\\":\\\"for\\\\u0000ged\\\"}\"}", "\"INVALID_LOCAL_ID\""},
+      /* The developer claims. */
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":[1]}"),
+       "\"INVALID_CUSTOM_TOKEN : claims must be an object\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":null}"),
+       "\"INVALID_CUSTOM_TOKEN : claims must be an object\""},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":{\"sub\":\"other\"}}"),
+       "INVALID_CUSTOM_TOKEN : claim name \\\"sub\\\" is reserved"},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":{\"firebase\":{}}}"),
+       "INVALID_CUSTOM_TOKEN : claim name \\\"firebase\\\" is reserved"},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":{\"email\":\"a@b\"}}"),
+       "INVALID_CUSTOM_TOKEN : claim name \\\"email\\\" is reserved"},
+      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":{\"\":1}}"),
+       "\"INVALID_CUSTOM_TOKEN : claim name is empty\""},
+      {ct_unsigned(&arena, long_claims), "INVALID_CUSTOM_TOKEN : AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1001 exceeds maximum 1000"},
+  };
+  for (size_t i = 0U; i < sizeof(refused) / sizeof(refused[0]); i++) {
+    uint16_t st = m6_dispatch_req(&svc, &arena, t0, "POST", kPath, "", NULL, 0U, femu_slice_from_cstr(refused[i].body),
+                                  xh, &xhc, &rbody);
+    if (st != 400U || strstr((const char *)rbody.ptr, refused[i].want) == NULL) {
+      fprintf(stderr, "custom token case %zu: %u %.*s\n", i, (unsigned)st, (int)rbody.len, (const char *)rbody.ptr);
+    }
+    CHECK(st == 400U && strstr((const char *)rbody.ptr, refused[i].want) != NULL);
+    CHECK(strstr((const char *)rbody.ptr, "idToken") == NULL);
+  }
+  CHECK(hooks.creates == 1U);
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/projects/p1/accounts:query", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"recordsCount\":\"1\"") != NULL);
+
+  /* 2. A first sign-in creates the account, without a blocking function; the answer names it only inside
+   *    the token, whose claims carry the developer's. */
+  r3_blocking_stub_t blocking;
+  memset(&blocking, 0, sizeof(blocking));
+  blocking.svc = &svc;
+  blocking.now = t0;
+  blocking.reject_kind = -1;
+  const char *ok = ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"custom-1\",\"claims\":{\"role\":\"admin\",\"lvl\":3}}");
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", kPath, "", NULL, 0U, femu_slice_from_cstr(ok), xh, &xhc, &rbody) == 200U);
+  const char *ans = (const char *)rbody.ptr;
+  CHECK(strstr(ans, "\"kind\":\"identitytoolkit#VerifyCustomTokenResponse\"") != NULL);
+  CHECK(strstr(ans, "\"isNewUser\":true") != NULL && strstr(ans, "\"expiresIn\":\"3600\"") != NULL);
+  CHECK(strstr(ans, "localId") == NULL && strstr(ans, "email") == NULL);
+  static char custom_token[4096], custom_refresh[512];
+  CHECK(m6_json_extract_string_field(ans, "idToken", custom_token, sizeof(custom_token)));
+  CHECK(m6_json_extract_string_field(ans, "refreshToken", custom_refresh, sizeof(custom_refresh)));
+  CHECK(hooks.creates == 2U);
+  {
+    femu_jwt_verified_t jv;
+    CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr(custom_token), svc.jwt_secret, false, &arena, &jv) == FEMU_CRYPTO_OK);
+    const femu_json_val_t *jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
+    const femu_json_val_t *jrole = femu_json_object_get(&jv.payload, femu_slice_from_cstr("role"));
+    const femu_json_val_t *jlvl = femu_json_object_get(&jv.payload, femu_slice_from_cstr("lvl"));
+    const femu_json_val_t *jfb = femu_json_object_get(&jv.payload, femu_slice_from_cstr("firebase"));
+    CHECK(jsub != NULL && jsub->kind == FEMU_JSON_STRING && femu_slice_eq(jsub->u.str_val, femu_slice_from_cstr("custom-1")));
+    CHECK(jrole != NULL && jrole->kind == FEMU_JSON_STRING && femu_slice_eq(jrole->u.str_val, femu_slice_from_cstr("admin")));
+    CHECK(jlvl != NULL && jlvl->kind == FEMU_JSON_INT64 && jlvl->u.int64_val == 3LL);
+    CHECK(jfb != NULL && jfb->kind == FEMU_JSON_OBJECT);
+    const femu_json_val_t *jprov = femu_json_object_get(jfb, femu_slice_from_cstr("sign_in_provider"));
+    CHECK(jprov != NULL && jprov->kind == FEMU_JSON_STRING && femu_slice_eq(jprov->u.str_val, femu_slice_from_cstr("custom")));
+  }
+  /* The account: marked as custom-authenticated, signed in then, and the claims are not its own. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":[\"custom-1\"]}"), xh, &xhc, &rbody) == 200U);
+  static const char kWantCustom[] =
+      "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[{\"localId\":\"custom-1\","
+      "\"createdAt\":\"1700003000250\",\"lastLoginAt\":\"1700003000250\",\"lastRefreshAt\":\"2023-11-14T23:03:20.250Z\","
+      "\"validSince\":\"1700003000\",\"customAuth\":true}]}";
+  CHECK(rbody.len == sizeof(kWantCustom) - 1U && memcmp(rbody.ptr, kWantCustom, rbody.len) == 0);
+  /* The session works, and its refresh keeps the provider. */
+  static char req[4400];
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\"}", custom_token);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:lookup", "", NULL, 0U, femu_slice_from_cstr(req),
+                        xh, &xhc, &rbody) == 200U);
+  int fn = snprintf(req, sizeof(req), "grant_type=refresh_token&refresh_token=%s", custom_refresh);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)req, (size_t)fn), xh, &xhc, &rbody) == 200U);
+  {
+    static char refreshed[4096];
+    CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "id_token", refreshed, sizeof(refreshed)));
+    femu_jwt_verified_t jv;
+    CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr(refreshed), svc.jwt_secret, false, &arena, &jv) == FEMU_CRYPTO_OK);
+    const femu_json_val_t *jfb = femu_json_object_get(&jv.payload, femu_slice_from_cstr("firebase"));
+    CHECK(jfb != NULL && jfb->kind == FEMU_JSON_OBJECT);
+    const femu_json_val_t *jprov = femu_json_object_get(jfb, femu_slice_from_cstr("sign_in_provider"));
+    CHECK(jprov != NULL && jprov->kind == FEMU_JSON_STRING && femu_slice_eq(jprov->u.str_val, femu_slice_from_cstr("custom")));
+  }
+
+  /* 3. A second sign-in finds it: strict JSON (no audience asked of it), `user_id`, an integer uid. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", kPath, "", NULL, 0U,
+                        femu_slice_from_cstr("{\"token\":\" {\\\"user_id\\\":\\\"custom-1\\\"}\"}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"isNewUser\":false") != NULL);
+  CHECK(hooks.creates == 2U);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":[\"custom-1\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"createdAt\":\"1700003000250\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"lastLoginAt\":\"1700003060000\"") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", kPath, "", NULL, 0U,
+                        femu_slice_from_cstr(ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":42}")),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"isNewUser\":true") != NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":[\"42\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"localId\":\"42\"") != NULL);
+  /* The bounds that fit. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", kPath, "", NULL, 0U, femu_slice_from_cstr(ct_unsigned(&arena, fit_uid)),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", kPath, "", NULL, 0U, femu_slice_from_cstr(ct_unsigned(&arena, fit_claims)),
+                        xh, &xhc, &rbody) == 200U);
+
+  /* 4. A token for an existing password account signs that account in, and marks it. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"email\":[\"ct@example.com\"]}"), xh, &xhc, &rbody) == 200U);
+  char pw_uid[96];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", pw_uid, sizeof(pw_uid)));
+  static char existing[512];
+  snprintf(existing, sizeof(existing), "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"%s\"}", pw_uid);
+  size_t creates_before = hooks.creates;
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", kPath, "", NULL, 0U, femu_slice_from_cstr(ct_unsigned(&arena, existing)),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"isNewUser\":false") != NULL && hooks.creates == creates_before);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"email\":[\"ct@example.com\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"customAuth\":true") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"passwordHash\":\"UkVEQUNURUQ=\"") != NULL);
+
+  /* 5. A disabled account is refused, and its sign-in time does not move. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":\"custom-1\",\"disableUser\":true}"), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, femu_i128_from_sec_nanos(1700003200LL, 0U), "POST", kPath, "", NULL, 0U,
+                        femu_slice_from_cstr(ok), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "\"USER_DISABLED\"") != NULL && strstr((const char *)rbody.ptr, "idToken") == NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"localId\":[\"custom-1\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"lastLoginAt\":\"1700003060000\"") != NULL);
+
+  /* 6. No blocking function runs for a custom-token sign-in, new account or not. */
+  svc.trigger_ctx = &blocking;
+  svc.on_auth_blocking = r3_blocking_stub;
+  svc.on_auth_stage_event = r3_auth_stage_event_stub;
+  svc.on_trigger_batch_commit = r3_trigger_batch_commit_stub;
+  /* A hook that would refuse every sign-in, were it asked. */
+  blocking.reject_kind = 1;
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", kPath, "", NULL, 0U,
+                        femu_slice_from_cstr(ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"custom-2\"}")),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"isNewUser\":true") != NULL);
+  CHECK(blocking.calls[0] == 0U && blocking.calls[1] == 0U);
+  CHECK(blocking.staged_creates == 1U && blocking.committed_batches == 1U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* How a blocking function's `userRecord` answer is applied (reference `identity_toolkit.rs`,
  * `apply_blocking_response`): it must be an object with a string `updateMask`; only the members the mask
  * names are applied; `displayName`/`photoUrl` take a string (a number or boolean as its text, anything else
@@ -14807,6 +15170,8 @@ int main(void) {
   test_m7_blocking_auth_new_account_matrix();
   test_m7_account_timestamps();
   test_m8_account_info_shape();
+  test_m8_auth_route_refusals();
+  test_m8_sign_in_with_custom_token();
   test_m7_blocking_response_update_mask();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);

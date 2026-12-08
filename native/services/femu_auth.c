@@ -1673,6 +1673,352 @@ static bool parse_idp_assertion(femu_slice_t raw_tok,
   return true;
 }
 
+/* --- Custom Token Sign-In (`identity_toolkit.rs`, `sign_in_with_custom_token`, emulator profile) --- */
+
+/* The audience every Firebase custom token carries. */
+#define FEMU_AUTH_CUSTOM_TOKEN_AUDIENCE \
+  "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit"
+#define FEMU_AUTH_CUSTOM_TOKEN_UID_MAX_CHARS 128U
+#define FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES 1000U
+
+/* An unsigned JWT as `jwt.rs` `decode_token` reads one without a signer: exactly three segments, a header
+ * whose `alg` is "none", an empty signature, and an object payload. A token that names any other algorithm
+ * or carries a signature is not one: its claims are never read without the signature being checked, and no
+ * signer is configured here. */
+static bool auth_decode_unsigned_jwt(femu_slice_t token, femu_arena_t *arena, femu_json_val_t *out_payload) {
+  size_t dots[2];
+  size_t dot_count = 0U;
+  for (size_t i = 0U; i < token.len; i++) {
+    if (token.ptr[i] != (uint8_t)'.') continue;
+    if (dot_count == 2U) return false;
+    dots[dot_count++] = i;
+  }
+  if (dot_count != 2U) return false;
+  femu_slice_t header_b64 = femu_slice_from_bytes(token.ptr, dots[0]);
+  femu_slice_t payload_b64 = femu_slice_from_bytes(token.ptr + dots[0] + 1U, dots[1] - dots[0] - 1U);
+  size_t signature_len = token.len - dots[1] - 1U;
+  femu_slice_t header_text, payload_text;
+  femu_json_val_t header;
+  if (femu_base64url_decode_ex(header_b64, false, arena, &header_text) != FEMU_CRYPTO_OK || header_text.len == 0U ||
+      femu_json_parse(header_text, arena, &header) != FEMU_JSON_OK || header.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  const femu_json_val_t *alg = femu_json_object_get(&header, femu_slice_from_cstr("alg"));
+  if (alg == NULL || alg->kind != FEMU_JSON_STRING || !femu_slice_eq(alg->u.str_val, femu_slice_from_cstr("none"))) {
+    return false;
+  }
+  if (signature_len != 0U) return false;
+  return femu_base64url_decode_ex(payload_b64, false, arena, &payload_text) == FEMU_CRYPTO_OK && payload_text.len > 0U &&
+         femu_json_parse(payload_text, arena, out_payload) == FEMU_JSON_OK && out_payload->kind == FEMU_JSON_OBJECT;
+}
+
+/* The claims of a custom token, or the refusal's message. An unsigned JWT must be for the custom-token
+ * audience; strict JSON is the other fake token the official emulator takes. */
+static const char *auth_custom_token_claims(femu_slice_t token, femu_arena_t *arena, femu_json_val_t *out_payload) {
+  if (auth_decode_unsigned_jwt(token, arena, out_payload)) {
+    const femu_json_val_t *aud = femu_json_object_get(out_payload, femu_slice_from_cstr("aud"));
+    if (aud == NULL || aud->kind != FEMU_JSON_STRING ||
+        !femu_slice_eq(aud->u.str_val, femu_slice_from_cstr(FEMU_AUTH_CUSTOM_TOKEN_AUDIENCE))) {
+      return "INVALID_CUSTOM_TOKEN : wrong audience";
+    }
+    return NULL;
+  }
+  size_t start = 0U;
+  while (start < token.len && auth_is_ascii_space(token.ptr[start])) start++;
+  if (start == token.len || token.ptr[start] != (uint8_t)'{') return "INVALID_CUSTOM_TOKEN : Invalid assertion format";
+  femu_slice_t text = femu_svc_arena_dup(arena, femu_slice_from_bytes(token.ptr + start, token.len - start));
+  if (text.ptr == NULL || femu_json_parse(text, arena, out_payload) != FEMU_JSON_OK ||
+      out_payload->kind != FEMU_JSON_OBJECT) {
+    return "INVALID_CUSTOM_TOKEN : ((Auth Emulator only accepts strict JSON or JWTs as fake custom tokens.))";
+  }
+  return NULL;
+}
+
+/* A custom token's user (`custom_token_payload_uid`): its `uid` claim, else its `user_id`, a string or an
+ * integer. Empty when it names none. Returns `false` only when out of memory. */
+static bool auth_custom_token_uid(const femu_json_val_t *payload, femu_arena_t *arena, femu_slice_t *out_uid) {
+  *out_uid = femu_slice_from_cstr("");
+  const femu_json_val_t *v = femu_json_object_get(payload, femu_slice_from_cstr("uid"));
+  if (v == NULL) v = femu_json_object_get(payload, femu_slice_from_cstr("user_id"));
+  if (v == NULL) return true;
+  if (v->kind == FEMU_JSON_STRING) {
+    *out_uid = v->u.str_val;
+    return true;
+  }
+  if (v->kind != FEMU_JSON_INT64) return true;
+  char text[32];
+  int n = snprintf(text, sizeof(text), "%" PRId64, v->u.int64_val);
+  *out_uid = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)text, (size_t)n));
+  return out_uid->ptr != NULL;
+}
+
+/* Why a uid cannot name an account, or NULL: it is empty, longer than 128 characters, or holds a control
+ * character (U+0000-001F, U+007F-009F; `create_user_with_id`). The uid becomes a store key and a token's
+ * subject, so this is checked whether or not the account exists. */
+static const char *auth_custom_token_uid_refusal(femu_slice_t uid) {
+  if (uid.len == 0U) return "MISSING_IDENTIFIER";
+  size_t chars = 0U;
+  for (size_t i = 0U; i < uid.len; i++) {
+    uint8_t c = uid.ptr[i];
+    if ((c & 0xC0U) != 0x80U) chars++;
+    if (c < 0x20U || c == 0x7FU) return "INVALID_LOCAL_ID";
+    if (c == 0xC2U && i + 1U < uid.len && uid.ptr[i + 1U] >= 0x80U && uid.ptr[i + 1U] <= 0x9FU) return "INVALID_LOCAL_ID";
+  }
+  return chars > FEMU_AUTH_CUSTOM_TOKEN_UID_MAX_CHARS ? "INVALID_LOCAL_ID" : NULL;
+}
+
+/* Claim names reserved by OIDC and Firebase (`claims.rs`, `RESERVED_CLAIM_NAMES`). */
+static bool auth_custom_claim_name_reserved(femu_slice_t name) {
+  static const char *const kReserved[] = {"acr",   "amr",        "at_hash",        "aud",   "auth_time",
+                                          "azp",   "c_hash",     "cnf",            "email", "email_verified",
+                                          "exp",   "firebase",   "iat",            "identities", "iss",
+                                          "jti",   "nbf",        "nonce",          "phone_number",
+                                          "sign_in_provider", "sub"};
+  for (size_t i = 0U; i < sizeof(kReserved) / sizeof(kReserved[0]); i++) {
+    if (femu_slice_eq(name, femu_slice_from_cstr(kReserved[i]))) return true;
+  }
+  return false;
+}
+
+/* The developer claims of a custom token: absent, or an object without an empty or reserved name, of at most
+ * 1000 bytes. Writes the refusal into `why` (left empty when they hold); returns `false` only when out of
+ * memory. */
+static bool auth_custom_token_developer_claims(const femu_json_val_t *payload,
+                                               femu_arena_t *arena,
+                                               const femu_json_val_t **out_claims,
+                                               char *why,
+                                               size_t why_cap) {
+  *out_claims = NULL;
+  why[0] = '\0';
+  const femu_json_val_t *claims = femu_json_object_get(payload, femu_slice_from_cstr("claims"));
+  if (claims == NULL) return true;
+  if (claims->kind != FEMU_JSON_OBJECT) {
+    snprintf(why, why_cap, "INVALID_CUSTOM_TOKEN : claims must be an object");
+    return true;
+  }
+  for (size_t i = 0U; i < claims->u.object_val.count; i++) {
+    femu_slice_t name = claims->u.object_val.members[i].key;
+    if (name.len == 0U) {
+      snprintf(why, why_cap, "INVALID_CUSTOM_TOKEN : claim name is empty");
+      return true;
+    }
+    if (auth_custom_claim_name_reserved(name)) {
+      snprintf(why, why_cap, "INVALID_CUSTOM_TOKEN : claim name \"%.*s\" is reserved", (int)name.len, (const char *)name.ptr);
+      return true;
+    }
+  }
+  size_t bytes = 0U;
+  if (!auth_json_text_len(claims, true, arena, &bytes)) return false;
+  if (bytes > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) {
+    snprintf(why, why_cap,
+             "INVALID_CUSTOM_TOKEN : AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: %zu exceeds maximum %u (InclusiveMaximum, "
+             "BoundaryConformance)",
+             bytes, (unsigned)FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
+    return true;
+  }
+  *out_claims = claims;
+  return true;
+}
+
+/* `POST accounts:signInWithCustomToken`. The account is found or created (no blocking function runs for a
+ * custom-token sign-in: `runs_hooks` excludes "custom"), refused when disabled, marked `customAuth` and
+ * signed in. The developer claims go into this session's ID token and are not stored with the account. The
+ * answer names the account only inside the token (`public_custom_token_answer`). */
+static bool auth_sign_in_with_custom_token(femu_services_t *svc,
+                                           const femu_json_val_t *jb,
+                                           femu_slice_t project_id,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena,
+                                           uint16_t *out_status,
+                                           const char **out_reason,
+                                           const char **out_content_type,
+                                           femu_slice_t *out_body) {
+  const femu_json_val_t *jtoken = femu_json_object_get(jb, femu_slice_from_cstr("token"));
+  const char *refusal = NULL;
+  char claims_refusal[192];
+  claims_refusal[0] = '\0';
+  femu_json_val_t payload;
+  memset(&payload, 0, sizeof(payload));
+  femu_slice_t uid = femu_slice_from_cstr("");
+  const femu_json_val_t *developer_claims = NULL;
+  if (jtoken == NULL || jtoken->kind != FEMU_JSON_STRING || jtoken->u.str_val.len == 0U) {
+    refusal = "MISSING_CUSTOM_TOKEN";
+  } else {
+    refusal = auth_custom_token_claims(jtoken->u.str_val, arena, &payload);
+  }
+  if (refusal == NULL) {
+    if (!auth_custom_token_uid(&payload, arena, &uid)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    refusal = auth_custom_token_uid_refusal(uid);
+  }
+  if (refusal == NULL) {
+    if (!auth_custom_token_developer_claims(&payload, arena, &developer_claims, claims_refusal, sizeof(claims_refusal))) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (claims_refusal[0] != '\0') refusal = claims_refusal;
+  }
+  if (refusal != NULL) {
+    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", refusal, out_status,
+                                        out_reason, out_content_type, out_body);
+  }
+
+  bool found = false;
+  auth_user_rec_t urec;
+  if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  bool is_new = !found;
+  uint64_t assigned_tv = svc->next_token_version;
+  if (is_new) {
+    memset(&urec, 0, sizeof(urec));
+    urec.uid = uid;
+    urec.token_version = assigned_tv;
+    auth_mark_created(&urec, now);
+  }
+  if (urec.disabled) {
+    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "USER_DISABLED", out_status,
+                                        out_reason, out_content_type, out_body);
+  }
+  urec.custom_auth = true;
+  auth_mark_signed_in(&urec, now);
+
+  femu_slice_t ujson, id_tok, ref_tok;
+  femu_slice_t uk = auth_uid_key(arena, uid);
+  if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
+      !issue_user_jwt_and_refresh_ex(svc, project_id, &urec, developer_claims, femu_slice_from_cstr("custom"), now,
+                                     arena, &id_tok, &ref_tok)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_sbuf_t rb;
+  femu_sbuf_init(&rb, arena, 512U);
+  (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyCustomTokenResponse\",\"idToken\":");
+  (void)femu_sbuf_put_json_str(&rb, id_tok);
+  (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+  (void)femu_sbuf_put_json_str(&rb, ref_tok);
+  (void)femu_sbuf_puts(&rb, is_new ? ",\"expiresIn\":\"3600\",\"isNewUser\":true}" : ",\"expiresIn\":\"3600\",\"isNewUser\":false}");
+  if (!femu_sbuf_finish_arena(&rb, out_body)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK) {
+    femu_btree_destroy(&staged);
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  if (is_new && !auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+    femu_btree_destroy(&staged);
+    return femu_services_reply_svc_err(
+        FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  if (is_new) {
+    svc->next_token_version = assigned_tv + 1ULL;
+    auth_commit_user_event(svc);
+  }
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* --- Refusals of Routes Served in Part --- */
+
+/* The envelope of an Identity Toolkit path that is not served (`api_error.rs`, `identity_not_found`): it
+ * carries `status` and an `errors` list without a `domain`, unlike every 400 of this API. */
+static bool auth_reply_not_found(uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_slice_t *out_body) {
+  *out_status = 404U;
+  *out_reason = "Not Found";
+  *out_content_type = "application/json";
+  *out_body = femu_slice_from_cstr(
+      "{\"error\":{\"code\":404,\"message\":\"Not Found\",\"errors\":[{\"message\":\"Not Found\","
+      "\"reason\":\"notFound\"}],\"status\":\"NOT_FOUND\"}}");
+  return true;
+}
+
+/* An operation this emulator names and does not perform (`api_error.rs`, `identity_unimplemented`). */
+static bool auth_reply_unimplemented(const char *message,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 256U);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":501,\"message\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(message));
+  (void)femu_sbuf_puts(&b, ",\"errors\":[{\"message\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(message));
+  (void)femu_sbuf_puts(&b, ",\"reason\":\"unimplemented\"}],\"status\":\"NOT_IMPLEMENTED\"}}");
+  if (!femu_sbuf_finish_arena(&b, out_body)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  *out_status = 501U;
+  *out_reason = "Not Implemented";
+  *out_content_type = "application/json";
+  return true;
+}
+
+static bool auth_is_mfa_enrollment_start(const femu_http1_req_t *req, const femu_rest_path_t *rp) {
+  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST")) ||
+      !femu_slice_eq(rp->custom_method, femu_slice_from_cstr("start"))) {
+    return false;
+  }
+  size_t at = 0U;
+  if (rp->segment_count == 4U) {
+    if (!femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) return false;
+    at = 1U;
+  } else if (rp->segment_count != 3U) {
+    return false;
+  }
+  return femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
+         femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("accounts")) &&
+         femu_slice_eq(rp->segments[at + 2U], femu_slice_from_cstr("mfaEnrollment"));
+}
+
+/* `POST /v2/accounts/mfaEnrollment:start`. The session is judged first, as the reference's
+ * `mfa_enrollment_start` does (`verify_session_accepting_with_leeway`): an absent or null `idToken` is
+ * `MISSING_ID_TOKEN`, one that is no string or does not verify is refused as such. Second factors are not
+ * stored here, so a request with a session is answered as unimplemented and changes nothing. */
+static bool auth_mfa_enrollment_start(const femu_services_t *svc,
+                                      femu_slice_t body,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint16_t *out_status,
+                                      const char **out_reason,
+                                      const char **out_content_type,
+                                      femu_slice_t *out_body) {
+  femu_json_val_t jb;
+  memset(&jb, 0, sizeof(jb));
+  if (body.len == 0U) {
+    jb.kind = FEMU_JSON_OBJECT;
+  } else if (femu_json_parse(body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "Malformed JSON",
+                                        out_status, out_reason, out_content_type, out_body);
+  }
+  const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+  const char *refusal = NULL;
+  femu_slice_t uid = femu_slice_from_cstr("");
+  if (jtok == NULL || jtok->kind == FEMU_JSON_NULL) {
+    refusal = "MISSING_ID_TOKEN";
+  } else if (jtok->kind != FEMU_JSON_STRING) {
+    refusal = "INVALID_ID_TOKEN";
+  } else {
+    const char *token_err = "INVALID_ID_TOKEN";
+    if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &uid, &token_err)) refusal = token_err;
+  }
+  if (refusal != NULL) {
+    return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", refusal, out_status,
+                                        out_reason, out_content_type, out_body);
+  }
+  return auth_reply_unimplemented("second factor enrollment is not implemented", arena, out_status, out_reason,
+                                  out_content_type, out_body);
+}
+
 /* --- Public Auth HTTP/1.1 Dispatcher --- */
 
 bool femu_auth_dispatch_http1(femu_services_t *svc,
@@ -1875,8 +2221,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     femu_slice_t prov = urec.password_hash.len > 0U
                             ? femu_slice_from_cstr("password")
                             : (urec.provider_count > 0U ? urec.providers[0].provider_id
-                                                        : (urec.phone_number.len > 0U ? femu_slice_from_cstr("phone")
-                                                                                      : femu_slice_from_cstr("anonymous")));
+                                                        : (urec.phone_number.len > 0U
+                                                               ? femu_slice_from_cstr("phone")
+                                                               : (urec.custom_auth ? femu_slice_from_cstr("custom")
+                                                                                   : femu_slice_from_cstr("anonymous"))));
     femu_slice_t id_tok, new_rt;
     if (!issue_user_jwt_and_refresh(svc, default_project_id, &urec, prov, now, arena, &id_tok, &new_rt)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -1912,6 +2260,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     *out_reason = "OK";
     *out_content_type = "application/json";
     return true;
+  }
+
+  if (auth_is_mfa_enrollment_start(req, rp)) {
+    return auth_mfa_enrollment_start(svc, req->body, now, arena, out_status, out_reason, out_content_type, out_body);
   }
 
   /* =========================================================================
@@ -4642,5 +4994,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     return true;
   }
 
-  return false;
+  /* 3n. `accounts:signInWithCustomToken` */
+  if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithCustomToken"))) {
+    return auth_sign_in_with_custom_token(svc, &jb, eff_proj, now, arena, out_status, out_reason, out_content_type,
+                                          out_body);
+  }
+
+  /* `accounts:<a method that is none>` on either route. */
+  return auth_reply_not_found(out_status, out_reason, out_content_type, out_body);
 }
