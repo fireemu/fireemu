@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <float.h>
 #include <limits.h>
@@ -14512,6 +14513,134 @@ static FEMU_TEST_NOINLINE void test_m7_r3_no_data_port_service_before_functions_
   (void)rmdir(fn_dir);
 }
 
+/* Reference parity for the Functions port (`fireemu-adapter-functions/src/http.rs` `resolve_route`,
+ * `runtime.rs` `trigger_keys`):
+ * the two 404 shapes and the trigger-key listing. */
+static const char *m7_http_body(const uint8_t *resp) {
+  const char *sep = strstr((const char *)resp, "\r\n\r\n");
+  return sep != NULL ? sep + 4 : "";
+}
+
+static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_timeout(void) {
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-m7-route-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  m7_write_text_file(fn_dir, "package.json", "{\"name\":\"route\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
+  static const char kIndexMjs[] =
+      "export const add = async (request) => ({ sum: request.data.a + request.data.b });\n"
+      "add.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: true } };\n"
+      "export const regional = (_req, res) => { res.status(200).json({ region: 'europe-west1' }); };\n"
+      "regional.__femuTrigger = { generation: 2, region: 'europe-west1', trigger: { type: 'http', callable: false } };\n"
+      "export const echo = (req, res) => {\n"
+      "  res.status(200).json({ method: req.method, pid: process.pid,\n"
+      "    debugMode: process.env.FIREBASE_DEBUG_MODE ?? null,\n"
+      "    debugFeatures: process.env.FIREBASE_DEBUG_FEATURES ?? null });\n"
+      "};\n"
+      "echo.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } };\n"
+      "export const slow = async (_req, _res) => { await new Promise(() => {}); };\n"
+      "slow.__femuTrigger = { generation: 2, timeoutSeconds: 1, trigger: { type: 'http', callable: false } };\n"
+      "export const onJob = async () => {};\n"
+      "onJob.__femuTrigger = { generation: 2, trigger: { type: 'pubsub', topic: 'jobs' } };\n";
+  m7_write_text_file(fn_dir, "index.mjs", kIndexMjs);
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-route";
+  cfg.functions_dir = fn_dir;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t fnport = srv.bound_functions_port;
+
+  char req[2048];
+  uint8_t resp[8192];
+  static const char kKeys[] =
+      "us-central1-add, us-central1-echo, us-central1-onJob-0, us-central1-slow, europe-west1-regional";
+  char want[512];
+
+  /* 1. A route whose function does not exist names the key it looked for and lists every key,
+   *    grouped by region in export order (an ES module namespace lists its exports by name, so
+   *    `regional` sits between `onJob` and `slow` there and is still listed after its region's
+   *    predecessors); an event trigger carries the reload generation. */
+  int n = snprintf(req, sizeof(req),
+                   "GET /demo-route/us-central1/nope HTTP/1.1\r\nHost: localhost\r\n"
+                   "Origin: https://evil.example\r\nConnection: close\r\n\r\n");
+  size_t rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+  CHECK(strcasestr((const char *)resp, "Content-Type: text/html; charset=utf-8\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin") == NULL);
+  snprintf(want, sizeof(want), "Function us-central1-nope does not exist, valid functions are: %s", kKeys);
+  CHECK(strcmp(m7_http_body(resp), want) == 0);
+
+  /* An existing function under another region is a different key. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/europe-west1/add HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  snprintf(want, sizeof(want), "Function europe-west1-add does not exist, valid functions are: %s", kKeys);
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL &&
+        strcmp(m7_http_body(resp), want) == 0);
+
+  /* An event trigger is listed but is not an HTTP route. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/onJob HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL &&
+        strstr(m7_http_body(resp), "Function us-central1-onJob does not exist") != NULL);
+
+  /* The route is matched on the raw path: an escaped CR/LF in the name stays escaped in the body and
+   * never reaches a header line, and an escaped name is not the function it would decode to. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/a%%0d%%0aX-Injected:%%201 HTTP/1.1\r\nHost: localhost\r\n"
+               "Connection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+  CHECK(strstr((const char *)resp, "\nX-Injected") == NULL);
+  CHECK(strstr(m7_http_body(resp), "Function us-central1-a%0d%0aX-Injected:%201 does not exist") != NULL);
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/%%65cho HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL &&
+        strstr(m7_http_body(resp), "Function us-central1-%65cho does not exist") != NULL);
+
+  /* 2. A path that is not a function route at all is the bare status text. */
+  static const char *const k_not_routes[] = {
+      "/demo-other/us-central1/add", "/add", "/demo-route/us-central1", "/demo-route//add", "/",
+  };
+  for (size_t i = 0U; i < sizeof(k_not_routes) / sizeof(k_not_routes[0]); i++) {
+    n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                 k_not_routes[i]);
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+    CHECK(strcasestr((const char *)resp, "Content-Type: text/plain; charset=utf-8\r\n") != NULL);
+    CHECK(strcmp(m7_http_body(resp), "Not Found") == 0);
+  }
+
+  /* A regional function answers at its own region only. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/europe-west1/regional HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"region\":\"europe-west1\"") != NULL);
+
+  /* The worker does not outlive the server. */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-route/us-central1/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  const char *pid_at = strstr((const char *)resp, "\"pid\":");
+  CHECK(pid_at != NULL);
+  long worker_pid = pid_at != NULL ? strtol(pid_at + 6, NULL, 10) : 0L;
+  CHECK(worker_pid > 1L);
+
+  femu_server_destroy(&srv);
+  if (worker_pid > 1L) {
+    CHECK(kill((pid_t)worker_pid, 0) != 0 && errno == ESRCH);
+  }
+  char p[384];
+  snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
+  snprintf(p, sizeof(p), "%s/index.mjs", fn_dir); (void)unlink(p);
+  (void)rmdir(fn_dir);
+}
+
 static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   /* 1. Full IANA TZif v1/v2/v3 + POSIX.1-2017 recurring TZ footer (`zone.rs` parity) + Groc/overflow bounds */
   {
@@ -17601,6 +17730,7 @@ int main(void) {
   test_m7_r3_firestore_trigger_change_detection();
   test_m7_r3_blocking_auth_coverage_and_races();
   test_m7_r3_no_data_port_service_before_functions_ready();
+  test_m7_functions_port_reference_routing_cors_timeout();
   test_m7_bundled_tzdb_is_host_independent();
   test_m7_tzif_parser_bounds();
   test_m7_refused_new_account_is_kept();

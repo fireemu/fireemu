@@ -1440,6 +1440,107 @@ static void rt_on_proxy_io(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint
   }
 }
 
+/* Sends a response whose body is not JSON, or that carries no `Content-Type` at all
+ * (`content_type == NULL`). The body is bytes this runtime chose; nothing in it becomes a header. */
+static void rt_send_http_text(femu_fn_runtime_t *rt,
+                              femu_conn_t *c,
+                              uint16_t status,
+                              const char *reason,
+                              const char *content_type,
+                              const char *body,
+                              size_t body_len,
+                              bool keep_alive) {
+  if (c == NULL || !c->active) return;
+  femu_arena_t tmp;
+  femu_slice_t wire;
+  if (!femu_arena_init(&tmp, body_len + 512U)) return;
+  if (femu_http1_format_response(&tmp,
+                                 status,
+                                 reason,
+                                 content_type,
+                                 NULL,
+                                 0U,
+                                 femu_slice_from_bytes((const uint8_t *)body, body_len),
+                                 keep_alive,
+                                 &wire)) {
+    (void)femu_server_send_conn_raw(rt->srv, c, wire.ptr, wire.len, !keep_alive);
+  }
+  femu_arena_destroy(&tmp);
+}
+
+static bool rt_slice_eq_cstr(femu_slice_t s, const char *lit) {
+  size_t n = strlen(lit);
+  return s.len == n && (n == 0U || memcmp(s.ptr, lit, n) == 0);
+}
+
+/* The route of a Functions-port request, split the way the reference's `resolve_route` splits it:
+ * leading slashes dropped, then at most four `/`-separated pieces of the RAW path (nothing is
+ * percent-decoded, so an escaped name is a different name). Returns false unless the first three
+ * pieces are all non-empty. */
+static bool rt_split_function_route(femu_slice_t path_raw,
+                                    femu_slice_t *out_project,
+                                    femu_slice_t *out_region,
+                                    femu_slice_t *out_function) {
+  size_t pos = 0U;
+  while (pos < path_raw.len && path_raw.ptr[pos] == '/') pos++;
+  femu_slice_t parts[3];
+  for (size_t i = 0U; i < 3U; i++) {
+    size_t start = pos;
+    while (pos < path_raw.len && path_raw.ptr[pos] != '/') pos++;
+    if (pos == start) return false;
+    parts[i] = femu_slice_from_bytes(path_raw.ptr + start, pos - start);
+    if (i < 2U) {
+      if (pos >= path_raw.len) return false;
+      pos++;
+    }
+  }
+  *out_project = parts[0];
+  *out_region = parts[1];
+  *out_function = parts[2];
+  return true;
+}
+
+static const femu_fn_def_t *rt_find_http_def(const femu_fn_registry_t *reg,
+                                             femu_slice_t region,
+                                             femu_slice_t function) {
+  for (uint32_t i = 0U; i < reg->count; i++) {
+    const femu_fn_def_t *d = &reg->defs[i];
+    if ((d->kind == FEMU_FN_TRIG_HTTPS || d->kind == FEMU_FN_TRIG_CALLABLE) &&
+        rt_slice_eq_cstr(region, d->region) && rt_slice_eq_cstr(function, d->name)) {
+      return d;
+    }
+  }
+  return NULL;
+}
+
+/* Every trigger key as the official emulator spells them (`runtime.rs` `trigger_keys`): grouped by
+ * region in order of first appearance, in manifest order within a region; `<region>-<name>` for an
+ * HTTP or callable function and `<region>-<name>-<generation>` for an event one. The generation
+ * counts source reloads, which this runtime does not perform, so it is always 0. */
+static void rt_append_trigger_keys(const femu_fn_registry_t *reg, fn_dynbuf_t *out) {
+  bool first = true;
+  for (uint32_t r = 0U; r < reg->count; r++) {
+    const char *region = reg->defs[r].region;
+    bool seen_before = false;
+    for (uint32_t k = 0U; k < r && !seen_before; k++) {
+      seen_before = (strcmp(reg->defs[k].region, region) == 0);
+    }
+    if (seen_before) continue;
+    for (uint32_t i = r; i < reg->count; i++) {
+      const femu_fn_def_t *d = &reg->defs[i];
+      if (strcmp(d->region, region) != 0) continue;
+      if (!first) fn_db_puts(out, ", ");
+      first = false;
+      fn_db_puts(out, d->region);
+      fn_db_puts(out, "-");
+      fn_db_puts(out, d->name);
+      if (d->kind != FEMU_FN_TRIG_HTTPS && d->kind != FEMU_FN_TRIG_CALLABLE) {
+        fn_db_puts(out, "-0");
+      }
+    }
+  }
+}
+
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
                                                  femu_conn_t *client_conn,
                                                  const femu_http1_req_t *req) {
@@ -1477,43 +1578,43 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     return;
   }
 
-  /* Parse `/{project}/{region}/{name}[/{rest...}]` to locate function spec & CallableTrust policy. */
+  /* Resolve `/{project}/{region}/{name}[/{rest...}]`, or answer one of the two 404s of the official
+   * emulator (`http.rs` `resolve_route`): a path that is not a function route gets the bare status
+   * text, and a route whose function does not exist gets the sentence naming the key it looked for
+   * and every key that exists. Neither carries CORS headers. */
+  femu_slice_t route_project;
+  femu_slice_t route_region;
+  femu_slice_t route_function;
+  if (!rt_split_function_route(req->path_raw, &route_project, &route_region, &route_function) ||
+      !rt_slice_eq_cstr(route_project, rt->srv->project_id)) {
+    rt_send_http_text(rt, client_conn, 404U, "Not Found", "text/plain; charset=utf-8", "Not Found", 9U, ka);
+    return;
+  }
+  const femu_fn_def_t *def = rt_find_http_def(&rt->registry, route_region, route_function);
+  if (!def) {
+    fn_dynbuf_t sentence;
+    fn_db_init(&sentence, 256U);
+    fn_db_puts(&sentence, "Function ");
+    fn_db_append(&sentence, (const char *)route_region.ptr, route_region.len);
+    fn_db_puts(&sentence, "-");
+    fn_db_append(&sentence, (const char *)route_function.ptr, route_function.len);
+    fn_db_puts(&sentence, " does not exist, valid functions are: ");
+    rt_append_trigger_keys(&rt->registry, &sentence);
+    if (sentence.oom) {
+      femu_server_send_conn_json(
+          rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
+    } else {
+      rt_send_http_text(
+          rt, client_conn, 404U, "Not Found", "text/html; charset=utf-8", sentence.buf, sentence.len, ka);
+    }
+    fn_db_free(&sentence);
+    return;
+  }
+
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 8192U)) {
     femu_server_send_conn_json_cors(
         rt->srv, client_conn, 500U, "Internal Server Error", origin_val, "{\"error\":\"OOM\"}", ka);
-    return;
-  }
-
-  femu_rest_path_t rp;
-  memset(&rp, 0, sizeof(rp));
-  const femu_fn_def_t *def = NULL;
-  if (femu_rest_split_and_decode_path(req->path_raw, &arena, &rp) == FEMU_WIRE_OK &&
-      rp.segment_count >= 3U) {
-    char proj[64];
-    char reg[64];
-    char fname[128];
-    size_t pl = rp.segments[0].len < 63U ? rp.segments[0].len : 63U;
-    size_t rl = rp.segments[1].len < 63U ? rp.segments[1].len : 63U;
-    size_t fl = rp.segments[2].len < 127U ? rp.segments[2].len : 127U;
-    memcpy(proj, rp.segments[0].ptr, pl); proj[pl] = '\0';
-    memcpy(reg, rp.segments[1].ptr, rl); reg[rl] = '\0';
-    memcpy(fname, rp.segments[2].ptr, fl); fname[fl] = '\0';
-    if (strcmp(proj, rt->srv->project_id) == 0) {
-      def = femu_fn_registry_find_http(&rt->registry, reg, fname);
-    }
-  }
-
-  if (!def) {
-    femu_arena_destroy(&arena);
-    femu_server_send_conn_json_cors(
-        rt->srv,
-        client_conn,
-        404U,
-        "Not Found",
-        origin_val,
-        "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"Function not found\"}}",
-        ka);
     return;
   }
 
