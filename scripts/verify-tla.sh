@@ -33,11 +33,13 @@ run_tlc() {
   printf '%s\n' "$out" | grep -E 'states generated, .* distinct states found' | tail -n 1 | sed 's/^/tla-summary: /'
 }
 
+# 3番目以降の引数は、モデルがEXTENDSする別のモジュールのファイル（変わったら検査し直す）。
 schedule_tlc() {
   name=$1
   workers=$2
+  shift 2
   digest=$({ printf 'tla=%s\n' "$TLA_ID"
-             cat "verification/tla/$name.tla" "verification/tla/$name.cfg"; } | femu_sha256_stdin)
+             cat "verification/tla/$name.tla" "verification/tla/$name.cfg" "$@"; } | femu_sha256_stdin)
   femu_schedule "$name" "$digest" run_tlc "$name" "$workers"
 }
 
@@ -76,5 +78,9 @@ done
 schedule_tlc_violation FirestoreTxLocks optimistic ReadLocksHonoured
 schedule_tlc_violation FirestoreTxLocks no_cancel WaitRecordsBelongToWaiters
 schedule_tlc_violation FirestoreTxLocks no_deadlock NoWaitCycle
+schedule_tlc FirestoreTxLocksWs "$TLC_WORKERS_LIGHT" verification/tla/FirestoreTxLocks.tla
+schedule_tlc_violation FirestoreTxLocks ws_no_hold WsContentionWaits
+schedule_tlc_violation FirestoreTxLocks ws_overtake WsInOrder
+schedule_tlc_violation FirestoreTxLocks ws_no_cancel WsHeldOnlyLive
 
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
