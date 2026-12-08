@@ -14863,6 +14863,13 @@ static bool it_firestore_uid(al_ctx_t *c, const char *token, const char *want_ui
   return !owner && a.present && femu_slice_eq(a.uid, femu_slice_from_cstr(want_uid));
 }
 
+/* Whether Firestore refuses `token` outright (a 401), rather than taking it for a user or for nobody. */
+static bool it_firestore_refused(al_ctx_t *c, const char *token) {
+  femu_cel_auth_t a;
+  bool owner = false;
+  return !femu_auth_extract_bearer(c->svc, femu_slice_from_cstr(mf_fmt("Bearer %s", token)), c->now, c->arena, &a, &owner);
+}
+
 /* Whether a callable takes `token` for `want_uid` (`femu_auth_verify_callable_token`). */
 static bool it_callable(al_ctx_t *c, const char *token, const char *want_uid) {
   femu_slice_t uid;
@@ -15014,6 +15021,54 @@ static FEMU_TEST_NOINLINE void test_m8_id_token_emulator_profile(void) {
   CHECK(it_firestore_uid(&c, mock, "someone"));
   CHECK(!it_firestore_uid(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"user_id\":\"someone\"}"), "someone"));
   CHECK(!it_firestore_uid(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"sub\":7}"), "7"));
+  /* Firestore admits nothing looser than `unsigned_mock` over `decode_token` without a signer: three segments, a
+   * header object whose `alg` is `none`, an empty signature, an object payload, `aud` exactly the project and a
+   * string `sub` (an empty one is a user whose uid is empty). Every other token is refused, not made anonymous. */
+  {
+    static const char *const kRefusedClaims[] = {
+        "{\"aud\":\"p1\"}",
+        "{\"aud\":\"p1\",\"sub\":null}",
+        "{\"aud\":\"p1\",\"sub\":[\"someone\"]}",
+        "{\"aud\":\"p1\",\"sub\":{\"uid\":\"someone\"}}",
+        "{\"sub\":\"someone\"}",
+        "{\"aud\":\"\",\"sub\":\"someone\"}",
+        "{\"aud\":[\"p1\"],\"sub\":\"someone\"}",
+        "{\"aud\":\"P1\",\"sub\":\"someone\"}",
+        "{\"aud\":\"p1 \",\"sub\":\"someone\"}",
+        "{\"aud\":\"p1\",\"sub\":\"someone\"",
+        "{not json",
+        "[\"p1\",\"someone\"]",
+        "\"someone\"",
+        "",
+    };
+    for (size_t i = 0U; i < sizeof(kRefusedClaims) / sizeof(kRefusedClaims[0]); i++) {
+      CHECK(it_firestore_refused(&c, it_unsigned(&arena, kNone, kRefusedClaims[i])));
+    }
+    static const char kGood[] = "{\"aud\":\"p1\",\"sub\":\"someone\"}";
+    static const char *const kRefusedHeaders[] = {
+        "{not json", "[\"none\"]", "{\"typ\":\"JWT\"}", "{\"alg\":null}", "{\"alg\":\"None\"}", "{\"alg\":\"RS256\",\"typ\":\"JWT\"}",
+        "{\"alg\":\"HS256\",\"typ\":\"JWT\"}",
+    };
+    for (size_t i = 0U; i < sizeof(kRefusedHeaders) / sizeof(kRefusedHeaders[0]); i++) {
+      CHECK(it_firestore_refused(&c, it_unsigned(&arena, kRefusedHeaders[i], kGood)));
+    }
+    const char *good = it_unsigned(&arena, kNone, kGood);
+    CHECK(it_firestore_uid(&c, good, "someone"));
+    /* A signature the emulator cannot check is refused whatever `alg` says; so is any other segment count. */
+    CHECK(it_firestore_refused(&c, mf_fmt("%sc2ln", good)));
+    CHECK(it_firestore_refused(&c, mf_fmt("%sc2ln", it_unsigned(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", kGood))));
+    CHECK(it_firestore_refused(&c, mf_fmt("%s.", good)));
+    {
+      char two[1024];
+      size_t n = strlen(good);
+      CHECK(n < sizeof(two));
+      memcpy(two, good, n - 1U);
+      two[n - 1U] = '\0';
+      CHECK(it_firestore_refused(&c, two));
+    }
+    CHECK(it_firestore_refused(&c, "someone"));
+    CHECK(it_firestore_uid(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"sub\":\"\"}"), ""));
+  }
   {
     femu_slice_t signed_tok;
     CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr(mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\","
@@ -15060,6 +15115,41 @@ static FEMU_TEST_NOINLINE void test_m8_id_token_emulator_profile(void) {
   CHECK(it_lookup(&c, tok2) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
   /* A refresh token that this emulator did not issue is invalid. */
   CHECK(it_refresh(&c, "rt.aWRh.1.AAAAAAAAAAAAAAAAAAAAAA") == 400U && al_has(&c, "\"INVALID_REFRESH_TOKEN\""));
+
+  /* 9. No claim of an unsigned token makes its bearer the owner: only the exact value `Bearer owner` is
+   *    (`rules.rs`, `principal_from_authorization_with_project` and `OWNER_TOKEN`). A token naming `owner` as its
+   *    subject, or carrying administrator-looking claims, is an ordinary user the rules judge; nor is it a user
+   *    on a callable unless that account exists. */
+  {
+    static const char *const kPrivileged[] = {
+        "{\"aud\":\"p1\",\"sub\":\"owner\"}",
+        "{\"aud\":\"p1\",\"sub\":\"mallory\",\"admin\":true,\"owner\":true,\"role\":\"owner\",\"uid\":\"owner\",\"firebase\":{\"sign_in_provider\":\"owner\",\"identities\":{}}}",
+        "{\"aud\":\"p1\",\"sub\":\"Bearer owner\"}",
+    };
+    static const char *const kPrivilegedUid[] = {"owner", "mallory", "Bearer owner"};
+    static const char kDenyAll[] =
+        "rules_version = '2';\n"
+        "service cloud.firestore {\n"
+        "  match /databases/{db}/documents/{p=**} {\n"
+        "    allow read, write: if false;\n"
+        "  }\n"
+        "}\n";
+    CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kDenyAll), NULL, NULL) == FEMU_CEL_OK);
+    for (size_t i = 0U; i < sizeof(kPrivileged) / sizeof(kPrivileged[0]); i++) {
+      const char *tok = it_unsigned(&arena, kNone, kPrivileged[i]);
+      CHECK(it_firestore_uid(&c, tok, kPrivilegedUid[i])); /* a user, never the owner */
+      femu_http_header_t h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(mf_fmt("Bearer %s", tok))};
+      CHECK(m6_dispatch_req(&svc, &arena, c.now, "PATCH", "/v1/projects/p1/databases/(default)/documents/notes/n9", "", &h,
+                            1U, femu_slice_from_cstr("{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}"), c.xh, &c.xhc,
+                            &c.body) == 403U);
+      CHECK(m6_dispatch_req(&svc, &arena, c.now, "GET", "/v1/projects/p1/databases/(default)/documents/notes/n9", "", &h, 1U,
+                            femu_slice_from_cstr(""), c.xh, &c.xhc, &c.body) == 403U);
+      CHECK(!it_callable(&c, tok, kPrivilegedUid[i]));
+    }
+    femu_http_header_t o = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    CHECK(m6_dispatch_req(&svc, &arena, c.now, "GET", "/v1/projects/p1/databases/(default)/documents/notes/n9", "", &o, 1U,
+                          femu_slice_from_cstr(""), c.xh, &c.xhc, &c.body) == 404U);
+  }
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
@@ -20291,6 +20381,76 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   femu_arena_destroy(&arena);
 }
 
+/* ID tokens on Storage's own port in the emulator profile (reference `storage.rs`, `principal_or_message`, and
+ * `jwt.rs`, `mock_fallback`): a token of this emulator is its user without the account being read, so a token
+ * revoked by a password change, by disabling, or by deletion keeps reading what its uid may; and no claim makes
+ * the bearer the owner, which only the exact value `owner` is. */
+static FEMU_TEST_NOINLINE void test_m8_storage_port_id_tokens(void) {
+  femu_services_t svc;
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  svc.project_id = femu_slice_from_cstr("p1");
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kSpRules), NULL, NULL) == FEMU_CEL_OK);
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700001000LL, 0U);
+  static char tok[4096], uid[128];
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signUp",
+               "{\"email\":\"sp@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", tok, sizeof(tok)));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "localId", uid, sizeof(uid)));
+  static char bearer[4200], mine[256];
+  snprintf(bearer, sizeof(bearer), "Bearer %s", tok);
+  snprintf(mine, sizeof(mine), "/v0/b/b1/o/users%%2F%s%%2Fa.txt", uid);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", mf_fmt("name=users%%2F%s%%2Fa.txt", uid), "Bearer owner", "text/plain", "a") ==
+        200U);
+  CHECK(sp_text(&w, "GET", mine, "", bearer, NULL, NULL) == 200U);
+  /* Revoked on Identity Toolkit, still the user on Storage: a password change a second later, then disabling,
+   * then deletion. */
+  c.now = femu_i128_from_sec_nanos(1700001001LL, 0U);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update",
+               mf_fmt("{\"idToken\":\"%s\",\"password\":\"password456\"}", tok)) == 200U);
+  CHECK(it_lookup(&c, tok) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
+  CHECK(sp_text(&w, "GET", mine, "", bearer, NULL, NULL) == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", mf_fmt("{\"localId\":\"%s\",\"disableUser\":true}", uid)) ==
+        200U);
+  CHECK(it_lookup(&c, tok) == 400U && al_has(&c, "\"USER_DISABLED\""));
+  CHECK(sp_text(&w, "GET", mine, "", bearer, NULL, NULL) == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:delete", mf_fmt("{\"localId\":\"%s\"}", uid)) == 200U);
+  CHECK(it_lookup(&c, tok) == 400U && al_has(&c, "\"USER_NOT_FOUND\""));
+  CHECK(sp_text(&w, "GET", mine, "", bearer, NULL, NULL) == 200U);
+  /* Another user's object stays closed to the revoked token. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=users%2Fsomeone%2Fa.txt", "Bearer owner", "text/plain", "a") == 200U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Fsomeone%2Fa.txt", "", bearer, NULL, NULL) == 403U);
+
+  /* No claim is the owner: these bearers are users the rules judge, and owner-only administration refuses them. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=closed%2Fa.txt", "Bearer owner", "text/plain", "secret") == 200U);
+  static const char kNone[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+  static const char *const kPrivileged[] = {
+      "{\"aud\":\"p1\",\"sub\":\"owner\"}",
+      "{\"aud\":\"p1\",\"sub\":\"mallory\",\"admin\":true,\"owner\":true,\"uid\":\"owner\",\"firebase\":{\"sign_in_provider\":\"owner\"}}",
+  };
+  for (size_t i = 0U; i < sizeof(kPrivileged) / sizeof(kPrivileged[0]); i++) {
+    char pb[1024];
+    snprintf(pb, sizeof(pb), "Bearer %s", it_unsigned(&arena, kNone, kPrivileged[i]));
+    CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", pb, NULL, NULL) == 403U);
+    CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=closed%2Fb.txt", pb, "text/plain", "x") == 403U);
+    CHECK(sp_text(&w, "POST", "/v0/b/b1/o/closed%2Fa.txt", "create_token=true", pb, NULL, NULL) == 403U);
+    CHECK(sp_text(&w, "POST", "/v0/b/b1/o/closed%2Fa.txt", "create_token=true", mf_fmt("Firebase %s", pb + 7), NULL, NULL) ==
+          403U);
+  }
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fb.txt", "", "Bearer owner", NULL, NULL) == 404U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", "Bearer owner", NULL, NULL) == 200U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   femu_arena_t arena;
   femu_cow_btree_t fs_store;
@@ -22541,6 +22701,7 @@ int main(void) {
   test_storage_dedicated_ruleset();
   test_storage_port_firebase_dialect();
   test_storage_port_rules_and_identity();
+  test_m8_storage_port_id_tokens();
   test_storage_port_json_api_dialect();
   test_storage_port_live_listener();
   test_appcheck_rsa_primitives();
