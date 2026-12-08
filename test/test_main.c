@@ -12801,6 +12801,8 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
     CHECK(m6_dispatch_req(&svc, &arena, before_epoch, "POST", "/v1/accounts:signUp", "", &admin_h, 1U,
                           femu_slice_from_cstr(kOld), xh, &xhc, &rbody) == 200U);
     CHECK(strstr(ts_lookup(&svc, &arena, t3, "{\"localId\":[\"old1\"]}"), "\"createdAt\":\"-1\"") != NULL);
+    /* One millisecond before 1970 is in the last second of 1969. */
+    CHECK(strstr(cap.create_json, "\"creationTime\":\"1969-12-31T23:59:59Z\"") != NULL);
     CHECK(m6_dispatch_req(&svc, &arena, after_epoch, "POST", "/v1/projects/p1/accounts:update", "", &admin_h, 1U,
                           femu_slice_from_cstr("{\"localId\":\"old1\",\"displayName\":\"Old\"}"), xh, &xhc, &rbody) == 200U);
     lk = ts_lookup(&svc, &arena, t3, "{\"localId\":[\"old1\"]}");
