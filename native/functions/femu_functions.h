@@ -508,4 +508,9 @@ void femu_fn_pubsub_subscription_id(const char *project_id,
                                     size_t out_cap);
 uint16_t femu_fn_https_error_status_from_name(const char *code_name, const char **out_grpc_status);
 
+/* Length of a complete interim HTTP/1.x response head (`100`, `102..199`) at the start of `buf`, or 0 when
+ * `buf` does not start with one (not interim, incomplete, or longer than 64 KiB). Interim heads carry no body
+ * and precede the final response; the reference proxy (hyper) drops them. `101` is not interim. */
+size_t femu_fn_http_interim_head_len(const uint8_t *buf, size_t len);
+
 #endif

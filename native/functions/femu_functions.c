@@ -3395,3 +3395,19 @@ uint16_t femu_fn_https_error_status_from_name(const char *code_name, const char 
 }
 
 #endif /* !C2PULSE */
+
+#define FEMU_FN_INTERIM_HEAD_MAX 65536U
+
+size_t femu_fn_http_interim_head_len(const uint8_t *buf, size_t len) {
+  /* Shortest head: "HTTP/1.1 1xx" (12 bytes) + CRLF CRLF. */
+  if (len < 16U || memcmp(buf, "HTTP/1.", 7U) != 0 || buf[8] != ' ' || buf[9] != '1' ||
+      buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9' ||
+      (buf[10] == '0' && buf[11] == '1')) {
+    return 0U;
+  }
+  size_t scan_end = len < FEMU_FN_INTERIM_HEAD_MAX ? len : FEMU_FN_INTERIM_HEAD_MAX;
+  for (size_t i = 12U; i + 4U <= scan_end; i++) {
+    if (buf[i] == '\r' && buf[i + 1U] == '\n' && buf[i + 2U] == '\r' && buf[i + 3U] == '\n') return i + 4U;
+  }
+  return 0U;
+}

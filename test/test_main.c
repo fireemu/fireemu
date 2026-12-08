@@ -12310,6 +12310,79 @@ static FEMU_TEST_NOINLINE void test_m7_r3_firestore_trigger_change_detection(voi
                    "{\"writes\":[" R3_UPDATE_X("8") "," R3_UPDATE_X("9") "]}", &body) == 200U);
   CHECK(log.calls == 4U && !log.had_before && log.had_after && log.after_x == 9);
 
+  /* A single changing write stages exactly one change (the loop must visit the last write). */
+  now = femu_i128_from_sec_nanos(1700000007LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "POST", commit_path, "{\"writes\":[" R3_UPDATE_X("10") "]}", &body) == 200U);
+  CHECK(log.calls == 5U && log.before_x == 9 && log.after_x == 10);
+
+  /* Two different documents in one commit: one change each, the second one staged last. */
+  now = femu_i128_from_sec_nanos(1700000008LL, 0U);
+  CHECK(r3_fs_rest(&svc, &arena, now, "POST", commit_path,
+                   "{\"writes\":[" R3_UPDATE_X("11") ",{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/d2\","
+                   "\"fields\":{\"x\":{\"integerValue\":\"42\"}}}}]}", &body) == 200U);
+  CHECK(log.calls == 7U && !log.had_before && log.after_x == 42);
+
+  /* Direct `femu_fs_update_doc`: a same-value update returns the stored document untouched and stages
+   * nothing; a real update stages one change and moves `update_time`. */
+  {
+    femu_value_t xv;
+    memset(&xv, 0, sizeof(xv));
+    xv.kind = FEMU_VAL_INT64;
+    xv.u.int64_val = 11;
+    femu_map_entry_t entry = {femu_slice_from_cstr("x"), &xv};
+    femu_value_t fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.kind = FEMU_VAL_MAP;
+    fields.u.map_val.entries = &entry;
+    fields.u.map_val.count = 1U;
+    femu_fs_doc_t stored, out;
+    CHECK(femu_fs_get_doc(&svc, femu_slice_from_cstr(R3_DOC), NULL, true, now, &arena, &stored) == FEMU_SVC_OK);
+    memset(&out, 0, sizeof(out));
+    now = femu_i128_from_sec_nanos(1700000009LL, 0U);
+    CHECK(femu_fs_update_doc(&svc, femu_slice_from_cstr(R3_DOC), &fields, NULL, NULL, NULL, true, now, &arena, &out) == FEMU_SVC_OK);
+    CHECK(log.calls == 7U);
+    CHECK(out.update_time.seconds == stored.update_time.seconds && out.update_time.nanos == stored.update_time.nanos);
+    CHECK(r3_doc_x(&out) == 11);
+    xv.u.int64_val = 12;
+    CHECK(femu_fs_update_doc(&svc, femu_slice_from_cstr(R3_DOC), &fields, NULL, NULL, NULL, true, now, &arena, &out) == FEMU_SVC_OK);
+    CHECK(log.calls == 8U && log.before_x == 11 && log.after_x == 12);
+    CHECK(out.update_time.seconds != stored.update_time.seconds || out.update_time.nanos != stored.update_time.nanos);
+  }
+
+  /* Interim-response head recognition used by the HTTP proxy (`100`, `102..199` only; complete heads only). */
+  {
+    static const char k103[] = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+    size_t head = strlen("HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n");
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)k103, sizeof(k103) - 1U) == head);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)k103, head) == head);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)k103, head - 1U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 100\r\n\r\n", 16U) == 16U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 100\r\n\r\n", 15U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.0 199\r\n\r\n", 16U) == 16U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 190\r\n\r\n", 16U) == 16U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 109\r\n\r\n", 16U) == 16U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 101\r\n\r\n", 16U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 111\r\n\r\n", 16U) == 16U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 200\r\n\r\n", 16U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 1/0\r\n\r\n", 16U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 1:0\r\n\r\n", 16U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 10/\r\n\r\n", 16U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1 10:\r\n\r\n", 16U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/1.1_100\r\n\r\n", 16U) == 0U);
+    CHECK(femu_fn_http_interim_head_len((const uint8_t *)"HTTP/2.1 100\r\n\r\n", 16U) == 0U);
+    /* 64 KiB cap: a head ending exactly at the cap is accepted, one byte longer is not. */
+    uint8_t *big = (uint8_t *)malloc(65537U + 16U);
+    CHECK(big != NULL);
+    memset(big, 'a', 65537U + 16U);
+    memcpy(big, "HTTP/1.1 103 X\r\nH: ", 20U);
+    memcpy(big + 65536U - 4U, "\r\n\r\n", 4U);
+    CHECK(femu_fn_http_interim_head_len(big, 65537U + 16U) == 65536U);
+    memset(big + 65536U - 4U, 'a', 4U);
+    memcpy(big + 65537U - 4U, "\r\n\r\n", 4U);
+    CHECK(femu_fn_http_interim_head_len(big, 65537U + 16U) == 0U);
+    free(big);
+  }
+
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
   femu_arena_destroy(&arena);

@@ -44,7 +44,7 @@ schedule_tlc() {
 FEMU_SUMMARY_RE='^tla-summary:'
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
-            FirestoreTxListen FunctionsOutboxLifecycle; do
+            FirestoreTxListen FunctionsOutboxLifecycle BlockingAuthRevalidation RunnerSecretEnvQueue; do
   schedule_tlc "$name" "$TLC_WORKERS_LIGHT"
 done
 

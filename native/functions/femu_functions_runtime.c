@@ -1271,25 +1271,11 @@ static int rt_parse_http_resp_headers(const uint8_t *buf, size_t len, rt_http_re
   return 1;
 }
 
-/* Length of a complete interim response head (`100`, `102..199`) at the start of `buf`, or 0. Such heads carry
- * no body and precede the final response; the reference proxy (hyper) drops them. `101` is not interim. */
-static size_t rt_interim_head_len(const uint8_t *buf, size_t len) {
-  if (len < 13U || memcmp(buf, "HTTP/1.", 7U) != 0 || buf[8] != ' ' || buf[9] != '1' ||
-      buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9' ||
-      (buf[10] == '0' && buf[11] == '1')) {
-    return 0U;
-  }
-  for (size_t i = 12U; i + 3U < len && i < 65536U; i++) {
-    if (buf[i] == '\r' && buf[i + 1U] == '\n' && buf[i + 2U] == '\r' && buf[i + 3U] == '\n') return i + 4U;
-  }
-  return 0U;
-}
-
 static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
   if (px->framing_error) return false;
   if (!px->headers_parsed) {
-    for (size_t interim = rt_interim_head_len(px->resp_buf, px->resp_len); interim > 0U;
-         interim = rt_interim_head_len(px->resp_buf, px->resp_len)) {
+    for (size_t interim = femu_fn_http_interim_head_len(px->resp_buf, px->resp_len); interim > 0U;
+         interim = femu_fn_http_interim_head_len(px->resp_buf, px->resp_len)) {
       memmove(px->resp_buf, px->resp_buf + interim, px->resp_len - interim);
       px->resp_len -= interim;
     }

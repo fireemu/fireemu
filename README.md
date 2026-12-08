@@ -85,7 +85,10 @@ See [VERIFICATION.md](VERIFICATION.md) and [AGENTS.override.md](AGENTS.override.
 ```sh
 make build           # Build test suite and CLI daemon (`femu_cli`)
 make test            # Run unit, live loopback E2E, + 604 PICT combinatorial test cases
-make verify-all      # Run PICT, TLA+, Z3 SMT, F*/Pulse+KaRaMeL, C-with-PAL, CBMC, unit tests, and Rust diff-test
+make verify-all      # All layers in parallel, cached: PICT, TLA+, Z3 SMT, F*/Pulse+KaRaMeL, C-with-PAL, CBMC,
+                     # unit/E2E tests, ASan+UBSan run, fuzz-corpus replay, Rust diff-test (VERIFY_ARGS=--no-cache to redo all)
+make test-asan       # Test suite under ASan+UBSan
+make fuzz FUZZ_SECONDS=300   # libFuzzer exploration of the 7 parser/dispatch targets
 make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
