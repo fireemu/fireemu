@@ -7189,7 +7189,9 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
           hreq.body = femu_slice_from_cstr("{\"fields\":{\"ext\":{\"integerValue\":\"777\"}}}");
           CHECK(femu_services_dispatch_http1(
               &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
-          CHECK(st == 200U);
+          /* A read-write transaction's read locks the document: the outside write is refused for
+           * contention and the transaction then commits; a read-only one locks nothing. */
+          CHECK(st == (want_ro ? 200U : 409U));
         } else if (want_inc_reset) {
           femu_services_bump_incarnation(&svc);
         }
@@ -7208,7 +7210,7 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
             &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
         if (want_ro) {
           CHECK(st == 400U);
-        } else if (want_conflict || want_inc_reset) {
+        } else if (want_inc_reset) {
           CHECK(st == 409U);
         } else {
           CHECK(st == 200U);
@@ -7264,7 +7266,7 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
           hreq.body = femu_slice_from_cstr("{\"fields\":{\"ext\":{\"integerValue\":\"888\"}}}");
           CHECK(femu_services_dispatch_http1(
               &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
-          CHECK(st == 200U);
+          CHECK(st == (want_ro ? 200U : 409U));
         } else if (want_inc_reset) {
           femu_services_bump_incarnation(&svc);
         }
@@ -7288,7 +7290,7 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
                                                 &gresp));
         if (want_ro) {
           CHECK(gst == FEMU_GRPC_INVALID_ARGUMENT);
-        } else if (want_conflict || want_inc_reset) {
+        } else if (want_inc_reset) {
           CHECK(gst == FEMU_GRPC_ABORTED);
         } else {
           CHECK(gst == FEMU_GRPC_OK);
@@ -7472,7 +7474,13 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
                "PATCH /v1/projects/demo-m5/databases/(default)/documents/orders/o2 HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kPutO2) - 1U, kPutO2);
-  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  /* The query locked its range (`amt >= 40` in `orders`): the phantom is refused with ABORTED once
+   * the wait bound (`0` here) passes, and nothing is written. */
+  srv.tx_contention_wait_ms = 0U;
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL &&
+        strstr((const char *)resp, "Too much contention on these documents.") != NULL);
 
   /* Inside `tx1`, a second `:runQuery` still sees ONLY `orders/o1` (pinned snapshot!), NOT `orders/o2` */
   n = snprintf(req, sizeof(req),
@@ -7483,7 +7491,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "orders/o1") != NULL && strstr((const char *)resp, "orders/o2") == NULL);
 
-  /* Committing `tx1` MUST fail with `409 Conflict` (`ABORTED`) due to phantom query result change! */
+  /* No phantom entered the locked range, so `tx1` commits. */
   char cm_tx1[512];
   int cmn = snprintf(cm_tx1, sizeof(cm_tx1),
                      "{\"transaction\":\"%.*s\",\"writes\":[{\"verify\":\"projects/demo-m5/databases/(default)/documents/orders/o1\","
@@ -7495,7 +7503,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
                cmn, cm_tx1);
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
   /* Historical `?readTime=2026-08-29T12:01:05Z` BEFORE `orders/o2` was created at `12:01:10Z` returns `404` for `o2` and `200` for `o1`! */
   n = snprintf(req, sizeof(req),
@@ -7801,7 +7809,12 @@ static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
                "PATCH /v1/projects/demo-m5r1/databases/(default)/documents/aggtx/b HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kUpdB) - 1U, kUpdB);
-  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  /* The aggregation locked its whole scope (`aggtx`, no filter): the outside update is refused with
+   * ABORTED once the wait bound (`0` here) passes, and the transaction then commits. */
+  srv.tx_contention_wait_ms = 0U;
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
 
   char cm_agg[256];
   int cmn = snprintf(cm_agg, sizeof(cm_agg), "{\"transaction\":\"%s\",\"writes\":[]}", tx_agg_buf);
@@ -7810,7 +7823,14 @@ static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
                "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
                cmn, cm_agg);
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  /* With the lock released the update goes through. */
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m5r1/databases/(default)/documents/aggtx/b HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kUpdB) - 1U, kUpdB);
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
   /* 2. Non-transactional `Write.verify` with `exists:true` on a MISSING document is `404` (`NOT_FOUND`).
    *    And no-op `maximum` transform (`maximum(1)` on `x == 99`) MUST preserve `updateTime`! */
@@ -8190,7 +8210,12 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
                "PATCH /v1/projects/demo-m5r2/databases/(default)/documents/v2/zero_cand HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kAddZeroVec) - 1U, kAddZeroVec);
-  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  /* The query locked its scope (`v2`): the phantom is refused with ABORTED once the wait bound (`0`
+   * here) passes, and the transaction commits. */
+  srv.tx_contention_wait_ms = 0U;
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
 
   cmn = snprintf(cm_sub, sizeof(cm_sub), "{\"transaction\":\"%s\",\"writes\":[]}", tx_cos);
   n = snprintf(req, sizeof(req),
@@ -8198,7 +8223,7 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
                "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
                cmn, cm_sub);
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
   /* 3. Subcollection `Listen` (`rooms/r1/msgs`) surviving `st->data_buf` free + stale `resume_token` `RESET` (`4`)
    *    AND malformed `StructuredQuery` wire-type (`wt=3` start-group) returning `grpc-status: 3` immediately! */
@@ -20369,6 +20394,614 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_listen_request_query(void) {
   femu_server_destroy(&srv);
 }
 
+/* Begins a transaction with `options_json` and copies its token out. */
+static void fsl_begin(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *body, char *tok,
+                      size_t tok_cap) {
+  femu_slice_t rb;
+  CHECK(fsc_req(svc, arena, now, "POST", FSC_DOCS ":beginTransaction", "", "owner", body, &rb) == 200U);
+  CHECK(fsc_json_str(rb, "transaction", tok, tok_cap));
+}
+
+/* Commits one update of `doc` to `{"v": value}`, in transaction `tok` when it is not `NULL`. */
+static uint16_t fsl_commit(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *tok,
+                           const char *doc, const char *value, femu_slice_t *rb) {
+  char body[512];
+  if (tok != NULL) {
+    snprintf(body, sizeof(body),
+             "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/%s\","
+             "\"fields\":{\"v\":{\"integerValue\":\"%s\"}}}}]}", tok, doc, value);
+  } else {
+    snprintf(body, sizeof(body),
+             "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/%s\",\"fields\":{\"v\":{\"integerValue\":\"%s\"}}}}]}",
+             doc, value);
+  }
+  return fsc_req(svc, arena, now, "POST", FSC_DOCS ":commit", "", "owner", body, rb);
+}
+
+static uint16_t fsl_read(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *tok,
+                         const char *doc, femu_slice_t *rb) {
+  char body[512];
+  snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"documents\":[\"" FSC_NAME "/%s\"]}", tok, doc);
+  return fsc_req(svc, arena, now, "POST", FSC_DOCS ":batchGet", "", "owner", body, rb);
+}
+
+/* Whether `doc` holds `{"v": value}`. */
+static bool fsl_value_is(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *doc,
+                         const char *value) {
+  char path[256], needle[64];
+  femu_slice_t rb;
+  snprintf(path, sizeof(path), FSC_DOCS "/%s", doc);
+  snprintf(needle, sizeof(needle), "\"integerValue\":\"%s\"", value);
+  return fsc_req(svc, arena, now, "GET", path, "", "owner", "", &rb) == 200U && fsc_has(rb, needle);
+}
+
+#define FSL_CONTENTION "Too much contention on these documents. Please try again."
+#define FSL_DEADLOCK "Aborted due to cross-transaction contention."
+
+/* Pessimistic read locks of read-write transactions, as the reference emulator profile runs them
+ * (`store.rs` check_contention, holder_locks_writes, range_covers_document): a document a read-write
+ * transaction read, and the range of a query it ran, stay locked until it ends; a write that touches
+ * one is refused with ABORTED (the server makes it wait first, see the loopback test). */
+static FEMU_TEST_NOINLINE void test_fs_tx_pessimistic_locks(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  char t1[128], t2[128];
+
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/counter", "0", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/other", "0", &rb) == 200U);
+
+  /* transactions/lifecycle: the read locks `tx/counter`; every write path outside the transaction
+   * is refused and changes nothing; the transaction's own commit then succeeds. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/counter", "100", &rb) == 409U);
+  CHECK(fsc_has(rb, "\"ABORTED\"") && fsc_has(rb, FSL_CONTENTION));
+  CHECK(svc.tx_wait_contended);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/tx/counter", "", "owner",
+                "{\"fields\":{\"v\":{\"integerValue\":\"101\"}}}", &rb) == 409U);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/tx/counter", "", "owner", "", &rb) == 409U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/tx", "documentId=counter", "owner",
+                "{\"fields\":{}}", &rb) == 409U);
+  /* BatchWrite does not wait: the refused write carries ABORTED (`10`) in its status. */
+  svc.tx_wait_contended = false;
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/tx/counter\",\"fields\":{}}},"
+                "{\"update\":{\"name\":\"" FSC_NAME "/tx/free\",\"fields\":{}}}]}", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"code\":10") && fsc_has(rb, FSL_CONTENTION) && !svc.tx_wait_contended);
+  CHECK(fsl_value_is(&svc, &arena, now, "tx/counter", "0"));
+  /* A document the transaction did not read is not locked. */
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/other", "5", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, t1, "tx/counter", "3", &rb) == 200U);
+  CHECK(fsl_value_is(&svc, &arena, now, "tx/counter", "3"));
+  /* The commit released the lock. */
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/counter", "4", &rb) == 200U);
+
+  /* A rollback releases the locks too; so does a read-only transaction never take any. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/counter", "6", &rb) == 409U);
+  char rbody[256];
+  snprintf(rbody, sizeof(rbody), "{\"transaction\":\"%s\"}", t1);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":rollback", "", "owner", rbody, &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/counter", "6", &rb) == 200U);
+  fsl_begin(&svc, &arena, now, "{\"options\":{\"readOnly\":{}}}", t1, sizeof(t1));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/counter", "7", &rb) == 200U);
+
+  /* An idle holder past its 60 s budget holds nothing. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  femu_i128_t later = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 61, 0U);
+  CHECK(fsl_commit(&svc, &arena, later, NULL, "tx/counter", "8", &rb) == 200U);
+  now = later;
+
+  /* A reset of the data forgets every transaction and its locks. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  femu_services_reset_all(&svc);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/counter", "9", &rb) == 200U);
+
+  /* A query locks its range: a phantom entering an unfiltered scope, but not another collection. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  char qbody[512];
+  snprintf(qbody, sizeof(qbody),
+           "{\"transaction\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"tx\"}]}}", t1);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", qbody, &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/phantom", "1", &rb) == 409U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "elsewhere/a", "1", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "tx/a/sub/b", "1", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, t1, "tx/other", "1", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/tx/phantom", "", "owner", "", &rb) == 404U);
+
+  /* A filtered query locks the documents whose stored or resulting version passes the filter. */
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/low", "1", &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/high", "50", &rb) == 200U);
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  snprintf(qbody, sizeof(qbody),
+           "{\"transaction\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"rng\"}],"
+           "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"v\"},\"op\":\"GREATER_THAN_OR_EQUAL\","
+           "\"value\":{\"integerValue\":\"10\"}}}}}", t1);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", qbody, &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/low", "2", &rb) == 200U);   /* outside before and after */
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/low", "20", &rb) == 409U);  /* would enter the range */
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/high", "5", &rb) == 409U);  /* would leave it */
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/new", "3", &rb) == 200U);   /* a new document outside */
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/new2", "30", &rb) == 409U); /* a phantom inside */
+  snprintf(rbody, sizeof(rbody), "{\"transaction\":\"%s\"}", t1);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":rollback", "", "owner", rbody, &rb) == 200U);
+  CHECK(fsl_commit(&svc, &arena, now, NULL, "rng/new2", "30", &rb) == 200U);
+
+  /* Two transactions read the same document; the younger commits first and waits on the older's
+   * lock, recording its writes; the older's commit then closes a cycle with it, so the younger is
+   * aborted (cross-transaction contention) and the older commits at once. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  fsl_begin(&svc, &arena, now, "{}", t2, sizeof(t2));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  CHECK(fsl_read(&svc, &arena, now, t2, "tx/counter", &rb) == 200U);
+  svc.tx_wait_owner = 41U;
+  CHECK(fsl_commit(&svc, &arena, now, t2, "tx/counter", "20", &rb) == 409U);
+  CHECK(fsc_has(rb, FSL_CONTENTION) && svc.tx_wait_contended);
+  CHECK(femu_services_tx_wait_count(&svc) == 1U);
+  svc.tx_wait_owner = 42U;
+  CHECK(fsl_commit(&svc, &arena, now, t1, "tx/counter", "10", &rb) == 200U);
+  CHECK(femu_services_tx_wait_count(&svc) == 0U);
+  svc.tx_wait_owner = 41U;
+  svc.tx_wait_contended = false;
+  CHECK(fsl_commit(&svc, &arena, now, t2, "tx/counter", "20", &rb) == 409U);
+  CHECK(fsc_has(rb, FSL_DEADLOCK) && !svc.tx_wait_contended);
+  CHECK(fsl_value_is(&svc, &arena, now, "tx/counter", "10"));
+
+  /* The older waits first; the younger's commit closes the cycle and is itself the victim; the
+   * older's retry then commits. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  fsl_begin(&svc, &arena, now, "{}", t2, sizeof(t2));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  CHECK(fsl_read(&svc, &arena, now, t2, "tx/counter", &rb) == 200U);
+  svc.tx_wait_owner = 43U;
+  CHECK(fsl_commit(&svc, &arena, now, t1, "tx/counter", "11", &rb) == 409U);
+  CHECK(fsc_has(rb, FSL_CONTENTION));
+  svc.tx_wait_owner = 44U;
+  CHECK(fsl_commit(&svc, &arena, now, t2, "tx/counter", "21", &rb) == 409U);
+  CHECK(fsc_has(rb, FSL_DEADLOCK));
+  svc.tx_wait_owner = 43U;
+  CHECK(fsl_commit(&svc, &arena, now, t1, "tx/counter", "11", &rb) == 200U);
+  CHECK(fsl_value_is(&svc, &arena, now, "tx/counter", "11"));
+  CHECK(femu_services_tx_wait_count(&svc) == 0U);
+
+  /* A waiting commit whose request goes away leaves no wait record behind. */
+  fsl_begin(&svc, &arena, now, "{}", t1, sizeof(t1));
+  fsl_begin(&svc, &arena, now, "{}", t2, sizeof(t2));
+  CHECK(fsl_read(&svc, &arena, now, t1, "tx/counter", &rb) == 200U);
+  CHECK(fsl_read(&svc, &arena, now, t2, "tx/counter", &rb) == 200U);
+  svc.tx_wait_owner = 45U;
+  CHECK(fsl_commit(&svc, &arena, now, t1, "tx/counter", "12", &rb) == 409U);
+  CHECK(femu_services_tx_wait_count(&svc) == 1U);
+  femu_services_tx_wait_cancel(&svc, 46U);
+  CHECK(femu_services_tx_wait_count(&svc) == 1U);
+  femu_services_tx_wait_cancel(&svc, 45U);
+  CHECK(femu_services_tx_wait_count(&svc) == 0U);
+  /* Without the record there is no cycle: the younger's commit waits too instead of aborting t1. */
+  svc.tx_wait_owner = 0U;
+  CHECK(fsl_commit(&svc, &arena, now, t2, "tx/counter", "22", &rb) == 409U);
+  CHECK(fsc_has(rb, FSL_CONTENTION));
+  CHECK(femu_services_tx_wait_count(&svc) == 0U); /* no owner, no record */
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
+static uint16_t fsp_partition(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *body,
+                              femu_slice_t *rb) {
+  return fsc_req(svc, arena, now, "POST", FSC_DOCS ":partitionQuery", "", "owner", body, rb);
+}
+
+#define FSP_GROUP_QUERY \
+  "\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}]," \
+  "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}]}"
+
+/* `PartitionQuery` as the reference serves it in the emulator profile (`partition.rs`,
+ * `local.rs` partition_query, `rest/mod.rs` partition_query): a collection group ordered by
+ * `__name__` is split at sampled keys (about one in 141, by a hash of the name), a request for
+ * `partitionCount` cursors gets that many samples in a fixed priority order, in key order; a small
+ * group has no sample. The sampled names and the cursors chosen are the reference's own corpus
+ * (`tests/fixtures/lean-firestore-partition-query.corpus`, wide/root). */
+static FEMU_TEST_NOINLINE void test_fs_partition_query(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  char body[1024];
+
+  /* queries/collection-group#partition-query: the row's seed is a small group, which has no
+   * sample, so the answer is empty (the reference build and production answer `{}`). */
+  static const char *const kGroupSeed[] = {"cg/a", "cg/a/items/1", "cg/a/items/2", "cg/b/items/1",
+                                           "cg/b/items/1/items/deep", "items/root", "cg/b/other/1"};
+  for (size_t i = 0U; i < sizeof(kGroupSeed) / sizeof(kGroupSeed[0]); i++) {
+    CHECK(fsl_commit(&svc, &arena, now, NULL, kGroupSeed[i], "1", &rb) == 200U);
+  }
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"2\",\"pageSize\":10}", &rb) ==
+        200U);
+  CHECK(fsc_is(rb, "{}"));
+
+  /* Twelve sampled keys of the corpus among keys that are not samples. */
+  static const char *const kSamples[] = {"items/item1197", "items/item613", "items/é1300", "items/é248",
+                                         "items/é900", "items/🐦1046", "items/🐦1370", "items/🐦1431",
+                                         "items/🐦1595", "items/🐦391", "items/🐦470", "items/🐦58"};
+  static const char *const kOthers[] = {"items/item1", "items/item5", "items/é0", "items/é4", "items/🐦2",
+                                        "items/🐦3", "items/item1196", "items/🐦59", "items/é901"};
+  for (size_t i = 0U; i < sizeof(kSamples) / sizeof(kSamples[0]); i++) {
+    CHECK(fsl_commit(&svc, &arena, now, NULL, kSamples[i], "1", &rb) == 200U);
+  }
+  for (size_t i = 0U; i < sizeof(kOthers) / sizeof(kOthers[0]); i++) {
+    CHECK(fsl_commit(&svc, &arena, now, NULL, kOthers[i], "1", &rb) == 200U);
+  }
+  /* One cursor: the sample first in priority order (corpus wide/root/one). */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"partitions\":[{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/é900\"}]}]}"));
+  /* Seven cursors, in key order (corpus wide/root/few); a number is read as the count too. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":7}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"partitions\":["
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/item1197\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/item613\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/é900\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦1370\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦391\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦470\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦58\"}]}]}"));
+  /* More than there are samples: all twelve. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"10000\"}", &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 12U && fsc_has(rb, "/items/é248\"") && !fsc_has(rb, "nextPageToken"));
+  CHECK(!fsc_has(rb, "/items/item1\"") && !fsc_has(rb, "/items/root\"") && !fsc_has(rb, "\"before\""));
+
+  /* Pages of three over the seven: the token carries the version, so a write in between does not
+   * move the cuts; the last page has no token. */
+  char tok[256], first[256];
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":3}");
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 3U && fsc_has(rb, "/items/item1197\"") && fsc_has(rb, "/items/é900\""));
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(first, sizeof(first), "%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/items/🐦1370", "", "owner", "", &rb) == 200U);
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":3,\"pageToken\":\"%s\"}",
+           tok);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 3U && fsc_has(rb, "/items/🐦1370\"") && fsc_has(rb, "/items/🐦470\""));
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":3,\"pageToken\":\"%s\"}",
+           tok);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"partitions\":[{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦58\"}]}]}"));
+  /* A first page now sees the deletion: the seven are chosen again from eleven samples. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\"}", &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 7U && !fsc_has(rb, "/items/🐦1370\""));
+  /* A token is bound to the request: another count, an edited token, garbage. */
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"6\",\"pageToken\":\"%s\"}", first);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 400U && fsc_has(rb, "\"Invalid page token.\""));
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageToken\":\"zz\"}", &rb) ==
+        400U);
+  CHECK(fsc_has(rb, "\"invalid page token\""));
+  /* A reset forgets the session a token belongs to. */
+  femu_services_reset_all(&svc);
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageToken\":\"%s\"}", first);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 400U && fsc_has(rb, "\"Invalid page token.\""));
+
+  /* No partition at all: no explicit order, or a kindless group. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/items/é900\",\"fields\":{}}}]}", &rb) == 200U);
+  CHECK(fsp_partition(&svc, &arena, now,
+                      "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}]},"
+                      "\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  CHECK(fsp_partition(&svc, &arena, now,
+                      "{\"structuredQuery\":{\"from\":[{\"allDescendants\":true}],"
+                      "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  /* With the order the sample is a cursor again. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_has(rb, "/items/é900\""));
+
+  /* Refusals, in the reference's words. */
+  struct {
+    const char *body;
+    uint16_t status;
+    const char *message;
+  } kRefusals[] = {
+      {"{\"partitionCount\":\"1\"}", 400U, "Query is required."},
+      {"{" FSP_GROUP_QUERY "}", 400U, "Partition count must be greater than zero."},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"0\"}", 400U, "Partition count must be greater than zero."},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"-3\"}", 400U, "Partition count must be greater than zero."},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"x\"}", 400U, "partitionCount must be an integer"},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":true}", 400U, "partitionCount must be an integer"},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\",\"pageSize\":-1}", 400U, "Page size must be nonnegative."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\"}",
+       400U, "Query must select all descendant collections."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],\"limit\":3},"
+       "\"partitionCount\":\"1\"}",
+       400U, "Query limit is not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],\"offset\":1},"
+       "\"partitionCount\":\"1\"}",
+       400U, "Query offset is not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}],"
+       "\"startAt\":{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/a\"}]}},\"partitionCount\":\"1\"}",
+       400U, "Query start cursors are not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}],"
+       "\"endAt\":{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/a\"}]}},\"partitionCount\":\"1\"}",
+       400U, "Query end cursors are not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"DESCENDING\"}]},\"partitionCount\":\"1\"}",
+       400U,
+       "PartitionQuery requires a collection group query ordered by __name__ only (no filters, order bys, limits, "
+       "offsets or cursors)"},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"v\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"1\"}}},"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\"}",
+       400U,
+       "PartitionQuery requires a collection group query ordered by __name__ only (no filters, order bys, limits, "
+       "offsets or cursors)"},
+  };
+  for (size_t i = 0U; i < sizeof(kRefusals) / sizeof(kRefusals[0]); i++) {
+    char needle[256];
+    snprintf(needle, sizeof(needle), "\"message\":\"%s\"", kRefusals[i].message);
+    uint16_t st = fsp_partition(&svc, &arena, now, kRefusals[i].body, &rb);
+    if (st != kRefusals[i].status || !fsc_has(rb, needle)) {
+      fprintf(stderr, "partitionQuery refusal %zu: %u %.*s\n", i, (unsigned)st, (int)rb.len, (const char *)rb.ptr);
+    }
+    CHECK(st == kRefusals[i].status && fsc_has(rb, needle) && fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  }
+  /* An unknown key is refused; a parent below the database is an ancestor query. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\",\"transaction\":\"AA==\"}",
+                      &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/cg/a:partitionQuery", "", "owner",
+                "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\"}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"Ancestor queries are not supported.\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+  femu_arena_destroy(&arena);
+}
+
+#define FSW_DOCS "/v1/projects/demo-txw/databases/(default)/documents"
+#define FSW_NAME "projects/demo-txw/databases/(default)/documents"
+
+/* Opens a connection to `port` and sends one HTTP/1.1 request on it; the caller reads the answer. */
+static int fsw_send(femu_server_t *srv, uint16_t port, const char *method, const char *path, const char *body) {
+  char req[2048];
+  int n = snprintf(req, sizeof(req),
+                   "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   method, path, strlen(body), body);
+  int fd = m7_connect_loopback(port);
+  m7_send_all(srv, fd, req, (size_t)n);
+  return fd;
+}
+
+/* Turns the reactor and reads `fd` for up to `max_ms`; returns what arrived (NUL-terminated). */
+static size_t fsw_poll(femu_server_t *srv, int fd, uint8_t *resp, size_t cap, int max_ms) {
+  size_t got = 0U;
+  struct timespec t0;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  for (;;) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, resp + got, cap - 1U - got);
+    if (r > 0) got += (size_t)r;
+    if (r == 0) break;
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (long)(t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    if (ms >= max_ms) break;
+  }
+  resp[got] = '\0';
+  return got;
+}
+
+static size_t fsw_http(femu_server_t *srv, uint16_t port, const char *method, const char *path, const char *body,
+                       uint8_t *resp, size_t cap) {
+  int fd = fsw_send(srv, port, method, path, body);
+  size_t got = fsw_poll(srv, fd, resp, cap, 2000);
+  close(fd);
+  (void)femu_server_step(srv, 0);
+  return got;
+}
+
+static void fsw_begin_and_read(femu_server_t *srv, uint16_t port, char *tok, size_t cap) {
+  uint8_t resp[8192];
+  fsw_http(srv, port, "POST", FSW_DOCS ":beginTransaction", "{}", resp, sizeof(resp));
+  const char *body = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(body != NULL && fsc_json_str(femu_slice_from_cstr(body + 4), "transaction", tok, cap));
+  char bg[512];
+  snprintf(bg, sizeof(bg), "{\"transaction\":\"%s\",\"documents\":[\"" FSW_NAME "/tx/counter\"]}", tok);
+  fsw_http(srv, port, "POST", FSW_DOCS ":batchGet", bg, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+}
+
+static size_t fsw_held_count(const femu_server_t *srv) {
+  size_t n = 0U;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
+    if (!srv->conns[i].active) continue;
+    if (srv->conns[i].paused_tx_lock) n++;
+    for (size_t s = 0U; s < FEMU_H2_MAX_CONCURRENT_STREAMS; s++) {
+      if (srv->conns[i].h2_streams[s].active && srv->conns[i].h2_streams[s].paused_tx_lock) n++;
+    }
+  }
+  return n;
+}
+
+/* A write held by another transaction's locks waits in the server without blocking it (reference
+ * `local.rs` retry_on_contention, DEFAULT_CONTENTION_WAIT): it goes through after the holder ends,
+ * or is answered ABORTED once its wait passes; a held request whose client goes away, whose stream
+ * is a gRPC call, or that outlives a reset is handled too. */
+static FEMU_TEST_NOINLINE void test_fs_tx_lock_wait_loopback(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.tx_contention_wait_ms == 15000U);
+  const uint16_t fport = srv.bound_firestore_port;
+  uint8_t resp[8192];
+  char tok[128], tok2[128], body[512];
+
+  static const char kSet100[] =
+      "{\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\",\"fields\":{\"v\":{\"integerValue\":\"100\"}}}}]}";
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit",
+           "{\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\",\"fields\":{\"v\":{\"integerValue\":\"0\"}}}}]}",
+           resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 1. Held, then released by the holder's commit: the outside write lands after it. */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  int held = fsw_send(&srv, fport, "POST", FSW_DOCS ":commit", kSet100);
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 150) == 0U);
+  CHECK(fsw_held_count(&srv) == 1U);
+  /* Other requests are served meanwhile, including a read of the locked document. */
+  fsw_http(&srv, fport, "GET", FSW_DOCS "/tx/counter", "", resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"0\"") != NULL);
+  snprintf(body, sizeof(body),
+           "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
+           "\"fields\":{\"v\":{\"integerValue\":\"3\"}}}}]}", tok);
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", body, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 2000) > 0U);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "commitTime") != NULL);
+  close(held);
+  fsw_http(&srv, fport, "GET", FSW_DOCS "/tx/counter", "", resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "\"100\"") != NULL);
+  CHECK(fsw_held_count(&srv) == 0U);
+
+  /* 2. Past its wait the held write is answered ABORTED and changes nothing; the holder stays active. */
+  srv.tx_contention_wait_ms = 300U;
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  held = fsw_send(&srv, fport, "PATCH", FSW_DOCS "/tx/counter", "{\"fields\":{\"v\":{\"integerValue\":\"7\"}}}");
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 3000) > 0U);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  long waited = (long)(t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+  CHECK(waited >= 250L);
+  CHECK(strstr((const char *)resp, "409 Conflict") != NULL && strstr((const char *)resp, "\"ABORTED\"") != NULL &&
+        strstr((const char *)resp, "Too much contention on these documents. Please try again.") != NULL);
+  close(held);
+  fsw_http(&srv, fport, "GET", FSW_DOCS "/tx/counter", "", resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "\"100\"") != NULL);
+  snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 3. A held commit whose client goes away leaves no wait record and no held request. */
+  srv.tx_contention_wait_ms = 15000U;
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  fsw_begin_and_read(&srv, fport, tok2, sizeof(tok2));
+  snprintf(body, sizeof(body),
+           "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
+           "\"fields\":{\"v\":{\"integerValue\":\"5\"}}}}]}", tok);
+  held = fsw_send(&srv, fport, "POST", FSW_DOCS ":commit", body);
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 100) == 0U);
+  CHECK(fsw_held_count(&srv) == 1U && femu_services_tx_wait_count(&srv.services) == 1U);
+  close(held);
+  for (int i = 0; i < 20; i++) (void)femu_server_step(&srv, 1);
+  CHECK(fsw_held_count(&srv) == 0U && femu_services_tx_wait_count(&srv.services) == 0U);
+
+  /* 4. A gRPC call is held on its stream alone, and answered once the holders end. */
+  {
+    static const char kDoc[] = FSW_NAME "/tx/counter";
+    static const char kPath[] = "/google.firestore.v1.Firestore/DeleteDocument";
+    static const char kCt[] = "application/grpc";
+    uint8_t h2[512];
+    size_t hp = 0U;
+    memcpy(h2 + hp, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24U);
+    hp += 24U;
+    femu_h2_write_frame_header(h2 + hp, 0U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+    hp += 9U;
+    uint8_t hb[128];
+    size_t hn = 0U;
+    hb[hn++] = 0x83U;
+    hb[hn++] = 0x86U;
+    hb[hn++] = 0x04U;
+    hb[hn++] = (uint8_t)(sizeof(kPath) - 1U);
+    memcpy(hb + hn, kPath, sizeof(kPath) - 1U);
+    hn += sizeof(kPath) - 1U;
+    hb[hn++] = 0x0FU;
+    hb[hn++] = 0x10U;
+    hb[hn++] = (uint8_t)(sizeof(kCt) - 1U);
+    memcpy(hb + hn, kCt, sizeof(kCt) - 1U);
+    hn += sizeof(kCt) - 1U;
+    femu_h2_write_frame_header(h2 + hp, (uint32_t)hn, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, 1U);
+    hp += 9U;
+    memcpy(h2 + hp, hb, hn);
+    hp += hn;
+    size_t pb_len = 2U + (sizeof(kDoc) - 1U);
+    femu_h2_write_frame_header(h2 + hp, (uint32_t)(5U + pb_len), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 1U);
+    hp += 9U;
+    femu_grpc_write_frame_header(h2 + hp, 0U, (uint32_t)pb_len);
+    hp += 5U;
+    h2[hp++] = 0x0AU;
+    h2[hp++] = (uint8_t)(sizeof(kDoc) - 1U);
+    memcpy(h2 + hp, kDoc, sizeof(kDoc) - 1U);
+    hp += sizeof(kDoc) - 1U;
+    int gfd = m7_connect_loopback(fport);
+    m7_send_all(&srv, gfd, (const char *)h2, hp);
+    size_t got = fsw_poll(&srv, gfd, resp, sizeof(resp), 150);
+    CHECK(fsw_held_count(&srv) == 1U);
+    CHECK(memmem(resp, got, "grpc-status", 11U) == NULL);
+    /* Both holders end: `tok` by rollback, `tok2` by its own commit (which `tok` no longer blocks). */
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+    fsw_http(&srv, fport, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(fsw_held_count(&srv) == 1U);
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"writes\":[]}", tok2);
+    fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", body, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+    got = fsw_poll(&srv, gfd, resp, sizeof(resp), 300);
+    CHECK(fsw_held_count(&srv) == 0U);
+    bool ok = false;
+    for (size_t k = 0U; k + 13U <= got; k++) {
+      if (memcmp(resp + k, "grpc-status", 11U) == 0 && resp[k + 12U] == '0') ok = true;
+    }
+    CHECK(ok);
+    close(gfd);
+    for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+    fsw_http(&srv, fport, "GET", FSW_DOCS "/tx/counter", "", resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+  }
+
+  /* 5. A reset forgets the holder; the held write then goes through. */
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", kSet100, resp, sizeof(resp));
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  held = fsw_send(&srv, fport, "PATCH", FSW_DOCS "/tx/counter", "{\"fields\":{\"v\":{\"integerValue\":\"8\"}}}");
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 100) == 0U);
+  femu_services_reset_all(&srv.services);
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 2000) > 0U);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  close(held);
+
+  /* 6. A held request still waiting when the server stops is dropped with its connection. */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  fsw_begin_and_read(&srv, fport, tok2, sizeof(tok2));
+  snprintf(body, sizeof(body),
+           "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
+           "\"fields\":{\"v\":{\"integerValue\":\"9\"}}}}]}", tok);
+  held = fsw_send(&srv, fport, "POST", FSW_DOCS ":commit", body);
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 100) == 0U);
+  CHECK(femu_services_tx_wait_count(&srv.services) == 1U);
+  femu_server_destroy(&srv);
+  close(held);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -23665,6 +24298,9 @@ int main(void) {
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
+  test_fs_tx_pessimistic_locks();
+  test_fs_tx_lock_wait_loopback();
+  test_fs_partition_query();
   test_fs_conformance_writes_and_gets();
   test_fs_conformance_document_size();
   test_fs_conformance_list_documents();

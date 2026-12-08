@@ -269,7 +269,30 @@ struct femu_tx_query_rec {
   uint8_t digest[32];
 };
 
+/* Production's answer to a write that collides with the locks an active read-write transaction
+ * holds on what it read (reference `store.rs` TOO_MUCH_CONTENTION). */
+#define FS_TX_TOO_MUCH_CONTENTION "Too much contention on these documents. Please try again."
+/* Production's refusal of the younger transaction in a lock cycle (reference `store.rs`
+ * CROSS_TRANSACTION_CONTENTION). */
+#define FS_TX_CROSS_TRANSACTION_CONTENTION                                                            \
+  "Aborted due to cross-transaction contention. This occurs when multiple transactions attempt to " \
+  "access the same data, requiring Firestore to abort at least one in order to enforce serializability."
+
+static void tx_wait_record_clear(femu_tx_entry_t *tx) {
+  for (size_t i = 0U; i < tx->wait_write_count; i++) {
+    free(tx->wait_writes[i].name);
+    free(tx->wait_writes[i].after);
+  }
+  free(tx->wait_writes);
+  tx->wait_writes = NULL;
+  tx->wait_write_count = 0U;
+  tx->wait_owner = 0ULL;
+}
+
+/* Frees what a transaction holds: its snapshot, its read set and query ranges (its locks), and the
+ * wait record of a commit of it. Every way a transaction ends goes through here. */
 static void tx_slot_release_resources(femu_tx_entry_t *tx) {
+  tx_wait_record_clear(tx);
   if (tx->snapshot_pinned) {
     femu_btree_destroy(&tx->pinned_tree);
     tx->snapshot_pinned = false;
@@ -296,6 +319,21 @@ static void tx_slot_release_resources(femu_tx_entry_t *tx) {
 static void tx_slot_clear(femu_tx_entry_t *tx) {
   tx_slot_release_resources(tx);
   memset(tx, 0, sizeof(*tx));
+}
+
+void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner) {
+  if (svc == NULL || owner == 0ULL) return;
+  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+    if (svc->txs[i].wait_owner == owner) tx_wait_record_clear(&svc->txs[i]);
+  }
+}
+
+size_t femu_services_tx_wait_count(const femu_services_t *svc) {
+  size_t n = 0U;
+  for (size_t i = 0U; svc != NULL && i < FEMU_MAX_ACTIVE_TX; i++) {
+    if (svc->txs[i].wait_owner != 0ULL) n++;
+  }
+  return n;
 }
 
 static void record_history_snapshot(femu_services_t *svc, femu_i128_t commit_ns) {
@@ -2350,6 +2388,13 @@ femu_svc_err_t femu_fs_get_doc(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
+static femu_svc_err_t tx_lock_check_single(femu_services_t *svc,
+                                           const femu_doc_path_view_t *vw,
+                                           femu_slice_t doc_name,
+                                           const femu_cow_btree_t *staged,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena);
+
 femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
                                   femu_slice_t doc_name,
                                   const femu_value_t *fields_map,
@@ -2404,6 +2449,10 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
                                               &staged_tree,
                                               FEMU_CEL_DOC_READS_SINGLE,
                                               arena);
+  if (rerr == FEMU_SVC_OK) {
+    /* Locks are judged after the rules and before the write's own preconditions (`store.rs`). */
+    rerr = tx_lock_check_single(svc, &vw, doc_name, &staged_tree, now, arena);
+  }
   if (rerr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return rerr;
@@ -2523,6 +2572,9 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
                                               &staged_tree,
                                               FEMU_CEL_DOC_READS_SINGLE,
                                               arena);
+  if (rerr == FEMU_SVC_OK) {
+    rerr = tx_lock_check_single(svc, &vw, doc_name, &staged_tree, now, arena);
+  }
   if (rerr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return rerr;
@@ -2596,6 +2648,9 @@ femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
                                               &staged_tree,
                                               FEMU_CEL_DOC_READS_SINGLE,
                                               arena);
+  if (rerr == FEMU_SVC_OK) {
+    rerr = tx_lock_check_single(svc, &vw, doc_name, &staged_tree, now, arena);
+  }
   if (rerr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return rerr;
@@ -5002,6 +5057,12 @@ static bool reply_svc_err(femu_svc_err_t err,
       return reply_json_err(arena, 409U, "Conflict", "ABORTED",
                             "Transaction was aborted due to a concurrent modification or expiry.",
                             out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_CONTENTION:
+      return reply_json_err(arena, 409U, "Conflict", "ABORTED", FS_TX_TOO_MUCH_CONTENTION,
+                            out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_DEADLOCK:
+      return reply_json_err(arena, 409U, "Conflict", "ABORTED", FS_TX_CROSS_TRANSACTION_CONTENTION,
+                            out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_RESOURCE_EXHAUSTED:
       return reply_json_err(arena, 429U, "Too Many Requests", "RESOURCE_EXHAUSTED",
                             "Resource exhausted",
@@ -6026,7 +6087,7 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
   if (ve != FEMU_SVC_OK) return ve;
   femu_tx_entry_t *tx = tx_find_slot(svc, tx_id);
   if (tx == NULL || (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) {
-    return FEMU_SVC_ERR_ABORTED;
+    return tx != NULL && tx->deadlock_victim ? FEMU_SVC_ERR_DEADLOCK : FEMU_SVC_ERR_ABORTED;
   }
   if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
     tx_slot_release_resources(tx);
@@ -6136,6 +6197,206 @@ static bool tx_record_query_read(femu_services_t *svc,
                                  femu_i128_t now,
                                  femu_arena_t *scratch_arena) {
   return tx_record_query_read_ex(svc, tx, proj, db, sq, NULL, 0U, now, scratch_arena);
+}
+
+/* --- Pessimistic read locks (reference `store.rs` check_contention, holder_locks_writes) ---
+ *
+ * Every document an active read-write transaction read, and the range of every query it ran, is
+ * locked until the transaction ends. A write that touches a locked document is refused with
+ * `FEMU_SVC_ERR_CONTENTION` and sets `svc->tx_wait_contended`, so the server can hold the request
+ * and dispatch it again after a release, up to its wait bound (`verification/tla/FirestoreTxLocks.tla`).
+ * A commit that runs into the locks of a holder whose own waiting commit collides with the
+ * requester's locks closes a cycle: the younger of the two is aborted. */
+
+/* One document a write would change: its name and the stored bytes it would leave. */
+typedef struct {
+  femu_slice_t name;
+  bool has_after;
+  femu_slice_t after;
+  bool has_transform;
+} tx_lock_change_t;
+
+/* Whether stored `raw` of `name` passes `filter`; what cannot be decoded or evaluated passes, so a
+ * lock is never narrower than the scan. */
+static bool tx_lock_doc_passes(femu_slice_t name,
+                               femu_slice_t raw,
+                               const femu_query_filter_t *filter,
+                               femu_arena_t *arena) {
+  femu_fs_doc_t doc;
+  bool oom = false;
+  if (!decode_stored_doc_bytes_ex(name, raw, arena, &doc, &oom)) return true;
+  bool matched = eval_query_filter_checked(&doc, filter, arena, &oom);
+  return oom || matched;
+}
+
+/* Whether a query's lock covers a change (reference `range_covers_document`): the document is in
+ * the query's scope and, under a filter, its stored version or the version the write leaves passes
+ * it. Ordering, cursors, offset and limit are ignored; a transformed result is always covered. */
+static bool tx_lock_query_covers(const femu_services_t *svc,
+                                 const femu_tx_query_rec_t *rec,
+                                 const tx_lock_change_t *ch,
+                                 femu_arena_t *arena) {
+  femu_doc_path_view_t vw;
+  if (femu_firestore_parse_document_path(ch->name, &vw) != FEMU_PATH_OK) return true;
+  if (!doc_matches_collection_scope(&vw, rec->sq.parent_doc, rec->sq.collection_id, rec->sq.all_descendants)) {
+    return false;
+  }
+  if (rec->sq.where == NULL || ch->has_transform) return true;
+  femu_slice_t before = femu_slice_from_bytes(NULL, 0U);
+  if (femu_btree_get(svc->firestore_store, ch->name, &before) &&
+      tx_lock_doc_passes(ch->name, before, rec->sq.where, arena)) {
+    return true;
+  }
+  return ch->has_after && tx_lock_doc_passes(ch->name, ch->after, rec->sq.where, arena);
+}
+
+/* Whether the locks of `holder` cover any of `chs`. */
+static bool tx_locks_cover(const femu_services_t *svc,
+                           const femu_tx_entry_t *holder,
+                           const tx_lock_change_t *chs,
+                           size_t n,
+                           femu_arena_t *arena) {
+  for (size_t c = 0U; c < n; c++) {
+    for (size_t k = 0U; k < holder->read_key_count; k++) {
+      if (holder->read_key_lens[k] == chs[c].name.len &&
+          memcmp(holder->read_keys[k], chs[c].name.ptr, chs[c].name.len) == 0) {
+        return true;
+      }
+    }
+    for (size_t q = 0U; q < holder->query_count; q++) {
+      if (tx_lock_query_covers(svc, &holder->queries[q], &chs[c], arena)) return true;
+    }
+  }
+  return false;
+}
+
+/* Whether `holder` waits to commit writes that `requester`'s locks cover: the two would wait on
+ * each other. */
+static bool tx_wait_collides(const femu_services_t *svc,
+                             const femu_tx_entry_t *holder,
+                             const femu_tx_entry_t *requester,
+                             femu_arena_t *arena) {
+  if (holder->wait_owner == 0ULL || holder->wait_write_count == 0U) return false;
+  tx_lock_change_t *pend = (tx_lock_change_t *)femu_arena_alloc(arena, holder->wait_write_count * sizeof(*pend));
+  if (pend == NULL) return false;
+  for (size_t i = 0U; i < holder->wait_write_count; i++) {
+    const femu_tx_wait_write_t *w = &holder->wait_writes[i];
+    pend[i].name = femu_slice_from_bytes((const uint8_t *)w->name, w->name_len);
+    pend[i].has_after = w->has_after;
+    pend[i].after = femu_slice_from_bytes(w->after, w->after_len);
+    pend[i].has_transform = w->has_transform;
+  }
+  return tx_locks_cover(svc, requester, pend, holder->wait_write_count, arena);
+}
+
+/* Records that a commit of `tx` waits, on behalf of request `owner`, to make `chs`. Without memory
+ * the record is left out: the wait still ends by its bound, only a cycle goes undetected. */
+static void tx_wait_record_set(femu_tx_entry_t *tx, uint64_t owner, const tx_lock_change_t *chs, size_t n) {
+  tx_wait_record_clear(tx);
+  femu_tx_wait_write_t *ws = (femu_tx_wait_write_t *)calloc(n, sizeof(*ws));
+  if (ws == NULL) return;
+  for (size_t i = 0U; i < n; i++) {
+    ws[i].name = (char *)malloc(chs[i].name.len + 1U);
+    ws[i].after = chs[i].has_after ? (uint8_t *)malloc(chs[i].after.len + 1U) : NULL;
+    if (ws[i].name == NULL || (chs[i].has_after && ws[i].after == NULL)) {
+      for (size_t j = 0U; j <= i; j++) {
+        free(ws[j].name);
+        free(ws[j].after);
+      }
+      free(ws);
+      return;
+    }
+    if (chs[i].name.len > 0U) memcpy(ws[i].name, chs[i].name.ptr, chs[i].name.len);
+    ws[i].name_len = chs[i].name.len;
+    if (chs[i].has_after && chs[i].after.len > 0U) memcpy(ws[i].after, chs[i].after.ptr, chs[i].after.len);
+    ws[i].after_len = chs[i].has_after ? chs[i].after.len : 0U;
+    ws[i].has_after = chs[i].has_after;
+    ws[i].has_transform = chs[i].has_transform;
+  }
+  tx->wait_writes = ws;
+  tx->wait_write_count = n;
+  tx->wait_owner = owner;
+}
+
+/* Ends `tx` as the victim of a lock cycle. */
+static void tx_abort_as_deadlock_victim(femu_tx_entry_t *tx) {
+  tx_slot_release_resources(tx);
+  tx->state = FEMU_TX_SLOT_TERMINATED;
+  tx->deadlock_victim = true;
+}
+
+/* Whether `a` began before `b` (begin instant, then id: ids are issued in begin order). */
+static bool tx_is_older(const femu_tx_entry_t *a, const femu_tx_entry_t *b) {
+  int c = femu_i128_cmp(a->created_ns, b->created_ns);
+  return c < 0 || (c == 0 && a->tx_id < b->tx_id);
+}
+
+/* The lock check of a write of `chs` in database `db_hash` by transaction `own` (`NULL` outside a
+ * transaction). `FEMU_SVC_OK` when no other active read-write transaction's locks cover it. */
+static femu_svc_err_t tx_lock_check(femu_services_t *svc,
+                                    femu_tx_entry_t *own,
+                                    uint64_t db_hash,
+                                    const tx_lock_change_t *chs,
+                                    size_t n,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena) {
+  /* Each attempt states its wait anew. */
+  if (own != NULL) tx_wait_record_clear(own);
+  if (n == 0U) return FEMU_SVC_OK;
+  femu_tx_entry_t *holders[FEMU_MAX_ACTIVE_TX];
+  bool cycle[FEMU_MAX_ACTIVE_TX];
+  size_t hn = 0U;
+  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+    femu_tx_entry_t *h = &svc->txs[i];
+    if (h == own || h->state != FEMU_TX_SLOT_ACTIVE_RW || h->db_hash64 != db_hash) continue;
+    if (tx_entry_is_expired(now, h->created_ns, h->last_used_ns)) {
+      /* A holder past its budget ends here and frees its locks (reference `prune_transactions`). */
+      tx_slot_release_resources(h);
+      h->state = FEMU_TX_SLOT_TERMINATED;
+      continue;
+    }
+    if (!tx_locks_cover(svc, h, chs, n, arena)) continue;
+    holders[hn] = h;
+    cycle[hn] = own != NULL && tx_wait_collides(svc, h, own, arena);
+    hn++;
+  }
+  if (hn == 0U) return FEMU_SVC_OK;
+  if (own != NULL) {
+    for (size_t i = 0U; i < hn; i++) {
+      if (cycle[i] && tx_is_older(holders[i], own)) {
+        tx_abort_as_deadlock_victim(own);
+        return FEMU_SVC_ERR_DEADLOCK;
+      }
+    }
+    bool remaining = false;
+    for (size_t i = 0U; i < hn; i++) {
+      if (cycle[i]) {
+        tx_abort_as_deadlock_victim(holders[i]);
+      } else {
+        remaining = true;
+      }
+    }
+    if (!remaining) return FEMU_SVC_OK;
+    if (svc->tx_wait_owner != 0ULL) tx_wait_record_set(own, svc->tx_wait_owner, chs, n);
+  }
+  svc->tx_wait_contended = true;
+  return FEMU_SVC_ERR_CONTENTION;
+}
+
+/* The lock check of a single-document write outside any transaction: `staged` is the tree the
+ * write would leave. */
+static femu_svc_err_t tx_lock_check_single(femu_services_t *svc,
+                                           const femu_doc_path_view_t *vw,
+                                           femu_slice_t doc_name,
+                                           const femu_cow_btree_t *staged,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena) {
+  tx_lock_change_t ch;
+  ch.name = doc_name;
+  ch.after = femu_slice_from_bytes(NULL, 0U);
+  ch.has_after = femu_btree_get(staged, doc_name, &ch.after);
+  ch.has_transform = false;
+  return tx_lock_check(svc, NULL, tx_compute_db_hash64(vw->project_id, vw->database_id), &ch, 1U, now, arena);
 }
 
 typedef struct {
@@ -6386,7 +6647,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     if (ve != FEMU_SVC_OK) return ve;
     tx = tx_find_slot(svc, tx_id);
     if (tx == NULL || (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) {
-      return FEMU_SVC_ERR_ABORTED;
+      return tx != NULL && tx->deadlock_victim ? FEMU_SVC_ERR_DEADLOCK : FEMU_SVC_ERR_ABORTED;
     }
     if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
       tx_slot_release_resources(tx);
@@ -6655,6 +6916,28 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         }
         return rerr;
       }
+    }
+  }
+
+  /* Another active read-write transaction's locks: the write waits or is refused, and changes
+   * nothing (a deadlock victim among the requester and the holders has ended already). */
+  if (wcnt > 0U) {
+    tx_lock_change_t *chs = (tx_lock_change_t *)femu_arena_alloc(arena, wcnt * sizeof(*chs));
+    if (chs == NULL) {
+      femu_btree_destroy(out_final_tree);
+      return FEMU_SVC_ERR_OOM;
+    }
+    for (size_t i = 0U; i < wcnt; i++) {
+      chs[i].name = staged[i].doc_name;
+      chs[i].after = femu_slice_from_bytes(NULL, 0U);
+      chs[i].has_after = femu_btree_get(out_final_tree, staged[i].doc_name, &chs[i].after);
+      chs[i].has_transform = ops[i].transform_count > 0U;
+    }
+    femu_tx_entry_t *own = (tx != NULL && tx->state == FEMU_TX_SLOT_ACTIVE_RW) ? tx : NULL;
+    femu_svc_err_t lerr = tx_lock_check(svc, own, tx_compute_db_hash64(proj, db), chs, wcnt, now, arena);
+    if (lerr != FEMU_SVC_OK) {
+      femu_btree_destroy(out_final_tree);
+      return lerr;
     }
   }
 
@@ -7732,6 +8015,311 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   return true;
 }
 
+/* --- PartitionQuery (reference `partition.rs`, `local.rs` partition_query, `rest/mod.rs`) ---
+ *
+ * A collection group ordered by `__name__` is split at sampled keys: a key is a sample when an
+ * FNV-1a hash of its relative path is a multiple of 141; a request for `partitionCount` cursors
+ * gets that many samples in the order of a second hash, returned in key order. A small group has no
+ * sample, and so no cursor. The official emulator answers UNIMPLEMENTED; the reference serves it. */
+
+#define FS_PARTITION_SAMPLE_ONE_IN 141U
+#define FS_PARTITION_SHAPE_REFUSAL                                                                          \
+  "PartitionQuery requires a collection group query ordered by __name__ only (no filters, order bys, limits, " \
+  "offsets or cursors)"
+
+/* FNV-1a over `salt`, then the bytes of `rel` (`collection/document/...`), as `partition.rs` key_hash. */
+static uint64_t fs_partition_key_hash(const char *salt, femu_slice_t rel) {
+  uint64_t h = 0xCBF29CE484222325ULL;
+  for (const char *p = salt; *p != '\0'; p++) h = (h ^ (uint64_t)(uint8_t)*p) * 0x00000100000001B3ULL;
+  for (size_t i = 0U; i < rel.len; i++) h = (h ^ (uint64_t)rel.ptr[i]) * 0x00000100000001B3ULL;
+  return h;
+}
+
+typedef struct {
+  uint64_t priority;
+  size_t index; /* Position in key order */
+} fs_partition_sample_t;
+
+static int fs_partition_sample_cmp(const void *a, const void *b) {
+  const fs_partition_sample_t *x = (const fs_partition_sample_t *)a;
+  const fs_partition_sample_t *y = (const fs_partition_sample_t *)b;
+  if (x->priority != y->priority) return x->priority < y->priority ? -1 : 1;
+  return x->index < y->index ? -1 : (x->index > y->index ? 1 : 0);
+}
+
+static int fs_size_cmp(const void *a, const void *b) {
+  size_t x = *(const size_t *)a;
+  size_t y = *(const size_t *)b;
+  return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* The cursors for `count` over `docs` (in key order): indexes into `docs`, in key order. */
+static femu_svc_err_t fs_partition_cursors(const femu_fs_doc_t *docs,
+                                           size_t doc_count,
+                                           size_t count,
+                                           femu_arena_t *arena,
+                                           size_t **out_idx,
+                                           size_t *out_n) {
+  *out_idx = NULL;
+  *out_n = 0U;
+  if (doc_count == 0U || count == 0U) return FEMU_SVC_OK;
+  fs_partition_sample_t *samples =
+      (fs_partition_sample_t *)femu_arena_alloc(arena, doc_count * sizeof(fs_partition_sample_t));
+  if (samples == NULL) return FEMU_SVC_ERR_OOM;
+  size_t n = 0U;
+  for (size_t i = 0U; i < doc_count; i++) {
+    femu_doc_path_view_t vw;
+    if (femu_firestore_parse_document_path(docs[i].name, &vw) != FEMU_PATH_OK) continue;
+    if (fs_partition_key_hash("sample", vw.relative_path) % FS_PARTITION_SAMPLE_ONE_IN != 0U) continue;
+    samples[n].priority = fs_partition_key_hash("priority", vw.relative_path);
+    samples[n].index = i;
+    n++;
+  }
+  if (n == 0U) return FEMU_SVC_OK;
+  qsort(samples, n, sizeof(samples[0]), fs_partition_sample_cmp);
+  size_t take = n < count ? n : count;
+  size_t *idx = (size_t *)femu_arena_alloc(arena, take * sizeof(size_t));
+  if (idx == NULL) return FEMU_SVC_ERR_OOM;
+  for (size_t i = 0U; i < take; i++) idx[i] = samples[i].index;
+  qsort(idx, take, sizeof(size_t), fs_size_cmp);
+  *out_idx = idx;
+  *out_n = take;
+  return FEMU_SVC_OK;
+}
+
+/* What the reference answers for a parsed query's shape (`partition.rs` check_query, then the
+ * order and filter check of `local.rs`): a refusal (its text), or NULL with `*out_split` saying
+ * whether the query is split at all (not a kindless group, nor one without an explicit order). */
+static const char *fs_partition_check_query(const femu_structured_query_t *sq, bool *out_split) {
+  *out_split = false;
+  if (sq->collection_id.len == 0U && sq->all_descendants) return NULL;
+  if (!sq->all_descendants) return "Query must select all descendant collections.";
+  if (sq->has_limit) return "Query limit is not supported.";
+  if (sq->offset != 0U) return "Query offset is not supported.";
+  if (sq->start_at.present) return "Query start cursors are not supported.";
+  if (sq->end_at.present) return "Query end cursors are not supported.";
+  if (sq->order_count == 0U) return NULL;
+  for (size_t i = 0U; i < sq->order_count; i++) {
+    if (!femu_slice_eq(sq->order_by[i].field_path, femu_slice_from_cstr("__name__")) || sq->order_by[i].descending) {
+      return FS_PARTITION_SHAPE_REFUSAL;
+    }
+  }
+  if (sq->where != NULL) return FS_PARTITION_SHAPE_REFUSAL;
+  *out_split = true;
+  return NULL;
+}
+
+/* The request a page token is bound to: the database, the group, the count, the read time asked
+ * for, and the session (a token from before a reset or a wipe is refused). `version` is folded in
+ * by `fs_partition_token_bound`, so a token cannot be edited to read another snapshot. */
+static uint64_t fs_partition_fingerprint(const femu_services_t *svc,
+                                         femu_slice_t proj,
+                                         femu_slice_t db,
+                                         femu_slice_t collection_id,
+                                         size_t count,
+                                         bool has_read_time,
+                                         femu_i128_t read_time) {
+  char nums[96];
+  int n = snprintf(nums, sizeof(nums), "%zu|%d|%lld|%llu", count, has_read_time ? 1 : 0,
+                   (long long)read_time.hi, (unsigned long long)read_time.lo);
+  uint64_t h = fs_fnv1a(0xCBF29CE484222325ULL, femu_slice_from_cstr("PartitionQuery"));
+  h = fs_fnv1a(h, proj);
+  h = fs_fnv1a(h, db);
+  h = fs_fnv1a(h, collection_id);
+  h = fs_fnv1a(h, femu_slice_from_bytes((const uint8_t *)nums, n > 0 ? (size_t)n : 0U));
+  return fs_fnv1a_session(h, svc);
+}
+
+static uint64_t fs_partition_token_bound(uint64_t fingerprint, uint64_t version) {
+  uint64_t h = fingerprint;
+  for (int s = 56; s >= 0; s -= 8) h = (h ^ ((version >> (unsigned)s) & 0xFFU)) * 0x00000100000001B3ULL;
+  return h;
+}
+
+/* Reads one decimal `uint64_t` of `s` from `*pos` up to `stop` (or the end); false when empty,
+ * not decimal, or out of range. */
+static bool fs_partition_token_u64(femu_slice_t s, size_t *pos, char stop, uint64_t *out) {
+  uint64_t v = 0U;
+  size_t start = *pos;
+  while (*pos < s.len && s.ptr[*pos] != (uint8_t)stop) {
+    uint8_t ch = s.ptr[*pos];
+    if (ch < '0' || ch > '9') return false;
+    if (v > (UINT64_MAX - (uint64_t)(ch - '0')) / 10U) return false;
+    v = v * 10U + (uint64_t)(ch - '0');
+    (*pos)++;
+  }
+  if (*pos == start) return false;
+  *out = v;
+  return true;
+}
+
+/* `<version>:<bound>:<index>`, the reference's token shape; the version is the read time in
+ * nanoseconds since the epoch. */
+static bool fs_partition_token_parse(femu_slice_t tok, uint64_t *version, uint64_t *bound, uint64_t *index) {
+  size_t pos = 0U;
+  if (!fs_partition_token_u64(tok, &pos, ':', version) || pos >= tok.len) return false;
+  pos++;
+  if (!fs_partition_token_u64(tok, &pos, ':', bound) || pos >= tok.len) return false;
+  pos++;
+  return fs_partition_token_u64(tok, &pos, ':', index) && pos == tok.len;
+}
+
+#define FS_PARTITION_REFUSE(msg)                                                                              \
+  return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", (msg), out_status, out_reason, \
+                        out_content_type, out_body)
+
+/* REST `:partitionQuery` on `parent_rel` (empty: the database root; anything else is an ancestor
+ * query, which is refused). */
+static bool rest_partition_query(femu_services_t *svc,
+                                 femu_slice_t proj,
+                                 femu_slice_t db,
+                                 femu_slice_t parent_rel,
+                                 femu_slice_t body,
+                                 bool admin_bypass,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_slice_t *out_body) {
+  static const char *const kKeys[] = {"structuredQuery", "partitionCount", "pageToken",
+                                      "pageSize",        "readTime",       "requestOptions"};
+  femu_json_val_t jbody;
+  femu_json_err_t jerr = femu_json_parse(body.len > 0U ? body : femu_slice_from_cstr("{}"), arena, &jbody);
+  if (jerr == FEMU_JSON_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
+  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT ||
+      !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
+    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  }
+  if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
+  const femu_json_val_t *jsq = femu_json_object_get(&jbody, femu_slice_from_cstr("structuredQuery"));
+  if (jsq == NULL) FS_PARTITION_REFUSE("Query is required.");
+  femu_structured_query_t sq;
+  if (!parse_json_structured_query(jsq, femu_slice_from_cstr(""), arena, &sq)) {
+    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  }
+  /* `partitionCount`: an int64, as a string or a number; absent is 0. */
+  int64_t count = 0;
+  const femu_json_val_t *jcount = femu_json_object_get(&jbody, femu_slice_from_cstr("partitionCount"));
+  if (jcount != NULL) {
+    bool ok = false;
+    if (jcount->kind == FEMU_JSON_STRING) {
+      ok = parse_i64_decimal_slice(jcount->u.str_val, &count);
+    } else if (jcount->kind == FEMU_JSON_INT64) {
+      count = jcount->u.int64_val;
+      ok = true;
+    }
+    if (!ok) FS_PARTITION_REFUSE("partitionCount must be an integer");
+  }
+  femu_slice_t page_token = femu_slice_from_cstr("");
+  const femu_json_val_t *jtok = femu_json_object_get(&jbody, femu_slice_from_cstr("pageToken"));
+  if (jtok != NULL && jtok->kind != FEMU_JSON_NULL) {
+    if (jtok->kind != FEMU_JSON_STRING) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    page_token = jtok->u.str_val;
+  }
+  int64_t page_size = 0;
+  if (!fs_json_int32(femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize")), &page_size)) {
+    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  }
+  bool has_read_time = false;
+  femu_i128_t read_time = femu_i128_from_sec_nanos(0, 0U);
+  const femu_json_val_t *jrt = femu_json_object_get(&jbody, femu_slice_from_cstr("readTime"));
+  if (jrt != NULL && jrt->kind != FEMU_JSON_NULL) {
+    if (jrt->kind != FEMU_JSON_STRING || femu_parse_rfc3339(jrt->u.str_val, &read_time, NULL) != FEMU_CLOCK_OK) {
+      FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    }
+    has_read_time = true;
+  }
+
+  /* The checks of `local.rs` partition_query, in its order. */
+  if (parent_rel.len > 0U) FS_PARTITION_REFUSE("Ancestor queries are not supported.");
+  if (count <= 0) FS_PARTITION_REFUSE("Partition count must be greater than zero.");
+  if (page_size < 0) FS_PARTITION_REFUSE("Page size must be nonnegative.");
+  if (sq.find_nearest.present) {
+    return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", "PartitionQuery does not support findNearest",
+                          out_status, out_reason, out_content_type, out_body);
+  }
+  bool split = false;
+  const char *refusal = fs_partition_check_query(&sq, &split);
+  if (refusal != NULL) FS_PARTITION_REFUSE(refusal);
+
+  uint64_t fingerprint =
+      fs_partition_fingerprint(svc, proj, db, sq.collection_id, (size_t)count, has_read_time, read_time);
+  bool has_token_version = false;
+  uint64_t token_version = 0U;
+  uint64_t start = 0U;
+  if (page_token.len > 0U) {
+    uint64_t bound = 0U;
+    if (!fs_partition_token_parse(page_token, &token_version, &bound, &start)) {
+      FS_PARTITION_REFUSE("invalid page token");
+    }
+    if (bound != fs_partition_token_bound(fingerprint, token_version)) FS_PARTITION_REFUSE("Invalid page token.");
+    has_token_version = true;
+  }
+  /* The version the cuts are computed at: the token's, else the read time asked for, else now. */
+  femu_i128_t version_ns;
+  const femu_cow_btree_t *rtree = svc->firestore_store;
+  if (has_token_version) {
+    version_ns.hi = 0;
+    version_ns.lo = token_version;
+    if (femu_i128_cmp(version_ns, eff_firestore_now(svc, now)) > 0) FS_PARTITION_REFUSE("Invalid page token.");
+    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
+    if (rerr != FEMU_SVC_OK) FS_LIST_FAIL(rerr);
+  } else if (has_read_time) {
+    version_ns = read_time;
+    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
+    if (rerr != FEMU_SVC_OK) FS_LIST_FAIL(rerr);
+  } else {
+    version_ns = observe_firestore_read_ns(svc, now);
+  }
+  if (version_ns.hi != 0) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+
+  size_t *cuts = NULL;
+  size_t cut_count = 0U;
+  femu_fs_doc_t *docs = NULL;
+  if (split) {
+    size_t dcnt = 0U;
+    femu_svc_err_t qerr =
+        femu_fs_run_query_ex(svc, proj, db, &sq, rtree, false, NULL, true, now, arena, &docs, &dcnt, NULL);
+    if (qerr != FEMU_SVC_OK) FS_LIST_FAIL(qerr);
+    femu_svc_err_t perr = fs_partition_cursors(docs, dcnt, (size_t)count, arena, &cuts, &cut_count);
+    if (perr != FEMU_SVC_OK) FS_LIST_FAIL(perr);
+  }
+  if (start > (uint64_t)cut_count) FS_PARTITION_REFUSE("invalid page_token");
+  size_t page = page_size > 0 ? (size_t)page_size : (cut_count > 0U ? cut_count : 1U);
+  size_t end = (size_t)start + page;
+  if (end > cut_count || end < (size_t)start) end = cut_count;
+
+  /* proto3 JSON: an empty list and a false `before` are left out. */
+  svc_buf_t rb;
+  sbuf_init(&rb, arena, 128U);
+  (void)sbuf_put_byte(&rb, '{');
+  if (end > (size_t)start) {
+    (void)sbuf_puts(&rb, "\"partitions\":[");
+    for (size_t i = (size_t)start; i < end; i++) {
+      if (i > (size_t)start) (void)sbuf_put_byte(&rb, ',');
+      (void)sbuf_puts(&rb, "{\"values\":[{\"referenceValue\":");
+      (void)sbuf_put_json_str(&rb, docs[cuts[i]].name);
+      (void)sbuf_puts(&rb, "}]}");
+    }
+    (void)sbuf_put_byte(&rb, ']');
+  }
+  if (end < cut_count) {
+    char next[96];
+    int n = snprintf(next, sizeof(next), "%llu:%llu:%zu", (unsigned long long)version_ns.lo,
+                     (unsigned long long)fs_partition_token_bound(fingerprint, version_ns.lo), end);
+    if (end > (size_t)start) (void)sbuf_put_byte(&rb, ',');
+    (void)sbuf_puts(&rb, "\"nextPageToken\":");
+    (void)sbuf_put_json_str(&rb, femu_slice_from_bytes((const uint8_t *)next, n > 0 ? (size_t)n : 0U));
+  }
+  (void)sbuf_put_byte(&rb, '}');
+  if (!sbuf_finish_arena(&rb, out_body)) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
 static bool encode_pb_write_result_msg(svc_buf_t *b, uint32_t field_no, const fs_staged_write_t *sw);
 
 /* `BatchWrite` refuses a request as a whole when a write names a malformed document or another
@@ -7796,6 +8384,9 @@ static void fs_batch_write_apply(femu_services_t *svc,
     femu_svc_err_t werr = stage_write_batch(svc, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
                                             auth, admin_bypass, now, arena, &final_tree, &staged, &commit_ns,
                                             &has_mut, &matched_tx);
+    /* A batch is not atomic and does not wait: a write refused for contention keeps ABORTED in its
+     * status (reference `local.rs` batch_write). */
+    svc->tx_wait_contended = false;
     if (werr == FEMU_SVC_OK) {
       /* The result is formatted before the tree is adopted: `staged` stays valid either way. */
       if (!try_commit_staged_write_batch(
@@ -9329,6 +9920,17 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       return rest_list_collection_ids(svc, proj, db, lc_parent, req->body, admin_bypass, now, arena, out_status,
                                       out_reason, out_content_type, out_body);
     }
+    if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("partitionQuery"))) {
+      /* The parent is the database root (a document below it is an ancestor query, which is
+       * refused after the body is read), never a collection. */
+      if (rp.segment_count != 6U && (rp.segment_count < 8U || ((rp.segment_count - 6U) % 2U) != 0U)) {
+        return reply_svc_err(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t pq_parent = rp.segment_count > 6U ? rp.segments[6] : femu_slice_from_cstr("");
+      return rest_partition_query(svc, proj, db, pq_parent, req->body, admin_bypass, now, arena, out_status,
+                                  out_reason, out_content_type, out_body);
+    }
 
     /* 5a. `:runQuery` */
     if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
@@ -10062,6 +10664,8 @@ static uint32_t svc_err_to_grpc_code(femu_svc_err_t err, const char **out_msg) {
     case FEMU_SVC_ERR_RESOURCE_EXHAUSTED: *out_msg = "Resource exhausted"; return FEMU_GRPC_RESOURCE_EXHAUSTED;
     case FEMU_SVC_ERR_FAILED_PRECONDITION:*out_msg = "Precondition failed"; return 9U;     /* FAILED_PRECONDITION */
     case FEMU_SVC_ERR_ABORTED:            *out_msg = "Transaction aborted"; return FEMU_GRPC_ABORTED;
+    case FEMU_SVC_ERR_CONTENTION:         *out_msg = FS_TX_TOO_MUCH_CONTENTION; return FEMU_GRPC_ABORTED;
+    case FEMU_SVC_ERR_DEADLOCK:           *out_msg = FS_TX_CROSS_TRANSACTION_CONTENTION; return FEMU_GRPC_ABORTED;
     case FEMU_SVC_ERR_UNIMPLEMENTED:      *out_msg = "Unimplemented"; return FEMU_GRPC_UNIMPLEMENTED;
     case FEMU_SVC_ERR_UNAUTHENTICATED:    *out_msg = "Unauthenticated"; return 16U;        /* UNAUTHENTICATED */
     default:                              *out_msg = "Internal error"; return FEMU_GRPC_INTERNAL;
