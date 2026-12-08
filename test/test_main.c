@@ -12788,6 +12788,20 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
   CHECK(strstr(cap.delete_json, "\"creationTime\":\"2023-11-14T23:03:20Z\"") != NULL);
   CHECK(strstr(cap.delete_json, "\"lastSignInTime\":\"2023-11-14T23:04:20Z\"") != NULL);
 
+  /* 5b. Instants before 1970 survive a rewrite of the record. */
+  {
+    femu_i128_t before_epoch = femu_i128_from_sec_nanos(-1LL, 999000000U);
+    femu_i128_t after_epoch = femu_i128_from_sec_nanos(100LL, 0U);
+    static const char kOld[] = "{\"localId\":\"old1\",\"email\":\"old@example.com\",\"password\":\"pw123456\"}";
+    CHECK(m6_dispatch_req(&svc, &arena, before_epoch, "POST", "/v1/accounts:signUp", "", &admin_h, 1U,
+                          femu_slice_from_cstr(kOld), xh, &xhc, &rbody) == 200U);
+    CHECK(strstr(ts_lookup(&svc, &arena, t3, "{\"localId\":[\"old1\"]}"), "\"createdAt\":\"-1\"") != NULL);
+    CHECK(m6_dispatch_req(&svc, &arena, after_epoch, "POST", "/v1/projects/p1/accounts:update", "", &admin_h, 1U,
+                          femu_slice_from_cstr("{\"localId\":\"old1\",\"displayName\":\"Old\"}"), xh, &xhc, &rbody) == 200U);
+    lk = ts_lookup(&svc, &arena, t3, "{\"localId\":[\"old1\"]}");
+    CHECK(strstr(lk, "Old") != NULL && strstr(lk, "\"createdAt\":\"-1\"") != NULL);
+  }
+
   /* 6. An account an admin created never signed in. */
   CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:signUp", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"localId\":\"adm1\",\"email\":\"adm@example.com\",\"password\":\"pw123456\"}"),
@@ -12879,6 +12893,16 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
     memset(dbl + n, 'a', 984U);
     snprintf(dbl + n + 984U, sizeof(dbl) - n - 984U, "\",\"n\":0.1},\"updateMask\":\"customClaims\"}}");
   }
+  /* 400 three-byte letters: 408 characters, 1208 bytes. Stored claims are bounded in bytes too. */
+  static char wide[1400];
+  {
+    size_t n = (size_t)snprintf(wide, sizeof(wide), "{\"userRecord\":{\"customClaims\":{\"k\":\"");
+    for (size_t i = 0U; i < 400U; i++) {
+      memcpy(wide + n, "\xe3\x81\x82", 3U);
+      n += 3U;
+    }
+    snprintf(wide + n, sizeof(wide) - n, "\"},\"updateMask\":\"customClaims\"}}");
+  }
   const struct {
     int kind; /* which hook answers */
     const char *answer;
@@ -12925,6 +12949,7 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
       {0, big, 400U, "((The customClaims payload should not exceed 1000 characters.))", NULL, NULL},
       {0, fits, 200U, NULL, "\"k\":\"aaaa", NULL},
       {0, dbl, 200U, NULL, "\"k\":\"aaaa", NULL},
+      {0, wide, 400U, "((Invalid customClaims: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1208 exceeds maximum 1000.", NULL, NULL},
       {0, "{\"userRecord\":{\"displayName\":0.1,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"0.1\"", NULL},
       {0, "{\"userRecord\":{\"displayName\":1e21,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"1e+21\"", NULL},
       {0, "{\"userRecord\":{\"displayName\":-12.5,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"-12.5\"", NULL},

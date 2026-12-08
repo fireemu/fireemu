@@ -139,15 +139,18 @@ typedef struct {
   int64_t last_refresh_at_ms;
 } auth_user_rec_t;
 
-/* A stored millisecond epoch: decimal digits only (what this file writes), within int64. */
+/* A stored millisecond epoch: an optional minus sign (an instant before 1970) and decimal digits, as this
+ * file writes it, within int64. */
 static bool auth_parse_millis(femu_slice_t s, int64_t *out) {
-  if (s.len == 0U || s.len > 18U) return false;
+  bool negative = s.len > 0U && s.ptr[0] == (uint8_t)'-';
+  size_t first = negative ? 1U : 0U;
+  if (s.len == first || s.len - first > 18U) return false;
   int64_t v = 0;
-  for (size_t i = 0U; i < s.len; i++) {
+  for (size_t i = first; i < s.len; i++) {
     if (s.ptr[i] < (uint8_t)'0' || s.ptr[i] > (uint8_t)'9') return false;
     v = v * 10 + (int64_t)(s.ptr[i] - (uint8_t)'0');
   }
-  *out = v;
+  *out = negative ? -v : v;
   return true;
 }
 
@@ -749,9 +752,9 @@ static size_t auth_js_number_text(double d, char out[40]) {
   return o;
 }
 
-/* Length of `JSON.stringify(v)` in UTF-16 units: the compact text with numbers as JavaScript writes them,
- * each code point one unit and each four-byte one two. */
-static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena, size_t *out_len) {
+/* Length of the compact JSON text of `v` with numbers as JavaScript writes them: in UTF-16 units (each code
+ * point one unit, each four-byte one two), which is `JSON.stringify(v).length`, or in UTF-8 bytes. */
+static bool auth_json_text_len(const femu_json_val_t *v, bool utf8_bytes, femu_arena_t *arena, size_t *out_len) {
   size_t n = 0U;
   switch (v->kind) {
     case FEMU_JSON_DOUBLE: {
@@ -763,7 +766,7 @@ static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena,
       n = 2U + (v->u.array_val.count > 1U ? v->u.array_val.count - 1U : 0U);
       for (size_t i = 0U; i < v->u.array_val.count; i++) {
         size_t item = 0U;
-        if (!auth_js_stringify_len(&v->u.array_val.items[i], arena, &item)) return false;
+        if (!auth_json_text_len(&v->u.array_val.items[i], utf8_bytes, arena, &item)) return false;
         n += item;
       }
       break;
@@ -775,8 +778,8 @@ static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena,
         key_val.kind = FEMU_JSON_STRING;
         key_val.u.str_val = v->u.object_val.members[i].key;
         size_t kl = 0U, vl = 0U;
-        if (!auth_js_stringify_len(&key_val, arena, &kl) ||
-            !auth_js_stringify_len(v->u.object_val.members[i].value, arena, &vl)) {
+        if (!auth_json_text_len(&key_val, utf8_bytes, arena, &kl) ||
+            !auth_json_text_len(v->u.object_val.members[i].value, utf8_bytes, arena, &vl)) {
           return false;
         }
         n += kl + 1U + vl;
@@ -785,6 +788,10 @@ static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena,
     default: {
       femu_slice_t text;
       if (femu_json_write(v, arena, &text) != FEMU_JSON_OK) return false;
+      if (utf8_bytes) {
+        n = text.len;
+        break;
+      }
       for (size_t i = 0U; i < text.len; i++) {
         if ((text.ptr[i] & 0xC0U) != 0x80U) n += text.ptr[i] >= 0xF0U ? 2U : 1U;
       }
@@ -793,6 +800,10 @@ static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena,
   }
   *out_len = n;
   return true;
+}
+
+static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena, size_t *out_len) {
+  return auth_json_text_len(v, false, arena, out_len);
 }
 
 /* A text member of a blocking answer (`blocking_string`): a string, a number or boolean as its text,
@@ -961,9 +972,15 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   /* Strict fail-closed validation of `200 OK` Blocking Auth JSON payload */
   size_t ov_len = strlen(overrides_buf);
   femu_json_val_t jroot;
-  if (ov_len == 0U ||
-      femu_json_parse(femu_slice_from_bytes((const uint8_t *)overrides_buf, ov_len), arena, &jroot) != FEMU_JSON_OK ||
-      jroot.kind != FEMU_JSON_OBJECT) {
+  femu_json_err_t ov_err =
+      ov_len == 0U ? FEMU_JSON_ERR_EOF
+                   : femu_json_parse(femu_slice_from_bytes((const uint8_t *)overrides_buf, ov_len), arena, &jroot);
+  if (ov_err == FEMU_JSON_ERR_OOM) {
+    /* Running out of memory here is this side's failure, not the function's refusal. */
+    (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    return false;
+  }
+  if (ov_err != FEMU_JSON_OK || jroot.kind != FEMU_JSON_OBJECT) {
     (void)femu_services_reply_json_err(
         arena,
         503U,
@@ -1025,6 +1042,16 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
       mod = true;
     } else if (femu_slice_eq(field, femu_slice_from_cstr("customClaims"))) {
       if (!auth_blocking_claims(jv, "customClaims", arena, &custom_claims, &custom_len, why, sizeof(why))) goto oom;
+      /* Stored claims are bounded in bytes as well (`set_custom_claims` -> AUTH-LIMIT-CUSTOM-CLAIMS-BYTES):
+       * text within 1000 characters can still be over 1000 bytes of UTF-8. */
+      if (why[0] == '\0') {
+        size_t stored_bytes = 0U;
+        if (!auth_json_text_len(custom_claims, true, arena, &stored_bytes)) goto oom;
+        if (stored_bytes > FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS) {
+          snprintf(why, sizeof(why), "Invalid customClaims: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: %zu exceeds maximum %u.",
+                   stored_bytes, (unsigned)FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS);
+        }
+      }
     } else if (blocking_kind == 1U && femu_slice_eq(field, femu_slice_from_cstr("sessionClaims"))) {
       if (!auth_blocking_claims(jv, "sessionClaims", arena, &session_claims, &session_len, why, sizeof(why))) goto oom;
     }
