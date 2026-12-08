@@ -8,6 +8,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13636,15 +13637,17 @@ static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
                         femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
   CHECK(strstr((const char *)rbody.ptr, "\"recordsCount\":\"0\"") != NULL);
 
-  /* 2. Second-factor enrollment: no token, a null token, a token of another type, a token that is none. */
+  /* 2. Second-factor enrollment: no token, a null token, a token of another type, a token that is none. The
+   *    enrollment routes answer a missing token as an invalid one (reference `verify_enrollment_session`). */
   static const struct {
     const char *path;
     const char *body;
     const char *want;
   } kMfa[] = {
-      {"/v2/accounts/mfaEnrollment:start", "{\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550100\"}}", "MISSING_ID_TOKEN"},
-      {"/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start", "{}", "MISSING_ID_TOKEN"},
-      {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":null}", "MISSING_ID_TOKEN"},
+      {"/v2/accounts/mfaEnrollment:start", "{\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550100\"}}", "INVALID_ID_TOKEN"},
+      {"/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start", "{}", "INVALID_ID_TOKEN"},
+      {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":null}", "INVALID_ID_TOKEN"},
+      {"/v2/accounts/mfaEnrollment:finalize", "{\"idToken\":null}", "INVALID_ID_TOKEN"},
       {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":7}", "INVALID_ID_TOKEN"},
       {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":\"\"}", "INVALID_ID_TOKEN"},
       {"/v2/accounts/mfaEnrollment:start", "{\"idToken\":\"not-a-jwt\"}", "INVALID_ID_TOKEN"},
@@ -13657,9 +13660,9 @@ static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
   /* The administrator's credential is no session either. */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v2/accounts/mfaEnrollment:start", "", &admin_h, 1U,
                         femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 400U);
-  CHECK(strstr((const char *)rbody.ptr, "MISSING_ID_TOKEN") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "INVALID_ID_TOKEN") != NULL);
 
-  /* 3. With a session the enrollment itself is not served: said so, and nothing is enrolled or sent. */
+  /* 3. A session whose address is not verified enrols nothing and is sent no code. */
   static char id_token[4096];
   static char req[4400];
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
@@ -13668,8 +13671,8 @@ static FEMU_TEST_NOINLINE void test_m8_auth_route_refusals(void) {
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", id_token, sizeof(id_token)));
   snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550100\"}}", id_token);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v2/accounts/mfaEnrollment:start", "", NULL, 0U,
-                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 501U);
-  CHECK(strstr((const char *)rbody.ptr, "\"status\":\"NOT_IMPLEMENTED\"") != NULL);
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "UNVERIFIED_EMAIL") != NULL);
   CHECK(strstr((const char *)rbody.ptr, "sessionInfo") == NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/emulator/v1/projects/p1/verificationCodes", "", NULL, 0U,
                         femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
@@ -13971,6 +13974,337 @@ static FEMU_TEST_NOINLINE void test_m8_email_privacy_config(void) {
   CHECK(c.body.len == sizeof(kOn) - 1U && memcmp(c.body.ptr, kOn, c.body.len) == 0);
   CHECK(al_req(&c, false, "PATCH", kConfig, "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false}}") == 200U);
   CHECK(c.body.len == sizeof(kOff) - 1U && memcmp(c.body.ptr, kOff, c.body.len) == 0);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* A request body built from a format; the text lives until four later calls. */
+static const char *mf_fmt(const char *fmt, ...) {
+  static char bodies[4][8192];
+  static size_t next = 0U;
+  char *out = bodies[next++ % 4U];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(out, sizeof(bodies[0]), fmt, ap);
+  va_end(ap);
+  CHECK(n > 0 && (size_t)n < sizeof(bodies[0]));
+  return out;
+}
+
+/* The last entry of the emulator's verification-code list: its code and its session. */
+static void mf_last_code(al_ctx_t *c, char code[16], char session[96]) {
+  CHECK(al_req(c, false, "GET", "/emulator/v1/projects/p1/verificationCodes", "") == 200U);
+  const char *last = NULL;
+  for (const char *p = (const char *)c->body.ptr; (p = strstr(p, "{\"phoneNumber\":")) != NULL; p++) last = p;
+  CHECK(last != NULL);
+  CHECK(m6_json_extract_string_field(last, "code", code, 16U));
+  CHECK(m6_json_extract_string_field(last, "sessionInfo", session, 96U));
+}
+
+static void mf_password_session(al_ctx_t *c, const char *email, char *id_token, size_t cap) {
+  CHECK(al_req(c, false, "POST", "/v1/accounts:signInWithPassword",
+               mf_fmt("{\"email\":\"%s\",\"password\":\"password123\"}", email)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c->body.ptr, "idToken", id_token, cap));
+}
+
+/* The phone second factor (reference `identity_toolkit.rs`: `mfa_enrollment_start`, `finalize_phone_enrollment`,
+ * `mfa_enrollment_withdraw`, `mfa_sign_in_start`, `finalize_phone_sign_in`, `finish_sign_in_*`): who may enrol,
+ * that a code is bound to its purpose, account and pending sign-in, that a refusal changes nothing, that a used
+ * code or credential is gone, and that only the account itself reaches its factors. */
+static FEMU_TEST_NOINLINE void test_m8_mfa_phone_second_factor(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  const femu_i128_t t0 = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  c.now = t0;
+  static const char kStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start";
+  static const char kFinalize[] = "/v2/accounts/mfaEnrollment:finalize";
+  static const char kWithdraw[] = "/v2/accounts/mfaEnrollment:withdraw";
+  static const char kSignInStart[] = "/v2/accounts/mfaSignIn:start";
+  static const char kSignInFinalize[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize";
+  static const char kUnsupported[] = "UNSUPPORTED_FIRST_FACTOR : MFA is not available for the given first factor.";
+  static char alice[4096], bob[4096], other[4096], code[16], session[96], session2[96], pending[256], pending2[256];
+  static char enrollment[64];
+
+  /* 1. An anonymous session and a phone session cannot carry a second factor. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signUp", "{}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", other, sizeof(other)));
+  CHECK(al_req(&c, false, "POST", kStart,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550123\"}}", other)) == 400U);
+  CHECK(al_has(&c, kUnsupported));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:sendVerificationCode", "{\"phoneNumber\":\"+15555550199\"}") == 200U);
+  mf_last_code(&c, code, session);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPhoneNumber",
+               mf_fmt("{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", session, code)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", other, sizeof(other)));
+  CHECK(al_req(&c, false, "POST", kStart,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550123\"}}", other)) == 400U);
+  CHECK(al_has(&c, kUnsupported));
+
+  /* 2. A password account needs a verified address first; the refusal sends no code. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts",
+               "{\"localId\":\"alice\",\"email\":\"alice@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts",
+               "{\"localId\":\"bob\",\"email\":\"bob@example.com\",\"emailVerified\":true,\"password\":\"password123\"}") == 200U);
+  mf_password_session(&c, "alice@example.com", alice, sizeof(alice));
+  mf_password_session(&c, "bob@example.com", bob, sizeof(bob));
+  size_t entries = svc.auth_store.entry_count;
+  CHECK(al_req(&c, false, "POST", kStart,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550123\"}}", alice)) == 400U);
+  CHECK(al_has(&c, "UNVERIFIED_EMAIL : Need to verify email first before enrolling second factors."));
+  CHECK(svc.auth_store.entry_count == entries);
+  /* An unknown session is refused as such for an unverified account too. */
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"unknown-session\",\"code\":\"000000\"}}",
+                      alice)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"alice\",\"emailVerified\":true}") == 200U);
+
+  /* 3. The request names one kind of factor; TOTP is off in a project that did not enable it; a number has
+   *    to be E.164. */
+  CHECK(al_req(&c, false, "POST", kStart, mf_fmt("{\"idToken\":\"%s\"}", alice)) == 400U);
+  CHECK(al_has(&c, "INVALID_ARGUMENT : totpEnrollmentInfo or phoneEnrollmentInfo is required"));
+  CHECK(al_req(&c, false, "POST", kStart, mf_fmt("{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", alice)) == 400U);
+  CHECK(al_has(&c, "INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))"));
+  CHECK(al_req(&c, false, "POST", kStart,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"5555550123\"}}", alice)) == 400U);
+  CHECK(al_has(&c, "INVALID_PHONE_NUMBER : Invalid format."));
+  CHECK(svc.auth_store.entry_count == entries);
+
+  /* 4. The start answers the session only: the code is read from the emulator's list, not from the answer. */
+  CHECK(al_req(&c, false, "POST", kStart,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550123\"}}", alice)) == 200U);
+  CHECK(memcmp(c.body.ptr, "{\"phoneSessionInfo\":{\"sessionInfo\":\"", 36U) == 0 && !al_has(&c, "code"));
+  mf_last_code(&c, code, session);
+  CHECK(al_has(&c, "\"phoneNumber\":\"+15555550123\""));
+  entries = svc.auth_store.entry_count;
+
+  /* 5. Refusals that change nothing: a wrong code, another account's session, a display name with a control
+   *    character, and the code used as a phone sign-in (it would sign in as the number's owner). */
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}", alice, session,
+                      strcmp(code, "000000") == 0 ? "000001" : "000000")) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_CODE\""));
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}", bob, session,
+                      code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"displayName\":\"work\\u0001phone\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
+                      "\"code\":\"%s\"}}", alice, session, code)) == 400U);
+  CHECK(al_has(&c, "INVALID_ARGUMENT : displayName must not contain control characters"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPhoneNumber",
+               mf_fmt("{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", session, code)) == 400U);
+  CHECK(al_has(&c, "INVALID_SESSION_INFO"));
+  CHECK(al_req(&c, false, "POST", kFinalize, mf_fmt("{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\"}}",
+                                                   alice, session)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MISSING_CODE\""));
+  CHECK(al_req(&c, false, "POST", kFinalize, mf_fmt("{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"code\":\"%s\"}}",
+                                                   alice, code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MISSING_SESSION_INFO\""));
+  CHECK(svc.auth_store.entry_count == entries);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"alice\",\"bob\"]}") == 200U);
+  CHECK(!al_has(&c, "mfaInfo"));
+
+  /* 6. The code enrols the number: the answer is the tokens alone, and the ID token names the factor. */
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"displayName\":\"work phone\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
+                      "\"code\":\"%s\"}}", alice, session, code)) == 200U);
+  CHECK(memcmp(c.body.ptr, "{\"idToken\":\"", 12U) == 0 && al_has(&c, "\"refreshToken\":\"") && !al_has(&c, "expiresIn"));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", other, sizeof(other)));
+  CHECK(strstr(al_token_claims(&arena, other), "\"sign_in_second_factor\":\"phone\"") != NULL);
+  CHECK(strstr(al_token_claims(&arena, other), "\"sign_in_provider\":\"password\"") != NULL);
+  CHECK(m6_json_extract_string_field(al_token_claims(&arena, other), "second_factor_identifier", enrollment,
+                                     sizeof(enrollment)));
+  CHECK(strlen(enrollment) == 28U);
+  /* The code is used up, and the number cannot be enrolled a second time. */
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}", alice, session,
+                      code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(al_req(&c, false, "POST", kStart,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+15555550123\"}}", alice)) == 400U);
+  CHECK(al_has(&c, "SECOND_FACTOR_EXISTS : Phone number already enrolled as second factor for this account."));
+  /* The administrator reads the factor with its number; the other account's record has none. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"alice\"]}") == 200U);
+  CHECK(al_has(&c, mf_fmt("\"mfaInfo\":[{\"mfaEnrollmentId\":\"%s\",\"displayName\":\"work phone\","
+                          "\"enrolledAt\":\"2023-11-14T23:20:00Z\",\"phoneInfo\":\"+15555550123\"}]", enrollment)));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:lookup", mf_fmt("{\"idToken\":\"%s\"}", bob)) == 200U);
+  CHECK(!al_has(&c, "mfaInfo"));
+
+  /* 7. A password sign-in now stops at the second factor: no token, a pending credential, and the number
+   *    with all but its last four digits hidden. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"alice@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+  CHECK(!al_has(&c, "idToken") && !al_has(&c, "refreshToken") && !al_has(&c, "displayName\":\"\""));
+  CHECK(al_has(&c, "\"kind\":\"identitytoolkit#VerifyPasswordResponse\"") && al_has(&c, "\"registered\":true") &&
+        al_has(&c, "\"localId\":\"alice\"") && al_has(&c, "\"email\":\"alice@example.com\"") &&
+        al_has(&c, "\"phoneInfo\":\"+*******0123\"") && !al_has(&c, "+15555550123"));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending, sizeof(pending)));
+  /* A wrong password still does not reach the second factor. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"alice@example.com\",\"password\":\"password124\"}") == 400U);
+  CHECK(!al_has(&c, "mfaPendingCredential"));
+
+  /* 8. The second factor's start: both members, then the credential, then the factor. */
+  CHECK(al_req(&c, false, "POST", kSignInStart, mf_fmt("{\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", enrollment)) == 400U);
+  CHECK(al_has(&c, "MISSING_MFA_PENDING_CREDENTIAL : Request does not have MFA pending credential."));
+  CHECK(al_req(&c, false, "POST", kSignInStart, mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneSignInInfo\":{}}", pending)) == 400U);
+  CHECK(al_has(&c, "MISSING_MFA_ENROLLMENT_ID : No second factor identifier is provided."));
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%sx\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending,
+                      enrollment)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"not-an-enrollment\",\"phoneSignInInfo\":{}}",
+                      pending)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MFA_ENROLLMENT_NOT_FOUND\""));
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\"}", pending, enrollment)) == 400U);
+  CHECK(al_has(&c, "INVALID_ARGUMENT : TOTP sign-in has no start step; call mfaSignIn:finalize"));
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending,
+                      enrollment)) == 200U);
+  CHECK(memcmp(c.body.ptr, "{\"phoneResponseInfo\":{\"sessionInfo\":\"", 37U) == 0 && !al_has(&c, "code"));
+  mf_last_code(&c, code, session);
+
+  /* 9. The finalize refuses, and keeps the code and the credential, for: a wrong code, the credential of
+   *    another sign-in, an enrollment's finalize given this code, and a code older than ten minutes. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"alice@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending2, sizeof(pending2)));
+  CHECK(strcmp(pending, pending2) != 0);
+  entries = svc.auth_store.entry_count;
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}", session, code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MISSING_MFA_PENDING_CREDENTIAL\""));
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending, session, strcmp(code, "000000") == 0 ? "000001" : "000000")) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_CODE\""));
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending2, session, code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}", bob, session,
+                      code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"unknown-session\","
+                      "\"code\":\"000000\"}}", pending)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  c.now = femu_i128_from_sec_nanos(1700004601LL, 0U);
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending, session, code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(svc.auth_store.entry_count == entries);
+  c.now = femu_i128_from_sec_nanos(1700004600LL, 0U);
+
+  /* 10. The code completes the sign-in once: the tokens alone, with the first and the second factor. */
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending, session, code)) == 200U);
+  CHECK(memcmp(c.body.ptr, "{\"idToken\":\"", 12U) == 0 && al_has(&c, "\"refreshToken\":\"") && !al_has(&c, "expiresIn"));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", alice, sizeof(alice)));
+  CHECK(strstr(al_token_claims(&arena, alice), "\"sign_in_second_factor\":\"phone\"") != NULL);
+  CHECK(strstr(al_token_claims(&arena, alice), mf_fmt("\"second_factor_identifier\":\"%s\"", enrollment)) != NULL);
+  CHECK(strstr(al_token_claims(&arena, alice), "\"sign_in_provider\":\"password\"") != NULL);
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending, session, code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending,
+                      enrollment)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
+
+  /* 11. A pending credential lives an hour. */
+  c.now = femu_i128_from_sec_nanos(1700004000LL + 3600LL, 0U);
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending2,
+                      enrollment)) == 200U);
+  mf_last_code(&c, code, session2);
+  c.now = femu_i128_from_sec_nanos(1700004000LL + 3601LL, 0U);
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"%s\"}}",
+                      pending2, session2, code)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending2,
+                      enrollment)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
+
+  /* 12. An account holds at most 32 unfinished second-factor sign-ins; the refused one stores nothing. */
+  for (size_t i = 0U; i < 32U; i++) {
+    CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+                 "{\"email\":\"alice@example.com\",\"password\":\"password123\"}") == 200U);
+    CHECK(al_has(&c, "mfaPendingCredential"));
+  }
+  entries = svc.auth_store.entry_count;
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"alice@example.com\",\"password\":\"password123\"}") == 400U);
+  CHECK(al_has(&c, "QUOTA_EXCEEDED : too many pending second-factor sessions for this user"));
+  CHECK(svc.auth_store.entry_count == entries);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "message", other, sizeof(other)));
+
+  /* 13. Only the account itself withdraws its factor; the answer carries `expiresIn`, and the next password
+   *     sign-in is complete again. */
+  CHECK(al_req(&c, false, "POST", kWithdraw, mf_fmt("{\"mfaEnrollmentId\":\"%s\"}", enrollment)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MISSING_ID_TOKEN\""));
+  mf_password_session(&c, "bob@example.com", bob, sizeof(bob));
+  CHECK(al_req(&c, false, "POST", kWithdraw, mf_fmt("{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"%s\"}", bob, enrollment)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MFA_ENROLLMENT_NOT_FOUND\""));
+  CHECK(al_req(&c, false, "POST", kWithdraw, mf_fmt("{\"idToken\":\"%s\"}", alice)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MISSING_MFA_ENROLLMENT_ID\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"alice\"]}") == 200U);
+  CHECK(al_has(&c, mf_fmt("\"mfaEnrollmentId\":\"%s\"", enrollment)));
+  CHECK(al_req(&c, false, "POST", kWithdraw, mf_fmt("{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"%s\"}", alice, enrollment)) == 200U);
+  CHECK(al_has(&c, "\"idToken\":\"") && al_has(&c, "\"refreshToken\":\"") && al_has(&c, "\"expiresIn\":\"3600\""));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", other, sizeof(other)));
+  CHECK(strstr(al_token_claims(&arena, other), "sign_in_second_factor") == NULL);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"alice\"]}") == 200U);
+  CHECK(!al_has(&c, "mfaInfo"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"alice@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(al_has(&c, "\"idToken\":\"") && !al_has(&c, "mfaPendingCredential"));
+
+  /* 14. A pending credential does not outlive its account: after the uid is deleted and created again with a
+   *     factor of the same id, the old credential is unknown. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+               "{\"users\":[{\"localId\":\"carol\",\"email\":\"carol@example.com\",\"emailVerified\":true,"
+               "\"mfaInfo\":[{\"mfaEnrollmentId\":\"carol-factor\",\"phoneInfo\":\"+15555550150\"}]}]}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"carol\",\"password\":\"password123\"}") == 200U);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"carol@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending, sizeof(pending)));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:delete", "{\"localId\":\"carol\"}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+               "{\"users\":[{\"localId\":\"carol\",\"email\":\"carol@example.com\",\"emailVerified\":true,"
+               "\"mfaInfo\":[{\"mfaEnrollmentId\":\"carol-factor\",\"phoneInfo\":\"+15555550151\"}]}]}") == 200U);
+  CHECK(al_req(&c, false, "POST", kSignInStart,
+               mf_fmt("{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"carol-factor\",\"phoneSignInInfo\":{}}",
+                      pending)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
+
+  /* 15. The emulator lists the codes oldest first, also once the sequence passes a power of ten. */
+  for (size_t i = 0U; i < 12U; i++) {
+    CHECK(al_req(&c, false, "POST", "/v1/accounts:sendVerificationCode",
+                 mf_fmt("{\"phoneNumber\":\"+1555666%04zu\"}", i)) == 200U);
+    CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "sessionInfo", session, sizeof(session)));
+    mf_last_code(&c, code, session2);
+    CHECK(strcmp(session, session2) == 0);
+  }
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
@@ -19961,6 +20295,7 @@ int main(void) {
   test_m8_sign_in_with_custom_token();
   test_m8_admin_account_lifecycle();
   test_m8_email_privacy_config();
+  test_m8_mfa_phone_second_factor();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();

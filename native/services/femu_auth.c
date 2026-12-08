@@ -177,6 +177,12 @@ typedef struct {
   const femu_json_val_t *mfa_factors;
   /* When set (`ptr != NULL`), the JSON array text written instead of `mfa_factors`; empty for no factor. */
   femu_slice_t mfa_factors_json;
+  /* Unfinished second-factor sign-ins (`mfa.rs`, `PendingSignIn`): an array of `{key, at, provider}`, the
+   * key of the pending credential, its start in milliseconds and the first factor's provider. They live in
+   * the account's own record, so they end with it. */
+  const femu_json_val_t *mfa_pending;
+  /* When set (`ptr != NULL`), the JSON array text written instead of `mfa_pending`; empty for none. */
+  femu_slice_t mfa_pending_json;
 } auth_user_rec_t;
 
 /* A stored millisecond epoch: an optional minus sign (an instant before 1970) and decimal digits, as this
@@ -314,6 +320,8 @@ static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->custom_auth = v->u.bool_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("mfaFactors"));
   if (v != NULL && v->kind == FEMU_JSON_ARRAY && v->u.array_val.count > 0U) out->mfa_factors = v;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("mfaPending"));
+  if (v != NULL && v->kind == FEMU_JSON_ARRAY && v->u.array_val.count > 0U) out->mfa_pending = v;
 
   v = femu_json_object_get(ju, femu_slice_from_cstr("providerUserInfo"));
   if (v != NULL && v->kind == FEMU_JSON_ARRAY) {
@@ -407,6 +415,20 @@ static bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena,
     }
     (void)femu_sbuf_puts(&b, ",\"mfaFactors\":");
     (void)femu_sbuf_put(&b, factors_text.ptr, factors_text.len);
+  }
+  if (u->mfa_pending_json.ptr != NULL) {
+    if (u->mfa_pending_json.len > 0U) {
+      (void)femu_sbuf_puts(&b, ",\"mfaPending\":");
+      (void)femu_sbuf_put(&b, u->mfa_pending_json.ptr, u->mfa_pending_json.len);
+    }
+  } else if (u->mfa_pending != NULL) {
+    femu_slice_t pending_text;
+    if (femu_json_write(u->mfa_pending, arena, &pending_text) != FEMU_JSON_OK) {
+      femu_sbuf_free(&b);
+      return false;
+    }
+    (void)femu_sbuf_puts(&b, ",\"mfaPending\":");
+    (void)femu_sbuf_put(&b, pending_text.ptr, pending_text.len);
   }
   if (u->provider_count > 0U) {
     (void)femu_sbuf_puts(&b, ",\"providerUserInfo\":[");
@@ -676,13 +698,15 @@ static bool load_user_by_uid(const femu_cow_btree_t *tree,
  * from its seeded generator; here they are HMAC-SHA256 of the sequence number under the instance's CSPRNG
  * secret, so a uid cannot be predicted from earlier ones, and the n-th generated uid of an instance is the
  * same again after a snapshot restore rewinds the sequence. */
-static void auth_generated_uid(femu_slice_t secret, uint64_t seq, char out[FEMU_AUTH_GENERATED_UID_CHARS]) {
+static void auth_id28(femu_slice_t secret, const char *label, uint64_t seq, char out[FEMU_AUTH_GENERATED_UID_CHARS]) {
   static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  uint8_t msg[21];
+  uint8_t msg[40];
   uint8_t mac[32];
-  memcpy(msg, "femu-auto-uid", 13U);
-  femu_tx_pack_u64_be(msg + 13U, seq);
-  femu_hmac_sha256(secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  size_t label_len = strlen(label);
+  if (label_len > sizeof(msg) - 8U) label_len = sizeof(msg) - 8U;
+  memcpy(msg, label, label_len);
+  femu_tx_pack_u64_be(msg + label_len, seq);
+  femu_hmac_sha256(secret, femu_slice_from_bytes(msg, label_len + 8U), mac);
   size_t n = 0U;
   for (size_t w = 0U; w < 3U; w++) {
     uint64_t word = 0ULL;
@@ -692,6 +716,10 @@ static void auth_generated_uid(femu_slice_t secret, uint64_t seq, char out[FEMU_
       word /= 62ULL;
     }
   }
+}
+
+static void auth_generated_uid(femu_slice_t secret, uint64_t seq, char out[FEMU_AUTH_GENERATED_UID_CHARS]) {
+  auth_id28(secret, "femu-auto-uid", seq, out);
 }
 
 static bool alloc_unique_auto_uid(femu_slice_t secret,
@@ -741,15 +769,23 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
   return true;
 }
 
-static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
-                                          femu_slice_t project_id,
-                                          const auth_user_rec_t *u,
-                                          const femu_json_val_t *session_claims_opt,
-                                          femu_slice_t sign_in_provider,
-                                          femu_i128_t now,
-                                          femu_arena_t *arena,
-                                          femu_slice_t *out_id_tok,
-                                          femu_slice_t *out_refresh_tok) {
+/* A verified second factor an ID token names (`claims.rs`, `SecondFactorAssertion`): its kind (`phone` or
+ * `totp`) and its enrollment id. Empty `kind` for a session without one. */
+typedef struct {
+  femu_slice_t kind;
+  femu_slice_t enrollment_id;
+} auth_second_factor_t;
+
+static bool issue_user_jwt_and_refresh_mfa(const femu_services_t *svc,
+                                           femu_slice_t project_id,
+                                           const auth_user_rec_t *u,
+                                           const femu_json_val_t *session_claims_opt,
+                                           femu_slice_t sign_in_provider,
+                                           const auth_second_factor_t *second_factor,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena,
+                                           femu_slice_t *out_id_tok,
+                                           femu_slice_t *out_refresh_tok) {
   int64_t iat = femu_services_i128_to_ts(now).seconds;
   int64_t exp = iat + 3600LL;
   femu_sbuf_t pb;
@@ -791,6 +827,12 @@ static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
   if (sign_in_provider.len > 0U) {
     (void)femu_sbuf_puts(&pb, ",\"firebase\":{\"sign_in_provider\":");
     (void)femu_sbuf_put_json_str(&pb, sign_in_provider);
+    if (second_factor != NULL && second_factor->kind.len > 0U) {
+      (void)femu_sbuf_puts(&pb, ",\"sign_in_second_factor\":");
+      (void)femu_sbuf_put_json_str(&pb, second_factor->kind);
+      (void)femu_sbuf_puts(&pb, ",\"second_factor_identifier\":");
+      (void)femu_sbuf_put_json_str(&pb, second_factor->enrollment_id);
+    }
     (void)femu_sbuf_put_byte(&pb, '}');
   }
   char tbuf[128];
@@ -878,6 +920,19 @@ static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
   (void)femu_sbuf_put_byte(&rb, '.');
   (void)femu_sbuf_put(&rb, b64_mac.ptr, b64_mac.len);
   return femu_sbuf_finish_arena(&rb, out_refresh_tok);
+}
+
+static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
+                                          femu_slice_t project_id,
+                                          const auth_user_rec_t *u,
+                                          const femu_json_val_t *session_claims_opt,
+                                          femu_slice_t sign_in_provider,
+                                          femu_i128_t now,
+                                          femu_arena_t *arena,
+                                          femu_slice_t *out_id_tok,
+                                          femu_slice_t *out_refresh_tok) {
+  return issue_user_jwt_and_refresh_mfa(svc, project_id, u, session_claims_opt, sign_in_provider, NULL, now, arena,
+                                        out_id_tok, out_refresh_tok);
 }
 
 static bool issue_user_jwt_and_refresh(const femu_services_t *svc,
@@ -2095,85 +2150,6 @@ static bool auth_reply_not_found(uint16_t *out_status,
   return true;
 }
 
-/* An operation this emulator names and does not perform (`api_error.rs`, `identity_unimplemented`). */
-static bool auth_reply_unimplemented(const char *message,
-                                     femu_arena_t *arena,
-                                     uint16_t *out_status,
-                                     const char **out_reason,
-                                     const char **out_content_type,
-                                     femu_slice_t *out_body) {
-  femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, 256U);
-  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":501,\"message\":");
-  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(message));
-  (void)femu_sbuf_puts(&b, ",\"errors\":[{\"message\":");
-  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(message));
-  (void)femu_sbuf_puts(&b, ",\"reason\":\"unimplemented\"}],\"status\":\"NOT_IMPLEMENTED\"}}");
-  if (!femu_sbuf_finish_arena(&b, out_body)) {
-    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-  }
-  *out_status = 501U;
-  *out_reason = "Not Implemented";
-  *out_content_type = "application/json";
-  return true;
-}
-
-static bool auth_is_mfa_enrollment_start(const femu_http1_req_t *req, const femu_rest_path_t *rp) {
-  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST")) ||
-      !femu_slice_eq(rp->custom_method, femu_slice_from_cstr("start"))) {
-    return false;
-  }
-  size_t at = 0U;
-  if (rp->segment_count == 4U) {
-    if (!femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) return false;
-    at = 1U;
-  } else if (rp->segment_count != 3U) {
-    return false;
-  }
-  return femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
-         femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("accounts")) &&
-         femu_slice_eq(rp->segments[at + 2U], femu_slice_from_cstr("mfaEnrollment"));
-}
-
-/* `POST /v2/accounts/mfaEnrollment:start`. The session is judged first, as the reference's
- * `mfa_enrollment_start` does (`verify_session_accepting_with_leeway`): an absent or null `idToken` is
- * `MISSING_ID_TOKEN`, one that is no string or does not verify is refused as such. Second factors are not
- * stored here, so a request with a session is answered as unimplemented and changes nothing. */
-static bool auth_mfa_enrollment_start(const femu_services_t *svc,
-                                      femu_slice_t body,
-                                      femu_i128_t now,
-                                      femu_arena_t *arena,
-                                      uint16_t *out_status,
-                                      const char **out_reason,
-                                      const char **out_content_type,
-                                      femu_slice_t *out_body) {
-  femu_json_val_t jb;
-  memset(&jb, 0, sizeof(jb));
-  if (body.len == 0U) {
-    jb.kind = FEMU_JSON_OBJECT;
-  } else if (femu_json_parse(body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
-    return auth_reply_invalid(arena, "Malformed JSON",
-                                        out_status, out_reason, out_content_type, out_body);
-  }
-  const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
-  const char *refusal = NULL;
-  femu_slice_t uid = femu_slice_from_cstr("");
-  if (jtok == NULL || jtok->kind == FEMU_JSON_NULL) {
-    refusal = "MISSING_ID_TOKEN";
-  } else if (jtok->kind != FEMU_JSON_STRING) {
-    refusal = "INVALID_ID_TOKEN";
-  } else {
-    const char *token_err = "INVALID_ID_TOKEN";
-    if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &uid, &token_err)) refusal = token_err;
-  }
-  if (refusal != NULL) {
-    return auth_reply_invalid(arena, refusal, out_status,
-                                        out_reason, out_content_type, out_body);
-  }
-  return auth_reply_unimplemented("second factor enrollment is not implemented", arena, out_status, out_reason,
-                                  out_content_type, out_body);
-}
-
 /* --- Shared Pieces of the Administrator's Account Routes --- */
 
 static size_t auth_json_array_count(const femu_json_val_t *obj, const char *name) {
@@ -3059,6 +3035,887 @@ static bool auth_is_project_method(const femu_rest_path_t *rp, const char *custo
   return true;
 }
 
+/* --- Second Factors (`identity_toolkit.rs`: `mfa_enrollment_*`, `mfa_sign_in_*`, `finish_sign_in`; `store.rs`) ---
+ *
+ * The state, all of it in the Auth store:
+ *  - A phone code (`vcode/<session>`) names its purpose: a phone sign-in (no purpose), an enrollment (`enroll`,
+ *    with the account), or the second step of a sign-in (`mfaSignIn`, with the account, the pending credential
+ *    and the factor). It lives FEMU_AUTH_SMS_CODE_TTL_SECONDS and is removed by the request it completes.
+ *  - An account's enrolled factors (`mfaFactors`) and its unfinished sign-ins (`mfaPending`) live in its own
+ *    record, so they end with it. A pending sign-in lives FEMU_AUTH_PENDING_SIGN_IN_TTL_SECONDS and is removed
+ *    by the finalize that completes it; an expired one is dropped when the record is next written.
+ * A refused request changes none of them. */
+
+#define FEMU_AUTH_SMS_CODE_TTL_SECONDS 600LL
+#define FEMU_AUTH_PENDING_SIGN_IN_TTL_SECONDS 3600LL
+#define FEMU_AUTH_MAX_PENDING_PER_USER 32U
+#define FEMU_AUTH_MAX_FACTORS_PER_USER 5U
+#define FEMU_AUTH_PENDING_KEY_BYTES 24U
+#define FEMU_AUTH_PENDING_KEY_CHARS 32U
+#define FEMU_AUTH_MAX_PENDING_CREDENTIAL_BYTES 2048U
+#define AUTH_OUT out_status, out_reason, out_content_type, out_body
+
+/* Whether an instant of `created_ms` is past `ttl_seconds` at `now` (`store.rs`, `expired`: strictly after). */
+static bool auth_expired_ms(int64_t created_ms, int64_t ttl_seconds, femu_i128_t now) {
+  return auth_instant_millis(now) - created_ms > ttl_seconds * 1000LL;
+}
+
+static bool auth_json_int_member(const femu_json_val_t *obj, const char *name, int64_t *out) {
+  const femu_json_val_t *v = obj != NULL && obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(name)) : NULL;
+  if (v == NULL || v->kind != FEMU_JSON_INT64) return false;
+  *out = v->u.int64_val;
+  return true;
+}
+
+/* A request member read as the reference's `str_field` reads it: a string, else absent (`ptr == NULL`). */
+static femu_slice_t auth_str_field(const femu_json_val_t *obj, const char *name) {
+  femu_slice_t v = auth_json_str_member(obj, name);
+  if (v.ptr == NULL && obj != NULL && obj->kind == FEMU_JSON_OBJECT) {
+    const femu_json_val_t *raw = femu_json_object_get(obj, femu_slice_from_cstr(name));
+    if (raw != NULL && raw->kind == FEMU_JSON_STRING) v = femu_slice_from_cstr("");
+  }
+  return v;
+}
+
+/* What a phone code is for. */
+typedef struct {
+  const char *purpose; /* NULL for a phone sign-in, "enroll" or "mfaSignIn" */
+  femu_slice_t uid;
+  femu_slice_t pending;       /* mfaSignIn: the pending credential */
+  femu_slice_t enrollment_id; /* mfaSignIn: the factor */
+} auth_code_purpose_t;
+
+/* A new phone code (`send_verification_code`) for sequence number `svc->next_oob_seq`: its session, and the
+ * record to store under `*out_key`. The caller advances the sequence once it stores the record. */
+static bool auth_draw_phone_code(const femu_services_t *svc,
+                                 femu_slice_t phone,
+                                 const auth_code_purpose_t *purpose,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 femu_slice_t *out_session,
+                                 femu_slice_t *out_key,
+                                 femu_slice_t *out_val) {
+  uint64_t seq = svc->next_oob_seq;
+  uint8_t msg[20] = {'v', 'c', 'o', 'd'};
+  femu_tx_pack_u64_be(msg + 4U, svc->db_incarnation);
+  femu_tx_pack_u64_be(msg + 12U, seq);
+  uint8_t mac[32];
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  uint32_t digits = 100000U + ((((uint32_t)mac[8] << 16U) | ((uint32_t)mac[9] << 8U) | (uint32_t)mac[10]) % 900000U);
+  char sinfo_buf[64], code_buf[16], at_buf[48];
+  int sn = snprintf(sinfo_buf, sizeof(sinfo_buf), "vsess-%" PRIu64 "-%02x%02x%02x%02x", seq, mac[0], mac[1], mac[2], mac[3]);
+  int cn = snprintf(code_buf, sizeof(code_buf), "%06u", (unsigned)digits);
+  int an = snprintf(at_buf, sizeof(at_buf), ",\"createdAt\":%" PRId64, auth_instant_millis(now));
+  *out_session = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)sinfo_buf, (size_t)sn));
+  if (out_session->ptr == NULL) return false;
+  *out_key = auth_vcode_key(arena, *out_session);
+  if (out_key->ptr == NULL) return false;
+  femu_sbuf_t vb;
+  femu_sbuf_init(&vb, arena, 256U);
+  (void)femu_sbuf_puts(&vb, "{\"state\":1,\"phoneNumber\":");
+  (void)femu_sbuf_put_json_str(&vb, phone);
+  (void)femu_sbuf_puts(&vb, ",\"code\":");
+  (void)femu_sbuf_put_json_str(&vb, femu_slice_from_bytes((const uint8_t *)code_buf, (size_t)cn));
+  (void)femu_sbuf_put(&vb, at_buf, (size_t)an);
+  if (purpose != NULL && purpose->purpose != NULL) {
+    (void)femu_sbuf_puts(&vb, ",\"purpose\":");
+    (void)femu_sbuf_put_json_str(&vb, femu_slice_from_cstr(purpose->purpose));
+    (void)femu_sbuf_puts(&vb, ",\"uid\":");
+    (void)femu_sbuf_put_json_str(&vb, purpose->uid);
+    if (purpose->pending.ptr != NULL) {
+      (void)femu_sbuf_puts(&vb, ",\"pending\":");
+      (void)femu_sbuf_put_json_str(&vb, purpose->pending);
+      (void)femu_sbuf_puts(&vb, ",\"enrollmentId\":");
+      (void)femu_sbuf_put_json_str(&vb, purpose->enrollment_id);
+    }
+  }
+  (void)femu_sbuf_put_byte(&vb, '}');
+  return femu_sbuf_finish_arena(&vb, out_val);
+}
+
+/* An outstanding phone code as `check_phone_code` reads it. */
+typedef struct {
+  femu_slice_t key;
+  femu_slice_t phone;
+  femu_slice_t purpose; /* empty for a phone sign-in */
+  femu_slice_t uid;
+  femu_slice_t pending;
+  femu_slice_t enrollment_id;
+} auth_phone_code_t;
+
+/* `check_phone_code`: NULL when `code` is the live code of `session` (it is not consumed here), else the
+ * refusal: an unknown or expired session, then a wrong code. "" when out of memory. */
+static const char *auth_check_phone_code(const femu_services_t *svc,
+                                         femu_slice_t session,
+                                         femu_slice_t code,
+                                         femu_i128_t now,
+                                         femu_arena_t *arena,
+                                         auth_phone_code_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->key = auth_vcode_key(arena, session);
+  if (out->key.ptr == NULL) return "";
+  femu_slice_t ref;
+  if (!femu_btree_get(&svc->auth_store, out->key, &ref)) return "INVALID_SESSION_INFO";
+  femu_slice_t copy = femu_svc_arena_dup(arena, ref);
+  if (ref.len > 0U && copy.ptr == NULL) return "";
+  femu_json_val_t jv;
+  if (femu_json_parse(copy, arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) return "INVALID_SESSION_INFO";
+  int64_t state = 1, created_ms = 0;
+  if (auth_json_int_member(&jv, "state", &state) && state != 1) return "INVALID_SESSION_INFO";
+  if (auth_json_int_member(&jv, "createdAt", &created_ms) &&
+      auth_expired_ms(created_ms, FEMU_AUTH_SMS_CODE_TTL_SECONDS, now)) {
+    return "INVALID_SESSION_INFO";
+  }
+  femu_slice_t expected = auth_json_str_member(&jv, "code");
+  out->phone = auth_json_str_member(&jv, "phoneNumber");
+  if (expected.ptr == NULL || out->phone.ptr == NULL) return "INVALID_SESSION_INFO";
+  if (!femu_ct_slice_eq(expected, code)) return "INVALID_CODE";
+  out->purpose = auth_json_str_member(&jv, "purpose");
+  if (out->purpose.ptr == NULL) out->purpose = femu_slice_from_cstr("");
+  out->uid = auth_json_str_member(&jv, "uid");
+  out->pending = auth_json_str_member(&jv, "pending");
+  out->enrollment_id = auth_json_str_member(&jv, "enrollmentId");
+  return NULL;
+}
+
+/* A listed code's place: the sequence number its session names (`vsess-<seq>-...`), then its key. */
+typedef struct {
+  uint64_t seq;
+  size_t index;
+} auth_seq_order_t;
+
+static uint64_t auth_session_seq(femu_slice_t session) {
+  uint64_t seq = 0U;
+  for (size_t i = 6U; session.len > 6U && memcmp(session.ptr, "vsess-", 6U) == 0 && i < session.len && i < 26U; i++) {
+    if (session.ptr[i] < (uint8_t)'0' || session.ptr[i] > (uint8_t)'9') break;
+    seq = seq * 10U + (uint64_t)(session.ptr[i] - (uint8_t)'0');
+  }
+  return seq;
+}
+
+static int cmp_auth_seq_order(const void *a, const void *b) {
+  const auth_seq_order_t *x = (const auth_seq_order_t *)a;
+  const auth_seq_order_t *y = (const auth_seq_order_t *)b;
+  if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
+  return x->index < y->index ? -1 : (x->index > y->index ? 1 : 0);
+}
+
+/* --- Pending Sign-Ins --- */
+
+/* The key of a pending credential, drawn like a generated uid: base64url of HMAC-SHA256 over the sequence
+ * number under the instance's CSPRNG secret, so one cannot be predicted from another. */
+static bool auth_pending_key(const femu_services_t *svc, uint64_t seq, femu_arena_t *arena, femu_slice_t *out_key) {
+  uint8_t msg[32];
+  uint8_t mac[32];
+  memcpy(msg, "femu-mfa-pending", 16U);
+  femu_tx_pack_u64_be(msg + 16U, svc->db_incarnation);
+  femu_tx_pack_u64_be(msg + 24U, seq);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  return femu_base64url_encode(femu_slice_from_bytes(mac, FEMU_AUTH_PENDING_KEY_BYTES), arena, out_key) == FEMU_CRYPTO_OK &&
+         out_key->len == FEMU_AUTH_PENDING_KEY_CHARS;
+}
+
+/* `mfaPendingCredential`: the account's uid in base64url, a dot, and the key. */
+static bool auth_pending_credential(femu_slice_t uid, femu_slice_t key, femu_arena_t *arena, femu_slice_t *out) {
+  femu_slice_t b64_uid;
+  if (femu_base64url_encode(uid, arena, &b64_uid) != FEMU_CRYPTO_OK) return false;
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, b64_uid.len + key.len + 2U);
+  (void)femu_sbuf_put(&b, b64_uid.ptr, b64_uid.len);
+  (void)femu_sbuf_put_byte(&b, '.');
+  (void)femu_sbuf_put(&b, key.ptr, key.len);
+  return femu_sbuf_finish_arena(&b, out);
+}
+
+/* The account a credential names and its key; `false` for text that is no credential. */
+static bool auth_parse_pending_credential(femu_slice_t cred, femu_arena_t *arena, femu_slice_t *out_uid, femu_slice_t *out_key) {
+  if (cred.len == 0U || cred.len > FEMU_AUTH_MAX_PENDING_CREDENTIAL_BYTES) return false;
+  const uint8_t *dot = (const uint8_t *)memchr(cred.ptr, '.', cred.len);
+  if (dot == NULL || dot == cred.ptr) return false;
+  size_t uid_len = (size_t)(dot - cred.ptr);
+  *out_key = femu_slice_from_bytes(dot + 1, cred.len - uid_len - 1U);
+  if (out_key->len != FEMU_AUTH_PENDING_KEY_CHARS) return false;
+  return femu_base64url_decode(femu_slice_from_bytes(cred.ptr, uid_len), arena, out_uid) == FEMU_CRYPTO_OK &&
+         out_uid->len > 0U;
+}
+
+/* Whether `u` holds a live pending sign-in of key `key`, and the first factor's provider it began with. Every
+ * entry is compared, in constant time. */
+static bool auth_find_pending(const auth_user_rec_t *u, femu_slice_t key, femu_i128_t now, femu_slice_t *out_provider) {
+  bool found = false;
+  for (size_t i = 0U; u->mfa_pending != NULL && i < u->mfa_pending->u.array_val.count; i++) {
+    const femu_json_val_t *p = &u->mfa_pending->u.array_val.items[i];
+    int64_t at = 0;
+    femu_slice_t k = auth_json_str_member(p, "key");
+    if (k.ptr == NULL || !auth_json_int_member(p, "at", &at)) continue;
+    if (femu_ct_slice_eq(k, key) && !auth_expired_ms(at, FEMU_AUTH_PENDING_SIGN_IN_TTL_SECONDS, now)) {
+      found = true;
+      *out_provider = auth_json_str_member(p, "provider");
+    }
+  }
+  return found;
+}
+
+static size_t auth_live_pending_count(const auth_user_rec_t *u, femu_i128_t now) {
+  size_t n = 0U;
+  for (size_t i = 0U; u->mfa_pending != NULL && i < u->mfa_pending->u.array_val.count; i++) {
+    int64_t at = 0;
+    if (auth_json_int_member(&u->mfa_pending->u.array_val.items[i], "at", &at) &&
+        !auth_expired_ms(at, FEMU_AUTH_PENDING_SIGN_IN_TTL_SECONDS, now)) {
+      n++;
+    }
+  }
+  return n;
+}
+
+/* Rewrites the account's pending sign-ins: the live ones without `drop_key`, and a new one of `add_key` (when
+ * not empty) begun now with `add_provider`. */
+static bool auth_pending_rebuild(auth_user_rec_t *u,
+                                 femu_slice_t drop_key,
+                                 femu_slice_t add_key,
+                                 femu_slice_t add_provider,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 128U);
+  size_t n = 0U;
+  (void)femu_sbuf_put_byte(&b, '[');
+  for (size_t i = 0U; u->mfa_pending != NULL && i < u->mfa_pending->u.array_val.count; i++) {
+    const femu_json_val_t *p = &u->mfa_pending->u.array_val.items[i];
+    int64_t at = 0;
+    femu_slice_t k = auth_json_str_member(p, "key");
+    if (k.ptr == NULL || !auth_json_int_member(p, "at", &at) ||
+        auth_expired_ms(at, FEMU_AUTH_PENDING_SIGN_IN_TTL_SECONDS, now) ||
+        (drop_key.len > 0U && femu_ct_slice_eq(k, drop_key))) {
+      continue;
+    }
+    femu_slice_t text;
+    if (femu_json_write(p, arena, &text) != FEMU_JSON_OK) {
+      femu_sbuf_free(&b);
+      return false;
+    }
+    if (n++ > 0U) (void)femu_sbuf_put_byte(&b, ',');
+    (void)femu_sbuf_put(&b, text.ptr, text.len);
+  }
+  if (add_key.len > 0U) {
+    char at_buf[48];
+    int an = snprintf(at_buf, sizeof(at_buf), ",\"at\":%" PRId64 ",\"provider\":", auth_instant_millis(now));
+    if (n++ > 0U) (void)femu_sbuf_put_byte(&b, ',');
+    (void)femu_sbuf_puts(&b, "{\"key\":");
+    (void)femu_sbuf_put_json_str(&b, add_key);
+    (void)femu_sbuf_put(&b, at_buf, (size_t)an);
+    (void)femu_sbuf_put_json_str(&b, add_provider);
+    (void)femu_sbuf_put_byte(&b, '}');
+  }
+  (void)femu_sbuf_put_byte(&b, ']');
+  if (n == 0U) {
+    femu_sbuf_free(&b);
+    u->mfa_pending_json = femu_slice_from_cstr("");
+    return true;
+  }
+  return femu_sbuf_finish_arena(&b, &u->mfa_pending_json);
+}
+
+/* --- Enrolled Factors --- */
+
+/* The enrolled phone factor of id `enrollment_id`, or NULL. */
+static const femu_json_val_t *auth_find_phone_factor(const auth_user_rec_t *u, femu_slice_t enrollment_id) {
+  for (size_t i = 0U; u->mfa_factors != NULL && i < u->mfa_factors->u.array_val.count; i++) {
+    const femu_json_val_t *f = &u->mfa_factors->u.array_val.items[i];
+    femu_slice_t id = auth_json_str_member(f, "mfaEnrollmentId");
+    if (id.ptr != NULL && femu_slice_eq(id, enrollment_id) && auth_json_str_member(f, "phoneInfo").ptr != NULL) return f;
+  }
+  return NULL;
+}
+
+static bool auth_has_phone_factor_number(const auth_user_rec_t *u, femu_slice_t phone) {
+  for (size_t i = 0U; u->mfa_factors != NULL && i < u->mfa_factors->u.array_val.count; i++) {
+    femu_slice_t number = auth_json_str_member(&u->mfa_factors->u.array_val.items[i], "phoneInfo");
+    if (number.ptr != NULL && femu_slice_eq(number, phone)) return true;
+  }
+  return false;
+}
+
+/* A factor to add to an account. */
+typedef struct {
+  femu_slice_t enrollment_id;
+  femu_slice_t display_name; /* `ptr == NULL` when the request names none */
+  femu_slice_t phone;
+} auth_new_factor_t;
+
+/* Rewrites the account's factors: every one but `drop_id` (`*out_dropped` says whether it was there), then
+ * `add` when given, enrolled now. */
+static bool auth_factors_rebuild(auth_user_rec_t *u,
+                                 femu_slice_t drop_id,
+                                 bool *out_dropped,
+                                 const auth_new_factor_t *add,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 256U);
+  size_t n = 0U;
+  *out_dropped = false;
+  (void)femu_sbuf_put_byte(&b, '[');
+  for (size_t i = 0U; u->mfa_factors != NULL && i < u->mfa_factors->u.array_val.count; i++) {
+    const femu_json_val_t *f = &u->mfa_factors->u.array_val.items[i];
+    femu_slice_t id = auth_json_str_member(f, "mfaEnrollmentId");
+    if (drop_id.ptr != NULL && id.ptr != NULL && femu_slice_eq(id, drop_id)) {
+      *out_dropped = true;
+      continue;
+    }
+    femu_slice_t text;
+    if (femu_json_write(f, arena, &text) != FEMU_JSON_OK) {
+      femu_sbuf_free(&b);
+      return false;
+    }
+    if (n++ > 0U) (void)femu_sbuf_put_byte(&b, ',');
+    (void)femu_sbuf_put(&b, text.ptr, text.len);
+  }
+  if (add != NULL) {
+    if (n++ > 0U) (void)femu_sbuf_put_byte(&b, ',');
+    auth_put_stored_phone_factor(&b, add->enrollment_id, add->display_name, now, add->phone);
+  }
+  (void)femu_sbuf_put_byte(&b, ']');
+  if (n == 0U) {
+    femu_sbuf_free(&b);
+    u->mfa_factors_json = femu_slice_from_cstr("");
+    return true;
+  }
+  return femu_sbuf_finish_arena(&b, &u->mfa_factors_json);
+}
+
+/* The provider an account's own tokens name (`id_token_claims`): its password, else its first linked identity,
+ * its number, a custom-token sign-in, or none of them. */
+static femu_slice_t auth_record_provider(const auth_user_rec_t *u) {
+  if (u->password_hash.len > 0U) return femu_slice_from_cstr("password");
+  if (u->provider_count > 0U) return u->providers[0].provider_id;
+  if (u->phone_number.len > 0U) return femu_slice_from_cstr("phone");
+  return femu_slice_from_cstr(u->custom_auth ? "custom" : "anonymous");
+}
+
+/* --- Shared Steps --- */
+
+/* The session of an enrollment request (`verify_enrollment_session`) or of a withdrawal
+ * (`verify_honouring_legacy`): the account and the first factor its token names. The enrollment routes refuse a
+ * missing token as an invalid one. NULL when it holds; "" when out of memory. */
+static const char *auth_mfa_session(const femu_services_t *svc,
+                                    const femu_json_val_t *jb,
+                                    bool missing_is_invalid,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena,
+                                    auth_user_rec_t *out_user,
+                                    femu_slice_t *out_provider) {
+  const femu_json_val_t *jtok = femu_json_object_get(jb, femu_slice_from_cstr("idToken"));
+  if (jtok == NULL || jtok->kind == FEMU_JSON_NULL) return missing_is_invalid ? "INVALID_ID_TOKEN" : "MISSING_ID_TOKEN";
+  if (jtok->kind != FEMU_JSON_STRING) return "INVALID_ID_TOKEN";
+  femu_slice_t uid;
+  const char *token_err = "INVALID_ID_TOKEN";
+  if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &uid, &token_err)) return token_err;
+  bool found = false;
+  if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, out_user, NULL)) return "";
+  if (!found) return "USER_NOT_FOUND";
+  *out_provider = auth_id_token_sign_in_provider(svc, jtok->u.str_val, arena);
+  return NULL;
+}
+
+/* `phone_enrollment_refusal`: a first factor that cannot carry a second one, an unverified address (when
+ * required), and for a number, one that is no E.164 number or one already enrolled. */
+static const char *auth_phone_enrollment_refusal(femu_slice_t provider,
+                                                 const auth_user_rec_t *u,
+                                                 const femu_slice_t *phone,
+                                                 bool require_verified_email) {
+  static const char *const kIneligible[] = {"anonymous", "phone", "custom", "gc.apple.com"};
+  for (size_t i = 0U; i < sizeof(kIneligible) / sizeof(kIneligible[0]); i++) {
+    if (femu_slice_eq(provider, femu_slice_from_cstr(kIneligible[i]))) {
+      return "UNSUPPORTED_FIRST_FACTOR : MFA is not available for the given first factor.";
+    }
+  }
+  if (require_verified_email && !u->email_verified) {
+    return "UNVERIFIED_EMAIL : Need to verify email first before enrolling second factors.";
+  }
+  if (phone != NULL) {
+    if (!auth_phone_is_e164(*phone)) return "INVALID_PHONE_NUMBER : Invalid format.";
+    if (auth_has_phone_factor_number(u, *phone)) {
+      return "SECOND_FACTOR_EXISTS : Phone number already enrolled as second factor for this account.";
+    }
+  }
+  return NULL;
+}
+
+/* Stores a new phone code and answers its session as `{"<member>":{"sessionInfo":...}}`; the code itself is
+ * read from the emulator's list, never from the answer. */
+static bool auth_send_mfa_code(femu_services_t *svc,
+                               femu_slice_t phone,
+                               const auth_code_purpose_t *purpose,
+                               const char *member,
+                               femu_i128_t now,
+                               femu_arena_t *arena,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body) {
+  femu_slice_t session, key, val;
+  if (!auth_draw_phone_code(svc, phone, purpose, now, arena, &session, &key, &val)) return auth_reply_oom(arena, AUTH_OUT);
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 96U);
+  (void)femu_sbuf_puts(&b, "{\"");
+  (void)femu_sbuf_puts(&b, member);
+  (void)femu_sbuf_puts(&b, "\":{\"sessionInfo\":");
+  (void)femu_sbuf_put_json_str(&b, session);
+  (void)femu_sbuf_puts(&b, "}}");
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (femu_btree_upsert(&staged, key, val, NULL) != FEMU_STORE_OK || !femu_sbuf_finish_arena(&b, out_body)) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  svc->next_oob_seq++;
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* Stores the account (removing the code `consumed_key` when given) and answers its new tokens, as the
+ * multi-factor routes do (`token_only_response`): `{idToken, refreshToken}`, and `expiresIn` too for a
+ * withdrawal. */
+static bool auth_commit_and_reply_tokens(femu_services_t *svc,
+                                         femu_slice_t project_id,
+                                         auth_user_rec_t *u,
+                                         femu_slice_t consumed_key,
+                                         const femu_json_val_t *session_claims,
+                                         femu_slice_t provider,
+                                         const auth_second_factor_t *second_factor,
+                                         bool with_expires_in,
+                                         femu_i128_t now,
+                                         femu_arena_t *arena,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_content_type,
+                                         femu_slice_t *out_body) {
+  auth_mark_token_issued(u, now);
+  femu_slice_t ujson, id_tok, ref_tok;
+  femu_slice_t uk = auth_uid_key(arena, u->uid);
+  if (uk.ptr == NULL || !serialize_stored_user(u, arena, &ujson) ||
+      !issue_user_jwt_and_refresh_mfa(svc, project_id, u, session_claims, provider, second_factor, now, arena, &id_tok,
+                                      &ref_tok)) {
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, id_tok.len + ref_tok.len + 64U);
+  (void)femu_sbuf_puts(&b, "{\"idToken\":");
+  (void)femu_sbuf_put_json_str(&b, id_tok);
+  (void)femu_sbuf_puts(&b, ",\"refreshToken\":");
+  (void)femu_sbuf_put_json_str(&b, ref_tok);
+  if (with_expires_in) (void)femu_sbuf_puts(&b, ",\"expiresIn\":\"3600\"");
+  (void)femu_sbuf_put_byte(&b, '}');
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+      (consumed_key.len > 0U && femu_btree_remove(&staged, consumed_key, NULL) != FEMU_STORE_OK) ||
+      !femu_sbuf_finish_arena(&b, out_body)) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* --- First Factor Done, Second Factor Required (`finish_sign_in_with_attributes_and_credentials`) --- */
+
+/* A first factor verified for an account with enrolled factors: no token, a pending credential and the
+ * factors with each number hidden but its last four digits. `prefix` opens the answer with the route's own
+ * members. Refused when the account already holds FEMU_AUTH_MAX_PENDING_PER_USER live pending sign-ins. */
+static bool auth_begin_second_factor(femu_services_t *svc,
+                                     auth_user_rec_t *u,
+                                     femu_slice_t provider,
+                                     const char *prefix,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body) {
+  if (auth_live_pending_count(u, now) >= FEMU_AUTH_MAX_PENDING_PER_USER) {
+    return auth_reply_invalid(arena, "QUOTA_EXCEEDED : too many pending second-factor sessions for this user", AUTH_OUT);
+  }
+  femu_slice_t key, cred, ujson;
+  femu_slice_t uk = auth_uid_key(arena, u->uid);
+  if (uk.ptr == NULL || !auth_pending_key(svc, svc->next_oob_seq, arena, &key) ||
+      !auth_pending_credential(u->uid, key, arena, &cred) ||
+      !auth_pending_rebuild(u, femu_slice_from_cstr(""), key, provider, now, arena) ||
+      !serialize_stored_user(u, arena, &ujson)) {
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 512U);
+  (void)femu_sbuf_puts(&b, prefix);
+  (void)femu_sbuf_puts(&b, ",\"localId\":");
+  (void)femu_sbuf_put_json_str(&b, u->uid);
+  auth_put_optional_str(&b, ",\"email\":", u->email);
+  auth_put_optional_str(&b, ",\"profilePicture\":", u->photo_url);
+  (void)femu_sbuf_puts(&b, ",\"mfaPendingCredential\":");
+  (void)femu_sbuf_put_json_str(&b, cred);
+  (void)femu_sbuf_puts(&b, ",\"mfaInfo\":");
+  auth_put_mfa_info(&b, u->mfa_factors, true);
+  (void)femu_sbuf_put_byte(&b, '}');
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK || !femu_sbuf_finish_arena(&b, out_body)) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  svc->next_oob_seq++;
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* --- `POST /v2/accounts/mfaEnrollment:{start,finalize,withdraw}` --- */
+
+static bool auth_mfa_enrollment_start(femu_services_t *svc,
+                                      const femu_json_val_t *jb,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint16_t *out_status,
+                                      const char **out_reason,
+                                      const char **out_content_type,
+                                      femu_slice_t *out_body) {
+  auth_user_rec_t u;
+  femu_slice_t provider;
+  const char *refusal = auth_mfa_session(svc, jb, true, now, arena, &u, &provider);
+  if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
+  const femu_json_val_t *jphone = femu_json_object_get(jb, femu_slice_from_cstr("phoneEnrollmentInfo"));
+  if (jphone != NULL) {
+    femu_slice_t number = auth_json_str_member(jphone, "phoneNumber");
+    if (number.ptr == NULL) number = femu_slice_from_cstr("");
+    refusal = auth_phone_enrollment_refusal(provider, &u, &number, true);
+    if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
+    auth_code_purpose_t purpose = {"enroll", u.uid, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U)};
+    return auth_send_mfa_code(svc, number, &purpose, "phoneSessionInfo", now, arena, AUTH_OUT);
+  }
+  if (femu_json_object_get(jb, femu_slice_from_cstr("totpEnrollmentInfo")) == NULL) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : totpEnrollmentInfo or phoneEnrollmentInfo is required", AUTH_OUT);
+  }
+  /* TOTP is off unless the project enables it; this emulator enables it nowhere. */
+  return auth_reply_invalid(arena, "INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))", AUTH_OUT);
+}
+
+static bool auth_mfa_enrollment_finalize(femu_services_t *svc,
+                                         const femu_json_val_t *jb,
+                                         femu_slice_t project_id,
+                                         femu_i128_t now,
+                                         femu_arena_t *arena,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_content_type,
+                                         femu_slice_t *out_body) {
+  auth_user_rec_t u;
+  femu_slice_t provider;
+  const char *refusal = auth_mfa_session(svc, jb, true, now, arena, &u, &provider);
+  if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
+  const femu_json_val_t *jphone = femu_json_object_get(jb, femu_slice_from_cstr("phoneVerificationInfo"));
+  if (jphone == NULL) {
+    refusal = auth_phone_enrollment_refusal(provider, &u, NULL, true);
+    if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
+    /* A TOTP enrollment session is never started here, so any that is named is unknown. */
+    const femu_json_val_t *info = femu_json_object_get(jb, femu_slice_from_cstr("totpVerificationInfo"));
+    const femu_json_val_t *jcode = info != NULL && info->kind == FEMU_JSON_OBJECT
+                                       ? femu_json_object_get(info, femu_slice_from_cstr("verificationCode"))
+                                       : NULL;
+    bool has_code = jcode != NULL && (jcode->kind == FEMU_JSON_INT64 ||
+                                      (jcode->kind == FEMU_JSON_STRING && jcode->u.str_val.len <= 8U));
+    if (auth_str_field(info, "sessionInfo").ptr == NULL || !has_code) {
+      return auth_reply_invalid(arena, "INVALID_CODE : missing sessionInfo or verificationCode", AUTH_OUT);
+    }
+    return auth_reply_invalid(arena, "INVALID_SESSION_INFO", AUTH_OUT);
+  }
+  refusal = auth_phone_enrollment_refusal(provider, &u, NULL, false);
+  if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
+  femu_slice_t code = auth_str_field(jphone, "code");
+  if (code.len == 0U) return auth_reply_invalid(arena, "MISSING_CODE", AUTH_OUT);
+  femu_slice_t session = auth_str_field(jphone, "sessionInfo");
+  if (session.len == 0U) return auth_reply_invalid(arena, "MISSING_SESSION_INFO", AUTH_OUT);
+  auth_phone_code_t verified;
+  refusal = auth_check_phone_code(svc, session, code, now, arena, &verified);
+  if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
+  if (!femu_slice_eq(verified.purpose, femu_slice_from_cstr("enroll")) || verified.uid.ptr == NULL ||
+      !femu_slice_eq(verified.uid, u.uid)) {
+    return auth_reply_invalid(arena, "INVALID_SESSION_INFO", AUTH_OUT);
+  }
+  refusal = auth_phone_enrollment_refusal(provider, &u, &verified.phone, false);
+  if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
+  /* Judged before the code is consumed, so a refused name does not burn it. */
+  femu_slice_t display_name = auth_str_field(jb, "displayName");
+  if (auth_has_control_character(display_name)) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : displayName must not contain control characters", AUTH_OUT);
+  }
+  if (display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : a profile member is too long", AUTH_OUT);
+  }
+  if (u.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
+  if (u.mfa_factors != NULL && u.mfa_factors->u.array_val.count >= FEMU_AUTH_MAX_FACTORS_PER_USER) {
+    return auth_reply_invalid(arena, "SECOND_FACTOR_LIMIT_EXCEEDED", AUTH_OUT);
+  }
+  char id_buf[FEMU_AUTH_GENERATED_UID_CHARS];
+  auth_id28(svc->jwt_secret, "femu-mfa-enrollment", svc->next_oob_seq, id_buf);
+  auth_new_factor_t factor = {femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)id_buf, sizeof(id_buf))),
+                              display_name, verified.phone};
+  bool dropped = false;
+  if (factor.enrollment_id.ptr == NULL ||
+      !auth_factors_rebuild(&u, femu_slice_from_bytes(NULL, 0U), &dropped, &factor, now, arena)) {
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  auth_second_factor_t second = {femu_slice_from_cstr("phone"), factor.enrollment_id};
+  if (!auth_commit_and_reply_tokens(svc, project_id, &u, verified.key, NULL, auth_record_provider(&u), &second, false,
+                                    now, arena, AUTH_OUT)) {
+    return false;
+  }
+  if (*out_status == 200U) svc->next_oob_seq++;
+  return true;
+}
+
+static bool auth_mfa_enrollment_withdraw(femu_services_t *svc,
+                                         const femu_json_val_t *jb,
+                                         femu_slice_t project_id,
+                                         femu_i128_t now,
+                                         femu_arena_t *arena,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_content_type,
+                                         femu_slice_t *out_body) {
+  auth_user_rec_t u;
+  femu_slice_t provider;
+  const char *refusal = auth_mfa_session(svc, jb, false, now, arena, &u, &provider);
+  if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
+  femu_slice_t enrollment_id = auth_str_field(jb, "mfaEnrollmentId");
+  if (enrollment_id.ptr == NULL) return auth_reply_invalid(arena, "MISSING_MFA_ENROLLMENT_ID", AUTH_OUT);
+  bool dropped = false;
+  if (!auth_factors_rebuild(&u, enrollment_id, &dropped, NULL, now, arena)) return auth_reply_oom(arena, AUTH_OUT);
+  if (!dropped) return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
+  return auth_commit_and_reply_tokens(svc, project_id, &u, femu_slice_from_bytes(NULL, 0U), NULL, auth_record_provider(&u),
+                                      NULL, true, now, arena, AUTH_OUT);
+}
+
+/* --- `POST /v2/accounts/mfaSignIn:{start,finalize}` --- */
+
+/* The account and provider of a live pending credential; `*out_found` false when it names none. `false` only
+ * when out of memory. */
+static bool auth_load_pending(const femu_services_t *svc,
+                              femu_slice_t cred,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              bool *out_found,
+                              auth_user_rec_t *out_user,
+                              femu_slice_t *out_key,
+                              femu_slice_t *out_provider) {
+  *out_found = false;
+  femu_slice_t uid;
+  if (!auth_parse_pending_credential(cred, arena, &uid, out_key)) return true;
+  bool account = false;
+  if (!load_user_by_uid(&svc->auth_store, uid, arena, &account, out_user, NULL)) return false;
+  *out_found = account && auth_find_pending(out_user, *out_key, now, out_provider);
+  return true;
+}
+
+static bool auth_mfa_sign_in_start(femu_services_t *svc,
+                                   const femu_json_val_t *jb,
+                                   femu_i128_t now,
+                                   femu_arena_t *arena,
+                                   uint16_t *out_status,
+                                   const char **out_reason,
+                                   const char **out_content_type,
+                                   femu_slice_t *out_body) {
+  femu_slice_t pending = auth_str_field(jb, "mfaPendingCredential");
+  if (pending.len == 0U) {
+    return auth_reply_invalid(arena, "MISSING_MFA_PENDING_CREDENTIAL : Request does not have MFA pending credential.", AUTH_OUT);
+  }
+  femu_slice_t enrollment_id = auth_str_field(jb, "mfaEnrollmentId");
+  if (enrollment_id.len == 0U) {
+    return auth_reply_invalid(arena, "MISSING_MFA_ENROLLMENT_ID : No second factor identifier is provided.", AUTH_OUT);
+  }
+  bool found = false;
+  auth_user_rec_t u;
+  femu_slice_t key, provider;
+  if (!auth_load_pending(svc, pending, now, arena, &found, &u, &key, &provider)) return auth_reply_oom(arena, AUTH_OUT);
+  if (!found) return auth_reply_invalid(arena, "INVALID_MFA_PENDING_CREDENTIAL", AUTH_OUT);
+  /* An account disabled since its first factor is sent the code; the finalize refuses it. */
+  if (femu_json_object_get(jb, femu_slice_from_cstr("phoneSignInInfo")) == NULL) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : TOTP sign-in has no start step; call mfaSignIn:finalize", AUTH_OUT);
+  }
+  const femu_json_val_t *factor = auth_find_phone_factor(&u, enrollment_id);
+  if (factor == NULL) return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
+  auth_code_purpose_t purpose = {"mfaSignIn", u.uid, pending, enrollment_id};
+  return auth_send_mfa_code(svc, auth_json_str_member(factor, "phoneInfo"), &purpose, "phoneResponseInfo", now, arena, AUTH_OUT);
+}
+
+/* The phone step's finalize (`finalize_phone_sign_in`, `finalize_phone_mfa_sign_in`): the code, then that it was
+ * sent for this pending sign-in, then the account. beforeSignIn runs on the completed sign-in, after which the
+ * account, the pending sign-in, the factor and the code are read again. */
+static bool auth_mfa_sign_in_finalize_phone(femu_services_t *svc,
+                                            femu_slice_t pending,
+                                            const femu_json_val_t *jphone,
+                                            femu_slice_t project_id,
+                                            femu_i128_t now,
+                                            femu_arena_t *arena,
+                                            uint16_t *out_status,
+                                            const char **out_reason,
+                                            const char **out_content_type,
+                                            femu_slice_t *out_body) {
+  femu_slice_t session = auth_json_str_member(jphone, "sessionInfo");
+  femu_slice_t code = auth_json_str_member(jphone, "code");
+  if (session.ptr == NULL || code.ptr == NULL) {
+    return auth_reply_invalid(arena, "INVALID_CODE : missing sessionInfo or code", AUTH_OUT);
+  }
+  auth_phone_code_t verified;
+  const char *refusal = auth_check_phone_code(svc, session, code, now, arena, &verified);
+  if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
+  if (!femu_slice_eq(verified.purpose, femu_slice_from_cstr("mfaSignIn")) || verified.uid.ptr == NULL ||
+      verified.pending.ptr == NULL || verified.enrollment_id.ptr == NULL) {
+    return auth_reply_invalid(arena, "INVALID_SESSION_INFO", AUTH_OUT);
+  }
+  if (!femu_ct_slice_eq(verified.pending, pending)) return auth_reply_invalid(arena, "INVALID_MFA_PENDING_CREDENTIAL", AUTH_OUT);
+  const femu_json_val_t *session_claims = NULL;
+  auth_blocking_delta_t delta;
+  memset(&delta, 0, sizeof(delta));
+  for (int pass = 0; pass < 2; pass++) {
+    bool found = false;
+    auth_user_rec_t u;
+    femu_slice_t key, provider = femu_slice_from_bytes(NULL, 0U);
+    if (!auth_load_pending(svc, pending, now, arena, &found, &u, &key, &provider)) return auth_reply_oom(arena, AUTH_OUT);
+    if (found && !femu_slice_eq(u.uid, verified.uid)) found = false;
+    if (!found) {
+      bool account = false;
+      auth_user_rec_t owner;
+      if (!load_user_by_uid(&svc->auth_store, verified.uid, arena, &account, &owner, NULL)) return auth_reply_oom(arena, AUTH_OUT);
+      return auth_reply_invalid(arena, account ? "INVALID_SESSION_INFO" : "USER_NOT_FOUND", AUTH_OUT);
+    }
+    if (u.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
+    if (auth_find_phone_factor(&u, verified.enrollment_id) == NULL) {
+      return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
+    }
+    if (pass == 0) {
+      if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u,
+                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+                                  now, arena, &session_claims, NULL, &delta, AUTH_OUT)) {
+        return true;
+      }
+      /* The hook may have let other requests run: read everything again. */
+      femu_slice_t live;
+      if (!femu_btree_get(&svc->auth_store, verified.key, &live)) return auth_reply_invalid(arena, "INVALID_SESSION_INFO", AUTH_OUT);
+      continue;
+    }
+    auth_apply_blocking_delta(&u, &delta);
+    if (u.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
+    if (!auth_pending_rebuild(&u, key, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), now, arena)) {
+      return auth_reply_oom(arena, AUTH_OUT);
+    }
+    auth_mark_signed_in(&u, now);
+    if (provider.ptr == NULL || provider.len == 0U) provider = auth_record_provider(&u);
+    auth_second_factor_t second = {femu_slice_from_cstr("phone"), verified.enrollment_id};
+    return auth_commit_and_reply_tokens(svc, project_id, &u, verified.key, session_claims, provider, &second, false, now,
+                                        arena, AUTH_OUT);
+  }
+  return auth_reply_oom(arena, AUTH_OUT);
+}
+
+static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
+                                      const femu_json_val_t *jb,
+                                      femu_slice_t project_id,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint16_t *out_status,
+                                      const char **out_reason,
+                                      const char **out_content_type,
+                                      femu_slice_t *out_body) {
+  femu_slice_t pending = auth_str_field(jb, "mfaPendingCredential");
+  if (pending.ptr == NULL) return auth_reply_invalid(arena, "MISSING_MFA_PENDING_CREDENTIAL", AUTH_OUT);
+  const femu_json_val_t *jphone = femu_json_object_get(jb, femu_slice_from_cstr("phoneVerificationInfo"));
+  if (jphone != NULL) {
+    return auth_mfa_sign_in_finalize_phone(svc, pending, jphone, project_id, now, arena, AUTH_OUT);
+  }
+  femu_slice_t enrollment_id = auth_str_field(jb, "mfaEnrollmentId");
+  if (enrollment_id.len == 0U) {
+    return auth_reply_invalid(arena, "MISSING_MFA_ENROLLMENT_ID : No second factor identifier is provided.", AUTH_OUT);
+  }
+  const femu_json_val_t *info = femu_json_object_get(jb, femu_slice_from_cstr("totpVerificationInfo"));
+  const femu_json_val_t *jcode = info != NULL && info->kind == FEMU_JSON_OBJECT
+                                     ? femu_json_object_get(info, femu_slice_from_cstr("verificationCode"))
+                                     : NULL;
+  bool has_code = jcode != NULL && ((jcode->kind == FEMU_JSON_INT64 && jcode->u.int64_val >= 0LL &&
+                                     jcode->u.int64_val <= (int64_t)UINT32_MAX) ||
+                                    (jcode->kind == FEMU_JSON_STRING && jcode->u.str_val.len <= 8U));
+  for (size_t i = 0U; has_code && jcode->kind == FEMU_JSON_STRING && i < jcode->u.str_val.len; i++) {
+    if (jcode->u.str_val.ptr[i] < (uint8_t)'0' || jcode->u.str_val.ptr[i] > (uint8_t)'9') has_code = false;
+  }
+  if (has_code && jcode->kind == FEMU_JSON_STRING && jcode->u.str_val.len == 0U) has_code = false;
+  if (!has_code) return auth_reply_invalid(arena, "INVALID_CODE : missing verificationCode", AUTH_OUT);
+  bool found = false;
+  auth_user_rec_t u;
+  femu_slice_t key, provider;
+  if (!auth_load_pending(svc, pending, now, arena, &found, &u, &key, &provider)) return auth_reply_oom(arena, AUTH_OUT);
+  if (!found) return auth_reply_invalid(arena, "INVALID_MFA_PENDING_CREDENTIAL", AUTH_OUT);
+  if (u.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
+  /* No account here holds a TOTP factor. */
+  return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
+}
+
+/* `[identitytoolkit.googleapis.com/]v2/accounts/{mfaEnrollment,mfaSignIn}:<method>`: the resource. */
+static bool auth_is_v2_mfa_route(const femu_http1_req_t *req, const femu_rest_path_t *rp, femu_slice_t *out_resource) {
+  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST")) || rp->custom_method.len == 0U) return false;
+  size_t at = 0U;
+  if (rp->segment_count == 4U) {
+    if (!femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) return false;
+    at = 1U;
+  } else if (rp->segment_count != 3U) {
+    return false;
+  }
+  *out_resource = rp->segments[at + 2U];
+  return femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
+         femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("accounts")) &&
+         (femu_slice_eq(*out_resource, femu_slice_from_cstr("mfaEnrollment")) ||
+          femu_slice_eq(*out_resource, femu_slice_from_cstr("mfaSignIn")));
+}
+
+static bool auth_dispatch_mfa(femu_services_t *svc,
+                              femu_slice_t resource,
+                              femu_slice_t method,
+                              femu_slice_t body,
+                              femu_slice_t project_id,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_content_type,
+                              femu_slice_t *out_body) {
+  femu_json_val_t jb;
+  memset(&jb, 0, sizeof(jb));
+  if (body.len == 0U) {
+    jb.kind = FEMU_JSON_OBJECT;
+  } else if (femu_json_parse(body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+    return auth_reply_invalid(arena, "Malformed JSON", AUTH_OUT);
+  }
+  bool enrollment = femu_slice_eq(resource, femu_slice_from_cstr("mfaEnrollment"));
+  if (femu_slice_eq(method, femu_slice_from_cstr("start"))) {
+    return enrollment ? auth_mfa_enrollment_start(svc, &jb, now, arena, AUTH_OUT)
+                      : auth_mfa_sign_in_start(svc, &jb, now, arena, AUTH_OUT);
+  }
+  if (femu_slice_eq(method, femu_slice_from_cstr("finalize"))) {
+    return enrollment ? auth_mfa_enrollment_finalize(svc, &jb, project_id, now, arena, AUTH_OUT)
+                      : auth_mfa_sign_in_finalize(svc, &jb, project_id, now, arena, AUTH_OUT);
+  }
+  if (enrollment && femu_slice_eq(method, femu_slice_from_cstr("withdraw"))) {
+    return auth_mfa_enrollment_withdraw(svc, &jb, project_id, now, arena, AUTH_OUT);
+  }
+  return auth_reply_not_found(AUTH_OUT);
+}
+
 /* --- Public Auth HTTP/1.1 Dispatcher --- */
 
 bool femu_auth_dispatch_http1(femu_services_t *svc,
@@ -3160,8 +4017,19 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_sbuf_t rb;
       femu_sbuf_init(&rb, arena, 256U);
       (void)femu_sbuf_puts(&rb, "{\"verificationCodes\":[");
-      size_t em = 0U;
+      /* Oldest first (`verification_codes`): by the sequence number the session names. */
+      auth_seq_order_t *order = (auth_seq_order_t *)femu_arena_alloc(arena, (sc.count + 1U) * sizeof(auth_seq_order_t));
+      if (order == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
       for (size_t i = 0U; i < sc.count; i++) {
+        order[i].seq = auth_session_seq(sc.keys[i]);
+        order[i].index = i;
+      }
+      qsort(order, sc.count, sizeof(order[0]), cmp_auth_seq_order);
+      size_t em = 0U;
+      for (size_t oi = 0U; oi < sc.count; oi++) {
+        size_t i = order[oi].index;
         femu_json_val_t jv;
         if (femu_json_parse(sc.vals[i], arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) continue;
         const femu_json_val_t *jst = femu_json_object_get(&jv, femu_slice_from_cstr("state"));
@@ -3253,13 +4121,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (urec.disabled) {
       return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
-    femu_slice_t prov = urec.password_hash.len > 0U
-                            ? femu_slice_from_cstr("password")
-                            : (urec.provider_count > 0U ? urec.providers[0].provider_id
-                                                        : (urec.phone_number.len > 0U
-                                                               ? femu_slice_from_cstr("phone")
-                                                               : (urec.custom_auth ? femu_slice_from_cstr("custom")
-                                                                                   : femu_slice_from_cstr("anonymous"))));
+    femu_slice_t prov = auth_record_provider(&urec);
     femu_slice_t id_tok, new_rt;
     if (!issue_user_jwt_and_refresh(svc, default_project_id, &urec, prov, now, arena, &id_tok, &new_rt)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3302,8 +4164,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     return true;
   }
 
-  if (auth_is_mfa_enrollment_start(req, rp)) {
-    return auth_mfa_enrollment_start(svc, req->body, now, arena, out_status, out_reason, out_content_type, out_body);
+  {
+    femu_slice_t mfa_resource;
+    if (auth_is_v2_mfa_route(req, rp, &mfa_resource)) {
+      return auth_dispatch_mfa(svc, mfa_resource, rp->custom_method, req->body, default_project_id, now, arena, AUTH_OUT);
+    }
   }
 
   /* =========================================================================
@@ -3934,6 +4799,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
       return auth_reply_invalid(arena, private_answers ? "INVALID_LOGIN_CREDENTIALS" : "INVALID_PASSWORD", out_status,
                                 out_reason, out_content_type, out_body);
+    }
+    /* Enrolled second factors: the sign-in continues at `mfaSignIn`, where beforeSignIn runs. */
+    if (urec.mfa_factors != NULL) {
+      return auth_begin_second_factor(svc, &urec, femu_slice_from_cstr("password"),
+                                      "{\"kind\":\"identitytoolkit#VerifyPasswordResponse\",\"registered\":true", now,
+                                      arena, AUTH_OUT);
     }
     uint64_t pre_tver = urec.token_version;
     const femu_json_val_t *sess_claims = NULL;
@@ -5319,30 +6190,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return true;
     }
     uint64_t seq = svc->next_oob_seq;
-    uint8_t msg[20] = {'v', 'c', 'o', 'd'};
-    femu_tx_pack_u64_be(msg + 4U, svc->db_incarnation);
-    femu_tx_pack_u64_be(msg + 12U, seq);
-    uint8_t mac[32];
-    femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
-    uint32_t digits = 100000U + ((((uint32_t)mac[8] << 16U) | ((uint32_t)mac[9] << 8U) | (uint32_t)mac[10]) % 900000U);
-
-    char sinfo_buf[64], code_buf[16];
-    int sn = snprintf(sinfo_buf, sizeof(sinfo_buf), "vsess-%" PRIu64 "-%02x%02x%02x%02x",
-                      seq, mac[0], mac[1], mac[2], mac[3]);
-    int cn = snprintf(code_buf, sizeof(code_buf), "%06u", (unsigned)digits);
-    femu_slice_t sinfo = femu_slice_from_bytes((const uint8_t *)sinfo_buf, (size_t)sn);
-    femu_slice_t vcode = femu_slice_from_bytes((const uint8_t *)code_buf, (size_t)cn);
-
-    femu_sbuf_t vb;
-    femu_sbuf_init(&vb, arena, 160U);
-    (void)femu_sbuf_puts(&vb, "{\"state\":1,\"phoneNumber\":");
-    (void)femu_sbuf_put_json_str(&vb, jph->u.str_val);
-    (void)femu_sbuf_puts(&vb, ",\"code\":");
-    (void)femu_sbuf_put_json_str(&vb, vcode);
-    (void)femu_sbuf_put_byte(&vb, '}');
-    femu_slice_t vrec_sl;
-    femu_slice_t vkey = auth_vcode_key(arena, sinfo);
-    if (vkey.ptr == NULL || !femu_sbuf_finish_arena(&vb, &vrec_sl)) {
+    femu_slice_t sinfo, vkey, vrec_sl;
+    if (!auth_draw_phone_code(svc, jph->u.str_val, NULL, now, arena, &sinfo, &vkey, &vrec_sl)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
@@ -5393,6 +6242,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         jph == NULL || jph->kind != FEMU_JSON_STRING ||
         !femu_ct_slice_eq(jexp_cd->u.str_val, jcd->u.str_val)) {
       return auth_reply_invalid(arena, "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+    /* A code lives ten minutes, and one sent for a second factor signs nobody in by its number
+     * (`sign_in_with_phone_number`: `verified.purpose != VerificationPurpose::SignIn`). */
+    {
+      int64_t created_ms = 0;
+      if (auth_json_int_member(&jv, "createdAt", &created_ms) &&
+          auth_expired_ms(created_ms, FEMU_AUTH_SMS_CODE_TTL_SECONDS, now)) {
+        return auth_reply_invalid(arena, "SESSION_EXPIRED", out_status, out_reason, out_content_type, out_body);
+      }
+      if (femu_json_object_get(&jv, femu_slice_from_cstr("purpose")) != NULL) {
+        return auth_reply_invalid(arena, "INVALID_SESSION_INFO", out_status, out_reason, out_content_type, out_body);
+      }
     }
 
     femu_slice_t phone = jph->u.str_val;
