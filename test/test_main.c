@@ -12299,6 +12299,180 @@ static FEMU_TEST_NOINLINE void test_m7_r3_firestore_trigger_change_detection(voi
   femu_arena_destroy(&arena);
 }
 
+/* Round 3: Blocking Auth coverage and post-hook revalidation (reference `identity_toolkit.rs`
+ * `dispatch_with_blocking_hook`): anonymous sign-up runs no hook, email-link sign-in runs beforeCreate /
+ * beforeSignIn, and a credential unlinked while the hook was running must not be linked back. */
+typedef struct {
+  femu_services_t *svc;
+  femu_arena_t *reentrant_arena;
+  femu_i128_t now;
+  uint32_t calls[4];
+  int reject_kind;              /* -1 = allow everything */
+  const char *reentrant_update; /* `accounts:update` body issued (as owner) while beforeSignIn runs */
+} r3_blocking_stub_t;
+
+static bool r3_blocking_stub(void *ctx,
+                             uint8_t blocking_kind,
+                             femu_slice_t user_record_json,
+                             femu_slice_t event_context_json,
+                             uint16_t *out_http_status,
+                             char *out_err_status,
+                             size_t err_status_cap,
+                             char *out_err_msg,
+                             size_t err_msg_cap,
+                             char *out_overrides_json,
+                             size_t overrides_cap) {
+  (void)user_record_json;
+  (void)event_context_json;
+  r3_blocking_stub_t *stub = (r3_blocking_stub_t *)ctx;
+  if (blocking_kind < 4U) stub->calls[blocking_kind]++;
+  if (blocking_kind == 1U && stub->reentrant_update != NULL) {
+    femu_http_header_t owner = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    femu_http_header_t xh[12];
+    size_t xhc = 0U;
+    femu_slice_t rbody;
+    const char *body = stub->reentrant_update;
+    stub->reentrant_update = NULL;
+    CHECK(m6_dispatch_req(stub->svc, stub->reentrant_arena, stub->now, "POST",
+                          "/v1/projects/p1/accounts:update", "", &owner, 1U, femu_slice_from_cstr(body),
+                          xh, &xhc, &rbody) == 200U);
+  }
+  if (stub->reject_kind == (int)blocking_kind) {
+    *out_http_status = 400U;
+    snprintf(out_err_status, err_status_cap, "PERMISSION_DENIED");
+    snprintf(out_err_msg, err_msg_cap, "refused by policy");
+    return false;
+  }
+  snprintf(out_overrides_json, overrides_cap, "{}");
+  return true;
+}
+
+static FEMU_TEST_NOINLINE void test_m7_r3_blocking_auth_coverage_and_races(void) {
+  femu_arena_t arena, reentrant_arena;
+  CHECK(femu_arena_init(&arena, 512U * 1024U));
+  CHECK(femu_arena_init(&reentrant_arena, 256U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700001000LL, 0U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+
+  r3_blocking_stub_t stub;
+  memset(&stub, 0, sizeof(stub));
+  stub.svc = &svc;
+  stub.reentrant_arena = &reentrant_arena;
+  stub.now = now;
+  stub.reject_kind = 0; /* refuse beforeCreate */
+  svc.trigger_ctx = &stub;
+  svc.on_auth_blocking = r3_blocking_stub;
+
+  /* 1. Anonymous sign-up runs neither hook, so a refusing beforeCreate cannot block it. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"returnSecureToken\":true}"), xh, &xhc, &rbody) == 200U);
+  CHECK(stub.calls[0] == 0U && stub.calls[1] == 0U);
+  /* Password sign-up still runs beforeCreate and is refused. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"pw@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(stub.calls[0] == 1U);
+
+  /* 2. Email-link sign-in of a NEW user: beforeCreate refuses -> no account, the code stays usable. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"link@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  char oob[96], link_req[256], link_uid[64];
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", oob, sizeof(oob)));
+  snprintf(link_req, sizeof(link_req), "{\"email\":\"link@example.com\",\"oobCode\":\"%s\"}", oob);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
+                        femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "BLOCKING_FUNCTION_ERROR_RESPONSE") != NULL);
+  CHECK(stub.calls[0] == 2U);
+  stub.reject_kind = -1;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
+                        femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"isNewUser\":true") != NULL);
+  CHECK(stub.calls[0] == 3U && stub.calls[1] == 1U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", link_uid, sizeof(link_uid)));
+
+  /* Email-link sign-in of an EXISTING user: beforeSignIn refuses -> no session, no beforeCreate. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"link@example.com\",\"returnOobLink\":true}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", oob, sizeof(oob)));
+  snprintf(link_req, sizeof(link_req), "{\"email\":\"link@example.com\",\"oobCode\":\"%s\"}", oob);
+  stub.reject_kind = 1;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
+                        femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "idToken") == NULL);
+  CHECK(stub.calls[0] == 3U && stub.calls[1] == 2U);
+  stub.reject_kind = -1;
+
+  /* 3. IdP sign-in of an existing user whose provider is unlinked while beforeSignIn runs:
+   *    refused, and the provider stays unlinked. */
+  femu_slice_t jwt_pay_b64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"race-sub\",\"email\":\"race@example.com\",\"email_verified\":true}"),
+                              &arena, &jwt_pay_b64) == FEMU_CRYPTO_OK);
+  char idp_req[512], idp_uid[64], upd[256], lookup[160];
+  int idp_n = snprintf(idp_req, sizeof(idp_req),
+                       "{\"requestUri\":\"https://localhost/cb\","
+                       "\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.%.*s.\"}",
+                       (int)jwt_pay_b64.len, (const char *)jwt_pay_b64.ptr);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)idp_req, (size_t)idp_n), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", idp_uid, sizeof(idp_uid)));
+  snprintf(upd, sizeof(upd), "{\"localId\":\"%s\",\"deleteProvider\":[\"google.com\"]}", idp_uid);
+  stub.reentrant_update = upd;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)idp_req, (size_t)idp_n), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "identity changed while the hook was running") != NULL);
+  CHECK(stub.reentrant_update == NULL);
+  snprintf(lookup, sizeof(lookup), "{\"localId\":[\"%s\"]}", idp_uid);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr(lookup), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, idp_uid) != NULL && strstr((const char *)rbody.ptr, "race-sub") == NULL);
+
+  /* 4. Phone sign-in of an existing user whose number is removed while beforeSignIn runs. */
+  char sinfo[96], code[32], phone_req[256], phone_uid[64];
+  for (int round = 0; round < 2; round++) {
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendVerificationCode", "", NULL, 0U,
+                          femu_slice_from_cstr("{\"phoneNumber\":\"+819012340000\"}"), xh, &xhc, &rbody) == 200U);
+    CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "sessionInfo", sinfo, sizeof(sinfo)));
+    CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/emulator/v1/projects/p1/verificationCodes", "",
+                          NULL, 0U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+    const char *entry = strstr((const char *)rbody.ptr, sinfo);
+    CHECK(entry != NULL);
+    const char *obj = entry;
+    while (obj > (const char *)rbody.ptr && *obj != '{') obj--;
+    CHECK(m6_json_extract_string_field(obj, "code", code, sizeof(code)));
+    snprintf(phone_req, sizeof(phone_req), "{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", sinfo, code);
+    if (round == 0) {
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPhoneNumber", "", NULL, 0U,
+                            femu_slice_from_cstr(phone_req), xh, &xhc, &rbody) == 200U);
+      CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", phone_uid, sizeof(phone_uid)));
+    } else {
+      snprintf(upd, sizeof(upd), "{\"localId\":\"%s\",\"deleteProvider\":[\"phone\"]}", phone_uid);
+      stub.reentrant_update = upd;
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPhoneNumber", "", NULL, 0U,
+                            femu_slice_from_cstr(phone_req), xh, &xhc, &rbody) == 400U);
+      CHECK(strstr((const char *)rbody.ptr, "identity changed while the hook was running") != NULL);
+      snprintf(lookup, sizeof(lookup), "{\"localId\":[\"%s\"]}", phone_uid);
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                            femu_slice_from_cstr(lookup), xh, &xhc, &rbody) == 200U);
+      CHECK(strstr((const char *)rbody.ptr, phone_uid) != NULL &&
+            strstr((const char *)rbody.ptr, "+819012340000") == NULL);
+    }
+  }
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&reentrant_arena);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   /* 1. Full IANA TZif v1/v2/v3 + POSIX.1-2017 recurring TZ footer (`zone.rs` parity) + Groc/overflow bounds */
   {
@@ -12944,6 +13118,7 @@ int main(void) {
   test_m7_r1_review_regressions();
   test_m7_r2_review_regressions();
   test_m7_r3_firestore_trigger_change_detection();
+  test_m7_r3_blocking_auth_coverage_and_races();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif

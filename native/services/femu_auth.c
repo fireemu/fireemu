@@ -1644,7 +1644,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     bool is_anon = (email.len == 0U && !has_pw);
     const femu_json_val_t *sess_claims = NULL;
-    if (!admin_bypass) {
+    /* Identity Platform runs no blocking function for anonymous sign-up (`identity_toolkit.rs`:
+     * `runs_hooks = !matches!(sign_in_method, Some("anonymous" | "custom"))`, where a sign-up without a
+     * string `password` is "anonymous"). */
+    if (!admin_bypass && has_pw) {
       if (!auth_run_blocking_hook(svc,
                                   0U, /* beforeCreate */
                                   &urec,
@@ -2128,6 +2131,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     auth_user_rec_t target_u;
     memset(&target_u, 0, sizeof(target_u));
     bool is_new_user = false;
+    bool resolved_by_idp_index = false; /* The federated identity itself selected the (existing) user */
     bool email_recycled = false;
     bool assigned_new_tv = false;
     uint64_t assigned_tv = svc->next_token_version;
@@ -2179,6 +2183,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     } else if (has_existing_idp) {
       target_u = idp_owner_u;
+      resolved_by_idp_index = true;
     }
 
     if (!has_session_tok && !has_existing_idp) {
@@ -2373,9 +2378,17 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                                             "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ik_owner;
-      if (femu_btree_get(&svc->auth_store, ikey, &ik_owner) && !femu_slice_eq(ik_owner, live_u.uid)) {
+      bool ik_live = femu_btree_get(&svc->auth_store, ikey, &ik_owner);
+      if (ik_live && !femu_slice_eq(ik_owner, live_u.uid)) {
         return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                             "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
+      }
+      /* The user was chosen BY this federated identity. If it was unlinked while the hook ran, the same
+       * request would no longer resolve to this user, so it must not link the identity back and sign in
+       * (the reference re-runs the request on the live store and compares the resulting uid). */
+      if (resolved_by_idp_index && (!ik_live || !user_has_idp_provider(&live_u, provider_id, raw_sub))) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
       }
       removed_prov_cnt = 0U;
       recycled_old_phone = femu_slice_from_cstr("");
@@ -3020,11 +3033,85 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       used_auto = true;
     }
     urec.email_verified = true;
+
+    /* Blocking functions: beforeCreate for a new user, beforeSignIn for every email-link sign-in. The hooks
+     * may re-enter Auth, so the uid sequence is advanced first and everything the request relied on is
+     * re-read from the live store afterwards. */
+    if (used_auto) {
+      svc->next_uid_seq = next_seq_after;
+      used_auto = false;
+    }
+    uint64_t el_pre_tver = urec.token_version;
+    const femu_json_val_t *el_sess_claims = NULL;
+    auth_blocking_delta_t el_delta;
+    memset(&el_delta, 0, sizeof(el_delta));
+    if (is_new &&
+        !auth_run_blocking_hook(svc,
+                                0U, /* beforeCreate */
+                                &urec,
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                now, arena, NULL, NULL, NULL,
+                                out_status, out_reason, out_content_type, out_body)) {
+      return true;
+    }
+    if (!auth_run_blocking_hook(svc,
+                                1U, /* beforeSignIn */
+                                &urec,
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+                                now, arena, &el_sess_claims, NULL, &el_delta,
+                                out_status, out_reason, out_content_type, out_body)) {
+      return true;
+    }
+    if (urec.disabled) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    }
+    {
+      femu_slice_t live_ref;
+      if (!femu_btree_get(&svc->auth_store, okey, &live_ref)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+      }
+      bool email_live = femu_btree_get(&svc->auth_store, lek, &live_ref);
+      if (is_new) {
+        femu_slice_t uk_chk = auth_uid_key(arena, urec.uid);
+        femu_slice_t ex_chk;
+        if (email_live || (uk_chk.ptr != NULL && femu_btree_get(&svc->auth_store, uk_chk, &ex_chk))) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
+        }
+        urec.token_version = svc->next_token_version;
+      } else {
+        bool still_found = false;
+        auth_user_rec_t live_u;
+        if (!load_user_by_uid(&svc->auth_store, urec.uid, arena, &still_found, &live_u, NULL)) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (!still_found || !email_live || !femu_slice_eq(live_ref, live_u.uid) ||
+            !ascii_case_eq(live_u.email, jem->u.str_val)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
+        }
+        if (live_u.token_version != el_pre_tver) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
+        }
+        live_u.email_verified = true;
+        auth_apply_blocking_delta(&live_u, &el_delta);
+        if (live_u.disabled) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        }
+        urec = live_u;
+      }
+    }
+
     femu_slice_t ujson, id_tok, ref_tok;
     femu_slice_t uk = auth_uid_key(arena, urec.uid);
     femu_slice_t uek = auth_email_key(arena, urec.email);
     if (uk.ptr == NULL || uek.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
-        !issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+        !issue_user_jwt_and_refresh_ex(
+            svc, eff_proj, &urec, el_sess_claims, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_cow_btree_t staged;
@@ -3179,6 +3266,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     auth_user_rec_t urec;
     memset(&urec, 0, sizeof(urec));
     bool is_new = false, used_auto = false;
+    bool resolved_by_phone_index = false; /* The phone number itself selected the (existing) user */
     uint64_t next_seq_after = svc->next_uid_seq;
     femu_slice_t old_phone = femu_slice_from_cstr("");
 
@@ -3204,6 +3292,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     } else {
       femu_slice_t puid_ref;
       if (femu_btree_get(&svc->auth_store, pkey, &puid_ref)) {
+        resolved_by_phone_index = true;
         bool found = false;
         if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, puid_ref), arena, &found, &urec, NULL) || !found) {
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3311,9 +3400,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                                               "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
         }
         femu_slice_t pk_owner;
-        if (femu_btree_get(&svc->auth_store, pkey, &pk_owner) && !femu_slice_eq(pk_owner, live_u.uid)) {
+        bool pk_live = femu_btree_get(&svc->auth_store, pkey, &pk_owner);
+        if (pk_live && !femu_slice_eq(pk_owner, live_u.uid)) {
           return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                               "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+        }
+        /* Same rule as federated sign-in: a number removed while the hook ran must not be set back. */
+        if (resolved_by_phone_index && (!pk_live || !femu_slice_eq(live_u.phone_number, phone))) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
         }
         old_phone = live_u.phone_number;
         live_u.phone_number = phone;
