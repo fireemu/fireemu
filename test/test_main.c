@@ -14499,6 +14499,123 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_other_first_factors(void) {
   femu_arena_destroy(&arena);
 }
 
+static uint16_t al_req_q(al_ctx_t *c, const char *method, const char *path, const char *query, const char *body) {
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  return m6_dispatch_req(c->svc, c->arena, c->now, method, path, query, &admin_h, 1U, femu_slice_from_cstr(body), c->xh,
+                         &c->xhc, &c->body);
+}
+
+static bool al_body_is(const al_ctx_t *c, const char *want) {
+  return c->body.len == strlen(want) && memcmp(c->body.ptr, want, c->body.len) == 0;
+}
+
+/* The project's multi-factor configuration through the administrator's config (reference
+ * `project_config_management`, `project_mfa::mfa_config_from_json_in`, `mfa_state_update`, `mfa_config_json`,
+ * `project_config::emulator_document`): the read-back form, the masked `mfa` and `mfa.state`, the refusals in
+ * production's words, and that a refusal changes nothing. */
+static FEMU_TEST_NOINLINE void test_m8_mfa_project_config(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  static const char kConfig[] = "/v2/projects/p1/config";
+  static const char kDefault[] =
+      "{\"blockingFunctions\":{},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false},"
+      "\"signIn\":{\"allowDuplicateEmails\":false}}";
+  static const char kEnabled[] =
+      "{\"blockingFunctions\":{},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false},"
+      "\"mfa\":{\"enabledProviders\":[\"PHONE_SMS\"],\"providerConfigs\":[{\"state\":\"ENABLED\","
+      "\"totpProviderConfig\":{\"adjacentIntervals\":5}}],\"state\":\"ENABLED\"},"
+      "\"signIn\":{\"allowDuplicateEmails\":false}}";
+
+  /* 1. Only the administrator reads or writes it; a new project has no `mfa`. */
+  CHECK(al_req(&c, false, "GET", kConfig, "") != 200U);
+  CHECK(al_req(&c, false, "PATCH", kConfig, "{\"mfa\":{\"state\":\"ENABLED\"}}") != 200U);
+  CHECK(al_req_q(&c, "GET", kConfig, "", "") == 200U && al_body_is(&c, kDefault));
+  CHECK(al_req_q(&c, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config", "", "") == 200U &&
+        al_body_is(&c, kDefault));
+
+  /* 2. A masked `mfa` replaces the whole value and reads back as sent. */
+  static const char kEnable[] =
+      "{\"mfa\":{\"state\":\"ENABLED\",\"enabledProviders\":[\"PHONE_SMS\"],"
+      "\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":5}}]}}";
+  CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=mfa", kEnable) == 200U && al_body_is(&c, kEnabled));
+  CHECK(al_req_q(&c, "GET", "/identitytoolkit.googleapis.com/v2/projects/p1/config", "", "") == 200U &&
+        al_body_is(&c, kEnabled));
+
+  /* 3. Refusals, each changing nothing. */
+  static const struct {
+    const char *query;
+    const char *body;
+    const char *want;
+  } kRefused[] = {
+      {"updateMask=mfa", "{\"mfa\":{\"state\":\"ON\"}}",
+       "\"message\":\"Invalid value at 'config.mfa.state' (type.googleapis.com/google.cloud.identitytoolkit.admin.v2."
+       "MultiFactorAuthConfig.State), \\\"ON\\\"\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":"
+       "\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":\"config.mfa.state\""},
+      {"updateMask=mfa", "{\"mfa\":{\"enabledProviders\":[\"EMAIL\"]}}",
+       "\"field\":\"config.mfa.enabled_providers[0]\""},
+      {"updateMask=mfa", "{\"mfa\":{\"providerConfigs\":[{\"state\":\"X\",\"totpProviderConfig\":{}}]}}",
+       "\"field\":\"config.mfa.provider_configs[0].state\""},
+      {"updateMask=mfa", "{\"mfa\":{\"providerConfigs\":[{\"totpProviderConfig\":{\"adjacentIntervals\":11}}]}}",
+       "\"message\":\"INVALID_ADJACENT_INTERVAL_RANGE : Allowed number of adjacent intervals must be between 0 and 10, "
+       "inclusive\",\"status\":\"INVALID_ARGUMENT\""},
+      {"updateMask=mfa", "{\"mfa\":{\"providerConfigs\":[{\"totpProviderConfig\":{\"adjacentIntervals\":-1}}]}}",
+       "INVALID_ADJACENT_INTERVAL_RANGE"},
+      {"updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"other\":1}}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"updateMask=mfa", "{\"mfa\":{\"state\":2}}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"updateMask=mfa", "{\"mfa\":[]}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"updateMask=mfa.enabledProviders", "{\"mfa\":{\"enabledProviders\":[]}}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"updateMask=mfa..state", "{}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"updateMask=mfa&updateMask=mfa", "{\"mfa\":null}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"updateMask=quota", "{\"quota\":{}}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"", "{\"mfa\":{\"state\":\"ENABLED\"},\"unknownMember\":1}", "\"message\":\"INVALID_ARGUMENT\""},
+  };
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    CHECK(al_req_q(&c, "PATCH", kConfig, kRefused[i].query, kRefused[i].body) == 400U);
+    CHECK(al_has(&c, kRefused[i].want));
+  }
+  CHECK(al_req_q(&c, "GET", kConfig, "", "") == 200U && al_body_is(&c, kEnabled));
+
+  /* 4. A masked `mfa.state` changes only the state; a body without one leaves the value as it is. */
+  CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=mfa.state", "{\"mfa\":{\"state\":\"MANDATORY\",\"enabledProviders\":[]}}") ==
+        200U);
+  CHECK(al_has(&c, "\"enabledProviders\":[\"PHONE_SMS\"]") && al_has(&c, "\"state\":\"MANDATORY\"}"));
+  CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=mfa.state", "{\"mfa\":{}}") == 200U && al_has(&c, "\"state\":\"MANDATORY\"}"));
+  CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=mfa.state", "{\"mfa\":{\"state\":\"DISABLED\"}}") == 200U &&
+        al_has(&c, "\"state\":\"DISABLED\"}"));
+
+  /* 5. Without a mask a non-null `mfa` is written; an interval of 0 reads back as an empty provider config, and
+   *    an entry without one is dropped. */
+  CHECK(al_req_q(&c, "PATCH", kConfig, "",
+                 "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{}},"
+                 "{\"state\":\"DISABLED\"}]}}") == 200U);
+  CHECK(al_has(&c, "\"mfa\":{\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{}}],\"state\":\"ENABLED\"}"));
+
+  /* 6. Wiping the accounts keeps it; a masked null `mfa` sets it back to the default, which is not shown. */
+  CHECK(al_req(&c, false, "DELETE", "/emulator/v1/projects/p1/accounts", "") == 200U);
+  CHECK(al_req_q(&c, "GET", kConfig, "", "") == 200U && al_has(&c, "\"mfa\":{"));
+  CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=mfa", "{\"mfa\":null}") == 200U && al_body_is(&c, kDefault));
+
+  /* 7. The address switches share the emulator's own config. */
+  CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=signIn.allowDuplicateEmails",
+                 "{\"signIn\":{\"allowDuplicateEmails\":true}}") == 200U);
+  CHECK(al_has(&c, "\"signIn\":{\"allowDuplicateEmails\":true}"));
+  CHECK(al_req(&c, false, "GET", "/emulator/v1/projects/p1/config", "") == 200U &&
+        al_has(&c, "\"allowDuplicateEmails\":true"));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* The administrator's factors (reference `parse_phone_factors`, `check_phone_factors`, `set_phone_factors`):
  * `mfaInfo` of a created account and `mfa.enrollments` of an update are phone factors with new ids; an update's
  * list replaces every factor and an empty `mfa` clears them; the whole list is judged before anything changes. */
@@ -21950,6 +22067,7 @@ int main(void) {
   test_m8_mfa_phone_second_factor();
   test_m8_mfa_other_first_factors();
   test_m8_mfa_admin_factors();
+  test_m8_mfa_project_config();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
