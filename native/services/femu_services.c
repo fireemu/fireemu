@@ -4929,6 +4929,21 @@ static bool reply_json_err(femu_arena_t *arena,
   return true;
 }
 
+/* `Document "<name>" not found.`: the reference's text for a get of a missing document
+ * (`local.rs` encode_get_document), over gRPC and REST. `doc_name` has passed the document-name
+ * check, so it holds no control character. NUL-terminated in `arena`; the plain text on OOM. */
+static const char *fs_doc_not_found_msg(femu_arena_t *arena, femu_slice_t doc_name) {
+  static const char kHead[] = "Document \"";
+  static const char kTail[] = "\" not found.";
+  size_t total = (sizeof(kHead) - 1U) + doc_name.len + sizeof(kTail);
+  char *msg = (char *)femu_arena_alloc(arena, total);
+  if (msg == NULL) return "Document not found";
+  memcpy(msg, kHead, sizeof(kHead) - 1U);
+  if (doc_name.len > 0U) memcpy(msg + (sizeof(kHead) - 1U), doc_name.ptr, doc_name.len);
+  memcpy(msg + (sizeof(kHead) - 1U) + doc_name.len, kTail, sizeof(kTail));
+  return msg;
+}
+
 static bool reply_svc_err(femu_svc_err_t err,
                           femu_arena_t *arena,
                           uint16_t *out_status,
@@ -8601,7 +8616,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (!exists) {
-          return reply_svc_err(FEMU_SVC_ERR_NOT_FOUND, arena, out_status, out_reason, out_content_type, out_body);
+          return reply_json_err(arena, 404U, "Not Found", "NOT_FOUND", fs_doc_not_found_msg(arena, doc_name),
+                                out_status, out_reason, out_content_type, out_body);
         }
         if (!femu_fs_doc_to_json(&doc, mask.count > 0U ? &mask : NULL, arena, out_body)) {
           return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -8691,7 +8707,7 @@ static uint32_t svc_err_to_grpc_code(femu_svc_err_t err, const char **out_msg) {
     case FEMU_SVC_ERR_INVALID_ARGUMENT:   *out_msg = "Invalid argument"; return FEMU_GRPC_INVALID_ARGUMENT;
     case FEMU_SVC_ERR_NOT_FOUND:          *out_msg = "Document not found"; return FEMU_GRPC_NOT_FOUND;
     case FEMU_SVC_ERR_ALREADY_EXISTS:     *out_msg = "Document already exists"; return 6U; /* ALREADY_EXISTS */
-    case FEMU_SVC_ERR_PERMISSION_DENIED:  *out_msg = "Permission denied"; return 7U;       /* PERMISSION_DENIED */
+    case FEMU_SVC_ERR_PERMISSION_DENIED:  *out_msg = "Missing or insufficient permissions."; return 7U; /* PERMISSION_DENIED */
     case FEMU_SVC_ERR_RESOURCE_EXHAUSTED: *out_msg = "Resource exhausted"; return FEMU_GRPC_RESOURCE_EXHAUSTED;
     case FEMU_SVC_ERR_FAILED_PRECONDITION:*out_msg = "Precondition failed"; return 9U;     /* FAILED_PRECONDITION */
     case FEMU_SVC_ERR_ABORTED:            *out_msg = "Transaction aborted"; return FEMU_GRPC_ABORTED;
@@ -10354,7 +10370,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     }
     if (!exists) {
       *out_grpc_status = FEMU_GRPC_NOT_FOUND;
-      *out_grpc_msg = "Document not found";
+      *out_grpc_msg = fs_doc_not_found_msg(arena, doc_name);
       return true;
     }
     femu_slice_t pb_doc;

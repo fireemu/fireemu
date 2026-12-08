@@ -17509,6 +17509,132 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* One framed gRPC call; the caller frees `*framed`. */
+static uint32_t fsc_grpc(femu_services_t *svc,
+                         femu_arena_t *arena,
+                         femu_i128_t now,
+                         const char *rpc,
+                         const char *authorization,
+                         const uint8_t *pb,
+                         size_t pb_len,
+                         const char **out_msg,
+                         uint8_t **out_framed,
+                         size_t *out_framed_len,
+                         bool *out_mutated) {
+  char path[128];
+  snprintf(path, sizeof(path), "/google.firestore.v1.Firestore/%s", rpc);
+  uint32_t gst = 99U;
+  *out_msg = NULL;
+  *out_framed = NULL;
+  *out_framed_len = 0U;
+  bool mutated = false;
+  CHECK(femu_services_dispatch_grpc_framed(
+      svc, femu_slice_from_cstr(path), femu_slice_from_cstr(authorization != NULL ? authorization : ""),
+      femu_slice_from_bytes(pb, pb_len), now, arena, &gst, out_msg, out_framed, out_framed_len, &mutated));
+  if (out_mutated != NULL) *out_mutated = mutated;
+  return gst;
+}
+
+/* Appends a length-delimited protobuf field whose payload is shorter than 16384 bytes. */
+static size_t fsc_pb_bytes(uint8_t *pb, size_t n, uint8_t field_no, const void *data, size_t len) {
+  pb[n++] = (uint8_t)((field_no << 3) | 2U);
+  if (len >= 128U) {
+    pb[n++] = (uint8_t)(0x80U | (len & 0x7FU));
+    pb[n++] = (uint8_t)(len >> 7);
+  } else {
+    pb[n++] = (uint8_t)len;
+  }
+  if (len > 0U) memcpy(pb + n, data, len);
+  return n + len;
+}
+
+static size_t fsc_pb_str(uint8_t *pb, size_t n, uint8_t field_no, const char *text) {
+  return fsc_pb_bytes(pb, n, field_no, text, strlen(text));
+}
+
+/* The texts an SDK shows its user: the reference words a rules denial as production does on every
+ * path (`rules.rs` PERMISSION_DENIED_MESSAGE) and names the missing document of a get
+ * (`local.rs` encode_get_document), over gRPC and REST alike. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_error_messages(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  uint8_t pb[512];
+  size_t n;
+  const char *gmsg = NULL;
+  uint8_t *framed = NULL;
+  size_t framed_len = 0U;
+
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/em/a", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+
+  /* A missing document is named, in the quoted form production uses. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/em/missing", "", "owner", "", &rb) == 404U);
+  CHECK(fsc_has(rb, "\"message\":\"Document \\\"" FSC_NAME "/em/missing\\\" not found.\""));
+  CHECK(fsc_has(rb, "\"status\":\"NOT_FOUND\"") && fsc_has(rb, "\"code\":404"));
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME "/em/missing");
+  CHECK(fsc_grpc(&svc, &arena, now, "GetDocument", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 5U);
+  CHECK(gmsg != NULL && strcmp(gmsg, "Document \"" FSC_NAME "/em/missing\" not found.") == 0);
+  free(framed);
+
+  /* A name with a control character is refused as malformed before any lookup, so no such byte
+   * is ever echoed in a not-found text. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/em/a%01b", "", "owner", "", &rb) == 400U);
+  CHECK(!fsc_has(rb, "\x01") && !fsc_has(rb, "not found"));
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME "/em/a\x01" "b");
+  CHECK(fsc_grpc(&svc, &arena, now, "GetDocument", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 3U);
+  CHECK(gmsg != NULL && strchr(gmsg, '\x01') == NULL && strstr(gmsg, "not found") == NULL);
+  free(framed);
+
+  /* A rules denial reads the same whether or not the document exists, on both transports. */
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(FSC_RULES_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+  static const char *const kDocs[] = {"a", "missing"};
+  char first_rest[256] = {0};
+  for (size_t d = 0U; d < 2U; d++) {
+    char path[160], name[160];
+    snprintf(path, sizeof(path), FSC_DOCS "/em/%s", kDocs[d]);
+    snprintf(name, sizeof(name), FSC_NAME "/em/%s", kDocs[d]);
+    CHECK(fsc_req(&svc, &arena, now, "GET", path, "", NULL, "", &rb) == 403U);
+    CHECK(fsc_has(rb, "\"message\":\"Missing or insufficient permissions.\"") &&
+          fsc_has(rb, "\"status\":\"PERMISSION_DENIED\"") && !fsc_has(rb, "em/"));
+    if (d == 0U) {
+      CHECK(rb.len < sizeof(first_rest));
+      memcpy(first_rest, rb.ptr, rb.len);
+    } else {
+      CHECK(fsc_is(rb, first_rest));
+    }
+    n = fsc_pb_str(pb, 0U, 1U, name);
+    CHECK(fsc_grpc(&svc, &arena, now, "GetDocument", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 7U);
+    CHECK(gmsg != NULL && strcmp(gmsg, "Missing or insufficient permissions.") == 0);
+    free(framed);
+    /* A denied write: DeleteDocument. */
+    CHECK(fsc_grpc(&svc, &arena, now, "DeleteDocument", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 7U);
+    CHECK(gmsg != NULL && strcmp(gmsg, "Missing or insufficient permissions.") == 0);
+    free(framed);
+    CHECK(fsc_req(&svc, &arena, now, "DELETE", path, "", NULL, "", &rb) == 403U);
+    CHECK(fsc_has(rb, "\"message\":\"Missing or insufficient permissions.\""));
+  }
+  /* A denied query. */
+  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+  {
+    static const uint8_t kSq[] = {0x12U, 0x04U, 0x12U, 0x02U, 'e', 'm'}; /* from { collection_id: "em" } */
+    n = fsc_pb_bytes(pb, n, 2U, kSq, sizeof(kSq));
+  }
+  CHECK(fsc_grpc(&svc, &arena, now, "RunQuery", NULL, pb, n, &gmsg, &framed, &framed_len, NULL) == 7U);
+  CHECK(gmsg != NULL && strcmp(gmsg, "Missing or insufficient permissions.") == 0);
+  free(framed);
+  CHECK(ftree.entry_count == 1U);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 /* Listen: when a document leaves a query target's view, the rules are asked again whether the
  * listener may still see it. That `list` check carries the target's nine-key `request.query`, so
  * a rule reading `request.query.orderBy` still allows it and the document goes as a change that
@@ -20713,6 +20839,7 @@ int main(void) {
   test_fs_conformance_list_collection_ids();
   test_fs_conformance_batch_write();
   test_fs_conformance_grpc_parity();
+  test_fs_conformance_error_messages();
   test_fs_conformance_listen_request_query();
   test_fs_conformance_emulator_routes();
   test_storage_dedicated_ruleset();
