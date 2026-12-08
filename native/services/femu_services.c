@@ -8517,7 +8517,8 @@ static bool pb_parse_mask_msg(femu_slice_t pb, femu_arena_t *arena, femu_fs_mask
     out_mask->field_paths = arr;
     out_mask->count = cnt;
   }
-  return true;
+  /* Same grammar as the REST masks: a malformed path is INVALID_ARGUMENT. */
+  return fs_mask_paths_are_valid(out_mask);
 }
 
 static bool pb_parse_precond_msg(femu_slice_t pb, femu_fs_precond_t *out_pc) {

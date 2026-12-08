@@ -15744,6 +15744,94 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_batch_write(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* gRPC and REST share the mask grammar and the BatchGetDocuments order. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/g/a", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/g/b", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"2\"}}}", &rb) == 200U);
+
+  static const char kName[] = FSC_NAME "/g/a";
+  static const char *const kMasks[] = {"a", "a..b", "a-b"};
+  static const uint32_t kWant[] = {0U, 3U, 3U}; /* OK, INVALID_ARGUMENT */
+  for (size_t m = 0U; m < 3U; m++) {
+    uint8_t pb[256];
+    size_t n = 0U;
+    size_t ml = strlen(kMasks[m]);
+    pb[n++] = 0x0AU;
+    pb[n++] = (uint8_t)(sizeof(kName) - 1U);
+    memcpy(pb + n, kName, sizeof(kName) - 1U);
+    n += sizeof(kName) - 1U;
+    pb[n++] = 0x12U; /* mask */
+    pb[n++] = (uint8_t)(ml + 2U);
+    pb[n++] = 0x0AU; /* field_paths */
+    pb[n++] = (uint8_t)ml;
+    memcpy(pb + n, kMasks[m], ml);
+    n += ml;
+    uint32_t gst = 99U;
+    const char *gmsg = NULL;
+    uint8_t *framed = NULL;
+    size_t framed_len = 0U;
+    bool mutated = false;
+    CHECK(femu_services_dispatch_grpc_framed(
+        &svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/GetDocument"),
+        femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, n), now, &arena, &gst, &gmsg, &framed,
+        &framed_len, &mutated));
+    CHECK(gst == kWant[m]);
+    free(framed);
+  }
+
+  /* BatchGetDocuments: found `g/a`, `g/b` in name order, then the missing `g/0`. */
+  {
+    static const char kDb[] = "projects/p1/databases/(default)";
+    static const char *const kDocs[] = {FSC_NAME "/g/b", FSC_NAME "/g/0", FSC_NAME "/g/a"};
+    uint8_t pb[512];
+    size_t n = 0U;
+    pb[n++] = 0x0AU;
+    pb[n++] = (uint8_t)(sizeof(kDb) - 1U);
+    memcpy(pb + n, kDb, sizeof(kDb) - 1U);
+    n += sizeof(kDb) - 1U;
+    for (size_t d = 0U; d < 3U; d++) {
+      size_t dl = strlen(kDocs[d]);
+      pb[n++] = 0x12U;
+      pb[n++] = (uint8_t)dl;
+      memcpy(pb + n, kDocs[d], dl);
+      n += dl;
+    }
+    uint32_t gst = 99U;
+    const char *gmsg = NULL;
+    uint8_t *framed = NULL;
+    size_t framed_len = 0U;
+    bool mutated = false;
+    CHECK(femu_services_dispatch_grpc_framed(
+        &svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/BatchGetDocuments"),
+        femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, n), now, &arena, &gst, &gmsg, &framed,
+        &framed_len, &mutated));
+    CHECK(gst == 0U && framed != NULL);
+    femu_slice_t wire = femu_slice_from_bytes(framed, framed_len);
+    size_t at_a = 0U, at_b = 0U, at_0 = 0U;
+    for (size_t i = 0U; i + 4U <= framed_len; i++) {
+      if (memcmp(framed + i, "/g/a", 4U) == 0 && at_a == 0U) at_a = i;
+      if (memcmp(framed + i, "/g/b", 4U) == 0 && at_b == 0U) at_b = i;
+      if (memcmp(framed + i, "/g/0", 4U) == 0 && at_0 == 0U) at_0 = i;
+    }
+    CHECK(wire.len > 0U && at_a > 0U && at_a < at_b && at_b < at_0);
+    free(framed);
+  }
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -16017,6 +16105,7 @@ int main(void) {
   test_fs_conformance_list_documents();
   test_fs_conformance_list_collection_ids();
   test_fs_conformance_batch_write();
+  test_fs_conformance_grpc_parity();
   test_fs_conformance_emulator_routes();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
