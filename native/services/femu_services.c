@@ -269,7 +269,30 @@ struct femu_tx_query_rec {
   uint8_t digest[32];
 };
 
+/* Production's answer to a write that collides with the locks an active read-write transaction
+ * holds on what it read (reference `store.rs` TOO_MUCH_CONTENTION). */
+#define FS_TX_TOO_MUCH_CONTENTION "Too much contention on these documents. Please try again."
+/* Production's refusal of the younger transaction in a lock cycle (reference `store.rs`
+ * CROSS_TRANSACTION_CONTENTION). */
+#define FS_TX_CROSS_TRANSACTION_CONTENTION                                                            \
+  "Aborted due to cross-transaction contention. This occurs when multiple transactions attempt to " \
+  "access the same data, requiring Firestore to abort at least one in order to enforce serializability."
+
+static void tx_wait_record_clear(femu_tx_entry_t *tx) {
+  for (size_t i = 0U; i < tx->wait_write_count; i++) {
+    free(tx->wait_writes[i].name);
+    free(tx->wait_writes[i].after);
+  }
+  free(tx->wait_writes);
+  tx->wait_writes = NULL;
+  tx->wait_write_count = 0U;
+  tx->wait_owner = 0ULL;
+}
+
+/* Frees what a transaction holds: its snapshot, its read set and query ranges (its locks), and the
+ * wait record of a commit of it. Every way a transaction ends goes through here. */
 static void tx_slot_release_resources(femu_tx_entry_t *tx) {
+  tx_wait_record_clear(tx);
   if (tx->snapshot_pinned) {
     femu_btree_destroy(&tx->pinned_tree);
     tx->snapshot_pinned = false;
@@ -296,6 +319,21 @@ static void tx_slot_release_resources(femu_tx_entry_t *tx) {
 static void tx_slot_clear(femu_tx_entry_t *tx) {
   tx_slot_release_resources(tx);
   memset(tx, 0, sizeof(*tx));
+}
+
+void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner) {
+  if (svc == NULL || owner == 0ULL) return;
+  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+    if (svc->txs[i].wait_owner == owner) tx_wait_record_clear(&svc->txs[i]);
+  }
+}
+
+size_t femu_services_tx_wait_count(const femu_services_t *svc) {
+  size_t n = 0U;
+  for (size_t i = 0U; svc != NULL && i < FEMU_MAX_ACTIVE_TX; i++) {
+    if (svc->txs[i].wait_owner != 0ULL) n++;
+  }
+  return n;
 }
 
 static void record_history_snapshot(femu_services_t *svc, femu_i128_t commit_ns) {
@@ -2350,6 +2388,13 @@ femu_svc_err_t femu_fs_get_doc(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
+static femu_svc_err_t tx_lock_check_single(femu_services_t *svc,
+                                           const femu_doc_path_view_t *vw,
+                                           femu_slice_t doc_name,
+                                           const femu_cow_btree_t *staged,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena);
+
 femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
                                   femu_slice_t doc_name,
                                   const femu_value_t *fields_map,
@@ -2404,6 +2449,10 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
                                               &staged_tree,
                                               FEMU_CEL_DOC_READS_SINGLE,
                                               arena);
+  if (rerr == FEMU_SVC_OK) {
+    /* Locks are judged after the rules and before the write's own preconditions (`store.rs`). */
+    rerr = tx_lock_check_single(svc, &vw, doc_name, &staged_tree, now, arena);
+  }
   if (rerr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return rerr;
@@ -2523,6 +2572,9 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
                                               &staged_tree,
                                               FEMU_CEL_DOC_READS_SINGLE,
                                               arena);
+  if (rerr == FEMU_SVC_OK) {
+    rerr = tx_lock_check_single(svc, &vw, doc_name, &staged_tree, now, arena);
+  }
   if (rerr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return rerr;
@@ -2596,6 +2648,9 @@ femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
                                               &staged_tree,
                                               FEMU_CEL_DOC_READS_SINGLE,
                                               arena);
+  if (rerr == FEMU_SVC_OK) {
+    rerr = tx_lock_check_single(svc, &vw, doc_name, &staged_tree, now, arena);
+  }
   if (rerr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return rerr;
@@ -5002,6 +5057,12 @@ static bool reply_svc_err(femu_svc_err_t err,
       return reply_json_err(arena, 409U, "Conflict", "ABORTED",
                             "Transaction was aborted due to a concurrent modification or expiry.",
                             out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_CONTENTION:
+      return reply_json_err(arena, 409U, "Conflict", "ABORTED", FS_TX_TOO_MUCH_CONTENTION,
+                            out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_DEADLOCK:
+      return reply_json_err(arena, 409U, "Conflict", "ABORTED", FS_TX_CROSS_TRANSACTION_CONTENTION,
+                            out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_RESOURCE_EXHAUSTED:
       return reply_json_err(arena, 429U, "Too Many Requests", "RESOURCE_EXHAUSTED",
                             "Resource exhausted",
@@ -6026,7 +6087,7 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
   if (ve != FEMU_SVC_OK) return ve;
   femu_tx_entry_t *tx = tx_find_slot(svc, tx_id);
   if (tx == NULL || (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) {
-    return FEMU_SVC_ERR_ABORTED;
+    return tx != NULL && tx->deadlock_victim ? FEMU_SVC_ERR_DEADLOCK : FEMU_SVC_ERR_ABORTED;
   }
   if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
     tx_slot_release_resources(tx);
@@ -6136,6 +6197,206 @@ static bool tx_record_query_read(femu_services_t *svc,
                                  femu_i128_t now,
                                  femu_arena_t *scratch_arena) {
   return tx_record_query_read_ex(svc, tx, proj, db, sq, NULL, 0U, now, scratch_arena);
+}
+
+/* --- Pessimistic read locks (reference `store.rs` check_contention, holder_locks_writes) ---
+ *
+ * Every document an active read-write transaction read, and the range of every query it ran, is
+ * locked until the transaction ends. A write that touches a locked document is refused with
+ * `FEMU_SVC_ERR_CONTENTION` and sets `svc->tx_wait_contended`, so the server can hold the request
+ * and dispatch it again after a release, up to its wait bound (`verification/tla/FirestoreTxLocks.tla`).
+ * A commit that runs into the locks of a holder whose own waiting commit collides with the
+ * requester's locks closes a cycle: the younger of the two is aborted. */
+
+/* One document a write would change: its name and the stored bytes it would leave. */
+typedef struct {
+  femu_slice_t name;
+  bool has_after;
+  femu_slice_t after;
+  bool has_transform;
+} tx_lock_change_t;
+
+/* Whether stored `raw` of `name` passes `filter`; what cannot be decoded or evaluated passes, so a
+ * lock is never narrower than the scan. */
+static bool tx_lock_doc_passes(femu_slice_t name,
+                               femu_slice_t raw,
+                               const femu_query_filter_t *filter,
+                               femu_arena_t *arena) {
+  femu_fs_doc_t doc;
+  bool oom = false;
+  if (!decode_stored_doc_bytes_ex(name, raw, arena, &doc, &oom)) return true;
+  bool matched = eval_query_filter_checked(&doc, filter, arena, &oom);
+  return oom || matched;
+}
+
+/* Whether a query's lock covers a change (reference `range_covers_document`): the document is in
+ * the query's scope and, under a filter, its stored version or the version the write leaves passes
+ * it. Ordering, cursors, offset and limit are ignored; a transformed result is always covered. */
+static bool tx_lock_query_covers(const femu_services_t *svc,
+                                 const femu_tx_query_rec_t *rec,
+                                 const tx_lock_change_t *ch,
+                                 femu_arena_t *arena) {
+  femu_doc_path_view_t vw;
+  if (femu_firestore_parse_document_path(ch->name, &vw) != FEMU_PATH_OK) return true;
+  if (!doc_matches_collection_scope(&vw, rec->sq.parent_doc, rec->sq.collection_id, rec->sq.all_descendants)) {
+    return false;
+  }
+  if (rec->sq.where == NULL || ch->has_transform) return true;
+  femu_slice_t before = femu_slice_from_bytes(NULL, 0U);
+  if (femu_btree_get(svc->firestore_store, ch->name, &before) &&
+      tx_lock_doc_passes(ch->name, before, rec->sq.where, arena)) {
+    return true;
+  }
+  return ch->has_after && tx_lock_doc_passes(ch->name, ch->after, rec->sq.where, arena);
+}
+
+/* Whether the locks of `holder` cover any of `chs`. */
+static bool tx_locks_cover(const femu_services_t *svc,
+                           const femu_tx_entry_t *holder,
+                           const tx_lock_change_t *chs,
+                           size_t n,
+                           femu_arena_t *arena) {
+  for (size_t c = 0U; c < n; c++) {
+    for (size_t k = 0U; k < holder->read_key_count; k++) {
+      if (holder->read_key_lens[k] == chs[c].name.len &&
+          memcmp(holder->read_keys[k], chs[c].name.ptr, chs[c].name.len) == 0) {
+        return true;
+      }
+    }
+    for (size_t q = 0U; q < holder->query_count; q++) {
+      if (tx_lock_query_covers(svc, &holder->queries[q], &chs[c], arena)) return true;
+    }
+  }
+  return false;
+}
+
+/* Whether `holder` waits to commit writes that `requester`'s locks cover: the two would wait on
+ * each other. */
+static bool tx_wait_collides(const femu_services_t *svc,
+                             const femu_tx_entry_t *holder,
+                             const femu_tx_entry_t *requester,
+                             femu_arena_t *arena) {
+  if (holder->wait_owner == 0ULL || holder->wait_write_count == 0U) return false;
+  tx_lock_change_t *pend = (tx_lock_change_t *)femu_arena_alloc(arena, holder->wait_write_count * sizeof(*pend));
+  if (pend == NULL) return false;
+  for (size_t i = 0U; i < holder->wait_write_count; i++) {
+    const femu_tx_wait_write_t *w = &holder->wait_writes[i];
+    pend[i].name = femu_slice_from_bytes((const uint8_t *)w->name, w->name_len);
+    pend[i].has_after = w->has_after;
+    pend[i].after = femu_slice_from_bytes(w->after, w->after_len);
+    pend[i].has_transform = w->has_transform;
+  }
+  return tx_locks_cover(svc, requester, pend, holder->wait_write_count, arena);
+}
+
+/* Records that a commit of `tx` waits, on behalf of request `owner`, to make `chs`. Without memory
+ * the record is left out: the wait still ends by its bound, only a cycle goes undetected. */
+static void tx_wait_record_set(femu_tx_entry_t *tx, uint64_t owner, const tx_lock_change_t *chs, size_t n) {
+  tx_wait_record_clear(tx);
+  femu_tx_wait_write_t *ws = (femu_tx_wait_write_t *)calloc(n, sizeof(*ws));
+  if (ws == NULL) return;
+  for (size_t i = 0U; i < n; i++) {
+    ws[i].name = (char *)malloc(chs[i].name.len + 1U);
+    ws[i].after = chs[i].has_after ? (uint8_t *)malloc(chs[i].after.len + 1U) : NULL;
+    if (ws[i].name == NULL || (chs[i].has_after && ws[i].after == NULL)) {
+      for (size_t j = 0U; j <= i; j++) {
+        free(ws[j].name);
+        free(ws[j].after);
+      }
+      free(ws);
+      return;
+    }
+    if (chs[i].name.len > 0U) memcpy(ws[i].name, chs[i].name.ptr, chs[i].name.len);
+    ws[i].name_len = chs[i].name.len;
+    if (chs[i].has_after && chs[i].after.len > 0U) memcpy(ws[i].after, chs[i].after.ptr, chs[i].after.len);
+    ws[i].after_len = chs[i].has_after ? chs[i].after.len : 0U;
+    ws[i].has_after = chs[i].has_after;
+    ws[i].has_transform = chs[i].has_transform;
+  }
+  tx->wait_writes = ws;
+  tx->wait_write_count = n;
+  tx->wait_owner = owner;
+}
+
+/* Ends `tx` as the victim of a lock cycle. */
+static void tx_abort_as_deadlock_victim(femu_tx_entry_t *tx) {
+  tx_slot_release_resources(tx);
+  tx->state = FEMU_TX_SLOT_TERMINATED;
+  tx->deadlock_victim = true;
+}
+
+/* Whether `a` began before `b` (begin instant, then id: ids are issued in begin order). */
+static bool tx_is_older(const femu_tx_entry_t *a, const femu_tx_entry_t *b) {
+  int c = femu_i128_cmp(a->created_ns, b->created_ns);
+  return c < 0 || (c == 0 && a->tx_id < b->tx_id);
+}
+
+/* The lock check of a write of `chs` in database `db_hash` by transaction `own` (`NULL` outside a
+ * transaction). `FEMU_SVC_OK` when no other active read-write transaction's locks cover it. */
+static femu_svc_err_t tx_lock_check(femu_services_t *svc,
+                                    femu_tx_entry_t *own,
+                                    uint64_t db_hash,
+                                    const tx_lock_change_t *chs,
+                                    size_t n,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena) {
+  /* Each attempt states its wait anew. */
+  if (own != NULL) tx_wait_record_clear(own);
+  if (n == 0U) return FEMU_SVC_OK;
+  femu_tx_entry_t *holders[FEMU_MAX_ACTIVE_TX];
+  bool cycle[FEMU_MAX_ACTIVE_TX];
+  size_t hn = 0U;
+  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+    femu_tx_entry_t *h = &svc->txs[i];
+    if (h == own || h->state != FEMU_TX_SLOT_ACTIVE_RW || h->db_hash64 != db_hash) continue;
+    if (tx_entry_is_expired(now, h->created_ns, h->last_used_ns)) {
+      /* A holder past its budget ends here and frees its locks (reference `prune_transactions`). */
+      tx_slot_release_resources(h);
+      h->state = FEMU_TX_SLOT_TERMINATED;
+      continue;
+    }
+    if (!tx_locks_cover(svc, h, chs, n, arena)) continue;
+    holders[hn] = h;
+    cycle[hn] = own != NULL && tx_wait_collides(svc, h, own, arena);
+    hn++;
+  }
+  if (hn == 0U) return FEMU_SVC_OK;
+  if (own != NULL) {
+    for (size_t i = 0U; i < hn; i++) {
+      if (cycle[i] && tx_is_older(holders[i], own)) {
+        tx_abort_as_deadlock_victim(own);
+        return FEMU_SVC_ERR_DEADLOCK;
+      }
+    }
+    bool remaining = false;
+    for (size_t i = 0U; i < hn; i++) {
+      if (cycle[i]) {
+        tx_abort_as_deadlock_victim(holders[i]);
+      } else {
+        remaining = true;
+      }
+    }
+    if (!remaining) return FEMU_SVC_OK;
+    if (svc->tx_wait_owner != 0ULL) tx_wait_record_set(own, svc->tx_wait_owner, chs, n);
+  }
+  svc->tx_wait_contended = true;
+  return FEMU_SVC_ERR_CONTENTION;
+}
+
+/* The lock check of a single-document write outside any transaction: `staged` is the tree the
+ * write would leave. */
+static femu_svc_err_t tx_lock_check_single(femu_services_t *svc,
+                                           const femu_doc_path_view_t *vw,
+                                           femu_slice_t doc_name,
+                                           const femu_cow_btree_t *staged,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena) {
+  tx_lock_change_t ch;
+  ch.name = doc_name;
+  ch.after = femu_slice_from_bytes(NULL, 0U);
+  ch.has_after = femu_btree_get(staged, doc_name, &ch.after);
+  ch.has_transform = false;
+  return tx_lock_check(svc, NULL, tx_compute_db_hash64(vw->project_id, vw->database_id), &ch, 1U, now, arena);
 }
 
 typedef struct {
@@ -6386,7 +6647,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     if (ve != FEMU_SVC_OK) return ve;
     tx = tx_find_slot(svc, tx_id);
     if (tx == NULL || (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) {
-      return FEMU_SVC_ERR_ABORTED;
+      return tx != NULL && tx->deadlock_victim ? FEMU_SVC_ERR_DEADLOCK : FEMU_SVC_ERR_ABORTED;
     }
     if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
       tx_slot_release_resources(tx);
@@ -6655,6 +6916,28 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         }
         return rerr;
       }
+    }
+  }
+
+  /* Another active read-write transaction's locks: the write waits or is refused, and changes
+   * nothing (a deadlock victim among the requester and the holders has ended already). */
+  if (wcnt > 0U) {
+    tx_lock_change_t *chs = (tx_lock_change_t *)femu_arena_alloc(arena, wcnt * sizeof(*chs));
+    if (chs == NULL) {
+      femu_btree_destroy(out_final_tree);
+      return FEMU_SVC_ERR_OOM;
+    }
+    for (size_t i = 0U; i < wcnt; i++) {
+      chs[i].name = staged[i].doc_name;
+      chs[i].after = femu_slice_from_bytes(NULL, 0U);
+      chs[i].has_after = femu_btree_get(out_final_tree, staged[i].doc_name, &chs[i].after);
+      chs[i].has_transform = ops[i].transform_count > 0U;
+    }
+    femu_tx_entry_t *own = (tx != NULL && tx->state == FEMU_TX_SLOT_ACTIVE_RW) ? tx : NULL;
+    femu_svc_err_t lerr = tx_lock_check(svc, own, tx_compute_db_hash64(proj, db), chs, wcnt, now, arena);
+    if (lerr != FEMU_SVC_OK) {
+      femu_btree_destroy(out_final_tree);
+      return lerr;
     }
   }
 
@@ -7796,6 +8079,9 @@ static void fs_batch_write_apply(femu_services_t *svc,
     femu_svc_err_t werr = stage_write_batch(svc, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
                                             auth, admin_bypass, now, arena, &final_tree, &staged, &commit_ns,
                                             &has_mut, &matched_tx);
+    /* A batch is not atomic and does not wait: a write refused for contention keeps ABORTED in its
+     * status (reference `local.rs` batch_write). */
+    svc->tx_wait_contended = false;
     if (werr == FEMU_SVC_OK) {
       /* The result is formatted before the tree is adopted: `staged` stays valid either way. */
       if (!try_commit_staged_write_batch(
@@ -10062,6 +10348,8 @@ static uint32_t svc_err_to_grpc_code(femu_svc_err_t err, const char **out_msg) {
     case FEMU_SVC_ERR_RESOURCE_EXHAUSTED: *out_msg = "Resource exhausted"; return FEMU_GRPC_RESOURCE_EXHAUSTED;
     case FEMU_SVC_ERR_FAILED_PRECONDITION:*out_msg = "Precondition failed"; return 9U;     /* FAILED_PRECONDITION */
     case FEMU_SVC_ERR_ABORTED:            *out_msg = "Transaction aborted"; return FEMU_GRPC_ABORTED;
+    case FEMU_SVC_ERR_CONTENTION:         *out_msg = FS_TX_TOO_MUCH_CONTENTION; return FEMU_GRPC_ABORTED;
+    case FEMU_SVC_ERR_DEADLOCK:           *out_msg = FS_TX_CROSS_TRANSACTION_CONTENTION; return FEMU_GRPC_ABORTED;
     case FEMU_SVC_ERR_UNIMPLEMENTED:      *out_msg = "Unimplemented"; return FEMU_GRPC_UNIMPLEMENTED;
     case FEMU_SVC_ERR_UNAUTHENTICATED:    *out_msg = "Unauthenticated"; return 16U;        /* UNAUTHENTICATED */
     default:                              *out_msg = "Internal error"; return FEMU_GRPC_INTERNAL;

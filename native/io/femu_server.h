@@ -92,6 +92,11 @@ typedef struct {
   size_t resp_wire_pos;
   size_t resp_frame_rem;
   size_t accounted_resp_bytes;
+
+  /* A unary call held while its write waits for another transaction's locks (see `femu_conn_t`). */
+  bool paused_tx_lock;
+  uint64_t tx_wait_owner;
+  uint64_t tx_wait_deadline_ms;
 } femu_h2_stream_t;
 
 typedef struct {
@@ -103,6 +108,12 @@ typedef struct {
   bool paused_fn_proxy;
   bool paused_await_idle;
   bool paused_reentrant;
+  /* The HTTP/1.1 request at the head of `rbuf` writes documents another transaction holds locks on:
+   * it is not consumed, and is dispatched again after a release or a poll until its wait ends at
+   * `tx_wait_deadline_ms` (monotonic). `tx_wait_owner` names its wait record in the services. */
+  bool paused_tx_lock;
+  uint64_t tx_wait_owner;
+  uint64_t tx_wait_deadline_ms;
   bool in_event_loop;
   bool await_idle_scope_all;
   bool await_idle_keep_alive;
@@ -178,7 +189,14 @@ typedef struct {
 
   femu_conn_t conns[FEMU_SERVER_MAX_CONNS];
   struct femu_fn_runtime *fn_rt;
+
+  /* How long a write held by another transaction's locks waits before it is answered ABORTED, on
+   * the wall clock (reference `local.rs` DEFAULT_CONTENTION_WAIT, the emulator profile's 15 s). */
+  uint32_t tx_contention_wait_ms;
+  uint64_t next_tx_wait_owner;
 } femu_server_t;
+
+#define FEMU_SERVER_TX_CONTENTION_WAIT_MS 15000U
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
 void femu_server_destroy(femu_server_t *srv);

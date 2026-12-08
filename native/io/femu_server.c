@@ -162,7 +162,61 @@ static void h2_stream_release_resp_wire(femu_server_t *srv, femu_h2_stream_t *st
   st->resp_frame_rem = 0U;
 }
 
+/* --- Requests held by another transaction's locks (`verification/tla/FirestoreTxLocks.tla`) ---
+ *
+ * A write that touches a document an active read-write transaction holds a lock on is not refused at
+ * once: the request is held, without blocking the reactor, and dispatched again after every reactor
+ * turn (a release, or the poll interval), until it goes through or its wall-clock wait passes, when
+ * the refusal (ABORTED) is sent. A held request whose client goes away drops its wait record. */
+
+static uint64_t tx_wait_now_ms(void) {
+  femu_i128_t ns = os_monotonic_ns();
+  return ns.hi < 0LL ? 0ULL : ns.lo / 1000000ULL;
+}
+
+typedef struct {
+  uint64_t owner;
+  bool contended;
+} tx_wait_saved_t;
+
+/* Starts or continues the wait episode of one request before its dispatch. The services' fields are
+ * saved so that a dispatch nested in this one (a re-entrant reactor turn) leaves them as they were. */
+static tx_wait_saved_t tx_wait_prepare(femu_server_t *srv, uint64_t *owner, uint64_t *deadline_ms) {
+  tx_wait_saved_t saved = {srv->services.tx_wait_owner, srv->services.tx_wait_contended};
+  if (*owner == 0ULL) {
+    srv->next_tx_wait_owner++;
+    if (srv->next_tx_wait_owner == 0ULL) srv->next_tx_wait_owner = 1ULL;
+    *owner = srv->next_tx_wait_owner;
+    *deadline_ms = tx_wait_now_ms() + (uint64_t)srv->tx_contention_wait_ms;
+  }
+  srv->services.tx_wait_owner = *owner;
+  srv->services.tx_wait_contended = false;
+  return saved;
+}
+
+/* After the dispatch: `true` when the request is to be held and dispatched again; otherwise its
+ * episode ends and its wait record, if any, is dropped. */
+static bool tx_wait_settle(femu_server_t *srv, tx_wait_saved_t saved, uint64_t *owner, uint64_t *deadline_ms) {
+  bool contended = srv->services.tx_wait_contended;
+  srv->services.tx_wait_owner = saved.owner;
+  srv->services.tx_wait_contended = saved.contended;
+  if (contended && tx_wait_now_ms() < *deadline_ms) return true;
+  femu_services_tx_wait_cancel(&srv->services, *owner);
+  *owner = 0ULL;
+  *deadline_ms = 0ULL;
+  return false;
+}
+
+/* A held request goes away without an answer (its connection or stream closed). */
+static void tx_wait_abandon(femu_server_t *srv, bool *paused, uint64_t *owner, uint64_t *deadline_ms) {
+  if (srv != NULL && *owner != 0ULL) femu_services_tx_wait_cancel(&srv->services, *owner);
+  *paused = false;
+  *owner = 0ULL;
+  *deadline_ms = 0ULL;
+}
+
 static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
+  tx_wait_abandon(srv, &st->paused_tx_lock, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
   if (srv != NULL && st->accounted_data_bytes > 0U) {
     if (srv->inflight_h2_data_bytes >= st->accounted_data_bytes) {
       srv->inflight_h2_data_bytes -= st->accounted_data_bytes;
@@ -214,6 +268,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
     }
     femu_fd_close_safe(&c->fd);
   }
+  tx_wait_abandon(srv, &c->paused_tx_lock, &c->tx_wait_owner, &c->tx_wait_deadline_ms);
   for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS; i++) {
     h2_stream_free(srv, &c->h2_streams[i]);
   }
@@ -1366,6 +1421,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     uint64_t prev_mut = srv->services.mutation_seq;
     bool prev_paused = c->paused_reentrant;
     c->paused_reentrant = true;
+    tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &c->tx_wait_owner, &c->tx_wait_deadline_ms);
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
                                                       &dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),
@@ -1378,6 +1434,11 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                                       &extra_cnt,
                                                       &rbody);
     c->paused_reentrant = prev_paused;
+    if (tx_wait_settle(srv, tx_saved, &c->tx_wait_owner, &c->tx_wait_deadline_ms)) {
+      /* Held: the request stays unconsumed in `rbuf` and is dispatched again (`retry_tx_lock_waiters`). */
+      c->paused_tx_lock = true;
+      return;
+    }
     if (handled_http1) {
       if (!is_priv_route && extra_cnt + 2U <= 12U) {
         static const char kExposeHdrs[] =
@@ -2169,17 +2230,25 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   uint8_t *framed = NULL;
   size_t framed_len = 0U;
   bool mutated = false;
-  if (femu_services_dispatch_grpc_framed(&srv->services,
-                                         path,
-                                         auth_hdr,
-                                         pb_msg,
-                                         now,
-                                         &srv->scratch_arena,
-                                         &gstatus,
-                                         &gmsg,
-                                         &framed,
-                                         &framed_len,
-                                         &mutated)) {
+  tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
+  bool handled = femu_services_dispatch_grpc_framed(&srv->services,
+                                                    path,
+                                                    auth_hdr,
+                                                    pb_msg,
+                                                    now,
+                                                    &srv->scratch_arena,
+                                                    &gstatus,
+                                                    &gmsg,
+                                                    &framed,
+                                                    &framed_len,
+                                                    &mutated);
+  if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms)) {
+    /* Held: the stream keeps its request and is dispatched again (`retry_tx_lock_waiters`). */
+    free(framed);
+    st->paused_tx_lock = true;
+    return;
+  }
+  if (handled) {
     (void)pb_extract_field1_string;
     (void)encode_json_doc_to_pb;
     if (gstatus == FEMU_GRPC_OK) {
@@ -2861,7 +2930,7 @@ static bool is_storage_set_rules_head(const uint8_t *buf, size_t len) {
 
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
-         c->rlen > 0U) {
+         !c->paused_tx_lock && c->rlen > 0U) {
     bool is_st_head = c->is_storage_port ||
                       (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
     size_t max_body = c->is_functions_port
@@ -2941,6 +3010,11 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       handle_firestore_http1(srv, c, &req);
     }
     if (!c->active) return;
+    if (c->paused_tx_lock) {
+      /* Held whole: nothing of the request is consumed, so the next dispatch parses it again. */
+      femu_server_sync_conn_events(srv, c);
+      break;
+    }
 
     size_t rem = c->rlen - consumed;
     if (rem > 0U) {
@@ -2962,7 +3036,8 @@ void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
     return;
   }
   femu_server_sync_conn_events(srv, c);
-  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->close_after_write && c->rlen > 0U) {
+  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->paused_tx_lock && !c->close_after_write &&
+      c->rlen > 0U) {
     drain_http1_buffer(srv, c);
   }
   if (c->active && (c->wpos < c->wlen || c->close_after_write || c->peer_eof)) {
@@ -3001,6 +3076,11 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
                    : ((is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
                       FEMU_HTTP1_MAX_HEADER_BYTES + 1024U));
     append_res_t ar = buf_append_ex(&c->rbuf, &c->rlen, &c->rcap, max_buf, tmp, (size_t)r);
+    if (ar != APPEND_OK && c->paused_tx_lock) {
+      /* A held request cannot be answered out of turn: a client that floods it is dropped. */
+      conn_close(srv, c);
+      return;
+    }
     if (ar != APPEND_OK) {
       if (ar == APPEND_LIMIT &&
           (c->proto == FEMU_CONN_PROTO_HTTP1 || c->is_control || c->is_functions_port)) {
@@ -3035,7 +3115,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         }
       }
     }
-    if (c->paused_fn_proxy || c->paused_await_idle) {
+    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock) {
       break;
     }
     if (c->proto == FEMU_CONN_PROTO_HTTP1) {
@@ -3046,6 +3126,17 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   }
 
   if (!c->active) return;
+
+  if (c->paused_tx_lock) {
+    /* A held request keeps reading so that its client going away is seen at once: the request is
+     * then abandoned and its wait record dropped. */
+    if (c->peer_eof) {
+      conn_close(srv, c);
+      return;
+    }
+    femu_server_sync_conn_events(srv, c);
+    return;
+  }
 
   if (c->paused_fn_proxy || c->paused_await_idle) {
     femu_server_sync_conn_events(srv, c);
@@ -3123,6 +3214,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   (void)sigaction(SIGTERM, &sa_term, NULL);
   (void)sigaction(SIGINT, &sa_term, NULL);
   memset(srv, 0, sizeof(*srv));
+  srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
   srv->control_listen_fd = -1;
   srv->firestore_listen_fd = -1;
@@ -3423,6 +3515,31 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   srv->scratch_arena = saved_arena;
 }
 
+/* Dispatches every held request again: each either goes through, waits on, or (past its wait) is
+ * answered with its refusal. Runs once per reactor turn, which the run loop bounds at 100 ms, so a
+ * release (a commit, a rollback, an expiry, a reset) is seen within one turn. */
+static void retry_tx_lock_waiters(femu_server_t *srv) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS && !srv->stop_requested; i++) {
+    femu_conn_t *c = &srv->conns[i];
+    if (!c->active || c->paused_reentrant) continue;
+    if (c->paused_tx_lock) {
+      c->paused_tx_lock = false;
+      femu_server_resume_conn(srv, c);
+      continue;
+    }
+    if (c->proto != FEMU_CONN_PROTO_H2C) continue;
+    bool any = false;
+    for (size_t s = 0U; s < FEMU_H2_MAX_CONCURRENT_STREAMS && c->active; s++) {
+      femu_h2_stream_t *st = &c->h2_streams[s];
+      if (!st->active || !st->paused_tx_lock) continue;
+      st->paused_tx_lock = false;
+      dispatch_grpc_unary(srv, c, st);
+      any = true;
+    }
+    if (any && c->active && c->wpos < c->wlen) conn_flush_writes(srv, c);
+  }
+}
+
 bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   if (srv == NULL) {
     return false;
@@ -3498,6 +3615,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   if (srv->fn_rt != NULL) {
     femu_fn_runtime_tick(srv->fn_rt);
   }
+  retry_tx_lock_waiters(srv);
   femu_i128_t now_post = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   (void)femu_timer_queue_run_due(
       &srv->timers, now_post, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);

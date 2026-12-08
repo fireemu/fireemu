@@ -62,7 +62,11 @@ typedef enum {
   FEMU_SVC_ERR_PERMISSION_DENIED,
   FEMU_SVC_ERR_UNAUTHENTICATED,
   FEMU_SVC_ERR_RESOURCE_EXHAUSTED,
-  FEMU_SVC_ERR_UNIMPLEMENTED
+  FEMU_SVC_ERR_UNIMPLEMENTED,
+  /* ABORTED: the write touches a document an active read-write transaction holds a lock on. */
+  FEMU_SVC_ERR_CONTENTION,
+  /* ABORTED: the transaction was aborted to break a lock cycle with an older transaction. */
+  FEMU_SVC_ERR_DEADLOCK
 } femu_svc_err_t;
 
 typedef struct {
@@ -205,6 +209,17 @@ typedef enum {
 
 typedef struct femu_tx_query_rec femu_tx_query_rec_t;
 
+/* One document a waiting commit would write, kept so another transaction's commit can tell whether
+ * the two wait on each other: its name and the stored bytes it would leave (none for a delete). */
+typedef struct {
+  char *name;
+  size_t name_len;
+  uint8_t *after;
+  size_t after_len;
+  bool has_after;
+  bool has_transform;
+} femu_tx_wait_write_t;
+
 typedef struct {
   femu_tx_slot_state_t state;
   uint64_t tx_id;
@@ -224,6 +239,13 @@ typedef struct {
   size_t query_cap;
   bool has_tx_arena;
   femu_arena_t tx_arena;
+  /* Ended to break a lock cycle: its requests answer ABORTED with cross-transaction contention. */
+  bool deadlock_victim;
+  /* While a commit of this transaction waits for another's locks: the request that waits (a
+   * server-chosen owner id, never `0`) and the writes it would make. */
+  uint64_t wait_owner;
+  femu_tx_wait_write_t *wait_writes;
+  size_t wait_write_count;
 } femu_tx_entry_t;
 
 typedef struct {
@@ -304,6 +326,12 @@ typedef struct {
   femu_i128_t fs_created_ns;
   femu_i128_t last_read_ns;
   femu_tx_entry_t txs[FEMU_MAX_ACTIVE_TX];
+  /* Lock contention handshake with the server, for the request being dispatched: the server sets
+   * `tx_wait_owner` (`0` = the request cannot wait, so no wait record is kept) and clears
+   * `tx_wait_contended`; a write refused because of another transaction's locks sets it, and the
+   * server may then hold the request and dispatch it again instead of sending the refusal. */
+  uint64_t tx_wait_owner;
+  bool tx_wait_contended;
   uint64_t rolled_back_ids[256];
   size_t rolled_back_head;
   femu_tx_history_entry_t history[FEMU_TX_HISTORY_SLOTS];
@@ -363,6 +391,12 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
 void femu_services_reset_all(femu_services_t *svc);
 void femu_services_bump_incarnation(femu_services_t *svc);
+
+/* Forgets the wait record of the request `owner` (it was answered, timed out, or its client went
+ * away). */
+void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner);
+/* How many transactions have a commit recorded as waiting for another's locks. */
+size_t femu_services_tx_wait_count(const femu_services_t *svc);
 
 /* Hot-reload Security Rules (`rules_version = '1' | '2'`, `cloud.firestore` & `firebase.storage`) */
 femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
