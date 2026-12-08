@@ -11066,6 +11066,14 @@ static FEMU_TEST_NOINLINE void test_origin_is_loopback_reference_table(void) {
       {"http://localhost:65535", true},
       {"http://localhost:65536", false},
       {"http://localhost:+80", true},
+      /* The spellings the Storage service's former list refused, which the reference admits. */
+      {"http://127.0.0.2:3000", true},
+      {"http://[0::1]:9199", true},
+      {"http://[0::1]:9199/", true},
+      {"HTTPS://LOCALHOST/", true},
+      {"http://localhost:3000/", true},
+      {"http://127.0.0.1:+80", true},
+      {"http://LOCALHOST:+3000/", true},
       {"http://localhost:++80", false},
       {"http://localhost:+", false},
       {"http://localhost:-80", false},
@@ -11348,7 +11356,8 @@ static FEMU_TEST_NOINLINE void test_server_origin_gate(void) {
 
   /* A loopback page, or a caller without `Origin`, keeps every port; CORS echoes the loopback origin. */
   static const char *const kLocal[] = {"http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:8080",
-                                       "HTTPS://LOCALHOST"};
+                                       "HTTPS://LOCALHOST",     "http://127.0.0.2:3000", "http://[0::1]:9199/",
+                                       "http://localhost:+80"};
   for (size_t i = 0U; i < sizeof(kLocal) / sizeof(kLocal[0]); i++) {
     char q[160], id[32];
     snprintf(id, sizeof(id), "local%zu", i);
@@ -11368,9 +11377,6 @@ static FEMU_TEST_NOINLINE void test_server_origin_gate(void) {
     snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\n", kLocal[i]);
     r = ao_send(&srv, cport, "GET", "/v1/capabilities", hdrs, "", resp, sizeof(resp));
     CHECK(strstr(r, "200 OK") != NULL);
-    /* The Storage service keeps its own, narrower list of loopback origins (`se_origin_is_local`: lower-case
-     * `localhost`, `127.0.0.1` and `[::1]` only), so the upper-case spelling stops there. */
-    if (strcmp(kLocal[i], "HTTPS://LOCALHOST") == 0) continue;
     snprintf(q, sizeof(q), "/v0/b/demo-bucket/o?name=local%zu.txt", i);
     snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\nAuthorization: Bearer owner\r\nContent-Type: text/plain\r\n", kLocal[i]);
     r = ao_send(&srv, sport, "POST", q, hdrs, "x", resp, sizeof(resp));
