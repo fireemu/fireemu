@@ -183,12 +183,13 @@ bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
                                         const char **out_content_type,
                                         femu_slice_t *out_body);
 
-/* Firestore gRPC. The HTTP/2 layer does not hand over `x-firebase-appcheck` metadata, so a gRPC request
- * presents no App Check credential: under `enforced` only the owner credential is admitted. */
+/* Firestore gRPC. `header_values` are the `x-firebase-appcheck` metadata values of the call, in wire order. */
 bool femu_appcheck_gate_firestore_grpc(femu_appcheck_t *ac,
                                        femu_slice_t project_id,
                                        bool owner,
                                        const char *operation,
+                                       const femu_slice_t *header_values,
+                                       size_t header_value_count,
                                        femu_i128_t now,
                                        femu_arena_t *arena,
                                        uint32_t *out_grpc_status,

@@ -2193,6 +2193,30 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
       srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Method not implemented");
 }
 
+/* App Check for one Firestore gRPC call (unary or bidi), decided once its request headers are complete and before
+ * any message is read. Every `x-firebase-appcheck` value goes to the admission gate; the exact owner credential
+ * bypasses. `false` once the denial has been sent. */
+static bool admit_grpc_appcheck(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st,
+                                const femu_h2_req_headers_t *hdrs) {
+  femu_slice_t values[4];
+  size_t count = 0U;
+  for (size_t i = 0U; i < hdrs->extra_count; i++) {
+    if (!hdr_name_ieq(hdrs->extras[i].name, "x-firebase-appcheck")) continue;
+    if (count < 4U) values[count] = hdrs->extras[i].value;
+    if (count < 4U) count++;
+  }
+  bool owner = st->auth_hdr_len == 12U && memcmp(st->auth_hdr, "Bearer owner", 12U) == 0;
+  uint32_t status = 0U;
+  const char *message = NULL;
+  femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  if (femu_appcheck_gate_firestore_grpc(srv->services.appcheck, femu_slice_from_cstr(srv->project_id), owner, st->path,
+                                        values, count, now, &srv->scratch_arena, &status, &message)) {
+    return true;
+  }
+  send_trailers_only_and_close_stream(srv, c, st, status, message);
+  return false;
+}
+
 static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
   if (st->trailers_mode) {
@@ -2263,6 +2287,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   st->auth_hdr_len = hdrs.authorization.len;
   st->has_content_length = hdrs.has_content_length;
   st->expected_content_length = hdrs.content_length;
+  if (!admit_grpc_appcheck(srv, c, st, &hdrs)) return c->active; /* Denied: trailers-only PERMISSION_DENIED */
 
   free(st->hdr_buf);
   st->hdr_buf = NULL;

@@ -17839,6 +17839,68 @@ static uint16_t ace_call(femu_server_t *srv,
   return (uint16_t)status;
 }
 
+/* HPACK integer with a 7-bit prefix (RFC 7541 section 5.1), the H bit clear. */
+static size_t ace_hpack_len(uint8_t *out, size_t value) {
+  if (value < 127U) {
+    out[0] = (uint8_t)value;
+    return 1U;
+  }
+  size_t n = 0U;
+  out[n++] = 0x7FU;
+  value -= 127U;
+  while (value >= 128U) {
+    out[n++] = (uint8_t)((value & 0x7FU) | 0x80U);
+    value >>= 7U;
+  }
+  out[n++] = (uint8_t)value;
+  return n;
+}
+
+static size_t ace_hpack_literal(uint8_t *out, const char *name, const char *value) {
+  size_t n = 0U;
+  out[n++] = 0x00U; /* Literal without indexing, new name */
+  n += ace_hpack_len(out + n, strlen(name));
+  memcpy(out + n, name, strlen(name));
+  n += strlen(name);
+  n += ace_hpack_len(out + n, strlen(value));
+  memcpy(out + n, value, strlen(value));
+  return n + strlen(value);
+}
+
+/* One unary Firestore `GetDocument` over a fresh h2c connection; returns the `grpc-status`. `appcheck_values` holds
+ * zero or more `x-firebase-appcheck` values, each sent as its own field. */
+static int ace_grpc_get(femu_server_t *srv, const char *authorization, const char *const *appcheck_values,
+                        size_t appcheck_count) {
+  static const char k_name[] = "projects/" ACE_PROJECT "/databases/(default)/documents/conf_appcheck/probe";
+  static uint8_t block[16384];
+  size_t hb = 0U;
+  block[hb++] = 0x83U; /* :method POST */
+  block[hb++] = 0x86U; /* :scheme http */
+  hb += ace_hpack_literal(block + hb, ":path", "/google.firestore.v1.Firestore/GetDocument");
+  hb += ace_hpack_literal(block + hb, "content-type", "application/grpc");
+  if (authorization != NULL) hb += ace_hpack_literal(block + hb, "authorization", authorization);
+  for (size_t i = 0U; i < appcheck_count; i++) hb += ace_hpack_literal(block + hb, "x-firebase-appcheck", appcheck_values[i]);
+  CHECK(hb < 16000U);
+  static uint8_t frame[16384 + 9];
+  femu_h2_write_frame_header(frame, (uint32_t)hb, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, 1U);
+  memcpy(frame + 9U, block, hb);
+  int fd = m5_h2_open(srv, srv->bound_firestore_port);
+  m5_h2_write_all(fd, srv, frame, 9U + hb);
+  uint8_t pb[128];
+  size_t n = 0U;
+  pb[n++] = 0x0AU;
+  pb[n++] = (uint8_t)(sizeof(k_name) - 1U);
+  memcpy(pb + n, k_name, sizeof(k_name) - 1U);
+  n += sizeof(k_name) - 1U;
+  m5_h2_send_grpc_msg(fd, srv, 1U, pb, n, true);
+  static uint8_t rx[65536];
+  size_t rx_len = 0U;
+  static m5_h2_stream_collect_t got;
+  m5_h2_pump_collect(fd, srv, rx, &rx_len, sizeof(rx), 1U, 1U, true, &got);
+  close(fd);
+  return got.grpc_status;
+}
+
 static void ace_exchange(femu_server_t *srv, char *out_token, size_t cap) {
   static char resp[16384];
   CHECK(ace_call(srv, srv->bound_http_port, "POST", "/v1/projects/" ACE_PROJECT "/apps/" AC_APP ":exchangeDebugToken",
@@ -17908,6 +17970,19 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   CHECK(ace_call(&srv, dport, "DELETE", ACE_DOC, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
   CHECK(ace_call(&srv, dport, "GET", ACE_DOC, "Authorization: Bearer owner\r\n", NULL, NULL, resp, sizeof(resp)) == 200U);
   CHECK(strstr(resp, "false") == NULL); /* The denied write changed nothing, the denied delete removed nothing */
+
+  /* Firestore gRPC reads `x-firebase-appcheck` metadata through the same gate: 7 PERMISSION_DENIED for a missing,
+   * invalid or repeated field, admitted with a valid token or the owner credential. */
+  {
+    const char *valid[1] = {token};
+    const char *invalid[1] = {"not-a-token"};
+    const char *repeated[2] = {token, token};
+    CHECK(ace_grpc_get(&srv, NULL, NULL, 0U) == 7);
+    CHECK(ace_grpc_get(&srv, "Bearer owner", NULL, 0U) == 0);
+    CHECK(ace_grpc_get(&srv, NULL, valid, 1U) == 0);
+    CHECK(ace_grpc_get(&srv, NULL, invalid, 1U) == 7);
+    CHECK(ace_grpc_get(&srv, NULL, repeated, 2U) == 7);
+  }
 
   /* Identity Toolkit on the control port: a denied sign-up creates no account, so the same email is still free. */
   static const char k_signup[] = "{\"email\":\"ac-e2e@example.com\",\"password\":\"secret12\",\"returnSecureToken\":true}";
