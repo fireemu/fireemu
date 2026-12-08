@@ -6080,6 +6080,49 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
   return out_op->transform_count > 0U;
 }
 
+/* --- Firestore REST route table (reference `rest/mod.rs` `classify` / `CUSTOM_METHODS`) --- */
+
+/* The plain-text 404 the reference answers for a path or method its route table does not hold. */
+static bool reply_not_found_text(uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_ct,
+                                 femu_slice_t *out_body) {
+  *out_status = 404U;
+  *out_reason = "Not Found";
+  *out_ct = "text/plain; charset=utf-8";
+  *out_body = femu_slice_from_cstr("Not Found\n");
+  return true;
+}
+
+static bool fs_is_known_custom_method(femu_slice_t m) {
+  static const char *const kKnown[] = {"commit",   "batchWrite",          "batchGet",          "beginTransaction",
+                                       "rollback", "runQuery",            "runAggregationQuery",
+                                       "listCollectionIds", "partitionQuery", "executePipeline"};
+  for (size_t i = 0U; i < sizeof(kKnown) / sizeof(kKnown[0]); i++) {
+    if (femu_slice_eq(m, femu_slice_from_cstr(kKnown[i]))) return true;
+  }
+  return false;
+}
+
+/* Streaming methods wrap an error in a one-element JSON array. */
+static bool fs_is_streaming_custom_method(femu_slice_t m) {
+  return femu_slice_eq(m, femu_slice_from_cstr("batchGet")) ||
+         femu_slice_eq(m, femu_slice_from_cstr("runQuery")) ||
+         femu_slice_eq(m, femu_slice_from_cstr("runAggregationQuery"));
+}
+
+/* `(default)` or 1..63 of `[a-z0-9-]` without a leading or trailing hyphen (`ids.rs` `DatabaseId`). */
+static bool fs_database_id_is_valid(femu_slice_t db) {
+  if (femu_slice_eq(db, femu_slice_from_cstr("(default)"))) return true;
+  if (db.len == 0U || db.len > 63U) return false;
+  if (db.ptr[0] == '-' || db.ptr[db.len - 1U] == '-') return false;
+  for (size_t i = 0U; i < db.len; i++) {
+    uint8_t ch = db.ptr[i];
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) return false;
+  }
+  return true;
+}
+
 bool femu_services_dispatch_http1(femu_services_t *svc,
                                   const femu_http1_req_t *req,
                                   femu_slice_t default_project_id,
@@ -6162,6 +6205,20 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_slice_eq(rp.segments[5], femu_slice_from_cstr("documents"))) {
     femu_slice_t proj = rp.segments[2];
     femu_slice_t db = rp.segments[4];
+
+    if (rp.custom_method.len > 0U &&
+        (!fs_is_known_custom_method(rp.custom_method) ||
+         !femu_slice_eq(req->method, femu_slice_from_cstr("POST")))) {
+      return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
+    }
+    if (!fs_database_id_is_valid(db)) {
+      /* A name that cannot be a database id names no database (`decode.rs` `UnknownDatabase`). */
+      if (fs_is_streaming_custom_method(rp.custom_method)) {
+        return reply_svc_err_stream(
+            FEMU_SVC_ERR_NOT_FOUND, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      return reply_svc_err(FEMU_SVC_ERR_NOT_FOUND, arena, out_status, out_reason, out_content_type, out_body);
+    }
 
     /* 5.0. `:beginTransaction` & `:rollback` */
     if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
@@ -6916,8 +6973,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return true;
       }
 
-      if (femu_slice_eq(req->method, femu_slice_from_cstr("PATCH")) ||
-          femu_slice_eq(req->method, femu_slice_from_cstr("PUT"))) {
+      if (femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"))) {
         femu_fs_mask_t umask;
         femu_fs_precond_t pc;
         femu_value_t fields;
@@ -6972,6 +7028,16 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         *out_body = femu_slice_from_cstr("{}");
         return true;
       }
+    }
+
+    /* No entry in the route table: DELETE of a collection path is a malformed document name, every
+     * other method on a collection or document path is not routed at all. */
+    if (rp.custom_method.len == 0U && rp.segment_count >= 7U) {
+      if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
+        return reply_svc_err(
+            FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
     }
   }
 

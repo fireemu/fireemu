@@ -1239,6 +1239,10 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
     (void)femu_services_handle_put_rules(
         &srv->services, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+    if (st_code == 200U) {
+      /* The emulator route answers an empty object on success (reference `rest/mod.rs`). */
+      rbody = femu_slice_from_cstr("{}");
+    }
     send_http1_slice(srv, c, st_code, st_reason, st_ct, NULL, 0U, rbody, ka);
     if (st_code == 200U) {
       notify_active_h2_listen_streams(srv, c);
@@ -1310,6 +1314,13 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     send_http1_json(srv, c, 400U, "Bad Request",
                     "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"Invalid document path\"}}",
                     ka);
+    return;
+  }
+
+  /* An `/emulator/...` path no service claimed is not a route (reference `rest/mod.rs` `emulator_route`). */
+  if (rp.segment_count >= 1U && femu_slice_eq(rp.segments[0], femu_slice_from_cstr("emulator"))) {
+    send_http1_slice(srv, c, 404U, "Not Found", "text/plain; charset=utf-8", NULL, 0U,
+                     femu_slice_from_cstr("Not Found\n"), ka);
     return;
   }
 

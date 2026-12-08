@@ -2645,7 +2645,7 @@ static FEMU_TEST_NOINLINE void test_m3_live_loopback_server_e2e(void) {
   /* 4. Firestore REST `PUT` document -> Control `snapshots` checkpoint -> mutate + advance clock ->
         `:restore` restores BOTH document AND VirtualClock -> `/reset` wipes docs while keeping clock! */
   n = snprintf(req, sizeof(req),
-               "PUT /v1/projects/demo-fireemu/databases/(default)/documents/users/alice HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-fireemu/databases/(default)/documents/users/alice HTTP/1.1\r\n"
                "Host: 127.0.0.1:%u\r\nContent-Type: application/json\r\n"
                "Content-Length: 17\r\nConnection: close\r\n\r\n{\"score\":1000000}",
                (unsigned)srv.bound_firestore_port);
@@ -2963,7 +2963,7 @@ static FEMU_TEST_NOINLINE void test_m3_r1_review_regressions(void) {
   uint8_t resp[4096];
   char req[1024];
   int n = snprintf(req, sizeof(req),
-                   "PUT /v1/projects/demo-fireemu/databases/(default)/documents/users/u1 HTTP/1.1\r\n"
+                   "PATCH /v1/projects/demo-fireemu/databases/(default)/documents/users/u1 HTTP/1.1\r\n"
                    "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"v\":123}");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
@@ -2979,7 +2979,7 @@ static FEMU_TEST_NOINLINE void test_m3_r1_review_regressions(void) {
 
   /* Insert a fresh document `u2`, then call `s1:restore` -> MUST 404 AND leave `u2` intact! */
   n = snprintf(req, sizeof(req),
-               "PUT /v1/projects/demo-fireemu/databases/(default)/documents/users/u2 HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-fireemu/databases/(default)/documents/users/u2 HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"v\":456}");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(srv.store.entry_count == 1U);
@@ -3269,12 +3269,12 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
 
   /* Scoped `DELETE /emulator/v1/projects/{p}/databases/{d}/documents`:
      Put docs in `(demo-fireemu, (default))` AND `(other-proj, (default))` in one pipelined write,
-     verify malformed clear path returns `400`, verify scoped clear deletes ONLY `demo-fireemu`
+     verify malformed clear path returns `404`, verify scoped clear deletes ONLY `demo-fireemu`
      while preserving `other-proj` AND preserving `snap_pipe`! */
   n = snprintf(req, sizeof(req),
-               "PUT /v1/projects/demo-fireemu/databases/(default)/documents/users/d1 HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-fireemu/databases/(default)/documents/users/d1 HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: 18\r\n\r\n{\"tag\":\"in_scope\"}"
-               "PUT /v1/projects/other-proj/databases/(default)/documents/users/o1 HTTP/1.1\r\n"
+               "PATCH /v1/projects/other-proj/databases/(default)/documents/users/o1 HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"tag\":\"out_scope\"}");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(srv.store.entry_count == 2U);
@@ -3283,7 +3283,7 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
                "DELETE /emulator/v1/wrong/demo-fireemu/route/(default)/documents HTTP/1.1\r\n"
                "Host: localhost\r\nConnection: close\r\n\r\n");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL && srv.store.entry_count == 2U);
+  CHECK(strstr((const char *)resp, "404 Not Found") != NULL && srv.store.entry_count == 2U);
 
   n = snprintf(req, sizeof(req),
                "DELETE /emulator/v1/projects/demo-fireemu/databases/(default)/documents HTTP/1.1\r\n"
@@ -3607,7 +3607,7 @@ static FEMU_TEST_NOINLINE void test_m3_r3_review_regressions(void) {
 
   /* Seed document `r3doc` over REST */
   n = snprintf(req, sizeof(req),
-               "PUT /v1/projects/demo-fireemu/databases/(default)/documents/users/r3doc HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-fireemu/databases/(default)/documents/users/r3doc HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
@@ -3758,7 +3758,7 @@ static FEMU_TEST_NOINLINE void test_m3_r4_review_regressions(void) {
     (void)connect(efd, (const struct sockaddr *)&ea, (socklen_t)sizeof(ea));
 
     static const char kExpHdr[] =
-        "PUT /v1/projects/demo-fireemu/databases/(default)/documents/users/r4doc HTTP/1.1\r\n"
+        "PATCH /v1/projects/demo-fireemu/databases/(default)/documents/users/r4doc HTTP/1.1\r\n"
         "Host: localhost\r\nExpect: 100-continue\r\nContent-Length: 13\r\nConnection: close\r\n\r\n";
     size_t esent = 0U, egot = 0U;
     for (int sp = 0; sp < 40; sp++) {
@@ -5319,7 +5319,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
 
   /* Legacy `PUT` MUST NOT bypass rules! */
   n = snprintf(req, sizeof(req),
-               "PUT /v1/projects/demo-r1/databases/(default)/documents/never/x1 HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-r1/databases/(default)/documents/never/x1 HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"v\":123}");
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
@@ -5546,9 +5546,9 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
 
   /* Seed `posts/a_priv` (`pub=false`) and `posts/b_pub` (`pub=true`) as admin, then run unconstrained `offset=1, limit=1` */
   n = snprintf(req, sizeof(req),
-               "PUT /v1/projects/demo-r1/databases/(default)/documents/posts/a_priv HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-r1/databases/(default)/documents/posts/a_priv HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: 13\r\n\r\n{\"pub\":false}"
-               "PUT /v1/projects/demo-r1/databases/(default)/documents/posts/b_pub HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-r1/databases/(default)/documents/posts/b_pub HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"pub\":true}");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
@@ -5588,7 +5588,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   /* Now seed `guards/main` with `open=true`, then run the EXACT SAME batch -> `get()` sees `open == true`
    * AND `getAfter()` sees `open == false` -> `200 OK`! */
   n = snprintf(req, sizeof(req),
-               "PUT /v1/projects/demo-r1/databases/(default)/documents/guards/main HTTP/1.1\r\n"
+               "PATCH /v1/projects/demo-r1/databases/(default)/documents/guards/main HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"open\":true}");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
@@ -15210,6 +15210,137 @@ static void test_m7_bundled_tzdb_is_host_independent(void) {
   }
 }
 
+/* --- Firestore REST conformance with the reference's `firestore:check` rows --- */
+
+static uint16_t fsc_req(femu_services_t *svc,
+                        femu_arena_t *arena,
+                        femu_i128_t now,
+                        const char *method,
+                        const char *path,
+                        const char *query,
+                        const char *bearer,
+                        const char *body,
+                        femu_slice_t *out_rbody) {
+  femu_http_header_t hdrs[1];
+  size_t hdr_cnt = 0U;
+  char auth_val[600];
+  if (bearer != NULL) {
+    snprintf(auth_val, sizeof(auth_val), "Bearer %s", bearer);
+    hdrs[0].name = femu_slice_from_cstr("authorization");
+    hdrs[0].value = femu_slice_from_cstr(auth_val);
+    hdr_cnt = 1U;
+  }
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  return m6_dispatch_req(svc, arena, now, method, path, query, hdrs, hdr_cnt,
+                         femu_slice_from_cstr(body != NULL ? body : ""), xh, &xhc, out_rbody);
+}
+
+static bool fsc_has(femu_slice_t body, const char *needle) {
+  size_t nl = strlen(needle);
+  if (nl == 0U) return true;
+  for (size_t i = 0U; i + nl <= body.len; i++) {
+    if (memcmp(body.ptr + i, needle, nl) == 0) return true;
+  }
+  return false;
+}
+
+static bool fsc_is(femu_slice_t body, const char *exact) {
+  return body.len == strlen(exact) && memcmp(body.ptr, exact, body.len) == 0;
+}
+
+#define FSC_DOCS "/v1/projects/p1/databases/(default)/documents"
+#define FSC_NAME "projects/p1/databases/(default)/documents"
+
+static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/err/a", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+
+  /* An unknown custom method, a known one with another HTTP method, and a method the route table
+   * has no entry for all answer the plain-text 404 (reference `rest/mod.rs` `not_found_text`). */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":doSomething", "", "owner", "{}", &rb) == 404U);
+  CHECK(fsc_is(rb, "Not Found\n"));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS ":runQuery", "", "owner", "", &rb) == 404U);
+  CHECK(fsc_is(rb, "Not Found\n"));
+  CHECK(fsc_req(&svc, &arena, now, "PUT", FSC_DOCS "/err/a", "", "owner", "{\"fields\":{}}", &rb) == 404U);
+  CHECK(fsc_is(rb, "Not Found\n"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/err/a", "", "owner", "{\"fields\":{}}", &rb) == 404U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/err", "", "owner", "{\"fields\":{}}", &rb) == 404U);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/err", "", "owner", "", &rb) == 400U);
+  /* The refused PUT wrote nothing. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/err/a", "", "owner", "", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"integerValue\":\"1\""));
+
+  /* A database id that is not `(default)` or lowercase-hyphenated names no database: NOT_FOUND. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", "/v1/projects/p1/databases/Named/documents/em/a", "", "owner", "",
+                &rb) == 404U);
+  CHECK(fsc_has(rb, "\"NOT_FOUND\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", "/v1/projects/p1/databases/Named/documents:runQuery", "", "owner",
+                "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"em\"}]}}", &rb) == 404U);
+  CHECK(rb.len > 0U && rb.ptr[0] == '[' && fsc_has(rb, "\"NOT_FOUND\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", "/v1/projects/p1/databases/Named/documents:commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/Named/documents/em/a\"}}]}",
+                &rb) == 404U);
+  CHECK(ftree.entry_count == 1U);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_conformance_emulator_routes(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fsc";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  char req[2048];
+  uint8_t resp[4096];
+
+  /* Only DELETE is routed on the documents path, and only the known suffixes elsewhere. */
+  int n = snprintf(req, sizeof(req),
+                   "GET /emulator/v1/projects/demo-fsc/databases/(default)/documents HTTP/1.1\r\n"
+                   "Host: localhost\r\nConnection: close\r\n\r\n");
+  size_t rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+  CHECK(strstr((const char *)resp, "\r\n\r\nNot Found\n") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /emulator/v1/projects/demo-fsc:nothing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+  CHECK(strstr((const char *)resp, "\r\n\r\nNot Found\n") != NULL);
+
+  /* A successful rules upload answers the empty object. */
+  static const char kOpenRules[] =
+      "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2';\\n"
+      "service cloud.firestore {\\n  match /databases/{d}/documents {\\n    match /{x=**} {\\n"
+      "      allow read, write: if true;\\n    }\\n  }\\n}\"}]}}";
+  n = snprintf(req, sizeof(req),
+               "PUT /emulator/v1/projects/demo-fsc:securityRules HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kOpenRules) - 1U, kOpenRules);
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\r\n\r\n{}") != NULL);
+
+  femu_server_destroy(&srv);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -15274,6 +15405,8 @@ int main(void) {
   test_m8_update_validates_email_and_password();
   test_m8_sign_in_with_custom_token();
   test_m7_blocking_response_update_mask();
+  test_fs_conformance_rest_routes();
+  test_fs_conformance_emulator_routes();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
