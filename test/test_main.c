@@ -20174,6 +20174,183 @@ static FEMU_TEST_NOINLINE void test_fs_tx_pessimistic_locks(void) {
   femu_btree_destroy(&ftree);
 }
 
+static uint16_t fsp_partition(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *body,
+                              femu_slice_t *rb) {
+  return fsc_req(svc, arena, now, "POST", FSC_DOCS ":partitionQuery", "", "owner", body, rb);
+}
+
+#define FSP_GROUP_QUERY \
+  "\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}]," \
+  "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}]}"
+
+/* `PartitionQuery` as the reference serves it in the emulator profile (`partition.rs`,
+ * `local.rs` partition_query, `rest/mod.rs` partition_query): a collection group ordered by
+ * `__name__` is split at sampled keys (about one in 141, by a hash of the name), a request for
+ * `partitionCount` cursors gets that many samples in a fixed priority order, in key order; a small
+ * group has no sample. The sampled names and the cursors chosen are the reference's own corpus
+ * (`tests/fixtures/lean-firestore-partition-query.corpus`, wide/root). */
+static FEMU_TEST_NOINLINE void test_fs_partition_query(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+  char body[1024];
+
+  /* queries/collection-group#partition-query: the row's seed is a small group, which has no
+   * sample, so the answer is empty (the reference build and production answer `{}`). */
+  static const char *const kGroupSeed[] = {"cg/a", "cg/a/items/1", "cg/a/items/2", "cg/b/items/1",
+                                           "cg/b/items/1/items/deep", "items/root", "cg/b/other/1"};
+  for (size_t i = 0U; i < sizeof(kGroupSeed) / sizeof(kGroupSeed[0]); i++) {
+    CHECK(fsl_commit(&svc, &arena, now, NULL, kGroupSeed[i], "1", &rb) == 200U);
+  }
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"2\",\"pageSize\":10}", &rb) ==
+        200U);
+  CHECK(fsc_is(rb, "{}"));
+
+  /* Twelve sampled keys of the corpus among keys that are not samples. */
+  static const char *const kSamples[] = {"items/item1197", "items/item613", "items/é1300", "items/é248",
+                                         "items/é900", "items/🐦1046", "items/🐦1370", "items/🐦1431",
+                                         "items/🐦1595", "items/🐦391", "items/🐦470", "items/🐦58"};
+  static const char *const kOthers[] = {"items/item1", "items/item5", "items/é0", "items/é4", "items/🐦2",
+                                        "items/🐦3", "items/item1196", "items/🐦59", "items/é901"};
+  for (size_t i = 0U; i < sizeof(kSamples) / sizeof(kSamples[0]); i++) {
+    CHECK(fsl_commit(&svc, &arena, now, NULL, kSamples[i], "1", &rb) == 200U);
+  }
+  for (size_t i = 0U; i < sizeof(kOthers) / sizeof(kOthers[0]); i++) {
+    CHECK(fsl_commit(&svc, &arena, now, NULL, kOthers[i], "1", &rb) == 200U);
+  }
+  /* One cursor: the sample first in priority order (corpus wide/root/one). */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"partitions\":[{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/é900\"}]}]}"));
+  /* Seven cursors, in key order (corpus wide/root/few); a number is read as the count too. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":7}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"partitions\":["
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/item1197\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/item613\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/é900\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦1370\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦391\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦470\"}]},"
+                   "{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦58\"}]}]}"));
+  /* More than there are samples: all twelve. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"10000\"}", &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 12U && fsc_has(rb, "/items/é248\"") && !fsc_has(rb, "nextPageToken"));
+  CHECK(!fsc_has(rb, "/items/item1\"") && !fsc_has(rb, "/items/root\"") && !fsc_has(rb, "\"before\""));
+
+  /* Pages of three over the seven: the token carries the version, so a write in between does not
+   * move the cuts; the last page has no token. */
+  char tok[256], first[256];
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":3}");
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 3U && fsc_has(rb, "/items/item1197\"") && fsc_has(rb, "/items/é900\""));
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(first, sizeof(first), "%s", tok);
+  CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/items/🐦1370", "", "owner", "", &rb) == 200U);
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":3,\"pageToken\":\"%s\"}",
+           tok);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 3U && fsc_has(rb, "/items/🐦1370\"") && fsc_has(rb, "/items/🐦470\""));
+  CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":3,\"pageToken\":\"%s\"}",
+           tok);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 200U);
+  CHECK(fsc_is(rb, "{\"partitions\":[{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦58\"}]}]}"));
+  /* A first page now sees the deletion: the seven are chosen again from eleven samples. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\"}", &rb) == 200U);
+  CHECK(fsc_count(rb, "referenceValue") == 7U && !fsc_has(rb, "/items/🐦1370\""));
+  /* A token is bound to the request: another count, an edited token, garbage. */
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"6\",\"pageToken\":\"%s\"}", first);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 400U && fsc_has(rb, "\"Invalid page token.\""));
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageToken\":\"zz\"}", &rb) ==
+        400U);
+  CHECK(fsc_has(rb, "\"invalid page token\""));
+  /* A reset forgets the session a token belongs to. */
+  femu_services_reset_all(&svc);
+  snprintf(body, sizeof(body), "{" FSP_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageToken\":\"%s\"}", first);
+  CHECK(fsp_partition(&svc, &arena, now, body, &rb) == 400U && fsc_has(rb, "\"Invalid page token.\""));
+
+  /* No partition at all: no explicit order, or a kindless group. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/items/é900\",\"fields\":{}}}]}", &rb) == 200U);
+  CHECK(fsp_partition(&svc, &arena, now,
+                      "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}]},"
+                      "\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  CHECK(fsp_partition(&svc, &arena, now,
+                      "{\"structuredQuery\":{\"from\":[{\"allDescendants\":true}],"
+                      "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  /* With the order the sample is a cursor again. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\"}", &rb) == 200U);
+  CHECK(fsc_has(rb, "/items/é900\""));
+
+  /* Refusals, in the reference's words. */
+  struct {
+    const char *body;
+    uint16_t status;
+    const char *message;
+  } kRefusals[] = {
+      {"{\"partitionCount\":\"1\"}", 400U, "Query is required."},
+      {"{" FSP_GROUP_QUERY "}", 400U, "Partition count must be greater than zero."},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"0\"}", 400U, "Partition count must be greater than zero."},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"-3\"}", 400U, "Partition count must be greater than zero."},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"x\"}", 400U, "partitionCount must be an integer"},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":true}", 400U, "partitionCount must be an integer"},
+      {"{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\",\"pageSize\":-1}", 400U, "Page size must be nonnegative."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\"}",
+       400U, "Query must select all descendant collections."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],\"limit\":3},"
+       "\"partitionCount\":\"1\"}",
+       400U, "Query limit is not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],\"offset\":1},"
+       "\"partitionCount\":\"1\"}",
+       400U, "Query offset is not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}],"
+       "\"startAt\":{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/a\"}]}},\"partitionCount\":\"1\"}",
+       400U, "Query start cursors are not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}],"
+       "\"endAt\":{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/a\"}]}},\"partitionCount\":\"1\"}",
+       400U, "Query end cursors are not supported."},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"DESCENDING\"}]},\"partitionCount\":\"1\"}",
+       400U,
+       "PartitionQuery requires a collection group query ordered by __name__ only (no filters, order bys, limits, "
+       "offsets or cursors)"},
+      {"{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+       "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"v\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"1\"}}},"
+       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\"}",
+       400U,
+       "PartitionQuery requires a collection group query ordered by __name__ only (no filters, order bys, limits, "
+       "offsets or cursors)"},
+  };
+  for (size_t i = 0U; i < sizeof(kRefusals) / sizeof(kRefusals[0]); i++) {
+    char needle[256];
+    snprintf(needle, sizeof(needle), "\"message\":\"%s\"", kRefusals[i].message);
+    uint16_t st = fsp_partition(&svc, &arena, now, kRefusals[i].body, &rb);
+    if (st != kRefusals[i].status || !fsc_has(rb, needle)) {
+      fprintf(stderr, "partitionQuery refusal %zu: %u %.*s\n", i, (unsigned)st, (int)rb.len, (const char *)rb.ptr);
+    }
+    CHECK(st == kRefusals[i].status && fsc_has(rb, needle) && fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  }
+  /* An unknown key is refused; a parent below the database is an ancestor query. */
+  CHECK(fsp_partition(&svc, &arena, now, "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\",\"transaction\":\"AA==\"}",
+                      &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/cg/a:partitionQuery", "", "owner",
+                "{" FSP_GROUP_QUERY ",\"partitionCount\":\"1\"}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"Ancestor queries are not supported.\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+  femu_arena_destroy(&arena);
+}
+
 #define FSW_DOCS "/v1/projects/demo-txw/databases/(default)/documents"
 #define FSW_NAME "projects/demo-txw/databases/(default)/documents"
 
@@ -23698,6 +23875,7 @@ int main(void) {
   test_fs_conformance_query_validation();
   test_fs_tx_pessimistic_locks();
   test_fs_tx_lock_wait_loopback();
+  test_fs_partition_query();
   test_fs_conformance_writes_and_gets();
   test_fs_conformance_document_size();
   test_fs_conformance_list_documents();
