@@ -5464,6 +5464,16 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"email\":\"alice@r1.test\"") != NULL);
+  /* A profile update answers no token (reference `update`: only a credential change does); the later session
+   * comes from a password sign-in at the same instant. */
+  CHECK(strstr((const char *)resp, "idToken") == NULL);
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:signInWithPassword HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSignA) - 1U, kSignA);
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
   const char *body_u = strstr((const char *)resp, "\r\n\r\n");
   femu_json_val_t ju;
   CHECK(body_u != NULL && femu_json_parse(femu_slice_from_cstr(body_u + 4), &arena, &ju) == FEMU_JSON_OK);
@@ -9734,7 +9744,8 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"localId\":\"user-5\",\"deleteAttribute\":[\"DISPLAY_NAME\",\"PHOTO_URL\"]}"),
                         xh, &xhc, &rbody) == 200U);
-  CHECK(strstr((const char *)rbody.ptr, "\"displayName\":\"\"") != NULL);
+  /* A cleared attribute is absent from the answer (reference `account_update_answer`). */
+  CHECK(strstr((const char *)rbody.ptr, "displayName") == NULL && strstr((const char *)rbody.ptr, "photoUrl") == NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"localId\":\"user-4\",\"deleteProvider\":[\"google.com\"]}"),
                         xh, &xhc, &rbody) == 200U);
@@ -13184,11 +13195,16 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
   lk = ts_lookup(&svc, &arena, t3, kLook);
   CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.006Z\"") != NULL);
 
-  /* 3b. The account's own update answers fresh tokens, which is an issuance (and not a sign-in). */
+  /* 3b. The account's own profile update answers no token and is no issuance; its password change answers
+   *     fresh tokens, which is an issuance (and not a sign-in). */
   {
     femu_i128_t t2b = femu_i128_from_sec_nanos(1700003150LL, 0U);
     static char own[4300];
     snprintf(own, sizeof(own), "{\"idToken\":\"%s\",\"displayName\":\"Mine\"}", id_token);
+    CHECK(m6_dispatch_req(&svc, &arena, t2b, "POST", "/v1/accounts:update", "", NULL, 0U,
+                          femu_slice_from_cstr(own), xh, &xhc, &rbody) == 200U);
+    CHECK(strstr(ts_lookup(&svc, &arena, t3, kLook), "\"lastRefreshAt\":\"2023-11-14T23:05:20.006Z\"") != NULL);
+    snprintf(own, sizeof(own), "{\"idToken\":\"%s\",\"password\":\"pw123456\"}", id_token);
     CHECK(m6_dispatch_req(&svc, &arena, t2b, "POST", "/v1/accounts:update", "", NULL, 0U,
                           femu_slice_from_cstr(own), xh, &xhc, &rbody) == 200U);
     lk = ts_lookup(&svc, &arena, t3, kLook);
@@ -13280,6 +13296,162 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
   femu_arena_destroy(&reentrant_arena);
+}
+
+/* The account as the API reports it (reference `identity_toolkit.rs`: `user_json`, `account_providers`,
+ * `account_update_answer`, `update`): a member without a value is absent, the password hash is the redacted
+ * marker, the stored session epoch and parsed claims never leave the store, and an update answers tokens only
+ * for a credential change of the session's own account. */
+static FEMU_TEST_NOINLINE void test_m8_account_info_shape(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  femu_i128_t t0 = femu_i128_from_sec_nanos(1700003000LL, 123456789U);
+  femu_i128_t t1 = femu_i128_from_sec_nanos(1700003060LL, 5000000U);
+  static char id_token[4096];
+  static char req[4400];
+
+  /* 1. A password account: redacted hash, password provider, passwordUpdatedAt (a number) and validSince. */
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"shape@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", id_token, sizeof(id_token)));
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\"}", id_token);
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:lookup", "", NULL, 0U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  const char *lk = (const char *)rbody.ptr;
+  CHECK(strstr(lk, "\"kind\":\"identitytoolkit#GetAccountInfoResponse\"") != NULL);
+  CHECK(strstr(lk, "\"email\":\"shape@example.com\"") != NULL);
+  CHECK(strstr(lk, "\"emailVerified\":false") != NULL);
+  CHECK(strstr(lk, "\"passwordHash\":\"UkVEQUNURUQ=\"") != NULL);
+  CHECK(strstr(lk, "\"passwordUpdatedAt\":1700003000123") != NULL);
+  CHECK(strstr(lk, "\"validSince\":\"1700003000\"") != NULL);
+  CHECK(strstr(lk, "\"providerUserInfo\":[{\"providerId\":\"password\",\"rawId\":\"shape@example.com\","
+                   "\"federatedId\":\"shape@example.com\",\"email\":\"shape@example.com\"}]") != NULL);
+  CHECK(strstr(lk, "tokenVersion") == NULL && strstr(lk, "customClaims") == NULL);
+  CHECK(strstr(lk, "displayName") == NULL && strstr(lk, "photoUrl") == NULL && strstr(lk, "disabled") == NULL);
+  CHECK(strstr(lk, "customAuth") == NULL && strstr(lk, "customAttributes") == NULL);
+
+  /* 2. The admin routes report the same shape: lookup, download and query. */
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"email\":[\"shape@example.com\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"passwordHash\":\"UkVEQUNURUQ=\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "tokenVersion") == NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "GET", "/v1/projects/p1/accounts:batchGet", "", &admin_h, 1U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"email\":\"shape@example.com\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"passwordHash\":\"UkVEQUNURUQ=\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "tokenVersion") == NULL && strstr((const char *)rbody.ptr, "customClaims") == NULL);
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/projects/p1/accounts:query", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"recordsCount\":\"1\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"passwordHash\":\"UkVEQUNURUQ=\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "tokenVersion") == NULL && strstr((const char *)rbody.ptr, "customClaims") == NULL);
+
+  /* 3. A profile update of the session's own account: the account, no token (returnSecureToken or not). */
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"displayName\":\"Probe User\",\"returnSecureToken\":true}", id_token);
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  const char *up = (const char *)rbody.ptr;
+  CHECK(strstr(up, "\"kind\":\"identitytoolkit#SetAccountInfoResponse\"") != NULL);
+  CHECK(strstr(up, "\"email\":\"shape@example.com\"") != NULL && strstr(up, "\"emailVerified\":false") != NULL);
+  CHECK(strstr(up, "\"displayName\":\"Probe User\"") != NULL);
+  CHECK(strstr(up, "\"passwordHash\":\"UkVEQUNURUQ=\"") != NULL);
+  CHECK(strstr(up, "\"providerUserInfo\":[{\"providerId\":\"password\",\"rawId\":\"shape@example.com\","
+                   "\"federatedId\":\"shape@example.com\",\"email\":\"shape@example.com\","
+                   "\"displayName\":\"Probe User\"}]") != NULL);
+  CHECK(strstr(up, "idToken") == NULL && strstr(up, "refreshToken") == NULL && strstr(up, "expiresIn") == NULL);
+  CHECK(strstr(up, "newEmail") == NULL && strstr(up, "tokenVersion") == NULL);
+
+  /* 4. A password change is a credential change: an ID token, and the refresh token only when asked for.
+   *    It moves passwordUpdatedAt and validSince. */
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"password\":\"pw654321\"}", id_token);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  up = (const char *)rbody.ptr;
+  CHECK(strstr(up, "\"idToken\":\"") != NULL && strstr(up, "refreshToken") == NULL && strstr(up, "expiresIn") == NULL);
+  CHECK(strstr(up, "\"passwordHash\":\"UkVEQUNURUQ=\"") != NULL);
+  /* The change ended the session that made it; the answer's token is the account's session now. */
+  static char stale_req[4400];
+  snprintf(stale_req, sizeof(stale_req), "{\"idToken\":\"%s\"}", id_token);
+  CHECK(m6_json_extract_string_field(up, "idToken", id_token, sizeof(id_token)));
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:lookup", "", NULL, 0U,
+                        femu_slice_from_cstr(stale_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "TOKEN_EXPIRED") != NULL);
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"password\":\"pw654321\",\"returnSecureToken\":true}", id_token);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  up = (const char *)rbody.ptr;
+  CHECK(strstr(up, "\"idToken\":\"") != NULL && strstr(up, "\"refreshToken\":\"") != NULL);
+  CHECK(strstr(up, "\"expiresIn\":\"3600\"") != NULL);
+  CHECK(m6_json_extract_string_field(up, "idToken", id_token, sizeof(id_token)));
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"email\":[\"shape@example.com\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"passwordUpdatedAt\":1700003060005") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "\"validSince\":\"1700003060\"") != NULL);
+  /* The new password signs in; the old one does not. */
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"shape@example.com\",\"password\":\"pw654321\"}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"shape@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 400U);
+
+  /* 5. An address change by the session names the new address and answers a token; validSince is the
+   *    second of the change. */
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"email\":\"moved@example.com\"}", id_token);
+  CHECK(m6_dispatch_req(&svc, &arena, femu_i128_from_sec_nanos(1700003100LL, 0U), "POST", "/v1/accounts:update", "",
+                        NULL, 0U, femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  up = (const char *)rbody.ptr;
+  CHECK(strstr(up, "\"newEmail\":\"moved@example.com\"") != NULL && strstr(up, "\"idToken\":\"") != NULL);
+  CHECK(strstr(up, "refreshToken") == NULL);
+  char uid[96];
+  CHECK(m6_json_extract_string_field(up, "localId", uid, sizeof(uid)));
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr("{\"email\":[\"moved@example.com\"]}"), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"validSince\":\"1700003100\"") != NULL);
+
+  /* 6. An administrator's update answers the account and never a token, a password change included. Its
+   *    claims are reported as text. */
+  snprintf(req, sizeof(req),
+           "{\"localId\":\"%s\",\"password\":\"pw777777\",\"customAttributes\":\"{\\\"role\\\":\\\"vip\\\"}\","
+           "\"returnSecureToken\":true}", uid);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:update", "", &admin_h, 1U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  up = (const char *)rbody.ptr;
+  CHECK(strstr(up, "idToken") == NULL && strstr(up, "refreshToken") == NULL);
+  CHECK(strstr(up, "\"email\":\"moved@example.com\"") != NULL && strstr(up, "newEmail") == NULL);
+  snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
+  CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/v1/projects/p1/accounts:lookup", "", &admin_h, 1U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"customAttributes\":\"{\\\"role\\\":\\\"vip\\\"}\"") != NULL);
+  CHECK(strstr((const char *)rbody.ptr, "customClaims") == NULL);
+
+  /* 7. An anonymous account is its id and its timestamps, nothing else. */
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"returnSecureToken\":true}"), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", id_token, sizeof(id_token)));
+  CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", uid, sizeof(uid)));
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\"}", id_token);
+  CHECK(m6_dispatch_req(&svc, &arena, t0, "POST", "/v1/accounts:lookup", "", NULL, 0U,
+                        femu_slice_from_cstr(req), xh, &xhc, &rbody) == 200U);
+  static char want[512];
+  snprintf(want, sizeof(want),
+           "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[{\"localId\":\"%s\","
+           "\"createdAt\":\"1700003000123\",\"lastLoginAt\":\"1700003000123\","
+           "\"lastRefreshAt\":\"2023-11-14T23:03:20.123Z\"}]}", uid);
+  CHECK(rbody.len == strlen(want) && memcmp(rbody.ptr, want, rbody.len) == 0);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
 }
 
 /* How a blocking function's `userRecord` answer is applied (reference `identity_toolkit.rs`,
@@ -13388,7 +13560,7 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
       /* Only what the mask names is applied. */
       {0, "{\"userRecord\":{\"displayName\":\"Masked\",\"disabled\":true,\"updateMask\":\"displayName\"}}", 200U,
        NULL, "\"displayName\":\"Masked\"", "\"disabled\":true"},
-      {0, "{\"userRecord\":{\"displayName\":\"Unmasked\",\"updateMask\":\"\"}}", 200U, NULL, "\"displayName\":\"\"", "Unmasked"},
+      {0, "{\"userRecord\":{\"displayName\":\"Unmasked\",\"updateMask\":\"\"}}", 200U, NULL, "\"localId\"", "displayName"},
       /* Blank-padded names, a number as text, truthiness. */
       {0, "{\"userRecord\":{\"displayName\":7,\"emailVerified\":\"yes\",\"updateMask\":\"displayName , emailVerified\"}}",
        200U, NULL, "\"displayName\":\"7\"", NULL},
@@ -13398,7 +13570,7 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
        NULL, "\"displayName\":\"true\"", "\"emailVerified\":true"},
       {0, "{\"userRecord\":{\"disabled\":\"\",\"updateMask\":\"disabled\"}}", 200U, NULL, "\"localId\"", "\"disabled\":true"},
       /* A named member that is absent clears the text. */
-      {0, "{\"userRecord\":{\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"\"", NULL},
+      {0, "{\"userRecord\":{\"updateMask\":\"displayName\"}}", 200U, NULL, "\"localId\"", "displayName"},
       /* Unknown names and `photoURL` (not the wire name) are ignored. */
       {0, "{\"userRecord\":{\"photoURL\":\"http://x/p.png\",\"updateMask\":\"photoURL,nope\"}}", 200U, NULL,
        "\"localId\"", "p.png"},
@@ -13415,14 +13587,14 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
       {1, "{\"userRecord\":{\"sessionClaims\":{\"firebase\":1},\"updateMask\":\"sessionClaims\"}}", 400U,
        "((Invalid sessionClaims: claim name \\\"firebase\\\" is reserved.))", NULL, NULL},
       {0, "{\"userRecord\":{\"customClaims\":{\"role\":\"vip\"},\"updateMask\":\"customClaims\"}}", 200U, NULL,
-       "\"role\":\"vip\"", NULL},
+       "\\\"role\\\":\\\"vip\\\"", NULL},
       {0, big, 400U, "((The customClaims payload should not exceed 1000 characters.))", NULL, NULL},
-      {0, fits, 200U, NULL, "\"k\":\"aaaa", NULL},
-      {0, dbl, 200U, NULL, "\"k\":\"aaaa", NULL},
-      {0, bytes_fit, 200U, NULL, "\"k\":\"", NULL},
+      {0, fits, 200U, NULL, "\\\"k\\\":\\\"aaaa", NULL},
+      {0, dbl, 200U, NULL, "\\\"k\\\":\\\"aaaa", NULL},
+      {0, bytes_fit, 200U, NULL, "\\\"k\\\":\\\"", NULL},
       {0, bytes_over, 400U, "((Invalid customClaims: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1001 exceeds maximum 1000.", NULL, NULL},
       {0, two_over, 400U, "((The customClaims payload should not exceed 1000 characters.))", NULL, NULL},
-      {1, merged_fit, 200U, NULL, "\"a\":\"aaaa", NULL},
+      {1, merged_fit, 200U, NULL, "\\\"a\\\":\\\"aaaa", NULL},
       {1, merged_over, 400U, "payloads should not exceed 1000 characters combined.))", NULL, NULL},
       {1, astral_fit, 200U, NULL, "\"localId\"", NULL},
       {1, astral_over, 400U, "((The sessionClaims payload should not exceed 1000 characters.))", NULL, NULL},
@@ -13445,7 +13617,7 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
       {0, "{\"userRecord\":{\"displayName\":0.000015,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"0.000015\"", NULL},
       {0, "{\"userRecord\":{\"displayName\":123456789012345680000,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"123456789012345680000\"", NULL},
       {1, "{\"userRecord\":{\"customClaims\":{\"a\":1},\"sessionClaims\":{\"b\":2},\"updateMask\":\"customClaims,sessionClaims\"}}",
-       200U, NULL, "\"a\":1", NULL},
+       200U, NULL, "\\\"a\\\":1", NULL},
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
     stub.overrides[0] = NULL;
@@ -14634,6 +14806,7 @@ int main(void) {
   test_m7_refused_new_account_is_kept();
   test_m7_blocking_auth_new_account_matrix();
   test_m7_account_timestamps();
+  test_m8_account_info_shape();
   test_m7_blocking_response_update_mask();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);

@@ -137,6 +137,16 @@ typedef struct {
   int64_t last_login_at_ms;
   bool has_last_refresh_at;
   int64_t last_refresh_at_ms;
+  /* When the password was last set through the API; kept after the password is removed
+   * (`store.rs`, `password_fields`: `removed_password_updated_at`). */
+  bool has_password_updated_at;
+  int64_t password_updated_at_ms;
+  /* `validSince` in whole seconds: the creation second, moved forward by a password or address change
+   * (`store.rs`, `tokens_valid_after`). A record stored before this existed has none. */
+  bool has_valid_since;
+  int64_t valid_since_sec;
+  /* Set by any custom-token sign-in (`identity_toolkit.rs`, `sign_in_with_custom_token`). */
+  bool custom_auth;
 } auth_user_rec_t;
 
 /* A stored millisecond epoch: an optional minus sign (an instant before 1970) and decimal digits, as this
@@ -178,9 +188,31 @@ static size_t auth_format_millis_rfc3339(int64_t ms, char out[FEMU_RFC3339_MAX_B
   return n > 0 ? (size_t)n : 0U;
 }
 
+/* The whole second a millisecond epoch falls in (floored, so an instant before 1970 stays in its second). */
+static int64_t auth_millis_whole_second(int64_t ms) {
+  int64_t sec = ms / 1000LL;
+  if (ms % 1000LL < 0) sec -= 1LL;
+  return sec;
+}
+
+/* `validSince` never moves backwards (`set_password_for`: `tokens_valid_after.max(whole_second(now))`). */
+static void auth_advance_valid_since(auth_user_rec_t *u, femu_i128_t now) {
+  int64_t sec = auth_millis_whole_second(auth_instant_millis(now));
+  if (!u->has_valid_since || sec > u->valid_since_sec) u->valid_since_sec = sec;
+  u->has_valid_since = true;
+}
+
 static void auth_mark_created(auth_user_rec_t *u, femu_i128_t now) {
   u->has_created_at = true;
   u->created_at_ms = auth_instant_millis(now);
+  auth_advance_valid_since(u, now);
+}
+
+/* A password set through the API (`set_password_for`). */
+static void auth_mark_password_set(auth_user_rec_t *u, femu_i128_t now) {
+  u->has_password_updated_at = true;
+  u->password_updated_at_ms = auth_instant_millis(now);
+  auth_advance_valid_since(u, now);
 }
 
 /* A token issuance never moves `lastRefreshAt` backwards (`store.rs`, `record_token_issuance`). */
@@ -239,6 +271,17 @@ static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
       out->last_refresh_at_ms = auth_instant_millis(at);
     }
   }
+  v = femu_json_object_get(ju, femu_slice_from_cstr("passwordUpdatedAt"));
+  if (v != NULL && v->kind == FEMU_JSON_INT64) {
+    out->has_password_updated_at = true;
+    out->password_updated_at_ms = v->u.int64_val;
+  }
+  v = femu_json_object_get(ju, femu_slice_from_cstr("validSince"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING) {
+    out->has_valid_since = auth_parse_millis(v->u.str_val, &out->valid_since_sec);
+  }
+  v = femu_json_object_get(ju, femu_slice_from_cstr("customAuth"));
+  if (v != NULL && v->kind == FEMU_JSON_BOOL) out->custom_auth = v->u.bool_val;
 
   v = femu_json_object_get(ju, femu_slice_from_cstr("providerUserInfo"));
   if (v != NULL && v->kind == FEMU_JSON_ARRAY) {
@@ -308,6 +351,17 @@ static bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena,
       (void)femu_sbuf_put_byte(&b, '"');
     }
   }
+  if (u->has_password_updated_at) {
+    char tb[56];
+    int tn = snprintf(tb, sizeof(tb), ",\"passwordUpdatedAt\":%" PRId64, u->password_updated_at_ms);
+    (void)femu_sbuf_put(&b, tb, (size_t)tn);
+  }
+  if (u->has_valid_since) {
+    char tb[48];
+    int tn = snprintf(tb, sizeof(tb), ",\"validSince\":\"%" PRId64 "\"", u->valid_since_sec);
+    (void)femu_sbuf_put(&b, tb, (size_t)tn);
+  }
+  if (u->custom_auth) (void)femu_sbuf_puts(&b, ",\"customAuth\":true");
   if (u->provider_count > 0U) {
     (void)femu_sbuf_puts(&b, ",\"providerUserInfo\":[");
     for (size_t i = 0U; i < u->provider_count; i++) {
@@ -347,6 +401,155 @@ static bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena,
   }
   (void)femu_sbuf_put_byte(&b, '}');
   return femu_sbuf_finish_arena(&b, out_json);
+}
+
+/* --- Account as the API reports it (`identity_toolkit.rs`, `user_json` and `account_providers`) --- */
+
+/* The `passwordHash` production returns to a caller without permission to read hash configuration: base64
+ * of `REDACTED`. The stored hash never leaves this file. */
+#define FEMU_AUTH_REDACTED_PASSWORD_HASH "UkVEQUNURUQ="
+
+static bool auth_has_password(const auth_user_rec_t *u) {
+  return u->password_hash.len > 0U;
+}
+
+static void auth_put_optional_str(femu_sbuf_t *b, const char *comma_and_name, femu_slice_t value) {
+  if (value.len == 0U) return;
+  (void)femu_sbuf_puts(b, comma_and_name);
+  (void)femu_sbuf_put_json_str(b, value);
+}
+
+static void auth_put_provider_entry(femu_sbuf_t *b,
+                                    bool first,
+                                    femu_slice_t provider_id,
+                                    femu_slice_t raw_id,
+                                    femu_slice_t email,
+                                    femu_slice_t display_name,
+                                    femu_slice_t photo_url) {
+  if (!first) (void)femu_sbuf_put_byte(b, ',');
+  (void)femu_sbuf_puts(b, "{\"providerId\":");
+  (void)femu_sbuf_put_json_str(b, provider_id);
+  (void)femu_sbuf_puts(b, ",\"rawId\":");
+  (void)femu_sbuf_put_json_str(b, raw_id);
+  (void)femu_sbuf_puts(b, ",\"federatedId\":");
+  (void)femu_sbuf_put_json_str(b, raw_id);
+  auth_put_optional_str(b, ",\"email\":", email);
+  auth_put_optional_str(b, ",\"displayName\":", display_name);
+  auth_put_optional_str(b, ",\"photoUrl\":", photo_url);
+  (void)femu_sbuf_put_byte(b, '}');
+}
+
+/* `,"providerUserInfo":[...]`: phone first, then federated identities in link order, then password; nothing
+ * for an account without any. */
+static void auth_put_provider_user_info(femu_sbuf_t *b, const auth_user_rec_t *u) {
+  bool lists_password = u->email.len > 0U && auth_has_password(u);
+  if (u->phone_number.len == 0U && u->provider_count == 0U && !lists_password) return;
+  (void)femu_sbuf_puts(b, ",\"providerUserInfo\":[");
+  bool first = true;
+  if (u->phone_number.len > 0U) {
+    (void)femu_sbuf_puts(b, "{\"providerId\":\"phone\",\"rawId\":");
+    (void)femu_sbuf_put_json_str(b, u->phone_number);
+    (void)femu_sbuf_puts(b, ",\"phoneNumber\":");
+    (void)femu_sbuf_put_json_str(b, u->phone_number);
+    (void)femu_sbuf_put_byte(b, '}');
+    first = false;
+  }
+  for (size_t i = 0U; i < u->provider_count; i++) {
+    const auth_idp_info_t *p = &u->providers[i];
+    auth_put_provider_entry(b, first, p->provider_id, p->raw_id, p->email, p->display_name, p->photo_url);
+    first = false;
+  }
+  if (lists_password) {
+    auth_put_provider_entry(b, first, femu_slice_from_cstr("password"), u->email, u->email, u->display_name,
+                            u->photo_url);
+  }
+  (void)femu_sbuf_put_byte(b, ']');
+}
+
+static void auth_put_password_hash(femu_sbuf_t *b, const auth_user_rec_t *u) {
+  if (auth_has_password(u)) (void)femu_sbuf_puts(b, ",\"passwordHash\":\"" FEMU_AUTH_REDACTED_PASSWORD_HASH "\"");
+}
+
+/* `emailVerified` is reported with an address, and while true even without one. */
+static void auth_put_email_verified(femu_sbuf_t *b, const auth_user_rec_t *u) {
+  if (u->email.len == 0U && !u->email_verified) return;
+  (void)femu_sbuf_puts(b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
+}
+
+static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u) {
+  char tb[64];
+  if (u->has_password_updated_at) {
+    int tn = snprintf(tb, sizeof(tb), ",\"passwordUpdatedAt\":%" PRId64, u->password_updated_at_ms);
+    (void)femu_sbuf_put(b, tb, (size_t)tn);
+  }
+  if (u->has_created_at) {
+    int tn = snprintf(tb, sizeof(tb), ",\"createdAt\":\"%" PRId64 "\"", u->created_at_ms);
+    (void)femu_sbuf_put(b, tb, (size_t)tn);
+  }
+  if (u->has_last_login_at) {
+    int tn = snprintf(tb, sizeof(tb), ",\"lastLoginAt\":\"%" PRId64 "\"", u->last_login_at_ms);
+    (void)femu_sbuf_put(b, tb, (size_t)tn);
+  }
+  if (u->has_last_refresh_at) {
+    char rfc[FEMU_RFC3339_MAX_BYTES + 8U];
+    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, rfc);
+    if (rl > 0U) {
+      (void)femu_sbuf_puts(b, ",\"lastRefreshAt\":\"");
+      (void)femu_sbuf_put(b, rfc, rl);
+      (void)femu_sbuf_put_byte(b, '"');
+    }
+  }
+  /* Reported once a password was set or a custom token signed the account in. */
+  if (u->has_valid_since && (auth_has_password(u) || u->custom_auth)) {
+    int tn = snprintf(tb, sizeof(tb), ",\"validSince\":\"%" PRId64 "\"", u->valid_since_sec);
+    (void)femu_sbuf_put(b, tb, (size_t)tn);
+  }
+}
+
+/* One `users[]` element of a lookup, a download or a query. A member without a value is absent, the password
+ * hash is the redacted marker, and the stored session epoch and parsed claims are not part of it. Returns
+ * `false` only when out of memory. */
+static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu_arena_t *arena) {
+  (void)femu_sbuf_puts(b, "{\"localId\":");
+  (void)femu_sbuf_put_json_str(b, u->uid);
+  auth_put_optional_str(b, ",\"email\":", u->email);
+  auth_put_email_verified(b, u);
+  auth_put_optional_str(b, ",\"displayName\":", u->display_name);
+  auth_put_optional_str(b, ",\"photoUrl\":", u->photo_url);
+  auth_put_optional_str(b, ",\"phoneNumber\":", u->phone_number);
+  if (u->disabled) (void)femu_sbuf_puts(b, ",\"disabled\":true");
+  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
+      u->custom_claims->u.object_val.count > 0U) {
+    femu_slice_t claims_text;
+    if (femu_json_write(u->custom_claims, arena, &claims_text) != FEMU_JSON_OK) return false;
+    (void)femu_sbuf_puts(b, ",\"customAttributes\":");
+    (void)femu_sbuf_put_json_str(b, claims_text);
+  }
+  auth_put_provider_user_info(b, u);
+  auth_put_password_hash(b, u);
+  auth_put_account_times(b, u);
+  if (u->custom_auth) (void)femu_sbuf_puts(b, ",\"customAuth\":true");
+  (void)femu_sbuf_put_byte(b, '}');
+  return true;
+}
+
+/* The same for a stored record's text. A record that does not parse is skipped (`*out_written` false). */
+static bool auth_put_stored_account_info(femu_sbuf_t *b,
+                                         femu_slice_t stored_json,
+                                         bool comma_before,
+                                         femu_arena_t *arena,
+                                         bool *out_written) {
+  *out_written = false;
+  femu_slice_t copy = femu_svc_arena_dup(arena, stored_json);
+  if (stored_json.len > 0U && copy.ptr == NULL) return false;
+  femu_json_val_t parsed;
+  if (femu_json_parse(copy, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) return true;
+  auth_user_rec_t rec;
+  parse_stored_user(&parsed, &rec);
+  if (comma_before) (void)femu_sbuf_put_byte(b, ',');
+  if (!auth_put_account_info(b, &rec, arena)) return false;
+  *out_written = true;
+  return true;
 }
 
 static bool load_user_by_uid(const femu_cow_btree_t *tree,
@@ -1283,6 +1486,35 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   return true;
 }
 
+/* The `firebase.sign_in_provider` of an ID token this emulator issued; empty when the token does not verify
+ * or names none. Only for a token `verify_id_token_uid` already accepted. */
+static femu_slice_t auth_id_token_sign_in_provider(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena) {
+  femu_jwt_verified_t jv;
+  if (femu_jwt_decode_and_verify(tok, svc->jwt_secret, false, arena, &jv) != FEMU_CRYPTO_OK) {
+    return femu_slice_from_cstr("");
+  }
+  const femu_json_val_t *jfb = femu_json_object_get(&jv.payload, femu_slice_from_cstr("firebase"));
+  if (jfb == NULL || jfb->kind != FEMU_JSON_OBJECT) return femu_slice_from_cstr("");
+  const femu_json_val_t *jp = femu_json_object_get(jfb, femu_slice_from_cstr("sign_in_provider"));
+  if (jp == NULL || jp->kind != FEMU_JSON_STRING) return femu_slice_from_cstr("");
+  return jp->u.str_val;
+}
+
+/* `SetAccountInfoResponse` up to, and without, its closing brace (`account_update_answer`): the account's
+ * address and verification, profile, providers and redacted password hash, and `newEmail` after the
+ * session's own address change. */
+static void auth_put_update_answer(femu_sbuf_t *b, const auth_user_rec_t *u, femu_slice_t new_email) {
+  (void)femu_sbuf_puts(b, "{\"kind\":\"identitytoolkit#SetAccountInfoResponse\",\"localId\":");
+  (void)femu_sbuf_put_json_str(b, u->uid);
+  auth_put_optional_str(b, ",\"email\":", u->email);
+  auth_put_email_verified(b, u);
+  auth_put_optional_str(b, ",\"displayName\":", u->display_name);
+  auth_put_optional_str(b, ",\"photoUrl\":", u->photo_url);
+  auth_put_optional_str(b, ",\"newEmail\":", new_email);
+  auth_put_provider_user_info(b, u);
+  auth_put_password_hash(b, u);
+}
+
 static bool resolve_account_uid(const femu_services_t *svc,
                                 const femu_json_val_t *jb,
                                 bool admin_bypass,
@@ -1778,9 +2010,14 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     femu_sbuf_t rb;
     femu_sbuf_init(&rb, arena, 256U);
     (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[");
+    size_t listed = 0U;
     for (size_t i = 0U; i < take; i++) {
-      if (i > 0U) (void)femu_sbuf_put_byte(&rb, ',');
-      (void)femu_sbuf_put(&rb, sc.vals[st + i].ptr, sc.vals[st + i].len);
+      bool written = false;
+      if (!auth_put_stored_account_info(&rb, sc.vals[st + i], listed > 0U, arena, &written)) {
+        femu_sbuf_free(&rb);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (written) listed++;
     }
     (void)femu_sbuf_put_byte(&rb, ']');
     if (has_more && take > 0U) {
@@ -1953,8 +2190,10 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       (void)femu_sbuf_puts(&rb, ",\"userInfo\":[");
       for (uint64_t i = 0ULL; i < win_cnt; i++) {
         if (i > 0ULL) (void)femu_sbuf_put_byte(&rb, ',');
-        femu_slice_t rj = rows[(size_t)win_st + (size_t)i].raw_json;
-        (void)femu_sbuf_put(&rb, rj.ptr, rj.len);
+        if (!auth_put_account_info(&rb, &rows[(size_t)win_st + (size_t)i].rec, arena)) {
+          femu_sbuf_free(&rb);
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
       }
       (void)femu_sbuf_put_byte(&rb, ']');
     }
@@ -2058,6 +2297,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       char pwh[65];
       auth_hash_password_hex(svc, jpw->u.str_val, pwh);
       urec.password_hash = femu_slice_from_bytes((const uint8_t *)pwh, 64U);
+      auth_mark_password_set(&urec, now);
 
       auth_mark_signed_in(&urec, now);
       femu_slice_t ujson, id_tok, ref_tok;
@@ -2200,6 +2440,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     assigned_tv = svc->next_token_version;
     urec.token_version = assigned_tv;
     auth_mark_created(&urec, now);
+    if (has_pw) auth_mark_password_set(&urec, now);
     /* An account an admin creates has not signed in (`lastSignInTime` absent in its events). */
     if (!admin_bypass) auth_mark_signed_in(&urec, now);
 
@@ -2425,7 +2666,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_sbuf_t rb;
       femu_sbuf_init(&rb, arena, 256U + ujson.len);
       (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[");
-      (void)femu_sbuf_put(&rb, ujson.ptr, ujson.len);
+      bool written = false;
+      if (!auth_put_stored_account_info(&rb, ujson, false, arena, &written)) {
+        femu_sbuf_free(&rb);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
       (void)femu_sbuf_puts(&rb, "]}");
       if (!femu_sbuf_finish_arena(&rb, out_body)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -2449,9 +2694,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         if (jlids->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
         femu_slice_t uj;
         if (femu_btree_get(&svc->auth_store, auth_uid_key(arena, jlids->u.array_val.items[i].u.str_val), &uj)) {
-          if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
-          (void)femu_sbuf_put(&rb, uj.ptr, uj.len);
-          em++;
+          bool written = false;
+          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+            femu_sbuf_free(&rb);
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (written) em++;
         }
       }
     }
@@ -2462,9 +2710,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         femu_slice_t uid_r, uj;
         if (femu_btree_get(&svc->auth_store, auth_email_key(arena, jems->u.array_val.items[i].u.str_val), &uid_r) &&
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
-          if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
-          (void)femu_sbuf_put(&rb, uj.ptr, uj.len);
-          em++;
+          bool written = false;
+          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+            femu_sbuf_free(&rb);
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (written) em++;
         }
       }
     }
@@ -2476,9 +2727,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         femu_slice_t pk = auth_phone_key(arena, jphs->u.array_val.items[i].u.str_val);
         if (pk.ptr != NULL && femu_btree_get(&svc->auth_store, pk, &uid_r) &&
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
-          if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
-          (void)femu_sbuf_put(&rb, uj.ptr, uj.len);
-          em++;
+          bool written = false;
+          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+            femu_sbuf_free(&rb);
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (written) em++;
         }
       }
     }
@@ -3476,6 +3730,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     auth_hash_password_hex(svc, jnpw->u.str_val, pwh);
     uint64_t assigned_tv = svc->next_token_version;
     urec.password_hash = femu_slice_from_bytes((const uint8_t *)pwh, 64U);
+    auth_mark_password_set(&urec, now);
     urec.email_verified = true;
     urec.token_version = assigned_tv;
 
@@ -4147,6 +4402,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     size_t old_prov_cnt = urec.provider_count;
     if (old_prov_cnt > 0U) memcpy(old_provs, urec.providers, old_prov_cnt * sizeof(auth_idp_info_t));
 
+    bool email_changed = false;
     const femu_json_val_t *jnew_em = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
     if (jnew_em != NULL) {
       if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U) {
@@ -4164,6 +4420,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       if (!ascii_case_eq(old_email, jnew_em->u.str_val)) {
         urec.email_verified = false;
+        email_changed = true;
       }
       urec.email = jnew_em->u.str_val;
     }
@@ -4179,9 +4436,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     char new_pw_hex[65] = {0};
     const femu_json_val_t *jnew_pw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-    if (jnew_pw != NULL && jnew_pw->kind == FEMU_JSON_STRING) {
+    bool password_changed = (jnew_pw != NULL && jnew_pw->kind == FEMU_JSON_STRING);
+    if (password_changed) {
       auth_hash_password_hex(svc, jnew_pw->u.str_val, new_pw_hex);
       urec.password_hash = femu_slice_from_bytes((const uint8_t *)new_pw_hex, 64U);
+      auth_mark_password_set(&urec, now);
     }
 
     femu_json_val_t parsed_claims;
@@ -4225,13 +4484,33 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     }
 
-    /* An end user's update answers fresh tokens, and that issuance is recorded; an admin's is not one
-     * (the reference answers an admin no token). */
-    if (!admin_bypass) auth_mark_token_issued(&urec, now);
-    femu_slice_t nujson, id_tok, ref_tok;
+    /* A new password or address ends the sessions issued before it (`update`: `implicit_revocation`), and
+     * the address change moves `validSince` to its second. Only then does the answer carry tokens, and only
+     * for the session's own enabled account: an administrator's update answers none. */
+    bool credentials_changed = password_changed || email_changed;
+    /* The session epoch is what a password sign-in in flight compares after its blocking function ran, and
+     * an administrator's address change made meanwhile must not refuse that sign-in. So that one change
+     * moves `validSince` without ending sessions; the reference ends them as well. */
+    bool ends_sessions = password_changed || (email_changed && !admin_bypass);
+    uint64_t assigned_tv = svc->next_token_version;
+    if (ends_sessions) urec.token_version = assigned_tv;
+    if (credentials_changed) auth_advance_valid_since(&urec, now);
+    bool answers_tokens = credentials_changed && !admin_bypass && !urec.disabled;
+    femu_slice_t session_provider = femu_slice_from_cstr("password");
+    if (answers_tokens && !password_changed) {
+      const femu_json_val_t *jsess = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+      if (jsess != NULL && jsess->kind == FEMU_JSON_STRING) {
+        session_provider = femu_svc_arena_dup(arena, auth_id_token_sign_in_provider(svc, jsess->u.str_val, arena));
+      }
+    }
+    if (answers_tokens) auth_mark_token_issued(&urec, now);
+    femu_slice_t nujson;
+    femu_slice_t id_tok = femu_slice_from_cstr("");
+    femu_slice_t ref_tok = femu_slice_from_cstr("");
     femu_slice_t uk = auth_uid_key(arena, uid);
     if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson) ||
-        !issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+        (answers_tokens &&
+         !issue_user_jwt_and_refresh(svc, eff_proj, &urec, session_provider, now, arena, &id_tok, &ref_tok))) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
@@ -4277,22 +4556,27 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     femu_sbuf_t rb;
     femu_sbuf_init(&rb, arena, 384U);
-    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#SetAccountInfoResponse\",\"localId\":");
-    (void)femu_sbuf_put_json_str(&rb, uid);
-    (void)femu_sbuf_puts(&rb, ",\"email\":");
-    (void)femu_sbuf_put_json_str(&rb, urec.email);
-    (void)femu_sbuf_puts(&rb, ",\"displayName\":");
-    (void)femu_sbuf_put_json_str(&rb, urec.display_name);
-    (void)femu_sbuf_puts(&rb, ",\"idToken\":");
-    (void)femu_sbuf_put_json_str(&rb, id_tok);
-    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
-    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    /* An administrator's answer carries no `newEmail`. */
+    auth_put_update_answer(&rb, &urec,
+                           (email_changed && !admin_bypass) ? urec.email : femu_slice_from_cstr(""));
+    if (answers_tokens) {
+      (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+      (void)femu_sbuf_put_json_str(&rb, id_tok);
+      /* The refresh token and its lifetime only when the request asks with `returnSecureToken`. */
+      const femu_json_val_t *jrst = femu_json_object_get(&jb, femu_slice_from_cstr("returnSecureToken"));
+      if (jrst != NULL && jrst->kind == FEMU_JSON_BOOL && jrst->u.bool_val) {
+        (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+        (void)femu_sbuf_put_json_str(&rb, ref_tok);
+        (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"");
+      }
+    }
     (void)femu_sbuf_puts(&rb, "}");
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
+    if (ends_sessions) svc->next_token_version = assigned_tv + 1ULL;
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
