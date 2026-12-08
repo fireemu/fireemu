@@ -11097,12 +11097,14 @@ static bool og_header(const char *resp, const char *name, char *out, size_t cap)
 }
 
 /* The refusal every server answers a page on another site with, before any route (reference `server.rs`,
- * `serve.rs` `has_forbidden_origin`, `storage_server.rs`): 403, body `forbidden origin`, no CORS headers. */
+ * `serve.rs` `has_forbidden_origin`, `storage_server.rs`): 403, body `forbidden origin`, no content type, no CORS
+ * headers. */
 static void og_check_refused(const char *r) {
   char v[64];
   CHECK(strncmp(r, "HTTP/1.1 403 Forbidden\r\n", 24U) == 0);
   const char *body = strstr(r, "\r\n\r\n");
   CHECK(body != NULL && strcmp(body + 4, "forbidden origin") == 0);
+  CHECK(!og_header(r, "content-type", v, sizeof(v)));
   CHECK(!og_header(r, "access-control-allow-origin", v, sizeof(v)));
 }
 

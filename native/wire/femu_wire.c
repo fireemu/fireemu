@@ -1614,8 +1614,9 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
   } else if (femu_slice_eq(name, femu_slice_from_cstr("authorization"))) {
     out->authorization = val;
   } else if (femu_slice_eq(name, femu_slice_from_cstr("origin"))) {
-    /* Counted apart from `extras` so no number of other fields can hide one. */
-    if (out->origin_count == 0U) out->origin = val;
+    /* Counted apart from `extras` so no number of other fields can hide one; with more than one the request is
+     * refused, so which value is kept does not matter. */
+    out->origin = val;
     out->origin_count += 1U;
   } else if (out->extra_count < 32U) {
     out->extras[out->extra_count].name = name;

@@ -128,7 +128,7 @@ typedef struct {
   femu_slice_t te;           /* `te` */
   femu_slice_t authorization;/* `authorization` */
   size_t origin_count;       /* Number of `origin` fields, every one counted (an empty value included) */
-  femu_slice_t origin;       /* The first `origin` value */
+  femu_slice_t origin;       /* An `origin` value (the only one when `origin_count == 1`) */
   bool has_content_length;
   uint64_t content_length;
   size_t extra_count;
