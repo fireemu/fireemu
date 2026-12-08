@@ -9,6 +9,7 @@
 
 #ifndef C2PULSE
 
+#include <poll.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1045,7 +1046,15 @@ static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *
     if (rt->stdout_fd >= 0) rt_on_stdout_readable(rt);
     if (rt->stderr_fd >= 0) rt_on_stderr_readable(rt);
     if (rt->hello_received || rt->startup_failed || rt_is_stopping(rt)) break;
-    femu_server_pump_reentrant_once(rt->srv, 10);
+    /* Admission is closed during startup, so a waiting client keeps its listener readable and the event
+     * loop would return at once. Sleep on the worker's pipes instead, then let the server notice a stop
+     * request without blocking. */
+    struct pollfd worker_fds[2];
+    nfds_t worker_fd_count = 0U;
+    if (rt->stdout_fd >= 0) worker_fds[worker_fd_count++] = (struct pollfd){.fd = rt->stdout_fd, .events = POLLIN};
+    if (rt->stderr_fd >= 0) worker_fds[worker_fd_count++] = (struct pollfd){.fd = rt->stderr_fd, .events = POLLIN};
+    (void)poll(worker_fds, worker_fd_count, 10);
+    femu_server_pump_reentrant_once(rt->srv, 0);
   }
   if (!rt->hello_received) {
     if (err_buf && err_cap > 0U) {
@@ -1262,9 +1271,28 @@ static int rt_parse_http_resp_headers(const uint8_t *buf, size_t len, rt_http_re
   return 1;
 }
 
+/* Length of a complete interim response head (`100`, `102..199`) at the start of `buf`, or 0. Such heads carry
+ * no body and precede the final response; the reference proxy (hyper) drops them. `101` is not interim. */
+static size_t rt_interim_head_len(const uint8_t *buf, size_t len) {
+  if (len < 13U || memcmp(buf, "HTTP/1.", 7U) != 0 || buf[8] != ' ' || buf[9] != '1' ||
+      buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9' ||
+      (buf[10] == '0' && buf[11] == '1')) {
+    return 0U;
+  }
+  for (size_t i = 12U; i + 3U < len && i < 65536U; i++) {
+    if (buf[i] == '\r' && buf[i + 1U] == '\n' && buf[i + 2U] == '\r' && buf[i + 3U] == '\n') return i + 4U;
+  }
+  return 0U;
+}
+
 static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
   if (px->framing_error) return false;
   if (!px->headers_parsed) {
+    for (size_t interim = rt_interim_head_len(px->resp_buf, px->resp_len); interim > 0U;
+         interim = rt_interim_head_len(px->resp_buf, px->resp_len)) {
+      memmove(px->resp_buf, px->resp_buf + interim, px->resp_len - interim);
+      px->resp_len -= interim;
+    }
     rt_http_resp_hdr_t hdr;
     int hrc = rt_parse_http_resp_headers(px->resp_buf, px->resp_len, &hdr);
     if (hrc == 0) return false;
@@ -3675,8 +3703,10 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   }
 
   srv->fn_rt = rt;
-  if (!rt_spawn_worker(rt, err_buf, err_cap) ||
-      !rt_wait_for_hello(rt, 15000ULL, err_buf, err_cap)) {
+  srv->admission_closed_for_startup = true;
+  bool worker_ready = rt_spawn_worker(rt, err_buf, err_cap) && rt_wait_for_hello(rt, 15000ULL, err_buf, err_cap);
+  if (!worker_ready) {
+    srv->admission_closed_for_startup = false;
     femu_fn_runtime_destroy(rt);
     return NULL;
   }
@@ -3689,6 +3719,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   srv->services.on_auth_stage_event = rt_cb_auth_stage_event;
   srv->services.on_trigger_batch_commit = rt_cb_trigger_batch_commit;
   srv->services.on_trigger_batch_abort = rt_cb_trigger_batch_abort;
+  srv->admission_closed_for_startup = false;
   return rt;
 }
 

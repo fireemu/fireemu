@@ -10559,6 +10559,13 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "  });\n"
       "}\n"
       "\n"
+      "export const earlyHintsHttp = async (_req, res) => {\n"
+      "  res.writeEarlyHints({ link: '</style.css>; rel=preload; as=style' });\n"
+      "  await new Promise((r) => setImmediate(r));\n"
+      "  res.status(200).json({ hinted: true });\n"
+      "};\n"
+      "earlyHintsHttp.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } };\n"
+      "\n"
       "export const slowSecretHttp = async (_req, res) => {\n"
       "  for (let i = 0; i < 5000; i++) {\n"
       "    if (await fsDocExists('barrier/go')) break;\n"
@@ -10773,6 +10780,15 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "GET /demo-m7/us-central1/secretHttp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"secret\":\"top-secret-42\"") != NULL);
+
+  /* 3a. Round 3: an interim `103 Early Hints` from the worker is skipped and the final `200` is relayed
+   *     (the reference proxy, hyper, ignores `100` and `102..199`). */
+  n = snprintf(req, sizeof(req),
+               "GET /demo-m7/us-central1/earlyHintsHttp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"hinted\":true") != NULL);
+  CHECK(strstr((const char *)resp, "103 Early Hints") == NULL);
 
   /* 3b. Round 3: a function WITHOUT the secret must not observe it while a secret-bound invocation is
    *     still running in the same worker. `slowSecretHttp` holds its invocation open until `barrier/go`
@@ -12473,6 +12489,67 @@ static FEMU_TEST_NOINLINE void test_m7_r3_blocking_auth_coverage_and_races(void)
   femu_arena_destroy(&arena);
 }
 
+/* Round 3: nothing is served on the data port until the Functions worker has loaded and its Blocking Auth
+ * hooks / triggers are registered (reference `daemon.rs`: listeners are bound first, accept loops start only
+ * after `functions::start` returned). The fixture signs up a refused address WHILE the worker is still
+ * loading; the request must wait and then be refused by beforeCreate. */
+static FEMU_TEST_NOINLINE void test_m7_r3_no_data_port_service_before_functions_ready(void) {
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-m7-r3-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  m7_write_text_file(fn_dir, "package.json", "{\"name\":\"r3\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
+  static const char kIndexMjs[] =
+      "import http from 'node:http';\n"
+      "const [host, port] = process.env.FIRESTORE_EMULATOR_HOST.split(':');\n"
+      "const body = JSON.stringify({ email: 'blocked@startup.example', password: 'pw123456' });\n"
+      "const early = http.request({ host, port: Number(port), method: 'POST', path: '/v1/accounts:signUp',\n"
+      "  headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } },\n"
+      "  (res) => { res.resume(); });\n"
+      "early.on('error', () => {});\n"
+      "early.end(body);\n"
+      "const loadStart = performance.now();\n"
+      "while (performance.now() - loadStart < 400) await new Promise((r) => setImmediate(r));\n"
+      "export const guardBeforeCreate = async (event) => {\n"
+      "  if ((event.data?.email || '').startsWith('blocked@')) {\n"
+      "    throw new globalThis.FemuHttpsError('permission-denied', 'domain blocked');\n"
+      "  }\n"
+      "  return {};\n"
+      "};\n"
+      "guardBeforeCreate.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  trigger: { type: 'blockingAuth', eventType: 'beforeCreate' },\n"
+      "};\n";
+  m7_write_text_file(fn_dir, "index.mjs", kIndexMjs);
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-r3";
+  cfg.functions_dir = fn_dir;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700000100LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  for (int step = 0; step < 400; step++) (void)femu_server_step(&srv, 5);
+
+  char req[1024];
+  uint8_t resp[8192];
+  static const char kLookup[] = "{\"email\":[\"blocked@startup.example\"]}";
+  int n = snprintf(req, sizeof(req),
+                   "POST /v1/projects/demo-r3/accounts:lookup HTTP/1.1\r\nHost: localhost\r\n"
+                   "Authorization: Bearer owner\r\nContent-Type: application/json\r\n"
+                   "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   sizeof(kLookup) - 1U, kLookup);
+  size_t rlen = loopback_exchange_eof(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "blocked@startup.example") == NULL);
+
+  femu_server_destroy(&srv);
+  char p[384];
+  snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
+  snprintf(p, sizeof(p), "%s/index.mjs", fn_dir); (void)unlink(p);
+  (void)rmdir(fn_dir);
+}
+
 static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   /* 1. Full IANA TZif v1/v2/v3 + POSIX.1-2017 recurring TZ footer (`zone.rs` parity) + Groc/overflow bounds */
   {
@@ -13119,6 +13196,7 @@ int main(void) {
   test_m7_r2_review_regressions();
   test_m7_r3_firestore_trigger_change_detection();
   test_m7_r3_blocking_auth_coverage_and_races();
+  test_m7_r3_no_data_port_service_before_functions_ready();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif

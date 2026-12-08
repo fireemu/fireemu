@@ -3166,6 +3166,8 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
         srv->stop_requested = true;
         break;
       }
+    } else if ((ud == TAG_LISTEN_FIRESTORE || ud == TAG_LISTEN_FUNCTIONS) && srv->admission_closed_for_startup) {
+      continue;
     } else if (ud == TAG_LISTEN_FIRESTORE) {
       accept_all(srv, srv->firestore_listen_fd, false, false);
     } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {

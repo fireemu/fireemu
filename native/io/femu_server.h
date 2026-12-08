@@ -147,6 +147,10 @@ typedef struct {
   uint16_t bound_functions_port;
   bool require_control_auth;
   bool stop_requested;
+  /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth
+   * or Firestore request is served before Blocking Auth hooks and triggers are registered. Connections wait
+   * in the kernel backlog and are accepted once startup has finished. */
+  bool admission_closed_for_startup;
   bool fatal_error;
   char project_id[64];
   char control_token[65];
