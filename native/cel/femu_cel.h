@@ -166,6 +166,11 @@ typedef struct {
   int64_t query_limit;
   bool has_query_offset;
   int64_t query_offset;
+  /* Optional whole `request.query` map of a Firestore `list` (the reference's nine keys:
+   * `allDescendants`, `distinct`, `groupBy`, `kind`, `parent`, the keys-only flag, `limit`,
+   * `offset`, `orderBy`). When set it replaces the `limit` / `offset` map built from the
+   * fields above; other methods never have a `request.query`. */
+  const femu_cel_val_t *request_query;
   bool abstract_path; /* Query proof mode: `ABSTRACT_SEGMENT` / `ABSTRACT_PREFIX` active & `request.path` undetermined */
 
   uint32_t expr_budget;   /* `0` uses `FEMU_CEL_DEFAULT_EXPR_BUDGET` (`1000`) */

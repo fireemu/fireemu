@@ -608,6 +608,117 @@ uint32_t femu_crc32c(femu_slice_t data) {
   return femu_crc32c_update(0U, data.ptr, data.len);
 }
 
+/* --- IEEE 802.3 CRC-32 (`0xEDB88320` reflected), bitwise --- */
+
+uint32_t femu_crc32_ieee(femu_slice_t data) {
+  uint32_t state = 0xFFFFFFFFU;
+  if (data.ptr == NULL) {
+    return ~state;
+  }
+  for (size_t pos = 0U; pos < data.len; pos++) {
+    state ^= (uint32_t)data.ptr[pos];
+    for (uint32_t bit = 0U; bit < 8U; bit++) {
+      state = (state >> 1U) ^ (0xEDB88320U & (0U - (state & 1U)));
+    }
+  }
+  return ~state;
+}
+
+/* --- RFC 1321 MD5 (a checksum for the Rules `hashing.md5`; never a security primitive) --- */
+
+static uint32_t md5_rotl32(uint32_t x, uint32_t n) {
+  return (x << n) | (x >> (32U - n));
+}
+
+static void md5_compress_block(uint32_t state[4], const uint8_t block[64]) {
+  static const uint8_t k_shift[64] = {
+      7U, 12U, 17U, 22U, 7U, 12U, 17U, 22U, 7U, 12U, 17U, 22U, 7U, 12U, 17U, 22U,
+      5U, 9U,  14U, 20U, 5U, 9U,  14U, 20U, 5U, 9U,  14U, 20U, 5U, 9U,  14U, 20U,
+      4U, 11U, 16U, 23U, 4U, 11U, 16U, 23U, 4U, 11U, 16U, 23U, 4U, 11U, 16U, 23U,
+      6U, 10U, 15U, 21U, 6U, 10U, 15U, 21U, 6U, 10U, 15U, 21U, 6U, 10U, 15U, 21U};
+  /* `floor(2^32 * abs(sin(i + 1)))` */
+  static const uint32_t k_sine[64] = {
+      0xd76aa478U, 0xe8c7b756U, 0x242070dbU, 0xc1bdceeeU, 0xf57c0fafU, 0x4787c62aU, 0xa8304613U,
+      0xfd469501U, 0x698098d8U, 0x8b44f7afU, 0xffff5bb1U, 0x895cd7beU, 0x6b901122U, 0xfd987193U,
+      0xa679438eU, 0x49b40821U, 0xf61e2562U, 0xc040b340U, 0x265e5a51U, 0xe9b6c7aaU, 0xd62f105dU,
+      0x02441453U, 0xd8a1e681U, 0xe7d3fbc8U, 0x21e1cde6U, 0xc33707d6U, 0xf4d50d87U, 0x455a14edU,
+      0xa9e3e905U, 0xfcefa3f8U, 0x676f02d9U, 0x8d2a4c8aU, 0xfffa3942U, 0x8771f681U, 0x6d9d6122U,
+      0xfde5380cU, 0xa4beea44U, 0x4bdecfa9U, 0xf6bb4b60U, 0xbebfbc70U, 0x289b7ec6U, 0xeaa127faU,
+      0xd4ef3085U, 0x04881d05U, 0xd9d4d039U, 0xe6db99e5U, 0x1fa27cf8U, 0xc4ac5665U, 0xf4292244U,
+      0x432aff97U, 0xab9423a7U, 0xfc93a039U, 0x655b59c3U, 0x8f0ccc92U, 0xffeff47dU, 0x85845dd1U,
+      0x6fa87e4fU, 0xfe2ce6e0U, 0xa3014314U, 0x4e0811a1U, 0xf7537e82U, 0xbd3af235U, 0x2ad7d2bbU,
+      0xeb86d391U};
+  uint32_t words[16];
+  for (uint32_t i = 0U; i < 16U; i++) {
+    words[i] = (uint32_t)block[i * 4U] | ((uint32_t)block[i * 4U + 1U] << 8U) |
+               ((uint32_t)block[i * 4U + 2U] << 16U) | ((uint32_t)block[i * 4U + 3U] << 24U);
+  }
+  uint32_t a = state[0];
+  uint32_t b = state[1];
+  uint32_t c = state[2];
+  uint32_t d = state[3];
+  for (uint32_t i = 0U; i < 64U; i++) {
+    uint32_t mix;
+    uint32_t word_idx;
+    if (i < 16U) {
+      mix = (b & c) | (~b & d);
+      word_idx = i;
+    } else if (i < 32U) {
+      mix = (d & b) | (~d & c);
+      word_idx = (5U * i + 1U) % 16U;
+    } else if (i < 48U) {
+      mix = b ^ c ^ d;
+      word_idx = (3U * i + 5U) % 16U;
+    } else {
+      mix = c ^ (b | ~d);
+      word_idx = (7U * i) % 16U;
+    }
+    uint32_t rotated = md5_rotl32(a + mix + k_sine[i] + words[word_idx], (uint32_t)k_shift[i]);
+    a = d;
+    d = c;
+    c = b;
+    b += rotated;
+  }
+  state[0] += a;
+  state[1] += b;
+  state[2] += c;
+  state[3] += d;
+}
+
+void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
+  uint32_t state[4] = {0x67452301U, 0xefcdab89U, 0x98badcfeU, 0x10325476U};
+  size_t len = data.ptr == NULL ? 0U : data.len;
+  size_t pos = 0U;
+  while (len - pos >= 64U) {
+    md5_compress_block(state, data.ptr + pos);
+    pos += 64U;
+  }
+  /* The tail, the 0x80 marker and the 64-bit little-endian bit length take one block when
+   * the tail is at most 55 bytes, two otherwise. */
+  uint8_t tail[128];
+  size_t rest = len - pos;
+  memset(tail, 0, sizeof(tail));
+  if (rest > 0U) {
+    memcpy(tail, data.ptr + pos, rest);
+  }
+  tail[rest] = 0x80U;
+  size_t tail_len = rest < 56U ? 64U : 128U;
+  uint64_t bit_len = (uint64_t)len * 8ULL;
+  for (uint32_t i = 0U; i < 8U; i++) {
+    tail[tail_len - 8U + i] = (uint8_t)(bit_len >> (8U * i));
+  }
+  md5_compress_block(state, tail);
+  if (tail_len == 128U) {
+    md5_compress_block(state, tail + 64U);
+  }
+  for (uint32_t i = 0U; i < 4U; i++) {
+    out_digest[i * 4U] = (uint8_t)state[i];
+    out_digest[i * 4U + 1U] = (uint8_t)(state[i] >> 8U);
+    out_digest[i * 4U + 2U] = (uint8_t)(state[i] >> 16U);
+    out_digest[i * 4U + 3U] = (uint8_t)(state[i] >> 24U);
+  }
+}
+
 /* --- Zero-Copy Arena JWT (`HS256` & Emulator `"none"`) --- */
 
 femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,

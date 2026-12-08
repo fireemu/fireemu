@@ -4226,6 +4226,331 @@ static FEMU_TEST_NOINLINE void run_pict_cel_security_rules(void) {
   CHECK(rows == 36U);
 }
 
+/* --- Reference-parity claims for the Rules built-ins (`conformance/rules-matrix.json`) --- */
+
+/* Decision of `allow get, list: if <expr>` for one probe document: ALLOW (true), DENY (false)
+ * or SOFT_ERROR (the expression raised). */
+static femu_cel_decision_t cel_probe_decision(femu_arena_t *arena,
+                                              const char *expr,
+                                              femu_cel_method_t method) {
+  char src[2048];
+  int n = snprintf(src, sizeof(src),
+                   "rules_version = '2';\nservice cloud.firestore {\n"
+                   "  match /databases/{db}/documents/probe/{id} {\n"
+                   "    allow get, list: if %s;\n  }\n}\n",
+                   expr);
+  CHECK(n > 0 && (size_t)n < sizeof(src));
+  femu_cel_ruleset_t *rs = NULL;
+  if (femu_cel_compile(femu_slice_from_cstr(src), &rs, NULL, NULL) != FEMU_CEL_OK) {
+    fprintf(stderr, "rules probe does not compile: %s\n", expr);
+    exit(1);
+  }
+  femu_slice_t segs[5] = {
+      femu_slice_from_cstr("databases"),
+      femu_slice_from_cstr("(default)"),
+      femu_slice_from_cstr("documents"),
+      femu_slice_from_cstr("probe"),
+      femu_slice_from_cstr("x")};
+  femu_cel_eval_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.service = FEMU_CEL_SERVICE_FIRESTORE;
+  req.method = method;
+  req.path_segs = segs;
+  req.path_seg_count = 5U;
+  req.request_time = femu_i128_from_sec_nanos(1788004860LL, 0U);
+  femu_cel_eval_res_t res;
+  femu_arena_reset_state(arena);
+  CHECK(femu_cel_evaluate(rs, &req, arena, &res) == FEMU_CEL_OK);
+  femu_cel_destroy(rs);
+  return res.decision;
+}
+
+typedef struct {
+  const char *expr;
+  femu_cel_decision_t want;
+} cel_probe_claim_t;
+
+static void check_cel_probe_claims(femu_arena_t *arena,
+                                   const cel_probe_claim_t *claims,
+                                   size_t count,
+                                   femu_cel_method_t method) {
+  for (size_t i = 0U; i < count; i++) {
+    femu_cel_decision_t got = cel_probe_decision(arena, claims[i].expr, method);
+    if (got != claims[i].want) {
+      fprintf(stderr, "rules probe `%s`: want decision %d, got %d\n", claims[i].expr,
+              (int)claims[i].want, (int)got);
+      exit(1);
+    }
+  }
+}
+
+/* A chain `<prefix>0 -> <prefix>1 -> ... -> <prefix>(fn_count - 1)` whose condition calls
+ * `<prefix><root>`. */
+static femu_cel_err_t cel_compile_call_chain(int fn_count, int root, femu_cel_ruleset_t **out_rs) {
+  char src[4096];
+  size_t pos = (size_t)snprintf(src, sizeof(src),
+                                "rules_version = '2';\nservice cloud.firestore {\n"
+                                "  match /databases/{db}/documents {\n");
+  for (int i = 0; i < fn_count; i++) {
+    if (i == fn_count - 1) {
+      pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                              "    function f%d() { return true; }\n", i);
+    } else {
+      pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                              "    function f%d() { return f%d(); }\n", i, i + 1);
+    }
+    CHECK(pos < sizeof(src));
+  }
+  pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                          "    match /probe/{id} { allow get: if f%d(); }\n  }\n}\n", root);
+  CHECK(pos < sizeof(src));
+  return femu_cel_compile(femu_slice_from_cstr(src), out_rs, NULL, NULL);
+}
+
+#define CEL_T FEMU_CEL_DECISION_ALLOW
+#define CEL_F FEMU_CEL_DECISION_DENY
+#define CEL_E FEMU_CEL_DECISION_SOFT_ERROR
+
+static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+
+  static const cel_probe_claim_t kGetClaims[] = {
+      /* `debug(x)` is `x` */
+      {"debug(true)", CEL_T},
+      {"debug(false)", CEL_F},
+      {"debug(1) == 1", CEL_T},
+      {"debug([1, 2]).size() == 2", CEL_T},
+      {"debug(1, 2) == 1", CEL_E},
+      /* `math.round` answers an int and rounds a half towards positive infinity */
+      {"math.round(-1.5) == -1", CEL_T},
+      {"math.round(-1.5) == -2", CEL_F},
+      {"math.round(2.5) == 3", CEL_T},
+      {"math.round(-2.6) == -3", CEL_T},
+      {"math.round(1.2) is int", CEL_T},
+      {"math.round(7) == 7 && math.round(7) is int", CEL_T},
+      {"math.round(math.pow(10.0, 30.0)) == 1", CEL_E},
+      {"math.round(0.0 / 0.0) == 1", CEL_E},
+      /* `ceil`, `floor` and `sqrt` answer a float, also for an int */
+      {"math.floor(1.8) is float", CEL_T},
+      {"math.floor(1.8) == 1.0", CEL_T},
+      {"math.ceil(1.2) is int", CEL_F},
+      {"math.ceil(1.2) == 2.0", CEL_T},
+      {"math.ceil(2) is float", CEL_T},
+      {"math.floor(-0.5) == -1.0", CEL_T},
+      {"math.isNaN(math.ceil(0.0 / 0.0))", CEL_T},
+      {"math.isNaN(1)", CEL_F},
+      {"math.isNaN('a')", CEL_E},
+      /* There is no `math.isInfinite` and no `bool()` */
+      {"math.isInfinite(1.0)", CEL_E},
+      {"bool('true') == true", CEL_E},
+      /* Only numbers, strings, bytes, timestamps and durations are ordered */
+      {"[1, 2] < [1, 3]", CEL_E},
+      {"false < true", CEL_E},
+      {"'a' < 'b' && 1 < 1.5", CEL_T},
+      /* Float division and remainder follow IEEE 754; int ones raise */
+      {"1.0 / 0.0 == 1.0", CEL_F},
+      {"1.0 / 0.0 > 1000000.0", CEL_T},
+      {"1 / 0.0 > 1000000.0", CEL_T},
+      {"math.isNaN(1.0 % 0.0)", CEL_T},
+      {"1 / 0 == 1", CEL_E},
+      {"1 % 0 == 1", CEL_E},
+      {"(-9223372036854775807 - 1) % -1 == 0", CEL_E},
+      /* `join` stringifies its members */
+      {"[1, 2].join(',') == '1,2'", CEL_T},
+      {"[1, 2].join(',') == '12'", CEL_F},
+      {"[1.5, true, null, 'a', 2.0].join('-') == '1.5-true-null-a-2'", CEL_T},
+      {"[].join(',') == ''", CEL_T},
+      {"['a'].join(',') == 'a'", CEL_T},
+      {"[[1]].join(',') == '1'", CEL_E},
+      {"[1, 2].join(1) == '1'", CEL_E},
+      /* A map lists its keys and values in key order */
+      {"{'b': 2, 'a': 1}.keys() == ['a', 'b']", CEL_T},
+      {"{'b': 2, 'a': 1}.values() == [1, 2]", CEL_T},
+      {"{'b': 2, 'a': 1, 'ab': 3, '': 4}.keys() == ['', 'a', 'ab', 'b']", CEL_T},
+      {"{}.keys() == []", CEL_T},
+      /* Timestamps and durations */
+      {"timestamp.date(2020, 1, 2).dayOfYear() == 2", CEL_T},
+      {"timestamp.date(2020, 12, 31).dayOfYear() == 366", CEL_T},
+      {"timestamp.date(2021, 12, 31).dayOfYear() == 365", CEL_T},
+      {"timestamp.date(1969, 12, 31).dayOfYear() == 365", CEL_T},
+      {"duration.value(1, 'w') == duration.value(7, 'd')", CEL_T},
+      {"duration.value(1, 'us') == duration.value(1000, 'ns')", CEL_E},
+      {"duration.time(1, 2, 3, 4).seconds() == 3723", CEL_T},
+      {"duration.time(1, 2, 3, 4).nanos() == 4", CEL_T},
+      {"duration.time(1, 2, 3) == duration.value(1, 's')", CEL_E},
+      {"duration.time(1, 2, 3, 4.0) == duration.value(1, 's')", CEL_E},
+      {"duration.value(-1, 'ns').seconds() == -1", CEL_T},
+      {"duration.value(-1, 'ns').nanos() == 999999999", CEL_T},
+      /* `latlng.distance` is the haversine distance in metres */
+      {"latlng.value(0.0, 0.0).distance(latlng.value(0.0, 0.0)) == 0.0", CEL_T},
+      {"latlng.value(0.0, 0.0).distance(latlng.value(1.0, 0.0)) > 111000.0", CEL_T},
+      {"latlng.value(0.0, 0.0).distance(latlng.value(1.0, 0.0)) < 112000.0", CEL_T},
+      {"latlng.value(0.0, 0.0).distance(latlng.value(1.0, 0.0)) is float", CEL_T},
+      {"latlng.value(90, 0).distance(latlng.value(-90, 0)) > 20000000.0", CEL_T},
+      {"latlng.value(0.0, 0.0).distance(1) == 0.0", CEL_E},
+      {"latlng.value(0.0, 0.0).distance() == 0.0", CEL_E},
+      /* Digests: MD5 (RFC 1321 vectors), CRC-32 and CRC-32C little-endian, hex in upper
+       * case, base64 in the URL-safe alphabet with padding */
+      {"hashing.md5('abc').toHexString() == '900150983CD24FB0D6963F7D28E17F72'", CEL_T},
+      {"hashing.md5('abc').toHexString().lower() == '900150983cd24fb0d6963f7d28e17f72'", CEL_T},
+      {"hashing.md5('').toHexString() == 'D41D8CD98F00B204E9800998ECF8427E'", CEL_T},
+      {"hashing.md5('abcdefghijklmnopqrstuvwxyz').toHexString() == "
+       "'C3FCD3D76192E4007DFB496CCA67E13B'", CEL_T},
+      {"hashing.md5('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789')"
+       ".toHexString() == 'D174AB98D277D9F5A5611C2C9F419D9F'", CEL_T},
+      {"hashing.md5('1234567890123456789012345678901234567890"
+       "1234567890123456789012345678901234567890').toHexString() == "
+       "'57EDF4A22BE3C955AC49DA2E2107B67A'", CEL_T},
+      /* 55, 56 and 64 bytes: the last input whose padding fits its block, and the first two
+       * that need another block */
+      {"hashing.md5('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').toHexString() == "
+       "'EF1772B6DFF9A122358552954AD0DF65'", CEL_T},
+      {"hashing.md5('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').toHexString() == "
+       "'3B0C8AC703F828B04C6C197006D17218'", CEL_T},
+      {"hashing.md5('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')"
+       ".toHexString() == '014842D480B571495A4A0363793F7367'", CEL_T},
+      {"hashing.md5('abc') is bytes", CEL_T},
+      {"hashing.md5('abc').size() == 16", CEL_T},
+      {"hashing.md5('abc'.toUtf8()) == hashing.md5('abc')", CEL_T},
+      {"hashing.md5(1) is bytes", CEL_E},
+      {"hashing.crc32('abc').toHexString() == 'C2412435'", CEL_T},
+      {"hashing.crc32('abc').toHexString() == '352441C2'", CEL_F},
+      {"hashing.crc32('abc').size() == 4", CEL_T},
+      {"hashing.crc32('').toHexString() == '00000000'", CEL_T},
+      {"hashing.crc32('123456789').toHexString() == '2639F4CB'", CEL_T},
+      {"hashing.crc32('abc').toBase64() == 'wkEkNQ=='", CEL_T},
+      {"hashing.crc32(1) is bytes", CEL_E},
+      {"hashing.crc32c('abc').toHexString() == 'B73F4B36'", CEL_T},
+      {"hashing.crc32c('abc').toHexString().lower() == '364b3fb7'", CEL_F},
+      {"hashing.sha256('abc').toBase64() == 'ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0='", CEL_T},
+      {"hashing.sha256('abc').toBase64() == 'ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='", CEL_F},
+      {"''.toUtf8().toBase64() == '' && ''.toUtf8().toHexString() == ''", CEL_T},
+      {"'\\u00ff\\u00fe'.toUtf8().toHexString() == 'C3BFC3BE'", CEL_T},
+      /* `path.bind` fills `{name}` segments and must use every binding */
+      {"path('/a/b').bind({}) == path('/a/b')", CEL_T},
+      {"path('/a/{x}').bind({'x': 'b'}) == path('/a/b')", CEL_T},
+      {"path('/a/{x}/{x}').bind({'x': 7}) == path('/a/7/7')", CEL_T},
+      {"path('/a/{x}').bind({'y': 'b'}) == path('/a/b')", CEL_E},
+      {"path('/a/{x}').bind({'x': 'b', 'y': 'c'}) == path('/a/b')", CEL_E},
+      {"path('/a/{x}').bind({'x': true}) == path('/a/b')", CEL_E},
+      {"path('/a/{x}').bind('b') == path('/a/b')", CEL_E},
+      {"path('/a/{}').bind({}) == path('/a/{}')", CEL_T},
+      {"path('a//b/') == path('/a/b')", CEL_T},
+      {"path('') == path('/')", CEL_T},
+      /* A `get` has no `request.query` at all */
+      {"request.query == null", CEL_E},
+      {"'query' in request", CEL_F},
+      {"request.keys().hasAny(['query'])", CEL_F},
+      {"request.keys() == ['auth', 'method', 'path', 'time']", CEL_T},
+  };
+  check_cel_probe_claims(&arena, kGetClaims, sizeof(kGetClaims) / sizeof(kGetClaims[0]),
+                         FEMU_CEL_METHOD_GET);
+
+  /* A `list` has one, and its offset is 0 when the query names none */
+  static const cel_probe_claim_t kListClaims[] = {
+      {"'query' in request", CEL_T},
+      {"request.query.limit == null", CEL_T},
+      {"request.query.offset == 0", CEL_T},
+  };
+  check_cel_probe_claims(&arena, kListClaims, sizeof(kListClaims) / sizeof(kListClaims[0]),
+                         FEMU_CEL_METHOD_LIST);
+
+  /* A caller-built `request.query` replaces the `limit` / `offset` one of a `list`, and a
+   * `get` still has none (`rules-programs.json`, `query-order-by-shape`). */
+  {
+    static const char kOrderRules[] =
+        "rules_version = '2';\nservice cloud.firestore {\n"
+        "  match /databases/{db}/documents/probe/{id} {\n"
+        "    allow list: if request.query.orderBy.keys() == ['n'] &&\n"
+        "                   request.query.orderBy['n'] == 'ASC' && request.query.offset == 0;\n"
+        "    allow get: if 'query' in request;\n  }\n}\n";
+    femu_cel_ruleset_t *rs = NULL;
+    CHECK(femu_cel_compile(femu_slice_from_cstr(kOrderRules), &rs, NULL, NULL) == FEMU_CEL_OK);
+    femu_cel_val_t asc_v = {.kind = FEMU_CEL_VAL_STRING, .u.slice_v = femu_slice_from_cstr("ASC")};
+    femu_cel_kv_t order_kv = {femu_slice_from_cstr("n"), &asc_v};
+    femu_cel_val_t order_map = {.kind = FEMU_CEL_VAL_MAP, .u.map_v = {&order_kv, 1U}};
+    femu_cel_val_t zero_v = {.kind = FEMU_CEL_VAL_INT, .u.int_v = 0LL};
+    femu_cel_kv_t query_kvs[2] = {{femu_slice_from_cstr("orderBy"), &order_map},
+                                  {femu_slice_from_cstr("offset"), &zero_v}};
+    femu_cel_val_t query_map = {.kind = FEMU_CEL_VAL_MAP, .u.map_v = {query_kvs, 2U}};
+    femu_slice_t segs[5] = {
+        femu_slice_from_cstr("databases"),
+        femu_slice_from_cstr("(default)"),
+        femu_slice_from_cstr("documents"),
+        femu_slice_from_cstr("probe"),
+        femu_slice_from_cstr("x")};
+    femu_cel_eval_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.service = FEMU_CEL_SERVICE_FIRESTORE;
+    req.method = FEMU_CEL_METHOD_LIST;
+    req.path_segs = segs;
+    req.path_seg_count = 5U;
+    femu_cel_eval_res_t res;
+    femu_arena_reset_state(&arena);
+    CHECK(femu_cel_evaluate(rs, &req, &arena, &res) == FEMU_CEL_OK);
+    CHECK(res.decision == FEMU_CEL_DECISION_SOFT_ERROR); /* no `orderBy` without the caller's map */
+    req.request_query = &query_map;
+    CHECK(femu_cel_evaluate(rs, &req, &arena, &res) == FEMU_CEL_OK);
+    CHECK(res.decision == FEMU_CEL_DECISION_ALLOW);
+    req.method = FEMU_CEL_METHOD_GET;
+    CHECK(femu_cel_evaluate(rs, &req, &arena, &res) == FEMU_CEL_OK);
+    CHECK(res.decision == FEMU_CEL_DECISION_DENY);
+    femu_cel_destroy(rs);
+  }
+
+  /* A 600-byte input spans ten MD5 blocks */
+  {
+    char expr[1536];
+    size_t pos = (size_t)snprintf(expr, sizeof(expr), "hashing.md5('");
+    for (int i = 0; i < 600; i++) expr[pos++] = 'a';
+    pos += (size_t)snprintf(expr + pos, sizeof(expr) - pos,
+                            "').toHexString() == 'F5091E6F3DF8500FADF1C3CA00E10CAF' && "
+                            "hashing.crc32('");
+    for (int i = 0; i < 600; i++) expr[pos++] = 'a';
+    pos += (size_t)snprintf(expr + pos, sizeof(expr) - pos, "').toHexString() == '2D6C70FA'");
+    CHECK(pos < sizeof(expr));
+    CHECK(cel_probe_decision(&arena, expr, FEMU_CEL_METHOD_GET) == CEL_T);
+  }
+
+  /* A chain of 21 functions makes 20 calls and compiles; one more call does not
+   * (`rules-programs.json`, `recursion-depth-chain` and `recursion-depth-chain-21-calls`). */
+  {
+    femu_cel_ruleset_t *rs = NULL;
+    CHECK(cel_compile_call_chain(22, 0, &rs) == FEMU_CEL_ERR_CALL_DEPTH);
+    CHECK(cel_compile_call_chain(21, 0, &rs) == FEMU_CEL_OK);
+    femu_slice_t segs[5] = {
+        femu_slice_from_cstr("databases"),
+        femu_slice_from_cstr("(default)"),
+        femu_slice_from_cstr("documents"),
+        femu_slice_from_cstr("probe"),
+        femu_slice_from_cstr("x")};
+    femu_cel_eval_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.service = FEMU_CEL_SERVICE_FIRESTORE;
+    req.method = FEMU_CEL_METHOD_GET;
+    req.path_segs = segs;
+    req.path_seg_count = 5U;
+    femu_cel_eval_res_t res;
+    femu_arena_reset_state(&arena);
+    CHECK(femu_cel_evaluate(rs, &req, &arena, &res) == FEMU_CEL_OK);
+    CHECK(res.decision == FEMU_CEL_DECISION_ALLOW);
+    femu_cel_destroy(rs);
+
+    /* The depth is measured from the conditions: 30 functions, entered at the 10th, make
+     * 20 calls; entered at the 9th, 21. */
+    CHECK(cel_compile_call_chain(30, 9, &rs) == FEMU_CEL_OK);
+    femu_cel_destroy(rs);
+    CHECK(cel_compile_call_chain(30, 8, &rs) == FEMU_CEL_ERR_CALL_DEPTH);
+  }
+
+  femu_arena_destroy(&arena);
+}
+
+#undef CEL_T
+#undef CEL_F
+#undef CEL_E
+
 static FEMU_TEST_NOINLINE void run_pict_firestore_service_ops(void) {
   FILE *fp = fopen("verification/pict/firestore-service-ops.tsv", "r");
   CHECK(fp != NULL);
@@ -14276,6 +14601,7 @@ int main(void) {
   run_pict_http_h2c_grpc_wire();
   run_pict_re2_nfa_regex();
   run_pict_cel_security_rules();
+  test_cel_reference_builtin_parity();
   run_pict_firestore_service_ops();
   test_m4_e2e_auth_rules_firestore_storage_snapshots();
   test_m4_mutation_boundary_edges();

@@ -143,6 +143,13 @@ bool femu_hmac_sha256_verify(femu_slice_t key,
 uint32_t femu_crc32c_update(uint32_t crc, const uint8_t *data, size_t len);
 uint32_t femu_crc32c(femu_slice_t data);
 
+/* IEEE 802.3 CRC-32 (`0xEDB88320` reflected) and RFC 1321 MD5, for the Security Rules
+ * `hashing.crc32` / `hashing.md5`. Checksums only: neither is used where an attacker gains
+ * from a collision. A `NULL` slice hashes as the empty input. */
+#define FEMU_MD5_DIGEST_BYTES 16U
+uint32_t femu_crc32_ieee(femu_slice_t data);
+void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]);
+
 /* Compact JWS / JWT (`HS256` & optional emulator `"none"`):
  * - `HS256` requires `secret.len >= FEMU_JWT_HS256_MIN_SECRET_BYTES` (32 bytes, RFC 7518 §3.2).
  * - Rejects any JWS `"crit"` header extension (RFC 7515 §4.1.11) and algorithm confusion

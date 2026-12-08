@@ -1734,17 +1734,40 @@ static int32_t dfs_call_graph(uint32_t u,
   return (int32_t)best;
 }
 
+/* Marks in `roots` every function an `allow` condition of `blocks` (or of a nested block)
+ * calls directly. */
+static void collect_condition_roots(const femu_cel_ruleset_t *rs,
+                                    const cel_match_block_t *blocks,
+                                    uint32_t count,
+                                    uint8_t *roots) {
+  for (uint32_t i = 0U; i < count; i++) {
+    const cel_match_block_t *mb = &blocks[i];
+    for (uint32_t a = 0U; a < mb->allow_count; a++) {
+      if (!mb->allows[a].unconditional) {
+        bool ignored_arity = false;
+        collect_fn_edges(rs, mb->scope_id, mb->allows[a].cond_ast, roots, &ignored_arity);
+      }
+    }
+    collect_condition_roots(rs, mb->children, mb->child_count, roots);
+  }
+}
+
 static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs) {
   uint32_t n = rs->fn_count;
   if (n == 0U) return FEMU_CEL_OK;
   uint8_t *adj = (uint8_t *)calloc((size_t)n * n, sizeof(uint8_t));
   uint8_t *color = (uint8_t *)calloc(n, sizeof(uint8_t));
   uint32_t *memo = (uint32_t *)calloc(n, sizeof(uint32_t));
-  if (adj == NULL || color == NULL || memo == NULL) {
+  uint8_t *roots = (uint8_t *)calloc(n, sizeof(uint8_t));
+  if (adj == NULL || color == NULL || memo == NULL || roots == NULL) {
     free(adj);
     free(color);
     free(memo);
+    free(roots);
     return FEMU_CEL_ERR_OOM;
+  }
+  for (uint32_t s = 0U; s < rs->service_count; s++) {
+    collect_condition_roots(rs, rs->services[s].blocks, rs->services[s].block_count, roots);
   }
 
   bool arity_err = false;
@@ -1756,34 +1779,30 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs) {
     collect_fn_edges(rs, rs->fns[i].scope_id, rs->fns[i].body_ast, row, &arity_err);
   }
 
+  femu_cel_err_t verdict = FEMU_CEL_OK;
   if (arity_err) {
-    free(adj);
-    free(color);
-    free(memo);
-    return FEMU_CEL_ERR_FN_LIMIT;
+    verdict = FEMU_CEL_ERR_FN_LIMIT;
   }
-
-  for (uint32_t i = 0U; i < n; i++) {
-    if (color[i] == 0U) {
-      if (dfs_call_graph(i, n, adj, color, memo) < 0) {
-        free(adj);
-        free(color);
-        free(memo);
-        return FEMU_CEL_ERR_RECURSION;
-      }
+  /* A cycle is an error wherever it is; all cycles are found before any depth is judged */
+  for (uint32_t i = 0U; verdict == FEMU_CEL_OK && i < n; i++) {
+    if (color[i] == 0U && dfs_call_graph(i, n, adj, color, memo) < 0) {
+      verdict = FEMU_CEL_ERR_RECURSION;
     }
-    if (memo[i] > FEMU_CEL_MAX_CALL_DEPTH) {
-      free(adj);
-      free(color);
-      free(memo);
-      return FEMU_CEL_ERR_CALL_DEPTH;
+  }
+  /* The depth counts function-to-function calls, not frames, along the chains a condition
+   * can start: 21 functions in a row make 20 calls and compile, one more does not
+   * (`lint.rs:541`, `rules-programs.json` `recursion-depth-chain-21-calls`). */
+  for (uint32_t i = 0U; verdict == FEMU_CEL_OK && i < n; i++) {
+    if (roots[i] != 0U && memo[i] > FEMU_CEL_MAX_CALL_DEPTH + 1U) {
+      verdict = FEMU_CEL_ERR_CALL_DEPTH;
     }
   }
 
   free(adj);
   free(color);
   free(memo);
-  return FEMU_CEL_OK;
+  free(roots);
+  return verdict;
 }
 
 /* --- Bytecode Compiler --- */
@@ -2418,11 +2437,10 @@ static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, in
       (b->kind == FEMU_CEL_VAL_INT || b->kind == FEMU_CEL_VAL_FLOAT)) {
     return cel_cmp_numbers(a, b, out_cmp);
   }
+  /* Only numbers, strings, bytes, timestamps and durations are ordered: `[1, 2] < [1, 3]`
+   * and `false < true` raise (`eval.rs:5782`, `comparison-018`). */
   if (a->kind != b->kind) return false;
   switch (a->kind) {
-    case FEMU_CEL_VAL_BOOL:
-      *out_cmp = ((int)a->u.bool_v) - ((int)b->u.bool_v);
-      return true;
     case FEMU_CEL_VAL_STRING:
     case FEMU_CEL_VAL_BYTES:
       *out_cmp = femu_slice_cmp(a->u.slice_v, b->u.slice_v);
@@ -2431,21 +2449,6 @@ static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, in
     case FEMU_CEL_VAL_DURATION:
       *out_cmp = (int)femu_i128_cmp(a->u.time_ns, b->u.time_ns);
       return true;
-    case FEMU_CEL_VAL_LIST: {
-      size_t mn = a->u.list_v.count < b->u.list_v.count ? a->u.list_v.count : b->u.list_v.count;
-      for (size_t i = 0U; i < mn; i++) {
-        int c = 0;
-        if (!cel_compare_ord(&a->u.list_v.items[i], &b->u.list_v.items[i], &c)) return false;
-        if (c != 0) {
-          *out_cmp = c;
-          return true;
-        }
-      }
-      *out_cmp = a->u.list_v.count < b->u.list_v.count
-                     ? -1
-                     : (a->u.list_v.count > b->u.list_v.count ? 1 : 0);
-      return true;
-    }
     default:
       return false;
   }
@@ -2591,6 +2594,119 @@ static femu_slice_t format_path_canonical(const femu_cel_val_t *pv, femu_arena_t
     }
   }
   return femu_slice_from_bytes(buf, pos);
+}
+
+/* Longest text of a finite double in positional notation: sign, `0.`, 323 zeros, 17 digits */
+#define CEL_FLOAT_TEXT_CAP 352U
+
+/* The text Rust's `f64::to_string` gives, which is what `string(float)` answers
+ * (`eval.rs:6764` `format_float`): the shortest digits that read back as the same double,
+ * written without an exponent; a whole number has no fraction (`2.0` is `2`). */
+static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
+  if (isnan(f)) {
+    memcpy(out, "NaN", 3U);
+    return 3U;
+  }
+  if (isinf(f)) {
+    size_t n = f < 0.0 ? 4U : 3U;
+    memcpy(out, f < 0.0 ? "-inf" : "inf", n);
+    return n;
+  }
+  char sci[40];
+  for (int precision = 0; precision <= 16; precision++) {
+    snprintf(sci, sizeof(sci), "%.*e", precision, f);
+    if (strtod(sci, NULL) == f) break;
+  }
+  /* `sci` is `[-]d[<separator>ddd]e<sign>dd[d]`; the separator depends on the locale */
+  char digits[20];
+  size_t digit_count = 0U;
+  size_t at = 0U;
+  bool negative = false;
+  if (sci[at] == '-') {
+    negative = true;
+    at++;
+  }
+  while (sci[at] != '\0' && sci[at] != 'e') {
+    if (sci[at] >= '0' && sci[at] <= '9' && digit_count < sizeof(digits)) {
+      digits[digit_count++] = sci[at];
+    }
+    at++;
+  }
+  int exp10 = sci[at] == 'e' ? atoi(sci + at + 1U) : 0;
+  while (digit_count > 1U && digits[digit_count - 1U] == '0') digit_count--;
+  if (digit_count == 0U || exp10 < -330 || exp10 > 310) {
+    /* Unreachable for a finite double; answer a well-formed zero rather than read past */
+    out[0] = '0';
+    return 1U;
+  }
+
+  size_t pos = 0U;
+  if (negative) out[pos++] = '-';
+  if (exp10 < 0) {
+    out[pos++] = '0';
+    out[pos++] = '.';
+    for (int z = -1; z > exp10; z--) out[pos++] = '0';
+    memcpy(out + pos, digits, digit_count);
+    pos += digit_count;
+    return pos;
+  }
+  size_t whole_digits = (size_t)exp10 + 1U;
+  for (size_t i = 0U; i < whole_digits; i++) {
+    out[pos++] = i < digit_count ? digits[i] : '0';
+  }
+  if (digit_count > whole_digits) {
+    out[pos++] = '.';
+    memcpy(out + pos, digits + whole_digits, digit_count - whole_digits);
+    pos += digit_count - whole_digits;
+  }
+  return pos;
+}
+
+static int cel_kv_ptr_cmp(const void *lhs, const void *rhs) {
+  const femu_cel_kv_t *a = *(const femu_cel_kv_t *const *)lhs;
+  const femu_cel_kv_t *b = *(const femu_cel_kv_t *const *)rhs;
+  return femu_slice_cmp(a->key, b->key);
+}
+
+/* The entries of a non-empty map in byte order of their keys; `NULL` when out of memory */
+static const femu_cel_kv_t **cel_map_entries_by_key(const femu_cel_val_t *m, femu_arena_t *arena) {
+  size_t cnt = m->u.map_v.count;
+  const femu_cel_kv_t **sorted =
+      (const femu_cel_kv_t **)femu_arena_alloc(arena, cnt * sizeof(const femu_cel_kv_t *));
+  if (sorted == NULL) return NULL;
+  for (size_t i = 0U; i < cnt; i++) sorted[i] = &m->u.map_v.entries[i];
+  qsort(sorted, cnt, sizeof(sorted[0]), cel_kv_ptr_cmp);
+  return sorted;
+}
+
+/* `string(x)` (`eval.rs:5820` `convert("string", ..)`), also what `join` does to each member */
+static femu_cel_val_t cel_stringify(femu_arena_t *arena, const femu_cel_val_t *v) {
+  switch (v->kind) {
+    case FEMU_CEL_VAL_STRING:
+      return *v;
+    case FEMU_CEL_VAL_BOOL:
+      return make_str_val(femu_slice_from_cstr(v->u.bool_v ? "true" : "false"));
+    case FEMU_CEL_VAL_NULL:
+      return make_str_val(femu_slice_from_cstr("null"));
+    case FEMU_CEL_VAL_INT: {
+      char buf[32];
+      int n = snprintf(buf, sizeof(buf), "%lld", (long long)v->u.int_v);
+      femu_slice_t text = arena_dup_slice(arena, (const uint8_t *)buf, (size_t)n);
+      return text.ptr == NULL ? make_hard_err() : make_str_val(text);
+    }
+    case FEMU_CEL_VAL_FLOAT: {
+      char buf[CEL_FLOAT_TEXT_CAP];
+      size_t n = cel_format_float(v->u.float_v, buf);
+      femu_slice_t text = arena_dup_slice(arena, (const uint8_t *)buf, n);
+      return text.ptr == NULL ? make_hard_err() : make_str_val(text);
+    }
+    case FEMU_CEL_VAL_PATH: {
+      femu_slice_t text = format_path_canonical(v, arena);
+      return text.ptr == NULL ? make_hard_err() : make_str_val(text);
+    }
+    default:
+      return make_soft_err();
+  }
 }
 
 /* --- Bounded Non-Recursive Bytecode VM --- */
@@ -2748,22 +2864,28 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
     if (vm->req->service != FEMU_CEL_SERVICE_FIRESTORE) return make_soft_err();
     return eval_doc_access(vm, &args[0], true, false);
   }
+  /* `debug(x)` is `x` (`eval.rs:5090`); a user function of that name is resolved before */
+  if (femu_slice_eq(name, femu_slice_from_cstr("debug"))) {
+    return argc == 1U ? args[0] : make_soft_err();
+  }
   if (femu_slice_eq(name, femu_slice_from_cstr("int")) && argc == 1U) {
     if (args[0].kind == FEMU_CEL_VAL_INT) return args[0];
     if (args[0].kind == FEMU_CEL_VAL_FLOAT) {
+      /* Truncates; the magnitude must stay below 2^63 (`eval.rs:5811`) */
       double d = args[0].u.float_v;
-      if (isnan(d) || isinf(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+      if (isnan(d) || isinf(d) || !(fabs(trunc(d)) < 9223372036854775808.0)) {
         return make_soft_err();
       }
       return make_int_val((int64_t)d);
     }
     if (args[0].kind == FEMU_CEL_VAL_STRING) {
+      /* Rust `i64::from_str`: an optional sign, then digits only (`eval.rs:5808`) */
       femu_slice_t s = args[0].u.slice_v;
-      if (s.len == 0U || s.len > 24U) return make_soft_err();
+      if (s.len == 0U) return make_soft_err();
       size_t idx = 0U;
       bool neg = false;
-      if (s.ptr[0] == '-') {
-        neg = true;
+      if (s.ptr[0] == '-' || s.ptr[0] == '+') {
+        neg = (s.ptr[0] == '-');
         idx = 1U;
       }
       if (idx >= s.len) return make_soft_err();
@@ -2799,50 +2921,25 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
     }
     return make_soft_err();
   }
-  if (femu_slice_eq(name, femu_slice_from_cstr("bool")) && argc == 1U) {
-    if (args[0].kind == FEMU_CEL_VAL_BOOL) return args[0];
-    if (args[0].kind == FEMU_CEL_VAL_STRING) {
-      if (femu_slice_eq(args[0].u.slice_v, femu_slice_from_cstr("true"))) return make_bool_val(true);
-      if (femu_slice_eq(args[0].u.slice_v, femu_slice_from_cstr("false"))) return make_bool_val(false);
-    }
-    return make_soft_err();
-  }
+  /* There is no `bool()` conversion: `bool('true')` raises (`eval.rs:5094`, `string-037`) */
   if (femu_slice_eq(name, femu_slice_from_cstr("string")) && argc == 1U) {
-    if (args[0].kind == FEMU_CEL_VAL_STRING) return args[0];
-    if (args[0].kind == FEMU_CEL_VAL_BOOL) {
-      return make_str_val(femu_slice_from_cstr(args[0].u.bool_v ? "true" : "false"));
-    }
-    if (args[0].kind == FEMU_CEL_VAL_NULL) {
-      return make_str_val(femu_slice_from_cstr("null"));
-    }
-    if (args[0].kind == FEMU_CEL_VAL_INT) {
-      char buf[32];
-      int n = snprintf(buf, sizeof(buf), "%lld", (long long)args[0].u.int_v);
-      return make_str_val(arena_dup_slice(vm->arena, (const uint8_t *)buf, (size_t)n));
-    }
-    if (args[0].kind == FEMU_CEL_VAL_FLOAT) {
-      char buf[64];
-      int n = snprintf(buf, sizeof(buf), "%.17g", args[0].u.float_v);
-      return make_str_val(arena_dup_slice(vm->arena, (const uint8_t *)buf, (size_t)n));
-    }
-    if (args[0].kind == FEMU_CEL_VAL_PATH) {
-      return make_str_val(format_path_canonical(&args[0], vm->arena));
-    }
-    return make_soft_err();
+    return cel_stringify(vm->arena, &args[0]);
   }
   if (femu_slice_eq(name, femu_slice_from_cstr("path")) && argc == 1U) {
+    /* Split on `/` and drop the empty segments, wherever they are (`eval.rs:5826`) */
     if (args[0].kind != FEMU_CEL_VAL_STRING) return make_soft_err();
     femu_slice_t s = args[0].u.slice_v;
-    if (s.len > 0U && s.ptr[0] != '/') return make_soft_err();
     femu_slice_t tmp_segs[FEMU_CEL_MAX_PATH_SEGS];
     size_t cnt = 0U;
-    size_t i = (s.len > 0U && s.ptr[0] == '/') ? 1U : 0U;
+    size_t i = 0U;
     while (i < s.len) {
       size_t start = i;
       while (i < s.len && s.ptr[i] != '/') i++;
-      if (i == start || cnt >= FEMU_CEL_MAX_PATH_SEGS) return make_soft_err();
-      tmp_segs[cnt++] = femu_slice_from_bytes(s.ptr + start, i - start);
-      if (i < s.len && s.ptr[i] == '/') i++;
+      if (i > start) {
+        if (cnt >= FEMU_CEL_MAX_PATH_SEGS) return make_soft_err();
+        tmp_segs[cnt++] = femu_slice_from_bytes(s.ptr + start, i - start);
+      }
+      if (i < s.len) i++;
     }
     femu_slice_t *arr = NULL;
     if (cnt > 0U) {
@@ -2883,28 +2980,21 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
           if (femu_slice_eq(mname, femu_slice_from_cstr("isNaN"))) {
             return make_bool_val(args[0].kind == FEMU_CEL_VAL_FLOAT && isnan(v));
           }
-          if (femu_slice_eq(mname, femu_slice_from_cstr("isInfinite"))) {
-            return make_bool_val(args[0].kind == FEMU_CEL_VAL_FLOAT && isinf(v));
-          }
+          /* There is no `math.isInfinite` (`eval.rs:4227`, `math-012`). `ceil` and `floor`
+           * answer a float whatever they are given (`eval.rs:4178`). */
           if (femu_slice_eq(mname, femu_slice_from_cstr("ceil"))) {
-            if (args[0].kind == FEMU_CEL_VAL_INT) return args[0];
-            if (isnan(v) || isinf(v)) return make_soft_err();
-            double c = ceil(v);
-            if (c < -9223372036854775808.0 || c >= 9223372036854775808.0) return make_soft_err();
-            return make_int_val((int64_t)c);
+            return make_float_val(ceil(v));
           }
           if (femu_slice_eq(mname, femu_slice_from_cstr("floor"))) {
-            if (args[0].kind == FEMU_CEL_VAL_INT) return args[0];
-            if (isnan(v) || isinf(v)) return make_soft_err();
-            double f = floor(v);
-            if (f < -9223372036854775808.0 || f >= 9223372036854775808.0) return make_soft_err();
-            return make_int_val((int64_t)f);
+            return make_float_val(floor(v));
           }
+          /* Alone among them `round` answers an int, and a half goes towards positive
+           * infinity: `math.round(-1.5)` is -1 (`eval.rs:4189`). */
           if (femu_slice_eq(mname, femu_slice_from_cstr("round"))) {
-            if (args[0].kind == FEMU_CEL_VAL_INT) return args[0];
-            if (isnan(v) || isinf(v)) return make_soft_err();
-            double r = round(v);
-            if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) return make_soft_err();
+            double r = floor(v + 0.5);
+            if (isnan(r) || isinf(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) {
+              return make_soft_err();
+            }
             return make_int_val((int64_t)r);
           }
           if (femu_slice_eq(mname, femu_slice_from_cstr("sqrt"))) {
@@ -2937,14 +3027,30 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         }
         if (argc == 1U &&
             (args[0].kind == FEMU_CEL_VAL_STRING || args[0].kind == FEMU_CEL_VAL_BYTES) &&
-            femu_slice_eq(mname, femu_slice_from_cstr("crc32c"))) {
-          uint32_t crc = femu_crc32c(args[0].u.slice_v);
+            femu_slice_eq(mname, femu_slice_from_cstr("md5"))) {
+          uint8_t *dig = (uint8_t *)femu_arena_alloc(vm->arena, FEMU_MD5_DIGEST_BYTES);
+          if (dig == NULL) return make_hard_err();
+          femu_md5(args[0].u.slice_v, dig);
+          femu_cel_val_t bv;
+          memset(&bv, 0, sizeof(bv));
+          bv.kind = FEMU_CEL_VAL_BYTES;
+          bv.u.slice_v = femu_slice_from_bytes(dig, FEMU_MD5_DIGEST_BYTES);
+          return bv;
+        }
+        bool is_crc32 = femu_slice_eq(mname, femu_slice_from_cstr("crc32"));
+        if (argc == 1U &&
+            (args[0].kind == FEMU_CEL_VAL_STRING || args[0].kind == FEMU_CEL_VAL_BYTES) &&
+            (is_crc32 || femu_slice_eq(mname, femu_slice_from_cstr("crc32c")))) {
+          /* The checksums come back little-endian: `hashing.crc32('abc')` prints as
+           * `C2412435` where the checksum itself is `0x352441C2` (`eval.rs:4219`). */
+          uint32_t crc = is_crc32 ? femu_crc32_ieee(args[0].u.slice_v)
+                                  : femu_crc32c(args[0].u.slice_v);
           uint8_t *b4 = (uint8_t *)femu_arena_alloc(vm->arena, 4U);
           if (b4 == NULL) return make_hard_err();
-          b4[0] = (uint8_t)((crc >> 24U) & 0xFFU);
-          b4[1] = (uint8_t)((crc >> 16U) & 0xFFU);
-          b4[2] = (uint8_t)((crc >> 8U) & 0xFFU);
-          b4[3] = (uint8_t)(crc & 0xFFU);
+          b4[0] = (uint8_t)(crc & 0xFFU);
+          b4[1] = (uint8_t)((crc >> 8U) & 0xFFU);
+          b4[2] = (uint8_t)((crc >> 16U) & 0xFFU);
+          b4[3] = (uint8_t)((crc >> 24U) & 0xFFU);
           femu_cel_val_t bv;
           memset(&bv, 0, sizeof(bv));
           bv.kind = FEMU_CEL_VAL_BYTES;
@@ -2958,14 +3064,15 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
             args[0].kind == FEMU_CEL_VAL_INT && args[1].kind == FEMU_CEL_VAL_STRING) {
           int64_t mag = args[0].u.int_v;
           femu_slice_t u = args[1].u.slice_v;
+          /* The units of `eval.rs:4131`: `w`, `d`, `h`, `m`, `s`, `ms`, `ns` (there is no `us`) */
           __int128 mult = 0;
           if (femu_slice_eq(u, femu_slice_from_cstr("ns"))) mult = 1;
-          else if (femu_slice_eq(u, femu_slice_from_cstr("us"))) mult = 1000;
           else if (femu_slice_eq(u, femu_slice_from_cstr("ms"))) mult = 1000000;
           else if (femu_slice_eq(u, femu_slice_from_cstr("s"))) mult = 1000000000LL;
           else if (femu_slice_eq(u, femu_slice_from_cstr("m"))) mult = 60LL * 1000000000LL;
           else if (femu_slice_eq(u, femu_slice_from_cstr("h"))) mult = 3600LL * 1000000000LL;
           else if (femu_slice_eq(u, femu_slice_from_cstr("d"))) mult = 86400LL * 1000000000LL;
+          else if (femu_slice_eq(u, femu_slice_from_cstr("w"))) mult = 7LL * 86400LL * 1000000000LL;
           else return make_soft_err();
           __int128 prod = (__int128)mag * mult;
           femu_cel_val_t dv;
@@ -2973,6 +3080,22 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
           dv.kind = FEMU_CEL_VAL_DURATION;
           dv.u.time_ns.hi = (int64_t)(prod >> 64);
           dv.u.time_ns.lo = (uint64_t)prod;
+          return dv;
+        }
+        /* `duration.time(hours, minutes, seconds, nanos)`, four ints (`eval.rs:4143`). Each
+         * term is below 2^76 in magnitude, so the 128-bit sum cannot overflow. */
+        if (argc == 4U && femu_slice_eq(mname, femu_slice_from_cstr("time")) &&
+            args[0].kind == FEMU_CEL_VAL_INT && args[1].kind == FEMU_CEL_VAL_INT &&
+            args[2].kind == FEMU_CEL_VAL_INT && args[3].kind == FEMU_CEL_VAL_INT) {
+          __int128 total = (__int128)args[0].u.int_v * 3600000000000LL +
+                           (__int128)args[1].u.int_v * 60000000000LL +
+                           (__int128)args[2].u.int_v * 1000000000LL +
+                           (__int128)args[3].u.int_v;
+          femu_cel_val_t dv;
+          memset(&dv, 0, sizeof(dv));
+          dv.kind = FEMU_CEL_VAL_DURATION;
+          dv.u.time_ns.hi = (int64_t)(total >> 64);
+          dv.u.time_ns.lo = (uint64_t)total;
           return dv;
         }
         if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("abs")) &&
@@ -3165,14 +3288,22 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       return make_int_val((int64_t)recv->u.slice_v.len);
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("toBase64"))) {
+      /* The URL-safe alphabet, with padding (`hash.rs:33`, `encoding-005`) */
       femu_slice_t b64;
       if (femu_base64_std_encode(recv->u.slice_v, vm->arena, &b64) != FEMU_CRYPTO_OK) {
         return make_hard_err();
       }
-      return make_str_val(b64);
+      uint8_t *url = (uint8_t *)femu_arena_alloc(vm->arena, b64.len == 0U ? 1U : b64.len);
+      if (url == NULL) return make_hard_err();
+      for (size_t i = 0U; i < b64.len; i++) {
+        uint8_t ch = b64.ptr[i];
+        url[i] = ch == '+' ? (uint8_t)'-' : (ch == '/' ? (uint8_t)'_' : ch);
+      }
+      return make_str_val(femu_slice_from_bytes(url, b64.len));
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("toHexString"))) {
-      static const char k_hex[] = "0123456789abcdef";
+      /* Upper case (`hash.rs:40`) */
+      static const char k_hex[] = "0123456789ABCDEF";
       size_t n = recv->u.slice_v.len;
       uint8_t *hex = (uint8_t *)femu_arena_alloc(vm->arena, n == 0U ? 1U : n * 2U);
       if (hex == NULL) return make_hard_err();
@@ -3196,22 +3327,32 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     }
     if (!is_set && argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("join")) &&
         args[0].kind == FEMU_CEL_VAL_STRING) {
+      /* Members are stringified as `string()` does, not required to be strings:
+       * `[1, 2].join(',')` is `'1,2'` (`eval.rs:5995`). */
       femu_slice_t sep = args[0].u.slice_v;
+      size_t member_count = recv->u.list_v.count;
+      femu_slice_t *texts = (femu_slice_t *)femu_arena_alloc(
+          vm->arena, (member_count == 0U ? 1U : member_count) * sizeof(femu_slice_t));
+      if (texts == NULL) return make_hard_err();
       size_t total = 0U;
-      for (size_t i = 0U; i < recv->u.list_v.count; i++) {
-        if (recv->u.list_v.items[i].kind != FEMU_CEL_VAL_STRING) return make_soft_err();
-        total += recv->u.list_v.items[i].u.slice_v.len;
-        if (i > 0U) total += sep.len;
+      for (size_t i = 0U; i < member_count; i++) {
+        femu_cel_val_t text = cel_stringify(vm->arena, &recv->u.list_v.items[i]);
+        if (text.kind != FEMU_CEL_VAL_STRING) return text;
+        texts[i] = text.u.slice_v;
+        if (__builtin_add_overflow(total, texts[i].len, &total) ||
+            (i > 0U && __builtin_add_overflow(total, sep.len, &total))) {
+          return make_hard_err();
+        }
       }
       uint8_t *buf = (uint8_t *)femu_arena_alloc(vm->arena, total == 0U ? 1U : total);
       if (buf == NULL) return make_hard_err();
       size_t pos = 0U;
-      for (size_t i = 0U; i < recv->u.list_v.count; i++) {
+      for (size_t i = 0U; i < member_count; i++) {
         if (i > 0U && sep.len > 0U) {
           memcpy(buf + pos, sep.ptr, sep.len);
           pos += sep.len;
         }
-        femu_slice_t it = recv->u.list_v.items[i].u.slice_v;
+        femu_slice_t it = texts[i];
         if (it.len > 0U) {
           memcpy(buf + pos, it.ptr, it.len);
           pos += it.len;
@@ -3330,13 +3471,16 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("size"))) {
       return make_int_val((int64_t)recv->u.map_v.count);
     }
+    /* A map is ordered by key (a `BTreeMap` in `value.rs`), so `keys()` and `values()` list
+     * in byte order of the keys: `{'b': 2, 'a': 1}.keys() == ['a', 'b']` (`map-003`). */
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("keys"))) {
       size_t cnt = recv->u.map_v.count;
       femu_cel_val_t *items = NULL;
       if (cnt > 0U) {
+        const femu_cel_kv_t **sorted = cel_map_entries_by_key(recv, vm->arena);
         items = (femu_cel_val_t *)femu_arena_alloc(vm->arena, cnt * sizeof(femu_cel_val_t));
-        if (items == NULL) return make_hard_err();
-        for (size_t i = 0U; i < cnt; i++) items[i] = make_str_val(recv->u.map_v.entries[i].key);
+        if (sorted == NULL || items == NULL) return make_hard_err();
+        for (size_t i = 0U; i < cnt; i++) items[i] = make_str_val(sorted[i]->key);
       }
       femu_cel_val_t lv;
       memset(&lv, 0, sizeof(lv));
@@ -3349,9 +3493,10 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       size_t cnt = recv->u.map_v.count;
       femu_cel_val_t *items = NULL;
       if (cnt > 0U) {
+        const femu_cel_kv_t **sorted = cel_map_entries_by_key(recv, vm->arena);
         items = (femu_cel_val_t *)femu_arena_alloc(vm->arena, cnt * sizeof(femu_cel_val_t));
-        if (items == NULL) return make_hard_err();
-        for (size_t i = 0U; i < cnt; i++) items[i] = *recv->u.map_v.entries[i].val;
+        if (sorted == NULL || items == NULL) return make_hard_err();
+        for (size_t i = 0U; i < cnt; i++) items[i] = *sorted[i]->val;
       }
       femu_cel_val_t lv;
       memset(&lv, 0, sizeof(lv));
@@ -3438,6 +3583,55 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     return build_dedup_set(keys, k, vm->arena);
   }
 
+  /* `path.bind(map)` fills the `{name}` segments of a path. A placeholder needs a string or
+   * int value, and every binding has to be used (`eval.rs:6104`). */
+  if (recv->kind == FEMU_CEL_VAL_PATH) {
+    if (argc != 1U || !femu_slice_eq(mname, femu_slice_from_cstr("bind")) ||
+        args[0].kind != FEMU_CEL_VAL_MAP) {
+      return make_soft_err();
+    }
+    const femu_cel_val_t *bindings = &args[0];
+    size_t seg_count = recv->u.path_v.count;
+    size_t binding_count = bindings->u.map_v.count;
+    femu_slice_t *bound = (femu_slice_t *)femu_arena_alloc(
+        vm->arena, (seg_count == 0U ? 1U : seg_count) * sizeof(femu_slice_t));
+    bool *used = (bool *)femu_arena_alloc(vm->arena, binding_count == 0U ? 1U : binding_count);
+    if (bound == NULL || used == NULL) return make_hard_err();
+    memset(used, 0, binding_count == 0U ? 1U : binding_count);
+    for (size_t i = 0U; i < seg_count; i++) {
+      femu_slice_t seg = recv->u.path_v.segs[i];
+      if (seg.len < 3U || seg.ptr[0] != '{' || seg.ptr[seg.len - 1U] != '}') {
+        bound[i] = seg; /* `{}` is an ordinary segment */
+        continue;
+      }
+      femu_slice_t placeholder = femu_slice_from_bytes(seg.ptr + 1U, seg.len - 2U);
+      const femu_cel_val_t *value = NULL;
+      for (size_t k = 0U; k < binding_count; k++) {
+        if (femu_slice_eq(bindings->u.map_v.entries[k].key, placeholder)) {
+          value = bindings->u.map_v.entries[k].val;
+          used[k] = true;
+          break;
+        }
+      }
+      if (value == NULL ||
+          (value->kind != FEMU_CEL_VAL_STRING && value->kind != FEMU_CEL_VAL_INT)) {
+        return make_soft_err();
+      }
+      femu_cel_val_t text = cel_stringify(vm->arena, value);
+      if (text.kind != FEMU_CEL_VAL_STRING) return text;
+      bound[i] = text.u.slice_v;
+    }
+    for (size_t k = 0U; k < binding_count; k++) {
+      if (!used[k]) return make_soft_err();
+    }
+    femu_cel_val_t pv;
+    memset(&pv, 0, sizeof(pv));
+    pv.kind = FEMU_CEL_VAL_PATH;
+    pv.u.path_v.segs = bound;
+    pv.u.path_v.count = seg_count;
+    return pv;
+  }
+
   /* Timestamp methods */
   if (recv->kind == FEMU_CEL_VAL_TIMESTAMP && argc == 0U) {
     int64_t yr = 0, secs = 0, days = 0;
@@ -3457,6 +3651,10 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       /* ISO 8601: Monday=1 .. Sunday=7 (`1970-01-01` was Thursday=4) */
       int64_t dow = ((days + 3LL) % 7LL + 7LL) % 7LL + 1LL;
       return make_int_val(dow);
+    }
+    if (femu_slice_eq(mname, femu_slice_from_cstr("dayOfYear"))) {
+      /* 1 to 366 (`civil.rs:35`) */
+      return make_int_val(days - femu_days_from_civil(yr, 1U, 1U) + 1LL);
     }
     if (femu_slice_eq(mname, femu_slice_from_cstr("date"))) {
       femu_cel_val_t tv;
@@ -3479,12 +3677,23 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
 
   /* Duration methods */
   if (recv->kind == FEMU_CEL_VAL_DURATION && argc == 0U) {
+    /* Euclidean split: `nanos()` is never negative, and a negative duration's `seconds()`
+     * rounds down (`eval.rs:6182`). */
     __int128 raw = femu_i128_to_native(recv->u.time_ns);
+    __int128 whole_secs = raw / 1000000000;
+    __int128 sub_nanos = raw % 1000000000;
+    if (sub_nanos < 0) {
+      sub_nanos += 1000000000;
+      whole_secs -= 1;
+    }
     if (femu_slice_eq(mname, femu_slice_from_cstr("seconds"))) {
-      return make_int_val((int64_t)(raw / 1000000000));
+      if (whole_secs > (__int128)INT64_MAX || whole_secs < (__int128)INT64_MIN) {
+        return make_int_val(INT64_MAX);
+      }
+      return make_int_val((int64_t)whole_secs);
     }
     if (femu_slice_eq(mname, femu_slice_from_cstr("nanos"))) {
-      return make_int_val((int64_t)(raw % 1000000000));
+      return make_int_val((int64_t)sub_nanos);
     }
     return make_soft_err();
   }
@@ -3496,6 +3705,20 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("longitude"))) {
       return make_float_val(recv->u.latlng_v.longitude);
+    }
+    if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("distance")) &&
+        args[0].kind == FEMU_CEL_VAL_LATLNG) {
+      /* Haversine distance in metres on a sphere of radius 6 371 000 m (`eval.rs:6979`) */
+      const double k_rad_per_deg = 3.14159265358979323846 / 180.0;
+      double lat1 = recv->u.latlng_v.latitude;
+      double lat2 = args[0].u.latlng_v.latitude;
+      double half_dlat = (lat2 - lat1) * k_rad_per_deg / 2.0;
+      double half_dlng =
+          (args[0].u.latlng_v.longitude - recv->u.latlng_v.longitude) * k_rad_per_deg / 2.0;
+      double a = sin(half_dlat) * sin(half_dlat) +
+                 cos(lat1 * k_rad_per_deg) * cos(lat2 * k_rad_per_deg) * sin(half_dlng) *
+                     sin(half_dlng);
+      return make_float_val(2.0 * 6371000.0 * asin(sqrt(a)));
     }
     return make_soft_err();
   }
@@ -3667,23 +3890,22 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
           (b->kind == FEMU_CEL_VAL_INT || b->kind == FEMU_CEL_VAL_FLOAT)) {
         double da = a->kind == FEMU_CEL_VAL_INT ? (double)a->u.int_v : a->u.float_v;
         double db = b->kind == FEMU_CEL_VAL_INT ? (double)b->u.int_v : b->u.float_v;
-        if (db == 0.0) return make_soft_err();
+        /* IEEE 754: `1.0 / 0.0` is infinity, not an error (`eval.rs:5014`, `arithmetic-013`) */
         return make_float_val(da / db);
       }
       return make_soft_err();
     }
     case CEL_BOP_MOD: {
       if (a->kind == FEMU_CEL_VAL_INT && b->kind == FEMU_CEL_VAL_INT) {
-        if (b->u.int_v == 0LL) return make_soft_err();
-        if (!femu_cel_i64_div_safe(a->u.int_v, b->u.int_v)) return make_int_val(0LL);
+        /* `checked_rem`: a zero divisor and `i64::MIN % -1` both raise (`eval.rs:5000`) */
+        if (!femu_cel_i64_div_safe(a->u.int_v, b->u.int_v)) return make_soft_err();
         return make_int_val(a->u.int_v % b->u.int_v);
       }
       if ((a->kind == FEMU_CEL_VAL_INT || a->kind == FEMU_CEL_VAL_FLOAT) &&
           (b->kind == FEMU_CEL_VAL_INT || b->kind == FEMU_CEL_VAL_FLOAT)) {
         double da = a->kind == FEMU_CEL_VAL_INT ? (double)a->u.int_v : a->u.float_v;
         double db = b->kind == FEMU_CEL_VAL_INT ? (double)b->u.int_v : b->u.float_v;
-        if (db == 0.0) return make_soft_err();
-        return make_float_val(fmod(da, db));
+        return make_float_val(fmod(da, db)); /* NaN for a zero divisor, as Rust's `%` */
       }
       return make_soft_err();
     }
@@ -4196,7 +4418,8 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           vm->vstack[vm->vsp++] = make_soft_err();
           break;
         }
-        if (vm->user_call_depth + 1U > FEMU_CEL_MAX_CALL_DEPTH ||
+        /* 20 calls between functions are 21 frames (`eval.rs:321`) */
+        if (vm->user_call_depth + 1U > FEMU_CEL_MAX_CALL_DEPTH + 1U ||
             vm->csp >= CEL_VM_MAX_CALL_STACK) {
           return make_hard_err();
         }
@@ -4768,8 +4991,16 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   req_ents[rcnt].val = &req_vs[rcnt];
   rcnt++;
 
-  /* 5. `request.query` (`limit`, `offset` on Firestore; absent on Storage per `storage.rs:2876`) */
-  if (req->service != FEMU_CEL_SERVICE_STORAGE) {
+  /* 5. `request.query` (`limit`, `offset`): a Firestore `list` has one; every other request
+   *    has no such member at all, so reading it raises and `request.keys()` does not list it
+   *    (`eval.rs:873`; absent on Storage per `storage.rs:2876`). */
+  if (req->service != FEMU_CEL_SERVICE_STORAGE && req->method == FEMU_CEL_METHOD_LIST &&
+      req->request_query != NULL && req->request_query->kind == FEMU_CEL_VAL_MAP) {
+    req_vs[rcnt] = *req->request_query;
+    req_ents[rcnt].key = femu_slice_from_cstr("query");
+    req_ents[rcnt].val = &req_vs[rcnt];
+    rcnt++;
+  } else if (req->service != FEMU_CEL_SERVICE_STORAGE && req->method == FEMU_CEL_METHOD_LIST) {
     femu_cel_kv_t *q_ents = (femu_cel_kv_t *)femu_arena_alloc(arena, 2U * sizeof(femu_cel_kv_t));
     femu_cel_val_t *q_vs = (femu_cel_val_t *)femu_arena_alloc(arena, 2U * sizeof(femu_cel_val_t));
     if (q_ents == NULL || q_vs == NULL) {
@@ -4785,8 +5016,8 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
     qcnt++;
 
     memset(&q_vs[qcnt], 0, sizeof(q_vs[qcnt]));
-    if (req->has_query_offset) q_vs[qcnt] = make_int_val(req->query_offset);
-    else q_vs[qcnt].kind = FEMU_CEL_VAL_NULL;
+    /* A query that names no offset has offset 0, not null (`rules.rs:2115` `query_value`) */
+    q_vs[qcnt] = make_int_val(req->has_query_offset ? req->query_offset : 0LL);
     q_ents[qcnt].key = femu_slice_from_cstr("offset");
     q_ents[qcnt].val = &q_vs[qcnt];
     qcnt++;
