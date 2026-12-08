@@ -680,6 +680,129 @@ static void auth_apply_blocking_delta(auth_user_rec_t *u, const auth_blocking_de
 
 /* Returns `true` if allowed (modifying `u` / `*out_session_claims` / `*out_delta` per returned overrides);
  * returns `false` and writes Identity Toolkit blocking error response if rejected or malformed. */
+#define FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS 1000U
+
+static bool auth_is_ascii_space(uint8_t c) {
+  return c == (uint8_t)' ' || (c >= 9U && c <= 13U);
+}
+
+/* A text member of a blocking answer (`blocking_string`): a string, a number or boolean as its text,
+ * anything else (absent, null, array, object) clears it. Returns `false` only when out of memory. */
+static bool auth_blocking_string(const femu_json_val_t *v, femu_arena_t *arena, femu_slice_t *out) {
+  *out = femu_slice_from_cstr("");
+  if (v == NULL) return true;
+  if (v->kind == FEMU_JSON_STRING) {
+    *out = v->u.str_val;
+    return true;
+  }
+  if (v->kind == FEMU_JSON_BOOL) {
+    *out = femu_slice_from_cstr(v->u.bool_val ? "true" : "false");
+    return true;
+  }
+  if (v->kind == FEMU_JSON_INT64 || v->kind == FEMU_JSON_DOUBLE) {
+    return femu_json_write(v, arena, out) == FEMU_JSON_OK;
+  }
+  return true;
+}
+
+/* JavaScript truthiness of a member (`blocking_truthy`). */
+static bool auth_blocking_truthy(const femu_json_val_t *v) {
+  if (v == NULL) return false;
+  switch (v->kind) {
+    case FEMU_JSON_NULL: return false;
+    case FEMU_JSON_BOOL: return v->u.bool_val;
+    case FEMU_JSON_INT64: return v->u.int64_val != 0LL;
+    case FEMU_JSON_DOUBLE: return v->u.double_val != 0.0 && v->u.double_val == v->u.double_val;
+    case FEMU_JSON_STRING: return v->u.str_val.len > 0U;
+    default: return true;
+  }
+}
+
+/* Length of `JSON.stringify(v)` in UTF-16 units: the compact text, each code point one unit and each
+ * four-byte one two. */
+static bool auth_js_stringify_len(const femu_json_val_t *v, femu_arena_t *arena, size_t *out_len) {
+  femu_slice_t text;
+  if (femu_json_write(v, arena, &text) != FEMU_JSON_OK) return false;
+  size_t n = 0U;
+  for (size_t i = 0U; i < text.len; i++) {
+    if ((text.ptr[i] & 0xC0U) != 0x80U) n += text.ptr[i] >= 0xF0U ? 2U : 1U;
+  }
+  *out_len = n;
+  return true;
+}
+
+static bool auth_blocking_claim_name_reserved(femu_slice_t name) {
+  static const char *const kReserved[] = {"acr", "amr", "at_hash", "aud", "auth_time", "azp", "cnf", "c_hash",
+                                          "exp", "iat",  "iss",     "jti", "nbf",       "nonce", "firebase"};
+  for (size_t i = 0U; i < sizeof(kReserved) / sizeof(kReserved[0]); i++) {
+    if (femu_slice_eq(name, femu_slice_from_cstr(kReserved[i]))) return true;
+  }
+  return false;
+}
+
+/* A claims member of a blocking answer (`blocking_claims`): an object of at most 1000 characters with no
+ * reserved name. Writes the reason into `why` when it is not; returns `false` only when out of memory. */
+static bool auth_blocking_claims(const femu_json_val_t *v,
+                                 const char *field,
+                                 femu_arena_t *arena,
+                                 const femu_json_val_t **out_claims,
+                                 size_t *out_js_len,
+                                 char *why,
+                                 size_t why_cap) {
+  if (v == NULL || v->kind != FEMU_JSON_OBJECT) {
+    snprintf(why, why_cap, "Response has malformed %s.", field);
+    return true;
+  }
+  if (!auth_js_stringify_len(v, arena, out_js_len)) return false;
+  if (*out_js_len > FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS) {
+    snprintf(why, why_cap, "The %s payload should not exceed %u characters.", field,
+             (unsigned)FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS);
+    return true;
+  }
+  for (size_t i = 0U; i < v->u.object_val.count; i++) {
+    femu_slice_t name = v->u.object_val.members[i].key;
+    if (auth_blocking_claim_name_reserved(name)) {
+      snprintf(why, why_cap, "Invalid %s: claim name \"%.*s\" is reserved.", field, (int)name.len, (const char *)name.ptr);
+      return true;
+    }
+  }
+  femu_json_val_t *box = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
+  if (box == NULL) return false;
+  *box = *v;
+  *out_claims = box;
+  return true;
+}
+
+/* Length of `JSON.stringify({...custom, ...session})`. */
+static bool auth_merged_claims_js_len(const femu_json_val_t *custom,
+                                      const femu_json_val_t *session,
+                                      femu_arena_t *arena,
+                                      size_t *out_len) {
+  size_t total = 2U; /* braces */
+  size_t members = 0U;
+  for (int pass = 0; pass < 2; pass++) {
+    const femu_json_val_t *obj = pass == 0 ? custom : session;
+    for (size_t i = 0U; i < obj->u.object_val.count; i++) {
+      femu_slice_t name = obj->u.object_val.members[i].key;
+      if (pass == 0 && femu_json_object_get(session, name) != NULL) continue;
+      femu_json_val_t key_val;
+      memset(&key_val, 0, sizeof(key_val));
+      key_val.kind = FEMU_JSON_STRING;
+      key_val.u.str_val = name;
+      size_t kl = 0U, vl = 0U;
+      if (!auth_js_stringify_len(&key_val, arena, &kl) ||
+          !auth_js_stringify_len(obj->u.object_val.members[i].value, arena, &vl)) {
+        return false;
+      }
+      total += kl + 1U + vl;
+      members++;
+    }
+  }
+  if (members > 1U) total += members - 1U;
+  *out_len = total;
+  return true;
+}
+
 static bool auth_run_blocking_hook_classified(femu_services_t *svc,
                                               uint8_t blocking_kind,
                                               auth_user_rec_t *u,
@@ -769,123 +892,88 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   }
 
   const femu_json_val_t *jur = femu_json_object_get(&jroot, femu_slice_from_cstr("userRecord"));
-  if (jur != NULL) {
-    if (jur->kind != FEMU_JSON_OBJECT) {
-      (void)femu_services_reply_json_err(
-          arena,
-          503U,
-          "Service Unavailable",
-          "UNAVAILABLE",
-          "BLOCKING_FUNCTION_ERROR_RESPONSE : HTTPCloudFunction returned an error: Invalid userRecord (UNAVAILABLE)",
-          out_status,
-          out_reason,
-          out_content_type,
-          out_body);
-      return false;
-    }
-
-    auth_blocking_delta_t delta;
-    memset(&delta, 0, sizeof(delta));
-    bool mod = false;
-
-    const femu_json_val_t *jdn = femu_json_object_get(jur, femu_slice_from_cstr("displayName"));
-    if (jdn != NULL) {
-      if (jdn->kind != FEMU_JSON_STRING && jdn->kind != FEMU_JSON_NULL) {
-        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
-                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid displayName",
-                                           out_status, out_reason, out_content_type, out_body);
-        return false;
-      }
-      delta.has_display_name = true;
-      delta.display_name = (jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_cstr("");
-      mod = true;
-    }
-    const femu_json_val_t *jpu = femu_json_object_get(jur, femu_slice_from_cstr("photoUrl"));
-    if (jpu == NULL) jpu = femu_json_object_get(jur, femu_slice_from_cstr("photoURL"));
-    if (jpu != NULL) {
-      if (jpu->kind != FEMU_JSON_STRING && jpu->kind != FEMU_JSON_NULL) {
-        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
-                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid photoUrl",
-                                           out_status, out_reason, out_content_type, out_body);
-        return false;
-      }
-      delta.has_photo_url = true;
-      delta.photo_url = (jpu->kind == FEMU_JSON_STRING) ? jpu->u.str_val : femu_slice_from_cstr("");
-      mod = true;
-    }
-    const femu_json_val_t *jdis = femu_json_object_get(jur, femu_slice_from_cstr("disabled"));
-    if (jdis != NULL) {
-      if (jdis->kind != FEMU_JSON_BOOL) {
-        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
-                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid disabled",
-                                           out_status, out_reason, out_content_type, out_body);
-        return false;
-      }
-      delta.has_disabled = true;
-      delta.disabled = jdis->u.bool_val;
-      mod = true;
-    }
-    const femu_json_val_t *jev = femu_json_object_get(jur, femu_slice_from_cstr("emailVerified"));
-    if (jev != NULL) {
-      if (jev->kind != FEMU_JSON_BOOL) {
-        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
-                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid emailVerified",
-                                           out_status, out_reason, out_content_type, out_body);
-        return false;
-      }
-      delta.has_email_verified = true;
-      delta.email_verified = jev->u.bool_val;
-      mod = true;
-    }
-    const femu_json_val_t *jcc = femu_json_object_get(jur, femu_slice_from_cstr("customClaims"));
-    if (jcc != NULL) {
-      if (jcc->kind == FEMU_JSON_OBJECT) {
-        femu_json_val_t *cc_box = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
-        if (cc_box == NULL) {
-          (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-          return false;
-        }
-        *cc_box = *jcc;
-        delta.has_custom_claims = true;
-        delta.custom_claims = cc_box;
-        mod = true;
-      } else if (jcc->kind == FEMU_JSON_NULL) {
-        delta.has_custom_claims = true;
-        delta.custom_claims = NULL;
-        mod = true;
-      } else {
-        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
-                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid customClaims",
-                                           out_status, out_reason, out_content_type, out_body);
-        return false;
-      }
-    }
-    const femu_json_val_t *jsc = femu_json_object_get(jur, femu_slice_from_cstr("sessionClaims"));
-    if (jsc != NULL && jsc->kind != FEMU_JSON_NULL) {
-      if (jsc->kind != FEMU_JSON_OBJECT) {
-        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
-                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid sessionClaims",
-                                           out_status, out_reason, out_content_type, out_body);
-        return false;
-      }
-      if (out_session_claims != NULL) {
-        femu_json_val_t *sc_box = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
-        if (sc_box == NULL) {
-          (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-          return false;
-        }
-        *sc_box = *jsc;
-        *out_session_claims = sc_box;
-      }
-    }
-
-    if (u != NULL && mod) {
-      auth_apply_blocking_delta(u, &delta);
-      if (out_modified_user) *out_modified_user = true;
-    }
-    if (out_delta) *out_delta = delta;
+  if (jur == NULL) return true;
+  /* From here on the function answered but its answer may not be applicable: a 400 that creates nothing
+   * (reference `apply_blocking_response`, answered with `error(400, &reason)`). */
+  char why[160];
+  why[0] = '\0';
+  auth_blocking_delta_t delta;
+  memset(&delta, 0, sizeof(delta));
+  bool mod = false;
+  const femu_json_val_t *custom_claims = NULL;
+  const femu_json_val_t *session_claims = NULL;
+  size_t custom_len = 0U, session_len = 0U;
+  const femu_json_val_t *jmask =
+      jur->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jur, femu_slice_from_cstr("updateMask")) : NULL;
+  if (jur->kind != FEMU_JSON_OBJECT) {
+    snprintf(why, sizeof(why), "Response userRecord must be an object.");
+  } else if (jmask == NULL || jmask->kind != FEMU_JSON_STRING) {
+    snprintf(why, sizeof(why), "Response UserRecord is missing updateMask.");
   }
+  femu_slice_t mask = why[0] == '\0' ? jmask->u.str_val : femu_slice_from_cstr("");
+  for (size_t at = 0U; why[0] == '\0' && at <= mask.len;) {
+    size_t end = at;
+    while (end < mask.len && mask.ptr[end] != (uint8_t)',') end++;
+    size_t lo = at, hi = end;
+    while (lo < hi && auth_is_ascii_space(mask.ptr[lo])) lo++;
+    while (hi > lo && auth_is_ascii_space(mask.ptr[hi - 1U])) hi--;
+    femu_slice_t field = femu_slice_from_bytes(mask.ptr + lo, hi - lo);
+    at = end + 1U;
+    const femu_json_val_t *jv = femu_json_object_get(jur, field);
+    if (femu_slice_eq(field, femu_slice_from_cstr("displayName"))) {
+      delta.has_display_name = true;
+      if (!auth_blocking_string(jv, arena, &delta.display_name)) goto oom;
+      mod = true;
+    } else if (femu_slice_eq(field, femu_slice_from_cstr("photoUrl"))) {
+      delta.has_photo_url = true;
+      if (!auth_blocking_string(jv, arena, &delta.photo_url)) goto oom;
+      mod = true;
+    } else if (femu_slice_eq(field, femu_slice_from_cstr("disabled"))) {
+      delta.has_disabled = true;
+      delta.disabled = auth_blocking_truthy(jv);
+      mod = true;
+    } else if (femu_slice_eq(field, femu_slice_from_cstr("emailVerified"))) {
+      delta.has_email_verified = true;
+      delta.email_verified = auth_blocking_truthy(jv);
+      mod = true;
+    } else if (femu_slice_eq(field, femu_slice_from_cstr("customClaims"))) {
+      if (!auth_blocking_claims(jv, "customClaims", arena, &custom_claims, &custom_len, why, sizeof(why))) goto oom;
+    } else if (blocking_kind == 1U && femu_slice_eq(field, femu_slice_from_cstr("sessionClaims"))) {
+      if (!auth_blocking_claims(jv, "sessionClaims", arena, &session_claims, &session_len, why, sizeof(why))) goto oom;
+    }
+  }
+  if (why[0] == '\0' && custom_claims != NULL && session_claims != NULL) {
+    /* The merged object's length: both texts, one pair of braces less, a comma more unless one is empty,
+     * and without the members of customClaims that sessionClaims overrides. */
+    size_t merged = 0U;
+    if (!auth_merged_claims_js_len(custom_claims, session_claims, arena, &merged)) goto oom;
+    if (merged > FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS) {
+      snprintf(why, sizeof(why), "The customClaims and sessionClaims payloads should not exceed %u characters combined.",
+               (unsigned)FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS);
+    }
+  }
+  if (why[0] != '\0') {
+    char msg[224];
+    snprintf(msg, sizeof(msg), "BLOCKING_FUNCTION_ERROR_RESPONSE : ((%s))", why);
+    (void)femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", msg,
+                                       out_status, out_reason, out_content_type, out_body);
+    return false;
+  }
+  if (custom_claims != NULL) {
+    delta.has_custom_claims = true;
+    delta.custom_claims = custom_claims;
+    mod = true;
+  }
+  if (session_claims != NULL && out_session_claims != NULL) *out_session_claims = session_claims;
+  if (u != NULL && mod) {
+    auth_apply_blocking_delta(u, &delta);
+    if (out_modified_user) *out_modified_user = true;
+  }
+  if (out_delta) *out_delta = delta;
   return true;
+oom:
+  (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  return false;
 }
 
 static bool auth_run_blocking_hook(femu_services_t *svc,

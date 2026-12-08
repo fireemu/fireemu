@@ -12535,7 +12535,7 @@ static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
 
   /* 3. beforeCreate's response disables the new account: beforeSignIn still runs (and sees it disabled),
    *    the request is USER_DISABLED, and the disabled account is kept. */
-  stub.overrides[0] = "{\"userRecord\":{\"disabled\":true}}";
+  stub.overrides[0] = "{\"userRecord\":{\"disabled\":true,\"updateMask\":\"disabled\"}}";
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"dis-create@example.com\",\"password\":\"pw123456\"}"),
                         xh, &xhc, &rbody) == 400U);
@@ -12546,7 +12546,7 @@ static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
   stub.overrides[0] = NULL;
 
   /* 4. beforeSignIn's response disables the new account: USER_DISABLED, the disabled account is kept. */
-  stub.overrides[1] = "{\"userRecord\":{\"disabled\":true}}";
+  stub.overrides[1] = "{\"userRecord\":{\"disabled\":true,\"updateMask\":\"disabled\"}}";
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"dis-signin@example.com\",\"password\":\"pw123456\"}"),
                         xh, &xhc, &rbody) == 400U);
@@ -12563,7 +12563,7 @@ static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
 
   /* A disabling beforeCreate followed by a refusing beforeSignIn answers the refusal (it takes precedence
    * over USER_DISABLED) and keeps the account disabled. */
-  stub.overrides[0] = "{\"userRecord\":{\"disabled\":true}}";
+  stub.overrides[0] = "{\"userRecord\":{\"disabled\":true,\"updateMask\":\"disabled\"}}";
   stub.reject_kind = 1;
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"dis-refused@example.com\",\"password\":\"pw123456\"}"),
@@ -12577,10 +12577,10 @@ static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
   /* A beforeSignIn response that cannot be applied (or is not a JSON object the server can use as one) is
    * different: an unusable field ends the request with nothing created, while an unparseable body counts
    * as the function's own failure and keeps the account, as a thrown error does. */
-  stub.overrides[1] = "{\"userRecord\":{\"displayName\":7}}";
+  stub.overrides[1] = "{\"userRecord\":{\"customClaims\":7,\"updateMask\":\"customClaims\"}}";
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"bad-field@example.com\",\"password\":\"pw123456\"}"),
-                        xh, &xhc, &rbody) == 503U);
+                        xh, &xhc, &rbody) == 400U);
   CHECK(!r4_account_exists(&svc, &arena, now, "{\"email\":[\"bad-field@example.com\"]}", NULL));
   CHECK(stub.staged_creates == 4U);
   stub.overrides[1] = "[1,2";
@@ -12816,6 +12816,147 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
   femu_arena_destroy(&reentrant_arena);
 }
 
+/* How a blocking function's `userRecord` answer is applied (reference `identity_toolkit.rs`,
+ * `apply_blocking_response`): it must be an object with a string `updateMask`; only the members the mask
+ * names are applied; `displayName`/`photoUrl` take a string (a number or boolean as its text, anything else
+ * clears), `disabled`/`emailVerified` take JavaScript truthiness; `customClaims`/`sessionClaims` must be
+ * objects of at most 1000 characters without reserved names, and `sessionClaims` counts only at
+ * beforeSignIn. An answer that cannot be applied is a 400 and creates nothing. */
+static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
+  femu_arena_t arena, reentrant_arena;
+  CHECK(femu_arena_init(&arena, 2U * 1024U * 1024U));
+  CHECK(femu_arena_init(&reentrant_arena, 64U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  r3_blocking_stub_t stub;
+  memset(&stub, 0, sizeof(stub));
+  stub.svc = &svc;
+  stub.reentrant_arena = &reentrant_arena;
+  stub.now = now;
+  stub.reject_kind = -1;
+  svc.trigger_ctx = &stub;
+  svc.on_auth_blocking = r3_blocking_stub;
+  svc.on_auth_stage_event = r3_auth_stage_event_stub;
+  svc.on_trigger_batch_commit = r3_trigger_batch_commit_stub;
+
+  static char big[1400];
+  {
+    /* {"k":"aaa…"} of 1001 characters: 8 of framing + 993 letters. */
+    size_t n = (size_t)snprintf(big, sizeof(big), "{\"userRecord\":{\"customClaims\":{\"k\":\"");
+    memset(big + n, 'a', 993U);
+    snprintf(big + n + 993U, sizeof(big) - n - 993U, "\"},\"updateMask\":\"customClaims\"}}");
+  }
+  static char fits[1400];
+  {
+    size_t n = (size_t)snprintf(fits, sizeof(fits), "{\"userRecord\":{\"customClaims\":{\"k\":\"");
+    memset(fits + n, 'a', 992U);
+    snprintf(fits + n + 992U, sizeof(fits) - n - 992U, "\"},\"updateMask\":\"customClaims\"}}");
+  }
+  const struct {
+    int kind; /* which hook answers */
+    const char *answer;
+    uint16_t want_status;
+    const char *want_in_body;   /* of the sign-up response, NULL = none */
+    const char *want_in_lookup; /* NULL = the account must not exist */
+    const char *not_in_lookup;
+  } cases[] = {
+      {0, "{\"userRecord\":{\"disabled\":true}}", 400U, "((Response UserRecord is missing updateMask.))", NULL, NULL},
+      {0, "{\"userRecord\":{\"disabled\":true,\"updateMask\":7}}", 400U, "((Response UserRecord is missing updateMask.))", NULL, NULL},
+      {0, "{\"userRecord\":[]}", 400U, "((Response userRecord must be an object.))", NULL, NULL},
+      {1, "{\"userRecord\":\"x\"}", 400U, "((Response userRecord must be an object.))", NULL, NULL},
+      /* Only what the mask names is applied. */
+      {0, "{\"userRecord\":{\"displayName\":\"Masked\",\"disabled\":true,\"updateMask\":\"displayName\"}}", 200U,
+       NULL, "\"displayName\":\"Masked\"", "\"disabled\":true"},
+      {0, "{\"userRecord\":{\"displayName\":\"Unmasked\",\"updateMask\":\"\"}}", 200U, NULL, "\"displayName\":\"\"", "Unmasked"},
+      /* Blank-padded names, a number as text, truthiness. */
+      {0, "{\"userRecord\":{\"displayName\":7,\"emailVerified\":\"yes\",\"updateMask\":\"displayName , emailVerified\"}}",
+       200U, NULL, "\"displayName\":\"7\"", NULL},
+      {0, "{\"userRecord\":{\"emailVerified\":\"yes\",\"updateMask\":\"emailVerified\"}}", 200U, NULL,
+       "\"emailVerified\":true", NULL},
+      {0, "{\"userRecord\":{\"emailVerified\":0,\"displayName\":true,\"updateMask\":\"emailVerified,displayName\"}}", 200U,
+       NULL, "\"displayName\":\"true\"", "\"emailVerified\":true"},
+      {0, "{\"userRecord\":{\"disabled\":\"\",\"updateMask\":\"disabled\"}}", 200U, NULL, "\"localId\"", "\"disabled\":true"},
+      /* A named member that is absent clears the text. */
+      {0, "{\"userRecord\":{\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"\"", NULL},
+      /* Unknown names and `photoURL` (not the wire name) are ignored. */
+      {0, "{\"userRecord\":{\"photoURL\":\"http://x/p.png\",\"updateMask\":\"photoURL,nope\"}}", 200U, NULL,
+       "\"localId\"", "p.png"},
+      {0, "{\"userRecord\":{\"photoUrl\":\"http://x/p.png\",\"updateMask\":\"photoUrl\"}}", 200U, NULL, "p.png", NULL},
+      /* Claims. */
+      {0, "{\"userRecord\":{\"customClaims\":null,\"updateMask\":\"customClaims\"}}", 400U,
+       "((Response has malformed customClaims.))", NULL, NULL},
+      {0, "{\"userRecord\":{\"updateMask\":\"customClaims\"}}", 400U, "((Response has malformed customClaims.))", NULL, NULL},
+      {1, "{\"userRecord\":{\"sessionClaims\":[1],\"updateMask\":\"sessionClaims\"}}", 400U,
+       "((Response has malformed sessionClaims.))", NULL, NULL},
+      {0, "{\"userRecord\":{\"sessionClaims\":[1],\"updateMask\":\"sessionClaims\"}}", 200U, NULL, "\"localId\"", NULL},
+      {0, "{\"userRecord\":{\"customClaims\":{\"aud\":\"x\"},\"updateMask\":\"customClaims\"}}", 400U,
+       "((Invalid customClaims: claim name \\\"aud\\\" is reserved.))", NULL, NULL},
+      {1, "{\"userRecord\":{\"sessionClaims\":{\"firebase\":1},\"updateMask\":\"sessionClaims\"}}", 400U,
+       "((Invalid sessionClaims: claim name \\\"firebase\\\" is reserved.))", NULL, NULL},
+      {0, "{\"userRecord\":{\"customClaims\":{\"role\":\"vip\"},\"updateMask\":\"customClaims\"}}", 200U, NULL,
+       "\"role\":\"vip\"", NULL},
+      {0, big, 400U, "((The customClaims payload should not exceed 1000 characters.))", NULL, NULL},
+      {0, fits, 200U, NULL, "\"k\":\"aaaa", NULL},
+      {1, "{\"userRecord\":{\"customClaims\":{\"a\":1},\"sessionClaims\":{\"b\":2},\"updateMask\":\"customClaims,sessionClaims\"}}",
+       200U, NULL, "\"a\":1", NULL},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    stub.overrides[0] = NULL;
+    stub.overrides[1] = NULL;
+    stub.overrides[cases[i].kind] = cases[i].answer;
+    char req[160], look[96];
+    snprintf(req, sizeof(req), "{\"email\":\"mask%zu@example.com\",\"password\":\"pw123456\"}", i);
+    snprintf(look, sizeof(look), "{\"email\":[\"mask%zu@example.com\"]}", i);
+    uint16_t st = m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                                  femu_slice_from_cstr(req), xh, &xhc, &rbody);
+    if (st != cases[i].want_status) fprintf(stderr, "mask case %zu: status %u body %.*s\n", i, st, (int)rbody.len, (const char *)rbody.ptr);
+    CHECK(st == cases[i].want_status);
+    if (cases[i].want_in_body != NULL) {
+      if (strstr((const char *)rbody.ptr, cases[i].want_in_body) == NULL) fprintf(stderr, "mask case %zu: body %.*s\n", i, (int)rbody.len, (const char *)rbody.ptr);
+      CHECK(strstr((const char *)rbody.ptr, cases[i].want_in_body) != NULL);
+      CHECK(strstr((const char *)rbody.ptr, "BLOCKING_FUNCTION_ERROR_RESPONSE : ") != NULL);
+    }
+    const char *lk = ts_lookup(&svc, &arena, now, look);
+    if (cases[i].want_in_lookup == NULL) {
+      CHECK(strstr(lk, "\"localId\"") == NULL);
+    } else {
+      if (strstr(lk, cases[i].want_in_lookup) == NULL) fprintf(stderr, "mask case %zu: lookup %s\n", i, lk);
+      CHECK(strstr(lk, cases[i].want_in_lookup) != NULL);
+    }
+    if (cases[i].not_in_lookup != NULL) CHECK(strstr(lk, cases[i].not_in_lookup) == NULL);
+  }
+
+  /* The two claim sets together are bounded as well. */
+  static char both[2200];
+  {
+    size_t n = (size_t)snprintf(both, sizeof(both), "{\"userRecord\":{\"customClaims\":{\"a\":\"");
+    memset(both + n, 'x', 600U);
+    n += 600U;
+    n += (size_t)snprintf(both + n, sizeof(both) - n, "\"},\"sessionClaims\":{\"b\":\"");
+    memset(both + n, 'y', 600U);
+    n += 600U;
+    snprintf(both + n, sizeof(both) - n, "\"},\"updateMask\":\"customClaims,sessionClaims\"}}");
+  }
+  stub.overrides[0] = NULL;
+  stub.overrides[1] = both;
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"email\":\"both@example.com\",\"password\":\"pw123456\"}"),
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr,
+               "((The customClaims and sessionClaims payloads should not exceed 1000 characters combined.))") != NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&reentrant_arena);
+  femu_arena_destroy(&arena);
+}
+
 /* Exhaustive matrix for the rule above: 4 sign-in paths x {new, existing} account x beforeCreate outcome
  * (new accounts only) x beforeSignIn outcome = 80 cases, each on a fresh service. */
 typedef enum { R4_PATH_PASSWORD = 0, R4_PATH_IDP, R4_PATH_EMAIL_LINK, R4_PATH_PHONE, R4_PATH_COUNT } r4_path_t;
@@ -12890,7 +13031,7 @@ static uint16_t r4_sign_in(femu_services_t *svc, femu_arena_t *arena, femu_i128_
 }
 
 static void r4_matrix_case(r4_path_t path, bool existing, r4_create_t create, r4_signin_t signin) {
-  static const char kDisable[] = "{\"userRecord\":{\"disabled\":true}}";
+  static const char kDisable[] = "{\"userRecord\":{\"disabled\":true,\"updateMask\":\"disabled\"}}";
   femu_arena_t arena, reentrant_arena;
   CHECK(femu_arena_init(&arena, 512U * 1024U));
   CHECK(femu_arena_init(&reentrant_arena, 16U * 1024U));
@@ -12923,7 +13064,7 @@ static void r4_matrix_case(r4_path_t path, bool existing, r4_create_t create, r4
   if (!existing && create == R4_CREATE_DISABLE) stub.overrides[0] = kDisable;
   if (signin == R4_SIGNIN_REFUSE && stub.reject_kind != 0) stub.reject_kind = 1;
   if (signin == R4_SIGNIN_DISABLE) stub.overrides[1] = kDisable;
-  if (signin == R4_SIGNIN_UNUSABLE_FIELD) stub.overrides[1] = "{\"userRecord\":{\"displayName\":7}}";
+  if (signin == R4_SIGNIN_UNUSABLE_FIELD) stub.overrides[1] = "{\"userRecord\":{\"customClaims\":7,\"updateMask\":\"customClaims\"}}";
   if (signin == R4_SIGNIN_UNPARSEABLE) stub.overrides[1] = "[1,2";
 
   uint16_t status = r4_sign_in(&svc, &arena, now, path, !existing, &body);
@@ -12958,8 +13099,8 @@ static void r4_matrix_case(r4_path_t path, bool existing, r4_create_t create, r4
         expect_disabled = !existing; /* an existing account is refused but not changed */
         break;
       case R4_SIGNIN_UNUSABLE_FIELD:
-        expect_status = 503U;
-        expect_text = "Invalid displayName";
+        expect_status = 400U;
+        expect_text = "Response has malformed customClaims";
         expect_exists = existing;
         break;
       default:
@@ -13910,6 +14051,7 @@ int main(void) {
   test_m7_refused_new_account_is_kept();
   test_m7_blocking_auth_new_account_matrix();
   test_m7_account_timestamps();
+  test_m7_blocking_response_update_mask();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
