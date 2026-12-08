@@ -2437,6 +2437,39 @@ static FEMU_TEST_NOINLINE void run_pict_http_h2c_grpc_wire(void) {
   CHECK(rows == 41U);
 }
 
+/* The uid an instance generates for its n-th generated account, computed here independently of the
+ * implementation: 28 characters of `[A-Za-z0-9]` (the reference's `random_id28`: ten base-62 digits per
+ * 64-bit word, least significant first) drawn from HMAC-SHA256 of the sequence number under the instance's
+ * CSPRNG secret. It cannot be predicted without the secret and is the same after a snapshot restore. */
+static void tu_generated_uid(const femu_services_t *svc, uint64_t seq, char out[29]) {
+  static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  uint8_t msg[21] = "femu-auto-uid";
+  uint8_t mac[32];
+  for (size_t i = 0U; i < 8U; i++) msg[13U + i] = (uint8_t)(seq >> (56U - 8U * i));
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  size_t n = 0U;
+  for (size_t w = 0U; w < 3U; w++) {
+    uint64_t word = 0ULL;
+    for (size_t i = 0U; i < 8U; i++) word = (word << 8U) | mac[w * 8U + i];
+    for (size_t d = 0U; d < 10U && n < 28U; d++) {
+      out[n++] = kAlphabet[word % 62ULL];
+      word /= 62ULL;
+    }
+  }
+  out[28] = '\0';
+}
+
+/* `fmt` with its one `%s` replaced by the n-th generated uid; the text lives until four later calls. */
+static const char *tu_body(const femu_services_t *svc, const char *fmt, uint64_t seq) {
+  static char bodies[4][512];
+  static size_t next = 0U;
+  char uid[29];
+  char *out = bodies[next++ % 4U];
+  tu_generated_uid(svc, seq, uid);
+  snprintf(out, sizeof(bodies[0]), fmt, uid);
+  return out;
+}
+
 /* Drive non-blocking loopback exchange against `femu_server_t` in the same process */
 static size_t loopback_exchange(femu_server_t *srv,
                                 uint16_t port,
@@ -5338,13 +5371,13 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
-  /* Auto-generated UID #1 (`femuUser00000000000000000001`) -> restore `"cnt-s0"` -> next auto-UID MUST be `femuUser00000000000000000001` again! */
+  /* Auto-generated UID #1 (generated uid #1) -> restore `"cnt-s0"` -> next auto-UID MUST be generated uid #1 again! */
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "\"localId\":\"femuUser00000000000000000001\"") != NULL);
+  CHECK(strstr((const char *)resp, tu_body(&srv.services, "\"localId\":\"%s\"", 1)) != NULL);
 
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/snapshots/cnt-s0:restore HTTP/1.1\r\n"
@@ -5368,7 +5401,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
                sizeof(kSignA) - 1U, kSignA);
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "\"localId\":\"femuUser00000000000000000001\"") != NULL);
+  CHECK(strstr((const char *)resp, tu_body(&srv.services, "\"localId\":\"%s\"", 1)) != NULL);
   const char *body_a = strstr((const char *)resp, "\r\n\r\n");
   femu_json_val_t ja;
   CHECK(body_a != NULL && femu_json_parse(femu_slice_from_cstr(body_a + 4), &arena, &ja) == FEMU_JSON_OK);
@@ -5386,12 +5419,12 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
                sizeof(kSignB) - 1U, kSignB);
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
-  /* Admin sets custom claims on `femuUser00000000000000000001` */
-  static const char kAdminClaim[] = "{\"localId\":\"femuUser00000000000000000001\",\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\"}";
+  /* Admin sets custom claims on generated uid #1 */
+  const char *kAdminClaim = tu_body(&srv.services, "{\"localId\":\"%s\",\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\"}", 1);
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:update HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-               sizeof(kAdminClaim) - 1U, kAdminClaim);
+               strlen(kAdminClaim), kAdminClaim);
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
@@ -9617,24 +9650,24 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
                         femu_slice_from_cstr("{\"requestUri\":\"https://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.a.sig\"}"),
                         xh, &xhc, &rbody) == 400U);
 
-  /* Wipe accounts to test deterministic auto-UID skipping over custom `localId` accounts (`femuUser00000000000000000001`, `femuUser00000000000000000003`) */
+  /* Wipe accounts to test deterministic auto-UID skipping over custom `localId` accounts (generated uid #1, generated uid #3) */
   femu_services_reset_all(&svc);
   femu_arena_destroy(&arena);
   CHECK(femu_arena_init(&arena, 256U * 1024U));
 
   /* 3. Auto-UID collision avoidance across `signUp`, `signInWithIdp`, `signInWithEmailLink`, `signInWithPhoneNumber` */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
-                        femu_slice_from_cstr("{\"localId\":\"femuUser00000000000000000001\",\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}", 1)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
-                        femu_slice_from_cstr("{\"localId\":\"femuUser00000000000000000003\",\"email\":\"custom3@example.com\",\"password\":\"pw333333\"}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"custom3@example.com\",\"password\":\"pw333333\"}", 3)),
                         xh, &xhc, &rbody) == 200U);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{}"), xh, &xhc, &rbody) == 200U);
   char got_uid[64];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "femuUser00000000000000000002") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 2)) == 0);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-old%22%2C%22email%22%3A%22g4%40example.com%22%7D\"}"),
@@ -9642,7 +9675,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char u4_tok[1024];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", u4_tok, sizeof(u4_tok)));
-  CHECK(strcmp(got_uid, "femuUser00000000000000000004") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 4)) == 0);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"link5@example.com\",\"returnOobLink\":true}"),
@@ -9654,7 +9687,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithEmailLink", "", NULL, 0U,
                         femu_slice_from_cstr(link_req), xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "femuUser00000000000000000005") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 5)) == 0);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendVerificationCode", "", NULL, 0U,
                         femu_slice_from_cstr("{\"phoneNumber\":\"+819011112222\"}"), xh, &xhc, &rbody) == 200U);
@@ -9668,9 +9701,9 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPhoneNumber", "", NULL, 0U,
                         femu_slice_from_cstr(ph_req), xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "femuUser00000000000000000006") == 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 6)) == 0);
 
-  /* Verify `femuUser00000000000000000001` (`custom1@example.com`) was never overwritten! */
+  /* Verify generated uid #1 (`custom1@example.com`) was never overwritten! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
                         xh, &xhc, &rbody) == 200U);
@@ -9683,12 +9716,12 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
            u4_tok);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr(relink_req), xh, &xhc, &rbody) == 200U);
-  /* Signing in with `g-old` (and a different email) must NOT resolve `femuUser00000000000000000004` now! */
+  /* Signing in with `g-old` (and a different email) must NOT resolve generated uid #4 now! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-old%22%2C%22email%22%3A%22g-other%40example.com%22%7D\"}"),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
-  CHECK(strcmp(got_uid, "femuUser00000000000000000004") != 0);
+  CHECK(strcmp(got_uid, tu_body(&svc, "%s", 4)) != 0);
 
   /* Unverified password account recycled by verified IDP sign-in (`emailRecycled:true`):
    * pre-recycle password, `idToken`, AND `refreshToken` must ALL be invalidated! */
@@ -9749,10 +9782,10 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char voob[96];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "oobCode", voob, sizeof(voob)));
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"femuUser00000000000000000005\",\"email\":\"link5-changed@example.com\",\"displayName\":\"Alice\",\"photoUrl\":\"http://p\"}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"link5-changed@example.com\",\"displayName\":\"Alice\",\"photoUrl\":\"http://p\"}", 5)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:lookup", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":[\"femuUser00000000000000000005\"]}"), xh, &xhc, &rbody) == 200U);
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":[\"%s\"]}", 5)), xh, &xhc, &rbody) == 200U);
   CHECK(strstr((const char *)rbody.ptr, "\"emailVerified\":false") != NULL);
   char voob_req[192];
   snprintf(voob_req, sizeof(voob_req), "{\"oobCode\":\"%s\"}", voob);
@@ -9761,12 +9794,12 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
 
   /* `deleteAttribute`, `deleteProvider`, and `disableUser` (`USER_DISABLED` on login & `/v1/token`) */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"femuUser00000000000000000005\",\"deleteAttribute\":[\"DISPLAY_NAME\",\"PHOTO_URL\"]}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"deleteAttribute\":[\"DISPLAY_NAME\",\"PHOTO_URL\"]}", 5)),
                         xh, &xhc, &rbody) == 200U);
   /* A cleared attribute is absent from the answer (reference `account_update_answer`). */
   CHECK(strstr((const char *)rbody.ptr, "displayName") == NULL && strstr((const char *)rbody.ptr, "photoUrl") == NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"femuUser00000000000000000004\",\"deleteProvider\":[\"google.com\"]}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"deleteProvider\":[\"google.com\"]}", 4)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
@@ -9774,7 +9807,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char c1_rt[512];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", c1_rt, sizeof(c1_rt)));
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:update", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"localId\":\"femuUser00000000000000000001\",\"disableUser\":true}"),
+                        femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"disableUser\":true}", 1)),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithPassword", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}"),
@@ -9793,9 +9826,9 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"expression\":[{\"unknownField\":\"x\"}]}"),
                         xh, &xhc, &rbody) == 400U);
-  /* Item 1 prioritizes `email` over conflicting `userId`; Item 2 unions `phoneNumber` (`femuUser00000000000000000006`) => 2 matches! */
+  /* Item 1 prioritizes `email` over conflicting `userId`; Item 2 unions `phoneNumber` (generated uid #6) => 2 matches! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
-                        femu_slice_from_cstr("{\"expression\":[{\"email\":\"custom1@example.com\",\"userId\":\"femuUser00000000000000000999\"},{\"phoneNumber\":\"+819011112222\"}]}"),
+                        femu_slice_from_cstr("{\"expression\":[{\"email\":\"custom1@example.com\",\"userId\":\"no-such-user-999\"},{\"phoneNumber\":\"+819011112222\"}]}"),
                         xh, &xhc, &rbody) == 200U &&
         strstr((const char *)rbody.ptr, "\"recordsCount\":\"2\"") != NULL);
 
@@ -13732,7 +13765,7 @@ static FEMU_TEST_NOINLINE void test_m8_admin_account_lifecycle(void) {
   }
   /* A generated uid has the official shape. */
   CHECK(al_req(&c, true, "POST", kAccounts, "{}") == 200U);
-  CHECK(al_has(&c, "\"localId\":\"femuUser00000000000000000001\"") && al_has(&c, "\"email\":\"\""));
+  CHECK(al_has(&c, tu_body(c.svc, "\"localId\":\"%s\"", 1)) && al_has(&c, "\"email\":\"\""));
 
   /* 2. The refresh answer carries the ID token as `access_token` too (the client SDK reads that member). */
   static char refresh[512], id_token[4096], req[4600];

@@ -669,16 +669,42 @@ static bool load_user_by_uid(const femu_cow_btree_t *tree,
   return true;
 }
 
-static bool alloc_unique_auto_uid(const femu_cow_btree_t *tree,
+#define FEMU_AUTH_GENERATED_UID_CHARS 28U
+
+/* A generated uid of the official shape (`store.rs`, `random_id28`): 28 characters of `[A-Za-z0-9]`, ten
+ * base-62 digits per 64-bit word (62^10 < 2^60, so each draw is a fair index). The reference draws the words
+ * from its seeded generator; here they are HMAC-SHA256 of the sequence number under the instance's CSPRNG
+ * secret, so a uid cannot be predicted from earlier ones, and the n-th generated uid of an instance is the
+ * same again after a snapshot restore rewinds the sequence. */
+static void auth_generated_uid(femu_slice_t secret, uint64_t seq, char out[FEMU_AUTH_GENERATED_UID_CHARS]) {
+  static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  uint8_t msg[21];
+  uint8_t mac[32];
+  memcpy(msg, "femu-auto-uid", 13U);
+  femu_tx_pack_u64_be(msg + 13U, seq);
+  femu_hmac_sha256(secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  size_t n = 0U;
+  for (size_t w = 0U; w < 3U; w++) {
+    uint64_t word = 0ULL;
+    for (size_t i = 0U; i < 8U; i++) word = (word << 8U) | mac[w * 8U + i];
+    for (size_t d = 0U; d < 10U && n < FEMU_AUTH_GENERATED_UID_CHARS; d++) {
+      out[n++] = kAlphabet[word % 62ULL];
+      word /= 62ULL;
+    }
+  }
+}
+
+static bool alloc_unique_auto_uid(femu_slice_t secret,
+                                  const femu_cow_btree_t *tree,
                                   uint64_t start_seq,
                                   femu_arena_t *arena,
                                   femu_slice_t *out_uid,
                                   uint64_t *out_next_seq) {
   uint64_t seq = start_seq < 1ULL ? 1ULL : start_seq;
   for (;;) {
-    char auto_uid[48];
-    int un = snprintf(auto_uid, sizeof(auto_uid), "femuUser%020" PRIu64, seq);
-    femu_slice_t cand = femu_slice_from_bytes((const uint8_t *)auto_uid, (size_t)un);
+    char auto_uid[FEMU_AUTH_GENERATED_UID_CHARS];
+    auth_generated_uid(secret, seq, auto_uid);
+    femu_slice_t cand = femu_slice_from_bytes((const uint8_t *)auto_uid, sizeof(auto_uid));
     femu_slice_t uk = auth_uid_key(arena, cand);
     if (uk.ptr == NULL) return false;
     femu_slice_t dummy;
@@ -2450,7 +2476,7 @@ static bool auth_admin_create(femu_services_t *svc,
   uint64_t next_seq = svc->next_uid_seq;
   bool generated = want.uid.len == 0U;
   if (generated) {
-    if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &rec.uid, &next_seq)) {
+    if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &rec.uid, &next_seq)) {
       return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
     }
   } else {
@@ -3691,7 +3717,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (jlid != NULL && jlid->kind == FEMU_JSON_STRING && jlid->u.str_val.len > 0U) {
       uid = jlid->u.str_val;
     } else {
-      if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &uid, &next_seq_after)) {
+      if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &uid, &next_seq_after)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       svc->next_uid_seq = next_seq_after;
@@ -4341,7 +4367,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           target_u.email_verified = true;
         }
       } else {
-        if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &target_u.uid, &next_seq_after)) {
+        if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &target_u.uid, &next_seq_after)) {
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         target_u.email = a_email;
@@ -5097,7 +5123,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
     } else {
-      if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
+      if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       urec.email = jem->u.str_val;
@@ -5363,7 +5389,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
         }
       } else {
-        if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
+        if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         urec.phone_number = phone;
