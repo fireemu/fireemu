@@ -14616,6 +14616,191 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_project_config(void) {
   femu_arena_destroy(&arena);
 }
 
+/* The code an authenticator shows for a base32 secret at a Unix second. */
+static const char *mf_totp_code(const char *secret_b32, int64_t unix_sec) {
+  static char out[4][8];
+  static size_t next = 0U;
+  uint8_t raw[64];
+  size_t raw_len = 0U;
+  CHECK(femu_base32_decode(femu_slice_from_cstr(secret_b32), raw, sizeof(raw), &raw_len));
+  char *code = out[next++ % 4U];
+  (void)snprintf(code, 8U, "%06u", femu_hotp(femu_slice_from_bytes(raw, raw_len), (uint64_t)(unix_sec / 30), 6U));
+  return code;
+}
+
+/* The TOTP second factor (reference `mfa_enrollment_start` and `finalize_totp_enrollment`, `finalize_totp_sign_in`,
+ * `emulator_totp_codes`, `mfa.rs` `match_step_window`): it is offered only while the project enables it; the
+ * shared secret is answered once and never read back; an enrollment session belongs to its account and lives 15
+ * minutes; a code is accepted within the project's window, once; a refusal changes nothing. */
+static FEMU_TEST_NOINLINE void test_m8_mfa_totp(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  int64_t t = 1700004000LL; /* 2023-11-14T23:20:00Z, the start of a 30-second step */
+  c.now = femu_i128_from_sec_nanos(t, 0U);
+  static char tara[4096], uma[4096], token[4096], secret[64], session[96], factor[64], pending[256], other[256];
+  static const char kStart[] = "/v2/accounts/mfaEnrollment:start";
+  static const char kFinalize[] = "/v2/accounts/mfaEnrollment:finalize";
+  static const char kSignInFinalize[] = "/v2/accounts/mfaSignIn:finalize";
+  static const char kCodes[] = "/emulator/v1/projects/p1/totpCodes";
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+               "{\"users\":[{\"localId\":\"tara\",\"email\":\"tara@example.com\",\"emailVerified\":true},"
+               "{\"localId\":\"uma\",\"email\":\"uma@example.com\",\"emailVerified\":true}]}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"tara\",\"password\":\"password123\"}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"uma\",\"password\":\"password123\"}") == 200U);
+  mf_password_session(&c, "tara@example.com", tara, sizeof(tara));
+  mf_password_session(&c, "uma@example.com", uma, sizeof(uma));
+  const char *tara_start = mf_fmt("{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tara);
+
+  /* 1. Off until the project enables it. */
+  CHECK(al_req(&c, false, "POST", kStart, tara_start) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))\""));
+  CHECK(al_req_q(&c, "PATCH", "/v2/projects/p1/config", "updateMask=mfa",
+                 "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\","
+                 "\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+
+  /* 2. The start answers the secret and a session ending 15 minutes later. */
+  CHECK(al_req(&c, false, "POST", kStart, tara_start) == 200U);
+  CHECK(al_has(&c, "{\"totpSessionInfo\":{\"finalizeEnrollmentTime\":\"2023-11-14T23:35:00Z\",\"hashingAlgorithm\":\"SHA1\","
+                   "\"periodSec\":30,\"sessionInfo\":\"enroll-"));
+  CHECK(al_has(&c, "\"verificationCodeLength\":6}}"));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "sharedSecretKey", secret, sizeof(secret)) && strlen(secret) == 32U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "sessionInfo", session, sizeof(session)));
+  CHECK(strlen(session) == 27U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"tara\"]}") == 200U);
+  CHECK(!al_has(&c, secret) && !al_has(&c, "mfaInfo"));
+  CHECK(al_req(&c, false, "GET", kCodes, "") == 200U);
+  CHECK(al_body_is(&c, mf_fmt("{\"totpCodes\":[{\"alreadyUsed\":false,\"clockRunning\":true,\"code\":\"%s\","
+                              "\"pendingEnrollment\":true,\"periodSeconds\":30,\"secondsRemaining\":30,\"uid\":\"tara\"}]}",
+                              mf_totp_code(secret, t))));
+  CHECK(!al_has(&c, secret));
+
+  /* 3. Refusals: another account's session, a wrong or malformed code, an ineligible name; none spends the
+   *    session. */
+  const char *code_now = mf_totp_code(secret, t);
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                      uma, session, code_now)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  const char *wrong = strcmp(code_now, "000000") == 0 ? "000001" : "000000";
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                      tara, session, wrong)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_CODE\""));
+  static const char *const kMalformed[] = {"\"12345678901\"", "\"12a456\"", "\"\"", "-1", "null"};
+  for (size_t i = 0U; i < sizeof(kMalformed) / sizeof(kMalformed[0]); i++) {
+    CHECK(al_req(&c, false, "POST", kFinalize,
+                 mf_fmt("{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":%s}}",
+                        tara, session, kMalformed[i])) == 400U);
+    CHECK(al_has(&c, "INVALID_CODE : missing sessionInfo or verificationCode"));
+  }
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"displayName\":\"a\\u0001\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\","
+                      "\"verificationCode\":\"%s\"}}", tara, session, code_now)) == 400U);
+  CHECK(al_req(&c, false, "GET", kCodes, "") == 200U && al_has(&c, "\"pendingEnrollment\":true"));
+
+  /* 4. The finalize enrols the factor and names it in the new tokens; the code shown now is used. */
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"displayName\":\"app\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\","
+                      "\"verificationCode\":%d}}", tara, session, atoi(code_now))) == 200U);
+  CHECK(al_has(&c, "{\"idToken\":") && al_has(&c, "\"refreshToken\":") && !al_has(&c, secret));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", token, sizeof(token)));
+  CHECK(strstr(al_token_claims(&arena, token), "\"sign_in_second_factor\":\"totp\"") != NULL);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"tara\"]}") == 200U);
+  CHECK(al_has(&c, "\"displayName\":\"app\",\"enrolledAt\":\"2023-11-14T23:20:00Z\",\"totpInfo\":{}}") && !al_has(&c, secret));
+  const char *mi = strstr((const char *)c.body.ptr, "\"mfaInfo\":[");
+  CHECK(mi != NULL && m6_json_extract_string_field(mi, "mfaEnrollmentId", factor, sizeof(factor)) && strlen(factor) == 28U);
+  CHECK(strstr(al_token_claims(&arena, token), mf_fmt("\"second_factor_identifier\":\"%s\"", factor)) != NULL);
+  CHECK(al_req(&c, false, "GET", kCodes, "") == 200U);
+  CHECK(al_body_is(&c, mf_fmt("{\"totpCodes\":[{\"advanceSeconds\":30,\"alreadyUsed\":true,\"clockRunning\":true,\"code\":\"%s\","
+                              "\"displayName\":\"app\",\"mfaEnrollmentId\":\"%s\",\"periodSeconds\":30,"
+                              "\"secondsRemaining\":30,\"uid\":\"tara\"}]}", code_now, factor)));
+  CHECK(al_req(&c, false, "POST", kFinalize,
+               mf_fmt("{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                      tara, session, code_now)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+  CHECK(al_req(&c, false, "POST", kStart, mf_fmt("{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", token)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"SECOND_FACTOR_EXISTS\""));
+
+  /* 5. A password sign-in stops at the factor; the used code is refused as used, other faults by name, and the
+   *    pending sign-in stays. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"tara@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(!al_has(&c, "idToken") && al_has(&c, "\"totpInfo\":{}"));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending, sizeof(pending)));
+  const char *sign_in = "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"totpVerificationInfo\":{\"verificationCode\":\"%s\"}}";
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, pending, factor, code_now)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_CODE : verification code already used\""));
+  c.now = femu_i128_from_sec_nanos(t + 30, 0U);
+  const char *code_next = mf_totp_code(secret, t + 30);
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, pending, "not-a-factor", code_next)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"MFA_ENROLLMENT_NOT_FOUND\""));
+  CHECK(al_req(&c, false, "POST", kSignInFinalize,
+               mf_fmt(sign_in, pending, factor, strcmp(code_next, "000000") == 0 ? "000001" : "000000")) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_CODE\""));
+  snprintf(other, sizeof(other), "%s", pending);
+  other[strlen(other) - 1U] = other[strlen(other) - 1U] == 'A' ? 'B' : 'A';
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, other, factor, code_next)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
+
+  /* 6. The next step's code completes it once, naming the first factor and the TOTP factor. */
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, pending, factor, code_next)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", token, sizeof(token)));
+  CHECK(strstr(al_token_claims(&arena, token), "\"sign_in_provider\":\"password\"") != NULL &&
+        strstr(al_token_claims(&arena, token), "\"sign_in_second_factor\":\"totp\"") != NULL);
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, pending, factor, code_next)) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_MFA_PENDING_CREDENTIAL\""));
+
+  /* 7. Within the window a step ahead is accepted; an older one is used. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"tara@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "mfaPendingCredential", pending, sizeof(pending)));
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, pending, factor, code_now)) == 400U);
+  CHECK(al_has(&c, "verification code already used"));
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, pending, factor, mf_totp_code(secret, t + 90))) == 400U);
+  CHECK(al_req(&c, false, "POST", kSignInFinalize, mf_fmt(sign_in, pending, factor, mf_totp_code(secret, t + 60))) == 200U);
+
+  /* 8. uma starts an enrollment of its own. */
+  CHECK(al_req(&c, false, "POST", kStart, mf_fmt("{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", uma)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "sessionInfo", session, sizeof(session)));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "sharedSecretKey", secret, sizeof(secret)));
+
+  /* 9. A session ends after 15 minutes: the late finalize is refused as expired, and then the session is gone. */
+  c.now = femu_i128_from_sec_nanos(t + 30 + 901, 0U);
+  const char *late = mf_fmt("{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                            uma, session, mf_totp_code(secret, t + 30 + 901));
+  CHECK(al_req(&c, false, "POST", kFinalize, late) == 400U);
+  CHECK(al_has(&c, "\"message\":\"SESSION_EXPIRED\""));
+  CHECK(al_req(&c, false, "POST", kFinalize, late) == 400U);
+  CHECK(al_has(&c, "\"message\":\"INVALID_SESSION_INFO\""));
+
+  /* 10. The administrator's phone list competes with the TOTP factor for the budget (`check_phone_factors`), and
+   *     once accepted replaces it too. */
+  static const char kFivePhones[] =
+      "{\"localId\":\"tara\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550201\"},{\"phoneInfo\":\"+15555550202\"},"
+      "{\"phoneInfo\":\"+15555550203\"},{\"phoneInfo\":\"+15555550204\"},{\"phoneInfo\":\"+15555550205\"}]}}";
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", kFivePhones) == 400U);
+  CHECK(al_has(&c, "SECOND_FACTOR_LIMIT_EXCEEDED"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"tara\"]}") == 200U);
+  CHECK(al_has(&c, "\"totpInfo\":{}") && !al_has(&c, "+15555550201"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update",
+               "{\"localId\":\"tara\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550201\"}]}}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"tara\"]}") == 200U);
+  CHECK(!al_has(&c, "totpInfo") && al_has(&c, "+15555550201"));
+  CHECK(al_req(&c, false, "GET", kCodes, "") == 200U && !al_has(&c, factor));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* The administrator's factors (reference `parse_phone_factors`, `check_phone_factors`, `set_phone_factors`):
  * `mfaInfo` of a created account and `mfa.enrollments` of an update are phone factors with new ids; an update's
  * list replaces every factor and an empty `mfa` clears them; the whole list is judged before anything changes. */
@@ -22068,6 +22253,7 @@ int main(void) {
   test_m8_mfa_other_first_factors();
   test_m8_mfa_admin_factors();
   test_m8_mfa_project_config();
+  test_m8_mfa_totp();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
