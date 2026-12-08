@@ -14514,8 +14514,8 @@ static FEMU_TEST_NOINLINE void test_m7_r3_no_data_port_service_before_functions_
 }
 
 /* Reference parity for the Functions port (`fireemu-adapter-functions/src/http.rs` `resolve_route`,
- * `runtime.rs` `trigger_keys`):
- * the two 404 shapes and the trigger-key listing. */
+ * `runtime.rs` `trigger_keys` / `http_timeout_response`, and the SDK's `cors` middleware):
+ * the two 404 shapes, the trigger-key listing, callable CORS and the debug-feature environment. */
 static const char *m7_http_body(const uint8_t *resp) {
   const char *sep = strstr((const char *)resp, "\r\n\r\n");
   return sep != NULL ? sep + 4 : "";
@@ -14621,16 +14621,73 @@ static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_tim
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"region\":\"europe-west1\"") != NULL);
 
-  /* The worker does not outlive the server. */
+  /* 3. Callable CORS is what the SDK's `cors({origin: true, methods: "POST"})` answers: the preflight
+   *    reflects the origin and the requested headers, varies on both, and sets no max-age. */
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\r\nAccess-Control-Request-Method: POST\r\n"
+               "Access-Control-Request-Headers: content-type, x-custom\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "204 No Content") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin: https://app.example\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Vary: Origin, Access-Control-Request-Headers\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Methods: POST\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Headers: content-type, x-custom\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Max-Age") == NULL);
+
+  /* A preflight that names no headers allows none, and still varies on the request-headers field. */
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "204 No Content") != NULL);
+  CHECK(strcasestr((const char *)resp, "Vary: Origin, Access-Control-Request-Headers\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Headers") == NULL);
+
+  static const char kAddCall[] = "{\"data\":{\"a\":1,\"b\":2}}";
+  n = snprintf(req, sizeof(req),
+               "POST /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\r\nContent-Type: application/json\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAddCall) - 1U, kAddCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "{\"result\":{\"sum\":3}}") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin: https://app.example\r\n") != NULL);
+  CHECK(strcasestr((const char *)resp, "Vary: Origin\r\n") != NULL);
+
+  /* Without an Origin there is nothing to reflect (the middleware sets no wildcard). */
+  n = snprintf(req, sizeof(req),
+               "POST /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAddCall) - 1U, kAddCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strcasestr((const char *)resp, "Access-Control-Allow-Origin") == NULL);
+
+  /* Header injection: a bare LF inside a reflected header value is refused before any proxying. */
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /demo-route/us-central1/add HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: https://app.example\nX-Injected: 1\r\n"
+               "Access-Control-Request-Headers: a\nX-Injected: 2\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL);
+  CHECK(strcasestr((const char *)resp, "X-Injected") == NULL);
+
+  /* 4. The worker runs with the emulator profile's debug features, so `firebase-functions` wraps a
+   *    default `onRequest` handler in its CORS middleware; token verification is NOT skipped. */
   n = snprintf(req, sizeof(req),
                "GET /demo-route/us-central1/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"debugMode\":\"true\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"debugFeatures\":\"{\\\"enableCors\\\":true}\"") != NULL);
   const char *pid_at = strstr((const char *)resp, "\"pid\":");
   CHECK(pid_at != NULL);
   long worker_pid = pid_at != NULL ? strtol(pid_at + 6, NULL, 10) : 0L;
   CHECK(worker_pid > 1L);
 
+  /* The worker (with the handler still pending in it) does not outlive the server. */
   femu_server_destroy(&srv);
   if (worker_pid > 1L) {
     CHECK(kill((pid_t)worker_pid, 0) != 0 && errno == ESRCH);
