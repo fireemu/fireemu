@@ -103,6 +103,20 @@ make bench           # Run head-to-head benchmarks against Rust fireemu
 - `--firestore-port` serves Firestore (REST and gRPC) and, for older clients, Auth and Storage.
 - `--storage-port` serves Storage with the reference's emulator profile. Its GCS JSON API dialect (`/storage/v1`, `/upload`, `/download`, `copyTo`, `rewriteTo`, bucket listing) treats every caller as the owner and evaluates no rules, and it accepts unsigned (`alg: none`) ID tokens without checking `exp`, as the official emulator does. Any page served from another loopback origin can therefore read and write every object through it. The data port's Storage routes keep requiring `Bearer owner` for that dialect.
 
+ID tokens follow the reference's emulator profile, which is the official emulator's trust model: the emulator issues unsigned (`alg: none`) tokens, and any process on the loopback interface can mint its own. What such a self-made token gets:
+
+| Product | Accepted when | Caller | Revocation and accounts |
+| --- | --- | --- | --- |
+| Firestore (REST, gRPC, Listen) and Storage `/v0` on the data port | `aud` is the emulator's project and `sub` is a string | `sub`, whether or not the account exists | Not checked; `exp`, `iss` and `iat` are ignored |
+| Storage on `--storage-port` (`Bearer` and `Firebase` schemes) | `aud` is a non-empty string (any project) and `sub` is a string | `sub`, whether or not the account exists | Not checked; `exp` is ignored |
+| Identity Toolkit routes | `iss` and `aud` name the project, no tenant, not past `exp` + 300 s | `sub`, if that account exists and is enabled | `iat` before the account's `validSince` is `TOKEN_EXPIRED` |
+| Callable functions | `iss` and `aud` name the project, no tenant, `exp`/`iat`/`auth_time` in range | `sub`, if that account exists and is enabled | `auth_time` before `validSince` is refused (no `context.auth`) |
+
+- Claims of an unsigned token reach security rules as `request.auth.token` unchanged, as with `@firebase/rules-unit-testing` mock tokens.
+- No claim grants owner rights. Only the literal `Bearer owner` (and `Firebase owner` on the Storage port) is the owner.
+- Signed tokens cannot be verified (the emulator holds no signing key) and are refused; on the Storage port they are treated as anonymous.
+- Refresh tokens end when the account is deleted, disabled or recreated under the same uid; a password or email change does not end them. This includes an account an IdP sign-in takes over for a verified email: refresh tokens issued before the takeover keep working, as in the reference.
+
 ## Roadmap
 
 1. **Milestone 1 (Complete)**: Verification harness, `femu-base` (`femu_arena`, `femu_slice`, `femu_utf8`, resource paths), and `femu-codec` (`FemuPbWire`, `femu_order_key`, Firestore `Value` wire decoder).
