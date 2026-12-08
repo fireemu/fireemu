@@ -760,6 +760,25 @@ static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
   (void)femu_sbuf_put_json_str(&pb, u->uid);
   (void)femu_sbuf_puts(&pb, ",\"aud\":");
   (void)femu_sbuf_put_json_str(&pb, project_id);
+  /* The issuer and the authentication time (`claims.rs`, `IdTokenClaims`): the sign-in this session began
+   * with, which a refresh keeps; an account that never signed in is taken as authenticated now. */
+  {
+    static const char kIssuerPrefix[] = "https://securetoken.google.com/";
+    char auth_time_text[48];
+    int64_t auth_time = u->has_last_login_at ? auth_millis_whole_second(u->last_login_at_ms) : iat;
+    size_t issuer_len = sizeof(kIssuerPrefix) - 1U + project_id.len;
+    uint8_t *issuer = (uint8_t *)femu_arena_alloc(arena, issuer_len + 1U);
+    if (issuer == NULL) {
+      femu_sbuf_free(&pb);
+      return false;
+    }
+    memcpy(issuer, kIssuerPrefix, sizeof(kIssuerPrefix) - 1U);
+    if (project_id.len > 0U) memcpy(issuer + sizeof(kIssuerPrefix) - 1U, project_id.ptr, project_id.len);
+    (void)femu_sbuf_puts(&pb, ",\"iss\":");
+    (void)femu_sbuf_put_json_str(&pb, femu_slice_from_bytes(issuer, issuer_len));
+    int an = snprintf(auth_time_text, sizeof(auth_time_text), ",\"auth_time\":%" PRId64, auth_time);
+    (void)femu_sbuf_put(&pb, auth_time_text, (size_t)an);
+  }
   if (u->email.len > 0U) {
     (void)femu_sbuf_puts(&pb, ",\"email\":");
     (void)femu_sbuf_put_json_str(&pb, u->email);
@@ -789,6 +808,8 @@ static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
           femu_slice_eq(ck, femu_slice_from_cstr("aud")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("iat")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("exp")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("iss")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("auth_time")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("femu_tver")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("firebase"))) {
         continue;
@@ -816,6 +837,8 @@ static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
           femu_slice_eq(ck, femu_slice_from_cstr("aud")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("iat")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("exp")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("iss")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("auth_time")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("femu_tver")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("firebase"))) {
         continue;
@@ -2152,6 +2175,20 @@ static bool auth_mfa_enrollment_start(const femu_services_t *svc,
 }
 
 /* --- Shared Pieces of the Administrator's Account Routes --- */
+
+static size_t auth_json_array_count(const femu_json_val_t *obj, const char *name) {
+  const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
+  return (v != NULL && v->kind == FEMU_JSON_ARRAY) ? v->u.array_val.count : 0U;
+}
+
+/* Records a stored record as reported; `false` when it already was. */
+static bool auth_lookup_first_time(const uint8_t **seen, size_t *count, size_t cap, const uint8_t *record) {
+  for (size_t i = 0U; i < *count; i++) {
+    if (seen[i] == record) return false;
+  }
+  if (*count < cap) seen[(*count)++] = record;
+  return true;
+}
 
 static bool auth_reply_oom(femu_arena_t *arena,
                            uint16_t *out_status,
@@ -4036,11 +4073,21 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[");
     size_t em = 0U;
     const femu_json_val_t *jlids = femu_json_object_get(&jb, femu_slice_from_cstr("localId"));
+    /* An account named by several identifiers is reported once: its stored record is one place in the tree. */
+    size_t seen_cap = auth_json_array_count(&jb, "localId") + auth_json_array_count(&jb, "email") +
+                      auth_json_array_count(&jb, "phoneNumber") + 1U;
+    size_t seen_count = 0U;
+    const uint8_t **seen = (const uint8_t **)femu_arena_alloc(arena, seen_cap * sizeof(const uint8_t *));
+    if (seen == NULL) {
+      femu_sbuf_free(&rb);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
     if (jlids != NULL && jlids->kind == FEMU_JSON_ARRAY) {
       for (size_t i = 0U; i < jlids->u.array_val.count; i++) {
         if (jlids->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
         femu_slice_t uj;
         if (femu_btree_get(&svc->auth_store, auth_uid_key(arena, jlids->u.array_val.items[i].u.str_val), &uj)) {
+          if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
           bool written = false;
           if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
             femu_sbuf_free(&rb);
@@ -4057,6 +4104,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         femu_slice_t uid_r, uj;
         if (femu_btree_get(&svc->auth_store, auth_email_key(arena, jems->u.array_val.items[i].u.str_val), &uid_r) &&
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
+          if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
           bool written = false;
           if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
             femu_sbuf_free(&rb);
@@ -4074,6 +4122,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         femu_slice_t pk = auth_phone_key(arena, jphs->u.array_val.items[i].u.str_val);
         if (pk.ptr != NULL && femu_btree_get(&svc->auth_store, pk, &uid_r) &&
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
+          if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
           bool written = false;
           if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
             femu_sbuf_free(&rb);

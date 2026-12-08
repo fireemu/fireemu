@@ -13545,7 +13545,7 @@ static FEMU_TEST_NOINLINE void test_m8_update_validates_email_and_password(void)
       {"\"password\":\"secret\\u0001\"", true, true, "WEAK_PASSWORD"},
       {"\"password\":\"123456\"", false, false, NULL},
   };
-  char body[512];
+  char body[1024]; /* holds an ID token, which carries its issuer and authentication time */
   for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
     for (int admin = 0; admin < 2; admin++) {
       /* A password change ends earlier sessions, so each row starts from a fresh one. */
@@ -13699,6 +13699,22 @@ static bool al_has(const al_ctx_t *c, const char *needle) {
   return c->body.len > 0U && strstr((const char *)c->body.ptr, needle) != NULL;
 }
 
+/* The claims text (the decoded second segment) of a token. */
+static const char *al_token_claims(femu_arena_t *arena, const char *token) {
+  const char *dot1 = strchr(token, '.');
+  CHECK(dot1 != NULL);
+  const char *dot2 = strchr(dot1 + 1, '.');
+  CHECK(dot2 != NULL);
+  femu_slice_t payload;
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)dot1 + 1, (size_t)(dot2 - dot1 - 1)), arena, &payload) ==
+        FEMU_CRYPTO_OK);
+  char *text = (char *)femu_arena_alloc(arena, payload.len + 1U);
+  CHECK(text != NULL);
+  memcpy(text, payload.ptr, payload.len);
+  text[payload.len] = '\0';
+  return text;
+}
+
 /* The Admin SDK's account management routes (reference `identity_toolkit.rs`: `admin_create`,
  * `admin_batch_create`, `admin_batch_delete`, `create_session_cookie`, `emulator_route` config) and the
  * refresh answer's `access_token`. Bulk creation and deletion and the session cookie are the administrator's. */
@@ -13774,8 +13790,27 @@ static FEMU_TEST_NOINLINE void test_m8_admin_account_lifecycle(void) {
   CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "refreshToken", refresh, sizeof(refresh)));
   CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", id_token, sizeof(id_token)));
   snprintf(req, sizeof(req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", refresh);
+  /* The ID token names its issuer and when the user authenticated (the client SDK refuses to read a token
+   * without `auth_time`); a refreshed token is issued later and keeps the authentication time. */
+  CHECK(strstr(al_token_claims(&arena, id_token), "\"iss\":\"https://securetoken.google.com/p1\"") != NULL);
+  CHECK(strstr(al_token_claims(&arena, id_token), "\"auth_time\":1700003000") != NULL);
+  c.now = femu_i128_from_sec_nanos(1700003100LL, 0U);
   CHECK(al_req(&c, false, "POST", "/securetoken.googleapis.com/v1/token", req) == 200U);
   CHECK(al_has(&c, "\"access_token\":\"") && al_has(&c, "\"project_id\":\"p1\""));
+  {
+    static char refreshed[4096];
+    CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "access_token", refreshed, sizeof(refreshed)));
+    CHECK(strstr(al_token_claims(&arena, refreshed), "\"auth_time\":1700003000") != NULL);
+    CHECK(strstr(al_token_claims(&arena, refreshed), "\"iat\":1700003100") != NULL);
+  }
+  c.now = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  /* An account named by several identifiers of one lookup is reported once. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup",
+               "{\"localId\":[\"alice\",\"alice\"],\"email\":[\"alice@example.com\"],\"phoneNumber\":[\"+15555550001\"]}") == 200U);
+  {
+    const char *first = strstr((const char *)c.body.ptr, "\"localId\":\"alice\"");
+    CHECK(first != NULL && strstr(first + 1, "\"localId\":\"alice\"") == NULL);
+  }
 
   /* 3. Import: a row is created with its federated identity, claims and phone factor; a row naming an
    *    existing uid is refused by index and overwrites nothing; nobody but the administrator imports. */
