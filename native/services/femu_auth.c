@@ -3961,26 +3961,6 @@ bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
          femu_slice_eq(rp->segments[3], femu_slice_from_cstr("accounts"));
 }
 
-/* Any route of Identity Toolkit or Secure Token, in the reference's spellings (`identitytoolkit.googleapis.com/`,
- * `securetoken.googleapis.com/`, `www.googleapis.com/identitytoolkit/`) and the ones without the host this emulator
- * also serves (`v1/accounts...`, `v1/token`, `v2/accounts/...`), and every Admin route. */
-bool femu_auth_is_identity_route(const femu_rest_path_t *rp) {
-  if (rp == NULL || rp->segment_count == 0U) return false;
-  femu_slice_t s0 = rp->segments[0];
-  if (femu_slice_eq(s0, femu_slice_from_cstr("identitytoolkit.googleapis.com")) ||
-      femu_slice_eq(s0, femu_slice_from_cstr("securetoken.googleapis.com")) ||
-      (rp->segment_count >= 2U && femu_slice_eq(s0, femu_slice_from_cstr("www.googleapis.com")) &&
-       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("identitytoolkit")))) {
-    return true;
-  }
-  if (femu_auth_is_admin_route(rp)) return true;
-  if (rp->segment_count < 2U) return false;
-  femu_slice_t s1 = rp->segments[1];
-  return (femu_slice_eq(s0, femu_slice_from_cstr("v1")) &&
-          (femu_slice_eq(s1, femu_slice_from_cstr("accounts")) || femu_slice_eq(s1, femu_slice_from_cstr("token")))) ||
-         (femu_slice_eq(s0, femu_slice_from_cstr("v2")) && femu_slice_eq(s1, femu_slice_from_cstr("accounts")));
-}
-
 /* --- Second Factors (`identity_toolkit.rs`: `mfa_enrollment_*`, `mfa_sign_in_*`, `finish_sign_in`; `store.rs`) ---
  *
  * The state, all of it in the Auth store:

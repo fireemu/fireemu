@@ -1208,17 +1208,27 @@ static bool is_privileged_data_route(const femu_http1_req_t *req,
   return false;
 }
 
-/* Whether the request's `Origin` forbids it (reference `loopback.rs`, `parse_origin_headers`): more than one, or one
- * that is not a loopback origin (`null` and an empty value included). No `Origin` does not. */
-static bool origin_forbidden(const femu_http1_req_t *req) {
+/* The request's `Origin` as the reference classifies it (`loopback.rs`, `parse_origin_headers`): forbidden when there is
+ * more than one, or one that is not a loopback origin (`null` and an empty value included). Otherwise `*origin` is the
+ * one loopback origin, or empty when there is none. */
+static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin) {
   size_t count = 0U;
-  bool local = true;
+  *origin = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
     if (!hdr_name_ieq(req->headers[i].name, "origin")) continue;
     count += 1U;
-    if (!femu_origin_is_loopback(req->headers[i].value)) local = false;
+    *origin = req->headers[i].value;
   }
-  return count > 1U || !local;
+  if (count == 0U) return false;
+  return count > 1U || !femu_origin_is_loopback(*origin);
+}
+
+/* `Access-Control-Allow-Origin` for a request that passed the gate (reference `with_cors`, `cors_headers`): the loopback
+ * origin itself, or `*` when the request has none. */
+static femu_slice_t cors_allow_origin(const femu_http1_req_t *req) {
+  femu_slice_t origin;
+  (void)origin_forbidden(req, &origin);
+  return origin.len > 0U ? origin : femu_slice_from_cstr("*");
 }
 
 static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
@@ -1239,15 +1249,6 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   }
   bool is_priv_route = is_privileged_data_route(req, pe, &rp);
 
-  /* A page on another site never drives Auth, preflight included: the reference's Auth server answers such a request
-   * 403 before any route (`server.rs`, `parse_origin_headers`), so the owner credential an end-user route takes as
-   * the administrator's (`owner_on_end_user_route`) cannot be sent from it. */
-  if (pe == FEMU_WIRE_OK && femu_auth_is_identity_route(&rp) && origin_forbidden(req)) {
-    send_http1_slice(srv, c, 403U, "Forbidden", "text/plain; charset=utf-8", NULL, 0U,
-                     femu_slice_from_cstr("forbidden origin"), ka);
-    return;
-  }
-
   if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
     if (is_priv_route) {
       if (!enforce_admission_or_reply(srv, c, req, false, true)) {
@@ -1261,13 +1262,16 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
         "X-Goog-Upload-Offset, X-Goog-Upload-Header-Content-Type, "
         "X-Goog-Upload-Header-Content-Length, X-Goog-Upload-Size-Received, "
         "X-Firebase-Storage-Version, Content-Range";
-    static const femu_http_header_t kCors[3] = {
-        {{(const uint8_t *)"Access-Control-Allow-Origin", 27U}, {(const uint8_t *)"*", 1U}},
-        {{(const uint8_t *)"Access-Control-Allow-Methods", 28U},
-         {(const uint8_t *)"GET, POST, PUT, PATCH, DELETE, OPTIONS", 38U}},
-        {{(const uint8_t *)"Access-Control-Allow-Headers", 28U},
-         {(const uint8_t *)kAllowHdrs, sizeof(kAllowHdrs) - 1U}}};
-    send_http1_slice(srv, c, 204U, "No Content", NULL, kCors, 3U, femu_slice_from_bytes(NULL, 0U), ka);
+    femu_slice_t allow_origin = cors_allow_origin(req);
+    femu_http_header_t cors[4] = {
+        {femu_slice_from_cstr("Access-Control-Allow-Origin"), allow_origin},
+        {femu_slice_from_cstr("Access-Control-Allow-Methods"),
+         femu_slice_from_cstr("GET, POST, PUT, PATCH, DELETE, OPTIONS")},
+        {femu_slice_from_cstr("Access-Control-Allow-Headers"), femu_slice_from_bytes((const uint8_t *)kAllowHdrs,
+                                                                                    sizeof(kAllowHdrs) - 1U)},
+        {femu_slice_from_cstr("Vary"), femu_slice_from_cstr("Origin")}};
+    size_t cors_count = allow_origin.len == 1U && allow_origin.ptr[0] == '*' ? 3U : 4U;
+    send_http1_slice(srv, c, 204U, "No Content", NULL, cors, cors_count, femu_slice_from_bytes(NULL, 0U), ka);
     return;
   }
 
@@ -1384,12 +1388,18 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
             "Location, Range, X-Goog-Upload-URL, X-Goog-Upload-Status, "
             "X-Goog-Upload-Chunk-Granularity, X-Goog-Upload-Size-Received, "
             "X-Goog-Upload-Control-URL";
+        femu_slice_t allow_origin = cors_allow_origin(req);
         extra[extra_cnt].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
-        extra[extra_cnt].value = femu_slice_from_cstr("*");
+        extra[extra_cnt].value = allow_origin;
         extra_cnt++;
         extra[extra_cnt].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
         extra[extra_cnt].value = femu_slice_from_cstr(kExposeHdrs);
         extra_cnt++;
+        if (!(allow_origin.len == 1U && allow_origin.ptr[0] == '*') && extra_cnt < 12U) {
+          extra[extra_cnt].name = femu_slice_from_cstr("Vary");
+          extra[extra_cnt].value = femu_slice_from_cstr("Origin");
+          extra_cnt++;
+        }
       }
       send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
       if (srv->services.mutation_seq != prev_mut) {
@@ -2222,6 +2232,28 @@ static bool admit_grpc_appcheck(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   return false;
 }
 
+/* The `Origin` gate of an HTTP/2 request (reference `serve.rs` `has_forbidden_origin`, ahead of gRPC): refused with HTTP
+ * 403 and the body `forbidden origin` (sent only when both flow-control windows admit it), and the stream ends there.
+ * Returns false when the request may go on. */
+static bool refuse_h2_forbidden_origin(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st,
+                                       const femu_h2_req_headers_t *hdrs) {
+  if (hdrs->origin_count == 0U || (hdrs->origin_count == 1U && femu_origin_is_loopback(hdrs->origin))) return false;
+  femu_slice_t body = femu_slice_from_cstr("forbidden origin");
+  if (c->h2_peer_conn_window < (int64_t)body.len || st->peer_window < (int64_t)body.len) {
+    body = femu_slice_from_bytes(NULL, 0U);
+  }
+  femu_arena_reset_state(&srv->scratch_arena);
+  femu_slice_t frames;
+  if (!femu_h2_encode_status_response(&srv->scratch_arena, st->sid, 403U, body, &frames) ||
+      !conn_queue_write(srv, c, frames.ptr, frames.len)) {
+    conn_close(srv, c);
+    return true;
+  }
+  c->h2_peer_conn_window -= (int64_t)body.len;
+  h2_stream_free(srv, st);
+  return true;
+}
+
 static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
   if (st->trailers_mode) {
@@ -2265,6 +2297,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     send_h2_rst_stream(srv, c, sid, FEMU_H2_PROTOCOL_ERROR);
     return c->active;
   }
+  if (refuse_h2_forbidden_origin(srv, c, st, &hdrs)) return c->active;
   if (hdrs.method.len >= sizeof(st->method) || hdrs.path.len >= sizeof(st->path) ||
       hdrs.content_type.len >= sizeof(st->content_type) ||
       hdrs.authorization.len >= sizeof(st->auth_hdr)) {
@@ -2925,7 +2958,14 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
 
     c->sent_100_continue = false;
     size_t consumed = req.consumed_bytes;
-    if (c->is_functions_port) {
+    femu_slice_t gate_origin;
+    if (!c->is_functions_port && origin_forbidden(&req, &gate_origin)) {
+      /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
+       * `has_forbidden_origin`, `storage_server.rs`): 403 before any route. The Functions port forwards `Origin` to
+       * the user's function like the reference's (`function_origin`), whose CORS is the function's own. */
+      send_http1_slice(srv, c, 403U, "Forbidden", NULL, NULL, 0U, femu_slice_from_cstr("forbidden origin"),
+                       req.keep_alive);
+    } else if (c->is_functions_port) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
     } else if (c->is_storage_port) {
       handle_storage_port_http1(srv, c, &req);

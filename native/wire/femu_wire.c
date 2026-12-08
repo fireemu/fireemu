@@ -444,6 +444,23 @@ static bool is_ipv6_loopback_literal(const uint8_t *p, size_t n) {
   return full[7] == 1U;
 }
 
+/* A port as Rust's `u16::from_str` reads it, which is what the reference's `authority_is_loopback` uses: one optional
+ * leading `+`, then one or more ASCII digits (any number of leading zeros) whose value is at most 65535. */
+static bool origin_port_ok(const uint8_t *p, size_t n) {
+  if (n > 0U && p[0] == (uint8_t)'+') {
+    p += 1;
+    n -= 1U;
+  }
+  if (n == 0U) return false;
+  uint32_t acc = 0U;
+  for (size_t i = 0U; i < n; i++) {
+    if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') return false;
+    acc = acc * 10U + (uint32_t)(p[i] - (uint8_t)'0');
+    if (acc > 65535U) return false;
+  }
+  return true;
+}
+
 static bool authority_is_loopback_strict(const uint8_t *p, size_t n) {
   if (n == 0U || memchr(p, '@', n) != NULL) {
     return false;
@@ -455,13 +472,13 @@ static bool authority_is_loopback_strict(const uint8_t *p, size_t n) {
     if (!is_ipv6_loopback_literal(p + 1, alen)) return false;
     size_t rem = n - 1U - alen - 1U;
     if (rem == 0U) return true;
-    return ket[1] == ':' && host_port_ok(ket + 2, rem - 1U);
+    return ket[1] == ':' && origin_port_ok(ket + 2, rem - 1U);
   }
   const uint8_t *colon = (const uint8_t *)memchr(p, ':', n);
   size_t hlen = n;
   if (colon != NULL) {
     hlen = (size_t)(colon - p);
-    if (!host_port_ok(colon + 1, n - hlen - 1U)) return false;
+    if (!origin_port_ok(colon + 1, n - hlen - 1U)) return false;
   }
   if (hlen == 9U) {
     bool is_lh = true;
@@ -1596,6 +1613,10 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
     out->content_length = cl;
   } else if (femu_slice_eq(name, femu_slice_from_cstr("authorization"))) {
     out->authorization = val;
+  } else if (femu_slice_eq(name, femu_slice_from_cstr("origin"))) {
+    /* Counted apart from `extras` so no number of other fields can hide one. */
+    if (out->origin_count == 0U) out->origin = val;
+    out->origin_count += 1U;
   } else if (out->extra_count < 32U) {
     out->extras[out->extra_count].name = name;
     out->extras[out->extra_count].value = val;
@@ -1881,6 +1902,37 @@ bool femu_grpc_encode_unary_response(femu_arena_t *arena,
   }
 
   (void)slice_has_iprefix;
+  *out_frames = femu_slice_from_bytes(buf, pos);
+  return true;
+}
+
+bool femu_h2_encode_status_response(femu_arena_t *arena,
+                                    uint32_t stream_id,
+                                    uint16_t status,
+                                    femu_slice_t body,
+                                    femu_slice_t *out_frames) {
+  if (arena == NULL || out_frames == NULL || stream_id == 0U || stream_id > 2147483647U ||
+      (stream_id & 1U) == 0U || status < 100U || status > 999U || body.len > 16384U ||
+      (body.len > 0U && body.ptr == NULL)) {
+    return false;
+  }
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 9U + 5U + 9U + body.len);
+  if (buf == NULL) return false;
+  size_t pos = 9U;
+  buf[pos++] = 0x08U; /* Literal without indexing, static name 8 (`:status`) */
+  buf[pos++] = 0x03U;
+  buf[pos++] = (uint8_t)('0' + status / 100U);
+  buf[pos++] = (uint8_t)('0' + (status / 10U) % 10U);
+  buf[pos++] = (uint8_t)('0' + status % 10U);
+  femu_h2_write_frame_header(buf, 5U, FEMU_H2_FRAME_HEADERS,
+                             (uint8_t)(FEMU_H2_FLAG_END_HEADERS | (body.len == 0U ? FEMU_H2_FLAG_END_STREAM : 0U)),
+                             stream_id);
+  if (body.len > 0U) {
+    femu_h2_write_frame_header(buf + pos, (uint32_t)body.len, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, stream_id);
+    pos += 9U;
+    memcpy(buf + pos, body.ptr, body.len);
+    pos += body.len;
+  }
   *out_frames = femu_slice_from_bytes(buf, pos);
   return true;
 }
