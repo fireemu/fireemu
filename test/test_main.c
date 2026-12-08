@@ -11485,6 +11485,7 @@ static FEMU_TEST_NOINLINE void test_cors_with_cors(void) {
     CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) &&
           strcmp(v, "authorization,x-goog-upload-protocol,content-type") == 0);
     CHECK(og_header(r, "access-control-max-age", v, sizeof(v)) && strcmp(v, "3600") == 0);
+    CHECK(og_header(r, "access-control-expose-headers", v, sizeof(v)) && strstr(v, "x-http-session-id") != NULL);
     snprintf(hdrs, sizeof(hdrs), "%sAccess-Control-Request-Method: POST\r\n", ohdr);
     r = ao_send(&srv, fport, "OPTIONS", kDocs, hdrs, "", resp, sizeof(resp));
     CHECK(strstr(r, "204 No Content") != NULL);
@@ -11508,7 +11509,28 @@ static FEMU_TEST_NOINLINE void test_cors_with_cors(void) {
     cc_check_cors(r, origin);
     CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) && strcmp(v, "authorization, content-type") == 0);
     CHECK(og_header(r, "access-control-max-age", v, sizeof(v)) && strcmp(v, "3600") == 0);
+    CHECK(!og_header(r, "access-control-expose-headers", v, sizeof(v)));
     CHECK(srv.services.storage_rules == NULL);
+  }
+
+  /* On one connection, a control API request's `with_cors` does not carry over to the next request, an Auth route of
+   * the control port answered with the data port's CORS (one `Access-Control-Allow-Origin`, `*` without `Origin`). */
+  {
+    static const char kBody[] = "{\"email\":\"cc@example.com\",\"password\":\"secret11\"}";
+    char pipe[1024];
+    int pn = snprintf(pipe, sizeof(pipe),
+                      "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\n\r\n"
+                      "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                      sizeof(kBody) - 1U, kBody);
+    size_t got = loopback_exchange_eof(&srv, cport, (const uint8_t *)pipe, (size_t)pn, resp, sizeof(resp));
+    CHECK(got > 0U);
+    const char *second = strstr((const char *)resp + 1, "HTTP/1.1 ");
+    CHECK(second != NULL && strstr(second, "200 OK") != NULL);
+    size_t acao = 0U;
+    for (const char *p = second; (p = strstr(p, "Access-Control-Allow-Origin:")) != NULL; p++) acao++;
+    CHECK(acao == 1U && strstr(second, "Access-Control-Allow-Origin: *\r\n") != NULL);
+    CHECK(strstr(second, "Vary: Origin") == NULL);
   }
 
   /* A loopback page still needs the control token for a privileged control route; its refusal is readable (CORS),

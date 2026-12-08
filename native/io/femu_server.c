@@ -3003,7 +3003,7 @@ static bool is_storage_set_rules_head(const uint8_t *buf, size_t len) {
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->paused_tx_lock && c->rlen > 0U) {
-    c->cors_reply = false;
+    c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
                       (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
     size_t max_body = c->is_functions_port
@@ -3117,7 +3117,6 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       femu_server_sync_conn_events(srv, c); /* The deferred reply still carries this request's CORS headers. */
       break;
     }
-    c->cors_reply = false;
   }
 }
 
