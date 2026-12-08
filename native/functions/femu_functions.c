@@ -1306,7 +1306,6 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   for (const femu_fn_tzif_zone_t *it = g_tzif_cache_head; it != NULL; it = it->next) {
     if (strcmp(it->name, tz) == 0) return it;
   }
-  if (strlen(tz) >= sizeof(((femu_fn_tzif_zone_t *)0)->name)) return NULL;
 
   const uint8_t *buf = NULL;
   size_t total = 0U;

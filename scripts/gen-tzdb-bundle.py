@@ -31,8 +31,11 @@ def render(crate: Path) -> str:
     if not entries:
         raise SystemExit("tzname.rsに名前の表が見つからない")
     for name, start, end in entries:
-        if not (start < end <= len(blob)) or blob[start : start + 4] != b"TZif":
+        # 44バイトはTZifヘッダの長さ。C側のローダーはこれより短い入力を読まない。
+        if not (start + 44 <= end <= len(blob)) or blob[start : start + 4] != b"TZif":
             raise SystemExit(f"範囲がTZifを指していない: {name!r}")
+        if len(name) >= 128:
+            raise SystemExit(f"名前がC側のバッファ（128バイト）に収まらない: {name!r}")
         if not re.fullmatch(rb"[A-Za-z0-9_+\-/]+", name):
             raise SystemExit(f"想定外の文字を含む名前: {name!r}")
     # Cのstrcmpと同じバイト順に並べる（二分探索の前提）。
