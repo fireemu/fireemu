@@ -402,6 +402,7 @@ void femu_services_destroy(femu_services_t *svc) {
   free(svc->active_rules_source);
   svc->active_rules_source = NULL;
   svc->active_rules_source_len = 0U;
+  (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
 }
 
 static int find_svc_snap_slot(const femu_services_t *svc, femu_slice_t name) {
@@ -615,6 +616,32 @@ femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
   svc->active_rules = compiled;
   svc->active_rules_source = scopy;
   svc->active_rules_source_len = rules_source.len;
+  return FEMU_CEL_OK;
+}
+
+femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
+                                               femu_slice_t rules_source,
+                                               uint32_t *out_line,
+                                               uint32_t *out_col) {
+  if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
+  femu_cel_ruleset_t *compiled = NULL;
+  char *scopy = NULL;
+  if (rules_source.len > 0U) {
+    femu_cel_err_t err = femu_cel_compile(rules_source, &compiled, out_line, out_col);
+    if (err != FEMU_CEL_OK) return err;
+    scopy = (char *)malloc(rules_source.len + 1U);
+    if (scopy == NULL) {
+      femu_cel_destroy(compiled);
+      return FEMU_CEL_ERR_OOM;
+    }
+    memcpy(scopy, rules_source.ptr, rules_source.len);
+    scopy[rules_source.len] = '\0';
+  }
+  if (svc->storage_rules != NULL) femu_cel_destroy(svc->storage_rules);
+  free(svc->storage_rules_source);
+  svc->storage_rules = compiled;
+  svc->storage_rules_source = scopy;
+  svc->storage_rules_source_len = scopy != NULL ? rules_source.len : 0U;
   return FEMU_CEL_OK;
 }
 
@@ -4948,7 +4975,8 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       const femu_cel_val_t *req_res,
                                       femu_arena_t *arena,
                                       bool *out_allowed) {
-  if (svc->active_rules == NULL) {
+  const femu_cel_ruleset_t *st_rules = femu_services_storage_ruleset(svc);
+  if (st_rules == NULL) {
     *out_allowed = true;
     return true;
   }
@@ -4972,7 +5000,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
-  if (femu_cel_evaluate(svc->active_rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
+  if (femu_cel_evaluate(st_rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
     *out_allowed = false;
     return false;
   }

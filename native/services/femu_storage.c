@@ -1344,7 +1344,7 @@ static bool handle_storage_list(femu_services_t *svc,
   }
 
   if (enforce_rules) {
-    if (!femu_storage_rules_list_version_ok(femu_cel_get_rules_version(svc->active_rules))) {
+    if (!femu_storage_rules_list_version_ok(femu_cel_get_rules_version(femu_services_storage_ruleset(svc)))) {
       return reply_storage_err(
           false, arena, 400U, "Bad Request", "invalid",
           "Listing objects in a bucket is disallowed for rules_version = \"1\".\nPlease update storage security rules to rules_version = \"2\" to use list.",
@@ -1851,7 +1851,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                              out_status, out_reason, out_content_type, out_body);
   }
 
-  bool enforce_st_rules = (!is_gcs) && (!admin_bypass) && (svc->active_rules != NULL);
+  bool enforce_st_rules = (!is_gcs) && (!admin_bypass) && (femu_services_storage_ruleset(svc) != NULL);
   femu_slice_t host_hdr = femu_slice_from_cstr("localhost");
   if (femu_http1_get_header(req, "host", &host_hdr)) host_hdr = trim_ascii_ws(host_hdr);
   if (host_hdr.len == 0U) host_hdr = femu_slice_from_cstr("localhost");
@@ -2207,7 +2207,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
     if (saved_ct.len > 0U) in_meta.content_type = saved_ct;
 
-    bool enf_final = (!eff_admin) && (svc->active_rules != NULL);
+    bool enf_final = (!eff_admin) && (femu_services_storage_ruleset(svc) != NULL);
     bool ok = commit_storage_object(
         svc,
         false,
@@ -3054,4 +3054,77 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
   }
 
   return false;
+}
+
+/* --- Control Plane: Storage Ruleset --- */
+
+static bool st_rules_route_reply(uint16_t status,
+                                 femu_slice_t body,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_slice_t *out_body) {
+  *out_status = status;
+  *out_reason = status == 200U ? "OK"
+                               : (status == 400U ? "Bad Request"
+                                                 : (status == 404U ? "Not Found" : "Internal Server Error"));
+  *out_content_type = "application/json";
+  *out_body = body;
+  return true;
+}
+
+bool femu_storage_handle_rules_route(femu_services_t *svc,
+                                     femu_slice_t method,
+                                     femu_slice_t body,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body) {
+#define ST_RULES_REPLY(status, lit) \
+  st_rules_route_reply((status), femu_slice_from_cstr(lit), out_status, out_reason, out_content_type, out_body)
+  if (femu_slice_eq(method, femu_slice_from_cstr("GET"))) {
+    if (svc->storage_rules == NULL) {
+      return ST_RULES_REPLY(200U, "{\"loaded\":false,\"source\":null,\"targeted\":false}");
+    }
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, arena, 64U + svc->storage_rules_source_len);
+    (void)femu_sbuf_puts(&b, "{\"loaded\":true,\"source\":");
+    (void)femu_sbuf_put_json_str(
+        &b, femu_slice_from_bytes((const uint8_t *)svc->storage_rules_source, svc->storage_rules_source_len));
+    (void)femu_sbuf_puts(&b, ",\"targeted\":false}");
+    femu_slice_t out;
+    if (!femu_sbuf_finish_arena(&b, &out)) return ST_RULES_REPLY(500U, "{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}");
+    return st_rules_route_reply(200U, out, out_status, out_reason, out_content_type, out_body);
+  }
+  if (femu_slice_eq(method, femu_slice_from_cstr("DELETE"))) {
+    (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
+    return ST_RULES_REPLY(200U, "{\"loaded\":false}");
+  }
+  if (!femu_slice_eq(method, femu_slice_from_cstr("PUT"))) {
+    return ST_RULES_REPLY(404U, "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
+  }
+  femu_json_val_t root;
+  const femu_json_val_t *src = NULL;
+  if (femu_json_parse(body, arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT) {
+    src = femu_json_object_get(&root, femu_slice_from_cstr("source"));
+  }
+  if (src == NULL || src->kind != FEMU_JSON_STRING) {
+    return ST_RULES_REPLY(400U, "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : body.source (rules text) is required\"}}");
+  }
+  /* An empty source is not a ruleset (DELETE unloads). */
+  uint32_t line = 0U, col = 0U;
+  femu_cel_err_t cerr = src->u.str_val.len == 0U
+                            ? FEMU_CEL_ERR_SYNTAX
+                            : femu_services_set_storage_rules(svc, src->u.str_val, &line, &col);
+  if (cerr != FEMU_CEL_OK) {
+    char msg[160];
+    (void)snprintf(msg, sizeof(msg),
+                   "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : rules do not parse: line %u, column %u\"}}", (unsigned)line,
+                   (unsigned)col);
+    return st_rules_route_reply(400U, femu_svc_arena_dup(arena, femu_slice_from_cstr(msg)), out_status, out_reason,
+                                out_content_type, out_body);
+  }
+  return ST_RULES_REPLY(200U, "{\"loaded\":true}");
+#undef ST_RULES_REPLY
 }

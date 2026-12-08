@@ -330,6 +330,11 @@ typedef struct {
   femu_cel_ruleset_t *active_rules;  /* Optional loaded Firestore + Storage Security Rules */
   char *active_rules_source;
   size_t active_rules_source_len;
+  /* Storage's own ruleset (`PUT /v1/storage/rules`, `PUT /internal/setRules`). While none is loaded,
+   * Storage requests are decided by `active_rules`. */
+  femu_cel_ruleset_t *storage_rules;
+  char *storage_rules_source;
+  size_t storage_rules_source_len;
 
   /* Optional Cloud Functions two-phase trigger & Blocking Auth observers */
   void *trigger_ctx;
@@ -359,6 +364,28 @@ femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
                                        femu_slice_t rules_source,
                                        uint32_t *out_line,
                                        uint32_t *out_col);
+
+/* Replaces Storage's own ruleset; an empty source unloads it. A source that does not compile leaves
+ * the loaded ruleset in force. */
+femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
+                                               femu_slice_t rules_source,
+                                               uint32_t *out_line,
+                                               uint32_t *out_col);
+
+/* The ruleset that decides Storage requests (`NULL`: none loaded). */
+static inline const femu_cel_ruleset_t *femu_services_storage_ruleset(const femu_services_t *svc) {
+  return svc->storage_rules != NULL ? svc->storage_rules : svc->active_rules;
+}
+
+/* Control-plane `GET` / `PUT` / `DELETE /v1/storage/rules` (the caller has checked the control token). */
+bool femu_storage_handle_rules_route(femu_services_t *svc,
+                                     femu_slice_t method,
+                                     femu_slice_t body,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body);
 
 /* Privileged HTTP `PUT /v1/rules` & `PUT /emulator/v1/projects/{project}:securityRules` body loader
  * (caller enforces control-plane token / browser privileged-route guard first). */

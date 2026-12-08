@@ -16160,6 +16160,91 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_emulator_routes(void) {
   CHECK(strstr((const char *)resp, "\r\n\r\n{}") != NULL);
 
   femu_server_destroy(&srv);
+/* --- Cloud Storage: dedicated ruleset, control routes --- */
+
+static const char kStDenyAllRules[] =
+    "rules_version = '2';\n"
+    "service firebase.storage {\n"
+    "  match /b/{bucket}/o {\n"
+    "    match /{allPaths=**} {\n"
+    "      allow read, write: if false;\n"
+    "    }\n"
+    "  }\n"
+    "}\n";
+static const char kStAllowAllRules[] =
+    "rules_version = '2';\n"
+    "service firebase.storage {\n"
+    "  match /b/{bucket}/o {\n"
+    "    match /{allPaths=**} {\n"
+    "      allow read, write: if true;\n"
+    "    }\n"
+    "  }\n"
+    "}\n";
+
+static uint16_t st_rules_route(femu_services_t *svc, femu_arena_t *arena, const char *method, const char *body,
+                               femu_slice_t *out_body) {
+  uint16_t st = 0U;
+  const char *rsn = NULL, *ct = NULL;
+  CHECK(femu_storage_handle_rules_route(svc, femu_slice_from_cstr(method), femu_slice_from_cstr(body), arena, &st,
+                                        &rsn, &ct, out_body));
+  CHECK(rsn != NULL && ct != NULL);
+  return st;
+}
+
+static FEMU_TEST_NOINLINE void test_storage_dedicated_ruleset(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 256U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700002000LL, 0U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+
+  /* The Storage ruleset decides Storage requests; the shared one no longer does once it is loaded. */
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kStAllowAllRules), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kStDenyAllRules), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=a.txt", NULL, 0U, femu_slice_from_cstr("x"),
+                        xh, &xhc, &rbody) == 403U);
+  /* Replacing the shared ruleset leaves the Storage one in force. */
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=a.txt", NULL, 0U, femu_slice_from_cstr("x"),
+                        xh, &xhc, &rbody) == 403U);
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kStAllowAllRules), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", "name=a.txt", NULL, 0U, femu_slice_from_cstr("x"),
+                        xh, &xhc, &rbody) == 200U);
+  /* A source that does not compile keeps the loaded ruleset. */
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr("service firebase.storage {"), NULL, NULL) !=
+        FEMU_CEL_OK);
+  CHECK(svc.storage_rules != NULL);
+
+  /* Control routes: GET / PUT / DELETE /v1/storage/rules. */
+  CHECK(st_rules_route(&svc, &arena, "DELETE", "", &rbody) == 200U);
+  CHECK(femu_slice_eq(rbody, femu_slice_from_cstr("{\"loaded\":false}")));
+  CHECK(svc.storage_rules == NULL);
+  CHECK(st_rules_route(&svc, &arena, "GET", "", &rbody) == 200U);
+  CHECK(femu_slice_eq(rbody, femu_slice_from_cstr("{\"loaded\":false,\"source\":null,\"targeted\":false}")));
+  CHECK(st_rules_route(&svc, &arena, "PUT", "{}", &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "body.source (rules text) is required") != NULL);
+  CHECK(st_rules_route(&svc, &arena, "PUT", "{\"source\":\"service firebase.storage {\"}", &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "INVALID_ARGUMENT : rules do not parse") != NULL);
+  CHECK(svc.storage_rules == NULL);
+  CHECK(st_rules_route(&svc, &arena, "PUT",
+                       "{\"source\":\"rules_version = '2';\\nservice firebase.storage { match /b/{b}/o { match "
+                       "/{p=**} { allow read, write: if false; } } }\"}",
+                       &rbody) == 200U);
+  CHECK(femu_slice_eq(rbody, femu_slice_from_cstr("{\"loaded\":true}")));
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/a.txt", "", NULL, 0U, femu_slice_from_cstr(""), xh,
+                        &xhc, &rbody) == 403U);
+  CHECK(st_rules_route(&svc, &arena, "GET", "", &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "\"loaded\":true,\"source\":\"rules_version = '2';\\nservice") != NULL);
+  CHECK(st_rules_route(&svc, &arena, "POST", "{}", &rbody) == 404U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
 }
 
 int main(void) {
@@ -16235,6 +16320,7 @@ int main(void) {
   test_fs_conformance_batch_write();
   test_fs_conformance_grpc_parity();
   test_fs_conformance_emulator_routes();
+  test_storage_dedicated_ruleset();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif

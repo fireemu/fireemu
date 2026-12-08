@@ -1033,6 +1033,19 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
+  if (femu_slice_eq(p, femu_slice_from_cstr("/v1/storage/rules")) &&
+      (femu_slice_eq(m, femu_slice_from_cstr("GET")) || femu_slice_eq(m, femu_slice_from_cstr("PUT")) ||
+       femu_slice_eq(m, femu_slice_from_cstr("DELETE")))) {
+    uint16_t st_code = 500U;
+    const char *st_reason = "Internal Server Error";
+    const char *st_ct = "application/json";
+    femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
+    (void)femu_storage_handle_rules_route(
+        &srv->services, m, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+    send_http1_slice(srv, c, st_code, st_reason, st_ct, NULL, 0U, rbody, ka);
+    return;
+  }
+
   send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
 }
 

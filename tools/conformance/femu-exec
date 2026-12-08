@@ -71,11 +71,14 @@ def main() -> int:
     profile = config.get("profile", "emulator")
     if profile != "emulator":
         note(f"C版にはプロファイルの切り替えが無い。`{profile}`の指定は反映されない")
-    for key in sorted(set(config) - {"schemaVersion", "profile", "firestore"}):
+    for key in sorted(set(config) - {"schemaVersion", "profile", "firestore", "storage"}):
         note(f"C版が解釈しない設定キー: {key}")
     firestore_cfg = config.get("firestore", {})
     for key in sorted(set(firestore_cfg) - {"rules"}):
         note(f"C版が解釈しない設定キー: firestore.{key}")
+    storage_cfg = config.get("storage", {})
+    for key in sorted(set(storage_cfg) - {"rules"}):
+        note(f"C版が解釈しない設定キー: storage.{key}")
 
     workdir = Path(tempfile.mkdtemp(prefix="femu-exec-"))
     ready_file = workdir / "ready.json"
@@ -130,6 +133,24 @@ def main() -> int:
                     response.read()
             except Exception as error:  # noqa: BLE001 起動時の設定失敗は理由ごと表示して止める
                 note(f"設定のルール（{rules_path}）を読み込ませられなかった: {error}")
+                return 1
+
+        storage_rules = storage_cfg.get("rules")
+        if storage_rules:
+            # Storageのルールは制御ポートの専用ルートへ送る（Firestoreのルールとは別枠）。
+            rules_path = ((config_path.parent / storage_rules) if not os.path.isabs(storage_rules)
+                          else Path(storage_rules))
+            body = json.dumps({"source": rules_path.read_text(encoding="utf-8")})
+            request = urllib.request.Request(
+                ready["controlUrl"].rstrip("/") + "/v1/storage/rules",
+                data=body.encode("utf-8"), method="PUT",
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {ready.get('controlToken', '')}"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    response.read()
+            except Exception as error:  # noqa: BLE001 起動時の設定失敗は理由ごと表示して止める
+                note(f"設定のStorageルール（{rules_path}）を読み込ませられなかった: {error}")
                 return 1
 
         child_proc = subprocess.Popen(child, env=env)
