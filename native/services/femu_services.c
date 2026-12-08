@@ -40,6 +40,87 @@ static bool svc_csprng_bytes(uint8_t *out, size_t len) {
 #endif
 }
 
+static bool fs_ascii_ieq(const uint8_t *p, size_t len, const char *lower) {
+  if (strlen(lower) != len) return false;
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t ch = p[i];
+    if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + 32U);
+    if (ch != (uint8_t)lower[i]) return false;
+  }
+  return true;
+}
+
+/* A double written as text, by the grammar of Rust's `f64::from_str` (the reference parses a JSON
+ * string `doubleValue` with it): an optional sign, then `inf` / `infinity` / `nan` in any case, or
+ * decimal digits with an optional fraction and exponent. No whitespace, no hex. */
+static bool fs_parse_double_text(femu_slice_t text, double *out) {
+  char buf[512];
+  if (text.len == 0U || text.len >= sizeof(buf)) return false;
+  size_t i = 0U;
+  bool neg = false;
+  if (text.ptr[0] == '+' || text.ptr[0] == '-') {
+    neg = (text.ptr[0] == '-');
+    i = 1U;
+  }
+  const uint8_t *rest = text.ptr + i;
+  size_t rest_len = text.len - i;
+  if (fs_ascii_ieq(rest, rest_len, "inf") || fs_ascii_ieq(rest, rest_len, "infinity")) {
+    *out = neg ? -INFINITY : INFINITY;
+    return true;
+  }
+  if (fs_ascii_ieq(rest, rest_len, "nan")) {
+    *out = NAN;
+    return true;
+  }
+  size_t int_digits = 0U;
+  size_t frac_digits = 0U;
+  while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
+    i++;
+    int_digits++;
+  }
+  if (i < text.len && text.ptr[i] == '.') {
+    i++;
+    while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
+      i++;
+      frac_digits++;
+    }
+  }
+  if (int_digits + frac_digits == 0U) return false;
+  if (i < text.len && (text.ptr[i] == 'e' || text.ptr[i] == 'E')) {
+    i++;
+    if (i < text.len && (text.ptr[i] == '+' || text.ptr[i] == '-')) i++;
+    size_t exp_digits = 0U;
+    while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
+      i++;
+      exp_digits++;
+    }
+    if (exp_digits == 0U) return false;
+  }
+  if (i != text.len) return false;
+  memcpy(buf, text.ptr, text.len);
+  buf[text.len] = '\0';
+  char *end = NULL;
+  double dv = strtod(buf, &end);
+  if (end != buf + text.len) return false;
+  *out = dv;
+  return true;
+}
+
+/* Auto-generated document id: 20 characters of `[A-Za-z0-9]`, drawn without modulo bias. */
+#define FEMU_FS_AUTO_ID_LEN 20U
+static bool fs_generate_auto_id(char out[FEMU_FS_AUTO_ID_LEN]) {
+  static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  size_t filled = 0U;
+  for (unsigned round = 0U; round < 64U && filled < FEMU_FS_AUTO_ID_LEN; round++) {
+    uint8_t rnd[40];
+    if (!svc_csprng_bytes(rnd, sizeof(rnd))) return false;
+    for (size_t i = 0U; i < sizeof(rnd) && filled < FEMU_FS_AUTO_ID_LEN; i++) {
+      if (rnd[i] < 248U) out[filled++] = kAlphabet[rnd[i] % 62U]; /* 248 = 4 * 62 */
+    }
+  }
+  return filled == FEMU_FS_AUTO_ID_LEN;
+}
+
 static int64_t saturating_add_i64(int64_t a, int64_t b) {
   return FemuTxAggSpec_tx_i64_saturating_add(a, b);
 }
@@ -603,10 +684,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
     if (pay->kind == FEMU_JSON_DOUBLE) dv = pay->u.double_val;
     else if (pay->kind == FEMU_JSON_INT64) dv = (double)pay->u.int64_val;
     else if (pay->kind == FEMU_JSON_STRING) {
-      if (femu_slice_eq(pay->u.str_val, femu_slice_from_cstr("NaN"))) dv = NAN;
-      else if (femu_slice_eq(pay->u.str_val, femu_slice_from_cstr("Infinity"))) dv = INFINITY;
-      else if (femu_slice_eq(pay->u.str_val, femu_slice_from_cstr("-Infinity"))) dv = -INFINITY;
-      else return false;
+      if (!fs_parse_double_text(pay->u.str_val, &dv)) return false;
     } else {
       return false;
     }
@@ -1985,13 +2063,11 @@ static femu_svc_err_t check_precond(const femu_fs_precond_t *pc,
     return FEMU_SVC_ERR_INVALID_ARGUMENT; /* Protobuf `oneof condition_type` */
   }
   if (pc->has_exists) {
-    if (pc->exists && !exists) {
-      return (is_update_rpc || is_delete_rpc) ? FEMU_SVC_ERR_NOT_FOUND
-                                              : FEMU_SVC_ERR_FAILED_PRECONDITION;
-    }
-    if (!pc->exists && exists) {
-      return is_update_rpc ? FEMU_SVC_ERR_ALREADY_EXISTS : FEMU_SVC_ERR_FAILED_PRECONDITION;
-    }
+    /* One table for update, delete and verify (reference `store.rs` check_precondition). */
+    (void)is_update_rpc;
+    (void)is_delete_rpc;
+    if (pc->exists && !exists) return FEMU_SVC_ERR_NOT_FOUND;
+    if (!pc->exists && exists) return FEMU_SVC_ERR_ALREADY_EXISTS;
   }
   if (pc->has_update_time) {
     if (!exists || cur_ut.seconds != pc->update_time.seconds ||
@@ -5084,7 +5160,8 @@ static bool extract_query_masks_and_precond(const femu_qparams_t *qp,
     out_mask->field_paths = arr;
     out_mask->count = mcnt;
   }
-  return true;
+  /* "Invalid property path": a mask is refused before the document is looked for. */
+  return fs_mask_paths_are_valid(out_mask);
 }
 
 static bool parse_json_precond(const femu_json_val_t *jcd, femu_fs_precond_t *out_pc) {
@@ -6043,6 +6120,15 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     if (staged == NULL) return FEMU_SVC_ERR_OOM;
   }
 
+  /* Mask and transform field paths are decode-time errors in the reference (`decode.rs`): they
+   * fail the whole commit before any write is looked at, and leave a transaction as it was. */
+  for (size_t i = 0U; i < wcnt; i++) {
+    if (!fs_mask_paths_are_valid(&ops[i].update_mask)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    for (size_t t = 0U; t < ops[i].transform_count; t++) {
+      if (!fs_field_path_is_valid(ops[i].transforms[t].field_path)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+  }
+
   bool any_non_verify = false;
   for (size_t i = 0U; i < wcnt; i++) {
     if (ops[i].kind != FEMU_WOP_VERIFY) {
@@ -6074,7 +6160,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
     } else if (op->kind == FEMU_WOP_VERIFY) {
-      if (!has_tx || op->has_update_mask || op->transform_count > 0U || !op->has_precond) {
+      /* A verify needs neither a transaction nor a precondition (`store.rs` apply_write). */
+      if (op->has_update_mask || op->transform_count > 0U) {
         femu_btree_destroy(out_final_tree);
         if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -6437,9 +6524,7 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
     return true;
   }
   if (jver != NULL) {
-    if (jver->kind != FEMU_JSON_STRING || jum != NULL || jutr != NULL || !out_op->has_precond) {
-      return false;
-    }
+    if (jver->kind != FEMU_JSON_STRING || jum != NULL || jutr != NULL) return false;
     out_op->kind = FEMU_WOP_VERIFY;
     out_op->doc_name = jver->u.str_val;
     return true;
@@ -6474,6 +6559,33 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
     return false;
   }
   return out_op->transform_count > 0U;
+}
+
+static int fs_slice_qsort_cmp(const void *a, const void *b) {
+  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
+}
+
+/* BatchGetDocuments answers the found documents first, in name order, then the missing names in
+ * name order (reference `local.rs`). Reorders `names` in place; duplicates are kept. */
+static bool fs_batch_get_order(const femu_cow_btree_t *tree, femu_slice_t *names, size_t count, femu_arena_t *arena) {
+  if (count < 2U) return true;
+  femu_slice_t *missing = (femu_slice_t *)femu_arena_alloc(arena, count * sizeof(femu_slice_t));
+  if (missing == NULL) return false;
+  qsort(names, count, sizeof(femu_slice_t), fs_slice_qsort_cmp);
+  size_t found_cnt = 0U;
+  size_t missing_cnt = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    bool exists = false;
+    femu_fs_doc_t doc;
+    if (!load_stored_doc(tree, names[i], arena, &exists, &doc)) return false;
+    if (exists) {
+      names[found_cnt++] = names[i];
+    } else {
+      missing[missing_cnt++] = names[i];
+    }
+  }
+  if (missing_cnt > 0U) memcpy(names + found_cnt, missing, missing_cnt * sizeof(femu_slice_t));
+  return true;
 }
 
 /* The databases exist from the earliest instant a request was served at. */
@@ -6916,8 +7028,17 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       const femu_json_val_t *jdocs = femu_json_object_get(&jbody, femu_slice_from_cstr("documents"));
-      if (jdocs == NULL || jdocs->kind != FEMU_JSON_ARRAY) {
+      if (jdocs != NULL && jdocs->kind != FEMU_JSON_ARRAY) {
         return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      /* No documents is an empty stream. */
+      size_t bg_cnt = jdocs != NULL ? jdocs->u.array_val.count : 0U;
+      femu_slice_t *bg_names = NULL;
+      if (bg_cnt > 0U) {
+        bg_names = (femu_slice_t *)femu_arena_alloc(arena, bg_cnt * sizeof(femu_slice_t));
+        if (bg_names == NULL) {
+          return reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
       }
 
       femu_fs_mask_t bmask = {NULL, 0U};
@@ -6951,10 +7072,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
 
       /* Pre-validate all document paths and enforce `(proj, db)` scope boundary */
-      for (size_t i = 0U; i < jdocs->u.array_val.count; i++) {
+      for (size_t i = 0U; i < bg_cnt; i++) {
         if (jdocs->u.array_val.items[i].kind != FEMU_JSON_STRING) {
           return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
+        bg_names[i] = jdocs->u.array_val.items[i].u.str_val;
         femu_doc_path_view_t dvw;
         if (femu_firestore_parse_document_path(jdocs->u.array_val.items[i].u.str_val, &dvw) != FEMU_PATH_OK ||
             !femu_slice_eq(dvw.project_id, proj) ||
@@ -6973,6 +7095,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
+      if (!fs_mask_paths_are_valid(&bmask)) {
+        if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
+        return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!fs_batch_get_order(rtree, bg_names, bg_cnt, arena)) {
+        if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
+        return reply_svc_err_stream(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
       char rtime[FEMU_RFC3339_MAX_BYTES];
       (void)femu_format_rfc3339(read_ns, true, rtime, NULL);
       svc_read_budget_t batch_budget;
@@ -6987,8 +7117,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         (void)sbuf_puts(&rb, "\"}");
         elem++;
       }
-      for (size_t i = 0U; i < jdocs->u.array_val.count; i++) {
-        femu_slice_t dname = jdocs->u.array_val.items[i].u.str_val;
+      for (size_t i = 0U; i < bg_cnt; i++) {
+        femu_slice_t dname = bg_names[i];
         femu_doc_path_view_t dvw;
         (void)femu_firestore_parse_document_path(dname, &dvw);
         bool exists = false;
@@ -7133,7 +7263,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       (void)femu_format_rfc3339(commit_ns, true, ctime, NULL);
       svc_buf_t rb;
       sbuf_init(&rb, arena, 256U);
-      (void)sbuf_puts(&rb, "{\"writeResults\":[");
+      /* With no write there is no result and no commit time (`rest/mod.rs`, emulator profile). */
+      (void)sbuf_puts(&rb, wcnt == 0U ? "{" : "{\"writeResults\":[");
       for (size_t i = 0U; i < wcnt; i++) {
         if (i > 0U) (void)sbuf_put_byte(&rb, ',');
         if (staged[i].omit_update_time && staged[i].transform_result_count == 0U) {
@@ -7165,9 +7296,12 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           (void)sbuf_put_byte(&rb, '}');
         }
       }
-      (void)sbuf_puts(&rb, "],\"commitTime\":\"");
-      (void)sbuf_puts(&rb, ctime);
-      (void)sbuf_puts(&rb, "\"}");
+      if (wcnt > 0U) {
+        (void)sbuf_puts(&rb, "],\"commitTime\":\"");
+        (void)sbuf_puts(&rb, ctime);
+        (void)sbuf_put_byte(&rb, '"');
+      }
+      (void)sbuf_put_byte(&rb, '}');
       if (!sbuf_finish_arena(&rb, out_body)) {
         femu_btree_destroy(&final_tree);
         return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -7204,9 +7338,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         /* `CreateDocument`: `?documentId={id}` or auto-generated ID */
         femu_slice_t doc_id = femu_slice_from_cstr("");
         if (!femu_svc_get_qparam(&qp, "documentId", &doc_id) || doc_id.len == 0U) {
-          char auto_id[48];
-          int an = snprintf(auto_id, sizeof(auto_id), "doc-%" PRIu64, svc->next_uid_seq++);
-          doc_id = svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)auto_id, (size_t)an));
+          char auto_id[FEMU_FS_AUTO_ID_LEN];
+          if (!fs_generate_auto_id(auto_id)) {
+            return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          doc_id = svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)auto_id, sizeof(auto_id)));
         }
         svc_buf_t dn;
         sbuf_init(&dn, arena, 256U);
@@ -9191,9 +9327,13 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     }
 
     if (doc_id.len == 0U) {
-      char auto_id[48];
-      int an = snprintf(auto_id, sizeof(auto_id), "doc-%" PRIu64, svc->next_uid_seq++);
-      doc_id = svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)auto_id, (size_t)an));
+      char auto_id[FEMU_FS_AUTO_ID_LEN];
+      if (!fs_generate_auto_id(auto_id)) {
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Random source unavailable";
+        return true;
+      }
+      doc_id = svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)auto_id, sizeof(auto_id)));
     }
     svc_buf_t dn;
     sbuf_init(&dn, arena, parent.len + col_id.len + doc_id.len + 4U);
@@ -9807,6 +9947,12 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       return true;
     }
 
+    if (!fs_batch_get_order(rtree, dnames, dcnt, arena)) {
+      if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
+      *out_grpc_status = FEMU_GRPC_INTERNAL;
+      *out_grpc_msg = "Out of memory";
+      return true;
+    }
     femu_timestamp_t out_rts = i128_to_ts(read_ns);
     svc_read_budget_t batch_budget;
     memset(&batch_budget, 0, sizeof(batch_budget));

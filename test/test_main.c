@@ -3787,7 +3787,7 @@ static FEMU_TEST_NOINLINE void test_m3_r4_review_regressions(void) {
   }
 
   /* Conditional gRPC `DeleteDocument` carrying `field 2: current_document { exists: false }` (`0x12, 0x02, 0x08, 0x00`)
-     MUST return `grpc-status: 9` (`FAILED_PRECONDITION`) WITHOUT deleting `r4doc`, AND late split `HEADERS + CONTINUATION`
+     MUST return `grpc-status: 6` (`ALREADY_EXISTS`, the reference's `check_precondition`) WITHOUT deleting `r4doc`, AND late split `HEADERS + CONTINUATION`
      on closed stream 1 MUST emit `RST_STREAM(STREAM_CLOSED)` while stream 3 `GetDocument` succeeds! */
   static const char kDocR4[] = "projects/demo-fireemu/databases/(default)/documents/users/r4doc";
   static const char kDelDocPath[] = "/google.firestore.v1.Firestore/DeleteDocument";
@@ -3879,7 +3879,7 @@ static FEMU_TEST_NOINLINE void test_m3_r4_review_regressions(void) {
     if (fh.type == FEMU_H2_FRAME_HEADERS && fh.stream_id == 1U &&
         (fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) {
       for (size_t k = 0U; k + 12U < fh.length; k++) {
-        if (memcmp(pl + k, "grpc-status", 11U) == 0 && pl[k + 12U] == '9') {
+        if (memcmp(pl + k, "grpc-status", 11U) == 0 && pl[k + 12U] == '6') {
           s1_unimpl = true;
         }
       }
@@ -4693,7 +4693,9 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_service_ops(void) {
       hreq.body = femu_slice_from_cstr("");
       CHECK(femu_services_dispatch_http1(
           &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
-      CHECK(st == 400U && tree.entry_count == 1U);
+      /* `exists:false` against an existing document is ALREADY_EXISTS for every write kind
+       * (reference `store.rs` check_precondition). */
+      CHECK(st == 409U && tree.entry_count == 1U);
     } else if (strcmp(wr_s, "commit_batch_transform") == 0) {
       hreq.method = femu_slice_from_cstr("POST");
       hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:commit");
@@ -7160,7 +7162,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
         strstr((const char *)resp, "\"integerValue\":\"1\"") != NULL &&
         strstr((const char *)resp, "\"nullValue\":null") != NULL);
 
-  /* `Write.verify` outside a transaction MUST be rejected (`400 Bad Request`) */
+  /* `Write.verify` needs no transaction (reference `store.rs` apply_write): it passes on an existing document */
   static const char kVerifyNoTx[] =
       "{\"writes\":[{\"verify\":\"projects/demo-m5/databases/(default)/documents/tfs/d1\","
       "\"currentDocument\":{\"exists\":true}}]}";
@@ -7170,7 +7172,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
                sizeof(kVerifyNoTx) - 1U, kVerifyNoTx);
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
   /* =========================================================================
    * 2. Vector `findNearest` & `:runAggregationQuery` (including `findNearest` + `SUM(dist)`)
@@ -7618,7 +7620,7 @@ static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "409 Conflict") != NULL);
 
-  /* 2. Non-transactional `Write.verify` on a MISSING document MUST return `400 Bad Request` (NEVER `404`)!
+  /* 2. Non-transactional `Write.verify` with `exists:true` on a MISSING document is `404` (`NOT_FOUND`).
    *    And no-op `maximum` transform (`maximum(1)` on `x == 99`) MUST preserve `updateTime`! */
   static const char kVerifyMissingNoTx[] =
       "{\"writes\":[{\"verify\":\"projects/demo-m5r1/databases/(default)/documents/aggtx/never_existed\","
@@ -7628,7 +7630,7 @@ static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kVerifyMissingNoTx) - 1U, kVerifyMissingNoTx);
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+  CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
 
   /* Advance clock +30s (`2026-08-29T12:01:30Z`), run no-op `maximum(5)` on `aggtx/b` (created at `12:01:00Z`),
    * and verify `updateTime` remains `2026-08-29T12:01:00`! */
@@ -15317,6 +15319,142 @@ static size_t fsc_count(femu_slice_t body, const char *needle) {
   return cnt;
 }
 
+static FEMU_TEST_NOINLINE void test_fs_conformance_writes_and_gets(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/wr/a", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/wr/b", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"2\"}}}", &rb) == 200U);
+
+  /* A commit with no writes answers the empty object (`rest/mod.rs`, emulator profile). */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", "{\"writes\":[]}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+
+  /* `verify` needs no transaction and no precondition; it reports the verified update time. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"verify\":\"" FSC_NAME "/wr/a\",\"currentDocument\":{\"exists\":true}}]}",
+                &rb) == 200U);
+  CHECK(fsc_has(rb, "\"writeResults\":[{\"updateTime\":\"") && fsc_has(rb, "\"commitTime\":\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"verify\":\"" FSC_NAME "/wr/none\"}]}", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"writeResults\":[{}]"));
+  /* One table of precondition answers for update, delete and verify (`store.rs` check_precondition). */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"verify\":\"" FSC_NAME "/wr/none\",\"currentDocument\":{\"exists\":true}}]}",
+                &rb) == 404U);
+  CHECK(fsc_has(rb, "\"NOT_FOUND\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"verify\":\"" FSC_NAME "/wr/a\",\"currentDocument\":{\"exists\":false}}]}",
+                &rb) == 409U);
+  CHECK(fsc_has(rb, "\"ALREADY_EXISTS\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"delete\":\"" FSC_NAME "/wr/a\",\"currentDocument\":{\"exists\":false}}]}",
+                &rb) == 409U);
+  CHECK(fsc_has(rb, "\"ALREADY_EXISTS\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"verify\":\"" FSC_NAME "/wr/a\","
+                "\"currentDocument\":{\"updateTime\":\"2001-01-01T00:00:00Z\"}}]}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"FAILED_PRECONDITION\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/wr/a", "", "owner", "", &rb) == 200U);
+
+  /* An auto id is 20 characters of [A-Za-z0-9]. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/gen", "", "owner",
+                "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+  {
+    static const char kPfx[] = "\"name\":\"" FSC_NAME "/gen/";
+    size_t at = 0U;
+    bool found = false;
+    for (; at + sizeof(kPfx) - 1U <= rb.len; at++) {
+      if (memcmp(rb.ptr + at, kPfx, sizeof(kPfx) - 1U) == 0) {
+        found = true;
+        break;
+      }
+    }
+    CHECK(found);
+    at += sizeof(kPfx) - 1U;
+    size_t idl = 0U;
+    while (at + idl < rb.len && ((rb.ptr[at + idl] >= '0' && rb.ptr[at + idl] <= '9') ||
+                                 (rb.ptr[at + idl] >= 'A' && rb.ptr[at + idl] <= 'Z') ||
+                                 (rb.ptr[at + idl] >= 'a' && rb.ptr[at + idl] <= 'z'))) {
+      idl++;
+    }
+    CHECK(idl == 20U && at + idl < rb.len && rb.ptr[at + idl] == '"');
+  }
+
+  /* A double may arrive as the text of a number. */
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/wr/dbl", "", "owner",
+                "{\"fields\":{\"a\":{\"doubleValue\":\"1.5\"},\"b\":{\"doubleValue\":\"-1e3\"},"
+                "\"c\":{\"doubleValue\":\".5\"},\"d\":{\"doubleValue\":\"+5.\"},"
+                "\"e\":{\"doubleValue\":\"-inf\"}}}", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"a\":{\"doubleValue\":1.5}") && fsc_has(rb, "\"b\":{\"doubleValue\":-1000") &&
+        fsc_has(rb, "\"c\":{\"doubleValue\":0.5}") && fsc_has(rb, "\"d\":{\"doubleValue\":5") &&
+        fsc_has(rb, "\"e\":{\"doubleValue\":\"-Infinity\"}"));
+  static const char *const kBadDoubles[] = {"", " 1.5", "1.5 ", "0x10", ".", "1e", "1.5f", "abc", "1,5"};
+  for (size_t i = 0U; i < sizeof(kBadDoubles) / sizeof(kBadDoubles[0]); i++) {
+    char body[128];
+    snprintf(body, sizeof(body), "{\"fields\":{\"a\":{\"doubleValue\":\"%s\"}}}", kBadDoubles[i]);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/wr/bad", "", "owner", body, &rb) == 400U);
+  }
+
+  /* Transform and mask field paths are checked before anything is written: the whole commit fails. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/wr/a\",\"fields\":{}},"
+                "\"updateMask\":{\"fieldPaths\":[]},\"updateTransforms\":["
+                "{\"fieldPath\":\"a\",\"maximum\":{\"integerValue\":\"100\"}},"
+                "{\"fieldPath\":\"max-missing\",\"maximum\":{\"integerValue\":\"3\"}}]}]}", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"transform\":{\"document\":\"" FSC_NAME "/wr/a\",\"fieldTransforms\":["
+                "{\"fieldPath\":\"a\\u0001b\",\"increment\":{\"integerValue\":\"1\"}}]}}]}", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/wr/a\",\"fields\":{}},"
+                "\"updateMask\":{\"fieldPaths\":[\"a..b\"]}}]}", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/wr/a", "updateMask.fieldPaths=a-b", "owner",
+                "{\"fields\":{}}", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/wr/a", "", "owner", "", &rb) == 200U);
+  CHECK(fsc_has(rb, "\"a\":{\"integerValue\":\"1\"}") && !fsc_has(rb, "max-missing"));
+
+  /* GetDocument refuses a malformed mask before it looks for the document. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/wr/a", "mask.fieldPaths=a..b", "owner", "", &rb) == 400U);
+  CHECK(fsc_has(rb, "\"INVALID_ARGUMENT\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/wr/none", "mask.fieldPaths=a..b", "owner", "", &rb) == 400U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/wr/a", "mask.fieldPaths=a", "owner", "", &rb) == 200U);
+
+  /* batchGet: no documents is an empty stream; found documents come first in name order, then
+   * the missing names in name order. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchGet", "", "owner", "{}", &rb) == 200U);
+  CHECK(fsc_is(rb, "[]"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchGet", "", "owner",
+                "{\"documents\":[\"" FSC_NAME "/wr/zz\",\"" FSC_NAME "/wr/b\",\"" FSC_NAME "/wr/none\",\""
+                FSC_NAME "/wr/a\"]}", &rb) == 200U);
+  {
+    char *copy = (char *)malloc(rb.len + 1U);
+    CHECK(copy != NULL);
+    memcpy(copy, rb.ptr, rb.len);
+    copy[rb.len] = '\0';
+    const char *pa = strstr(copy, "\"found\":{\"name\":\"" FSC_NAME "/wr/a\"");
+    const char *pb = strstr(copy, "\"found\":{\"name\":\"" FSC_NAME "/wr/b\"");
+    const char *pn = strstr(copy, "\"missing\":\"" FSC_NAME "/wr/none\"");
+    const char *pz = strstr(copy, "\"missing\":\"" FSC_NAME "/wr/zz\"");
+    CHECK(pa != NULL && pb != NULL && pn != NULL && pz != NULL && pa < pb && pb < pn && pn < pz);
+    free(copy);
+  }
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -15586,6 +15724,7 @@ int main(void) {
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
+  test_fs_conformance_writes_and_gets();
   test_fs_conformance_emulator_routes();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
