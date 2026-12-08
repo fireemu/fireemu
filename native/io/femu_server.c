@@ -3158,6 +3158,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     femu_server_destroy(srv);
     return false;
   }
+  /* The audience an ID token must name on Firestore, Storage and callables. */
+  srv->services.project_id = femu_slice_from_cstr(srv->project_id);
   if (!init_appcheck(srv, cfg->appcheck_config_json)) {
     femu_server_destroy(srv);
     return false;

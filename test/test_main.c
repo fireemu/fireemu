@@ -5229,6 +5229,7 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
   femu_btree_init(&ftree);
   femu_services_t svc;
   CHECK(femu_services_init(&svc, &ftree));
+  svc.project_id = femu_slice_from_cstr("p1");
   static const char kClaimRules[] =
       "rules_version = '2';\n"
       "service cloud.firestore {\n"
@@ -5619,7 +5620,9 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   tok_a2_buf[tok_a2_sl.len] = '\0';
   femu_slice_t tok_a2 = femu_slice_from_bytes((const uint8_t *)tok_a2_buf, tok_a2_sl.len);
 
-  /* Advance `+1s` (`now == tok_a.exp`): `tok_a` MUST now fail with `TOKEN_EXPIRED` while `tok_a2` (`exp + 3599`) remains valid! */
+  /* Identity Toolkit honours a token for five minutes past `exp` and then answers INVALID_ID_TOKEN (reference
+   * `IDENTITY_TOOLKIT_EXPIRY_LEEWAY_SECONDS`, `jwt_error`): `tok_a` at `exp` is still good, at `exp + 300` it is
+   * not, while `tok_a2` (`exp + 3599`) remains valid. */
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/clock:advance HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":1}",
@@ -5631,7 +5634,19 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
                un, ubody);
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "TOKEN_EXPIRED") != NULL);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"seconds\":300}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  n = snprintf(req, sizeof(req),
+               "POST /identitytoolkit.googleapis.com/v1/accounts:update HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+               un, ubody);
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "INVALID_ID_TOKEN") != NULL);
   femu_jwt_verified_t jv_a2;
   CHECK(femu_jwt_decode_and_verify(tok_a2, srv.services.jwt_secret, true, &arena, &jv_a2) == FEMU_CRYPTO_OK);
   const femu_json_val_t *jtier = femu_json_object_get(&jv_a2.payload, femu_slice_from_cstr("tier"));
@@ -5970,8 +5985,10 @@ static FEMU_TEST_NOINLINE void test_m4_r2_review_regressions(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "403 Forbidden") != NULL);
 
-  /* 4. Auth unsigned `alg:"none"` token & cross-session HS256 token MUST be rejected on `accounts:update`,
-   *    `accounts:delete`, `accounts:lookup`, and `Authorization: Bearer`! */
+  /* 4. An unsigned token without this project's issuer and audience is refused on `accounts:delete` and as
+   *    `Authorization: Bearer`. A token another emulator session issued for the same project is unsigned like every
+   *    token of the emulator profile and is taken, as the official emulator takes it (reference `decode_token`
+   *    without a signer; no session epoch for the default project's store). */
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"localId\":\"victim\"}");
@@ -5988,7 +6005,7 @@ static FEMU_TEST_NOINLINE void test_m4_r2_review_regressions(void) {
                     (int)h_none.len, (const char *)h_none.ptr, (int)p_none.len, (const char *)p_none.ptr);
   (void)fn;
 
-  /* Also mint a real HS256 token for `"victim"` from `other_svc` (different session CSPRNG key!) */
+  /* Also mint a token for `"victim"` from `other_svc` (another session of the same project). */
   femu_http1_req_t oreq;
   memset(&oreq, 0, sizeof(oreq));
   oreq.method = femu_slice_from_cstr("POST");
@@ -6023,7 +6040,7 @@ static FEMU_TEST_NOINLINE void test_m4_r2_review_regressions(void) {
                abn, atk_body);
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "INVALID_ID_TOKEN") != NULL && srv.services.auth_store.entry_count == 1U);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && srv.services.auth_store.entry_count == 0U);
 
   n = snprintf(req, sizeof(req),
                "GET /v1/projects/demo-r2/databases/(default)/documents/pre1970/t1 HTTP/1.1\r\n"
@@ -9806,8 +9823,10 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", got_uid, sizeof(got_uid)));
   CHECK(strcmp(got_uid, tu_body(&svc, "%s", 4)) != 0);
 
-  /* Unverified password account recycled by verified IDP sign-in (`emailRecycled:true`):
-   * pre-recycle password, `idToken`, AND `refreshToken` must ALL be invalidated! */
+  /* Unverified password account recycled by verified IDP sign-in (`emailRecycled:true`): the pre-recycle password
+   * is gone and an `idToken` of an earlier second is revoked (reference `recycle_account_for_verified_idp_email`
+   * sets the emulator's `validSince`); the refresh token outlives it, as every refresh token of the emulator
+   * profile outlives a revocation (`stateless_refresh_session`). */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"recycle@example.com\",\"password\":\"unverified-pw\"}"),
                         xh, &xhc, &rbody) == 200U);
@@ -9815,6 +9834,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "localId", rec_uid, sizeof(rec_uid)));
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", pre_rec_idtok, sizeof(pre_rec_idtok)));
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "refreshToken", pre_rec_rtok, sizeof(pre_rec_rtok)));
+  now = femu_i128_from_sec_nanos(1700001001LL, 0U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"requestUri\":\"http://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=%7B%22sub%22%3A%22g-rec%22%2C%22email%22%3A%22recycle%40example.com%22%2C%22email_verified%22%3Atrue%7D\"}"),
                         xh, &xhc, &rbody) == 200U);
@@ -9830,11 +9850,11 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char stale_lu[1200], stale_rt_req[640], fresh_rt_req[640];
   snprintf(stale_lu, sizeof(stale_lu), "{\"idToken\":\"%s\"}", pre_rec_idtok);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:lookup", "", NULL, 0U,
-                        femu_slice_from_cstr(stale_lu), xh, &xhc, &rbody) == 400U);
+                        femu_slice_from_cstr(stale_lu), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "TOKEN_EXPIRED") != NULL);
   snprintf(stale_rt_req, sizeof(stale_rt_req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", pre_rec_rtok);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
-                        femu_slice_from_cstr(stale_rt_req), xh, &xhc, &rbody) == 400U &&
-        strstr((const char *)rbody.ptr, "INVALID_REFRESH_TOKEN") != NULL);
+                        femu_slice_from_cstr(stale_rt_req), xh, &xhc, &rbody) == 200U);
   snprintf(fresh_rt_req, sizeof(fresh_rt_req), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", post_rec_rtok);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
                         femu_slice_from_cstr(fresh_rt_req), xh, &xhc, &rbody) == 200U);
@@ -10189,6 +10209,7 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
   femu_btree_init(&fs_store);
   femu_services_t svc;
   CHECK(femu_services_init(&svc, &fs_store));
+  svc.project_id = femu_slice_from_cstr("p1");
   femu_i128_t now = femu_i128_from_sec_nanos(1700002000LL, 0U);
   femu_http_header_t xh[12];
   size_t xhc = 0U;
@@ -10207,8 +10228,10 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
       "}\n";
   CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(kAuthOnlyStorageRules), &rl, &rc) == FEMU_CEL_OK);
 
-  /* 1. Pre-recycle OOB codes (`PASSWORD_RESET`, `VERIFY_EMAIL`, `VERIFY_AND_CHANGE_EMAIL`) & `idToken` on Storage/Auth
-   *    must ALL be invalidated when an unverified account is recycled via verified `signInWithIdp`! */
+  /* 1. Pre-recycle OOB codes (`PASSWORD_RESET`, `VERIFY_EMAIL`, `VERIFY_AND_CHANGE_EMAIL`) must ALL be invalidated
+   *    when an unverified account is recycled via verified `signInWithIdp`. Storage and Firestore never read the
+   *    account a token names (reference `verify_firestore_rules_token`, `mock_fallback`), so the pre-recycle
+   *    `idToken` stays good there. */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"email\":\"rec-oob@example.com\",\"password\":\"unv-pass-1\"}"),
                         xh, &xhc, &rbody) == 200U);
@@ -10250,11 +10273,10 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
   snprintf(bearer_post, sizeof(bearer_post), "Bearer %s", post_tok);
   femu_http_header_t post_auth_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(bearer_post)};
 
-  /* `pre_tok` is now rejected on Storage & Firestore HTTP Bearer (`401 Unauthenticated`), while `post_tok` succeeds (`200`)! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &pre_auth_h, 1U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/databases/(default)/documents/c", "", &pre_auth_h, 1U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) != 401U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &post_auth_h, 1U,
                         femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
 
@@ -10343,7 +10365,8 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
                         femu_slice_from_cstr("{\"localId\":[\"u-chg\"]}"), xh, &xhc, &rbody) == 200U &&
         strstr((const char *)rbody.ptr, "\"emailVerified\":false") != NULL);
 
-  /* Password reset revokes pre-reset `idToken` on Storage/Auth, and disabled account refuses `resetPassword` with `USER_DISABLED` (spending code) */
+  /* A password reset leaves the pre-reset `idToken` good on Storage and Firestore, which never read the account, and a
+   * disabled account refuses `resetPassword` with `USER_DISABLED` (spending code) */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"chg-b@example.com\",\"returnOobLink\":true}"),
                         xh, &xhc, &rbody) == 200U);
@@ -10356,9 +10379,9 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
   snprintf(bearer_uchg_old, sizeof(bearer_uchg_old), "Bearer %s", uchg_tok);
   femu_http_header_t uchg_old_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(bearer_uchg_old)};
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &uchg_old_h, 1U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/databases/(default)/documents/c", "", &uchg_old_h, 1U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) != 401U);
 
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:sendOobCode", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"requestType\":\"PASSWORD_RESET\",\"email\":\"chg-b@example.com\",\"returnOobLink\":true}"),
@@ -10381,7 +10404,9 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
                         femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
         strstr((const char *)rbody.ptr, "INVALID_OOB_CODE") != NULL);
 
-  /* 3. Delete-and-recreate with identical custom `localId`: old `refreshToken` and `idToken` NEVER resurrect! */
+  /* 3. Delete-and-recreate with identical custom `localId`: the old `refreshToken` is TOKEN_EXPIRED and the old
+   *    `idToken` predates the new account's password a second later (reference `validate_refresh_token`,
+   *    `emulator_valid_since`). Storage and Firestore take the old `idToken` throughout. */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"localId\":\"u-recreate\",\"email\":\"rec1@example.com\",\"password\":\"pass1111\"}"),
                         xh, &xhc, &rbody) == 200U);
@@ -10395,15 +10420,19 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &del_auth_h, 1U,
                         femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
 
-  /* Delete `u-recreate`: `del_idtok` is immediately rejected on Storage/Firestore (`401`) even BEFORE recreation! */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:delete", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"localId\":\"u-recreate\"}"), xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &del_auth_h, 1U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/databases/(default)/documents/c", "", &del_auth_h, 1U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) != 401U);
+  snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", del_rtok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
+        strstr((const char *)rbody.ptr, "USER_NOT_FOUND") != NULL);
 
-  /* Recreate `u-recreate` with the EXACT same `localId`: `del_rtok` & `del_idtok` MUST STILL fail! */
+  /* Recreate `u-recreate` with the EXACT same `localId` a second later. */
+  now = femu_i128_from_sec_nanos(1700002001LL, 0U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
                         femu_slice_from_cstr("{\"localId\":\"u-recreate\",\"email\":\"rec2@example.com\",\"password\":\"pass2222\"}"),
                         xh, &xhc, &rbody) == 200U);
@@ -10412,13 +10441,13 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
   snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", del_rtok);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
                         femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
-        strstr((const char *)rbody.ptr, "INVALID_REFRESH_TOKEN") != NULL);
+        strstr((const char *)rbody.ptr, "TOKEN_EXPIRED") != NULL);
   snprintf(oob_req_buf, sizeof(oob_req_buf), "{\"idToken\":\"%s\"}", del_idtok);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:lookup", "", NULL, 0U,
                         femu_slice_from_cstr(oob_req_buf), xh, &xhc, &rbody) == 400U &&
         strstr((const char *)rbody.ptr, "TOKEN_EXPIRED") != NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &del_auth_h, 1U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 401U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
 
   char bearer_new[1100];
   snprintf(bearer_new, sizeof(bearer_new), "Bearer %s", new_idtok);
@@ -14801,6 +14830,242 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_totp(void) {
   femu_arena_destroy(&arena);
 }
 
+/* An unsigned token `base64url(header).base64url(claims).` (the emulator profile's shape). */
+static const char *it_unsigned(femu_arena_t *arena, const char *header, const char *claims) {
+  femu_slice_t h, p;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(header), arena, &h) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(claims), arena, &p) == FEMU_CRYPTO_OK);
+  char *out = (char *)femu_arena_alloc(arena, h.len + p.len + 3U);
+  CHECK(out != NULL);
+  memcpy(out, h.ptr, h.len);
+  out[h.len] = '.';
+  memcpy(out + h.len + 1U, p.ptr, p.len);
+  out[h.len + 1U + p.len] = '.';
+  out[h.len + 2U + p.len] = '\0';
+  return out;
+}
+
+static uint16_t it_lookup(al_ctx_t *c, const char *token) {
+  return al_req(c, false, "POST", "/v1/accounts:lookup", mf_fmt("{\"idToken\":\"%s\"}", token));
+}
+
+static uint16_t it_refresh(al_ctx_t *c, const char *refresh_token) {
+  return al_req(c, false, "POST", "/securetoken.googleapis.com/v1/token",
+                mf_fmt("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", refresh_token));
+}
+
+/* Whether Firestore (and every surface sharing `femu_auth_extract_bearer`) takes `token` for a user, and whose. */
+static bool it_firestore_uid(al_ctx_t *c, const char *token, const char *want_uid) {
+  const char *hdr = mf_fmt("Bearer %s", token);
+  femu_cel_auth_t a;
+  bool owner = false;
+  if (!femu_auth_extract_bearer(c->svc, femu_slice_from_cstr(hdr), c->now, c->arena, &a, &owner)) return false;
+  return !owner && a.present && femu_slice_eq(a.uid, femu_slice_from_cstr(want_uid));
+}
+
+/* Whether a callable takes `token` for `want_uid` (`femu_auth_verify_callable_token`). */
+static bool it_callable(al_ctx_t *c, const char *token, const char *want_uid) {
+  femu_slice_t uid;
+  femu_json_val_t claims;
+  return femu_auth_verify_callable_token(c->svc, femu_slice_from_cstr("p1"), femu_slice_from_cstr(token), c->now, c->arena,
+                                         &uid, &claims) &&
+         femu_slice_eq(uid, femu_slice_from_cstr(want_uid));
+}
+
+/* ID tokens in the emulator profile (reference `jwt.rs`: `encode_payload_shaped` without a signer, `decode_token`,
+ * `validate_token_claims` and `verify_id_token_account` under `FutureClaims::Accept`, `mock_fallback`; `store.rs`:
+ * `emulator_valid_since`, `stateless_refresh_session`; `identity_toolkit.rs`: `jwt_error`, `refresh`, `update`):
+ * the token is unsigned and carries no private claim; Identity Toolkit judges it by issuer, audience, tenant,
+ * `exp` with five minutes of leeway and the account (deleted, disabled, `iat` before the emulator's `validSince`);
+ * a refresh token ends only with its account's deletion or disablement; Firestore takes any unsigned token minted
+ * for the project and never reads the account. */
+static FEMU_TEST_NOINLINE void test_m8_id_token_emulator_profile(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  svc.project_id = femu_slice_from_cstr("p1");
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  const int64_t t0 = 1700004000LL;
+  c.now = femu_i128_from_sec_nanos(t0, 0U);
+  static char tok0[4096], tok1[4096], tok2[4096], tok3[4096], rt0[512], uid[128];
+  static const char kNone[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+
+  /* 1. Issued tokens are unsigned and carry only the reference's claims. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signUp",
+               "{\"email\":\"ida@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", tok0, sizeof(tok0)));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "refreshToken", rt0, sizeof(rt0)));
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "localId", uid, sizeof(uid)));
+  {
+    const char *dot = strchr(tok0, '.');
+    CHECK(dot != NULL);
+    femu_slice_t header;
+    CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)tok0, (size_t)(dot - tok0)), &arena, &header) ==
+          FEMU_CRYPTO_OK);
+    CHECK(femu_slice_eq(header, femu_slice_from_cstr(kNone)));
+    CHECK(tok0[strlen(tok0) - 1U] == '.');
+    const char *claims = al_token_claims(&arena, tok0);
+    CHECK(strstr(claims, "femu_tver") == NULL);
+    CHECK(strstr(claims, "\"iss\":\"https://securetoken.google.com/p1\"") != NULL);
+    CHECK(strstr(claims, "\"aud\":\"p1\"") != NULL);
+  }
+  CHECK(it_lookup(&c, tok0) == 200U && al_has(&c, uid));
+  CHECK(it_firestore_uid(&c, tok0, uid));
+
+  /* 2. A password change revokes the tokens of earlier seconds on Identity Toolkit only; the refresh token and
+   *    the token answered in the change's own second stay good. A refused request writes nothing. */
+  c.now = femu_i128_from_sec_nanos(t0 + 10, 0U);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update",
+               mf_fmt("{\"idToken\":\"%s\",\"password\":\"password456\",\"returnSecureToken\":true}", tok0)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", tok1, sizeof(tok1)));
+  CHECK(it_lookup(&c, tok0) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update",
+               mf_fmt("{\"idToken\":\"%s\",\"displayName\":\"Mallory\"}", tok0)) == 400U &&
+        al_has(&c, "\"TOKEN_EXPIRED\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", mf_fmt("{\"localId\":[\"%s\"]}", uid)) == 200U);
+  CHECK(!al_has(&c, "Mallory"));
+  CHECK(it_lookup(&c, tok1) == 200U);
+  CHECK(it_firestore_uid(&c, tok0, uid)); /* Firestore never reads the account. */
+  CHECK(it_refresh(&c, rt0) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "id_token", tok3, sizeof(tok3)));
+  CHECK(it_lookup(&c, tok3) == 200U);
+  /* A callable verifies against the account: the token answered by the change authenticated now and is good; the
+   * earlier token and the refreshed one (whose session began before the change) are revoked. */
+  CHECK(it_callable(&c, tok1, uid));
+  CHECK(!it_callable(&c, tok0, uid) && !it_callable(&c, tok3, uid));
+
+  /* 3. The account's own address change revokes as well. */
+  c.now = femu_i128_from_sec_nanos(t0 + 20, 0U);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update",
+               mf_fmt("{\"idToken\":\"%s\",\"email\":\"ida2@example.com\",\"returnSecureToken\":true}", tok1)) == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", tok2, sizeof(tok2)));
+  CHECK(it_lookup(&c, tok1) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
+  CHECK(it_lookup(&c, tok2) == 200U);
+  CHECK(it_refresh(&c, rt0) == 200U);
+
+  /* 4. The administrator's `validSince` revokes the tokens issued before it, a malformed one is refused, and 0
+   *    leaves the account without one, so every token is good again. A client's `validSince` revokes nothing. */
+  c.now = femu_i128_from_sec_nanos(t0 + 30, 0U);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update",
+               mf_fmt("{\"idToken\":\"%s\",\"validSince\":\"%lld\"}", tok2, (long long)(t0 + 40))) == 200U);
+  CHECK(it_lookup(&c, tok2) == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update",
+               mf_fmt("{\"localId\":\"%s\",\"validSince\":-1}", uid)) == 400U);
+  CHECK(al_has(&c, "INVALID_ARGUMENT : validSince must be a non-negative whole second"));
+  CHECK(it_lookup(&c, tok2) == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update",
+               mf_fmt("{\"localId\":\"%s\",\"validSince\":\"%lld\"}", uid, (long long)(t0 + 30))) == 200U);
+  CHECK(it_lookup(&c, tok2) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", mf_fmt("{\"localId\":[\"%s\"]}", uid)) == 200U);
+  CHECK(al_has(&c, mf_fmt("\"validSince\":\"%lld\"", (long long)(t0 + 30))));
+  CHECK(it_refresh(&c, rt0) == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", mf_fmt("{\"localId\":\"%s\",\"validSince\":0}", uid)) ==
+        200U);
+  CHECK(it_lookup(&c, tok0) == 200U && it_lookup(&c, tok2) == 200U);
+
+  /* 5. Disabling refuses the account's tokens and its refresh token until it is enabled again. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", mf_fmt("{\"localId\":\"%s\",\"disableUser\":true}", uid)) ==
+        200U);
+  CHECK(it_lookup(&c, tok2) == 400U && al_has(&c, "\"USER_DISABLED\""));
+  CHECK(it_refresh(&c, rt0) == 400U && al_has(&c, "\"USER_DISABLED\""));
+  CHECK(it_firestore_uid(&c, tok2, uid));
+  CHECK(!it_callable(&c, tok2, uid));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", mf_fmt("{\"localId\":\"%s\",\"disableUser\":false}", uid)) ==
+        200U);
+  CHECK(it_lookup(&c, tok2) == 200U && it_refresh(&c, rt0) == 200U);
+  /* Disabling revoked the earlier seconds for a callable (`revoke_tokens` on disable in the emulator profile). */
+  CHECK(!it_callable(&c, tok2, uid));
+
+  /* 6. Expiry: five minutes past `exp` the token is invalid on Identity Toolkit (not expired), never on Firestore. */
+  c.now = femu_i128_from_sec_nanos(t0 + 20 + 3600 + 299, 0U);
+  CHECK(it_lookup(&c, tok2) == 200U);
+  c.now = femu_i128_from_sec_nanos(t0 + 20 + 3600 + 300, 0U);
+  CHECK(it_lookup(&c, tok2) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  CHECK(it_firestore_uid(&c, tok2, uid));
+  c.now = femu_i128_from_sec_nanos(t0 + 40, 0U);
+
+  /* 7. A token made outside the emulator: unsigned and minted for this project is taken as the official emulator
+   *    takes it; another issuer, audience or tenant, a signature, or no subject is not. Firestore asks only for an
+   *    unsigned token whose audience is the project and whose subject is a string. */
+  const char *forged = it_unsigned(&arena, kNone,
+                                   mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"%s\","
+                                          "\"iat\":%lld}", uid, (long long)(t0 + 40)));
+  CHECK(it_lookup(&c, forged) == 200U && al_has(&c, uid));
+  CHECK(it_firestore_uid(&c, forged, uid));
+  const char *foreign_aud = it_unsigned(&arena, kNone,
+                                        mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p2\",\"sub\":\"%s\"}", uid));
+  CHECK(it_lookup(&c, foreign_aud) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  CHECK(!it_firestore_uid(&c, foreign_aud, uid));
+  const char *foreign_iss = it_unsigned(&arena, kNone,
+                                        mf_fmt("{\"iss\":\"https://securetoken.google.com/p2\",\"aud\":\"p1\",\"sub\":\"%s\"}", uid));
+  CHECK(it_lookup(&c, foreign_iss) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  CHECK(it_firestore_uid(&c, foreign_iss, uid));
+  const char *tenant = it_unsigned(
+      &arena, kNone,
+      mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"%s\",\"firebase\":{\"tenant\":\"t1\"}}", uid));
+  CHECK(it_lookup(&c, tenant) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+  const char *mock = it_unsigned(&arena, "{\"alg\":\"none\"}", "{\"aud\":\"p1\",\"sub\":\"someone\",\"exp\":1}");
+  CHECK(it_firestore_uid(&c, mock, "someone"));
+  CHECK(!it_firestore_uid(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"user_id\":\"someone\"}"), "someone"));
+  CHECK(!it_firestore_uid(&c, it_unsigned(&arena, kNone, "{\"aud\":\"p1\",\"sub\":7}"), "7"));
+  {
+    femu_slice_t signed_tok;
+    CHECK(femu_jwt_encode_hs256(femu_slice_from_cstr(mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\","
+                                                             "\"sub\":\"%s\"}", uid)),
+                                svc.jwt_secret, &arena, &signed_tok) == FEMU_CRYPTO_OK);
+    char *signed_text = (char *)femu_arena_alloc(&arena, signed_tok.len + 1U);
+    CHECK(signed_text != NULL);
+    memcpy(signed_text, signed_tok.ptr, signed_tok.len);
+    signed_text[signed_tok.len] = '\0';
+    CHECK(it_lookup(&c, signed_text) == 400U && al_has(&c, "\"INVALID_ID_TOKEN\""));
+    CHECK(!it_firestore_uid(&c, signed_text, uid));
+  }
+  /* Without `iat` a token predates any `validSince`. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update",
+               mf_fmt("{\"localId\":\"%s\",\"validSince\":\"%lld\"}", uid, (long long)(t0 + 40))) == 200U);
+  CHECK(it_lookup(&c, it_unsigned(&arena, kNone,
+                                  mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"%s\"}", uid))) ==
+            400U &&
+        al_has(&c, "\"TOKEN_EXPIRED\""));
+
+  /* A request whose credential Firestore refuses writes nothing. */
+  {
+    femu_http_header_t h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(mf_fmt("Bearer %s", foreign_aud))};
+    CHECK(m6_dispatch_req(&svc, &arena, c.now, "PATCH", "/v1/projects/p1/databases/(default)/documents/notes/n1", "", &h, 1U,
+                          femu_slice_from_cstr("{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}"), c.xh, &c.xhc, &c.body) ==
+          401U);
+    femu_http_header_t o = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    CHECK(m6_dispatch_req(&svc, &arena, c.now, "GET", "/v1/projects/p1/databases/(default)/documents/notes/n1", "", &o, 1U,
+                          femu_slice_from_cstr(""), c.xh, &c.xhc, &c.body) == 404U);
+  }
+
+  /* 8. Deletion: the account's tokens name nobody and its refresh token is USER_NOT_FOUND; once the identifier is
+   *    taken again, the old refresh token is TOKEN_EXPIRED and the old ID token predates the new password. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", mf_fmt("{\"localId\":\"%s\",\"validSince\":0}", uid)) ==
+        200U);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:delete", mf_fmt("{\"idToken\":\"%s\"}", tok2)) == 200U);
+  CHECK(it_lookup(&c, tok2) == 400U && al_has(&c, "\"USER_NOT_FOUND\""));
+  CHECK(it_refresh(&c, rt0) == 400U && al_has(&c, "\"USER_NOT_FOUND\""));
+  CHECK(it_firestore_uid(&c, tok2, uid));
+  c.now = femu_i128_from_sec_nanos(t0 + 50, 0U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts",
+               mf_fmt("{\"localId\":\"%s\",\"email\":\"ida3@example.com\",\"password\":\"password789\"}", uid)) == 200U);
+  CHECK(it_refresh(&c, rt0) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
+  CHECK(it_lookup(&c, tok2) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
+  /* A refresh token that this emulator did not issue is invalid. */
+  CHECK(it_refresh(&c, "rt.aWRh.1.AAAAAAAAAAAAAAAAAAAAAA") == 400U && al_has(&c, "\"INVALID_REFRESH_TOKEN\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* The administrator's factors (reference `parse_phone_factors`, `check_phone_factors`, `set_phone_factors`):
  * `mfaInfo` of a created account and `mfa.enrollments` of an update are phone factors with new ids; an update's
  * list replaces every factor and an empty `mfa` clears them; the whole list is judged before anything changes. */
@@ -14993,8 +15258,9 @@ static FEMU_TEST_NOINLINE void test_m8_sign_in_with_custom_token(void) {
        "INVALID_CUSTOM_TOKEN : ((Auth Emulator only accepts strict JSON or JWTs as fake custom tokens.))"},
       {"{\"token\":\"  {\\\"uid\\\":\\\"x\\\",}\"}",
        "INVALID_CUSTOM_TOKEN : ((Auth Emulator only accepts strict JSON or JWTs as fake custom tokens.))"},
-      /* Signed tokens: this emulator's own ID token, and one that only claims a signature. */
-      {id_token_req, "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
+      /* This emulator's own ID token is unsigned and made for the project, not for custom tokens. */
+      {id_token_req, "\"INVALID_CUSTOM_TOKEN : wrong audience\""},
+      /* Tokens that claim a signature. */
       {ct_request(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", "c2ln"),
        "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
       {ct_request(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", ""),
@@ -15071,7 +15337,7 @@ static FEMU_TEST_NOINLINE void test_m8_sign_in_with_custom_token(void) {
   CHECK(hooks.creates == 2U);
   {
     femu_jwt_verified_t jv;
-    CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr(custom_token), svc.jwt_secret, false, &arena, &jv) == FEMU_CRYPTO_OK);
+    CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr(custom_token), svc.jwt_secret, true, &arena, &jv) == FEMU_CRYPTO_OK);
     const femu_json_val_t *jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
     const femu_json_val_t *jrole = femu_json_object_get(&jv.payload, femu_slice_from_cstr("role"));
     const femu_json_val_t *jlvl = femu_json_object_get(&jv.payload, femu_slice_from_cstr("lvl"));
@@ -15103,7 +15369,7 @@ static FEMU_TEST_NOINLINE void test_m8_sign_in_with_custom_token(void) {
     static char refreshed[4096];
     CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "id_token", refreshed, sizeof(refreshed)));
     femu_jwt_verified_t jv;
-    CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr(refreshed), svc.jwt_secret, false, &arena, &jv) == FEMU_CRYPTO_OK);
+    CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr(refreshed), svc.jwt_secret, true, &arena, &jv) == FEMU_CRYPTO_OK);
     const femu_json_val_t *jfb = femu_json_object_get(&jv.payload, femu_slice_from_cstr("firebase"));
     CHECK(jfb != NULL && jfb->kind == FEMU_JSON_OBJECT);
     const femu_json_val_t *jprov = femu_json_object_get(jfb, femu_slice_from_cstr("sign_in_provider"));
@@ -22254,6 +22520,7 @@ int main(void) {
   test_m8_mfa_admin_factors();
   test_m8_mfa_project_config();
   test_m8_mfa_totp();
+  test_m8_id_token_emulator_profile();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();

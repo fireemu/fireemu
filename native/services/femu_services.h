@@ -326,7 +326,9 @@ typedef struct {
   size_t snap_history_count[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
-  bool allow_unsigned_tokens;        /* Opt-in (`false` by default) for `alg:"none"` mock rules tokens */
+  /* The emulator's project: the audience an ID token must name to be taken by Firestore, Storage and callables
+   * (reference `unsigned_mock`). Empty until the server sets it; then no ID token is taken. */
+  femu_slice_t project_id;
   femu_cel_ruleset_t *active_rules;  /* Optional loaded Firestore + Storage Security Rules */
   char *active_rules_source;
   size_t active_rules_source_len;
@@ -505,6 +507,17 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
                               femu_arena_t *arena,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass);
+
+/* An ID token presented to a callable, verified as the reference's callable verifier does (strict, against the
+ * account): `true` with the subject and the claims when it is a token of an enabled account of `project` that is
+ * neither expired nor revoked. */
+bool femu_auth_verify_callable_token(const femu_services_t *svc,
+                                     femu_slice_t project,
+                                     femu_slice_t token,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     femu_slice_t *out_uid,
+                                     femu_json_val_t *out_claims);
 
 /* Returns `true` if `req` matched an Auth, Storage, Rules, or Firestore v1 REST route and wrote response out */
 bool femu_services_dispatch_http1(femu_services_t *svc,

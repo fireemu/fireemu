@@ -1765,58 +1765,33 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
       return;
     }
 
-    /* `CallableTrust`: accept ONLY a single cryptographically verified HS256 Firebase Auth ID token
-     * issued for an existing active user in `auth_store` and matching `aud == project_id`
-     * (`Bearer owner`, `alg:none`, and App Check tokens are all rejected!). */
+    /* `CallableTrust`: one `Bearer` value that is an ID token of an enabled account of this project, verified
+     * against the account (`femu_auth_verify_callable_token`); `Bearer owner` and App Check tokens are not one. */
     if (auth_cnt == 1U && auth_val.len > 7U && memcmp(auth_val.ptr, "Bearer ", 7U) == 0) {
       femu_i128_t now_ns = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-      femu_cel_auth_t cauth;
-      bool is_admin = false;
       femu_slice_t raw_jwt = {auth_val.ptr + 7U, auth_val.len - 7U};
-      femu_jwt_verified_t vauth;
-      if (femu_auth_extract_bearer(&rt->srv->services, auth_val, now_ns, &arena, &cauth, &is_admin) &&
-          !is_admin && cauth.present && cauth.uid.len > 0U &&
-          femu_jwt_decode_and_verify(
-              raw_jwt, rt->srv->services.jwt_secret, false, &arena, &vauth) == FEMU_CRYPTO_OK &&
-          vauth.payload.kind == FEMU_JSON_OBJECT) {
-        char exp_auth_iss[128];
-        snprintf(exp_auth_iss, sizeof(exp_auth_iss), "https://securetoken.google.com/%s", rt->srv->project_id);
-        const femu_json_val_t *jaud = femu_json_object_get(&vauth.payload, femu_slice_from_cstr("aud"));
-        const femu_json_val_t *jiss = femu_json_object_get(&vauth.payload, femu_slice_from_cstr("iss"));
-        const femu_json_val_t *jac_ep =
-            femu_json_object_get(&vauth.payload, femu_slice_from_cstr("fireemu_epoch"));
-        bool aud_ok = (jaud && jaud->kind == FEMU_JSON_STRING &&
-                       femu_slice_eq(jaud->u.str_val, femu_slice_from_cstr(rt->srv->project_id)));
-        bool iss_ok = (!jiss || (jiss->kind == FEMU_JSON_STRING &&
-                                 femu_slice_eq(jiss->u.str_val, femu_slice_from_cstr(exp_auth_iss))));
-        bool u_exists = false;
-        uint8_t *uk = (uint8_t *)femu_arena_alloc(&arena, 4U + cauth.uid.len);
-        if (uk != NULL) {
-          memcpy(uk, "uid/", 4U);
-          memcpy(uk + 4U, cauth.uid.ptr, cauth.uid.len);
-          femu_slice_t uref;
-          u_exists = femu_btree_get(
-              &rt->srv->services.auth_store, femu_slice_from_bytes(uk, 4U + cauth.uid.len), &uref);
+      femu_slice_t vuid = femu_slice_from_bytes(NULL, 0U);
+      femu_json_val_t vclaims;
+      bool verified = femu_auth_verify_callable_token(&rt->srv->services, femu_slice_from_cstr(rt->srv->project_id),
+                                                      raw_jwt, now_ns, &arena, &vuid, &vclaims);
+      if (verified && femu_json_object_get(&vclaims, femu_slice_from_cstr("fireemu_epoch")) == NULL) {
+        femu_slice_t tok_json = femu_slice_from_cstr("{}");
+        (void)femu_json_write(&vclaims, &arena, &tok_json);
+        fn_dynbuf_t vjson;
+        fn_db_init(&vjson, tok_json.len + vuid.len + 64U);
+        fn_db_puts(&vjson, "{\"uid\":");
+        fn_db_put_json_str(&vjson, (const char *)vuid.ptr, vuid.len);
+        fn_db_puts(&vjson, ",\"token\":");
+        fn_db_append(&vjson, (const char *)tok_json.ptr, tok_json.len);
+        fn_db_puts(&vjson, "}");
+        if (!vjson.oom &&
+            femu_base64_std_encode(
+                femu_slice_from_bytes((const uint8_t *)vjson.buf, vjson.len),
+                &arena,
+                &verified_auth_b64) == FEMU_CRYPTO_OK) {
+          verified_auth_hdr = auth_val;
         }
-        if (aud_ok && iss_ok && jac_ep == NULL && u_exists) {
-          femu_slice_t tok_json = femu_slice_from_cstr("{}");
-          (void)femu_json_write(&vauth.payload, &arena, &tok_json);
-          fn_dynbuf_t vjson;
-          fn_db_init(&vjson, tok_json.len + cauth.uid.len + 64U);
-          fn_db_puts(&vjson, "{\"uid\":");
-          fn_db_put_json_str(&vjson, (const char *)cauth.uid.ptr, cauth.uid.len);
-          fn_db_puts(&vjson, ",\"token\":");
-          fn_db_append(&vjson, (const char *)tok_json.ptr, tok_json.len);
-          fn_db_puts(&vjson, "}");
-          if (!vjson.oom &&
-              femu_base64_std_encode(
-                  femu_slice_from_bytes((const uint8_t *)vjson.buf, vjson.len),
-                  &arena,
-                  &verified_auth_b64) == FEMU_CRYPTO_OK) {
-            verified_auth_hdr = auth_val;
-          }
-          fn_db_free(&vjson);
-        }
+        fn_db_free(&vjson);
       }
     }
   }

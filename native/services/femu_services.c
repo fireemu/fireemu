@@ -378,7 +378,6 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   svc->next_tx_id = 1ULL;
   svc->next_write_stream_seq = 1ULL;
   svc->jwt_secret = femu_slice_from_bytes(svc->jwt_secret_buf, sizeof(svc->jwt_secret_buf));
-  svc->allow_unsigned_tokens = false;
   tx_clear_all_and_history(svc, true);
   return true;
 }
@@ -4463,12 +4462,20 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
 
 /* --- Auth Service (Identity Toolkit REST + Secure Token JWT) --- */
 
+/* The caller an `Authorization` value names on Firestore (REST, gRPC, Listen), and on the surfaces that share this
+ * reading, as the emulator profile reads it (reference `rules.rs`, `principal_from_authorization_with_project`;
+ * `jwt.rs`, `verify_firestore_rules_token` and `mock_fallback`): no value is anonymous, `Bearer owner` the
+ * owner, and otherwise the value must be `Bearer <token>` with an unsigned token whose `aud` is this emulator's
+ * project and whose `sub` is a string. The token's issuer, expiry and issue time are not read, nor is the account
+ * it names: a revoked, disabled or deleted account's token is taken, and so is one made outside the emulator, as
+ * the official Firestore emulator takes it. A signed token is refused. `false`: refused. */
 bool femu_auth_extract_bearer(const femu_services_t *svc,
                               femu_slice_t auth_header,
                               femu_i128_t now,
                               femu_arena_t *arena,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass) {
+  (void)now;
   memset(out_auth, 0, sizeof(*out_auth));
   if (out_is_admin_bypass != NULL) *out_is_admin_bypass = false;
   if (auth_header.len == 0U) return true;
@@ -4482,60 +4489,18 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
   }
 
   femu_jwt_verified_t jv;
-  if (femu_jwt_decode_and_verify(tok, svc->jwt_secret, svc->allow_unsigned_tokens, arena, &jv) !=
-      FEMU_CRYPTO_OK) {
+  if (femu_jwt_decode_and_verify(tok, femu_slice_from_bytes(NULL, 0U), true, arena, &jv) != FEMU_CRYPTO_OK ||
+      !femu_slice_eq(jv.alg, femu_slice_from_cstr("none")) || jv.payload.kind != FEMU_JSON_OBJECT) {
     return false;
   }
-  int64_t now_secs = i128_to_ts(now).seconds;
-  const femu_json_val_t *jexp = femu_json_object_get(&jv.payload, femu_slice_from_cstr("exp"));
-  if (jexp != NULL && jexp->kind == FEMU_JSON_INT64 && now_secs >= jexp->u.int64_val) {
-    return false; /* Expired JWT */
+  const femu_json_val_t *jaud = femu_json_object_get(&jv.payload, femu_slice_from_cstr("aud"));
+  if (svc->project_id.len == 0U || jaud == NULL || jaud->kind != FEMU_JSON_STRING ||
+      !femu_slice_eq(jaud->u.str_val, svc->project_id)) {
+    return false;
   }
   const femu_json_val_t *jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("sub"));
-  if (jsub == NULL) jsub = femu_json_object_get(&jv.payload, femu_slice_from_cstr("user_id"));
-  if (jsub == NULL || jsub->kind != FEMU_JSON_STRING || jsub->u.str_val.len == 0U) {
+  if (jsub == NULL || jsub->kind != FEMU_JSON_STRING) {
     return false;
-  }
-
-  /* When an Auth account exists for `sub` (or when `femu_tver` marks an Auth-issued HS256 JWT),
-   * reject deleted users, disabled accounts, and revoked credential epochs (`tokenVersion` bumped
-   * on unverified-account recycle, password reset, or delete-and-recreate with the same `localId`). */
-  if (femu_slice_eq(jv.alg, femu_slice_from_cstr("HS256"))) {
-    const femu_json_val_t *jtver = femu_json_object_get(&jv.payload, femu_slice_from_cstr("femu_tver"));
-    uint64_t tok_ver = 0ULL;
-    if (jtver != NULL) {
-      if (jtver->kind != FEMU_JSON_INT64 || jtver->u.int64_val < 0LL) return false;
-      tok_ver = (uint64_t)jtver->u.int64_val;
-    }
-    uint8_t *uk_buf = (uint8_t *)femu_arena_alloc(arena, 4U + jsub->u.str_val.len);
-    if (uk_buf == NULL) return false;
-    memcpy(uk_buf, "uid/", 4U);
-    memcpy(uk_buf + 4U, jsub->u.str_val.ptr, jsub->u.str_val.len);
-    femu_slice_t uref;
-    bool u_found = femu_btree_get(&svc->auth_store, femu_slice_from_bytes(uk_buf, 4U + jsub->u.str_val.len), &uref);
-    if (!u_found && jtver != NULL) {
-      return false; /* Deleted Auth account's issued JWT */
-    }
-    if (u_found) {
-      femu_slice_t ucopy = svc_arena_dup(arena, uref);
-      femu_json_val_t ju;
-      if ((uref.len > 0U && ucopy.ptr == NULL) || femu_json_parse(ucopy, arena, &ju) != FEMU_JSON_OK ||
-          ju.kind != FEMU_JSON_OBJECT) {
-        return false;
-      }
-      const femu_json_val_t *jdis = femu_json_object_get(&ju, femu_slice_from_cstr("disabled"));
-      if (jdis != NULL && jdis->kind == FEMU_JSON_BOOL && jdis->u.bool_val) {
-        return false;
-      }
-      uint64_t stored_ver = 0ULL;
-      const femu_json_val_t *jsver = femu_json_object_get(&ju, femu_slice_from_cstr("tokenVersion"));
-      if (jsver != NULL && jsver->kind == FEMU_JSON_INT64 && jsver->u.int64_val >= 0LL) {
-        stored_ver = (uint64_t)jsver->u.int64_val;
-      }
-      if (stored_ver != tok_ver) {
-        return false;
-      }
-    }
   }
 
   /* Convert JWT payload JSON object into `femu_cel_val_t` Map for `request.auth.token` */
