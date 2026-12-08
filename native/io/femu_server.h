@@ -121,6 +121,11 @@ typedef struct {
   uint64_t await_idle_deadline_mono_ms;
   bool peer_eof;
   bool sent_100_continue;
+  /* Set while the control port answers a request of its own routes (control API, App Check): every reply to it,
+   * a deferred one included, carries the reference's `with_cors` headers for `cors_origin` (`*` when empty). */
+  bool cors_reply;
+  size_t cors_origin_len;
+  uint8_t cors_origin[256];
   femu_conn_proto_t proto;
   bool h2_preface_done;
   bool h2_client_settings_seen;

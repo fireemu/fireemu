@@ -127,6 +127,8 @@ typedef struct {
   femu_slice_t content_type; /* `content-type` */
   femu_slice_t te;           /* `te` */
   femu_slice_t authorization;/* `authorization` */
+  size_t origin_count;       /* Number of `origin` fields, every one counted (an empty value included) */
+  femu_slice_t origin;       /* An `origin` value (the only one when `origin_count == 1`) */
   bool has_content_length;
   uint64_t content_length;
   size_t extra_count;
@@ -291,6 +293,14 @@ bool femu_grpc_encode_unary_response(femu_arena_t *arena,
                                      femu_slice_t *out_frames);
 
 /* Encode split gRPC HTTP/2 response frames (`HEADERS` and `TRAILERS` independently of flow-controlled `DATA`) */
+/* A plain HTTP/2 answer that ends the stream: `HEADERS` with `:status <status>` (three digits) and, when `body` is not
+ * empty, one `DATA` frame carrying it. Used for refusals decided before any call runs. */
+bool femu_h2_encode_status_response(femu_arena_t *arena,
+                                    uint32_t stream_id,
+                                    uint16_t status,
+                                    femu_slice_t body,
+                                    femu_slice_t *out_frames);
+
 bool femu_grpc_encode_response_headers(femu_arena_t *arena,
                                        uint32_t stream_id,
                                        femu_slice_t *out_frame);

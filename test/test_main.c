@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -3386,7 +3387,7 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
   CHECK(femu_server_init(&srv, &cfg));
 
   /* Browser guard on Control API (`require_control_auth == false` by default, just like `femu_cli up`):
-     - Foreign `Origin` -> `403 FORBIDDEN_ORIGIN`
+     - Foreign `Origin` -> `403 forbidden origin`, before any route (reference `server.rs`, `parse_origin_headers`)
      - Browser `Sec-Fetch-Site: same-origin` without Bearer -> `403 CONTROL_TOKEN_REQUIRED`
      - Node `Sec-Fetch-Mode: cors` (without browser headers) -> `200 OK`
      - Browser `Origin: http://localhost:5000` WITH valid Bearer -> `200 OK` */
@@ -3397,7 +3398,7 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
                    "Origin: https://evil.example\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"name\":\"s_bg\"}");
   (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
-        strstr((const char *)resp, "FORBIDDEN_ORIGIN") != NULL);
+        strstr((const char *)resp, "\r\n\r\nforbidden origin") != NULL);
 
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
@@ -9376,16 +9377,26 @@ static FEMU_TEST_NOINLINE void test_m6_e2e_storage_and_auth_endpoints(void) {
   char req[8192];
   uint8_t resp[32768];
 
-  /* 0. CORS `OPTIONS` preflight exposes `X-Goog-Upload-*` and `Content-Range`, and browser `Origin`
-   *    blocks privileged `/storage/v1/b/` & `/emulator/v1/projects/` without control token! */
+  /* 0. CORS `OPTIONS` preflight from a loopback page admits the `X-Goog-Upload-*` and `Content-Range` headers it asks
+   *    for (echoed, reference `preflight`) and echoes the origin; a page on another site is refused before any route,
+   *    and browser `Origin` blocks privileged `/storage/v1/b/` & `/emulator/v1/projects/` without control token! */
   int n = snprintf(req, sizeof(req),
                    "OPTIONS /v0/b/demo-m6.appspot.com/o HTTP/1.1\r\n"
-                   "Host: localhost\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n");
+                   "Host: localhost\r\nOrigin: http://localhost:5173\r\n"
+                   "Access-Control-Request-Headers: X-Goog-Upload-Protocol, Content-Range\r\nConnection: close\r\n\r\n");
   size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "204 No Content") != NULL &&
         strstr((const char *)resp, "X-Goog-Upload-Protocol") != NULL &&
-        strstr((const char *)resp, "Content-Range") != NULL);
+        strstr((const char *)resp, "Content-Range") != NULL &&
+        strstr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:5173\r\n") != NULL);
+  n = snprintf(req, sizeof(req),
+               "OPTIONS /v0/b/demo-m6.appspot.com/o HTTP/1.1\r\n"
+               "Host: localhost\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
+        strstr((const char *)resp, "\r\n\r\nforbidden origin") != NULL);
 
   n = snprintf(req, sizeof(req),
                "GET /emulator/v1/projects/demo-m6/oobCodes HTTP/1.1\r\n"
@@ -10162,12 +10173,14 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char req[2048];
   uint8_t resp[8192];
 
+  /* The preflight admits the upload headers the page asks for (echoed, reference `preflight`). */
   int n = snprintf(req, sizeof(req),
-                   "OPTIONS /v0/b/b1/o HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                   "OPTIONS /v0/b/b1/o HTTP/1.1\r\nHost: localhost\r\n"
+                   "Access-Control-Request-Headers: x-goog-upload-header-content-length\r\nConnection: close\r\n\r\n");
   size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "204 No Content") != NULL &&
-        strstr((const char *)resp, "X-Goog-Upload-Header-Content-Length") != NULL);
+        strstr((const char *)resp, "Access-Control-Allow-Headers: x-goog-upload-header-content-length\r\n") != NULL);
 
   n = snprintf(req, sizeof(req),
                "POST /v0/b/b1/o?name=cors.txt HTTP/1.1\r\nHost: localhost\r\n"
@@ -10999,6 +11012,568 @@ static FEMU_TEST_NOINLINE void test_auth_origin_live(void) {
   femu_server_destroy(&srv);
 }
 
+/* Reference `loopback.rs` `origin_is_local`, case by case: the expectations are that function's answers (run on these
+ * exact strings). HTTP(S) only, scheme and `localhost` in any case, one trailing slash, no path, query, fragment or
+ * userinfo; `localhost` exactly (no subdomain, no trailing dot), `127.0.0.0/8` in strict dotted-quad form, `[::1]` in
+ * any RFC 4291 spelling; a port is what Rust's `u16::from_str` takes (a leading `+`, any number of leading zeros). */
+static FEMU_TEST_NOINLINE void test_origin_is_loopback_reference_table(void) {
+  static const struct {
+    const char *origin;
+    bool local;
+  } kCases[] = {
+      {"http://localhost", true},
+      {"http://localhost:3000", true},
+      {"https://localhost", true},
+      {"HTTP://LOCALHOST:5173", true},
+      {"HtTpS://LocalHost", true},
+      {"http://localhost/", true},
+      {"http://localhost:3000/", true},
+      {"http://localhost//", false},
+      {"http://localhost/path", false},
+      {"http://localhost?q", false},
+      {"http://localhost#f", false},
+      {"http://localhost.", false},
+      {"http://LOCALHOST.", false},
+      {"http://localhost.:80", false},
+      {"http://app.localhost", false},
+      {"http://evil.localhost:3000", false},
+      {"http://localhost.evil.example", false},
+      {"http://127.0.0.1", true},
+      {"http://127.0.0.1:8080", true},
+      {"http://127.255.255.254", true},
+      {"http://127.1", false},
+      {"http://127.0.0.01", false},
+      {"http://127.0.0.256", false},
+      {"http://128.0.0.1", false},
+      {"http://0.0.0.0", false},
+      {"http://127.0.0.1.nip.io", false},
+      {"http://[::1]", true},
+      {"http://[::1]:9099", true},
+      {"http://[0:0:0:0:0:0:0:1]", true},
+      {"http://[::0:1]", true},
+      {"http://[0::1]", true},
+      {"http://[::0001]", true},
+      {"http://[::00001]", false},
+      {"http://[::ffff:127.0.0.1]", false},
+      {"http://[::1%25lo0]", false},
+      {"http://[::]", false},
+      {"http://[::2]", false},
+      {"http://::1", false},
+      {"http://[::1", false},
+      {"http://[::1]x", false},
+      {"http://[::1]:", false},
+      {"http://[::1]:+80", true},
+      {"http://[::1]:00000080", true},
+      {"http://localhost:", false},
+      {"http://localhost:0", true},
+      {"http://localhost:65535", true},
+      {"http://localhost:65536", false},
+      {"http://localhost:+80", true},
+      /* The spellings the Storage service's former list refused, which the reference admits. */
+      {"http://127.0.0.2:3000", true},
+      {"http://[0::1]:9199", true},
+      {"http://[0::1]:9199/", true},
+      {"HTTPS://LOCALHOST/", true},
+      {"http://localhost:3000/", true},
+      {"http://127.0.0.1:+80", true},
+      {"http://LOCALHOST:+3000/", true},
+      {"http://localhost:++80", false},
+      {"http://localhost:+", false},
+      {"http://localhost:-80", false},
+      {"http://localhost:0080", true},
+      {"http://localhost:00000080", true},
+      {"http://localhost:0000000065535", true},
+      {"http://localhost:0000000065536", false},
+      {"http://localhost:80:80", false},
+      {"http://localhost: 80", false},
+      {"http://user@localhost", false},
+      {"http://localhost@evil.example", false},
+      {"ftp://localhost", false},
+      {"ws://localhost", false},
+      {"http:/localhost", false},
+      {"localhost", false},
+      {"null", false},
+      {"", false},
+      {"http://", false},
+      {"https://evil.example", false},
+      {"http://192.168.1.10:3000", false},
+      {"http://myapp.test", false},
+      {"file://", false},
+  };
+  for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+    bool got = femu_origin_is_loopback(femu_slice_from_cstr(kCases[i].origin));
+    if (got != kCases[i].local) fprintf(stderr, "origin table: %s -> %d\n", kCases[i].origin, (int)got);
+    CHECK(got == kCases[i].local);
+  }
+  /* Not UTF-8 is never local, nor is a NUL inside. */
+  static const uint8_t kBad[] = {'h', 't', 't', 'p', ':', '/', '/', 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0xFFU};
+  CHECK(!femu_origin_is_loopback(femu_slice_from_bytes(kBad, sizeof(kBad))));
+  static const uint8_t kNul[] = {'h', 't', 't', 'p', ':', '/', '/', 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0U};
+  CHECK(!femu_origin_is_loopback(femu_slice_from_bytes(kNul, sizeof(kNul))));
+}
+
+/* The value of response header `name` (case-insensitive) in `resp`, copied into `out`; false when absent. */
+static bool og_header(const char *resp, const char *name, char *out, size_t cap) {
+  size_t nlen = strlen(name);
+  const char *end = strstr(resp, "\r\n\r\n");
+  for (const char *line = strstr(resp, "\r\n"); line != NULL && line < end; line = strstr(line + 2, "\r\n")) {
+    const char *p = line + 2;
+    if (strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
+      p += nlen + 1U;
+      while (*p == ' ') p++;
+      const char *e = strstr(p, "\r\n");
+      size_t vlen = (size_t)(e - p);
+      if (vlen >= cap) vlen = cap - 1U;
+      memcpy(out, p, vlen);
+      out[vlen] = '\0';
+      return true;
+    }
+  }
+  return false;
+}
+
+/* The refusal every server answers a page on another site with, before any route (reference `server.rs`,
+ * `serve.rs` `has_forbidden_origin`, `storage_server.rs`): 403, body `forbidden origin`, no content type, no CORS
+ * headers. */
+static void og_check_refused(const char *r) {
+  char v[64];
+  CHECK(strncmp(r, "HTTP/1.1 403 Forbidden\r\n", 24U) == 0);
+  const char *body = strstr(r, "\r\n\r\n");
+  CHECK(body != NULL && strcmp(body + 4, "forbidden origin") == 0);
+  CHECK(!og_header(r, "content-type", v, sizeof(v)));
+  CHECK(!og_header(r, "access-control-allow-origin", v, sizeof(v)));
+}
+
+/* One HTTP/2 prior-knowledge exchange on the data port: a unary gRPC call `path` carrying `pb`, with the given
+ * `origin` header values (each sent as its own field) and `Authorization: Bearer owner`. Returns the first
+ * HEADERS payload on stream 1 in `hdr` and the stream's DATA in `data`. */
+static void og_h2_call(femu_server_t *srv, const char *path, const uint8_t *pb, size_t pb_len, const char *const *origins,
+                       size_t origin_count, uint8_t *hdr, size_t *hdr_len, uint8_t *data, size_t *data_len,
+                       bool *ended) {
+  static uint8_t out[4096];
+  size_t op = 0U;
+  memcpy(out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24U);
+  op += 24U;
+  femu_h2_write_frame_header(out + op, 0U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  op += 9U;
+  uint8_t hb[1024];
+  size_t b = 0U;
+  hb[b++] = 0x83U; /* :method POST */
+  hb[b++] = 0x86U; /* :scheme http */
+  hb[b++] = 0x04U; /* :path, literal without indexing */
+  hb[b++] = (uint8_t)strlen(path);
+  memcpy(hb + b, path, strlen(path));
+  b += strlen(path);
+  hb[b++] = 0x0FU; /* content-type (static 31), literal without indexing */
+  hb[b++] = 0x10U;
+  hb[b++] = 16U;
+  memcpy(hb + b, "application/grpc", 16U);
+  b += 16U;
+  hb[b++] = 0x0FU; /* authorization (static 23) */
+  hb[b++] = 0x08U;
+  hb[b++] = 12U;
+  memcpy(hb + b, "Bearer owner", 12U);
+  b += 12U;
+  for (size_t i = 0U; i < origin_count; i++) {
+    hb[b++] = 0x00U; /* literal without indexing, new name */
+    hb[b++] = 6U;
+    memcpy(hb + b, "origin", 6U);
+    b += 6U;
+    hb[b++] = (uint8_t)strlen(origins[i]);
+    memcpy(hb + b, origins[i], strlen(origins[i]));
+    b += strlen(origins[i]);
+  }
+  femu_h2_write_frame_header(out + op, (uint32_t)b, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, 1U);
+  op += 9U;
+  memcpy(out + op, hb, b);
+  op += b;
+  femu_h2_write_frame_header(out + op, (uint32_t)(5U + pb_len), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 1U);
+  op += 9U;
+  femu_grpc_write_frame_header(out + op, 0U, (uint32_t)pb_len);
+  op += 5U;
+  memcpy(out + op, pb, pb_len);
+  op += pb_len;
+
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0 && femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_port = htons(srv->bound_firestore_port);
+  (void)connect(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+  static uint8_t in[16384];
+  size_t sent = 0U, got = 0U;
+  *hdr_len = 0U;
+  *data_len = 0U;
+  *ended = false;
+  for (int spin = 0; spin < 400 && !*ended; spin++) {
+    (void)femu_server_step(srv, 1);
+    if (sent < op) {
+      ssize_t w = write(fd, out + sent, op - sent);
+      if (w > 0) sent += (size_t)w;
+    }
+    ssize_t r = read(fd, in + got, sizeof(in) - got);
+    if (r > 0) got += (size_t)r;
+    size_t pos = 0U;
+    *hdr_len = 0U;
+    *data_len = 0U;
+    while (pos + 9U <= got) {
+      femu_h2_frame_hdr_t fh;
+      CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(in + pos, got - pos), &fh) == FEMU_WIRE_OK);
+      if (pos + 9U + fh.length > got) break;
+      if (fh.stream_id == 1U && fh.type == FEMU_H2_FRAME_HEADERS && *hdr_len == 0U) {
+        memcpy(hdr, in + pos + 9U, fh.length);
+        *hdr_len = fh.length;
+      } else if (fh.stream_id == 1U && fh.type == FEMU_H2_FRAME_DATA) {
+        memcpy(data + *data_len, in + pos + 9U, fh.length);
+        *data_len += fh.length;
+      }
+      if (fh.stream_id == 1U && (fh.type == FEMU_H2_FRAME_HEADERS || fh.type == FEMU_H2_FRAME_DATA) &&
+          (fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) {
+        *ended = true;
+      }
+      pos += 9U + fh.length;
+    }
+  }
+  close(fd);
+  (void)femu_server_step(srv, 0);
+}
+
+/* A gRPC `Commit` writing the empty document `projects/demo-test/databases/(default)/documents/og/<id>`. */
+static size_t og_commit_pb(const char *id, uint8_t *pb) {
+  static const char kDb[] = "projects/demo-test/databases/(default)";
+  char name[128];
+  int nl = snprintf(name, sizeof(name), "%s/documents/og/%s", kDb, id);
+  size_t p = 0U;
+  pb[p++] = 0x0AU;
+  pb[p++] = (uint8_t)(sizeof(kDb) - 1U);
+  memcpy(pb + p, kDb, sizeof(kDb) - 1U);
+  p += sizeof(kDb) - 1U;
+  pb[p++] = 0x12U;              /* writes */
+  pb[p++] = (uint8_t)(nl + 4);  /* Write */
+  pb[p++] = 0x0AU;              /* update */
+  pb[p++] = (uint8_t)(nl + 2);  /* Document */
+  pb[p++] = 0x0AU;              /* name */
+  pb[p++] = (uint8_t)nl;
+  memcpy(pb + p, name, (size_t)nl);
+  p += (size_t)nl;
+  return p;
+}
+
+/* Whether the Firestore document `og/<id>` exists, read by a process (no `Origin`) with the owner credential. */
+static bool og_doc_exists(femu_server_t *srv, const char *id, uint8_t *resp, size_t cap) {
+  char path[160];
+  snprintf(path, sizeof(path), "/v1/projects/demo-test/databases/(default)/documents/og/%s", id);
+  const char *r = ao_send(srv, srv->bound_firestore_port, "GET", path, "Authorization: Bearer owner\r\n", "", resp, cap);
+  CHECK(strstr(r, "200 OK") != NULL || strstr(r, "404 Not Found") != NULL);
+  return strstr(r, "200 OK") != NULL;
+}
+
+/* Every listener but the Functions one decides `Origin` for the whole server before any route, as the reference's
+ * servers do (`server.rs` for the control port and Auth, `serve.rs` for Firestore REST and gRPC, `storage_server.rs`
+ * for Storage): a request passes with no `Origin`, or with exactly one loopback `Origin`; anything else (another
+ * site, `null`, an empty value, two values even if both are loopback) is answered `403 forbidden origin` without
+ * running the route, preflight included. A loopback `Origin` is echoed in `Access-Control-Allow-Origin` (with
+ * `Vary: Origin`), and `*` is answered only when there is no `Origin` (reference `with_cors`, `cors_headers`). */
+static FEMU_TEST_NOINLINE void test_server_origin_gate(void) {
+  char ready_path[256];
+  snprintf(ready_path, sizeof(ready_path), "build/og_ready_%ld.json", (long)getpid());
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.ready_file = ready_path;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  char v[256], hdrs[512];
+  static const char *const kRefused[] = {
+      "Origin: https://evil.example\r\n",
+      "Origin: null\r\n",
+      "Origin:\r\n",
+      "Origin: http://192.168.1.10:3000\r\n",
+      "Origin: http://app.localhost:3000\r\n",
+      "Origin: http://localhost.:3000\r\n",
+      "Origin: http://localhost:3000/path\r\n",
+      "Origin: http://localhost:3000\r\nOrigin: https://evil.example\r\n",
+      "Origin: http://localhost:3000\r\nOrigin: http://localhost:3000\r\n",
+  };
+  const size_t n_refused = sizeof(kRefused) / sizeof(kRefused[0]);
+  const uint16_t fport = srv.bound_firestore_port, cport = srv.bound_http_port, sport = srv.bound_storage_port;
+  CHECK(sport > 0U);
+  static const char kDocs[] = "/v1/projects/demo-test/databases/(default)/documents/og";
+
+  for (size_t i = 0U; i < n_refused; i++) {
+    /* Data port, Firestore REST: the create never happens. */
+    char q[160];
+    snprintf(q, sizeof(q), "%s?documentId=rest%zu", kDocs, i);
+    snprintf(hdrs, sizeof(hdrs), "%sAuthorization: Bearer owner\r\nContent-Type: application/json\r\n", kRefused[i]);
+    og_check_refused(ao_send(&srv, fport, "POST", q, hdrs, "{\"fields\":{}}", resp, sizeof(resp)));
+    og_check_refused(ao_send(&srv, fport, "GET", "/", kRefused[i], "", resp, sizeof(resp)));
+    snprintf(hdrs, sizeof(hdrs), "%sAccess-Control-Request-Method: POST\r\n", kRefused[i]);
+    og_check_refused(ao_send(&srv, fport, "OPTIONS", q, hdrs, "", resp, sizeof(resp)));
+    char id[32];
+    snprintf(id, sizeof(id), "rest%zu", i);
+    CHECK(!og_doc_exists(&srv, id, resp, sizeof(resp)));
+    /* Data port, Storage `/v0`. */
+    snprintf(q, sizeof(q), "/v0/b/demo-bucket/o?name=d%zu.txt", i);
+    snprintf(hdrs, sizeof(hdrs), "%sAuthorization: Bearer owner\r\nContent-Type: text/plain\r\n", kRefused[i]);
+    og_check_refused(ao_send(&srv, fport, "POST", q, hdrs, "x", resp, sizeof(resp)));
+    /* Dedicated Storage port: the upload never happens, the preflight is refused. */
+    snprintf(q, sizeof(q), "/v0/b/demo-bucket/o?name=s%zu.txt", i);
+    og_check_refused(ao_send(&srv, sport, "POST", q, hdrs, "x", resp, sizeof(resp)));
+    snprintf(hdrs, sizeof(hdrs), "%sAccess-Control-Request-Method: POST\r\n", kRefused[i]);
+    og_check_refused(ao_send(&srv, sport, "OPTIONS", q, hdrs, "", resp, sizeof(resp)));
+    /* Control port: the control API, its preflight, and the Auth it serves. */
+    snprintf(hdrs, sizeof(hdrs), "%sAuthorization: Bearer %s\r\nContent-Type: application/json\r\n", kRefused[i],
+             srv.control_token);
+    og_check_refused(ao_send(&srv, cport, "PUT", "/v1/storage/rules", hdrs,
+                             "{\"source\":\"rules_version = '2';\\nservice firebase.storage { match /b/{b}/o { match "
+                             "/{p=**} { allow read, write: if true; } } }\"}",
+                             resp, sizeof(resp)));
+    CHECK(srv.services.storage_rules == NULL);
+    og_check_refused(ao_send(&srv, cport, "GET", "/v1/capabilities", kRefused[i], "", resp, sizeof(resp)));
+    og_check_refused(ao_send(&srv, cport, "GET", "/health/live", kRefused[i], "", resp, sizeof(resp)));
+    snprintf(hdrs, sizeof(hdrs), "%sAccess-Control-Request-Method: PUT\r\n", kRefused[i]);
+    og_check_refused(ao_send(&srv, cport, "OPTIONS", "/v1/storage/rules", hdrs, "", resp, sizeof(resp)));
+    char body[160];
+    snprintf(body, sizeof(body), "{\"email\":\"og%zu@example.com\",\"password\":\"secret11\"}", i);
+    og_check_refused(ao_send(&srv, cport, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", kRefused[i], body,
+                             resp, sizeof(resp)));
+    snprintf(body, sizeof(body), "{\"identifier\":\"og%zu@example.com\",\"continueUri\":\"http://localhost\"}", i);
+    CHECK(strstr(ao_send(&srv, cport, "POST", "/identitytoolkit.googleapis.com/v1/accounts:createAuthUri", "", body, resp,
+                         sizeof(resp)),
+                 "\"registered\":false") != NULL);
+  }
+  /* None of the refused Storage uploads exists, on either port. */
+  for (size_t i = 0U; i < n_refused; i++) {
+    char q[96];
+    snprintf(q, sizeof(q), "/v0/b/demo-bucket/o/s%zu.txt", i);
+    CHECK(strstr(ao_send(&srv, sport, "GET", q, "Authorization: Bearer owner\r\n", "", resp, sizeof(resp)), "404") != NULL);
+    snprintf(q, sizeof(q), "/v0/b/demo-bucket/o/d%zu.txt", i);
+    CHECK(strstr(ao_send(&srv, fport, "GET", q, "Authorization: Bearer owner\r\n", "", resp, sizeof(resp)), "404") != NULL);
+  }
+
+  /* A loopback page, or a caller without `Origin`, keeps every port; CORS echoes the loopback origin. */
+  static const char *const kLocal[] = {"http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:8080",
+                                       "HTTPS://LOCALHOST",     "http://127.0.0.2:3000", "http://[0::1]:9199/",
+                                       "http://localhost:+80"};
+  for (size_t i = 0U; i < sizeof(kLocal) / sizeof(kLocal[0]); i++) {
+    char q[160], id[32];
+    snprintf(id, sizeof(id), "local%zu", i);
+    snprintf(q, sizeof(q), "%s?documentId=%s", kDocs, id);
+    snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\nAuthorization: Bearer owner\r\nContent-Type: application/json\r\n",
+             kLocal[i]);
+    const char *r = ao_send(&srv, fport, "POST", q, hdrs, "{\"fields\":{}}", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    CHECK(og_header(r, "access-control-allow-origin", v, sizeof(v)) && strcmp(v, kLocal[i]) == 0);
+    CHECK(og_header(r, "vary", v, sizeof(v)) && strstr(v, "Origin") != NULL);
+    CHECK(og_doc_exists(&srv, id, resp, sizeof(resp)));
+    snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\nAccess-Control-Request-Method: POST\r\n", kLocal[i]);
+    r = ao_send(&srv, fport, "OPTIONS", q, hdrs, "", resp, sizeof(resp));
+    CHECK(strstr(r, "204 No Content") != NULL);
+    CHECK(og_header(r, "access-control-allow-origin", v, sizeof(v)) && strcmp(v, kLocal[i]) == 0);
+    CHECK(og_header(r, "vary", v, sizeof(v)) && strstr(v, "Origin") != NULL);
+    snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\n", kLocal[i]);
+    r = ao_send(&srv, cport, "GET", "/v1/capabilities", hdrs, "", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    snprintf(q, sizeof(q), "/v0/b/demo-bucket/o?name=local%zu.txt", i);
+    snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\nAuthorization: Bearer owner\r\nContent-Type: text/plain\r\n", kLocal[i]);
+    r = ao_send(&srv, sport, "POST", q, hdrs, "x", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    CHECK(og_header(r, "access-control-allow-origin", v, sizeof(v)) && strcmp(v, kLocal[i]) == 0);
+  }
+  {
+    const char *r = ao_send(&srv, fport, "POST", "/v1/projects/demo-test/databases/(default)/documents/og?documentId=bare",
+                            "Authorization: Bearer owner\r\nContent-Type: application/json\r\n", "{\"fields\":{}}", resp,
+                            sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    CHECK(og_header(r, "access-control-allow-origin", v, sizeof(v)) && strcmp(v, "*") == 0);
+    r = ao_send(&srv, fport, "OPTIONS", "/v1/projects/demo-test/databases/(default)/documents/og", "", "", resp,
+                sizeof(resp));
+    CHECK(strstr(r, "204 No Content") != NULL);
+    CHECK(og_header(r, "access-control-allow-origin", v, sizeof(v)) && strcmp(v, "*") == 0);
+    CHECK(strstr(ao_send(&srv, cport, "GET", "/v1/capabilities", "", "", resp, sizeof(resp)), "200 OK") != NULL);
+  }
+
+  /* gRPC over h2c on the data port: refused with HTTP 403 before the call runs; nothing is written. */
+  uint8_t pb[256], hdr[1024], data[4096];
+  size_t hdr_len = 0U, data_len = 0U;
+  bool ended = false;
+  static const char kCommit[] = "/google.firestore.v1.Firestore/Commit";
+  static const char *const kH2Refused[][2] = {
+      {"https://evil.example", NULL}, {"null", NULL}, {"", NULL}, {"http://localhost:3000", "https://evil.example"},
+      {"http://localhost:3000", "http://localhost:3000"}};
+  for (size_t i = 0U; i < sizeof(kH2Refused) / sizeof(kH2Refused[0]); i++) {
+    char id[32];
+    snprintf(id, sizeof(id), "h2refused%zu", i);
+    size_t pbl = og_commit_pb(id, pb);
+    og_h2_call(&srv, kCommit, pb, pbl, kH2Refused[i], kH2Refused[i][1] != NULL ? 2U : 1U, hdr, &hdr_len, data, &data_len,
+               &ended);
+    CHECK(ended && hdr_len >= 5U && memcmp(hdr, "\x08\x03" "403", 5U) == 0);
+    CHECK(data_len == 16U && memcmp(data, "forbidden origin", 16U) == 0);
+    CHECK(!og_doc_exists(&srv, id, resp, sizeof(resp)));
+  }
+  static const char *const kH2Local[] = {"http://localhost:3000"};
+  for (size_t i = 0U; i < 2U; i++) {
+    char id[32];
+    snprintf(id, sizeof(id), "h2ok%zu", i);
+    size_t pbl = og_commit_pb(id, pb);
+    og_h2_call(&srv, kCommit, pb, pbl, kH2Local, i, hdr, &hdr_len, data, &data_len, &ended);
+    CHECK(ended && hdr_len >= 1U && hdr[0] == 0x88U);
+    CHECK(og_doc_exists(&srv, id, resp, sizeof(resp)));
+  }
+
+  femu_server_destroy(&srv);
+  (void)unlink(ready_path);
+}
+
+/* The CORS headers the reference attaches (`with_cors` on the control port, `cors_headers` and `preflight` on the data
+ * port): `Access-Control-Allow-Origin` is the loopback origin or `*` without one, `Access-Control-Allow-Credentials:
+ * true`, the method list, and `Vary: Origin` when there is an origin; a preflight echoes the requested headers (or
+ * names `authorization, content-type, x-firebase-appcheck`) and is cached an hour. A page on another site gets none of
+ * them: it is refused before any route, so a credentialed request can only come from a loopback page. */
+static void cc_check_cors(const char *r, const char *origin) {
+  char v[512];
+  CHECK(og_header(r, "access-control-allow-origin", v, sizeof(v)) && strcmp(v, origin != NULL ? origin : "*") == 0);
+  CHECK(og_header(r, "access-control-allow-credentials", v, sizeof(v)) && strcmp(v, "true") == 0);
+  CHECK(og_header(r, "access-control-allow-methods", v, sizeof(v)) &&
+        strcmp(v, "GET, POST, PUT, PATCH, DELETE, OPTIONS") == 0);
+  if (origin != NULL) {
+    CHECK(og_header(r, "vary", v, sizeof(v)) && strcasecmp(v, "origin") == 0);
+  } else {
+    CHECK(!og_header(r, "vary", v, sizeof(v)));
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_cors_with_cors(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  char v[512], hdrs[512];
+  const uint16_t fport = srv.bound_firestore_port, cport = srv.bound_http_port;
+  static const char kDocs[] = "/v1/projects/demo-test/databases/(default)/documents/cc";
+  static const char *const kOrigins[] = {"http://localhost:3000", NULL};
+
+  for (size_t oi = 0U; oi < 2U; oi++) {
+    const char *origin = kOrigins[oi];
+    char ohdr[128] = "";
+    if (origin != NULL) snprintf(ohdr, sizeof(ohdr), "Origin: %s\r\n", origin);
+
+    /* Data port: an answered request carries `cors_headers`, and exposes what the Firestore and Storage SDKs read. */
+    snprintf(hdrs, sizeof(hdrs), "%sAuthorization: Bearer owner\r\nContent-Type: application/json\r\n", ohdr);
+    const char *r = ao_send(&srv, fport, "POST", kDocs, hdrs, "{\"fields\":{}}", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    cc_check_cors(r, origin);
+    CHECK(og_header(r, "access-control-expose-headers", v, sizeof(v)) && strstr(v, "x-http-session-id") != NULL &&
+          strstr(v, "x-http-initial-response") != NULL && strstr(v, "X-Goog-Upload-URL") != NULL);
+
+    /* Data port preflight: the requested headers are echoed as sent, or the reference's three are named. */
+    snprintf(hdrs, sizeof(hdrs), "%sAccess-Control-Request-Method: POST\r\n"
+             "Access-Control-Request-Headers: authorization,x-goog-upload-protocol,content-type\r\n", ohdr);
+    r = ao_send(&srv, fport, "OPTIONS", "/v0/b/demo-bucket/o", hdrs, "", resp, sizeof(resp));
+    CHECK(strstr(r, "204 No Content") != NULL);
+    cc_check_cors(r, origin);
+    CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) &&
+          strcmp(v, "authorization,x-goog-upload-protocol,content-type") == 0);
+    CHECK(og_header(r, "access-control-max-age", v, sizeof(v)) && strcmp(v, "3600") == 0);
+    CHECK(og_header(r, "access-control-expose-headers", v, sizeof(v)) && strstr(v, "x-http-session-id") != NULL);
+    snprintf(hdrs, sizeof(hdrs), "%sAccess-Control-Request-Method: POST\r\n", ohdr);
+    r = ao_send(&srv, fport, "OPTIONS", kDocs, hdrs, "", resp, sizeof(resp));
+    CHECK(strstr(r, "204 No Content") != NULL);
+    cc_check_cors(r, origin);
+    CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) &&
+          strcmp(v, "authorization, content-type, x-firebase-appcheck") == 0);
+
+    /* Control port: every control API answer carries `with_cors` (no exposed headers), and any preflight is answered
+     * before the route, as the reference's control server does. */
+    r = ao_send(&srv, cport, "GET", "/v1/capabilities", ohdr, "", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    cc_check_cors(r, origin);
+    CHECK(!og_header(r, "access-control-expose-headers", v, sizeof(v)));
+    r = ao_send(&srv, cport, "GET", "/v1/no-such-route", ohdr, "", resp, sizeof(resp));
+    CHECK(strstr(r, "404 Not Found") != NULL);
+    cc_check_cors(r, origin);
+    snprintf(hdrs, sizeof(hdrs), "%sAccess-Control-Request-Method: PUT\r\n"
+             "Access-Control-Request-Headers: authorization, content-type\r\n", ohdr);
+    r = ao_send(&srv, cport, "OPTIONS", "/v1/storage/rules", hdrs, "", resp, sizeof(resp));
+    CHECK(strstr(r, "204 No Content") != NULL);
+    cc_check_cors(r, origin);
+    CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) && strcmp(v, "authorization, content-type") == 0);
+    CHECK(og_header(r, "access-control-max-age", v, sizeof(v)) && strcmp(v, "3600") == 0);
+    CHECK(!og_header(r, "access-control-expose-headers", v, sizeof(v)));
+    CHECK(srv.services.storage_rules == NULL);
+  }
+
+  /* On one connection, a control API request's `with_cors` does not carry over to the next request, an Auth route of
+   * the control port answered with the data port's CORS (one `Access-Control-Allow-Origin`, `*` without `Origin`). */
+  {
+    static const char kBody[] = "{\"email\":\"cc@example.com\",\"password\":\"secret11\"}";
+    char pipe[1024];
+    int pn = snprintf(pipe, sizeof(pipe),
+                      "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\n\r\n"
+                      "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                      sizeof(kBody) - 1U, kBody);
+    size_t got = loopback_exchange_eof(&srv, cport, (const uint8_t *)pipe, (size_t)pn, resp, sizeof(resp));
+    CHECK(got > 0U);
+    const char *second = strstr((const char *)resp + 1, "HTTP/1.1 ");
+    CHECK(second != NULL && strstr(second, "200 OK") != NULL);
+    size_t acao = 0U;
+    for (const char *p = second; (p = strstr(p, "Access-Control-Allow-Origin:")) != NULL; p++) acao++;
+    CHECK(acao == 1U && strstr(second, "Access-Control-Allow-Origin: *\r\n") != NULL);
+    CHECK(strstr(second, "Vary: Origin") == NULL);
+  }
+
+  /* A loopback page still needs the control token for a privileged control route; its refusal is readable (CORS),
+   * and nothing is written. With the token the route runs. */
+  static const char kRules[] = "{\"source\":\"rules_version = '2';\\nservice firebase.storage { match /b/{b}/o { match "
+                               "/{p=**} { allow read, write: if true; } } }\"}";
+  const char *r = ao_send(&srv, cport, "PUT", "/v1/storage/rules",
+                          "Origin: http://localhost:3000\r\nContent-Type: application/json\r\n", kRules, resp,
+                          sizeof(resp));
+  CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "CONTROL_TOKEN_REQUIRED") != NULL);
+  cc_check_cors(r, "http://localhost:3000");
+  CHECK(srv.services.storage_rules == NULL);
+  snprintf(hdrs, sizeof(hdrs), "Origin: http://localhost:3000\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\n",
+           srv.control_token);
+  r = ao_send(&srv, cport, "PUT", "/v1/storage/rules", hdrs, kRules, resp, sizeof(resp));
+  CHECK(strstr(r, "200 OK") != NULL);
+  cc_check_cors(r, "http://localhost:3000");
+  CHECK(srv.services.storage_rules != NULL);
+
+  /* A page on another site gets no CORS header at all, on either port, preflight included. */
+  static const char *const kForeign[] = {"https://evil.example", "null"};
+  for (size_t i = 0U; i < 2U; i++) {
+    snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\nAccess-Control-Request-Method: POST\r\n", kForeign[i]);
+    const uint16_t ports[2] = {fport, cport};
+    for (size_t pi = 0U; pi < 2U; pi++) {
+      r = ao_send(&srv, ports[pi], "OPTIONS", pi == 0U ? kDocs : "/v1/storage/rules", hdrs, "", resp, sizeof(resp));
+      og_check_refused(r);
+      CHECK(!og_header(r, "access-control-allow-credentials", v, sizeof(v)));
+      r = ao_send(&srv, ports[pi], "GET", pi == 0U ? kDocs : "/v1/capabilities", hdrs, "", resp, sizeof(resp));
+      og_check_refused(r);
+      CHECK(!og_header(r, "access-control-allow-credentials", v, sizeof(v)));
+    }
+  }
+  /* The data port's privileged routes keep refusing a page's preflight without CORS headers (a page needs the control
+   * token there, which a preflight never carries). */
+  r = ao_send(&srv, fport, "OPTIONS", "/emulator/v1/projects/demo-test/oobCodes",
+              "Origin: http://localhost:3000\r\nAccess-Control-Request-Method: GET\r\n", "", resp, sizeof(resp));
+  CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "CONTROL_TOKEN_REQUIRED") != NULL &&
+        !og_header(r, "access-control-allow-origin", v, sizeof(v)) &&
+        !og_header(r, "access-control-allow-credentials", v, sizeof(v)));
+  femu_server_destroy(&srv);
+}
+
 static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
   FILE *fp = fopen("verification/pict/functions-triggers-outbox.tsv", "rb");
   CHECK(fp != NULL);
@@ -11668,12 +12243,16 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   char gold_tok[1536];
   CHECK(m6_json_extract_string_field(gold_body + 4, "idToken", gold_tok, sizeof(gold_tok)));
 
-  /* Drain `onAuthCreatedV1` via `:awaitIdle` and verify BOTH `audit/before-create` and `auth_events/u-gold` exist! */
+  /* Drain `onAuthCreatedV1` via `:awaitIdle` and verify BOTH `audit/before-create` and `auth_events/u-gold` exist!
+   * Asked by a loopback page with the control token, the reply (held until the runtime is idle) carries `with_cors`. */
   n = snprintf(req, sizeof(req),
-               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
-               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+               srv.control_token);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+  CHECK(strstr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:3000\r\n") != NULL &&
+        strstr((const char *)resp, "Access-Control-Allow-Credentials: true\r\n") != NULL);
 
   n = snprintf(req, sizeof(req),
                "GET /v1/projects/demo-m7/databases/(default)/documents/audit/before-create HTTP/1.1\r\n"
@@ -24179,6 +24758,9 @@ int main(void) {
   test_m8_mfa_project_config();
   test_auth_admin_config_guard();
   test_auth_origin_live();
+  test_origin_is_loopback_reference_table();
+  test_server_origin_gate();
+  test_cors_with_cors();
   test_m8_mfa_totp();
   test_m8_id_token_emulator_profile();
   test_m8_refresh_token_mac();

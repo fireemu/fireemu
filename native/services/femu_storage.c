@@ -5521,28 +5521,6 @@ static bool se_route(se_ctx_t *c) {
   "x-gupload-uploadid,x-goog-upload-header-content-length,x-goog-upload-header-content-type,"                \
   "x-goog-upload-protocol,x-goog-upload-status,x-goog-upload-chunk-granularity,x-goog-upload-control-url"
 
-/* A browser origin is served only when it is a loopback one. */
-static bool se_origin_is_local(femu_slice_t origin) {
-  static const char *const k_schemes[] = {"http://", "https://"};
-  static const char *const k_hosts[] = {"localhost", "127.0.0.1", "[::1]"};
-  for (size_t s = 0U; s < 2U; s++) {
-    size_t sl = strlen(k_schemes[s]);
-    if (origin.len <= sl || memcmp(origin.ptr, k_schemes[s], sl) != 0) continue;
-    for (size_t h = 0U; h < 3U; h++) {
-      size_t hl = strlen(k_hosts[h]);
-      if (origin.len < sl + hl || memcmp(origin.ptr + sl, k_hosts[h], hl) != 0) continue;
-      femu_slice_t port = femu_slice_from_bytes(origin.ptr + sl + hl, origin.len - sl - hl);
-      if (port.len == 0U) return true;
-      uint64_t n = 0ULL;
-      if (port.ptr[0] == ':' && port.len <= 6U &&
-          femu_svc_parse_u64_strict(femu_slice_from_bytes(port.ptr + 1U, port.len - 1U), &n) && n <= 65535ULL) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 bool femu_storage_serve_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               femu_slice_t default_project_id,
@@ -5579,12 +5557,14 @@ bool femu_storage_serve_http1(femu_services_t *svc,
 
   femu_slice_t origin = femu_slice_from_cstr("");
   bool has_origin = se_hdr(&c, "origin", &origin);
-  /* Several `Origin` headers are refused outright: judging one of them would let the other through unjudged. */
+  /* A browser origin is served only when it is a loopback one, by the reference's rule (`loopback.rs`
+   * `origin_is_local`), the one the server's gate applies first. Several `Origin` headers are refused outright: judging
+   * one of them would let the other through unjudged. */
   size_t origin_count = 0U;
   for (size_t i = 0U; i < req->header_count; i++) {
     if (ascii_ieq_cstr(req->headers[i].name, "origin")) origin_count++;
   }
-  if (origin_count > 1U || (has_origin && !se_origin_is_local(origin))) {
+  if (origin_count > 1U || (has_origin && !femu_origin_is_loopback(origin))) {
     return se_plain_text(&c, 403U, "forbidden origin");
   }
   if (se_is(req->method, "OPTIONS")) {
