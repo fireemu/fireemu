@@ -14378,6 +14378,101 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_other_first_factors(void) {
   femu_arena_destroy(&arena);
 }
 
+/* The administrator's factors (reference `parse_phone_factors`, `check_phone_factors`, `set_phone_factors`):
+ * `mfaInfo` of a created account and `mfa.enrollments` of an update are phone factors with new ids; an update's
+ * list replaces every factor and an empty `mfa` clears them; the whole list is judged before anything changes. */
+static FEMU_TEST_NOINLINE void test_m8_mfa_admin_factors(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  static char first[64], token[4096];
+  static const char kLookup[] = "{\"localId\":[\"gale\"]}";
+
+  /* 1. Refused creations create nothing. */
+  static const struct {
+    const char *factors;
+    const char *want;
+  } kRefused[] = {
+      {"[{\"phoneInfo\":\"5555550180\"}]", "INVALID_PHONE_NUMBER : Invalid format."},
+      {"[{\"totpInfo\":{}}]", "UNSUPPORTED_SECOND_FACTOR : attempting to add a new TOTP enrollment"},
+      {"[{\"displayName\":\"x\"}]", "INVALID_ARGUMENT : only phone second factors (phoneInfo) can be enrolled by an admin"},
+      {"[{\"phoneInfo\":\"+15555550180\",\"displayName\":7}]", "INVALID_ARGUMENT : displayName must be a string"},
+      {"[{\"phoneInfo\":\"+15555550180\",\"displayName\":\"a\\u0007b\"}]",
+       "INVALID_ARGUMENT : displayName must not contain control characters"},
+      {"{}", "INVALID_ARGUMENT : enrollments must be an array"},
+  };
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts",
+                 mf_fmt("{\"localId\":\"gale\",\"email\":\"gale@example.com\",\"emailVerified\":true,"
+                        "\"password\":\"password123\",\"mfaInfo\":%s}", kRefused[i].factors)) == 400U);
+    CHECK(al_has(&c, kRefused[i].want));
+  }
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts",
+               "{\"localId\":\"gale\",\"disabled\":true,\"mfaInfo\":[{\"phoneInfo\":\"+15555550180\"}]}") == 400U);
+  CHECK(al_has(&c, "\"message\":\"USER_DISABLED\""));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", kLookup) == 200U);
+  CHECK(!al_has(&c, "gale"));
+
+  /* 2. A created account's factors: new 28-character ids, the name, the number, the creation instant. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts",
+               "{\"localId\":\"gale\",\"email\":\"gale@example.com\",\"emailVerified\":true,\"password\":\"password123\","
+               "\"mfaInfo\":[{\"phoneInfo\":\"+15555550180\",\"displayName\":\"desk\",\"mfaEnrollmentId\":\"chosen\"}]}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", kLookup) == 200U);
+  CHECK(al_has(&c, "\"displayName\":\"desk\",\"enrolledAt\":\"2023-11-14T23:20:00Z\",\"phoneInfo\":\"+15555550180\"") &&
+        !al_has(&c, "chosen"));
+  const char *at = strstr((const char *)c.body.ptr, "\"mfaInfo\":[");
+  CHECK(at != NULL && m6_json_extract_string_field(at, "mfaEnrollmentId", first, sizeof(first)) && strlen(first) == 28U);
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"gale@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(al_has(&c, "mfaPendingCredential") && !al_has(&c, "idToken"));
+
+  /* 3. An update's list replaces the factors; a refused list changes nothing. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update",
+               "{\"localId\":\"gale\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550181\"},"
+               "{\"phoneInfo\":\"+15555550182\",\"displayName\":\"home\"}]}}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", kLookup) == 200U);
+  CHECK(!al_has(&c, first) && !al_has(&c, "+15555550180") && al_has(&c, "\"phoneInfo\":\"+15555550181\"") &&
+        al_has(&c, "\"displayName\":\"home\""));
+  static const char *const kBadUpdates[] = {
+      "{\"localId\":\"gale\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550183\",\"displayName\":\"a\\u0001\"}]}}",
+      "{\"localId\":\"gale\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+1\"}]}}",
+      "{\"localId\":\"gale\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550191\"},{\"phoneInfo\":\"+15555550192\"},"
+      "{\"phoneInfo\":\"+15555550193\"},{\"phoneInfo\":\"+15555550194\"},{\"phoneInfo\":\"+15555550195\"},"
+      "{\"phoneInfo\":\"+15555550196\"}]}}",
+  };
+  for (size_t i = 0U; i < sizeof(kBadUpdates) / sizeof(kBadUpdates[0]); i++) {
+    CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", kBadUpdates[i]) == 400U);
+  }
+  CHECK(al_has(&c, "SECOND_FACTOR_LIMIT_EXCEEDED"));
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", kLookup) == 200U);
+  CHECK(al_has(&c, "+15555550181") && al_has(&c, "+15555550182") && !al_has(&c, "+15555550183") &&
+        !al_has(&c, "+15555550191"));
+
+  /* 4. The account itself may not set them. */
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:update", "{\"idToken\":\"x\",\"mfa\":{}}") == 400U);
+  CHECK(al_has(&c, "OPERATION_NOT_ALLOWED"));
+
+  /* 5. An `mfa` without enrollments clears them, and the password signs in again. */
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"gale\",\"mfa\":{}}") == 200U);
+  CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", kLookup) == 200U);
+  CHECK(!al_has(&c, "mfaInfo"));
+  CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",
+               "{\"email\":\"gale@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", token, sizeof(token)));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 /* `accounts:signInWithCustomToken` under the emulator profile (reference `identity_toolkit.rs`,
  * `sign_in_with_custom_token`, and `jwt.rs`, `decode_token` without a signer): the token is an unsigned JWT
  * (`alg: none`, empty signature) for the custom-token audience, or strict JSON; anything signed, an ID token
@@ -20364,6 +20459,7 @@ int main(void) {
   test_m8_email_privacy_config();
   test_m8_mfa_phone_second_factor();
   test_m8_mfa_other_first_factors();
+  test_m8_mfa_admin_factors();
   test_m7_blocking_response_update_mask();
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();

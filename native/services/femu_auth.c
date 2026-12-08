@@ -185,6 +185,13 @@ typedef struct {
   femu_slice_t mfa_pending_json;
 } auth_user_rec_t;
 
+/* Second factors (`store.rs`, `mfa.rs`): a phone code's life, a pending sign-in's life, and how many of each an
+ * account may hold. */
+#define FEMU_AUTH_SMS_CODE_TTL_SECONDS 600LL
+#define FEMU_AUTH_PENDING_SIGN_IN_TTL_SECONDS 3600LL
+#define FEMU_AUTH_MAX_PENDING_PER_USER 32U
+#define FEMU_AUTH_MAX_FACTORS_PER_USER 5U
+
 /* A stored millisecond epoch: an optional minus sign (an instant before 1970) and decimal digits, as this
  * file writes it, within int64. */
 static bool auth_parse_millis(femu_slice_t s, int64_t *out) {
@@ -2464,8 +2471,16 @@ static const char *auth_admin_create_parse(const femu_services_t *svc,
   return NULL;
 }
 
-/* The administrator creates an account with any of an address, a password, a number and a profile, enabled
- * or not; it has not signed in. Nothing is stored unless every part holds. */
+static const char *auth_admin_phone_factors(const femu_services_t *svc,
+                                            const femu_json_val_t *entries,
+                                            bool account_disabled,
+                                            femu_i128_t now,
+                                            femu_arena_t *arena,
+                                            femu_slice_t *out_json,
+                                            size_t *out_count);
+
+/* The administrator creates an account with any of an address, a password, a number, a profile and phone
+ * second factors (`mfaInfo`), enabled or not; it has not signed in. Nothing is stored unless every part holds. */
 static bool auth_admin_create(femu_services_t *svc,
                               const femu_json_val_t *jb,
                               femu_i128_t now,
@@ -2476,6 +2491,12 @@ static bool auth_admin_create(femu_services_t *svc,
                               femu_slice_t *out_body) {
   auth_admin_create_request_t want;
   const char *refusal = auth_admin_create_parse(svc, jb, arena, &want);
+  if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
+  femu_slice_t factors_json;
+  size_t factor_count = 0U;
+  refusal = auth_admin_phone_factors(svc, femu_json_object_get(jb, femu_slice_from_cstr("mfaInfo")), want.disabled, now,
+                                     arena, &factors_json, &factor_count);
   if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
   if (auth_utf16_units(want.uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS) {
@@ -2510,6 +2531,7 @@ static bool auth_admin_create(femu_services_t *svc,
   rec.display_name = want.display_name;
   rec.photo_url = want.photo_url;
   rec.disabled = want.disabled;
+  rec.mfa_factors_json = factors_json;
   rec.token_version = svc->next_token_version;
   auth_mark_created(&rec, now);
   if (want.password.ptr != NULL) {
@@ -2540,6 +2562,7 @@ static bool auth_admin_create(femu_services_t *svc,
   }
   femu_btree_adopt_fork(&svc->auth_store, &staged);
   svc->next_token_version = rec.token_version + 1ULL;
+  svc->next_oob_seq += factor_count;
   if (generated) svc->next_uid_seq = next_seq;
   auth_commit_user_event(svc);
   *out_status = 200U;
@@ -2820,6 +2843,73 @@ static bool auth_admin_batch_create(femu_services_t *svc,
   return true;
 }
 
+/* --- The Administrator's Factors (`parse_phone_factors`, `check_phone_factors`, `set_phone_factors`) --- */
+
+/* An administrator's list of factors (`mfaInfo` of a creation, `mfa.enrollments` of an update) as the account's
+ * whole set of factors: each entry a phone factor with a new id (drawn for sequence numbers from
+ * `svc->next_oob_seq` on; `*out_count` of them, which the caller advances once it stores the account) and
+ * enrolled now. Every entry is judged before anything is built; a non-empty list needs an enabled account and
+ * at most FEMU_AUTH_MAX_FACTORS_PER_USER entries. NULL when it holds, "" when out of memory. */
+static const char *auth_admin_phone_factors(const femu_services_t *svc,
+                                            const femu_json_val_t *entries,
+                                            bool account_disabled,
+                                            femu_i128_t now,
+                                            femu_arena_t *arena,
+                                            femu_slice_t *out_json,
+                                            size_t *out_count) {
+  *out_count = 0U;
+  if (entries == NULL || entries->kind == FEMU_JSON_NULL) {
+    *out_json = femu_slice_from_cstr("");
+    return NULL;
+  }
+  if (entries->kind != FEMU_JSON_ARRAY) return "INVALID_ARGUMENT : enrollments must be an array";
+  size_t n = entries->u.array_val.count;
+  for (size_t i = 0U; i < n; i++) {
+    const femu_json_val_t *item = &entries->u.array_val.items[i];
+    femu_slice_t phone = auth_json_str_member(item, "phoneInfo");
+    if (phone.ptr == NULL) {
+      const femu_json_val_t *totp =
+          item->kind == FEMU_JSON_OBJECT ? femu_json_object_get(item, femu_slice_from_cstr("totpInfo")) : NULL;
+      if (totp != NULL && totp->kind != FEMU_JSON_NULL) {
+        return "UNSUPPORTED_SECOND_FACTOR : attempting to add a new TOTP enrollment";
+      }
+      return "INVALID_ARGUMENT : only phone second factors (phoneInfo) can be enrolled by an admin";
+    }
+    if (!auth_phone_is_e164(phone)) return "INVALID_PHONE_NUMBER : Invalid format.";
+    femu_slice_t name;
+    if (!auth_opt_str(item, "displayName", &name)) return "INVALID_ARGUMENT : displayName must be a string";
+  }
+  for (size_t i = 0U; i < n; i++) {
+    femu_slice_t name;
+    (void)auth_opt_str(&entries->u.array_val.items[i], "displayName", &name);
+    if (auth_has_control_character(name)) return "INVALID_ARGUMENT : displayName must not contain control characters";
+    if (name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) return "INVALID_ARGUMENT : a profile member is too long";
+  }
+  if (n > 0U && account_disabled) return "USER_DISABLED";
+  if (n > FEMU_AUTH_MAX_FACTORS_PER_USER) return "SECOND_FACTOR_LIMIT_EXCEEDED";
+  if (n == 0U) {
+    *out_json = femu_slice_from_cstr("");
+    return NULL;
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 128U * n);
+  (void)femu_sbuf_put_byte(&b, '[');
+  for (size_t i = 0U; i < n; i++) {
+    const femu_json_val_t *item = &entries->u.array_val.items[i];
+    femu_slice_t name;
+    (void)auth_opt_str(item, "displayName", &name);
+    char id_buf[FEMU_AUTH_GENERATED_UID_CHARS];
+    auth_id28(svc->jwt_secret, "femu-mfa-enrollment", svc->next_oob_seq + (uint64_t)i, id_buf);
+    if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
+    auth_put_stored_phone_factor(&b, femu_slice_from_bytes((const uint8_t *)id_buf, sizeof(id_buf)), name, now,
+                                 auth_json_str_member(item, "phoneInfo"));
+  }
+  (void)femu_sbuf_put_byte(&b, ']');
+  if (!femu_sbuf_finish_arena(&b, out_json)) return "";
+  *out_count = n;
+  return NULL;
+}
+
 /* --- Admin `accounts:batchDelete` (`admin_batch_delete`) --- */
 
 /* Deletes up to 1000 accounts by uid. An enabled account is skipped with a row error unless `force` is set;
@@ -3046,10 +3136,6 @@ static bool auth_is_project_method(const femu_rest_path_t *rp, const char *custo
  *    by the finalize that completes it; an expired one is dropped when the record is next written.
  * A refused request changes none of them. */
 
-#define FEMU_AUTH_SMS_CODE_TTL_SECONDS 600LL
-#define FEMU_AUTH_PENDING_SIGN_IN_TTL_SECONDS 3600LL
-#define FEMU_AUTH_MAX_PENDING_PER_USER 32U
-#define FEMU_AUTH_MAX_FACTORS_PER_USER 5U
 #define FEMU_AUTH_PENDING_KEY_BYTES 24U
 #define FEMU_AUTH_PENDING_KEY_CHARS 32U
 #define FEMU_AUTH_MAX_PENDING_CREDENTIAL_BYTES 2048U
@@ -6656,6 +6742,22 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       urec.email = jnew_em->u.str_val;
     }
 
+    /* The administrator's `mfa` (`set_phone_factors`): its `enrollments` replace every factor, and without them
+     * it clears them; judged against the account as stored, before this request disables it. */
+    size_t mfa_factor_count = 0U;
+    const femu_json_val_t *jmfa = femu_json_object_get(&jb, femu_slice_from_cstr("mfa"));
+    if (jmfa != NULL && jmfa->kind != FEMU_JSON_NULL) {
+      const femu_json_val_t *jenr =
+          jmfa->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jmfa, femu_slice_from_cstr("enrollments")) : NULL;
+      const char *mfa_refusal =
+          auth_admin_phone_factors(svc, jenr, urec.disabled, now, arena, &urec.mfa_factors_json, &mfa_factor_count);
+      if (mfa_refusal != NULL && mfa_refusal[0] == '\0') {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (mfa_refusal != NULL) {
+        return auth_reply_invalid(arena, mfa_refusal, out_status, out_reason, out_content_type, out_body);
+      }
+    }
     const femu_json_val_t *jdn = femu_json_object_get(&jb, femu_slice_from_cstr("displayName"));
     if (jdn != NULL && jdn->kind == FEMU_JSON_STRING) urec.display_name = jdn->u.str_val;
     const femu_json_val_t *jpu = femu_json_object_get(&jb, femu_slice_from_cstr("photoUrl"));
@@ -6826,6 +6928,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     if (ends_sessions) svc->next_token_version = assigned_tv + 1ULL;
+    svc->next_oob_seq += mfa_factor_count;
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
