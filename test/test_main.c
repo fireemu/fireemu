@@ -20579,6 +20579,319 @@ static FEMU_TEST_NOINLINE void test_fs_tx_lock_wait_loopback(void) {
   close(held);
 }
 
+/* What one h2c client connection has received so far. */
+typedef struct {
+  uint8_t raw[32768];
+  size_t len;
+} fws_rx_t;
+
+/* The gRPC messages of stream `sid` in `rx` (copied into `concat`), whether the stream ended, and
+ * its `grpc-status` (`-1` before the trailers). Returns the number of complete messages; `offs`
+ * receives each message's payload offset and length in `concat`. */
+static size_t fws_msgs(const fws_rx_t *rx, uint32_t sid, uint8_t *concat, size_t concat_cap, size_t offs[][2],
+                       size_t offs_cap, bool *ended, int *status) {
+  size_t clen = 0U;
+  *ended = false;
+  *status = -1;
+  size_t pos = 0U;
+  while (rx->len - pos >= 9U) {
+    femu_h2_frame_hdr_t fh;
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(rx->raw + pos, rx->len - pos), &fh) == FEMU_WIRE_OK);
+    if (rx->len - pos < 9U + (size_t)fh.length) break;
+    const uint8_t *pl = rx->raw + pos + 9U;
+    if (fh.stream_id == sid && fh.type == FEMU_H2_FRAME_DATA) {
+      CHECK(clen + fh.length <= concat_cap);
+      memcpy(concat + clen, pl, fh.length);
+      clen += fh.length;
+    } else if (fh.stream_id == sid && fh.type == FEMU_H2_FRAME_HEADERS) {
+      for (size_t hp = 0U; hp + 13U <= (size_t)fh.length; hp++) {
+        if (pl[hp] == 11U && memcmp(pl + hp + 1U, "grpc-status", 11U) == 0) {
+          uint8_t vlen = pl[hp + 12U];
+          int st = 0;
+          for (size_t k = 0U; k < (size_t)vlen && hp + 13U + k < (size_t)fh.length; k++) {
+            st = st * 10 + (int)(pl[hp + 13U + k] - '0');
+          }
+          *status = st;
+        }
+      }
+    }
+    if (fh.stream_id == sid && (fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) *ended = true;
+    pos += 9U + (size_t)fh.length;
+  }
+  size_t gp = 0U, mc = 0U;
+  while (clen - gp >= 5U) {
+    femu_slice_t msg;
+    size_t cons = 0U;
+    if (femu_grpc_parse_message(femu_slice_from_bytes(concat + gp, clen - gp), &msg, &cons) != FEMU_WIRE_OK) break;
+    if (mc < offs_cap) {
+      offs[mc][0] = (size_t)(msg.ptr - concat);
+      offs[mc][1] = msg.len;
+    }
+    mc++;
+    gp += cons;
+  }
+  return mc;
+}
+
+/* Turns the reactor and reads `fd` into `rx` until stream `sid` has `want` messages or ends, or
+ * `max_ms` pass. */
+static void fws_pump(femu_server_t *srv, int fd, fws_rx_t *rx, uint32_t sid, size_t want, int max_ms) {
+  static uint8_t concat[16384];
+  size_t offs[8][2];
+  struct timespec t0;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  for (;;) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, rx->raw + rx->len, sizeof(rx->raw) - rx->len);
+    if (r > 0) rx->len += (size_t)r;
+    bool ended = false;
+    int status = -1;
+    size_t n = fws_msgs(rx, sid, concat, sizeof(concat), offs, 8U, &ended, &status);
+    if (ended || (want > 0U && n >= want)) break;
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (long)(t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    if (ms >= max_ms) break;
+  }
+}
+
+/* The sequence number of the stream token in WriteResponse message `index` of stream `sid`
+ * (`0` when there is none). */
+static uint64_t fws_token_seq(const fws_rx_t *rx, uint32_t sid, size_t index, uint8_t tok_out[16]) {
+  static uint8_t concat[16384];
+  size_t offs[8][2];
+  bool ended = false;
+  int status = -1;
+  size_t n = fws_msgs(rx, sid, concat, sizeof(concat), offs, 8U, &ended, &status);
+  if (index >= n || index >= 8U) return 0ULL;
+  const uint8_t *m = concat + offs[index][0];
+  size_t mlen = offs[index][1];
+  for (size_t k = 0U; k + 18U <= mlen; k++) {
+    if (m[k] == 0x12U && m[k + 1U] == 16U) {
+      if (tok_out != NULL) memcpy(tok_out, m + k + 2U, 16U);
+      uint64_t seq = 0ULL;
+      for (size_t b = 0U; b < 8U; b++) seq = (seq << 8U) | m[k + 10U + b];
+      return seq;
+    }
+  }
+  return 0ULL;
+}
+
+/* Opens an h2c connection with a Write stream on stream 1 and completes its handshake; `tok`
+ * receives the handshake's stream token. */
+static int fws_open(femu_server_t *srv, uint16_t port, fws_rx_t *rx, uint8_t tok[16]) {
+  memset(rx, 0, sizeof(*rx));
+  int fd = m5_h2_open(srv, port);
+  m5_h2_open_grpc_stream(fd, srv, 1U, "/google.firestore.v1.Firestore/Write", NULL);
+  uint8_t hs[96];
+  size_t hsn = m5_pb_cstr(hs, 1U, "projects/demo-txw/databases/(default)");
+  m5_h2_send_grpc_msg(fd, srv, 1U, hs, hsn, false);
+  fws_pump(srv, fd, rx, 1U, 1U, 2000);
+  CHECK(fws_token_seq(rx, 1U, 0U, tok) == 1ULL);
+  return fd;
+}
+
+/* Sends a WriteRequest on stream 1 that sets field `v` of `rel` (under the database's documents)
+ * to `v`, acknowledging `tok`. */
+static void fws_send_set(femu_server_t *srv, int fd, const char *rel, int64_t v, const uint8_t tok[16],
+                         bool end_stream) {
+  char name[160];
+  snprintf(name, sizeof(name), FSW_NAME "/%s", rel);
+  uint8_t val[16], doc[256], wr[300], req[360];
+  size_t vn = m5_pb_val_int(val, v);
+  size_t dn = m5_pb_doc_single_field(doc, name, "v", val, vn);
+  size_t wn = m5_pb_bytes(wr, 1U, doc, dn);
+  size_t rn = m5_pb_bytes(req, 3U, wr, wn);
+  rn += m5_pb_bytes(req + rn, 4U, tok, 16U);
+  m5_h2_send_grpc_msg(fd, srv, 1U, req, rn, end_stream);
+}
+
+static size_t fws_count(const fws_rx_t *rx, bool *ended, int *status) {
+  static uint8_t concat[16384];
+  size_t offs[8][2];
+  return fws_msgs(rx, 1U, concat, sizeof(concat), offs, 8U, ended, status);
+}
+
+/* How many frames of `type` on stream `sid` the client has received. */
+static size_t fws_frames(const fws_rx_t *rx, uint8_t type, uint32_t sid) {
+  size_t n = 0U, pos = 0U;
+  while (rx->len - pos >= 9U) {
+    femu_h2_frame_hdr_t fh;
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(rx->raw + pos, rx->len - pos), &fh) == FEMU_WIRE_OK);
+    if (rx->len - pos < 9U + (size_t)fh.length) break;
+    if (fh.type == type && fh.stream_id == sid) n++;
+    pos += 9U + (size_t)fh.length;
+  }
+  return n;
+}
+
+static bool fws_doc_has(femu_server_t *srv, uint16_t port, const char *rel, const char *needle) {
+  uint8_t resp[8192];
+  char path[256];
+  snprintf(path, sizeof(path), FSW_DOCS "/%s", rel);
+  fsw_http(srv, port, "GET", path, "", resp, sizeof(resp));
+  return strstr((const char *)resp, needle) != NULL;
+}
+
+/* A write on the gRPC Write stream that another transaction's locks hold waits on its stream as the
+ * reference does (`streams.rs` handle_write_request, `local.rs` retry_on_contention_async): later
+ * requests of the stream queue behind it in order; it goes through once the holder ends, or the
+ * stream ends ABORTED once its wait passes; a stream that is reset or whose connection closes while
+ * it waits leaves nothing held, and a half-close does not end the wait. */
+static FEMU_TEST_NOINLINE void test_fs_write_stream_lock_wait_loopback(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  uint8_t resp[8192];
+  char tok[128], body[512];
+  static fws_rx_t rx;
+  uint8_t wtok[16];
+  bool ended = false;
+  int status = -1;
+
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit",
+           "{\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\",\"fields\":{\"v\":{\"integerValue\":\"0\"}}}}]}",
+           resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 1. Held until the holder commits; the next request of the stream waits behind it, in order. */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  int wfd = fws_open(&srv, fport, &rx, wtok);
+  fws_send_set(&srv, wfd, "tx/counter", 100, wtok, false);
+  fws_send_set(&srv, wfd, "tx/next", 1, wtok, false);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
+  CHECK(fws_count(&rx, &ended, &status) == 1U && !ended);
+  CHECK(fsw_held_count(&srv) == 1U);
+  /* While held the stream takes no more input: only the handshake's bytes were credited back. */
+  const size_t credits_held = fws_frames(&rx, FEMU_H2_FRAME_WINDOW_UPDATE, 1U);
+  CHECK(credits_held == 1U);
+  CHECK(fws_doc_has(&srv, fport, "tx/next", "404 Not Found"));
+  CHECK(fws_doc_has(&srv, fport, "tx/counter", "\"0\""));
+  snprintf(body, sizeof(body),
+           "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
+           "\"fields\":{\"v\":{\"integerValue\":\"3\"}}}}]}", tok);
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", body, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  fws_pump(&srv, wfd, &rx, 1U, 3U, 2000);
+  CHECK(fws_count(&rx, &ended, &status) == 3U && !ended);
+  CHECK(fws_token_seq(&rx, 1U, 1U, NULL) == 2ULL && fws_token_seq(&rx, 1U, 2U, NULL) == 3ULL);
+  CHECK(fws_frames(&rx, FEMU_H2_FRAME_WINDOW_UPDATE, 1U) > credits_held);
+  CHECK(fsw_held_count(&srv) == 0U);
+  CHECK(fws_doc_has(&srv, fport, "tx/counter", "\"100\""));
+  CHECK(fws_doc_has(&srv, fport, "tx/next", "200 OK"));
+  close(wfd);
+  for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+
+  /* 2. Held until the holder rolls back. */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  wfd = fws_open(&srv, fport, &rx, wtok);
+  fws_send_set(&srv, wfd, "tx/counter", 200, wtok, false);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
+  CHECK(fws_count(&rx, &ended, &status) == 1U && fsw_held_count(&srv) == 1U);
+  snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 2000);
+  CHECK(fws_count(&rx, &ended, &status) == 2U && !ended && fws_token_seq(&rx, 1U, 1U, NULL) == 2ULL);
+  CHECK(fws_doc_has(&srv, fport, "tx/counter", "\"200\""));
+  close(wfd);
+  for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+
+  /* 3. Past its wait the stream ends ABORTED; the write and the one queued behind it change nothing. */
+  srv.tx_contention_wait_ms = 300U;
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  wfd = fws_open(&srv, fport, &rx, wtok);
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  fws_send_set(&srv, wfd, "tx/counter", 300, wtok, false);
+  fws_send_set(&srv, wfd, "tx/after", 1, wtok, false);
+  fws_pump(&srv, wfd, &rx, 1U, 0U, 3000);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  long waited = (long)(t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+  CHECK(waited >= 250L);
+  CHECK(fws_count(&rx, &ended, &status) == 1U && ended && status == 10);
+  CHECK(memmem(rx.raw, rx.len, "Too much contention on these documents. Please try again.", 57U) != NULL);
+  CHECK(fsw_held_count(&srv) == 0U);
+  CHECK(fws_doc_has(&srv, fport, "tx/counter", "\"200\""));
+  CHECK(fws_doc_has(&srv, fport, "tx/after", "404 Not Found"));
+  close(wfd);
+  srv.tx_contention_wait_ms = 15000U;
+
+  /* 4. A stream reset while its write waits leaves nothing held; the write is not applied. */
+  wfd = fws_open(&srv, fport, &rx, wtok);
+  fws_send_set(&srv, wfd, "tx/counter", 400, wtok, false);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
+  CHECK(fsw_held_count(&srv) == 1U);
+  {
+    uint8_t rst[13];
+    femu_h2_write_frame_header(rst, 4U, FEMU_H2_FRAME_RST_STREAM, 0U, 1U);
+    rst[9] = 0U;
+    rst[10] = 0U;
+    rst[11] = 0U;
+    rst[12] = 8U; /* CANCEL */
+    m5_h2_write_all(wfd, &srv, rst, sizeof(rst));
+  }
+  for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+  CHECK(fsw_held_count(&srv) == 0U);
+  close(wfd);
+
+  /* 5. A connection that closes while its stream's write waits leaves nothing held. */
+  wfd = fws_open(&srv, fport, &rx, wtok);
+  fws_send_set(&srv, wfd, "tx/counter", 500, wtok, false);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
+  CHECK(fsw_held_count(&srv) == 1U);
+  close(wfd);
+  for (int i = 0; i < 20; i++) (void)femu_server_step(&srv, 1);
+  CHECK(fsw_held_count(&srv) == 0U);
+  snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+  CHECK(fws_doc_has(&srv, fport, "tx/counter", "\"200\""));
+
+  /* 6. A half-close does not end the wait: the write is answered after the release, then the stream
+   * ends OK. */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  wfd = fws_open(&srv, fport, &rx, wtok);
+  fws_send_set(&srv, wfd, "tx/counter", 600, wtok, true);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
+  CHECK(fws_count(&rx, &ended, &status) == 1U && !ended && fsw_held_count(&srv) == 1U);
+  snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"writes\":[]}", tok);
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", body, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  fws_pump(&srv, wfd, &rx, 1U, 0U, 2000);
+  CHECK(fws_count(&rx, &ended, &status) == 2U && ended && status == 0);
+  CHECK(fws_doc_has(&srv, fport, "tx/counter", "\"600\""));
+  close(wfd);
+
+  /* 7. A reset while the write waits ends the stream ABORTED (the session was reset). */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  wfd = fws_open(&srv, fport, &rx, wtok);
+  fws_send_set(&srv, wfd, "tx/counter", 700, wtok, false);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
+  CHECK(fsw_held_count(&srv) == 1U);
+  femu_services_reset_all(&srv.services);
+  fws_pump(&srv, wfd, &rx, 1U, 0U, 2000);
+  CHECK(fws_count(&rx, &ended, &status) == 1U && ended && status == 10);
+  CHECK(memmem(rx.raw, rx.len, "the session was reset", 21U) != NULL);
+  CHECK(fsw_held_count(&srv) == 0U);
+  close(wfd);
+
+  /* 8. A write still waiting when the server stops is dropped with its connection. */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  wfd = fws_open(&srv, fport, &rx, wtok);
+  fws_send_set(&srv, wfd, "tx/counter", 800, wtok, false);
+  fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
+  CHECK(fsw_held_count(&srv) == 1U);
+  femu_server_destroy(&srv);
+  close(wfd);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -23875,6 +24188,7 @@ int main(void) {
   test_fs_conformance_query_validation();
   test_fs_tx_pessimistic_locks();
   test_fs_tx_lock_wait_loopback();
+  test_fs_write_stream_lock_wait_loopback();
   test_fs_partition_query();
   test_fs_conformance_writes_and_gets();
   test_fs_conformance_document_size();

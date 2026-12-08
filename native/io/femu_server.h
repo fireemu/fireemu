@@ -93,7 +93,8 @@ typedef struct {
   size_t resp_frame_rem;
   size_t accounted_resp_bytes;
 
-  /* A unary call held while its write waits for another transaction's locks (see `femu_conn_t`). */
+  /* A unary call, or the head message of a `Write` stream, held while its write waits for another
+   * transaction's locks (see `femu_conn_t`). */
   bool paused_tx_lock;
   uint64_t tx_wait_owner;
   uint64_t tx_wait_deadline_ms;

@@ -1947,6 +1947,8 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
                                           femu_h2_stream_t *st,
                                           uint32_t grpc_status,
                                           const char *msg) {
+  /* A stream that ends (a reset of the session included) while a write of it is held drops it. */
+  tx_wait_abandon(srv, &st->paused_tx_lock, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
   st->bidi_close_after_data = true;
   st->bidi_close_status = grpc_status;
   st->bidi_close_msg[0] = '\0';
@@ -2041,25 +2043,41 @@ static bool is_valid_grpc_content_type(const char *ct, size_t len) {
   return ct[16] == '+' || ct[16] == ';';
 }
 
-static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
-  if (!c->active || !st->active || st->bidi_close_after_data) return;
+/* The stream-level refusals of what a bidi stream received (an exhausted buffer, an oversized
+ * payload, a `content-length` mismatch). `true` once the stream has been closed. */
+static bool bidi_stream_input_refused(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   if (st->data_oom) {
     close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_RESOURCE_EXHAUSTED, "resource exhausted");
-    return;
+    return true;
   }
   if (st->data_overflow) {
     close_bidi_stream_with_status(
         srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
         "Request payload size exceeds the limit: 11534336 bytes.");
-    return;
+    return true;
   }
   if (st->end_stream_seen && st->has_content_length &&
       st->total_data_seen != st->expected_content_length) {
     uint32_t sid = st->sid;
     h2_stream_free(srv, st);
     send_h2_rst_stream(srv, c, sid, FEMU_H2_PROTOCOL_ERROR);
-    return;
+    return true;
   }
+  return false;
+}
+
+/* Handles the complete gRPC messages a bidi stream has received, in order. A `Write` message whose
+ * writes another transaction's locks hold is held (reference `streams.rs` write_stream awaits
+ * `retry_on_contention_async` before it reads the next message): it stays at the head of
+ * `data_buf`, unconsumed, with every message behind it, and the stream is dispatched again by
+ * `retry_tx_lock_waiters` until the write goes through or its wait passes (the stream then ends
+ * ABORTED). While held, the stream takes no input: what arrives is buffered, its receive window is
+ * not replenished, and a half-close is acted on only once the held write is answered. */
+static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
+  if (!c->active || !st->active || st->bidi_close_after_data || st->paused_tx_lock) return;
+  /* A held write being dispatched again is answered before anything that arrived behind it. */
+  const bool resuming_held = st->tx_wait_owner != 0ULL;
+  if (!resuming_held && bidi_stream_input_refused(srv, c, st)) return;
 
   while (c->active && st->active && !st->bidi_close_after_data && st->data_len >= 5U) {
     if (st->data_buf[0] != 0U) {
@@ -2102,6 +2120,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                              &framed,
                                              &framed_len);
     } else {
+      tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
       (void)femu_services_write_stream_step(&srv->services,
                                             st->write_state,
                                             auth_hdr,
@@ -2113,6 +2132,13 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                             &framed,
                                             &framed_len,
                                             &mutated);
+      if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms)) {
+        /* Held: a contended step changes neither the store nor the stream's tokens, so the message
+         * stays in `data_buf` and is stepped again (`retry_tx_lock_waiters`). */
+        free(framed);
+        st->paused_tx_lock = true;
+        return;
+      }
     }
 
     /* Release consumed request bytes & shrink oversized trailing heap capacity so global
@@ -2164,6 +2190,10 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
     }
   }
 
+  if (resuming_held && c->active && st->active && !st->bidi_close_after_data &&
+      bidi_stream_input_refused(srv, c, st)) {
+    return;
+  }
   if (c->active && st->active && !st->bidi_close_after_data && st->end_stream_seen) {
     if (st->data_len > 0U) {
       close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_INTERNAL, "truncated gRPC message frame");
@@ -2420,7 +2450,9 @@ static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
   }
   for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS && c->active; i++) {
     femu_h2_stream_t *st = &c->h2_streams[i];
-    if (st->active && !st->end_stream_seen && st->consumed_pending > 0U) {
+    /* A stream whose write is held takes no more input until it is answered (flow control holds the
+     * client back, as the reference's unread inbound stream does). */
+    if (st->active && !st->end_stream_seen && !st->paused_tx_lock && st->consumed_pending > 0U) {
       uint32_t sinc = st->consumed_pending;
       st->consumed_pending = 0U;
       st->local_window += (int64_t)sinc;
@@ -3533,9 +3565,15 @@ static void retry_tx_lock_waiters(femu_server_t *srv) {
       femu_h2_stream_t *st = &c->h2_streams[s];
       if (!st->active || !st->paused_tx_lock) continue;
       st->paused_tx_lock = false;
-      dispatch_grpc_unary(srv, c, st);
+      if (st->is_bidi) {
+        process_bidi_stream_data(srv, c, st);
+      } else {
+        dispatch_grpc_unary(srv, c, st);
+      }
       any = true;
     }
+    /* A bidi stream that is no longer held may take input again. */
+    if (any && c->active) replenish_h2_recv_windows(srv, c);
     if (any && c->active && c->wpos < c->wlen) conn_flush_writes(srv, c);
   }
 }
