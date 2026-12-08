@@ -10,6 +10,7 @@
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_functions.h"
+#include "femu_tzdb_bundle.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_re2.h"
@@ -1547,6 +1548,50 @@ int main(int argc, char **argv) {
           sch.tz_zone = NULL;
           sch.tz_offset_sec = off_sec;
           int64_t *runs = (int64_t *)calloc(max_runs > 0U ? max_runs : 1U, sizeof(int64_t));
+          uint32_t cnt = 0U;
+          (void)femu_fn_schedule_runs_between(
+              &sch, from_sec * 1000LL, to_sec * 1000LL, max_runs, runs, &cnt, NULL);
+          printf("OK\t");
+          for (uint32_t i = 0U; i < cnt; i++) {
+            if (i > 0U) putchar(',');
+            printf("%" PRId64, runs[i] / 1000LL);
+          }
+          putchar('\n');
+          free(runs);
+        }
+      } else if (strcmp(op, "TZ_VERSION") == 0 && nt == 1U) {
+        printf("%s\t%zu\n", femu_tzdb_version, femu_tzdb_zone_count());
+      } else if (strcmp(op, "TZ_RESOLVE") == 0 && nt == 2U) {
+        /* How a schedule's zone name resolves: bundled IANA rules, a fixed offset, or refused. */
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        femu_fn_schedule_t sch;
+        if (memchr(b1, '\0', l1) != NULL || l1 == 0U ||
+            !femu_fn_schedule_parse("0 0 * * *", (const char *)b1, &sch, NULL, 0U)) {
+          printf("ERR\n");
+        } else if (sch.tz_rule == FEMU_FN_TZ_RULE_TZIF) {
+          printf("IANA\n");
+        } else {
+          printf("FIXED\t%d\n", (int)sch.tz_offset_sec);
+        }
+      } else if (strcmp(op, "SCHED_RUNS_TZ") == 0 && nt == 6U) {
+        size_t l1 = 0U;
+        size_t l2 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        if (!decode_hex(toks[2], strlen(toks[2]), b2, sizeof(b2) - 1U, &l2)) return 2;
+        b2[l2] = '\0';
+        int64_t from_sec = strtoll(toks[3], NULL, 10);
+        int64_t to_sec = strtoll(toks[4], NULL, 10);
+        uint32_t max_runs = (uint32_t)strtoul(toks[5], NULL, 10);
+        if (!diff_sec_fits_ms(from_sec) || !diff_sec_fits_ms(to_sec)) return 2;
+        femu_fn_schedule_t sch;
+        if (!femu_fn_schedule_parse((const char *)b1, (const char *)b2, &sch, NULL, 0U)) {
+          printf("ERR\n");
+        } else {
+          int64_t *runs = (int64_t *)calloc(max_runs > 0U ? max_runs : 1U, sizeof(int64_t));
+          if (!runs) return 2;
           uint32_t cnt = 0U;
           (void)femu_fn_schedule_runs_between(
               &sch, from_sec * 1000LL, to_sec * 1000LL, max_runs, runs, &cnt, NULL);

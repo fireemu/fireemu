@@ -29,6 +29,7 @@
 #include "femu_cel.h"
 #include "femu_functions.h"
 #include "femu_functions_runtime.h"
+#include "femu_tzdb_bundle.h"
 #include "femu_server.h"
 #include "femu_services.h"
 #include "femu_slice.h"
@@ -12635,7 +12636,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
     CHECK(!femu_fn_schedule_parse("0 9 * * *", "america/new_york", &sc, err, sizeof(err)));
     CHECK(!femu_fn_schedule_parse("0 9 * * *", "Factory", &sc, err, sizeof(err)));
 
-    /* Unlisted fractional-offset & negative-DST IANA zones from `/usr/share/zoneinfo` */
+    /* Fractional-offset & negative-DST IANA zones from the bundled database */
     CHECK(femu_fn_schedule_parse("0 9 * * *", "Asia/Kathmandu", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-03-01T03:15:00Z")); /* +05:45 */
@@ -13217,6 +13218,72 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   (void)rmdir(fn_dir);
 }
 
+/* Zones come from the database bundled into the binary (the release the reference implementation bundles),
+ * never from the host: the result must not change with TZDIR or with what /usr/share/zoneinfo holds. */
+static void test_m7_bundled_tzdb_is_host_independent(void) {
+  femu_fn_schedule_t sc;
+  char err[128] = {0};
+  int64_t with_host = 0;
+  int64_t without_host = 0;
+
+  CHECK(strcmp(femu_tzdb_version, "2026f") == 0);
+  CHECK(femu_tzdb_zone_count() == 598U);
+  CHECK(femu_tzdb_zone_name(femu_tzdb_zone_count()) == NULL);
+
+  /* Every bundled name parses as an IANA zone except `Factory`, and the index is strictly sorted. */
+  for (size_t i = 0U; i < femu_tzdb_zone_count(); i++) {
+    const char *name = femu_tzdb_zone_name(i);
+    CHECK(name != NULL);
+    if (i > 0U) CHECK(strcmp(femu_tzdb_zone_name(i - 1U), name) < 0);
+    bool ok = femu_fn_schedule_parse("0 9 * * *", name, &sc, err, sizeof(err));
+    if (strcmp(name, "Factory") == 0) {
+      CHECK(!ok);
+    } else {
+      CHECK(ok);
+      CHECK(sc.tz_rule == FEMU_FN_TZ_RULE_TZIF);
+    }
+  }
+
+  const uint8_t *tzif = NULL;
+  size_t tzif_len = 0U;
+  CHECK(femu_tzdb_lookup("America/New_York", &tzif, &tzif_len) && tzif_len > 44U && memcmp(tzif, "TZif", 4U) == 0);
+  CHECK(!femu_tzdb_lookup("America/New_Yorl", &tzif, &tzif_len));
+  CHECK(!femu_tzdb_lookup("America/New_York ", &tzif, &tzif_len));
+  CHECK(!femu_tzdb_lookup("", &tzif, &tzif_len));
+  CHECK(!femu_tzdb_lookup(NULL, &tzif, &tzif_len));
+  CHECK(!femu_tzdb_lookup("UTC", NULL, &tzif_len));
+  CHECK(!femu_tzdb_lookup("UTC", &tzif, NULL));
+
+  /* Files a host zoneinfo directory holds but the database does not name, paths, and names longer
+   * than any zone are refused; so is a numeric offset, which the reference does not accept as a zone. */
+  static const char *const k_refused[] = {
+      "posixrules", "localtime", "+VERSION", "zone.tab", "tzdata.zi", "../UTC", "/UTC", "America/New_York/",
+      "America", "+09:00", "-03:30", "EST5EDT4",
+      ("America/Argentina/ComodRivadavia/America/Argentina/ComodRivadavia/America/Argentina/ComodRivadavia/"
+       "America/Argentina/ComodRivadavia/America/Argentina/ComodRivadavia"),
+  };
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    CHECK(!femu_fn_schedule_parse("0 9 * * *", k_refused[i], &sc, err, sizeof(err)));
+  }
+
+  /* A zone not yet loaded resolves the same with TZDIR pointing at a directory that has no zones. */
+  CHECK(femu_fn_schedule_parse("0 9 * * *", "Antarctica/Troll", &sc, err, sizeof(err)));
+  CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &with_host));
+  CHECK(with_host == m7_rfc3339_to_ms("2026-07-15T07:00:00Z")); /* +02:00 in the austral winter */
+  const char *saved = getenv("TZDIR");
+  char saved_copy[512] = {0};
+  if (saved) snprintf(saved_copy, sizeof(saved_copy), "%s", saved);
+  CHECK(setenv("TZDIR", "/var/empty", 1) == 0);
+  CHECK(femu_fn_schedule_parse("0 9 * * *", "Pacific/Kiritimati", &sc, err, sizeof(err)));
+  CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &without_host));
+  CHECK(without_host == m7_rfc3339_to_ms("2026-07-15T19:00:00Z")); /* +14:00 */
+  if (saved) {
+    CHECK(setenv("TZDIR", saved_copy, 1) == 0);
+  } else {
+    CHECK(unsetenv("TZDIR") == 0);
+  }
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -13270,6 +13337,7 @@ int main(void) {
   test_m7_r3_firestore_trigger_change_detection();
   test_m7_r3_blocking_auth_coverage_and_races();
   test_m7_r3_no_data_port_service_before_functions_ready();
+  test_m7_bundled_tzdb_is_host_independent();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif

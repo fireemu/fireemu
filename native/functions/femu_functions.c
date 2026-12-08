@@ -5,10 +5,6 @@
 #include "femu_functions.h"
 
 #include <ctype.h>
-#ifndef CBMC_LINK_FUNCTIONS_C
-#include <dirent.h>
-#include <sys/stat.h>
-#endif
 #include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -18,6 +14,7 @@
 
 #include "femu_arena.h"
 #include "femu_json.h"
+#include "femu_tzdb_bundle.h"
 
 static void fn_set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
   if (!err_buf || err_cap == 0U) {
@@ -1302,125 +1299,19 @@ static bool fn_parse_posix_tz_footer(const char *footer, femu_fn_tzif_zone_t *z)
   return true;
 }
 
-static bool fn_is_rejected_tz_meta_name(const char *seg) {
-  static const char *const k_deny[] = {
-      "Factory", "+VERSION", "localtime", "posixrules", "leapseconds",
-      "leap-seconds.list", "tzdata.zi", "zone.tab", "zone1970.tab",
-      "iso3166.tab", "zonenow.tab", "SECURITY", "Makefile",
-  };
-  for (size_t i = 0U; i < sizeof(k_deny) / sizeof(k_deny[0]); i++) {
-    if (strcmp(seg, k_deny[i]) == 0) return true;
-  }
-  size_t n = strlen(seg);
-  if (n >= 4U && strcmp(seg + n - 4U, ".tab") == 0) return true;
-  if (n >= 5U && strcmp(seg + n - 5U, ".list") == 0) return true;
-  return false;
-}
-
-static bool fn_resolve_case_sensitive_zoneinfo_file(const char *root,
-                                                    const char *tz,
-                                                    char *out_path,
-                                                    size_t out_cap) {
-  if (!root || root[0] == '\0' || !tz || tz[0] == '\0' || tz[0] == '/') return false;
-  size_t tz_len = strlen(tz);
-  if (tz_len > 120U || tz[tz_len - 1U] == '/') return false;
-  if (fn_is_rejected_tz_meta_name(tz)) return false;
-
-  char cur[512];
-  int cn = snprintf(cur, sizeof(cur), "%s", root);
-  if (cn <= 0 || (size_t)cn >= sizeof(cur)) return false;
-  while (cn > 1 && cur[cn - 1] == '/') {
-    cur[--cn] = '\0';
-  }
-
-  size_t pos = 0U;
-  while (pos <= tz_len) {
-    size_t slash = pos;
-    while (slash < tz_len && tz[slash] != '/') slash++;
-    size_t slen = slash - pos;
-    if (slen == 0U || slen >= 64U) return false;
-    char seg[64];
-    memcpy(seg, tz + pos, slen);
-    seg[slen] = '\0';
-    if (strcmp(seg, ".") == 0 || strcmp(seg, "..") == 0 || fn_is_rejected_tz_meta_name(seg)) {
-      return false;
-    }
-
-    DIR *dir = opendir(cur);
-    if (!dir) return false;
-    bool exact_match = false;
-    struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
-      if (strcmp(de->d_name, seg) == 0) {
-        exact_match = true;
-        break;
-      }
-    }
-    closedir(dir);
-    if (!exact_match) return false;
-
-    size_t cur_len = strlen(cur);
-    if (cur_len + 1U + slen >= sizeof(cur)) return false;
-    cur[cur_len] = '/';
-    memcpy(cur + cur_len + 1U, seg, slen + 1U);
-
-    if (slash == tz_len) break;
-    pos = slash + 1U;
-  }
-
-  struct stat st;
-  if (stat(cur, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 44 || st.st_size > 262144) {
-    return false;
-  }
-  int on = snprintf(out_path, out_cap, "%s", cur);
-  return on > 0 && (size_t)on < out_cap;
-}
-
+/* Zones come only from the bundled database (femu_tzdb_bundle.c), looked up by exact name, so a
+ * schedule evaluates the same on every host. `Factory` names no place and is refused. */
 static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   if (!tz || tz[0] == '\0' || strcmp(tz, "Factory") == 0) return NULL;
   for (const femu_fn_tzif_zone_t *it = g_tzif_cache_head; it != NULL; it = it->next) {
     if (strcmp(it->name, tz) == 0) return it;
   }
+  if (strlen(tz) >= sizeof(((femu_fn_tzif_zone_t *)0)->name)) return NULL;
 
-  const char *env_tzdir = getenv("TZDIR");
-  const char *roots[3] = {env_tzdir, "/usr/share/zoneinfo", "/usr/share/lib/zoneinfo"};
-  char full_path[512];
-  bool found_file = false;
-  for (size_t r = 0U; r < 3U; r++) {
-    if (roots[r] && fn_resolve_case_sensitive_zoneinfo_file(roots[r], tz, full_path, sizeof(full_path))) {
-      found_file = true;
-      break;
-    }
-  }
-  if (!found_file) return NULL;
-
-  FILE *fp = fopen(full_path, "rb");
-  if (!fp) return NULL;
-  if (fseek(fp, 0L, SEEK_END) != 0) {
-    fclose(fp);
-    return NULL;
-  }
-  long fsz = ftell(fp);
-  if (fsz < 44 || fsz > 262144) {
-    fclose(fp);
-    return NULL;
-  }
-  rewind(fp);
-  uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
-  if (!buf) {
-    fclose(fp);
-    return NULL;
-  }
-  if (fread(buf, 1U, (size_t)fsz, fp) != (size_t)fsz) {
-    free(buf);
-    fclose(fp);
-    return NULL;
-  }
-  fclose(fp);
-
-  size_t total = (size_t)fsz;
+  const uint8_t *buf = NULL;
+  size_t total = 0U;
+  if (!femu_tzdb_lookup(tz, &buf, &total) || total < 44U) return NULL;
   if (memcmp(buf, "TZif", 4U) != 0) {
-    free(buf);
     return NULL;
   }
   uint8_t ver = buf[4];
@@ -1432,13 +1323,11 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   uint32_t v1_char = fn_read_be32_u(buf + 40U);
   if (v1_type == 0U || v1_type > 512U || v1_time > 8192U || v1_char > 16384U ||
       v1_leap > 512U || v1_isstd > v1_type || v1_isut > v1_type) {
-    free(buf);
     return NULL;
   }
   size_t v1_data = (size_t)v1_time * 5U + (size_t)v1_type * 6U + (size_t)v1_char +
                    (size_t)v1_leap * 8U + (size_t)v1_isstd + (size_t)v1_isut;
   if (44U + v1_data > total) {
-    free(buf);
     return NULL;
   }
 
@@ -1453,7 +1342,6 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   uint32_t charcnt = fn_read_be32_u(buf + hdr_off + 40U);
   if (typecnt == 0U || typecnt > 512U || timecnt > 8192U || charcnt > 16384U ||
       leapcnt > 512U || isstdcnt > typecnt || isutcnt > typecnt) {
-    free(buf);
     return NULL;
   }
   size_t tsize = is_v2 ? 8U : 4U;
@@ -1462,13 +1350,11 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   size_t block_len = (size_t)timecnt * (tsize + 1U) + (size_t)typecnt * 6U + (size_t)charcnt +
                      (size_t)leapcnt * lsize + (size_t)isstdcnt + (size_t)isutcnt;
   if (data_off + block_len > total) {
-    free(buf);
     return NULL;
   }
 
   femu_fn_tzif_zone_t *z = (femu_fn_tzif_zone_t *)calloc(1U, sizeof(femu_fn_tzif_zone_t));
   if (!z) {
-    free(buf);
     return NULL;
   }
   fn_copy_cstr(z->name, sizeof(z->name), tz, strlen(tz));
@@ -1481,7 +1367,6 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
       free(z->trans_times);
       free(z->trans_types);
       free(z);
-      free(buf);
       return NULL;
     }
   }
@@ -1490,7 +1375,6 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
     free(z->trans_times);
     free(z->trans_types);
     free(z);
-    free(buf);
     return NULL;
   }
 
@@ -1506,7 +1390,6 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
       free(z->trans_times);
       free(z->trans_types);
       free(z);
-      free(buf);
       return NULL;
     }
     z->trans_types[i] = p_types[i];
@@ -1543,7 +1426,6 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
     }
   }
 
-  free(buf);
   z->next = g_tzif_cache_head;
   g_tzif_cache_head = z;
   return z;
@@ -1577,20 +1459,6 @@ static bool fn_resolve_tz_rules(const char *tz,
     *out_rule = FEMU_FN_TZ_RULE_FIXED;
     *out_std_sec = fixed;
     return true;
-  }
-  /* Fixed-offset `[+-]HH:MM` */
-  if ((tz[0] == '+' || tz[0] == '-') && strlen(tz) == 6U && tz[3] == ':' &&
-      tz[1] >= '0' && tz[1] <= '9' && tz[2] >= '0' && tz[2] <= '9' &&
-      tz[4] >= '0' && tz[4] <= '9' && tz[5] >= '0' && tz[5] <= '9') {
-    int hh = (tz[1] - '0') * 10 + (tz[2] - '0');
-    int mm = (tz[4] - '0') * 10 + (tz[5] - '0');
-    if (hh <= 23 && mm <= 59) {
-      int32_t s = (int32_t)(hh * 3600 + mm * 60);
-      if (tz[0] == '-') s = -s;
-      *out_rule = FEMU_FN_TZ_RULE_FIXED;
-      *out_std_sec = s;
-      return true;
-    }
   }
   return false;
 }

@@ -3370,6 +3370,75 @@ fn run_diff_m7(c_cli: &str) {
         }
     }
 
+    // 3b. IANA zones: the C side bundles the same database the reference bundles, so every name must
+    // resolve the same way and a year of daily runs must land on the same instants (gaps skipped,
+    // folds at their first occurrence, POSIX footer rules past the last explicit transition).
+    let mut zone_names: Vec<String> = jiff_tzdb::available().map(str::to_owned).collect();
+    zone_names.sort();
+    // A database bump in the reference must be followed by regenerating the C bundle
+    // (scripts/gen-tzdb-bundle.py); the release and the number of names are compared first.
+    lines_in.push("TZ_VERSION".to_owned());
+    expected.push(format!("{}\t{}", jiff_tzdb::VERSION, zone_names.len()));
+    let odd_names = [
+        "asia/tokyo", "AMERICA/NEW_YORK", "America/new_york", "America/New_York/", "/America/New_York",
+        "../UTC", "America/../UTC", "Factory", "localtime", "posixrules", "zone.tab", "tzdata.zi",
+        "EST5EDT", "Etc/GMT+5", "Etc/GMT-14", "+09:00", "-03:30", "UTC+9", "Z", " UTC", "UTC ",
+        "America/Argentina/ComodRivadavia", "America/Nowhere", "Europe", "America/Indiana",
+    ];
+    for name in zone_names.iter().map(String::as_str).chain(odd_names) {
+        lines_in.push(format!("TZ_RESOLVE\t{}", hex_encode(name.as_bytes())));
+        expected.push(if fireemu_adapter_functions::zone::iana(name).is_some() {
+            "IANA".to_owned()
+        } else {
+            match fixed_offset_seconds(Some(name)) {
+                Ok(off) => format!("FIXED\t{off}"),
+                Err(_) => "ERR".to_owned(),
+            }
+        });
+    }
+    let all_years: [i64; 11] = [1850, 1915, 1943, 1974, 1996, 2011, 2026, 2027, 2038, 2100, 2500];
+    let mut seen_rules: std::collections::HashSet<&'static [u8]> = std::collections::HashSet::new();
+    for name in &zone_names {
+        let Some(tz) = fireemu_adapter_functions::zone::iana(name) else {
+            continue;
+        };
+        let zone = fireemu_adapter_functions::zone::IanaZone(tz);
+        let (_, tzif) = jiff_tzdb::get(name).expect("listed zone has data");
+        // Aliases share rules with a zone already swept; one year is enough to tie the name to them.
+        let mut plan: Vec<(&str, i64)> = vec![("30 2 * * *", 2026)];
+        if seen_rules.insert(tzif) {
+            for &year in &all_years {
+                plan.push(("30 2 * * *", year));
+                plan.push(("30 0 * * *", year));
+            }
+            for &year in &[1943_i64, 2011, 2026] {
+                plan.push(("0 1 * * *", year));
+                plan.push(("59 23 * * *", year));
+            }
+        }
+        for (expr, year) in plan {
+            let from_s = fireemu_core_functions::cron::days_from_civil(year, 1, 1) * 86_400 - 86_400;
+            let to_s = from_s + 368 * 86_400;
+            lines_in.push(format!(
+                "SCHED_RUNS_TZ\t{}\t{}\t{from_s}\t{to_s}\t400",
+                hex_encode(expr.as_bytes()),
+                hex_encode(name.as_bytes())
+            ));
+            let runs = Schedule::parse(expr).expect("valid cron").runs_between_in(
+                LogicalInstant::from_unix_seconds(from_s),
+                LogicalInstant::from_unix_seconds(to_s),
+                &zone,
+                400,
+            );
+            let csv = runs
+                .into_iter()
+                .map(|t| ((t.as_nanos() / 1_000_000_000) as i64).to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            expected.push(format!("OK\t{csv}"));
+        }
+    }
+
     // 4. RetryPolicy backoff recurrence (exponential + +2s linear phase + cap)
     let retry_configs: [(u64, u64, i32); 4] = [
         (10_000, 600_000, 5),
@@ -3489,13 +3558,17 @@ fn run_diff_m7(c_cli: &str) {
         ));
     }
 
-    {
-        let stdin = child.stdin.as_mut().unwrap();
+    // The zone sweep makes both directions larger than a pipe buffer, so feed stdin from its own
+    // thread while the output is drained.
+    let mut child_stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
         for l in &lines_in {
-            writeln!(stdin, "{l}").unwrap();
+            writeln!(child_stdin, "{l}").unwrap();
         }
-    }
+        lines_in
+    });
     let out = child.wait_with_output().expect("wait diff-m7");
+    let lines_in = writer.join().expect("diff-m7 stdin writer");
     assert!(out.status.success(), "femu_cli diff-m7 exited non-zero");
     let stdout_str = String::from_utf8(out.stdout).unwrap();
     let got: Vec<&str> = stdout_str.lines().collect();
