@@ -23,9 +23,10 @@ REPO = Path(__file__).resolve().parent.parent.parent
 FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
 
 # 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
-PASS_THROUGH = {"--firestore-port", "--http-port", "--functions-port", "--functions", "--project", "--only"}
+PASS_THROUGH = {"--firestore-port", "--http-port", "--functions-port", "--functions", "--project", "--only",
+                "--storage-port"}
 # 値を1つ取るが、C版に対応するものが無いオプション。
-DROPPED_WITH_VALUE = {"--storage-port", "--pubsub-port", "--ui-port", "--hub-port", "--logging-port",
+DROPPED_WITH_VALUE = {"--pubsub-port", "--ui-port", "--hub-port", "--logging-port",
                       "--database-port", "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
 
 

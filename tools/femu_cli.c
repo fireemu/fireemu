@@ -1008,6 +1008,10 @@ static int cmd_up(int argc, char **argv) {
       cfg.http_port = (uint16_t)strtoul(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--functions-port") == 0 && i + 1 < argc) {
       cfg.functions_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--storage-port") == 0 && i + 1 < argc) {
+      /* Opens the dedicated Cloud Storage port; the data port keeps serving Storage as before. */
+      cfg.storage_port_enabled = true;
+      cfg.storage_port = (uint16_t)strtoul(argv[++i], NULL, 10);
     } else if ((strcmp(argv[i], "--functions") == 0 || strcmp(argv[i], "--functions-dir") == 0) &&
                i + 1 < argc) {
       cfg.functions_dir = argv[++i];

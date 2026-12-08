@@ -37,6 +37,8 @@ typedef struct {
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
+  bool storage_port_enabled; /* Open the dedicated Cloud Storage port (`--storage-port`) */
+  uint16_t storage_port;     /* Its port (`0` = ephemeral) */
 } femu_server_config_t;
 
 typedef struct {
@@ -96,6 +98,7 @@ typedef struct {
   int fd;
   bool is_control;
   bool is_functions_port;
+  bool is_storage_port;
   bool paused_fn_proxy;
   bool paused_await_idle;
   bool paused_reentrant;
@@ -141,10 +144,12 @@ typedef struct {
   int control_listen_fd;
   int firestore_listen_fd;
   int functions_listen_fd;
+  int storage_listen_fd;
   int owner_stdin_fd;
   uint16_t bound_http_port;
   uint16_t bound_firestore_port;
   uint16_t bound_functions_port;
+  uint16_t bound_storage_port; /* `0` while the Storage port is not open */
   bool require_control_auth;
   bool stop_requested;
   /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth

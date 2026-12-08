@@ -25,6 +25,7 @@
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
 #define TAG_OWNER_STDIN      ((void *)(uintptr_t)3U)
 #define TAG_LISTEN_FUNCTIONS ((void *)(uintptr_t)4U)
+#define TAG_LISTEN_STORAGE   ((void *)(uintptr_t)5U)
 
 #define H2_DEFAULT_WINDOW_SIZE 65535LL
 #define H2_MAX_WINDOW_SIZE     2147483647LL
@@ -1339,6 +1340,40 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
 
   send_http1_json(srv, c, 400U, "Bad Request",
                   "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+}
+
+/* --- Dedicated Cloud Storage Port (`--storage-port`) --- */
+
+static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  bool ka = req->keep_alive;
+  if (femu_slice_eq(req->path_raw, femu_slice_from_cstr("/internal/setRules")) &&
+      !femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
+    /* Replacing the ruleset is a privileged route: a browser caller must present the control token. */
+    route_admission_t adm = check_route_admission(srv, req, srv->require_control_auth, true);
+    if (adm != ADMIT_OK) {
+      const char *msg = adm == ADMIT_FORBIDDEN_ORIGIN_403
+                            ? "{\"message\":\"FORBIDDEN_ORIGIN\"}"
+                            : "{\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need Authorization: Bearer "
+                              "<control token>\"}";
+      send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", NULL, 0U,
+                       femu_slice_from_cstr(msg), ka);
+      return;
+    }
+  }
+  uint16_t st_code = 500U;
+  const char *st_reason = "Internal Server Error";
+  const char *st_ct = "application/json";
+  femu_http_header_t extra[16];
+  size_t extra_cnt = 0U;
+  femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
+  femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  bool prev_paused = c->paused_reentrant;
+  c->paused_reentrant = true;
+  (void)femu_storage_serve_http1(&srv->services, req, femu_slice_from_cstr(srv->project_id), now, &srv->scratch_arena,
+                                 &st_code, &st_reason, &st_ct, extra, sizeof(extra) / sizeof(extra[0]), &extra_cnt,
+                                 &rbody);
+  c->paused_reentrant = prev_paused;
+  send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
 }
 
 /* --- Multiplexed `h2c` (Prior-Knowledge HTTP/2 + Multi-Stream HPACK + gRPC Unary) --- */
@@ -2720,8 +2755,8 @@ static bool is_storage_http1_head(const uint8_t *buf, size_t len) {
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          c->rlen > 0U) {
-    bool is_st_head =
-        !c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen);
+    bool is_st_head = c->is_storage_port ||
+                      (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
     size_t max_body = c->is_functions_port
                           ? FEMU_FN_MAX_REQUEST_BODY_BYTES
                           : (c->is_control ? FEMU_CONTROL_MAX_BODY_BYTES
@@ -2770,6 +2805,8 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
     size_t consumed = req.consumed_bytes;
     if (c->is_functions_port) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
+    } else if (c->is_storage_port) {
+      handle_storage_port_http1(srv, c, &req);
     } else if (c->is_control && !control_port_serves_auth(req.path_raw)) {
       handle_control_http1(srv, c, &req);
     } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
@@ -2913,7 +2950,8 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
-static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool is_functions_port) {
+static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool is_functions_port,
+                       bool is_storage_port) {
   for (size_t batch = 0U; batch < 16U; batch++) {
     int cfd = femu_tcp_accept_nonblocking(listen_fd);
     if (cfd < 0) {
@@ -2935,7 +2973,9 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     slot->fd = cfd;
     slot->is_control = is_control;
     slot->is_functions_port = is_functions_port;
-    slot->proto = (is_control || is_functions_port) ? FEMU_CONN_PROTO_HTTP1 : FEMU_CONN_PROTO_NEED_MORE;
+    slot->is_storage_port = is_storage_port;
+    slot->proto = (is_control || is_functions_port || is_storage_port) ? FEMU_CONN_PROTO_HTTP1
+                                                                       : FEMU_CONN_PROTO_NEED_MORE;
     if (!femu_event_loop_add(&srv->loop, cfd, FEMU_EV_READ, slot)) {
       conn_close(srv, slot);
     } else {
@@ -2963,6 +3003,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   srv->control_listen_fd = -1;
   srv->firestore_listen_fd = -1;
   srv->functions_listen_fd = -1;
+  srv->storage_listen_fd = -1;
   srv->owner_stdin_fd = -1;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
     srv->conns[i].fd = -1;
@@ -3041,6 +3082,15 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     return false;
   }
 
+  if (cfg->storage_port_enabled) {
+    srv->storage_listen_fd = femu_tcp_listen_loopback(cfg->storage_port, &srv->bound_storage_port);
+    if (srv->storage_listen_fd < 0 ||
+        !femu_event_loop_add(&srv->loop, srv->storage_listen_fd, FEMU_EV_READ, TAG_LISTEN_STORAGE)) {
+      femu_server_destroy(srv);
+      return false;
+    }
+  }
+
   if (cfg->functions_dir != NULL && cfg->functions_dir[0] != '\0') {
     srv->functions_listen_fd =
         femu_tcp_listen_loopback(cfg->functions_port, &srv->bound_functions_port);
@@ -3085,6 +3135,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
 
   if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
     char desc[1536];
+    unsigned st_port =
+        (unsigned)(srv->bound_storage_port != 0U ? srv->bound_storage_port : srv->bound_firestore_port);
     int dn;
     if (srv->fn_rt != NULL) {
       dn = snprintf(
@@ -3105,8 +3157,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           srv->control_token,
           (unsigned)srv->bound_firestore_port,
           (unsigned)srv->bound_firestore_port,
-          (unsigned)srv->bound_firestore_port,
-          (unsigned)srv->bound_firestore_port,
+          st_port,
+          st_port,
           (unsigned)srv->bound_functions_port);
     } else {
       dn = snprintf(
@@ -3124,8 +3176,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           srv->control_token,
           (unsigned)srv->bound_firestore_port,
           (unsigned)srv->bound_firestore_port,
-          (unsigned)srv->bound_firestore_port,
-          (unsigned)srv->bound_firestore_port);
+          st_port,
+          st_port);
     }
     if (dn <= 0 || (size_t)dn >= sizeof(desc) ||
         !femu_ready_file_publish(
@@ -3163,6 +3215,10 @@ void femu_server_destroy(femu_server_t *srv) {
   if (srv->functions_listen_fd >= 0) {
     femu_event_loop_del(&srv->loop, srv->functions_listen_fd);
     femu_fd_close_safe(&srv->functions_listen_fd);
+  }
+  if (srv->storage_listen_fd >= 0) {
+    femu_event_loop_del(&srv->loop, srv->storage_listen_fd);
+    femu_fd_close_safe(&srv->storage_listen_fd);
   }
   femu_event_loop_destroy(&srv->loop);
   femu_services_destroy(&srv->services);
@@ -3207,12 +3263,15 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
         srv->stop_requested = true;
         break;
       }
-    } else if ((ud == TAG_LISTEN_FIRESTORE || ud == TAG_LISTEN_FUNCTIONS) && srv->admission_closed_for_startup) {
+    } else if ((ud == TAG_LISTEN_FIRESTORE || ud == TAG_LISTEN_FUNCTIONS || ud == TAG_LISTEN_STORAGE) &&
+               srv->admission_closed_for_startup) {
       continue;
     } else if (ud == TAG_LISTEN_FIRESTORE) {
-      accept_all(srv, srv->firestore_listen_fd, false, false);
+      accept_all(srv, srv->firestore_listen_fd, false, false, false);
     } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
-      accept_all(srv, srv->functions_listen_fd, false, true);
+      accept_all(srv, srv->functions_listen_fd, false, true, false);
+    } else if (ud == TAG_LISTEN_STORAGE && srv->storage_listen_fd >= 0) {
+      accept_all(srv, srv->storage_listen_fd, false, false, true);
     } else if (ud == TAG_LISTEN_CONTROL) {
       continue;
     } else if (srv->fn_rt != NULL &&
@@ -3277,11 +3336,13 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   for (int i = 0; i < n; i++) {
     void *ud = evs[i].user_data;
     if (ud == TAG_LISTEN_CONTROL) {
-      accept_all(srv, srv->control_listen_fd, true, false);
+      accept_all(srv, srv->control_listen_fd, true, false, false);
     } else if (ud == TAG_LISTEN_FIRESTORE) {
-      accept_all(srv, srv->firestore_listen_fd, false, false);
+      accept_all(srv, srv->firestore_listen_fd, false, false, false);
     } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
-      accept_all(srv, srv->functions_listen_fd, false, true);
+      accept_all(srv, srv->functions_listen_fd, false, true, false);
+    } else if (ud == TAG_LISTEN_STORAGE && srv->storage_listen_fd >= 0) {
+      accept_all(srv, srv->storage_listen_fd, false, false, true);
     } else if (ud == TAG_OWNER_STDIN) {
       uint8_t sink[64];
       ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));

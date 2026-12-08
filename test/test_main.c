@@ -16247,6 +16247,643 @@ static FEMU_TEST_NOINLINE void test_storage_dedicated_ruleset(void) {
   femu_arena_destroy(&arena);
 }
 
+/* --- Cloud Storage: the dedicated port (`femu_storage_serve_http1`) --- */
+
+typedef struct {
+  femu_services_t *svc;
+  femu_arena_t *arena;
+  const char *project;
+  uint16_t status;
+  const char *ct;
+  femu_http_header_t xh[16];
+  size_t xhc;
+  femu_slice_t body;
+} sp_world_t;
+
+static uint16_t sp_call(sp_world_t *w, const char *method, const char *path, const char *query,
+                        const femu_http_header_t *hdrs, size_t hdr_cnt, femu_slice_t body) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr(method);
+  req.path_raw = femu_slice_from_cstr(path);
+  req.query_raw = femu_slice_from_cstr(query != NULL ? query : "");
+  for (size_t i = 0U; i < hdr_cnt; i++) req.headers[i] = hdrs[i];
+  req.header_count = hdr_cnt;
+  req.body = body;
+  const char *rsn = NULL;
+  w->status = 0U;
+  w->ct = NULL;
+  w->xhc = 0U;
+  CHECK(femu_storage_serve_http1(w->svc, &req, femu_slice_from_cstr(w->project),
+                                 femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &w->status, &rsn, &w->ct,
+                                 w->xh, 16U, &w->xhc, &w->body));
+  CHECK(rsn != NULL);
+  return w->status;
+}
+
+static uint16_t sp_text(sp_world_t *w, const char *method, const char *path, const char *query, const char *auth,
+                        const char *content_type, const char *body) {
+  femu_http_header_t h[2];
+  size_t n = 0U;
+  if (auth != NULL) h[n++] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(auth)};
+  if (content_type != NULL) {
+    h[n++] = (femu_http_header_t){femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr(content_type)};
+  }
+  return sp_call(w, method, path, query, h, n, femu_slice_from_cstr(body != NULL ? body : ""));
+}
+
+static bool sp_body_has(const sp_world_t *w, const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0U; i + n <= w->body.len; i++) {
+    if (memcmp(w->body.ptr + i, needle, n) == 0) return true;
+  }
+  return false;
+}
+
+static const char *sp_header(const sp_world_t *w, const char *name, char *buf, size_t cap) {
+  for (size_t i = 0U; i < w->xhc; i++) {
+    if (femu_slice_eq(w->xh[i].name, femu_slice_from_cstr(name))) {
+      snprintf(buf, cap, "%.*s", (int)w->xh[i].value.len, (const char *)w->xh[i].value.ptr);
+      return buf;
+    }
+  }
+  return NULL;
+}
+
+static bool sp_ct_is(const sp_world_t *w, const char *want) { return w->ct != NULL && strcmp(w->ct, want) == 0; }
+
+static const char kSpRules[] =
+    "rules_version = '2';\n"
+    "service firebase.storage {\n"
+    "  match /b/{bucket}/o {\n"
+    "    match /open/{file=**} { allow read, write: if true; }\n"
+    "    match /closed/{file=**} { allow read, write: if false; }\n"
+    "    match /small/{file} { allow read: if true; allow write: if request.resource == null || request.resource.size < 4; }\n"
+    "    match /users/{uid}/{file=**} { allow read, write: if request.auth != null && request.auth.uid == uid; }\n"
+    "  }\n"
+    "}\n";
+
+static void sp_world_init(sp_world_t *w, femu_services_t *svc, femu_arena_t *arena, femu_cow_btree_t *fs_store) {
+  CHECK(femu_arena_init(arena, 512U * 1024U));
+  femu_btree_init(fs_store);
+  CHECK(femu_services_init(svc, fs_store));
+  memset(w, 0, sizeof(*w));
+  w->svc = svc;
+  w->arena = arena;
+  w->project = "demo-p1";
+}
+
+static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char hv[512];
+
+  /* No ruleset: a `demo-` project is open, any other project is refused. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=dir%2Fhello.txt", NULL, "text/plain", "hello probe") == 200U);
+  CHECK(sp_ct_is(&w, "application/json; charset=utf-8"));
+  CHECK(sp_body_has(&w, "\"name\":\"dir/hello.txt\"") && sp_body_has(&w, "\"contentEncoding\":\"identity\"") &&
+        sp_body_has(&w, "\"contentDisposition\":\"inline; filename*=utf-8''hello.txt\"") &&
+        sp_body_has(&w, "\"md5Hash\":\"") && sp_body_has(&w, "\"downloadTokens\":\"") &&
+        sp_body_has(&w, "\"storageClass\":\"STANDARD\"") && !sp_body_has(&w, "dataB64"));
+  w.project = "prod-p1";
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=x.txt", NULL, "text/plain", "x") == 403U);
+  CHECK(sp_body_has(&w, "Storage Emulator has no loaded ruleset"));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "", "Bearer owner", NULL, NULL) == 200U);
+  w.project = "demo-p1";
+
+  /* Media: the whole object, one range, and an unsatisfiable range served whole. */
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "alt=media", NULL, NULL, NULL) == 200U);
+  CHECK(sp_ct_is(&w, "text/plain") && femu_slice_eq(w.body, femu_slice_from_cstr("hello probe")));
+  CHECK(strcmp(sp_header(&w, "content-disposition", hv, sizeof(hv)), "inline; filename*=hello.txt") == 0);
+  CHECK(strcmp(sp_header(&w, "x-goog-hash", hv, sizeof(hv)), "crc32c=rXlG3A==,md5=6/VXNlH13/d7Q93100ERxg==") == 0);
+  CHECK(strcmp(sp_header(&w, "x-goog-metadatageneration", hv, sizeof(hv)), "1") == 0);
+  femu_http_header_t range = {femu_slice_from_cstr("Range"), femu_slice_from_cstr("bytes=2-6")};
+  CHECK(sp_call(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "alt=media", &range, 1U, femu_slice_from_cstr("")) == 206U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("llo p")));
+  CHECK(strcmp(sp_header(&w, "content-range", hv, sizeof(hv)), "bytes 2-6/11") == 0);
+  range.value = femu_slice_from_cstr("bytes=-5");
+  CHECK(sp_call(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "alt=media", &range, 1U, femu_slice_from_cstr("")) == 206U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("probe")));
+  range.value = femu_slice_from_cstr("bytes=99-");
+  CHECK(sp_call(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "alt=media", &range, 1U, femu_slice_from_cstr("")) == 200U);
+  CHECK(w.body.len == 11U);
+  range.value = femu_slice_from_cstr("bytes=0-1,4-5");
+  CHECK(sp_call(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "alt=media", &range, 1U, femu_slice_from_cstr("")) == 200U);
+
+  /* Missing object and unknown surface. */
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/none.txt", "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_ct_is(&w, "application/json; charset=UTF-8") && sp_body_has(&w, "\"message\": \"Not Found.\""));
+  CHECK(sp_text(&w, "PUT", "/v0/b/b1/o", "", "Bearer owner", "text/plain", "x") == 400U);
+  CHECK(sp_ct_is(&w, "text/plain; charset=utf-8") && femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
+  CHECK(sp_text(&w, "GET", "/v0", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "DELETE", "/v0/b/b1", "", NULL, NULL, NULL) == 501U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Not Implemented")));
+
+  /* Metadata: merge, clear by null, stringify scalars; a missing object is a refusal, not a 404. */
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json",
+                "{\"cacheControl\":\"no-store\",\"contentLanguage\":\"ja\",\"metadata\":{\"a\":\"1\",\"n\":5,\"t\":true}}") ==
+        200U);
+  CHECK(sp_body_has(&w, "\"metageneration\":\"2\"") && sp_body_has(&w, "\"metadata\":{\"a\":\"1\",\"n\":\"5\",\"t\":\"true\"}") &&
+        sp_body_has(&w, "\"cacheControl\":\"no-store\""));
+  CHECK(strcmp(sp_header(&w, "cache-control", hv, sizeof(hv)), "no-store") == 0);
+  CHECK(strcmp(sp_header(&w, "content-language", hv, sizeof(hv)), "ja") == 0);
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json",
+                "{\"contentLanguage\":null,\"metadata\":{\"a\":null}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"n\":\"5\",\"t\":\"true\"}") && !sp_body_has(&w, "contentLanguage") &&
+        sp_body_has(&w, "\"downloadTokens\":\""));
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json", "{not json") == 400U);
+  CHECK(sp_body_has(&w, "Parser Error"));
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/none.txt", "", "Bearer owner", "application/json", "{}") == 403U);
+  /* A header field may not smuggle a line break into later responses; custom metadata is capped. */
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json",
+                "{\"contentDisposition\":\"inline\\r\\nSet-Cookie: a=b\"}") == 400U);
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json",
+                "{\"cacheControl\":\"a\\nX-Injected: 1\"}") == 400U);
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json",
+                "{\"contentType\":\"text/plain\\r\\nX-Injected: 1\"}") == 400U);
+  static char big_meta[9000];
+  size_t bm = (size_t)snprintf(big_meta, sizeof(big_meta), "{\"metadata\":{\"k\":\"");
+  memset(big_meta + bm, 'v', 8300U);
+  memcpy(big_meta + bm + 8300U, "\"}}", 4U);
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json", big_meta) == 400U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"metageneration\":\"3\"") && !sp_body_has(&w, "Set-Cookie"));
+
+  /* Names the store refuses: nothing is written under them. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=..", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%0Ab", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%00b", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%1Fb", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=.well-known%2Facme-challenge%2Fx", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%2F%2Fb", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/B1/o", "name=a.txt", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b%2F1/o", "name=a.txt", NULL, "text/plain", "x") == 400U);
+  static char long_q[1100];
+  memcpy(long_q, "name=", 5U);
+  memset(long_q + 5U, 'n', 1025U);
+  long_q[1030] = '\0';
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", long_q, NULL, "text/plain", "x") == 400U);
+  long_q[1029] = '\0'; /* 1024 bytes: the longest name */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", long_q, NULL, "text/plain", "x") == 200U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"name\":\"dir/hello.txt\"") && sp_body_has(&w, "nnnn") && !sp_body_has(&w, "acme") &&
+        !sp_body_has(&w, "downloadTokens"));
+
+  /* Listing: folding by delimiter, paging, prefix validation. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b2/o", "name=l%2Fa.txt", NULL, NULL, "1") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b2/o", "name=l%2Fd%2Fc.txt", NULL, NULL, "1") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b2/o", "name=l%2Fd%2Fe.txt", NULL, NULL, "1") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b2/o", "name=l%2Fz.txt", NULL, NULL, "1") == 200U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "prefix=l%2F&delimiter=%2F", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"prefixes\":[\"l/d/\"],\"items\":[{\"name\":\"l/a.txt\",\"bucket\":\"b2\"},"
+                                                   "{\"name\":\"l/z.txt\",\"bucket\":\"b2\"}]}")));
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "prefix=l%2F&delimiter=%2F&maxResults=2", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"prefixes\":[\"l/d/\"],\"items\":[{\"name\":\"l/a.txt\",\"bucket\":\"b2\"}],\"nextPageToken\":\"bC9kLw==\""));
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "prefix=l%2F&delimiter=%2F&maxResults=2&pageToken=bC9kLw==", NULL, NULL, NULL) ==
+        200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"prefixes\":[],\"items\":[{\"name\":\"l/z.txt\",\"bucket\":\"b2\"}]}")));
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "prefix=l%2F&maxResults=0", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"prefixes\":[],\"items\":[],\"nextPageToken\":\"l/a.txt\"}")));
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "prefix=l", NULL, NULL, NULL) == 400U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "prefix=l%2F%2F", NULL, NULL, NULL) == 400U);
+
+  /* Delete. */
+  CHECK(sp_text(&w, "DELETE", "/v0/b/b2/o/l%2Fz.txt", "", NULL, NULL, NULL) == 204U);
+  CHECK(w.ct == NULL && w.body.len == 0U);
+  CHECK(sp_text(&w, "DELETE", "/v0/b/b2/o/l%2Fz.txt", "", NULL, NULL, NULL) == 404U);
+
+  /* Browser callers: loopback origins only. */
+  femu_http_header_t origin = {femu_slice_from_cstr("Origin"), femu_slice_from_cstr("https://evil.example")};
+  CHECK(sp_call(&w, "GET", "/v0/b/b2/o/l%2Fa.txt", "alt=media", &origin, 1U, femu_slice_from_cstr("")) == 403U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("forbidden origin")));
+  origin.value = femu_slice_from_cstr("http://localhost.evil.example");
+  CHECK(sp_call(&w, "GET", "/v0/b/b2/o/l%2Fa.txt", "alt=media", &origin, 1U, femu_slice_from_cstr("")) == 403U);
+  origin.value = femu_slice_from_cstr("http://localhost:5173");
+  CHECK(sp_call(&w, "GET", "/v0/b/b2/o/l%2Fa.txt", "alt=media", &origin, 1U, femu_slice_from_cstr("")) == 200U);
+  CHECK(strcmp(sp_header(&w, "access-control-allow-origin", hv, sizeof(hv)), "http://localhost:5173") == 0);
+  CHECK(strcmp(sp_header(&w, "vary", hv, sizeof(hv)), "Origin") == 0);
+  CHECK(sp_call(&w, "OPTIONS", "/v0/b/b2/o/l%2Fa.txt", "", &origin, 1U, femu_slice_from_cstr("")) == 204U);
+  CHECK(strcmp(sp_header(&w, "access-control-allow-methods", hv, sizeof(hv)), "GET,HEAD,PUT,PATCH,POST,DELETE") == 0);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char hv[512];
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kSpRules), NULL, NULL) == FEMU_CEL_OK);
+
+  /* Allow and deny on every Firebase operation. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=open%2Fa.txt", NULL, "text/plain", "a") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=closed%2Fa.txt", NULL, "text/plain", "a") == 403U);
+  CHECK(sp_body_has(&w, "Permission denied. No WRITE permission."));
+  CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "final") == 0);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=unmatched%2Fa.txt", NULL, "text/plain", "a") == 403U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=closed%2Fa.txt", "Bearer owner", "text/plain", "secret") == 200U);
+  char token[128];
+  CHECK(m6_json_extract_string_field((const char *)w.body.ptr, "downloadTokens", token, sizeof(token)));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U);
+  CHECK(sp_body_has(&w, "No READ permission.") && !sp_body_has(&w, token));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "alt=media", NULL, NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fmissing.txt", "", NULL, NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "prefix=closed%2F", NULL, NULL, NULL) == 403U);
+  CHECK(sp_body_has(&w, "No LIST permission.") && !sp_body_has(&w, "a.txt"));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "prefix=open%2F", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, "application/json", "{\"cacheControl\":\"x\"}") == 403U);
+  CHECK(sp_text(&w, "PUT", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, "text/plain", "overwrite") == 403U);
+  CHECK(sp_text(&w, "DELETE", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "DELETE", "/v0/b/b1/o/closed%2Fmissing.txt", "", NULL, NULL, NULL) == 403U);
+  /* The download token reads what the rules refuse; a wrong one does not. */
+  char q[256];
+  snprintf(q, sizeof(q), "alt=media&token=%s", token);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", q, NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("secret")));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "alt=media&token=nope", NULL, NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "alt=media&token=", NULL, NULL, NULL) == 403U);
+  /* Token administration is the owner's. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/open%2Fa.txt", "create_token=true", NULL, NULL, NULL) == 403U);
+  CHECK(sp_body_has(&w, "Missing admin credentials."));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/open%2Fa.txt", "create_token=true", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"metageneration\":\"2\"") && sp_body_has(&w, ","));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/open%2Fnone.txt", "create_token=true", "Bearer owner", NULL, NULL) == 404U);
+
+  /* `request.resource` carries the incoming object; it is null on delete. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=small%2Fa", NULL, NULL, "abc") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=small%2Fb", NULL, NULL, "abcd") == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/small%2Fb", "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_text(&w, "DELETE", "/v0/b/b1/o/small%2Fa", "", NULL, NULL, NULL) == 204U);
+
+  /* Identity: unsigned mock tokens name a user on this port only; garbage is anonymous. */
+  femu_slice_t h64, p64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\",\"typ\":\"JWT\"}"), &arena, &h64) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"alice\",\"iat\":0,\"exp\":3600}"), &arena, &p64) ==
+        FEMU_CRYPTO_OK);
+  char alice_bearer[512], alice_firebase[512];
+  snprintf(alice_bearer, sizeof(alice_bearer), "Bearer %.*s.%.*s.", (int)h64.len, (const char *)h64.ptr, (int)p64.len,
+           (const char *)p64.ptr);
+  snprintf(alice_firebase, sizeof(alice_firebase), "Firebase %.*s.%.*s.", (int)h64.len, (const char *)h64.ptr,
+           (int)p64.len, (const char *)p64.ptr);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=users%2Falice%2Fa.txt", alice_firebase, "text/plain", "a") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=users%2Fbob%2Fa.txt", alice_bearer, "text/plain", "a") == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", alice_bearer, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", NULL, NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "Bearer not-a-jwt", NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "Basic abc", NULL, NULL) == 401U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/users%2Falice%2Fa.txt", "", "bearer owner", NULL, NULL) == 401U);
+  /* The shared data port still refuses the unsigned token. */
+  femu_http_header_t unsigned_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(alice_bearer)};
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  femu_slice_t rbody;
+  CHECK(m6_dispatch_req(&svc, &arena, femu_i128_from_sec_nanos(1700002000LL, 0U), "GET",
+                        "/v0/b/b1/o/users%2Falice%2Fa.txt", "", &unsigned_h, 1U, femu_slice_from_cstr(""), xh, &xhc,
+                        &rbody) == 401U);
+
+  /* Resumable: the rules decide at finalize, as the caller who opened the session. */
+  femu_http_header_t rs[3] = {{femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("resumable")},
+                              {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("start")},
+                              {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("0")}};
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=small%2Fr.bin", rs, 2U,
+                femu_slice_from_cstr("{\"contentType\":\"text/x-r\"}")) == 200U);
+  char upload_id[96], uq[200];
+  CHECK(sp_header(&w, "x-gupload-uploadid", upload_id, sizeof(upload_id)) != NULL);
+  CHECK(strstr(sp_header(&w, "x-goog-upload-url", hv, sizeof(hv)), "/v0/b/b1/o?name=small%2Fr.bin&upload_id=") != NULL);
+  snprintf(uq, sizeof(uq), "name=small%%2Fr.bin&upload_id=%s", upload_id);
+  rs[1].value = femu_slice_from_cstr("upload");
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("ab")) == 200U);
+  CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "active") == 0);
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("ab")) == 400U); /* Offset 0 again */
+  CHECK(sp_body_has(&w, "upload offset mismatch, expected 2"));
+  rs[1].value = femu_slice_from_cstr("upload, finalize");
+  rs[2].value = femu_slice_from_cstr("2");
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("cdef")) == 403U);
+  CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "final") == 0);
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("")) == 403U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Forbidden")));
+  rs[1].value = femu_slice_from_cstr("query");
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 2U, femu_slice_from_cstr("")) == 200U);
+  CHECK(strcmp(sp_header(&w, "x-goog-upload-size-received", hv, sizeof(hv)), "6") == 0);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/small%2Fr.bin", "", NULL, NULL, NULL) == 404U);
+  /* The owner finishing a session an anonymous caller opened does not lend it the owner's rights. */
+  rs[1].value = femu_slice_from_cstr("start");
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=closed%2Fr2.bin", rs, 2U, femu_slice_from_cstr("")) == 200U);
+  char id2[96], uq2[200];
+  CHECK(sp_header(&w, "x-gupload-uploadid", id2, sizeof(id2)) != NULL);
+  snprintf(uq2, sizeof(uq2), "name=closed%%2Fr2.bin&upload_id=%s", id2);
+  femu_http_header_t rs_owner[4] = {rs[0],
+                                    {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("upload, finalize")},
+                                    {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("0")},
+                                    {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")}};
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq2, rs_owner, 4U, femu_slice_from_cstr("x")) == 403U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fr2.bin", "", "Bearer owner", NULL, NULL) == 404U);
+  rs[1].value = femu_slice_from_cstr("query");
+  /* A session of another bucket, or an unknown one, is not found. */
+  CHECK(sp_call(&w, "POST", "/v0/b/b9/o", uq, rs, 2U, femu_slice_from_cstr("")) == 404U);
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=small%2Fr.bin&upload_id=up-0-0000000000000000", rs, 2U,
+                femu_slice_from_cstr("")) == 404U);
+  /* An allowed resumable upload. */
+  rs[1].value = femu_slice_from_cstr("start");
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=open%2Fr.bin", rs, 2U,
+                femu_slice_from_cstr("{\"contentType\":\"text/x-r\",\"metadata\":{\"k\":\"v\"}}")) == 200U);
+  CHECK(sp_header(&w, "x-gupload-uploadid", upload_id, sizeof(upload_id)) != NULL);
+  snprintf(uq, sizeof(uq), "name=open%%2Fr.bin&upload_id=%s", upload_id);
+  rs[1].value = femu_slice_from_cstr("upload, finalize");
+  rs[2].value = femu_slice_from_cstr("0");
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("resumed")) == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"text/x-r\"") && sp_body_has(&w, "\"metadata\":{\"k\":\"v\"}") &&
+        sp_body_has(&w, "\"size\":\"7\""));
+  rs[1].value = femu_slice_from_cstr("cancel");
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 2U, femu_slice_from_cstr("")) == 400U);
+
+  /* Multipart: the metadata part names the content type and custom metadata. */
+  femu_http_header_t mp[2] = {{femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("multipart")},
+                              {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("multipart/related; boundary=b")}};
+  static const char kMpBody[] =
+      "--b\r\nContent-Type: application/json\r\n\r\n{\"contentType\":\"image/png\",\"metadata\":{\"o\":\"p\","
+      "\"firebaseStorageDownloadTokens\":\"client-token\"}}\r\n--b\r\nContent-Type: text/plain\r\n\r\nPNG\r\n--b--\r\n";
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=open%2Fm.png", mp, 2U, femu_slice_from_cstr(kMpBody)) == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"image/png\"") && sp_body_has(&w, "\"metadata\":{\"o\":\"p\"}") &&
+        sp_body_has(&w, "\"downloadTokens\":\"client-token\""));
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=closed%2Fm.png", mp, 2U, femu_slice_from_cstr(kMpBody)) == 403U);
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=open%2Fbad.png", mp, 2U, femu_slice_from_cstr("--b\r\n\r\n--b--")) == 400U);
+  CHECK(sp_ct_is(&w, "text/html; charset=utf-8"));
+
+  /* PUT /internal/setRules swaps the Storage ruleset. */
+  CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", "{") == 400U);
+  CHECK(sp_body_has(&w, "Request body must be valid JSON"));
+  CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", "{\"rules\":{}}") == 400U);
+  CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json",
+                "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"service firebase.storage {\"}]}}") == 400U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U); /* Old rules stay */
+  CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json",
+                "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
+                "firebase.storage { match /b/{b}/o { match /{p=**} { allow read: if true; } } }\"}]}}") == 200U);
+  CHECK(sp_body_has(&w, "Rules updated successfully"));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=open%2Fz.txt", NULL, "text/plain", "a") == 403U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char hv[512];
+  /* The JSON API acts as the owner without credentials, whatever the rules say (the official
+   * emulator's Admin SDK surface); the Firebase dialect stays under the rules. */
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kSpRules), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=closed%2Fg.txt", NULL, "text/plain",
+                "gcs media") == 200U);
+  CHECK(sp_body_has(&w, "\"kind\":\"storage#object\"") && sp_body_has(&w, "\"id\":\"b1/closed/g.txt/") &&
+        sp_body_has(&w, "\"selfLink\":\"http://127.0.0.1/storage/v1/b/b1/o/closed%2Fg.txt\"") &&
+        sp_body_has(&w, "\"timeFinalized\":\"") && !sp_body_has(&w, "firebaseStorageDownloadTokens") &&
+        !sp_body_has(&w, "dataB64"));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fg.txt", "alt=media", NULL, NULL, NULL) == 403U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/closed%2Fg.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/b/b1/o/closed%2Fg.txt", "alt=media", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("gcs media")));
+  CHECK(strcmp(sp_header(&w, "content-disposition", hv, sizeof(hv)), "attachment; filename*=g.txt") == 0);
+  CHECK(sp_text(&w, "GET", "/download/storage/v1/b/b1/o/closed%2Fg.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/b1/closed/g.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/b1/closed/none.txt", "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_body_has(&w, "No such object: b1/closed/none.txt"));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/closed%2Fg.txt", "generation=999999", NULL, NULL, NULL) == 404U);
+  /* Preconditions are not evaluated in this profile. */
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/closed%2Fg.txt", "ifGenerationMatch=99", NULL, NULL, NULL) == 200U);
+
+  /* PATCH merges, PUT clears the header fields it omits and keeps unnamed custom metadata. */
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/closed%2Fg.txt", "", NULL, "application/json",
+                "{\"cacheControl\":\"max-age=1\",\"metadata\":{\"b\":\"2\"}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metageneration\":\"2\"") && sp_body_has(&w, "\"metadata\":{\"b\":\"2\"}"));
+  CHECK(sp_text(&w, "PUT", "/b/b1/o/closed%2Fg.txt", "", NULL, "application/json", "{\"contentType\":\"text/x-put\"}") ==
+        200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"text/x-put\"") && sp_body_has(&w, "\"metadata\":{\"b\":\"2\"}") &&
+        !sp_body_has(&w, "cacheControl"));
+  CHECK(sp_text(&w, "PATCH", "/b/b1/o/closed%2Fnone.txt", "", NULL, "application/json", "{}") == 404U);
+  CHECK(sp_text(&w, "PATCH", "/b/b1/o/closed%2Fg.txt", "", NULL, "application/json", "{bad") == 400U);
+
+  /* copyTo and rewriteTo. */
+  CHECK(sp_text(&w, "POST", "/b/b1/o/closed%2Fg.txt/copyTo/b/b2/o/copy%2Fc.txt", "", NULL, "application/json", "{}") ==
+        200U);
+  CHECK(sp_body_has(&w, "\"name\":\"copy/c.txt\"") && sp_body_has(&w, "\"bucket\":\"b2\"") &&
+        sp_body_has(&w, "\"metageneration\":\"1\"") && sp_body_has(&w, "\"metadata\":{\"b\":\"2\"}"));
+  CHECK(sp_text(&w, "GET", "/b/b2/o/copy%2Fc.txt", "alt=media", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("gcs media")));
+  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/closed%2Fg.txt/rewriteTo/b/b1/o/re.txt", "", NULL, "application/json",
+                "{\"contentType\":\"text/x-re\",\"metadata\":{\"n\":\"1\"}}") == 200U);
+  CHECK(sp_body_has(&w, "\"kind\":\"storage#rewriteResponse\"") && sp_body_has(&w, "\"done\":true") &&
+        sp_body_has(&w, "\"totalBytesRewritten\":\"9\"") && sp_body_has(&w, "\"contentType\":\"text/x-re\"") &&
+        sp_body_has(&w, "\"metadata\":{\"n\":\"1\"}"));
+  CHECK(sp_text(&w, "POST", "/b/b1/o/closed%2Fnone.txt/copyTo/b/b2/o/x.txt", "", NULL, NULL, "") == 404U);
+  CHECK(sp_text(&w, "POST", "/b/b1/o/closed%2Fg.txt/copyTo/b/b2/o/..", "", NULL, NULL, "") == 400U);
+  CHECK(sp_text(&w, "POST", "/b/b1/o/closed%2Fg.txt/copyTo/b/B2/o/x.txt", "", NULL, NULL, "") == 400U);
+  CHECK(sp_text(&w, "POST", "/b/b1/o/closed%2Fg.txt/copyTo/b/b2/o/a%0Ab", "", NULL, NULL, "") == 400U);
+  /* A copy does not let the Firebase dialect past the rules of the destination. */
+  CHECK(sp_text(&w, "POST", "/b/b1/o/closed%2Fg.txt/copyTo/b/b1/o/closed%2Fcopy.txt", "", NULL, NULL, "") == 200U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fcopy.txt", "alt=media", NULL, NULL, NULL) == 403U);
+
+  /* Listing and buckets. */
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o", "prefix=closed%2F&maxResults=1", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"kind\":\"storage#objects\",\"nextPageToken\":\"closed/g.txt\",\"items\":[{\"kind\":\"storage#object\""));
+  CHECK(sp_text(&w, "GET", "/b/b1/o", "delimiter=%2F", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"prefixes\":[\"closed/\"]") && sp_body_has(&w, "\"name\":\"re.txt\""));
+  CHECK(sp_text(&w, "GET", "/b/b3/o", "", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"kind\":\"storage#objects\"}")));
+  CHECK(sp_text(&w, "GET", "/b", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"kind\":\"storage#buckets\"") && sp_body_has(&w, "\"name\":\"demo-p1.appspot.com\"") &&
+        sp_body_has(&w, "\"name\":\"b1\"") && sp_body_has(&w, "\"name\":\"b2\""));
+
+  /* Surface this profile does not serve. */
+  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/closed%2Fg.txt/acl", "", NULL, "application/json",
+                "{\"entity\":\"allUsers\",\"role\":\"READER\"}") == 501U);
+  CHECK(sp_text(&w, "POST", "/storage/v1/b", "project=p", NULL, "application/json", "{\"name\":\"nb\"}") == 501U);
+  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/x/compose", "", NULL, "application/json", "{}") == 501U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1", "", NULL, NULL, NULL) == 404U);
+
+  /* Multipart and resumable uploads. */
+  static const char kMpBody[] =
+      "--b\r\nContent-Type: application/json\r\n\r\n{\"name\":\"mp/a.bin\",\"contentType\":\"image/gif\"}\r\n--b\r\n"
+      "Content-Type: text/plain\r\n\r\nGIF\r\n--b--\r\n";
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=multipart", NULL, "multipart/related; boundary=b",
+                kMpBody) == 200U);
+  CHECK(sp_body_has(&w, "\"name\":\"mp/a.bin\"") && sp_body_has(&w, "\"contentType\":\"image/gif\"") &&
+        sp_body_has(&w, "\"size\":\"3\""));
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=..", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fa.bin", NULL, "application/json",
+                "{\"metadata\":{\"k\":\"v\"}}") == 200U);
+  char location[512];
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  const char *query = strchr(location, '?');
+  CHECK(query != NULL && strstr(location, "http://127.0.0.1/upload/storage/v1/b/b1/o?uploadType=resumable") != NULL);
+  femu_http_header_t cr = {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 0-2/6")};
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abc")) == 308U);
+  CHECK(strcmp(sp_header(&w, "range", hv, sizeof(hv)), "bytes=0-2") == 0);
+  cr.value = femu_slice_from_cstr("bytes */6");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("")) == 308U);
+  cr.value = femu_slice_from_cstr("bytes 0-2/6");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abc")) == 400U);
+  cr.value = femu_slice_from_cstr("bytes 3-5/6");
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("def")) == 200U);
+  CHECK(sp_body_has(&w, "\"name\":\"rs/a.bin\"") && sp_body_has(&w, "\"size\":\"6\"") &&
+        sp_body_has(&w, "\"metadata\":{\"k\":\"v\"}"));
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("def")) == 400U);
+  CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "upload_id=nope", NULL, NULL, "x") == 404U);
+  CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "", NULL, NULL, "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fb.bin", NULL, NULL, "") == 200U);
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  query = strchr(location, '?');
+  CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", query + 1, NULL, NULL, NULL) == 499U);
+  CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, NULL, NULL, "x") == 499U);
+  CHECK(sp_text(&w, "GET", "/b/b1/o/rs%2Fb.bin", "", NULL, NULL, NULL) == 404U);
+
+  CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/re.txt", "", NULL, NULL, NULL) == 204U);
+  CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/re.txt", "", NULL, NULL, NULL) == 404U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
+  char ready_path[256];
+  snprintf(ready_path, sizeof(ready_path), "build/st_ready_%ld.json", (long)getpid());
+  (void)unlink(ready_path);
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fireemu";
+  cfg.ready_file = ready_path;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.storage_port_enabled = true;
+  cfg.require_control_auth = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.bound_storage_port > 0U && srv.bound_storage_port != srv.bound_firestore_port);
+
+  char ready[2048], want[96];
+  FILE *fp = fopen(ready_path, "r");
+  CHECK(fp != NULL);
+  size_t rn = fread(ready, 1U, sizeof(ready) - 1U, fp);
+  fclose(fp);
+  ready[rn] = '\0';
+  snprintf(want, sizeof(want), "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_storage_port);
+  CHECK(strstr(ready, want) != NULL);
+  snprintf(want, sizeof(want), "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\"", (unsigned)srv.bound_storage_port);
+  CHECK(strstr(ready, want) != NULL);
+
+  uint8_t resp[8192];
+  char req[2048];
+  static const char kRulesBody[] =
+      "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice firebase.storage { match "
+      "/b/{b}/o { match /{p=**} { allow read, write: if false; } } }\"}]}}";
+  /* A browser caller may not replace the ruleset without the control token. */
+  int n = snprintf(req, sizeof(req),
+                   "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: http://localhost:3000\r\n"
+                   "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   (unsigned)srv.bound_storage_port, sizeof(kRulesBody) - 1U, kRulesBody);
+  size_t rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL &&
+        strstr((const char *)resp, "CONTROL_TOKEN_REQUIRED") != NULL);
+  CHECK(srv.services.storage_rules == NULL);
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: https://evil.example\r\n"
+               "Authorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+               "Connection: close\r\n\r\n%s",
+               (unsigned)srv.bound_storage_port, srv.control_token, sizeof(kRulesBody) - 1U, kRulesBody);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL);
+  CHECK(srv.services.storage_rules == NULL);
+  n = snprintf(req, sizeof(req),
+               "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: http://localhost:3000\r\n"
+               "Authorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+               "Connection: close\r\n\r\n%s",
+               (unsigned)srv.bound_storage_port, srv.control_token, sizeof(kRulesBody) - 1U, kRulesBody);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "Rules updated successfully") != NULL);
+  CHECK(srv.services.storage_rules != NULL);
+
+  /* The loaded rules decide on the Storage port and on the data port alike. */
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/demo-bucket/o?name=a.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: text/plain\r\n"
+               "Content-Length: 1\r\nConnection: close\r\n\r\nx",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL &&
+        strstr((const char *)resp, "x-goog-upload-status: final") != NULL);
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL);
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/demo-bucket/o?name=a.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer owner\r\n"
+               "Content-Type: text/plain\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "application/json; charset=utf-8") != NULL);
+  /* A 204 carries neither a body nor a content type; a rebinding Host is refused. */
+  n = snprintf(req, sizeof(req),
+               "DELETE /v0/b/demo-bucket/o/a.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer owner\r\n"
+               "Connection: close\r\n\r\n",
+               (unsigned)srv.bound_storage_port);
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "204 No Content") != NULL &&
+        strstr((const char *)resp, "Content-Type") == NULL && strstr((const char *)resp, "content-type") == NULL);
+  n = snprintf(req, sizeof(req), "GET /b HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL);
+
+  /* The control port reads back and unloads the same ruleset. */
+  n = snprintf(req, sizeof(req),
+               "DELETE /v1/storage/rules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+               (unsigned)srv.bound_http_port);
+  rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") == NULL); /* No control token */
+  CHECK(srv.services.storage_rules != NULL);
+  n = snprintf(req, sizeof(req),
+               "DELETE /v1/storage/rules HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer %s\r\n"
+               "Connection: close\r\n\r\n",
+               (unsigned)srv.bound_http_port, srv.control_token);
+  rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "{\"loaded\":false}") != NULL);
+  CHECK(srv.services.storage_rules == NULL);
+
+  femu_server_destroy(&srv);
+  (void)unlink(ready_path);
+
+  /* Without the option no extra listener opens and the Storage hosts name the data port. */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.ready_file = ready_path;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.bound_storage_port == 0U);
+  fp = fopen(ready_path, "r");
+  CHECK(fp != NULL);
+  rn = fread(ready, 1U, sizeof(ready) - 1U, fp);
+  fclose(fp);
+  ready[rn] = '\0';
+  snprintf(want, sizeof(want), "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
+  CHECK(strstr(ready, want) != NULL);
+  femu_server_destroy(&srv);
+  (void)unlink(ready_path);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -16321,6 +16958,10 @@ int main(void) {
   test_fs_conformance_grpc_parity();
   test_fs_conformance_emulator_routes();
   test_storage_dedicated_ruleset();
+  test_storage_port_firebase_dialect();
+  test_storage_port_rules_and_identity();
+  test_storage_port_json_api_dialect();
+  test_storage_port_live_listener();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
