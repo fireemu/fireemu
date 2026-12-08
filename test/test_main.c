@@ -15480,6 +15480,50 @@ static bool fsc_json_str(femu_slice_t body, const char *key, char *out, size_t o
   "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { " \
   "allow list: if request.query.limit <= 2; allow get, write: if true; } }"
 
+/* A document's size counts the segments after the namespace only (`size.rs` reference_size), also
+ * when the project or the database is itself named `documents`. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_document_size(void) {
+  femu_cow_btree_t ftree;
+  femu_btree_init(&ftree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &ftree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t rb;
+
+  static const char *const kPaths[] = {
+      "/v1/projects/p1/databases/(default)/documents/c/d",
+      "/v1/projects/documents/databases/(default)/documents/c/d",
+      "/v1/projects/p1/databases/documents/documents/c/d",
+      "/v1/projects/documents/databases/documents/documents/c/d",
+  };
+  /* name 16 + (1+1) + (1+1) and document 32; `s` holds the longest string, 2 + 1048488. That
+   * leaves 34 bytes: `t` with 31 characters (2 + 32), or a reference to `c/d` (2 + 20) and `t`
+   * with 9 characters (2 + 10). One more character is one byte too many. */
+  const size_t longest = 1048487U;
+  char *body = (char *)malloc(longest + 512U);
+  CHECK(body != NULL);
+  for (size_t i = 0U; body != NULL && i < sizeof(kPaths) / sizeof(kPaths[0]); i++) {
+    for (size_t c = 0U; c < 4U; c++) {
+      bool with_ref = c >= 2U;
+      bool over = (c % 2U) == 1U;
+      size_t n = (size_t)snprintf(body, 64U, "{\"fields\":{\"s\":{\"stringValue\":\"");
+      memset(body + n, 'x', longest);
+      n += longest;
+      n += (size_t)snprintf(body + n, 400U, "\"},%s\"t\":{\"stringValue\":\"%.*s\"}}}",
+                            with_ref ? "\"r\":{\"referenceValue\":\"projects/documents/databases/documents/documents/c/d\"}," : "",
+                            (int)((with_ref ? 9U : 31U) + (over ? 1U : 0U)), "0123456789012345678901234567890123456789");
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", kPaths[i], "", "owner", body, &rb) == (over ? 400U : 200U));
+    }
+  }
+  free(body);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&ftree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_list_documents(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -17182,6 +17226,7 @@ int main(void) {
   test_fs_conformance_rest_routes();
   test_fs_conformance_query_validation();
   test_fs_conformance_writes_and_gets();
+  test_fs_conformance_document_size();
   test_fs_conformance_list_documents();
   test_fs_conformance_request_query_shape();
   test_fs_conformance_list_collection_ids();

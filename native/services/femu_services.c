@@ -1768,16 +1768,26 @@ static bool validate_value_write(const femu_value_t *v, uint32_t depth) {
   return validate_value_write_in(v, depth, false);
 }
 
-/* Size charged for a document name: each segment after `/documents/` costs its bytes plus one,
- * plus 16 (reference `size.rs`). */
+/* Offset just past the first `needle` at or after `from`, or `hay.len + 1` when there is none. */
+static size_t fs_after_first(femu_slice_t hay, size_t from, const char *needle) {
+  size_t nl = strlen(needle);
+  for (size_t i = from; i + nl <= hay.len; i++) {
+    if (memcmp(hay.ptr + i, needle, nl) == 0) return i + nl;
+  }
+  return hay.len + 1U;
+}
+
+/* Size charged for a document name: each segment after the namespace costs its bytes plus one,
+ * plus 16. The namespace is consumed in order (`projects/`, `/databases/`, `/documents/`), since
+ * a project or database id may itself be `documents`; a name without that shape is charged
+ * whole (reference `size.rs` reference_size). */
 static uint64_t fs_name_size(femu_slice_t name) {
-  static const char kDocs[] = "/documents/";
+  static const char kProjects[] = "projects/";
   size_t start = 0U;
-  for (size_t i = 0U; i + sizeof(kDocs) - 1U <= name.len; i++) {
-    if (memcmp(name.ptr + i, kDocs, sizeof(kDocs) - 1U) == 0) {
-      start = i + sizeof(kDocs) - 1U;
-      break;
-    }
+  if (name.len >= sizeof(kProjects) - 1U && memcmp(name.ptr, kProjects, sizeof(kProjects) - 1U) == 0) {
+    size_t after_db = fs_after_first(name, sizeof(kProjects) - 1U, "/databases/");
+    size_t after_docs = after_db <= name.len ? fs_after_first(name, after_db, "/documents/") : after_db;
+    if (after_docs <= name.len) start = after_docs;
   }
   uint64_t size = 16U;
   size_t seg_len = 0U;
