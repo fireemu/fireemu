@@ -15910,6 +15910,38 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_batch_write(void) {
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", kTwo, &rb) == 200U);
   CHECK(fsc_has(rb, "\"status\":[{}]") && ftree.entry_count == 3U);
 
+  /* The reference puts no count limit on a batch; a document named twice anywhere in it refuses
+   * the whole request before anything lands, whatever the kinds of the two writes. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/bw/x\",\"fields\":{}}},"
+                "{\"update\":{\"name\":\"" FSC_NAME "/bw/y\",\"fields\":{}}},"
+                "{\"delete\":\"" FSC_NAME "/bw/x\"}]}", &rb) == 400U);
+  CHECK(fsc_has(rb, "INVALID_ARGUMENT") && ftree.entry_count == 3U);
+  {
+    enum { kMany = 3000 };
+    femu_arena_t big;
+    CHECK(femu_arena_init(&big, 64U * 1048576U));
+    char *body = (char *)malloc((size_t)kMany * 96U + 64U);
+    CHECK(body != NULL);
+    for (int dup = 1; body != NULL && dup >= 0; dup--) {
+      size_t n = (size_t)snprintf(body, 32U, "{\"writes\":[");
+      for (int i = 0; i < kMany; i++) {
+        /* Descending names, so the duplicate pair is neither adjacent nor in sorted order. */
+        int id = (dup == 1 && i == kMany - 1) ? kMany : kMany - i;
+        n += (size_t)snprintf(body + n, 96U, "%s{\"update\":{\"name\":\"" FSC_NAME "/many/d%05d\",\"fields\":{}}}",
+                             i > 0 ? "," : "", id);
+      }
+      (void)snprintf(body + n, 8U, "]}");
+      CHECK(fsc_req(&svc, &big, now, "POST", FSC_DOCS ":batchWrite", "", "owner", body, &rb) == (dup == 1 ? 400U : 200U));
+      CHECK(ftree.entry_count == (dup == 1 ? 3U : 3U + (size_t)kMany));
+      if (dup == 0) {
+        CHECK(fsc_count(rb, "\"updateTime\"") == (size_t)kMany && !fsc_has(rb, "\"code\""));
+      }
+    }
+    free(body);
+    femu_arena_destroy(&big);
+  }
+
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&ftree);

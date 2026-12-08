@@ -7512,9 +7512,17 @@ static bool rest_batch_write(femu_services_t *svc,
     for (size_t t = 0U; t < ops[i].transform_count; t++) {
       if (!fs_field_path_is_valid(ops[i].transforms[t].field_path)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
-    /* "the same document cannot be written more than once in a single request" */
-    for (size_t k = 0U; k < i; k++) {
-      if (femu_slice_eq(ops[k].doc_name, ops[i].doc_name)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  }
+  /* "the same document cannot be written more than once in a single request". The reference sets
+   * no limit on the number of writes (`local.rs` batch_write_with), so the names are sorted
+   * rather than compared pairwise. */
+  if (wcnt > 1U) {
+    femu_slice_t *names = (femu_slice_t *)femu_arena_alloc(arena, wcnt * sizeof(femu_slice_t));
+    if (names == NULL) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
+    for (size_t i = 0U; i < wcnt; i++) names[i] = ops[i].doc_name;
+    qsort(names, wcnt, sizeof(femu_slice_t), fs_slice_qsort_cmp);
+    for (size_t i = 1U; i < wcnt; i++) {
+      if (femu_slice_eq(names[i - 1U], names[i])) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
   }
 
