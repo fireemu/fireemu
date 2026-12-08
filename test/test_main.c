@@ -12750,11 +12750,16 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
   lk = ts_lookup(&svc, &arena, t3, kLook);
   CHECK(strstr(lk, "\"lastLoginAt\":\"1700003060000\"") != NULL);
   CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.005Z\"") != NULL);
+  /* One millisecond later is later. */
+  CHECK(m6_dispatch_req(&svc, &arena, femu_i128_from_sec_nanos(1700003120LL, 6000000U), "POST",
+                        "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
+                        femu_slice_from_bytes((const uint8_t *)form, (size_t)fn), xh, &xhc, &rbody) == 200U);
+  CHECK(strstr(ts_lookup(&svc, &arena, t3, kLook), "\"lastRefreshAt\":\"2023-11-14T23:05:20.006Z\"") != NULL);
   /* An issuance stamped earlier does not move it back. */
   CHECK(m6_dispatch_req(&svc, &arena, t1, "POST", "/securetoken.googleapis.com/v1/token", "", NULL, 0U,
                         femu_slice_from_bytes((const uint8_t *)form, (size_t)fn), xh, &xhc, &rbody) == 200U);
   lk = ts_lookup(&svc, &arena, t3, kLook);
-  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.005Z\"") != NULL);
+  CHECK(strstr(lk, "\"lastRefreshAt\":\"2023-11-14T23:05:20.006Z\"") != NULL);
 
   /* 3b. The account's own update answers fresh tokens, which is an issuance (and not a sign-in). */
   {
@@ -12800,6 +12805,14 @@ static FEMU_TEST_NOINLINE void test_m7_account_timestamps(void) {
                           femu_slice_from_cstr("{\"localId\":\"old1\",\"displayName\":\"Old\"}"), xh, &xhc, &rbody) == 200U);
     lk = ts_lookup(&svc, &arena, t3, "{\"localId\":[\"old1\"]}");
     CHECK(strstr(lk, "Old") != NULL && strstr(lk, "\"createdAt\":\"-1\"") != NULL);
+    /* Every digit survives the rewrite. */
+    CHECK(m6_dispatch_req(&svc, &arena, femu_i128_from_sec_nanos(1700003999LL, 999000000U), "POST", "/v1/accounts:signUp",
+                          "", &admin_h, 1U,
+                          femu_slice_from_cstr("{\"localId\":\"nines\",\"email\":\"nines@example.com\",\"password\":\"pw123456\"}"),
+                          xh, &xhc, &rbody) == 200U);
+    CHECK(m6_dispatch_req(&svc, &arena, t3, "POST", "/v1/projects/p1/accounts:update", "", &admin_h, 1U,
+                          femu_slice_from_cstr("{\"localId\":\"nines\",\"displayName\":\"N\"}"), xh, &xhc, &rbody) == 200U);
+    CHECK(strstr(ts_lookup(&svc, &arena, t3, "{\"localId\":[\"nines\"]}"), "\"createdAt\":\"1700003999999\"") != NULL);
   }
 
   /* 6. An account an admin created never signed in. */
@@ -12903,6 +12916,38 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
     }
     snprintf(wide + n, sizeof(wide) - n, "\"},\"updateMask\":\"customClaims\"}}");
   }
+  /* Boundary answers built by `mask_claims`: {"k":"<fill>"} is 8 characters of framing plus the fill. */
+  static char bytes_fit[1400], bytes_over[1400], two_over[1400], merged_fit[1400], merged_over[1400];
+  static char astral_fit[2400], astral_over[2400], bmp_fit[3400];
+  {
+    /* One two-byte letter: characters = bytes - 1. 1000 bytes fit, 1001 bytes (1000 characters) do not. */
+    char fill[1100];
+    memset(fill, 'a', sizeof(fill));
+    snprintf(bytes_fit, sizeof(bytes_fit),
+             "{\"userRecord\":{\"customClaims\":{\"k\":\"\xc3\xa9%.990s\"},\"updateMask\":\"customClaims\"}}", fill);
+    snprintf(bytes_over, sizeof(bytes_over),
+             "{\"userRecord\":{\"customClaims\":{\"k\":\"\xc3\xa9%.991s\"},\"updateMask\":\"customClaims\"}}", fill);
+    /* Two members: the comma between them counts. {"k":"…","n":0.1} with 985 letters is 1001. */
+    snprintf(two_over, sizeof(two_over),
+             "{\"userRecord\":{\"customClaims\":{\"k\":\"%.985s\",\"n\":0.1},\"updateMask\":\"customClaims\"}}", fill);
+    /* Merged {"a":"…","b":"…"} is 15 characters of framing plus both fills. */
+    snprintf(merged_fit, sizeof(merged_fit),
+             "{\"userRecord\":{\"customClaims\":{\"a\":\"%.500s\"},\"sessionClaims\":{\"b\":\"%.485s\"},"
+             "\"updateMask\":\"customClaims,sessionClaims\"}}", fill, fill);
+    snprintf(merged_over, sizeof(merged_over),
+             "{\"userRecord\":{\"customClaims\":{\"a\":\"%.500s\"},\"sessionClaims\":{\"b\":\"%.486s\"},"
+             "\"updateMask\":\"customClaims,sessionClaims\"}}", fill, fill);
+    /* A four-byte character is two UTF-16 units, a three-byte one is one (session claims have no byte bound). */
+    size_t n = (size_t)snprintf(astral_fit, sizeof(astral_fit), "{\"userRecord\":{\"sessionClaims\":{\"k\":\"");
+    for (size_t i = 0U; i < 496U; i++, n += 4U) memcpy(astral_fit + n, "\xf0\x9f\x98\x80", 4U);
+    snprintf(astral_fit + n, sizeof(astral_fit) - n, "\"},\"updateMask\":\"sessionClaims\"}}");
+    n = (size_t)snprintf(astral_over, sizeof(astral_over), "{\"userRecord\":{\"sessionClaims\":{\"k\":\"");
+    for (size_t i = 0U; i < 497U; i++, n += 4U) memcpy(astral_over + n, "\xf0\x9f\x98\x80", 4U);
+    snprintf(astral_over + n, sizeof(astral_over) - n, "\"},\"updateMask\":\"sessionClaims\"}}");
+    n = (size_t)snprintf(bmp_fit, sizeof(bmp_fit), "{\"userRecord\":{\"sessionClaims\":{\"k\":\"");
+    for (size_t i = 0U; i < 992U; i++, n += 3U) memcpy(bmp_fit + n, "\xef\xbd\xb1", 3U);
+    snprintf(bmp_fit + n, sizeof(bmp_fit) - n, "\"},\"updateMask\":\"sessionClaims\"}}");
+  }
   const struct {
     int kind; /* which hook answers */
     const char *answer;
@@ -12949,6 +12994,24 @@ static FEMU_TEST_NOINLINE void test_m7_blocking_response_update_mask(void) {
       {0, big, 400U, "((The customClaims payload should not exceed 1000 characters.))", NULL, NULL},
       {0, fits, 200U, NULL, "\"k\":\"aaaa", NULL},
       {0, dbl, 200U, NULL, "\"k\":\"aaaa", NULL},
+      {0, bytes_fit, 200U, NULL, "\"k\":\"", NULL},
+      {0, bytes_over, 400U, "((Invalid customClaims: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1001 exceeds maximum 1000.", NULL, NULL},
+      {0, two_over, 400U, "((The customClaims payload should not exceed 1000 characters.))", NULL, NULL},
+      {1, merged_fit, 200U, NULL, "\"a\":\"aaaa", NULL},
+      {1, merged_over, 400U, "payloads should not exceed 1000 characters combined.))", NULL, NULL},
+      {1, astral_fit, 200U, NULL, "\"localId\"", NULL},
+      {1, astral_over, 400U, "((The sessionClaims payload should not exceed 1000 characters.))", NULL, NULL},
+      {1, bmp_fit, 200U, NULL, "\"localId\"", NULL},
+      /* Tab and carriage return around a name are blanks; backspace and U+000E are not. */
+      {0, "{\"userRecord\":{\"displayName\":\"Tabbed\",\"updateMask\":\"\\tdisplayName\\r\"}}", 200U, NULL, "Tabbed", NULL},
+      {0, "{\"userRecord\":{\"displayName\":\"Bs\",\"updateMask\":\"\\bdisplayName\"}}", 200U, NULL, "\"localId\"", "\"Bs\""},
+      {0, "{\"userRecord\":{\"displayName\":\"So\",\"updateMask\":\"displayName\\u000e\"}}", 200U, NULL, "\"localId\"", "\"So\""},
+      {0, "{\"userRecord\":{\"emailVerified\":\"y\",\"updateMask\":\"emailVerified\"}}", 200U, NULL, "\"emailVerified\":true", NULL},
+      {0, "{\"userRecord\":{\"displayName\":0.30000000000000004,\"updateMask\":\"displayName\"}}", 200U, NULL,
+       "\"displayName\":\"0.30000000000000004\"", NULL},
+      {0, "{\"userRecord\":{\"displayName\":1.5,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"1.5\"", NULL},
+      {0, "{\"userRecord\":{\"displayName\":0.0000015,\"updateMask\":\"displayName\"}}", 200U, NULL,
+       "\"displayName\":\"0.0000015\"", NULL},
       {0, wide, 400U, "((Invalid customClaims: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1208 exceeds maximum 1000.", NULL, NULL},
       {0, "{\"userRecord\":{\"displayName\":0.1,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"0.1\"", NULL},
       {0, "{\"userRecord\":{\"displayName\":1e21,\"updateMask\":\"displayName\"}}", 200U, NULL, "\"displayName\":\"1e+21\"", NULL},
