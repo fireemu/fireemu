@@ -20015,6 +20015,208 @@ static FEMU_TEST_NOINLINE void test_appcheck_runner_reads_declared_callable_opti
   (void)rmdir(fn_dir);
 }
 
+/* A stand-in `firebase-functions` 7.3.2 with both builds, as the package ships them: the CommonJS modules
+ * (`lib/...js`, resolved by `require`) and the ES module build (`lib/esm/...mjs`, chosen by the `import` condition of
+ * the `exports` map). An ES module codebase reaches `onCall` through the ESM build only, so instrumenting the
+ * CommonJS modules alone observes none of its callables. `esm_https` is the ESM `common/providers/https.mjs`. */
+#define ACR_ESM_DIRS                                                                                                  \
+  "node_modules", "node_modules/firebase-functions", "node_modules/firebase-functions/lib",                           \
+      "node_modules/firebase-functions/lib/common", "node_modules/firebase-functions/lib/common/providers",           \
+      "node_modules/firebase-functions/lib/v2", "node_modules/firebase-functions/lib/esm",                            \
+      "node_modules/firebase-functions/lib/esm/common", "node_modules/firebase-functions/lib/esm/common/providers",    \
+      "node_modules/firebase-functions/lib/esm/v2", "node_modules/firebase-functions/lib/esm/v2/providers"
+
+/* The ESM `common/providers/https.mjs` in the shape the published build has (`function onCallHandler(...)`
+ * followed later by `function encodeSSE(data)`). */
+static const char k_acr_esm_https_published[] =
+    "function onCallHandler(options, handler, version) {\n"
+    "\treturn async function callableWrapper(req, res) { res.status(500).end(); };\n"
+    "}\n"
+    "function encodeSSE(data) {\n"
+    "\treturn data;\n"
+    "}\n"
+    "\n"
+    "//#endregion\n"
+    "export { encodeSSE, onCallHandler };\n";
+
+/* The same module in a shape no instrumentation is written for (an arrow function bound to a constant). */
+static const char k_acr_esm_https_unknown[] =
+    "const onCallHandler = (options, handler, version) =>\n"
+    "\tasync function callableWrapper(req, res) { res.status(500).end(); };\n"
+    "\n"
+    "//#endregion\n"
+    "export { onCallHandler };\n";
+
+static void acr_write_esm_codebase(char *fn_dir, size_t fn_dir_cap, const char *esm_https) {
+  static const char *const k_dirs[] = {ACR_ESM_DIRS};
+  const char *const files[][2] = {
+      {"package.json", "{\"name\":\"ac-esm\",\"type\":\"module\",\"main\":\"index.js\"}\n"},
+      {"node_modules/firebase-functions/package.json",
+       "{\"name\":\"firebase-functions\",\"version\":\"7.3.2\",\"main\":\"lib/index.js\",\"exports\":{"
+       "\".\":{\"import\":\"./lib/esm/index.mjs\",\"require\":\"./lib/index.js\"},"
+       "\"./v2/https\":{\"import\":\"./lib/esm/v2/providers/https.mjs\",\"require\":\"./lib/v2/providers/https.js\"}}}\n"},
+      {"node_modules/firebase-functions/lib/index.js", "module.exports = {};\n"},
+      {"node_modules/firebase-functions/lib/common/providers/https.js",
+       "exports.onCallHandler = function (opts, handler, version) {\n"
+       "  return async function callableWrapper(req, res) { res.status(500).end(); };\n"
+       "};\n"},
+      {"node_modules/firebase-functions/lib/v2/trace.js",
+       "exports.wrapTraceContext = function (handler) { return function traced(...a) { return handler(...a); }; };\n"},
+      {"node_modules/firebase-functions/lib/common/onInit.js",
+       "exports.withInit = function (func) { return function initialized(...a) { return func(...a); }; };\n"},
+      {"node_modules/firebase-functions/lib/esm/index.mjs", "export {};\n"},
+      {"node_modules/firebase-functions/lib/esm/common/providers/https.mjs", esm_https},
+      {"node_modules/firebase-functions/lib/esm/v2/trace.mjs",
+       "function wrapTraceContext(handler) {\n"
+       "\treturn function traced(...a) { return handler(...a); };\n"
+       "}\n"
+       "\n"
+       "//#endregion\n"
+       "export { wrapTraceContext };\n"},
+      {"node_modules/firebase-functions/lib/esm/common/onInit.mjs",
+       "function onInit(callback) {}\n"
+       "function withInit(func) {\n"
+       "\treturn function initialized(...a) { return func(...a); };\n"
+       "}\n"
+       "\n"
+       "//#endregion\n"
+       "export { onInit, withInit };\n"},
+      {"node_modules/firebase-functions/lib/esm/v2/providers/https.mjs",
+       "import { onCallHandler } from \"../../common/providers/https.mjs\";\n"
+       "import { wrapTraceContext } from \"../trace.mjs\";\n"
+       "import { withInit } from \"../../common/onInit.mjs\";\n"
+       "export function onCall(opts, handler) {\n"
+       "  if (typeof opts === 'function') { handler = opts; opts = {}; }\n"
+       "  let func = onCallHandler({ cors: { origin: true, methods: 'POST' }, enforceAppCheck: opts.enforceAppCheck,\n"
+       "    consumeAppCheckToken: opts.consumeAppCheckToken }, (req) => handler(req), 'gcfv2');\n"
+       "  func = wrapTraceContext(withInit(func));\n"
+       "  func.__endpoint = { platform: 'gcfv2', labels: {}, callableTrigger: {} };\n"
+       "  func.run = withInit(handler);\n"
+       "  return func;\n"
+       "}\n"},
+      {"index.js",
+       "import { onCall } from 'firebase-functions/v2/https';\n"
+       "export const acGuarded = onCall({ enforceAppCheck: true }, (req) => ({ appId: req.app ? req.app.appId : null }));\n"
+       "export const acConsume = onCall({ consumeAppCheckToken: true }, (req) => ({ appId: req.app ? req.app.appId : null }));\n"
+       "export const acPlain = onCall((req) => ({ appId: req.app ? req.app.appId : null }));\n"},
+  };
+  snprintf(fn_dir, fn_dir_cap, "/tmp/femu-ac-esm-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  char path[512];
+  for (size_t i = 0U; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++) {
+    snprintf(path, sizeof(path), "%s/%s", fn_dir, k_dirs[i]);
+    CHECK(mkdir(path, 0700) == 0);
+  }
+  for (size_t i = 0U; i < sizeof(files) / sizeof(files[0]); i++) m7_write_text_file(fn_dir, files[i][0], files[i][1]);
+}
+
+static void acr_remove_esm_codebase(const char *fn_dir) {
+  static const char *const k_dirs[] = {ACR_ESM_DIRS};
+  static const char *const k_files[] = {
+      "package.json",
+      "index.js",
+      "node_modules/firebase-functions/package.json",
+      "node_modules/firebase-functions/lib/index.js",
+      "node_modules/firebase-functions/lib/common/providers/https.js",
+      "node_modules/firebase-functions/lib/v2/trace.js",
+      "node_modules/firebase-functions/lib/common/onInit.js",
+      "node_modules/firebase-functions/lib/esm/index.mjs",
+      "node_modules/firebase-functions/lib/esm/common/providers/https.mjs",
+      "node_modules/firebase-functions/lib/esm/v2/trace.mjs",
+      "node_modules/firebase-functions/lib/esm/common/onInit.mjs",
+      "node_modules/firebase-functions/lib/esm/v2/providers/https.mjs",
+  };
+  char path[512];
+  for (size_t i = 0U; i < sizeof(k_files) / sizeof(k_files[0]); i++) {
+    snprintf(path, sizeof(path), "%s/%s", fn_dir, k_files[i]);
+    (void)unlink(path);
+  }
+  for (size_t i = sizeof(k_dirs) / sizeof(k_dirs[0]); i > 0U; i--) {
+    snprintf(path, sizeof(path), "%s/%s", fn_dir, k_dirs[i - 1U]);
+    (void)rmdir(path);
+  }
+  (void)rmdir(fn_dir);
+}
+
+/* An ES module codebase declares its callables through the ESM build of `firebase-functions`. Its App Check options
+ * are read there too; where they cannot be read, a callable is never served as one that needs no App Check: with App
+ * Check enabled the Functions runtime refuses to start, and without it the callable refuses every call. */
+static FEMU_TEST_NOINLINE void test_appcheck_runner_esm_build_fails_closed(void) {
+  static const char k_enabled[] =
+      "{\"schemaVersion\":1,\"profile\":\"emulator\",\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\","
+      "\"tokenTtlSeconds\":3600,\"apps\":[{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\","
+      "\"appId\":\"" AC_APP "\",\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]}]}}";
+  static char resp[65536];
+  static char token[4096];
+  static const char k_call[] = "{\"data\":{}}";
+  char fn_dir[256];
+  char with_token[4200];
+  femu_server_config_t cfg;
+  femu_server_t srv;
+
+  /* The published ESM shape: the options are read through the ESM build, exactly as through the CommonJS one. */
+  acr_write_esm_codebase(fn_dir, sizeof(fn_dir), k_acr_esm_https_published);
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ac";
+  cfg.functions_dir = fn_dir;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  CHECK(femu_server_init(&srv, &cfg));
+  {
+    const uint16_t cport = srv.bound_http_port, fport = srv.bound_functions_port;
+    CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/appCheck:mintToken", NULL, NULL,
+                   "{\"appId\":\"1:1:web:runner\"}", resp, sizeof(resp)) == 200U);
+    CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", token, sizeof(token)));
+    snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", NULL, NULL, k_call, resp, sizeof(resp)) == 401U);
+    CHECK(strstr(resp, "\"status\":\"UNAUTHENTICATED\"") != NULL);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", with_token, NULL, k_call, resp, sizeof(resp)) ==
+          200U);
+    CHECK(strstr(resp, "\"appId\":\"1:1:web:runner\"") != NULL);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acConsume", with_token, NULL, k_call, resp, sizeof(resp)) ==
+          501U);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", NULL, NULL, k_call, resp, sizeof(resp)) == 200U);
+    CHECK(strstr(resp, "\"appId\":null") != NULL);
+    femu_server_destroy(&srv);
+  }
+  /* With App Check enabled the instrumented ESM codebase starts, and the enforcing callable still refuses a call
+   * without a token. */
+  cfg.appcheck_config_json = k_enabled;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(ace_call(&srv, srv.bound_functions_port, "POST", "/demo-ac/us-central1/acGuarded", NULL, NULL, k_call, resp,
+                 sizeof(resp)) == 401U);
+  femu_server_destroy(&srv);
+  acr_remove_esm_codebase(fn_dir);
+
+  /* An ESM build the instrumentation cannot hook: no callable's options are known. */
+  acr_write_esm_codebase(fn_dir, sizeof(fn_dir), k_acr_esm_https_unknown);
+  cfg.appcheck_config_json = NULL;
+  CHECK(femu_server_init(&srv, &cfg));
+  {
+    const uint16_t cport = srv.bound_http_port, fport = srv.bound_functions_port;
+    CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/appCheck:mintToken", NULL, NULL,
+                   "{\"appId\":\"1:1:web:runner\"}", resp, sizeof(resp)) == 200U);
+    CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", token, sizeof(token)));
+    snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
+    /* Without App Check enabled: never run as "no App Check required". No token is 401 (it may enforce), and a
+     * verified token is 501 (it may consume the token, which is not implemented). */
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", NULL, NULL, k_call, resp, sizeof(resp)) == 401U);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", NULL, NULL, k_call, resp, sizeof(resp)) == 401U);
+    CHECK(strstr(resp, "\"status\":\"UNAUTHENTICATED\"") != NULL);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", with_token, NULL, k_call, resp, sizeof(resp)) ==
+          501U);
+    femu_server_destroy(&srv);
+  }
+  /* With App Check enabled: the Functions runtime refuses to start, and so does the server. */
+  cfg.appcheck_config_json = k_enabled;
+  {
+    const bool started = femu_server_init(&srv, &cfg);
+    CHECK(!started);
+    if (started) femu_server_destroy(&srv);
+  }
+  acr_remove_esm_codebase(fn_dir);
+}
+
 /* A configuration that leaves App Check disabled serves none of its routes and gates nothing. */
 static FEMU_TEST_NOINLINE void test_appcheck_server_disabled(void) {
   femu_server_config_t cfg;
@@ -20527,6 +20729,7 @@ int main(void) {
   test_appcheck_server_enforced();
   test_appcheck_server_disabled();
   test_appcheck_runner_reads_declared_callable_options();
+  test_appcheck_runner_esm_build_fails_closed();
   test_http1_chunked_request_body();
   test_storage_port_chunked_uploads();
   test_storage_port_set_rules_body_cap();
