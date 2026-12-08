@@ -16062,6 +16062,58 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
           !fsc_has(rb, "\"document\":") && !fsc_has(rb, "skippedResults"));
   }
 
+  /* gRPC refuses a control character in a collection id, a document id and a parent as REST does. */
+  {
+    static const char kParent[] = FSC_NAME;
+    static const char kBadParent[] = FSC_NAME "/g\x01/a";
+    for (int variant = 0; variant < 4; variant++) {
+      const char *parent = variant == 1 ? kBadParent : kParent;
+      const char *col = variant == 0 ? "g\x01" : "g";
+      uint8_t pb[256];
+      size_t n = 0U, pl = strlen(parent), cl = strlen(col);
+      const char *rpc = "/google.firestore.v1.Firestore/RunQuery";
+      pb[n++] = 0x0AU;
+      pb[n++] = (uint8_t)pl;
+      memcpy(pb + n, parent, pl);
+      n += pl;
+      if (variant < 2) {
+        pb[n++] = 0x12U; /* structured_query { from { collection_id } } */
+        pb[n++] = (uint8_t)(cl + 4U);
+        pb[n++] = 0x12U;
+        pb[n++] = (uint8_t)(cl + 2U);
+        pb[n++] = 0x12U;
+        pb[n++] = (uint8_t)cl;
+        memcpy(pb + n, col, cl);
+        n += cl;
+      } else {
+        /* CreateDocument: collection_id, document_id, an empty document */
+        const char *cid = variant == 2 ? "g\xC2\x85" : "g";
+        const char *did = variant == 2 ? "x" : "x\x7Fy";
+        rpc = "/google.firestore.v1.Firestore/CreateDocument";
+        pb[n++] = 0x12U;
+        pb[n++] = (uint8_t)strlen(cid);
+        memcpy(pb + n, cid, strlen(cid));
+        n += strlen(cid);
+        pb[n++] = 0x1AU;
+        pb[n++] = (uint8_t)strlen(did);
+        memcpy(pb + n, did, strlen(did));
+        n += strlen(did);
+        pb[n++] = 0x22U;
+        pb[n++] = 0x00U;
+      }
+      uint32_t gst = 99U;
+      const char *gmsg = NULL;
+      uint8_t *framed = NULL;
+      size_t framed_len = 0U;
+      bool mutated = false;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr(rpc), femu_slice_from_cstr("Bearer owner"),
+                                               femu_slice_from_bytes(pb, n), now, &arena, &gst, &gmsg, &framed,
+                                               &framed_len, &mutated));
+      CHECK(gst == 3U); /* INVALID_ARGUMENT */
+      free(framed);
+    }
+  }
+
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&ftree);
@@ -16236,6 +16288,59 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner",
                 "{\"structuredAggregationQuery\":{\"structuredQuery\":{" FSC_Q_FROM ",\"orderBy\":[" FSC_OB("__name__") "," FSC_OB("__name__") "]},"
                 "\"aggregations\":[{\"alias\":\"n\",\"count\":{}}]}}", &rb) == 400U);
+
+  /* Collection and document ids refuse C0/C1 control characters at every entry (`ids.rs`
+   * validate_path_segment); other non-ASCII text and the kindless empty id stay allowed. */
+  {
+    static const char *const kBadIds[] = {"co\\u0000l", "co\\u0001l", "co\\u001fl", "co\\u007fl", "co\\u0085l", "co\\u009fl"};
+    char body[512];
+    for (size_t i = 0U; i < sizeof(kBadIds) / sizeof(kBadIds[0]); i++) {
+      snprintf(body, sizeof(body), "{\"from\":[{\"collectionId\":\"%s\"}]}", kBadIds[i]);
+      CHECK(fsc_query(&svc, &arena, now, body, &rb) == 400U);
+      CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
+      snprintf(body, sizeof(body),
+               "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}]},"
+               "\"aggregations\":[{\"alias\":\"n\",\"count\":{}}]}}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", body, &rb) == 400U);
+      snprintf(body, sizeof(body), "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/%s/x\",\"fields\":{}}}]}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 400U);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", body, &rb) == 400U);
+      snprintf(body, sizeof(body), "{\"writes\":[{\"delete\":\"" FSC_NAME "/q/%s\"}]}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 400U);
+      snprintf(body, sizeof(body), "{\"documents\":[\"" FSC_NAME "/q/%s\"]}", kBadIds[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchGet", "", "owner", body, &rb) == 400U);
+    }
+    CHECK(fsc_query(&svc, &arena, now, "{\"from\":[{\"collectionId\":\"co\\u00e9l\"}]}", &rb) == 200U);
+    CHECK(fsc_query(&svc, &arena, now, "{\"from\":[{\"collectionId\":\"\"}]}", &rb) == 200U);
+
+    static const char *const kBadSegs[] = {"c%01l", "c%1Fl", "c%7Fl", "c%C2%85l"};
+    char path[256];
+    for (size_t i = 0U; i < sizeof(kBadSegs) / sizeof(kBadSegs[0]); i++) {
+      snprintf(path, sizeof(path), FSC_DOCS "/%s", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U); /* ListDocuments */
+      CHECK(fsc_req(&svc, &arena, now, "POST", path, "documentId=x", "owner", "{}", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/%s/d/sub", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/q/%s/sub", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/%s/d:runQuery", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", path, "", "owner", "{\"structuredQuery\":{" FSC_Q_FROM "}}", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/q/%s:listCollectionIds", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", path, "", "owner", "{}", &rb) == 400U);
+      snprintf(path, sizeof(path), FSC_DOCS "/q/%s", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &rb) == 400U);
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", "{}", &rb) == 400U);
+      CHECK(fsc_req(&svc, &arena, now, "DELETE", path, "", "owner", "", &rb) == 400U);
+      snprintf(path, sizeof(path), "documentId=%s", kBadSegs[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/q", path, "owner", "{}", &rb) == 400U);
+    }
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/q", "documentId=x%00y", "owner", "{}", &rb) == 400U);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/q/a:listCollectionIds", "", "owner", "{}", &rb) == 200U);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/q/a/sub", "", "owner", "", &rb) == 200U);
+    /* Nothing was stored under a refused id. */
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/q", "", "owner", "", &rb) == 200U);
+    CHECK(fsc_count(rb, "\"name\":") == 3U);
+  }
 
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);

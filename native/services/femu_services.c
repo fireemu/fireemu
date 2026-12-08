@@ -3544,15 +3544,27 @@ static bool fs_mask_paths_are_valid(const femu_fs_mask_t *mask) {
   return true;
 }
 
-/* `CollectionId::try_new`; the empty id is the kindless selector and stays allowed. */
+/* `CollectionId::try_new` (`ids.rs` validate_path_segment: UTF-8, at most 1500 bytes, no `/`, no
+ * C0/C1 control character, not `.`/`..`, not `__.*__`); the empty id is the kindless selector and
+ * stays allowed. */
 static bool fs_collection_id_is_valid(femu_slice_t id) {
-  if (id.len > FEMU_FS_MAX_PATH_BYTES) return false;
-  if (fs_name_is_reserved(id.ptr, id.len)) return false;
-  if ((id.len == 1U && id.ptr[0] == '.') || (id.len == 2U && id.ptr[0] == '.' && id.ptr[1] == '.')) return false;
-  for (size_t i = 0U; i < id.len; i++) {
-    if (id.ptr[i] == '/') return false;
+  return id.len == 0U || femu_firestore_validate_id(id) == FEMU_PATH_OK;
+}
+
+/* The document a query, listing or collection-id listing hangs below: empty for the database
+ * root, else `collection/document` pairs whose every segment is a valid id. */
+static bool fs_parent_doc_is_valid(femu_slice_t rel) {
+  if (rel.len == 0U) return true;
+  size_t segments = 0U;
+  size_t start = 0U;
+  for (size_t i = 0U; i <= rel.len; i++) {
+    if (i == rel.len || rel.ptr[i] == '/') {
+      if (femu_firestore_validate_id(femu_slice_from_bytes(rel.ptr + start, i - start)) != FEMU_PATH_OK) return false;
+      segments++;
+      start = i + 1U;
+    }
   }
-  return true;
+  return (segments % 2U) == 0U;
 }
 
 static bool fs_value_timestamps_in_range(const femu_value_t *v, uint32_t depth) {
@@ -3705,7 +3717,9 @@ static size_t fs_filter_max_per_disjunction(const femu_query_filter_t *f, femu_q
 static femu_svc_err_t validate_structured_query(const femu_structured_query_t *q,
                                                 femu_slice_t proj,
                                                 femu_slice_t db) {
-  if (!fs_collection_id_is_valid(q->collection_id)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (!fs_collection_id_is_valid(q->collection_id) || !fs_parent_doc_is_valid(q->parent_doc)) {
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
   fs_filter_census_t census;
   memset(&census, 0, sizeof(census));
   if (!fs_validate_filter_node(q->where, proj, db, 0U, &census)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -7367,6 +7381,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
       !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
+  if (!fs_parent_doc_is_valid(parent_rel)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
   int64_t requested = 0LL;
