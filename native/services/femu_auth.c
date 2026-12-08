@@ -316,14 +316,15 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
   return true;
 }
 
-static bool issue_user_jwt_and_refresh(const femu_services_t *svc,
-                                       femu_slice_t project_id,
-                                       const auth_user_rec_t *u,
-                                       femu_slice_t sign_in_provider,
-                                       femu_i128_t now,
-                                       femu_arena_t *arena,
-                                       femu_slice_t *out_id_tok,
-                                       femu_slice_t *out_refresh_tok) {
+static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
+                                          femu_slice_t project_id,
+                                          const auth_user_rec_t *u,
+                                          const femu_json_val_t *session_claims_opt,
+                                          femu_slice_t sign_in_provider,
+                                          femu_i128_t now,
+                                          femu_arena_t *arena,
+                                          femu_slice_t *out_id_tok,
+                                          femu_slice_t *out_refresh_tok) {
   int64_t iat = femu_services_i128_to_ts(now).seconds;
   int64_t exp = iat + 3600LL;
   femu_sbuf_t pb;
@@ -367,8 +368,35 @@ static bool issue_user_jwt_and_refresh(const femu_services_t *svc,
           femu_slice_eq(ck, femu_slice_from_cstr("firebase"))) {
         continue;
       }
+      if (session_claims_opt != NULL && session_claims_opt->kind == FEMU_JSON_OBJECT &&
+          femu_json_object_get(session_claims_opt, ck) != NULL) {
+        continue; /* `sessionClaims` overrides `customClaims` for the same key on this JWT */
+      }
       femu_slice_t cv_json;
       if (femu_json_write(u->custom_claims->u.object_val.members[i].value, arena, &cv_json) != FEMU_JSON_OK) {
+        femu_sbuf_free(&pb);
+        return false;
+      }
+      (void)femu_sbuf_put_byte(&pb, ',');
+      (void)femu_sbuf_put_json_str(&pb, ck);
+      (void)femu_sbuf_put_byte(&pb, ':');
+      (void)femu_sbuf_put(&pb, cv_json.ptr, cv_json.len);
+    }
+  }
+  if (session_claims_opt != NULL && session_claims_opt->kind == FEMU_JSON_OBJECT) {
+    for (size_t i = 0U; i < session_claims_opt->u.object_val.count; i++) {
+      femu_slice_t ck = session_claims_opt->u.object_val.members[i].key;
+      if (femu_slice_eq(ck, femu_slice_from_cstr("sub")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("user_id")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("aud")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("iat")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("exp")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("femu_tver")) ||
+          femu_slice_eq(ck, femu_slice_from_cstr("firebase"))) {
+        continue;
+      }
+      femu_slice_t cv_json;
+      if (femu_json_write(session_claims_opt->u.object_val.members[i].value, arena, &cv_json) != FEMU_JSON_OK) {
         femu_sbuf_free(&pb);
         return false;
       }
@@ -402,6 +430,344 @@ static bool issue_user_jwt_and_refresh(const femu_services_t *svc,
   (void)femu_sbuf_put_byte(&rb, '.');
   (void)femu_sbuf_put(&rb, b64_mac.ptr, b64_mac.len);
   return femu_sbuf_finish_arena(&rb, out_refresh_tok);
+}
+
+static bool issue_user_jwt_and_refresh(const femu_services_t *svc,
+                                       femu_slice_t project_id,
+                                       const auth_user_rec_t *u,
+                                       femu_slice_t sign_in_provider,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       femu_slice_t *out_id_tok,
+                                       femu_slice_t *out_refresh_tok) {
+  return issue_user_jwt_and_refresh_ex(
+      svc, project_id, u, NULL, sign_in_provider, now, arena, out_id_tok, out_refresh_tok);
+}
+
+static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
+                                             femu_i128_t now,
+                                             femu_arena_t *arena,
+                                             femu_slice_t *out_json) {
+  femu_timestamp_t ts = femu_services_i128_to_ts(now);
+  femu_i128_t whole_sec = femu_i128_from_sec_nanos(ts.seconds, 0U);
+  char rfc_sec[FEMU_RFC3339_MAX_BYTES];
+  if (femu_format_rfc3339(whole_sec, false, rfc_sec, NULL) != FEMU_CLOCK_OK) {
+    strcpy(rfc_sec, "1970-01-01T00:00:00Z");
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 512U);
+  (void)femu_sbuf_puts(&b, "{\"uid\":");
+  (void)femu_sbuf_put_json_str(&b, u->uid);
+  (void)femu_sbuf_puts(&b, ",\"email\":");
+  if (u->email.len > 0U) (void)femu_sbuf_put_json_str(&b, u->email);
+  else (void)femu_sbuf_puts(&b, "null");
+  (void)femu_sbuf_puts(&b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
+  (void)femu_sbuf_puts(&b, ",\"displayName\":");
+  if (u->display_name.len > 0U) (void)femu_sbuf_put_json_str(&b, u->display_name);
+  else (void)femu_sbuf_puts(&b, "null");
+  (void)femu_sbuf_puts(&b, ",\"photoURL\":");
+  if (u->photo_url.len > 0U) (void)femu_sbuf_put_json_str(&b, u->photo_url);
+  else (void)femu_sbuf_puts(&b, "null");
+  (void)femu_sbuf_puts(&b, ",\"phoneNumber\":");
+  if (u->phone_number.len > 0U) (void)femu_sbuf_put_json_str(&b, u->phone_number);
+  else (void)femu_sbuf_puts(&b, "null");
+  (void)femu_sbuf_puts(&b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
+  (void)femu_sbuf_puts(&b, ",\"metadata\":{\"creationTime\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_sec));
+  (void)femu_sbuf_puts(&b, ",\"lastSignInTime\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_sec));
+  (void)femu_sbuf_puts(&b, "},\"providerData\":[");
+  bool first_p = true;
+  if (u->email.len > 0U && u->password_hash.len > 0U) {
+    (void)femu_sbuf_puts(&b, "{\"uid\":");
+    (void)femu_sbuf_put_json_str(&b, u->email);
+    (void)femu_sbuf_puts(&b, ",\"providerId\":\"password\",\"email\":");
+    (void)femu_sbuf_put_json_str(&b, u->email);
+    (void)femu_sbuf_puts(&b, "}");
+    first_p = false;
+  }
+  if (u->phone_number.len > 0U) {
+    if (!first_p) (void)femu_sbuf_put_byte(&b, ',');
+    (void)femu_sbuf_puts(&b, "{\"uid\":");
+    (void)femu_sbuf_put_json_str(&b, u->phone_number);
+    (void)femu_sbuf_puts(&b, ",\"providerId\":\"phone\",\"phoneNumber\":");
+    (void)femu_sbuf_put_json_str(&b, u->phone_number);
+    (void)femu_sbuf_puts(&b, "}");
+    first_p = false;
+  }
+  for (size_t i = 0U; i < u->provider_count; i++) {
+    if (!first_p) (void)femu_sbuf_put_byte(&b, ',');
+    first_p = false;
+    (void)femu_sbuf_puts(&b, "{\"uid\":");
+    (void)femu_sbuf_put_json_str(&b, u->providers[i].raw_id);
+    (void)femu_sbuf_puts(&b, ",\"providerId\":");
+    (void)femu_sbuf_put_json_str(&b, u->providers[i].provider_id);
+    if (u->providers[i].email.len > 0U) {
+      (void)femu_sbuf_puts(&b, ",\"email\":");
+      (void)femu_sbuf_put_json_str(&b, u->providers[i].email);
+    }
+    (void)femu_sbuf_puts(&b, "}");
+  }
+  (void)femu_sbuf_puts(&b, "],\"customClaims\":");
+  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT) {
+    femu_slice_t cj;
+    if (femu_json_write(u->custom_claims, arena, &cj) == FEMU_JSON_OK) {
+      (void)femu_sbuf_put(&b, cj.ptr, cj.len);
+    } else {
+      (void)femu_sbuf_puts(&b, "{}");
+    }
+  } else {
+    (void)femu_sbuf_puts(&b, "{}");
+  }
+  (void)femu_sbuf_puts(&b, ",\"tokensValidAfterTime\":null}");
+  return femu_sbuf_finish_arena(&b, out_json);
+}
+
+static bool auth_stage_user_event(femu_services_t *svc,
+                                  uint8_t kind,
+                                  const auth_user_rec_t *u,
+                                  femu_i128_t now,
+                                  femu_arena_t *arena) {
+  if (svc->on_auth_stage_event == NULL) return true;
+  femu_slice_t uev_json;
+  if (!serialize_auth_event_user_record(u, now, arena, &uev_json)) return false;
+  if (!svc->on_auth_stage_event(svc->trigger_ctx, kind, uev_json, now)) {
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    return false;
+  }
+  return true;
+}
+
+static void auth_commit_user_event(femu_services_t *svc) {
+  if (svc->on_trigger_batch_commit != NULL) {
+    svc->on_trigger_batch_commit(svc->trigger_ctx);
+  }
+}
+
+typedef struct {
+  bool has_display_name;
+  femu_slice_t display_name;
+  bool has_photo_url;
+  femu_slice_t photo_url;
+  bool has_disabled;
+  bool disabled;
+  bool has_email_verified;
+  bool email_verified;
+  bool has_custom_claims;
+  const femu_json_val_t *custom_claims;
+} auth_blocking_delta_t;
+
+static void auth_apply_blocking_delta(auth_user_rec_t *u, const auth_blocking_delta_t *d) {
+  if (!u || !d) return;
+  if (d->has_display_name) u->display_name = d->display_name;
+  if (d->has_photo_url) u->photo_url = d->photo_url;
+  if (d->has_disabled) u->disabled = d->disabled;
+  if (d->has_email_verified) u->email_verified = d->email_verified;
+  if (d->has_custom_claims) u->custom_claims = d->custom_claims;
+}
+
+/* Returns `true` if allowed (modifying `u` / `*out_session_claims` / `*out_delta` per returned overrides);
+ * returns `false` and writes Identity Toolkit blocking error response if rejected or malformed. */
+static bool auth_run_blocking_hook(femu_services_t *svc,
+                                   uint8_t blocking_kind,
+                                   auth_user_rec_t *u,
+                                   femu_slice_t ctx_json,
+                                   femu_i128_t now,
+                                   femu_arena_t *arena,
+                                   const femu_json_val_t **out_session_claims,
+                                   bool *out_modified_user,
+                                   auth_blocking_delta_t *out_delta,
+                                   uint16_t *out_status,
+                                   const char **out_reason,
+                                   const char **out_content_type,
+                                   femu_slice_t *out_body) {
+  if (out_modified_user) *out_modified_user = false;
+  if (out_delta) memset(out_delta, 0, sizeof(*out_delta));
+  if (svc->on_auth_blocking == NULL) return true;
+
+  femu_slice_t uev_json = femu_slice_from_cstr("{}");
+  if (u != NULL && !serialize_auth_event_user_record(u, now, arena, &uev_json)) {
+    (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    return false;
+  }
+
+  const size_t kOverridesCap = 16384U;
+  char *overrides_buf = (char *)femu_arena_alloc(arena, kOverridesCap);
+  if (overrides_buf == NULL) {
+    (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    return false;
+  }
+  overrides_buf[0] = '\0';
+
+  uint16_t b_http = 200U;
+  char b_err_status[64] = {0};
+  char b_err_msg[512] = {0};
+  if (!svc->on_auth_blocking(svc->trigger_ctx,
+                             blocking_kind,
+                             uev_json,
+                             ctx_json,
+                             &b_http,
+                             b_err_status,
+                             sizeof(b_err_status),
+                             b_err_msg,
+                             sizeof(b_err_msg),
+                             overrides_buf,
+                             kOverridesCap)) {
+    char full_msg[768];
+    snprintf(full_msg,
+             sizeof(full_msg),
+             "BLOCKING_FUNCTION_ERROR_RESPONSE : HTTPCloudFunction returned an error: %s (%s)",
+             b_err_msg[0] ? b_err_msg : "An unexpected error occurred.",
+             b_err_status[0] ? b_err_status : "UNAVAILABLE");
+    (void)femu_services_reply_json_err(arena,
+                                       b_http >= 500U ? b_http : 400U,
+                                       b_http >= 500U ? "Service Unavailable" : "Bad Request",
+                                       b_err_status[0] ? b_err_status : "INVALID_ARGUMENT",
+                                       full_msg,
+                                       out_status,
+                                       out_reason,
+                                       out_content_type,
+                                       out_body);
+    return false;
+  }
+
+  /* Strict fail-closed validation of `200 OK` Blocking Auth JSON payload */
+  size_t ov_len = strlen(overrides_buf);
+  femu_json_val_t jroot;
+  if (ov_len == 0U ||
+      femu_json_parse(femu_slice_from_bytes((const uint8_t *)overrides_buf, ov_len), arena, &jroot) != FEMU_JSON_OK ||
+      jroot.kind != FEMU_JSON_OBJECT) {
+    (void)femu_services_reply_json_err(
+        arena,
+        503U,
+        "Service Unavailable",
+        "UNAVAILABLE",
+        "BLOCKING_FUNCTION_ERROR_RESPONSE : HTTPCloudFunction returned an error: Invalid blocking response (UNAVAILABLE)",
+        out_status,
+        out_reason,
+        out_content_type,
+        out_body);
+    return false;
+  }
+
+  const femu_json_val_t *jur = femu_json_object_get(&jroot, femu_slice_from_cstr("userRecord"));
+  if (jur != NULL) {
+    if (jur->kind != FEMU_JSON_OBJECT) {
+      (void)femu_services_reply_json_err(
+          arena,
+          503U,
+          "Service Unavailable",
+          "UNAVAILABLE",
+          "BLOCKING_FUNCTION_ERROR_RESPONSE : HTTPCloudFunction returned an error: Invalid userRecord (UNAVAILABLE)",
+          out_status,
+          out_reason,
+          out_content_type,
+          out_body);
+      return false;
+    }
+
+    auth_blocking_delta_t delta;
+    memset(&delta, 0, sizeof(delta));
+    bool mod = false;
+
+    const femu_json_val_t *jdn = femu_json_object_get(jur, femu_slice_from_cstr("displayName"));
+    if (jdn != NULL) {
+      if (jdn->kind != FEMU_JSON_STRING && jdn->kind != FEMU_JSON_NULL) {
+        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
+                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid displayName",
+                                           out_status, out_reason, out_content_type, out_body);
+        return false;
+      }
+      delta.has_display_name = true;
+      delta.display_name = (jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_cstr("");
+      mod = true;
+    }
+    const femu_json_val_t *jpu = femu_json_object_get(jur, femu_slice_from_cstr("photoUrl"));
+    if (jpu == NULL) jpu = femu_json_object_get(jur, femu_slice_from_cstr("photoURL"));
+    if (jpu != NULL) {
+      if (jpu->kind != FEMU_JSON_STRING && jpu->kind != FEMU_JSON_NULL) {
+        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
+                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid photoUrl",
+                                           out_status, out_reason, out_content_type, out_body);
+        return false;
+      }
+      delta.has_photo_url = true;
+      delta.photo_url = (jpu->kind == FEMU_JSON_STRING) ? jpu->u.str_val : femu_slice_from_cstr("");
+      mod = true;
+    }
+    const femu_json_val_t *jdis = femu_json_object_get(jur, femu_slice_from_cstr("disabled"));
+    if (jdis != NULL) {
+      if (jdis->kind != FEMU_JSON_BOOL) {
+        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
+                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid disabled",
+                                           out_status, out_reason, out_content_type, out_body);
+        return false;
+      }
+      delta.has_disabled = true;
+      delta.disabled = jdis->u.bool_val;
+      mod = true;
+    }
+    const femu_json_val_t *jev = femu_json_object_get(jur, femu_slice_from_cstr("emailVerified"));
+    if (jev != NULL) {
+      if (jev->kind != FEMU_JSON_BOOL) {
+        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
+                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid emailVerified",
+                                           out_status, out_reason, out_content_type, out_body);
+        return false;
+      }
+      delta.has_email_verified = true;
+      delta.email_verified = jev->u.bool_val;
+      mod = true;
+    }
+    const femu_json_val_t *jcc = femu_json_object_get(jur, femu_slice_from_cstr("customClaims"));
+    if (jcc != NULL) {
+      if (jcc->kind == FEMU_JSON_OBJECT) {
+        femu_json_val_t *cc_box = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
+        if (cc_box == NULL) {
+          (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          return false;
+        }
+        *cc_box = *jcc;
+        delta.has_custom_claims = true;
+        delta.custom_claims = cc_box;
+        mod = true;
+      } else if (jcc->kind == FEMU_JSON_NULL) {
+        delta.has_custom_claims = true;
+        delta.custom_claims = NULL;
+        mod = true;
+      } else {
+        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
+                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid customClaims",
+                                           out_status, out_reason, out_content_type, out_body);
+        return false;
+      }
+    }
+    const femu_json_val_t *jsc = femu_json_object_get(jur, femu_slice_from_cstr("sessionClaims"));
+    if (jsc != NULL && jsc->kind != FEMU_JSON_NULL) {
+      if (jsc->kind != FEMU_JSON_OBJECT) {
+        (void)femu_services_reply_json_err(arena, 503U, "Service Unavailable", "UNAVAILABLE",
+                                           "BLOCKING_FUNCTION_ERROR_RESPONSE : Invalid sessionClaims",
+                                           out_status, out_reason, out_content_type, out_body);
+        return false;
+      }
+      if (out_session_claims != NULL) {
+        femu_json_val_t *sc_box = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
+        if (sc_box == NULL) {
+          (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          return false;
+        }
+        *sc_box = *jsc;
+        *out_session_claims = sc_box;
+      }
+    }
+
+    if (u != NULL && mod) {
+      auth_apply_blocking_delta(u, &delta);
+      if (out_modified_user) *out_modified_user = true;
+    }
+    if (out_delta) *out_delta = delta;
+  }
+  return true;
 }
 
 static bool verify_id_token_uid(const femu_services_t *svc,
@@ -1248,6 +1614,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       if (!alloc_unique_auto_uid(&svc->auth_store, svc->next_uid_seq, arena, &uid, &next_seq_after)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
+      svc->next_uid_seq = next_seq_after;
       used_auto = true;
     }
     femu_slice_t uk = auth_uid_key(arena, uid);
@@ -1276,16 +1643,76 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     urec.token_version = assigned_tv;
 
     bool is_anon = (email.len == 0U && !has_pw);
+    const femu_json_val_t *sess_claims = NULL;
+    if (!admin_bypass) {
+      if (!auth_run_blocking_hook(svc,
+                                  0U, /* beforeCreate */
+                                  &urec,
+                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                  now,
+                                  arena,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  out_status,
+                                  out_reason,
+                                  out_content_type,
+                                  out_body)) {
+        return true;
+      }
+      if (urec.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      if (!auth_run_blocking_hook(svc,
+                                  1U, /* beforeSignIn */
+                                  &urec,
+                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+                                  now,
+                                  arena,
+                                  &sess_claims,
+                                  NULL,
+                                  NULL,
+                                  out_status,
+                                  out_reason,
+                                  out_content_type,
+                                  out_body)) {
+        return true;
+      }
+      if (urec.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+    }
+
+    /* Re-verify UID & email uniqueness against live `svc->auth_store` and assign fresh
+     * `token_version` AFTER `beforeCreate` / `beforeSignIn` (which may pump re-entrant Auth RPCs!). */
+    (void)used_auto;
+    {
+      femu_slice_t ex_u2;
+      if (femu_btree_get(&svc->auth_store, uk, &ex_u2)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+      }
+      if (email.len > 0U && femu_btree_get(&svc->auth_store, ek, &ex_u2)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    assigned_tv = svc->next_token_version;
+    urec.token_version = assigned_tv;
+
     femu_slice_t ujson, id_tok, ref_tok;
     if (!serialize_stored_user(&urec, arena, &ujson) ||
-        !issue_user_jwt_and_refresh(svc,
-                                    eff_proj,
-                                    &urec,
-                                    is_anon ? femu_slice_from_cstr("anonymous") : femu_slice_from_cstr("password"),
-                                    now,
-                                    arena,
-                                    &id_tok,
-                                    &ref_tok)) {
+        !issue_user_jwt_and_refresh_ex(svc,
+                                       eff_proj,
+                                       &urec,
+                                       sess_claims,
+                                       is_anon ? femu_slice_from_cstr("anonymous") : femu_slice_from_cstr("password"),
+                                       now,
+                                       arena,
+                                       &id_tok,
+                                       &ref_tok)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
@@ -1313,9 +1740,14 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (!auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     svc->next_token_version = assigned_tv + 1ULL;
-    if (used_auto) svc->next_uid_seq = next_seq_after;
+    auth_commit_user_event(svc);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -1356,8 +1788,71 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                           "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
+    uint64_t pre_tver = urec.token_version;
+    const femu_json_val_t *sess_claims = NULL;
+    bool mod_user = false;
+    auth_blocking_delta_t pw_delta;
+    if (!auth_run_blocking_hook(svc,
+                                1U, /* beforeSignIn */
+                                &urec,
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+                                now,
+                                arena,
+                                &sess_claims,
+                                &mod_user,
+                                &pw_delta,
+                                out_status,
+                                out_reason,
+                                out_content_type,
+                                out_body)) {
+      return true;
+    }
+    /* Reload live user after `beforeSignIn`, re-verify credential epoch & password hash,
+     * and apply ONLY hook deltas onto `live_u` so concurrent Admin SDK updates & indexes stay intact! */
+    {
+      bool still_found = false;
+      auth_user_rec_t live_u;
+      if (!load_user_by_uid(&svc->auth_store, uid, arena, &still_found, &live_u, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!still_found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      if (live_u.token_version != pre_tver ||
+          live_u.password_hash.len != 64U ||
+          !femu_ct_slice_eq(live_u.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
+      }
+      if (live_u.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      auth_apply_blocking_delta(&live_u, &pw_delta);
+      if (live_u.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      urec = live_u;
+    }
+    if (mod_user) {
+      femu_slice_t nujson;
+      femu_slice_t uk = auth_uid_key(arena, uid);
+      if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_cow_btree_t staged_u;
+      femu_btree_fork_view(&svc->auth_store, &staged_u);
+      if (femu_btree_upsert(&staged_u, uk, nujson, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged_u);
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_btree_adopt_fork(&svc->auth_store, &staged_u);
+    }
     femu_slice_t id_tok, ref_tok;
-    if (!issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+    if (!issue_user_jwt_and_refresh_ex(
+            svc, eff_proj, &urec, sess_claims, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_sbuf_t rb;
@@ -1366,6 +1861,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&rb, uid);
     (void)femu_sbuf_puts(&rb, ",\"email\":");
     (void)femu_sbuf_put_json_str(&rb, urec.email);
+    (void)femu_sbuf_puts(&rb, ",\"displayName\":");
+    (void)femu_sbuf_put_json_str(&rb, urec.display_name);
+    if (urec.photo_url.len > 0U) {
+      (void)femu_sbuf_puts(&rb, ",\"profilePicture\":");
+      (void)femu_sbuf_put_json_str(&rb, urec.photo_url);
+    }
     (void)femu_sbuf_puts(&rb, ",\"idToken\":");
     (void)femu_sbuf_put_json_str(&rb, id_tok);
     (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
@@ -1710,10 +2211,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, em_uid_ref), arena, &found, &target_u, NULL) || !found) {
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
-        if (!target_u.email_verified && !target_u.disabled) {
+    if (!target_u.email_verified && !target_u.disabled) {
           /* Verified IDP assertion onto an unverified account recycles old unverified credentials (`store.rs:4606-4612, 4653-4678`) */
           email_recycled = true;
-          target_u.token_version = assigned_tv;
           assigned_new_tv = true;
           target_u.password_hash = femu_slice_from_cstr("");
           recycled_old_phone = target_u.phone_number;
@@ -1790,10 +2290,169 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       np->photo_url = a_photo;
     }
 
+    if (used_auto_uid) {
+      svc->next_uid_seq = next_seq_after;
+      used_auto_uid = false;
+    }
+    uint64_t idp_pre_tver = target_u.token_version;
     femu_slice_t ujson, id_tok, ref_tok;
     femu_slice_t uk = auth_uid_key(arena, target_u.uid);
+    const femu_json_val_t *idp_sess_claims = NULL;
+    auth_blocking_delta_t idp_delta;
+    memset(&idp_delta, 0, sizeof(idp_delta));
+    if (is_new_user) {
+      if (!auth_run_blocking_hook(svc,
+                                  0U, /* beforeCreate */
+                                  &target_u,
+                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                  now,
+                                  arena,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  out_status,
+                                  out_reason,
+                                  out_content_type,
+                                  out_body)) {
+        return true;
+      }
+    }
+    if (!auth_run_blocking_hook(svc,
+                                1U, /* beforeSignIn */
+                                &target_u,
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+                                now,
+                                arena,
+                                &idp_sess_claims,
+                                NULL,
+                                &idp_delta,
+                                out_status,
+                                out_reason,
+                                out_content_type,
+                                out_body)) {
+      return true;
+    }
+    if (target_u.disabled) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    }
+    if (is_new_user) {
+      femu_slice_t ex_chk;
+      if (uk.ptr != NULL && femu_btree_get(&svc->auth_store, uk, &ex_chk)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
+      }
+      if (femu_btree_get(&svc->auth_store, ikey, &ex_chk)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
+      }
+      if (target_u.email.len > 0U && !email_recycled) {
+        femu_slice_t ek_chk = auth_email_key(arena, target_u.email);
+        if (ek_chk.ptr != NULL && femu_btree_get(&svc->auth_store, ek_chk, &ex_chk)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
+        }
+      }
+    } else {
+      /* Reload live existing user after `beforeSignIn` and re-validate liveness, credential epoch, & IdP index */
+      bool still_found = false;
+      auth_user_rec_t live_u;
+      if (!load_user_by_uid(&svc->auth_store, target_u.uid, arena, &still_found, &live_u, NULL)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!still_found) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+      }
+      if (live_u.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      if (live_u.token_version != idp_pre_tver) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
+      }
+      femu_slice_t ik_owner;
+      if (femu_btree_get(&svc->auth_store, ikey, &ik_owner) && !femu_slice_eq(ik_owner, live_u.uid)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
+      }
+      removed_prov_cnt = 0U;
+      recycled_old_phone = femu_slice_from_cstr("");
+      claim_email = false;
+      if (email_recycled) {
+        if (live_u.email_verified || !ascii_case_eq(live_u.email, a_email)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
+        }
+        live_u.password_hash = femu_slice_from_cstr("");
+        recycled_old_phone = live_u.phone_number;
+        live_u.phone_number = femu_slice_from_cstr("");
+        for (size_t i = 0U; i < live_u.provider_count && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS; i++) {
+          removed_provs[removed_prov_cnt++] = live_u.providers[i];
+        }
+        live_u.provider_count = 0U;
+        live_u.email_verified = true;
+      } else {
+        if (live_u.email.len == 0U && a_email.len > 0U) {
+          femu_slice_t ex_em_uid;
+          femu_slice_t cek = auth_email_key(arena, a_email);
+          if (cek.ptr == NULL) {
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (!femu_btree_get(&svc->auth_store, cek, &ex_em_uid)) {
+            live_u.email = a_email;
+            live_u.email_verified = a_ev;
+            claim_email = true;
+          }
+        } else if (a_ev && a_email.len > 0U && ascii_case_eq(live_u.email, a_email)) {
+          live_u.email_verified = true;
+        }
+      }
+      if (live_u.display_name.len == 0U && a_dname.len > 0U) live_u.display_name = a_dname;
+      if (live_u.photo_url.len == 0U && a_photo.len > 0U) live_u.photo_url = a_photo;
+
+      bool p_ex2 = false;
+      for (size_t i = 0U; i < live_u.provider_count; i++) {
+        if (femu_slice_eq(live_u.providers[i].provider_id, provider_id)) {
+          if (!femu_slice_eq(live_u.providers[i].raw_id, raw_sub) && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS) {
+            removed_provs[removed_prov_cnt++] = live_u.providers[i];
+          }
+          live_u.providers[i].raw_id = raw_sub;
+          if (a_email.len > 0U) live_u.providers[i].email = a_email;
+          if (a_dname.len > 0U) live_u.providers[i].display_name = a_dname;
+          if (a_photo.len > 0U) live_u.providers[i].photo_url = a_photo;
+          p_ex2 = true;
+          break;
+        }
+      }
+      if (!p_ex2) {
+        if (live_u.provider_count >= FEMU_AUTH_MAX_PROVIDERS) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "PROVIDER_LIMIT_EXCEEDED",
+                                              out_status, out_reason, out_content_type, out_body);
+        }
+        auth_idp_info_t *np = &live_u.providers[live_u.provider_count++];
+        np->provider_id = provider_id;
+        np->raw_id = raw_sub;
+        np->email = a_email;
+        np->display_name = a_dname;
+        np->photo_url = a_photo;
+      }
+      auth_apply_blocking_delta(&live_u, &idp_delta);
+      if (live_u.disabled) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      }
+      target_u = live_u;
+    }
+    if (assigned_new_tv) {
+      assigned_tv = svc->next_token_version;
+      target_u.token_version = assigned_tv;
+    }
     if (uk.ptr == NULL || !serialize_stored_user(&target_u, arena, &ujson) ||
-        !issue_user_jwt_and_refresh(svc, eff_proj, &target_u, provider_id, now, arena, &id_tok, &ref_tok)) {
+        !issue_user_jwt_and_refresh_ex(
+            svc, eff_proj, &target_u, idp_sess_claims, provider_id, now, arena, &id_tok, &ref_tok)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
@@ -1850,9 +2509,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (is_new_user && !auth_stage_user_event(svc, 0U, &target_u, now, arena)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     if (assigned_new_tv) svc->next_token_version = assigned_tv + 1ULL;
     if (used_auto_uid) svc->next_uid_seq = next_seq_after;
+    if (is_new_user) auth_commit_user_event(svc);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -2013,6 +2678,22 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     } else {
       return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                           "INVALID_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
+    }
+
+    if (!auth_run_blocking_hook(svc,
+                                2U, /* beforeSendEmail */
+                                NULL,
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendEmail\"}"),
+                                now,
+                                arena,
+                                NULL,
+                                NULL,
+                                NULL,
+                                out_status,
+                                out_reason,
+                                out_content_type,
+                                out_body)) {
+      return true;
     }
 
     uint64_t seq = svc->next_oob_seq;
@@ -2370,9 +3051,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (is_new && !auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     if (is_new) svc->next_token_version = urec.token_version + 1ULL;
     if (used_auto) svc->next_uid_seq = next_seq_after;
+    if (is_new) auth_commit_user_event(svc);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -2385,6 +3072,21 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (jph == NULL || jph->kind != FEMU_JSON_STRING || jph->u.str_val.len < 3U) {
       return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                           "INVALID_PHONE_NUMBER", out_status, out_reason, out_content_type, out_body);
+    }
+    if (!auth_run_blocking_hook(svc,
+                                3U, /* beforeSendSms */
+                                NULL,
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendSms\"}"),
+                                now,
+                                arena,
+                                NULL,
+                                NULL,
+                                NULL,
+                                out_status,
+                                out_reason,
+                                out_content_type,
+                                out_body)) {
+      return true;
     }
     uint64_t seq = svc->next_oob_seq;
     uint8_t msg[20] = {'v', 'c', 'o', 'd'};
@@ -2521,10 +3223,114 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     }
 
+    if (used_auto) {
+      svc->next_uid_seq = next_seq_after;
+      used_auto = false;
+    }
+    uint64_t ph_pre_tver = urec.token_version;
+    const femu_json_val_t *ph_sess_claims = NULL;
+    auth_blocking_delta_t ph_delta;
+    memset(&ph_delta, 0, sizeof(ph_delta));
+    if (is_new) {
+      if (!auth_run_blocking_hook(svc,
+                                  0U, /* beforeCreate */
+                                  &urec,
+                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                  now,
+                                  arena,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  out_status,
+                                  out_reason,
+                                  out_content_type,
+                                  out_body)) {
+        return true;
+      }
+    }
+    if (!auth_run_blocking_hook(svc,
+                                1U, /* beforeSignIn */
+                                &urec,
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+                                now,
+                                arena,
+                                &ph_sess_claims,
+                                NULL,
+                                &ph_delta,
+                                out_status,
+                                out_reason,
+                                out_content_type,
+                                out_body)) {
+      return true;
+    }
+    if (urec.disabled) {
+      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                          "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    }
+    /* Re-verify SMS verification code & phone/UID/account liveness after Blocking Auth hooks */
+    {
+      femu_slice_t vlive;
+      if (!femu_btree_get(&svc->auth_store, vkey, &vlive)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
+      }
+      if (is_new) {
+        femu_slice_t ex_chk;
+        femu_slice_t uk_chk = auth_uid_key(arena, urec.uid);
+        if ((uk_chk.ptr != NULL && femu_btree_get(&svc->auth_store, uk_chk, &ex_chk)) ||
+            femu_btree_get(&svc->auth_store, pkey, &ex_chk)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+        }
+        urec.token_version = svc->next_token_version;
+      } else {
+        if (has_tok) {
+          femu_slice_t sess_uid2;
+          const char *terr2 = "INVALID_ID_TOKEN";
+          if (!verify_id_token_uid(svc, jtok->u.str_val, now, arena, &sess_uid2, &terr2) ||
+              !femu_slice_eq(sess_uid2, urec.uid)) {
+            return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                                terr2, out_status, out_reason, out_content_type, out_body);
+          }
+        }
+        bool still_found = false;
+        auth_user_rec_t live_u;
+        if (!load_user_by_uid(&svc->auth_store, urec.uid, arena, &still_found, &live_u, NULL)) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (!still_found) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        }
+        if (live_u.disabled) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        }
+        if (live_u.token_version != ph_pre_tver) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
+        }
+        femu_slice_t pk_owner;
+        if (femu_btree_get(&svc->auth_store, pkey, &pk_owner) && !femu_slice_eq(pk_owner, live_u.uid)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+        }
+        old_phone = live_u.phone_number;
+        live_u.phone_number = phone;
+        auth_apply_blocking_delta(&live_u, &ph_delta);
+        if (live_u.disabled) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+        }
+        urec = live_u;
+      }
+    }
+
     femu_slice_t ujson, id_tok, ref_tok;
     femu_slice_t uk = auth_uid_key(arena, urec.uid);
     if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
-        !issue_user_jwt_and_refresh(svc, eff_proj, &urec, femu_slice_from_cstr("phone"), now, arena, &id_tok, &ref_tok)) {
+        !issue_user_jwt_and_refresh_ex(
+            svc, eff_proj, &urec, ph_sess_claims, femu_slice_from_cstr("phone"), now, arena, &id_tok, &ref_tok)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
@@ -2559,9 +3365,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (is_new && !auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     if (is_new) svc->next_token_version = urec.token_version + 1ULL;
     if (used_auto) svc->next_uid_seq = next_seq_after;
+    if (is_new) auth_commit_user_event(svc);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -2911,7 +3723,13 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (!auth_stage_user_event(svc, 1U, &urec, now, arena)) {
+      femu_btree_destroy(&staged);
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
+    auth_commit_user_event(svc);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";

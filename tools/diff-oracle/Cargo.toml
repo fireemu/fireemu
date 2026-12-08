@@ -11,6 +11,8 @@ fireemu-core-auth = { path = "../../../firebase-emulator/crates/fireemu-core-aut
 fireemu-core-firestore = { path = "../../../firebase-emulator/crates/fireemu-core-firestore" }
 fireemu-core-rules = { path = "../../../firebase-emulator/crates/fireemu-core-rules" }
 fireemu-core-storage = { path = "../../../firebase-emulator/crates/fireemu-core-storage" }
+fireemu-core-functions = { path = "../../../firebase-emulator/crates/fireemu-core-functions" }
+fireemu-core-events = { path = "../../../firebase-emulator/crates/fireemu-core-events" }
 fireemu-proto-firestore = { path = "../../../firebase-emulator/crates/fireemu-proto-firestore" }
 prost = "0.13"
 prost-types = "0.13"

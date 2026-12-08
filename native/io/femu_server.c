@@ -18,11 +18,13 @@
 
 #include "FemuPbWire.h"
 #include "femu_crypto.h"
+#include "femu_functions_runtime.h"
 #include "femu_json.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
 #define TAG_OWNER_STDIN      ((void *)(uintptr_t)3U)
+#define TAG_LISTEN_FUNCTIONS ((void *)(uintptr_t)4U)
 
 #define H2_DEFAULT_WINDOW_SIZE 65535LL
 #define H2_MAX_WINDOW_SIZE     2147483647LL
@@ -200,8 +202,14 @@ static femu_h2_stream_t *h2_alloc_stream(femu_conn_t *c, uint32_t sid) {
 
 static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   if (!c->active) return;
+  if (srv != NULL && srv->fn_rt != NULL) {
+    femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
+  }
   if (c->fd >= 0) {
-    femu_event_loop_del(&srv->loop, c->fd);
+    if (c->in_event_loop) {
+      femu_event_loop_del(&srv->loop, c->fd);
+      c->in_event_loop = false;
+    }
     femu_fd_close_safe(&c->fd);
   }
   for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS; i++) {
@@ -213,6 +221,26 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
   c->fd = -1;
+}
+
+void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
+  if (!srv || !c || !c->active || c->fd < 0) return;
+  bool paused = (c->paused_fn_proxy || c->paused_await_idle);
+  bool want_write = (c->wpos < c->wlen);
+  bool want_read = !c->peer_eof && !c->close_after_write && !(paused && c->rlen > 0U);
+  uint32_t mask = (want_read ? FEMU_EV_READ : 0U) | (want_write ? FEMU_EV_WRITE : 0U);
+  if (mask == 0U) {
+    if (c->in_event_loop) {
+      femu_event_loop_del(&srv->loop, c->fd);
+      c->in_event_loop = false;
+    }
+  } else if (c->in_event_loop) {
+    (void)femu_event_loop_mod(&srv->loop, c->fd, mask, c);
+  } else {
+    if (femu_event_loop_add(&srv->loop, c->fd, mask, c)) {
+      c->in_event_loop = true;
+    }
+  }
 }
 
 static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *data, size_t len) {
@@ -228,17 +256,18 @@ static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *
     c->wlen = rem;
     c->wpos = 0U;
   }
+  size_t max_wcap = c->is_functions_port ? ((size_t)FEMU_FN_MAX_RESPONSE_BYTES + 262144U)
+                                         : ((size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
   if (buf_append_ex(&c->wbuf,
                     &c->wlen,
                     &c->wcap,
-                    (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U,
+                    max_wcap,
                     data,
                     len) != APPEND_OK) {
     conn_close(srv, c);
     return false;
   }
-  uint32_t mask = c->peer_eof ? FEMU_EV_WRITE : (FEMU_EV_READ | FEMU_EV_WRITE);
-  (void)femu_event_loop_mod(&srv->loop, c->fd, mask, c);
+  femu_server_sync_conn_events(srv, c);
   return true;
 }
 
@@ -259,8 +288,7 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
       if (w < 0) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          uint32_t mask = c->peer_eof ? FEMU_EV_WRITE : (FEMU_EV_READ | FEMU_EV_WRITE);
-          (void)femu_event_loop_mod(&srv->loop, c->fd, mask, c);
+          femu_server_sync_conn_events(srv, c);
           return;
         }
         conn_close(srv, c);
@@ -270,7 +298,7 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
     }
     c->wpos = 0U;
     c->wlen = 0U;
-    if (c->close_after_write || c->peer_eof) {
+    if (c->close_after_write || (c->peer_eof && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
     }
@@ -281,7 +309,7 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
     }
     break;
   }
-  (void)femu_event_loop_mod(&srv->loop, c->fd, FEMU_EV_READ, c);
+  femu_server_sync_conn_events(srv, c);
 }
 
 /* --- Snapshot Clock Side-Table Helpers --- */
@@ -360,6 +388,76 @@ static void send_http1_json(femu_server_t *srv,
                             bool keep_alive) {
   send_http1_slice(
       srv, c, status, reason, "application/json", NULL, 0U, femu_slice_from_cstr(json_cstr), keep_alive);
+}
+
+bool femu_server_send_conn_raw(femu_server_t *srv,
+                               femu_conn_t *c,
+                               const uint8_t *raw_bytes,
+                               size_t len,
+                               bool close_after) {
+  if (srv == NULL || c == NULL || !c->active) return false;
+  if (close_after) c->close_after_write = true;
+  bool ok = conn_queue_write(srv, c, raw_bytes, len);
+  if (ok && c->active) {
+    conn_flush_writes(srv, c);
+  }
+  return ok;
+}
+
+void femu_server_send_conn_json_cors(femu_server_t *srv,
+                                     femu_conn_t *c,
+                                     uint16_t status,
+                                     const char *reason,
+                                     femu_slice_t origin_opt,
+                                     const char *json_cstr,
+                                     bool keep_alive) {
+  if (srv == NULL || c == NULL || !c->active) return;
+  bool valid_origin = origin_opt.len > 0U && origin_opt.len <= 1024U;
+  for (size_t i = 0U; valid_origin && i < origin_opt.len; i++) {
+    uint8_t ch = origin_opt.ptr[i];
+    if (ch < 0x20U || ch == 0x7FU) valid_origin = false;
+  }
+  femu_http_header_t cors_hdrs[2];
+  size_t cors_cnt = 0U;
+  if (valid_origin) {
+    cors_hdrs[0].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
+    cors_hdrs[0].value = origin_opt;
+    cors_hdrs[1].name = femu_slice_from_cstr("Vary");
+    cors_hdrs[1].value = femu_slice_from_cstr("Origin");
+    cors_cnt = 2U;
+  }
+  femu_arena_t tmp;
+  if (!femu_arena_init(&tmp, strlen(json_cstr) + origin_opt.len + 512U)) {
+    conn_close(srv, c);
+    return;
+  }
+  femu_slice_t wire;
+  if (femu_http1_format_response(&tmp,
+                                 status,
+                                 reason,
+                                 "application/json",
+                                 cors_cnt > 0U ? cors_hdrs : NULL,
+                                 cors_cnt,
+                                 femu_slice_from_cstr(json_cstr),
+                                 keep_alive,
+                                 &wire)) {
+    if (!keep_alive) c->close_after_write = true;
+    (void)conn_queue_write(srv, c, wire.ptr, wire.len);
+    if (c->active) conn_flush_writes(srv, c);
+  } else {
+    conn_close(srv, c);
+  }
+  femu_arena_destroy(&tmp);
+}
+
+void femu_server_send_conn_json(femu_server_t *srv,
+                                femu_conn_t *c,
+                                uint16_t status,
+                                const char *reason,
+                                const char *json_cstr,
+                                bool keep_alive) {
+  femu_server_send_conn_json_cors(
+      srv, c, status, reason, femu_slice_from_bytes(NULL, 0U), json_cstr, keep_alive);
 }
 
 static bool hdr_name_ieq(femu_slice_t name, const char *lower) {
@@ -472,6 +570,23 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
+  if (!is_privileged && !is_health) {
+    /* `GET /v1/sessions/default/functions/history` & `/logs` expose sensitive payloads/worker logs
+     * and therefore require `Bearer <controlToken>` for browser callers even on `GET`! */
+    femu_rest_path_t adm_rp;
+    memset(&adm_rp, 0, sizeof(adm_rp));
+    if (femu_rest_split_and_decode_path(p, &srv->scratch_arena, &adm_rp) == FEMU_WIRE_OK &&
+        adm_rp.segment_count == 5U &&
+        femu_slice_eq(adm_rp.segments[0], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(adm_rp.segments[1], femu_slice_from_cstr("sessions")) &&
+        femu_slice_eq(adm_rp.segments[2], femu_slice_from_cstr("default")) &&
+        femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("functions")) &&
+        (femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("history")) ||
+         femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("logs")))) {
+      is_privileged = true;
+    }
+  }
+
   if (!enforce_admission_or_reply(
           srv, c, req, !is_health && srv->require_control_auth, is_privileged)) {
     return;
@@ -496,7 +611,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       femu_slice_eq(p, femu_slice_from_cstr("/v1/capabilities"))) {
     send_http1_json(
         srv, c, 200U, "OK",
-        "{\"schemaVersion\":1,\"virtualClock\":true,\"snapshots\":true,\"h2cGrpc\":true}", ka);
+        "{\"schemaVersion\":1,\"virtualClock\":true,\"snapshots\":true,\"h2cGrpc\":true,\"functions\":true}", ka);
     return;
   }
 
@@ -522,9 +637,20 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
-  /* `POST /v1/sessions/default/reset`: wipes store AND named snapshots, leaves `VirtualClock` untouched */
+  /* `POST /v1/sessions/default/reset` (or `/reset`): wipes store AND named snapshots, leaves `VirtualClock` untouched */
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
-      femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/reset"))) {
+      (femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/reset")) ||
+       femu_slice_eq(p, femu_slice_from_cstr("/reset")))) {
+    bool wait_for_fn = true;
+    if (req->body.len > 0U) {
+      femu_json_val_t jres;
+      if (femu_json_parse(req->body, &srv->scratch_arena, &jres) == FEMU_JSON_OK &&
+          jres.kind == FEMU_JSON_OBJECT) {
+        const femu_json_val_t *jw =
+            femu_json_object_get(&jres, femu_slice_from_cstr("waitForFunctions"));
+        if (jw && jw->kind == FEMU_JSON_BOOL) wait_for_fn = jw->u.bool_val;
+      }
+    }
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
       if (srv->store.snapshots[i].valid) {
         femu_slice_t sname = femu_slice_from_bytes(
@@ -537,6 +663,17 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_services_reset_all(&srv->services);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
+    if (srv->fn_rt != NULL &&
+        !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, true, wait_for_fn)) {
+      send_http1_json(
+          srv,
+          c,
+          503U,
+          "Service Unavailable",
+          "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Functions worker failed to restart\"}}",
+          ka);
+      return;
+    }
     femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
     char rfc[FEMU_RFC3339_MAX_BYTES];
     if (femu_format_rfc3339(now, false, rfc, NULL) != FEMU_CLOCK_OK) {
@@ -581,6 +718,20 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     if (jname == NULL || jname->kind != FEMU_JSON_STRING) {
       send_http1_json(srv, c, 400U, "Bad Request",
                       "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+      return;
+    }
+    const femu_json_val_t *jallow_nq =
+        femu_json_object_get(&jroot, femu_slice_from_cstr("allowNonQuiescent"));
+    bool allow_nq = (jallow_nq != NULL && jallow_nq->kind == FEMU_JSON_BOOL && jallow_nq->u.bool_val);
+    if (srv->fn_rt != NULL && !allow_nq && !femu_fn_runtime_is_quiescent(srv->fn_rt, true)) {
+      send_http1_json(
+          srv,
+          c,
+          409U,
+          "Conflict",
+          "{\"error\":{\"code\":409,\"status\":\"FAILED_PRECONDITION\","
+          "\"message\":\"Cannot create snapshot while Functions runtime is non-quiescent (awaitIdle first or pass allowNonQuiescent:true)\"}}",
+          ka);
       return;
     }
     femu_vclock_checkpoint_t cp = femu_vclock_capture(&srv->clock, reading);
@@ -660,8 +811,29 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
+      bool wait_for_fn = true;
+      if (req->body.len > 0U) {
+        femu_json_val_t jrb;
+        if (femu_json_parse(req->body, &srv->scratch_arena, &jrb) == FEMU_JSON_OK &&
+            jrb.kind == FEMU_JSON_OBJECT) {
+          const femu_json_val_t *jw =
+              femu_json_object_get(&jrb, femu_slice_from_cstr("waitForFunctions"));
+          if (jw && jw->kind == FEMU_JSON_BOOL) wait_for_fn = jw->u.bool_val;
+        }
+      }
       abort_active_h2_bidi_streams(srv, c);
       srv->clock = next_clock;
+      if (srv->fn_rt != NULL &&
+          !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, false, wait_for_fn)) {
+        send_http1_json(
+            srv,
+            c,
+            503U,
+            "Service Unavailable",
+            "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Functions worker failed to restart\"}}",
+            ka);
+        return;
+      }
       femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
       char rfc[FEMU_RFC3339_MAX_BYTES];
       (void)femu_format_rfc3339(now, false, rfc, NULL);
@@ -692,9 +864,11 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
   }
 
-  /* Clock control endpoints: dry-run on `trial` so out-of-RFC3339-range moves never mutate `srv->clock` */
+  /* Clock control endpoints: dry-run on `trial` so out-of-RFC3339-range moves never mutate `srv->clock`
+   * (`clock:runDue` is handled below by `femu_fn_runtime_handle_control_http1` / timer fallback). */
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
-      p.len > 27U && memcmp(p.ptr, "/v1/sessions/default/clock:", 27U) == 0) {
+      p.len > 27U && memcmp(p.ptr, "/v1/sessions/default/clock:", 27U) == 0 &&
+      !femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/clock:runDue"))) {
     femu_slice_t op = femu_slice_from_bytes(p.ptr + 27U, p.len - 27U);
     femu_json_val_t jbody;
     memset(&jbody, 0, sizeof(jbody));
@@ -781,13 +955,37 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                       ka);
       return;
     }
+    femu_i128_t prev_now = femu_vclock_sample(&srv->clock, reading);
     srv->clock = trial;
+    bool moved_fwd = (femu_i128_cmp(trial_now, prev_now) > 0);
+    if (srv->fn_rt != NULL) {
+      femu_fn_runtime_on_clock_changed(srv->fn_rt, moved_fwd);
+    }
     uint32_t fired = femu_timer_queue_run_due(
         &srv->timers, trial_now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
     char body[256];
     snprintf(body, sizeof(body),
              "{\"clock\":\"%s\",\"revision\":%" PRIu64 ",\"backwardsSets\":%u,\"firedTimers\":%u}",
              rfc, srv->clock.revision, srv->clock.backwards_sets, fired);
+    send_http1_json(srv, c, 200U, "OK", body, ka);
+    return;
+  }
+
+  if (femu_fn_runtime_handle_control_http1(srv->fn_rt, c, req)) {
+    return;
+  }
+
+  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
+      femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/clock:runDue"))) {
+    femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
+    uint32_t fired = femu_timer_queue_run_due(
+        &srv->timers, now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
+    char body[160];
+    snprintf(body,
+             sizeof(body),
+             "{\"ranTimers\":%u,\"pendingTimers\":%u,\"promotedRetries\":0}",
+             fired,
+             srv->timers.count);
     send_http1_json(srv, c, 200U, "OK", body, ka);
     return;
   }
@@ -1060,17 +1258,21 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
     femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
     uint64_t prev_mut = srv->services.mutation_seq;
-    if (femu_services_dispatch_http1(&srv->services,
-                                     &dispatched_req,
-                                     femu_slice_from_cstr(srv->project_id),
-                                     now,
-                                     &srv->scratch_arena,
-                                     &st_code,
-                                     &st_reason,
-                                     &st_ct,
-                                     extra,
-                                     &extra_cnt,
-                                     &rbody)) {
+    bool prev_paused = c->paused_reentrant;
+    c->paused_reentrant = true;
+    bool handled_http1 = femu_services_dispatch_http1(&srv->services,
+                                                      &dispatched_req,
+                                                      femu_slice_from_cstr(srv->project_id),
+                                                      now,
+                                                      &srv->scratch_arena,
+                                                      &st_code,
+                                                      &st_reason,
+                                                      &st_ct,
+                                                      extra,
+                                                      &extra_cnt,
+                                                      &rbody);
+    c->paused_reentrant = prev_paused;
+    if (handled_http1) {
       if (!is_priv_route && extra_cnt + 2U <= 12U) {
         static const char kExposeHdrs[] =
             "Location, Range, X-Goog-Upload-URL, X-Goog-Upload-Status, "
@@ -2479,12 +2681,15 @@ static bool is_storage_http1_head(const uint8_t *buf, size_t len) {
 }
 
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
-  while (c->active && !c->close_after_write && c->rlen > 0U) {
-    bool is_st_head = !c->is_control && is_storage_http1_head(c->rbuf, c->rlen);
-    size_t max_body = c->is_control
-                          ? FEMU_CONTROL_MAX_BODY_BYTES
-                          : (is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES
-                                        : FEMU_FIRESTORE_MAX_REQUEST_BYTES);
+  while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
+         c->rlen > 0U) {
+    bool is_st_head =
+        !c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen);
+    size_t max_body = c->is_functions_port
+                          ? FEMU_FN_MAX_REQUEST_BODY_BYTES
+                          : (c->is_control ? FEMU_CONTROL_MAX_BODY_BYTES
+                                           : (is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES
+                                                         : FEMU_FIRESTORE_MAX_REQUEST_BYTES));
     femu_arena_reset_state(&srv->scratch_arena);
     femu_http1_req_t req;
     femu_wire_err_t we = femu_http1_parse_request(
@@ -2504,7 +2709,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
-      if (c->is_control) {
+      if (c->is_control || c->is_functions_port) {
         send_http1_json(srv, c, 413U, "Payload Too Large",
                         "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
       } else if (is_st_head) {
@@ -2526,7 +2731,9 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
 
     c->sent_100_continue = false;
     size_t consumed = req.consumed_bytes;
-    if (c->is_control) {
+    if (c->is_functions_port) {
+      femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
+    } else if (c->is_control) {
       handle_control_http1(srv, c, &req);
     } else {
       handle_firestore_http1(srv, c, &req);
@@ -2538,15 +2745,37 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       memmove(c->rbuf, c->rbuf + consumed, rem);
     }
     c->rlen = rem;
+    if (c->paused_fn_proxy || c->paused_await_idle) {
+      femu_server_sync_conn_events(srv, c);
+      break;
+    }
+  }
+}
+
+void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
+  if (srv == NULL || c == NULL || !c->active) return;
+  if (srv->stop_requested) {
+    c->close_after_write = true;
+    conn_flush_writes(srv, c);
+    return;
+  }
+  femu_server_sync_conn_events(srv, c);
+  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->close_after_write && c->rlen > 0U) {
+    drain_http1_buffer(srv, c);
+  }
+  if (c->active && (c->wpos < c->wlen || c->close_after_write || c->peer_eof)) {
+    conn_flush_writes(srv, c);
   }
 }
 
 static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   uint8_t tmp[16384];
 
-  /* Alternate bounded socket reads (at most 8 chunks per reactor turn for fairness) with protocol
-   * parsing so arbitrarily many small pipelined HTTP/1.1 requests never hit single-request caps! */
-  for (size_t chunks = 0U; chunks < 8U && c->active && !c->close_after_write && !c->peer_eof;
+  /* Allow one bounded socket read even while `paused_fn_proxy`/`paused_await_idle` when `rlen == 0`
+   * so peer `FIN` (`r == 0`) or `RST` (`r < 0`) is detected immediately and disarmed without spinning. */
+  for (size_t chunks = 0U;
+       chunks < 8U && c->active && !c->close_after_write && !c->peer_eof &&
+       !((c->paused_fn_proxy || c->paused_await_idle) && c->rlen > 0U);
        chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
     if (r < 0) {
@@ -2559,19 +2788,22 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       c->peer_eof = true;
       break;
     }
-    bool is_st_head = !c->is_control &&
+    bool is_st_head = !c->is_control && !c->is_functions_port &&
                       (c->rlen > 0U ? is_storage_http1_head(c->rbuf, c->rlen)
                                     : is_storage_http1_head(tmp, (size_t)r));
     size_t max_buf =
-        c->is_control
-            ? (FEMU_CONTROL_MAX_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 64U)
-            : ((is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
-               FEMU_HTTP1_MAX_HEADER_BYTES + 1024U);
+        c->is_functions_port
+            ? ((size_t)FEMU_FN_MAX_REQUEST_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U)
+            : (c->is_control
+                   ? (FEMU_CONTROL_MAX_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 64U)
+                   : ((is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
+                      FEMU_HTTP1_MAX_HEADER_BYTES + 1024U));
     append_res_t ar = buf_append_ex(&c->rbuf, &c->rlen, &c->rcap, max_buf, tmp, (size_t)r);
     if (ar != APPEND_OK) {
-      if (ar == APPEND_LIMIT && (c->proto == FEMU_CONN_PROTO_HTTP1 || c->is_control)) {
+      if (ar == APPEND_LIMIT &&
+          (c->proto == FEMU_CONN_PROTO_HTTP1 || c->is_control || c->is_functions_port)) {
         femu_arena_reset_state(&srv->scratch_arena);
-        if (c->is_control) {
+        if (c->is_control || c->is_functions_port) {
           send_http1_json(srv, c, 413U, "Payload Too Large",
                           "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
         } else if (is_st_head) {
@@ -2591,7 +2823,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     }
 
     if (c->proto == FEMU_CONN_PROTO_NEED_MORE) {
-      if (c->is_control) {
+      if (c->is_control || c->is_functions_port) {
         c->proto = FEMU_CONN_PROTO_HTTP1;
       } else {
         c->proto = femu_wire_sniff_connection_proto(femu_slice_from_bytes(c->rbuf, c->rlen));
@@ -2601,6 +2833,9 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         }
       }
     }
+    if (c->paused_fn_proxy || c->paused_await_idle) {
+      break;
+    }
     if (c->proto == FEMU_CONN_PROTO_HTTP1) {
       drain_http1_buffer(srv, c);
     } else if (c->proto == FEMU_CONN_PROTO_H2C) {
@@ -2609,6 +2844,14 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   }
 
   if (!c->active) return;
+
+  if (c->paused_fn_proxy || c->paused_await_idle) {
+    femu_server_sync_conn_events(srv, c);
+    if (c->wpos < c->wlen) {
+      conn_flush_writes(srv, c);
+    }
+    return;
+  }
 
   if (c->rlen > 0U) {
     if (c->proto == FEMU_CONN_PROTO_NEED_MORE) {
@@ -2629,7 +2872,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
-static void accept_all(femu_server_t *srv, int listen_fd, bool is_control) {
+static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool is_functions_port) {
   for (size_t batch = 0U; batch < 16U; batch++) {
     int cfd = femu_tcp_accept_nonblocking(listen_fd);
     if (cfd < 0) {
@@ -2650,9 +2893,12 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control) {
     slot->active = true;
     slot->fd = cfd;
     slot->is_control = is_control;
-    slot->proto = is_control ? FEMU_CONN_PROTO_HTTP1 : FEMU_CONN_PROTO_NEED_MORE;
+    slot->is_functions_port = is_functions_port;
+    slot->proto = (is_control || is_functions_port) ? FEMU_CONN_PROTO_HTTP1 : FEMU_CONN_PROTO_NEED_MORE;
     if (!femu_event_loop_add(&srv->loop, cfd, FEMU_EV_READ, slot)) {
       conn_close(srv, slot);
+    } else {
+      slot->in_event_loop = true;
     }
   }
 }
@@ -2675,6 +2921,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   srv->loop.backend_fd = -1;
   srv->control_listen_fd = -1;
   srv->firestore_listen_fd = -1;
+  srv->functions_listen_fd = -1;
   srv->owner_stdin_fd = -1;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
     srv->conns[i].fd = -1;
@@ -2753,6 +3000,26 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     return false;
   }
 
+  if (cfg->functions_dir != NULL && cfg->functions_dir[0] != '\0') {
+    srv->functions_listen_fd =
+        femu_tcp_listen_loopback(cfg->functions_port, &srv->bound_functions_port);
+    if (srv->functions_listen_fd < 0 ||
+        !femu_event_loop_add(
+            &srv->loop, srv->functions_listen_fd, FEMU_EV_READ, TAG_LISTEN_FUNCTIONS)) {
+      femu_server_destroy(srv);
+      return false;
+    }
+    char fn_err[256] = {0};
+    srv->fn_rt = femu_fn_runtime_create(
+        srv, cfg->functions_dir, cfg->functions_runner_script, fn_err, sizeof(fn_err));
+    if (srv->fn_rt == NULL) {
+      fprintf(stderr, "femu_server_init: failed starting Functions runtime: %s\n",
+              fn_err[0] ? fn_err : "unknown error");
+      femu_server_destroy(srv);
+      return false;
+    }
+  }
+
   if (cfg->owner_stdin) {
     int fl = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (fl < 0 || fcntl(STDIN_FILENO, F_SETFL, fl | O_NONBLOCK) < 0) {
@@ -2776,18 +3043,49 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
 
   if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
-    char desc[1024];
-    int dn = snprintf(
-        desc,
-        sizeof(desc),
-        "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
-        "\"hostingSites\":[],\"uiUrl\":null,\"controlUrl\":\"http://127.0.0.1:%u\","
-        "\"controlToken\":\"%s\",\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\"}}",
-        (long)getpid(),
-        srv->project_id,
-        (unsigned)srv->bound_http_port,
-        srv->control_token,
-        (unsigned)srv->bound_firestore_port);
+    char desc[1536];
+    int dn;
+    if (srv->fn_rt != NULL) {
+      dn = snprintf(
+          desc,
+          sizeof(desc),
+          "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
+          "\"hostingSites\":[],\"uiUrl\":null,\"functionsUrl\":\"http://127.0.0.1:%u\","
+          "\"controlUrl\":\"http://127.0.0.1:%u\",\"controlToken\":\"%s\","
+          "\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
+          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
+          "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
+          "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\","
+          "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"}}",
+          (long)getpid(),
+          srv->project_id,
+          (unsigned)srv->bound_functions_port,
+          (unsigned)srv->bound_http_port,
+          srv->control_token,
+          (unsigned)srv->bound_firestore_port,
+          (unsigned)srv->bound_firestore_port,
+          (unsigned)srv->bound_firestore_port,
+          (unsigned)srv->bound_firestore_port,
+          (unsigned)srv->bound_functions_port);
+    } else {
+      dn = snprintf(
+          desc,
+          sizeof(desc),
+          "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
+          "\"hostingSites\":[],\"uiUrl\":null,\"controlUrl\":\"http://127.0.0.1:%u\","
+          "\"controlToken\":\"%s\",\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
+          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
+          "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
+          "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\"}}",
+          (long)getpid(),
+          srv->project_id,
+          (unsigned)srv->bound_http_port,
+          srv->control_token,
+          (unsigned)srv->bound_firestore_port,
+          (unsigned)srv->bound_firestore_port,
+          (unsigned)srv->bound_firestore_port,
+          (unsigned)srv->bound_firestore_port);
+    }
     if (dn <= 0 || (size_t)dn >= sizeof(desc) ||
         !femu_ready_file_publish(
             &srv->ready_file, cfg->ready_file, femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn))) {
@@ -2802,6 +3100,10 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
   femu_ready_file_withdraw(&srv->ready_file);
+  if (srv->fn_rt != NULL) {
+    femu_fn_runtime_destroy(srv->fn_rt);
+    srv->fn_rt = NULL;
+  }
   for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
     conn_close(srv, &srv->conns[i]);
   }
@@ -2817,10 +3119,74 @@ void femu_server_destroy(femu_server_t *srv) {
     femu_event_loop_del(&srv->loop, srv->firestore_listen_fd);
     femu_fd_close_safe(&srv->firestore_listen_fd);
   }
+  if (srv->functions_listen_fd >= 0) {
+    femu_event_loop_del(&srv->loop, srv->functions_listen_fd);
+    femu_fd_close_safe(&srv->functions_listen_fd);
+  }
   femu_event_loop_destroy(&srv->loop);
   femu_services_destroy(&srv->services);
   femu_btree_destroy(&srv->store);
   femu_arena_destroy(&srv->scratch_arena);
+}
+
+static bool is_valid_conn_udata(const femu_server_t *srv, const void *ud) {
+  if (srv == NULL || ud == NULL) return false;
+  uintptr_t p = (uintptr_t)ud;
+  uintptr_t base = (uintptr_t)&srv->conns[0];
+  uintptr_t end = (uintptr_t)&srv->conns[FEMU_SERVER_MAX_CONNS];
+  return p >= base && p < end && ((p - base) % sizeof(femu_conn_t)) == 0U;
+}
+
+void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
+  if (srv == NULL) return;
+  if (g_femu_sig_stop != 0) {
+    srv->stop_requested = true;
+  }
+  if (srv->stop_requested) return;
+  femu_arena_t saved_arena = srv->scratch_arena;
+  if (!femu_arena_init(&srv->scratch_arena, 32768U)) {
+    srv->scratch_arena = saved_arena;
+    return;
+  }
+  femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
+  int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
+  if (g_femu_sig_stop != 0) {
+    srv->stop_requested = true;
+  }
+  if (n < 0) {
+    srv->fatal_error = true;
+    srv->stop_requested = true;
+  }
+  for (int i = 0; !srv->stop_requested && i < n; i++) {
+    void *ud = evs[i].user_data;
+    if (ud == TAG_OWNER_STDIN) {
+      uint8_t sink[64];
+      ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));
+      if (r == 0 || (evs[i].events & (FEMU_EV_EOF | FEMU_EV_ERROR)) != 0U) {
+        srv->stop_requested = true;
+        break;
+      }
+    } else if (ud == TAG_LISTEN_FIRESTORE) {
+      accept_all(srv, srv->firestore_listen_fd, false, false);
+    } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
+      accept_all(srv, srv->functions_listen_fd, false, true);
+    } else if (ud == TAG_LISTEN_CONTROL) {
+      continue;
+    } else if (srv->fn_rt != NULL &&
+               femu_fn_runtime_handle_io_event(srv->fn_rt, ud, evs[i].events)) {
+      continue;
+    } else if (is_valid_conn_udata(srv, ud) && !((const femu_conn_t *)ud)->paused_reentrant) {
+      femu_conn_t *c = (femu_conn_t *)ud;
+      if (c->active && (evs[i].events & (FEMU_EV_READ | FEMU_EV_EOF | FEMU_EV_ERROR)) != 0U) {
+        on_conn_readable(srv, c);
+      }
+      if (c->active && (evs[i].events & FEMU_EV_WRITE) != 0U) {
+        conn_flush_writes(srv, c);
+      }
+    }
+  }
+  femu_arena_destroy(&srv->scratch_arena);
+  srv->scratch_arena = saved_arena;
 }
 
 bool femu_server_step(femu_server_t *srv, int timeout_ms) {
@@ -2868,9 +3234,11 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   for (int i = 0; i < n; i++) {
     void *ud = evs[i].user_data;
     if (ud == TAG_LISTEN_CONTROL) {
-      accept_all(srv, srv->control_listen_fd, true);
+      accept_all(srv, srv->control_listen_fd, true, false);
     } else if (ud == TAG_LISTEN_FIRESTORE) {
-      accept_all(srv, srv->firestore_listen_fd, false);
+      accept_all(srv, srv->firestore_listen_fd, false, false);
+    } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
+      accept_all(srv, srv->functions_listen_fd, false, true);
     } else if (ud == TAG_OWNER_STDIN) {
       uint8_t sink[64];
       ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));
@@ -2878,7 +3246,10 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
         srv->stop_requested = true;
         return false;
       }
-    } else if (ud != NULL) {
+    } else if (srv->fn_rt != NULL &&
+               femu_fn_runtime_handle_io_event(srv->fn_rt, ud, evs[i].events)) {
+      continue;
+    } else if (is_valid_conn_udata(srv, ud)) {
       femu_conn_t *c = (femu_conn_t *)ud;
       if (c->active && (evs[i].events & (FEMU_EV_READ | FEMU_EV_EOF | FEMU_EV_ERROR)) != 0U) {
         on_conn_readable(srv, c);
@@ -2887,6 +3258,9 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
         conn_flush_writes(srv, c);
       }
     }
+  }
+  if (srv->fn_rt != NULL) {
+    femu_fn_runtime_tick(srv->fn_rt);
   }
   femu_i128_t now_post = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   (void)femu_timer_queue_run_due(

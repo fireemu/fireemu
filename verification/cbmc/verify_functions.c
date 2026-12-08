@@ -1,0 +1,354 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#undef memcpy
+#undef memmove
+#undef memset
+#undef snprintf
+#undef vsnprintf
+
+#include "femu_functions.h"
+#include "FemuFunctionsSpec.c"
+#include "femu_functions_pal.h"
+#ifdef CBMC_LINK_FUNCTIONS_C
+#include "../../native/functions/femu_functions.c"
+#endif
+
+uint64_t nondet_u64(void);
+uint32_t nondet_u32(void);
+uint8_t nondet_u8(void);
+bool nondet_bool(void);
+
+void proof_functions_outbox_and_pal_kernels(void) {
+  /* 1. `INV-EVENT-001` Event State Machine: terminal states (`4..=7`) never regress under any action */
+  uint8_t st0 = nondet_u8();
+  uint32_t att0 = nondet_u32(), max_att = nondet_u32();
+  uint8_t act = nondet_u8();
+  uint64_t now_ms = nondet_u64(), due_ms = nondet_u64();
+  uint64_t ev_ep = nondet_u64(), cur_ep = nondet_u64();
+  uint8_t st = st0;
+  uint32_t att = att0;
+
+  bool term0 = FemuFunctionsSpec_fn_event_is_terminal(st0);
+  assert(term0 == (st0 >= 4U && st0 <= 7U));
+
+  bool ok = FemuFunctionsSpec_fn_event_step(act, max_att, now_ms, due_ms, ev_ep, cur_ep, &st, &att);
+  if (st0 >= 4U) {
+    assert(!ok && st == st0 && att == att0);
+  }
+  if (!ok) {
+    assert(st == st0 && att == att0);
+  } else {
+    assert(st <= 7U);
+    if (act == 1U) {
+      assert(st0 == 1U && att0 < max_att && st == 2U && att == att0 + 1U);
+    } else {
+      assert(att == att0);
+    }
+    if (act == 7U) {
+      assert(ev_ep < cur_ep && st == 7U);
+    }
+  }
+
+  /* 2. Retry Backoff Recurrence (`fn_retry_step_ms`) never exceeds `max_ms` and never wraps */
+  uint64_t cur_ms = nondet_u64(), max_ms = nondet_u64();
+  bool dbl = nondet_bool();
+  uint64_t next_ms = FemuFunctionsSpec_fn_retry_step_ms(cur_ms, max_ms, dbl);
+  assert(next_ms <= max_ms);
+  if (cur_ms >= max_ms) {
+    assert(next_ms == max_ms);
+  } else if (dbl) {
+    if (cur_ms <= max_ms - cur_ms) assert(next_ms == cur_ms + cur_ms);
+    else assert(next_ms == max_ms);
+  } else {
+    if (2000ULL <= max_ms - cur_ms) assert(next_ms == cur_ms + 2000ULL);
+    else assert(next_ms == max_ms);
+  }
+
+  /* 3. All 17 `HttpsError` HTTP status mappings are valid HTTP codes (`200..=504`) */
+  uint8_t cid = nondet_u8();
+  uint16_t hst = FemuFunctionsSpec_fn_https_error_http_status(cid);
+  assert(hst >= 200U && hst <= 504U);
+  if (cid == 0U) assert(hst == 200U);
+  if (cid == 1U) assert(hst == 499U);
+  if (cid == 8U) assert(hst == 401U);
+  if (cid == 13U) assert(hst == 501U);
+  if (cid >= 16U) assert(hst == 500U);
+
+  /* 4. `<decimal_byte_len>\n` IPC frame prefix scanner (`16 MiB` cap, `8` digit cap) */
+  uint8_t fb = nondet_u8(), fdig = nondet_u8();
+  uint32_t flen = nondet_u32();
+  uint32_t out_flen = 99U;
+  uint8_t out_fdig = 99U;
+  uint8_t frc = FemuFunctionsSpec_fn_frame_prefix_step(fb, flen, fdig, &out_flen, &out_fdig);
+  assert(frc <= 2U);
+  if (frc == 0U) {
+    assert(fb >= '0' && fb <= '9' && fdig < 8U && out_flen <= 16777216U && out_fdig == fdig + 1U);
+  } else if (frc == 1U) {
+    assert(fb == '\n' && fdig >= 1U && fdig <= 8U && flen <= 16777216U && out_flen == flen);
+  } else {
+    assert(out_flen == 0U && out_fdig == 0U);
+  }
+
+  /* 5. Quiescence & PAL Kernels */
+  uint32_t qp = nondet_u32(), ql = nondet_u32(), qr = nondet_u32(), qh = nondet_u32(), qw = nondet_u32();
+  bool q_all = FemuFunctionsSpec_fn_is_quiescent(true, qp, ql, qr, qh, qw);
+  bool q_run = FemuFunctionsSpec_fn_is_quiescent(false, qp, ql, qr, qh, qw);
+  if (q_all) assert(q_run && qw == 0U);
+  assert(q_run == (qp == 0U && ql == 0U && qr == 0U && qh == 0U));
+
+  uint32_t ar = nondet_u32(), dr = nondet_u32();
+  uint64_t ab = nondet_u64(), db = nondet_u64();
+  bool adm = femu_fn_outbox_can_admit(ar, dr, ab, db);
+  if (adm) {
+    assert(ar <= FEMU_FN_MAX_ACTIVE_RECORDS && dr <= FEMU_FN_MAX_ACTIVE_RECORDS &&
+           ar + dr <= FEMU_FN_MAX_ACTIVE_RECORDS);
+    assert(ab <= FEMU_FN_MAX_ACTIVE_BYTES && db <= FEMU_FN_MAX_ACTIVE_BYTES &&
+           ab + db <= FEMU_FN_MAX_ACTIVE_BYTES);
+  }
+
+  uint32_t scnt = nondet_u32();
+  bool emulti = nondet_bool();
+  assert(femu_fn_is_doc_pattern_arity(scnt, emulti) == (scnt >= 1U && (emulti || (scnt % 2U) == 0U)));
+
+  uint8_t kbuf[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  uint32_t klen = nondet_u32();
+  __CPROVER_assume(klen <= 4U);
+  bool ksh = femu_fn_dotenv_user_key_shaped(kbuf, klen);
+  if (klen == 0U) assert(!ksh);
+  if (ksh) assert(kbuf[0] == '_' || (kbuf[0] >= 'A' && kbuf[0] <= 'Z'));
+
+  assert(femu_fn_blocking_claims_size_ok(ab) == (ab <= 1000ULL));
+
+  uint32_t rcap = nondet_u32(), rhead = nondet_u32(), roff = nondet_u32();
+  __CPROVER_assume(rcap >= 1U && rcap <= 1048576U && rhead < rcap && roff < rcap);
+  uint32_t rslot = femu_fn_ring_slot_index(rhead, roff, rcap);
+  assert(rslot < rcap);
+}
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+/* Two-phase atomic Outbox staging (`femu_fn_outbox_tx_t`), proved inductively: one operation per harness,
+ * each starting from a staging state that the harness builds with constant-size heap objects.
+ *
+ * Why not "call stage_add twice, then abort/commit" in one harness: after the first call returns, CBMC merges
+ * its success and OOM paths, so `tx->cap` / `ob->active_cap` become symbolic. The next growth then calls
+ * `malloc(ncap * sizeof(record))` with a symbolic size, CBMC models the block as an unbounded array of ~200-byte
+ * structs, and propositional reduction does not finish (measured: > 9 min, > 29 GB). `__CPROVER_assume(s1)` does
+ * not help because assumptions do not prune symbolic execution.
+ *
+ * The harnesses compose as follows (all compiled with `FEMU_FN_MAX_ACTIVE_RECORDS=2`, `FEMU_FN_TX_INIT_CAP=1`,
+ * `FEMU_FN_ACTIVE_INIT_CAP=2`, under `--malloc-may-fail --malloc-fail-null --memory-leak-check`):
+ *   add_first   : empty tx        --stage_add--> count 0 (failed) or 1, live outbox untouched, then abort
+ *   add_grow    : tx{count 1,cap 1} --stage_add--> count 1 (failed, first record intact) or 2 (array grown,
+ *                 first record preserved), establishes `active_cap >= active_count + tx.count`, then abort
+ *   commit      : tx{count 2} + `active_cap >= 2` --stage_commit--> exact counters / bytes / sequence ids
+ *   cap_boundary: active_count 1 + tx{count 1} at `MAX == 2` --stage_add--> must be rejected, nothing changes */
+static void harness_def(femu_fn_def_t *def) {
+  memset(def, 0, sizeof(*def));
+  def->name[0] = 'f';
+  def->entry_point[0] = 'f';
+  def->region[0] = 'u';
+  def->generation = 2U;
+  def->timeout_ms = 60000U;
+  def->retry_policy = femu_fn_retry_policy_disabled();
+  def->kind = FEMU_FN_TRIG_FIRESTORE;
+}
+
+/* A staged record as `fn_outbox_init_staged_record` leaves it for a 2-byte `{}` payload without params. */
+static void harness_record(femu_fn_event_record_t *rec, char event_id) {
+  static const femu_fn_event_record_t zero_record;
+  *rec = zero_record;
+  rec->event_id[0] = event_id;
+  rec->function_name[0] = 'f';
+  rec->entry_point[0] = 'f';
+  rec->trigger_type[0] = 'f';
+  rec->state = FEMU_FN_EV_PENDING;
+  rec->created_ms = 200ULL;
+  rec->next_due_ms = 200ULL;
+  char *json = (char *)malloc(3U);
+  __CPROVER_assume(json != NULL);
+  json[0] = '{';
+  json[1] = '}';
+  json[2] = '\0';
+  rec->event_json = json;
+  rec->event_json_len = 2U;
+}
+
+/* Live outbox whose active queue already has room for 2 records (the capacity `stage_add` reserves). */
+static void harness_outbox_cap2(femu_fn_outbox_t *ob) {
+  femu_fn_outbox_init(ob);
+  ob->active = (femu_fn_event_record_t *)malloc(2U * sizeof(femu_fn_event_record_t));
+  __CPROVER_assume(ob->active != NULL);
+  ob->active_cap = 2U;
+}
+
+/* 1. First `stage_add` into an empty transaction, for arbitrary prior byte usage (`0 .. 64 MiB`). */
+void proof_functions_outbox_stage_add_first(void) {
+  femu_fn_def_t def;
+  harness_def(&def);
+
+  femu_fn_outbox_t ob;
+  femu_fn_outbox_init(&ob);
+  uint64_t init_bytes = nondet_u64();
+  __CPROVER_assume(init_bytes <= FEMU_FN_MAX_ACTIVE_BYTES);
+  ob.active_bytes = init_bytes;
+
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  bool ok = femu_fn_outbox_stage_add(&ob, &tx, &def, "f", "a", "{}", 2U, "{}", 2U, 200ULL);
+
+  if (init_bytes > FEMU_FN_MAX_ACTIVE_BYTES - 4ULL) assert(!ok); /* byte budget: 2 + 2 must still fit */
+  if (!ok) {
+    assert(tx.count == 0U && tx.bytes == 0ULL);
+  } else {
+    assert(tx.count == 1U && tx.bytes == 4ULL && tx.cap >= 1U && tx.items != NULL);
+    assert(ob.active_cap >= ob.active_count + tx.count); /* reservation that makes commit infallible */
+    assert(tx.items[0].state == FEMU_FN_EV_PENDING && tx.items[0].attempt == 0U);
+    assert(tx.items[0].event_json != NULL && tx.items[0].event_json_len == 2U);
+    assert(tx.items[0].event_json[0] == '{' && tx.items[0].event_json[2] == '\0');
+    assert(tx.items[0].params_json != NULL && tx.items[0].params_json_len == 2U);
+    assert(tx.items[0].function_name[0] == 'f' && tx.items[0].event_id[0] == 'a');
+    assert(tx.items[0].created_ms == 200ULL && tx.items[0].generation == 2U);
+  }
+  /* Staging never touches the live queue, whether it succeeded or ran out of memory at any allocation. */
+  assert(ob.active_count == 0U && ob.pending_count == 0U);
+  assert(ob.active_bytes == init_bytes && ob.next_seq_id == 1ULL);
+
+  femu_fn_outbox_stage_abort(&tx);
+  assert(tx.count == 0U && tx.bytes == 0ULL && tx.cap == 0U && tx.items == NULL);
+  assert(ob.active_count == 0U && ob.pending_count == 0U);
+  assert(ob.active_bytes == init_bytes && ob.next_seq_id == 1ULL);
+
+  ob.active_bytes = 0ULL;
+  femu_fn_outbox_destroy(&ob); /* `--memory-leak-check`: abort + destroy release every allocation */
+}
+
+/* 2. Second `stage_add`, which must grow the staging array `1 -> 2` (copy, free old, OOM at any point). */
+void proof_functions_outbox_stage_add_grow(void) {
+  femu_fn_def_t def;
+  harness_def(&def);
+
+  femu_fn_outbox_t ob;
+  harness_outbox_cap2(&ob);
+  uint64_t init_bytes = nondet_u64();
+  __CPROVER_assume(init_bytes <= FEMU_FN_MAX_ACTIVE_BYTES - 2ULL); /* the first staged record was admitted */
+  ob.active_bytes = init_bytes;
+
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  tx.items = (femu_fn_event_record_t *)malloc(1U * sizeof(femu_fn_event_record_t));
+  __CPROVER_assume(tx.items != NULL);
+  harness_record(&tx.items[0], 'a');
+  tx.count = 1U;
+  tx.cap = 1U;
+  tx.bytes = 2ULL;
+  char *first_json = tx.items[0].event_json;
+
+  bool ok = femu_fn_outbox_stage_add(&ob, &tx, &def, "f", "b", "{}", 2U, NULL, 0U, 200ULL);
+
+  if (init_bytes > FEMU_FN_MAX_ACTIVE_BYTES - 4ULL) assert(!ok);
+  /* The already-staged record survives a failed OR successful second add, including the array move. */
+  assert(tx.count >= 1U && tx.items != NULL);
+  assert(tx.items[0].event_json == first_json && tx.items[0].event_json_len == 2U);
+  assert(tx.items[0].event_id[0] == 'a' && tx.items[0].state == FEMU_FN_EV_PENDING);
+  if (!ok) {
+    assert(tx.count == 1U && tx.bytes == 2ULL);
+  } else {
+    assert(tx.count == 2U && tx.bytes == 4ULL && tx.cap == 2U);
+    assert(ob.active_cap >= ob.active_count + tx.count);
+    assert(tx.items[1].event_json != NULL && tx.items[1].event_json != first_json);
+    assert(tx.items[1].event_json_len == 2U && tx.items[1].params_json == NULL);
+    assert(tx.items[1].event_id[0] == 'b' && tx.items[1].state == FEMU_FN_EV_PENDING);
+  }
+  assert(ob.active_count == 0U && ob.pending_count == 0U);
+  assert(ob.active_bytes == init_bytes && ob.next_seq_id == 1ULL);
+
+  femu_fn_outbox_stage_abort(&tx);
+  assert(tx.count == 0U && tx.bytes == 0ULL && tx.cap == 0U && tx.items == NULL);
+  assert(ob.active_count == 0U && ob.pending_count == 0U);
+  assert(ob.active_bytes == init_bytes && ob.next_seq_id == 1ULL);
+
+  ob.active_bytes = 0ULL;
+  femu_fn_outbox_destroy(&ob);
+}
+
+/* 3. `stage_commit` of 2 staged records: infallible (no allocation for the queue) and exact. */
+void proof_functions_outbox_stage_commit(void) {
+  femu_fn_outbox_t ob;
+  harness_outbox_cap2(&ob);
+  uint64_t init_bytes = nondet_u64();
+  __CPROVER_assume(init_bytes <= FEMU_FN_MAX_ACTIVE_BYTES - 4ULL); /* both staged records were admitted */
+  ob.active_bytes = init_bytes;
+
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  tx.items = (femu_fn_event_record_t *)malloc(2U * sizeof(femu_fn_event_record_t));
+  __CPROVER_assume(tx.items != NULL);
+  harness_record(&tx.items[0], 'a');
+  harness_record(&tx.items[1], '\0'); /* no event id: commit derives it from the invocation id */
+  tx.count = 2U;
+  tx.cap = 2U;
+  tx.bytes = 4ULL;
+  char *json_a = tx.items[0].event_json;
+  char *json_b = tx.items[1].event_json;
+
+  femu_fn_outbox_stage_commit(&ob, &tx);
+
+  assert(tx.count == 0U && tx.bytes == 0ULL && tx.cap == 0U && tx.items == NULL);
+  assert(ob.active_count == 2U && ob.pending_count == 2U && ob.active_count <= ob.active_cap);
+  assert(ob.active_bytes == init_bytes + 4ULL && ob.active_bytes <= FEMU_FN_MAX_ACTIVE_BYTES);
+  assert(ob.next_seq_id == 3ULL);
+  assert(ob.active[0].seq_id == 1ULL && ob.active[1].seq_id == 2ULL);
+  assert(ob.active[0].epoch == 1ULL && ob.active[1].epoch == 1ULL);
+  assert(ob.active[0].event_json == json_a && ob.active[1].event_json == json_b); /* ownership moved */
+  assert(ob.active[0].event_id[0] == 'a');
+  assert(ob.active[0].invocation_id[0] == 'i' && ob.active[1].invocation_id[6] == '2'); /* "inv-1-2" */
+  assert(ob.active[1].event_id[0] == 'i' && ob.active[1].event_id[6] == '2');
+  assert(ob.active[0].state == FEMU_FN_EV_PENDING && ob.active[1].state == FEMU_FN_EV_PENDING);
+
+  ob.active_bytes = 0ULL;
+  femu_fn_outbox_destroy(&ob);
+}
+
+/* 4. Record-count boundary at `FEMU_FN_MAX_ACTIVE_RECORDS == 2`: 1 live + 1 staged leaves no room for a third. */
+void proof_functions_outbox_stage_cap_boundary(void) {
+  femu_fn_def_t def;
+  harness_def(&def);
+
+  femu_fn_outbox_t ob;
+  harness_outbox_cap2(&ob);
+  harness_record(&ob.active[0], 's');
+  ob.active[0].seq_id = 1ULL;
+  ob.active[0].epoch = 1ULL;
+  ob.active_count = 1U;
+  ob.pending_count = 1U;
+  ob.active_bytes = 2ULL;
+  ob.next_seq_id = 2ULL;
+
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  tx.items = (femu_fn_event_record_t *)malloc(1U * sizeof(femu_fn_event_record_t));
+  __CPROVER_assume(tx.items != NULL);
+  harness_record(&tx.items[0], 'a');
+  tx.count = 1U;
+  tx.cap = 1U;
+  tx.bytes = 2ULL;
+  femu_fn_event_record_t *items_before = tx.items;
+
+  bool ok = femu_fn_outbox_stage_add(&ob, &tx, &def, "f", "b", "{}", 2U, NULL, 0U, 100ULL);
+  assert(!ok); /* 1 + 1 + 1 > 2 */
+  assert(tx.count == 1U && tx.bytes == 2ULL && tx.cap == 1U && tx.items == items_before);
+  assert(ob.active_count == 1U && ob.pending_count == 1U && ob.active_cap == 2U);
+  assert(ob.active_bytes == 2ULL && ob.next_seq_id == 2ULL);
+
+  femu_fn_outbox_stage_abort(&tx);
+  assert(tx.count == 0U && tx.items == NULL);
+  assert(ob.active_count == 1U && ob.pending_count == 1U);
+  assert(ob.active_bytes == 2ULL && ob.next_seq_id == 2ULL);
+  femu_fn_outbox_destroy(&ob);
+}
+#endif

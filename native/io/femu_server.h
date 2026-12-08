@@ -34,6 +34,9 @@ typedef struct {
   bool pinned_clock;         /* `true` = start frozen at `clock_start`; `false` = follow monotonic */
   femu_i128_t clock_start;
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
+  uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
+  const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
+  const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
 } femu_server_config_t;
 
 typedef struct {
@@ -92,6 +95,14 @@ typedef struct {
   bool active;
   int fd;
   bool is_control;
+  bool is_functions_port;
+  bool paused_fn_proxy;
+  bool paused_await_idle;
+  bool paused_reentrant;
+  bool in_event_loop;
+  bool await_idle_scope_all;
+  bool await_idle_keep_alive;
+  uint64_t await_idle_deadline_mono_ms;
   bool peer_eof;
   bool sent_100_continue;
   femu_conn_proto_t proto;
@@ -129,9 +140,11 @@ typedef struct {
   femu_event_loop_t loop;
   int control_listen_fd;
   int firestore_listen_fd;
+  int functions_listen_fd;
   int owner_stdin_fd;
   uint16_t bound_http_port;
   uint16_t bound_firestore_port;
+  uint16_t bound_functions_port;
   bool require_control_auth;
   bool stop_requested;
   bool fatal_error;
@@ -154,6 +167,7 @@ typedef struct {
   size_t inflight_h2_data_bytes;
 
   femu_conn_t conns[FEMU_SERVER_MAX_CONNS];
+  struct femu_fn_runtime *fn_rt;
 } femu_server_t;
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
@@ -165,5 +179,28 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms);
 
 /* Run reactor loop until `srv->stop_requested` becomes true */
 int femu_server_run(femu_server_t *srv);
+
+/* Internal server helpers shared with `femu_functions_runtime.c` */
+bool femu_server_send_conn_raw(femu_server_t *srv,
+                               femu_conn_t *c,
+                               const uint8_t *raw_bytes,
+                               size_t len,
+                               bool close_after);
+void femu_server_send_conn_json(femu_server_t *srv,
+                                femu_conn_t *c,
+                                uint16_t status,
+                                const char *reason,
+                                const char *json_cstr,
+                                bool keep_alive);
+void femu_server_send_conn_json_cors(femu_server_t *srv,
+                                     femu_conn_t *c,
+                                     uint16_t status,
+                                     const char *reason,
+                                     femu_slice_t origin_opt,
+                                     const char *json_cstr,
+                                     bool keep_alive);
+void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c);
+void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c);
+void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
 
 #endif

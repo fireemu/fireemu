@@ -1,0 +1,511 @@
+#ifndef FEMU_FUNCTIONS_H
+#define FEMU_FUNCTIONS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_clock.h"
+#include "femu_functions_pal.h"
+#include "FemuFunctionsSpec.h"
+
+/* --- Milestone 7: Firebase Cloud Functions Domain Core, Schedule, Dotenv, & EventOutbox --- */
+
+#ifndef FEMU_FN_MAX_ACTIVE_RECORDS
+#define FEMU_FN_MAX_ACTIVE_RECORDS 4096U
+#endif
+#ifndef FEMU_FN_MAX_ACTIVE_BYTES
+#define FEMU_FN_MAX_ACTIVE_BYTES (64ULL * 1024ULL * 1024ULL)
+#endif
+#ifndef FEMU_FN_MAX_HISTORY_RECORDS
+#define FEMU_FN_MAX_HISTORY_RECORDS 1000U
+#endif
+#ifndef FEMU_FN_MAX_DEAD_LETTERS
+#define FEMU_FN_MAX_DEAD_LETTERS 500U
+#endif
+#ifndef FEMU_FN_MAX_LOG_RECORDS
+#define FEMU_FN_MAX_LOG_RECORDS 1000U
+#endif
+#ifndef FEMU_FN_MAX_LOG_MSG_BYTES
+#define FEMU_FN_MAX_LOG_MSG_BYTES 65536U
+#endif
+#define FEMU_FN_MAX_LOG_BYTES (8ULL * 1024ULL * 1024ULL)
+#define FEMU_FN_MAX_FRAME_BYTES (16U * 1024U * 1024U)
+#define FEMU_FN_MAX_FRAME_DIGITS 8U
+#define FEMU_FN_MAX_CATCH_UP_RUNS 1000U
+#ifndef FEMU_FN_LOOP_WARN_THRESHOLD
+#define FEMU_FN_LOOP_WARN_THRESHOLD 100U
+#endif
+#define FEMU_FN_LOOP_WARN_WINDOW_MS 5000ULL
+
+#ifndef FEMU_FN_MAX_PATTERN_SEGS
+#define FEMU_FN_MAX_PATTERN_SEGS 64U
+#endif
+#define FEMU_FN_MAX_PATTERN_CAPTURES 32U
+#define FEMU_FN_MAX_FUNCTIONS 256U
+#define FEMU_FN_MAX_ENV_VARS 256U
+
+/* Event states matching `FemuFunctionsSpec.fst` & `FunctionsOutboxLifecycle.tla`: */
+typedef enum {
+  FEMU_FN_EV_PENDING = 0,
+  FEMU_FN_EV_LEASED = 1,
+  FEMU_FN_EV_RUNNING = 2,
+  FEMU_FN_EV_RETRY_WAITING = 3,
+  FEMU_FN_EV_SUCCEEDED = 4,
+  FEMU_FN_EV_DEAD_LETTERED = 5,
+  FEMU_FN_EV_CANCELLED = 6,
+  FEMU_FN_EV_DISCARDED_STALE_EPOCH = 7
+} femu_fn_event_state_t;
+
+/* Event actions matching `FemuFunctionsSpec_fn_event_step` (`0..=7`): */
+typedef enum {
+  FEMU_FN_ACT_LEASE = 0,
+  FEMU_FN_ACT_START = 1,
+  FEMU_FN_ACT_COMPLETE_OK = 2,
+  FEMU_FN_ACT_SCHEDULE_RETRY = 3,
+  FEMU_FN_ACT_DEAD_LETTER = 4,
+  FEMU_FN_ACT_PROMOTE_DUE = 5,
+  FEMU_FN_ACT_CANCEL = 6,
+  FEMU_FN_ACT_EPOCH_RESET = 7
+} femu_fn_event_action_t;
+
+/* 1. Firestore Document Trigger PathPattern (`fireemu-core-functions/src/pattern.rs`) */
+typedef enum {
+  FEMU_FN_SEG_LITERAL = 0,
+  FEMU_FN_SEG_SINGLE_WILDCARD = 1, /* `*` */
+  FEMU_FN_SEG_MULTI_WILDCARD = 2,  /* `**` (final segment only) */
+  FEMU_FN_SEG_CAPTURE = 3,         /* `{param}` or `{param=*}` */
+  FEMU_FN_SEG_MULTI_CAPTURE = 4    /* `{name=**}` (final segment only) */
+} femu_fn_seg_kind_t;
+
+typedef struct {
+  femu_fn_seg_kind_t kind;
+  char text[128]; /* literal value or capture variable name */
+} femu_fn_pattern_seg_t;
+
+typedef struct {
+  uint32_t seg_count;
+  bool ends_with_multi;
+  femu_fn_pattern_seg_t segs[FEMU_FN_MAX_PATTERN_SEGS];
+} femu_fn_pattern_t;
+
+typedef struct {
+  char name[128];
+  const char *value_ptr; /* zero-copy slice into matched `doc_path` (never truncated) */
+  size_t value_len;
+} femu_fn_capture_pair_t;
+
+typedef struct {
+  uint32_t count;
+  femu_fn_capture_pair_t items[FEMU_FN_MAX_PATTERN_CAPTURES];
+} femu_fn_captures_t;
+
+bool femu_fn_pattern_parse(const char *raw,
+                           size_t raw_len,
+                           femu_fn_pattern_t *out,
+                           char *err_buf,
+                           size_t err_cap);
+bool femu_fn_pattern_is_document(const femu_fn_pattern_t *pat);
+bool femu_fn_pattern_match(const femu_fn_pattern_t *pat,
+                           const char *doc_path,
+                           size_t doc_path_len,
+                           femu_fn_captures_t *out_caps);
+
+/* 2. Dotenv & User Environment Loader (`fireemu-core-functions/src/env.rs`) */
+typedef struct {
+  char *key;
+  char *value;
+  bool is_secret;
+} femu_fn_env_entry_t;
+
+typedef struct {
+  size_t count;
+  size_t cap;
+  femu_fn_env_entry_t *entries;
+} femu_fn_env_t;
+
+void femu_fn_env_init(femu_fn_env_t *env);
+void femu_fn_env_destroy(femu_fn_env_t *env);
+bool femu_fn_env_validate_user_key(const char *key,
+                                   size_t key_len,
+                                   char *err_buf,
+                                   size_t err_cap);
+bool femu_fn_env_set(femu_fn_env_t *env,
+                     const char *key,
+                     size_t key_len,
+                     const char *val,
+                     size_t val_len,
+                     bool is_secret);
+const char *femu_fn_env_get(const femu_fn_env_t *env, const char *key);
+bool femu_fn_dotenv_parse(const char *content,
+                          size_t content_len,
+                          bool validate_keys,
+                          bool is_secret,
+                          femu_fn_env_t *io_env,
+                          char *err_buf,
+                          size_t err_cap);
+bool femu_fn_dotenv_load_dir(const char *functions_dir,
+                             const char *project_id,
+                             femu_fn_env_t *out_env,
+                             char *err_buf,
+                             size_t err_cap);
+
+/* 3. 5-Field Unix Cron + App Engine Groc Schedule (`fireemu-core-functions/src/cron.rs`) */
+typedef enum {
+  FEMU_FN_SCHED_CRON = 0,
+  FEMU_FN_SCHED_INTERVAL = 1,
+  FEMU_FN_SCHED_GROC_MONTH_DAYS = 2,
+  FEMU_FN_SCHED_GROC_ORDINAL_WEEKDAY = 3
+} femu_fn_schedule_kind_t;
+
+typedef enum {
+  FEMU_FN_TZ_RULE_FIXED = 0,
+  FEMU_FN_TZ_RULE_TZIF = 1
+} femu_fn_tz_rule_t;
+
+typedef struct femu_fn_tzif_zone femu_fn_tzif_zone_t;
+
+typedef struct {
+  femu_fn_schedule_kind_t kind;
+  femu_fn_tz_rule_t tz_rule;
+  int32_t tz_offset_sec;     /* fixed offset in seconds east of UTC when `tz_rule == FIXED` */
+  int32_t tz_dst_offset_sec; /* reserved / secondary offset */
+  const femu_fn_tzif_zone_t *tz_zone; /* interned RFC 8536 IANA TZif v2/v3 + POSIX rule */
+  char tz_name[64];
+  /* 5-field Cron bitmasks: */
+  uint64_t cron_minutes; /* bits 0..59 */
+  uint32_t cron_hours;   /* bits 0..23 */
+  uint32_t cron_dom;     /* bits 1..31 */
+  uint16_t cron_months;  /* bits 1..12 */
+  uint8_t cron_dow;      /* bits 0..6 (0=Sunday..6=Saturday) */
+  bool dom_restricted;
+  bool dow_restricted;
+  /* Groc `every N minutes|hours`: */
+  uint64_t interval_ms;
+  bool synchronized; /* `synchronized` keyword -> top-of-day anchor */
+  /* Groc `1,15 of jan,jul HH:MM` & `1st,3rd friday of month|quarter HH:MM`: */
+  uint32_t groc_dom_mask;     /* bits 1..31 */
+  uint8_t groc_ordinals_mask; /* bits 1..5 (bit 5 = fifth, bit 6 = `last`) */
+  uint8_t groc_dow_mask;      /* bits 0..6 */
+  uint16_t groc_months_mask;  /* bits 1..12 */
+  uint8_t groc_hour;
+  uint8_t groc_minute;
+} femu_fn_schedule_t;
+
+bool femu_fn_tz_fixed_offset_seconds(const char *tz, int32_t *out_offset_sec);
+bool femu_fn_schedule_parse(const char *expr,
+                            const char *tz_opt,
+                            femu_fn_schedule_t *out,
+                            char *err_buf,
+                            size_t err_cap);
+bool femu_fn_schedule_next_after(const femu_fn_schedule_t *sched,
+                                 int64_t after_epoch_ms,
+                                 int64_t *out_next_ms);
+bool femu_fn_schedule_runs_between(const femu_fn_schedule_t *sched,
+                                   int64_t from_exclusive_ms,
+                                   int64_t to_inclusive_ms,
+                                   uint32_t max_runs,
+                                   int64_t *out_runs_ms,
+                                   uint32_t *out_count,
+                                   bool *out_truncated);
+
+/* 4. RetryPolicy (`fireemu-core-events/src/retry.rs`) */
+typedef struct {
+  uint32_t max_attempts;
+  uint64_t min_backoff_ms;
+  uint64_t max_backoff_ms;
+  uint32_t max_doublings;
+} femu_fn_retry_policy_t;
+
+femu_fn_retry_policy_t femu_fn_retry_policy_disabled(void);
+femu_fn_retry_policy_t femu_fn_retry_policy_enabled_default(void);
+uint64_t femu_fn_retry_backoff_for_failure(const femu_fn_retry_policy_t *pol, uint32_t failed_attempt);
+
+/* 5. Function Manifest & Trigger Registry */
+typedef enum {
+  FEMU_FN_TRIG_HTTPS = 0,
+  FEMU_FN_TRIG_CALLABLE = 1,
+  FEMU_FN_TRIG_FIRESTORE = 2,
+  FEMU_FN_TRIG_STORAGE = 3,
+  FEMU_FN_TRIG_AUTH = 4,
+  FEMU_FN_TRIG_AUTH_BLOCKING = 5,
+  FEMU_FN_TRIG_PUBSUB = 6,
+  FEMU_FN_TRIG_SCHEDULE = 7
+} femu_fn_trigger_kind_t;
+
+typedef enum {
+  FEMU_FN_FS_CREATED = 0,
+  FEMU_FN_FS_UPDATED = 1,
+  FEMU_FN_FS_DELETED = 2,
+  FEMU_FN_FS_WRITTEN = 3
+} femu_fn_fs_event_t;
+
+typedef enum {
+  FEMU_FN_ST_FINALIZED = 0,
+  FEMU_FN_ST_DELETED = 1,
+  FEMU_FN_ST_METADATA_UPDATED = 2,
+  FEMU_FN_ST_ARCHIVED = 3
+} femu_fn_storage_event_t;
+
+typedef enum {
+  FEMU_FN_AUTH_CREATE = 0,
+  FEMU_FN_AUTH_DELETE = 1
+} femu_fn_auth_event_t;
+
+typedef enum {
+  FEMU_FN_BLOCK_BEFORE_CREATE = 0,
+  FEMU_FN_BLOCK_BEFORE_SIGN_IN = 1,
+  FEMU_FN_BLOCK_BEFORE_SEND_EMAIL = 2,
+  FEMU_FN_BLOCK_BEFORE_SEND_SMS = 3
+} femu_fn_blocking_event_t;
+
+typedef struct {
+  char name[128];        /* flattened export id (`group-fn`) */
+  char entry_point[128]; /* dotted export path (`group.fn`) */
+  char region[64];       /* default `us-central1` */
+  uint8_t generation;    /* 1 or 2 */
+  uint32_t timeout_ms;   /* default 60000 */
+  bool retry_enabled;
+  femu_fn_retry_policy_t retry_policy;
+  femu_fn_trigger_kind_t kind;
+
+  /* Callable options */
+  bool enforce_app_check;
+  bool consume_app_check_token;
+
+  /* Firestore trigger options */
+  femu_fn_fs_event_t fs_event;
+  bool fs_with_auth_context;
+  bool fs_protobuf_payload;
+  char fs_database[64];
+  char fs_namespace[64];
+  char fs_document_raw[256];
+  femu_fn_pattern_t fs_pattern;
+
+  /* Storage trigger options */
+  femu_fn_storage_event_t st_event;
+  char st_bucket[128];
+
+  /* Auth / Blocking Auth trigger options */
+  femu_fn_auth_event_t auth_event;
+  femu_fn_blocking_event_t blocking_event;
+  bool blocking_id_token;
+  bool blocking_access_token;
+  bool blocking_refresh_token;
+
+  /* Pub/Sub trigger options */
+  char pubsub_topic[128];
+
+  /* Schedule trigger options */
+  char schedule_expr[128];
+  char schedule_tz[64];
+  femu_fn_schedule_t schedule;
+  bool has_last_scheduled;
+  int64_t last_scheduled_ms;
+} femu_fn_def_t;
+
+typedef struct {
+  uint32_t count;
+  uint32_t cap;
+  femu_fn_def_t *defs;
+} femu_fn_registry_t;
+
+void femu_fn_registry_init(femu_fn_registry_t *reg);
+void femu_fn_registry_destroy(femu_fn_registry_t *reg);
+bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
+                                         const char *manifest_json,
+                                         size_t manifest_len,
+                                         const char *default_bucket,
+                                         int64_t anchor_now_ms,
+                                         char *err_buf,
+                                         size_t err_cap);
+const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name);
+const femu_fn_def_t *femu_fn_registry_find_http(const femu_fn_registry_t *reg,
+                                                const char *region,
+                                                const char *name);
+const femu_fn_def_t *femu_fn_registry_find_blocking(const femu_fn_registry_t *reg,
+                                                    femu_fn_blocking_event_t ev);
+
+/* Initial heap capacities of the active queue and of a staging transaction (both grow by doubling).
+ * Overridable so bounded model checking can exercise the growth path with tiny arrays. */
+#ifndef FEMU_FN_ACTIVE_INIT_CAP
+#define FEMU_FN_ACTIVE_INIT_CAP 32U
+#endif
+#ifndef FEMU_FN_TX_INIT_CAP
+#define FEMU_FN_TX_INIT_CAP 8U
+#endif
+
+#ifndef FEMU_FN_REC_ID_CAP
+#define FEMU_FN_REC_ID_CAP 64U
+#endif
+#ifndef FEMU_FN_REC_NAME_CAP
+#define FEMU_FN_REC_NAME_CAP 128U
+#endif
+#ifndef FEMU_FN_REC_TRIG_CAP
+#define FEMU_FN_REC_TRIG_CAP 32U
+#endif
+#ifndef FEMU_FN_REC_ERR_CAP
+#define FEMU_FN_REC_ERR_CAP 256U
+#endif
+
+/* 6. EventOutbox, Retained History Ring, Dead-Letter Ring, & Worker Log Ring */
+typedef struct {
+  uint64_t seq_id;
+  uint64_t epoch;
+  char invocation_id[FEMU_FN_REC_ID_CAP];
+  char event_id[FEMU_FN_REC_ID_CAP];
+  char function_name[FEMU_FN_REC_NAME_CAP];
+  char entry_point[FEMU_FN_REC_NAME_CAP];
+  char trigger_type[FEMU_FN_REC_TRIG_CAP]; /* "firestore", "storage", "auth", "pubsub", "schedule" */
+  uint8_t generation;
+  uint32_t timeout_ms;
+  femu_fn_retry_policy_t retry;
+  femu_fn_event_state_t state;
+  uint32_t attempt;
+  uint64_t created_ms;
+  uint64_t next_due_ms;
+  uint64_t started_ms;
+  uint64_t finished_ms;
+  char *event_json;
+  size_t event_json_len;
+  char *params_json; /* Firestore path captures `{"docId":"..."}` */
+  size_t params_json_len;
+  char last_error[FEMU_FN_REC_ERR_CAP];
+} femu_fn_event_record_t;
+
+typedef struct {
+  uint64_t seq;
+  uint64_t timestamp_ms;
+  char severity[16];
+  char function_name[FEMU_FN_REC_NAME_CAP];
+  char invocation_id[FEMU_FN_REC_ID_CAP];
+  char *message;
+  size_t message_len;
+} femu_fn_log_entry_t;
+
+typedef struct {
+  uint64_t epoch;
+  uint64_t next_seq_id;
+  bool background_triggers_enabled;
+
+  /* Active non-terminal queue (`<= 4096` records, `<= 64 MiB` payload bytes) */
+  uint32_t active_count;
+  uint32_t active_cap;
+  uint64_t active_bytes;
+  uint32_t pending_count;
+  uint32_t leased_count;
+  uint32_t running_count;
+  uint32_t retry_waiting_count;
+  femu_fn_event_record_t *active;
+
+  /* Retained terminal history ring (`1000` records, heap-allocated on demand) */
+  uint32_t history_head;
+  uint32_t history_count;
+  femu_fn_event_record_t *history;
+
+  /* Retained dead-letter ring (`500` records, heap-allocated on demand) */
+  uint32_t dead_head;
+  uint32_t dead_count;
+  femu_fn_event_record_t *dead_letters;
+
+  /* Worker log ring (`1000` entries, `<= 8 MiB`, heap-allocated on demand) */
+  uint64_t next_log_seq;
+  uint32_t log_head;
+  uint32_t log_count;
+  uint64_t log_bytes;
+  femu_fn_log_entry_t *logs;
+
+  /* Sliding-window background trigger rate loop detector (`>= 100` in `5000 ms`) */
+  uint64_t recent_enqueue_ms[FEMU_FN_LOOP_WARN_THRESHOLD];
+  uint32_t recent_head;
+  uint32_t recent_count;
+  uint32_t loop_warnings_emitted;
+} femu_fn_outbox_t;
+
+void femu_fn_outbox_init(femu_fn_outbox_t *ob);
+void femu_fn_outbox_destroy(femu_fn_outbox_t *ob);
+
+bool femu_fn_outbox_can_enqueue(const femu_fn_outbox_t *ob,
+                                uint32_t add_records,
+                                uint64_t add_bytes);
+
+/* Two-phase atomic Outbox staging transaction:
+ * Reserves capacity (`<= 4096` records, `<= 64 MiB` bytes) and pre-allocates all payloads
+ * BEFORE committing the source store mutation; `femu_fn_outbox_stage_commit` is infallible. */
+typedef struct {
+  femu_fn_event_record_t *items;
+  uint32_t count;
+  uint32_t cap;
+  uint64_t bytes;
+} femu_fn_outbox_tx_t;
+
+void femu_fn_outbox_stage_begin(femu_fn_outbox_tx_t *tx);
+bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
+                              femu_fn_outbox_tx_t *tx,
+                              const femu_fn_def_t *def,
+                              const char *trigger_type,
+                              const char *event_id,
+                              const char *event_json,
+                              size_t event_json_len,
+                              const char *params_json,
+                              size_t params_json_len,
+                              uint64_t now_ms);
+void femu_fn_outbox_stage_commit(femu_fn_outbox_t *ob, femu_fn_outbox_tx_t *tx);
+void femu_fn_outbox_stage_abort(femu_fn_outbox_tx_t *tx);
+
+bool femu_fn_outbox_enqueue(femu_fn_outbox_t *ob,
+                            const femu_fn_def_t *def,
+                            const char *trigger_type,
+                            const char *event_id,
+                            const char *event_json,
+                            size_t event_json_len,
+                            const char *params_json,
+                            size_t params_json_len,
+                            uint64_t now_ms,
+                            uint64_t *out_seq_id);
+/* Lease next `Pending` event (transitions `Pending -> Leased -> Running`, incrementing `attempt`). */
+const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox_t *ob,
+                                                                  uint64_t now_ms);
+bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
+                             uint64_t seq_id,
+                             bool ok,
+                             const char *err_msg,
+                             uint64_t now_ms);
+/* Re-queue or fail all currently `Leased`/`Running` events when the Node worker crashes/restarts. */
+void femu_fn_outbox_on_worker_crash(femu_fn_outbox_t *ob,
+                                    const char *reason,
+                                    uint64_t now_ms);
+/* Promote due `RetryWaiting` events (`due_ms <= now_ms`) to `Pending`; returns count promoted. */
+uint32_t femu_fn_outbox_promote_due_retries(femu_fn_outbox_t *ob, uint64_t now_ms);
+/* Bump runtime epoch on `:restore` / `/reset`, discarding all active records as `DiscardedStaleEpoch`. */
+void femu_fn_outbox_bump_epoch_and_clear(femu_fn_outbox_t *ob,
+                                         bool clear_history_and_logs,
+                                         uint64_t now_ms);
+
+bool femu_fn_outbox_is_quiescent(const femu_fn_outbox_t *ob,
+                                 bool scope_all,
+                                 uint32_t active_http_count);
+
+void femu_fn_outbox_append_log(femu_fn_outbox_t *ob,
+                               uint64_t timestamp_ms,
+                               const char *severity,
+                               const char *function_name,
+                               const char *invocation_id,
+                               const char *message,
+                               size_t message_len);
+
+const char *femu_fn_event_state_name(femu_fn_event_state_t st);
+
+/* 7. Deterministic Event IDs & IPC Helpers */
+void femu_fn_event_id_uuid(const char *seed, char out_uuid[37]);
+void femu_fn_storage_event_id(const char *seed, char out_id[32]);
+void femu_fn_pubsub_subscription_id(const char *project_id,
+                                    const char *region,
+                                    const char *fn_name,
+                                    uint8_t generation,
+                                    const char *topic,
+                                    char *out_buf,
+                                    size_t out_cap);
+uint16_t femu_fn_https_error_status_from_name(const char *code_name, const char **out_grpc_status);
+
+#endif

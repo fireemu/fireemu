@@ -27,10 +27,18 @@
 #include "femu_order_key.h"
 #include "femu_re2.h"
 #include "femu_cel.h"
+#include "femu_functions.h"
+#include "femu_functions_runtime.h"
 #include "femu_server.h"
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FEMU_TEST_NOINLINE __attribute__((noinline))
+#else
+#define FEMU_TEST_NOINLINE
+#endif
 
 #define CHECK(cond)                                                               \
   do {                                                                            \
@@ -53,7 +61,7 @@ static int compare_values_via_keys(femu_arena_t *arena,
   return femu_compare_order_keys(ka, kb);
 }
 
-static void test_arena_lifecycle_and_checkpoints(void) {
+static FEMU_TEST_NOINLINE void test_arena_lifecycle_and_checkpoints(void) {
   femu_arena_t arena;
   CHECK(!femu_arena_init(NULL, 64U));
   CHECK(femu_arena_init(&arena, 64U));
@@ -179,7 +187,7 @@ static void test_arena_lifecycle_and_checkpoints(void) {
   }
 }
 
-static void test_utf8_and_firestore_paths(void) {
+static FEMU_TEST_NOINLINE void test_utf8_and_firestore_paths(void) {
   /* Valid ASCII + multi-byte + astral UTF-8 & UTF-16 unit counting */
   /* "abc" (3 units) + U+FF10 FULLWIDTH DIGIT ZERO (EF BC 90, 1 unit) + U+1F600 (F0 9F 98 80, 2 units) */
   const uint8_t mixed[] = {'a', 'b', 'c', 0xEF, 0xBC, 0x90, 0xF0, 0x9F, 0x98, 0x80,
@@ -259,7 +267,7 @@ static void test_utf8_and_firestore_paths(void) {
   }
 }
 
-static void test_order_key_tricky_boundaries(void) {
+static FEMU_TEST_NOINLINE void test_order_key_tricky_boundaries(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 4096U));
 
@@ -660,7 +668,7 @@ static size_t split_tsv_cols(char *line, char *cols[], size_t max_cols) {
   return n;
 }
 
-static void run_pict_utf8_resource_path(void) {
+static FEMU_TEST_NOINLINE void run_pict_utf8_resource_path(void) {
   FILE *fp = fopen("verification/pict/utf8-resource-path.tsv", "r");
   CHECK(fp != NULL);
   char line[1024];
@@ -865,7 +873,7 @@ static size_t append_varint64(uint8_t *dst, uint64_t v) {
   return n;
 }
 
-static void run_pict_protobuf_wire(void) {
+static FEMU_TEST_NOINLINE void run_pict_protobuf_wire(void) {
   FILE *fp = fopen("verification/pict/protobuf-wire.tsv", "r");
   CHECK(fp != NULL);
   char line[1024];
@@ -1088,7 +1096,7 @@ static void make_sample_value(femu_arena_t *arena, const char *kind, femu_value_
   }
 }
 
-static void run_pict_firestore_order_key(void) {
+static FEMU_TEST_NOINLINE void run_pict_firestore_order_key(void) {
   FILE *fp = fopen("verification/pict/firestore-order-key.tsv", "r");
   CHECK(fp != NULL);
   char line[1024];
@@ -1175,7 +1183,7 @@ static void fmt_shared_key(int n, char out[21]) {
   snprintf(out, 21U, "prefix_shared_%06d", n);
 }
 
-static void test_cow_btree_snapshots_and_splits(void) {
+static FEMU_TEST_NOINLINE void test_cow_btree_snapshots_and_splits(void) {
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
 
@@ -1284,7 +1292,7 @@ static void test_cow_btree_snapshots_and_splits(void) {
   femu_btree_destroy(&tree);
 }
 
-static void run_pict_cow_btree_range(void) {
+static FEMU_TEST_NOINLINE void run_pict_cow_btree_range(void) {
   FILE *fp = fopen("verification/pict/cow-btree-range.tsv", "r");
   CHECK(fp != NULL);
   char line[1024];
@@ -1408,7 +1416,7 @@ static void run_pict_cow_btree_range(void) {
   CHECK(rows == 23U);
 }
 
-static void test_json_codec_and_zero_copy(void) {
+static FEMU_TEST_NOINLINE void test_json_codec_and_zero_copy(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 8192U));
 
@@ -1445,7 +1453,7 @@ static void test_json_codec_and_zero_copy(void) {
   femu_arena_destroy(&arena);
 }
 
-static void run_pict_json_codec(void) {
+static FEMU_TEST_NOINLINE void run_pict_json_codec(void) {
   FILE *fp = fopen("verification/pict/json-codec.tsv", "r");
   CHECK(fp != NULL);
   char line[1024];
@@ -1553,7 +1561,7 @@ static void run_pict_json_codec(void) {
   CHECK(rows == 48U);
 }
 
-static void test_crypto_hashes_base64_and_jwt(void) {
+static FEMU_TEST_NOINLINE void test_crypto_hashes_base64_and_jwt(void) {
   /* 1. FIPS 180-4 SHA-256 standard vectors ("", "abc", 56-byte 2-block message) */
   uint8_t dig[32];
   static const uint8_t kShaEmpty[32] = {
@@ -1597,7 +1605,7 @@ static void test_crypto_hashes_base64_and_jwt(void) {
   femu_arena_destroy(&arena);
 }
 
-static void run_pict_crypto_jwt(void) {
+static FEMU_TEST_NOINLINE void run_pict_crypto_jwt(void) {
   FILE *fp = fopen("verification/pict/crypto-jwt.tsv", "r");
   CHECK(fp != NULL);
   char line[1024];
@@ -1763,7 +1771,7 @@ static bool match_hex32(const uint8_t d[32], const char *hex64) {
   return true;
 }
 
-static void test_m2_mutation_boundaries(void) {
+static FEMU_TEST_NOINLINE void test_m2_mutation_boundaries(void) {
   /* 1. SHA-256 exact 55 / 56 / 57 / 64-byte padding block boundaries (`buf_used > 56U`) */
   uint8_t abuf[64];
   memset(abuf, 'a', sizeof(abuf));
@@ -1862,7 +1870,7 @@ static void test_m2_mutation_boundaries(void) {
 #endif
 }
 
-static void test_m2_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m2_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 32768U));
 
@@ -2037,7 +2045,7 @@ static void record_timer_fire(const femu_timer_entry_t *entry, void *user_ctx) {
   }
 }
 
-static void test_m3_clock_rfc3339_and_timers(void) {
+static FEMU_TEST_NOINLINE void test_m3_clock_rfc3339_and_timers(void) {
   /* 1. 128-bit checked arithmetic boundaries (`i128::MIN`, `i128::MAX`, carry/borrow) */
   femu_i128_t i128_max = {INT64_MAX, UINT64_MAX};
   femu_i128_t i128_min = {INT64_MIN, 0ULL};
@@ -2139,7 +2147,7 @@ static void test_m3_clock_rfc3339_and_timers(void) {
   (void)unlink(rpath);
 }
 
-static void run_pict_virtual_clock_rfc3339(void) {
+static FEMU_TEST_NOINLINE void run_pict_virtual_clock_rfc3339(void) {
   FILE *fp = fopen("verification/pict/virtual-clock-rfc3339.tsv", "r");
   CHECK(fp != NULL);
   char line[512];
@@ -2274,7 +2282,7 @@ static void run_pict_virtual_clock_rfc3339(void) {
   CHECK(rows == 54U);
 }
 
-static void run_pict_http_h2c_grpc_wire(void) {
+static FEMU_TEST_NOINLINE void run_pict_http_h2c_grpc_wire(void) {
   FILE *fp = fopen("verification/pict/http-h2c-grpc-wire.tsv", "r");
   CHECK(fp != NULL);
   char line[512];
@@ -2472,7 +2480,7 @@ static size_t loopback_exchange(femu_server_t *srv,
   return got;
 }
 
-static void test_m3_live_loopback_server_e2e(void) {
+static FEMU_TEST_NOINLINE void test_m3_live_loopback_server_e2e(void) {
   char ready_path[256];
   snprintf(ready_path, sizeof(ready_path), "build/e2e_ready_%ld.json", (long)getpid());
   (void)unlink(ready_path);
@@ -2658,7 +2666,7 @@ static void test_m3_live_loopback_server_e2e(void) {
   CHECK(stat(ready_path, &st) != 0);
 }
 
-static void test_m3_mutation_boundaries(void) {
+static FEMU_TEST_NOINLINE void test_m3_mutation_boundaries(void) {
   /* 1. `u64_to_i64_bits`, `unix_secs == 0`, and `days_from_civil` / `civil_from_days` month 1..3 boundaries */
   femu_i128_t z = femu_i128_from_sec_nanos(0LL, 0U);
   char fmt[FEMU_RFC3339_MAX_BYTES];
@@ -2790,7 +2798,7 @@ static void test_m3_mutation_boundaries(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m3_r1_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m3_r1_review_regressions(void) {
   /* 1. Invalid `project_id` rejected before `ready.json`; headerless HTTP/1.0 & `204` no `Content-Length` */
   femu_server_config_t bad_cfg;
   memset(&bad_cfg, 0, sizeof(bad_cfg));
@@ -3037,7 +3045,7 @@ static void test_m3_r1_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m3_r2_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
   /* 1. Failed `femu_server_init` on out-of-range `clock_start` MUST NOT close `STDIN_FILENO` (`fd 0`),
         and extreme civil-date inputs MUST NOT trigger signed overflow UB! */
   int stdin_fl_before = fcntl(STDIN_FILENO, F_GETFD, 0);
@@ -3433,7 +3441,7 @@ static void test_m3_r2_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m3_r3_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m3_r3_review_regressions(void) {
   /* 1. `VirtualClock` RFC 3339 ceiling clamping while `following == true` + `resume_ex` wall re-anchoring */
   femu_vclock_t vc;
   femu_i128_t near_9999;
@@ -3593,7 +3601,7 @@ static void test_m3_r3_review_regressions(void) {
 }
 
 
-static void test_m3_r4_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m3_r4_review_regressions(void) {
   /* 1. Clamped `VirtualClock` (`range = [0..10]`) at `reading = 20`: rewinding `set(2, allow=true)` OR
         `restore_session_time(2, following=true)` at `reading = 20` MUST hold at `2` (not jump to `10`!) */
   femu_vclock_t vc;
@@ -3798,7 +3806,7 @@ static void test_m3_r4_review_regressions(void) {
   femu_server_destroy(&srv);
 }
 
-static void run_pict_re2_nfa_regex(void) {
+static FEMU_TEST_NOINLINE void run_pict_re2_nfa_regex(void) {
   FILE *fp = fopen("verification/pict/re2-nfa-regex.tsv", "r");
   CHECK(fp != NULL);
   char line[512];
@@ -3945,7 +3953,7 @@ static bool test_cel_doc_lookup_cb(void *user_ctx,
       femu_slice_from_cstr("(default)"), canonical_path, &fmap, arena, out_doc_map);
 }
 
-static void run_pict_cel_security_rules(void) {
+static FEMU_TEST_NOINLINE void run_pict_cel_security_rules(void) {
   FILE *fp = fopen("verification/pict/cel-security-rules.tsv", "r");
   CHECK(fp != NULL);
   char line[512];
@@ -4119,7 +4127,7 @@ static void run_pict_cel_security_rules(void) {
   CHECK(rows == 36U);
 }
 
-static void run_pict_firestore_service_ops(void) {
+static FEMU_TEST_NOINLINE void run_pict_firestore_service_ops(void) {
   FILE *fp = fopen("verification/pict/firestore-service-ops.tsv", "r");
   CHECK(fp != NULL);
   char line[512];
@@ -4307,7 +4315,7 @@ static void run_pict_firestore_service_ops(void) {
   CHECK(rows == 22U);
 }
 
-static void test_m4_e2e_auth_rules_firestore_storage_snapshots(void) {
+static FEMU_TEST_NOINLINE void test_m4_e2e_auth_rules_firestore_storage_snapshots(void) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-fireemu";
@@ -4542,7 +4550,7 @@ static bool m4_test_doc_lookup_cb(void *user_ctx,
   return true;
 }
 
-static void test_m4_mutation_boundary_edges(void) {
+static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 65536U));
 
@@ -4759,7 +4767,7 @@ static void test_m4_mutation_boundary_edges(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m4_r1_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
 
@@ -5261,7 +5269,7 @@ static void test_m4_r1_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m4_r2_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m4_r2_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
 
@@ -5550,7 +5558,7 @@ static bool test_failing_csprng_cb(uint8_t *out, size_t len) {
   return false;
 }
 
-static void test_m4_r3_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m4_r3_review_regressions(void) {
   /* 1. CSPRNG failure MUST fail `femu_services_init_with_csprng` closed without hardcoded JWT secret fallback! */
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -5611,7 +5619,7 @@ static void test_m4_r3_review_regressions(void) {
   femu_btree_destroy(&ftree);
 }
 
-static void test_m4_r4_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
   femu_services_t svc;
@@ -6195,7 +6203,7 @@ static void m5_h2_pump_collect(int fd,
   }
 }
 
-static void run_pict_firestore_tx_agg_vector(void) {
+static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
   FILE *fp = fopen("verification/pict/firestore-tx-agg-vector.tsv", "r");
   CHECK(fp != NULL);
   char line[512];
@@ -6641,7 +6649,7 @@ static void run_pict_firestore_tx_agg_vector(void) {
   CHECK(rows == 33U);
 }
 
-static void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
+static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 524288U));
 
@@ -7065,7 +7073,7 @@ static void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m5_r1_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
 
@@ -7395,7 +7403,7 @@ static void test_m5_r1_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m5_r2_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
 
@@ -7614,7 +7622,7 @@ static void test_m5_r2_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m5_mutation_boundary_edges(void) {
+static FEMU_TEST_NOINLINE void test_m5_mutation_boundary_edges(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
   femu_cow_btree_t ftree;
@@ -7783,7 +7791,7 @@ static void test_m5_mutation_boundary_edges(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m5_r3_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m5_r3_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
 
@@ -7954,7 +7962,7 @@ static void test_m5_r3_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m5_r4_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m5_r4_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
 
@@ -8228,7 +8236,7 @@ static uint16_t m6_dispatch_req(femu_services_t *svc,
   return st;
 }
 
-static void run_pict_storage_auth_extended(void) {
+static FEMU_TEST_NOINLINE void run_pict_storage_auth_extended(void) {
   FILE *fp = fopen("verification/pict/storage-auth-extended.tsv", "r");
   CHECK(fp != NULL);
   char line[512];
@@ -8669,7 +8677,7 @@ static void run_pict_storage_auth_extended(void) {
   CHECK(rows == 35U);
 }
 
-static void test_m6_e2e_storage_and_auth_endpoints(void) {
+static FEMU_TEST_NOINLINE void test_m6_e2e_storage_and_auth_endpoints(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 524288U));
 
@@ -9033,7 +9041,7 @@ static void test_m6_e2e_storage_and_auth_endpoints(void) {
   femu_arena_destroy(&arena);
 }
 
-static void test_m6_r1_review_and_mutation_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 256U * 1024U));
   femu_cow_btree_t fs_store;
@@ -9592,7 +9600,7 @@ static size_t loopback_exchange_eof(femu_server_t *srv,
   return got;
 }
 
-static void test_m6_r3_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 256U * 1024U));
   femu_cow_btree_t fs_store;
@@ -9959,7 +9967,7 @@ static void test_m6_r3_review_regressions(void) {
   femu_server_destroy(&srv);
 }
 
-static void test_m6_r4_review_regressions(void) {
+static FEMU_TEST_NOINLINE void test_m6_r4_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 256U * 1024U));
   femu_cow_btree_t fs_store;
@@ -10175,6 +10183,2483 @@ static void test_m6_r4_review_regressions(void) {
   femu_server_destroy(&srv);
 }
 
+static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
+  FILE *fp = fopen("verification/pict/functions-triggers-outbox.tsv", "rb");
+  CHECK(fp != NULL);
+  char line[1024];
+  /* Skip TSV header */
+  CHECK(fgets(line, (int)sizeof(line), fp) != NULL);
+
+  size_t rows = 0U;
+  while (fgets(line, (int)sizeof(line), fp) != NULL) {
+    size_t len = strlen(line);
+    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+    if (len == 0U) continue;
+
+    char *cols[6] = {0};
+    size_t nc = 0U;
+    char *p = line;
+    while (nc < 6U) {
+      cols[nc++] = p;
+      char *tab = strchr(p, '\t');
+      if (!tab) break;
+      *tab = '\0';
+      p = tab + 1;
+    }
+    CHECK(nc == 6U);
+    const char *tkind = cols[0];
+    const char *gen_s = cols[1];
+    const char *pat_s = cols[2];
+    const char *env_s = cols[3];
+    const char *out_s = cols[4];
+    const char *gate_s = cols[5];
+    uint8_t gen = (strcmp(gen_s, "Gen2") == 0) ? 2U : 1U;
+
+    /* 1. Validate `AuthAndEnv` dotenv / key policy */
+    femu_fn_env_t env;
+    femu_fn_env_init(&env);
+    if (strcmp(env_s, "ReservedDotenvKeyRejected") == 0) {
+      CHECK(!femu_fn_dotenv_parse("FIREBASE_CONFIG={}\n", 19U, true, false, &env, NULL, 0U));
+      CHECK(!femu_fn_dotenv_parse("EXT_SELECTED_EVENTS=1\n", 22U, true, false, &env, NULL, 0U));
+      femu_fn_env_destroy(&env);
+      rows++;
+      continue;
+    } else if (strcmp(env_s, "AllowedPrefixWithSuffix") == 0) {
+      CHECK(femu_fn_dotenv_parse("FIREBASE_SECRET_REF_API=ok\nEXT_SELECTED_EVENTS_A=1\n",
+                                 51U,
+                                 true,
+                                 false,
+                                 &env,
+                                 NULL,
+                                 0U));
+      CHECK(strcmp(femu_fn_env_get(&env, "FIREBASE_SECRET_REF_API"), "ok") == 0);
+    } else {
+      CHECK(femu_fn_dotenv_parse("APP_MODE='test'\n", 16U, true, false, &env, NULL, 0U));
+      CHECK(strcmp(femu_fn_env_get(&env, "APP_MODE"), "test") == 0);
+    }
+    femu_fn_env_destroy(&env);
+
+    /* 2. Validate `PatternOrRoute` & manifest loading */
+    if (strcmp(tkind, "FirestoreWritten") == 0) {
+      const char *raw_pat = "orders/ord1";
+      if (strcmp(pat_s, "SingleCapture") == 0) raw_pat = "orders/{orderId}";
+      else if (strcmp(pat_s, "MultiCapture") == 0) raw_pat = "orders/{rest=**}";
+      else if (strcmp(pat_s, "CollectionOddInvalid") == 0) raw_pat = "orders";
+
+      char man[512];
+      int mn = snprintf(
+          man,
+          sizeof(man),
+          "{\"functions\":[{\"name\":\"fn1\",\"generation\":%u,\"retry\":%s,"
+          "\"trigger\":{\"type\":\"firestore\",\"eventType\":\"google.cloud.firestore.document.v1.written\","
+          "\"database\":\"(default)\",\"document\":\"%s\"}}]}",
+          (unsigned)gen,
+          strcmp(out_s, "FailRetryTrue") == 0 ? "true" : "false",
+          raw_pat);
+      femu_fn_registry_t reg;
+      femu_fn_registry_init(&reg);
+      bool loaded = femu_fn_registry_load_manifest_json(
+          &reg, man, (size_t)mn, "demo.appspot.com", 10000LL, NULL, 0U);
+      if (strcmp(pat_s, "CollectionOddInvalid") == 0) {
+        CHECK(!loaded);
+        femu_fn_registry_destroy(&reg);
+        rows++;
+        continue;
+      }
+      CHECK(loaded && reg.count == 1U);
+      femu_fn_captures_t caps;
+      CHECK(femu_fn_pattern_match(&reg.defs[0].fs_pattern, "orders/ord1", 11U, &caps));
+      if (strcmp(pat_s, "SingleCapture") == 0) {
+        CHECK(caps.count == 1U && strcmp(caps.items[0].name, "orderId") == 0 &&
+              caps.items[0].value_len == 4U && memcmp(caps.items[0].value_ptr, "ord1", 4U) == 0);
+      } else if (strcmp(pat_s, "MultiCapture") == 0) {
+        CHECK(caps.count == 1U && strcmp(caps.items[0].name, "rest") == 0 &&
+              caps.items[0].value_len == 4U && memcmp(caps.items[0].value_ptr, "ord1", 4U) == 0);
+      }
+      femu_fn_registry_destroy(&reg);
+    }
+
+    /* 3. HTTP / Callable / Blocking route & error classification */
+    if (strcmp(tkind, "HttpOnRequest") == 0 || strcmp(tkind, "CallableOnCall") == 0 ||
+        strcmp(tkind, "AuthBlocking") == 0) {
+      femu_fn_registry_t reg;
+      femu_fn_registry_init(&reg);
+      const char *mjson =
+          (strcmp(tkind, "AuthBlocking") == 0)
+              ? "{\"functions\":[{\"name\":\"fnHttp\",\"region\":\"us-central1\",\"generation\":2,"
+                "\"trigger\":{\"type\":\"blockingAuth\",\"eventType\":\"beforeCreate\"}}]}"
+              : ((strcmp(tkind, "CallableOnCall") == 0)
+                     ? "{\"functions\":[{\"name\":\"fnHttp\",\"region\":\"us-central1\",\"generation\":2,"
+                       "\"trigger\":{\"type\":\"http\",\"callable\":true}}]}"
+                     : "{\"functions\":[{\"name\":\"fnHttp\",\"region\":\"us-central1\",\"generation\":2,"
+                       "\"trigger\":{\"type\":\"http\",\"callable\":false}}]}");
+      CHECK(femu_fn_registry_load_manifest_json(
+          &reg, mjson, strlen(mjson), "demo.appspot.com", 10000LL, NULL, 0U));
+      if (strcmp(pat_s, "WrongRegionOrName") == 0) {
+        CHECK(femu_fn_registry_find_http(&reg, "europe-west1", "fnHttp") == NULL);
+      } else if (strcmp(tkind, "AuthBlocking") == 0) {
+        CHECK(femu_fn_registry_find_blocking(&reg, FEMU_FN_BLOCK_BEFORE_CREATE) != NULL);
+      } else {
+        CHECK(femu_fn_registry_find_http(&reg, "us-central1", "fnHttp") != NULL);
+      }
+      femu_fn_registry_destroy(&reg);
+      if (strcmp(out_s, "ThrowHttpsError") == 0) {
+        const char *canon = NULL;
+        CHECK(femu_fn_https_error_status_from_name("permission-denied", &canon) == 403U &&
+              strcmp(canon, "PERMISSION_DENIED") == 0);
+        CHECK(femu_fn_https_error_status_from_name("unauthenticated", &canon) == 401U &&
+              strcmp(canon, "UNAUTHENTICATED") == 0);
+      }
+      rows++;
+      continue;
+    }
+
+    /* 4. Background trigger `EventOutbox`, `RetryPolicy`, `SnapshotQuiescentCheck`, & `RestoreEpochReset` */
+    femu_fn_def_t def;
+    memset(&def, 0, sizeof(def));
+    snprintf(def.name, sizeof(def.name), "bgFn");
+    snprintf(def.entry_point, sizeof(def.entry_point), "bgFn");
+    snprintf(def.region, sizeof(def.region), "us-central1");
+    def.generation = gen;
+    def.timeout_ms = 60000U;
+    def.retry_enabled = (strcmp(out_s, "FailRetryTrue") == 0);
+    def.retry_policy =
+        def.retry_enabled ? femu_fn_retry_policy_enabled_default() : femu_fn_retry_policy_disabled();
+    if (strcmp(tkind, "ScheduleCron") == 0) {
+      CHECK(femu_fn_schedule_parse("every 5 minutes", "UTC", &def.schedule, NULL, 0U));
+      int64_t nxt = 0;
+      CHECK(femu_fn_schedule_next_after(&def.schedule, 1000LL, &nxt) && nxt == 300000LL);
+    }
+
+    femu_fn_outbox_t ob;
+    femu_fn_outbox_init(&ob);
+    if (strcmp(gate_s, "BackgroundDisabled") == 0) {
+      ob.background_triggers_enabled = false;
+      uint64_t seq = 99ULL;
+      CHECK(femu_fn_outbox_enqueue(&ob, &def, "firestore", "ev-1", "{}", 2U, NULL, 0U, 1000ULL, &seq));
+      CHECK(seq == 0ULL && ob.active_count == 0U && femu_fn_outbox_is_quiescent(&ob, true, 0U));
+      femu_fn_outbox_destroy(&ob);
+      rows++;
+      continue;
+    }
+
+    uint64_t seq = 0ULL;
+    CHECK(femu_fn_outbox_enqueue(&ob, &def, "firestore", "ev-1", "{}", 2U, NULL, 0U, 1000ULL, &seq));
+    CHECK(seq == 1ULL && !femu_fn_outbox_is_quiescent(&ob, true, 0U));
+
+    if (strcmp(out_s, "StaleEpochDiscarded") == 0 || strcmp(gate_s, "RestoreEpochReset") == 0) {
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      CHECK(leased != NULL && leased->attempt == 1U);
+      femu_fn_outbox_bump_epoch_and_clear(&ob, false, 1500ULL);
+      CHECK(ob.active_count == 0U && ob.epoch == 2ULL && femu_fn_outbox_is_quiescent(&ob, true, 0U));
+      CHECK(ob.history_count == 1U && ob.history[0].state == FEMU_FN_EV_DISCARDED_STALE_EPOCH);
+      /* Late completion on retired seq_id must fail closed (`INV-EVENT-001`) */
+      CHECK(!femu_fn_outbox_complete(&ob, seq, true, NULL, 1600ULL));
+    } else if (strcmp(out_s, "FailRetryTrue") == 0) {
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      CHECK(leased != NULL && leased->attempt == 1U);
+      CHECK(femu_fn_outbox_complete(&ob, seq, false, "transient", 1000ULL));
+      CHECK(ob.retry_waiting_count == 1U);
+      /* `scope_all = true` (snapshot quiescence gate!) sees `RetryWaiting` as non-quiescent,
+       * while `scope_all = false` (`runnable`) sees zero runnable work! */
+      CHECK(!femu_fn_outbox_is_quiescent(&ob, true, 0U));
+      CHECK(femu_fn_outbox_is_quiescent(&ob, false, 0U));
+      CHECK(femu_fn_outbox_promote_due_retries(&ob, 11000ULL) == 1U);
+      leased = femu_fn_outbox_lease_and_start_next(&ob, 11000ULL);
+      CHECK(leased != NULL && leased->attempt == 2U);
+      CHECK(femu_fn_outbox_complete(&ob, seq, true, NULL, 11050ULL));
+      CHECK(femu_fn_outbox_is_quiescent(&ob, true, 0U));
+    } else if (strcmp(out_s, "FailRetryFalse") == 0) {
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      CHECK(leased != NULL && leased->attempt == 1U);
+      CHECK(femu_fn_outbox_complete(&ob, seq, false, "boom", 1000ULL));
+      CHECK(ob.active_count == 0U && ob.dead_count == 1U &&
+            ob.dead_letters[0].state == FEMU_FN_EV_DEAD_LETTERED);
+      CHECK(femu_fn_outbox_is_quiescent(&ob, true, 0U));
+    } else {
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      CHECK(leased != NULL && leased->attempt == 1U);
+      CHECK(femu_fn_outbox_complete(&ob, seq, true, NULL, 1010ULL));
+      CHECK(ob.active_count == 0U && ob.history_count == 1U &&
+            ob.history[0].state == FEMU_FN_EV_SUCCEEDED);
+      CHECK(femu_fn_outbox_is_quiescent(&ob, true, 0U));
+    }
+
+    femu_fn_outbox_destroy(&ob);
+    rows++;
+  }
+  fclose(fp);
+  CHECK(rows == 51U);
+}
+
+static void m7_write_text_file(const char *dir, const char *rel_name, const char *content) {
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/%s", dir, rel_name);
+  FILE *fp = fopen(path, "wb");
+  CHECK(fp != NULL);
+  size_t len = strlen(content);
+  if (len > 0U) CHECK(fwrite(content, 1U, len, fp) == len);
+  fclose(fp);
+}
+
+static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
+  /* --- Part A: Ring buffer wraparound & loop-rate warning unit checks --- */
+  {
+    femu_fn_def_t def;
+    memset(&def, 0, sizeof(def));
+    strcpy(def.name, "loopFn");
+    strcpy(def.entry_point, "loopFn");
+    strcpy(def.region, "us-central1");
+    def.generation = 2U;
+    def.timeout_ms = 5000U;
+    def.retry_policy = femu_fn_retry_policy_disabled();
+
+    femu_fn_outbox_t ob;
+    femu_fn_outbox_init(&ob);
+    for (uint32_t i = 0U; i < 1050U; i++) {
+      uint64_t seq = 0ULL;
+      CHECK(femu_fn_outbox_enqueue(&ob, &def, "pubsub", "e", "{}", 2U, NULL, 0U, 1000ULL + i, &seq));
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 1000ULL + i) != NULL);
+      CHECK(femu_fn_outbox_complete(&ob, seq, false, "err", 1000ULL + i));
+    }
+    CHECK(ob.history_count == FEMU_FN_MAX_HISTORY_RECORDS);
+    CHECK(ob.dead_count == FEMU_FN_MAX_DEAD_LETTERS);
+    /* Enqueueing 1050 events within ~1s (>= 100 in 5s window) emitted loop warnings into the log ring! */
+    CHECK(ob.loop_warnings_emitted >= 10U && ob.log_count >= 10U);
+    femu_fn_outbox_destroy(&ob);
+  }
+
+  /* --- Part B: Full Live Node.js Worker E2E Suite (`femu_runner.mjs`) --- */
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-m7-e2e-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  char ready_path[320];
+  snprintf(ready_path, sizeof(ready_path), "%s/ready.json", fn_dir);
+
+  m7_write_text_file(fn_dir, "package.json", "{\"name\":\"m7-e2e\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
+  m7_write_text_file(fn_dir, ".env", "STAGE_NAME=base\nSHARED_KEY=from_env\n");
+  m7_write_text_file(fn_dir, ".env.demo-m7", "SHARED_KEY=from_project_env\nPROJECT_ONLY=yes\n");
+  m7_write_text_file(fn_dir, ".env.local", "SHARED_KEY=from_local_env\n");
+  m7_write_text_file(fn_dir, ".secret.local", "API_SECRET=top-secret-42\n");
+  m7_write_text_file(fn_dir, ".runtimeconfig.json", "{\"stripe\":{\"mode\":\"test\"}}\n");
+
+  static const char kIndexMjs[] =
+      "import http from 'node:http';\n"
+      "\n"
+      "let globalCounter = 0;\n"
+      "let flakyAttempts = 0;\n"
+      "\n"
+      "function fsPostDoc(collection, docId, fieldsObj) {\n"
+      "  const hostPort = process.env.FIRESTORE_EMULATOR_HOST;\n"
+      "  const [host, portStr] = hostPort.split(':');\n"
+      "  const proj = process.env.GCLOUD_PROJECT;\n"
+      "  const body = JSON.stringify({ fields: fieldsObj });\n"
+      "  return new Promise((resolve, reject) => {\n"
+      "    const req = http.request({\n"
+      "      host,\n"
+      "      port: Number(portStr),\n"
+      "      method: 'PATCH',\n"
+      "      path: `/v1/projects/${proj}/databases/(default)/documents/${collection}/${docId}`,\n"
+      "      headers: {\n"
+      "        'Content-Type': 'application/json',\n"
+      "        'Authorization': 'Bearer owner',\n"
+      "        'Content-Length': Buffer.byteLength(body),\n"
+      "      },\n"
+      "    }, (res) => {\n"
+      "      let chunks = '';\n"
+      "      res.on('data', (d) => { chunks += d; });\n"
+      "      res.on('end', () => resolve({ status: res.statusCode, body: chunks }));\n"
+      "    });\n"
+      "    req.on('error', reject);\n"
+      "    req.end(body);\n"
+      "  });\n"
+      "}\n"
+      "\n"
+      "export const helloHttp = async (req, res) => {\n"
+      "  console.log('helloHttp-invoked', req.path);\n"
+      "  res.status(200).json({\n"
+      "    method: req.method,\n"
+      "    path: req.path,\n"
+      "    q: req.query.q || null,\n"
+      "    body: req.body,\n"
+      "    sharedKey: process.env.SHARED_KEY,\n"
+      "    projectOnly: process.env.PROJECT_ONLY,\n"
+      "    runtimeCfg: JSON.parse(process.env.CLOUD_RUNTIME_CONFIG || '{}'),\n"
+      "    leakedSecret: process.env.API_SECRET || null,\n"
+      "    leakedRunnerSecret: req.headers['x-fireemu-runner-secret'] || null,\n"
+      "    storageHost: process.env.STORAGE_EMULATOR_HOST,\n"
+      "    fsHost: process.env.FIRESTORE_EMULATOR_HOST,\n"
+      "    nowMs: Date.now(),\n"
+      "  });\n"
+      "};\n"
+      "helloHttp.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } };\n"
+      "\n"
+      "export const secretHttp = async (_req, res) => {\n"
+      "  res.status(200).json({ secret: process.env.API_SECRET || null });\n"
+      "};\n"
+      "secretHttp.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  secrets: ['API_SECRET'],\n"
+      "  trigger: { type: 'http', callable: false },\n"
+      "};\n"
+      "\n"
+      "export const bumpGlobal = async (_req, res) => {\n"
+      "  globalCounter += 1;\n"
+      "  res.status(200).json({ count: globalCounter });\n"
+      "};\n"
+      "bumpGlobal.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } };\n"
+      "\n"
+      "export const api = {\n"
+      "  echoCall: async (request) => {\n"
+      "    if (request.data?.deny) {\n"
+      "      throw new globalThis.FemuHttpsError('permission-denied', 'denied-by-policy', { reason: 'test' });\n"
+      "    }\n"
+      "    return {\n"
+      "      echo: request.data?.msg || '',\n"
+      "      uid: request.auth?.uid || null,\n"
+      "      tier: request.auth?.token?.tier || null,\n"
+      "      loginTag: request.auth?.token?.loginTag || null,\n"
+      "    };\n"
+      "  },\n"
+      "};\n"
+      "api.echoCall.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: true } };\n"
+      "\n"
+      "export const guardBeforeCreate = async (event) => {\n"
+      "  const email = event.data?.email || '';\n"
+      "  if (email.startsWith('blocked@')) {\n"
+      "    throw new globalThis.FemuHttpsError('permission-denied', 'domain blocked');\n"
+      "  }\n"
+      "  if (email.startsWith('badclaims@')) {\n"
+      "    return { customClaims: { aud: 'forged' } };\n"
+      "  }\n"
+      "  await fsPostDoc('audit', 'before-create', { email: { stringValue: email } });\n"
+      "  return {\n"
+      "    displayName: 'Gold Member',\n"
+      "    customClaims: { tier: 'gold' },\n"
+      "  };\n"
+      "};\n"
+      "guardBeforeCreate.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  trigger: { type: 'blockingAuth', eventType: 'beforeCreate' },\n"
+      "};\n"
+      "\n"
+      "export const tagBeforeSignIn = async (_event) => {\n"
+      "  return { sessionClaims: { loginTag: 'sess-77' } };\n"
+      "};\n"
+      "tagBeforeSignIn.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  trigger: { type: 'blockingAuth', eventType: 'beforeSignIn' },\n"
+      "};\n"
+      "\n"
+      "export const onOrderWritten = async (event) => {\n"
+      "  const orderId = event.params?.orderId || 'unknown';\n"
+      "  const itemVal = event.data?.value?.fields?.item?.stringValue || 'deleted';\n"
+      "  await fsPostDoc('order_summaries', orderId, {\n"
+      "    item: { stringValue: itemVal },\n"
+      "    authtype: { stringValue: event.authtype || 'none' },\n"
+      "    authid: { stringValue: event.authid || 'none' },\n"
+      "  });\n"
+      "};\n"
+      "onOrderWritten.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  trigger: {\n"
+      "    type: 'firestore',\n"
+      "    eventType: 'google.cloud.firestore.document.v1.written.withAuthContext',\n"
+      "    database: '(default)',\n"
+      "    document: 'orders/{orderId}',\n"
+      "  },\n"
+      "};\n"
+      "\n"
+      "export const onBlobFinalized = async (event) => {\n"
+      "  const keys = Object.keys(event.data || {}).slice(0, 4).join(',');\n"
+      "  await fsPostDoc('storage_events', 'latest', {\n"
+      "    name: { stringValue: event.data?.name || '' },\n"
+      "    idLen: { integerValue: String((event.id || '').length) },\n"
+      "    keyPrefix: { stringValue: keys },\n"
+      "  });\n"
+      "};\n"
+      "onBlobFinalized.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  trigger: {\n"
+      "    type: 'storage',\n"
+      "    eventType: 'google.cloud.storage.object.v1.finalized',\n"
+      "  },\n"
+      "};\n"
+      "\n"
+      "export const onAuthCreatedV1 = async (user, context) => {\n"
+      "  await fsPostDoc('auth_events', user.uid, {\n"
+      "    email: { stringValue: user.email || '' },\n"
+      "    evType: { stringValue: context.eventType || '' },\n"
+      "  });\n"
+      "};\n"
+      "onAuthCreatedV1.__femuTrigger = {\n"
+      "  generation: 1,\n"
+      "  trigger: {\n"
+      "    type: 'auth',\n"
+      "    eventType: 'google.firebase.auth.user.v1.created',\n"
+      "  },\n"
+      "};\n"
+      "\n"
+      "export const onTopicMsg = async (event) => {\n"
+      "  const raw = Buffer.from(event.data?.message?.data || '', 'base64').toString('utf8');\n"
+      "  await fsPostDoc('pubsub_events', event.id, {\n"
+      "    decoded: { stringValue: raw },\n"
+      "    sub: { stringValue: event.data?.subscription || '' },\n"
+      "  });\n"
+      "};\n"
+      "onTopicMsg.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  trigger: { type: 'pubsub', topic: 'jobs' },\n"
+      "};\n"
+      "\n"
+      "export const onFlakyTopic = async (event) => {\n"
+      "  flakyAttempts += 1;\n"
+      "  if (flakyAttempts === 1) {\n"
+      "    throw new Error('simulated transient failure');\n"
+      "  }\n"
+      "  await fsPostDoc('flaky_done', event.id, {\n"
+      "    attempts: { integerValue: String(flakyAttempts) },\n"
+      "  });\n"
+      "};\n"
+      "onFlakyTopic.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  retry: true,\n"
+      "  trigger: { type: 'pubsub', topic: 'flaky' },\n"
+      "};\n"
+      "\n"
+      "export const onEvery5Min = async (data) => {\n"
+      "  await fsPostDoc('cron_runs', 'latest', {\n"
+      "    scheduleTime: { stringValue: data?.scheduleTime || '' },\n"
+      "  });\n"
+      "};\n"
+      "onEvery5Min.__femuTrigger = {\n"
+      "  generation: 2,\n"
+      "  trigger: { type: 'schedule', schedule: 'every 5 minutes', timeZone: 'UTC' },\n"
+      "};\n";
+  m7_write_text_file(fn_dir, "index.mjs", kIndexMjs);
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-m7";
+  cfg.http_port = 0U;
+  cfg.firestore_port = 0U;
+  cfg.functions_port = 0U;
+  cfg.functions_dir = fn_dir;
+  cfg.ready_file = ready_path;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700000100LL, 0U);
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.bound_functions_port > 0U);
+  uint16_t cport = srv.bound_http_port;
+  uint16_t dport = srv.bound_firestore_port;
+  uint16_t fnport = srv.bound_functions_port;
+
+  /* 1. Verify `ready.json` descriptor scheme asymmetry & `FIREEMU_FUNCTIONS_HOST` */
+  {
+    FILE *rf = fopen(ready_path, "rb");
+    CHECK(rf != NULL);
+    char rdesc[2048] = {0};
+    size_t rn = fread(rdesc, 1U, sizeof(rdesc) - 1U, rf);
+    fclose(rf);
+    CHECK(rn > 0U);
+    CHECK(strstr(rdesc, "\"functionsUrl\":\"http://127.0.0.1:") != NULL);
+    CHECK(strstr(rdesc, "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:") != NULL);
+    CHECK(strstr(rdesc, "\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:") != NULL);
+    CHECK(strstr(rdesc, "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:") != NULL);
+  }
+
+  char req[4096];
+  uint8_t resp[32768];
+  int n;
+  size_t rlen;
+
+  /* 2. `GET /v1/sessions/default/functions` inventory includes grouped `api-echoCall` */
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default/functions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"api-echoCall\"") != NULL);
+
+  /* 3. `onRequest`: subpath rewrite, dotenv precedence (`.env.local > .env.<project> > .env`),
+   *    secret isolation (`leakedSecret: null` on `helloHttp`, `top-secret-42` on `secretHttp`),
+   *    runner secret header stripped, virtual `Date.now() == 1700000100000`, foreign `Origin` allowed,
+   *    and non-loopback `Host` refused with `403`! */
+  n = snprintf(req, sizeof(req),
+               "POST /demo-m7/us-central1/helloHttp/sub/item?q=abc HTTP/1.1\r\n"
+               "Host: localhost\r\nOrigin: https://external.example.com\r\n"
+               "Content-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n"
+               "{\"ok\":true}");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"path\":\"/sub/item\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"q\":\"abc\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"sharedKey\":\"from_local_env\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"projectOnly\":\"yes\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"leakedSecret\":null") != NULL);
+  CHECK(strstr((const char *)resp, "\"leakedRunnerSecret\":null") != NULL);
+  CHECK(strstr((const char *)resp, "\"nowMs\":1700000100000") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /demo-m7/us-central1/secretHttp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"secret\":\"top-secret-42\"") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /demo-m7/us-central1/helloHttp HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL);
+
+  /* 4. Blocking Auth (`beforeCreate` + `beforeSignIn`) with Re-Entrant Firestore Write! */
+  static const char kBlockedSignup[] = "{\"email\":\"blocked@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBlockedSignup) - 1U, kBlockedSignup);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL &&
+        strstr((const char *)resp, "BLOCKING_FUNCTION_ERROR_RESPONSE") != NULL &&
+        strstr((const char *)resp, "domain blocked") != NULL);
+
+  /* Reserved OIDC claim `aud` returned by `beforeCreate` is rejected! */
+  static const char kBadClaimsSignup[] = "{\"email\":\"badclaims@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBadClaimsSignup) - 1U, kBadClaimsSignup);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL &&
+        strstr((const char *)resp, "BLOCKING_FUNCTION_ERROR_RESPONSE") != NULL);
+
+  /* Allowed signup triggers re-entrant Firestore write inside `beforeCreate`, sets `tier:"gold"` + `loginTag:"sess-77"`,
+   * AND enqueues `onAuthCreatedV1` background trigger! */
+  static const char kGoldSignup[] = "{\"localId\":\"u-gold\",\"email\":\"gold@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kGoldSignup) - 1U, kGoldSignup);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  const char *gold_body = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(gold_body != NULL);
+  char gold_tok[1536];
+  CHECK(m6_json_extract_string_field(gold_body + 4, "idToken", gold_tok, sizeof(gold_tok)));
+
+  /* Drain `onAuthCreatedV1` via `:awaitIdle` and verify BOTH `audit/before-create` and `auth_events/u-gold` exist! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/audit/before-create HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "gold@example.com") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/auth_events/u-gold HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "providers/firebase.auth/eventTypes/user.create") != NULL);
+
+  /* 5. `onCall` (`api-echoCall`): `CallableTrust` rejects `Bearer owner` and forged `X-Callable-Context-Auth`,
+   *    accepts `gold_tok` with `tier:"gold"` & `loginTag:"sess-77"`, and maps `HttpsError` -> `403`! */
+  static const char kCallMsg[] = "{\"data\":{\"msg\":\"hi\"}}";
+  n = snprintf(req, sizeof(req),
+               "POST /demo-m7/us-central1/api-echoCall HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer owner\r\n"
+               "X-Callable-Context-Auth: %%7B%%22uid%%22%%3A%%22forged%%22%%7D\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kCallMsg) - 1U, kCallMsg);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"uid\":null") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /demo-m7/us-central1/api-echoCall HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               gold_tok, sizeof(kCallMsg) - 1U, kCallMsg);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"uid\":\"u-gold\"") != NULL &&
+        strstr((const char *)resp, "\"tier\":\"gold\"") != NULL &&
+        strstr((const char *)resp, "\"loginTag\":\"sess-77\"") != NULL);
+
+  static const char kCallDeny[] = "{\"data\":{\"deny\":true}}";
+  n = snprintf(req, sizeof(req),
+               "POST /demo-m7/us-central1/api-echoCall HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kCallDeny) - 1U, kCallDeny);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403") != NULL &&
+        strstr((const char *)resp, "PERMISSION_DENIED") != NULL);
+
+  /* 6. Re-entrant Firestore `written.withAuthContext`, Storage `finalized`, Pub/Sub `:publish`, & Cron catch-up! */
+  static const char kOrderDoc[] = "{\"fields\":{\"item\":{\"stringValue\":\"keyboard\"}}}";
+  n = snprintf(req, sizeof(req),
+               "PATCH /v1/projects/demo-m7/databases/(default)/documents/orders/ord-99 HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer %s\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               gold_tok, sizeof(kOrderDoc) - 1U, kOrderDoc);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/demo-m7.appspot.com/o?name=notes.txt HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+               "Content-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char kPubMsg[] = "{\"messages\":[{\"data\":\"dGFzay0x\"}]}"; /* base64("task-1") */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/pubsub/topics/jobs:publish HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPubMsg) - 1U, kPubMsg);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Advance virtual clock by 5 minutes (`300000 ms`) to fire `onEvery5Min` cron schedule! */
+  static const char kAdv5m[] = "{\"millis\":300000}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAdv5m) - 1U, kAdv5m);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Wait for all 4 background triggers (`onOrderWritten`, `onBlobFinalized`, `onTopicMsg`, `onEvery5Min`) to settle! */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/order_summaries/ord-99 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"keyboard\"") != NULL &&
+        strstr((const char *)resp, "\"api_key\"") != NULL &&
+        strstr((const char *)resp, "\"u-gold\"") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/storage_events/latest HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"notes.txt\"") != NULL &&
+        strstr((const char *)resp, "\"17\"") != NULL &&
+        strstr((const char *)resp, "kind,id,selfLink,name") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/pubsub_events/1 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"task-1\"") != NULL &&
+        strstr((const char *)resp, "eventarc-us-central1-ontopicmsg-") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/cron_runs/latest HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "2023-11-") != NULL);
+
+  /* 7. Quiescent snapshot `m7-base`, JS module-global mutation, retry backoff (`RetryWaiting` -> `409` snapshot guard),
+   *    browser control-token guard on `GET /functions/history` & `/logs`, and `:restore` cold worker global wipe! */
+  static const char kSnapBase[] = "{\"name\":\"m7-base\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSnapBase) - 1U, kSnapBase);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Bump JS module-level `globalCounter` to 1 and 2 */
+  for (int expected_cnt = 1; expected_cnt <= 2; expected_cnt++) {
+    n = snprintf(req, sizeof(req),
+                 "GET /demo-m7/us-central1/bumpGlobal HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"count\":%d", expected_cnt);
+    CHECK(rlen > 0U && strstr((const char *)resp, pat) != NULL);
+  }
+
+  /* Publish to `flaky` topic: attempt 1 fails and parks in `RetryWaiting` (`10s` backoff) */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/pubsub/topics/flaky:publish HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kPubMsg) - 1U, kPubMsg);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Wait for runnable work (`scope:"runnable"`) so attempt 1 has failed and parked in `RetryWaiting` */
+  static const char kAwaitRunnable[] = "{\"scope\":\"runnable\",\"timeoutSeconds\":5}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAwaitRunnable) - 1U, kAwaitRunnable);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL &&
+        strstr((const char *)resp, "\"retryWaiting\":1") != NULL);
+
+  /* Snapshot creation MUST return `409 FAILED_PRECONDITION` while `retryWaiting == 1`! */
+  static const char kSnapBlocked[] = "{\"name\":\"m7-nonq\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSnapBlocked) - 1U, kSnapBlocked);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "409 Conflict") != NULL);
+
+  /* Advance clock by 10s (`10000 ms`) -> retry fires attempt 2 and succeeds! */
+  static const char kAdv10s[] = "{\"millis\":10000}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAdv10s) - 1U, kAdv10s);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/flaky_done/2 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"2\"") != NULL);
+
+  /* Browser `GET /v1/sessions/default/functions/history` & `/logs` require `Bearer <controlToken>`! */
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default/functions/history HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:3000\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default/functions/logs HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:3000\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default/functions/logs HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:3000\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n",
+               srv.control_token);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "helloHttp-invoked") != NULL);
+
+  /* Restore `m7-base`: cold-restarts Node worker (wiping `globalCounter` back to 0 so next bump returns 1!) */
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots/m7-base:restore HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 0\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /demo-m7/us-central1/bumpGlobal HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"count\":1") != NULL);
+
+  /* `flaky_done/2` created after `m7-base` snapshot was also rolled back by `:restore`! */
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m7/databases/(default)/documents/flaky_done/2 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+
+  femu_server_destroy(&srv);
+
+  /* Clean up temporary Functions fixture directory */
+  static const char *const k_cleanup_files[] = {
+      "package.json", ".env", ".env.demo-m7", ".env.local",
+      ".secret.local", ".runtimeconfig.json", "index.mjs", "ready.json",
+  };
+  for (size_t i = 0U; i < sizeof(k_cleanup_files) / sizeof(k_cleanup_files[0]); i++) {
+    char p[384];
+    snprintf(p, sizeof(p), "%s/%s", fn_dir, k_cleanup_files[i]);
+    (void)unlink(p);
+  }
+  (void)rmdir(fn_dir);
+}
+
+static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
+  /* 1. `PathPattern`: identifier char boundaries (`a..z`, `A..Z`, `0..9`, `_`, and neighbors `@`, `[`, `` ` ``, `{`, `/`, `:`),
+   *    wildcards, trailing `{name=**}` / `**`, duplicate captures, error buffer truncation & `err_cap == 0` */
+  {
+    femu_fn_pattern_t pat;
+    char err[64] = {0};
+    CHECK(!femu_fn_pattern_parse(NULL, 0U, &pat, err, sizeof(err)) && strlen(err) > 0U);
+    err[0] = 'X';
+    CHECK(!femu_fn_pattern_parse("///", 3U, &pat, err, 0U) && err[0] == 'X');
+    CHECK(!femu_fn_pattern_parse("a//b", 4U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/**/b", 6U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{rest=**}/b", 13U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{id}/b/{id}", 13U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{}/b", 6U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{@bad}", 8U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{[bad}", 8U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{`bad}", 8U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{{bad}", 8U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{:bad}", 8U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/{id=*}", 8U, &pat, err, sizeof(err)));
+    CHECK(!femu_fn_pattern_parse("a/\0b", 4U, &pat, err, sizeof(err)));
+
+    CHECK(femu_fn_pattern_parse("/col/*/{a_zA_Z0_9}/sub/{tail=**}/",
+                                strlen("/col/*/{a_zA_Z0_9}/sub/{tail=**}/"),
+                                &pat,
+                                err,
+                                sizeof(err)));
+    CHECK(femu_fn_pattern_is_document(&pat));
+    femu_fn_captures_t caps;
+    CHECK(femu_fn_pattern_match(&pat, "col/x/Doc_1/sub/items/42", 24U, &caps));
+    CHECK(caps.count == 2U &&
+          strcmp(caps.items[0].name, "a_zA_Z0_9") == 0 &&
+          caps.items[0].value_len == 5U &&
+          memcmp(caps.items[0].value_ptr, "Doc_1", 5U) == 0 &&
+          strcmp(caps.items[1].name, "tail") == 0 &&
+          caps.items[1].value_len == 8U &&
+          memcmp(caps.items[1].value_ptr, "items/42", 8U) == 0);
+    CHECK(femu_fn_pattern_match(&pat, "col/x/Doc_1/sub", 15U, &caps) &&
+          caps.count == 2U && caps.items[1].value_len == 0U);
+    CHECK(!femu_fn_pattern_match(&pat, "col/x/Doc_1", 11U, &caps));
+
+    CHECK(femu_fn_pattern_parse("col/**", 6U, &pat, NULL, 0U));
+    CHECK(femu_fn_pattern_is_document(&pat));
+    CHECK(femu_fn_pattern_match(&pat, "col/doc1", 8U, &caps) && caps.count == 0U);
+    CHECK(femu_fn_pattern_parse("col/doc/sub", 11U, &pat, NULL, 0U));
+    CHECK(!femu_fn_pattern_is_document(&pat));
+  }
+
+  /* 2. `Dotenv`: identifier boundaries, `export`, quotes, escapes, multiline, comments,
+   *    key overwrite (`i < env->count`), 19 reserved keys, 4 reserved prefixes, 3 allowlist prefixes,
+   *    and 0-byte / small file loading via `femu_fn_dotenv_load_dir` */
+  {
+    femu_fn_env_t env;
+    femu_fn_env_init(&env);
+    char err[128] = {0};
+
+    /* Invalid key char boundaries (`@`, `[`, `` ` ``, `{`, `/`, `:`, leading `'0'`/`'9'`) */
+    CHECK(!femu_fn_dotenv_parse("0KEY=1\n", 7U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("9KEY=1\n", 7U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("A@B=1\n", 6U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("A[B=1\n", 6U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("a`b=1\n", 6U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("a{b=1\n", 6U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("a/b=1\n", 6U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("a:b=1\n", 6U, true, false, &env, err, sizeof(err)));
+    CHECK(!femu_fn_dotenv_parse("FOO=bar\0baz\n", 12U, true, false, &env, err, sizeof(err)));
+
+    /* Reserved keys & prefixes vs allowlist with non-empty suffix */
+    static const char *const k_bad_reserved[] = {
+        "lowercase_rejected=1\n",
+        "FIREBASE_CONFIG={}\n",
+        "CLOUD_RUNTIME_CONFIG={}\n",
+        "GCLOUD_PROJECT=p\n",
+        "K_SERVICE=s\n",
+        "PORT=80\n",
+        "X_GOOGLE_FOO=1\n",
+        "FIREBASE_FOO=1\n",
+        "EXT_FOO=1\n",
+        "KIT_FOO=1\n",
+        "FIREBASE_SECRET_REF_=empty_suffix\n",
+        "EXT_MIGRATED_SYSTEM_=empty_suffix\n",
+        "EXT_SELECTED_EVENTS=empty_suffix\n",
+    };
+    for (size_t i = 0U; i < sizeof(k_bad_reserved) / sizeof(k_bad_reserved[0]); i++) {
+      CHECK(!femu_fn_dotenv_parse(
+          k_bad_reserved[i], strlen(k_bad_reserved[i]), true, false, &env, err, sizeof(err)));
+    }
+
+    /* `validate_keys == false` accepts lowercase `[a-z]`, `.` and `/`, plus unterminated `"abc\` */
+    CHECK(femu_fn_dotenv_parse("export a_z.A/Z_09=low_ok\nUNTERM=\"abc\\", 37U, false, false, &env, err, sizeof(err)));
+    CHECK(strcmp(femu_fn_env_get(&env, "a_z.A/Z_09"), "low_ok") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "UNTERM"), "abc\\") == 0);
+
+    static const char kValidDotenv[] =
+        "# comment line\r\n"
+        "export _AZ_09=first # inline comment\r\n"
+        "_AZ_09=overwritten\n"
+        "SINGLE_EMPTY=''\n"
+        "SINGLE_LIT='a\\nb'\n"
+        "DOUBLE_ESC=\"line1\\nline2\\r\\t\\\"\\\\#keep\"\n"
+        "MULTI=\"hello\r\nworld\"\n"
+        "EMPTY_VAL=\n"
+        "FIREBASE_SECRET_REF_S=s1\n"
+        "EXT_MIGRATED_SYSTEM_I=i1\n"
+        "EXT_SELECTED_EVENTS_E=e1\n";
+    CHECK(femu_fn_dotenv_parse(
+        kValidDotenv, sizeof(kValidDotenv) - 1U, true, false, &env, err, sizeof(err)));
+    CHECK(strcmp(femu_fn_env_get(&env, "_AZ_09"), "overwritten") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "SINGLE_EMPTY"), "") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "SINGLE_LIT"), "a\\nb") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "DOUBLE_ESC"), "line1\nline2\r\t\"\\#keep") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "MULTI"), "hello\nworld") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "EMPTY_VAL"), "") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "FIREBASE_SECRET_REF_S"), "s1") == 0);
+    CHECK(femu_fn_env_get(&env, "NON_EXISTENT") == NULL);
+    femu_fn_env_destroy(&env);
+
+    /* 0-byte `.env` file & 1-byte `.env.local` */
+    char ddir[128];
+    snprintf(ddir, sizeof(ddir), "/tmp/femu-m7-env-XXXXXX");
+    CHECK(mkdtemp(ddir) != NULL);
+    m7_write_text_file(ddir, ".env", "");
+    m7_write_text_file(ddir, ".env.local", "\n");
+    femu_fn_env_init(&env);
+    CHECK(femu_fn_dotenv_load_dir(ddir, "proj1", &env, err, sizeof(err)));
+    CHECK(env.count == 0U);
+    femu_fn_env_destroy(&env);
+    char p1[160];
+    snprintf(p1, sizeof(p1), "%s/.env", ddir); (void)unlink(p1);
+    snprintf(p1, sizeof(p1), "%s/.env.local", ddir); (void)unlink(p1);
+    (void)rmdir(ddir);
+  }
+
+  /* 3. `Cron` & `Groc` schedules: ASCII case boundaries, 9-digit vs 10-digit numbers,
+   *    negative pre-1970 timestamps, Vixie DOM/DOW OR, timezones, and `runs_between` truncation */
+  {
+    int32_t off = 0;
+    CHECK(femu_fn_tz_fixed_offset_seconds("UTC", &off) && off == 0);
+    CHECK(femu_fn_tz_fixed_offset_seconds("Asia/Tokyo", &off) && off == 32400);
+    CHECK(femu_fn_tz_fixed_offset_seconds("Asia/Kolkata", &off) && off == 19800);
+    CHECK(femu_fn_tz_fixed_offset_seconds("America/Phoenix", &off) && off == -25200);
+    CHECK(femu_fn_tz_fixed_offset_seconds("Pacific/Honolulu", &off) && off == -36000);
+    CHECK(!femu_fn_tz_fixed_offset_seconds("America/Los_Angeles", &off));
+    CHECK(!femu_fn_tz_fixed_offset_seconds("Mars/Olympus_Mons", &off));
+
+    femu_fn_schedule_t sc;
+    char err[128] = {0};
+    /* Digit & length boundaries in `fn_parse_u32_strict` (`len == 9` vs `len == 10`, `'/'`, `':'`, `'0'`, `'9'`) */
+    CHECK(!femu_fn_schedule_parse("every 1234567890 hours", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("every 0 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("every 1441 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("every /5 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("every 5: minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse("every 1440 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse("every 123456789 hours", "UTC", &sc, err, sizeof(err)));
+
+    /* Uppercase & non-alpha boundaries (`A`, `Z`, `@`, `[`) in `fn_ascii_ieq_n` & whitespace splitting */
+    CHECK(femu_fn_schedule_parse("  EVERY   15   MINUTES  ", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("@HOURL[", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("@@OURLY", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse("@ANNUALly", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse("0 9 1,15 JAN,DEC FRI", "Asia/Tokyo", &sc, err, sizeof(err)));
+    CHECK(sc.dom_restricted && sc.dow_restricted);
+
+    int64_t nxt = 0;
+    /* Pre-1970 negative `after_epoch_ms` exercises negative remainder `r == -1` in Euclidean floor division! */
+    CHECK(femu_fn_schedule_parse("@hourly", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, -1LL, &nxt) && nxt == 0LL);
+    CHECK(femu_fn_schedule_next_after(&sc, -3600001LL, &nxt) && nxt == -3600000LL);
+
+    CHECK(femu_fn_schedule_parse("1st,3rd,fifth friday of quarter 17:05", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, 1700000000000LL, &nxt) && nxt > 1700000000000LL);
+    CHECK(femu_fn_schedule_parse("every 12 hours", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, 1000LL, &nxt) && nxt == 43200000LL);
+    CHECK(femu_fn_schedule_parse("every friday 14:05", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse("1,15 of jan,jul 08:00", "UTC", &sc, err, sizeof(err)));
+
+    /* `runs_between` truncation at `max_runs` */
+    CHECK(femu_fn_schedule_parse("every 1 minutes", "UTC", &sc, err, sizeof(err)));
+    int64_t runs[4] = {0};
+    uint32_t rcnt = 0U;
+    bool trunc = false;
+    CHECK(femu_fn_schedule_runs_between(&sc, 0LL, 600000LL, 3U, runs, &rcnt, &trunc));
+    CHECK(rcnt == 3U && trunc && runs[0] == 60000LL && runs[1] == 120000LL && runs[2] == 180000LL);
+  }
+
+  /* 4. `RetryPolicy` boundaries (`failed_attempt = 1, 2, 3`, `min == max`, `min > max`) */
+  {
+    femu_fn_retry_policy_t def_pol = femu_fn_retry_policy_enabled_default();
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 0U) == 10000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 1U) == 10000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 2U) == 20000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 3U) == 40000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 6U) == 320000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 7U) == 322000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 8U) == 324000ULL);
+
+    femu_fn_retry_policy_t eq_pol = {4U, 600000ULL, 600000ULL, 5U};
+    CHECK(femu_fn_retry_backoff_for_failure(&eq_pol, 1U) == 600000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&eq_pol, 2U) == 600000ULL);
+    femu_fn_retry_policy_t inv_pol = {4U, 700000ULL, 600000ULL, 5U};
+    CHECK(femu_fn_retry_backoff_for_failure(&inv_pol, 1U) == 600000ULL);
+  }
+
+  /* 5. Multi-function `femu_fn_registry_t` lookup (`find`, `find_http`, `find_blocking`) */
+  {
+    static const char kMultiMan[] =
+        "{\"functions\":["
+        "{\"name\":\"alpha\",\"region\":\"us-central1\",\"generation\":2,\"trigger\":{\"type\":\"http\",\"callable\":false}},"
+        "{\"name\":\"beta\",\"region\":\"europe-west1\",\"generation\":2,\"trigger\":{\"type\":\"pubsub\",\"topic\":\"t1\"}},"
+        "{\"name\":\"smsGuard\",\"region\":\"us-central1\",\"generation\":2,\"trigger\":{\"type\":\"blockingAuth\",\"eventType\":\"beforeSendSms\"}}"
+        "]}";
+    femu_fn_registry_t reg;
+    femu_fn_registry_init(&reg);
+    CHECK(femu_fn_registry_load_manifest_json(&reg, kMultiMan, sizeof(kMultiMan) - 1U, "b", 0LL, NULL, 0U));
+    CHECK(reg.count == 3U);
+    const femu_fn_def_t *fa = femu_fn_registry_find(&reg, "alpha");
+    const femu_fn_def_t *fb = femu_fn_registry_find(&reg, "beta");
+    CHECK(fa != NULL && strcmp(fa->name, "alpha") == 0);
+    CHECK(fb != NULL && strcmp(fb->name, "beta") == 0);
+    CHECK(femu_fn_registry_find(&reg, "gamma") == NULL);
+    CHECK(femu_fn_registry_find_http(&reg, "us-central1", "alpha") == fa);
+    CHECK(femu_fn_registry_find_http(&reg, "us-central1", "beta") == NULL);
+    CHECK(femu_fn_registry_find_blocking(&reg, FEMU_FN_BLOCK_BEFORE_SEND_SMS) != NULL);
+    CHECK(femu_fn_registry_find_blocking(&reg, FEMU_FN_BLOCK_BEFORE_CREATE) == NULL);
+    femu_fn_registry_destroy(&reg);
+  }
+
+  /* 6. `EventOutbox` exact boundaries:
+   *    - loop-rate window `now_ms - oldest == 5000` (warn) vs `5001` (evict, no warn)
+   *    - out-of-order active completion (`idx + 1 < active_count`) & `active_bytes` accounting
+   *    - `on_worker_crash` transitioning `Running` -> `RetryWaiting` / `DeadLettered`
+   *    - `append_log` at `0`, `1`, `65536`, `65537` bytes & `8 MiB` (`8388608` vs `8388609`) eviction
+   *    - `bump_epoch_and_clear(..., true, ...)` full history/dead/log reset */
+  {
+    femu_fn_def_t d_noretry, d_retry;
+    memset(&d_noretry, 0, sizeof(d_noretry));
+    strcpy(d_noretry.name, "nr");
+    strcpy(d_noretry.entry_point, "nr");
+    d_noretry.generation = 2U;
+    d_noretry.timeout_ms = 5000U;
+    d_noretry.retry_policy = femu_fn_retry_policy_disabled();
+    d_retry = d_noretry;
+    strcpy(d_retry.name, "rt");
+    d_retry.retry_enabled = true;
+    d_retry.retry_policy = femu_fn_retry_policy_enabled_default();
+
+    /* Exact `5000 ms` vs `5001 ms` loop detector boundary */
+    femu_fn_outbox_t ob;
+    femu_fn_outbox_init(&ob);
+    for (uint32_t i = 0U; i < 99U; i++) {
+      uint64_t s = 0ULL;
+      CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e", "{}", 2U, NULL, 0U, 1000ULL, &s));
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 1000ULL) != NULL);
+      CHECK(femu_fn_outbox_complete(&ob, s, true, NULL, 1000ULL));
+    }
+    CHECK(ob.loop_warnings_emitted == 0U);
+    /* At `6000 ms` (`6000 - 1000 == 5000 <= 5000`), all 99 entries remain in window -> 100th warns! */
+    {
+      uint64_t s = 0ULL;
+      CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e", "{}", 2U, NULL, 0U, 6000ULL, &s));
+      CHECK(ob.loop_warnings_emitted == 1U);
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 6000ULL) != NULL);
+      CHECK(femu_fn_outbox_complete(&ob, s, true, NULL, 6000ULL));
+    }
+    /* At `11001 ms` (`11001 - 6000 == 5001 > 5000`), all older entries evict -> no new warning! */
+    {
+      uint64_t s = 0ULL;
+      CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e", "{}", 2U, NULL, 0U, 11001ULL, &s));
+      CHECK(ob.loop_warnings_emitted == 1U);
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 11001ULL) != NULL);
+      CHECK(femu_fn_outbox_complete(&ob, s, true, NULL, 11001ULL));
+    }
+
+    /* Out-of-order completion + `on_worker_crash` + `active_bytes == 0` check */
+    uint64_t s1 = 0ULL, s2 = 0ULL;
+    CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e1", "{\"a\":1}", 7U, "{\"k\":\"v\"}", 9U, 12000ULL, &s1));
+    CHECK(femu_fn_outbox_enqueue(&ob, &d_retry, "pubsub", "e2", "{\"b\":2}", 7U, NULL, 0U, 12000ULL, &s2));
+    CHECK(ob.active_count == 2U && ob.active_bytes == 23ULL);
+    CHECK(femu_fn_outbox_lease_and_start_next(&ob, 12000ULL)->seq_id == s1);
+    CHECK(femu_fn_outbox_lease_and_start_next(&ob, 12000ULL)->seq_id == s2);
+    /* Complete `s1` (`idx == 0` while `active_count == 2`, shifting `s2` to `idx 0`), then crash worker on `s2` */
+    CHECK(femu_fn_outbox_complete(&ob, s1, true, NULL, 12010ULL));
+    CHECK(ob.active_count == 1U && ob.active_bytes == 7ULL);
+    femu_fn_outbox_on_worker_crash(&ob, "SIGKILL", 12020ULL);
+    CHECK(ob.retry_waiting_count == 1U && ob.running_count == 0U);
+
+    /* Log ring boundaries: `0`, `1`, `65536`, `65537` (clamped to `65536`), and `8 MiB` (`128 * 65536`) */
+    femu_fn_outbox_bump_epoch_and_clear(&ob, true, 13000ULL);
+    CHECK(ob.active_count == 0U && ob.active_bytes == 0ULL && ob.history_count == 0U && ob.log_count == 0U);
+
+    femu_fn_outbox_append_log(&ob, 13000ULL, "INFO", "fn", "inv", "", 0U);
+    CHECK(ob.log_count == 1U && ob.log_bytes == 0ULL && strcmp(ob.logs[0].message, "") == 0);
+    femu_fn_outbox_append_log(&ob, 13001ULL, "INFO", "fn", "inv", "x", 1U);
+    CHECK(ob.log_count == 2U && ob.log_bytes == 1ULL && strcmp(ob.logs[1].message, "x") == 0);
+    femu_fn_outbox_bump_epoch_and_clear(&ob, true, 13002ULL);
+
+    char *big = (char *)malloc(65538U);
+    CHECK(big != NULL);
+    memset(big, 'A', 65537U);
+    big[65537] = '\0';
+    /* 127 * 65536 + 1 * 65537 (clamped to 65536) == 8,388,608 (`FEMU_FN_MAX_LOG_BYTES` exact fit!) */
+    for (uint32_t i = 0U; i < 127U; i++) {
+      femu_fn_outbox_append_log(&ob, 14000ULL + i, "INFO", "fn", "inv", big, 65536U);
+    }
+    femu_fn_outbox_append_log(&ob, 14200ULL, "WARN", "fn", "inv", big, 65537U);
+    CHECK(ob.log_count == 128U && ob.log_bytes == FEMU_FN_MAX_LOG_BYTES);
+    CHECK(ob.logs[127].message_len == 65536U);
+    /* Adding 1 more byte (`8388609 > 8388608`) evicts 1 oldest 65536-byte entry! */
+    femu_fn_outbox_append_log(&ob, 14201ULL, "INFO", "fn", "inv", "Z", 1U);
+    CHECK(ob.log_count == 128U && ob.log_bytes == FEMU_FN_MAX_LOG_BYTES - 65536ULL + 1ULL);
+    free(big);
+
+    /* Also exercise `FEMU_FN_MAX_LOG_RECORDS` (`1000` -> `1001`) slot-count eviction boundary! */
+    femu_fn_outbox_bump_epoch_and_clear(&ob, true, 15000ULL);
+    for (uint32_t i = 0U; i < FEMU_FN_MAX_LOG_RECORDS + 1U; i++) {
+      femu_fn_outbox_append_log(&ob, 15000ULL + i, "INFO", "fn", "inv", "m", 1U);
+    }
+    CHECK(ob.log_count == FEMU_FN_MAX_LOG_RECORDS && ob.log_bytes == FEMU_FN_MAX_LOG_RECORDS);
+    CHECK(ob.log_head == 1U);
+    femu_fn_outbox_destroy(&ob);
+  }
+
+  /* 7. Deterministic Event IDs (`UUIDv4`, 17-digit `StorageEventId`, `Eventarc` subscription ID)
+   *    & all 17 `HttpsError` code mappings + unknown fallback */
+  {
+    char u0[37], u1[37], u2[37];
+    femu_fn_event_id_uuid("", u0);
+    femu_fn_event_id_uuid("seed-a", u1);
+    femu_fn_event_id_uuid("seed-b", u2);
+    CHECK(strlen(u1) == 36U && u1[8] == '-' && u1[13] == '-' && u1[14] == '4' &&
+          u1[18] == '-' && u1[23] == '-');
+    CHECK(strcmp(u0, u1) != 0 && strcmp(u1, u2) != 0);
+    /* Modifying even the final byte of `u1` (`i == 7`) must differ across distinct seeds */
+    CHECK(strcmp(u1 + 24, u2 + 24) != 0);
+
+    char sid0[32], sid1[32], sid9[32], sid_trail[32], sid_slash[32], sid_colon[32], sid_plain[32];
+    femu_fn_storage_event_id("default-0", sid0);
+    femu_fn_storage_event_id("default-1", sid1);
+    femu_fn_storage_event_id("default-9", sid9);
+    femu_fn_storage_event_id("default-", sid_trail);
+    femu_fn_storage_event_id("default-/", sid_slash);
+    femu_fn_storage_event_id("default-:", sid_colon);
+    femu_fn_storage_event_id("plain_seed", sid_plain);
+    /* Verify golden `id_step = 61803398874989483` modular progression (`(sid1 - sid0) mod 9e16 == id_step`)! */
+    uint64_t n0 = strtoull(sid0, NULL, 10) - 10000000000000000ULL;
+    uint64_t n1 = strtoull(sid1, NULL, 10) - 10000000000000000ULL;
+    uint64_t n9 = strtoull(sid9, NULL, 10) - 10000000000000000ULL;
+    const uint64_t k_span = 90000000000000000ULL;
+    const uint64_t k_step = 61803398874989483ULL;
+    CHECK(((n0 + k_step) % k_span) == n1);
+    CHECK((uint64_t)(((__uint128_t)n0 + (__uint128_t)9ULL * (__uint128_t)k_step) % (__uint128_t)k_span) == n9);
+    /* Non-counted fallback seeds (`"default-"`, `"default-/"`, `"default-:"`) must NOT equal counted `n0`! */
+    uint64_t n_trail = strtoull(sid_trail, NULL, 10) - 10000000000000000ULL;
+    uint64_t n_slash = strtoull(sid_slash, NULL, 10) - 10000000000000000ULL;
+    uint64_t n_colon = strtoull(sid_colon, NULL, 10) - 10000000000000000ULL;
+    CHECK(n_trail != n0 && n_slash != n0 && n_colon != n0 && n_slash != n_colon);
+
+    char sub_v1[256], sub_v2[256], sub_v2_alt[256], sub_127[256], sub_128[256], sub_long[256];
+    femu_fn_pubsub_subscription_id("proj", "us-central1", "MyFn", 1U, "jobs", sub_v1, sizeof(sub_v1));
+    CHECK(strcmp(sub_v1, "emulator-sub-jobs") == 0);
+    femu_fn_pubsub_subscription_id("proj", "us-central1", "@AZ[az09_-", 2U, "jobs", sub_v2, sizeof(sub_v2));
+    CHECK(strncmp(sub_v2, "eventarc-us-central1-@az[az09_--", 32U) == 0);
+    /* Changing `project_id`, `region`, or `fn_name` changes the FNV hash suffix! */
+    femu_fn_pubsub_subscription_id("proj2", "us-central1", "@AZ[az09_-", 2U, "jobs", sub_v2_alt, sizeof(sub_v2_alt));
+    CHECK(strcmp(sub_v2, sub_v2_alt) != 0);
+
+    char fn_127[128], fn_128[129];
+    memset(fn_127, 'A', 127U); fn_127[127] = '\0';
+    memset(fn_128, 'A', 128U); fn_128[128] = '\0';
+    femu_fn_pubsub_subscription_id("proj", "us-central1", fn_127, 2U, "jobs", sub_127, sizeof(sub_127));
+    femu_fn_pubsub_subscription_id("proj", "us-central1", fn_128, 2U, "jobs", sub_128, sizeof(sub_128));
+    CHECK(strcmp(sub_127, sub_128) != 0);
+
+    char long_fn[140];
+    memset(long_fn, 'Z', 135U);
+    long_fn[135] = '\0';
+    femu_fn_pubsub_subscription_id("proj", "us-central1", long_fn, 2U, "jobs", sub_long, sizeof(sub_long));
+    /* `lower_fn` truncates cleanly to 127 `'z'`s (`sizeof(lower_fn) - 1`) */
+    char expected_prefix[160];
+    strcpy(expected_prefix, "eventarc-us-central1-");
+    memset(expected_prefix + 21, 'z', 127U);
+    expected_prefix[21 + 127] = '-';
+    expected_prefix[21 + 128] = '\0';
+    CHECK(strncmp(sub_long, expected_prefix, strlen(expected_prefix)) == 0);
+
+    static const struct {
+      const char *slug;
+      const char *canon;
+      uint16_t http;
+    } k_all17[17] = {
+        {"ok", "OK", 200U},
+        {"cancelled", "CANCELLED", 499U},
+        {"unknown", "UNKNOWN", 500U},
+        {"invalid-argument", "INVALID_ARGUMENT", 400U},
+        {"deadline-exceeded", "DEADLINE_EXCEEDED", 504U},
+        {"not-found", "NOT_FOUND", 404U},
+        {"already-exists", "ALREADY_EXISTS", 409U},
+        {"permission-denied", "PERMISSION_DENIED", 403U},
+        {"unauthenticated", "UNAUTHENTICATED", 401U},
+        {"resource-exhausted", "RESOURCE_EXHAUSTED", 429U},
+        {"failed-precondition", "FAILED_PRECONDITION", 400U},
+        {"aborted", "ABORTED", 409U},
+        {"out-of-range", "OUT_OF_RANGE", 400U},
+        {"unimplemented", "UNIMPLEMENTED", 501U},
+        {"internal", "INTERNAL", 500U},
+        {"unavailable", "UNAVAILABLE", 503U},
+        {"data-loss", "DATA_LOSS", 500U},
+    };
+    for (size_t i = 0U; i < 17U; i++) {
+      const char *g1 = NULL;
+      const char *g2 = NULL;
+      CHECK(femu_fn_https_error_status_from_name(k_all17[i].slug, &g1) == k_all17[i].http &&
+            strcmp(g1, k_all17[i].canon) == 0);
+      CHECK(femu_fn_https_error_status_from_name(k_all17[i].canon, &g2) == k_all17[i].http &&
+            strcmp(g2, k_all17[i].canon) == 0);
+    }
+    const char *g_unk = NULL;
+    CHECK(femu_fn_https_error_status_from_name("not-a-valid-code", &g_unk) == 500U &&
+          strcmp(g_unk, "INTERNAL") == 0);
+    CHECK(femu_fn_https_error_status_from_name(NULL, &g_unk) == 500U &&
+          strcmp(g_unk, "INTERNAL") == 0);
+  }
+}
+
+static int64_t m7_rfc3339_to_ms(const char *s) {
+  femu_i128_t inst;
+  CHECK(femu_parse_rfc3339(femu_slice_from_cstr(s), &inst, NULL) == FEMU_CLOCK_OK);
+  __int128 v = ((__int128)inst.hi << 64) | (__uint128_t)inst.lo;
+  return (int64_t)(v / 1000000);
+}
+
+static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
+  /* 1. DST-aware `ZoneRules` & all 6 recorded `calendar_v5_pins` (`c01..c06`) + `"Factory"` rejection */
+  {
+    femu_fn_schedule_t sc;
+    char err[128] = {0};
+    int64_t nxt = 0;
+
+    CHECK(!femu_fn_schedule_parse("0 0 * * *", "Factory", &sc, err, sizeof(err)));
+
+    /* c01: UTC midnight */
+    CHECK(femu_fn_schedule_parse("0 0 * * *", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-03-02T00:00:00Z"));
+
+    /* c02: Asia/Tokyo 09:00 JST (+09:00) */
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "Asia/Tokyo", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-03-02T00:00:00Z"));
+
+    /* c03: Mon-Fri 09:30 UTC across weekend */
+    CHECK(femu_fn_schedule_parse("30 9 * * 1-5", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-02-27T09:30:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-03-02T09:30:00Z"));
+
+    /* c04: Vixie DOM (10) OR DOW (5 = Friday) -> 2026-03-06 is Friday */
+    CHECK(femu_fn_schedule_parse("0 12 10 3 5", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-03-06T12:00:00Z"));
+
+    /* c05: America/New_York spring-forward DST gap (`02:30` does not exist on 2027-03-14 -> skips to 2028-03-14 EDT) */
+    CHECK(femu_fn_schedule_parse("30 2 14 3 *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2027-03-14T06:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2028-03-14T06:30:00Z"));
+
+    /* c06: America/New_York fall-back DST fold (`01:30` on 2026-11-01 chooses first occurrence EDT `-04:00` = `05:30Z`) */
+    CHECK(femu_fn_schedule_parse("30 1 1 11 *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-11-01T04:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-11-01T05:30:00Z"));
+
+    /* Summer vs winter offsets across US, EU, AU, and NZ DST rules */
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/Los_Angeles", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-07-01T16:00:00Z"));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-01-15T17:00:00Z"));
+
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "Europe/London", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-07-01T08:00:00Z"));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-01-15T09:00:00Z"));
+
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "Australia/Sydney", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-01-15T22:00:00Z"));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-07-01T23:00:00Z"));
+
+    CHECK(femu_fn_schedule_parse("0 14 * * *", "Pacific/Auckland", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-01-15T01:00:00Z"));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-07-01T02:00:00Z"));
+  }
+
+  /* 2. `.runtimeconfig.json` compact JSON normalization & invalid JSON rejection + >1000-byte `PathPattern` capture */
+  {
+    char rc_dir[128];
+    snprintf(rc_dir, sizeof(rc_dir), "/tmp/femu-m7-rc-XXXXXX");
+    CHECK(mkdtemp(rc_dir) != NULL);
+    m7_write_text_file(rc_dir, ".runtimeconfig.json", "{\n  \"stripe\": {\n    \"key\": \"sk_123\"\n  }\n}\n");
+    femu_fn_env_t env;
+    femu_fn_env_init(&env);
+    char err[128] = {0};
+    CHECK(femu_fn_dotenv_load_dir(rc_dir, "demo-r1", &env, err, sizeof(err)));
+    const char *crc = femu_fn_env_get(&env, "CLOUD_RUNTIME_CONFIG");
+    CHECK(crc != NULL && strcmp(crc, "{\"stripe\":{\"key\":\"sk_123\"}}") == 0);
+    femu_fn_env_destroy(&env);
+
+    m7_write_text_file(rc_dir, ".runtimeconfig.json", "{broken");
+    femu_fn_env_init(&env);
+    CHECK(femu_fn_dotenv_load_dir(rc_dir, "demo-r1", &env, err, sizeof(err)) &&
+          femu_fn_env_get(&env, "CLOUD_RUNTIME_CONFIG") == NULL);
+    femu_fn_env_destroy(&env);
+
+    char p[192];
+    snprintf(p, sizeof(p), "%s/.runtimeconfig.json", rc_dir);
+    (void)unlink(p);
+    (void)rmdir(rc_dir);
+
+    femu_fn_pattern_t pat;
+    CHECK(femu_fn_pattern_parse("deep/{docId}/{rest=**}", 22U, &pat, NULL, 0U));
+    char *long_path = (char *)malloc(2600U);
+    CHECK(long_path != NULL);
+    strcpy(long_path, "deep/");
+    memset(long_path + 5, 'a', 1100U);
+    strcpy(long_path + 1105, "/sub/");
+    memset(long_path + 1110, 'b', 1200U);
+    long_path[2310] = '\0';
+    femu_fn_captures_t caps;
+    CHECK(femu_fn_pattern_match(&pat, long_path, 2310U, &caps));
+    CHECK(caps.count == 2U && caps.items[0].value_len == 1100U && caps.items[1].value_len == 1204U);
+    free(long_path);
+  }
+
+  /* 3. Live E2E regressions:
+   *    - Cryptographic App Check verification (`enforceAppCheck`, `consumeAppCheckToken`, `appCheck:mintToken`, epoch bump)
+   *    - Untruncated >1,100-byte Firestore capture delivered to Node worker
+   *    - Two-phase atomic Outbox admission & rollback across Firestore, Storage, Auth, Pub/Sub, & Schedule
+   *    - Re-entrant Blocking Auth uniqueness race (`EMAIL_EXISTS` & `DUPLICATE_LOCAL_ID`) & fail-closed worker failure */
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-m7-r1-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  m7_write_text_file(fn_dir, "package.json", "{\"name\":\"m7-r1-fixture\",\"type\":\"module\"}\n");
+
+  static const char kR1IndexMjs[] =
+      "import http from 'node:http';\n"
+      "function attach(fn, ep) { fn.__endpoint = ep; return fn; }\n"
+      "function fsReq(method, path, bodyObj) {\n"
+      "  const [host, portStr] = process.env.FIRESTORE_EMULATOR_HOST.split(':');\n"
+      "  const payload = bodyObj ? JSON.stringify(bodyObj) : '';\n"
+      "  return new Promise((resolve, reject) => {\n"
+      "    const r = http.request({ host, port: Number(portStr), method, path,\n"
+      "      headers: bodyObj ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}\n"
+      "    }, (res) => {\n"
+      "      const chunks = [];\n"
+      "      res.on('data', (c) => chunks.push(c));\n"
+      "      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));\n"
+      "    });\n"
+      "    r.on('error', reject);\n"
+      "    if (payload) r.write(payload);\n"
+      "    r.end();\n"
+      "  });\n"
+      "}\n"
+      "export const callEnforced = attach(async (req) => ({\n"
+      "  appId: req.app ? req.app.appId : null,\n"
+      "  alreadyConsumed: req.app ? Boolean(req.app.alreadyConsumed) : null,\n"
+      "}), { platform: 'gcfv2', callableTrigger: { enforceAppCheck: true } });\n"
+      "export const callOptional = attach(async (req) => ({\n"
+      "  appId: req.app ? req.app.appId : null,\n"
+      "  rawHasAppCheck: Boolean(req.rawRequest.headers['x-firebase-appcheck']),\n"
+      "  rawHasVerified: Boolean(req.rawRequest.headers['x-fireemu-verified-appcheck']),\n"
+      "}), { platform: 'gcfv2', callableTrigger: {} });\n"
+      "export const callConsume = attach(async (req) => ({\n"
+      "  appId: req.app ? req.app.appId : null,\n"
+      "}), { platform: 'gcfv2', callableTrigger: { enforceAppCheck: false, consumeAppCheckToken: true } });\n"
+      "export const beforeCreateHook = attach(async (event) => {\n"
+      "  const email = (event.data && event.data.email) || '';\n"
+      "  if (email === 'race@example.com' && !globalThis.__raceEmailFired) {\n"
+      "    globalThis.__raceEmailFired = true;\n"
+      "    const inner = await fsReq('POST', '/v1/accounts:signUp', {\n"
+      "      localId: 'u-race-inner', email: 'race@example.com', password: 'pw123456'\n"
+      "    });\n"
+      "    if (inner.status !== 200) throw new Error('inner signup failed: ' + inner.status);\n"
+      "    return { customClaims: { role: 'outer' } };\n"
+      "  }\n"
+      "  if (email === 'dupuid-outer@example.com' && !globalThis.__raceUidFired) {\n"
+      "    globalThis.__raceUidFired = true;\n"
+      "    const inner = await fsReq('POST', '/v1/accounts:signUp', {\n"
+      "      localId: 'u-dup-shared', email: 'dupuid-inner@example.com', password: 'pw123456'\n"
+      "    });\n"
+      "    if (inner.status !== 200) throw new Error('inner uid signup failed: ' + inner.status);\n"
+      "    return { customClaims: { role: 'outer' } };\n"
+      "  }\n"
+      "  return { customClaims: { role: 'ok' } };\n"
+      "}, { platform: 'gcfv2', blockingTrigger: { eventType: 'providers/cloud.auth/eventTypes/user.beforeCreate' } });\n"
+      "export const onDeepCapture = attach(async (event) => {\n"
+      "  const rest = (event.params && event.params.rest) || '';\n"
+      "  await fsReq('PATCH', '/v1/projects/demo-r1/databases/(default)/documents/deep_results/latest', {\n"
+      "    fields: {\n"
+      "      len: { stringValue: String(rest.length) },\n"
+      "      tail: { stringValue: rest.slice(-6) },\n"
+      "    }\n"
+      "  });\n"
+      "}, {\n"
+      "  platform: 'gcfv2',\n"
+      "  eventTrigger: {\n"
+      "    eventType: 'google.cloud.firestore.document.v1.written',\n"
+      "    eventFilters: { database: '(default)', namespace: '(default)' },\n"
+      "    eventFilterPathPatterns: { document: 'deep/{rest=**}' },\n"
+      "  }\n"
+      "});\n"
+      "function mkOther(n) {\n"
+      "  return attach(async () => {}, {\n"
+      "    platform: 'gcfv2',\n"
+      "    eventTrigger: {\n"
+      "      eventType: 'google.cloud.firestore.document.v1.written',\n"
+      "      eventFilters: { database: '(default)', namespace: '(default)' },\n"
+      "      eventFilterPathPatterns: { document: `other${n}/{id}` },\n"
+      "    }\n"
+      "  });\n"
+      "}\n"
+      "export const other0 = mkOther(0); export const other1 = mkOther(1);\n"
+      "export const other2 = mkOther(2); export const other3 = mkOther(3);\n"
+      "export const other4 = mkOther(4); export const other5 = mkOther(5);\n"
+      "export const other6 = mkOther(6); export const other7 = mkOther(7);\n"
+      "export const other8 = mkOther(8); export const other9 = mkOther(9);\n"
+      "export const onItemCreated = attach(async () => {}, {\n"
+      "  platform: 'gcfv2',\n"
+      "  eventTrigger: {\n"
+      "    eventType: 'google.cloud.firestore.document.v1.created',\n"
+      "    eventFilters: { database: '(default)', namespace: '(default)' },\n"
+      "    eventFilterPathPatterns: { document: 'items/{id}' },\n"
+      "  }\n"
+      "});\n"
+      "export const onStFinalized = attach(async () => {}, {\n"
+      "  platform: 'gcfv2',\n"
+      "  eventTrigger: { eventType: 'google.cloud.storage.object.v1.finalized', eventFilters: { bucket: 'demo-r1.appspot.com' } }\n"
+      "});\n"
+      "export const onAuthCreated = attach(async () => {}, {\n"
+      "  platform: 'gcfv1',\n"
+      "  eventTrigger: { eventType: 'providers/firebase.auth/eventTypes/user.create', resource: 'projects/demo-r1' }\n"
+      "});\n"
+      "export const onHold = attach(async () => {\n"
+      "  await fsReq('PATCH', '/v1/projects/demo-r1/databases/(default)/documents/control/holding', {\n"
+      "    fields: { ok: { booleanValue: true } }\n"
+      "  });\n"
+      "  await new Promise((res) => setTimeout(res, 60000));\n"
+      "}, {\n"
+      "  platform: 'gcfv2',\n"
+      "  eventTrigger: { eventType: 'google.cloud.pubsub.topic.v1.messagePublished', eventFilters: { topic: 'hold' } }\n"
+      "});\n"
+      "export const onFill = attach(async () => {}, {\n"
+      "  platform: 'gcfv2',\n"
+      "  eventTrigger: { eventType: 'google.cloud.pubsub.topic.v1.messagePublished', eventFilters: { topic: 'fill' } }\n"
+      "});\n"
+      "export const onMinutely = attach(async () => {\n"
+      "  await fsReq('PATCH', '/v1/projects/demo-r1/databases/(default)/documents/sched_caught_up/1', {\n"
+      "    fields: { ok: { booleanValue: true } }\n"
+      "  });\n"
+      "}, { platform: 'gcfv2', scheduleTrigger: { schedule: 'every 1 minutes', timeZone: 'UTC' } });\n";
+  m7_write_text_file(fn_dir, "index.mjs", kR1IndexMjs);
+
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.http_port = 0U;
+  cfg.firestore_port = 0U;
+  cfg.functions_port = 0U;
+  cfg.project_id = "demo-r1";
+  cfg.functions_dir = fn_dir;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700000040LL, 0U);
+  CHECK(femu_server_init(&srv, &cfg));
+
+  uint16_t cport = srv.bound_http_port;
+  uint16_t dport = srv.bound_firestore_port;
+  uint16_t fnport = srv.bound_functions_port;
+
+  char *req = (char *)malloc(16384U);
+  uint8_t *resp = (uint8_t *)malloc(65536U);
+  CHECK(req != NULL && resp != NULL);
+
+  /* A. Cryptographic App Check verification (`enforceAppCheck`, `consumeAppCheckToken`, `appCheck:mintToken`) */
+  static const char kEmptyCall[] = "{\"data\":{}}";
+  int n = snprintf(req, 16384U,
+                   "POST /demo-r1/us-central1/callEnforced HTTP/1.1\r\nHost: localhost\r\n"
+                   "X-Firebase-AppCheck: garbage.spoof.token\r\n"
+                   "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   sizeof(kEmptyCall) - 1U, kEmptyCall);
+  size_t rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "401 Unauthorized") != NULL);
+
+  /* Spoofed `X-Firebase-AppCheck` and `X-Fireemu-Verified-AppCheck` are stripped on `enforceAppCheck: false`! */
+  n = snprintf(req, 16384U,
+               "POST /demo-r1/us-central1/callOptional HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Firebase-AppCheck: spoof-token\r\n"
+               "X-Fireemu-Verified-AppCheck: eyJhcHBJZCI6ImZvcmdlZCJ9\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kEmptyCall) - 1U, kEmptyCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"appId\":null") != NULL &&
+        strstr((const char *)resp, "\"rawHasAppCheck\":false") != NULL &&
+        strstr((const char *)resp, "\"rawHasVerified\":false") != NULL);
+
+  /* Spoofed `X-Firebase-AppCheck` on `consumeAppCheckToken: true, enforceAppCheck: false` does NOT trigger `501` */
+  n = snprintf(req, 16384U,
+               "POST /demo-r1/us-central1/callConsume HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Firebase-AppCheck: spoof-token\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kEmptyCall) - 1U, kEmptyCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"appId\":null") != NULL);
+
+  /* Wrong-project, expired, and future-`iat` minted tokens are rejected with `401` */
+  static const char *const k_bad_mints[] = {
+      "{\"appId\":\"1:99:web:bad\",\"projectId\":\"other-proj\"}",
+      "{\"appId\":\"1:99:web:exp\",\"ttlSeconds\":0}",
+      "{\"appId\":\"1:99:web:fut\",\"iatOffsetSeconds\":60}",
+  };
+  for (size_t bi = 0U; bi < 3U; bi++) {
+    n = snprintf(req, 16384U,
+                 "POST /v1/sessions/default/appCheck:mintToken HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 strlen(k_bad_mints[bi]), k_bad_mints[bi]);
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    const char *mb = strstr((const char *)resp, "\r\n\r\n");
+    CHECK(mb != NULL);
+    char bad_ac[1536];
+    CHECK(m6_json_extract_string_field(mb + 4, "token", bad_ac, sizeof(bad_ac)));
+    n = snprintf(req, 16384U,
+                 "POST /demo-r1/us-central1/callEnforced HTTP/1.1\r\nHost: localhost\r\n"
+                 "X-Firebase-AppCheck: %s\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 bad_ac, sizeof(kEmptyCall) - 1U, kEmptyCall);
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "401 Unauthorized") != NULL);
+  }
+
+  /* Valid minted App Check token succeeds on `callEnforced` & `callOptional`, and triggers `501` on `callConsume`! */
+  static const char kGoodMint[] = "{\"appId\":\"1:777:web:r1app\",\"ttlSeconds\":600}";
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/appCheck:mintToken HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kGoodMint) - 1U, kGoodMint);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  const char *gmb = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(gmb != NULL);
+  char good_ac[1536];
+  CHECK(m6_json_extract_string_field(gmb + 4, "token", good_ac, sizeof(good_ac)));
+
+  n = snprintf(req, 16384U,
+               "POST /demo-r1/us-central1/callEnforced HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Firebase-AppCheck: %s\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               good_ac, sizeof(kEmptyCall) - 1U, kEmptyCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"appId\":\"1:777:web:r1app\"") != NULL &&
+        strstr((const char *)resp, "\"alreadyConsumed\":false") != NULL);
+
+  n = snprintf(req, 16384U,
+               "POST /demo-r1/us-central1/callConsume HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Firebase-AppCheck: %s\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               good_ac, sizeof(kEmptyCall) - 1U, kEmptyCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "501 Not Implemented") != NULL &&
+        strstr((const char *)resp, "APP_CHECK_REPLAY_UNSUPPORTED") != NULL);
+
+  /* B. Untruncated >1,100-byte `{rest=**}` Firestore trigger capture */
+  char long_seg[1160];
+  memset(long_seg, 'x', 1140U);
+  memcpy(long_seg + 1140, "END999", 7U); /* total 1146 chars */
+  n = snprintf(req, 16384U,
+               "PATCH /v1/projects/demo-r1/databases/(default)/documents/deep/a/sub/%s HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\n"
+               "Content-Length: 13\r\nConnection: close\r\n\r\n{\"fields\":{}}",
+               long_seg);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+  /* `params.rest` is `"a/sub/" + 1146 chars = 1152 chars`, delivered untruncated! */
+  n = snprintf(req, 16384U,
+               "GET /v1/projects/demo-r1/databases/(default)/documents/deep_results/latest HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"1152\"") != NULL &&
+        strstr((const char *)resp, "\"END999\"") != NULL);
+
+  /* C. Concurrent re-entrant Blocking Auth uniqueness race (`EMAIL_EXISTS` & `DUPLICATE_LOCAL_ID`) */
+  static const char kRaceEmail[] = "{\"localId\":\"u-race-outer\",\"email\":\"race@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, 16384U,
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kRaceEmail) - 1U, kRaceEmail);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL &&
+        strstr((const char *)resp, "EMAIL_EXISTS") != NULL);
+
+  /* Verify inner winner (`u-race-inner`) can sign in and was NOT clobbered by `u-race-outer`! */
+  static const char kRaceLogin[] = "{\"email\":\"race@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}";
+  n = snprintf(req, 16384U,
+               "POST /v1/accounts:signInWithPassword HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kRaceLogin) - 1U, kRaceLogin);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"u-race-inner\"") != NULL);
+
+  static const char kRaceUid[] = "{\"localId\":\"u-dup-shared\",\"email\":\"dupuid-outer@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, 16384U,
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kRaceUid) - 1U, kRaceUid);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL &&
+        strstr((const char *)resp, "DUPLICATE_LOCAL_ID") != NULL);
+
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+  /* D. Two-phase atomic Outbox capacity admission (`4096` records) & rollback across all trigger sources */
+  static const char kHoldPub[] = "{\"messages\":[{}]}";
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/pubsub/topics/hold:publish HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kHoldPub) - 1U, kHoldPub);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"1\"]") != NULL);
+
+  /* Wait until `onHold` is `Running` in the Node worker (`control/holding` written) */
+  bool hold_running = false;
+  for (int attempt = 0; attempt < 100 && !hold_running; attempt++) {
+    femu_server_step(&srv, 5);
+    n = snprintf(req, 16384U,
+                 "GET /v1/projects/demo-r1/databases/(default)/documents/control/holding HTTP/1.1\r\n"
+                 "Host: localhost\r\nConnection: close\r\n\r\n");
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    if (rlen > 0U && strstr((const char *)resp, "200 OK") != NULL) hold_running = true;
+  }
+  CHECK(hold_running);
+
+  /* Fill `4094` `Pending` events into `fill` (`1 Running + 4094 Pending = 4095`, leaving 1 free slot!) */
+  char *batch1000 = (char *)malloc(4096U);
+  CHECK(batch1000 != NULL);
+  for (int b = 0; b < 5; b++) {
+    int cnt = (b < 4) ? 1000 : 94;
+    size_t pos = (size_t)snprintf(batch1000, 4096U, "{\"messages\":[");
+    for (int k = 0; k < cnt; k++) {
+      if (k > 0) batch1000[pos++] = ',';
+      batch1000[pos++] = '{';
+      batch1000[pos++] = '}';
+    }
+    pos += (size_t)snprintf(batch1000 + pos, 4096U - pos, "]}");
+    n = snprintf(req, 16384U,
+                 "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 pos, batch1000);
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  }
+  free(batch1000);
+
+  /* 1. Multi-doc Firestore `:commit` to non-matching collection `unmatched/{d1,d2}` SUCCEEDS with 11 triggers registered! */
+  static const char kUnmatchedCommit[] =
+      "{\"writes\":["
+      "{\"update\":{\"name\":\"projects/demo-r1/databases/(default)/documents/unmatched/d1\",\"fields\":{\"v\":{\"integerValue\":\"1\"}}}},"
+      "{\"update\":{\"name\":\"projects/demo-r1/databases/(default)/documents/unmatched/d2\",\"fields\":{\"v\":{\"integerValue\":\"2\"}}}}"
+      "]}";
+  n = snprintf(req, 16384U,
+               "POST /v1/projects/demo-r1/databases/(default)/documents:commit HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kUnmatchedCommit) - 1U, kUnmatchedCommit);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* 2. Pub/Sub 2-message batch when only 1 slot remains -> `429` all-or-nothing (`next_pubsub_msg_seq` unchanged = 4095!) */
+  static const char kTwoPub[] = "{\"messages\":[{},{}]}";
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kTwoPub) - 1U, kTwoPub);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "429 Too Many Requests") != NULL);
+
+  /* 3. Pub/Sub malformed 2nd message -> `400` all-or-nothing (`next_pubsub_msg_seq` unchanged = 4095!) */
+  static const char kBadSecondPub[] = "{\"messages\":[{},\"not-an-object\"]}";
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kBadSecondPub) - 1U, kBadSecondPub);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL);
+
+  /* 4. Publish 1 message -> `200 OK` with `"messageIds":["4096"]`, filling Outbox to exact `4096/4096`! */
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kHoldPub) - 1U, kHoldPub);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"4096\"]") != NULL);
+
+  /* 5. At `4096/4096`, matching Firestore, Storage, Auth, and Schedule `:run` all fail closed with `429` & roll back! */
+  n = snprintf(req, 16384U,
+               "PATCH /v1/projects/demo-r1/databases/(default)/documents/items/x1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\n"
+               "Content-Length: 13\r\nConnection: close\r\n\r\n{\"fields\":{}}");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "429") != NULL);
+
+  n = snprintf(req, 16384U,
+               "GET /v1/projects/demo-r1/databases/(default)/documents/items/x1 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+
+  n = snprintf(req, 16384U,
+               "POST /v0/b/demo-r1.appspot.com/o?name=full.txt HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+               "Content-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "429") != NULL);
+
+  n = snprintf(req, 16384U,
+               "GET /v0/b/demo-r1.appspot.com/o/full.txt HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+
+  static const char kFullSignup[] = "{\"email\":\"full@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, 16384U,
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kFullSignup) - 1U, kFullSignup);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "429") != NULL);
+
+  static const char kFullLogin[] = "{\"email\":\"full@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}";
+  n = snprintf(req, 16384U,
+               "POST /v1/accounts:signInWithPassword HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kFullLogin) - 1U, kFullLogin);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "EMAIL_NOT_FOUND") != NULL);
+
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/functions/onMinutely:run HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 0\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "429 Too Many Requests") != NULL);
+
+  /* Advance clock by 60s while Outbox is 100% full: schedule cursor is preserved and fires once Outbox drains! */
+  static const char kAdv60s[] = "{\"millis\":60000}";
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAdv60s) - 1U, kAdv60s);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* Fire `onHold`'s 60s virtual `setTimeout` via `clock:runDue` (`ranTimers: 1`), freeing Outbox slots
+   * so `onMinutely` catches up automatically and all 4,095 `onFill` events drain cleanly! */
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/clock:runDue HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"ranTimers\":1") != NULL);
+
+  static const char kAwait10s[] = "{\"timeoutSeconds\":10}";
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAwait10s) - 1U, kAwait10s);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+  n = snprintf(req, 16384U,
+               "GET /v1/projects/demo-r1/databases/(default)/documents/sched_caught_up/1 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  /* E. `/v1/sessions/default/reset` bumps epoch (invalidating epoch-1 `good_ac` App Check token -> `401`),
+   *    and a broken `index.mjs` on `/reset` returns `503` AND fails Blocking Auth closed with `503`! */
+  n = snprintf(req, 16384U,
+               "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, 16384U,
+               "POST /demo-r1/us-central1/callEnforced HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Firebase-AppCheck: %s\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               good_ac, sizeof(kEmptyCall) - 1U, kEmptyCall);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "401 Unauthorized") != NULL);
+
+  m7_write_text_file(fn_dir, "index.mjs", "throw new Error('broken-reload');\n");
+  n = snprintf(req, 16384U,
+               "POST /reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "503 Service Unavailable") != NULL);
+
+  static const char kAfterBroken[] = "{\"email\":\"closed@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, 16384U,
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAfterBroken) - 1U, kAfterBroken);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "503") != NULL &&
+        strstr((const char *)resp, "UNAVAILABLE") != NULL);
+
+  free(req);
+  free(resp);
+  femu_server_destroy(&srv);
+
+  char p[384];
+  snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
+  snprintf(p, sizeof(p), "%s/index.mjs", fn_dir); (void)unlink(p);
+  (void)rmdir(fn_dir);
+}
+
+static size_t m7_keepalive_read_one_http_resp(femu_server_t *srv, int fd, uint8_t *buf, size_t cap) {
+  size_t len = 0U;
+  size_t hdr_end = 0U;
+  size_t content_len = 0U;
+  bool got_hdr = false;
+  for (int step = 0; step < 3000; step++) {
+    (void)femu_server_step(srv, 1);
+    while (len + 1U < cap) {
+      ssize_t r = read(fd, buf + len, cap - 1U - len);
+      if (r > 0) {
+        len += (size_t)r;
+        buf[len] = '\0';
+      } else {
+        break;
+      }
+    }
+    if (!got_hdr) {
+      const char *he = strstr((const char *)buf, "\r\n\r\n");
+      if (he) {
+        got_hdr = true;
+        hdr_end = (size_t)((he + 4) - (const char *)buf);
+        const char *cl = strcasestr((const char *)buf, "Content-Length:");
+        if (cl && (size_t)(cl - (const char *)buf) < hdr_end) {
+          content_len = (size_t)strtoull(cl + 15, NULL, 10);
+        }
+      }
+    }
+    if (got_hdr && len >= hdr_end + content_len) {
+      break;
+    }
+  }
+  buf[len] = '\0';
+  return len;
+}
+
+static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
+  /* 1. Full IANA TZif v1/v2/v3 + POSIX.1-2017 recurring TZ footer (`zone.rs` parity) + Groc/overflow bounds */
+  {
+    femu_fn_schedule_t sc;
+    char err[128] = {0};
+    int64_t nxt = 0;
+
+    /* Case-sensitive IANA lookup (rejects lowercase `"asia/tokyo"` even on case-insensitive APFS) & `"Factory"` */
+    CHECK(!femu_fn_schedule_parse("0 9 * * *", "asia/tokyo", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("0 9 * * *", "america/new_york", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("0 9 * * *", "Factory", &sc, err, sizeof(err)));
+
+    /* Unlisted fractional-offset & negative-DST IANA zones from `/usr/share/zoneinfo` */
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "Asia/Kathmandu", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-03-01T03:15:00Z")); /* +05:45 */
+
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/St_Johns", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-01-15T12:30:00Z")); /* -03:30 NST */
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-07-15T11:30:00Z")); /* -02:30 NDT */
+
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "Pacific/Chatham", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-07-15T20:15:00Z")); /* +12:45 */
+
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "Europe/Dublin", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-07-15T08:00:00Z")); /* IST +01:00 */
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2026-01-15T09:00:00Z")); /* GMT +00:00 */
+
+    /* Historical pre-2007 US DST transition (`2006-04-02` first Sunday of April; March 15 2006 was still EST `-05:00`) */
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2006-03-15T00:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2006-03-15T14:00:00Z"));
+    CHECK(femu_fn_schedule_parse("30 2 2 4 *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2006-04-02T06:00:00Z"), &nxt) &&
+          nxt == m7_rfc3339_to_ms("2007-04-02T06:30:00Z")); /* 2006-04-02 02:30 skipped by historical gap! */
+
+    /* `Australia/Lord_Howe` 30-minute fall-back fold on `2024-04-07`: `01:45` chooses first occurrence `+11:00` (`1_712_414_700s`) */
+    CHECK(femu_fn_schedule_parse("45 1 7 4 *", "Australia/Lord_Howe", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, 1712400000000LL, &nxt) && nxt == 1712414700000LL);
+
+    /* Year-2100 `America/New_York` POSIX recurring footer rule (`4_118_115_600s` -> `09:00 EDT` = `4_118_130_000s`) */
+    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, 4118115600000LL, &nxt) && nxt == 4118130000000LL);
+
+    /* Signed overflow & Groc length bounds */
+    CHECK(!femu_fn_schedule_next_after(&sc, INT64_MAX, &nxt));
+    CHECK(!femu_fn_schedule_next_after(&sc, INT64_MAX - 500LL, &nxt));
+    char huge_groc[320];
+    strcpy(huge_groc, "every ");
+    memset(huge_groc + 6, '9', 280U);
+    strcpy(huge_groc + 286, " minutes");
+    CHECK(!femu_fn_schedule_parse(huge_groc, "UTC", &sc, err, sizeof(err)));
+  }
+
+  /* 2. Unlimited-depth streaming `PathPattern` (`130` and `200` segments) */
+  {
+    femu_fn_pattern_t pat_all, pat_prefix;
+    CHECK(femu_fn_pattern_parse("{path=**}", 9U, &pat_all, NULL, 0U));
+    CHECK(femu_fn_pattern_parse("root/{mid}/{tail=**}", 20U, &pat_prefix, NULL, 0U));
+
+    char *deep200 = (char *)malloc(4096U);
+    CHECK(deep200 != NULL);
+    size_t pos = 0U;
+    pos += (size_t)snprintf(deep200 + pos, 4096U - pos, "root/doc0");
+    for (int s = 1; s < 100; s++) {
+      pos += (size_t)snprintf(deep200 + pos, 4096U - pos, "/c%d/d%d", s, s);
+    }
+    /* Total = 200 segments! */
+    femu_fn_captures_t caps;
+    CHECK(femu_fn_pattern_match(&pat_all, deep200, pos, &caps) &&
+          caps.count == 1U && caps.items[0].value_len == pos);
+    CHECK(femu_fn_pattern_match(&pat_prefix, deep200, pos, &caps) &&
+          caps.count == 2U && caps.items[0].value_len == 4U &&
+          memcmp(caps.items[0].value_ptr, "doc0", 4U) == 0 &&
+          caps.items[1].value_len == pos - 10U);
+    free(deep200);
+  }
+
+  /* 3. Live Worker E2E Round 2 Regressions:
+   *    - `rawHeaders` & `headers` strip all `x-fireemu-*` internal headers
+   *    - Domain-separated App Check token rejected when presented as `Authorization: Bearer` on `onCall`
+   *    - CORS headers echoed on early `401` / `501` / `404` Callable responses
+   *    - Truncated `Content-Length` & `chunked` upstream `onRequest` responses return `502` without poisoning keep-alive
+   *    - Truncated `200 OK` Blocking Auth response fails closed with `503` without creating user
+   *    - `beforeSignIn` concurrent Admin SDK `accounts:update` preserves live email/index AND rejects concurrent password rotation
+   *    - Storage `/v0` & GCS resumable uploads preserve `upload_id` session on `429` Outbox exhaustion & succeed on retry
+   *    - `> 1000` (`1005`) Cron schedule catch-up runs all execute to completion before `:awaitIdle` returns */
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-m7-r2-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  m7_write_text_file(fn_dir, "package.json", "{\"name\":\"m7-r2-fixture\",\"type\":\"module\"}\n");
+
+  static const char kR2IndexMjs[] =
+      "import http from 'node:http';\n"
+      "function attach(fn, ep) { fn.__endpoint = ep; return fn; }\n"
+      "function httpReq(hostPort, method, path, headers, bodyStr) {\n"
+      "  const [host, portStr] = hostPort.split(':');\n"
+      "  const h = { ...(headers || {}) };\n"
+      "  if (bodyStr) h['Content-Length'] = Buffer.byteLength(bodyStr);\n"
+      "  return new Promise((resolve, reject) => {\n"
+      "    const r = http.request({ host, port: Number(portStr), method, path, headers: h }, (res) => {\n"
+      "      let d = ''; res.on('data', (c) => d += c); res.on('end', () => resolve({ status: res.statusCode, body: d }));\n"
+      "    });\n"
+      "    r.on('error', reject);\n"
+      "    if (bodyStr) r.write(bodyStr);\n"
+      "    r.end();\n"
+      "  });\n"
+      "}\n"
+      "let schedRuns = 0;\n"
+      "export const inspectCall = attach(async (req) => {\n"
+      "  const raw = req.rawRequest?.rawHeaders || [];\n"
+      "  const hdrs = Object.keys(req.rawRequest?.headers || {});\n"
+      "  const leakedRaw = raw.some((x) => String(x).toLowerCase().startsWith('x-fireemu-'));\n"
+      "  const leakedHdr = hdrs.some((x) => String(x).toLowerCase().startsWith('x-fireemu-'));\n"
+      "  return { uid: req.auth?.uid || null, appId: req.app?.appId || null, leaked: leakedRaw || leakedHdr };\n"
+      "}, { platform: 'gcfv2', entryPoint: 'inspectCall', callableTrigger: {} });\n"
+      "export const callNeedAc = attach(async () => ({ ok: true }),\n"
+      "  { platform: 'gcfv2', entryPoint: 'callNeedAc', callableTrigger: { enforceAppCheck: true } });\n"
+      "export const callConsumeAc = attach(async () => ({ ok: true }),\n"
+      "  { platform: 'gcfv2', entryPoint: 'callConsumeAc', callableTrigger: { enforceAppCheck: true, consumeAppCheckToken: true } });\n"
+      "export const httpTrunc = attach((req, res) => {\n"
+      "  if (req.query.mode === 'cl') {\n"
+      "    res.socket.write('HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: 100\\r\\n\\r\\nshort');\n"
+      "    res.socket.destroy();\n"
+      "    return;\n"
+      "  }\n"
+      "  if (req.query.mode === 'chunk') {\n"
+      "    res.socket.write('HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n10\\r\\nabc');\n"
+      "    res.socket.destroy();\n"
+      "    return;\n"
+      "  }\n"
+      "  const leakedRaw = (req.rawHeaders || []).some((x) => String(x).toLowerCase().startsWith('x-fireemu-'));\n"
+      "  res.status(200).json({ ok: true, leakedRaw, schedRuns });\n"
+      "}, { platform: 'gcfv2', entryPoint: 'httpTrunc', httpsTrigger: {} });\n"
+      "export const authBeforeCreate = attach(async (event) => {\n"
+      "  if (event.data?.email === 'trunc-create@example.com') {\n"
+      "    const origEnd = http.ServerResponse.prototype.end;\n"
+      "    http.ServerResponse.prototype.end = function () {\n"
+      "      http.ServerResponse.prototype.end = origEnd;\n"
+      "      this.socket.write('HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: 80\\r\\n\\r\\n{\"display');\n"
+      "      this.socket.destroy();\n"
+      "      return this;\n"
+      "    };\n"
+      "    return { displayName: 'NeverCommitted' };\n"
+      "  }\n"
+      "  return {};\n"
+      "}, { platform: 'gcfv2', entryPoint: 'authBeforeCreate',\n"
+      "     blockingTrigger: { eventType: 'providers/cloud.auth/eventTypes/user.beforeCreate' } });\n"
+      "export const authBeforeSignIn = attach(async (event) => {\n"
+      "  const uid = event.data?.uid;\n"
+      "  const email = event.data?.email || '';\n"
+      "  if (email === 'race-email@example.com') {\n"
+      "    await httpReq(process.env.FIREBASE_AUTH_EMULATOR_HOST, 'POST', '/v1/accounts:update',\n"
+      "      { 'Content-Type': 'application/json', 'Authorization': 'Bearer owner' },\n"
+      "      JSON.stringify({ localId: uid, email: 'race-email-updated@example.com' }));\n"
+      "    return { displayName: 'HookDisplay', sessionClaims: { hookRan: true } };\n"
+      "  }\n"
+      "  if (email === 'race-pw@example.com') {\n"
+      "    await httpReq(process.env.FIREBASE_AUTH_EMULATOR_HOST, 'POST', '/v1/accounts:update',\n"
+      "      { 'Content-Type': 'application/json', 'Authorization': 'Bearer owner' },\n"
+      "      JSON.stringify({ localId: uid, password: 'rotated-password-999' }));\n"
+      "    return { displayName: 'ShouldReject' };\n"
+      "  }\n"
+      "  return {};\n"
+      "}, { platform: 'gcfv2', entryPoint: 'authBeforeSignIn',\n"
+      "     blockingTrigger: { eventType: 'providers/cloud.auth/eventTypes/user.beforeSignIn' } });\n"
+      "export const onDeep130 = attach(async (event) => {\n"
+      "  await httpReq(process.env.FIRESTORE_EMULATOR_HOST, 'PATCH',\n"
+      "    `/v1/projects/${process.env.GCLOUD_PROJECT}/databases/(default)/documents/deep_hits/hit1`,\n"
+      "    { 'Content-Type': 'application/json' },\n"
+      "    JSON.stringify({ fields: { len: { integerValue: String((event.params.path || '').length) } } }));\n"
+      "}, { platform: 'gcfv2', entryPoint: 'onDeep130', eventTrigger: {\n"
+      "  eventType: 'google.cloud.firestore.document.v1.written',\n"
+      "  eventFilters: { database: '(default)' }, eventFilterPathPatterns: { document: 'droot/{path=**}' } } });\n"
+      "export const onStFinal = attach(async (event) => {\n"
+      "  const safe = String(event.data.name).replace(/[^a-zA-Z0-9_-]/g, '_');\n"
+      "  await httpReq(process.env.FIRESTORE_EMULATOR_HOST, 'PATCH',\n"
+      "    `/v1/projects/${process.env.GCLOUD_PROJECT}/databases/(default)/documents/st_r2/${safe}`,\n"
+      "    { 'Content-Type': 'application/json' },\n"
+      "    JSON.stringify({ fields: { name: { stringValue: event.data.name } } }));\n"
+      "}, { platform: 'gcfv2', entryPoint: 'onStFinal', eventTrigger: {\n"
+      "  eventType: 'google.cloud.storage.object.v1.finalized',\n"
+      "  eventFilters: { bucket: 'demo-r2.appspot.com' } } });\n"
+      "export const onHoldR2 = attach(async () => {\n"
+      "  await new Promise((resolve) => setTimeout(resolve, 60000));\n"
+      "}, { platform: 'gcfv2', entryPoint: 'onHoldR2', eventTrigger: {\n"
+      "  eventType: 'google.cloud.pubsub.topic.v1.messagePublished',\n"
+      "  eventFilters: { topic: 'holdr2' } } });\n"
+      "export const onFillR2 = attach(async () => {}, {\n"
+      "  platform: 'gcfv2', entryPoint: 'onFillR2', eventTrigger: {\n"
+      "  eventType: 'google.cloud.pubsub.topic.v1.messagePublished',\n"
+      "  eventFilters: { topic: 'fillr2' } } });\n"
+      "export const onCountMinutely = attach(async () => { schedRuns += 1; }, {\n"
+      "  platform: 'gcfv2', entryPoint: 'onCountMinutely',\n"
+      "  scheduleTrigger: { schedule: '* * * * *', timeZone: 'UTC' } });\n";
+  m7_write_text_file(fn_dir, "index.mjs", kR2IndexMjs);
+
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-r2";
+  cfg.functions_dir = fn_dir;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = false;
+
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t cport = srv.bound_http_port;
+  uint16_t dport = srv.bound_firestore_port;
+  uint16_t fnport = srv.bound_functions_port;
+
+  char *req = (char *)malloc(65536U);
+  uint8_t *resp = (uint8_t *)malloc(65536U);
+  CHECK(req != NULL && resp != NULL);
+  int n;
+  size_t rlen;
+
+  /* A. Mint App Check token; verify `rawHeaders` never leaks `x-fireemu-*`, App Check token CANNOT impersonate
+   *    `request.auth` when passed as `Authorization: Bearer`, and `401` / `501` / `404` echo CORS `Origin`! */
+  static const char kMintBody[] = "{\"appId\":\"1:222:web:r2\"}";
+  n = snprintf(req, 65536U,
+               "POST /v1/sessions/default/appCheck:mintToken HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kMintBody) - 1U, kMintBody);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  char ac_tok[2048] = {0};
+  CHECK(m6_json_extract_string_field((const char *)resp, "token", ac_tok, sizeof(ac_tok)));
+
+  static const char kCallEmpty[] = "{\"data\":{}}";
+  n = snprintf(req, 65536U,
+               "POST /demo-r2/us-central1/inspectCall HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\n"
+               "X-Firebase-AppCheck: %s\r\n"
+               "X-Fireemu-Verified-Auth: e30=\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               ac_tok, ac_tok, sizeof(kCallEmpty) - 1U, kCallEmpty);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"uid\":null") != NULL &&
+        strstr((const char *)resp, "\"appId\":\"1:222:web:r2\"") != NULL &&
+        strstr((const char *)resp, "\"leaked\":false") != NULL);
+
+  n = snprintf(req, 65536U,
+               "POST /demo-r2/us-central1/callNeedAc HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:5173\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kCallEmpty) - 1U, kCallEmpty);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "401 Unauthorized") != NULL &&
+        strcasestr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:5173") != NULL);
+
+  n = snprintf(req, 65536U,
+               "POST /demo-r2/us-central1/callConsumeAc HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:5173\r\n"
+               "X-Firebase-AppCheck: %s\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               ac_tok, sizeof(kCallEmpty) - 1U, kCallEmpty);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "501 Not Implemented") != NULL &&
+        strcasestr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:5173") != NULL);
+
+  /* B. Keep-alive `onRequest` socket survives truncated `Content-Length` (`502`) & truncated `chunked` (`502`)! */
+  {
+    int kfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(kfd >= 0);
+    struct sockaddr_in ka_addr;
+    memset(&ka_addr, 0, sizeof(ka_addr));
+    ka_addr.sin_family = AF_INET;
+    ka_addr.sin_port = htons(fnport);
+    ka_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int fl = fcntl(kfd, F_GETFL, 0);
+    (void)fcntl(kfd, F_SETFL, fl | O_NONBLOCK);
+    (void)connect(kfd, (struct sockaddr *)&ka_addr, sizeof(ka_addr));
+    for (int i = 0; i < 50; i++) (void)femu_server_step(&srv, 0);
+
+    n = snprintf(req, 65536U,
+                 "GET /demo-r2/us-central1/httpTrunc?mode=cl HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    CHECK(write(kfd, req, (size_t)n) == n);
+    rlen = m7_keepalive_read_one_http_resp(&srv, kfd, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "502 Bad Gateway") != NULL &&
+          strstr((const char *)resp, "truncated") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "GET /demo-r2/us-central1/httpTrunc?mode=chunk HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    CHECK(write(kfd, req, (size_t)n) == n);
+    rlen = m7_keepalive_read_one_http_resp(&srv, kfd, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "502 Bad Gateway") != NULL);
+
+    /* Third request on the SAME keep-alive socket succeeds cleanly with `200 OK` and `leakedRaw: false`! */
+    n = snprintf(req, 65536U,
+                 "GET /demo-r2/us-central1/httpTrunc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    CHECK(write(kfd, req, (size_t)n) == n);
+    rlen = m7_keepalive_read_one_http_resp(&srv, kfd, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+          strstr((const char *)resp, "\"leakedRaw\":false") != NULL);
+    close(kfd);
+  }
+
+  /* C. Truncated `200 OK` Blocking Auth response fails closed with `503` without creating user;
+   *    `beforeSignIn` concurrent Admin SDK `accounts:update` preserves new email & index AND rejects concurrent password rotation! */
+  static const char kTruncCreate[] = "{\"email\":\"trunc-create@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, 65536U,
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kTruncCreate) - 1U, kTruncCreate);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "503") != NULL &&
+        strstr((const char *)resp, "UNAVAILABLE") != NULL);
+
+  static const char kCheckNoTruncUser[] =
+      "{\"email\":\"trunc-create@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}";
+  n = snprintf(req, 65536U,
+               "POST /v1/accounts:signInWithPassword HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kCheckNoTruncUser) - 1U, kCheckNoTruncUser);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "EMAIL_NOT_FOUND") != NULL);
+
+  static const char kSeedRaceEmail[] = "{\"email\":\"race-email@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, 65536U,
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedRaceEmail) - 1U, kSeedRaceEmail);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char kLoginRaceEmail[] =
+      "{\"email\":\"race-email@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}";
+  n = snprintf(req, 65536U,
+               "POST /v1/accounts:signInWithPassword HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kLoginRaceEmail) - 1U, kLoginRaceEmail);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"email\":\"race-email-updated@example.com\"") != NULL &&
+        strstr((const char *)resp, "\"displayName\":\"HookDisplay\"") != NULL);
+
+  /* Old email MUST return `EMAIL_NOT_FOUND` (secondary email index NOT corrupted!) */
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "EMAIL_NOT_FOUND") != NULL);
+
+  /* Concurrent password rotation during `beforeSignIn` MUST reject old password with `400 INVALID_PASSWORD`! */
+  static const char kSeedRacePw[] = "{\"email\":\"race-pw@example.com\",\"password\":\"pw123456\"}";
+  n = snprintf(req, 65536U,
+               "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kSeedRacePw) - 1U, kSeedRacePw);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char kLoginRacePw[] =
+      "{\"email\":\"race-pw@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}";
+  n = snprintf(req, 65536U,
+               "POST /v1/accounts:signInWithPassword HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kLoginRacePw) - 1U, kLoginRacePw);
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "400") != NULL &&
+        strstr((const char *)resp, "INVALID_PASSWORD") != NULL);
+
+  /* D. Live 130-segment Firestore document path triggers `droot/{path=**}` (`onDeep130`)! */
+  {
+    size_t ppos = 0U;
+    char deep_doc[2048];
+    ppos += (size_t)snprintf(deep_doc + ppos, sizeof(deep_doc) - ppos, "droot/d0");
+    for (int s = 1; s < 65; s++) {
+      ppos += (size_t)snprintf(deep_doc + ppos, sizeof(deep_doc) - ppos, "/c%d/d%d", s, s);
+    }
+    n = snprintf(req, 65536U,
+                 "PATCH /v1/projects/demo-r2/databases/(default)/documents/%s HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\n"
+                 "Content-Length: 13\r\nConnection: close\r\n\r\n{\"fields\":{}}",
+                 deep_doc);
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "GET /v1/projects/demo-r2/databases/(default)/documents/deep_hits/hit1 HTTP/1.1\r\n"
+                 "Host: localhost\r\nConnection: close\r\n\r\n");
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  }
+
+  /* E. Storage `/v0` & GCS resumable uploads preserve active `upload_id` session on `429` Outbox exhaustion & succeed on retry! */
+  char v0_uid[128] = {0};
+  char gcs_uid[128] = {0};
+  {
+    n = snprintf(req, 65536U,
+                 "POST /v0/b/demo-r2.appspot.com/o?uploadType=resumable&name=res-v0.txt HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+                 "X-Goog-Upload-Protocol: resumable\r\nX-Goog-Upload-Command: start\r\n"
+                 "X-Goog-Upload-Header-Content-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    const char *uh = strstr((const char *)resp, "upload_id=");
+    CHECK(uh != NULL);
+    uh += 10;
+    size_t ul = 0U;
+    while (uh[ul] && uh[ul] != '&' && uh[ul] != '\r' && uh[ul] != '\n' && ul + 1U < sizeof(v0_uid)) {
+      v0_uid[ul] = uh[ul];
+      ul++;
+    }
+    v0_uid[ul] = '\0';
+    CHECK(ul > 0U);
+
+    n = snprintf(req, 65536U,
+                 "POST /upload/storage/v1/b/demo-r2.appspot.com/o?uploadType=resumable&name=res-gcs.txt HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+                 "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    const char *gh = strstr((const char *)resp, "upload_id=");
+    CHECK(gh != NULL);
+    gh += 10;
+    ul = 0U;
+    while (gh[ul] && gh[ul] != '&' && gh[ul] != '\r' && gh[ul] != '\n' && ul + 1U < sizeof(gcs_uid)) {
+      gcs_uid[ul] = gh[ul];
+      ul++;
+    }
+    gcs_uid[ul] = '\0';
+    CHECK(ul > 0U);
+
+    /* Fill Outbox to `4096/4096` */
+    static const char kHold1[] = "{\"messages\":[{\"data\":\"aG9sZA==\"}]}";
+    n = snprintf(req, 65536U,
+                 "POST /v1/sessions/default/pubsub/topics/holdr2:publish HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 sizeof(kHold1) - 1U, kHold1);
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    for (int i = 0; i < 40; i++) (void)femu_server_step(&srv, 1);
+
+    char *batch = (char *)malloc(81920U);
+    CHECK(batch != NULL);
+    for (int b = 0; b < 4; b++) {
+      size_t bp = 0U;
+      bp += (size_t)snprintf(batch + bp, 81920U - bp, "{\"messages\":[");
+      for (int m = 0; m < 1000; m++) {
+        bp += (size_t)snprintf(batch + bp, 81920U - bp, "%s{\"data\":\"eA==\"}", m > 0 ? "," : "");
+      }
+      bp += (size_t)snprintf(batch + bp, 81920U - bp, "]}");
+      char hdr[256];
+      int hn = snprintf(hdr, sizeof(hdr),
+                        "POST /v1/sessions/default/pubsub/topics/fillr2:publish HTTP/1.1\r\nHost: localhost\r\n"
+                        "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                        bp);
+      char *w = (char *)malloc((size_t)hn + bp + 1U);
+      CHECK(w != NULL);
+      memcpy(w, hdr, (size_t)hn);
+      memcpy(w + hn, batch, bp);
+      rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)w, (size_t)hn + bp, resp, 65536U);
+      free(w);
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+    {
+      size_t bp = 0U;
+      bp += (size_t)snprintf(batch + bp, 81920U - bp, "{\"messages\":[");
+      for (int m = 0; m < 95; m++) {
+        bp += (size_t)snprintf(batch + bp, 81920U - bp, "%s{\"data\":\"eA==\"}", m > 0 ? "," : "");
+      }
+      bp += (size_t)snprintf(batch + bp, 81920U - bp, "]}");
+      n = snprintf(req, 65536U,
+                   "POST /v1/sessions/default/pubsub/topics/fillr2:publish HTTP/1.1\r\nHost: localhost\r\n"
+                   "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   bp, batch);
+      rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+    free(batch);
+
+    /* Attempt finalization while Outbox is 4096/4096 -> BOTH return `429` AND preserve their upload sessions! */
+    n = snprintf(req, 65536U,
+                 "POST /v0/b/demo-r2.appspot.com/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+                 "X-Goog-Upload-Command: upload, finalize\r\nX-Goog-Upload-Offset: 0\r\n"
+                 "Content-Length: 5\r\nConnection: close\r\n\r\nv0dat",
+                 v0_uid);
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "429") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "PUT /upload/storage/v1/b/demo-r2.appspot.com/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+                 "Content-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\ngcsdat",
+                 gcs_uid);
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "429") != NULL);
+
+    /* Drain Outbox (`clock:advance` 60s + `clock:runDue` + `:awaitIdle`), Note: 60s advance also fires 1 `onCountMinutely`! */
+    static const char kAdv1m[] = "{\"millis\":60000}";
+    n = snprintf(req, 65536U,
+                 "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 sizeof(kAdv1m) - 1U, kAdv1m);
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "POST /v1/sessions/default/clock:runDue HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+    static const char kAwait15s[] = "{\"timeoutSeconds\":15}";
+    n = snprintf(req, 65536U,
+                 "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 sizeof(kAwait15s) - 1U, kAwait15s);
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+    /* Retry finalizing the SAME `v0_uid` & `gcs_uid` sessions (`u->received` remained `0` on `429`!) -> BOTH succeed (`200 OK`) and fire `onStFinal`! */
+    n = snprintf(req, 65536U,
+                 "POST /v0/b/demo-r2.appspot.com/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+                 "X-Goog-Upload-Command: upload, finalize\r\nX-Goog-Upload-Offset: 0\r\n"
+                 "Content-Length: 5\r\nConnection: close\r\n\r\nv0dat",
+                 v0_uid);
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "PUT /upload/storage/v1/b/demo-r2.appspot.com/o?uploadType=resumable&upload_id=%s HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+                 "Content-Range: bytes 0-5/6\r\nContent-Length: 6\r\nConnection: close\r\n\r\ngcsdat",
+                 gcs_uid);
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 sizeof(kAwait15s) - 1U, kAwait15s);
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "GET /v1/projects/demo-r2/databases/(default)/documents/st_r2/res-v0_txt HTTP/1.1\r\n"
+                 "Host: localhost\r\nConnection: close\r\n\r\n");
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+    n = snprintf(req, 65536U,
+                 "GET /v1/projects/demo-r2/databases/(default)/documents/st_r2/res-gcs_txt HTTP/1.1\r\n"
+                 "Host: localhost\r\nConnection: close\r\n\r\n");
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  }
+
+  /* F. `> 1000` (`1005`) Cron schedule catch-up runs: advance clock by `1005` minutes (`60,300,000 ms`)!
+   *    `:awaitIdle` MUST NOT return after the first 1,000 batch — all 1,005 (+ 1 earlier = 1,006) runs MUST execute! */
+  static const char kAdv1005m[] = "{\"millis\":60300000}";
+  n = snprintf(req, 65536U,
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAdv1005m) - 1U, kAdv1005m);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char kAwait20s[] = "{\"timeoutSeconds\":20}";
+  n = snprintf(req, 65536U,
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kAwait20s) - 1U, kAwait20s);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+
+  n = snprintf(req, 65536U,
+               "GET /demo-r2/us-central1/httpTrunc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"schedRuns\":1006") != NULL);
+
+  free(req);
+  free(resp);
+  femu_server_destroy(&srv);
+
+  char p[384];
+  snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
+  snprintf(p, sizeof(p), "%s/index.mjs", fn_dir); (void)unlink(p);
+  (void)rmdir(fn_dir);
+}
+
 int main(void) {
   test_arena_lifecycle_and_checkpoints();
   test_utf8_and_firestore_paths();
@@ -10220,9 +12705,14 @@ int main(void) {
   test_m6_r1_review_and_mutation_regressions();
   test_m6_r3_review_regressions();
   test_m6_r4_review_regressions();
+  run_pict_functions_triggers_outbox();
+  test_m7_functions_domain_and_live_worker_e2e();
+  test_m7_mutation_boundary_edges();
+  test_m7_r1_review_regressions();
+  test_m7_r2_review_regressions();
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
-  printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 + 33 + 35 = 604 PICT rows + edge suites).\n");
+  printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 + 33 + 35 + 51 = 655 PICT rows + edge suites).\n");
   return 0;
 }

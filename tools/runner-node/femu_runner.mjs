@@ -1,0 +1,1731 @@
+#!/usr/bin/env node
+// fireemu-fstar supervised Node.js Functions worker runner (Milestone 7).
+// Protocol channel: length-prefixed UTF-8 JSON frames (`<decimal_byte_len>\n<json>`) on fd 1.
+// User stdout is redirected to stderr so user `console.log` / `process.stdout.write` never
+// corrupts the IPC framing stream. HTTP, Callable, and Blocking Auth triggers are served on
+// a loopback-only (`127.0.0.1:0`) HTTP server guarded by constant-time `X-Fireemu-Runner-Secret`.
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import { timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, writeSync } from "node:fs";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import timers from "node:timers";
+import { pathToFileURL } from "node:url";
+import { TextDecoder, format as utilFormat } from "node:util";
+
+const {
+  setTimeout: nativeSetTimeout,
+  clearTimeout: nativeClearTimeout,
+  setInterval: nativeSetInterval,
+  clearInterval: nativeClearInterval,
+} = timers;
+const NativeDate = Date;
+
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_HEADER_DIGITS = 8;
+const MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_LOG_MESSAGE_BYTES = 64 * 1024;
+
+const DISCOVERY_LIMITS = Object.freeze({
+  maxDepth: 128,
+  maxEntries: 10_000,
+  maxNameBytes: 1024,
+});
+
+// Capture raw protocol stdout writer before redirecting `process.stdout.write` to stderr.
+const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, encoding, cb) => process.stderr.write(chunk, encoding, cb);
+
+let shuttingDown = false;
+let protocolFailed = false;
+
+function sendFrame(obj) {
+  if (protocolFailed) return;
+  try {
+    const json = JSON.stringify(obj);
+    const byteLen = Buffer.byteLength(json, "utf8");
+    if (byteLen === 0 || byteLen > MAX_FRAME_BYTES) {
+      return;
+    }
+    rawStdoutWrite(`${byteLen}\n${json}`);
+  } catch {
+    protocolFailed = true;
+    process.exit(2);
+  }
+}
+
+function boundUtf8(text, maxBytes) {
+  const str = typeof text === "string" ? text : String(text ?? "");
+  if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
+  const buf = Buffer.from(str, "utf8");
+  return buf.subarray(0, maxBytes).toString("utf8");
+}
+
+const invocationAls = new AsyncLocalStorage();
+
+function emitLog(level, message, user = true, explicitFn = undefined, explicitInv = undefined) {
+  const ctx = invocationAls.getStore();
+  sendFrame({
+    type: "log",
+    level,
+    message: boundUtf8(message, MAX_LOG_MESSAGE_BYTES),
+    invocationId: explicitInv ?? ctx?.invocationId ?? "",
+    functionName: explicitFn ?? ctx?.functionName ?? "",
+    user,
+  });
+}
+
+// Intercept `console.*` so user logs travel as structured `log` IPC frames with invocation context.
+for (const [method, level] of [
+  ["log", "INFO"],
+  ["info", "INFO"],
+  ["debug", "DEBUG"],
+  ["warn", "WARNING"],
+  ["error", "ERROR"],
+]) {
+  const orig = console[method].bind(console);
+  console[method] = (...args) => {
+    const formatted = utilFormat(...args);
+    emitLog(level, formatted, true);
+    orig(...args);
+  };
+}
+
+// --- 17-Code `FunctionsErrorCode` / `HttpsError` Table (`FemuFunctionsSpec.fst` & `blocking-error.mjs`) ---
+const FUNCTION_ERROR_CODES = new Map([
+  ["ok", { canonicalName: "OK", status: 200 }],
+  ["cancelled", { canonicalName: "CANCELLED", status: 499 }],
+  ["unknown", { canonicalName: "UNKNOWN", status: 500 }],
+  ["invalid-argument", { canonicalName: "INVALID_ARGUMENT", status: 400 }],
+  ["deadline-exceeded", { canonicalName: "DEADLINE_EXCEEDED", status: 504 }],
+  ["not-found", { canonicalName: "NOT_FOUND", status: 404 }],
+  ["already-exists", { canonicalName: "ALREADY_EXISTS", status: 409 }],
+  ["permission-denied", { canonicalName: "PERMISSION_DENIED", status: 403 }],
+  ["unauthenticated", { canonicalName: "UNAUTHENTICATED", status: 401 }],
+  ["resource-exhausted", { canonicalName: "RESOURCE_EXHAUSTED", status: 429 }],
+  ["failed-precondition", { canonicalName: "FAILED_PRECONDITION", status: 400 }],
+  ["aborted", { canonicalName: "ABORTED", status: 409 }],
+  ["out-of-range", { canonicalName: "OUT_OF_RANGE", status: 400 }],
+  ["unimplemented", { canonicalName: "UNIMPLEMENTED", status: 501 }],
+  ["internal", { canonicalName: "INTERNAL", status: 500 }],
+  ["unavailable", { canonicalName: "UNAVAILABLE", status: 503 }],
+  ["data-loss", { canonicalName: "DATA_LOSS", status: 500 }],
+]);
+
+export class BuiltinHttpsError extends Error {
+  constructor(code, message, details) {
+    super(typeof message === "string" ? message : "");
+    this.name = "HttpsError";
+    const entry = FUNCTION_ERROR_CODES.get(code) || { canonicalName: "INTERNAL", status: 500 };
+    this.code = FUNCTION_ERROR_CODES.has(code) ? code : "internal";
+    this.details = details;
+    this.httpErrorCode = { canonicalName: entry.canonicalName, status: entry.status };
+  }
+}
+
+// Make `BuiltinHttpsError` available globally for standalone zero-dependency Functions fixtures.
+globalThis.FemuHttpsError = BuiltinHttpsError;
+
+function safeErrorMessage(value) {
+  return (
+    typeof value === "string" &&
+    Buffer.byteLength(value, "utf8") <= 4096 &&
+    !/\p{Cc}|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)
+  );
+}
+
+function isHttpsErrorInstance(err, ctors) {
+  if (!err || typeof err !== "object") return false;
+  if (err instanceof BuiltinHttpsError) return true;
+  if (Array.isArray(ctors)) {
+    for (const Ctor of ctors) {
+      if (typeof Ctor === "function" && err instanceof Ctor) return true;
+    }
+  }
+  if (
+    typeof err.code === "string" &&
+    FUNCTION_ERROR_CODES.has(err.code) &&
+    err.httpErrorCode &&
+    typeof err.httpErrorCode.canonicalName === "string" &&
+    typeof err.httpErrorCode.status === "number"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function classifyBlockingError(error, httpsErrorCtors) {
+  const fallback = {
+    canonicalName: "UNAVAILABLE",
+    message: "An unexpected error occurred.",
+    status: 503,
+  };
+  try {
+    if (!isHttpsErrorInstance(error, httpsErrorCtors)) return fallback;
+    const rawCode = error.code;
+    const meta = error.httpErrorCode;
+    const msg = error.message;
+    const code = typeof rawCode === "string" ? FUNCTION_ERROR_CODES.get(rawCode) : undefined;
+    if (
+      !code ||
+      code.canonicalName === "OK" ||
+      (meta && (meta.canonicalName !== code.canonicalName || meta.status !== code.status)) ||
+      !safeErrorMessage(msg)
+    ) {
+      return fallback;
+    }
+    return { canonicalName: code.canonicalName, status: code.status, message: msg };
+  } catch {
+    return fallback;
+  }
+}
+
+function classifyCallableError(error, httpsErrorCtors) {
+  try {
+    if (isHttpsErrorInstance(error, httpsErrorCtors)) {
+      const rawCode = error.code;
+      const code = FUNCTION_ERROR_CODES.get(rawCode);
+      if (code && code.canonicalName !== "OK") {
+        const body = {
+          error: {
+            message: typeof error.message === "string" ? error.message : "",
+            status: code.canonicalName,
+          },
+        };
+        if (error.details !== undefined) {
+          body.error.details = error.details;
+        }
+        return { status: code.status, body };
+      }
+    }
+  } catch {
+    // Fall through to 500 INTERNAL.
+  }
+  return {
+    status: 500,
+    body: {
+      error: {
+        message: "INTERNAL",
+        status: "INTERNAL",
+      },
+    },
+  };
+}
+
+function formatDiagnostic(err) {
+  try {
+    if (err instanceof Error) {
+      return boundUtf8(err.stack || err.message || String(err), 8192);
+    }
+    return boundUtf8(typeof err === "string" ? err : JSON.stringify(err), 8192);
+  } catch {
+    return "unprintable thrown error";
+  }
+}
+
+// --- Blocking Auth Response Validator (`blocking-response.mjs`) ---
+const DISALLOWED_CLAIMS = [
+  "acr",
+  "amr",
+  "at_hash",
+  "aud",
+  "auth_time",
+  "azp",
+  "cnf",
+  "c_hash",
+  "exp",
+  "iat",
+  "iss",
+  "jti",
+  "nbf",
+  "nonce",
+  "firebase",
+];
+const CLAIMS_MAX_PAYLOAD_SIZE = 1000;
+
+function validateClaimsMap(label, claims) {
+  if (claims === undefined || claims === null) return;
+  if (typeof claims !== "object" || Array.isArray(claims)) {
+    throw new BuiltinHttpsError("invalid-argument", `The ${label} response must be an object or null.`);
+  }
+  const invalid = DISALLOWED_CLAIMS.filter((c) => Object.prototype.hasOwnProperty.call(claims, c));
+  if (invalid.length > 0) {
+    throw new BuiltinHttpsError(
+      "invalid-argument",
+      `The ${label} claims "${invalid.join(",")}" are reserved and cannot be specified.`,
+    );
+  }
+  if (JSON.stringify(claims).length > CLAIMS_MAX_PAYLOAD_SIZE) {
+    throw new BuiltinHttpsError(
+      "invalid-argument",
+      `The ${label} payload should not exceed ${CLAIMS_MAX_PAYLOAD_SIZE} characters.`,
+    );
+  }
+}
+
+function buildBlockingResponse(value, eventType) {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new BuiltinHttpsError("invalid-argument", "The userRecord response must be an object.");
+  }
+  let candidate;
+  if (Object.prototype.hasOwnProperty.call(value, "userRecord")) {
+    candidate = value;
+  } else {
+    const userRecord = {};
+    const updateMask = [];
+    for (const name of [
+      "displayName",
+      "photoURL",
+      "photoUrl",
+      "disabled",
+      "emailVerified",
+      "customClaims",
+      "sessionClaims",
+    ]) {
+      if (Object.prototype.hasOwnProperty.call(value, name)) {
+        const field = value[name];
+        if (field === undefined) continue;
+        userRecord[name] = field;
+        updateMask.push(name);
+      }
+    }
+    if (updateMask.length === 0) return {};
+    candidate = { userRecord: { ...userRecord, updateMask: updateMask.join(",") } };
+  }
+  let snapshot;
+  try {
+    snapshot = JSON.parse(JSON.stringify(candidate));
+  } catch {
+    throw new BuiltinHttpsError("invalid-argument", "The blocking response must be JSON serializable.");
+  }
+  if (
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    Array.isArray(snapshot) ||
+    !snapshot.userRecord ||
+    typeof snapshot.userRecord !== "object" ||
+    Array.isArray(snapshot.userRecord)
+  ) {
+    throw new BuiltinHttpsError("invalid-argument", "The userRecord response must be an object.");
+  }
+  const ur = snapshot.userRecord;
+  validateClaimsMap("customClaims", ur.customClaims);
+  if (String(eventType).includes("beforeSignIn")) {
+    validateClaimsMap("sessionClaims", ur.sessionClaims);
+    if (ur.sessionClaims !== undefined && ur.sessionClaims !== null) {
+      const combined = { ...(ur.customClaims || {}), ...ur.sessionClaims };
+      if (JSON.stringify(combined).length > CLAIMS_MAX_PAYLOAD_SIZE) {
+        throw new BuiltinHttpsError(
+          "invalid-argument",
+          `The customClaims and sessionClaims payloads should not exceed ${CLAIMS_MAX_PAYLOAD_SIZE} characters combined.`,
+        );
+      }
+    }
+  }
+  if (ur.customClaims !== undefined && ur.customClaims !== null) {
+    snapshot.fireemuCustomClaimsText = JSON.stringify(ur.customClaims);
+  }
+  return snapshot;
+}
+
+// --- Virtual Clock & Deterministic Timer Queue (`clock:set`, `clock:runDue`) ---
+function createVirtualClock() {
+  const mode = process.env.FIREEMU_CLOCK_MODE || "virtual";
+  let instantNanos = BigInt(process.env.FIREEMU_CLOCK_INSTANT_NANOS || `${BigInt(NativeDate.now()) * 1_000_000n}`);
+  let elapsedNanos = BigInt(process.env.FIREEMU_CLOCK_ELAPSED_NANOS || "0");
+  let following = (process.env.FIREEMU_CLOCK_FOLLOWING ?? "1") === "1";
+  let anchorHr = process.hrtime.bigint();
+  let nextTimerId = 1;
+  const timersMap = new Map();
+
+  function currentMillis() {
+    const live = following ? process.hrtime.bigint() - anchorHr : 0n;
+    return Number((instantNanos + live) / 1_000_000n);
+  }
+
+  function currentElapsedNanos() {
+    const live = following ? process.hrtime.bigint() - anchorHr : 0n;
+    return elapsedNanos + live;
+  }
+
+  function isTransportStack() {
+    const st = new Error().stack;
+    if (typeof st !== "string") return false;
+    const lines = st.split("\n");
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i].replace(/\\/g, "/");
+      if (line.includes("femu_runner.mjs")) continue;
+      if (line.startsWith("    at node:") || line.includes("(node:")) return true;
+      return (
+        line.includes("node_modules/") &&
+        /(?:@grpc[+/]grpc-js|google-gax|@google-cloud[+/](?:firestore|storage)|gaxios|google-auth-library|undici)\//.test(line)
+      );
+    }
+    return false;
+  }
+
+  function install() {
+    if (mode !== "virtual") return;
+    function VirtualDate(...args) {
+      if (!new.target) {
+        return new NativeDate(currentMillis()).toString();
+      }
+      if (args.length === 0) {
+        return new NativeDate(currentMillis());
+      }
+      return new NativeDate(...args);
+    }
+    VirtualDate.prototype = NativeDate.prototype;
+    Object.setPrototypeOf(VirtualDate, NativeDate);
+    VirtualDate.now = () => currentMillis();
+    VirtualDate.parse = NativeDate.parse;
+    VirtualDate.UTC = NativeDate.UTC;
+    globalThis.Date = VirtualDate;
+
+    globalThis.setTimeout = (cb, ms = 1, ...args) => {
+      if (following || isTransportStack()) {
+        return nativeSetTimeout(cb, ms, ...args);
+      }
+      const id = nextTimerId++;
+      const durMs = Number.isFinite(Number(ms)) && Number(ms) >= 1 ? Math.trunc(Number(ms)) : 1;
+      const entry = {
+        id,
+        cb,
+        args,
+        repeat: false,
+        durNanos: BigInt(durMs) * 1_000_000n,
+        dueNanos: currentElapsedNanos() + BigInt(durMs) * 1_000_000n,
+        cancelled: false,
+        ref() { return this; },
+        unref() { return this; },
+        [Symbol.toPrimitive]() { return id; },
+      };
+      timersMap.set(id, entry);
+      return entry;
+    };
+
+    globalThis.clearTimeout = (handle) => {
+      const id = typeof handle === "number" ? handle : handle?.id;
+      if (id && timersMap.has(id)) {
+        timersMap.get(id).cancelled = true;
+        timersMap.delete(id);
+        return;
+      }
+      nativeClearTimeout(handle);
+    };
+
+    globalThis.setInterval = (cb, ms = 1, ...args) => {
+      if (following || isTransportStack()) {
+        return nativeSetInterval(cb, ms, ...args);
+      }
+      const id = nextTimerId++;
+      const durMs = Number.isFinite(Number(ms)) && Number(ms) >= 1 ? Math.trunc(Number(ms)) : 1;
+      const entry = {
+        id,
+        cb,
+        args,
+        repeat: true,
+        durNanos: BigInt(durMs) * 1_000_000n,
+        dueNanos: currentElapsedNanos() + BigInt(durMs) * 1_000_000n,
+        cancelled: false,
+        ref() { return this; },
+        unref() { return this; },
+        [Symbol.toPrimitive]() { return id; },
+      };
+      timersMap.set(id, entry);
+      return entry;
+    };
+
+    globalThis.clearInterval = (handle) => {
+      const id = typeof handle === "number" ? handle : handle?.id;
+      if (id && timersMap.has(id)) {
+        timersMap.get(id).cancelled = true;
+        timersMap.delete(id);
+        return;
+      }
+      nativeClearInterval(handle);
+    };
+  }
+
+  function setClock(msg) {
+    instantNanos = BigInt(msg.instantNanos);
+    elapsedNanos = BigInt(msg.elapsedNanos);
+    if (typeof msg.following === "boolean") {
+      following = msg.following;
+    }
+    anchorHr = process.hrtime.bigint();
+  }
+
+  async function runDue(budget = 1000) {
+    let ran = 0;
+    const cap = Math.min(Math.max(1, budget), 10_000);
+    while (ran < cap) {
+      const nowEl = currentElapsedNanos();
+      let nextEntry = null;
+      for (const entry of timersMap.values()) {
+        if (entry.cancelled) continue;
+        if (entry.dueNanos <= nowEl) {
+          if (!nextEntry || entry.dueNanos < nextEntry.dueNanos || (entry.dueNanos === nextEntry.dueNanos && entry.id < nextEntry.id)) {
+            nextEntry = entry;
+          }
+        }
+      }
+      if (!nextEntry) break;
+      if (nextEntry.repeat) {
+        nextEntry.dueNanos = nowEl + nextEntry.durNanos;
+      } else {
+        timersMap.delete(nextEntry.id);
+      }
+      ran++;
+      try {
+        nextEntry.cb(...nextEntry.args);
+      } catch (err) {
+        emitLog("ERROR", formatDiagnostic(err), true);
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+    return { ran, pending: timersMap.size };
+  }
+
+  return { install, setClock, runDue };
+}
+
+// --- Export Group Discovery (`discovery.mjs` parity) ---
+function exportNamespace(modNs) {
+  const ns = Object.create(null);
+  const aliases = new Set(["default", "module.exports"]);
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  let count = 0;
+  function add(src) {
+    const keys = Object.keys(src);
+    if (keys.length > DISCOVERY_LIMITS.maxEntries) {
+      throw new Error("function export discovery failed (entry limit)");
+    }
+    for (const key of keys) {
+      if (aliases.has(key) || hasOwn(ns, key)) continue;
+      if (++count > DISCOVERY_LIMITS.maxEntries) {
+        throw new Error("function export discovery failed (entry limit)");
+      }
+      Object.defineProperty(ns, key, {
+        enumerable: true,
+        get: () => {
+          if (!Object.getOwnPropertyDescriptor(src, key)?.enumerable) return undefined;
+          return Reflect.get(src, key);
+        },
+      });
+    }
+  }
+  const primary = hasOwn(modNs, "default") ? Reflect.get(modNs, "default") : undefined;
+  if (primary !== null && typeof primary === "object") add(primary);
+  add(modNs);
+  return { ns, roots: [modNs, ...(primary !== null && typeof primary === "object" ? [primary] : [])] };
+}
+
+function collectFunctions(modNs) {
+  const { ns, roots } = exportNamespace(modNs);
+  const functions = new Map();
+  const broken = new Map();
+  const claimed = new Map();
+  const ancestors = new Set(roots);
+  const stack = [];
+  let entries = 0;
+
+  function record(name, pathArr, fn, reason) {
+    const origin = JSON.stringify(pathArr);
+    if (claimed.has(name)) {
+      functions.delete(name);
+      broken.set(name, `ambiguous flattened export name: ${claimed.get(name)} and ${origin}`);
+      return;
+    }
+    claimed.set(name, origin);
+    if (reason !== undefined) broken.set(name, reason);
+    else functions.set(name, { fn, entryPoint: pathArr.join(".") });
+  }
+
+  function enter(group, pathArr, name) {
+    if (ancestors.has(group)) {
+      record(name, pathArr, undefined, "cyclic export group");
+      return;
+    }
+    if (pathArr.length > DISCOVERY_LIMITS.maxDepth) {
+      throw new Error("function export discovery failed (depth limit)");
+    }
+    let keys;
+    try {
+      keys = Object.keys(group);
+    } catch (err) {
+      if (pathArr.length === 0) throw new Error("function export discovery failed (root enumeration)");
+      record(name, pathArr, undefined, `the export could not be read: ${formatDiagnostic(err).split("\n")[0]}`);
+      return;
+    }
+    if (keys.length > DISCOVERY_LIMITS.maxEntries) {
+      throw new Error("function export discovery failed (entry limit)");
+    }
+    ancestors.add(group);
+    stack.push({ group, pathArr, keys, next: 0 });
+  }
+
+  enter(ns, [], "");
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    if (cur.next === cur.keys.length) {
+      ancestors.delete(cur.group);
+      stack.pop();
+      continue;
+    }
+    if (++entries > DISCOVERY_LIMITS.maxEntries) {
+      throw new Error("function export discovery failed (entry limit)");
+    }
+    const key = cur.keys[cur.next++];
+    const pathArr = [...cur.pathArr, key];
+    const name = pathArr.join("-");
+    if (Buffer.byteLength(name, "utf8") > DISCOVERY_LIMITS.maxNameBytes) {
+      throw new Error("function export discovery failed (name limit)");
+    }
+    let val;
+    let isGroup = false;
+    let marked = false;
+    try {
+      if (!Object.getOwnPropertyDescriptor(cur.group, key)?.enumerable) continue;
+      val = Reflect.get(cur.group, key);
+      if (typeof val === "function") {
+        marked = Boolean(val.__endpoint || val.__trigger || val.__femuTrigger);
+      } else {
+        isGroup = val !== null && typeof val === "object" && !Array.isArray(val);
+      }
+    } catch (err) {
+      record(name, pathArr, undefined, `the export could not be read: ${formatDiagnostic(err).split("\n")[0]}`);
+      continue;
+    }
+    if (marked) record(name, pathArr, val);
+    else if (isGroup) enter(val, pathArr, name);
+  }
+  return { functions, broken };
+}
+
+// --- Function Manifest Description (`__endpoint`, `__trigger`, `__femuTrigger`) ---
+function resolveVal(v) {
+  if (v && typeof v === "object" && typeof v.value === "function") {
+    return v.value();
+  }
+  return v;
+}
+
+function describeV1Event(base, type, resource, schedule, retry) {
+  const fsMatch = type.match(/^providers\/cloud\.firestore\/eventTypes\/document\.(create|update|delete|write)$/);
+  if (fsMatch) {
+    const resStr = String(resolveVal(resource) || "");
+    const m = resStr.match(/^projects\/[^/]+\/databases\/([^/]+)\/documents\/(.+)$/s);
+    if (!m) {
+      return { ...base, ignored: { triggerType: "firestore", scope: "unsupported", reason: "v1 Firestore resource shape unsupported" } };
+    }
+    const mapEv = { create: "created", update: "updated", delete: "deleted", write: "written" };
+    return {
+      ...base,
+      generation: 1,
+      retry: Boolean(retry),
+      trigger: {
+        type: "firestore",
+        eventType: `google.cloud.firestore.document.v1.${mapEv[fsMatch[1]]}`,
+        database: m[1],
+        document: m[2],
+      },
+    };
+  }
+  const stMatch = type.match(/^google\.storage\.object\.(finalize|delete|metadataUpdate|archive)$/);
+  if (stMatch) {
+    const resStr = String(resolveVal(resource) || "");
+    const m = resStr.match(/^projects\/[^/]+\/buckets\/([^/]+)$/);
+    if (!m) {
+      return { ...base, ignored: { triggerType: "storage", scope: "unsupported", reason: "v1 Storage resource shape unsupported" } };
+    }
+    const mapEv = {
+      finalize: "finalized",
+      delete: "deleted",
+      metadataUpdate: "metadataUpdated",
+      archive: "archived",
+    };
+    return {
+      ...base,
+      generation: 1,
+      retry: Boolean(retry),
+      trigger: {
+        type: "storage",
+        eventType: `google.cloud.storage.object.v1.${mapEv[stMatch[1]]}`,
+        bucket: m[1],
+      },
+    };
+  }
+  if (schedule) {
+    const schedStr = String(resolveVal(schedule.schedule) || "");
+    const tzStr = schedule.timeZone ? String(resolveVal(schedule.timeZone)) : undefined;
+    return {
+      ...base,
+      generation: 1,
+      retry: false,
+      trigger: {
+        type: "schedule",
+        schedule: schedStr,
+        ...(tzStr ? { timeZone: tzStr } : {}),
+      },
+    };
+  }
+  const authMatch = type.match(/^providers\/firebase\.auth\/eventTypes\/user\.(create|delete)$/);
+  if (authMatch) {
+    return {
+      ...base,
+      generation: 1,
+      retry: Boolean(retry),
+      trigger: {
+        type: "auth",
+        eventType: `google.firebase.auth.user.v1.${authMatch[1] === "create" ? "created" : "deleted"}`,
+      },
+    };
+  }
+  if (type === "providers/cloud.pubsub/eventTypes/topic.publish" || type === "google.pubsub.topic.publish") {
+    const resStr = String(resolveVal(resource) || "");
+    const tm = resStr.match(/\/topics\/([^/]+)$/);
+    return {
+      ...base,
+      generation: 1,
+      retry: Boolean(retry),
+      trigger: {
+        type: "pubsub",
+        topic: tm ? tm[1] : resStr,
+      },
+    };
+  }
+  return { ...base, ignored: { triggerType: "unknown", scope: "unsupported", reason: `unrecognised v1 event ${type}` } };
+}
+
+function describeFunction(name, entryPoint, fn) {
+  // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
+  if (fn.__femuTrigger && typeof fn.__femuTrigger === "object") {
+    const ft = fn.__femuTrigger;
+    return {
+      name,
+      entryPoint,
+      generation: ft.generation === 1 ? 1 : 2,
+      region: ft.region || "us-central1",
+      ...(ft.timeoutSeconds ? { timeoutSeconds: Number(ft.timeoutSeconds) } : {}),
+      retry: Boolean(ft.retry),
+      ...(ft.secrets ? { secrets: ft.secrets } : {}),
+      trigger: ft.trigger,
+    };
+  }
+
+  const ep = fn.__endpoint;
+  if (ep && typeof ep === "object" && Object.keys(ep).length > 0) {
+    const generation = ep.platform === "gcfv2" ? 2 : 1;
+    const rawRegion = resolveVal(ep.region);
+    const region = Array.isArray(rawRegion) ? String(resolveVal(rawRegion[0]) || "us-central1") : String(rawRegion || "us-central1");
+    const timeoutSec = Number(resolveVal(ep.timeoutSeconds) || 0);
+    const secrets = Array.isArray(ep.secretEnvironmentVariables)
+      ? ep.secretEnvironmentVariables.map((s) => s?.key).filter(Boolean)
+      : undefined;
+    const base = {
+      name,
+      entryPoint,
+      generation,
+      region,
+      ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
+      ...(secrets && secrets.length > 0 ? { secrets } : {}),
+    };
+
+    if (resolveVal(ep.omit) === true) return { ...base, omitted: true };
+    if (ep.httpsTrigger) {
+      return { ...base, trigger: { type: "http", callable: false } };
+    }
+    if (ep.callableTrigger) {
+      return {
+        ...base,
+        trigger: {
+          type: "http",
+          callable: true,
+          enforceAppCheck: Boolean(resolveVal(ep.callableTrigger.enforceAppCheck)),
+          consumeAppCheckToken: Boolean(resolveVal(ep.callableTrigger.consumeAppCheckToken)),
+        },
+      };
+    }
+    if (ep.blockingTrigger) {
+      const eventType = String(ep.blockingTrigger.eventType || "");
+      const opts = ep.blockingTrigger.options || {};
+      return {
+        ...base,
+        trigger: {
+          type: "blockingAuth",
+          eventType,
+          idToken: opts.idToken === true,
+          accessToken: opts.accessToken === true,
+          refreshToken: opts.refreshToken === true,
+        },
+      };
+    }
+    if (ep.scheduleTrigger) {
+      const st = ep.scheduleTrigger;
+      const rc = st.retryConfig || {};
+      const retry =
+        generation !== 1 &&
+        (Number(resolveVal(rc.retryCount) || 0) > 0 || Number(resolveVal(rc.maxRetrySeconds) || 0) > 0);
+      const tz = resolveVal(st.timeZone);
+      return {
+        ...base,
+        retry,
+        trigger: {
+          type: "schedule",
+          schedule: String(resolveVal(st.schedule) || ""),
+          ...(tz ? { timeZone: String(tz) } : {}),
+        },
+      };
+    }
+    if (ep.eventTrigger) {
+      const et = ep.eventTrigger;
+      const evType = String(et.eventType || "");
+      const retry = Boolean(resolveVal(et.retry));
+      if (generation === 1) {
+        return describeV1Event(base, evType, et.eventFilters?.resource, ep.scheduleTrigger, retry);
+      }
+      const filters = et.eventFilters || {};
+      const patterns = et.eventFilterPathPatterns || {};
+      if (evType.startsWith("google.cloud.firestore.")) {
+        const docPat = resolveVal(patterns.document) ?? resolveVal(filters.document) ?? "";
+        const db = resolveVal(filters.database) ?? "(default)";
+        const ns = resolveVal(filters.namespace) ?? "(default)";
+        // Real `firebase-functions/v2/firestore` wrapper decodes protobuf unless standalone.
+        const isSdkWrapper = typeof fn.run === "function" && fn.run !== fn;
+        return {
+          ...base,
+          retry,
+          trigger: {
+            type: "firestore",
+            eventType: evType,
+            database: String(db),
+            namespace: String(ns),
+            document: String(docPat),
+            protobuf: isSdkWrapper,
+          },
+        };
+      }
+      if (evType.startsWith("google.cloud.storage.")) {
+        const bucket = resolveVal(filters.bucket);
+        return {
+          ...base,
+          retry,
+          trigger: {
+            type: "storage",
+            eventType: evType,
+            ...(bucket ? { bucket: String(bucket) } : {}),
+          },
+        };
+      }
+      if (evType === "google.cloud.pubsub.topic.v1.messagePublished") {
+        const rawTopic = String(resolveVal(filters.topic) || "");
+        const topic = rawTopic.replace(/^.*\/topics\//, "");
+        return {
+          ...base,
+          retry,
+          trigger: {
+            type: "pubsub",
+            topic,
+          },
+        };
+      }
+    }
+  }
+
+  const tr = fn.__trigger;
+  if (tr && typeof tr === "object") {
+    const region = Array.isArray(tr.regions) && tr.regions.length > 0 ? String(tr.regions[0]) : "us-central1";
+    const timeoutSec = tr.timeout ? Number(String(tr.timeout).replace(/s$/, "")) || 0 : 0;
+    const base = {
+      name,
+      entryPoint,
+      generation: 1,
+      region,
+      ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
+    };
+    if (tr.httpsTrigger) {
+      const isCallable = Boolean(tr.labels?.["deployment-callable"]);
+      return { ...base, trigger: { type: "http", callable: isCallable } };
+    }
+    if (tr.blockingTrigger) {
+      const eventType = String(tr.blockingTrigger.eventType || "");
+      const opts = tr.blockingTrigger.options || {};
+      return {
+        ...base,
+        trigger: {
+          type: "blockingAuth",
+          eventType,
+          idToken: opts.idToken === true,
+          accessToken: opts.accessToken === true,
+          refreshToken: opts.refreshToken === true,
+        },
+      };
+    }
+    if (tr.eventTrigger) {
+      const et = tr.eventTrigger;
+      return describeV1Event(
+        base,
+        String(et.eventType || ""),
+        et.resource,
+        tr.schedule,
+        Boolean(et.failurePolicy || tr.failurePolicy),
+      );
+    }
+  }
+
+  return {
+    name,
+    entryPoint,
+    generation: 1,
+    ignored: { triggerType: "unknown", scope: "unsupported", reason: "unsupported function export" },
+  };
+}
+
+// --- Storage Object Recorded Key Order & Legacy v1 Context Builder ---
+const STORAGE_OBJECT_MEMBERS = [
+  "kind",
+  "id",
+  "selfLink",
+  "name",
+  "bucket",
+  "generation",
+  "metageneration",
+  "contentType",
+  "timeCreated",
+  "updated",
+  "timeDeleted",
+  "storageClass",
+  "timeStorageClassUpdated",
+  "size",
+  "md5Hash",
+  "mediaLink",
+  "metadata",
+  "crc32c",
+  "etag",
+];
+const STORAGE_OBJECT_KEY_SET = new Set(STORAGE_OBJECT_MEMBERS);
+
+function storageObjectInRecordedOrder(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const ordered = {};
+  for (const key of STORAGE_OBJECT_MEMBERS) {
+    if (Object.hasOwn(data, key)) ordered[key] = data[key];
+  }
+  for (const key of Object.keys(data).filter((k) => !STORAGE_OBJECT_KEY_SET.has(k)).sort()) {
+    ordered[key] = data[key];
+  }
+  return ordered;
+}
+
+function buildV1Context(msg) {
+  const event = msg.event;
+  switch (msg.trigger) {
+    case "firestore": {
+      const baseType = String(event.type || "").replace(/\.withAuthContext$/, "");
+      const legacy = {
+        "google.cloud.firestore.document.v1.created": "providers/cloud.firestore/eventTypes/document.create",
+        "google.cloud.firestore.document.v1.updated": "providers/cloud.firestore/eventTypes/document.update",
+        "google.cloud.firestore.document.v1.deleted": "providers/cloud.firestore/eventTypes/document.delete",
+        "google.cloud.firestore.document.v1.written": "providers/cloud.firestore/eventTypes/document.write",
+      }[baseType];
+      return {
+        eventId: `${event.id}-0`,
+        timestamp: event.time,
+        eventType: legacy,
+        resource:
+          event.project && event.database && event.document
+            ? `projects/${event.project}/databases/${event.database}/documents/${event.document}`
+            : event.source,
+        params: msg.params || event.params || {},
+        notSupported: {},
+      };
+    }
+    case "storage": {
+      const o = event.data || {};
+      return {
+        eventId: event.id,
+        timestamp: event.time,
+        eventType: {
+          "google.cloud.storage.object.v1.finalized": "google.storage.object.finalize",
+          "google.cloud.storage.object.v1.deleted": "google.storage.object.delete",
+          "google.cloud.storage.object.v1.metadataUpdated": "google.storage.object.metadataUpdate",
+          "google.cloud.storage.object.v1.archived": "google.storage.object.archive",
+        }[event.type],
+        resource: {
+          name: `projects/_/buckets/${o.bucket}/objects/${o.name}`,
+          service: "storage.googleapis.com",
+          type: "storage#object",
+        },
+        params: {},
+      };
+    }
+    case "auth": {
+      const project = String(event.source || "").replace(/^\/\/firebaseauth\.googleapis\.com\//, "");
+      return {
+        eventId: event.id,
+        timestamp: event.time,
+        eventType:
+          event.type === "google.firebase.auth.user.v1.deleted"
+            ? "providers/firebase.auth/eventTypes/user.delete"
+            : "providers/firebase.auth/eventTypes/user.create",
+        resource: project,
+        params: {},
+        notSupported: {},
+      };
+    }
+    case "pubsub": {
+      const topic = String(event.source || "").replace(/^\/\/pubsub\.googleapis\.com\//, "");
+      return {
+        eventId: event.id,
+        timestamp: event.time,
+        eventType: "google.pubsub.topic.publish",
+        resource: {
+          name: topic,
+          service: "pubsub.googleapis.com",
+          type: "type.googleapis.com/google.pubsub.v1.PubsubMessage",
+        },
+        params: {},
+      };
+    }
+    case "schedule": {
+      return {
+        eventId: event.id,
+        timestamp: event.time,
+        eventType: "google.pubsub.topic.publish",
+        resource: { service: "pubsub.googleapis.com", name: event.data?.jobName || "" },
+        params: {},
+      };
+    }
+    default:
+      return {
+        eventId: event.id,
+        timestamp: event.time,
+        eventType: event.type,
+        resource: event.source,
+        params: {},
+      };
+  }
+}
+
+// --- Secret Environment Scoping ---
+const localSecrets = (() => {
+  const raw = process.env.FIREEMU_LOCAL_SECRETS_JSON;
+  delete process.env.FIREEMU_LOCAL_SECRETS_JSON;
+  if (!raw) return new Map();
+  try {
+    const parsed = JSON.parse(raw);
+    return new Map(Object.entries(parsed).filter(([, v]) => typeof v === "string"));
+  } catch {
+    return new Map();
+  }
+})();
+
+let envChain = Promise.resolve();
+
+function withScopedExecution(spec, invocationId, taskFn) {
+  const boundSecrets = Array.isArray(spec.secrets) ? spec.secrets : [];
+  const runScoped = async () => {
+    const saved = new Map();
+    for (const key of boundSecrets) {
+      saved.set(key, process.env[key]);
+      if (localSecrets.has(key)) {
+        process.env[key] = localSecrets.get(key);
+      }
+    }
+    try {
+      return await invocationAls.run(
+        { functionName: spec.name, invocationId: invocationId || "" },
+        taskFn,
+      );
+    } finally {
+      for (const [key, prev] of saved.entries()) {
+        if (prev === undefined) delete process.env[key];
+        else process.env[key] = prev;
+      }
+    }
+  };
+
+  if (boundSecrets.length === 0) {
+    return invocationAls.run(
+      { functionName: spec.name, invocationId: invocationId || "" },
+      taskFn,
+    );
+  }
+  const next = envChain.then(runScoped, runScoped);
+  envChain = next.catch(() => {});
+  return next;
+}
+
+// --- Built-in Express-Compatible Request/Response Adapter on `node:http` ---
+function constantTimeSecretMatch(headerVal, expectedBuf) {
+  if (typeof headerVal !== "string" || expectedBuf.length === 0) return false;
+  const candidate = Buffer.from(headerVal, "utf8");
+  if (candidate.length !== expectedBuf.length) return false;
+  return timingSafeEqual(candidate, expectedBuf);
+}
+
+function readHttpBody(req, maxBytes) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        rejectBody(Object.assign(new Error("Payload Too Large"), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolveBody(Buffer.concat(chunks)));
+    req.on("error", rejectBody);
+  });
+}
+
+function decorateExpressLike(req, res, rawBody) {
+  req.rawBody = rawBody;
+  const qIdx = req.url.indexOf("?");
+  req.path = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+  const qs = qIdx >= 0 ? req.url.slice(qIdx + 1) : "";
+  const queryObj = {};
+  for (const [k, v] of new URLSearchParams(qs).entries()) {
+    if (Object.hasOwn(queryObj, k)) {
+      queryObj[k] = Array.isArray(queryObj[k]) ? [...queryObj[k], v] : [queryObj[k], v];
+    } else {
+      queryObj[k] = v;
+    }
+  }
+  req.query = queryObj;
+  req.get = req.header = (name) => {
+    const lower = String(name).toLowerCase();
+    if (lower === "referer" || lower === "referrer") {
+      return req.headers.referer || req.headers.referrer;
+    }
+    return req.headers[lower];
+  };
+
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (rawBody.length === 0) {
+    req.body = {};
+  } else if (ct.includes("application/json") || ct.includes("+json")) {
+    req.body = JSON.parse(rawBody.toString("utf8"));
+  } else if (ct.includes("application/x-www-form-urlencoded")) {
+    const form = {};
+    for (const [k, v] of new URLSearchParams(rawBody.toString("utf8")).entries()) {
+      form[k] = v;
+    }
+    req.body = form;
+  } else if (ct.startsWith("text/")) {
+    req.body = rawBody.toString("utf8");
+  } else {
+    req.body = rawBody;
+  }
+
+  res.status = (code) => {
+    res.statusCode = code;
+    return res;
+  };
+  res.set = res.header = (field, val) => {
+    if (field && typeof field === "object") {
+      for (const [k, v] of Object.entries(field)) res.setHeader(k, v);
+    } else if (typeof field === "string" && val !== undefined) {
+      res.setHeader(field, val);
+    }
+    return res;
+  };
+  res.get = (field) => res.getHeader(field);
+  res.type = (typeVal) => {
+    res.setHeader("content-type", typeVal.includes("/") ? typeVal : `text/${typeVal}`);
+    return res;
+  };
+  res.json = (payload) => {
+    if (!res.getHeader("content-type")) {
+      res.setHeader("content-type", "application/json; charset=utf-8");
+    }
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    res.setHeader("content-length", String(body.length));
+    res.end(body);
+    return res;
+  };
+  res.send = (payload) => {
+    if (payload === undefined || payload === null) {
+      res.end();
+      return res;
+    }
+    if (Buffer.isBuffer(payload)) {
+      if (!res.getHeader("content-type")) {
+        res.setHeader("content-type", "application/octet-stream");
+      }
+      res.setHeader("content-length", String(payload.length));
+      res.end(payload);
+      return res;
+    }
+    if (typeof payload === "object") {
+      return res.json(payload);
+    }
+    const text = String(payload);
+    if (!res.getHeader("content-type")) {
+      res.setHeader("content-type", "text/plain; charset=utf-8");
+    }
+    const buf = Buffer.from(text, "utf8");
+    res.setHeader("content-length", String(buf.length));
+    res.end(buf);
+    return res;
+  };
+  res.redirect = (a, b) => {
+    const status = typeof a === "number" ? a : 302;
+    const loc = typeof a === "number" ? b : a;
+    res.statusCode = status;
+    res.setHeader("location", String(loc));
+    res.end();
+    return res;
+  };
+}
+
+function setCallableCors(req, res) {
+  const origin = req.headers.origin || "*";
+  res.setHeader("access-control-allow-origin", origin);
+  res.setHeader("vary", "Origin");
+  if (req.method === "OPTIONS") {
+    res.setHeader("access-control-allow-methods", "POST");
+    res.setHeader(
+      "access-control-allow-headers",
+      req.headers["access-control-request-headers"] || "Content-Type, Authorization, X-Firebase-AppCheck",
+    );
+    res.setHeader("access-control-max-age", "3600");
+  }
+}
+
+async function handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAppCheck, httpsErrorCtors) {
+  setCallableCors(req, res);
+  if (req.method === "OPTIONS") {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+  if (req.method !== "POST") {
+    res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
+    return;
+  }
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (!ct.includes("application/json")) {
+    res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
+    return;
+  }
+  const body = req.body;
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Object.hasOwn(body, "data")) {
+    res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
+    return;
+  }
+  for (const key of Object.keys(body)) {
+    if (key !== "data") {
+      res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
+      return;
+    }
+  }
+  try {
+    const authCtx = verifiedAuth || undefined;
+    const appCtx = verifiedAppCheck || undefined;
+    let result;
+    if (spec.generation === 1) {
+      const target = typeof fn.run === "function" ? fn.run : fn;
+      result = await target(body.data, { auth: authCtx, app: appCtx, rawRequest: req });
+    } else {
+      const target = typeof fn.run === "function" ? fn.run : fn;
+      result = await target({ data: body.data, auth: authCtx, app: appCtx, rawRequest: req });
+    }
+    res.status(200).json({ result: result === undefined ? null : result });
+  } catch (err) {
+    const classified = classifyCallableError(err, httpsErrorCtors);
+    if (classified.status === 500) {
+      emitLog("ERROR", formatDiagnostic(err), true, spec.name);
+    }
+    res.status(classified.status).json(classified.body);
+  }
+}
+
+function stripInternalHeader(req, lowerName) {
+  delete req.headers[lowerName];
+  if (Object.prototype.hasOwnProperty.call(req, "headersDistinct") && req.headersDistinct) {
+    delete req.headersDistinct[lowerName];
+  }
+  if (Array.isArray(req.rawHeaders)) {
+    let writeIdx = 0;
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      if (String(req.rawHeaders[i]).toLowerCase() !== lowerName) {
+        req.rawHeaders[writeIdx] = req.rawHeaders[i];
+        req.rawHeaders[writeIdx + 1] = req.rawHeaders[i + 1];
+        writeIdx += 2;
+      }
+    }
+    req.rawHeaders.length = writeIdx;
+  }
+}
+
+function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
+  const secretBuf = Buffer.from(process.env.FIREEMU_RUNNER_SECRET || "", "utf8");
+  const expectedProject = process.env.GCLOUD_PROJECT || "";
+
+  const handleRequest = async (req, res, isCheckContinue = false) => {
+    if (shuttingDown) {
+      res.statusCode = 503;
+      res.end("runner is shutting down");
+      return;
+    }
+    const providedSecret = req.headers["x-fireemu-runner-secret"];
+    if (!constantTimeSecretMatch(providedSecret, secretBuf)) {
+      res.statusCode = 403;
+      res.setHeader("content-type", "text/plain; charset=utf-8");
+      res.end("Forbidden");
+      return;
+    }
+    if (isCheckContinue) {
+      res.writeContinue();
+    }
+    stripInternalHeader(req, "x-fireemu-runner-secret");
+
+    // Extract daemon-verified callable identity & App Check headers and strip them before user handler runs.
+    let verifiedAuth = null;
+    const rawVerifiedAuth = req.headers["x-fireemu-verified-auth"];
+    stripInternalHeader(req, "x-fireemu-verified-auth");
+    if (typeof rawVerifiedAuth === "string" && rawVerifiedAuth.length > 0) {
+      try {
+        verifiedAuth = JSON.parse(Buffer.from(rawVerifiedAuth, "base64").toString("utf8"));
+      } catch {
+        verifiedAuth = null;
+      }
+    }
+    let verifiedAppCheck = null;
+    const rawVerifiedAppCheck = req.headers["x-fireemu-verified-appcheck"];
+    stripInternalHeader(req, "x-fireemu-verified-appcheck");
+    if (typeof rawVerifiedAppCheck === "string" && rawVerifiedAppCheck.length > 0) {
+      try {
+        verifiedAppCheck = JSON.parse(Buffer.from(rawVerifiedAppCheck, "base64").toString("utf8"));
+      } catch {
+        verifiedAppCheck = null;
+      }
+    }
+    const rawInvocationId = req.headers["x-fireemu-invocation-id"];
+    stripInternalHeader(req, "x-fireemu-invocation-id");
+    const invocationId = typeof rawInvocationId === "string" ? rawInvocationId : "";
+
+    const origUrl = req.url || "/";
+    const qAt = origUrl.indexOf("?");
+    const pathPart = qAt >= 0 ? origUrl.slice(0, qAt) : origUrl;
+    const queryPart = qAt >= 0 ? origUrl.slice(qAt) : "";
+    const parts = pathPart.split("/");
+    // Expected path: `/{project}/{region}/{name}[/{rest...}]`
+    const projectSeg = parts[1] ? decodeURIComponent(parts[1]) : "";
+    const regionSeg = parts[2] ? decodeURIComponent(parts[2]) : "";
+    const nameSeg = parts[3] ? decodeURIComponent(parts[3]) : "";
+    const restPath = parts.slice(4).join("/");
+
+    const spec = manifest.functions.find(
+      (f) =>
+        f.name === nameSeg &&
+        (f.trigger?.type === "http" || f.trigger?.type === "blockingAuth"),
+    );
+    const fnEntry = spec ? functionsMap.get(spec.name) : undefined;
+    const specRegion = spec?.region || "us-central1";
+    if (
+      !spec ||
+      !fnEntry ||
+      (expectedProject && projectSeg !== expectedProject) ||
+      regionSeg !== specRegion
+    ) {
+      res.statusCode = 404;
+      res.setHeader("content-type", "text/plain; charset=utf-8");
+      res.end(`no HTTP function ${projectSeg}/${regionSeg}/${nameSeg}`);
+      return;
+    }
+
+    let rawBody;
+    try {
+      rawBody = await readHttpBody(req, MAX_HTTP_BODY_BYTES);
+    } catch (err) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.statusCode = err?.statusCode === 413 ? 413 : 400;
+        res.end(err?.statusCode === 413 ? "Payload Too Large" : "Bad Request");
+      }
+      return;
+    }
+
+    req.originalUrl = origUrl;
+    req.url = `/${restPath}${queryPart}`;
+    try {
+      decorateExpressLike(req, res, rawBody);
+    } catch {
+      res.statusCode = 400;
+      res.setHeader("content-type", "application/json; charset=utf-8");
+      res.end(JSON.stringify({ error: { status: "INVALID_ARGUMENT", message: "Malformed JSON body" } }));
+      return;
+    }
+
+    const fn = fnEntry.fn;
+    const isBlocking = spec.trigger.type === "blockingAuth";
+    const isCallable = spec.trigger.type === "http" && spec.trigger.callable === true;
+
+    await withScopedExecution(spec, invocationId, async () => {
+      if (isBlocking) {
+        try {
+          const user = req.body?.data?.user;
+          const context = req.body?.data?.context || {};
+          const target = typeof fn.run === "function" ? fn.run : fn;
+          const val = await (spec.generation === 1
+            ? target(user, context)
+            : target({ ...context, data: user }));
+          const payload = buildBlockingResponse(val, spec.trigger.eventType);
+          if (!res.writableEnded && !res.destroyed) {
+            res.status(200).json(payload);
+          }
+        } catch (err) {
+          const failure = classifyBlockingError(err, httpsErrorCtors);
+          emitLog("ERROR", `${failure.canonicalName}: ${failure.message}`, true, spec.name);
+          if (!res.writableEnded && !res.destroyed) {
+            res.status(failure.status).json({
+              error: { status: failure.canonicalName, message: failure.message },
+            });
+          }
+        }
+        return;
+      }
+
+      if (isCallable) {
+        // Use our verified callable protocol handler so both SDK `fn.run` callables and standalone
+        // callables receive exact daemon-verified `auth` & `app` without unverified JWT decoding.
+        await handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAppCheck, httpsErrorCtors);
+        return;
+      }
+
+      // Standard `onRequest(req, res)` handler: wait until either `res` finishes or handler throws.
+      const finishedPromise = new Promise((resolveDone) => {
+        if (res.writableEnded || res.destroyed) {
+          resolveDone();
+          return;
+        }
+        res.once("finish", resolveDone);
+        res.once("close", resolveDone);
+      });
+
+      try {
+        await Promise.race([
+          Promise.resolve(fn(req, res)).then(() => finishedPromise),
+          finishedPromise,
+        ]);
+      } catch (err) {
+        emitLog("ERROR", formatDiagnostic(err), true, spec.name);
+        if (!res.writableEnded && !res.destroyed) {
+          if (res.headersSent) res.destroy();
+          else res.status(500).send("internal error");
+        }
+      }
+    });
+  };
+
+  const server = createServer((req, res) => {
+    void handleRequest(req, res, false);
+  });
+  server.on("checkContinue", (req, res) => {
+    void handleRequest(req, res, true);
+  });
+
+  return new Promise((resolveSrv, rejectSrv) => {
+    server.once("error", rejectSrv);
+    server.listen(0, "127.0.0.1", () => resolveSrv(server));
+  });
+}
+
+// --- Background Event Invocation (`invoke` -> `result`) ---
+async function invokeBackground(functionsMap, manifest, msg) {
+  const spec = manifest.functions.find((f) => f.name === msg.function);
+  if (!spec) throw new Error(`unknown function ${msg.function}`);
+  const fnEntry = functionsMap.get(spec.name);
+  if (!fnEntry || typeof fnEntry.fn !== "function") {
+    throw new Error(`missing function entry point for ${msg.function}`);
+  }
+  const fn = fnEntry.fn;
+
+  await withScopedExecution(spec, msg.invocationId, async () => {
+    if (spec.generation === 1) {
+      const ctx = buildV1Context(msg);
+      let data = msg.event?.data;
+      if (msg.trigger === "schedule") data = {};
+      else if (msg.trigger === "pubsub") data = msg.event?.data?.message;
+      await fn(data, ctx);
+      return;
+    }
+
+    // Generation 2 CloudEvent invocation:
+    switch (msg.trigger) {
+      case "firestore": {
+        const ev = { ...msg.event, params: msg.params || msg.event?.params || {} };
+        if (ev.datacontenttype === "application/protobuf" && typeof ev.data === "string") {
+          ev.data = Buffer.from(ev.data, "base64");
+        }
+        await fn(ev);
+        return;
+      }
+      case "storage": {
+        const ev = { ...msg.event, data: storageObjectInRecordedOrder(msg.event?.data) };
+        await fn(ev);
+        return;
+      }
+      case "pubsub": {
+        await fn(msg.event);
+        return;
+      }
+      case "schedule": {
+        const target = typeof fn.run === "function" ? fn.run : fn;
+        await target(msg.event?.data);
+        return;
+      }
+      default:
+        throw new Error(`unsupported v2 trigger ${msg.trigger}`);
+    }
+  });
+}
+
+// --- Length-Prefixed Frame Decoder (`<decimal_len>\n<json>`) ---
+class StdinFrameReader {
+  constructor(onMessage) {
+    this.onMessage = onMessage;
+    this.length = 0;
+    this.digits = 0;
+    this.body = null;
+    this.offset = 0;
+    this.decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  }
+
+  push(chunk) {
+    let at = 0;
+    while (at < chunk.length && !shuttingDown) {
+      if (this.body === null) {
+        const b = chunk[at++];
+        if (b !== 10) {
+          if (b < 48 || b > 57 || (this.digits === 0 && b === 48)) {
+            throw new Error("invalid runner frame (decimal length)");
+          }
+          this.digits += 1;
+          this.length = this.length * 10 + (b - 48);
+          if (this.digits > MAX_HEADER_DIGITS || this.length > MAX_FRAME_BYTES) {
+            throw new Error("invalid runner frame (frame too large)");
+          }
+          continue;
+        }
+        if (this.digits === 0) {
+          throw new Error("invalid runner frame (empty length)");
+        }
+        if (chunk.length - at >= this.length) {
+          const slice = chunk.subarray(at, at + this.length);
+          at += this.length;
+          this.dispatch(slice);
+        } else {
+          this.body = Buffer.allocUnsafe(this.length);
+          this.offset = 0;
+        }
+      } else {
+        const n = Math.min(chunk.length - at, this.length - this.offset);
+        chunk.copy(this.body, this.offset, at, at + n);
+        at += n;
+        this.offset += n;
+        if (this.offset === this.length) {
+          const full = this.body;
+          this.dispatch(full);
+        }
+      }
+    }
+  }
+
+  dispatch(buf) {
+    this.body = null;
+    this.offset = 0;
+    this.length = 0;
+    this.digits = 0;
+    const msg = JSON.parse(this.decoder.decode(buf));
+    this.onMessage(msg);
+  }
+}
+
+// --- CLI Entrypoint & Main Supervisor Handshake ---
+function parseCliArgs(argv) {
+  const out = { source: process.cwd(), codebase: "default" };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--source" && argv[i + 1]) out.source = resolve(argv[++i]);
+    else if (argv[i] === "--codebase" && argv[i + 1]) out.codebase = argv[++i];
+  }
+  return out;
+}
+
+async function resolveHttpsErrorCtors(sourceDir) {
+  const ctors = [BuiltinHttpsError];
+  const pkgPath = join(sourceDir, "package.json");
+  if (!existsSync(pkgPath)) return ctors;
+  try {
+    const req = createRequire(pkgPath);
+    try {
+      const cjsErr = req("firebase-functions/https")?.HttpsError;
+      if (typeof cjsErr === "function") ctors.push(cjsErr);
+    } catch {
+      // Optional
+    }
+    try {
+      const v2Err = req("firebase-functions/v2/https")?.HttpsError;
+      if (typeof v2Err === "function" && !ctors.includes(v2Err)) ctors.push(v2Err);
+    } catch {
+      // Optional
+    }
+  } catch {
+    // Standalone codebase without node_modules
+  }
+  return ctors;
+}
+
+async function loadUserModule(sourceDir) {
+  const pkgPath = join(sourceDir, "package.json");
+  let entryRel = "index.js";
+  let isModulePkg = false;
+  if (existsSync(pkgPath)) {
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    isModulePkg = pkg.type === "module";
+    if (typeof pkg.main === "string" && pkg.main.length > 0) {
+      entryRel = pkg.main;
+    } else if (typeof pkg.exports === "string" && pkg.exports.length > 0) {
+      entryRel = pkg.exports;
+    } else if (existsSync(join(sourceDir, "index.mjs"))) {
+      entryRel = "index.mjs";
+    }
+  } else if (existsSync(join(sourceDir, "index.mjs"))) {
+    entryRel = "index.mjs";
+  }
+
+  const entryAbs = resolve(sourceDir, entryRel);
+  if (!existsSync(entryAbs)) {
+    throw new Error(`Functions entrypoint not found at ${entryAbs}`);
+  }
+  if (isModulePkg || entryAbs.endsWith(".mjs")) {
+    return await import(pathToFileURL(entryAbs).href);
+  }
+  const req = createRequire(existsSync(pkgPath) ? pkgPath : entryAbs);
+  return req(entryAbs);
+}
+
+async function main() {
+  const args = parseCliArgs(process.argv.slice(2));
+  const vclock = createVirtualClock();
+  vclock.install();
+
+  const modNs = await loadUserModule(args.source);
+  const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
+  const { functions: functionsMap, broken } = collectFunctions(modNs);
+  if (broken.size > 0) {
+    const [[badName, reason]] = broken.entries();
+    throw new Error(`broken export ${badName}: ${reason}`);
+  }
+
+  const specs = [];
+  const ignored = [];
+  for (const [name, item] of functionsMap.entries()) {
+    const desc = describeFunction(name, item.entryPoint, item.fn);
+    if (desc.omitted) continue;
+    if (desc.ignored) {
+      ignored.push({ name: desc.name, ...desc.ignored });
+      continue;
+    }
+    specs.push(desc);
+  }
+
+  const manifest = {
+    specVersion: 1,
+    codebase: args.codebase,
+    functions: specs,
+    ...(ignored.length > 0 ? { ignored } : {}),
+  };
+
+  let httpServer = null;
+  let httpPort = 0;
+  if (specs.some((s) => s.trigger?.type === "http" || s.trigger?.type === "blockingAuth")) {
+    httpServer = await startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors);
+    const addr = httpServer.address();
+    httpPort = typeof addr === "object" && addr ? addr.port : 0;
+  }
+
+  const cleanShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (httpServer) {
+      try {
+        httpServer.close();
+      } catch {
+        // Ignore
+      }
+    }
+    nativeSetTimeout(() => process.exit(0), 20).unref?.();
+  };
+
+  const reader = new StdinFrameReader((msg) => {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "shutdown") {
+      cleanShutdown();
+      return;
+    }
+    if (msg.type === "clock:set") {
+      vclock.setClock(msg);
+      sendFrame({ type: "result", invocationId: msg.invocationId, ok: true });
+      return;
+    }
+    if (msg.type === "clock:runDue") {
+      void vclock.runDue(msg.budget ?? 1000).then(({ ran, pending }) => {
+        sendFrame({ type: "clock:ran", invocationId: msg.invocationId, ran, pending });
+      });
+      return;
+    }
+    if (msg.type === "invoke") {
+      void invokeBackground(functionsMap, manifest, msg)
+        .then(() => {
+          sendFrame({ type: "result", invocationId: msg.invocationId, ok: true });
+        })
+        .catch((err) => {
+          const diag = formatDiagnostic(err);
+          emitLog("ERROR", diag, true, msg.function, msg.invocationId);
+          sendFrame({
+            type: "result",
+            invocationId: msg.invocationId,
+            ok: false,
+            error: diag,
+          });
+        });
+    }
+  });
+
+  process.stdin.on("data", (chunk) => {
+    try {
+      reader.push(chunk);
+    } catch (err) {
+      writeSync(2, `[femu_runner] protocol error: ${formatDiagnostic(err)}\n`);
+      process.exit(2);
+    }
+  });
+  process.stdin.on("end", cleanShutdown);
+  process.stdin.on("close", cleanShutdown);
+  process.stdin.resume();
+
+  sendFrame({
+    type: "hello",
+    runner: "node",
+    httpPort,
+    manifest,
+  });
+}
+
+main().catch((err) => {
+  try {
+    writeSync(2, `[femu_runner] startup failed: ${formatDiagnostic(err)}\n`);
+  } catch {
+    // Ignore
+  }
+  process.exit(1);
+});

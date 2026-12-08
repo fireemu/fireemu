@@ -3088,6 +3088,437 @@ service firebase.storage {
     );
 }
 
+fn run_diff_m7(c_cli: &str) {
+    use fireemu_core_events::event::{EventSource, EventType, LogicalEvent};
+    use fireemu_core_events::retry::RetryPolicy;
+    use fireemu_core_events::state::{EventRecord, EventState};
+    use fireemu_core_functions::cron::{fixed_offset_seconds, Schedule};
+    use fireemu_core_functions::env::{
+        parse_strict, validate_key, RESERVED_KEYS, RESERVED_PREFIXES, RESERVED_PREFIX_ALLOWLIST,
+    };
+    use fireemu_core_functions::pattern::PathPattern;
+    use fireemu_core_types::ids::{CorrelationId, Epoch, EventId, SessionId};
+    use fireemu_core_types::time::{LogicalDuration, LogicalInstant};
+
+    let hex_encode = |bytes: &[u8]| -> String {
+        const H: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push(H[(b >> 4) as usize] as char);
+            s.push(H[(b & 0xf) as usize] as char);
+        }
+        s
+    };
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-m7")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-m7");
+
+    let patterns = [
+        "users/{uid}",
+        "/users/{uid}/",
+        "users/{uid}/posts/{postId}",
+        "posts/*/comments/{cid}",
+        "orgs/{org}/**",
+        "docs/{rest=**}",
+        "**",
+        "{all=**}",
+        "collectionOnly",
+        "a/b/c",
+        "",
+        "/",
+        "users//posts",
+        "a/**/b",
+        "a/{x=**}/b",
+        "users/{unclosed",
+        "users/{bad-name}",
+        "users/{}",
+        "users/{a=*}",
+        "users/{id}/posts/{id}",
+    ];
+    let doc_paths = [
+        "users/alice",
+        "/users/bob/",
+        "users/u1/posts/p9",
+        "posts/p1/comments/c2",
+        "orgs/acme",
+        "orgs/acme/teams/core/members/m1",
+        "docs/a/b/c",
+        "docs",
+        "a/b/c",
+        "collectionOnly",
+    ];
+
+    let mut env_keys: Vec<String> = vec![
+        "MY_API_KEY".into(),
+        "_LEADING_UNDERSCORE".into(),
+        "A1_B2_C3".into(),
+        "FIREBASE_SECRET_REF_MY_SEC".into(),
+        "EXT_MIGRATED_SYSTEM_FOO".into(),
+        "EXT_SELECTED_EVENTS_BAR".into(),
+        "lower_case".into(),
+        "9DIGIT_FIRST".into(),
+        "HYPHEN-KEY".into(),
+        "".into(),
+    ];
+    for k in RESERVED_KEYS {
+        env_keys.push((*k).to_owned());
+    }
+    for p in RESERVED_PREFIXES {
+        env_keys.push(format!("{p}CUSTOM"));
+    }
+    for a in RESERVED_PREFIX_ALLOWLIST {
+        env_keys.push((*a).to_owned());
+    }
+
+    let dotenv_files = [
+        "APP_ENV=staging\nexport RETRY_LIMIT = 3 \nEMPTY_BEFORE_HASH=# comment\n",
+        "SINGLE='literal\\nvalue'\nDOUBLE=\"line\\none\\ttab\\\"quote\\\\slash\"\nUNQUOTED=hello world # trailing\n",
+        "MULTI=\"first line\nsecond line\"\nAFTER_MULTI=ok\n",
+        "CRLF_A=1\r\nCRLF_B=\"two\\r\\n\"\r\n",
+        "FIREBASE_SECRET_REF_TOKEN=sec123\n",
+        "GOOD=1\nnot an assignment\n",
+        "BAD KEY=2\n",
+        "lower_key=1\n",
+        "FIREBASE_CONFIG={}\n",
+        "FIREBASE_CUSTOM=nope\n",
+        "EXT_SELECTED_EVENTS=bare_allowlist_forbidden\n",
+    ];
+
+    let tzs = [
+        "UTC",
+        "Etc/UTC",
+        "GMT",
+        "Etc/GMT",
+        "Asia/Tokyo",
+        "Asia/Seoul",
+        "Japan",
+        "Asia/Shanghai",
+        "Asia/Singapore",
+        "Asia/Hong_Kong",
+        "Asia/Taipei",
+        "Asia/Kuala_Lumpur",
+        "Asia/Bangkok",
+        "Asia/Jakarta",
+        "Asia/Ho_Chi_Minh",
+        "Asia/Kolkata",
+        "Asia/Calcutta",
+        "Asia/Dubai",
+        "Africa/Johannesburg",
+        "Africa/Lagos",
+        "Africa/Nairobi",
+        "Asia/Riyadh",
+        "America/Phoenix",
+        "Pacific/Honolulu",
+        "America/Los_Angeles",
+        "Mars/Olympus",
+    ];
+
+    let schedules = [
+        "*/5 * * * *",
+        "15 9 * * mon-fri",
+        "0 0 1,15 jan,jul *",
+        "30 14 * * 0,7",
+        "0 12 13 * 5",
+        "5/20 */6 * * *",
+        "@hourly",
+        "@daily",
+        "@midnight",
+        "@weekly",
+        "@monthly",
+        "@yearly",
+        "@annually",
+        "every minute",
+        "every 5 minutes",
+        "every 15 mins",
+        "every 2 hours",
+        "every day 09:00",
+        "every monday 14:30",
+        "1,15 of jan,jul 08:05",
+        "10 of month 23:45",
+        "1st friday of quarter 9:00",
+        "2nd,third wed,thu of feb,aug 13:50",
+        "1st,5th sunday 00:00",
+        "",
+        "every 0 minutes",
+        "every 1441 minutes",
+        "60 * * * *",
+        "* 24 * * *",
+        "0 0 32 * *",
+        "0 0 * 13 *",
+        "0 0 * * 8",
+        "1st bogus 9:00",
+        "too many fields * * * *",
+    ];
+
+    let mut lines_in: Vec<String> = Vec::new();
+    let mut expected: Vec<String> = Vec::new();
+
+    // 1. PathPattern parse & match
+    for pat in &patterns {
+        lines_in.push(format!("PAT_PARSE\t{}", hex_encode(pat.as_bytes())));
+        match PathPattern::parse(pat) {
+            Ok(p) => {
+                expected.push(format!("OK\t{}", usize::from(p.is_document_pattern())));
+                for dp in &doc_paths {
+                    lines_in.push(format!(
+                        "PAT_MATCH\t{}\t{}",
+                        hex_encode(pat.as_bytes()),
+                        hex_encode(dp.as_bytes())
+                    ));
+                    if let Some(caps) = p.matches(dp) {
+                        let joined = caps
+                            .into_iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join("&");
+                        expected.push(format!("MATCH\t{joined}"));
+                    } else {
+                        expected.push("NOMATCH".to_owned());
+                    }
+                }
+            }
+            Err(_) => expected.push("ERR".to_owned()),
+        }
+    }
+
+    // 2. Dotenv key validation & strict file parsing
+    for k in &env_keys {
+        lines_in.push(format!("ENV_KEY\t{}", hex_encode(k.as_bytes())));
+        expected.push(if validate_key(k).is_ok() { "OK" } else { "ERR" }.to_owned());
+    }
+    for df in &dotenv_files {
+        lines_in.push(format!("DOTENV\t{}", hex_encode(df.as_bytes())));
+        match parse_strict(df) {
+            Ok(map) => {
+                let mut row = String::from("OK");
+                for (k, v) in map {
+                    row.push('\t');
+                    row.push_str(&k);
+                    row.push('=');
+                    row.push_str(&hex_encode(v.as_bytes()));
+                }
+                expected.push(row);
+            }
+            Err(_) => expected.push("ERR".to_owned()),
+        }
+    }
+
+    // 3. Fixed-offset timezones & Cron/Groc schedule evaluation
+    for tz in &tzs {
+        lines_in.push(format!("TZ_FIXED\t{}", hex_encode(tz.as_bytes())));
+        match fixed_offset_seconds(Some(tz)) {
+            Ok(off) => expected.push(format!("OK\t{off}")),
+            Err(_) => expected.push("ERR".to_owned()),
+        }
+    }
+
+    let anchors: [i64; 4] = [
+        1_700_000_000, // 2023-11-14
+        1_709_164_800, // 2024-02-29 (leap day!)
+        1_788_004_860, // 2026-08-29
+        1_800_000_000, // 2027-01-15
+    ];
+    let offsets: [i64; 3] = [0, 32_400, -25_200];
+
+    for sc in &schedules {
+        lines_in.push(format!("SCHED_PARSE\t{}", hex_encode(sc.as_bytes())));
+        match Schedule::parse(sc) {
+            Ok(s) => {
+                expected.push("OK".to_owned());
+                for &off in &offsets {
+                    for &anc in &anchors {
+                        lines_in.push(format!(
+                            "SCHED_NEXT\t{}\t{off}\t{anc}",
+                            hex_encode(sc.as_bytes())
+                        ));
+                        match s.next_after(LogicalInstant::from_unix_seconds(anc), off) {
+                            Some(nxt) => {
+                                let nsec = (nxt.as_nanos() / 1_000_000_000) as i64;
+                                expected.push(format!("OK\t{nsec}"));
+                            }
+                            None => expected.push("NONE".to_owned()),
+                        }
+                    }
+                    // Catch-up `runs_between` over 6-hour and 45-day windows
+                    for &(win_secs, cap) in &[(21_600_i64, 50_usize), (3_888_000_i64, 32_usize)] {
+                        let from_s = anchors[2];
+                        let to_s = from_s + win_secs;
+                        lines_in.push(format!(
+                            "SCHED_RUNS\t{}\t{off}\t{from_s}\t{to_s}\t{cap}",
+                            hex_encode(sc.as_bytes())
+                        ));
+                        let runs = s.runs_between(
+                            LogicalInstant::from_unix_seconds(from_s),
+                            LogicalInstant::from_unix_seconds(to_s),
+                            off,
+                            cap,
+                        );
+                        let csv = runs
+                            .into_iter()
+                            .map(|t| ((t.as_nanos() / 1_000_000_000) as i64).to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        expected.push(format!("OK\t{csv}"));
+                    }
+                }
+            }
+            Err(_) => expected.push("ERR".to_owned()),
+        }
+    }
+
+    // 4. RetryPolicy backoff recurrence (exponential + +2s linear phase + cap)
+    let retry_configs: [(u64, u64, i32); 4] = [
+        (10_000, 600_000, 5),
+        (4_000, 20_000, 1),
+        (2_000, 100_000, 3),
+        (5_000, 80_000, -1),
+    ];
+    for &(min_ms, max_ms, md) in &retry_configs {
+        let pol = if md < 0 {
+            RetryPolicy::try_new(
+                10,
+                LogicalDuration::from_nanos(i128::from(min_ms) * 1_000_000),
+                LogicalDuration::from_nanos(i128::from(max_ms) * 1_000_000),
+            )
+            .unwrap()
+        } else {
+            RetryPolicy::try_with_limits(
+                10,
+                LogicalDuration::from_nanos(i128::from(min_ms) * 1_000_000),
+                LogicalDuration::from_nanos(i128::from(max_ms) * 1_000_000),
+                md as u32,
+                None,
+            )
+            .unwrap()
+        };
+        for att in 1..=10 {
+            lines_in.push(format!("RETRY_BACKOFF\t{min_ms}\t{max_ms}\t{md}\t{att}"));
+            let b_ms = (pol.backoff_for_attempt(att).as_nanos() / 1_000_000) as u64;
+            expected.push(format!("OK\t{b_ms}"));
+        }
+    }
+
+    // 5. EventRecord state machine (`INV-EVENT-001`) parity
+    let pol3 = RetryPolicy::try_new(
+        3,
+        LogicalDuration::from_nanos(10_000_000_000),
+        LogicalDuration::from_nanos(60_000_000_000),
+    )
+    .unwrap();
+    let mut rec = EventRecord::new(LogicalEvent {
+        event_id: EventId::new(1),
+        session_id: SessionId::new(1),
+        epoch: Epoch::new(1),
+        source: EventSource::Manual,
+        event_type: EventType::try_new("google.cloud.firestore.document.v1.written").unwrap(),
+        subject: "documents/users/u1".into(),
+        logical_time: LogicalInstant::from_nanos(1_000_000_000),
+        causation_id: None,
+        correlation_id: CorrelationId::new(1),
+        payload: b"{}".to_vec(),
+    });
+    let state_code = |st: &EventState| -> u8 {
+        match st {
+            EventState::Pending => 0,
+            EventState::Leased => 1,
+            EventState::Running => 2,
+            EventState::RetryWaiting { .. } => 3,
+            EventState::Succeeded => 4,
+            EventState::DeadLettered { .. } => 5,
+            EventState::Cancelled => 6,
+            EventState::DiscardedStaleEpoch => 7,
+        }
+    };
+
+    // Walk full retry cycle `Pending -> Leased -> Running -> RetryWaiting -> Pending -> ... -> DeadLettered`
+    // plus terminal non-regression probes (`INV-EVENT-001`)!
+    let scripted_actions: &[(u8, u64, u64)] = &[
+        (1, 1000, 1),     // illegal Start from Pending
+        (0, 1000, 1),     // Lease -> Leased
+        (1, 1000, 1),     // Start -> Running (attempt 1)
+        (3, 1000, 1),     // ScheduleRetry -> RetryWaiting (due 11000)
+        (5, 5000, 1),     // RetryDue before due -> rejected
+        (5, 11000, 1),    // RetryDue at due -> Pending
+        (0, 11000, 1),    // Lease
+        (1, 11000, 1),    // Start (attempt 2)
+        (3, 11000, 1),    // ScheduleRetry -> RetryWaiting (due 31000)
+        (5, 31000, 1),    // RetryDue -> Pending
+        (0, 31000, 1),    // Lease
+        (1, 31000, 1),    // Start (attempt 3 == max)
+        (4, 31000, 1),    // DeadLetter at max -> DeadLettered (terminal!)
+        (0, 40000, 1),    // Terminal non-regression: Lease rejected
+        (6, 40000, 1),    // Terminal non-regression: Cancel rejected
+        (7, 40000, 2),    // Terminal non-regression: DiscardStale rejected
+    ];
+    let mut tracked_due_ms: u64 = 1000;
+    for &(act, now_ms, cur_ep) in scripted_actions {
+        let st_before = state_code(rec.state());
+        let att_before = rec.attempt();
+        lines_in.push(format!(
+            "EV_STEP\t{st_before}\t{att_before}\t{act}\t3\t{now_ms}\t{tracked_due_ms}\t1\t{cur_ep}"
+        ));
+        let ok = match act {
+            0 => rec.lease().is_ok(),
+            1 => rec.start().is_ok(),
+            2 => rec.succeed().is_ok(),
+            3 | 4 => match rec.fail(&pol3, LogicalInstant::from_nanos(i128::from(now_ms) * 1_000_000)) {
+                Ok(out) => {
+                    if let fireemu_core_events::state::FailureOutcome::RetryScheduled { retry_at } = out {
+                        tracked_due_ms = (retry_at.as_nanos() / 1_000_000) as u64;
+                    }
+                    true
+                }
+                Err(_) => false,
+            },
+            5 => rec
+                .retry_due(LogicalInstant::from_nanos(i128::from(now_ms) * 1_000_000))
+                .is_ok(),
+            6 => rec.cancel().is_ok(),
+            7 => rec.discard_stale(Epoch::new(cur_ep)).is_ok(),
+            _ => false,
+        };
+        expected.push(format!(
+            "{}\t{}\t{}",
+            usize::from(ok),
+            state_code(rec.state()),
+            rec.attempt()
+        ));
+    }
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for l in &lines_in {
+            writeln!(stdin, "{l}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("wait diff-m7");
+    assert!(out.status.success(), "femu_cli diff-m7 exited non-zero");
+    let stdout_str = String::from_utf8(out.stdout).unwrap();
+    let got: Vec<&str> = stdout_str.lines().collect();
+    assert_eq!(
+        got.len(),
+        expected.len(),
+        "diff-m7 output line count mismatch"
+    );
+    for (idx, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            *g,
+            e.as_str(),
+            "diff-m7 divergence at row {idx} (input: `{}`)",
+            lines_in[idx]
+        );
+    }
+
+    println!(
+        "[diff-oracle] Cloud Functions PathPattern, Dotenv, Cron/Groc Schedule, RetryPolicy, & EventRecord state machine ({} differential cases) matched `fireemu_core_functions` & `fireemu_core_events` 100% (0 divergences).",
+        expected.len()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("diff");
@@ -3106,6 +3537,7 @@ fn main() {
             run_diff_cel(c_cli);
             run_diff_m5(c_cli);
             run_diff_m6(c_cli);
+            run_diff_m7(c_cli);
         }
         "bench" => {
             let iters: u64 = args

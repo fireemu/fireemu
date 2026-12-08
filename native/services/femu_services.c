@@ -2014,8 +2014,16 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
     femu_btree_destroy(&staged_tree);
     return FEMU_SVC_ERR_ALREADY_EXISTS;
   }
+  if (svc->on_fs_stage_mutated != NULL &&
+      !svc->on_fs_stage_mutated(
+          svc->trigger_ctx, doc_name, NULL, &ndoc, auth, bypass_rules, commit_ns)) {
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    femu_btree_destroy(&staged_tree);
+    return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  }
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
   record_firestore_commit(svc, commit_ns);
+  if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
   if (out_doc != NULL) *out_doc = ndoc;
   return FEMU_SVC_OK;
 }
@@ -2125,9 +2133,17 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
     femu_btree_destroy(&staged_tree);
     return perr;
   }
+  if (svc->on_fs_stage_mutated != NULL &&
+      !svc->on_fs_stage_mutated(
+          svc->trigger_ctx, doc_name, exists ? &cur : NULL, &ndoc, auth, bypass_rules, commit_ns)) {
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    femu_btree_destroy(&staged_tree);
+    return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  }
 
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
   record_firestore_commit(svc, commit_ns);
+  if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
   if (out_doc != NULL) *out_doc = ndoc;
   return FEMU_SVC_OK;
 }
@@ -2183,9 +2199,19 @@ femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
     femu_btree_destroy(&staged_tree);
     return perr;
   }
+  if (exists && svc->on_fs_stage_mutated != NULL &&
+      !svc->on_fs_stage_mutated(
+          svc->trigger_ctx, doc_name, &cur, NULL, auth, bypass_rules, commit_ns)) {
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    femu_btree_destroy(&staged_tree);
+    return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  }
 
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
   record_firestore_commit(svc, commit_ns);
+  if (exists && svc->on_trigger_batch_commit != NULL) {
+    svc->on_trigger_batch_commit(svc->trigger_ctx);
+  }
   return FEMU_SVC_OK;
 }
 
@@ -5823,14 +5849,58 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
-static void commit_staged_write_batch(femu_services_t *svc,
-                                      femu_cow_btree_t *final_tree,
-                                      bool has_mutation,
-                                      femu_i128_t commit_ns,
-                                      femu_tx_entry_t *tx) {
+/* Two-phase atomic batch commit: pre-stages and reserves all matching Cloud Functions trigger
+ * payloads BEFORE adopting `final_tree`. If outbox reservation fails, rolls back `final_tree`
+ * and returns `false` without mutating `svc->firestore_store`. */
+static bool try_commit_staged_write_batch(femu_services_t *svc,
+                                          femu_cow_btree_t *final_tree,
+                                          const fs_staged_write_t *staged,
+                                          size_t wcnt,
+                                          const femu_cel_auth_t *auth,
+                                          bool admin_bypass,
+                                          bool has_mutation,
+                                          femu_i128_t commit_ns,
+                                          femu_tx_entry_t *tx) {
   if (has_mutation) {
+    if (svc->on_fs_stage_mutated != NULL && staged != NULL) {
+      for (size_t i = 0U; i < wcnt; i++) {
+        if (staged[i].is_verify) continue;
+        if (staged[i].is_delete) {
+          if (staged[i].had_existing) {
+            if (!svc->on_fs_stage_mutated(svc->trigger_ctx,
+                                          staged[i].before_doc.name,
+                                          &staged[i].before_doc,
+                                          NULL,
+                                          auth,
+                                          admin_bypass,
+                                          commit_ns)) {
+              if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+              femu_btree_destroy(final_tree);
+              return false;
+            }
+          }
+        } else if (!staged[i].had_existing ||
+                   staged[i].after_doc.update_time.seconds != staged[i].before_doc.update_time.seconds ||
+                   staged[i].after_doc.update_time.nanos != staged[i].before_doc.update_time.nanos) {
+          if (!svc->on_fs_stage_mutated(svc->trigger_ctx,
+                                        staged[i].after_doc.name,
+                                        staged[i].had_existing ? &staged[i].before_doc : NULL,
+                                        &staged[i].after_doc,
+                                        auth,
+                                        admin_bypass,
+                                        commit_ns)) {
+            if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+            femu_btree_destroy(final_tree);
+            return false;
+          }
+        }
+      }
+    }
     femu_btree_adopt_fork(svc->firestore_store, final_tree);
     record_firestore_commit(svc, commit_ns);
+    if (svc->on_trigger_batch_commit != NULL) {
+      svc->on_trigger_batch_commit(svc->trigger_ctx);
+    }
   } else {
     femu_btree_destroy(final_tree);
   }
@@ -5838,6 +5908,7 @@ static void commit_staged_write_batch(femu_services_t *svc,
     tx_slot_release_resources(tx);
     tx->state = FEMU_TX_SLOT_TERMINATED;
   }
+  return true;
 }
 
 static bool parse_json_transforms_array(const femu_json_val_t *jarr,
@@ -6623,7 +6694,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
 
-      commit_staged_write_batch(svc, &final_tree, has_mut, commit_ns, matched_tx);
+      if (!try_commit_staged_write_batch(
+              svc, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, commit_ns, matched_tx)) {
+        return reply_svc_err(
+            FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+      }
       *out_status = 200U;
       *out_reason = "OK";
       *out_content_type = "application/json";
@@ -9107,7 +9182,15 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     }
     sbuf_free(&pb_resp);
 
-    commit_staged_write_batch(svc, &final_tree, has_mut, commit_ns, matched_tx);
+    if (!try_commit_staged_write_batch(
+            svc, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, commit_ns, matched_tx)) {
+      free(*out_framed_heap);
+      *out_framed_heap = NULL;
+      *out_framed_len = 0U;
+      *out_grpc_status = FEMU_GRPC_RESOURCE_EXHAUSTED;
+      *out_grpc_msg = "Functions EventOutbox capacity exhausted";
+      return true;
+    }
     if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
     *out_grpc_status = FEMU_GRPC_OK;
     *out_grpc_msg = "";
@@ -9962,10 +10045,19 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   }
   sbuf_free(&resp_pb);
 
-  ws->acked_seq = next_acked_seq;
   if (wcnt > 0U) {
-    commit_staged_write_batch(svc, &final_tree, has_mut, commit_ns, NULL);
+    if (!try_commit_staged_write_batch(
+            svc, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, commit_ns, NULL)) {
+      free(*out_framed_heap);
+      *out_framed_heap = NULL;
+      *out_framed_len = 0U;
+      ws->issued_seq--;
+      *out_grpc_status = FEMU_GRPC_RESOURCE_EXHAUSTED;
+      *out_grpc_msg = "Functions EventOutbox capacity exhausted";
+      return true;
+    }
   }
+  ws->acked_seq = next_acked_seq;
   if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
   *out_grpc_status = FEMU_GRPC_OK;
   *out_grpc_msg = "";

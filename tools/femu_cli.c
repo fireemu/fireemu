@@ -9,6 +9,7 @@
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
+#include "femu_functions.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_re2.h"
@@ -947,18 +948,65 @@ static int cmd_diff_wire(void) {
   return 0;
 }
 
+static void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
+  out_dir[0] = '\0';
+  FILE *fp = fopen("firebase.json", "rb");
+  if (!fp) return;
+  char raw[16384];
+  size_t n = fread(raw, 1U, sizeof(raw) - 1U, fp);
+  fclose(fp);
+  raw[n] = '\0';
+
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 16384U)) return;
+  femu_json_val_t root;
+  if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)raw, n), &arena, &root) == FEMU_JSON_OK &&
+      root.kind == FEMU_JSON_OBJECT) {
+    const femu_json_val_t *jf = femu_json_object_get(&root, femu_slice_from_cstr("functions"));
+    if (jf) {
+      const femu_json_val_t *src = NULL;
+      if (jf->kind == FEMU_JSON_STRING) {
+        src = jf;
+      } else if (jf->kind == FEMU_JSON_OBJECT) {
+        src = femu_json_object_get(jf, femu_slice_from_cstr("source"));
+      } else if (jf->kind == FEMU_JSON_ARRAY && jf->u.array_val.count > 0U &&
+                 jf->u.array_val.items[0].kind == FEMU_JSON_OBJECT) {
+        src = femu_json_object_get(&jf->u.array_val.items[0], femu_slice_from_cstr("source"));
+      }
+      if (src && src->kind == FEMU_JSON_STRING && src->u.str_val.len > 0U &&
+          src->u.str_val.len < out_cap) {
+        memcpy(out_dir, src->u.str_val.ptr, src->u.str_val.len);
+        out_dir[src->u.str_val.len] = '\0';
+      } else {
+        snprintf(out_dir, out_cap, "functions");
+      }
+    }
+  }
+  femu_arena_destroy(&arena);
+}
+
 static int cmd_up(int argc, char **argv) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.http_port = 9099U;
   cfg.firestore_port = 8080U;
+  cfg.functions_port = 5001U;
   cfg.project_id = "demo-fireemu";
+  const char *only_arg = NULL;
+  char auto_fn_dir[512] = {0};
 
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--firestore-port") == 0 && i + 1 < argc) {
       cfg.firestore_port = (uint16_t)strtoul(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--http-port") == 0 && i + 1 < argc) {
       cfg.http_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--functions-port") == 0 && i + 1 < argc) {
+      cfg.functions_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+    } else if ((strcmp(argv[i], "--functions") == 0 || strcmp(argv[i], "--functions-dir") == 0) &&
+               i + 1 < argc) {
+      cfg.functions_dir = argv[++i];
+    } else if (strcmp(argv[i], "--runner-script") == 0 && i + 1 < argc) {
+      cfg.functions_runner_script = argv[++i];
     } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
       cfg.ready_file = argv[++i];
     } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
@@ -970,13 +1018,24 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--control-token") == 0 && i + 1 < argc) {
       cfg.control_token_override = argv[++i];
     } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
-      ++i; /* Accepted for CLI parity with `fireemu up --only firestore` */
+      only_arg = argv[++i];
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
       ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
       return 2;
     }
+  }
+
+  if (cfg.functions_dir == NULL &&
+      (only_arg == NULL || strstr(only_arg, "functions") != NULL)) {
+    discover_firebase_json_functions_dir(auto_fn_dir, sizeof(auto_fn_dir));
+    if (auto_fn_dir[0] != '\0') {
+      cfg.functions_dir = auto_fn_dir;
+    }
+  }
+  if (only_arg != NULL && strstr(only_arg, "functions") == NULL) {
+    cfg.functions_dir = NULL;
   }
 
   femu_server_t srv;
@@ -1334,12 +1393,226 @@ int main(int argc, char **argv) {
     femu_btree_destroy(&ftree);
     return 0;
   }
+  if (argc >= 2 && strcmp(argv[1], "diff-m7") == 0) {
+    char *line = NULL;
+    size_t cap = 0U;
+    ssize_t n;
+    uint8_t b1[16384], b2[16384], b3[4096], b4[4096];
+    while ((n = getline(&line, &cap, stdin)) > 0) {
+      while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+      if (n == 0) continue;
+      char *toks[10] = {0};
+      size_t nt = 0U;
+      char *p = line;
+      while (nt < 10U) {
+        toks[nt++] = p;
+        char *tab = strchr(p, '\t');
+        if (tab == NULL) break;
+        *tab = '\0';
+        p = tab + 1;
+      }
+      const char *op = toks[0];
+      if (strcmp(op, "PAT_PARSE") == 0 && nt == 2U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        femu_fn_pattern_t pat;
+        if (!femu_fn_pattern_parse((const char *)b1, l1, &pat, NULL, 0U)) {
+          printf("ERR\n");
+        } else {
+          printf("OK\t%d\n", femu_fn_pattern_is_document(&pat) ? 1 : 0);
+        }
+      } else if (strcmp(op, "PAT_MATCH") == 0 && nt == 3U) {
+        size_t l1 = 0U, l2 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1) ||
+            !decode_hex(toks[2], strlen(toks[2]), b2, sizeof(b2) - 1U, &l2)) {
+          return 2;
+        }
+        b1[l1] = '\0';
+        b2[l2] = '\0';
+        femu_fn_pattern_t pat;
+        femu_fn_captures_t caps;
+        if (!femu_fn_pattern_parse((const char *)b1, l1, &pat, NULL, 0U) ||
+            !femu_fn_pattern_match(&pat, (const char *)b2, l2, &caps)) {
+          printf("NOMATCH\n");
+        } else {
+          /* Sort capture pairs lexicographically by name to match Rust `BTreeMap` */
+          for (uint32_t i = 0U; i < caps.count; i++) {
+            for (uint32_t j = i + 1U; j < caps.count; j++) {
+              if (strcmp(caps.items[i].name, caps.items[j].name) > 0) {
+                femu_fn_capture_pair_t tmp = caps.items[i];
+                caps.items[i] = caps.items[j];
+                caps.items[j] = tmp;
+              }
+            }
+          }
+          printf("MATCH\t");
+          for (uint32_t i = 0U; i < caps.count; i++) {
+            if (i > 0U) putchar('&');
+            printf("%s=%.*s",
+                   caps.items[i].name,
+                   (int)caps.items[i].value_len,
+                   caps.items[i].value_ptr ? caps.items[i].value_ptr : "");
+          }
+          putchar('\n');
+        }
+      } else if (strcmp(op, "ENV_KEY") == 0 && nt == 2U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        printf("%s\n", femu_fn_env_validate_user_key((const char *)b1, l1, NULL, 0U) ? "OK" : "ERR");
+      } else if (strcmp(op, "DOTENV") == 0 && nt == 2U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        femu_fn_env_t env;
+        femu_fn_env_init(&env);
+        if (!femu_fn_dotenv_parse((const char *)b1, l1, true, false, &env, NULL, 0U)) {
+          printf("ERR\n");
+        } else {
+          /* Sort entries by key to match Rust `BTreeMap` */
+          for (size_t i = 0U; i < env.count; i++) {
+            for (size_t j = i + 1U; j < env.count; j++) {
+              if (strcmp(env.entries[i].key, env.entries[j].key) > 0) {
+                femu_fn_env_entry_t tmp = env.entries[i];
+                env.entries[i] = env.entries[j];
+                env.entries[j] = tmp;
+              }
+            }
+          }
+          printf("OK");
+          for (size_t i = 0U; i < env.count; i++) {
+            printf("\t%s=", env.entries[i].key);
+            print_hex((const uint8_t *)env.entries[i].value, strlen(env.entries[i].value));
+          }
+          putchar('\n');
+        }
+        femu_fn_env_destroy(&env);
+      } else if (strcmp(op, "TZ_FIXED") == 0 && nt == 2U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        int32_t off = 0;
+        if (femu_fn_tz_fixed_offset_seconds((const char *)b1, &off)) {
+          printf("OK\t%d\n", (int)off);
+        } else {
+          printf("ERR\n");
+        }
+      } else if (strcmp(op, "SCHED_PARSE") == 0 && nt == 2U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        femu_fn_schedule_t sch;
+        printf("%s\n", femu_fn_schedule_parse((const char *)b1, "UTC", &sch, NULL, 0U) ? "OK" : "ERR");
+      } else if (strcmp(op, "SCHED_NEXT") == 0 && nt == 4U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        int32_t off_sec = (int32_t)strtol(toks[2], NULL, 10);
+        int64_t after_sec = strtoll(toks[3], NULL, 10);
+        femu_fn_schedule_t sch;
+        if (!femu_fn_schedule_parse((const char *)b1, "UTC", &sch, NULL, 0U)) {
+          printf("ERR\n");
+        } else {
+          sch.tz_rule = FEMU_FN_TZ_RULE_FIXED;
+          sch.tz_zone = NULL;
+          sch.tz_offset_sec = off_sec;
+          int64_t next_ms = 0;
+          if (femu_fn_schedule_next_after(&sch, after_sec * 1000LL, &next_ms)) {
+            printf("OK\t%" PRId64 "\n", next_ms / 1000LL);
+          } else {
+            printf("NONE\n");
+          }
+        }
+      } else if (strcmp(op, "SCHED_RUNS") == 0 && nt == 6U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        int32_t off_sec = (int32_t)strtol(toks[2], NULL, 10);
+        int64_t from_sec = strtoll(toks[3], NULL, 10);
+        int64_t to_sec = strtoll(toks[4], NULL, 10);
+        uint32_t max_runs = (uint32_t)strtoul(toks[5], NULL, 10);
+        femu_fn_schedule_t sch;
+        if (!femu_fn_schedule_parse((const char *)b1, "UTC", &sch, NULL, 0U)) {
+          printf("ERR\n");
+        } else {
+          sch.tz_rule = FEMU_FN_TZ_RULE_FIXED;
+          sch.tz_zone = NULL;
+          sch.tz_offset_sec = off_sec;
+          int64_t *runs = (int64_t *)calloc(max_runs > 0U ? max_runs : 1U, sizeof(int64_t));
+          uint32_t cnt = 0U;
+          (void)femu_fn_schedule_runs_between(
+              &sch, from_sec * 1000LL, to_sec * 1000LL, max_runs, runs, &cnt, NULL);
+          printf("OK\t");
+          for (uint32_t i = 0U; i < cnt; i++) {
+            if (i > 0U) putchar(',');
+            printf("%" PRId64, runs[i] / 1000LL);
+          }
+          putchar('\n');
+          free(runs);
+        }
+      } else if (strcmp(op, "RETRY_BACKOFF") == 0 && nt == 5U) {
+        femu_fn_retry_policy_t pol;
+        pol.max_attempts = 10U;
+        pol.min_backoff_ms = strtoull(toks[1], NULL, 10);
+        pol.max_backoff_ms = strtoull(toks[2], NULL, 10);
+        long md = strtol(toks[3], NULL, 10);
+        pol.max_doublings = md < 0 ? UINT32_MAX : (uint32_t)md;
+        uint32_t att = (uint32_t)strtoul(toks[4], NULL, 10);
+        printf("OK\t%" PRIu64 "\n", femu_fn_retry_backoff_for_failure(&pol, att));
+      } else if (strcmp(op, "EV_STEP") == 0 && nt == 9U) {
+        uint8_t st = (uint8_t)strtoul(toks[1], NULL, 10);
+        uint32_t att = (uint32_t)strtoul(toks[2], NULL, 10);
+        uint8_t act = (uint8_t)strtoul(toks[3], NULL, 10);
+        uint32_t max_att = (uint32_t)strtoul(toks[4], NULL, 10);
+        uint64_t now_ms = strtoull(toks[5], NULL, 10);
+        uint64_t due_ms = strtoull(toks[6], NULL, 10);
+        uint64_t ev_ep = strtoull(toks[7], NULL, 10);
+        uint64_t cur_ep = strtoull(toks[8], NULL, 10);
+        bool ok = FemuFunctionsSpec_fn_event_step(
+            act, max_att, now_ms, due_ms, ev_ep, cur_ep, &st, &att);
+        printf("%d\t%u\t%u\n", ok ? 1 : 0, (unsigned)st, att);
+      } else if (strcmp(op, "EVID_UUID") == 0 && nt == 2U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        char uuid[37];
+        femu_fn_event_id_uuid((const char *)b1, uuid);
+        printf("OK\t%s\n", uuid);
+      } else if (strcmp(op, "EVID_STORAGE") == 0 && nt == 2U) {
+        size_t l1 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
+        b1[l1] = '\0';
+        char sid[32];
+        femu_fn_storage_event_id((const char *)b1, sid);
+        printf("OK\t%s\n", sid);
+      } else if (strcmp(op, "SUB_ID") == 0 && nt == 6U) {
+        size_t l1 = 0U, l2 = 0U, l3 = 0U, l5 = 0U;
+        if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1) ||
+            !decode_hex(toks[2], strlen(toks[2]), b2, sizeof(b2) - 1U, &l2) ||
+            !decode_hex(toks[3], strlen(toks[3]), b3, sizeof(b3) - 1U, &l3) ||
+            !decode_hex(toks[5], strlen(toks[5]), b4, sizeof(b4) - 1U, &l5)) {
+          return 2;
+        }
+        b1[l1] = '\0'; b2[l2] = '\0'; b3[l3] = '\0'; b4[l5] = '\0';
+        uint8_t gen = (uint8_t)strtoul(toks[4], NULL, 10);
+        char sub[256];
+        femu_fn_pubsub_subscription_id(
+            (const char *)b1, (const char *)b2, (const char *)b3, gen, (const char *)b4, sub, sizeof(sub));
+        printf("OK\t%s\n", sub);
+      } else {
+        return 2;
+      }
+    }
+    free(line);
+    return 0;
+  }
   if (argc >= 2 && strcmp(argv[1], "bench") == 0) {
     uint64_t iters = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 500000ULL;
     return cmd_bench(iters);
   }
   fprintf(stderr,
-          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|bench [iters]>\n",
+          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
           argv[0]);
   return 1;
 }

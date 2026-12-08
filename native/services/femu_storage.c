@@ -451,6 +451,248 @@ static bool serialize_storage_obj_json(const st_obj_meta_t *m,
   return femu_sbuf_finish_arena(&b, out_json);
 }
 
+static void st_md5_digest(const uint8_t *msg, size_t len, uint8_t out16[16]) {
+  static const uint32_t k_s[64] = {
+      7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+  static const uint32_t k_t[64] = {
+      0xd76aa478U, 0xe8c7b756U, 0x242070dbU, 0xc1bdceeeU, 0xf57c0fafU, 0x4787c62aU, 0xa8304613U, 0xfd469501U,
+      0x698098d8U, 0x8b44f7afU, 0xffff5bb1U, 0x895cd7beU, 0x6b901122U, 0xfd987193U, 0xa679438eU, 0x49b40821U,
+      0xf61e2562U, 0xc040b340U, 0x265e5a51U, 0xe9b6c7aaU, 0xd62f105dU, 0x02441453U, 0xd8a1e681U, 0xe7d3fbc8U,
+      0x21e1cde6U, 0xc33707d6U, 0xf4d50d87U, 0x455a14edU, 0xa9e3e905U, 0xfcefa3f8U, 0x676f02d9U, 0x8d2a4c8aU,
+      0xfffa3942U, 0x8771f681U, 0x6d9d6122U, 0xfde5380cU, 0xa4beea44U, 0x4bdecfa9U, 0xf6bb4b60U, 0xbebfbc70U,
+      0x289b7ec6U, 0xeaa127faU, 0xd4ef3085U, 0x04881d05U, 0xd9d4d039U, 0xe6db99e5U, 0x1fa27cf8U, 0xc4ac5665U,
+      0xf4292244U, 0x432aff97U, 0xab9423a7U, 0xfc93a039U, 0x655b59c3U, 0x8f0ccc92U, 0xffeff47dU, 0x85845dd1U,
+      0x6fa87e4fU, 0xfe2ce6e0U, 0xa3014314U, 0x4e0811a1U, 0xf7537e82U, 0xbd3af235U, 0x2ad7d2bbU, 0xeb86d391U};
+  uint32_t a0 = 0x67452301U, b0 = 0xefcdab89U, c0 = 0x98badcfeU, d0 = 0x10325476U;
+  size_t total_blocks = ((len + 8U) / 64U) + 1U;
+  uint64_t bit_len = (uint64_t)len * 8ULL;
+  for (size_t blk = 0U; blk < total_blocks; blk++) {
+    uint8_t chunk[64];
+    memset(chunk, 0, sizeof(chunk));
+    size_t off = blk * 64U;
+    for (size_t j = 0U; j < 64U; j++) {
+      if (off + j < len) {
+        chunk[j] = msg[off + j];
+      } else if (off + j == len) {
+        chunk[j] = 0x80U;
+      }
+    }
+    if (blk + 1U == total_blocks) {
+      for (size_t j = 0U; j < 8U; j++) {
+        chunk[56U + j] = (uint8_t)((bit_len >> (j * 8U)) & 0xFFU);
+      }
+    }
+    uint32_t m32[16];
+    for (size_t j = 0U; j < 16U; j++) {
+      m32[j] = (uint32_t)chunk[j * 4U] | ((uint32_t)chunk[j * 4U + 1U] << 8U) |
+               ((uint32_t)chunk[j * 4U + 2U] << 16U) | ((uint32_t)chunk[j * 4U + 3U] << 24U);
+    }
+    uint32_t a = a0, b = b0, c = c0, d = d0;
+    for (uint32_t i = 0U; i < 64U; i++) {
+      uint32_t f, g;
+      if (i < 16U) {
+        f = (b & c) | ((~b) & d);
+        g = i;
+      } else if (i < 32U) {
+        f = (d & b) | ((~d) & c);
+        g = (5U * i + 1U) & 15U;
+      } else if (i < 48U) {
+        f = b ^ c ^ d;
+        g = (3U * i + 5U) & 15U;
+      } else {
+        f = c ^ (b | (~d));
+        g = (7U * i) & 15U;
+      }
+      uint32_t tmp = d;
+      d = c;
+      c = b;
+      uint32_t x = a + f + k_t[i] + m32[g];
+      uint32_t s = k_s[i];
+      b = b + ((x << s) | (x >> (32U - s)));
+      a = tmp;
+    }
+    a0 += a; b0 += b; c0 += c; d0 += d;
+  }
+  uint32_t st[4] = {a0, b0, c0, d0};
+  for (size_t i = 0U; i < 4U; i++) {
+    out16[i * 4U] = (uint8_t)(st[i] & 0xFFU);
+    out16[i * 4U + 1U] = (uint8_t)((st[i] >> 8U) & 0xFFU);
+    out16[i * 4U + 2U] = (uint8_t)((st[i] >> 16U) & 0xFFU);
+    out16[i * 4U + 3U] = (uint8_t)((st[i] >> 24U) & 0xFFU);
+  }
+}
+
+static void st_sbuf_put_pct_enc(femu_sbuf_t *b, femu_slice_t s) {
+  static const char k_hex[] = "0123456789ABCDEF";
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t ch = s.ptr[i];
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+        ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+      (void)femu_sbuf_put_byte(b, ch);
+    } else {
+      char esc[3] = {'%', k_hex[(ch >> 4U) & 0x0FU], k_hex[ch & 0x0FU]};
+      (void)femu_sbuf_put(b, esc, 3U);
+    }
+  }
+}
+
+static void st_format_obj_time_ms(femu_slice_t ts, char out[40]) {
+  femu_i128_t inst = femu_i128_zero();
+  if (ts.len == 0U || !femu_parse_rfc3339(ts, &inst, NULL)) {
+    strcpy(out, "1970-01-01T00:00:00.000Z");
+    return;
+  }
+  char full[40];
+  size_t n = 0U;
+  if (femu_format_rfc3339(inst, false, full, &n) != FEMU_CLOCK_OK || n == 0U) {
+    strcpy(out, "1970-01-01T00:00:00.000Z");
+    return;
+  }
+  full[n] = '\0';
+  char *dot = strchr(full, '.');
+  if (!dot) {
+    if (n >= 1U && full[n - 1U] == 'Z') full[n - 1U] = '\0';
+    snprintf(out, 40U, "%.34s.000Z", full);
+    return;
+  }
+  *dot = '\0';
+  const char *frac = dot + 1;
+  char f3[4] = {'0', '0', '0', '\0'};
+  for (int i = 0; i < 3 && frac[i] != '\0' && frac[i] != 'Z'; i++) f3[i] = frac[i];
+  snprintf(out, 40U, "%.34s.%sZ", full, f3);
+}
+
+static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
+                                             femu_arena_t *arena,
+                                             femu_slice_t *out_json) {
+  femu_slice_t raw_bytes = femu_slice_from_bytes(NULL, 0U);
+  if (m->data_b64.len > 0U) {
+    (void)femu_base64_std_decode(m->data_b64, arena, &raw_bytes);
+  }
+  uint8_t md5_raw[16];
+  st_md5_digest(raw_bytes.ptr, raw_bytes.len, md5_raw);
+  femu_slice_t md5_b64 = femu_slice_from_cstr("");
+  (void)femu_base64_std_encode(femu_slice_from_bytes(md5_raw, 16U), arena, &md5_b64);
+
+  char tc_ms[40], up_ms[40], gen_buf[32], mgen_buf[32], sz_buf[32];
+  st_format_obj_time_ms(m->time_created, tc_ms);
+  st_format_obj_time_ms(m->updated.len > 0U ? m->updated : m->time_created, up_ms);
+  snprintf(gen_buf, sizeof(gen_buf), "%" PRIu64, m->generation);
+  snprintf(mgen_buf, sizeof(mgen_buf), "%" PRIu64, m->metageneration);
+  snprintf(sz_buf, sizeof(sz_buf), "%" PRIu64, m->size);
+
+  femu_sbuf_t id_sb, self_sb, media_sb;
+  femu_sbuf_init(&id_sb, arena, m->bucket.len + m->name.len + 32U);
+  (void)femu_sbuf_put(&id_sb, m->bucket.ptr, m->bucket.len);
+  (void)femu_sbuf_put_byte(&id_sb, '/');
+  (void)femu_sbuf_put(&id_sb, m->name.ptr, m->name.len);
+  (void)femu_sbuf_put_byte(&id_sb, '/');
+  (void)femu_sbuf_puts(&id_sb, gen_buf);
+  femu_slice_t id_sl;
+  if (!femu_sbuf_finish_arena(&id_sb, &id_sl)) return false;
+
+  femu_sbuf_init(&self_sb, arena, m->bucket.len + m->name.len * 3U + 64U);
+  (void)femu_sbuf_puts(&self_sb, "https://www.googleapis.com/storage/v1/b/");
+  (void)femu_sbuf_put(&self_sb, m->bucket.ptr, m->bucket.len);
+  (void)femu_sbuf_puts(&self_sb, "/o/");
+  st_sbuf_put_pct_enc(&self_sb, m->name);
+  femu_slice_t self_sl;
+  if (!femu_sbuf_finish_arena(&self_sb, &self_sl)) return false;
+
+  femu_sbuf_init(&media_sb, arena, m->bucket.len + m->name.len * 3U + 96U);
+  (void)femu_sbuf_puts(&media_sb, "https://storage.googleapis.com/download/storage/v1/b/");
+  (void)femu_sbuf_put(&media_sb, m->bucket.ptr, m->bucket.len);
+  (void)femu_sbuf_puts(&media_sb, "/o/");
+  st_sbuf_put_pct_enc(&media_sb, m->name);
+  (void)femu_sbuf_puts(&media_sb, "?generation=");
+  (void)femu_sbuf_puts(&media_sb, gen_buf);
+  (void)femu_sbuf_puts(&media_sb, "&alt=media");
+  femu_slice_t media_sl;
+  if (!femu_sbuf_finish_arena(&media_sb, &media_sl)) return false;
+
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 768U);
+  (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#object\",\"id\":");
+  (void)femu_sbuf_put_json_str(&b, id_sl);
+  (void)femu_sbuf_puts(&b, ",\"selfLink\":");
+  (void)femu_sbuf_put_json_str(&b, self_sl);
+  (void)femu_sbuf_puts(&b, ",\"mediaLink\":");
+  (void)femu_sbuf_put_json_str(&b, media_sl);
+  (void)femu_sbuf_puts(&b, ",\"name\":");
+  (void)femu_sbuf_put_json_str(&b, m->name);
+  (void)femu_sbuf_puts(&b, ",\"bucket\":");
+  (void)femu_sbuf_put_json_str(&b, m->bucket);
+  (void)femu_sbuf_puts(&b, ",\"generation\":\"");
+  (void)femu_sbuf_puts(&b, gen_buf);
+  (void)femu_sbuf_puts(&b, "\",\"metageneration\":\"");
+  (void)femu_sbuf_puts(&b, mgen_buf);
+  (void)femu_sbuf_puts(&b, "\",\"contentType\":");
+  (void)femu_sbuf_put_json_str(&b, m->content_type);
+  (void)femu_sbuf_puts(&b, ",\"storageClass\":\"STANDARD\",\"size\":\"");
+  (void)femu_sbuf_puts(&b, sz_buf);
+  (void)femu_sbuf_puts(&b, "\",\"md5Hash\":");
+  (void)femu_sbuf_put_json_str(&b, md5_b64);
+  (void)femu_sbuf_puts(&b, ",\"crc32c\":");
+  (void)femu_sbuf_put_json_str(&b, m->crc32c_b64);
+  (void)femu_sbuf_puts(&b, ",\"etag\":");
+  (void)femu_sbuf_put_json_str(&b, m->etag);
+  (void)femu_sbuf_puts(&b, ",\"timeCreated\":\"");
+  (void)femu_sbuf_puts(&b, tc_ms);
+  (void)femu_sbuf_puts(&b, "\",\"updated\":\"");
+  (void)femu_sbuf_puts(&b, up_ms);
+  (void)femu_sbuf_puts(&b, "\",\"timeStorageClassUpdated\":\"");
+  (void)femu_sbuf_puts(&b, tc_ms);
+  (void)femu_sbuf_put_byte(&b, '"');
+
+  size_t custom_str_cnt = 0U;
+  if (m->has_custom_meta) {
+    for (size_t i = 0U; i < m->custom_count; i++) {
+      if (m->custom_members[i].value->kind == FEMU_JSON_STRING) custom_str_cnt++;
+    }
+  }
+  if (custom_str_cnt > 0U || m->download_tokens.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"metadata\":{");
+    size_t em = 0U;
+    if (m->has_custom_meta) {
+      for (size_t i = 0U; i < m->custom_count; i++) {
+        if (m->custom_members[i].value->kind != FEMU_JSON_STRING) continue;
+        if (em > 0U) (void)femu_sbuf_put_byte(&b, ',');
+        (void)femu_sbuf_put_json_str(&b, m->custom_members[i].key);
+        (void)femu_sbuf_put_byte(&b, ':');
+        (void)femu_sbuf_put_json_str(&b, m->custom_members[i].value->u.str_val);
+        em++;
+      }
+    }
+    if (m->download_tokens.len > 0U) {
+      if (em > 0U) (void)femu_sbuf_put_byte(&b, ',');
+      (void)femu_sbuf_puts(&b, "\"firebaseStorageDownloadTokens\":");
+      (void)femu_sbuf_put_json_str(&b, m->download_tokens);
+    }
+    (void)femu_sbuf_put_byte(&b, '}');
+  }
+  if (m->cache_control.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"cacheControl\":");
+    (void)femu_sbuf_put_json_str(&b, m->cache_control);
+  }
+  if (m->content_disposition.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"contentDisposition\":");
+    (void)femu_sbuf_put_json_str(&b, m->content_disposition);
+  }
+  if (m->content_encoding.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"contentEncoding\":");
+    (void)femu_sbuf_put_json_str(&b, m->content_encoding);
+  }
+  if (m->content_language.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"contentLanguage\":");
+    (void)femu_sbuf_put_json_str(&b, m->content_language);
+  }
+  (void)femu_sbuf_put_byte(&b, '}');
+  return femu_sbuf_finish_arena(&b, out_json);
+}
+
 static bool build_storage_key(femu_slice_t bucket, femu_slice_t obj_name, femu_arena_t *arena, femu_slice_t *out) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 8U + bucket.len + obj_name.len);
@@ -771,10 +1013,12 @@ static bool commit_storage_object(femu_services_t *svc,
                                   const femu_cel_auth_t *auth,
                                   femu_i128_t now,
                                   femu_arena_t *arena,
+                                  char **out_retained_resp_copy,
                                   uint16_t *out_status,
                                   const char **out_reason,
                                   const char **out_ct,
                                   femu_slice_t *out_body) {
+  if (out_retained_resp_copy != NULL) *out_retained_resp_copy = NULL;
   if ((uint64_t)media_bytes.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
     return reply_storage_err(is_gcs, arena, 413U, "Payload Too Large", "uploadTooLarge",
                              "Object too large", out_status, out_reason, out_ct, out_body);
@@ -901,13 +1145,57 @@ static bool commit_storage_object(femu_services_t *svc,
     }
   }
 
-  femu_slice_t stored_json, pub_json;
+  femu_slice_t ex_event_json = femu_slice_from_bytes(NULL, 0U);
+  if (ex_found && svc->on_st_stage_event != NULL &&
+      !serialize_storage_event_obj_json(&ex_meta, arena, &ex_event_json)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+  }
+
+  femu_slice_t stored_json, pub_json, ev_pub_json;
   if (!serialize_storage_obj_json(&next_m, true, false, arena, &stored_json) ||
       !serialize_storage_obj_json(&next_m, false, is_gcs, arena, &pub_json) ||
-      femu_btree_upsert(&svc->storage_store, skey, stored_json, NULL) != FEMU_STORE_OK) {
+      (svc->on_st_stage_event != NULL &&
+       !serialize_storage_event_obj_json(&next_m, arena, &ev_pub_json))) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+  }
+
+  if (svc->on_st_stage_event != NULL) {
+    if (ex_found) {
+      femu_i128_t ex_tc = now;
+      (void)femu_parse_rfc3339(ex_meta.time_created, &ex_tc, NULL);
+      if (!svc->on_st_stage_event(
+              svc->trigger_ctx, 1U, bucket, obj_name, ex_event_json, ex_tc, false, femu_i128_zero(), now)) {
+        if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+        return femu_services_reply_svc_err(
+            FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_ct, out_body);
+      }
+    }
+    if (!svc->on_st_stage_event(
+            svc->trigger_ctx, 0U, bucket, obj_name, ev_pub_json, now, false, femu_i128_zero(), now)) {
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+      return femu_services_reply_svc_err(
+          FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_ct, out_body);
+    }
+  }
+
+  char *resp_copy = NULL;
+  if (out_retained_resp_copy != NULL && pub_json.len > 0U) {
+    resp_copy = (char *)malloc(pub_json.len);
+    if (resp_copy == NULL) {
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    }
+    memcpy(resp_copy, pub_json.ptr, pub_json.len);
+  }
+
+  if (femu_btree_upsert(&svc->storage_store, skey, stored_json, NULL) != FEMU_STORE_OK) {
+    free(resp_copy);
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
   }
   svc->next_storage_gen = next_gen + 1ULL;
+  if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
+  if (out_retained_resp_copy != NULL) *out_retained_resp_copy = resp_copy;
   *out_status = 200U;
   *out_reason = "OK";
   *out_ct = "application/json";
@@ -1934,11 +2222,12 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         &eff_auth,
         now,
         arena,
+        NULL,
         out_status,
         out_reason,
         out_content_type,
         out_body);
-    if (*out_status >= 500U) {
+    if (*out_status >= 500U || *out_status == 429U) {
       return ok;
     }
     if (*out_status == 200U) {
@@ -2281,10 +2570,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
     st_precond_t saved_pre = {u->has_gm, u->has_mm, u->has_gnm, u->has_mnm, u->gm, u->mm, u->gnm, u->mnm};
 
-    femu_cow_btree_t prev_store;
-    femu_btree_fork_view(&svc->storage_store, &prev_store);
-    uint64_t prev_gen = svc->next_storage_gen;
-
+    char *resp_copy = NULL;
     bool ok = commit_storage_object(
         svc,
         true,
@@ -2299,26 +2585,16 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         auth,
         now,
         arena,
+        &resp_copy,
         out_status,
         out_reason,
         out_content_type,
         out_body);
-    if (*out_status >= 500U) {
-      femu_btree_destroy(&prev_store);
+    if (*out_status >= 500U || *out_status == 429U) {
+      free(resp_copy);
       return ok;
     }
     if (ok && *out_status == 200U) {
-      char *resp_copy = NULL;
-      if (out_body->len > 0U) {
-        resp_copy = (char *)malloc(out_body->len);
-        if (resp_copy == NULL) {
-          femu_btree_adopt_fork(&svc->storage_store, &prev_store);
-          svc->next_storage_gen = prev_gen;
-          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-        memcpy(resp_copy, out_body->ptr, out_body->len);
-      }
-      femu_btree_destroy(&prev_store);
       u->received = final_len;
       if (has_tot || is_star_zero) {
         u->has_declared_total = true;
@@ -2330,7 +2606,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       storage_release_upload_buf(svc, u);
       return ok;
     }
-    femu_btree_destroy(&prev_store);
+    free(resp_copy);
     u->state = FEMU_ST_UPLOAD_CANCELLED;
     storage_release_upload_buf(svc, u);
     return ok;
@@ -2385,7 +2661,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     (void)femu_svc_get_qparam(qp, "downloadTokens", &dl_tok);
     return commit_storage_object(svc, is_gcs, default_project_id, bucket, obj_name, media_part,
                                  &in_meta, dl_tok, &precond, enforce_st_rules, auth, now, arena,
-                                 out_status, out_reason, out_content_type, out_body);
+                                 NULL, out_status, out_reason, out_content_type, out_body);
   }
 
   /* =========================================================================
@@ -2418,7 +2694,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     (void)femu_svc_get_qparam(qp, "downloadTokens", &dl_tok);
     return commit_storage_object(svc, is_gcs, default_project_id, bucket, obj_name, req->body,
                                  &in_meta, dl_tok, &precond, enforce_st_rules, auth, now, arena,
-                                 out_status, out_reason, out_content_type, out_body);
+                                 NULL, out_status, out_reason, out_content_type, out_body);
   }
 
   femu_slice_t skey;
@@ -2597,12 +2873,28 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       }
     }
 
-    femu_slice_t stored_json, pub_json;
+    femu_slice_t stored_json, pub_json, ev_pub_json;
     if (!serialize_storage_obj_json(&patched, true, false, arena, &stored_json) ||
         !serialize_storage_obj_json(&patched, false, is_gcs, arena, &pub_json) ||
-        femu_btree_upsert(&svc->storage_store, skey, stored_json, NULL) != FEMU_STORE_OK) {
+        (svc->on_st_stage_event != NULL &&
+         !serialize_storage_event_obj_json(&patched, arena, &ev_pub_json))) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (svc->on_st_stage_event != NULL) {
+      femu_i128_t tc_ns = now;
+      (void)femu_parse_rfc3339(patched.time_created, &tc_ns, NULL);
+      if (!svc->on_st_stage_event(
+              svc->trigger_ctx, 2U, bucket, obj_name, ev_pub_json, tc_ns, false, femu_i128_zero(), now)) {
+        if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+        return femu_services_reply_svc_err(
+            FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    if (femu_btree_upsert(&svc->storage_store, skey, stored_json, NULL) != FEMU_STORE_OK) {
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -2735,9 +3027,25 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       *out_body = femu_slice_from_bytes(NULL, 0U);
       return true;
     }
+    femu_slice_t del_ev_json = femu_slice_from_bytes(NULL, 0U);
+    if (svc->on_st_stage_event != NULL) {
+      if (!serialize_storage_event_obj_json(&ex_meta, arena, &del_ev_json)) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      femu_i128_t tc_ns = now;
+      (void)femu_parse_rfc3339(ex_meta.time_created, &tc_ns, NULL);
+      if (!svc->on_st_stage_event(
+              svc->trigger_ctx, 1U, bucket, obj_name, del_ev_json, tc_ns, false, femu_i128_zero(), now)) {
+        if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+        return femu_services_reply_svc_err(
+            FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
     if (femu_btree_remove(&svc->storage_store, skey, NULL) != FEMU_STORE_OK) {
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
     *out_status = 204U;
     *out_reason = "No Content";
     *out_content_type = NULL;

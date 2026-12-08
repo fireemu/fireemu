@@ -15,6 +15,41 @@
 #include "femu_wire.h"
 
 typedef bool (*femu_csprng_fn_t)(uint8_t *out, size_t len);
+typedef struct femu_fs_doc femu_fs_doc_t;
+
+/* Optional cross-service Cloud Functions two-phase trigger & Blocking Auth callbacks */
+typedef bool (*femu_svc_fs_stage_mutated_fn_t)(void *ctx,
+                                               femu_slice_t doc_name,
+                                               const femu_fs_doc_t *before_opt,
+                                               const femu_fs_doc_t *after_opt,
+                                               const femu_cel_auth_t *auth_opt,
+                                               bool is_admin_bypass,
+                                               femu_i128_t commit_ns);
+typedef bool (*femu_svc_st_stage_event_fn_t)(void *ctx,
+                                             uint8_t st_event_kind,
+                                             femu_slice_t bucket,
+                                             femu_slice_t object_name,
+                                             femu_slice_t object_json,
+                                             femu_i128_t time_created_ns,
+                                             bool has_time_deleted,
+                                             femu_i128_t time_deleted_ns,
+                                             femu_i128_t admitted_ns);
+typedef bool (*femu_svc_auth_blocking_fn_t)(void *ctx,
+                                            uint8_t blocking_kind,
+                                            femu_slice_t user_record_json,
+                                            femu_slice_t event_context_json,
+                                            uint16_t *out_http_status,
+                                            char *out_err_status,
+                                            size_t err_status_cap,
+                                            char *out_err_msg,
+                                            size_t err_msg_cap,
+                                            char *out_overrides_json,
+                                            size_t overrides_cap);
+typedef bool (*femu_svc_auth_stage_event_fn_t)(void *ctx,
+                                               uint8_t auth_event_kind,
+                                               femu_slice_t user_record_json,
+                                               femu_i128_t now_ns);
+typedef void (*femu_svc_trigger_batch_fn_t)(void *ctx);
 
 typedef enum {
   FEMU_SVC_OK = 0,
@@ -42,12 +77,12 @@ typedef struct {
   size_t count;
 } femu_fs_mask_t;
 
-typedef struct {
+struct femu_fs_doc {
   femu_slice_t name;       /* Full `projects/{p}/databases/{db}/documents/{col}/{id}` */
   femu_value_t fields_map; /* `FEMU_VAL_MAP` */
   femu_timestamp_t create_time;
   femu_timestamp_t update_time;
-} femu_fs_doc_t;
+};
 
 /* --- StructuredQuery AST (REST JSON & Protobuf shared representation) --- */
 
@@ -290,6 +325,15 @@ typedef struct {
   femu_cel_ruleset_t *active_rules;  /* Optional loaded Firestore + Storage Security Rules */
   char *active_rules_source;
   size_t active_rules_source_len;
+
+  /* Optional Cloud Functions two-phase trigger & Blocking Auth observers */
+  void *trigger_ctx;
+  femu_svc_fs_stage_mutated_fn_t on_fs_stage_mutated;
+  femu_svc_st_stage_event_fn_t on_st_stage_event;
+  femu_svc_auth_blocking_fn_t on_auth_blocking;
+  femu_svc_auth_stage_event_fn_t on_auth_stage_event;
+  femu_svc_trigger_batch_fn_t on_trigger_batch_commit;
+  femu_svc_trigger_batch_fn_t on_trigger_batch_abort;
 } femu_services_t;
 
 bool femu_services_init_with_csprng(femu_services_t *svc,

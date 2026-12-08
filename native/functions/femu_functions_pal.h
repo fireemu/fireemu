@@ -1,0 +1,108 @@
+#ifndef FEMU_FUNCTIONS_PAL_H
+#define FEMU_FUNCTIONS_PAL_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "pal.h"
+
+/* --- C-with-PAL Verified Cloud Functions & Event Outbox Kernels (Milestone 7) --- */
+
+/* 1. Two-phase EventOutbox admission check (`MAX_ACTIVE_EVENT_RECORDS = 4096`, `MAX_ACTIVE_EVENT_BYTES = 64 MiB`):
+ *    Overflow-free reservation predicate under abstract pointer/integer width (`--portable`). */
+#ifndef FEMU_FN_MAX_ACTIVE_RECORDS
+#define FEMU_FN_MAX_ACTIVE_RECORDS 4096U
+#endif
+#ifndef FEMU_FN_MAX_ACTIVE_BYTES
+#define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
+#endif
+
+static inline bool femu_fn_outbox_can_admit(uint32_t active_records,
+                                            uint32_t add_records,
+                                            uint64_t active_bytes,
+                                            uint64_t add_bytes)
+  _ensures(return == (active_records <= FEMU_FN_MAX_ACTIVE_RECORDS &&
+                      add_records <= FEMU_FN_MAX_ACTIVE_RECORDS - active_records &&
+                      active_bytes <= FEMU_FN_MAX_ACTIVE_BYTES &&
+                      add_bytes <= FEMU_FN_MAX_ACTIVE_BYTES - active_bytes))
+{
+  if (active_records > FEMU_FN_MAX_ACTIVE_RECORDS ||
+      add_records > FEMU_FN_MAX_ACTIVE_RECORDS - active_records) {
+    return false;
+  }
+  if (active_bytes > FEMU_FN_MAX_ACTIVE_BYTES ||
+      add_bytes > FEMU_FN_MAX_ACTIVE_BYTES - active_bytes) {
+    return false;
+  }
+  return true;
+}
+
+/* 2. Firestore Trigger Document Pattern Arity (`fireemu_core_functions::pattern::PathPattern::is_document_pattern`):
+ *    Addresses documents (not a collection) iff `seg_count >= 1` and either the pattern ends with a
+ *    multi-segment wildcard (`**` or `{name=**}`) or `seg_count` is even (`seg_count % 2 == 0`). */
+static inline bool femu_fn_is_doc_pattern_arity(uint32_t seg_count, bool ends_with_multi)
+  _ensures(return == (seg_count >= 1U && (ends_with_multi || (seg_count % 2U) == 0U)))
+{
+  if (seg_count == 0U) {
+    return false;
+  }
+  if (ends_with_multi) {
+    return true;
+  }
+  return (seg_count % 2U) == 0U;
+}
+
+/* 3. Dotenv User Environment Key Shape (`fireemu_core_functions::env::validate_key`, `env.rs:82-96`):
+ *    Must be non-empty, start with `[A-Z_]`, and contain only `[A-Z0-9_]`. */
+static inline bool femu_fn_dotenv_user_key_shaped(_array const uint8_t *key, uint32_t len)
+  _requires(key._length == len)
+  _ensures(len == 0U ==> return == false)
+  _ensures((len > 0U && return) ==>
+             ((key[0U] == 95U || (key[0U] >= 65U && key[0U] <= 90U))))
+  _ensures((len > 0U && !(key[0U] == 95U || (key[0U] >= 65U && key[0U] <= 90U))) ==>
+             return == false)
+{
+  if (len == 0U) {
+    return false;
+  }
+  uint8_t c0 = key[0U];
+  if (!(c0 == 95U || (c0 >= 65U && c0 <= 90U))) {
+    return false;
+  }
+  bool ok = true;
+  uint32_t i = 1U;
+  while (i < len)
+    _invariant(i >= 1U && i <= len && key._length == len)
+  {
+    uint8_t c = key[i];
+    bool valid_ch = (c == 95U) || (c >= 65U && c <= 90U) || (c >= 48U && c <= 57U);
+    if (!valid_ch) {
+      ok = false;
+    }
+    i = i + 1U;
+  }
+  return ok;
+}
+
+/* 4. Identity Platform Blocking Auth Custom/Session Claims Payload Limit (`claimsMaxPayloadSize = 1000`): */
+static inline bool femu_fn_blocking_claims_size_ok(uint64_t json_len)
+  _ensures(return == (json_len <= 1000ULL))
+{
+  return json_len <= 1000ULL;
+}
+
+/* 5. Bounded Ring-Buffer Slot Index (`history` 1000, `dead_letters` 500, `logs` 1000): */
+static inline uint32_t femu_fn_ring_slot_index(uint32_t head, uint32_t offset, uint32_t cap)
+  _requires(cap >= 1U && cap <= 1048576U && head < cap && offset < cap)
+  _ensures(return < cap)
+  _ensures(return == (head + offset >= cap ? (head + offset) - cap : head + offset))
+{
+  uint32_t sum = head + offset;
+  if (sum >= cap) {
+    return sum - cap;
+  }
+  return sum;
+}
+
+#endif

@@ -1,0 +1,60 @@
+#ifndef FEMU_FUNCTIONS_RUNTIME_H
+#define FEMU_FUNCTIONS_RUNTIME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_functions.h"
+#include "femu_server.h"
+
+#define FEMU_FN_MAX_HTTP_PROXIES 16U
+#define FEMU_FN_MAX_REQUEST_BODY_BYTES (32U * 1024U * 1024U)
+#define FEMU_FN_MAX_RESPONSE_BYTES (64U * 1024U * 1024U)
+
+typedef struct femu_fn_runtime femu_fn_runtime_t;
+
+/* Create and cold-start the supervised Node.js Functions worker, waiting for its `hello` manifest. */
+femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
+                                          const char *functions_dir,
+                                          const char *runner_script_override,
+                                          char *err_buf,
+                                          size_t err_cap);
+
+/* Cleanly terminate the worker process group (`SIGTERM` -> `SIGKILL` + `waitpid`), remove sandbox, free memory. */
+void femu_fn_runtime_destroy(femu_fn_runtime_t *rt);
+
+/* Check whether an `femu_event_loop_t` `user_data` pointer belongs to `rt` (pipes or upstream proxy sockets). */
+bool femu_fn_runtime_handle_io_event(femu_fn_runtime_t *rt, void *user_data, uint32_t events);
+
+/* Periodic non-blocking pump called once per `femu_server_step`: dispatches pending outbox events,
+ * enforces per-invocation & HTTP proxy deadlines, and wakes any satisfied `:awaitIdle` waiters. */
+void femu_fn_runtime_tick(femu_fn_runtime_t *rt);
+
+/* Notify runtime when a client connection `c` closes so any attached proxy/waiter slot is detached. */
+void femu_fn_runtime_on_client_conn_closed(femu_fn_runtime_t *rt, femu_conn_t *c);
+
+/* Notify runtime when `VirtualClock` changes (`advance`, `advanceTo`, `set`, `freeze`, `resume`):
+ * syncs `clock:set` to the Node worker, promotes due `RetryWaiting` events, and enqueues due `Schedule` runs. */
+void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progress);
+
+/* Cold-reset runtime on `:restore` or `/reset`: bumps outbox `epoch` (`DiscardedStaleEpoch`), kills the
+ * running Node worker to wipe module-global JS state, and respawns a clean worker awaiting `hello`. */
+bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
+                                             bool clear_history_and_logs,
+                                             bool wait_for_hello);
+
+/* Quiescence check (`scope_all = true` includes `RetryWaiting`; `false` checks runnable + active HTTP). */
+bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all);
+
+/* Proxy an incoming HTTP/1.1 request on `--functions-port` (`onRequest` or `onCall`) non-blockingly. */
+void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
+                                                 femu_conn_t *client_conn,
+                                                 const femu_http1_req_t *req);
+
+/* Handle Control Plane Functions/PubSub/AwaitIdle/ClockRunDue endpoints; returns `true` if handled. */
+bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
+                                          femu_conn_t *client_conn,
+                                          const femu_http1_req_t *req);
+
+#endif
