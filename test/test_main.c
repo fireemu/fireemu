@@ -10794,6 +10794,129 @@ static FEMU_TEST_NOINLINE void test_m6_r4_review_regressions(void) {
   femu_server_destroy(&srv);
 }
 
+/* One request to a live port; the response text, NUL-terminated, in `resp`. */
+static const char *ao_send(femu_server_t *srv, uint16_t port, const char *method, const char *path, const char *headers,
+                           const char *body, uint8_t *resp, size_t cap) {
+  static char req[4096];
+  int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   method, path, (unsigned)port, headers, strlen(body), body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  size_t got = loopback_exchange(srv, port, (const uint8_t *)req, (size_t)n, resp, cap);
+  CHECK(got > 0U);
+  return (const char *)resp;
+}
+
+/* A page on another site never drives the Auth emulator (reference `server.rs`: a request whose `Origin` is not one
+ * loopback origin is refused 403 before any route; `routes.rs`: the administrator's project configuration is an
+ * Admin route under `admin_request_guard`). On both ports that serve Auth, with the owner credential: the project
+ * configuration in all four spellings, `createSessionCookie`, and the end-user routes that take the owner credential
+ * as the administrator's (`owner_on_end_user_route`) are refused and change nothing; the preflight of an Admin route
+ * is the privileged one (no `Access-Control-Allow-Origin`); a loopback page with the control token, and a caller
+ * without `Origin`, keep every route. */
+static FEMU_TEST_NOINLINE void test_auth_origin_live(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  char ctl[256];
+  snprintf(ctl, sizeof(ctl), "Origin: http://localhost:3000\r\nAuthorization: Bearer %s\r\n", srv.control_token);
+  static const char kOwner[] = "Authorization: Bearer owner\r\n";
+  static const char kEvilOwner[] = "Origin: https://evil.example\r\nAuthorization: Bearer owner\r\nContent-Type: application/json\r\n";
+  const uint16_t ports[2] = {srv.bound_firestore_port, srv.bound_http_port};
+  CHECK(strstr(ao_send(&srv, ports[0], "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "",
+                       "{\"localId\":\"v1\",\"email\":\"victim@example.com\",\"password\":\"secret11\"}", resp, sizeof(resp)),
+               "200 OK") != NULL);
+  static const char *const kConfigPaths[] = {
+      "/identitytoolkit.googleapis.com/admin/v2/projects/demo-test/config",
+      "/identitytoolkit.googleapis.com/v2/projects/demo-test/config",
+      "/admin/v2/projects/demo-test/config",
+      "/v2/projects/demo-test/config",
+  };
+  for (size_t pi = 0U; pi < 2U; pi++) {
+    uint16_t port = ports[pi];
+    for (size_t i = 0U; i < sizeof(kConfigPaths) / sizeof(kConfigPaths[0]); i++) {
+      /* The control port serves the reference's spellings only (`control_port_serves_auth`). */
+      if (pi == 1U && strncmp(kConfigPaths[i], "/identitytoolkit.googleapis.com/", 32U) != 0) continue;
+      const char *r = ao_send(&srv, port, "PATCH", kConfigPaths[i], kEvilOwner, "{\"signIn\":{\"allowDuplicateEmails\":true}}",
+                              resp, sizeof(resp));
+      CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "Access-Control-Allow-Origin") == NULL);
+      r = ao_send(&srv, port, "GET", kConfigPaths[i], kEvilOwner, "", resp, sizeof(resp));
+      CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "allowDuplicateEmails") == NULL &&
+            strstr(r, "Access-Control-Allow-Origin") == NULL);
+      r = ao_send(&srv, port, "OPTIONS", kConfigPaths[i],
+                  "Origin: https://evil.example\r\nAccess-Control-Request-Method: PATCH\r\n"
+                  "Access-Control-Request-Headers: authorization\r\n",
+                  "", resp, sizeof(resp));
+      CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "Access-Control-Allow-Origin") == NULL);
+      r = ao_send(&srv, port, "OPTIONS", kConfigPaths[i], "", "", resp, sizeof(resp));
+      CHECK(strstr(r, "204 No Content") != NULL && strstr(r, "Access-Control-Allow-Origin") == NULL);
+      r = ao_send(&srv, port, "GET", kConfigPaths[i], kOwner, "", resp, sizeof(resp));
+      CHECK(strstr(r, "200 OK") != NULL && strstr(r, "\"allowDuplicateEmails\":false") != NULL);
+      r = ao_send(&srv, port, "GET", kConfigPaths[i], ctl, "", resp, sizeof(resp));
+      CHECK(strstr(r, "200 OK") != NULL && strstr(r, "\"allowDuplicateEmails\":false") != NULL);
+    }
+    /* The administrator's other routes the review named. */
+    const char *r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-test:createSessionCookie",
+                            kEvilOwner, "{\"idToken\":\"x\"}", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "Access-Control-Allow-Origin") == NULL);
+    r = ao_send(&srv, port, "OPTIONS",
+                pi == 0U ? "/v1/projects/demo-test:createSessionCookie"
+                         : "/identitytoolkit.googleapis.com/v1/projects/demo-test:createSessionCookie",
+                "Origin: http://localhost:3000\r\n", "", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "Access-Control-Allow-Origin") == NULL);
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:update", kEvilOwner,
+                "{\"localId\":\"v1\",\"disableUser\":true}", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL);
+    /* End-user routes taking the owner credential: refused before anything is read or written. */
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:update", kEvilOwner,
+                "{\"localId\":\"v1\",\"disableUser\":true,\"password\":\"stolen11\"}", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "Access-Control-Allow-Origin") == NULL);
+    if (pi == 0U) {
+      r = ao_send(&srv, port, "POST", "/v1/accounts:update", kEvilOwner, "{\"localId\":\"v1\",\"disableUser\":true}", resp,
+                  sizeof(resp));
+      CHECK(strstr(r, "403 Forbidden") != NULL);
+    }
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", kEvilOwner, "{\"localId\":[\"v1\"]}",
+                resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "victim@example.com") == NULL);
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:delete", kEvilOwner, "{\"localId\":\"v1\"}",
+                resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL);
+    r = ao_send(&srv, port, "POST", "/securetoken.googleapis.com/v1/token", "Origin: https://evil.example\r\n",
+                "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"x\"}", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL);
+    r = ao_send(&srv, port, "OPTIONS", "/identitytoolkit.googleapis.com/v1/accounts:update",
+                "Origin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n", "", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL && strstr(r, "Access-Control-Allow-Origin") == NULL);
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "Origin: null\r\n", "{}", resp,
+                sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL);
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp",
+                "Origin: http://localhost:3000\r\nOrigin: https://evil.example\r\n", "{}", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") != NULL);
+    /* The account is as it was: enabled, with its password. */
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", kOwner, "{\"localId\":[\"v1\"]}", resp,
+                sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL && strstr(r, "victim@example.com") != NULL && strstr(r, "\"disabled\":true") == NULL);
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", "",
+                "{\"email\":\"victim@example.com\",\"password\":\"secret11\"}", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    /* A loopback page keeps the end-user routes. */
+    r = ao_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
+                "Origin: http://localhost:3000\r\nContent-Type: application/json\r\n",
+                "{\"email\":\"victim@example.com\",\"password\":\"secret11\"}", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL && strstr(r, "Access-Control-Allow-Origin") != NULL);
+  }
+  /* Nothing a foreign page sent was written. */
+  CHECK(strstr(ao_send(&srv, ports[0], "GET", "/v2/projects/demo-test/config", kOwner, "", resp, sizeof(resp)),
+               "\"allowDuplicateEmails\":false") != NULL);
+  femu_server_destroy(&srv);
+}
+
 static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
   FILE *fp = fopen("verification/pict/functions-triggers-outbox.tsv", "rb");
   CHECK(fp != NULL);
@@ -14542,6 +14665,71 @@ static bool al_body_is(const al_ctx_t *c, const char *want) {
  * `project_config_management`, `project_mfa::mfa_config_from_json_in`, `mfa_state_update`, `mfa_config_json`,
  * `project_config::emulator_document`): the read-back form, the masked `mfa` and `mfa.state`, the refusals in
  * production's words, and that a refusal changes nothing. */
+/* The administrator's project configuration is the runtime's own project's, and a browser page on another origin
+ * never reaches it (reference `identity_toolkit.rs`: `admin_guard`, `admin_request_guard`): with the owner
+ * credential, a non-loopback `Origin` is 403 FORBIDDEN_ORIGIN and another project is 400 INVALID_PROJECT_ID, on all
+ * four spellings of the route, and neither changes the configuration. */
+static FEMU_TEST_NOINLINE void test_auth_admin_config_guard(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
+  femu_cow_btree_t fs_store;
+  femu_btree_init(&fs_store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &fs_store));
+  al_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = &svc;
+  c.arena = &arena;
+  c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  static const char kDefault[] =
+      "{\"blockingFunctions\":{},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false},"
+      "\"signIn\":{\"allowDuplicateEmails\":false}}";
+  static const char kPatch[] = "{\"signIn\":{\"allowDuplicateEmails\":true}}";
+  static const char *const kSpellings[] = {
+      "/identitytoolkit.googleapis.com/admin/v2/projects/%s/config",
+      "/identitytoolkit.googleapis.com/v2/projects/%s/config",
+      "/admin/v2/projects/%s/config",
+      "/v2/projects/%s/config",
+  };
+  static const char *const kForeignOrigins[] = {"https://evil.example", "http://localhost.evil.example", "null",
+                                                "http://127.0.0.2.evil.example:9099"};
+  for (size_t i = 0U; i < sizeof(kSpellings) / sizeof(kSpellings[0]); i++) {
+    char own[128], other[128];
+    snprintf(own, sizeof(own), kSpellings[i], "p1");
+    snprintf(other, sizeof(other), kSpellings[i], "other-proj");
+    for (size_t o = 0U; o < sizeof(kForeignOrigins) / sizeof(kForeignOrigins[0]); o++) {
+      femu_http_header_t h[2] = {{femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
+                                 {femu_slice_from_cstr("Origin"), femu_slice_from_cstr(kForeignOrigins[o])}};
+      CHECK(m6_dispatch_req(&svc, &arena, c.now, "PATCH", own, "", h, 2U, femu_slice_from_cstr(kPatch), c.xh, &c.xhc,
+                            &c.body) == 403U &&
+            al_has(&c, "\"FORBIDDEN_ORIGIN\""));
+      CHECK(m6_dispatch_req(&svc, &arena, c.now, "GET", own, "", h, 2U, femu_slice_from_cstr(""), c.xh, &c.xhc, &c.body) ==
+                403U &&
+            !al_has(&c, "allowDuplicateEmails"));
+    }
+    CHECK(al_req_q(&c, "PATCH", other, "", kPatch) == 400U &&
+          al_body_is(&c, "{\"error\":{\"code\":400,\"message\":\"INVALID_PROJECT_ID : this runtime serves project p1\","
+                         "\"errors\":[{\"message\":\"INVALID_PROJECT_ID : this runtime serves project p1\","
+                         "\"domain\":\"global\",\"reason\":\"invalid\"}]}}"));
+    CHECK(al_req_q(&c, "GET", other, "", "") == 400U && al_has(&c, "INVALID_PROJECT_ID : this runtime serves project p1"));
+    /* A loopback page and a caller without `Origin` keep the route. */
+    {
+      femu_http_header_t h[2] = {{femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
+                                 {femu_slice_from_cstr("Origin"), femu_slice_from_cstr("http://localhost:4000")}};
+      CHECK(m6_dispatch_req(&svc, &arena, c.now, "GET", own, "", h, 2U, femu_slice_from_cstr(""), c.xh, &c.xhc, &c.body) ==
+                200U &&
+            al_body_is(&c, kDefault));
+    }
+    CHECK(al_req_q(&c, "GET", own, "", "") == 200U && al_body_is(&c, kDefault));
+  }
+  /* Nothing above wrote; the owner still can. */
+  CHECK(al_req_q(&c, "PATCH", "/v2/projects/p1/config", "", kPatch) == 200U && al_has(&c, "\"allowDuplicateEmails\":true"));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_m8_mfa_project_config(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
@@ -22679,6 +22867,8 @@ int main(void) {
   test_m8_mfa_other_first_factors();
   test_m8_mfa_admin_factors();
   test_m8_mfa_project_config();
+  test_auth_admin_config_guard();
+  test_auth_origin_live();
   test_m8_mfa_totp();
   test_m8_id_token_emulator_profile();
   test_m7_blocking_response_update_mask();

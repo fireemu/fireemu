@@ -64,18 +64,22 @@ static femu_slice_t auth_vcode_key(femu_arena_t *arena, femu_slice_t sinfo) {
   return femu_slice_from_bytes(buf, 6U + sinfo.len);
 }
 
-/* Identity Toolkit's `BadRequestError` (`api_error.rs`, `identity_invalid`): the message twice, once in a
- * fixed global/invalid detail, and no canonical `status`. Every 400 this API answers has this shape. */
-static bool auth_reply_invalid(femu_arena_t *arena,
-                               const char *message,
-                               uint16_t *out_status,
-                               const char **out_reason,
-                               const char **out_content_type,
-                               femu_slice_t *out_body) {
+/* Identity Toolkit's error of `status` (`api_error.rs`, `identity_invalid`): the message twice, once in a fixed
+ * global/invalid detail, and no canonical `status`. */
+static bool auth_reply_identity_error(femu_arena_t *arena,
+                                      uint16_t status,
+                                      const char *reason,
+                                      const char *message,
+                                      uint16_t *out_status,
+                                      const char **out_reason,
+                                      const char **out_content_type,
+                                      femu_slice_t *out_body) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 192U);
   femu_slice_t text = femu_slice_from_cstr(message);
-  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
+  char head[48];
+  (void)snprintf(head, sizeof(head), "{\"error\":{\"code\":%u,\"message\":", (unsigned)status);
+  (void)femu_sbuf_puts(&b, head);
   (void)femu_sbuf_put_json_str(&b, text);
   (void)femu_sbuf_puts(&b, ",\"errors\":[{\"message\":");
   (void)femu_sbuf_put_json_str(&b, text);
@@ -83,10 +87,21 @@ static bool auth_reply_invalid(femu_arena_t *arena,
   if (!femu_sbuf_finish_arena(&b, out_body)) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
-  *out_status = 400U;
-  *out_reason = "Bad Request";
+  *out_status = status;
+  *out_reason = reason;
   *out_content_type = "application/json";
   return true;
+}
+
+/* Identity Toolkit's `BadRequestError`: every 400 this API answers has this shape. */
+static bool auth_reply_invalid(femu_arena_t *arena,
+                               const char *message,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body) {
+  return auth_reply_identity_error(arena, 400U, "Bad Request", message, out_status, out_reason, out_content_type,
+                                   out_body);
 }
 
 static void auth_hash_password_hex(const femu_services_t *svc, femu_slice_t pw, char out_hex[65]) {
@@ -3044,6 +3059,22 @@ static bool auth_nested_bool(const femu_json_val_t *body, const char *outer, con
   return true;
 }
 
+/* Whether every `Origin` the request carries is a loopback page (`origin_is_local`); none is local too. A page on
+ * another site, `null`, or an empty value is not. */
+static bool auth_origin_is_local(const femu_http1_req_t *req) {
+  for (size_t i = 0U; i < req->header_count; i++) {
+    femu_slice_t name = req->headers[i].name;
+    bool is_origin = name.len == 6U;
+    for (size_t k = 0U; is_origin && k < 6U; k++) {
+      uint8_t ch = name.ptr[k];
+      if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + ('a' - 'A'));
+      is_origin = ch == (uint8_t)"origin"[k];
+    }
+    if (is_origin && !femu_origin_is_loopback(req->headers[i].value)) return false;
+  }
+  return true;
+}
+
 /* `GET` and `PATCH [identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config` (`project_config_management`,
  * emulator profile), the administrator's. The document (`emulator_document`) carries the address switches the
  * emulator's own config shares and the project's `mfa` once it differs from the default; this emulator runs no
@@ -3055,6 +3086,8 @@ static bool auth_nested_bool(const femu_json_val_t *body, const char *outer, con
 static bool auth_admin_project_config(femu_services_t *svc,
                                       const femu_http1_req_t *req,
                                       const femu_qparams_t *qp,
+                                      femu_slice_t project,
+                                      femu_slice_t default_project_id,
                                       bool admin_bypass,
                                       femu_arena_t *arena,
                                       uint16_t *out_status,
@@ -3065,6 +3098,21 @@ static bool auth_admin_project_config(femu_services_t *svc,
   if (!is_get && !femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"))) return auth_reply_not_found(AUTH_OUT);
   if (!admin_bypass) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, arena, AUTH_OUT);
+  }
+  /* `admin_request_guard` then `admin_guard`: a page on another origin, then another project, before anything is
+   * read or written. */
+  if (!auth_origin_is_local(req)) {
+    return auth_reply_identity_error(arena, 403U, "Forbidden", "FORBIDDEN_ORIGIN", AUTH_OUT);
+  }
+  if (default_project_id.len == 0U || !femu_slice_eq(project, default_project_id)) {
+    femu_sbuf_t mb;
+    femu_sbuf_init(&mb, arena, 64U + default_project_id.len);
+    (void)femu_sbuf_puts(&mb, "INVALID_PROJECT_ID : this runtime serves project ");
+    (void)femu_sbuf_put(&mb, default_project_id.ptr, default_project_id.len);
+    (void)femu_sbuf_put_byte(&mb, '\0');
+    femu_slice_t message;
+    if (!femu_sbuf_finish_arena(&mb, &message)) return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, AUTH_OUT);
+    return auth_reply_invalid(arena, (const char *)message.ptr, AUTH_OUT);
   }
   auth_project_config_t config = auth_load_project_config(&svc->auth_store);
   auth_mfa_config_t mfa = auth_load_mfa_config(&svc->auth_store);
@@ -3161,15 +3209,19 @@ static bool auth_admin_project_config(femu_services_t *svc,
   return auth_reply_json_ok(&b, arena, AUTH_OUT);
 }
 
-/* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config` */
-static bool auth_is_admin_project_config(const femu_rest_path_t *rp) {
+/* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
+static bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project) {
   if (rp->custom_method.len != 0U || rp->segment_count < 4U) return false;
   size_t at = 0U;
   if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) at = 1U;
   if (at < rp->segment_count && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("admin"))) at++;
-  return rp->segment_count == at + 4U && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
-         femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U &&
-         femu_slice_eq(rp->segments[at + 3U], femu_slice_from_cstr("config"));
+  if (rp->segment_count == at + 4U && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
+      femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U &&
+      femu_slice_eq(rp->segments[at + 3U], femu_slice_from_cstr("config"))) {
+    if (out_project != NULL) *out_project = rp->segments[at + 2U];
+    return true;
+  }
+  return false;
 }
 
 /* `DELETE /emulator/v1/projects/{p}/accounts`: every account, code and session goes; the project's
@@ -3877,6 +3929,51 @@ static bool auth_is_project_method(const femu_rest_path_t *rp, const char *custo
   }
   *out_project = rp->segments[at + 2U];
   return true;
+}
+
+/* An Admin route of Identity Toolkit (reference `routes.rs`, `RouteClass::Admin`): everything below a project of
+ * `identitytoolkit.googleapis.com/v1/projects/`, `/v2/projects/` and `/admin/v2/projects/`, and the spellings
+ * without the host this emulator also serves (`v1/projects/{p}/accounts...`, `v1/projects/{p}:queryAccounts`,
+ * `v1/projects/{p}:createSessionCookie`, `[admin/]v2/projects/{p}/config`). `v1/projects/{p}/databases/...` is
+ * Firestore's, not Auth's. */
+bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
+  if (rp == NULL || rp->segment_count == 0U) return false;
+  femu_slice_t project;
+  if (auth_is_admin_project_config(rp, &project) || auth_is_project_method(rp, "queryAccounts", &project) ||
+      auth_is_project_method(rp, "createSessionCookie", &project)) {
+    return true;
+  }
+  if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) {
+    size_t at = 1U;
+    if (at < rp->segment_count && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("admin"))) at++;
+    return rp->segment_count >= at + 3U &&
+           (femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v1")) ||
+            femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2"))) &&
+           femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U;
+  }
+  return rp->segment_count >= 4U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+         femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) && rp->segments[2].len > 0U &&
+         femu_slice_eq(rp->segments[3], femu_slice_from_cstr("accounts"));
+}
+
+/* Any route of Identity Toolkit or Secure Token, in the reference's spellings (`identitytoolkit.googleapis.com/`,
+ * `securetoken.googleapis.com/`, `www.googleapis.com/identitytoolkit/`) and the ones without the host this emulator
+ * also serves (`v1/accounts...`, `v1/token`, `v2/accounts/...`), and every Admin route. */
+bool femu_auth_is_identity_route(const femu_rest_path_t *rp) {
+  if (rp == NULL || rp->segment_count == 0U) return false;
+  femu_slice_t s0 = rp->segments[0];
+  if (femu_slice_eq(s0, femu_slice_from_cstr("identitytoolkit.googleapis.com")) ||
+      femu_slice_eq(s0, femu_slice_from_cstr("securetoken.googleapis.com")) ||
+      (rp->segment_count >= 2U && femu_slice_eq(s0, femu_slice_from_cstr("www.googleapis.com")) &&
+       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("identitytoolkit")))) {
+    return true;
+  }
+  if (femu_auth_is_admin_route(rp)) return true;
+  if (rp->segment_count < 2U) return false;
+  femu_slice_t s1 = rp->segments[1];
+  return (femu_slice_eq(s0, femu_slice_from_cstr("v1")) &&
+          (femu_slice_eq(s1, femu_slice_from_cstr("accounts")) || femu_slice_eq(s1, femu_slice_from_cstr("token")))) ||
+         (femu_slice_eq(s0, femu_slice_from_cstr("v2")) && femu_slice_eq(s1, femu_slice_from_cstr("accounts")));
 }
 
 /* --- Second Factors (`identity_toolkit.rs`: `mfa_enrollment_*`, `mfa_sign_in_*`, `finish_sign_in`; `store.rs`) ---
@@ -5604,8 +5701,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
   {
     femu_slice_t mfa_resource;
-    if (auth_is_admin_project_config(rp)) {
-      return auth_admin_project_config(svc, req, qp, admin_bypass, arena, AUTH_OUT);
+    femu_slice_t config_project;
+    if (auth_is_admin_project_config(rp, &config_project)) {
+      return auth_admin_project_config(svc, req, qp, config_project, default_project_id, admin_bypass, arena, AUTH_OUT);
     }
     if (auth_is_v2_mfa_route(req, rp, &mfa_resource)) {
       return auth_dispatch_mfa(svc, mfa_resource, rp->custom_method, req->body, default_project_id, now, arena, AUTH_OUT);
