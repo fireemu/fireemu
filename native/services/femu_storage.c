@@ -5560,7 +5560,14 @@ bool femu_storage_serve_http1(femu_services_t *svc,
 
   femu_slice_t origin = femu_slice_from_cstr("");
   bool has_origin = se_hdr(&c, "origin", &origin);
-  if (has_origin && !se_origin_is_local(origin)) return se_plain_text(&c, 403U, "forbidden origin");
+  /* Several `Origin` headers are refused outright: judging one of them would let the other through unjudged. */
+  size_t origin_count = 0U;
+  for (size_t i = 0U; i < req->header_count; i++) {
+    if (ascii_ieq_cstr(req->headers[i].name, "origin")) origin_count++;
+  }
+  if (origin_count > 1U || (has_origin && !se_origin_is_local(origin))) {
+    return se_plain_text(&c, 403U, "forbidden origin");
+  }
   if (se_is(req->method, "OPTIONS")) {
     femu_slice_t requested;
     bool rules_route = se_is(req->path_raw, "/internal/setRules");

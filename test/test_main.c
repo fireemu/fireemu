@@ -17334,6 +17334,29 @@ static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
   CHECK(strcmp(sp_header(&w, "vary", hv, sizeof(hv)), "Origin") == 0);
   CHECK(sp_call(&w, "OPTIONS", "/v0/b/b2/o/l%2Fa.txt", "", &origin, 1U, femu_slice_from_cstr("")) == 204U);
   CHECK(strcmp(sp_header(&w, "access-control-allow-methods", hv, sizeof(hv)), "GET,HEAD,PUT,PATCH,POST,DELETE") == 0);
+  /* More than one `Origin` header is refused whatever the values are: a caller cannot pair a loopback origin
+   * with its real one, in either order, and the refusal reflects neither. */
+  femu_http_header_t two_origins[2] = {
+      {femu_slice_from_cstr("Origin"), femu_slice_from_cstr("http://localhost:5173")},
+      {femu_slice_from_cstr("origin"), femu_slice_from_cstr("https://evil.example")}};
+  static const char *const kOriginMethods[] = {"GET", "OPTIONS", "DELETE"};
+  for (size_t swap = 0U; swap < 3U; swap++) {
+    if (swap == 1U) {
+      femu_slice_t first = two_origins[0].value;
+      two_origins[0].value = two_origins[1].value;
+      two_origins[1].value = first;
+    } else if (swap == 2U) {
+      two_origins[0].value = femu_slice_from_cstr("http://localhost:5173");
+      two_origins[1].value = femu_slice_from_cstr("http://localhost:5173");
+    }
+    for (size_t mi = 0U; mi < 3U; mi++) {
+      CHECK(sp_call(&w, kOriginMethods[mi], "/v0/b/b2/o/l%2Fa.txt", "alt=media", two_origins, 2U,
+                    femu_slice_from_cstr("")) == 403U);
+      CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("forbidden origin")));
+      CHECK(sp_header(&w, "access-control-allow-origin", hv, sizeof(hv)) == NULL);
+    }
+  }
+  CHECK(sp_text(&w, "GET", "/v0/b/b2/o/l%2Fa.txt", "alt=media", NULL, NULL, NULL) == 200U); /* Not deleted */
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
