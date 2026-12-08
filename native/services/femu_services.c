@@ -12922,25 +12922,36 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
           bool can_read_cur = admin_bypass || (svc->active_rules == NULL);
           if (!can_read_cur && femu_firestore_parse_document_path(odn, &dvw) == FEMU_PATH_OK) {
             femu_cel_method_t mth = t->is_docs_target ? FEMU_CEL_METHOD_GET : FEMU_CEL_METHOD_LIST;
-            can_read_cur = (check_firestore_rules_ex(svc,
-                                                     &dvw,
-                                                     mth,
-                                                     &auth,
-                                                     false,
-                                                     now,
-                                                     &cur_doc.fields_map,
-                                                     false,
-                                                     NULL,
-                                                     !t->is_docs_target && t->sq.has_limit,
-                                                     !t->is_docs_target ? (int64_t)t->sq.limit : 0LL,
-                                                     !t->is_docs_target && t->sq.offset > 0U,
-                                                     !t->is_docs_target ? (int64_t)t->sq.offset : 0LL,
-                                                     NULL,
-                                                     NULL,
-                                                     FEMU_CEL_DOC_READS_SINGLE,
-                                                     NULL,
-                                                     false,
-                                                     arena) == FEMU_SVC_OK);
+            /* A query target is judged as its `list` was: with the nine-key `request.query` of the
+             * target's query, not `limit` / `offset` alone. */
+            femu_cel_val_t request_query;
+            if (!t->is_docs_target && !build_request_query_value(dvw.database_id, &t->sq, arena, &request_query)) {
+              listen_free_view(new_snaps, new_cnt);
+              sbuf_free(&wire);
+              *out_grpc_status = FEMU_GRPC_INTERNAL;
+              *out_grpc_msg = "Out of memory";
+              return true;
+            }
+            can_read_cur = (check_firestore_rules_query(svc,
+                                                        &dvw,
+                                                        mth,
+                                                        &auth,
+                                                        false,
+                                                        now,
+                                                        &cur_doc.fields_map,
+                                                        false,
+                                                        NULL,
+                                                        !t->is_docs_target && t->sq.has_limit,
+                                                        !t->is_docs_target ? (int64_t)t->sq.limit : 0LL,
+                                                        !t->is_docs_target && t->sq.offset > 0U,
+                                                        !t->is_docs_target ? (int64_t)t->sq.offset : 0LL,
+                                                        NULL,
+                                                        NULL,
+                                                        FEMU_CEL_DOC_READS_SINGLE,
+                                                        NULL,
+                                                        false,
+                                                        t->is_docs_target ? NULL : &request_query,
+                                                        arena) == FEMU_SVC_OK);
           }
           if (!can_read_cur) {
             ok_rem = encode_listen_doc_remove_frame(&wire, arena, odn, tid, read_ts);

@@ -16432,6 +16432,125 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_parity(void) {
   femu_btree_destroy(&ftree);
 }
 
+/* Listen: when a document leaves a query target's view, the rules are asked again whether the
+ * listener may still see it. That `list` check carries the target's nine-key `request.query`, so
+ * a rule reading `request.query.orderBy` still allows it and the document goes as a change that
+ * names the target in `removed_target_ids`, not as a `DocumentRemove`. */
+static FEMU_TEST_NOINLINE void test_fs_conformance_listen_request_query(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fsl";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  const uint16_t cport = srv.bound_http_port;
+  char req[4096];
+  uint8_t resp[8192];
+
+  static const char kRules[] =
+      "{\"source\":\"rules_version = '2';\\n"
+      "service cloud.firestore {\\n"
+      "  match /databases/{db}/documents/lo/{id} {\\n"
+      "    allow list: if request.query.orderBy['n'] == 'ASC';\\n"
+      "    allow write: if true;\\n"
+      "  }\\n"
+      "  match /databases/{db}/documents/lim/{id} {\\n"
+      "    allow list: if request.query.limit == 5 && request.query.keys().size() == 9;\\n"
+      "    allow write: if true;\\n"
+      "  }\\n"
+      "}\\n\"}";
+  int n = snprintf(req, sizeof(req),
+                   "PUT /v1/rules HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n"
+                   "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   srv.control_token, sizeof(kRules) - 1U, kRules);
+  size_t rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  static const char *const kCols[] = {"lo", "lim"};
+  for (size_t c = 0U; c < 2U; c++) {
+    for (int d = 1; d <= 2; d++) {
+      char body[96];
+      int bn = snprintf(body, sizeof(body), "{\"fields\":{\"n\":{\"integerValue\":\"%d\"}}}", d * 10);
+      n = snprintf(req, sizeof(req),
+                   "PATCH /v1/projects/demo-fsl/databases/(default)/documents/%s/d%d HTTP/1.1\r\n"
+                   "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                   kCols[c], d, bn, body);
+      rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+  }
+
+  int lfd = m5_h2_open(&srv, fport);
+  uint8_t l_rx[32768];
+  size_t l_rx_len = 0U;
+  for (size_t c = 0U; c < 2U; c++) {
+    uint32_t stream_id = (uint32_t)(1U + 2U * c);
+    m5_h2_open_grpc_stream(lfd, &srv, stream_id, "/google.firestore.v1.Firestore/Listen", NULL);
+
+    /* QueryTarget: from `lo` where n >= 10 order by n ASC; from `lim` where n >= 10 limit 5. */
+    uint8_t col[16], fref[16], val_ten[4], ff[48], wh[64], ord[32], lim[8], sq[160], qt[256], tgt[288], lreq[360];
+    size_t cn = m5_pb_cstr(col, 2U, kCols[c]);
+    size_t fn = m5_pb_cstr(fref, 2U, "n");
+    val_ten[0] = 0x10U; /* integer_value */
+    val_ten[1] = 0x0AU;
+    size_t ffn = m5_pb_bytes(ff, 1U, fref, fn);
+    ffn += m5_pb_varint_field(ff + ffn, 2U, 4ULL); /* GREATER_THAN_OR_EQUAL */
+    ffn += m5_pb_bytes(ff + ffn, 3U, val_ten, 2U);
+    size_t whn = m5_pb_bytes(wh, 2U, ff, ffn);
+    size_t sqn = m5_pb_bytes(sq, 2U, col, cn);
+    sqn += m5_pb_bytes(sq + sqn, 3U, wh, whn);
+    if (c == 0U) {
+      size_t on = m5_pb_bytes(ord, 1U, fref, fn);
+      on += m5_pb_varint_field(ord + on, 2U, 1ULL); /* ASCENDING */
+      sqn += m5_pb_bytes(sq + sqn, 4U, ord, on);
+    } else {
+      size_t ln = m5_pb_varint_field(lim, 1U, 5ULL); /* Int32Value */
+      sqn += m5_pb_bytes(sq + sqn, 5U, lim, ln);
+    }
+    size_t qtn = m5_pb_cstr(qt, 1U, "projects/demo-fsl/databases/(default)/documents");
+    qtn += m5_pb_bytes(qt + qtn, 2U, sq, sqn);
+    size_t tgn = m5_pb_bytes(tgt, 2U, qt, qtn);
+    tgn += m5_pb_varint_field(tgt + tgn, 5U, 21ULL + c);
+    size_t lrn = m5_pb_cstr(lreq, 1U, "projects/demo-fsl/databases/(default)");
+    lrn += m5_pb_bytes(lreq + lrn, 2U, tgt, tgn);
+    m5_h2_send_grpc_msg(lfd, &srv, stream_id, lreq, lrn, false);
+
+    /* ADD, two documents, CURRENT, NO_CHANGE. */
+    m5_h2_stream_collect_t lcol;
+    m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), stream_id, 5U, false, &lcol);
+    CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 5U);
+
+    /* `d1` stops matching but still exists, and the rule still lets this query list it. */
+    static const char kLeave[] = "{\"fields\":{\"n\":{\"integerValue\":\"5\"}}}";
+    n = snprintf(req, sizeof(req),
+                 "PATCH /v1/projects/demo-fsl/databases/(default)/documents/%s/d1 HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 kCols[c], sizeof(kLeave) - 1U, kLeave);
+    rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), stream_id, 2U, false, &lcol);
+    CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U);
+    CHECK(lcol.data_concat[5] == 0x1AU); /* field 3: DocumentChange, not 0x32 DocumentRemove */
+    bool has_removed_ids = false;
+    for (size_t k = 5U; k + 2U <= lcol.data_len; k++) {
+      /* DocumentChange.removed_target_ids = 6, packed or not, holding this target's id */
+      if ((lcol.data_concat[k] == 0x30U && lcol.data_concat[k + 1U] == (uint8_t)(21U + c)) ||
+          (k + 3U <= lcol.data_len && lcol.data_concat[k] == 0x32U && lcol.data_concat[k + 1U] == 0x01U &&
+           lcol.data_concat[k + 2U] == (uint8_t)(21U + c))) {
+        has_removed_ids = true;
+      }
+    }
+    CHECK(has_removed_ids);
+  }
+
+  close(lfd);
+  (void)femu_server_step(&srv, 0);
+  femu_server_destroy(&srv);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -17502,6 +17621,7 @@ int main(void) {
   test_fs_conformance_list_collection_ids();
   test_fs_conformance_batch_write();
   test_fs_conformance_grpc_parity();
+  test_fs_conformance_listen_request_query();
   test_fs_conformance_emulator_routes();
   test_storage_dedicated_ruleset();
   test_storage_port_firebase_dialect();
