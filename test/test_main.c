@@ -16160,6 +16160,8 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_emulator_routes(void) {
   CHECK(strstr((const char *)resp, "\r\n\r\n{}") != NULL);
 
   femu_server_destroy(&srv);
+}
+
 /* --- Cloud Storage: dedicated ruleset, control routes --- */
 
 static const char kStDenyAllRules[] =
