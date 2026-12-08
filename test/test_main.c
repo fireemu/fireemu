@@ -1565,6 +1565,87 @@ static FEMU_TEST_NOINLINE void run_pict_json_codec(void) {
   CHECK(rows == 48U);
 }
 
+/* The TOTP second factor's parts: SHA-1 (FIPS 180-4), HMAC-SHA1 (RFC 2202), HOTP (RFC 4226 appendix D), TOTP
+ * (RFC 6238 appendix B, SHA-1 rows) and base32 (RFC 4648 section 10). */
+static FEMU_TEST_NOINLINE void test_crypto_sha1_hotp_base32(void) {
+  static const struct {
+    const char *msg;
+    const char *hex;
+  } kSha1[] = {
+      {"", "da39a3ee5e6b4b0d3255bfef95601890afd80709"},
+      {"abc", "a9993e364706816aba3e25717850c26c9cd0d89d"},
+      {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "84983e441c3bd26ebaae4aa1f95129e5e54670f1"},
+  };
+  char hex[41];
+  uint8_t dig[FEMU_SHA1_DIGEST_BYTES];
+  for (size_t i = 0U; i < sizeof(kSha1) / sizeof(kSha1[0]); i++) {
+    femu_sha1(femu_slice_from_cstr(kSha1[i].msg), dig);
+    for (size_t j = 0U; j < FEMU_SHA1_DIGEST_BYTES; j++) (void)snprintf(hex + 2U * j, 3U, "%02x", dig[j]);
+    CHECK(strcmp(hex, kSha1[i].hex) == 0);
+  }
+  /* A million 'a's crosses many blocks. */
+  static uint8_t million[1000000];
+  memset(million, 'a', sizeof(million));
+  femu_sha1(femu_slice_from_bytes(million, sizeof(million)), dig);
+  for (size_t j = 0U; j < FEMU_SHA1_DIGEST_BYTES; j++) (void)snprintf(hex + 2U * j, 3U, "%02x", dig[j]);
+  CHECK(strcmp(hex, "34aa973cd4c4daa4f61eeb2bdbad27316534016f") == 0);
+
+  static uint8_t k20[20], k80[80];
+  memset(k20, 0x0B, sizeof(k20));
+  memset(k80, 0xAA, sizeof(k80));
+  const struct {
+    femu_slice_t key;
+    const char *msg;
+    const char *hex;
+  } kHmac[] = {
+      {{k20, 20U}, "Hi There", "b617318655057264e28bc0b6fb378c8ef146be00"},
+      {{(const uint8_t *)"Jefe", 4U}, "what do ya want for nothing?", "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"},
+      {{k80, 80U}, "Test Using Larger Than Block-Size Key - Hash Key First", "aa4ae5e15272d00e95705637ce8a3b55ed402112"},
+  };
+  for (size_t i = 0U; i < sizeof(kHmac) / sizeof(kHmac[0]); i++) {
+    femu_hmac_sha1(kHmac[i].key, femu_slice_from_cstr(kHmac[i].msg), dig);
+    for (size_t j = 0U; j < FEMU_SHA1_DIGEST_BYTES; j++) (void)snprintf(hex + 2U * j, 3U, "%02x", dig[j]);
+    CHECK(strcmp(hex, kHmac[i].hex) == 0);
+  }
+
+  femu_slice_t rfc_secret = femu_slice_from_cstr("12345678901234567890");
+  static const uint32_t kHotp[10] = {755224U, 287082U, 359152U, 969429U, 338314U,
+                                     254676U, 287922U, 162583U, 399871U, 520489U};
+  for (uint64_t c = 0U; c < 10U; c++) CHECK(femu_hotp(rfc_secret, c, 6U) == kHotp[c]);
+  static const struct {
+    uint64_t t;
+    uint32_t code;
+  } kTotp[] = {{59U, 94287082U},         {1111111109U, 7081804U}, {1111111111U, 14050471U},
+               {1234567890U, 89005924U}, {2000000000U, 69279037U}, {20000000000ULL, 65353130U}};
+  for (size_t i = 0U; i < sizeof(kTotp) / sizeof(kTotp[0]); i++) CHECK(femu_hotp(rfc_secret, kTotp[i].t / 30U, 8U) == kTotp[i].code);
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 64U * 1024U));
+  static const char *const kB32[][2] = {{"", ""},
+                                        {"f", "MY======"},
+                                        {"fo", "MZXQ===="},
+                                        {"foo", "MZXW6==="},
+                                        {"foob", "MZXW6YQ="},
+                                        {"fooba", "MZXW6YTB"},
+                                        {"foobar", "MZXW6YTBOI======"}};
+  for (size_t i = 0U; i < sizeof(kB32) / sizeof(kB32[0]); i++) {
+    femu_slice_t out;
+    CHECK(femu_base32_encode(femu_slice_from_cstr(kB32[i][0]), &arena, &out) == FEMU_CRYPTO_OK);
+    CHECK(out.len == strlen(kB32[i][1]) && memcmp(out.ptr, kB32[i][1], out.len) == 0);
+  }
+  femu_slice_t out;
+  CHECK(femu_base32_encode(femu_slice_from_cstr("12345678901234567890"), &arena, &out) == FEMU_CRYPTO_OK);
+  CHECK(out.len == 32U && memcmp(out.ptr, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 32U) == 0);
+  uint8_t raw[20];
+  size_t raw_len = 0U;
+  CHECK(femu_base32_decode(out, raw, sizeof(raw), &raw_len) && raw_len == 20U && memcmp(raw, "12345678901234567890", 20U) == 0);
+  CHECK(femu_base32_decode(femu_slice_from_cstr("MZXW6YTBOI======"), raw, sizeof(raw), &raw_len) && raw_len == 6U &&
+        memcmp(raw, "foobar", 6U) == 0);
+  CHECK(!femu_base32_decode(femu_slice_from_cstr("MZXW6YTB1"), raw, sizeof(raw), &raw_len));
+  CHECK(!femu_base32_decode(out, raw, 19U, &raw_len));
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_crypto_hashes_base64_and_jwt(void) {
   /* 1. FIPS 180-4 SHA-256 standard vectors ("", "abc", 56-byte 2-block message) */
   uint8_t dig[32];
@@ -21806,6 +21887,7 @@ int main(void) {
   test_cow_btree_snapshots_and_splits();
   test_json_codec_and_zero_copy();
   test_crypto_hashes_base64_and_jwt();
+  test_crypto_sha1_hotp_base32();
   test_m2_mutation_boundaries();
   test_m2_review_regressions();
   test_m3_clock_rfc3339_and_timers();

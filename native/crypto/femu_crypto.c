@@ -725,6 +725,208 @@ void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
   }
 }
 
+/* --- The TOTP Second Factor: FIPS 180-4 SHA-1, RFC 2104 HMAC-SHA1, RFC 4226 HOTP, RFC 4648 Base32 --- */
+
+typedef struct {
+  uint32_t state[5];
+  uint8_t block[64];
+  size_t block_len;
+  uint64_t total_len;
+} femu_sha1_ctx_t;
+
+static uint32_t sha1_rotl32(uint32_t x, uint32_t n) {
+  return (x << n) | (x >> (32U - n));
+}
+
+static void sha1_compress_block(uint32_t state[5], const uint8_t block[64]) {
+  uint32_t w[80];
+  for (uint32_t i = 0U; i < 16U; i++) {
+    w[i] = ((uint32_t)block[i * 4U] << 24U) | ((uint32_t)block[i * 4U + 1U] << 16U) |
+           ((uint32_t)block[i * 4U + 2U] << 8U) | (uint32_t)block[i * 4U + 3U];
+  }
+  for (uint32_t i = 16U; i < 80U; i++) {
+    w[i] = sha1_rotl32(w[i - 3U] ^ w[i - 8U] ^ w[i - 14U] ^ w[i - 16U], 1U);
+  }
+  uint32_t a = state[0];
+  uint32_t b = state[1];
+  uint32_t c = state[2];
+  uint32_t d = state[3];
+  uint32_t e = state[4];
+  for (uint32_t i = 0U; i < 80U; i++) {
+    uint32_t f;
+    uint32_t k;
+    if (i < 20U) {
+      f = (b & c) | (~b & d);
+      k = 0x5A827999U;
+    } else if (i < 40U) {
+      f = b ^ c ^ d;
+      k = 0x6ED9EBA1U;
+    } else if (i < 60U) {
+      f = (b & c) | (b & d) | (c & d);
+      k = 0x8F1BBCDCU;
+    } else {
+      f = b ^ c ^ d;
+      k = 0xCA62C1D6U;
+    }
+    uint32_t t = sha1_rotl32(a, 5U) + f + e + k + w[i];
+    e = d;
+    d = c;
+    c = sha1_rotl32(b, 30U);
+    b = a;
+    a = t;
+  }
+  state[0] += a;
+  state[1] += b;
+  state[2] += c;
+  state[3] += d;
+  state[4] += e;
+}
+
+static void sha1_init(femu_sha1_ctx_t *ctx) {
+  static const uint32_t k_iv[5] = {0x67452301U, 0xEFCDAB89U, 0x98BADCFEU, 0x10325476U, 0xC3D2E1F0U};
+  memcpy(ctx->state, k_iv, sizeof(k_iv));
+  ctx->block_len = 0U;
+  ctx->total_len = 0U;
+}
+
+static void sha1_update(femu_sha1_ctx_t *ctx, const uint8_t *data, size_t len) {
+  if (data == NULL) return;
+  ctx->total_len += (uint64_t)len;
+  size_t pos = 0U;
+  while (pos < len) {
+    size_t take = 64U - ctx->block_len;
+    if (take > len - pos) take = len - pos;
+    memcpy(ctx->block + ctx->block_len, data + pos, take);
+    ctx->block_len += take;
+    pos += take;
+    if (ctx->block_len == 64U) {
+      sha1_compress_block(ctx->state, ctx->block);
+      ctx->block_len = 0U;
+    }
+  }
+}
+
+static void sha1_final(femu_sha1_ctx_t *ctx, uint8_t out[FEMU_SHA1_DIGEST_BYTES]) {
+  uint64_t bit_len = ctx->total_len * 8ULL;
+  uint8_t pad = 0x80U;
+  sha1_update(ctx, &pad, 1U);
+  uint8_t zero = 0U;
+  while (ctx->block_len != 56U) sha1_update(ctx, &zero, 1U);
+  uint8_t len_be[8];
+  for (uint32_t i = 0U; i < 8U; i++) len_be[i] = (uint8_t)(bit_len >> (56U - 8U * i));
+  sha1_update(ctx, len_be, 8U);
+  for (uint32_t i = 0U; i < 5U; i++) {
+    out[i * 4U] = (uint8_t)(ctx->state[i] >> 24U);
+    out[i * 4U + 1U] = (uint8_t)(ctx->state[i] >> 16U);
+    out[i * 4U + 2U] = (uint8_t)(ctx->state[i] >> 8U);
+    out[i * 4U + 3U] = (uint8_t)ctx->state[i];
+  }
+}
+
+void femu_sha1(femu_slice_t data, uint8_t out_digest[FEMU_SHA1_DIGEST_BYTES]) {
+  femu_sha1_ctx_t ctx;
+  sha1_init(&ctx);
+  sha1_update(&ctx, data.ptr, data.ptr == NULL ? 0U : data.len);
+  sha1_final(&ctx, out_digest);
+}
+
+void femu_hmac_sha1(femu_slice_t key, femu_slice_t msg, uint8_t out_mac[FEMU_SHA1_DIGEST_BYTES]) {
+  uint8_t k0[64];
+  memset(k0, 0, sizeof(k0));
+  size_t key_len = key.ptr == NULL ? 0U : key.len;
+  if (key_len > 64U) {
+    femu_sha1(key, k0);
+  } else if (key_len > 0U) {
+    memcpy(k0, key.ptr, key_len);
+  }
+  uint8_t pad[64];
+  uint8_t inner[FEMU_SHA1_DIGEST_BYTES];
+  femu_sha1_ctx_t ctx;
+  for (size_t i = 0U; i < 64U; i++) pad[i] = (uint8_t)(k0[i] ^ 0x36U);
+  sha1_init(&ctx);
+  sha1_update(&ctx, pad, 64U);
+  sha1_update(&ctx, msg.ptr, msg.ptr == NULL ? 0U : msg.len);
+  sha1_final(&ctx, inner);
+  for (size_t i = 0U; i < 64U; i++) pad[i] = (uint8_t)(k0[i] ^ 0x5CU);
+  sha1_init(&ctx);
+  sha1_update(&ctx, pad, 64U);
+  sha1_update(&ctx, inner, sizeof(inner));
+  sha1_final(&ctx, out_mac);
+  secure_zero_mem(k0, sizeof(k0));
+  secure_zero_mem(pad, sizeof(pad));
+}
+
+uint32_t femu_hotp(femu_slice_t secret, uint64_t counter, unsigned digits) {
+  uint8_t msg[8];
+  for (uint32_t i = 0U; i < 8U; i++) msg[i] = (uint8_t)(counter >> (56U - 8U * i));
+  uint8_t mac[FEMU_SHA1_DIGEST_BYTES];
+  femu_hmac_sha1(secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  uint32_t offset = (uint32_t)(mac[19] & 0x0FU);
+  uint32_t binary = ((uint32_t)(mac[offset] & 0x7FU) << 24U) | ((uint32_t)mac[offset + 1U] << 16U) |
+                    ((uint32_t)mac[offset + 2U] << 8U) | (uint32_t)mac[offset + 3U];
+  uint32_t modulus = 1U;
+  for (unsigned i = 0U; i < (digits > 9U ? 9U : digits); i++) modulus *= 10U;
+  return binary % modulus;
+}
+
+femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu_slice_t *out_b32) {
+  static const char k_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  if (arena == NULL || out_b32 == NULL || (raw.len > 0U && raw.ptr == NULL)) return FEMU_CRYPTO_ERR_INVALID_INPUT;
+  if (raw.len == 0U) {
+    *out_b32 = femu_slice_from_bytes((const uint8_t *)"", 0U);
+    return FEMU_CRYPTO_OK;
+  }
+  if (raw.len > (SIZE_MAX / 8U) - 5U) return FEMU_CRYPTO_ERR_OOM;
+  size_t enc_len = ((raw.len + 4U) / 5U) * 8U;
+  uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, enc_len, 1U);
+  if (dst == NULL) return FEMU_CRYPTO_ERR_OOM;
+  size_t o = 0U;
+  for (size_t i = 0U; i < raw.len; i += 5U) {
+    uint8_t chunk[5] = {0U, 0U, 0U, 0U, 0U};
+    size_t n = raw.len - i < 5U ? raw.len - i : 5U;
+    memcpy(chunk, raw.ptr + i, n);
+    uint64_t bits = ((uint64_t)chunk[0] << 32U) | ((uint64_t)chunk[1] << 24U) | ((uint64_t)chunk[2] << 16U) |
+                    ((uint64_t)chunk[3] << 8U) | (uint64_t)chunk[4];
+    /* 1, 2, 3, 4 or 5 bytes carry 2, 4, 5, 7 or 8 symbols. */
+    static const size_t k_symbols[6] = {0U, 2U, 4U, 5U, 7U, 8U};
+    for (size_t s = 0U; s < 8U; s++) {
+      dst[o++] = s < k_symbols[n] ? (uint8_t)k_alphabet[(bits >> (35U - 5U * s)) & 0x1FU] : (uint8_t)'=';
+    }
+  }
+  *out_b32 = femu_slice_from_bytes(dst, enc_len);
+  return FEMU_CRYPTO_OK;
+}
+
+bool femu_base32_decode(femu_slice_t b32, uint8_t *out, size_t cap, size_t *out_len) {
+  if (out_len == NULL || (b32.len > 0U && b32.ptr == NULL)) return false;
+  size_t len = b32.len;
+  while (len > 0U && b32.ptr[len - 1U] == (uint8_t)'=') len--;
+  uint64_t acc = 0U;
+  unsigned bits = 0U;
+  size_t o = 0U;
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t ch = b32.ptr[i];
+    uint32_t v;
+    if (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z') {
+      v = (uint32_t)(ch - (uint8_t)'A');
+    } else if (ch >= (uint8_t)'2' && ch <= (uint8_t)'7') {
+      v = 26U + (uint32_t)(ch - (uint8_t)'2');
+    } else {
+      return false;
+    }
+    acc = (acc << 5U) | v;
+    bits += 5U;
+    if (bits >= 8U) {
+      bits -= 8U;
+      if (o >= cap || out == NULL) return false;
+      out[o++] = (uint8_t)(acc >> bits);
+      acc &= (1ULL << bits) - 1ULL;
+    }
+  }
+  *out_len = o;
+  return true;
+}
+
 /* --- Zero-Copy Arena JWT (`HS256` & Emulator `"none"`) --- */
 
 femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,
