@@ -561,6 +561,19 @@ static bool enforce_admission_or_reply(femu_server_t *srv,
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush);
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush);
 
+/* The reference serves Identity Toolkit, Secure Token and the Auth emulator routes on the same socket as
+ * the control plane (`--http-port`), which is where `FIREBASE_AUTH_EMULATOR_HOST` clients of its
+ * conformance suite connect. The data port keeps serving them too. */
+static bool control_port_serves_auth(femu_slice_t path) {
+  static const char *const kPrefixes[] = {"/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/",
+                                          "/emulator/v1/projects/"};
+  for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
+    size_t n = strlen(kPrefixes[i]);
+    if (path.len >= n && memcmp(path.ptr, kPrefixes[i], n) == 0) return true;
+  }
+  return false;
+}
+
 /* --- Control Plane HTTP/1.1 Dispatcher (`TestWorld` parity) --- */
 
 static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
@@ -2733,7 +2746,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
     size_t consumed = req.consumed_bytes;
     if (c->is_functions_port) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
-    } else if (c->is_control) {
+    } else if (c->is_control && !control_port_serves_auth(req.path_raw)) {
       handle_control_http1(srv, c, &req);
     } else {
       handle_firestore_http1(srv, c, &req);

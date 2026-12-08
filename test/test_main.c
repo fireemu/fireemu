@@ -2522,6 +2522,104 @@ static FEMU_TEST_NOINLINE void test_m3_live_loopback_server_e2e(void) {
   rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "401 Unauthorized") != NULL);
 
+  /* 2b. The control port also serves Identity Toolkit (reference parity: Auth shares `--http-port`).
+         A sign-up needs no control token there, an admin route without one is still refused, the DNS-rebinding
+         guard still applies, and a NUL byte in the email is rejected. Control routes stay token-gated (above). */
+  {
+    static const char kBody[] = "{\"email\":\"ctl-port@example.com\",\"password\":\"secret12\"}";
+    n = snprintf(req, sizeof(req),
+                 "POST /identitytoolkit.googleapis.com/v1/accounts:signUp?key=k HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 (unsigned)srv.bound_http_port, sizeof(kBody) - 1U, kBody);
+    memset(resp, 0, sizeof(resp));
+    rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+          strstr((const char *)resp, "\"idToken\"") != NULL);
+
+    n = snprintf(req, sizeof(req),
+                 "GET /identitytoolkit.googleapis.com/v1/projects/demo-fireemu/accounts:batchGet HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                 (unsigned)srv.bound_http_port);
+    memset(resp, 0, sizeof(resp));
+    rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") == NULL);
+
+    n = snprintf(req, sizeof(req),
+                 "POST /identitytoolkit.googleapis.com/v1/accounts:signUp?key=k HTTP/1.1\r\nHost: evil.example.com\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 sizeof(kBody) - 1U, kBody);
+    memset(resp, 0, sizeof(resp));
+    rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "403 Forbidden") != NULL);
+
+    static const char kNulBody[] = "{\"email\":\"nul\\u0000@example.com\",\"password\":\"secret12\"}";
+    n = snprintf(req, sizeof(req),
+                 "POST /identitytoolkit.googleapis.com/v1/accounts:signUp?key=k HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 (unsigned)srv.bound_http_port, sizeof(kNulBody) - 1U, kNulBody);
+    memset(resp, 0, sizeof(resp));
+    rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") == NULL);
+
+    /* Sign-up input validation in the reference's order and wording (`sign_up`, `storable_email`,
+       `validate_password`): the email is missing before the password is; 6 UTF-16 units is the shortest
+       password, counted in units (two astral characters are 4); no control or whitespace character. */
+    static const struct {
+      const char *body;
+      const char *expect;
+    } kSignUpCases[] = {
+        {"{\"password\":\"secret12\"}", "\"message\":\"MISSING_EMAIL\""},
+        {"{\"email\":\"\",\"password\":\"\"}", "\"message\":\"MISSING_EMAIL\""},
+        {"{\"email\":\"v1@example.com\"}", "\"message\":\"MISSING_PASSWORD\""},
+        {"{\"email\":\"v1@example.com\",\"password\":\"\"}", "\"message\":\"MISSING_PASSWORD\""},
+        {"{\"email\":\"not-an-email\",\"password\":\"secret12\"}", "\"message\":\"INVALID_EMAIL\""},
+        {"{\"email\":\" v2@example.com\",\"password\":\"secret12\"}", "\"message\":\"INVALID_EMAIL\""},
+        {"{\"email\":\"v\\u00a0x@example.com\",\"password\":\"secret12\"}", "\"message\":\"INVALID_EMAIL\""},
+        {"{\"email\":\"v\\u007fx@example.com\",\"password\":\"secret12\"}", "\"message\":\"INVALID_EMAIL\""},
+        {"{\"email\":\"v3@example.com\",\"password\":\"12345\"}",
+         "WEAK_PASSWORD : Password should be at least 6 characters"},
+        {"{\"email\":\"v4@example.com\",\"password\":\"\\ud83d\\ude00\\ud83d\\ude00\"}",
+         "WEAK_PASSWORD : Password should be at least 6 characters"},
+        {"{\"email\":\"v5@example.com\",\"password\":\"secret\\u0001\"}",
+         "WEAK_PASSWORD : Password should be at least 6 characters"},
+        {"{\"email\":\"v6@example.com\",\"password\":\"123456\"}", "\"idToken\""},
+        {"{\"email\":\"v7@example.com\",\"password\":\"\\ud83d\\ude00\\ud83d\\ude00\\ud83d\\ude00\"}", "\"idToken\""},
+        {"{\"email\":\"v\\u00e9@example.com\",\"password\":\"secret12\"}", "\"idToken\""},
+    };
+    for (size_t ci = 0U; ci < sizeof(kSignUpCases) / sizeof(kSignUpCases[0]); ci++) {
+      n = snprintf(req, sizeof(req),
+                   "POST /identitytoolkit.googleapis.com/v1/accounts:signUp?key=k HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                   "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   (unsigned)srv.bound_firestore_port, strlen(kSignUpCases[ci].body), kSignUpCases[ci].body);
+      memset(resp, 0, sizeof(resp));
+      rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, kSignUpCases[ci].expect) != NULL);
+    }
+
+    static const struct {
+      const char *body;
+      const char *expect;
+    } kSignInCases[] = {
+        {"{\"password\":\"secret12\"}", "\"message\":\"MISSING_EMAIL\""},
+        {"{}", "\"message\":\"MISSING_EMAIL\""},
+        {"{\"email\":\"\",\"password\":\"secret12\"}", "\"message\":\"INVALID_EMAIL\""},
+        {"{\"email\":\"not-an-email\"}", "\"message\":\"INVALID_EMAIL\""},
+        {"{\"email\":\"v6@example.com\"}", "\"message\":\"MISSING_PASSWORD\""},
+        {"{\"email\":\"v6@example.com\",\"password\":\"\"}", "\"message\":\"MISSING_PASSWORD\""},
+        {"{\"email\":\"v6@example.com\",\"password\":\"123456\"}", "\"idToken\""},
+    };
+    for (size_t ci = 0U; ci < sizeof(kSignInCases) / sizeof(kSignInCases[0]); ci++) {
+      n = snprintf(req, sizeof(req),
+                   "POST /identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=k HTTP/1.1\r\n"
+                   "Host: 127.0.0.1:%u\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                   "Connection: close\r\n\r\n%s",
+                   (unsigned)srv.bound_firestore_port, strlen(kSignInCases[ci].body), kSignInCases[ci].body);
+      memset(resp, 0, sizeof(resp));
+      rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, kSignInCases[ci].expect) != NULL);
+    }
+  }
+
   /* 3. DNS-rebinding `Host` guard refuses `evil.example.com` with 403 */
   n = snprintf(req, sizeof(req),
                "GET /health/ready HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n");
@@ -4665,7 +4763,7 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
   CHECK(eres.decision == FEMU_CEL_DECISION_HARD_ERROR);
   femu_cel_destroy(mrs);
 
-  /* 3. Auth anonymous `accounts:signUp` (`email.len == 0` -> no `email` claim) vs 1-char email `"a"`
+  /* 3. Auth anonymous `accounts:signUp` (`email.len == 0` -> no `email` claim) vs the shortest storable email `"a@b"`
    *    AND `accounts:update` `customAttributes` + `/securetoken.googleapis.com/v1/token` refresh flow */
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -4678,7 +4776,7 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
       "    allow get: if request.auth != null && !('email' in request.auth.token);\n"
       "  }\n"
       "  match /databases/{db}/documents/vip/{id} {\n"
-      "    allow get: if request.auth != null && request.auth.token.email == 'a'\n"
+      "    allow get: if request.auth != null && request.auth.token.email == 'a@b'\n"
       "               && request.auth.token.role == 'vip';\n"
       "  }\n"
       "}\n";
@@ -4718,8 +4816,8 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
                         &arena,
                         &out_d) == FEMU_SVC_ERR_NOT_FOUND);
 
-  /* 1-char email `"a"` + `accounts:update` customAttributes `"{\"role\":\"vip\"}"` + refresh token exchange */
-  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_vip\",\"email\":\"a\",\"password\":\"pw\"}");
+  /* Shortest storable email `"a@b"` + `accounts:update` customAttributes `"{\"role\":\"vip\"}"` + refresh token exchange */
+  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_vip\",\"email\":\"a@b\",\"password\":\"pwpwpw\"}");
   CHECK(femu_services_dispatch_http1(&svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
   CHECK(femu_json_parse(rbody, &arena, &jresp) == FEMU_JSON_OK);
@@ -4919,7 +5017,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
                srv.control_token);
   (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
-  static const char kSignA[] = "{\"email\":\"alice@r1.test\",\"password\":\"pw1\",\"displayName\":\"Alice0\"}";
+  static const char kSignA[] = "{\"email\":\"alice@r1.test\",\"password\":\"pw1pw1\",\"displayName\":\"Alice0\"}";
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -4937,7 +5035,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   tok_a_buf[tok_a_sl.len] = '\0';
   femu_slice_t tok_a = femu_slice_from_bytes((const uint8_t *)tok_a_buf, tok_a_sl.len);
 
-  static const char kSignB[] = "{\"localId\":\"bob\",\"email\":\"bob@r1.test\",\"password\":\"pw2\"}";
+  static const char kSignB[] = "{\"localId\":\"bob\",\"email\":\"bob@r1.test\",\"password\":\"pw2pw2\"}";
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -5579,7 +5677,7 @@ static FEMU_TEST_NOINLINE void test_m4_r3_review_regressions(void) {
   memset(&hreq, 0, sizeof(hreq));
   hreq.method = femu_slice_from_cstr("POST");
   hreq.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:signUp");
-  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_oom\",\"email\":\"oom@test.dev\",\"password\":\"pw\"}");
+  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_oom\",\"email\":\"oom@test.dev\",\"password\":\"pwpwpw\"}");
   uint16_t st = 0U;
   const char *rsn = NULL, *ct = NULL;
   femu_http_header_t xh[4];
@@ -5875,7 +5973,7 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   femu_arena_reset_state(&tight);
   CHECK(femu_arena_alloc(&tight, tight.head->cap - 256U) != NULL);
   hreq.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:signUp");
-  hreq.body = femu_slice_from_cstr("{\"email\":\"tight@test.dev\",\"password\":\"pw\"}");
+  hreq.body = femu_slice_from_cstr("{\"email\":\"tight@test.dev\",\"password\":\"pwpwpw\"}");
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &tight, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 500U && svc.next_uid_seq == seq_before);
@@ -5883,7 +5981,7 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   CHECK(!femu_btree_get(&svc.auth_store, femu_slice_from_cstr("email/tight@test.dev"), &tight_uid));
 
   /* Sign up `u_em1` & `u_em2`, then update `u_em1`'s email and verify `signInWithPassword`! */
-  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_em1\",\"email\":\"old@test.dev\",\"password\":\"pw1\"}");
+  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_em1\",\"email\":\"old@test.dev\",\"password\":\"pw1pw1\"}");
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
@@ -5891,7 +5989,7 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   CHECK(femu_json_parse(rbody, &arena, &jsu1) == FEMU_JSON_OK);
   femu_slice_t tok1 = femu_json_object_get(&jsu1, femu_slice_from_cstr("idToken"))->u.str_val;
 
-  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_em2\",\"email\":\"taken@test.dev\",\"password\":\"pw2\"}");
+  hreq.body = femu_slice_from_cstr("{\"localId\":\"u_em2\",\"email\":\"taken@test.dev\",\"password\":\"pw2pw2\"}");
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
@@ -5914,12 +6012,12 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   CHECK(st == 200U);
 
   hreq.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword");
-  hreq.body = femu_slice_from_cstr("{\"email\":\"old@test.dev\",\"password\":\"pw1\"}");
+  hreq.body = femu_slice_from_cstr("{\"email\":\"old@test.dev\",\"password\":\"pw1pw1\"}");
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 400U && strstr((const char *)rbody.ptr, "EMAIL_NOT_FOUND") != NULL);
 
-  hreq.body = femu_slice_from_cstr("{\"email\":\"new@test.dev\",\"password\":\"pw1\"}");
+  hreq.body = femu_slice_from_cstr("{\"email\":\"new@test.dev\",\"password\":\"pw1pw1\"}");
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
@@ -8564,7 +8662,7 @@ static FEMU_TEST_NOINLINE void run_pict_storage_auth_extended(void) {
                               xh, &xhc, &rbody) == 400U);
       } else {
         CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
-                              femu_slice_from_cstr("{\"idToken\":\"bad.jwt.tok\",\"email\":\"x@y.z\",\"password\":\"pw\"}"),
+                              femu_slice_from_cstr("{\"idToken\":\"bad.jwt.tok\",\"email\":\"x@y.z\",\"password\":\"pwpwpw\"}"),
                               xh, &xhc, &rbody) == 400U);
       }
     } else if (strcmp(ep, "AuthOAuthIdp") == 0) {
@@ -8650,10 +8748,10 @@ static FEMU_TEST_NOINLINE void run_pict_storage_auth_extended(void) {
       }
     } else if (strcmp(ep, "AuthAdminListQuery") == 0) {
       CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
-                            femu_slice_from_cstr("{\"localId\":\"u1\",\"email\":\"b@example.com\",\"password\":\"pw\"}"),
+                            femu_slice_from_cstr("{\"localId\":\"u1\",\"email\":\"b@example.com\",\"password\":\"pwpwpw\"}"),
                             xh, &xhc, &rbody) == 200U);
       CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
-                            femu_slice_from_cstr("{\"localId\":\"u2\",\"email\":\"a@example.com\",\"password\":\"pw\"}"),
+                            femu_slice_from_cstr("{\"localId\":\"u2\",\"email\":\"a@example.com\",\"password\":\"pwpwpw\"}"),
                             xh, &xhc, &rbody) == 200U);
       if (strcmp(guard, "TokenInvalidOrUnverified") == 0) {
         if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {

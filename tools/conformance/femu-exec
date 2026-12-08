@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""参照実装（~/work/firebase-emulator）の適合テストをC版に掛けるための起動アダプタ。
+
+適合テストは `$FIREEMU_BIN exec [オプション] -- <子コマンド>` の形でエミュレータを起動する。C版の
+`femu_cli`には`exec`が無いので、このスクリプトが引数を`femu_cli up`向けに変換し、準備完了を待って
+子コマンドを実行し、終わったらデーモンを止める。C版が解釈しないオプションは捨て、何を捨てたかを
+標準エラーに出す（黙って捨てると「掛かっているつもりで掛かっていない」検査ができるため）。
+
+使い方（適合テスト側から）:
+  FIREEMU_BIN=<このファイル> pnpm -C ~/work/firebase-emulator/conformance run matrix:check
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
+
+# 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
+PASS_THROUGH = {"--firestore-port", "--http-port", "--functions-port", "--functions", "--project", "--only"}
+# 値を1つ取るが、C版に対応するものが無いオプション。
+DROPPED_WITH_VALUE = {"--storage-port", "--pubsub-port", "--ui-port", "--hub-port", "--logging-port",
+                      "--database-port", "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
+
+
+def note(message: str) -> None:
+    print(f"femu-exec: {message}", file=sys.stderr, flush=True)
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv or argv[0] != "exec" or "--" not in argv:
+        note("対応しているのは `exec [オプション] -- <子コマンド>` だけ")
+        return 2
+    split = argv.index("--")
+    options, child = argv[1:split], argv[split + 1:]
+    if not child:
+        note("子コマンドが無い")
+        return 2
+
+    up_args = []
+    values = {}
+    config_path = None
+    i = 0
+    while i < len(options):
+        opt = options[i]
+        if opt == "--config" and i + 1 < len(options):
+            config_path = Path(options[i + 1])
+            i += 2
+        elif opt in PASS_THROUGH and i + 1 < len(options):
+            values[opt] = options[i + 1]
+            up_args += [opt, options[i + 1]]
+            i += 2
+        elif opt in DROPPED_WITH_VALUE and i + 1 < len(options):
+            if options[i + 1] != "0":
+                note(f"C版に無いオプションを捨てた: {opt} {options[i + 1]}")
+            i += 2
+        else:
+            note(f"解釈できないオプション: {opt}")
+            return 2
+
+    config = {}
+    if config_path is not None:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    profile = config.get("profile", "emulator")
+    if profile != "emulator":
+        note(f"C版にはプロファイルの切り替えが無い。`{profile}`の指定は反映されない")
+    for key in sorted(set(config) - {"schemaVersion", "profile", "firestore"}):
+        note(f"C版が解釈しない設定キー: {key}")
+    firestore_cfg = config.get("firestore", {})
+    for key in sorted(set(firestore_cfg) - {"rules"}):
+        note(f"C版が解釈しない設定キー: firestore.{key}")
+
+    workdir = Path(tempfile.mkdtemp(prefix="femu-exec-"))
+    ready_file = workdir / "ready.json"
+    runner = REPO / "tools" / "runner-node" / "femu_runner.mjs"
+    daemon = subprocess.Popen([str(FEMU_CLI), "up", "--ready-file", str(ready_file),
+                               "--runner-script", str(runner), *up_args],
+                              stdin=subprocess.DEVNULL)
+    child_proc = None
+
+    def stop(*_):
+        for proc in (child_proc, daemon):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+
+    signal.signal(signal.SIGTERM, lambda *_: (stop(), sys.exit(143)))
+    signal.signal(signal.SIGINT, lambda *_: (stop(), sys.exit(130)))
+    try:
+        deadline = time.monotonic() + 30
+        while not ready_file.exists():
+            if daemon.poll() is not None:
+                note(f"femu_cliが起動中に終了した（終了コード{daemon.returncode}）")
+                return 1
+            if time.monotonic() > deadline:
+                note("ready fileが30秒以内に現れなかった")
+                return 1
+            time.sleep(0.02)
+        ready = json.loads(ready_file.read_text(encoding="utf-8"))
+        # firestore-probeはこの行がちょうど1回出ることを確かめる。
+        print(f"  profile: emulator (femu_cli, C)", flush=True)
+
+        env = dict(os.environ)
+        env.update(ready.get("environment", {}))
+        project = values.get("--project", ready.get("projectId", "demo-fireemu"))
+        env["GCLOUD_PROJECT"] = project
+        env["GOOGLE_CLOUD_PROJECT"] = project
+        env["FIREEMU_CONTROL_URL"] = ready["controlUrl"].rstrip("/") + "/v1/"
+        env["FIREEMU_CONTROL_TOKEN"] = ready.get("controlToken", "")
+        # 参照実装はAuthを制御ポートと同じソケットで受け、適合テストはこのホストへ制御APIも送る。
+        env["FIREBASE_AUTH_EMULATOR_HOST"] = ready["controlUrl"].split("://", 1)[1].rstrip("/")
+        env["FIREBASE_FIRESTORE_EMULATOR_ADDRESS"] = env.get("FIRESTORE_EMULATOR_HOST", "")
+
+        rules = firestore_cfg.get("rules")
+        if rules:
+            rules_path = (config_path.parent / rules) if not os.path.isabs(rules) else Path(rules)
+            body = json.dumps({"rules": {"files": [{"name": "firestore.rules",
+                                                    "content": rules_path.read_text(encoding="utf-8")}]}})
+            request = urllib.request.Request(
+                f"http://{env['FIRESTORE_EMULATOR_HOST']}/emulator/v1/projects/{project}:securityRules",
+                data=body.encode("utf-8"), method="PUT", headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    response.read()
+            except Exception as error:  # noqa: BLE001 起動時の設定失敗は理由ごと表示して止める
+                note(f"設定のルール（{rules_path}）を読み込ませられなかった: {error}")
+                return 1
+
+        child_proc = subprocess.Popen(child, env=env)
+        return child_proc.wait()
+    finally:
+        stop()
+        try:
+            daemon.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            daemon.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

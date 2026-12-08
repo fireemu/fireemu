@@ -685,6 +685,59 @@ static void auth_apply_blocking_delta(auth_user_rec_t *u, const auth_blocking_de
  * returns `false` and writes Identity Toolkit blocking error response if rejected or malformed. */
 #define FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS 1000U
 
+/* The reference's `storable_email`: an `@`, and no control or whitespace character (Unicode `Cc` and
+ * `White_Space`). A malformed UTF-8 sequence cannot be stored either. */
+static bool auth_email_storable(femu_slice_t email) {
+  bool has_at = false;
+  size_t i = 0U;
+  while (i < email.len) {
+    uint32_t c = email.ptr[i];
+    size_t n = 1U;
+    if (c >= 0xF0U) {
+      n = 4U;
+      c &= 0x07U;
+    } else if (c >= 0xE0U) {
+      n = 3U;
+      c &= 0x0FU;
+    } else if (c >= 0xC0U) {
+      n = 2U;
+      c &= 0x1FU;
+    } else if (c >= 0x80U) {
+      return false;
+    }
+    if (n > email.len - i) return false;
+    for (size_t k = 1U; k < n; k++) {
+      uint8_t b = email.ptr[i + k];
+      if ((b & 0xC0U) != 0x80U) return false;
+      c = (c << 6) | (uint32_t)(b & 0x3FU);
+    }
+    i += n;
+    if (c == (uint32_t)'@') has_at = true;
+    if (c <= 0x20U || (c >= 0x7FU && c <= 0xA0U) || c == 0x1680U || (c >= 0x2000U && c <= 0x200AU) ||
+        c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU || c == 0x3000U) {
+      return false;
+    }
+  }
+  return has_at;
+}
+
+/* The reference's `validate_password` for an end user's registration: 6 to 4096 UTF-16 units and no control
+ * character. Returns the Identity Toolkit message of the refusal, or NULL when the password is acceptable. */
+static const char *auth_registration_password_refusal(femu_slice_t pw) {
+  size_t units = 0U;
+  bool control = false;
+  for (size_t i = 0U; i < pw.len; i++) {
+    uint8_t b = pw.ptr[i];
+    if ((b & 0xC0U) != 0x80U) units += (b >= 0xF0U) ? 2U : 1U;
+    if (b < 0x20U || b == 0x7FU) control = true;
+    if (b == 0xC2U && i + 1U < pw.len && pw.ptr[i + 1U] >= 0x80U && pw.ptr[i + 1U] <= 0x9FU) control = true;
+  }
+  if (units < 6U) return "WEAK_PASSWORD : Password should be at least 6 characters";
+  if (units > 4096U) return "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Password cannot be longer than 4096 characters";
+  if (control) return "WEAK_PASSWORD : Password should be at least 6 characters";
+  return NULL;
+}
+
 static bool auth_is_ascii_space(uint8_t c) {
   return c == (uint8_t)' ' || (c >= 9U && c <= 13U);
 }
@@ -1933,6 +1986,32 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
     bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+    bool pw_is_string = (jpw != NULL && jpw->kind == FEMU_JSON_STRING);
+
+    /* Reference order (`sign_up`): the email is missing before the password is, and both before anything is
+     * verified. An administrator's creation may carry an email without a password. */
+    if (!admin_bypass && (has_tok || jem != NULL || jpw != NULL)) {
+      if (email.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      if (!pw_is_string || jpw->u.str_val.len == 0U) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "MISSING_PASSWORD", out_status, out_reason, out_content_type, out_body);
+      }
+    }
+    if (!has_tok) {
+      if (email.len > 0U && !auth_email_storable(email)) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      const char *pw_refusal =
+          (!admin_bypass && pw_is_string) ? auth_registration_password_refusal(jpw->u.str_val) : NULL;
+      if (pw_refusal != NULL) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            pw_refusal, out_status, out_reason, out_content_type, out_body);
+      }
+    }
 
     if (has_tok) {
       /* Upgrade existing anonymous account in-place! */
@@ -1954,6 +2033,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       if (email.len == 0U || jpw == NULL || jpw->kind != FEMU_JSON_STRING || jpw->u.str_val.len == 0U) {
         return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                                             "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+      }
+      /* The session is authenticated before its password and address are judged (reference order). */
+      {
+        const char *pw_refusal = auth_registration_password_refusal(jpw->u.str_val);
+        if (pw_refusal != NULL || !auth_email_storable(email)) {
+          return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                              pw_refusal != NULL ? pw_refusal : "INVALID_EMAIL", out_status,
+                                              out_reason, out_content_type, out_body);
+        }
       }
       femu_slice_t new_ek = auth_email_key(arena, email);
       if (new_ek.ptr == NULL) {
@@ -2174,9 +2262,20 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithPassword"))) {
     const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
     const femu_json_val_t *jpw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-    if (jem == NULL || jem->kind != FEMU_JSON_STRING || jpw == NULL || jpw->kind != FEMU_JSON_STRING) {
-      return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                                          "MISSING_PASSWORD", out_status, out_reason, out_content_type, out_body);
+    /* Reference order (`sign_in_with_password`): the email is checked (present, has an `@`) before the password. */
+    {
+      const char *refusal = NULL;
+      if (jem == NULL || jem->kind != FEMU_JSON_STRING) {
+        refusal = "MISSING_EMAIL";
+      } else if (memchr(jem->u.str_val.ptr, '@', jem->u.str_val.len) == NULL) {
+        refusal = "INVALID_EMAIL";
+      } else if (jpw == NULL || jpw->kind != FEMU_JSON_STRING || jpw->u.str_val.len == 0U) {
+        refusal = "MISSING_PASSWORD";
+      }
+      if (refusal != NULL) {
+        return femu_services_reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                                            refusal, out_status, out_reason, out_content_type, out_body);
+      }
     }
     femu_slice_t uid_ref;
     if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, jem->u.str_val), &uid_ref)) {
