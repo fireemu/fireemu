@@ -6017,7 +6017,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
 
     femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
-    bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+    /* Any non-null `idToken` names a session to upgrade (reference `sign_up`: `has_session`); an empty or
+     * non-string one is then refused as an invalid token, never read as absent. */
+    bool has_tok = (jtok != NULL && jtok->kind != FEMU_JSON_NULL);
     bool pw_is_string = (jpw != NULL && jpw->kind == FEMU_JSON_STRING);
 
     /* Reference order (`sign_up`): the email is missing before the password is, and both before anything is
@@ -6045,7 +6047,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       /* Upgrade existing anonymous account in-place! */
       femu_slice_t up_uid;
       const char *terr = "INVALID_ID_TOKEN";
-      if (!verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &up_uid, &terr)) {
+      if (jtok->kind != FEMU_JSON_STRING ||
+          !verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &up_uid, &terr)) {
         return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
