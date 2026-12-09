@@ -49,7 +49,13 @@
   X(test_strict_storage3_md5_alphabet)          \
   X(test_strict_storage3_acl_short_entities)    \
   X(test_strict_storage3_bucket_patch_keeps)    \
-  X(test_strict_storage3_list_many)
+  X(test_strict_storage3_list_many)             \
+  X(test_strict_storage3_bucket_etag_units)     \
+  X(test_strict_storage3_version_key_units)     \
+  X(test_strict_storage3_version_cursor_units)  \
+  X(test_strict_storage3_bucket_conf_units)     \
+  X(test_strict_storage3_fields_units)          \
+  X(test_strict_storage3_glob_units)
 
 #include "femu_storage_glob.h"
 
@@ -3135,4 +3141,164 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_many(void) {
   }
   CHECK(s3_call(&s, "GET", S3_B "/o", "") == 200U && s3_names_are(&s, "items", want));
   s2_close(&s);
+}
+
+/* --- femu_storage_versions.c and femu_storage_glob.c, unit by unit (edges the final mutation run found untested) --- */
+
+#include "femu_storage_versions.h"
+
+static bool s3_slice_is(femu_slice_t got, const char *want) {
+  bool ok = got.len == strlen(want) && memcmp(got.ptr, want, got.len) == 0;
+  if (!ok) fprintf(stderr, "got \"%.*s\", want \"%s\"\n", (int)got.len, (const char *)got.ptr, want);
+  return ok;
+}
+
+/* The bucket etag is the base64 of a protobuf varint field 1 holding the metageneration, cut to what `cap` holds. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_etag_units(void) {
+  static const struct {
+    uint64_t mg;
+    const char *etag;
+  } k_cases[] = {{1U, "CAE="},         {127U, "CH8="},      {128U, "CIAB"}, {129U, "CIEB"},
+                 {16383U, "CP9/"}, {16384U, "CICAAQ=="}, {UINT64_MAX, "CP///////////wE="}};
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    char out[32];
+    size_t n = femu_st_bucket_etag(k_cases[i].mg, out, sizeof(out));
+    CHECK(n == strlen(k_cases[i].etag) && strcmp(out, k_cases[i].etag) == 0);
+  }
+  /* A group of four is written only with room for it and the terminator. */
+  char out[16];
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(128U, out, 4U) == 0U && out[0] == '\0');
+  CHECK(femu_st_bucket_etag(128U, out, 5U) == 4U && strcmp(out, "CIAB") == 0);
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(16384U, out, 8U) == 4U && strcmp(out, "CICA") == 0);
+  CHECK(femu_st_bucket_etag(16384U, out, 9U) == 8U && strcmp(out, "CICAAQ==") == 0);
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(1U, out, 1U) == 0U && out[0] == '\0');
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(1U, out, 0U) == 0U && out[0] == 'X');
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_version_key_units(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_slice_t bucket = femu_slice_from_cstr("b"), key, name;
+  uint64_t gen = 0U;
+  /* Round trips, an empty name (the shortest key) and a generation of nines included. */
+  static const char *const k_names[] = {"", "a", "dir/x.txt"};
+  static const uint64_t k_gens[] = {0U, 9U, 99999999999999999ULL, UINT64_MAX};
+  for (size_t i = 0U; i < 3U; i++) {
+    for (size_t j = 0U; j < 4U; j++) {
+      CHECK(femu_st_version_key(bucket, femu_slice_from_cstr(k_names[i]), k_gens[j], &arena, &key));
+      CHECK(femu_st_version_key_split(key, bucket, &name, &gen));
+      CHECK(s3_slice_is(name, k_names[i]) && gen == k_gens[j]);
+      CHECK(!femu_st_version_key_split(femu_slice_from_bytes(key.ptr, key.len - 1U), bucket, &name, &gen));
+    }
+  }
+  /* A digit outside `0`..`9` (`/` and `:` are its neighbours) is no key. */
+  static const char k_bad[] = {'/', ':'};
+  for (size_t i = 0U; i < sizeof(k_bad); i++) {
+    uint8_t raw[40];
+    memcpy(raw, "ver/b/a\0" "00000000000000000001", 28U);
+    raw[27] = k_bad[i];
+    CHECK(!femu_st_version_key_split(femu_slice_from_bytes(raw, 28U), bucket, &name, &gen));
+    raw[27] = '9';
+    CHECK(femu_st_version_key_split(femu_slice_from_bytes(raw, 28U), bucket, &name, &gen) && gen == 9U);
+  }
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_version_cursor_units(void) {
+  femu_st_version_cursor_t c;
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("p:"), &c) && c.prefix && c.name.len == 0U);
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("p:dir/"), &c) && c.prefix && s3_slice_is(c.name, "dir/"));
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("i:5:"), &c) && !c.prefix && c.generation == 5U &&
+        c.name.len == 0U);
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("i:+7:a:b"), &c) && c.generation == 7U &&
+        s3_slice_is(c.name, "a:b"));
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("i:18446744073709551615:n"), &c) &&
+        c.generation == UINT64_MAX);
+  static const char *const k_refused[] = {"",   "p",    "i",    "i:",   "i:5",  "i::n", "i:+:n",
+                                          "i:1/:n", "i:-1:n", "i:18446744073709551616:n", "x:1:n", "i:99999999999999999999:n"};
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    CHECK(!femu_st_version_cursor_parse(femu_slice_from_cstr(k_refused[i]), &c));
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_conf_units(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  femu_st_bucket_conf_t conf;
+  femu_slice_t out;
+  /* Only a positive stored metageneration is taken. */
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"metageneration\":0}"), &arena, &conf) &&
+        conf.metageneration == 1U);
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"metageneration\":-1}"), &arena, &conf) &&
+        conf.metageneration == 1U);
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"metageneration\":2}"), &arena, &conf) &&
+        conf.metageneration == 2U);
+  /* Settings never named are left out; an explicit `false` is written and makes the bucket known. */
+  femu_st_bucket_conf_init(&conf);
+  CHECK(!femu_st_bucket_conf_known(&conf));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) && s3_slice_is(out, "{\"metageneration\":1,\"labels\":{}}"));
+  conf.versioning = 0;
+  CHECK(femu_st_bucket_conf_known(&conf));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) &&
+        s3_slice_is(out, "{\"metageneration\":1,\"versioning\":false,\"labels\":{}}"));
+  conf.versioning = -1;
+  conf.uniform_access = 0;
+  CHECK(femu_st_bucket_conf_known(&conf));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) &&
+        s3_slice_is(out, "{\"metageneration\":1,\"uniformAccess\":false,\"labels\":{}}"));
+  /* Labels stay sorted past the first block of eight; an empty key or value is a label too; removal closes the gap. */
+  femu_st_bucket_conf_init(&conf);
+  static const char *const k_keys[] = {"k5", "k1", "k9", "k3", "k7", "k2", "k8", "k4", "k6", "k0"};
+  for (size_t i = 0U; i < 10U; i++) {
+    CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr(k_keys[i]), femu_slice_from_cstr(k_keys[i]), false,
+                                    &arena));
+  }
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr(""), femu_slice_from_cstr(""), false, &arena));
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr("k4"), femu_slice_from_cstr(""), false, &arena));
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr("k5"), femu_slice_from_cstr(""), true, &arena));
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr("zz"), femu_slice_from_cstr(""), true, &arena));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) &&
+        s3_slice_is(out, "{\"metageneration\":1,\"labels\":{\"\":\"\",\"k0\":\"k0\",\"k1\":\"k1\",\"k2\":\"k2\",\"k3\":"
+                         "\"k3\",\"k4\":\"\",\"k6\":\"k6\",\"k7\":\"k7\",\"k8\":\"k8\",\"k9\":\"k9\"}}"));
+  femu_arena_destroy(&arena);
+}
+
+static bool s3_fields_is(const char *json, const char *spec, const char *want) {
+  femu_arena_t arena;
+  femu_slice_t out;
+  CHECK(femu_arena_init(&arena, 16384U));
+  bool ok = femu_st_fields_project(femu_slice_from_cstr(json), femu_slice_from_cstr(spec), &arena, &out) &&
+            s3_slice_is(out, want);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_fields_units(void) {
+  /* More than four names (the mask grows); a blank part selects nothing; a stray `)` closes nothing. */
+  CHECK(s3_fields_is("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6}", "a,b,c,d,e", "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5}"));
+  CHECK(s3_fields_is("{\" \":1,\"a\":2}", "a, ", "{\"a\":2}"));
+  CHECK(s3_fields_is("{\"a)\":1,\"b\":2,\"c\":3}", "a),b", "{\"a)\":1,\"b\":2}"));
+  /* `name()` selects no member of it, not one named `)`. */
+  CHECK(s3_fields_is("{\"a\":{\")\":1,\"x\":2},\"b\":3}", "a()", "{\"a\":{}}"));
+  CHECK(s3_fields_is("{\"a\":{\"x\":1,\"y\":2},\"b\":3}", "a(x)", "{\"a\":{\"x\":1}}"));
+}
+
+/* Glob edges: an escaped range end, characters that differ only in their last continuation byte, and a range whose
+ * end is a three-byte character with the lead byte's bit 3 set. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_glob_units(void) {
+  CHECK(s3_refused("[a-\\b]", NULL));
+  CHECK(s3_glob("[a-\\b]", "b") && s3_glob("[a-\\b]", "a") && !s3_glob("[a-\\b]", "c"));
+  CHECK(!s3_glob("\xe3\x82\xa2", "\xe3\x82\xa4"));             /* ア, イ */
+  CHECK(!s3_glob("\xc3\xa9", "\xc3\xa8"));                     /* é, è */
+  CHECK(!s3_glob("\xf0\x9f\x8c\xb8", "\xf0\x9f\x8c\xba"));     /* 🌸, 🌺 */
+  CHECK(s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "\xe3\x82\xa2")); /* [ぁ-語] holds ア */
+  CHECK(!s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "a"));
+  /* The message buffer: untouched with no room, emptied with room for the terminator only. */
+  char msg[4] = {'X', 'X', 'X', 'X'};
+  CHECK(!femu_st_glob_refusal(femu_slice_from_cstr("a"), msg, 0U) && msg[0] == 'X');
+  CHECK(!femu_st_glob_refusal(femu_slice_from_cstr("a"), msg, 1U) && msg[0] == '\0');
 }
