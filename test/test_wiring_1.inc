@@ -396,15 +396,17 @@ static FEMU_TEST_NOINLINE void test_wiring_1_tenants_and_projects(void) {
   CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &s)) == 403U);
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
   CHECK(w1_storage_has(&x, "invalid ID token: unknown tenant \\\"other-proj-tenant-1\\\""));
-  /* A tenant claim that is not a string names no tenant of the project. */
+  /* A tenant claim that is not a string names no tenant at all (`as_str` in `rules.rs`, `storage.rs` and
+     `validate_token_claims`): the token is the project's, and the project's `u1` was deleted above, which Firestore
+     does not read and Cloud Storage does. */
   const char *odd = w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION),
                             sa2_cstr(&x.e.arena, femu_slice_from_cstr("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\","
                                                                       "\"auth_time\":1700003990,\"sub\":\"u1\",\"iat\":1700003990,"
                                                                       "\"exp\":1700007590,\"firebase\":{\"tenant\":7}}")),
                             W1_SIG_SESSION);
-  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", odd)) == 403U);
+  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", odd)) == 200U);
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Bearer", odd), "") == 401U);
-  CHECK(w1_storage_has(&x, "invalid ID token: malformed token"));
+  CHECK(w1_storage_has(&x, "invalid ID token: token subject is not a known user"));
 
   /* `disableAuth` closes the tenant's sign-in, not the tokens it already issued: the reference reads the setting only
      on the Auth routes (`store.rs` `disable_auth`; neither `rules.rs` nor `storage.rs` looks at it), so an unexpired
@@ -582,8 +584,9 @@ static FEMU_TEST_NOINLINE void test_wiring_1_claims(void) {
        FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "issuer https://securetoken.google.com/p2 != https://securetoken.google.com/p1"},
       {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld,\"firebase\":{\"tenant\":\"never-1\"}}", now, now, now - 99), 0,
        FEMU_BEARER_TENANT, FEMU_BEARER_TENANT, "unknown tenant \"never-1\""},
+      /* A tenant claim that is no string names no tenant (`as_str`): the project's token. */
       {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld,\"firebase\":{\"tenant\":[1]}}", now, now, now + 9), 0,
-       FEMU_BEARER_TENANT, FEMU_BEARER_TENANT, "malformed token"},
+       FEMU_BEARER_OK, FEMU_BEARER_OK, "malformed token"},
       {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now + 5, now + 5, now - 99), 0, FEMU_BEARER_EXPIRED, FEMU_BEARER_EXPIRED, "token expired"},
   };
   for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {

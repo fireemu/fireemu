@@ -89,6 +89,11 @@ femu_auth_view_account_t femu_auth_view_account(const femu_services_t *svc,
 }
 
 bool femu_auth_view_tenant_claim_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena) {
+  /* A `firebase.tenant` that is no string names no tenant (`JsonValue::as_str` in `rules.rs`, `storage.rs` and
+   * `validate_token_claims`): the token is the project's, and its epoch is the project's to judge. */
+  const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));
+  const femu_json_val_t *tenant = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? femu_json_object_get(fb, femu_slice_from_cstr("tenant")) : NULL;
+  if (tenant != NULL && tenant->kind != FEMU_JSON_STRING) return true;
   return femu_auth_token_tenant_admitted(svc, claims, arena);
 }
 

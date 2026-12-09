@@ -15,7 +15,8 @@
   X(test_strict_storage6_tenant_lifecycle)      \
   X(test_strict_storage6_tenant_reset_restore)  \
   X(test_strict_storage6_unsigned_strict)       \
-  X(test_strict_storage6_capability_entropy)
+  X(test_strict_storage6_capability_entropy)     \
+  X(test_strict_storage6_firebase_claim_shapes)
 
 #define S6_IDTK "/identitytoolkit.googleapis.com/v1/projects/p1"
 #define S6_IDTK2 "/identitytoolkit.googleapis.com/v2/projects/p1"
@@ -393,4 +394,113 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_capability_entropy(void) {
   CHECK(femu_server_init(&srv, &cfg));
   CHECK(w1_is_hex_128(srv.storage_capability));
   femu_server_destroy(&srv);
+}
+
+/* The `fireemu_session_epoch` member of an issued token's claims (64 hex digits), copied into `out`. */
+static void s6_epoch_of(w1_env_t *x, const char *token, char out[65]) {
+  const char *at = strstr(sa2_jwt(&x->e.arena, token).claims, "\"fireemu_session_epoch\":\"");
+  CHECK(at != NULL);
+  memcpy(out, at + strlen("\"fireemu_session_epoch\":\""), 64U);
+  out[64] = '\0';
+}
+
+/* Claims of `u1` for p1, fresh, with `firebase` as given (NULL: no member). */
+static const char *s6_claims(w1_env_t *x, const char *firebase) {
+  char *out = (char *)femu_arena_alloc(&x->e.arena, 1024U);
+  CHECK(out != NULL);
+  int n = snprintf(out, 1024U,
+                   "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"auth_time\":%lld,\"user_id\":\"u1\","
+                   "\"sub\":\"u1\",\"iat\":%lld,\"exp\":%lld%s%s}",
+                   (long long)x->now_s - 10, (long long)x->now_s - 10, (long long)x->now_s + 3590,
+                   firebase != NULL ? ",\"firebase\":" : "", firebase != NULL ? firebase : "");
+  CHECK(n > 0 && n < 1024);
+  return out;
+}
+
+/* A token of `claims`: signed by the session while it signs, and otherwise unsigned in the shape it issues. */
+static const char *s6_token(w1_env_t *x, bool signing, const char *claims) {
+  if (!signing) return sa2_make_jwt(&x->e.arena, S6_ISSUED_HEADER, claims, NULL);
+  return w1_sign(x, w1_header(x, W1_ALG_RS256, W1_KID_SESSION), claims, W1_SIG_SESSION);
+}
+
+/* The `firebase` claim's shapes. A token names a tenant only with a string `firebase.tenant` (reference: Storage
+   `principal_or_message` and Firestore `rules.rs` read it with `as_str`, and `validate_token_claims` compares
+   `as_str` with the store's tenant): a `firebase` that is missing, not an object, or an object whose `tenant` is no
+   string, is a project token, judged against the project's accounts and session epoch. A string names that tenant,
+   the empty one included (no tenant on Storage). Under an unsigned strict session the project's epoch, or the named
+   tenant's, must be the one the token carries. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_firebase_claim_shapes(void) {
+  static const char *const k_project_shapes[] = {NULL, "\"yes\"", "[]", "7", "null", "{}", "{\"tenant\":7}",
+                                                 "{\"tenant\":null}", "{\"tenant\":{}}", "{\"tenant\":true}",
+                                                 "{\"tenant\":[\"a\"]}"};
+  for (int cfg = 0; cfg < 3; cfg++) {
+    bool strict = cfg != 1, signing = cfg != 2;
+    w1_env_t x;
+    w1_open_with(&x, strict, signing);
+    const char *a = w1_tenant(&x, "s6-tenant-a");
+    const char *tok_a = s6_tenant_account(&x, a, "a@example.com");
+    char project_epoch[65] = "", tenant_epoch[65] = "";
+    if (!signing) {
+      CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+      s6_epoch_of(&x, sa2_member(&x.e, "idToken"), project_epoch);
+      s6_epoch_of(&x, tok_a, tenant_epoch);
+      CHECK(strcmp(project_epoch, tenant_epoch) != 0);
+    }
+    for (size_t i = 0U; i < sizeof(k_project_shapes) / sizeof(k_project_shapes[0]); i++) {
+      const char *shape = k_project_shapes[i];
+      const char *tok = s6_token(&x, signing, s6_claims(&x, shape));
+      uint16_t st = s6_read(&x, "Firebase", tok), doc = s6_doc(&x, tok);
+      if (signing) {
+        if (st != 200U || doc != 200U) fprintf(stderr, "s6 shape %zu cfg %d: storage %u firestore %u\n", i, cfg, st, doc);
+        CHECK(st == 200U && doc == 200U);
+      } else {
+        /* No epoch: not this session's. */
+        CHECK(st == 401U && w1_storage_has(&x, "invalid ID token: fireemu session epoch does not match") && doc == 403U);
+      }
+    }
+    if (!signing) {
+      /* A tenant claim that is no string, with the project's epoch: a project token of this session. */
+      static const char *const k_with_epoch[] = {"{\"tenant\":7,\"fireemu_session_epoch\":\"%s\"}",
+                                                 "{\"tenant\":null,\"fireemu_session_epoch\":\"%s\"}",
+                                                 "{\"fireemu_session_epoch\":\"%s\"}"};
+      for (size_t i = 0U; i < sizeof(k_with_epoch) / sizeof(k_with_epoch[0]); i++) {
+        char fb[256];
+        snprintf(fb, sizeof(fb), k_with_epoch[i], project_epoch);
+        const char *tok = s6_token(&x, false, s6_claims(&x, fb));
+        CHECK(s6_read(&x, "Firebase", tok) == 200U && s6_doc(&x, tok) == 200U);
+      }
+      /* The project's epoch does not stand for the tenant's, nor the tenant's for the project's; a tenant token
+         without one is not this session's. Its own epoch it is. */
+      char fb[256];
+      snprintf(fb, sizeof(fb), "{\"tenant\":\"%s\",\"fireemu_session_epoch\":\"%s\"}", a, project_epoch);
+      const char *wrong = s6_token(&x, false, s6_claims(&x, fb));
+      CHECK(s6_read(&x, "Firebase", wrong) == 401U && w1_storage_has(&x, "invalid ID token: ") && !w1_storage_has(&x, project_epoch));
+      CHECK(s6_doc(&x, wrong) == 403U);
+      snprintf(fb, sizeof(fb), "{\"tenant\":\"%s\"}", a);
+      const char *missing = s6_token(&x, false, s6_claims(&x, fb));
+      CHECK(s6_read(&x, "Firebase", missing) == 401U && s6_doc(&x, missing) == 403U);
+      snprintf(fb, sizeof(fb), "{\"fireemu_session_epoch\":\"%s\"}", tenant_epoch);
+      const char *crossed = s6_token(&x, false, s6_claims(&x, fb));
+      CHECK(s6_read(&x, "Firebase", crossed) == 401U && s6_doc(&x, crossed) == 403U);
+      snprintf(fb, sizeof(fb), "{\"tenant\":\"%s\",\"fireemu_session_epoch\":\"%s\"}", a, tenant_epoch);
+      const char *right = s6_token(&x, false, s6_claims(&x, fb));
+      CHECK(s6_read(&x, "Firebase", right) == 200U && s6_doc(&x, right) == 200U);
+    } else {
+      /* A signed token carries no epoch; one that does must carry the session's, whatever its tenant claim
+         (`validate_token_claims`: the store's epoch is compared when the token has the claim). The empty tenant is
+         none to Firestore, which then reads the project's epoch. */
+      static const char *const k_bogus[] = {"{\"fireemu_session_epoch\":\"%s\"}", "{\"tenant\":\"\",\"fireemu_session_epoch\":\"%s\"}",
+                                            "{\"tenant\":7,\"fireemu_session_epoch\":\"%s\"}"};
+      for (size_t i = 0U; i < sizeof(k_bogus) / sizeof(k_bogus[0]); i++) {
+        char fb[256];
+        snprintf(fb, sizeof(fb), k_bogus[i], "0000000000000000000000000000000000000000000000000000000000000000");
+        const char *tok = s6_token(&x, true, s6_claims(&x, fb));
+        CHECK(s6_doc(&x, tok) == (strict ? 403U : 401U));
+        CHECK(s6_read(&x, "Firebase", tok) == 401U);
+      }
+    }
+    /* The tenant's own token, as issued, in every configuration. */
+    CHECK(s6_read(&x, "Firebase", tok_a) == 200U && s6_doc(&x, tok_a) == 200U);
+    w1_close(&x);
+  }
 }

@@ -34,8 +34,8 @@ femu_auth_view_account_t femu_auth_view_account(const femu_services_t *svc,
                                                 femu_slice_t uid,
                                                 femu_arena_t *arena);
 
-/* `femu_auth_token_tenant_admitted`: whether the claims' `firebase.tenant` may stand for Firestore (no claim or an
- * empty one; or a tenant that exists or was deleted in this run, whose epoch the token names). */
+/* `femu_auth_token_tenant_admitted`: whether the claims' `firebase.tenant` may stand for Firestore (no claim, one that
+ * is no string, or an empty one; or a tenant that exists or was deleted in this run, whose epoch the token names). */
 bool femu_auth_view_tenant_claim_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
 
 /* `auth_session_epoch_holds` for the project: whether the claims name the session epoch the project is in. */
