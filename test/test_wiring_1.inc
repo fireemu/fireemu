@@ -1589,6 +1589,34 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_epoch(void) {
       uint16_t st = w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", before), "");
       CHECK(st == (exact ? 401U : 200U));
       if (exact) CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 401U);
+      if (exact) {
+        /* The longest token Storage reads (8192 bytes) is judged like any other; one byte more is no token at all
+           (no caller, so the rules deny). Both are unsigned tokens of `u1` without the session epoch, padded in the
+           header and, by spaces, in the claims. */
+        bool seen[2] = {false, false};
+        for (size_t spaces = 0U; spaces < 3U && !(seen[0] && seen[1]); spaces++) {
+          char claims[512];
+          snprintf(claims, sizeof(claims), "{%s\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"u1\",\"iat\":%lld,"
+                                           "\"auth_time\":%lld,\"exp\":%lld}",
+                   spaces == 0U ? "" : spaces == 1U ? " " : "  ", (long long)x.now_s - 10, (long long)x.now_s - 10, (long long)x.now_s + 3590);
+          size_t claims_b64 = (4U * strlen(claims) + 2U) / 3U;
+          for (size_t pad = 5500U; pad < 6100U && !(seen[0] && seen[1]); pad++) {
+            size_t header_len = strlen("{\"alg\":\"none\",\"pad\":\"\"}") + pad;
+            size_t total = (4U * header_len + 2U) / 3U + claims_b64 + 2U;
+            if ((total != 8192U && total != 8193U) || seen[total - 8192U]) continue;
+            char *header = (char *)femu_arena_alloc(&x.e.arena, header_len + 1U);
+            CHECK(header != NULL);
+            snprintf(header, header_len + 1U, "{\"alg\":\"none\",\"pad\":\"%s\"}", w1_run(&x.e.arena, 'a', pad));
+            const char *tok = sa2_make_jwt(&x.e.arena, header, claims, NULL);
+            CHECK(strlen(tok) == total);
+            uint16_t got = w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", tok), "");
+            CHECK(got == (total == 8192U ? 401U : 403U));
+            if (total == 8192U) CHECK(w1_storage_has(&x, "fireemu session epoch does not match"));
+            seen[total - 8192U] = true;
+          }
+        }
+        CHECK(seen[0] && seen[1]);
+      }
       CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
       w1_close(&x);
     }
