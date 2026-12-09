@@ -6322,6 +6322,17 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
 #define AUTH_STRICT_MAX_BODY_BYTES (256U * 1024U)
 
+/* Whether the path is Firestore REST's (`v1/projects/{p}/databases/{d}/documents...`), the one service answered after
+ * Auth on this port (`femu_services_dispatch_http1` step 5). Auth's body bound is the Auth server's alone (reference
+ * server.rs 55 `MAX_BODY_BYTES`); a Firestore document holds up to 1 MiB, so its writes must not meet Auth's 413. No
+ * Auth route has `databases` in that place. */
+static bool auth_path_is_firestore_documents(const femu_rest_path_t *rp) {
+  return rp->segment_count >= 6U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
+         femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
+         femu_slice_eq(rp->segments[3], femu_slice_from_cstr("databases")) &&
+         femu_slice_eq(rp->segments[5], femu_slice_from_cstr("documents"));
+}
+
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -6337,7 +6348,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   /* Strict bounds the body of an Auth request before anything reads it, as the reference does for every route
    * (server.rs 55 `MAX_BODY_BYTES`, 270-275). It is what bounds one `accounts:batchCreate`, which has no row limit
    * under strict, and with it the work a single request can ask of this single-threaded service. */
-  if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len > AUTH_STRICT_MAX_BODY_BYTES) {
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len > AUTH_STRICT_MAX_BODY_BYTES &&
+      !auth_path_is_firestore_documents(rp)) {
     *out_status = 413U;
     *out_reason = "Payload Too Large";
     *out_content_type = "application/json";
