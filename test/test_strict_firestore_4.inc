@@ -3,14 +3,16 @@
    `femu_fs_index_plan`; the corpora under test/data/firestore are copies of the reference's
    `tests/fixtures/lean-index-merge.corpus`, `index-merge-obs2-p1.tsv` and `index-merge-obs2-merges.tsv`.
    test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_STRICT_FIRESTORE_4 and in
-   test/suites/47-strict-firestore-4.suite. */
+   test/suites/47-strict-firestore-4.suite.
+   The second part covers the Rules compiler: a `match` or `service` body holds any number of statements. */
 
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE_4(X) \
   X(test_strict_firestore_4_index_merge_lean_corpus) \
   X(test_strict_firestore_4_index_merge_rows) \
   X(test_strict_firestore_4_index_merge_obs2) \
   X(test_strict_firestore_4_index_missing_report) \
-  X(test_strict_firestore_4_index_properties)
+  X(test_strict_firestore_4_index_properties) \
+  X(test_strict_firestore_4_rules_many_siblings)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -1590,4 +1592,115 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_properties(void) {
   CHECK(report == 0U && missing == 0U && shapes == 0U);
   /* The sequence reaches each outcome often enough to mean something. */
   CHECK(refused >= 50U && merged >= 20U && served >= 200U && shape_merges >= 30U);
+}
+
+/* --- Rules: the number of statements in one body --- */
+
+static char *sf4_read_file(const char *path, size_t *len) {
+  FILE *fp = fopen(path, "rb");
+  CHECK(fp != NULL);
+  CHECK(fseek(fp, 0L, SEEK_END) == 0);
+  long size = ftell(fp);
+  CHECK(size > 0 && fseek(fp, 0L, SEEK_SET) == 0);
+  char *text = (char *)malloc((size_t)size + 1U);
+  CHECK(text != NULL && fread(text, 1U, (size_t)size, fp) == (size_t)size);
+  text[size] = '\0';
+  fclose(fp);
+  *len = (size_t)size;
+  return text;
+}
+
+static uint16_t sf4_get(sf_ctx_t *c, const char *bearer, const char *doc) {
+  char path[256];
+  snprintf(path, sizeof(path), FSC_DOCS "/%s", doc);
+  femu_slice_t rb;
+  return fsc_req(&c->svc, &c->arena, c->now, "GET", path, "", bearer, NULL, &rb);
+}
+
+/* Reference `fireemu-core-rules/src/parse.rs` `body` (lines 887-919) collects the `match`, `function` and `allow`
+ * statements of a body without a bound, and `parse` the services' own statements the same way; the source size (256
+ * KiB) is the only limit. The 65th and later siblings are compiled and decide requests like the first ones: each
+ * rule allows what it names and nothing else. test/data/firestore/fs-rules-main.rules is the ruleset the reference's
+ * FS-RULES production comparison publishes (270 sibling `match` blocks in one body). An allowed get of a missing
+ * document answers 404, a denied one 403. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_many_siblings(void) {
+  enum { SIBLINGS = 200, SERVICE_BLOCKS = 70, ALLOWS = 70 };
+  size_t cap = 65536U, n = 0U;
+  char *rules = (char *)malloc(cap);
+  CHECK(rules != NULL);
+  n = sf4_appendf(rules, cap, n, "rules_version = '2'; service cloud.firestore {");
+  for (int i = 0; i < SERVICE_BLOCKS; i++) {
+    n = sf4_appendf(rules, cap, n, " match /databases/{db}/documents/s%d/{d} { allow get: if request.auth != null; }", i);
+  }
+  n = sf4_appendf(rules, cap, n, " match /databases/{db}/documents {");
+  for (int i = 0; i < SIBLINGS; i++) {
+    n = sf4_appendf(rules, cap, n, " match /c%d/{d} { allow get: if request.auth.uid == 'u%d'; }", i, i);
+  }
+  n = sf4_appendf(rules, cap, n, " match /many/{d} {");
+  for (int i = 0; i < ALLOWS; i++) n = sf4_appendf(rules, cap, n, " allow get: if d == 'k%d';", i);
+  (void)sf4_appendf(rules, cap, n, " } } }");
+  size_t main_len = 0U;
+  char *main_rules = sf4_read_file("test/data/firestore/fs-rules-main.rules", &main_len);
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(rules), NULL, NULL) == FEMU_CEL_OK);
+    static const int k_probe[] = {0, 63, 64, 65, 127, 128, SIBLINGS - 1};
+    for (size_t k = 0U; k < sizeof(k_probe) / sizeof(k_probe[0]); k++) {
+      char doc[64], uid[32], other[32];
+      snprintf(doc, sizeof(doc), "c%d/x", k_probe[k]);
+      snprintf(uid, sizeof(uid), "u%d", k_probe[k]);
+      snprintf(other, sizeof(other), "u%d", k_probe[k] + 1);
+      CHECK(sf4_get(&c, sf_user(&c, uid), doc) == 404U);
+      CHECK(sf4_get(&c, sf_user(&c, other), doc) == 403U);
+      CHECK(sf4_get(&c, NULL, doc) == 403U);
+    }
+    /* No rule names the collection after the last sibling. */
+    CHECK(sf4_get(&c, sf_user(&c, "u200"), "c200/x") == 403U);
+    CHECK(sf4_get(&c, sf_user(&c, "u0"), "s0/x") == 404U && sf4_get(&c, NULL, "s0/x") == 403U);
+    CHECK(sf4_get(&c, sf_user(&c, "u0"), "s64/x") == 404U && sf4_get(&c, NULL, "s64/x") == 403U);
+    CHECK(sf4_get(&c, sf_user(&c, "u0"), "s69/x") == 404U && sf4_get(&c, NULL, "s69/x") == 403U);
+    CHECK(sf4_get(&c, sf_user(&c, "u0"), "s70/x") == 403U);
+    CHECK(sf4_get(&c, NULL, "many/k0") == 404U && sf4_get(&c, NULL, "many/k63") == 404U);
+    CHECK(sf4_get(&c, NULL, "many/k64") == 404U && sf4_get(&c, NULL, "many/k69") == 404U);
+    CHECK(sf4_get(&c, NULL, "many/k70") == 403U && sf4_get(&c, NULL, "many/other") == 403U);
+
+    /* What the compiler does bound is still refused past the 64th sibling, and a refused ruleset leaves the
+     * published one deciding: a syntax error in the 150th block, a 12th level of nesting in the 100th one, and a
+     * source of 256 KiB. */
+    {
+      size_t bad_cap = 400000U, m = 0U;
+      char *bad = (char *)malloc(bad_cap);
+      CHECK(bad != NULL);
+      m = sf4_appendf(bad, bad_cap, 0U, "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents {");
+      for (int i = 0; i < 150; i++) m = sf4_appendf(bad, bad_cap, m, " match /c%d/{d} { allow get: if true; }", i);
+      size_t stem = m;
+      (void)sf4_appendf(bad, bad_cap, stem, " match /open/{d} { allow get: if ; } } }");
+      CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(bad), NULL, NULL) == FEMU_CEL_ERR_SYNTAX);
+      m = stem;
+      for (int i = 0; i < 11; i++) m = sf4_appendf(bad, bad_cap, m, " match /n%d {", i);
+      m = sf4_appendf(bad, bad_cap, m, " match /open/{d} { allow get: if true; }");
+      for (int i = 0; i < 11; i++) m = sf4_appendf(bad, bad_cap, m, " }");
+      (void)sf4_appendf(bad, bad_cap, m, " } }");
+      CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(bad), NULL, NULL) == FEMU_CEL_ERR_MATCH_LIMIT);
+      m = stem;
+      for (int i = 0; m < 262144U; i++) m = sf4_appendf(bad, bad_cap, m, " match /open%d/{d} { allow get: if true; }", i);
+      (void)sf4_appendf(bad, bad_cap, m, " } }");
+      CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(bad), NULL, NULL) == FEMU_CEL_ERR_SOURCE_TOO_LARGE);
+      free(bad);
+      CHECK(sf4_get(&c, NULL, "open/x") == 403U && sf4_get(&c, NULL, "open0/x") == 403U);
+      CHECK(sf4_get(&c, sf_user(&c, "u65"), "c65/x") == 404U && sf4_get(&c, NULL, "c65/x") == 403U);
+    }
+
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_bytes((const uint8_t *)main_rules, main_len), NULL, NULL) == FEMU_CEL_OK);
+    /* The first block (the marker) and the last two (`fsr-pub` for signed-in users, `fsr-pub-open`) all decide. */
+    CHECK(sf4_get(&c, NULL, "fsr-marker/main-fb56cb607aad") == 404U);
+    CHECK(sf4_get(&c, NULL, "fsr-marker/alt-7e8c897853ba") == 403U);
+    CHECK(sf4_get(&c, sf_user(&c, "u0"), "fsr-pub/x") == 404U && sf4_get(&c, NULL, "fsr-pub/x") == 403U);
+    CHECK(sf4_get(&c, NULL, "fsr-pub-open/x") == 404U);
+    CHECK(sf4_get(&c, sf_user(&c, "u0"), "fsr-absent/x") == 403U);
+    sf_close(&c);
+  }
+  free(main_rules);
+  free(rules);
 }

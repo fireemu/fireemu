@@ -1583,6 +1583,21 @@ static bool parse_allow_stmt(cel_parser_t *p, cel_allow_compiled_t *out) {
   return true;
 }
 
+/* Makes room for one more element in a body's statement list. The reference collects the `match` and `allow`
+ * statements of a body, and the `match` statements of a service, without a bound (`fireemu-core-rules/src/parse.rs`,
+ * `body` and `parse`); the source size is the limit. The list doubles inside the ruleset's arena, so the abandoned
+ * copies stay below the size of the final one. */
+static bool grow_stmt_list(femu_arena_t *arena, void **items, uint32_t *cap, uint32_t count, size_t elem_size) {
+  if (count < *cap) return true;
+  uint32_t new_cap = *cap == 0U ? 8U : *cap * 2U;
+  void *grown = femu_arena_alloc(arena, (size_t)new_cap * elem_size);
+  if (grown == NULL) return false;
+  if (count > 0U) memcpy(grown, *items, (size_t)count * elem_size);
+  *items = grown;
+  *cap = new_cap;
+  return true;
+}
+
 static bool parse_match_block(cel_parser_t *p,
                               uint32_t parent_scope_id,
                               uint32_t match_depth,
@@ -1625,10 +1640,10 @@ static bool parse_match_block(cel_parser_t *p,
 
   if (!expect_punct(p, "{")) return false;
 
-  cel_allow_compiled_t tmp_allows[64];
-  uint32_t acnt = 0U;
-  cel_match_block_t tmp_children[64];
-  uint32_t ccnt = 0U;
+  cel_allow_compiled_t *allows = NULL;
+  uint32_t acnt = 0U, acap = 0U;
+  cel_match_block_t *children = NULL;
+  uint32_t ccnt = 0U, ccap = 0U;
 
   for (;;) {
     size_t it_at = p->pos;
@@ -1636,14 +1651,14 @@ static bool parse_match_block(cel_parser_t *p,
     if (!next_token(p, &t)) return false;
     if (tok_is_punct(&t, "}")) break;
     if (tok_is_ident(&t, "allow")) {
-      if (acnt >= 64U) return p_fail(p, FEMU_CEL_ERR_MATCH_LIMIT, it_at);
-      if (!parse_allow_stmt(p, &tmp_allows[acnt])) return false;
+      if (!grow_stmt_list(&p->rs->arena, (void **)&allows, &acap, acnt, sizeof(*allows))) return p_fail(p, FEMU_CEL_ERR_OOM, it_at);
+      if (!parse_allow_stmt(p, &allows[acnt])) return false;
       acnt++;
     } else if (tok_is_ident(&t, "function")) {
       if (!parse_function_decl(p, my_scope)) return false;
     } else if (tok_is_ident(&t, "match")) {
-      if (ccnt >= 64U) return p_fail(p, FEMU_CEL_ERR_MATCH_LIMIT, it_at);
-      if (!parse_match_block(p, my_scope, new_depth, new_segs, new_caps, &tmp_children[ccnt])) {
+      if (!grow_stmt_list(&p->rs->arena, (void **)&children, &ccap, ccnt, sizeof(*children))) return p_fail(p, FEMU_CEL_ERR_OOM, it_at);
+      if (!parse_match_block(p, my_scope, new_depth, new_segs, new_caps, &children[ccnt])) {
         return false;
       }
       ccnt++;
@@ -1657,17 +1672,9 @@ static bool parse_match_block(cel_parser_t *p,
   out->path = segs;
   out->path_len = scnt;
   out->allow_count = acnt;
-  if (acnt > 0U) {
-    out->allows = (cel_allow_compiled_t *)femu_arena_alloc(&p->rs->arena, acnt * sizeof(cel_allow_compiled_t));
-    if (out->allows == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, m_at);
-    memcpy(out->allows, tmp_allows, acnt * sizeof(cel_allow_compiled_t));
-  }
+  out->allows = allows;
   out->child_count = ccnt;
-  if (ccnt > 0U) {
-    out->children = (cel_match_block_t *)femu_arena_alloc(&p->rs->arena, ccnt * sizeof(cel_match_block_t));
-    if (out->children == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, m_at);
-    memcpy(out->children, tmp_children, ccnt * sizeof(cel_match_block_t));
-  }
+  out->children = children;
   return true;
 }
 
@@ -2204,8 +2211,8 @@ femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
 
     if (!expect_punct(&p, "{")) goto fail;
 
-    cel_match_block_t svc_blocks[64];
-    uint32_t bcnt = 0U;
+    cel_match_block_t *svc_blocks = NULL;
+    uint32_t bcnt = 0U, bcap = 0U;
     for (;;) {
       size_t it_at = p.pos;
       cel_tok_t bt;
@@ -2214,8 +2221,8 @@ femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
       if (tok_is_ident(&bt, "function")) {
         if (!parse_function_decl(&p, svc_scope)) goto fail;
       } else if (tok_is_ident(&bt, "match")) {
-        if (bcnt >= 64U) {
-          p_fail(&p, FEMU_CEL_ERR_MATCH_LIMIT, it_at);
+        if (!grow_stmt_list(&rs->arena, (void **)&svc_blocks, &bcap, bcnt, sizeof(*svc_blocks))) {
+          p_fail(&p, FEMU_CEL_ERR_OOM, it_at);
           goto fail;
         }
         if (!parse_match_block(&p, svc_scope, 0U, 0U, 0U, &svc_blocks[bcnt])) goto fail;
@@ -2230,15 +2237,7 @@ femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
     tmp_services[scnt].kind = skind;
     tmp_services[scnt].root_scope_id = svc_scope;
     tmp_services[scnt].block_count = bcnt;
-    tmp_services[scnt].blocks = NULL;
-    if (bcnt > 0U) {
-      tmp_services[scnt].blocks = (cel_match_block_t *)femu_arena_alloc(&rs->arena, bcnt * sizeof(cel_match_block_t));
-      if (tmp_services[scnt].blocks == NULL) {
-        p_fail(&p, FEMU_CEL_ERR_OOM, kw_at);
-        goto fail;
-      }
-      memcpy(tmp_services[scnt].blocks, svc_blocks, bcnt * sizeof(cel_match_block_t));
-    }
+    tmp_services[scnt].blocks = svc_blocks;
     scnt++;
   }
 
