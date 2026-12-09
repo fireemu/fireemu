@@ -8,7 +8,9 @@
   X(test_mut_appcheck_observations)              \
   X(test_mut_appcheck_observed_table)            \
   X(test_mut_appcheck_gates)                     \
-  X(test_mut_appcheck_routes_and_tokens)
+  X(test_mut_appcheck_routes_and_tokens)         \
+  X(test_mut_storage_rules_resource)             \
+  X(test_mut_storage_principal)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -944,5 +946,245 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_routes_and_tokens(void) {
   }
 
   femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
+/* --- Storage --- */
+
+/* Loads rules that let every read through `read_cond` and every write through. */
+static void mst_rules(sp_world_t *w, const char *read_cond) {
+  char src[4096];
+  int n = snprintf(src, sizeof(src),
+                   "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n"
+                   "    match /{all=**} { allow read: if %s; allow write: if true; }\n  }\n}\n",
+                   read_cond);
+  CHECK(n > 0 && (size_t)n < sizeof(src));
+  CHECK(femu_services_set_storage_rules(w->svc, femu_slice_from_bytes((const uint8_t *)src, (size_t)n), NULL, NULL) ==
+        FEMU_CEL_OK);
+}
+
+/* One request on the Storage port with the project as a slice, so a test can place bytes just past it. */
+static uint16_t mst_call(sp_world_t *w, femu_slice_t project, const char *method, const char *path, const char *query,
+                         const femu_http_header_t *hdrs, size_t hdr_cnt, femu_slice_t body) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr(method);
+  req.path_raw = femu_slice_from_cstr(path);
+  req.query_raw = femu_slice_from_cstr(query != NULL ? query : "");
+  for (size_t i = 0U; i < hdr_cnt; i++) req.headers[i] = hdrs[i];
+  req.header_count = hdr_cnt;
+  req.body = body;
+  const char *rsn = NULL;
+  w->status = 0U;
+  w->ct = NULL;
+  w->xhc = 0U;
+  CHECK(femu_storage_serve_http1(w->svc, &req, project, femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &w->status,
+                                 &rsn, &w->ct, w->xh, 16U, &w->xhc, &w->body));
+  return w->status;
+}
+
+/* An anonymous or credentialed Firebase-dialect metadata read of `path` under `read_cond`. */
+static uint16_t mst_read(sp_world_t *w, const char *read_cond, const char *path, femu_slice_t authorization) {
+  mst_rules(w, read_cond);
+  femu_http_header_t h = {femu_slice_from_cstr("Authorization"), authorization};
+  return sp_call(w, "GET", path, "", &h, authorization.ptr != NULL ? 1U : 0U, femu_slice_from_cstr(""));
+}
+
+static bool mst_field(const sp_world_t *w, const char *key, char *out, size_t cap) {
+  static char body[16384];
+  if (w->body.len >= sizeof(body)) return false;
+  memcpy(body, w->body.ptr, w->body.len);
+  body[w->body.len] = '\0';
+  return m6_json_extract_string_field(body, key, out, cap);
+}
+
+static size_t mst_b64_len(size_t n) { return (n * 4U + 2U) / 3U; }
+
+/* An unsigned (`alg: none`) token of exactly `target` bytes: `claims_head` (an open JSON object) gets a padding
+ * claim, and the header is chosen so that the encoded length can land on the target. */
+static const char *mst_sized_token(femu_arena_t *arena, const char *claims_head, size_t target) {
+  static const char *const k_headers[] = {"{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"alg\":\"none\"}",
+                                          "{\"alg\":\"none\",\"typ\":\"JW\"}"};
+  size_t head = strlen(claims_head);
+  for (size_t h = 0U; h < sizeof(k_headers) / sizeof(k_headers[0]); h++) {
+    size_t hl = mst_b64_len(strlen(k_headers[h]));
+    for (size_t k = 0U; hl + 2U + mst_b64_len(head + 8U + k) <= target; k++) {
+      if (hl + 2U + mst_b64_len(head + 8U + k) != target) continue;
+      char *claims = (char *)femu_arena_alloc(arena, head + 9U + k);
+      CHECK(claims != NULL);
+      memcpy(claims, claims_head, head);
+      memcpy(claims + head, ",\"p\":\"", 6U);
+      memset(claims + head + 6U, 'q', k);
+      memcpy(claims + head + 6U + k, "\"}", 3U);
+      const char *tok = it_unsigned(arena, k_headers[h], claims);
+      CHECK(strlen(tok) == target);
+      return tok;
+    }
+  }
+  CHECK(false);
+  return "";
+}
+
+/* Claims nested so that the innermost value sits at `depth` (the payload itself is depth 0). */
+static const char *mst_nested(char *buf, size_t cap, size_t depth) {
+  size_t n = 0U;
+  for (size_t i = 1U; i < depth; i++) n += (size_t)snprintf(buf + n, cap - n, "{\"n\":");
+  n += (size_t)snprintf(buf + n, cap - n, "1");
+  for (size_t i = 1U; i < depth; i++) n += (size_t)snprintf(buf + n, cap - n, "}");
+  CHECK(n < cap);
+  return buf;
+}
+
+/* `resource` as the rules see it: each field, the decimal checksum, the custom metadata without the download
+ * tokens, and null for the unset optional headers. Each check is paired with one the rules must refuse. */
+static FEMU_TEST_NOINLINE void test_mut_storage_rules_resource(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  femu_slice_t anon = {NULL, 0U};
+
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=r%2Fx.txt", NULL, "text/plain",
+                "hello") == 200U);
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/r%2Fx.txt", "", NULL, "application/json",
+                "{\"cacheControl\":\"x\",\"metadata\":{\"a\":\"1\",\"b\":\"2\"}}") == 200U);
+  char gen[32], crc_b64[16];
+  CHECK(mst_field(&w, "generation", gen, sizeof(gen)) && mst_field(&w, "crc32c", crc_b64, sizeof(crc_b64)));
+  femu_slice_t raw;
+  CHECK(femu_base64_std_decode(femu_slice_from_cstr(crc_b64), &arena, &raw) == FEMU_CRYPTO_OK && raw.len == 4U);
+  uint32_t crc = ((uint32_t)raw.ptr[0] << 24U) | ((uint32_t)raw.ptr[1] << 16U) | ((uint32_t)raw.ptr[2] << 8U) |
+                 (uint32_t)raw.ptr[3];
+  CHECK(crc != 0U);
+  char gen_ok[96], gen_bad[96], crc_ok[96], crc_bad[96];
+  snprintf(gen_ok, sizeof(gen_ok), "resource.generation == %s", gen);
+  snprintf(gen_bad, sizeof(gen_bad), "resource.generation == %s + 1", gen);
+  snprintf(crc_ok, sizeof(crc_ok), "resource.crc32c == '%u'", (unsigned)crc);
+  snprintf(crc_bad, sizeof(crc_bad), "resource.crc32c == '%u'", (unsigned)(crc + 1U));
+  const struct {
+    const char *cond;
+    uint16_t status;
+  } k_checks[] = {
+      {"resource.name == 'r/x.txt'", 200U},
+      {"resource.name == 'r/x.tx'", 403U},
+      {"resource.bucket == 'b1'", 200U},
+      {"resource.bucket == 'b2'", 403U},
+      {"resource.size == 5", 200U},
+      {"resource.size == 6", 403U},
+      {"resource.metageneration == 3", 200U}, /* Upload, patch, and the first read minted a download token */
+      {"resource.metageneration == 2", 403U},
+      {gen_ok, 200U},
+      {gen_bad, 403U},
+      {crc_ok, 200U},
+      {crc_bad, 403U},
+      {"resource.crc32c == '0'", 403U},
+      {"resource.metadata.size() == 2", 200U},
+      {"resource.metadata.size() == 1", 403U},
+      {"resource.metadata.a == '1' && resource.metadata.b == '2'", 200U},
+      {"resource.metadata.b == '1'", 403U},
+      {"resource.cacheControl == 'x'", 200U},
+      {"resource.cacheControl == null", 403U},
+      {"resource.contentLanguage == null", 200U},
+      {"resource.contentLanguage == ''", 403U},
+      {"resource.contentType == 'text/plain'", 200U},
+      {"resource != null", 200U},
+      {"resource == null", 403U},
+  };
+  for (size_t i = 0U; i < sizeof(k_checks) / sizeof(k_checks[0]); i++) {
+    uint16_t st = mst_read(&w, k_checks[i].cond, "/v0/b/b1/o/r%2Fx.txt", anon);
+    if (st != k_checks[i].status) {
+      fprintf(stderr, "resource check %zu (%s): %u\n", i, k_checks[i].cond, st);
+      CHECK(false);
+    }
+  }
+
+  /* One custom entry is a map of one; the Firebase dialect's download tokens are never part of the map. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=r%2Fone.txt", NULL, "text/plain", "1") ==
+        200U);
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/r%2Fone.txt", "", NULL, "application/json",
+                "{\"metadata\":{\"k\":\"v\"}}") == 200U);
+  CHECK(mst_read(&w, "resource.metadata.size() == 1 && resource.metadata.k == 'v'", "/v0/b/b1/o/r%2Fone.txt", anon) ==
+        200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=r%2Ffb.txt", "Bearer owner", "text/plain", "fb") == 200U);
+  CHECK(mst_read(&w, "resource.metadata.size() == 0", "/v0/b/b1/o/r%2Ffb.txt", anon) == 200U);
+  CHECK(mst_read(&w, "!('firebaseStorageDownloadTokens' in resource.metadata)", "/v0/b/b1/o/r%2Ffb.txt", anon) == 200U);
+
+  /* A read of an object that does not exist sees a null `resource`. */
+  CHECK(mst_read(&w, "resource == null", "/v0/b/b1/o/r%2Fnone.txt", anon) == 404U);
+  CHECK(mst_read(&w, "resource != null", "/v0/b/b1/o/r%2Fnone.txt", anon) == 403U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* The caller from `Authorization`: the scheme words at their exact lengths, the 8192-byte token cap on both
+ * paths, the Auth emulator's path for the emulator's own project and the decoded unsigned token for any other,
+ * which converts claims to at most 16 levels. */
+static FEMU_TEST_NOINLINE void test_mut_storage_principal(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  svc.project_id = femu_slice_from_cstr("p1");
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=r%2Fx.txt", "Bearer owner", "text/plain", "x") == 200U);
+  static const char kPath[] = "/v0/b/b1/o/r%2Fx.txt";
+  static const char kAnon[] = "request.auth == null";
+  static const char kUser[] = "request.auth != null && request.auth.uid == 'u1'";
+
+  /* The scheme words alone (an empty token) are an anonymous caller; one byte short is no scheme. */
+  CHECK(mst_read(&w, kAnon, kPath, femu_slice_from_cstr("Bearer ")) == 200U);
+  CHECK(mst_read(&w, kAnon, kPath, femu_slice_from_cstr("Firebase ")) == 200U);
+  static const char kBearerOwner[] = "Bearer owner";
+  static const char kFirebaseX[] = "Firebase x";
+  CHECK(mst_read(&w, kAnon, kPath, femu_slice_from_bytes((const uint8_t *)kBearerOwner, 6U)) == 401U);
+  CHECK(mst_read(&w, kAnon, kPath, femu_slice_from_bytes((const uint8_t *)kFirebaseX, 8U)) == 401U);
+  CHECK(mst_read(&w, kAnon, kPath, femu_slice_from_cstr("Basic x")) == 401U);
+
+  /* Claims reach the rules whole, the last one included. */
+  static char bearer[8400];
+  static const char kNone[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+  snprintf(bearer, sizeof(bearer), "Bearer %s",
+           it_unsigned(&arena, kNone, "{\"aud\":\"other\",\"sub\":\"u1\",\"n\":1,\"z\":\"last\"}"));
+  CHECK(mst_read(&w, "request.auth.token.n == 1 && request.auth.token.z == 'last'", kPath, femu_slice_from_cstr(bearer)) ==
+        200U);
+  CHECK(mst_read(&w, "request.auth.token.z == 'first'", kPath, femu_slice_from_cstr(bearer)) == 403U);
+
+  /* Nesting: 16 levels convert, 17 are a malformed token on the decoded path. The emulator's own project
+   * (`aud` p1) goes through the Auth emulator's reading instead, which has no such limit. */
+  char nest[256], claims[512];
+  snprintf(claims, sizeof(claims), "{\"aud\":\"other\",\"sub\":\"u1\",\"n\":%s}", mst_nested(nest, sizeof(nest), 16U));
+  snprintf(bearer, sizeof(bearer), "Bearer %s", it_unsigned(&arena, kNone, claims));
+  CHECK(mst_read(&w, kUser, kPath, femu_slice_from_cstr(bearer)) == 200U);
+  snprintf(claims, sizeof(claims), "{\"aud\":\"other\",\"sub\":\"u1\",\"n\":%s}", mst_nested(nest, sizeof(nest), 17U));
+  snprintf(bearer, sizeof(bearer), "Bearer %s", it_unsigned(&arena, kNone, claims));
+  CHECK(mst_read(&w, kUser, kPath, femu_slice_from_cstr(bearer)) == 401U);
+  snprintf(claims, sizeof(claims), "{\"aud\":\"p1\",\"sub\":\"u1\",\"n\":%s}", mst_nested(nest, sizeof(nest), 17U));
+  snprintf(bearer, sizeof(bearer), "Bearer %s", it_unsigned(&arena, kNone, claims));
+  CHECK(mst_read(&w, kUser, kPath, femu_slice_from_cstr(bearer)) == 200U);
+
+  /* The 8192-byte cap: at the cap both paths read the token, one byte over it is anonymous. */
+  snprintf(claims, sizeof(claims), "{\"aud\":\"p1\",\"sub\":\"u1\",\"n\":%s", mst_nested(nest, sizeof(nest), 17U));
+  snprintf(bearer, sizeof(bearer), "Bearer %s", mst_sized_token(&arena, claims, 8192U));
+  CHECK(mst_read(&w, kUser, kPath, femu_slice_from_cstr(bearer)) == 200U);
+  snprintf(bearer, sizeof(bearer), "Bearer %s", mst_sized_token(&arena, "{\"aud\":\"other\",\"sub\":\"u1\"", 8192U));
+  CHECK(mst_read(&w, kUser, kPath, femu_slice_from_cstr(bearer)) == 200U);
+  snprintf(bearer, sizeof(bearer), "Bearer %s", mst_sized_token(&arena, "{\"aud\":\"other\",\"sub\":\"u1\"", 8193U));
+  CHECK(mst_read(&w, kUser, kPath, femu_slice_from_cstr(bearer)) == 403U);
+  CHECK(mst_read(&w, kAnon, kPath, femu_slice_from_cstr(bearer)) == 200U);
+  snprintf(bearer, sizeof(bearer), "Bearer %s", mst_sized_token(&arena, "{\"aud\":\"p1\",\"sub\":\"u1\"", 8193U));
+  CHECK(mst_read(&w, kAnon, kPath, femu_slice_from_cstr(bearer)) == 200U);
+
+  /* With no ruleset, a project whose ID starts with `demo-` is open, whatever follows the ID in memory. */
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(mst_call(&w, femu_slice_from_cstr("demo-"), "GET", kPath, "", NULL, 0U, femu_slice_from_cstr("")) == 200U);
+  static const char kDemoX[] = "demo-x";
+  CHECK(mst_call(&w, femu_slice_from_bytes((const uint8_t *)kDemoX, 4U), "GET", kPath, "", NULL, 0U,
+                 femu_slice_from_cstr("")) == 403U);
+  CHECK(mst_call(&w, femu_slice_from_cstr("demo"), "GET", kPath, "", NULL, 0U, femu_slice_from_cstr("")) == 403U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
 }

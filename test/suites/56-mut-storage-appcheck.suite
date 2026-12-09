@@ -6,3 +6,5 @@ test_mut_appcheck_observations
 test_mut_appcheck_observed_table
 test_mut_appcheck_gates
 test_mut_appcheck_routes_and_tokens
+test_mut_storage_rules_resource
+test_mut_storage_principal
