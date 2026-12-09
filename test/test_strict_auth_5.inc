@@ -20,7 +20,8 @@
   X(test_strict_auth_5_legacy_token_pict) \
   X(test_strict_auth_5_legacy_token_routes) \
   X(test_strict_auth_5_session_cookie_duration) \
-  X(test_strict_auth_5_mfa_refusal_shape)
+  X(test_strict_auth_5_mfa_refusal_shape) \
+  X(test_strict_auth_5_wipe_starts_epoch)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1257,6 +1258,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_cookie_duration(void) 
     CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1701216600"));
     CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":\"301\"}", tok)) == 200U);
     CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1700007301"));
+    /* Unsigned, the cookie names the session epoch of the ID token it was made from. */
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), sa5_fmt(&e, "\"fireemu_session_epoch\":\"%s\"", sa4_token_epoch(&e, tok))));
     sac_close(&e);
   }
   /* The emulator profile: zero and text that is no number are two weeks, a fraction is cut. */
@@ -1311,6 +1314,62 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_refusal_shape(void) {
                     "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
     st = sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok));
     CHECK(st == 200U && sac_has(&e, "\"totpSessionInfo\":{"));
+    sac_close(&e);
+  }
+}
+
+/* The project's account wipe starts another session epoch under strict (store.rs `clear` 2223-2249:
+   `lifecycle_epoch = epoch.next()`): a token issued before it is not the token of an account made again under the
+   same local ID, whether an ID token or a legacy token. The project's tenants are other stores and keep theirs. The
+   emulator profile's tokens carry no epoch and are taken as the official emulator takes them. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_wipe_starts_epoch(void) {
+  static const char kWipe[] = "/emulator/v1/projects/p1/accounts";
+  static const char kAccount[] = "{\"localId\":\"wp1\",\"email\":\"wp1@example.com\",\"password\":\"password123\"}";
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    bool strict = profile == (int)SAC_STRICT;
+    sa2_at(&e, SA5_LEGACY_T0, 0U);
+    sa3_allow_tenants(&e);
+    const char *tenant = sat_create(&e, "{\"displayName\":\"wp-tenant\",\"allowPasswordSignup\":true}");
+    const char *tenant_token = sa3_victim(&e, tenant, "wp1", "wpt@example.com", NULL);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
+    const char *secure = sa2_member(&e, "idToken");
+    const char *before = strict ? sa4_token_epoch(&e, secure) : NULL;
+    const char *legacy = strict ? sa5_legacy_sign_in(&e, "wp1@example.com") : secure;
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, secure, NULL)) == 200U);
+
+    for (int wipe = 0; wipe < 2; wipe++) {
+      CHECK(sac_req(&e, "DELETE", kWipe, "", NULL, "") == 200U);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
+      uint16_t st = sac_client(&e, "lookup", sat_token_body(&e, secure, NULL));
+      if (strict) CHECK(sa2_refused_with(&e, st, "INVALID_ID_TOKEN"));
+      else CHECK(st == 200U);
+      if (strict) {
+        /* The store honours legacy tokens again once it issues one; the earlier one stays refused. */
+        const char *again = sa5_legacy_sign_in(&e, "wp1@example.com");
+        CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, legacy, NULL)), "INVALID_ID_TOKEN"));
+        CHECK(sac_client(&e, "lookup", sat_token_body(&e, again, NULL)) == 200U);
+        CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
+        const char *fresh = sa2_member(&e, "idToken");
+        const char *after = sa4_token_epoch(&e, fresh);
+        /* Each wipe is another epoch, never an earlier one. */
+        CHECK(after != NULL && strcmp(after, before) != 0 && strcmp(after, sa4_token_epoch(&e, secure)) != 0);
+        CHECK(sac_client(&e, "lookup", sat_token_body(&e, fresh, NULL)) == 200U);
+        before = after;
+      }
+      /* The tenant's session is the tenant's. */
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, tenant_token, tenant)) == 200U && sac_has(&e, "wpt@example.com"));
+    }
+    /* A reset after wipes is another epoch still. */
+    if (strict) {
+      CHECK(femu_services_reset_all(&e.svc));
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
+      CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
+      const char *reset_epoch = sa4_token_epoch(&e, sa2_member(&e, "idToken"));
+      CHECK(reset_epoch != NULL && strcmp(reset_epoch, before) != 0 && strcmp(reset_epoch, sa4_token_epoch(&e, secure)) != 0);
+    }
     sac_close(&e);
   }
 }

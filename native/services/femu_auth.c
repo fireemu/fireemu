@@ -3534,6 +3534,18 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
     femu_btree_destroy(&empty_auth);
     return false;
   }
+  /* The project's wipe starts another session epoch (`clear`, store.rs 2246-2248): an unsigned strict token issued
+   * before it names the old one. A tenant's wipe, which runs in the tenant's store, records nothing: its epoch is
+   * read from the project's side as well (`auth_session_epoch_text`), where the tenant's store is not at hand. */
+  if (auth_tenant_current().len == 0U) {
+    char count[24];
+    int n = snprintf(count, sizeof(count), "%" PRIu64, auth_project_wipe_count(&svc->auth_store) + 1ULL);
+    femu_slice_t text = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)count, (size_t)n));
+    if (text.ptr == NULL || femu_btree_upsert(&empty_auth, femu_slice_from_cstr(FEMU_AUTH_WIPE_COUNT_KEY), text, NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&empty_auth);
+      return false;
+    }
+  }
   femu_btree_adopt_fork(&svc->auth_store, &empty_auth);
   return true;
 }

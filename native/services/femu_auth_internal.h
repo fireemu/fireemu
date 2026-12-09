@@ -415,6 +415,11 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
 /* The session epoch of the running scope (the project, or the tenant the request is in) as an ID token names it in
  * `firebase.fireemu_session_epoch`: 64 hex digits and a NUL. A reset and a restore start another epoch. */
 void auth_session_epoch_text(const femu_services_t *svc, char out[65]);
+/* How many times the project's accounts were wiped (`DELETE /emulator/v1/projects/{p}/accounts`) since the store was
+ * last replaced, as the project store records it under FEMU_AUTH_WIPE_COUNT_KEY: each wipe is another epoch of the
+ * project (store.rs `clear`: `lifecycle_epoch = epoch.next()`). Zero when none is recorded. */
+#define FEMU_AUTH_WIPE_COUNT_KEY "epoch/wipes"
+uint64_t auth_project_wipe_count(const femu_cow_btree_t *project_store);
 /* Whether an ID token's claims name the running scope's epoch (jwt.rs `validate_token_claims`, WrongSessionEpoch).
  * A token without the claim is refused under strict and taken as a foreign unsigned token by the emulator profile. */
 bool auth_session_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims);

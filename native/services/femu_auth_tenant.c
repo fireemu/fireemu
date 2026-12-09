@@ -543,13 +543,31 @@ static void tn_epoch_text(const femu_services_t *svc, uint64_t incarnation, femu
   memcpy(msg, kLabel, sizeof(kLabel));
   femu_tx_pack_u64_be(msg + sizeof(kLabel), svc->auth_session_epoch);
   femu_tx_pack_u64_be(msg + sizeof(kLabel) + 8U, incarnation);
-  if (tenant.len > 0U) memcpy(msg + sizeof(kLabel) + 16U, tenant.ptr, tenant.len);
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) + 16U + tenant.len), mac);
+  size_t scope_len = tenant.len;
+  if (tenant.len > 0U) {
+    memcpy(msg + sizeof(kLabel) + 16U, tenant.ptr, tenant.len);
+  } else {
+    /* The project: every wipe of its accounts is another epoch. With none it is the epoch it always was. A tenant's
+     * message is told apart by its incarnation, which is never the project's zero. */
+    uint64_t wipes = auth_project_wipe_count(&svc->auth_store);
+    if (wipes > 0ULL) {
+      femu_tx_pack_u64_be(msg + sizeof(kLabel) + 16U, wipes);
+      scope_len = 8U;
+    }
+  }
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) + 16U + scope_len), mac);
   for (size_t i = 0U; i < 32U; i++) {
     out[2U * i] = kHex[mac[i] >> 4];
     out[2U * i + 1U] = kHex[mac[i] & 15U];
   }
   out[64] = '\0';
+}
+
+uint64_t auth_project_wipe_count(const femu_cow_btree_t *project_store) {
+  femu_slice_t stored;
+  uint64_t count = 0ULL;
+  if (!femu_btree_get(project_store, femu_slice_from_cstr(FEMU_AUTH_WIPE_COUNT_KEY), &stored) || !tn_parse_u64(stored, &count, NULL)) return 0ULL;
+  return count;
 }
 
 void auth_session_epoch_text(const femu_services_t *svc, char out[65]) {
