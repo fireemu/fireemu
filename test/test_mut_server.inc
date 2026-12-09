@@ -24,7 +24,9 @@
   X(test_mut_server_fn_startup_admission) \
   X(test_mut_server_fn_callable_verified_headers) \
   X(test_mut_server_h2_held_all_slots) \
-  X(test_mut_server_h2_stream_window_update)
+  X(test_mut_server_h2_stream_window_update) \
+  X(test_mut_server_h2_bidi_content_length) \
+  X(test_mut_server_answer_in_same_turn)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1330,5 +1332,87 @@ static FEMU_TEST_NOINLINE void test_mut_server_h2_stream_window_update(void) {
   ms_window_updates(&rx, from, 1U, &count, &zero, &sum);
   CHECK(count == 1U && zero == 0U && sum == 1U);
   close(fd);
+  femu_server_destroy(&srv);
+}
+
+/* --- `process_bidi_stream_data`: a bidi stream's input checks --- */
+
+/* A Write stream whose DATA ends short of its declared `content-length` is reset with PROTOCOL_ERROR (RFC 9113
+ * 8.1.1) before any of its messages is handled. */
+static FEMU_TEST_NOINLINE void test_mut_server_h2_bidi_content_length(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static const char kWrite[] = "/google.firestore.v1.Firestore/Write";
+  static const char kDb[] = "projects/demo-txw/databases/(default)";
+  static uint8_t frames[1024], in[16384];
+  for (int mismatch = 0; mismatch <= 1; mismatch++) {
+    uint8_t hb[256];
+    size_t b = 0U;
+    hb[b++] = 0x83U;
+    hb[b++] = 0x86U;
+    b += ms_hp_lit(hb + b, 4U, (const uint8_t *)kWrite, sizeof(kWrite) - 1U);
+    b += ms_hp_lit(hb + b, 31U, (const uint8_t *)"application/grpc", 16U);
+    char cl[8];
+    size_t msg_len = 5U + 2U + sizeof(kDb) - 1U;
+    snprintf(cl, sizeof(cl), "%zu", mismatch ? msg_len + 1U : msg_len);
+    b += ms_hp_lit(hb + b, 28U, (const uint8_t *)cl, strlen(cl));
+    size_t fp = oh_headers_frame(frames, 1U, hb, b);
+    femu_h2_write_frame_header(frames + fp, (uint32_t)msg_len, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 1U);
+    femu_grpc_write_frame_header(frames + fp + 9U, 0U, (uint32_t)(2U + sizeof(kDb) - 1U));
+    frames[fp + 14U] = 0x0AU;
+    frames[fp + 15U] = (uint8_t)(sizeof(kDb) - 1U);
+    memcpy(frames + fp + 16U, kDb, sizeof(kDb) - 1U);
+    fp += 9U + msg_len;
+    size_t got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+    ms_h2_stream_t st[1];
+    ms_h2_streams(in, got, st, 1U);
+    if (mismatch) {
+      CHECK(st[0].rst && st[0].rst_code == FEMU_H2_PROTOCOL_ERROR && st[0].data_frames == 0U);
+    } else {
+      /* The handshake is answered (its stream token), then the half-closed stream ends. */
+      CHECK(!st[0].rst && st[0].data_frames >= 1U && st[0].ended);
+    }
+  }
+  femu_server_destroy(&srv);
+}
+
+/* --- `on_conn_readable`: what one reactor turn does --- */
+
+/* The turn that reads a whole kept-alive request sends its answer: it is readable without another turn. */
+static FEMU_TEST_NOINLINE void test_mut_server_answer_in_same_turn(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[8192];
+  static const char kReq[] = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  for (int port = 0; port < 2; port++) {
+    int fd = m7_connect_loopback(port == 0 ? srv.bound_firestore_port : srv.bound_http_port);
+    for (int spin = 0; spin < 200 && ms_active_conns(&srv) == 0U; spin++) (void)femu_server_step(&srv, 1);
+    CHECK(ms_active_conns(&srv) == 1U);
+    CHECK(write(fd, kReq, sizeof(kReq) - 1U) == (ssize_t)(sizeof(kReq) - 1U));
+    /* One turn: it sees the request (waiting for it if need be) and answers it. */
+    (void)femu_server_step(&srv, 200);
+    size_t got = 0U;
+    for (int spin = 0; spin < 50; spin++) {
+      ssize_t r = read(fd, resp + got, sizeof(resp) - 1U - got);
+      if (r > 0) got += (size_t)r;
+      struct timespec ts = {0, 1000000L};
+      nanosleep(&ts, NULL);
+    }
+    resp[got] = '\0';
+    CHECK(got > 0U && strncmp((const char *)resp, "HTTP/1.1 ", 9U) == 0);
+    close(fd);
+    for (int spin = 0; spin < 200 && ms_active_conns(&srv) > 0U; spin++) (void)femu_server_step(&srv, 1);
+    CHECK(ms_active_conns(&srv) == 0U);
+  }
   femu_server_destroy(&srv);
 }
