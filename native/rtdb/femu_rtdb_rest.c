@@ -1555,8 +1555,7 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
   } else if (!femu_rtdb_escapes_well_formed(request->target.ptr, request->target.len)) {
     answer_malformed_escape(response, request->target, db->options.core.production_shapes);
   } else {
-    (void)dispatch;
-    femu_rtdb_rest_pending(FEMU_RTDB_PENDING_NONE, response); /* stub: red */
+    dispatch(&call);
   }
   femu_arena_destroy(&arena);
 }
