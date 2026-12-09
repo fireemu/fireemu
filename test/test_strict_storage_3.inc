@@ -1638,7 +1638,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_token_cap(void) {
   }
 }
 
-/* --- The strict listing against a model, over the PICT rows of strict-listing.pict --- */
+/* --- The strict listing against a model, over the PICT rows of verification/pict/storage-strict-listing.pict --- */
 
 typedef struct {
   bool versions;
@@ -1725,8 +1725,8 @@ static const char *s3_model_walk(const s3_listing_row_t *row, uint64_t gens[10][
 }
 
 /* The strict listing (`versions`, `prefix`, `delimiter`, `includeTrailingDelimiter`, `matchGlob`, the offsets and the
- * page size) equals the model on every row PICT generated for strict-listing.pict (29 rows, every pair, and the
- * required rows of strict-listing.seed.tsv), however the pages are cut; reference `a_filtered_versions_listing_equals_
+ * page size) equals the model on every row PICT generated for verification/pict/storage-strict-listing.pict (29 rows, every pair, and the
+ * required rows of its seed.tsv), however the pages are cut; reference `a_filtered_versions_listing_equals_
  * the_reference_whatever_the_page_size` (storage_versioning.rs, proptest) over a pairwise table. */
 static FEMU_TEST_NOINLINE void test_strict_storage3_listing_model(void) {
   static const s3_listing_row_t k_rows[] = {

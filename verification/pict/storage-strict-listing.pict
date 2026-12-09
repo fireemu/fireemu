@@ -1,0 +1,10 @@
+Versions: off, on
+Prefix: none, dir
+Delimiter: none, slash
+Trailing: off, on
+Glob: none, star, all, dirstar, dirall, txt
+Start: none, b.txt, dir/c.txt, z.txt
+End: none, dir/d.txt, dir2/, z.txt
+Page: 1, 2, 3, 1000
+
+IF [Delimiter] = "none" THEN [Trailing] = "off";
