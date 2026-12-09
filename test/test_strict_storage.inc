@@ -12,7 +12,8 @@
   X(test_strict_storage_guards)                 \
   X(test_strict_storage_guard_values)           \
   X(test_strict_storage_media_headers)          \
-  X(test_strict_storage_ranges)
+  X(test_strict_storage_ranges)                 \
+  X(test_strict_storage_list_page_size)
 
 #define SS_BUCKET "demo-app.appspot.com"
 #define SS_ALLOW_ALL \
@@ -351,6 +352,68 @@ static FEMU_TEST_NOINLINE void test_strict_storage_guard_values(void) {
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
+}
+
+/* Ports `the_firebase_list_refuses_max_results_zero_only_under_strict_and_keeps_its_key_set` (storage.rs:3903) and
+ * `the_json_api_list_with_max_results_zero_is_the_bare_kind_only_under_strict` (storage.rs:4398), with the strict
+ * refusal of a page size or a page token it cannot read (reference `fb_list`, UNRECORDED wording reused). */
+static FEMU_TEST_NOINLINE void test_strict_storage_list_page_size(void) {
+  static const char k_positive[] =
+      "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Expect maxResults to be a positive number.\"\n  }\n}";
+  for (int strict = 0; strict < 2; strict++) {
+    ss_env_t e;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    if (strict == 0) femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    const char *fb = "/v0/b/" SS_BUCKET "/o";
+    CHECK(sp_text(&e.w, "GET", fb, "maxResults=2", NULL, NULL, NULL) == 200U);
+    CHECK(sp_body_has(&e.w, "\"prefixes\"") && sp_body_has(&e.w, "\"items\""));
+    CHECK(sp_text(&e.w, "GET", fb, "maxResults=0", NULL, NULL, NULL) == (strict ? 400U : 200U));
+    if (strict == 1) {
+      CHECK(ss_body_is(&e.w, k_positive) && e.w.body.len == 97U);
+      CHECK(sp_ct_is(&e.w, "application/json; charset=UTF-8"));
+      static const char *const k_unread[] = {"maxResults=abc", "maxResults=", "maxResults=-1", "maxResults=1.5"};
+      for (size_t i = 0U; i < 4U; i++) {
+        CHECK(sp_text(&e.w, "GET", fb, k_unread[i], NULL, NULL, NULL) == 400U);
+        CHECK(ss_body_is(&e.w, k_positive));
+      }
+      /* Read before the rules: a denied list says the page size is wrong first. */
+      CHECK(femu_services_set_storage_rules(&e.svc, femu_slice_from_cstr(SS_DENY_ALL), NULL, NULL) == FEMU_CEL_OK);
+      CHECK(sp_text(&e.w, "GET", fb, "maxResults=x", NULL, NULL, NULL) == 400U);
+      CHECK(sp_text(&e.w, "GET", fb, "maxResults=0", NULL, NULL, NULL) == 403U);
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=YQ", NULL, NULL, NULL) == 403U);
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=%25", NULL, NULL, NULL) == 400U);
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=*", NULL, NULL, NULL) == 400U);
+      CHECK(femu_services_set_storage_rules(&e.svc, femu_slice_from_cstr(SS_ALLOW_ALL), NULL, NULL) == FEMU_CEL_OK);
+      CHECK(sp_text(&e.w, "GET", fb, "maxResults=%2B1", NULL, NULL, NULL) == 200U);
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=*", NULL, NULL, NULL) == 400U);
+      CHECK(ss_body_is(&e.w, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid pageToken.\"\n  }\n}"));
+      /* `/w==` decodes to 0xFF and `Y-_a` to `c` 0xEF 0xDA, which are no UTF-8; `YQ==`, `YQ`, `Pz8-`, `Pz8_`, a
+       * space for `+` and an empty token read. */
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=%2Fw%3D%3D", NULL, NULL, NULL) == 400U);
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=Y-_a", NULL, NULL, NULL) == 400U);
+      static const char *const k_tokens[] = {"pageToken=YQ%3D%3D", "pageToken=YQ", "pageToken=", "pageToken=Pz8-",
+                                             "pageToken=Pz8_",     "pageToken=Pz8+", "pageToken=YQ=*"};
+      for (size_t i = 0U; i < sizeof(k_tokens) / sizeof(k_tokens[0]); i++) {
+        CHECK(sp_text(&e.w, "GET", fb, k_tokens[i], NULL, NULL, NULL) == 200U);
+      }
+    } else {
+      CHECK(sp_text(&e.w, "GET", fb, "maxResults=abc", NULL, NULL, NULL) == 200U);
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=*", NULL, NULL, NULL) == 200U);
+    }
+    CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=l.txt", "text/plain",
+                   "x") == 200U);
+    CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o", "maxResults=0", NULL, NULL) == 200U);
+    if (strict == 1) {
+      CHECK(ss_body_is(&e.w, "{\n  \"kind\": \"storage#objects\"\n}\n") && e.w.body.len == 32U);
+      CHECK(sp_ct_is(&e.w, "application/json; charset=UTF-8"));
+    } else {
+      char tok[64];
+      CHECK(strcmp(ss_field(&e.w, "nextPageToken", tok, sizeof(tok)), "l.txt") == 0);
+    }
+    CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o", "maxResults=1", NULL, NULL) == 200U);
+    CHECK(sp_body_has(&e.w, "l.txt"));
+    ss_close(&e);
+  }
 }
 
 /* A storage answer with room for production's media header set, which passes the 16 headers `sp_world_t` keeps. */

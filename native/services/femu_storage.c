@@ -4669,6 +4669,39 @@ static void se_put_json_string_list(femu_sbuf_t *b, const se_listing_t *l, size_
   }
 }
 
+/* Rust's `usize::from_str` on a 64-bit target: an optional `+`, then at least one decimal digit, within range. */
+static bool se_parse_usize(femu_slice_t s, uint64_t *out) {
+  if (s.len > 1U && s.ptr[0] == '+') s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
+  return femu_svc_parse_u64_strict(s, out);
+}
+
+/* Whether a Firebase page token reads as the reference's lenient Base64 (`base64_decode`: both alphabets, stopping at
+ * the first `=`) of UTF-8 text. A space stands for the `+` the query decoding turned into one. */
+static bool se_fb_token_ok(se_ctx_t *c, femu_slice_t token) {
+  uint8_t *out = (uint8_t *)femu_arena_alloc(c->arena, token.len + 1U);
+  if (out == NULL) return false;
+  size_t n = 0U;
+  uint32_t acc = 0U;
+  unsigned bits = 0U;
+  for (size_t i = 0U; i < token.len; i++) {
+    uint8_t ch = token.ptr[i], v;
+    if (ch >= 'A' && ch <= 'Z') v = (uint8_t)(ch - 'A');
+    else if (ch >= 'a' && ch <= 'z') v = (uint8_t)(ch - 'a' + 26);
+    else if (ch >= '0' && ch <= '9') v = (uint8_t)(ch - '0' + 52);
+    else if (ch == '+' || ch == '-' || ch == ' ') v = 62U;
+    else if (ch == '/' || ch == '_') v = 63U;
+    else if (ch == '=') break;
+    else return false;
+    acc = (acc << 6) | v;
+    bits += 6U;
+    if (bits >= 8U) {
+      bits -= 8U;
+      out[n++] = (uint8_t)((acc >> bits) & 0xFFU);
+    }
+  }
+  return femu_utf8_validate(out, n);
+}
+
 static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token;
   (void)se_q(c, "prefix", &prefix);
@@ -4683,7 +4716,19 @@ static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
     if (inner.len == 0U || se_has_empty_path_segment(inner)) return se_fb_empty_path_segment(c);
   }
   femu_slice_t rule_path = prefix.len > 0U ? femu_slice_from_bytes(prefix.ptr, prefix.len - 1U) : prefix;
+  /* Strict refuses a page size it cannot read and a page token that is no Base64 of a name instead of listing
+   * from the first page (reference `fb_list`), and production's `maxResults=0` after the rules. */
+  femu_slice_t raw_max;
+  uint64_t parsed_max = 0ULL;
+  bool has_max = se_q(c, "maxResults", &raw_max);
+  bool max_ok = has_max && se_parse_usize(raw_max, &parsed_max);
+  static const char k_positive[] = "Expect maxResults to be a positive number.";
+  if (c->strict && has_max && !max_ok) return se_prod_err(c, 400U, k_positive);
+  if (c->strict && se_q(c, "pageToken", &token) && !se_fb_token_ok(c, token)) {
+    return se_prod_err(c, 400U, "Invalid pageToken.");
+  }
   if (!se_authorize(c, FEMU_CEL_METHOD_LIST, bucket, rule_path, NULL, NULL, delimiter)) return true;
+  if (c->strict && max_ok && parsed_max == 0ULL) return se_prod_err(c, 400U, k_positive);
 
   se_listing_t l;
   if (!se_collect_listing(c, bucket, prefix, delimiter, true, &l)) return se_oom(c);
@@ -4740,6 +4785,12 @@ static bool se_gcs_list(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token;
   (void)se_q(c, "prefix", &prefix);
   (void)se_q(c, "delimiter", &delimiter);
+  femu_slice_t raw_max;
+  uint64_t parsed_max = 1ULL;
+  if (c->strict && se_q(c, "maxResults", &raw_max) && se_parse_usize(raw_max, &parsed_max) && parsed_max == 0ULL) {
+    /* Production's `maxResults=0`: the bare kind (reference `gcs_list`). */
+    return se_reply(c, 200U, SE_CT_JSON_GOOGLE, femu_slice_from_cstr("{\n  \"kind\": \"storage#objects\"\n}\n"));
+  }
   se_listing_t l;
   if (!se_collect_listing(c, bucket, prefix, delimiter, false, &l)) return se_oom(c);
   size_t from = 0U;

@@ -6,3 +6,4 @@ test_strict_storage_guards
 test_strict_storage_guard_values
 test_strict_storage_media_headers
 test_strict_storage_ranges
+test_strict_storage_list_page_size
