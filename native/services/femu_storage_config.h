@@ -141,4 +141,21 @@ bool femu_storage_cors_preflight(const femu_storage_bucket_cors_t *cors,
                                  femu_arena_t *arena,
                                  femu_storage_cors_headers_t *out);
 
+/* --- Which CORS policy a request falls under (`storage.rs` `route`, `is_json_api_endpoint`, `cors_bucket`) --- */
+
+typedef struct {
+  /* `is_json_api_endpoint`: the strict profile answers with the JSON API's own CORS policy. */
+  bool json_api_endpoint;
+  /* `cors_bucket`: the bucket the request names (decoded), whether the path is the Firebase API's (`/v0/`) and
+   * whether the route is a JSON API one. `has_bucket` is `false` for a route naming no bucket. */
+  bool has_bucket;
+  femu_slice_t bucket;
+  bool firebase;
+  bool json_api_route;
+} femu_storage_cors_route_t;
+
+/* Classifies `method` and the raw `path` as the reference's router does (an `OPTIONS` stands for the methods a
+ * preflight may precede). The bucket is copied into `arena`; `false` only when out of memory. */
+bool femu_storage_cors_route(femu_slice_t method, femu_slice_t path, femu_arena_t *arena, femu_storage_cors_route_t *out);
+
 #endif

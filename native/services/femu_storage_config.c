@@ -794,3 +794,261 @@ const char *femu_storage_bucket_name_violation(femu_slice_t name) {
   if (parts == 4U && all_u8) return "a bucket name is not shaped like an IP address";
   return NULL;
 }
+
+/* --- Which CORS policy a request falls under --- */
+
+typedef enum {
+  SR_NONE = 0, /* `NotImplemented`, or a segment that does not decode (`route` answers `Err`) */
+  SR_SET_RULES,
+  SR_FB_ROOT,
+  SR_FB_BUCKET,
+  SR_FB_OBJECT,
+  SR_GCS_LIST_BUCKETS,
+  SR_GCS_LIST,
+  SR_GCS_BUCKET,
+  SR_GCS_BUCKET_SHORT,
+  SR_GCS_OBJECT,
+  SR_GCS_ACL,
+  SR_GCS_ACL_ENTRY,
+  SR_GCS_COPY,
+  SR_GCS_UPLOAD,
+  SR_FORM_UPLOAD,
+  SR_XML_STYLE
+} sr_kind_t;
+
+#define SR_MAX_SEGMENTS 12U
+
+typedef struct {
+  femu_slice_t seg[SR_MAX_SEGMENTS];
+  size_t count; /* The number of segments, though only the first SR_MAX_SEGMENTS are kept */
+} sr_segments_t;
+
+static int sr_hex(uint8_t c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* `decode_segment`: well-formed percent escapes, `+` kept, the bytes UTF-8. `out` (may be NULL) receives the bytes
+ * in `arena`. */
+static bool sr_decode(femu_slice_t s, femu_arena_t *arena, femu_slice_t *out, bool *oom) {
+  for (size_t i = 0U; i < s.len; i++) {
+    if (s.ptr[i] != '%') continue;
+    if (i + 2U >= s.len || sr_hex(s.ptr[i + 1U]) < 0 || sr_hex(s.ptr[i + 2U]) < 0) return false;
+    i += 2U;
+  }
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, s.len + 1U);
+  if (buf == NULL) {
+    *oom = true;
+    return false;
+  }
+  size_t n = 0U;
+  for (size_t i = 0U; i < s.len; i++) {
+    if (s.ptr[i] == '%') {
+      buf[n++] = (uint8_t)(sr_hex(s.ptr[i + 1U]) * 16 + sr_hex(s.ptr[i + 2U]));
+      i += 2U;
+    } else {
+      buf[n++] = s.ptr[i];
+    }
+  }
+  buf[n] = '\0';
+  if (n > 0U && !femu_utf8_validate(buf, n)) return false;
+  if (out != NULL) *out = femu_slice_from_bytes(buf, n);
+  return true;
+}
+
+/* `path.trim_start_matches('/').split('/')`, the trailing empty segments popped when `pop`. Only the first
+ * SR_MAX_SEGMENTS are kept; no named route has more than eleven, and the fallthrough reads the rest from the path. */
+static void sr_split(femu_slice_t path, bool pop, sr_segments_t *out) {
+  size_t p = 0U;
+  while (p < path.len && path.ptr[p] == '/') p++;
+  out->count = 0U;
+  size_t st = p;
+  for (size_t i = p; i <= path.len; i++) {
+    if (i < path.len && path.ptr[i] != '/') continue;
+    if (out->count < SR_MAX_SEGMENTS) out->seg[out->count] = femu_slice_from_bytes(path.ptr + st, i - st);
+    out->count++;
+    st = i + 1U;
+  }
+  if (!pop) return;
+  /* The rest after the leading slashes is empty (one empty segment) or starts with a non-slash, so the trailing empty
+   * segments are exactly its trailing slashes. */
+  if (p == path.len) {
+    out->count = 0U;
+    return;
+  }
+  for (size_t i = path.len; i > p && path.ptr[i - 1U] == '/'; i--) out->count--;
+}
+
+static bool sr_eq(femu_slice_t s, const char *lit) { return femu_slice_eq(s, femu_slice_from_cstr(lit)); }
+
+static bool sr_seg(const sr_segments_t *s, size_t i, const char *lit) {
+  return i < s->count && i < SR_MAX_SEGMENTS && sr_eq(s->seg[i], lit);
+}
+
+static bool sr_method(femu_slice_t m, const char *a, const char *b, const char *c, const char *d, const char *e) {
+  const char *const list[5] = {a, b, c, d, e};
+  for (size_t i = 0U; i < 5U; i++) {
+    if (list[i] != NULL && sr_eq(m, list[i])) return true;
+  }
+  return false;
+}
+
+/* `fallthrough`: a GET, PUT or DELETE of `/{bucket}/{rest...}` is the XML-style object route, a POST of `/{bucket}`
+ * the form upload; every segment must decode. */
+static sr_kind_t sr_fallthrough(femu_slice_t method, femu_slice_t path, bool pop, femu_arena_t *arena,
+                                femu_slice_t *bucket, bool *oom) {
+  sr_segments_t s;
+  sr_split(path, pop, &s);
+  bool xml = sr_method(method, "GET", "PUT", "DELETE", NULL, NULL) && s.count >= 2U;
+  bool form = sr_eq(method, "POST") && s.count == 1U;
+  if (!xml && !form) return SR_NONE;
+  if (!sr_decode(s.seg[0], arena, bucket, oom)) return SR_NONE;
+  /* Every later segment must decode too; they are read from the path itself, past the kept ones. */
+  size_t p = 0U;
+  while (p < path.len && path.ptr[p] == '/') p++;
+  while (p < path.len && path.ptr[p] != '/') p++;
+  size_t index = 1U, st = p + 1U;
+  for (size_t i = st; xml && i <= path.len && index < s.count; i++) {
+    if (i < path.len && path.ptr[i] != '/') continue;
+    if (!sr_decode(femu_slice_from_bytes(path.ptr + st, i - st), arena, NULL, oom)) return SR_NONE;
+    index++;
+    st = i + 1U;
+  }
+  return xml ? SR_XML_STYLE : SR_FORM_UPLOAD;
+}
+
+/* `fallback_route`. */
+static sr_kind_t sr_fallback(femu_slice_t method, femu_slice_t path, femu_arena_t *arena, femu_slice_t *bucket,
+                             bool *oom) {
+  if (sr_eq(method, "PUT") || sr_eq(method, "DELETE")) {
+    sr_segments_t o;
+    sr_split(path, false, &o);
+    bool reserved = sr_seg(&o, 0U, "internal") || sr_seg(&o, 0U, "v0") ||
+                    (sr_seg(&o, 0U, "storage") && sr_seg(&o, 1U, "v1")) ||
+                    (sr_seg(&o, 0U, "upload") && sr_seg(&o, 1U, "storage") && sr_seg(&o, 2U, "v1")) ||
+                    (sr_eq(method, "DELETE") && sr_seg(&o, 0U, "download") && sr_seg(&o, 1U, "storage") &&
+                     sr_seg(&o, 2U, "v1"));
+    if (reserved) return SR_NONE;
+    return sr_fallthrough(method, path, false, arena, bucket, oom);
+  }
+  return sr_fallthrough(method, path, true, arena, bucket, oom);
+}
+
+/* `route`: the route kind and the bucket it names (decoded). */
+static sr_kind_t sr_route(femu_slice_t method, femu_slice_t path, femu_arena_t *arena, femu_slice_t *bucket, bool *oom) {
+  *bucket = femu_slice_from_bytes(NULL, 0U);
+  if (sr_eq(method, "PUT") && sr_eq(path, "/internal/setRules")) return SR_SET_RULES;
+  sr_segments_t s;
+  sr_split(path, true, &s);
+  size_t n = s.count;
+  bool get = sr_eq(method, "GET"), post = sr_eq(method, "POST");
+  if (sr_seg(&s, 0U, "v0")) {
+    if (get && n == 1U) return SR_FB_ROOT;
+    if (n == 4U && sr_seg(&s, 1U, "b") && sr_seg(&s, 3U, "o") && sr_method(method, "GET", "POST", "PUT", NULL, NULL)) {
+      return sr_decode(s.seg[2], arena, bucket, oom) ? SR_FB_BUCKET : SR_NONE;
+    }
+    if (n == 5U && sr_seg(&s, 1U, "b") && sr_seg(&s, 3U, "o") &&
+        sr_method(method, "GET", "POST", "PUT", "PATCH", "DELETE")) {
+      return sr_decode(s.seg[2], arena, bucket, oom) && sr_decode(s.seg[4], arena, NULL, oom) ? SR_FB_OBJECT : SR_NONE;
+    }
+    return sr_fallback(method, path, arena, bucket, oom);
+  }
+  if (get && n == 1U && sr_seg(&s, 0U, "b")) return SR_GCS_LIST_BUCKETS;
+  /* `b` indexes the bucket segment of the `/b/...` and `/storage/v1/b/...` spellings. */
+  size_t b = SIZE_MAX;
+  if (sr_seg(&s, 0U, "b")) b = 1U;
+  if (sr_seg(&s, 0U, "storage") && sr_seg(&s, 1U, "v1") && sr_seg(&s, 2U, "b")) b = 3U;
+  sr_kind_t kind = SR_NONE;
+  size_t name_at = SIZE_MAX, extra_at = SIZE_MAX;
+  if (b != SIZE_MAX && n > b) {
+    size_t rest = n - b; /* Segments from the bucket on */
+    if (get && rest == 2U && sr_seg(&s, b + 1U, "o")) {
+      kind = SR_GCS_LIST;
+    } else if (sr_method(method, "GET", "PATCH", NULL, NULL, NULL) && rest == 1U) {
+      kind = b == 3U ? SR_GCS_BUCKET : SR_GCS_BUCKET_SHORT;
+    } else if (sr_method(method, "GET", "PATCH", "PUT", "DELETE", NULL) && rest == 3U && sr_seg(&s, b + 1U, "o")) {
+      kind = SR_GCS_OBJECT;
+      name_at = b + 2U;
+    } else if (post && rest == 4U && sr_seg(&s, b + 1U, "o") && sr_seg(&s, b + 3U, "acl")) {
+      kind = SR_GCS_ACL;
+      name_at = b + 2U;
+    } else if (sr_eq(method, "DELETE") && rest == 5U && sr_seg(&s, b + 1U, "o") && sr_seg(&s, b + 3U, "acl")) {
+      kind = SR_GCS_ACL_ENTRY;
+      name_at = b + 2U;
+      extra_at = b + 4U;
+    } else if (post && rest == 8U && sr_seg(&s, b + 1U, "o") &&
+               (sr_seg(&s, b + 3U, "copyTo") || sr_seg(&s, b + 3U, "rewriteTo")) && sr_seg(&s, b + 4U, "b") &&
+               sr_seg(&s, b + 6U, "o")) {
+      kind = SR_GCS_COPY;
+      name_at = b + 2U;
+    }
+  }
+  if (kind == SR_NONE && get && n == 7U && sr_seg(&s, 0U, "download") && sr_seg(&s, 1U, "storage") &&
+      sr_seg(&s, 2U, "v1") && sr_seg(&s, 3U, "b") && sr_seg(&s, 5U, "o")) {
+    kind = SR_GCS_OBJECT;
+    b = 4U;
+    name_at = 6U;
+  }
+  if (kind == SR_NONE && sr_method(method, "POST", "PUT", "DELETE", NULL, NULL) && n == 6U &&
+      sr_seg(&s, 0U, "upload") && sr_seg(&s, 1U, "storage") && sr_seg(&s, 2U, "v1") && sr_seg(&s, 3U, "b") &&
+      sr_seg(&s, 5U, "o")) {
+    kind = SR_GCS_UPLOAD;
+    b = 4U;
+  }
+  if (kind == SR_NONE) return sr_fallback(method, path, arena, bucket, oom);
+  if (!sr_decode(s.seg[b], arena, bucket, oom)) return SR_NONE;
+  if (name_at != SIZE_MAX && !sr_decode(s.seg[name_at], arena, NULL, oom)) return SR_NONE;
+  if (extra_at != SIZE_MAX && !sr_decode(s.seg[extra_at], arena, NULL, oom)) return SR_NONE;
+  if (kind == SR_GCS_COPY &&
+      (!sr_decode(s.seg[b + 5U], arena, NULL, oom) || !sr_decode(s.seg[b + 7U], arena, NULL, oom))) {
+    return SR_NONE;
+  }
+  return kind;
+}
+
+static bool sr_is_json_api(sr_kind_t k) {
+  return k == SR_GCS_LIST_BUCKETS || k == SR_GCS_LIST || k == SR_GCS_BUCKET || k == SR_GCS_BUCKET_SHORT ||
+         k == SR_GCS_OBJECT || k == SR_GCS_COPY || k == SR_GCS_ACL || k == SR_GCS_ACL_ENTRY || k == SR_GCS_UPLOAD;
+}
+
+static bool sr_has_prefix_segment(femu_slice_t path, const char *prefix) {
+  size_t n = strlen(prefix);
+  return path.len >= n && memcmp(path.ptr, prefix, n) == 0 && (path.len == n || path.ptr[n] == '/');
+}
+
+bool femu_storage_cors_route(femu_slice_t method, femu_slice_t path, femu_arena_t *arena, femu_storage_cors_route_t *out) {
+  memset(out, 0, sizeof(*out));
+  bool oom = false;
+  bool options = sr_eq(method, "OPTIONS");
+  static const char *const k_preflight[] = {"POST", "GET", "PUT", "DELETE"};
+  static const char *const k_canonical[] = {"GET", "POST", "PUT", "PATCH", "DELETE"};
+  /* `is_json_api_endpoint`. */
+  size_t at = 0U, end = path.len;
+  while (at < end && path.ptr[at] == '/') at++;
+  while (end > at && path.ptr[end - 1U] == '/') end--;
+  if (sr_eq(femu_slice_from_bytes(path.ptr + at, end - at), "storage/v1/b")) out->json_api_endpoint = true;
+  bool canonical = sr_has_prefix_segment(path, "/storage/v1") || sr_has_prefix_segment(path, "/upload/storage/v1") ||
+                   sr_has_prefix_segment(path, "/download/storage/v1");
+  const char *const *methods = canonical ? k_canonical : (options ? k_preflight : NULL);
+  size_t method_count = canonical ? 5U : (options ? 4U : 1U);
+  femu_slice_t unused;
+  for (size_t i = 0U; i < method_count && !out->json_api_endpoint; i++) {
+    femu_slice_t m = methods != NULL ? femu_slice_from_cstr(methods[i]) : method;
+    if (sr_is_json_api(sr_route(m, path, arena, &unused, &oom))) out->json_api_endpoint = true;
+  }
+  /* `cors_bucket`: the first of the methods whose route names a bucket. */
+  for (size_t i = 0U; i < (options ? 4U : 1U); i++) {
+    femu_slice_t m = options ? femu_slice_from_cstr(k_preflight[i]) : method;
+    femu_slice_t bucket;
+    sr_kind_t k = sr_route(m, path, arena, &bucket, &oom);
+    if (k == SR_NONE || k == SR_GCS_LIST_BUCKETS || k == SR_SET_RULES || k == SR_FB_ROOT) continue;
+    out->has_bucket = true;
+    out->bucket = bucket;
+    out->firebase = path.len >= 4U && memcmp(path.ptr, "/v0/", 4U) == 0;
+    out->json_api_route = sr_is_json_api(k);
+    break;
+  }
+  return !oom;
+}

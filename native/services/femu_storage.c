@@ -6280,6 +6280,242 @@ static bool se_route(se_ctx_t *c) {
   "x-gupload-uploadid,x-goog-upload-header-content-length,x-goog-upload-header-content-type,"                \
   "x-goog-upload-protocol,x-goog-upload-status,x-goog-upload-chunk-granularity,x-goog-upload-control-url"
 
+/* --- Strict CORS (`storage_server.rs` `respond`, `bucket_cors_for`, `configured_preflight`, `with_bucket_cors`) --- */
+
+/* `HeaderValue::to_str`: visible ASCII and tab only. A value that is not text is left out, as the reference does. */
+static bool se_header_text(femu_slice_t v) {
+  for (size_t i = 0U; i < v.len; i++) {
+    uint8_t ch = v.ptr[i];
+    if ((ch < 0x20U && ch != '\t') || ch >= 0x7FU) return false;
+  }
+  return true;
+}
+
+static bool se_is_cors_name(femu_slice_t name) {
+  return name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-");
+}
+
+/* `query_params(query).get(name)`: the last occurrence, form-decoded. */
+static bool se_query_last_is(se_ctx_t *c, const char *name, const char *want) {
+  femu_st_query_t q;
+  if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &q)) return false;
+  for (size_t i = q.count; i > 0U; i--) {
+    if (se_is(q.names[i - 1U], name)) return se_is(q.values[i - 1U], want);
+  }
+  return false;
+}
+
+/* The bucket configuration with no rule: `unlisted_buckets_cors_none` stands for it on a bucket `storage.cors` does
+ * not list. */
+static const femu_storage_bucket_cors_t k_se_no_cors = {{NULL, 0U}, NULL, 0U};
+
+/* `bucket_cors_for`: the configuration that decides an XML or Firebase media request's CORS under strict. */
+static const femu_storage_bucket_cors_t *se_bucket_cors_for(se_ctx_t *c, const femu_storage_cors_route_t *r) {
+  if (!c->strict || r->json_api_endpoint || !r->has_bucket || r->json_api_route) return NULL;
+  if (r->firebase && !se_query_last_is(c, "alt", "media")) return NULL;
+  const femu_storage_bucket_cors_t *cors = femu_storage_settings_cors(c->svc->storage_settings, r->bucket);
+  if (cors == NULL && c->svc->profile.storage_cors_unlisted_none) return &k_se_no_cors;
+  return cors;
+}
+
+/* Removes every answer header `drop` selects. */
+static void se_drop_headers(se_ctx_t *c, bool (*drop)(femu_slice_t name)) {
+  size_t kept = 0U;
+  for (size_t i = 0U; i < *c->hdr_cnt; i++) {
+    if (!drop(c->hdrs[i].name)) c->hdrs[kept++] = c->hdrs[i];
+  }
+  *c->hdr_cnt = kept;
+}
+
+static bool se_is_vary_name(femu_slice_t name) { return ascii_ieq_cstr(name, "vary"); }
+
+/* `with_bucket_cors`: the answer's CORS headers replaced by `matched` (none when `count` is 0); a `Vary` already
+ * naming `Origin` is not repeated. */
+static void se_with_bucket_cors(se_ctx_t *c, const femu_storage_cors_headers_t *matched) {
+  se_drop_headers(c, se_is_cors_name);
+  for (size_t i = 0U; matched != NULL && i < matched->count; i++) {
+    bool repeated_vary = false;
+    if (se_is(matched->name[i], "vary")) {
+      for (size_t h = 0U; h < *c->hdr_cnt && !repeated_vary; h++) {
+        if (!ascii_ieq_cstr(c->hdrs[h].name, "vary")) continue;
+        femu_slice_t v = c->hdrs[h].value;
+        size_t st = 0U;
+        for (size_t k = 0U; k <= v.len && !repeated_vary; k++) {
+          if (k < v.len && v.ptr[k] != ',') continue;
+          size_t a = st, b = k;
+          while (a < b && (v.ptr[a] == ' ' || v.ptr[a] == '\t')) a++;
+          while (b > a && (v.ptr[b - 1U] == ' ' || v.ptr[b - 1U] == '\t')) b--;
+          repeated_vary = b - a == 6U && memcmp(v.ptr + a, "Origin", 6U) == 0;
+          st = k + 1U;
+        }
+      }
+    }
+    if (repeated_vary) continue;
+    if (*c->hdr_cnt >= c->hdr_cap) return;
+    c->hdrs[*c->hdr_cnt].name = matched->name[i];
+    c->hdrs[*c->hdr_cnt].value = matched->value[i];
+    (*c->hdr_cnt)++;
+  }
+}
+
+/* The JSON API's preflight answer (strict), whatever the bucket's configuration. */
+static bool se_json_api_preflight(se_ctx_t *c, bool has_origin, femu_slice_t origin) {
+  se_hdr_out(c, "vary", femu_slice_from_cstr("Origin, X-Origin"));
+  se_hdr_out(c, "access-control-allow-credentials", femu_slice_from_cstr("true"));
+  se_hdr_out(c, "access-control-allow-methods", femu_slice_from_cstr("DELETE,GET,HEAD,PATCH,POST,PUT"));
+  se_hdr_out(c, "access-control-max-age", femu_slice_from_cstr("3600"));
+  if (has_origin) se_hdr_out(c, "access-control-allow-origin", origin);
+  femu_slice_t requested;
+  if (se_hdr(c, "access-control-request-headers", &requested) && se_header_text(requested)) {
+    /* `split(',').map(str::trim).join(",")`. */
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, c->arena, requested.len + 1U);
+    size_t st = 0U;
+    for (size_t k = 0U; k <= requested.len; k++) {
+      if (k < requested.len && requested.ptr[k] != ',') continue;
+      size_t a = st, e = k;
+      while (a < e && (requested.ptr[a] == ' ' || requested.ptr[a] == '\t')) a++;
+      while (e > a && (requested.ptr[e - 1U] == ' ' || requested.ptr[e - 1U] == '\t')) e--;
+      if (st > 0U) (void)femu_sbuf_put_byte(&b, ',');
+      (void)femu_sbuf_put(&b, requested.ptr + a, e - a);
+      st = k + 1U;
+    }
+    femu_slice_t joined;
+    if (!femu_sbuf_finish_arena(&b, &joined)) return se_oom(c);
+    se_hdr_out(c, "access-control-allow-headers", joined);
+  }
+  return se_reply(c, 200U, "application/octet-stream", femu_slice_from_bytes(NULL, 0U));
+}
+
+/* `configured_preflight`: 200 with no body, the matching rule's headers, or only `Vary: Origin` when the bucket has
+ * rules and none matches. The Firebase media route keeps reflecting the requested method and headers. */
+static bool se_configured_preflight(se_ctx_t *c, const femu_storage_bucket_cors_t *cors, bool has_origin,
+                                    femu_slice_t origin, bool firebase) {
+  se_hdr_out(c, "cache-control", femu_slice_from_cstr("private, max-age=0"));
+  femu_slice_t method, requested = femu_slice_from_cstr("");
+  bool has_method = se_hdr(c, "access-control-request-method", &method) && se_header_text(method);
+  bool has_requested = se_hdr(c, "access-control-request-headers", &requested) && se_header_text(requested);
+  if (has_origin && has_method) {
+    femu_storage_cors_headers_t matched;
+    if (femu_storage_cors_preflight(cors, origin, method, has_requested, requested, c->arena, &matched)) {
+      for (size_t i = 0U; i < matched.count; i++) {
+        femu_slice_t value = matched.value[i];
+        if (firebase && se_is(matched.name[i], "access-control-allow-methods")) value = method;
+        if (firebase && se_is(matched.name[i], "access-control-allow-headers")) {
+          /* The raw request value when it names a header, else no header at all. */
+          bool names_one = false;
+          for (size_t k = 0U; k < requested.len && !names_one; k++) {
+            names_one = requested.ptr[k] != ',' && requested.ptr[k] != ' ' && requested.ptr[k] != '\t';
+          }
+          if (!has_requested || !names_one) continue;
+          value = requested;
+        }
+        if (*c->hdr_cnt < c->hdr_cap) {
+          c->hdrs[*c->hdr_cnt].name = matched.name[i];
+          c->hdrs[*c->hdr_cnt].value = value;
+          (*c->hdr_cnt)++;
+        }
+      }
+    } else if (cors->rule_count > 0U && !firebase) {
+      se_hdr_out(c, "vary", femu_slice_from_cstr("Origin"));
+    }
+  }
+  return se_reply(c, 200U, "text/html; charset=UTF-8", femu_slice_from_bytes(NULL, 0U));
+}
+
+/* Whether the answer's body is a JSON object with an `etag` member. */
+static bool se_body_has_etag(se_ctx_t *c) {
+  femu_json_val_t root;
+  femu_slice_t copy = femu_svc_arena_dup(c->arena, *c->body);
+  if (copy.ptr == NULL || femu_json_parse(copy, c->arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  return femu_json_object_get(&root, femu_slice_from_cstr("etag")) != NULL;
+}
+
+static bool se_answer_has(se_ctx_t *c, const char *name) {
+  for (size_t i = 0U; i < *c->hdr_cnt; i++) {
+    if (ascii_ieq_cstr(c->hdrs[i].name, name)) return true;
+  }
+  return false;
+}
+
+/* The JSON API's CORS on an actual answer (strict): the origin, credentials, `Vary: Origin, X-Origin` and the headers
+ * production exposes for this answer (recorded run-2: canonical spelling, alphabetical order). */
+static void se_json_api_cors(se_ctx_t *c, femu_slice_t origin) {
+  uint16_t status = *c->status;
+  bool media = se_is(c->req->method, "GET") && status < 400U && se_query_last_is(c, "alt", "media");
+  bool location = se_answer_has(c, "location");
+  bool etag = se_answer_has(c, "etag") || (status == 200U && se_body_has_etag(c));
+  femu_slice_t exposed;
+  if (status == 499U) {
+    exposed = femu_slice_from_cstr("Cache-Control, Content-Type, Date, Expires, Pragma, Vary");
+  } else {
+    const struct {
+      const char *name;
+      bool present;
+    } k_list[] = {{"Cache-Control", true},
+                  {"Content-Disposition", media},
+                  {"Content-Length", true},
+                  {"Content-Type", true},
+                  {"Date", true},
+                  {"ETag", etag},
+                  {"Expires", true},
+                  {"Last-Modified", media},
+                  {"Location", location},
+                  {"Pragma", media || location || status >= 400U},
+                  {"Server", true},
+                  {"Transfer-Encoding", true},
+                  {"Vary", true},
+                  {"X-GUploader-UploadID", true},
+                  {"X-Goog-Gcs-Base-Ts", !location},
+                  {"X-Goog-Generation", media},
+                  {"X-Goog-Hash", media},
+                  {"X-Goog-Metageneration", media},
+                  {"X-Google-Trace", true}};
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, c->arena, 320U);
+    bool first = true;
+    for (size_t i = 0U; i < sizeof(k_list) / sizeof(k_list[0]); i++) {
+      if (!k_list[i].present) continue;
+      if (!first) (void)femu_sbuf_puts(&b, ", ");
+      (void)femu_sbuf_puts(&b, k_list[i].name);
+      first = false;
+    }
+    if (!femu_sbuf_finish_arena(&b, &exposed)) exposed = femu_slice_from_cstr("");
+  }
+  se_drop_headers(c, se_is_vary_name);
+  femu_storage_cors_headers_t h;
+  memset(&h, 0, sizeof(h));
+  h.name[0] = femu_slice_from_cstr("access-control-allow-origin");
+  h.value[0] = origin;
+  h.name[1] = femu_slice_from_cstr("access-control-allow-credentials");
+  h.value[1] = femu_slice_from_cstr("true");
+  h.name[2] = femu_slice_from_cstr("vary");
+  h.value[2] = femu_slice_from_cstr("Origin, X-Origin");
+  h.name[3] = femu_slice_from_cstr("access-control-expose-headers");
+  h.value[3] = exposed;
+  h.count = 4U;
+  se_with_bucket_cors(c, &h);
+}
+
+/* A bucket configuration's CORS on an actual answer: the first rule matching the origin and method, else none. On the
+ * XML API a wildcard expose list names the standard headers production adds (recorded C5). */
+static void se_apply_bucket_cors(se_ctx_t *c, const femu_storage_bucket_cors_t *cors, bool has_origin,
+                                 femu_slice_t origin, bool firebase) {
+  femu_storage_cors_headers_t matched;
+  bool hit = has_origin && femu_storage_cors_actual(cors, origin, c->req->method, c->arena, &matched);
+  if (hit && !firebase) {
+    for (size_t i = 0U; i < matched.count; i++) {
+      if (se_is(matched.name[i], "access-control-expose-headers") && se_is(matched.value[i], "*")) {
+        matched.value[i] = femu_slice_from_cstr(
+            "*, Content-Length, Date, Server, Transfer-Encoding, X-GUploader-UploadID, X-Google-Trace");
+      }
+    }
+  }
+  se_with_bucket_cors(c, hit ? &matched : NULL);
+}
+
 bool femu_storage_serve_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               femu_slice_t default_project_id,
@@ -6326,10 +6562,19 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   if (origin_count > 1U || (has_origin && !femu_origin_is_loopback(origin))) {
     return se_plain_text(&c, 403U, "forbidden origin");
   }
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  /* Under strict, the JSON API's own CORS policy or the bucket's `storage.cors` decides the CORS headers. */
+  femu_storage_cors_route_t cors_route;
+  memset(&cors_route, 0, sizeof(cors_route));
+  if (c.strict && !femu_storage_cors_route(req->method, req->path_raw, arena, &cors_route)) return se_oom(&c);
+  const femu_storage_bucket_cors_t *bucket_cors = se_bucket_cors_for(&c, &cors_route);
+  bool json_api_cors = c.strict && cors_route.json_api_endpoint;
   if (se_is(req->method, "OPTIONS")) {
     femu_slice_t requested;
     bool rules_route = se_is(req->path_raw, "/internal/setRules");
     c.hdr_cap = out_header_cap;
+    if (json_api_cors) return se_json_api_preflight(&c, has_origin, origin);
+    if (bucket_cors != NULL) return se_configured_preflight(&c, bucket_cors, has_origin, origin, cors_route.firebase);
     se_hdr_out(&c, "access-control-allow-methods",
                femu_slice_from_cstr(rules_route ? "GET,HEAD,PATCH,POST,DELETE" : "GET,HEAD,PUT,PATCH,POST,DELETE"));
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
@@ -6340,25 +6585,27 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     }
     return se_reply(&c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
-  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   c.shape.method = req->method;
   c.shape.has_origin = has_origin;
   c.shape.origin = origin;
   c.shape.now_unix_seconds = (int64_t)(femu_i128_to_native(now) / (__int128)1000000000);
   (void)se_route(&c);
   if (c.note_bucket.len > 0U && *out_status >= 200U && *out_status < 300U) se_note_undeclared_bucket(&c, c.note_bucket);
+  bool framed = false;
   if (c.strict && !se_is(req->path_raw, "/internal/setRules")) {
     /* `production_framing`, then `frame` for a request shape the recordings cover. */
     femu_st_answer_t answer = {out_status, out_content_type, out_headers, out_header_count, out_header_cap, out_body};
     femu_storage_production_charset(!c.fb_dialect, &answer, arena);
-    if (femu_storage_production_frame(&c.shape, &answer, arena)) return true;
+    framed = femu_storage_production_frame(&c.shape, &answer, arena);
   }
-  if (has_origin) {
-    c.hdr_cap = out_header_cap;
+  c.hdr_cap = out_header_cap;
+  if (!framed && has_origin && bucket_cors == NULL && !json_api_cors) {
     se_hdr_out(&c, "access-control-allow-origin", origin);
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
     se_hdr_out(&c, "vary", femu_slice_from_cstr("Origin"));
   }
+  if (json_api_cors && has_origin) se_json_api_cors(&c, origin);
+  if (bucket_cors != NULL) se_apply_bucket_cors(&c, bucket_cors, has_origin, origin, cors_route.firebase);
   return true;
 }
 
