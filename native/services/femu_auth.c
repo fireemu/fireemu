@@ -6035,7 +6035,12 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
   }
   /* TOTP is off unless the project's configuration enables it. */
   auth_mfa_config_t config = auth_load_mfa_config(svc);
-  if (!auth_totp_enabled(&config)) return auth_reply_invalid(arena, "INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))", AUTH_OUT);
+  if (!auth_totp_enabled(&config)) {
+    /* Production's words under strict, the official emulator's otherwise (`mfa_enrollment_start` 13443-13452). */
+    return auth_reply_invalid(arena, svc->profile.kind == FEMU_PROFILE_STRICT ? "OPERATION_NOT_ALLOWED : TOTP based MFA not enabled."
+                                                                               : "INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))",
+                              AUTH_OUT);
+  }
   refusal = auth_phone_enrollment_refusal(provider, &u, NULL, true);
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
   if (u.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
@@ -6449,17 +6454,17 @@ static bool auth_is_v2_mfa_route(const femu_http1_req_t *req, const femu_rest_pa
           femu_slice_eq(*out_resource, femu_slice_from_cstr("mfaSignIn")));
 }
 
-static bool auth_dispatch_mfa(femu_services_t *svc,
-                              femu_slice_t resource,
-                              femu_slice_t method,
-                              femu_slice_t body,
-                              femu_slice_t project_id,
-                              femu_i128_t now,
-                              femu_arena_t *arena,
-                              uint16_t *out_status,
-                              const char **out_reason,
-                              const char **out_content_type,
-                              femu_slice_t *out_body) {
+static bool auth_dispatch_mfa_routes(femu_services_t *svc,
+                                     femu_slice_t resource,
+                                     femu_slice_t method,
+                                     femu_slice_t body,
+                                     femu_slice_t project_id,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body) {
   femu_json_val_t jb;
   memset(&jb, 0, sizeof(jb));
   if (body.len == 0U) {
@@ -6480,6 +6485,37 @@ static bool auth_dispatch_mfa(femu_services_t *svc,
     return auth_mfa_enrollment_withdraw(svc, &jb, project_id, now, arena, AUTH_OUT);
   }
   return auth_reply_not_found(AUTH_OUT);
+}
+
+/* The second-factor routes. Under strict a 400 is answered in the v2 API's shape (`v2_error_shape`, identity_toolkit.rs
+ * 10583-10589 around every MFA handler): the message, and `status: INVALID_ARGUMENT` in place of the `errors` list. */
+static bool auth_dispatch_mfa(femu_services_t *svc,
+                              femu_slice_t resource,
+                              femu_slice_t method,
+                              femu_slice_t body,
+                              femu_slice_t project_id,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_content_type,
+                              femu_slice_t *out_body) {
+  bool answered = auth_dispatch_mfa_routes(svc, resource, method, body, project_id, now, arena, AUTH_OUT);
+  if (!answered || svc->profile.kind != FEMU_PROFILE_STRICT || *out_status != 400U) return answered;
+  femu_json_val_t answer;
+  femu_slice_t copy = femu_svc_arena_dup(arena, *out_body);
+  if (copy.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
+  if (femu_json_parse(copy, arena, &answer) != FEMU_JSON_OK || answer.kind != FEMU_JSON_OBJECT) return answered;
+  const femu_json_val_t *error = femu_json_object_get(&answer, femu_slice_from_cstr("error"));
+  femu_slice_t message = auth_json_str_member(error, "message");
+  if (message.ptr == NULL) return answered;
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 96U + 2U * message.len);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
+  (void)femu_sbuf_put_json_str(&b, message);
+  (void)femu_sbuf_puts(&b, ",\"status\":\"INVALID_ARGUMENT\"}}");
+  if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, AUTH_OUT);
+  return true;
 }
 
 /* --- Public Auth HTTP/1.1 Dispatcher --- */

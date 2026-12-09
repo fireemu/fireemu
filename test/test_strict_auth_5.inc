@@ -19,7 +19,8 @@
   X(test_strict_auth_5_legacy_token_edges) \
   X(test_strict_auth_5_legacy_token_pict) \
   X(test_strict_auth_5_legacy_token_routes) \
-  X(test_strict_auth_5_session_cookie_duration)
+  X(test_strict_auth_5_session_cookie_duration) \
+  X(test_strict_auth_5_mfa_refusal_shape)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1269,4 +1270,47 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_cookie_duration(void) 
     CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), kLenient[i][1]));
   }
   sac_close(&e);
+}
+
+/* The second-factor routes answer a refusal in the v2 API's shape under strict (`v2_error_shape` 10583-10589 around
+   every MFA handler, 5717-5749), and a TOTP enrollment while the project does not enable TOTP is production's
+   refusal (`mfa_enrollment_start` 13443-13452; recording
+   auth-credential/id-token/without-return-secure-token#mfa-start-with-legacy-token and #mfa-withdraw-with-legacy-token).
+   The session may be a legacy token. The emulator profile keeps the official emulator's answers. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_refusal_shape(void) {
+  static const char kStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start";
+  static const char kWithdraw[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:withdraw";
+  static const char kSignInStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:start";
+  static const char kSignInFinalize[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize";
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    const char *secure = sa5_account(&e, "mf1", "mf1@example.com");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"mf1\",\"emailVerified\":true}")));
+    const char *tok = strict ? sa5_legacy_sign_in(&e, "mf1@example.com") : secure;
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"DISABLED\"}}") == 200U);
+    uint16_t st = sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok));
+    if (strict) CHECK(sat_v2_refusal(&e, st, 400U, "OPERATION_NOT_ALLOWED : TOTP based MFA not enabled.", "INVALID_ARGUMENT"));
+    else CHECK(sa2_refused_with(&e, st, "INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))"));
+    st = sac_req(&e, "POST", kWithdraw, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"nope\"}", tok));
+    if (strict) CHECK(sat_v2_refusal(&e, st, 400U, "MFA_ENROLLMENT_NOT_FOUND", "INVALID_ARGUMENT"));
+    else CHECK(sa2_refused_with(&e, st, "MFA_ENROLLMENT_NOT_FOUND"));
+    /* Every route of the family, and a message that needs escaping stays one JSON string. */
+    static const char *const kPaths[] = {kStart, kWithdraw, kSignInStart, kSignInFinalize};
+    for (size_t i = 0U; i < 4U; i++) {
+      st = sac_req(&e, "POST", kPaths[i], "key=fake-api-key", NULL, "{\"idToken\":\"x\",\"mfaPendingCredential\":\"x\\\"y\",\"mfaEnrollmentId\":\"z\"}");
+      CHECK(st == 400U && sac_has(&e, "\"errors\":[") == !strict && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\"") == strict);
+      femu_json_val_t answer;
+      CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, e.c.body), &e.arena, &answer) == FEMU_JSON_OK);
+      st = sac_req(&e, "POST", kPaths[i], "key=fake-api-key", NULL, "{");
+      CHECK(st == 400U && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\"") == strict);
+    }
+    /* A success is not reshaped. */
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa",
+                    "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+    st = sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok));
+    CHECK(st == 200U && sac_has(&e, "\"totpSessionInfo\":{"));
+    sac_close(&e);
+  }
 }
