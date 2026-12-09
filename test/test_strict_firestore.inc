@@ -7,7 +7,8 @@
   X(test_strict_firestore_end_user_transactions) \
   X(test_strict_firestore_implicit_database) \
   X(test_strict_firestore_contention_wait) \
-  X(test_strict_firestore_lone_surrogates)
+  X(test_strict_firestore_lone_surrogates) \
+  X(test_strict_firestore_non_document_access)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
 typedef struct {
@@ -355,6 +356,61 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
       bool allows = strict ? kCases[i].strict_allows : kCases[i].emulator_allows;
       uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", path, "", user, NULL, &rb);
       if (got != (allows ? 404U : 403U)) fprintf(stderr, "lone surrogates: profile %d case %zu (%s) answered %u\n", strict, i, kCases[i].expr, got);
+      CHECK(got == (allows ? 404U : 403U));
+    }
+    sf_close(&c);
+  }
+}
+
+/* Reference core-rules `eval.rs` `read_document` and adapter-grpc `rules.rs` `document_segments` (FS-8): a get() or
+ * exists() of a path that is no document of the request's database (a collection, another database, no `documents`
+ * segment) fails its rule under strict, as production answered PERMISSION_DENIED for `exists`, `!exists` and
+ * `get() == null` alike; a document path that holds nothing is a missing document. The emulator profile answers a
+ * missing document for all of them. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_non_document_access(void) {
+  static const struct {
+    const char *expr;
+    bool emulator_allows;
+    bool strict_allows;
+  } kCases[] = {
+      {"exists(/databases/$(database)/documents/ctl/real)", true, true},
+      {"!exists(/databases/$(database)/documents/ctl/absent)", true, true},
+      {"get(/databases/$(database)/documents/ctl/absent) == null", true, true},
+      {"exists(/databases/(default)/documents/ctl/real)", true, true},
+      {"!exists(/databases/$(database)/documents/ctl)", true, false},
+      {"get(/databases/$(database)/documents/ctl) == null", true, false},
+      {"!exists(/databases/$(database)/documents/ctl/real/sub)", true, false},
+      {"!exists(/databases/$(database)/documents)", true, false},
+      {"!exists(/databases/other/documents/ctl/real)", true, false},
+      {"get(/databases/other/documents/ctl/real) == null", true, false},
+      {"!exists(/databases/$(database)/ctl/real)", true, false},
+      {"!exists(/databases/$(database)/ctl/real/x/y)", true, false},
+      {"!exists(/databases/$(database)/documents/ctl) || true", true, true},
+      {"!existsAfter(/databases/$(database)/documents/ctl)", true, false},
+  };
+  const size_t n = sizeof(kCases) / sizeof(kCases[0]);
+  char rules[8192];
+  size_t used = (size_t)snprintf(rules, sizeof(rules),
+                                 "rules_version = '2'; service cloud.firestore { match /databases/{database}/documents {");
+  for (size_t i = 0U; i < n; i++) {
+    used += (size_t)snprintf(rules + used, sizeof(rules) - used, " match /c%zu/{d} { allow get: if %s; }", i, kCases[i].expr);
+    CHECK(used < sizeof(rules));
+  }
+  used += (size_t)snprintf(rules + used, sizeof(rules) - used, " } }");
+  CHECK(used < sizeof(rules));
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/ctl/real", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(rules), NULL, NULL) == FEMU_CEL_OK);
+    const char *user = sf_user(&c, "alice");
+    for (size_t i = 0U; i < n; i++) {
+      char path[96];
+      snprintf(path, sizeof(path), FSC_DOCS "/c%zu/x", i);
+      bool allows = strict ? kCases[i].strict_allows : kCases[i].emulator_allows;
+      uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", path, "", user, NULL, &rb);
+      if (got != (allows ? 404U : 403U)) fprintf(stderr, "non-document access: profile %d case %zu (%s) answered %u\n", strict, i, kCases[i].expr, got);
       CHECK(got == (allows ? 404U : 403U));
     }
     sf_close(&c);

@@ -177,6 +177,10 @@ typedef struct {
   uint32_t max_doc_reads; /* `0` uses service default (`10` Firestore, `2` Storage) */
   femu_cel_doc_lookup_fn doc_lookup;
   void *doc_lookup_ctx;
+  /* Firestore get()/exists()/getAfter()/existsAfter() of a path that is no document of the request's database (the
+   * database of `path_segs`) fail instead of reading a missing document (reference `eval.rs` `read_document`,
+   * FS-8; the strict profile). */
+  bool non_document_access_fails;
 } femu_cel_eval_req_t;
 
 typedef struct {

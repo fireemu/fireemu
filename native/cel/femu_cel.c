@@ -2832,11 +2832,27 @@ typedef struct {
   uint32_t user_call_depth;
 } cel_vm_t;
 
+/* Whether `path` is `databases/<the request's database>/documents/<collection>/<id>...` with an even, non-zero number
+ * of segments after `documents` (reference adapter-grpc `rules.rs` `document_segments`). */
+static bool cel_is_request_database_document(const femu_cel_eval_req_t *req, const femu_cel_val_t *path) {
+  const femu_slice_t *segs = path->u.path_v.segs;
+  size_t count = path->u.path_v.count;
+  if (count < 5U || (count - 3U) % 2U != 0U) return false;
+  if (req->path_segs == NULL || req->path_seg_count < 2U) return false;
+  return femu_slice_eq(segs[0], femu_slice_from_cstr("databases")) &&
+         femu_slice_eq(segs[2], femu_slice_from_cstr("documents")) && femu_slice_eq(segs[1], req->path_segs[1]);
+}
+
 static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
                                       const femu_cel_val_t *path_arg,
                                       bool after_write,
                                       bool want_exists_bool) {
   if (path_arg->kind != FEMU_CEL_VAL_PATH) {
+    return make_soft_err();
+  }
+  /* Not a read: a path that is no document is refused before it is charged or cached (`eval.rs` `read_document`). */
+  if (vm->req->non_document_access_fails && vm->req->service == FEMU_CEL_SERVICE_FIRESTORE &&
+      !cel_is_request_database_document(vm->req, path_arg)) {
     return make_soft_err();
   }
   femu_slice_t cpath = format_path_canonical(path_arg, vm->arena);

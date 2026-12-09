@@ -2331,6 +2331,7 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   ereq.request_query = request_query; /* A `list` of a query; NULL keeps `limit` / `offset` */
   ereq.max_doc_reads = max_doc_reads;
   ereq.doc_lookup = svc_doc_lookup_cb;
+  ereq.non_document_access_fails = svc->profile.kind == FEMU_PROFILE_STRICT;
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
@@ -3473,6 +3474,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
       ereq.abstract_path = true;
       ereq.max_doc_reads = FEMU_CEL_DOC_READS_SINGLE;
       ereq.doc_lookup = svc_doc_lookup_cb;
+      ereq.non_document_access_fails = svc->profile.kind == FEMU_PROFILE_STRICT;
       ereq.doc_lookup_ctx = &lctx;
 
       femu_cel_eval_res_t eres;
@@ -5312,6 +5314,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
   ereq.abstract_path = abstract_path;
   ereq.max_doc_reads = FEMU_CEL_DOC_READS_STORAGE;
   ereq.doc_lookup = svc_doc_lookup_cb;
+  ereq.non_document_access_fails = svc->profile.kind == FEMU_PROFILE_STRICT;
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
