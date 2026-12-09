@@ -19,7 +19,8 @@
   X(test_strict_firestore_4_value_limit_refusals) \
   X(test_strict_firestore_4_update_mask_path_bytes) \
   X(test_strict_firestore_4_batch_write_texts) \
-  X(test_strict_firestore_4_index_link_shapes)
+  X(test_strict_firestore_4_index_link_shapes) \
+  X(test_strict_firestore_4_index_canonical_filters)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -2483,5 +2484,269 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_link_shapes(void) {
   CHECK(reordered == 6U);
   if (missing != SF4_LINK_MISSING_ROWS) fprintf(stderr, "link rows missing an index: %zu\n", missing);
   CHECK(missing == SF4_LINK_MISSING_ROWS);
+  femu_arena_destroy(&a);
+}
+
+/* --- Canonical filters, quoted field paths, vector configuration (the planner's remaining branches) --- */
+
+static femu_value_t sf4_val(femu_val_kind_t kind) {
+  femu_value_t v;
+  memset(&v, 0, sizeof(v));
+  v.kind = kind;
+  return v;
+}
+
+static femu_query_filter_t sf4_eqv(const char *field, femu_value_t v) {
+  femu_query_filter_t f;
+  memset(&f, 0, sizeof(f));
+  f.kind = FEMU_FILTER_FIELD;
+  f.field_path = femu_slice_from_cstr(field);
+  f.fop = FEMU_QOP_EQUAL;
+  f.value = v;
+  return f;
+}
+
+/* Plans `tasks` filtered by the disjunction of `x` and `y` against the builtin set and renders the whole plan. */
+static void sf4_or_plan(femu_arena_t *a, femu_query_filter_t x, femu_query_filter_t y, char *out, size_t cap, size_t *scans) {
+  femu_query_filter_t *kids = (femu_query_filter_t *)femu_arena_alloc(a, 2U * sizeof(*kids));
+  CHECK(kids != NULL);
+  kids[0] = x;
+  kids[1] = y;
+  sf4_query_t q;
+  sf4_query_parse(a, &q, "tasks C");
+  femu_query_filter_t *where = (femu_query_filter_t *)femu_arena_alloc(a, sizeof(*where));
+  CHECK(where != NULL);
+  memset(where, 0, sizeof(*where));
+  where->kind = FEMU_FILTER_OR;
+  where->subfilters = kids;
+  where->sub_count = 2U;
+  q.q.where = where;
+  sf4_set_t set;
+  sf4_set_parse(a, &set, "-");
+  femu_fs_plan_t plan;
+  sf4_plan(a, &set, &q, FEMU_FS_INDEX_POLICY_EMULATOR, &plan);
+  sf4_render_full(&plan, out, cap);
+  *scans = plan.scan_count;
+}
+
+/* A value of `kind` whose payload the caller fills in. */
+static femu_value_t sf4_kind_val(femu_val_kind_t kind, double x, double y) {
+  femu_value_t v = sf4_val(kind);
+  switch (kind) {
+    case FEMU_VAL_BOOL: v.u.bool_val = x != 0.0; break;
+    case FEMU_VAL_DOUBLE: v.u.double_val = x; break;
+    case FEMU_VAL_TIMESTAMP:
+      v.u.timestamp_val.seconds = (int64_t)x;
+      v.u.timestamp_val.nanos = (int32_t)y;
+      break;
+    case FEMU_VAL_GEOPOINT:
+      v.u.geopoint_val.latitude = x;
+      v.u.geopoint_val.longitude = y;
+      break;
+    default: break;
+  }
+  return v;
+}
+
+static size_t sf4_or_scans(femu_arena_t *a, femu_value_t x, femu_value_t y) {
+  char out[2048];
+  size_t scans = 0U;
+  sf4_or_plan(a, sf4_eqv("a", x), sf4_eqv("a", y), out, sizeof(out), &scans);
+  return scans;
+}
+
+/* Plans `query` against the builtin set and renders the whole plan. */
+static void sf4_full(femu_arena_t *a, const char *set_text, const char *query, femu_fs_index_policy_t policy, char *out, size_t cap) {
+  sf4_set_t set;
+  sf4_query_t q;
+  femu_fs_plan_t plan;
+  sf4_set_parse(a, &set, set_text);
+  sf4_query_parse(a, &q, query);
+  sf4_plan(a, &set, &q, policy, &plan);
+  sf4_render_full(&plan, out, cap);
+}
+
+/* Reference `index.rs` `canonicalize` (a disjunction of equal filters is one filter: `Value` equality of every kind,
+ * a unary filter by path and operator, a conjunction by its members) and `canonical_filter_cmp` (the order of the
+ * disjuncts does not depend on the order they were written in); `FieldPath`'s segment order for a quoted path (a
+ * requirement lists `x` before `` `x.y` ``, whose one segment is `x.y`); `has_single_field_mode` for a vector field
+ * (its dimension must match the query's); `index_messages.rs` `vector_message` (the implied `__name__` tiebreak is not
+ * configured, a `__name__` vector field is); and `same_with_implied_name` telling vector dimensions apart. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_filters(void) {
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 65536U));
+  char out[2048], other[2048];
+
+  /* Equal values of each kind make one disjunct; values that differ in any component make two. */
+  static const struct {
+    femu_val_kind_t kind;
+    double x, y, x2, y2;
+  } k_pairs[] = {
+      {FEMU_VAL_BOOL, 1.0, 0.0, 0.0, 0.0},
+      {FEMU_VAL_DOUBLE, 1.5, 0.0, 2.5, 0.0},
+      {FEMU_VAL_TIMESTAMP, 10.0, 5.0, 11.0, 5.0},
+      {FEMU_VAL_TIMESTAMP, 10.0, 5.0, 10.0, 6.0},
+      {FEMU_VAL_GEOPOINT, 1.0, 2.0, 3.0, 2.0},
+      {FEMU_VAL_GEOPOINT, 1.0, 2.0, 1.0, 3.0},
+  };
+  for (size_t i = 0U; i < sizeof(k_pairs) / sizeof(k_pairs[0]); i++) {
+    femu_value_t v = sf4_kind_val(k_pairs[i].kind, k_pairs[i].x, k_pairs[i].y);
+    femu_value_t w = sf4_kind_val(k_pairs[i].kind, k_pairs[i].x2, k_pairs[i].y2);
+    CHECK(sf4_or_scans(&a, v, v) == 1U);
+    CHECK(sf4_or_scans(&a, v, w) == 2U);
+    CHECK(sf4_or_scans(&a, w, v) == 2U);
+  }
+  static const double k_dims12[] = {1.0, 2.0}, k_dims13[] = {1.0, 3.0}, k_dims123[] = {1.0, 2.0, 3.0};
+  femu_value_t v12 = sf4_val(FEMU_VAL_VECTOR), v12b = sf4_val(FEMU_VAL_VECTOR), v13 = sf4_val(FEMU_VAL_VECTOR),
+               v123 = sf4_val(FEMU_VAL_VECTOR);
+  v12.u.vector_val.dims = k_dims12;
+  v12.u.vector_val.count = 2U;
+  double *copy = (double *)femu_arena_alloc(&a, 2U * sizeof(double));
+  CHECK(copy != NULL);
+  copy[0] = 1.0;
+  copy[1] = 2.0;
+  v12b.u.vector_val.dims = copy;
+  v12b.u.vector_val.count = 2U;
+  v13.u.vector_val.dims = k_dims13;
+  v13.u.vector_val.count = 2U;
+  v123.u.vector_val.dims = k_dims123;
+  v123.u.vector_val.count = 3U;
+  CHECK(sf4_or_scans(&a, v12, v12b) == 1U);
+  CHECK(sf4_or_scans(&a, v12, v13) == 2U);
+  CHECK(sf4_or_scans(&a, v12, v123) == 2U);
+  CHECK(sf4_or_scans(&a, v123, v12) == 2U);
+  /* Maps: equal entries, a different value, a different key, one entry more. */
+  femu_value_t one = sf4_int(1), two = sf4_int(2);
+  femu_map_entry_t *e = (femu_map_entry_t *)femu_arena_alloc(&a, 8U * sizeof(femu_map_entry_t));
+  CHECK(e != NULL);
+  e[0].key = femu_slice_from_cstr("k");
+  e[0].value = &one;
+  e[1].key = femu_slice_from_cstr("k");
+  e[1].value = &one;
+  e[2].key = femu_slice_from_cstr("k");
+  e[2].value = &two;
+  e[3].key = femu_slice_from_cstr("l");
+  e[3].value = &one;
+  e[4].key = femu_slice_from_cstr("k");
+  e[4].value = &one;
+  e[5].key = femu_slice_from_cstr("l");
+  e[5].value = &two;
+  femu_value_t m1 = sf4_val(FEMU_VAL_MAP), m1b = sf4_val(FEMU_VAL_MAP), m2 = sf4_val(FEMU_VAL_MAP),
+               ml = sf4_val(FEMU_VAL_MAP), mkl = sf4_val(FEMU_VAL_MAP);
+  m1.u.map_val.entries = &e[0];
+  m1.u.map_val.count = 1U;
+  m1b.u.map_val.entries = &e[1];
+  m1b.u.map_val.count = 1U;
+  m2.u.map_val.entries = &e[2];
+  m2.u.map_val.count = 1U;
+  ml.u.map_val.entries = &e[3];
+  ml.u.map_val.count = 1U;
+  mkl.u.map_val.entries = &e[4];
+  mkl.u.map_val.count = 2U;
+  CHECK(sf4_or_scans(&a, m1, m1b) == 1U);
+  CHECK(sf4_or_scans(&a, mkl, mkl) == 1U);
+  CHECK(sf4_or_scans(&a, m1, m2) == 2U);
+  CHECK(sf4_or_scans(&a, m1, ml) == 2U);
+  CHECK(sf4_or_scans(&a, m1, mkl) == 2U);
+  CHECK(sf4_or_scans(&a, mkl, m1) == 2U);
+  /* Kinds never equal across, even when the payload bits agree. */
+  CHECK(sf4_or_scans(&a, sf4_kind_val(FEMU_VAL_DOUBLE, 1.0, 0.0), sf4_int(1)) == 2U);
+
+  /* Unary filters: the same path and operator are one disjunct, another operator another. */
+  static const struct {
+    const char *query;
+    size_t scans;
+  } k_rows[] = {
+      {"tasks C|or(isnull:a,isnull:a)", 1U},
+      {"tasks C|or(isnull:a,isnan:a)", 2U},
+      {"tasks C|or(isnan:a,isnull:a)", 2U},
+      {"tasks C|or(isnull:a,isnull:b)", 2U},
+      {"tasks C|or(and(eq:a,eq:b),and(eq:a,eq:b))", 1U},
+      {"tasks C|or(and(eq:a,eq:b),and(eq:a,eq2:b))", 2U},
+      {"tasks C|or(and(eq:a,eq:b),and(eq:a,eq:b,eq:c))", 2U},
+      {"tasks C|or(and(eq:a,eq:b,eq:c),and(eq:a,eq:b))", 2U},
+      {"tasks C|or(and(isnull:a,eq:b),and(isnull:a,eq:b))", 1U},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    sf4_set_t set;
+    sf4_query_t q;
+    femu_fs_plan_t plan;
+    sf4_set_parse(&a, &set, "-");
+    sf4_query_parse(&a, &q, k_rows[i].query);
+    sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_EMULATOR, &plan);
+    CHECK(plan.scan_count == k_rows[i].scans);
+  }
+  /* The disjuncts' order is canonical: written either way round, the plans are the same. */
+  static const char *const k_swaps[][2] = {
+      {"tasks C|or(and(eq:a,eq:b),and(eq:a,eq:b,eq:c))", "tasks C|or(and(eq:a,eq:b,eq:c),and(eq:a,eq:b))"},
+      {"tasks C|or(and(eq:a,eq:c),and(eq:a,eq:b,eq:c))", "tasks C|or(and(eq:a,eq:b,eq:c),and(eq:a,eq:c))"},
+      {"tasks C|or(isnull:b,isnull:a)", "tasks C|or(isnull:a,isnull:b)"},
+      {"tasks C|or(isnull:a,isnan:a)", "tasks C|or(isnan:a,isnull:a)"},
+  };
+  for (size_t i = 0U; i < sizeof(k_swaps) / sizeof(k_swaps[0]); i++) {
+    for (int p = 0; p < 2; p++) {
+      femu_fs_index_policy_t policy = p ? FEMU_FS_INDEX_POLICY_PRODUCTION : FEMU_FS_INDEX_POLICY_EMULATOR;
+      sf4_full(&a, "-", k_swaps[i][0], policy, out, sizeof(out));
+      sf4_full(&a, "-", k_swaps[i][1], policy, other, sizeof(other));
+      CHECK(sf4_is(out, other));
+    }
+  }
+  sf4_full(&a, "-", "tasks C|or(and(eq:a,eq:c),and(eq:a,eq:b,eq:c))", FEMU_FS_INDEX_POLICY_EMULATOR, out, sizeof(out));
+  CHECK(sf4_is(out, "assumed tasks C a:asc,b:asc,c:asc,__name__:asc | index tasks C a:asc,b:asc,c:asc,__name__:asc"
+                    " | index tasks C a:asc,c:asc,__name__:asc | lacks tasks C a:asc,b:asc,c:asc,__name__:asc"
+                    " | lacks tasks C a:asc,c:asc,__name__:asc"));
+
+  /* Quoted paths: `x` sorts before `x.y` (one segment), whichever is written first, on both policies. */
+  static const char *const k_quoted[] = {"tasks C|eq:`x.y`,eq:x", "tasks C|eq:x,eq:`x.y`"};
+  for (size_t i = 0U; i < 2U; i++) {
+    sf4_full(&a, "-", k_quoted[i], FEMU_FS_INDEX_POLICY_EMULATOR, out, sizeof(out));
+    CHECK(sf4_is(out, "assumed tasks C x:asc,`x.y`:asc,__name__:asc | index tasks C x:asc,`x.y`:asc,__name__:asc"
+                      " | lacks tasks C x:asc,`x.y`:asc,__name__:asc"));
+    sf4_full(&a, "-", k_quoted[i], FEMU_FS_INDEX_POLICY_PRODUCTION, out, sizeof(out));
+    CHECK(sf4_is(out, "merge tasks C x:asc,__name__:asc ; tasks C `x.y`:asc,__name__:asc"
+                      " | merge tasks C x:asc,__name__:asc ; tasks C `x.y`:asc,__name__:asc"));
+  }
+  /* An escaped backtick stays inside its segment; a composite index on the quoted path serves it. */
+  sf4_full(&a, "-", "tasks C|eq:`x\\`y`,eq:x", FEMU_FS_INDEX_POLICY_EMULATOR, out, sizeof(out));
+  CHECK(sf4_is(out, "assumed tasks C x:asc,`x\\`y`:asc,__name__:asc | index tasks C x:asc,`x\\`y`:asc,__name__:asc"
+                    " | lacks tasks C x:asc,`x\\`y`:asc,__name__:asc"));
+  sf4_full(&a, "-", "tasks C|eq:`w\\\\`,eq:w", FEMU_FS_INDEX_POLICY_EMULATOR, out, sizeof(out));
+  CHECK(sf4_is(out, "assumed tasks C w:asc,`w\\\\`:asc,__name__:asc | index tasks C w:asc,`w\\\\`:asc,__name__:asc"
+                    " | lacks tasks C w:asc,`w\\\\`:asc,__name__:asc"));
+  sf4_full(&a, "composite tasks C x:asc,`x.y`:asc", "tasks C|eq:`x.y`,eq:x", FEMU_FS_INDEX_POLICY_PRODUCTION, out, sizeof(out));
+  CHECK(sf4_starts(out, "use tasks C x:asc,`x.y`:asc"));
+  sf4_full(&a, "composite tasks C `x.y`:asc,x:asc", "tasks C|eq:x,eq:`x.y`", FEMU_FS_INDEX_POLICY_PRODUCTION, out, sizeof(out));
+  CHECK(sf4_starts(out, "use tasks C `x.y`:asc,x:asc"));
+
+  /* An aggregated field joins the order before `__name__`, in the last order's direction. */
+  sf4_full(&a, "-", "tasks C|eq:status|createdAt:desc|sum:amount", FEMU_FS_INDEX_POLICY_PRODUCTION, out, sizeof(out));
+  CHECK(sf4_is(out, "missing tasks C status:asc,createdAt:desc,amount:desc,__name__:desc"
+                    " | lacks tasks C status:asc,createdAt:desc,amount:desc,__name__:desc"));
+  sf4_full(&a, "-", "tasks C|eq:status||sum:amount", FEMU_FS_INDEX_POLICY_PRODUCTION, out, sizeof(out));
+  CHECK(sf4_is(out, "missing tasks C status:asc,amount:asc,__name__:asc | lacks tasks C status:asc,amount:asc,__name__:asc"));
+
+  /* A vector field's single-field configuration serves only its own dimension. */
+  sf4_full(&a, "override tasks embedding C:vector2", "tasks C||||embedding", FEMU_FS_INDEX_POLICY_PRODUCTION, out, sizeof(out));
+  CHECK(sf4_is(out, "use tasks C embedding:vector | index tasks C embedding:vector"));
+  sf4_full(&a, "override tasks embedding C:vector3", "tasks C||||embedding", FEMU_FS_INDEX_POLICY_PRODUCTION, out, sizeof(out));
+  CHECK(sf4_is(out, "missing tasks C embedding:vector | lacks tasks C embedding:vector"));
+
+  /* The vector message configures a `__name__` vector field and leaves the implied `__name__` out. */
+  const char *msg = femu_fs_index_missing_message(femu_slice_from_cstr("p1"), femu_slice_from_cstr("(default)"),
+                                                  sf4_index(&a, "qvec C n:asc,__name__:asc,emb:vector3"), false, &a);
+  CHECK(msg != NULL && sf4_is(msg, "Missing vector index configuration. Please create the required index with the following "
+                                   "gcloud command: gcloud firestore indexes composite create --project=p1 "
+                                   "--collection-group=qvec --query-scope=COLLECTION --field-config=order=ASCENDING,field-path=n "
+                                   "--field-config=vector-config='{\"dimension\":\"3\",\"flat\": \"{}\"}',field-path=emb"));
+  msg = femu_fs_index_missing_message(femu_slice_from_cstr("p1"), femu_slice_from_cstr("(default)"),
+                                      sf4_index(&a, "qvec G n:asc,__name__:vector2"), false, &a);
+  CHECK(msg != NULL && sf4_is(msg, "Missing vector index configuration. Please create the required index with the following "
+                                   "gcloud command: gcloud firestore indexes composite create --project=p1 "
+                                   "--collection-group=qvec --query-scope=COLLECTION_GROUP --field-config=order=ASCENDING,field-path=n "
+                                   "--field-config=vector-config='{\"dimension\":\"2\",\"flat\": \"{}\"}',field-path=__name__"));
+
+  /* The same index up to the implied `__name__`, unless a vector dimension differs. */
+  CHECK(femu_fs_index_same_with_implied_name(sf4_index(&a, "qvec C n:asc,emb:vector3"), sf4_index(&a, "qvec C n:asc,emb:vector3")));
+  CHECK(!femu_fs_index_same_with_implied_name(sf4_index(&a, "qvec C n:asc,emb:vector3"), sf4_index(&a, "qvec C n:asc,emb:vector2")));
   femu_arena_destroy(&a);
 }
