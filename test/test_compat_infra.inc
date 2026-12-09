@@ -539,7 +539,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
 static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
   static const char *const k_sections[] = {"limits", "network", "projects", "events", "eventarc", "pubsub",
                                            "database", "hosting", "scheduler", "remoteConfig", "trace"};
-  static const char *const k_known[] = {"catalog", "allowedHosts", "unknownProjects", "delivery", "authentication",
+  static const char *const k_known[] = {"catalog", "allowedHosts", "requireDemoPrefix", "delivery", "authentication",
                                         "projectNumbers", "defaultAccess", "cacheControl", "overlap", "updateUser",
                                         "enabled"};
   for (size_t i = 0U; i < sizeof(k_sections) / sizeof(k_sections[0]); i++) {
@@ -575,8 +575,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
                  "network.allowedHosts is not implemented by femu_cli and is ignored\n"
                  "remoteConfig.updateUser is not implemented by femu_cli and is ignored\n"
                  "trace.enabled is not implemented by femu_cli and is ignored\n"
-                 "bind is not implemented by femu_cli and is ignored\n"
-                 "firebaseJson is not implemented by femu_cli and is ignored\n") == 0);
+                 "bind is not implemented by femu_cli and is ignored\n") == 0);
+    CHECK(strcmp(cfg.firebase_json, "f") == 0);
     femu_config_destroy(&cfg);
   }
 
@@ -940,7 +940,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
   /* Server tables. */
   static const femu_server_table_t k_tables[] = {FEMU_SERVER_TABLE_CONTROL_HTTP1, FEMU_SERVER_TABLE_DATA_HTTP1};
   for (size_t t = 0U; t < 2U; t++) {
-    CHECK(femu_server_http1_route_count(k_tables[t]) == 1U);
+    /* The data table also carries the Firestore Admin API (femu_firestore_admin.c). */
+    CHECK(femu_server_http1_route_count(k_tables[t]) == (t == 0U ? 1U : 2U));
     for (size_t i = 0U; i < femu_server_http1_route_count(k_tables[t]); i++) {
       femu_server_route_reply_t reply;
       memset(&reply, 0, sizeof(reply));

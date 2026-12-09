@@ -422,11 +422,18 @@ typedef struct {
   bool auth_session_key_ready;
   femu_rsa2048_key_t auth_session_key;
   char auth_session_kid[41];
+
+  /* The Firestore Admin catalog (`femu_firestore_admin.h`): created on first use, freed by `femu_services_destroy`. */
+  struct femu_fs_admin *fs_admin;
 } femu_services_t;
 
 /* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either
  * profile. `false`: an invalid id, or the table is full. */
 bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_id);
+
+/* The canonical dotted form of a field path the data plane accepts (`FieldPath::parse`, then `canonical`); `false` for
+ * a path it refuses. The result lives in `arena`. */
+bool femu_services_canonical_field_path(femu_slice_t field_path, femu_arena_t *arena, femu_slice_t *out);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,

@@ -391,6 +391,12 @@ size_t femu_server_grpc_unary_route_count(void);
 femu_server_grpc_unary_route_fn_t femu_server_grpc_unary_route_at(size_t index);
 
 /* Entries (each defined in the file it names). */
+/* femu_firestore_admin.c */
+bool femu_fs_admin_data_route(femu_server_t *srv,
+                              const femu_http1_req_t *req,
+                              bool control_token_ok,
+                              femu_i128_t now,
+                              femu_server_route_reply_t *reply);
 /* femu_rules_report.c */
 bool femu_rules_report_control_route(femu_server_t *srv,
                                      const femu_http1_req_t *req,

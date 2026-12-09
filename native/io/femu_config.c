@@ -179,9 +179,6 @@ static const cfg_section_t k_sections_before_firestore[] = {
     {"limits", k_limits_keys, COUNT_OF(k_limits_keys)},
     {"network", k_network_keys, COUNT_OF(k_network_keys)},
 };
-static const cfg_section_t k_sections_after_firestore[] = {
-    {"projects", k_projects_keys, COUNT_OF(k_projects_keys)},
-};
 static const cfg_section_t k_sections_after_functions[] = {
     {"events", k_events_keys, COUNT_OF(k_events_keys)},
     {"eventarc", k_eventarc_keys, COUNT_OF(k_eventarc_keys)},
@@ -282,8 +279,18 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (rules != NULL && rules->kind != FEMU_JSON_STRING) {
     return cfg_fail(c, "firestore.rules must be a string, found %s", kind_phrase(rules));
   }
+  const femu_json_val_t *cooldown = member(fs, "deletedDatabaseIdCooldownSeconds");
+  if (cooldown != NULL) {
+    if (cooldown->kind != FEMU_JSON_INT64 || cooldown->u.int64_val < 0 || cooldown->u.int64_val > 300) {
+      return cfg_fail(c, "firestore.deletedDatabaseIdCooldownSeconds must be a whole number of seconds from 0 to "
+                         "production's 300");
+    }
+    c->cfg->has_deleted_database_id_cooldown = true;
+    c->cfg->deleted_database_id_cooldown_seconds = cooldown->u.int64_val;
+  }
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
+    if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("rules"))) {
       cfg_note(c, "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or "
                   "firestore.rules in firebase.json)");
@@ -291,6 +298,25 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
       cfg_note_ignored(c, "firestore", key);
     }
   }
+  return true;
+}
+
+/* `projects` (reference `config.rs` 6651): `unknownProjects` is `serve` or `refuse` (the strict profile then serves
+ * the daemon's project only); `requireDemoPrefix` is noted. */
+static bool read_projects(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *p = member(root, "projects");
+  if (p == NULL) return true;
+  if (p->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "projects must be an object, found %s", kind_phrase(p));
+  if (!check_known(c, "projects", p, k_projects_keys, COUNT_OF(k_projects_keys))) return false;
+  const femu_json_val_t *unknown = member(p, "unknownProjects");
+  if (unknown != NULL) {
+    bool serve = unknown->kind == FEMU_JSON_STRING && femu_slice_eq(unknown->u.str_val, femu_slice_from_cstr("serve"));
+    bool refuse = unknown->kind == FEMU_JSON_STRING && femu_slice_eq(unknown->u.str_val, femu_slice_from_cstr("refuse"));
+    if (!serve && !refuse) return cfg_fail(c, "projects.unknownProjects must be \"serve\" or \"refuse\"");
+    c->cfg->profile.refuse_unknown_projects = refuse;
+  }
+  static const char *const k_read[] = {"unknownProjects"};
+  note_unimplemented(c, "projects", p, k_read, COUNT_OF(k_read));
   return true;
 }
 
@@ -780,6 +806,16 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   return true;
 }
 
+/* `firebaseJson` (reference `config.rs` `firebase_json_reference` 4941, checked right after the unknown keys): a
+ * non-empty string, kept as written for the caller to read. */
+static bool read_firebase_json_reference(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *v = member(root, "firebaseJson");
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "firebaseJson must be a string");
+  if (v->u.str_val.len == 0U) return cfg_fail(c, "firebaseJson must not be empty");
+  return read_path(c, "firebaseJson", v, c->cfg->firebase_json);
+}
+
 static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
@@ -790,6 +826,7 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
       return cfg_fail(c, "unknown config key %s", quoted);
     }
   }
+  if (!read_firebase_json_reference(c, root)) return false;
   const femu_json_val_t *version = member(root, "schemaVersion");
   if (version == NULL || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) {
     return cfg_fail(c, "schemaVersion must be 1");
@@ -798,16 +835,13 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   for (size_t i = 0U; i < COUNT_OF(k_sections_before_firestore); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_before_firestore[i])) return false;
   }
-  if (!read_firestore(c, root)) return false;
-  for (size_t i = 0U; i < COUNT_OF(k_sections_after_firestore); i++) {
-    if (!read_unimplemented_section(c, root, &k_sections_after_firestore[i])) return false;
-  }
+  if (!read_firestore(c, root) || !read_projects(c, root)) return false;
   if (!read_daemon(c, root) || !read_rules(c, root) || !read_storage(c, root) || !read_functions(c, root)) return false;
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_functions); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
   }
   if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
-  static const char *const k_noted[] = {"bind", "firebaseJson"};
+  static const char *const k_noted[] = {"bind"};
   for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
     if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
   }

@@ -9,6 +9,8 @@
 #include "femu_clock.h"
 #include "femu_config.h"
 #include "femu_storage_config.h"
+#include "femu_firebase_json.h"
+#include "femu_firestore_admin.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_functions.h"
@@ -1063,6 +1065,10 @@ typedef struct {
   char *firestore_rules;
   char *storage_rules;
   char *appcheck_config;
+  /* The `firebase.json` read (`--firebase-json`, else the configuration's `firebaseJson`). */
+  bool has_firebase_json;
+  char firebase_json_path[FEMU_FIREBASE_JSON_MAX_PATH];
+  femu_firebase_json_t firebase_json;
 } up_owned_t;
 
 static void up_owned_free(up_owned_t *o) {
@@ -1122,6 +1128,71 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
   return true;
 }
 
+/* Reads the `firebase.json` at `path` and applies it over the configuration (reference `main.rs`
+ * `load_project_config` 2702-2780, `config.rs` `apply_firestore` 4172): the `(default)` database's rules file
+ * replaces `rules.source`, the default codebase's source replaces `functions.source`, and under the strict profile
+ * every database it declares must have an id production could create (`daemon.rs` 2532). The databases are
+ * declared once the services exist (`up_declare_firebase_json`). Flags given on the command line win afterwards.
+ * `false` after printing the error. */
+static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, up_owned_t *o) {
+  char err[1400] = {0};
+  if (strlen(path) >= sizeof(o->firebase_json_path)) {
+    fprintf(stderr, "error: %s: the path is too long\n", path);
+    return false;
+  }
+  memcpy(o->firebase_json_path, path, strlen(path) + 1U);
+  if (!femu_firebase_json_load(o->firebase_json_path, &o->firebase_json, print_config_note,
+                               (void *)(uintptr_t)o->firebase_json_path, err, sizeof(err))) {
+    fprintf(stderr, "error: %s\n", err);
+    return false;
+  }
+  o->has_firebase_json = true;
+  femu_profile_kind_t kind = cfg->profile != NULL ? cfg->profile->kind : FEMU_PROFILE_EMULATOR;
+  if (!femu_firebase_json_check_profile(&o->firebase_json, kind, err, sizeof(err))) {
+    fprintf(stderr, "error: %s\n", err);
+    return false;
+  }
+  const femu_firebase_json_database_t *def = femu_firebase_json_database(&o->firebase_json, "(default)");
+  if (def != NULL && def->rules[0] != '\0') {
+    size_t n = 0U;
+    free(o->firestore_rules);
+    o->firestore_rules = read_config_rules(def->rules, &n);
+    if (o->firestore_rules == NULL) return false;
+    cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
+  }
+  if (o->firebase_json.functions_source[0] != '\0') cfg->functions_dir = o->firebase_json.functions_source;
+  return true;
+}
+
+/* Declares the databases `firebase.json` names in the services before anything is served. */
+static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
+  if (!o->has_firebase_json) return true;
+  char err[512] = {0};
+  if (!femu_firebase_json_declare(&o->firebase_json, &srv->services, err, sizeof(err))) {
+    fprintf(stderr, "error: %s\n", err);
+    return false;
+  }
+  /* Each database's `firestore.indexes.json` (reference `daemon.rs` 2553 and 2627, `control.rs` `load_index_file`): its
+   * composite indexes are the database's from the start; a file that cannot be read or is refused stops the start. */
+  for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
+    const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
+    if (db->indexes[0] == '\0') continue;
+    char *text = read_appcheck_config(db->indexes);
+    if (text == NULL) {
+      fprintf(stderr, "error: %s: cannot read the index file\n", db->indexes);
+      return false;
+    }
+    bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(db->database), femu_slice_from_cstr(text),
+                                              db->indexes, err, sizeof(err));
+    free(text);
+    if (!ok) {
+      fprintf(stderr, "error: %s\n", err);
+      return false;
+    }
+  }
+  return true;
+}
+
 static int cmd_up(int argc, char **argv) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -1135,8 +1206,20 @@ static int cmd_up(int argc, char **argv) {
   memset(&owned, 0, sizeof(owned));
   char *appcheck_config = NULL;
 
-  /* The configuration first, so the flags given beside it override what it says. */
+  /* The configuration first, then the `firebase.json` (`--firebase-json` wins over the configuration's
+   * `firebaseJson`), so the flags given beside them override what they say. */
+  const char *firebase_json_flag = NULL;
+  const char *config_path = NULL;
   for (int i = 2; i + 1 < argc; i++) {
+    if (strcmp(argv[i], "--firebase-json") == 0) {
+      if (firebase_json_flag != NULL) {
+        fprintf(stderr, "femu_cli up: --firebase-json given twice\n");
+        up_owned_free(&owned);
+        return 2;
+      }
+      firebase_json_flag = argv[++i];
+      continue;
+    }
     if (strcmp(argv[i], "--config") != 0) continue;
     if (owned.has_config) {
       fprintf(stderr, "femu_cli up: --config given twice\n");
@@ -1147,11 +1230,28 @@ static int cmd_up(int argc, char **argv) {
       up_owned_free(&owned);
       return 2;
     }
+    config_path = argv[i + 1];
     i++;
+  }
+  {
+    char referenced[FEMU_FIREBASE_JSON_MAX_PATH];
+    const char *firebase_json = firebase_json_flag;
+    if (firebase_json == NULL && config_path != NULL && owned.config.firebase_json[0] != '\0') {
+      if (!femu_firebase_json_join(config_path, owned.config.firebase_json, referenced, sizeof(referenced))) {
+        fprintf(stderr, "error: %s: firebaseJson: the path is too long\n", config_path);
+        up_owned_free(&owned);
+        return 2;
+      }
+      firebase_json = referenced;
+    }
+    if (firebase_json != NULL && !apply_up_firebase_json(firebase_json, &cfg, &owned)) {
+      up_owned_free(&owned);
+      return 2;
+    }
   }
 
   for (int i = 2; i < argc; i++) {
-    if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+    if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--firebase-json") == 0) && i + 1 < argc) {
       ++i; /* applied above */
     } else if (strcmp(argv[i], "--eventarc-port") == 0) {
       fprintf(stderr, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n");
@@ -1209,7 +1309,10 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
-  if (cfg.functions_dir == NULL &&
+  /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
+   * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
+   * is read whole (`apply_up_firebase_json`) and stands alone. */
+  if (cfg.functions_dir == NULL && !owned.has_firebase_json &&
       (only_arg == NULL || strstr(only_arg, "functions") != NULL)) {
     discover_firebase_json_functions_dir(auto_fn_dir, sizeof(auto_fn_dir));
     if (auto_fn_dir[0] != '\0') {
@@ -1235,6 +1338,15 @@ static int cmd_up(int argc, char **argv) {
     free(appcheck_config);
     up_owned_free(&owned);
     return 1;
+  }
+  if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
+    femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
+  }
+  if (!up_declare_firebase_json(&srv, &owned)) {
+    femu_server_destroy(&srv);
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 2;
   }
   int rc = femu_server_run(&srv);
   femu_server_destroy(&srv);

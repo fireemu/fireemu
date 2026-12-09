@@ -794,6 +794,7 @@ static const femu_server_http1_route_fn_t k_control_http1_routes[] = {
 
 static const femu_server_http1_route_fn_t k_data_http1_routes[] = {
     femu_rules_report_data_route, /* femu_rules_report.c */
+    femu_fs_admin_data_route,     /* femu_firestore_admin.c */
 
     NULL,
 };

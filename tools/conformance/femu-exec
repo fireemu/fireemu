@@ -5,6 +5,9 @@
 `femu_cli`には`exec`が無いので、このスクリプトが引数を`femu_cli up`向けに変換し、準備完了を待って
 子コマンドを実行し、終わったらデーモンを止める。
 
+- `firebase.json`（`--firebase-json`、または設定の`firebaseJson`）はC版が読む（Firestoreの節の名前付き
+  データベース・ルール・インデックスファイルと、Functionsのソース）。アダプタはStorageのルールだけを設定に移す
+  （C版はまだ`firebase.json`の`storage`を読まない）。
 - 設定ファイル（`--config`）は`femu_cli up --config`がそのまま読む。プロファイル（`strict`/`emulator`）、
   `productionExact`、ポート、時計、`rules.source`、`storage.rules`、`functions.source`、`appCheck`を
   C版が解釈し、参照実装と同じ文言で誤りを拒否する。相対パスは作業ディレクトリ、設定ファイルの
@@ -141,16 +144,12 @@ def main() -> int:
     if not isinstance(config, dict):
         config = {}
 
-    # firebase.json: 既定のデータベースのルール、Storageのルール、Functionsのソース（設定ファイルが優先）。
-    firestore_rules_path = None
+    # firebase.json: C版が`--firebase-json`で読む（Firestoreの節とFunctionsのソース）。アダプタはStorageの
+    # ルールだけを設定に移す（設定ファイルが優先）。
     if firebase_json is not None:
+        up_args += ["--firebase-json", str(firebase_json.resolve())]
         fb = json.loads(firebase_json.read_text(encoding="utf-8"))
         fb_bases = [firebase_json.parent]
-        rules, others = firebase_json_entry(fb.get("firestore"), "rules")
-        if others:
-            note(f"firebase.jsonの名前付きデータベースのルールは読まない（C版のルールは1つ）: {', '.join(map(str, others))}")
-        if rules and not (isinstance(config.get("rules"), dict) and config["rules"].get("source")):
-            firestore_rules_path = resolve(rules, fb_bases)
         srules, sothers = firebase_json_entry(fb.get("storage"), "rules")
         if sothers:
             note(f"firebase.jsonの他のバケットのルールは読まない: {', '.join(map(str, sothers))}")
@@ -159,10 +158,6 @@ def main() -> int:
             if not isinstance(config.get("storage"), dict):
                 config["storage"] = {}
             config["storage"]["rules"] = resolve(srules, fb_bases)
-        source, _ = firebase_json_entry(fb.get("functions"), "source")
-        if source and "--functions" not in values and not (
-                isinstance(config.get("functions"), dict) and config["functions"].get("source")):
-            up_args += ["--functions", resolve(source, fb_bases)]
 
     # 設定ファイルの相対パスを絶対パスにした写しをC版に渡す。
     if config:
@@ -170,6 +165,9 @@ def main() -> int:
             block = config.get(section)
             if isinstance(block, dict) and isinstance(block.get(key), str) and block[key]:
                 block[key] = resolve(block[key], config_bases)
+        # `firebaseJson`は設定ファイルのディレクトリ基準（参照実装 main.rs 2733）。写しは別の場所に置くので絶対パスにする。
+        if isinstance(config.get("firebaseJson"), str) and config["firebaseJson"] and config_path is not None:
+            config["firebaseJson"] = str((config_path.parent / config["firebaseJson"]).resolve())
         config.setdefault("schemaVersion", 1)
         daemon_cfg = config.get("daemon")
         if isinstance(daemon_cfg, dict) and "clockStart" in daemon_cfg and "clock" not in daemon_cfg:
@@ -177,17 +175,8 @@ def main() -> int:
             # 進まなくなるので、開始時刻だけを合わせて実時間で進める。
             note("daemon.clockStartの時計は止めずに、その時刻から実時間で進める（C版の止まった時計ではcheckが進まない）")
             daemon_cfg["clock"] = "realtime"
-        if firestore_rules_path is not None:
-            if not isinstance(config.get("rules"), dict):
-                config["rules"] = {}
-            config["rules"]["source"] = firestore_rules_path
-            firestore_rules_path = None
         copy = workdir / "fireemu.json"
         copy.write_text(json.dumps(config), encoding="utf-8")
-        up_args += ["--config", str(copy)]
-    elif firestore_rules_path is not None:
-        copy = workdir / "fireemu.json"
-        copy.write_text(json.dumps({"schemaVersion": 1, "rules": {"source": firestore_rules_path}}), encoding="utf-8")
         up_args += ["--config", str(copy)]
 
     app_check_cfg = config.get("appCheck")
