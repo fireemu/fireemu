@@ -4,3 +4,5 @@ test_strict_storage_no_ruleset_and_denials
 test_strict_storage_framing
 test_strict_storage_guards
 test_strict_storage_guard_values
+test_strict_storage_media_headers
+test_strict_storage_ranges

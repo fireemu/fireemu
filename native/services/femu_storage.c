@@ -4392,13 +4392,15 @@ static void se_object_headers(se_ctx_t *c, const se_obj_meta_t *m) {
   if (m->content_language.len > 0U) se_hdr_out(c, "content-language", m->content_language);
 }
 
-typedef enum { SE_RANGE_NONE, SE_RANGE_OK } se_range_kind_t;
+/* `ParsedRange`: no range to honour (several ranges, a malformed or reversed one), an unsatisfiable one, a nonzero
+ * suffix of an empty object, or a window. The emulator profile serves the whole object for all but a window, as the
+ * official emulator does; strict answers the unsatisfiable ones as production does (`send_file_bytes`). */
+typedef enum { SE_RANGE_NONE, SE_RANGE_OK, SE_RANGE_UNSATISFIABLE, SE_RANGE_EMPTY_SUFFIX } se_range_kind_t;
 
-/* `Range: bytes=a-b` with one range; anything else (several ranges, unsatisfiable) serves the whole
- * object, as the official emulator does. */
 static se_range_kind_t se_parse_range(femu_slice_t hdr, uint64_t len, uint64_t *out_start, uint64_t *out_end) {
-  if (hdr.len < 7U || memcmp(hdr.ptr, "bytes=", 6U) != 0 || len == 0U) return SE_RANGE_NONE;
-  femu_slice_t spec = trim_ascii_ws(femu_slice_from_bytes(hdr.ptr + 6U, hdr.len - 6U));
+  hdr = trim_ascii_ws(hdr);
+  if (hdr.len < 6U || memcmp(hdr.ptr, "bytes=", 6U) != 0) return SE_RANGE_NONE;
+  femu_slice_t spec = femu_slice_from_bytes(hdr.ptr + 6U, hdr.len - 6U);
   size_t dash = 0U;
   for (size_t i = 0U; i < spec.len; i++) {
     if (spec.ptr[i] == ',') return SE_RANGE_NONE;
@@ -4409,25 +4411,145 @@ static se_range_kind_t se_parse_range(femu_slice_t hdr, uint64_t len, uint64_t *
   femu_slice_t hi = trim_ascii_ws(femu_slice_from_bytes(spec.ptr + dash + 1U, spec.len - dash - 1U));
   uint64_t a = 0ULL, b = 0ULL;
   if (lo.len == 0U) {
-    if (!femu_svc_parse_u64_strict(hi, &b) || b == 0ULL) return SE_RANGE_NONE;
+    if (!femu_svc_parse_u64_strict(hi, &b)) return SE_RANGE_NONE;
+    if (b == 0ULL) return SE_RANGE_UNSATISFIABLE;
+    if (len == 0U) return SE_RANGE_EMPTY_SUFFIX;
     *out_start = b >= len ? 0ULL : len - b;
     *out_end = len - 1ULL;
     return SE_RANGE_OK;
   }
-  if (!femu_svc_parse_u64_strict(lo, &a) || a >= len) return SE_RANGE_NONE;
-  if (hi.len == 0U) {
-    b = len - 1ULL;
-  } else if (!femu_svc_parse_u64_strict(hi, &b) || b < a) {
-    return SE_RANGE_NONE;
-  }
+  if (!femu_svc_parse_u64_strict(lo, &a)) return SE_RANGE_NONE;
+  if (hi.len > 0U && (!femu_svc_parse_u64_strict(hi, &b) || b < a)) return SE_RANGE_NONE;
+  if (a >= len) return SE_RANGE_UNSATISFIABLE;
+  if (hi.len == 0U) b = len - 1ULL;
   *out_start = a;
   *out_end = b >= len ? len - 1ULL : b;
   return SE_RANGE_OK;
 }
 
+/* Which dialect's production answer a media read takes under strict (`RangeStyle`); `EMULATOR` keeps the official
+ * emulator's answer (the emulator profile, and the XML-style read in both profiles). */
+typedef enum { SE_MEDIA_EMULATOR, SE_MEDIA_GCS, SE_MEDIA_FIREBASE } se_media_style_t;
+
+static void se_drop_header(se_ctx_t *c, const char *name) {
+  size_t kept = 0U;
+  for (size_t i = 0U; i < *c->hdr_cnt; i++) {
+    if (!ascii_ieq_cstr(c->hdrs[i].name, name)) c->hdrs[kept++] = c->hdrs[i];
+  }
+  *c->hdr_cnt = kept;
+}
+
+/* `production_media_headers`: the stored encoding and length, the metageneration, the dialect's disposition,
+ * validator and checksum spelling, and on the Firebase dialect the custom metadata and the download tokens as
+ * `x-goog-meta-*`. */
+static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style) {
+  static const char *const k_dropped[] = {"x-goog-metadatageneration", "content-disposition", "cache-control",
+                                          "x-goog-hash", "etag"};
+  for (size_t i = 0U; i < sizeof(k_dropped) / sizeof(k_dropped[0]); i++) se_drop_header(c, k_dropped[i]);
+  if (m->content_encoding.len == 0U) se_drop_header(c, "content-encoding");
+  if (style == SE_MEDIA_GCS) se_drop_header(c, "accept-ranges");
+  if (style == SE_MEDIA_GCS) {
+    se_hdr_out(c, "content-disposition", femu_slice_from_cstr("attachment"));
+  } else if (m->content_disposition.len > 0U) {
+    se_hdr_out(c, "content-disposition", m->content_disposition);
+  }
+  se_hdr_out(c, "cache-control",
+             m->cache_control.len > 0U ? m->cache_control
+                                       : femu_slice_from_cstr("no-cache, no-store, max-age=0, must-revalidate"));
+  se_hdr_out(c, "pragma", femu_slice_from_cstr("no-cache"));
+  if (style == SE_MEDIA_FIREBASE) {
+    femu_slice_t md5 = femu_slice_from_cstr("");
+    femu_sbuf_t hex;
+    femu_sbuf_init(&hex, c->arena, 40U);
+    (void)femu_sbuf_put_byte(&hex, '"');
+    if (femu_base64_std_decode(m->md5_b64, c->arena, &md5) == FEMU_CRYPTO_OK) {
+      for (size_t i = 0U; i < md5.len; i++) {
+        char two[3];
+        (void)snprintf(two, sizeof(two), "%02x", (unsigned)md5.ptr[i]);
+        (void)femu_sbuf_put(&hex, two, 2U);
+      }
+    }
+    (void)femu_sbuf_put_byte(&hex, '"');
+    femu_slice_t etag;
+    if (femu_sbuf_finish_arena(&hex, &etag)) se_hdr_out(c, "etag", etag);
+  } else {
+    char etag[40];
+    (void)femu_storage_production_etag(m->generation, m->metageneration, etag, sizeof(etag));
+    se_hdr_out(c, "etag", femu_svc_arena_dup(c->arena, femu_slice_from_cstr(etag)));
+  }
+  femu_i128_t created = femu_i128_zero();
+  char date[32];
+  (void)femu_parse_rfc3339(m->time_created, &created, NULL);
+  femu_storage_http_date((int64_t)(femu_i128_to_native(created) / (__int128)1000000000), date);
+  se_hdr_out(c, "last-modified", femu_svc_arena_dup(c->arena, femu_slice_from_cstr(date)));
+  se_hdr_out(c, "x-goog-metageneration", se_fmt(c, "%" PRIu64, m->metageneration));
+  se_hdr_out(c, "x-goog-stored-content-encoding",
+             m->content_encoding.len > 0U ? m->content_encoding : femu_slice_from_cstr("identity"));
+  se_hdr_out(c, "x-goog-stored-content-length", se_fmt(c, "%" PRIu64, m->size));
+  se_hdr_out(c, "x-goog-hash",
+             se_fmt(c, "crc32c=%.*s%smd5=%.*s", (int)m->crc32c_b64.len, (const char *)m->crc32c_b64.ptr,
+                    style == SE_MEDIA_FIREBASE ? ", " : ",", (int)m->md5_b64.len, (const char *)m->md5_b64.ptr));
+  if (style == SE_MEDIA_GCS) {
+    se_hdr_out(c, "vary", femu_slice_from_cstr("Origin, X-Origin"));
+    return;
+  }
+  if (m->download_tokens.len > 0U) se_hdr_out(c, "x-goog-meta-firebasestoragedownloadtokens", m->download_tokens);
+  for (size_t i = 0U; i < m->custom_count; i++) {
+    const char *name = (const char *)se_fmt(c, "x-goog-meta-%.*s", (int)m->custom[i].key.len,
+                                            (const char *)m->custom[i].key.ptr).ptr;
+    if (name != NULL && se_header_safe(m->custom[i].key) && se_header_safe(m->custom[i].val)) {
+      se_hdr_out(c, name, m->custom[i].val);
+    }
+  }
+}
+
+/* Production's Firebase-dialect 416 (`firebase_range_not_satisfiable`): an XML error naming the range asked for,
+ * with the object's own headers. */
+static bool se_firebase_range_not_satisfiable(se_ctx_t *c, const se_obj_meta_t *m, femu_slice_t range_hdr) {
+  *c->hdr_cnt = 0U;
+  se_hdr_out(c, "accept-ranges", femu_slice_from_cstr("bytes"));
+  se_hdr_out(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m->generation));
+  se_hdr_out(c, "x-goog-storage-class", femu_slice_from_cstr("STANDARD"));
+  se_production_media_headers(c, m, SE_MEDIA_FIREBASE);
+  femu_sbuf_t b;
+  femu_slice_t asked = trim_ascii_ws(range_hdr), out;
+  femu_sbuf_init(&b, c->arena, 200U + asked.len * 5U);
+  (void)femu_sbuf_puts(&b,
+                       "<?xml version='1.0' encoding='UTF-8'?><Error><Code>InvalidRange</Code><Message>The requested "
+                       "range cannot be satisfied.</Message><Details>");
+  for (size_t i = 0U; i < asked.len; i++) {
+    uint8_t ch = asked.ptr[i];
+    if (ch == '&') (void)femu_sbuf_puts(&b, "&amp;");
+    else if (ch == '<') (void)femu_sbuf_puts(&b, "&lt;");
+    else if (ch == '>') (void)femu_sbuf_puts(&b, "&gt;");
+    else (void)femu_sbuf_put_byte(&b, ch);
+  }
+  (void)femu_sbuf_puts(&b, "</Details></Error>");
+  if (!femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
+  return se_reply(c, 416U, "application/xml; charset=UTF-8", out);
+}
+
+static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style);
+
 static bool se_send_media(se_ctx_t *c, const se_obj_meta_t *m) {
+  return se_send_media_as(c, m, SE_MEDIA_EMULATOR);
+}
+
+static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style) {
   femu_slice_t bytes;
   if (!se_object_bytes(c, m, &bytes)) return se_oom(c);
+  femu_slice_t range_hdr = femu_slice_from_cstr("");
+  uint64_t start = 0ULL, end = 0ULL;
+  se_range_kind_t range = se_hdr(c, "range", &range_hdr)
+                              ? se_parse_range(range_hdr, (uint64_t)bytes.len, &start, &end)
+                              : SE_RANGE_NONE;
+  if (range == SE_RANGE_UNSATISFIABLE && style == SE_MEDIA_GCS) {
+    se_hdr_out(c, "content-range", se_fmt(c, "bytes */%zu", bytes.len));
+    return se_html_text(c, 416U, femu_slice_from_cstr("Request range not satisfiable"));
+  }
+  if (range == SE_RANGE_UNSATISFIABLE && style == SE_MEDIA_FIREBASE) {
+    return se_firebase_range_not_satisfiable(c, m, range_hdr);
+  }
   femu_sbuf_t d;
   femu_sbuf_init(&d, c->arena, 64U + m->content_disposition.len + m->name.len * 3U);
   if (m->content_disposition.len > 0U) {
@@ -4461,9 +4583,17 @@ static bool se_send_media(se_ctx_t *c, const se_obj_meta_t *m) {
                                       (const char *)m->md5_b64.ptr));
   const char *ct = (const char *)se_fmt(c, "%.*s", (int)m->content_type.len, (const char *)m->content_type.ptr).ptr;
   if (ct == NULL || ct[0] == '\0' || !se_header_safe(m->content_type)) ct = "application/octet-stream";
-  femu_slice_t range_hdr;
-  uint64_t start = 0ULL, end = 0ULL;
-  if (se_hdr(c, "range", &range_hdr) && se_parse_range(range_hdr, (uint64_t)bytes.len, &start, &end) == SE_RANGE_OK) {
+  if (style != SE_MEDIA_EMULATOR) se_production_media_headers(c, m, style);
+  if (range == SE_RANGE_EMPTY_SUFFIX && style == SE_MEDIA_GCS) {
+    /* A nonzero suffix of an empty object: an empty 206 with the checksum of no bytes alone. */
+    se_hdr_out(c, "content-range", femu_slice_from_cstr("bytes 0-0/0"));
+    se_drop_header(c, "x-goog-hash");
+    se_hdr_out(c, "x-goog-hash", femu_slice_from_cstr("crc32c=AAAAAA=="));
+    return se_reply(c, 206U, ct, femu_slice_from_bytes(NULL, 0U));
+  }
+  if (range == SE_RANGE_OK) {
+    /* The JSON API's partial answers carry no checksum of the whole object; the Firebase dialect keeps it. */
+    if (style == SE_MEDIA_GCS) se_drop_header(c, "x-goog-hash");
     se_hdr_out(c, "content-range", se_fmt(c, "bytes %" PRIu64 "-%" PRIu64 "/%zu", start, end, bytes.len));
     return se_reply(c, 206U, ct, femu_slice_from_bytes(bytes.ptr + start, (size_t)(end - start + 1ULL)));
   }
@@ -4702,7 +4832,9 @@ static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   }
   if (!found) return se_fb_object_not_found(c);
   femu_slice_t alt;
-  if (se_q(c, "alt", &alt) && se_is(alt, "media")) return se_send_media(c, &m);
+  if (se_q(c, "alt", &alt) && se_is(alt, "media")) {
+    return se_send_media_as(c, &m, c->strict ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR);
+  }
   if (m.download_tokens.len == 0U) {
     /* The Firebase SDK builds download URLs from this field, so the first read mints a token. */
     m.metageneration++;
@@ -5209,7 +5341,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     if (!se_preconditions(c, "if", &pre)) return true;
     se_pre_outcome_t outcome = se_pre_check(&pre, &m);
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, media);
-    return media ? se_send_media(c, &m) : se_reply_gcs_object(c, &m);
+    return media ? se_send_media_as(c, &m, SE_MEDIA_GCS) : se_reply_gcs_object(c, &m);
   }
   if (!se_preconditions(c, "if", &pre)) return true;
   if (!se_generation_param(c, &has_gen, &gen)) return true;

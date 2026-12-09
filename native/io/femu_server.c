@@ -1647,7 +1647,8 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   uint16_t st_code = 500U;
   const char *st_reason = "Internal Server Error";
   const char *st_ct = "application/json";
-  femu_http_header_t extra[16];
+  /* Strict media reads carry production's header set (up to 20 with the custom metadata the cap keeps). */
+  femu_http_header_t extra[24];
   size_t extra_cnt = 0U;
   femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());

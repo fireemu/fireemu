@@ -10,7 +10,9 @@
   X(test_strict_storage_no_ruleset_and_denials) \
   X(test_strict_storage_framing)                \
   X(test_strict_storage_guards)                 \
-  X(test_strict_storage_guard_values)
+  X(test_strict_storage_guard_values)           \
+  X(test_strict_storage_media_headers)          \
+  X(test_strict_storage_ranges)
 
 #define SS_BUCKET "demo-app.appspot.com"
 #define SS_ALLOW_ALL \
@@ -349,4 +351,185 @@ static FEMU_TEST_NOINLINE void test_strict_storage_guard_values(void) {
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
+}
+
+/* A storage answer with room for production's media header set, which passes the 16 headers `sp_world_t` keeps. */
+typedef struct {
+  uint16_t status;
+  const char *ct;
+  femu_http_header_t xh[32];
+  size_t xhc;
+  femu_slice_t body;
+} ss_wide_t;
+
+static uint16_t ss_wide(sp_world_t *w, ss_wide_t *out, const char *path, const char *query, const char *auth,
+                        const char *range) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  memset(out, 0, sizeof(*out));
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr(path);
+  req.query_raw = femu_slice_from_cstr(query);
+  if (auth != NULL) {
+    req.headers[req.header_count++] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(auth)};
+  }
+  if (range != NULL) {
+    req.headers[req.header_count++] = (femu_http_header_t){femu_slice_from_cstr("Range"), femu_slice_from_cstr(range)};
+  }
+  const char *rsn = NULL;
+  CHECK(femu_storage_serve_http1(w->svc, &req, femu_slice_from_cstr(w->project),
+                                 femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &out->status, &rsn, &out->ct,
+                                 out->xh, 32U, &out->xhc, &out->body));
+  return out->status;
+}
+
+/* The value of the header `name` (NULL when absent); `count` receives how many carry the name. */
+static const char *ss_wide_header(const ss_wide_t *r, const char *name, char *buf, size_t cap, size_t *count) {
+  const char *found = NULL;
+  size_t n = 0U;
+  for (size_t i = 0U; i < r->xhc; i++) {
+    if (femu_slice_eq(r->xh[i].name, femu_slice_from_cstr(name))) {
+      if (n++ == 0U) {
+        snprintf(buf, cap, "%.*s", (int)r->xh[i].value.len, (const char *)r->xh[i].value.ptr);
+        found = buf;
+      }
+    }
+  }
+  if (count != NULL) *count = n;
+  return found;
+}
+
+static bool ss_wide_is(const ss_wide_t *r, const char *name, const char *want) {
+  char buf[256];
+  const char *got = ss_wide_header(r, name, buf, sizeof(buf), NULL);
+  return want == NULL ? got == NULL : got != NULL && strcmp(got, want) == 0;
+}
+
+static const char kSsMultipart[] =
+    "--ssb\r\nContent-Type: application/json\r\n\r\n"
+    "{\"contentType\":\"text/plain\",\"metadata\":{\"color\":\"red\"}}\r\n"
+    "--ssb\r\nContent-Type: text/plain\r\n\r\nhello\r\n--ssb--";
+
+/* Ports `media_headers_follow_production_only_under_strict` (storage.rs:4429): production's header set on a media
+ * read in each dialect under strict, the official emulator's under the emulator profile. */
+static FEMU_TEST_NOINLINE void test_strict_storage_media_headers(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    ss_env_t e;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    if (strict == 0) femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    femu_http_header_t h[2] = {
+        {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("multipart/related; boundary=ssb")},
+        {femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("multipart")}};
+    CHECK(sp_call(&e.w, "POST", "/v0/b/" SS_BUCKET "/o", "name=fb.txt&uploadType=multipart", h, 2U,
+                  femu_slice_from_cstr(kSsMultipart)) == 200U);
+    char token[128];
+    CHECK(ss_field(&e.w, "downloadTokens", token, sizeof(token))[0] != '\0');
+    CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=g.txt", "text/plain",
+                   "hello") == 200U);
+    ss_wide_t v0, gcs;
+    CHECK(ss_wide(&e.w, &v0, "/v0/b/" SS_BUCKET "/o/fb.txt", "alt=media", NULL, NULL) == 200U);
+    CHECK(ss_wide(&e.w, &gcs, "/storage/v1/b/" SS_BUCKET "/o/g.txt", "alt=media", "Bearer owner", NULL) == 200U);
+    CHECK(femu_slice_eq(v0.body, femu_slice_from_cstr("hello")) && femu_slice_eq(gcs.body, femu_slice_from_cstr("hello")));
+    if (strict == 1) {
+      CHECK(ss_wide_is(&v0, "x-goog-metageneration", "1"));
+      CHECK(ss_wide_is(&v0, "x-goog-stored-content-encoding", "identity"));
+      CHECK(ss_wide_is(&v0, "x-goog-stored-content-length", "5"));
+      CHECK(ss_wide_is(&v0, "x-goog-meta-color", "red"));
+      CHECK(ss_wide_is(&v0, "x-goog-meta-firebasestoragedownloadtokens", token));
+      CHECK(ss_wide_is(&v0, "accept-ranges", "bytes"));
+      CHECK(ss_wide_is(&v0, "pragma", "no-cache"));
+      CHECK(ss_wide_is(&v0, "content-encoding", NULL));
+      CHECK(ss_wide_is(&v0, "x-goog-metadatageneration", NULL));
+      CHECK(ss_wide_is(&v0, "vary", NULL));
+      CHECK(ss_wide_is(&v0, "content-disposition", "inline; filename*=utf-8''fb.txt"));
+      CHECK(ss_wide_is(&v0, "x-goog-hash", "crc32c=mnG7TA==, md5=XUFAKrxLKna5cZ2REBfFkg=="));
+      CHECK(ss_wide_is(&v0, "etag", "\"5d41402abc4b2a76b9719d911017c592\""));
+      CHECK(ss_wide_is(&v0, "last-modified", "Tue, 14 Nov 2023 22:46:40 GMT"));
+      CHECK(ss_wide_is(&gcs, "content-disposition", "attachment"));
+      char buf[64];
+      size_t varies = 0U;
+      (void)ss_wide_header(&gcs, "vary", buf, sizeof(buf), &varies);
+      CHECK(varies == 2U && strcmp(buf, "Origin") == 0);
+      CHECK(ss_wide_is(&gcs, "accept-ranges", NULL));
+      CHECK(ss_wide_is(&gcs, "x-goog-hash", "crc32c=mnG7TA==,md5=XUFAKrxLKna5cZ2REBfFkg=="));
+      CHECK(ss_wide_is(&gcs, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+      CHECK(ss_wide_is(&gcs, "x-goog-meta-color", NULL));
+      CHECK(ss_wide_is(&gcs, "pragma", "no-cache"));
+    } else {
+      CHECK(ss_wide_is(&v0, "x-goog-metadatageneration", "1"));
+      CHECK(ss_wide_is(&v0, "content-encoding", ""));
+      CHECK(ss_wide_is(&v0, "x-goog-meta-color", NULL));
+      CHECK(ss_wide_is(&gcs, "accept-ranges", "bytes"));
+      CHECK(ss_wide_is(&gcs, "x-goog-stored-content-length", NULL));
+    }
+    ss_close(&e);
+  }
+}
+
+/* Ports the range half of `json_api_preconditions_generations_and_ranges_are_strict` (storage.rs:4677) and
+ * `an_empty_object_with_a_nonzero_suffix_range_is_an_empty_206_only_under_strict` (storage.rs:4870). */
+static FEMU_TEST_NOINLINE void test_strict_storage_ranges(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    ss_env_t e;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    if (strict == 0) femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=g.bin",
+                   "application/octet-stream", "0123456789") == 200U);
+    CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=empty.bin",
+                   "application/octet-stream", "") == 200U);
+    const char *object = "/storage/v1/b/" SS_BUCKET "/o/g.bin";
+    ss_wide_t r;
+    CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", "bytes=-3") == 206U);
+    CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("789")) && ss_wide_is(&r, "content-range", "bytes 7-9/10"));
+    /* The JSON API's partial answer carries no checksum of the whole object under strict. */
+    CHECK(ss_wide_is(&r, "x-goog-hash", NULL) == (strict == 1));
+    CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", "bytes=8-") == 206U);
+    CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("89")));
+    CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", "bytes=2-4") == 206U);
+    CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("234")));
+    CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", " bytes=2-40 ") == 206U);
+    CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("23456789")) && ss_wide_is(&r, "content-range", "bytes 2-9/10"));
+    CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", "bytes=-40") == 206U);
+    CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("0123456789")));
+    /* Ranges no answer honours: several, reversed, malformed. */
+    static const char *const k_ignored[] = {"bytes=0-1,3-4", "bytes=5-2", "bytes=a-", "bytes=-x",
+                                            "bytes=",        "items=0-1", "bytes=3",  "bytes=1-x"};
+    for (size_t i = 0U; i < sizeof(k_ignored) / sizeof(k_ignored[0]); i++) {
+      CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", k_ignored[i]) == 200U);
+      CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("0123456789")));
+    }
+    if (strict == 1) {
+      CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", "bytes=10-") == 416U);
+      CHECK(ss_wide_is(&r, "content-range", "bytes */10"));
+      CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("Request range not satisfiable")));
+      CHECK(r.ct != NULL && strcmp(r.ct, "text/html; charset=UTF-8") == 0);
+      CHECK(ss_wide(&e.w, &r, "/v0/b/" SS_BUCKET "/o/g.bin", "alt=media", "Bearer owner", "bytes=10-<&>") == 200U);
+      CHECK(ss_wide(&e.w, &r, "/v0/b/" SS_BUCKET "/o/g.bin", "alt=media", "Bearer owner", " bytes=10- ") == 416U);
+      CHECK(ss_wide_is(&r, "content-range", NULL));
+      CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("<?xml version='1.0' encoding='UTF-8'?><Error><Code>InvalidRange"
+                                                       "</Code><Message>The requested range cannot be satisfied."
+                                                       "</Message><Details>bytes=10-</Details></Error>")));
+      CHECK(r.ct != NULL && strcmp(r.ct, "application/xml; charset=UTF-8") == 0);
+      CHECK(ss_wide_is(&r, "x-goog-generation", NULL) == false && ss_wide_is(&r, "accept-ranges", "bytes"));
+      CHECK(ss_wide_is(&r, "x-goog-stored-content-length", "10"));
+      /* The Firebase dialect keeps its checksum on a partial answer. */
+      CHECK(ss_wide(&e.w, &r, "/v0/b/" SS_BUCKET "/o/g.bin", "alt=media", "Bearer owner", "bytes=0-1") == 206U);
+      CHECK(ss_wide_is(&r, "x-goog-hash", NULL) == false && femu_slice_eq(r.body, femu_slice_from_cstr("01")));
+    } else {
+      CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", "bytes=10-") == 200U);
+      CHECK(femu_slice_eq(r.body, femu_slice_from_cstr("0123456789")));
+      CHECK(ss_wide(&e.w, &r, "/v0/b/" SS_BUCKET "/o/g.bin", "alt=media", "Bearer owner", "bytes=10-") == 200U);
+    }
+    const char *empty = "/storage/v1/b/" SS_BUCKET "/o/empty.bin";
+    CHECK(ss_wide(&e.w, &r, empty, "alt=media", "Bearer owner", "bytes=-5") == (strict ? 206U : 200U));
+    CHECK(r.body.len == 0U);
+    if (strict == 1) {
+      CHECK(ss_wide_is(&r, "content-range", "bytes 0-0/0") && ss_wide_is(&r, "x-goog-hash", "crc32c=AAAAAA=="));
+    }
+    static const char *const k_empty_unsatisfiable[] = {"bytes=0-", "bytes=0-0", "bytes=-0"};
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(ss_wide(&e.w, &r, empty, "alt=media", "Bearer owner", k_empty_unsatisfiable[i]) == (strict ? 416U : 200U));
+    }
+    ss_close(&e);
+  }
 }
