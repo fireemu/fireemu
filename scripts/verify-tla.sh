@@ -91,5 +91,8 @@ schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 
 # Storageのバージョン管理（native/services/femu_storage_versions.c）。約173万状態。
 schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
+# テナントの作成・削除とアカウント操作（native/services/femu_auth_tenants.c）。削除したIDを使い直すと古いトークンが通る。
+schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
