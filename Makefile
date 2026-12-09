@@ -82,6 +82,9 @@ RTDB_SRCS += native/rtdb/femu_rtdb_server_value.c
 RTDB_SRCS += native/rtdb/femu_rtdb_tree.c
 RTDB_SRCS += native/rtdb/femu_rtdb_hash.c
 RTDB_SRCS += native/rtdb/femu_rtdb_query.c
+RTDB_SRCS += native/rtdb/femu_rtdb_java21_case.c
+RTDB_SRCS += native/rtdb/femu_rtdb_regex_admission.c
+RTDB_SRCS += native/rtdb/femu_rtdb_regex_admission_dfa.c
 LIB_SRCS += $(RTDB_SRCS)
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
