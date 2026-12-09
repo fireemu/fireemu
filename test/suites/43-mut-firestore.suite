@@ -20,3 +20,4 @@ test_mut_firestore_list_in_transaction
 test_mut_firestore_partition_pages
 test_mut_firestore_list_pages
 test_mut_firestore_rest_routes
+test_mut_firestore_tx_find_nearest

@@ -22,7 +22,8 @@
   X(test_mut_firestore_list_in_transaction) \
   X(test_mut_firestore_partition_pages)     \
   X(test_mut_firestore_list_pages)          \
-  X(test_mut_firestore_rest_routes)
+  X(test_mut_firestore_rest_routes)         \
+  X(test_mut_firestore_tx_find_nearest)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1858,5 +1859,50 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_rest_routes(void) {
                                         &xhc, &e.rb));
   }
   CHECK(mf_req(&e, "DELETE", FSC_DOCS "/c", "", "") == 400U);
+  mf_env_destroy(&e);
+}
+
+/* --- A findNearest query read in a transaction is kept by value (`clone_structured_query_to_arena`):
+ * the commit re-runs it after the request's memory has been reused --- */
+static FEMU_TEST_NOINLINE void test_mut_firestore_tx_find_nearest(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  /* One dimension: the query vector has a single value to copy. */
+#define MF_VEC1(x)                                                                                        \
+  "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{" \
+  "\"values\":[{\"doubleValue\":" x "}]}}}}}"
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/nv/a", "", "{\"fields\":{\"v\":" MF_VEC1("1") "}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/nv/b", "", "{\"fields\":{\"v\":" MF_VEC1("0") "}}") == 200U);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":beginTransaction", "", "{}") == 200U);
+  char tx[256], tx2[256];
+  CHECK(fsc_json_str(e.rb, "transaction", tx, sizeof(tx)));
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":beginTransaction", "", "{}") == 200U);
+  CHECK(fsc_json_str(e.rb, "transaction", tx2, sizeof(tx2)));
+  CHECK(strlen(tx) == strlen(tx2));
+  static const char kShape[] =
+      "{%s\"structuredQuery\":{\"from\":[{\"collectionId\":\"nv\"}],\"findNearest\":{"
+      "\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":%s,"
+      "\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1,\"distanceResultField\":\"%s\"}}}";
+  char txpart[300];
+  (void)snprintf(txpart, sizeof(txpart), "\"transaction\":\"%s\",", tx);
+  char body[2048];
+  CHECK(femu_arena_checkpoint(&e.arena, 77U));
+  (void)snprintf(body, sizeof(body), kShape, txpart, MF_VEC1("1"), "d");
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body) == 200U);
+  CHECK(mf_has(&e, "/nv/a\"") && !fsc_has(e.rb, "/nv/b\""));
+  /* The request's memory is reused by one of the same shape, in another transaction, that looks
+   * the other way. */
+  CHECK(femu_arena_restore(&e.arena, 77U));
+  (void)snprintf(txpart, sizeof(txpart), "\"transaction\":\"%s\",", tx2);
+  (void)snprintf(body, sizeof(body), kShape, txpart, MF_VEC1("0"), "e");
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body) == 200U);
+  CHECK(mf_has(&e, "/nv/b\"") && !fsc_has(e.rb, "/nv/a\""));
+  /* Nothing the transaction read has changed: the commit goes through. */
+  (void)snprintf(body, sizeof(body),
+                 "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/other/x\",\"fields\":{}}}]}", tx);
+  uint16_t st = mf_req(&e, "POST", FSC_DOCS ":commit", "", body);
+  if (st != 200U) fprintf(stderr, "  commit: %u %.*s\n", (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+  CHECK(st == 200U);
+#undef MF_VEC1
   mf_env_destroy(&e);
 }

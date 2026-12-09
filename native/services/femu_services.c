@@ -5974,14 +5974,17 @@ static bool clone_structured_query_to_arena(const femu_structured_query_t *src,
   if (src->find_nearest.present) {
     out->find_nearest = src->find_nearest;
     out->find_nearest.vector_field = svc_arena_dup(dst_arena, src->find_nearest.vector_field);
+    // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] svc_arena_dup gives NULL only when out of memory, so the length test matters only then
     if (src->find_nearest.vector_field.len > 0U && out->find_nearest.vector_field.ptr == NULL) {
       return false;
     }
+    // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the commit digest hashes the stored bytes of the documents selected; the distance field's name is not in it
     if (src->find_nearest.distance_result_field.len > 0U) {
       out->find_nearest.distance_result_field =
           svc_arena_dup(dst_arena, src->find_nearest.distance_result_field);
       if (out->find_nearest.distance_result_field.ptr == NULL) return false;
     }
+    // tmt:ignore[comparison-boundary] a query vector is never empty here (validate_find_nearest_clause refuses it)
     if (src->find_nearest.query_dim_count > 0U) {
       double *qd = (double *)femu_arena_alloc(
           dst_arena, src->find_nearest.query_dim_count * sizeof(double));
