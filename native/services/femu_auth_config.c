@@ -3378,15 +3378,10 @@ bool auth_config_install_tenant(femu_cow_btree_t *tree, const femu_json_val_t *d
   const femu_json_val_t *perm = cj_get(cj_get(doc, "client"), "permissions");
   const femu_json_val_t *p = cj_setc(arena, cj_obj(arena), "disabledUserSignup", cj_bool(arena, cfg_doc_bool(perm, "disabledUserSignup")));
   p = cj_setc(arena, p, "disabledUserDeletion", cj_bool(arena, cfg_doc_bool(perm, "disabledUserDeletion")));
-  const femu_json_val_t *members = cj_obj(arena);
-  const femu_json_val_t *time = cj_get(doc, "_policyTime");
-  if (members != NULL && time != NULL) members = cj_setc(arena, members, kPolicyUpdateTime, time);
-  const femu_json_val_t *options = cj_get(doc, "_policyOptions");
-  if (members != NULL && options != NULL) members = cj_setc(arena, members, kPolicyWrittenOptions, options);
+  /* No `members`: the admin configuration that reads them is the project's route, never run in a tenant. */
   const femu_json_val_t *stored = cj_setc(arena, cj_obj(arena), "signIn", cfg_sign_in_stored(arena, &sign_in));
   stored = cj_setc(arena, stored, "permissions", p);
   stored = cj_setc(arena, stored, "passwordPolicyConfig", cj_get(doc, "passwordPolicyConfig"));
-  stored = members != NULL ? cj_setc(arena, stored, "members", members) : NULL;
   femu_slice_t text = cj_text(arena, stored);
   if (text.ptr == NULL) return false;
   /* A tenant inherits neither duplicate addresses nor the project's privacy. */

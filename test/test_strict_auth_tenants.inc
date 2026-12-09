@@ -23,7 +23,10 @@
   X(test_strict_auth_tenants_emulator)          \
   X(test_strict_auth_tenants_token_claim)       \
   X(test_strict_auth_tenants_selection_matrix)  \
-  X(test_strict_auth_tenants_document_edges)
+  X(test_strict_auth_tenants_document_edges)    \
+  X(test_strict_auth_tenants_list_edges)        \
+  X(test_strict_auth_tenants_route_edges)       \
+  X(test_strict_auth_tenants_store_edges)
 
 /* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
 bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
@@ -790,5 +793,215 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_document_edges(void) {
   CHECK(sac_owner(&e, "PATCH", whole_path, "updateMask=name,displayName", "{\"name\":\"projects/x/tenants/y\",\"displayName\":\"atb-whole3\"}") ==
         200U);
   CHECK(sac_has(&e, "\"displayName\":\"atb-whole3\"") && sac_has(&e, whole));
+  sac_close(&e);
+}
+
+/* The number of tenants a list answer holds (the answer must be JSON), and its `nextPageToken` in `*out_token`. */
+static int sat_list(sac_env_t *e, const char *query, const char **out_token) {
+  uint16_t st = sac_owner(e, "GET", kSatTenants, query, "");
+  CHECK(st == 200U);
+  femu_json_val_t v;
+  if (femu_json_parse(e->c.body, &e->arena, &v) != FEMU_JSON_OK || v.kind != FEMU_JSON_OBJECT) return -1;
+  const femu_json_val_t *list = femu_json_object_get(&v, femu_slice_from_cstr("tenants"));
+  const femu_json_val_t *next = femu_json_object_get(&v, femu_slice_from_cstr("nextPageToken"));
+  if (out_token != NULL) *out_token = next != NULL && next->kind == FEMU_JSON_STRING ? sa2_cstr(&e->arena, next->u.str_val) : NULL;
+  if (list == NULL) return 0;
+  return list->kind == FEMU_JSON_ARRAY ? (int)list->u.array_val.count : -1;
+}
+
+/* Generated IDs (store.rs `generated_tenant_id`), page sizes and page tokens. The emulator profile takes any display
+   name, so it shows which names give a name-based ID; 1001 tenants show the page size's bounds. */
+static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EMULATOR);
+  static const struct {
+    const char *display;
+    bool named;
+  } kIds[] = {{"abc", false}, {"abcd", true}, {"abcdefghijklmnopqrst", true}, {"abcdefghijklmnopqrstu", false}, {"1abc", false},
+              {"a0b9", true},  {"zZaA", true}, {"abc{", false}, {"abc`", false}, {"abc@", false}, {"abc[", false},
+              {"abc/", false}, {"abc:", false}, {"a-09", true}, {"Zz-z", true}};
+  for (size_t i = 0U; i < sizeof(kIds) / sizeof(kIds[0]); i++) {
+    char body[96], want[96];
+    snprintf(body, sizeof(body), "{\"displayName\":\"%s\"}", kIds[i].display);
+    const char *id = sat_create(&e, body);
+    if (kIds[i].named) {
+      snprintf(want, sizeof(want), "%s-", kIds[i].display);
+      CHECK(strncmp(id, want, strlen(want)) == 0 && strlen(id) == strlen(want) + 5U);
+    } else {
+      snprintf(want, sizeof(want), "fireemu-%020zu", i + 1U);
+      CHECK(strcmp(id, want) == 0);
+    }
+    /* Every generated ID reads back. */
+    CHECK(sac_owner(&e, "GET", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", id, ""), "", "") == 200U);
+  }
+  const size_t made = sizeof(kIds) / sizeof(kIds[0]);
+  for (size_t i = made; i < 1001U; i++) (void)sat_create(&e, "{}");
+  static const struct {
+    const char *query;
+    int count;
+  } kSizes[] = {{"pageSize=1", 1},
+                {"pageSize=9", 9},
+                {"pageSize=10", 10},
+                {"pageSize=19", 19},
+                {"pageSize=999", 999},
+                {"pageSize=1000", 1000},
+                {"pageSize=1001", 1000},
+                {"pageSize=0", 20},
+                {"pageSize=-1", 20},
+                {"pageSize=5x", 20},
+                {"pageSize=18446744073709551615", 1000},
+                {"pageSize=18446744073709551616", 20},
+                {"pageSize=00000000000000000005", 5},
+                {"pageSize=000000000000000000005", 20},
+                {"", 20}};
+  for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
+    int n = sat_list(&e, kSizes[i].query, NULL);
+    if (n != kSizes[i].count) fprintf(stderr, "list %s: %d, want %d\n", kSizes[i].query, n, kSizes[i].count);
+    CHECK(n == kSizes[i].count);
+  }
+  /* The token names the last ID listed, as hex. */
+  const char *token = NULL;
+  CHECK(sat_list(&e, "pageSize=2", &token) == 2 && token != NULL);
+  femu_json_val_t page;
+  CHECK(femu_json_parse(e.c.body, &e.arena, &page) == FEMU_JSON_OK);
+  const femu_json_val_t *second = &femu_json_object_get(&page, femu_slice_from_cstr("tenants"))->u.array_val.items[1];
+  femu_slice_t name = femu_json_object_get(second, femu_slice_from_cstr("name"))->u.str_val;
+  const char *last = strrchr(sa2_cstr(&e.arena, name), '/') + 1;
+  char want_token[128] = "t";
+  for (size_t i = 0U; last[i] != '\0' && 2U * i + 3U < sizeof(want_token); i++) {
+    snprintf(want_token + 1U + 2U * i, 3U, "%02x", (unsigned)(uint8_t)last[i]);
+  }
+  CHECK(strcmp(token, want_token) == 0);
+  sac_close(&e);
+
+  /* Page tokens under strict: hex digits at each end of their classes are read, anything else lists nothing. */
+  sat_open(&e, SAC_EXACT);
+  (void)sat_create(&e, "{\"displayName\":\"Atb-Tok\"}");
+  (void)sat_create(&e, "{\"displayName\":\"atb-tok\"}");
+  static const struct {
+    const char *token;
+    int count;
+  } kTokens[] = {{"t4a", 1}, {"t0a", 2}, {"t30", 2}, {"t40", 2}, {"t39", 2}, {"t3f", 2}, {"t4f", 1}, {"t4g", 0}, {"t4/", 0}, {"t4:", 0}, {"t4`", 0}, {"t", 2}};
+  for (size_t i = 0U; i < sizeof(kTokens) / sizeof(kTokens[0]); i++) {
+    char query[64];
+    snprintf(query, sizeof(query), "pageToken=%s", kTokens[i].token);
+    int n = sat_list(&e, query, NULL);
+    if (n != kTokens[i].count) fprintf(stderr, "token %s: %d, want %d\n", kTokens[i].token, n, kTokens[i].count);
+    CHECK(n == kTokens[i].count);
+  }
+  /* Two pages of one: the second starts after the first's last ID exactly. */
+  CHECK(sat_list(&e, "pageSize=1", &token) == 1 && token != NULL && sac_has(&e, "tenants/Atb-Tok-"));
+  char query[160];
+  snprintf(query, sizeof(query), "pageSize=1&pageToken=%s", token);
+  CHECK(sat_list(&e, query, &token) == 1 && sac_has(&e, "tenants/atb-tok-") && token == NULL);
+  sac_close(&e);
+}
+
+/* The route forms that carry a tenant (identity_toolkit.rs `select_store`): the legacy relying party, the host-less
+   Secure Token path, the v2 MFA routes, the session cookie on the project's and the tenant's path, and the client's
+   password policy. */
+static FEMU_TEST_NOINLINE void test_strict_auth_tenants_route_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *a = sat_create(&e, "{\"displayName\":\"atb-route-a\",\"allowPasswordSignup\":true,\"passwordPolicyConfig\":{"
+                                 "\"passwordPolicyEnforcementState\":\"ENFORCE\",\"passwordPolicyVersions\":[{\"customStrengthOptions\":{"
+                                 "\"minPasswordLength\":9}}]}}");
+  const char *rt = NULL;
+  const char *tok = sat_sign_up(&e, "r@example.com", a, &rt);
+  /* A v2 MFA route with the tenant's token runs in the tenant (its token is not refused as another tenant's). */
+  char mfa[4096];
+  snprintf(mfa, sizeof(mfa), "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+16505550101\"}}", tok);
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start", "key=fake-api-key", NULL, mfa) != 0U);
+  CHECK(!sac_has(&e, "INVALID_ID_TOKEN"));
+  /* The session cookie: on the project's path in the ID token's tenant (credentials#cookie-in-project), and on the
+     tenant's path. */
+  char cookie[4096];
+  snprintf(cookie, sizeof(cookie), "{\"idToken\":\"%s\",\"validDuration\":\"3600\"}", tok);
+  uint16_t st = sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", cookie);
+  CHECK(sac_is(&e, st, 200U, "\"sessionCookie\":\""));
+  char tenant_cookie[160];
+  snprintf(tenant_cookie, sizeof(tenant_cookie), "/identitytoolkit.googleapis.com/v1/projects/p1/tenants/%s:createSessionCookie", a);
+  st = sac_owner_post(&e, tenant_cookie, cookie);
+  CHECK(sac_is(&e, st, 200U, "\"sessionCookie\":\""));
+  /* The client's password policy of the tenant, and of a tenant that does not exist (the v2 shape). */
+  char q[160];
+  snprintf(q, sizeof(q), "key=fake-api-key&tenantId=%s", a);
+  st = sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v2/passwordPolicy", q, NULL, "");
+  CHECK(sac_is(&e, st, 200U, "\"minPasswordLength\":9"));
+  CHECK(sat_v2_refusal(&e, sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v2/passwordPolicy", "key=fake-api-key&tenantId=nope-12345", NULL, ""),
+                       400U, "INVALID_TENANT_ID", "INVALID_ARGUMENT"));
+  /* A tenantId of one character names a tenant (that does not exist). */
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signUp", sat_password_body(&e, "one@example.com", "x")), "INVALID_TENANT_ID"));
+  /* The tenant's switches: a disabled tenant refuses a refresh in the Secure Token's shape, a sign-in in the Identity
+     Toolkit's, and the v2 MFA finalize; email-link sign-in off refuses the link. */
+  CHECK(sac_owner(&e, "PATCH", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", a, ""), "updateMask=disableAuth",
+                  "{\"disableAuth\":true}") == 200U);
+  CHECK(sat_v2_refusal(&e, sa2_token(&e, sa2_refresh_body(&e, rt)), 400U, "TENANT_DISABLED", "INVALID_ARGUMENT"));
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "r@example.com", a)) == 400U && sac_has(&e, "\"errors\":[") &&
+        sac_has(&e, "TENANT_DISABLED"));
+  char fin[256];
+  snprintf(fin, sizeof(fin), "{\"mfaPendingCredential\":\"x\",\"phoneVerificationInfo\":{\"sessionInfo\":\"s\",\"code\":\"1\"},\"tenantId\":\"%s\"}", a);
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize", "key=fake-api-key", NULL, fin) == 400U &&
+        sac_has(&e, "TENANT_DISABLED"));
+  const char *nolink = sat_create(&e, "{\"displayName\":\"atb-nolink\",\"allowPasswordSignup\":true}");
+  snprintf(fin, sizeof(fin), "{\"email\":\"l@example.com\",\"oobCode\":\"x\",\"tenantId\":\"%s\"}", nolink);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithEmailLink", fin), "OPERATION_NOT_ALLOWED"));
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "nobody@example.com", nolink)) == 400U && sac_has(&e, "\"errors\":["));
+  sac_close(&e);
+
+  /* The emulator profile's session cookie on the project's path takes the body's tenant (`official_admin_account_handler`). */
+  sat_open(&e, SAC_EMULATOR);
+  const char *b = sat_create(&e, "{\"displayName\":\"emu-route-b\",\"allowPasswordSignup\":true}");
+  const char *rt_b = NULL;
+  const char *tok_b = sat_sign_up(&e, "eb@example.com", b, &rt_b);
+  /* The host-less Secure Token path (served by the emulator profile) renews in the tenant of the token. */
+  st = sac_req(&e, "POST", "/v1/token", "key=fake-api-key", NULL, sa2_refresh_body(&e, rt_b));
+  CHECK(sac_is(&e, st, 200U, "\"id_token\""));
+  snprintf(cookie, sizeof(cookie), "{\"idToken\":\"%s\",\"validDuration\":\"3600\",\"tenantId\":\"%s\"}", tok_b, b);
+  st = sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", cookie);
+  CHECK(sac_is(&e, st, 200U, "\"sessionCookie\":\""));
+  sac_close(&e);
+}
+
+/* What the tenants keep in the project's store: a tenant's own keys never include its configuration, a tenant of
+   many accounts keeps them all, the project's wipe keeps every tenant and the creation sequence, and incarnations of
+   two digits renew. */
+static FEMU_TEST_NOINLINE void test_strict_auth_tenants_store_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *a = sat_create(&e, "{\"displayName\":\"atb-store-a\",\"allowPasswordSignup\":true}");
+  for (int i = 0; i < 12; i++) {
+    char email[64];
+    snprintf(email, sizeof(email), "s%d@example.com", i);
+    (void)sat_sign_up(&e, email, a, NULL);
+  }
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "s0@example.com", a)) == 200U);
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "s11@example.com", a)) == 200U);
+  static const char *const kConfigKeys[] = {"cfg/doc", "cfg/project", "cfg/mfa"};
+  for (size_t i = 0U; i < sizeof(kConfigKeys) / sizeof(kConfigKeys[0]); i++) {
+    char key[128];
+    snprintf(key, sizeof(key), "tn/%s/%s", a, kConfigKeys[i]);
+    femu_slice_t v;
+    CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr(key), &v));
+  }
+  /* The project's wipe (the emulator's account reset) keeps the tenants, their accounts and the sequence. */
+  CHECK(sac_req(&e, "DELETE", "/emulator/v1/projects/p1/accounts", "", NULL, "") == 200U);
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "s5@example.com", a)) == 200U);
+  CHECK(sac_owner(&e, "GET", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", a, ""), "", "") == 200U);
+  for (int i = 2; i <= 19; i++) {
+    char body[64];
+    snprintf(body, sizeof(body), "{\"displayName\":\"atb-seq-%d\",\"allowPasswordSignup\":true}", i);
+    const char *id = sat_create(&e, body);
+    if (i != 10 && i != 19) continue;
+    /* Incarnations 10 and 19 (their digits at each end of the class) renew in their tenant. */
+    const char *rt = NULL;
+    char email[64];
+    snprintf(email, sizeof(email), "seq%d@example.com", i);
+    (void)sat_sign_up(&e, email, id, &rt);
+    char inc[16];
+    snprintf(inc, sizeof(inc), ".%d.rt.", i);
+    CHECK(strstr(rt, inc) != NULL);
+    CHECK(sa2_token(&e, sa2_refresh_body(&e, rt)) == 200U);
+  }
   sac_close(&e);
 }

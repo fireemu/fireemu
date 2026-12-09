@@ -314,10 +314,10 @@ static bool tn_list(const femu_services_t *svc, const femu_qparams_t *qp, femu_s
   size_t page_size = 20U;
   femu_slice_t size_text, token = femu_slice_from_cstr("");
   if (femu_svc_get_qparam(qp, "pageSize", &size_text)) {
-    bool negative = size_text.len > 0U && size_text.ptr[0] == '-';
+    /* A sign is no digit, so a size below 0 does not parse. */
     uint64_t v;
     femu_slice_t rest;
-    if (!negative && tn_parse_u64(size_text, &v, &rest) && rest.len == 0U && v > 0ULL) page_size = v > 1000ULL ? 1000U : (size_t)v;
+    if (tn_parse_u64(size_text, &v, &rest) && rest.len == 0U && v > 0ULL) page_size = v > 1000ULL ? 1000U : (size_t)v;
   }
   (void)femu_svc_get_qparam(qp, "pageToken", &token);
   femu_slice_t after = femu_slice_from_bytes(NULL, 0U);
@@ -706,7 +706,6 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   }
   scope->project_store = svc->auth_store;
   svc->auth_store = tree;
-  scope->installed_root = (const void *)svc->auth_store.root;
   scope->installed_version = svc->auth_store.commit_version;
   scope->active = true;
   scope->id = id;
@@ -738,7 +737,9 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
   scope->active = false;
   g_tenant.active = false;
   bool ok = true;
-  if ((const void *)tree.root != scope->installed_root || tree.commit_version != scope->installed_version) {
+  /* Every write (an upsert in place, a remove or an adopted fork) moves the version; a root alone could be a freed
+   * node's address reused. */
+  if (tree.commit_version != scope->installed_version) {
     /* The tenant's keys are replaced by what the request left, its configuration keys excepted. */
     femu_slice_t lo, hi;
     tn_scan_t old_keys, new_keys;
