@@ -117,6 +117,10 @@ export function instrumentCallables(sourceDir) {
         Object.freeze({
           enforceAppCheck: (opts ?? {}).enforceAppCheck === true,
           consumeAppCheckToken: (opts ?? {}).consumeAppCheckToken === true,
+          // Read by the runner's own callable protocol (the wrapper itself is not run): the heartbeat interval
+          // (`undefined` is the SDK default) and the v2 `authPolicy`.
+          heartbeatSeconds: (opts ?? {}).heartbeatSeconds,
+          authPolicy: typeof (opts ?? {}).authPolicy === "function" ? opts.authPolicy : undefined,
         }),
       );
     }
