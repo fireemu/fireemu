@@ -34,7 +34,8 @@
   X(test_ps_3_ack_token)                  \
   X(test_ps_3_delivery_requests)          \
   X(test_ps_3_delivery_responses)         \
-  X(test_ps_3_mutation_gaps)
+  X(test_ps_3_mutation_gaps)              \
+  X(test_ps_3_delivery_boundaries)
 
 /* --- Shared helpers --- */
 
@@ -3951,4 +3952,129 @@ static FEMU_TEST_NOINLINE void test_ps_3_mutation_gaps(void) {
     CHECK(snap.expire_at_nanos == (kBack[i] > 0 ? INT64_MAX - 1 : INT64_MAX));
   }
   femu_ps_registry_free(reg);
+}
+
+/* --- Boundaries of the message layer the mutation run found unobserved --- */
+
+static FEMU_TEST_NOINLINE void test_ps_3_delivery_boundaries(void) {
+  ps2_begin();
+  /* Every class of authority character at both ends of its range, and the bytes next to the path and query ranges. */
+  static const char *const kUris[] = {
+      "http://azAZ09/",       "http://a-z.A-Z_0~9/",  "http://h/\x80",       "http://h/\x80\x81?\x80",
+      "http://h/$",           "http://h/;",           "http://h/%",          "http://h/:",
+      "http://h/@",           "http://h/_",           "http://h/A",          "http://h/Z",
+      "http://h/a",           "http://h/z",           "http://h/|",          "http://h/~",
+      "http://h/?$",          "http://h/?;",          "http://h/??",         "http://h/?~",
+      "http://h/?@",          "http://h/?=",          "http://h/?!",         "https://h/_?_",
+  };
+  for (size_t i = 0U; i < sizeof(kUris) / sizeof(kUris[0]); i++) {
+    if (!femu_ps_pb_push_endpoint_is_http_uri(ps2_s(kUris[i]))) fprintf(stderr, "ps3: not a uri [%s]\n", kUris[i]);
+    CHECK(femu_ps_pb_push_endpoint_is_http_uri(ps2_s(kUris[i])));
+  }
+  static const char *const kNotUris[] = {
+      "http://h/?<",   "http://h/?>",  "http://h/?\x7f", "http://h/<",    "http://h/>",    "http://h/`",
+      "http://h/\x7f", "http://h/ ",   "http://@/",      "http://@",      "http://u@/",    "http:/xh/",
+      "https:/xh/",    "http:x/h/",    "https:x/h/",     "http//h/",      "httpx://h/",    "http://h/?\"",
+  };
+  for (size_t i = 0U; i < sizeof(kNotUris) / sizeof(kNotUris[0]); i++) {
+    if (femu_ps_pb_push_endpoint_is_http_uri(ps2_s(kNotUris[i]))) fprintf(stderr, "ps3: a uri [%s]\n", kNotUris[i]);
+    CHECK(!femu_ps_pb_push_endpoint_is_http_uri(ps2_s(kNotUris[i])));
+  }
+  /* A port is digits only: the characters around `0`..`9` are not part of one. */
+  CHECK(femu_ps_pb_push_endpoint_is_local(ps2_s("http://[::1]:80/")));
+  CHECK(femu_ps_pb_push_endpoint_is_local(ps2_s("http://[::1]:09/")));
+  CHECK(!femu_ps_pb_push_endpoint_is_local(ps2_s("http://[::1]:8:0/")));
+  CHECK(!femu_ps_pb_push_endpoint_is_local(ps2_s("http://[::1]:8:/")));
+  CHECK(!femu_ps_pb_push_endpoint_is_local(ps2_s("http://[::1]::/")));
+  CHECK(!femu_ps_pb_push_endpoint_is_local(ps2_s("http://[::1]:8.0/")));
+
+  /* Hex digits of an ack id: both ends of each range. */
+  uint64_t seed = 0U;
+  CHECK(femu_ps_ack_token_seed(ps2_s("ack-A"), &seed) && seed == 10U);
+  CHECK(femu_ps_ack_token_seed(ps2_s("ack-F"), &seed) && seed == 15U);
+  CHECK(femu_ps_ack_token_seed(ps2_s("ack-a"), &seed) && seed == 10U);
+  CHECK(femu_ps_ack_token_seed(ps2_s("ack-f"), &seed) && seed == 15U);
+  CHECK(femu_ps_ack_token_seed(ps2_s("ack-09"), &seed) && seed == 9U);
+  CHECK(femu_ps_ack_token_seed(ps2_s("ack-+A0"), &seed) && seed == 160U);
+
+  /* A count one past int32 does not fit the wire: the reference writes the default (10 seconds, 5 attempts). */
+  femu_ps_subscription_config_t c = ps3_config(PS3_S, PS3_T);
+  c.ack_deadline_seconds = 2147483648U;
+  c.has_dead_letter_policy = true;
+  c.dead_letter_topic = ps2_s("projects/p/topics/dead");
+  c.max_delivery_attempts = 2147483648U;
+  femu_ps_pb_msg_t *sub = femu_ps_pb_subscription_new(&ps2_arena, &c, ps2_s(PS3_T), false);
+  CHECK(sub != NULL && femu_ps_pb_i64(sub, FEMU_PS_PB_SUBSCRIPTION__ACK_DEADLINE_SECONDS) == 10);
+  const femu_ps_pb_msg_t *dead = femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__DEAD_LETTER_POLICY);
+  CHECK(dead != NULL && femu_ps_pb_i64(dead, FEMU_PS_PB_DEAD_LETTER_POLICY__MAX_DELIVERY_ATTEMPTS) == 5);
+  c.ack_deadline_seconds = 2147483647U;
+  c.max_delivery_attempts = 2147483647U;
+  sub = femu_ps_pb_subscription_new(&ps2_arena, &c, ps2_s(PS3_T), false);
+  CHECK(sub != NULL && femu_ps_pb_i64(sub, FEMU_PS_PB_SUBSCRIPTION__ACK_DEADLINE_SECONDS) == 2147483647);
+  dead = femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__DEAD_LETTER_POLICY);
+  CHECK(dead != NULL && femu_ps_pb_i64(dead, FEMU_PS_PB_DEAD_LETTER_POLICY__MAX_DELIVERY_ATTEMPTS) == 2147483647);
+  femu_ps_message_t message;
+  memset(&message, 0, sizeof(message));
+  message.data = ps2_s("d");
+  message.ordering_key = ps2_s("");
+  /* A one-byte broker id is shown as it is by the emulator. */
+  femu_ps_pb_received_t received[2] = {
+      {ps2_s("x"), &message, ps2_s("1"), 0, 2147483648U},
+      {ps2_s("yz"), &message, ps2_s("2"), 0, 2147483646U},
+  };
+  femu_ps_pb_msg_t *response = femu_ps_pb_pull_response_new(&ps2_arena, received, 2U, true, false);
+  CHECK(response != NULL);
+  const femu_ps_pb_msg_t *r = femu_ps_pb_item_sub(response, FEMU_PS_PB_PULL_RESPONSE__RECEIVED_MESSAGES, 0U);
+  CHECK(ps2_slice_is(femu_ps_pb_str(r, FEMU_PS_PB_RECEIVED_MESSAGE__ACK_ID), "x"));
+  CHECK(femu_ps_pb_i64(r, FEMU_PS_PB_RECEIVED_MESSAGE__DELIVERY_ATTEMPT) == 2147483647);
+  r = femu_ps_pb_item_sub(response, FEMU_PS_PB_PULL_RESPONSE__RECEIVED_MESSAGES, 1U);
+  CHECK(ps2_slice_is(femu_ps_pb_str(r, FEMU_PS_PB_RECEIVED_MESSAGE__ACK_ID), "yz"));
+  CHECK(femu_ps_pb_i64(r, FEMU_PS_PB_RECEIVED_MESSAGE__DELIVERY_ATTEMPT) == 2147483646);
+
+  /* A strict stream with a limit of one message has a limit. */
+  femu_ps_registry_t *reg = ps3_registry();
+  femu_ps_pb_stream_open_t open;
+  femu_ps_pb_msg_t *request = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_STREAMING_PULL_REQUEST);
+  femu_ps_pb_set_str(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__SUBSCRIPTION, ps2_s(PS3_S));
+  femu_ps_pb_set_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__STREAM_ACK_DEADLINE_SECONDS, 10);
+  femu_ps_pb_set_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MAX_OUTSTANDING_MESSAGES, 1);
+  PS3_OK(femu_ps_pb_streaming_pull_open_read(reg, request, true, &open, &err));
+  CHECK(open.has_message_limit && open.message_limit == 1U);
+
+  /* The emulator reads a deadline of -1 as 0, like every negative one. */
+  femu_ps_pb_stream_frame_t frame;
+  request = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_STREAMING_PULL_REQUEST);
+  CHECK(femu_ps_pb_add_str(&ps2_arena, request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_ACK_IDS,
+                           ps2_s("one")));
+  CHECK(femu_ps_pb_add_str(&ps2_arena, request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_ACK_IDS,
+                           ps2_s("two")));
+  CHECK(femu_ps_pb_add_i64(&ps2_arena, request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS, -1));
+  CHECK(femu_ps_pb_add_i64(&ps2_arena, request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS, 0));
+  PS3_OK(femu_ps_pb_streaming_pull_frame_read(&ps2_arena, request, false, &frame, &err));
+  CHECK(frame.modify_count == 2U && frame.modify_seconds[0] == 0U && frame.modify_seconds[1] == 0U);
+  PS3_FAILS(femu_ps_pb_streaming_pull_frame_read(&ps2_arena, request, true, &frame, &err), FEMU_PS_INVALID_ARGUMENT,
+            "Invalid ack deadline given (ack_deadline=-1). The ack deadline must be between 0 and 600 seconds.");
+
+  /* `labels.` alone is a labels path (the reference tests the prefix). */
+  femu_slice_t name;
+  const femu_ps_attr_t *labels = NULL;
+  size_t label_count = 0U;
+  request = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_UPDATE_SNAPSHOT_REQUEST);
+  femu_ps_pb_msg_t *snapshot = femu_ps_pb_mut_sub(&ps2_arena, request, FEMU_PS_PB_UPDATE_SNAPSHOT_REQUEST__SNAPSHOT);
+  CHECK(snapshot != NULL);
+  femu_ps_pb_set_str(snapshot, FEMU_PS_PB_SNAPSHOT__NAME, ps2_s("projects/p/snapshots/n-0"));
+  femu_ps_pb_msg_t *mask = femu_ps_pb_mut_sub(&ps2_arena, request, FEMU_PS_PB_UPDATE_SNAPSHOT_REQUEST__UPDATE_MASK);
+  CHECK(mask != NULL && femu_ps_pb_add_str(&ps2_arena, mask, FEMU_PS_PB_FIELD_MASK__PATHS, ps2_s("labels.")));
+  PS3_OK(femu_ps_pb_update_snapshot_request_read(&ps2_arena, request, &name, &labels, &label_count, &err));
+  CHECK(ps2_slice_is(name, "projects/p/snapshots/n-0") && label_count == 0U);
+  femu_ps_pb_clear(mask, FEMU_PS_PB_FIELD_MASK__PATHS);
+  CHECK(femu_ps_pb_add_str(&ps2_arena, mask, FEMU_PS_PB_FIELD_MASK__PATHS, ps2_s("labelsX")));
+  PS3_FAILS(femu_ps_pb_update_snapshot_request_read(&ps2_arena, request, &name, &labels, &label_count, &err),
+            FEMU_PS_INVALID_ARGUMENT, "only the labels field can be updated");
+  femu_ps_registry_free(reg);
+
+  /* A label that sorts right after a shorter one it extends is still checked when the labels arrive unsorted. */
+  femu_ps_attr_t extends[3] = {{ps2_s("b"), ps2_s("v")}, {ps2_s("a"), ps2_s("v")}, {ps2_s("a!"), ps2_s("v")}};
+  ps3_labels_fail_like(extends, 3U, "a!");
+  ps2_end();
 }

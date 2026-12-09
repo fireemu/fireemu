@@ -24,3 +24,4 @@ test_ps_3_ack_token
 test_ps_3_delivery_requests
 test_ps_3_delivery_responses
 test_ps_3_mutation_gaps
+test_ps_3_delivery_boundaries
