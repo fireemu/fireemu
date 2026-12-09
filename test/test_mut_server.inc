@@ -11,7 +11,16 @@
   X(test_mut_server_control_cors_origin_len) \
   X(test_mut_server_fn_hello_port) \
   X(test_mut_server_fn_trigger_keys) \
-  X(test_mut_server_fn_callable_app_check_refusal)
+  X(test_mut_server_fn_callable_app_check_refusal) \
+  X(test_mut_server_control_token_override) \
+  X(test_mut_server_owner_stdin) \
+  X(test_mut_server_emulator_path_404) \
+  X(test_mut_server_pipelined_one_byte) \
+  X(test_mut_server_split_h2_preface) \
+  X(test_mut_server_held_writes) \
+  X(test_mut_server_fn_origin_join) \
+  X(test_mut_server_fn_timeout_log) \
+  X(test_mut_server_last_header_fields)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -594,4 +603,419 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_callable_app_check_refusal(voi
     if (ok) femu_server_destroy(&srv);
     ms_fake_fn_cleanup(&f);
   }
+}
+
+/* --- `femu_server_init`: the control token override --- */
+
+/* A control token given in the configuration is exactly 64 hexadecimal digits (either case); anything else (a digit
+ * short or over, any other character, at the first or the last place) refuses to start. An empty override, like none,
+ * draws a random token. */
+static FEMU_TEST_NOINLINE void test_mut_server_control_token_override(void) {
+  static const char kValid[] = "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdef09AF";
+  CHECK(strlen(kValid) == 64U);
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+
+  cfg.control_token_override = kValid;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(strcmp(srv.control_token, kValid) == 0);
+  /* The overriding token is the one the control port takes. */
+  static uint8_t resp[8192];
+  char auth[128];
+  snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\n", kValid);
+  CHECK(strstr(ao_send(&srv, srv.bound_http_port, "GET", "/v1/capabilities", auth, "", resp, sizeof(resp)), "200 OK") !=
+        NULL);
+  femu_server_destroy(&srv);
+
+  char tok[80];
+  /* Too short, too long. */
+  memcpy(tok, kValid, 63U);
+  tok[63] = '\0';
+  cfg.control_token_override = tok;
+  CHECK(!femu_server_init(&srv, &cfg));
+  memcpy(tok, kValid, 64U);
+  tok[64] = '0';
+  tok[65] = '\0';
+  CHECK(!femu_server_init(&srv, &cfg));
+  /* One character just outside each accepted range, at the first and at the last place. */
+  static const char kBad[] = {'/', ':', '`', 'g', '@', 'G', ' ', 'z'};
+  for (size_t b = 0U; b < sizeof(kBad); b++) {
+    for (size_t at = 0U; at < 64U; at += 63U) {
+      memcpy(tok, kValid, 65U);
+      tok[at] = kBad[b];
+      CHECK(!femu_server_init(&srv, &cfg));
+    }
+  }
+  /* Each accepted range's ends, at the last place. */
+  static const char kGood[] = {'0', '9', 'a', 'f', 'A', 'F'};
+  for (size_t g = 0U; g < sizeof(kGood); g++) {
+    memcpy(tok, kValid, 65U);
+    tok[63] = kGood[g];
+    tok[0] = kGood[g];
+    CHECK(femu_server_init(&srv, &cfg));
+    CHECK(strcmp(srv.control_token, tok) == 0);
+    femu_server_destroy(&srv);
+  }
+  /* Empty or absent: a random token of 64 lower-case hexadecimal digits. */
+  for (int absent = 0; absent <= 1; absent++) {
+    cfg.control_token_override = absent ? NULL : "";
+    CHECK(femu_server_init(&srv, &cfg));
+    CHECK(strlen(srv.control_token) == 64U && strspn(srv.control_token, "0123456789abcdef") == 64U);
+    CHECK(strcmp(srv.control_token, kValid) != 0);
+    femu_server_destroy(&srv);
+  }
+}
+
+/* --- `femu_server_step`: the owner's stdin --- */
+
+/* With `owner_stdin`, bytes on stdin are read and ignored, and its end stops the server. Stdin is a pipe for the
+ * test's duration. */
+static FEMU_TEST_NOINLINE void test_mut_server_owner_stdin(void) {
+  int saved = dup(STDIN_FILENO);
+  CHECK(saved >= 0);
+  int p[2];
+  CHECK(pipe(p) == 0);
+  CHECK(dup2(p[0], STDIN_FILENO) == STDIN_FILENO);
+  close(p[0]);
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  cfg.owner_stdin = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.owner_stdin_fd == STDIN_FILENO);
+  for (int i = 0; i < 5; i++) CHECK(femu_server_step(&srv, 1));
+  CHECK(write(p[1], "keepalive", 9U) == 9);
+  for (int i = 0; i < 20; i++) CHECK(femu_server_step(&srv, 1));
+  CHECK(!srv.stop_requested);
+  close(p[1]);
+  bool stopped = false;
+  for (int i = 0; i < 200 && !stopped; i++) stopped = !femu_server_step(&srv, 1);
+  CHECK(stopped && srv.stop_requested && !srv.fatal_error);
+  femu_server_destroy(&srv);
+  CHECK(dup2(saved, STDIN_FILENO) == STDIN_FILENO);
+  close(saved);
+}
+
+/* --- `handle_firestore_http1` and `drain_http1_buffer`: routing leftovers and pipelined bytes --- */
+
+/* `/emulator` alone (one segment) is an emulator path no service claims: the plain 404 of the reference's
+ * `emulator_route`, not the 400 of an unknown data route. */
+static FEMU_TEST_NOINLINE void test_mut_server_emulator_path_404(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[8192];
+  const char *r = ao_send(&srv, srv.bound_firestore_port, "GET", "/emulator", "", "", resp, sizeof(resp));
+  CHECK(strncmp(r, "HTTP/1.1 404 Not Found\r\n", 24U) == 0 && strcmp(m7_http_body(resp), "Not Found\n") == 0);
+  r = ao_send(&srv, srv.bound_firestore_port, "GET", "/emulatorx", "", "", resp, sizeof(resp));
+  CHECK(strncmp(r, "HTTP/1.1 400 Bad Request\r\n", 26U) == 0);
+  femu_server_destroy(&srv);
+}
+
+/* A request answered on a kept-alive connection (refused for its Origin, or served) leaves exactly the bytes after it
+ * in the buffer, one byte included: the next request, whose first byte came with the previous one, is read whole. */
+static FEMU_TEST_NOINLINE void test_mut_server_pipelined_one_byte(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static const char *const kFirst[2] = {
+      "POST /v1/x HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\nG",
+      "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\nG"};
+  static const char *const kFirstStatus[2] = {"HTTP/1.1 403 Forbidden\r\n", "HTTP/1.1 400 Bad Request\r\n"};
+  static const char kRest[] = "ET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  static uint8_t resp[8192];
+  for (size_t k = 0U; k < 2U; k++) {
+    int fd = m7_connect_loopback(srv.bound_firestore_port);
+    m7_send_all(&srv, fd, kFirst[k], strlen(kFirst[k]));
+    size_t got = m7_keepalive_read_one_http_resp(&srv, fd, resp, sizeof(resp));
+    CHECK(got > 0U && strncmp((const char *)resp, kFirstStatus[k], strlen(kFirstStatus[k])) == 0);
+    m7_send_all(&srv, fd, kRest, sizeof(kRest) - 1U);
+    got = fsw_poll(&srv, fd, resp, sizeof(resp), 2000);
+    CHECK(got > 0U && strncmp((const char *)resp, "HTTP/1.1 200 OK\r\n", 17U) == 0 &&
+          strstr((const char *)resp, "\"emulator\":\"firestore\"") != NULL);
+    close(fd);
+  }
+  femu_server_destroy(&srv);
+}
+
+/* The first 20 bytes of the HTTP/2 preface (`PRI * HTTP/2.0\r\n\r\nSM`) are not yet a protocol: nothing is answered
+ * (in particular not as an HTTP/1 request), and the rest of the preface makes the connection h2c. */
+static FEMU_TEST_NOINLINE void test_mut_server_split_h2_preface(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static const char kPreface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+  int fd = m7_connect_loopback(srv.bound_firestore_port);
+  m7_send_all(&srv, fd, kPreface, 20U);
+  static uint8_t in[4096];
+  size_t got = 0U;
+  for (int spin = 0; spin < 50; spin++) {
+    (void)femu_server_step(&srv, 1);
+    ssize_t r = read(fd, in + got, sizeof(in) - got);
+    CHECK(r != 0);
+    if (r > 0) got += (size_t)r;
+  }
+  CHECK(got == 0U);
+  uint8_t rest[4 + 9];
+  memcpy(rest, kPreface + 20, 4U);
+  femu_h2_write_frame_header(rest + 4, 0U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  m7_send_all(&srv, fd, (const char *)rest, sizeof(rest));
+  for (int spin = 0; spin < 100 && got < 9U; spin++) {
+    (void)femu_server_step(&srv, 1);
+    ssize_t r = read(fd, in + got, sizeof(in) - got);
+    if (r > 0) got += (size_t)r;
+  }
+  femu_h2_frame_hdr_t fh;
+  CHECK(got >= 9U && femu_h2_parse_frame_header(femu_slice_from_bytes(in, got), &fh) == FEMU_WIRE_OK &&
+        fh.type == FEMU_H2_FRAME_SETTINGS && fh.stream_id == 0U);
+  close(fd);
+  femu_server_destroy(&srv);
+}
+
+/* --- Held writes (`tx_wait_prepare`, `on_conn_readable`) --- */
+
+/* Two writes held at once are two waits: the client of one going away drops its wait only. A held request's client
+ * may send its next request meanwhile: it is kept, and answered after the held one. */
+static FEMU_TEST_NOINLINE void test_mut_server_held_writes(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  static uint8_t resp[8192];
+  char tok[128], body[512];
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit",
+           "{\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\",\"fields\":{\"v\":{\"integerValue\":\"0\"}}}}]}",
+           resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+
+  /* `a` and `b` are writes of two other transactions (begun, nothing read) to the document the holder read. */
+  char tok_a[128], tok_b[128], set_a[512], set_b[512];
+  for (int w = 0; w < 2; w++) {
+    char *t = w == 0 ? tok_a : tok_b;
+    fsw_http(&srv, fport, "POST", FSW_DOCS ":beginTransaction", "{}", resp, sizeof(resp));
+    const char *bb = strstr((const char *)resp, "\r\n\r\n");
+    CHECK(bb != NULL && fsc_json_str(femu_slice_from_cstr(bb + 4), "transaction", t, sizeof(tok_a)));
+    snprintf(w == 0 ? set_a : set_b, sizeof(set_a),
+             "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
+             "\"fields\":{\"v\":{\"integerValue\":\"%d\"}}}}]}", t, 5 + w);
+  }
+  int a = fsw_send(&srv, fport, "POST", FSW_DOCS ":commit", set_a);
+  char req[1024];
+  int n = snprintf(req, sizeof(req),
+                   "POST " FSW_DOCS ":commit HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
+                   strlen(set_b), set_b);
+  int b = m7_connect_loopback(fport);
+  m7_send_all(&srv, b, req, (size_t)n);
+  CHECK(fsw_poll(&srv, b, resp, sizeof(resp), 150) == 0U);
+  CHECK(fsw_held_count(&srv) == 2U);
+  CHECK(femu_services_tx_wait_count(&srv.services) == 2U);
+  /* Each held request has a wait episode of its own. */
+  uint64_t owners[2] = {0U, 0U};
+  size_t held_n = 0U;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
+    if (srv.conns[i].active && srv.conns[i].paused_tx_lock && held_n < 2U) owners[held_n++] = srv.conns[i].tx_wait_owner;
+  }
+  CHECK(held_n == 2U && owners[0] != 0U && owners[1] != 0U && owners[0] != owners[1]);
+
+  /* `a` goes away: its wait is dropped, `b`'s stays. */
+  close(a);
+  for (int spin = 0; spin < 50 && fsw_held_count(&srv) > 1U; spin++) (void)femu_server_step(&srv, 1);
+  CHECK(fsw_held_count(&srv) == 1U);
+  CHECK(femu_services_tx_wait_count(&srv.services) == 1U);
+
+  /* `b` sends its next request while held. */
+  static const char kNext[] = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  m7_send_all(&srv, b, kNext, sizeof(kNext) - 1U);
+  CHECK(fsw_poll(&srv, b, resp, sizeof(resp), 150) == 0U);
+  CHECK(fsw_held_count(&srv) == 1U);
+
+  snprintf(body, sizeof(body),
+           "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
+           "\"fields\":{\"v\":{\"integerValue\":\"3\"}}}}]}", tok);
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", body, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  size_t got = fsw_poll(&srv, b, resp, sizeof(resp), 2000);
+  CHECK(got > 0U && strncmp((const char *)resp, "HTTP/1.1 200 OK\r\n", 17U) == 0 &&
+        strstr((const char *)resp, "commitTime") != NULL);
+  const char *second = strstr((const char *)resp + 1, "HTTP/1.1 ");
+  CHECK(second != NULL && strncmp(second, "HTTP/1.1 200 OK\r\n", 17U) == 0 &&
+        strstr(second, "\"emulator\":\"firestore\"") != NULL);
+  close(b);
+  CHECK(fsw_held_count(&srv) == 0U && femu_services_tx_wait_count(&srv.services) == 0U);
+  femu_server_destroy(&srv);
+}
+
+/* --- `femu_fn_runtime_handle_functions_port_http1`: the echoed `Origin` set --- */
+
+/* The `Origin` fields of a Functions-port request are joined with `, ` (reference functions `http.rs`
+ * `function_origin`) into a 256-byte buffer, and a set that does not fit is echoed as no origin. A callable that
+ * enforces App Check answers a call without a token 401 with that set as `Access-Control-Allow-Origin`. The fields
+ * come last in the request. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_origin_join(void) {
+  static const char kHello[] =
+      "{\"type\":\"hello\",\"runner\":\"node\",\"httpPort\":9,\"manifest\":{\"functions\":["
+      "{\"name\":\"u\",\"region\":\"us-central1\",\"generation\":2,\"trigger\":{\"type\":\"http\","
+      "\"callable\":true,\"enforceAppCheck\":true}}"
+      "]},\"appCheck\":{\"instrumentation\":\"ok\"}}";
+  ms_fake_fn_t f;
+  ms_fake_fn_setup(&f, kHello, false);
+  femu_server_t srv;
+  CHECK(ms_fake_fn_init(&srv, &f, "demo-fk", NULL));
+  static char o1[300], o2[300], want[700], req[2048];
+  static uint8_t resp[8192];
+  /* {first length, second length (0: one field), echoed} */
+  static const struct {
+    size_t l1, l2;
+    bool fits;
+  } kCases[] = {{256U, 0U, true}, {257U, 0U, false}, {1U, 16U, true}, {100U, 154U, true}, {100U, 155U, false},
+                {254U, 0U, true}};
+  for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+    if (kCases[i].l1 == 1U) {
+      strcpy(o1, "a");
+    } else {
+      ms_long_origin(o1, kCases[i].l1);
+    }
+    char fields[700];
+    if (kCases[i].l2 == 0U) {
+      snprintf(fields, sizeof(fields), "Origin: %s\r\n", o1);
+      snprintf(want, sizeof(want), "%s", o1);
+    } else {
+      if (kCases[i].l2 == 16U) {
+        strcpy(o2, "http://x.example");
+      } else {
+        ms_long_origin(o2, kCases[i].l2);
+      }
+      snprintf(fields, sizeof(fields), "Origin: %s\r\nOrigin: %s\r\n", o1, o2);
+      snprintf(want, sizeof(want), "%s, %s", o1, o2);
+    }
+    CHECK(strlen(want) == kCases[i].l1 + (kCases[i].l2 > 0U ? 2U + kCases[i].l2 : 0U));
+    int n = snprintf(req, sizeof(req),
+                     "POST /demo-fk/us-central1/u HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                     "Content-Length: 11\r\nConnection: close\r\n%s\r\n{\"data\":{}}",
+                     fields);
+    size_t got = loopback_exchange_eof(&srv, srv.bound_functions_port, (const uint8_t *)req, (size_t)n, resp,
+                                       sizeof(resp));
+    CHECK(got > 0U && strncmp((const char *)resp, "HTTP/1.1 401 Unauthorized\r\n", 27U) == 0);
+    char v[800];
+    bool has = og_header((const char *)resp, "access-control-allow-origin", v, sizeof(v));
+    if (kCases[i].fits) {
+      CHECK(has && strcmp(v, want) == 0);
+    } else {
+      CHECK(!has);
+    }
+  }
+  femu_server_destroy(&srv);
+  ms_fake_fn_cleanup(&f);
+}
+
+/* --- `rt_timeout_http_proxy`: the warning a timed-out function leaves --- */
+
+/* A function that overruns `timeoutSeconds` leaves one WARN log naming it, with the official emulator's sentence
+ * and nothing after it. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_timeout_log(void) {
+  char fn_dir[256];
+  snprintf(fn_dir, sizeof(fn_dir), "/tmp/femu-ms-timeout-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  m7_write_text_file(fn_dir, "package.json", "{\"name\":\"timeout\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
+  m7_write_text_file(fn_dir, "index.mjs",
+                     "export const slow = async (_req, _res) => { await new Promise(() => {}); };\n"
+                     "slow.__femuTrigger = { generation: 2, timeoutSeconds: 1, trigger: { type: 'http', callable: false } };\n");
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-to";
+  cfg.functions_dir = fn_dir;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static char req[1024];
+  static uint8_t resp[16384];
+  int n = snprintf(req, sizeof(req),
+                   "GET /demo-to/us-central1/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  size_t got = loopback_exchange_eof(&srv, srv.bound_functions_port, (const uint8_t *)req, (size_t)n, resp,
+                                     sizeof(resp));
+  CHECK(got > 0U && strstr((const char *)resp, "500 Internal Server Error") != NULL);
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default/functions/logs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  got = loopback_exchange_eof(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(got > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  static const char kWarn[] =
+      "\"severity\":\"WARN\",\"function\":\"slow\",\"invocationId\":\"\",\"message\":\"Your function \\\"slow\\\" "
+      "timed out after ~1s. To configure this timeout, see\\n      "
+      "https://firebase.google.com/docs/functions/manage-functions#set_timeout_and_memory_allocation.\"}";
+  CHECK(strstr((const char *)resp, kWarn) != NULL);
+  femu_server_destroy(&srv);
+  char p[384];
+  snprintf(p, sizeof(p), "%s/package.json", fn_dir);
+  (void)unlink(p);
+  snprintf(p, sizeof(p), "%s/index.mjs", fn_dir);
+  (void)unlink(p);
+  (void)rmdir(fn_dir);
+}
+
+/* --- Header scans that must see the last header (`send_cors_preflight`, `handle_firestore_http1`) --- */
+
+/* The requested headers of a preflight are echoed even when that field is the request's last; and on a privileged data
+ * route the control token is the owner credential even when `Authorization` is the last field. */
+static FEMU_TEST_NOINLINE void test_mut_server_last_header_fields(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  static uint8_t resp[16384];
+  static char req[2048];
+  char v[512];
+
+  int n = snprintf(req, sizeof(req),
+                   "OPTIONS /v1/projects/demo-test/databases/(default)/documents/c HTTP/1.1\r\nHost: localhost\r\n"
+                   "Origin: http://localhost:3000\r\nConnection: close\r\nAccess-Control-Request-Headers: x-last\r\n\r\n");
+  size_t got = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(got > 0U && strncmp((const char *)resp, "HTTP/1.1 204 No Content\r\n", 25U) == 0);
+  CHECK(og_header((const char *)resp, "access-control-allow-headers", v, sizeof(v)) && strcmp(v, "x-last") == 0);
+
+  CHECK(strstr(ao_send(&srv, fport, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "",
+                       "{\"localId\":\"last1\",\"email\":\"last@example.com\",\"password\":\"secret11\"}", resp,
+                       sizeof(resp)),
+               "200 OK") != NULL);
+  for (int with_token = 0; with_token <= 1; with_token++) {
+    n = snprintf(req, sizeof(req),
+                 "GET /v1/projects/demo-test/accounts:batchGet HTTP/1.1\r\nHost: localhost\r\n"
+                 "Origin: http://localhost:3000\r\nConnection: close\r\nAuthorization: Bearer %s\r\n\r\n",
+                 with_token ? srv.control_token : "not-the-token");
+    got = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    if (with_token) {
+      CHECK(got > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+            strstr((const char *)resp, "\"localId\":\"last1\"") != NULL);
+    } else {
+      CHECK(got > 0U && strstr((const char *)resp, "200 OK") == NULL &&
+            strstr((const char *)resp, "last1") == NULL);
+    }
+  }
+  femu_server_destroy(&srv);
 }
