@@ -28,7 +28,8 @@
   X(test_strict_storage2_xml_put_stores)      \
   X(test_strict_storage2_xml_read_admission)  \
   X(test_strict_storage2_xml_signed_read)     \
-  X(test_strict_storage2_xml_caller_times)
+  X(test_strict_storage2_xml_caller_times)    \
+  X(test_strict_storage2_signing_keys)
 
 #include "femu_config.h"
 #include "femu_storage_config.h"
@@ -1862,4 +1863,165 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_caller_times(void) {
   CHECK(s2_body_has("<Details>Request has expired.</Details>"));
   s2_close(&s);
   femu_storage_wall_nanos = saved_wall;
+}
+
+/* --- Registering signing keys (storage_signature.rs unit tests, main.rs `load_signer_keys`) --- */
+
+/* `true` when `err` holds `want` and no 16-byte run of `secret`. */
+static bool s2_key_error_is(const char *err, const char *want, const char *secret) {
+  if (strcmp(err, want) != 0) {
+    fprintf(stderr, "key error: got \"%s\", want \"%s\"\n", err, want);
+    return false;
+  }
+  size_t n = strlen(secret);
+  for (size_t i = 0U; i + 16U <= n; i += 16U) {
+    char run[17];
+    memcpy(run, secret + i, 16U);
+    run[16] = '\0';
+    if (strstr(err, run) != NULL) return false;
+  }
+  return true;
+}
+
+static void s2_list_into(femu_storage_settings_t *s, const char *path) {
+  CHECK(femu_storage_settings_add(s, FEMU_STORAGE_LIST_KEY_PATHS, femu_slice_from_cstr(path)));
+}
+
+static bool s2_add_key(femu_storage_settings_t *s, const void *contents, size_t len, char *err, size_t cap) {
+  err[0] = '\0';
+  return femu_storage_settings_add_key(s, femu_slice_from_bytes((const uint8_t *)contents, len), err, cap);
+}
+
+/* Ports `the_file_size_and_key_size_limits_are_exact` and `key_files_in_every_supported_form_register_and_junk_does_not`
+ * (storage_signature.rs:976, 1131): each form registers the same key, which verifies a signed read; junk, a short key,
+ * one more key than the limit and one more byte than the file limit are refused, and no refusal quotes the file. */
+static FEMU_TEST_NOINLINE void test_strict_storage2_signing_keys(void) {
+  s2_make_keys();
+  static char pem[1024], account[2048], jwk[1024];
+  s2_public_pem(&g_s2_key, pem, sizeof(pem));
+  s2_service_account(&g_s2_key, S2_EMAIL, account, sizeof(account));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  uint8_t n_be[FEMU_RSA2048_BYTES];
+  femu_rsa2048_public_modulus(&g_s2_key, n_be);
+  femu_slice_t n64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(n_be, sizeof(n_be)), &arena, &n64) == FEMU_CRYPTO_OK);
+  (void)snprintf(jwk, sizeof(jwk), "{\"kty\":\"RSA\",\"n\":\"%.*s\",\"e\":\"AQAB\"}", (int)n64.len, (const char *)n64.ptr);
+  char err[256];
+  const char *forms[] = {pem, account, jwk};
+  for (size_t f = 0U; f < 3U; f++) {
+    femu_storage_settings_t *one = femu_storage_settings_new();
+    CHECK(one != NULL && s2_add_key(one, forms[f], strlen(forms[f]), err, sizeof(err)));
+    CHECK(one->key_count == 1U && memcmp(one->keys[0].n_be, n_be, sizeof(n_be)) == 0);
+    CHECK(one->keys[0].has_email == (f == 1U));
+    femu_storage_settings_free(one);
+  }
+  /* A signed read verifies against the JWK form. */
+  s2_env_t s;
+  const char *jwk_file[] = {jwk};
+  s2_open_keys(&s, jwk_file, 1U);
+  ss_seed(&s.e, SS_BUCKET, "r.txt");
+  static const s2_hdr_t k_host_only[] = {{"host", S2_HOST}};
+  s2_url_t read;
+  s2_sign(&read, &g_s2_key, S2_EMAIL, "GET", "r.txt", S2_DATE, "3600", k_host_only, 1U);
+  CHECK(s2_send(&s, "GET", read.target, k_s2_anonymous, 1U) == 200U && s2_body_is("hello"));
+  s2_close(&s);
+
+  static const char k_not_a_key[] =
+      "a signing key file is not an RSA public or private key in PEM form, a service-account JSON or an RSA JWK";
+  static const char k_bad_json[] = "a signing key JSON is neither a service account nor an RSA JWK";
+  static const struct {
+    const char *contents;
+    size_t len;
+    const char *want;
+  } k_junk[] = {
+      {"", 0U, k_not_a_key},
+      {"not a key", 9U, k_not_a_key},
+      {"{}", 2U, k_bad_json},
+      {"{\"kty\":\"EC\"}", 12U, k_bad_json},
+      {"{\"kty\":\"RSA\",\"n\":\"AQ\",\"e\":\"AQAB\"}", 33U, "a signing key is shorter than 2048 bits"},
+      {"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----", 56U, k_not_a_key},
+      {"\xff\xfe\x00", 3U, "a signing key file is not UTF-8 text"},
+  };
+  for (size_t i = 0U; i < sizeof(k_junk) / sizeof(k_junk[0]); i++) {
+    femu_storage_settings_t *one = femu_storage_settings_new();
+    CHECK(one != NULL && !s2_add_key(one, k_junk[i].contents, k_junk[i].len, err, sizeof(err)));
+    CHECK(one->key_count == 0U);
+    CHECK(s2_key_error_is(err, k_junk[i].want, ""));
+    femu_storage_settings_free(one);
+  }
+  /* A 1024-bit modulus is short; another exponent is not a key this build verifies. */
+  uint8_t short_n[129];
+  short_n[0] = 0U;
+  memcpy(short_n + 1, n_be, 128U);
+  femu_slice_t short64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(short_n + 1, 128U), &arena, &short64) == FEMU_CRYPTO_OK);
+  char short_jwk[512];
+  (void)snprintf(short_jwk, sizeof(short_jwk), "{\"kty\":\"RSA\",\"n\":\"%.*s\",\"e\":\"AQAB\"}", (int)short64.len,
+                 (const char *)short64.ptr);
+  femu_storage_settings_t *keys = femu_storage_settings_new();
+  CHECK(keys != NULL && !s2_add_key(keys, short_jwk, strlen(short_jwk), err, sizeof(err)));
+  CHECK(s2_key_error_is(err, "a signing key is shorter than 2048 bits", short_jwk));
+  char e3[1024];
+  (void)snprintf(e3, sizeof(e3), "{\"kty\":\"RSA\",\"n\":\"%.*s\",\"e\":\"Aw\"}", (int)n64.len, (const char *)n64.ptr);
+  CHECK(!s2_add_key(keys, e3, strlen(e3), err, sizeof(err)));
+  CHECK(s2_key_error_is(err,
+                        "a signing key is not a 2048-bit RSA key with exponent 65537, the only kind femu_cli verifies",
+                        e3));
+  /* The file limit is exact. */
+  static char padded[FEMU_STORAGE_SIGNER_MAX_FILE_BYTES + 1U];
+  size_t pem_len = strlen(pem);
+  memcpy(padded, pem, pem_len);
+  memset(padded + pem_len, ' ', sizeof(padded) - pem_len);
+  CHECK(s2_add_key(keys, padded, FEMU_STORAGE_SIGNER_MAX_FILE_BYTES, err, sizeof(err)));
+  CHECK(!s2_add_key(keys, padded, sizeof(padded), err, sizeof(err)));
+  CHECK(s2_key_error_is(err, "a signing key file is too large", pem));
+  /* The list holds 32 keys, no more. */
+  while (keys->key_count < FEMU_STORAGE_SIGNER_MAX_KEYS) CHECK(s2_add_key(keys, pem, pem_len, err, sizeof(err)));
+  CHECK(!s2_add_key(keys, pem, pem_len, err, sizeof(err)));
+  CHECK(s2_key_error_is(err, "more than 32 signing keys", pem));
+  CHECK(keys->key_count == FEMU_STORAGE_SIGNER_MAX_KEYS);
+  femu_storage_settings_free(keys);
+
+  /* `storage.signedUrlKeys` read from files: the index and path name the failing file, never its contents. */
+  char dir[] = "/tmp/femu-s2-keys-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char good[96], bad[96], missing[96];
+  (void)snprintf(good, sizeof(good), "%s/good.pem", dir);
+  (void)snprintf(bad, sizeof(bad), "%s/bad.pem", dir);
+  (void)snprintf(missing, sizeof(missing), "%s/missing.pem", dir);
+  FILE *fp = fopen(good, "wb");
+  CHECK(fp != NULL && fwrite(pem, 1U, pem_len, fp) == pem_len && fclose(fp) == 0);
+  fp = fopen(bad, "wb");
+  CHECK(fp != NULL && fwrite("not a key", 1U, 9U, fp) == 9U && fclose(fp) == 0);
+  const struct {
+    const char *const *paths;
+    size_t count;
+    const char *want_suffix; /* NULL: loads */
+  } k_loads[] = {
+      {(const char *const[]){good}, 1U, NULL},
+      {(const char *const[]){good, bad}, 2U, k_not_a_key},
+      {(const char *const[]){missing}, 1U, "entity not found"},
+      {(const char *const[]){dir}, 1U, "is a directory"},
+  };
+  for (size_t i = 0U; i < sizeof(k_loads) / sizeof(k_loads[0]); i++) {
+    keys = femu_storage_settings_new();
+    CHECK(keys != NULL);
+    for (size_t p = 0U; p < k_loads[i].count; p++) s2_list_into(keys, k_loads[i].paths[p]);
+    err[0] = '\0';
+    bool ok = femu_storage_settings_load_keys(keys, err, sizeof(err));
+    CHECK(ok == (k_loads[i].want_suffix == NULL));
+    if (k_loads[i].want_suffix != NULL) {
+      char want[256];
+      size_t failing = k_loads[i].count - 1U;
+      (void)snprintf(want, sizeof(want), "storage.signedUrlKeys[%zu] %s: %s", failing, k_loads[i].paths[failing],
+                     k_loads[i].want_suffix);
+      CHECK(s2_key_error_is(err, want, pem));
+    } else {
+      CHECK(keys->key_count == 1U);
+    }
+    femu_storage_settings_free(keys);
+  }
+  CHECK(remove(good) == 0 && remove(bad) == 0 && rmdir(dir) == 0);
+  femu_arena_destroy(&arena);
 }

@@ -21,3 +21,4 @@ test_strict_storage2_xml_put_stores
 test_strict_storage2_xml_read_admission
 test_strict_storage2_xml_signed_read
 test_strict_storage2_xml_caller_times
+test_strict_storage2_signing_keys
