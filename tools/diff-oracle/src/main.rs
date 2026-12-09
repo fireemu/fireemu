@@ -3691,6 +3691,8 @@ fn main() {
         }
         "diff-pubsub" => pubsub::run_diff_pubsub(c_cli),
         "rtdb" => rtdb::run_diff_rtdb(c_cli),
+        "rtdb-regex" => rtdb::run_diff_rtdb_regex(c_cli),
+        "rtdb-regex-worker" => rtdb::run_rtdb_regex_worker(),
         "bench" => {
             let iters: u64 = args
                 .get(3)

@@ -442,6 +442,7 @@ pub fn run_diff_rtdb(c_cli: &str) {
     );
     run_diff_rtdb_tree(c_cli);
     run_diff_rtdb_query(c_cli);
+    run_diff_rtdb_regex(c_cli);
 }
 
 // --- Unit 2: the tree, through the script of native/rtdb/femu_rtdb_script.h ---
@@ -1651,4 +1652,720 @@ pub fn run_diff_rtdb_query(c_cli: &str) {
         count("%E"),
         count("%X")
     );
+}
+
+// --- Unit 12b: the admission of the regular-expression literals of rules (native/rtdb/femu_rtdb_regex_admission.h) ---
+
+// The reference's check is private to its crate (`rules::regex_admission::check` is `pub(super)`), so its source is
+// compiled here as a module of the oracle: the same code, called with any pattern. `regex_through_rules` below also
+// asks the crate's public `Rules::compile`, which reaches the same check through the rules lexer.
+#[allow(dead_code, unused_imports, clippy::all, clippy::pedantic)]
+#[path = "../../../../firebase-emulator/crates/fireemu-core-database/src/rules/regex_admission.rs"]
+mod regex_admission;
+
+use fireemu_core_database::rules::{RuleSource, RuleSpec, Rules, SourceExpr};
+
+const REGEX_RESOURCE: &str = "Illegal regular expression, could not determinize efficiently";
+const REGEX_CASE_RANGE: &str = "Could not check regular expression: case-insensitive range ends at U+FFFF";
+const REGEX_GRAMMAR: &str = "Could not check regular expression: admission grammar disagrees with the literal parser";
+
+fn regex_kind(message: &str) -> Option<&'static str> {
+    match message {
+        REGEX_RESOURCE => Some("resource"),
+        REGEX_CASE_RANGE => Some("case-range"),
+        REGEX_GRAMMAR => Some("grammar"),
+        _ => None,
+    }
+}
+
+/// The reference's answer for a literal.
+fn regex_reference(pattern: &str, ci: bool) -> &'static str {
+    match regex_admission::check(pattern, ci) {
+        Ok(()) => "ok",
+        Err(message) => regex_kind(message).unwrap_or_else(|| panic!("unexpected admission message: {message}")),
+    }
+}
+
+/// Whether the rules lexer hands the admission check exactly this pattern when it stands between slashes: no slash,
+/// no line terminator, nothing the lexer drops (format characters), and not ending in an escape of the closing slash.
+fn regex_spellable(pattern: &str) -> bool {
+    let plain = |c: char| {
+        (' '..='~').contains(&c) && c != '/'
+            || matches!(c, 'é' | 'İ' | 'ſ' | 'K' | 'ａ' | '中' | '、' | '😀' | '𝒳' | '\u{fffe}' | '\u{ffff}')
+    };
+    let trailing = pattern.chars().rev().take_while(|c| *c == '\\').count();
+    pattern.chars().all(plain) && trailing % 2 == 0
+}
+
+/// The answer of the public `Rules::compile` for a rule that holds the literal: `None` when another check of the
+/// rules answers first (the shape of the pattern, say), which is not this unit's.
+fn regex_through_rules(pattern: &str, ci: bool) -> Option<&'static str> {
+    let expr = format!("'x'.matches(/{pattern}/{})", if ci { "i" } else { "" });
+    let source = RuleSource::Expr(SourceExpr {
+        text: expr.clone(),
+        positions: (0..=expr.chars().count()).map(|i| (1, i + 1)).collect(),
+        second_units: Vec::new(),
+    });
+    let mut node = RuleSpec::default();
+    node.read = Some(source);
+    let mut root = RuleSpec::default();
+    root.children.insert("t".to_owned(), node);
+    match Rules::compile(&root) {
+        Ok(_) => Some("ok"),
+        Err(error) => regex_kind(&error.message),
+    }
+}
+
+/// The literal of a row of verification/pict/rtdb-regex-admission.tsv.
+fn regex_pict_pattern(row: &[&str]) -> (String, bool) {
+    let (atom, repeat, count, flag, chars, anchors) = (row[0], row[1], row[2], row[3], row[4], row[5]);
+    let (c1, c2) = match chars {
+        "ascii-letter" => ("a", "k"),
+        "ascii-other" => ("!", "-"),
+        "bmp-cased" => ("é", "İ"),
+        "bmp-uncased" => ("、", "中"),
+        "astral" => ("😀", "𝒳"),
+        "last-unit" => ("\u{fffe}", "\u{ffff}"),
+        other => panic!("chars {other}"),
+    };
+    let body = match atom {
+        "literal" => format!("{c1}{c2}"),
+        "dot" => ".".to_owned(),
+        "class" => format!("[{c1}-{c2}]"),
+        "negclass" => format!("[^{c1}-{c2}]"),
+        "digit" => "\\d".to_owned(),
+        "nonword" => "\\W".to_owned(),
+        "group" => format!("({c1}{c2})"),
+        "alternation" => format!("({c1}|{c1}{c2})"),
+        other => panic!("atom {other}"),
+    };
+    let n: u64 = match count {
+        "na" | "zero" => 0,
+        "one" => 1,
+        "small" => 3,
+        "below-guard" => 2499,
+        "above-guard" => 5001,
+        "huge" => 2_147_483_647,
+        other => panic!("count {other}"),
+    };
+    let repeated = match repeat {
+        "none" => body,
+        "star" => format!("{body}*"),
+        "plus" => format!("{body}+"),
+        "optional" => format!("{body}?"),
+        "exact" => format!("{body}{{{n}}}"),
+        "atleast" => format!("{body}{{{n},}}"),
+        "range" => format!("{body}{{{},{n}}}", n.min(1)),
+        "nested" => format!("({body}{{2}}){{{n}}}"),
+        other => panic!("repeat {other}"),
+    };
+    let pattern = match anchors {
+        "both" => format!("^{repeated}$"),
+        "none" => repeated,
+        "start" => format!("^{repeated}"),
+        "end" => format!("{repeated}$"),
+        other => panic!("anchors {other}"),
+    };
+    (pattern, flag == "i")
+}
+
+/// The literals of the reference's tests (regex_admission/tests.rs and tests/regex_admission.rs) that a pattern spells.
+fn regex_test_patterns() -> Vec<(String, bool)> {
+    let observed = [
+        (r"^((k*?|-{0,2}[\]a]*){2,3}(k+?[@-[]+[@-[]{0,2}){0}!+?)+(-{0}()[A-z]*|[ -~]{0,2}[^a-z]{2,3}){2,3}\d|[@-[]+(\-+b+)*?([A-Z]?[Z-a]+?){2,3}$", false),
+        (r"k{0}([^a]{2}|[\d]{2,3}\.*)+?(a[`-{]?[A-Z]+|[0-9a-f]*[`-{]+){2,3}", true),
+        (r"^([!-Z]+?[-a]+|[@-[]*?(.{0}[^a-z]{2}|k{2})+([\w-][Z-a]){0}){2,3}[\]a]+([^a-z]+){2}", true),
+        (r"([^AZ\\a]{2}{2}\{+*Z??|.[i- ]){2}{2}[~]\D|IB|[a][\]][y-s\--I0-\-]", true),
+    ];
+    let plain = [
+        "^a$", "^(a+?){2}$", r"\W", r"^a\/$", r"[\]a]", "(?a)", "a**", r"\D", "^[😀]$", "^a**$", "^a+?$", "^(|a)$",
+        "^(a|))$", r"^[a-\d]$", r"^[\\a]$", r"^\W$", r"^\n$", "^\"$", "^a{2147483647}$", "^a{2147483648}$",
+        "^a{0000000000000000000000000000000000000000000001}$", "^a{2,1}$", "^😀$", "^[\u{fffe}-\u{ffff}]$", "^$", "",
+        "^abc$", "a|b", "^[A-Z]$", "^[Z-a]$", "^İ$", "^a{2147483647,}$", "^(a*){2147483647,}$", "^(){2147483647,}$",
+        "^.$", r"^\D$", "^\u{ffff}$", "^a{2,3}$", "^(a*b?)+$", "^(a*b?){2}$", "^(a*b?){2499}$", "^(a*b?){2500}$",
+        "^a{4999}$", "^a{5000}$", "^a{4998,}$", "^a{4999,}$", "^(a*){5000}$", "^(a*){2147483647}$", "^(){2147483647}$",
+        "^[aa]$", "^()*$", "^a+$", "^a{1}$", "^ab$", "^a?$", "^a*$", "^a{0,2}$", "^a{2}$", "^(){2}$", "^a{1}b$",
+    ];
+    let mut out: Vec<(String, bool)> = observed.iter().map(|(p, ci)| ((*p).to_owned(), *ci)).collect();
+    for pattern in plain {
+        out.push((pattern.to_owned(), false));
+        out.push((pattern.to_owned(), true));
+    }
+    out.push(("^(".to_owned() + &"(".repeat(999) + "a" + &")".repeat(1000) + "$", false));
+    out.push(("^a".to_owned() + &"?".repeat(2000) + "$", false));
+    out.push(("^a".to_owned() + &"?".repeat(2000) + "($", false));
+    out.push(("^".to_owned() + &vec!["a"; 300].join("|") + "$", true));
+    out.push(("^[".to_owned() + &"a".repeat(300) + "]$", true));
+    out.push((format!("^[^{}]$", "a".repeat(3000)), false));
+    out
+}
+
+/// The regular-expression literals of the expressions of a recorded rules file, as the rules lexer reads them
+/// (parse.rs `regex`), with the flag `i`; a literal with a character the lexer drops or with other flags is left out.
+fn regex_literals_of(text: &str, out: &mut Vec<(String, bool)>) {
+    let chars: Vec<char> = text.chars().collect();
+    let dropped = |c: char| {
+        matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{8e2}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\n' | '\r' | '\u{2028}' | '\u{2029}')
+    };
+    let marker: Vec<char> = "matches(/".chars().collect();
+    let mut i = 0;
+    'scan: while i + marker.len() <= chars.len() {
+        if chars[i..i + marker.len()] != marker[..] {
+            i += 1;
+            continue;
+        }
+        i += marker.len();
+        let mut pattern = String::new();
+        let mut in_class = false;
+        loop {
+            let Some(&c) = chars.get(i) else { continue 'scan };
+            i += 1;
+            if dropped(c) {
+                continue 'scan;
+            }
+            match c {
+                '\\' => {
+                    let Some(&next) = chars.get(i) else { continue 'scan };
+                    if dropped(next) {
+                        continue 'scan;
+                    }
+                    pattern.push(c);
+                    pattern.push(next);
+                    i += 1;
+                }
+                '[' => {
+                    in_class = true;
+                    pattern.push(c);
+                }
+                ']' => {
+                    in_class = false;
+                    pattern.push(c);
+                }
+                '/' if !in_class => break,
+                other => pattern.push(other),
+            }
+        }
+        let mut flags = String::new();
+        while let Some(&c) = chars.get(i) {
+            if !c.is_ascii_alphabetic() {
+                break;
+            }
+            flags.push(c);
+            i += 1;
+        }
+        if flags.is_empty() || flags == "i" {
+            out.push((pattern, flags == "i"));
+        }
+    }
+}
+
+fn regex_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| regex_json_strings(item, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|item| regex_json_strings(item, out)),
+        _ => {}
+    }
+}
+
+/// Every literal of the recorded rules files of the official emulator (the reference's tests/fixtures/rules-*.json),
+/// with what the record says of it: `Some(true)` the file loaded, `Some(false)` it was refused for this literal
+/// ("could not determinize efficiently", the only literal of its expression), `None` otherwise.
+fn regex_fixture_literals() -> Vec<(String, bool, Option<bool>)> {
+    let root = std::env::var("FEMU_REFERENCE_ROOT")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../../firebase-emulator").to_owned());
+    let dir = format!("{root}/crates/fireemu-core-database/tests/fixtures");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("the reference's fixtures")
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("rules-") && name.ends_with(".json"))
+        .collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        let text = std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
+        let records: serde_json::Value = serde_json::from_str(&text).expect("fixture json");
+        for record in records.as_array().expect("fixture array") {
+            let mut texts = Vec::new();
+            if let Some(expr) = record.get("expr") {
+                regex_json_strings(expr, &mut texts);
+            }
+            if let Some(rules) = record.get("rules") {
+                regex_json_strings(rules, &mut texts);
+            }
+            let mut literals = Vec::new();
+            for text in &texts {
+                regex_literals_of(text, &mut literals);
+            }
+            let loaded = record.get("load").and_then(serde_json::Value::as_u64) == Some(200);
+            let refused = record.get("error").and_then(serde_json::Value::as_str).is_some_and(|e| e.contains(REGEX_RESOURCE));
+            let single = literals.len() == 1;
+            for (pattern, ci) in literals {
+                let official = if loaded {
+                    Some(true)
+                } else if refused && single {
+                    Some(false)
+                } else {
+                    None
+                };
+                out.push((pattern, ci, official));
+            }
+        }
+    }
+    out
+}
+
+const REGEX_CHARS: &[&str] = &[
+    "a", "a", "a", "b", "b", "c", "k", "z", "A", "Z", "0", "9", "_", "-", "!", "~", " ", "@", "`", "{", "é", "İ", "ſ", "K", "ａ", "中",
+    "😀", "\u{ffff}", "\u{fffe}", "\u{0}", "\u{7f}", "\u{d7ff}", "\u{e000}",
+];
+
+fn regex_count(rng: &mut Rng) -> String {
+    match rng.below(40) {
+        0..=7 => "0".to_owned(),
+        8..=17 => "1".to_owned(),
+        18..=25 => "2".to_owned(),
+        26..=30 => "3".to_owned(),
+        31..=33 => (4 + rng.below(40)).to_string(),
+        34 => (4990 + rng.below(20)).to_string(),
+        35 => (2490 + rng.below(20)).to_string(),
+        36 => "2147483647".to_owned(),
+        37 => "2147483648".to_owned(),
+        38 => format!("000{}", rng.below(4)),
+        _ => (100 + rng.below(2000)).to_string(),
+    }
+}
+
+fn regex_class(rng: &mut Rng) -> String {
+    let mut out = String::from("[");
+    if rng.below(4) == 0 {
+        out.push('^');
+    }
+    for _ in 0..1 + rng.below(3) {
+        match rng.below(10) {
+            0..=3 => out.push_str(rng.pick(REGEX_CHARS)),
+            4..=6 => {
+                out.push_str(rng.pick(REGEX_CHARS));
+                out.push('-');
+                out.push_str(rng.pick(REGEX_CHARS));
+            }
+            7 => out.push_str(rng.pick(&["\\d", "\\w", "\\D", "\\W"])),
+            8 => out.push_str(rng.pick(&["\\]", "\\\\", "\\-", "\\a", "\\^"])),
+            _ => {
+                out.push_str(rng.pick(REGEX_CHARS));
+                out.push('-');
+            }
+        }
+    }
+    out.push(']');
+    out
+}
+
+fn regex_alternation(rng: &mut Rng, depth: u32) -> String {
+    let mut out = String::new();
+    for branch in 0..1 + rng.below(3) {
+        if branch > 0 {
+            out.push('|');
+        }
+        for _ in 0..1 + rng.below(4) {
+            let atom = match rng.below(if depth == 0 { 16 } else { 22 }) {
+                0..=6 => (*rng.pick(REGEX_CHARS)).to_owned(),
+                7..=8 => ".".to_owned(),
+                9..=11 => regex_class(rng),
+                12 => (*rng.pick(&["\\d", "\\w", "\\D", "\\W"])).to_owned(),
+                13 => (*rng.pick(&["\\.", "\\\\", "\\(", "\\*", "\\n", "\\/"])).to_owned(),
+                14 => "()".to_owned(),
+                15 => format!("{}{}", rng.pick(REGEX_CHARS), rng.pick(REGEX_CHARS)),
+                _ => format!("({})", regex_alternation(rng, depth - 1)),
+            };
+            out.push_str(&atom);
+            for _ in 0..rng.below(8).saturating_sub(5) + u64::from(rng.below(2) == 0) {
+                match rng.below(9) {
+                    0..=1 => out.push('?'),
+                    2..=3 => out.push('*'),
+                    4 => out.push('+'),
+                    5..=6 => out.push_str(&format!("{{{}}}", regex_count(rng))),
+                    7 => out.push_str(&format!("{{{},}}", regex_count(rng))),
+                    _ => out.push_str(&format!("{{{},{}}}", regex_count(rng), regex_count(rng))),
+                }
+            }
+        }
+    }
+    out
+}
+
+fn regex_random(rng: &mut Rng) -> (String, bool) {
+    let depth = rng.below(4) as u32;
+    let mut body = regex_alternation(rng, depth);
+    // A broken shape now and then: a structural character put in or taken out.
+    if rng.below(12) == 0 {
+        let mut chars: Vec<char> = body.chars().collect();
+        let at = rng.below(chars.len() as u64 + 1) as usize;
+        if rng.below(3) == 0 && !chars.is_empty() {
+            chars.remove(at.min(chars.len() - 1));
+        } else {
+            chars.insert(at, *rng.pick(&['(', ')', '[', ']', '{', '}', '|', '*', '+', '?', '^', '$', '\\', ',', '-', 's']));
+        }
+        body = chars.into_iter().collect();
+    }
+    let pattern = match rng.below(4) {
+        0 => format!("^{body}$"),
+        1 => body,
+        2 => format!("^{body}"),
+        _ => format!("{body}$"),
+    };
+    (pattern, rng.below(3) == 0)
+}
+
+/// Literals at the guard: counts on both sides of 5001 subsets for each way a determinization grows.
+fn regex_boundary_patterns() -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for n in 4994..=5004u32 {
+        for pattern in [
+            format!("^a{{{n}}}$"),
+            format!("^a{{{n},}}$"),
+            format!("^a{{0,{n}}}$"),
+            format!("^a{{{},{n}}}$", n - 3),
+            format!("^(a?){{{n}}}$"),
+            format!("^{}b?$", "a".repeat(n as usize)),
+            format!("^({})*$", "a".repeat(n as usize)),
+            format!("^(b|{})$", "a".repeat(n as usize)),
+            format!("{}", "a".repeat(n as usize)),
+            format!("^[a-c]{{{n}}}x*$"),
+        ] {
+            out.push((pattern.clone(), false));
+            out.push((pattern, true));
+        }
+    }
+    for n in 2494..=2504u32 {
+        for pattern in [
+            format!("^(ab){{{n}}}$"),
+            format!("^(a*b?){{{n}}}$"),
+            format!("^(ab){{{n},}}$"),
+            format!("^(a|bc){{{n}}}$"),
+            format!("^(a?b){{0,{n}}}$"),
+            format!("^(a*b?){{{n},}}$"),
+        ] {
+            out.push((pattern.clone(), false));
+            out.push((pattern, true));
+        }
+    }
+    for k in 6..=14u32 {
+        for pattern in [
+            format!("^[ab]*a[ab]{{{k}}}$"),
+            format!("^(a|b)*a(a|b){{{k}}}c?$"),
+            format!("a.{{{k}}}"),
+            format!("^.*a.{{{k}}}$"),
+            format!("^(a|aa){{{k}}}(b|bb){{{k}}}$"),
+            format!("^((a|b){{{k}}}){{{k}}}$"),
+            format!("^(a{{{k}}}|b{{{k},}}){{{k}}}$"),
+            format!("^([^a]{{{k}}}|\\W){{2,}}$"),
+            format!("x{{{k}}}|y{{{k}}}"),
+            format!("^(\\d{{{k}}}-?){{{k}}}$"),
+            format!("[a-z]{{{k}}}[0-9]{{{k}}}"),
+            format!("^(.{{{k}}})*a$"),
+        ] {
+            out.push((pattern.clone(), false));
+            out.push((pattern, true));
+        }
+    }
+    out
+}
+
+/// The admission of regular-expression literals against the reference's `regex_admission::check`: the PICT table,
+/// the literals of the reference's tests and of the recorded rules files, literals at the guard, and random ones.
+/// With `FEMU_RTDB_REGEX_GOLDEN_OUT` set, all but the tail of the random ones are also written with the reference's
+/// answers, for the C unit test (test/data/rtdb/regex-admission.golden).
+pub fn run_diff_rtdb_regex(c_cli: &str) {
+    let mut cases: Vec<(String, bool)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut sections: Vec<(&str, usize)> = Vec::new();
+    let mut push = |cases: &mut Vec<(String, bool)>, case: (String, bool)| {
+        if seen.insert(case.clone()) {
+            cases.push(case);
+        }
+    };
+    let table = std::fs::read_to_string("verification/pict/rtdb-regex-admission.tsv").expect("rtdb-regex-admission.tsv");
+    for line in table.lines().skip(1) {
+        let row: Vec<&str> = line.split('\t').collect();
+        push(&mut cases, regex_pict_pattern(&row));
+    }
+    sections.push(("the rows of verification/pict/rtdb-regex-admission.tsv", cases.len()));
+    for case in regex_test_patterns() {
+        push(&mut cases, case);
+    }
+    sections.push(("the literals of the reference's tests", cases.len()));
+    let fixtures = regex_fixture_literals();
+    for (pattern, ci, _) in &fixtures {
+        push(&mut cases, (pattern.clone(), *ci));
+    }
+    sections.push(("the literals of the recorded rules files of the official emulator 4.11.2", cases.len()));
+    for case in regex_boundary_patterns() {
+        push(&mut cases, case);
+    }
+    sections.push(("literals at the guard", cases.len()));
+    let mut rng = Rng(0x7265_6765_7831_3262);
+    let random = 150_000usize;
+    for i in 0..random {
+        push(&mut cases, regex_random(&mut rng));
+        if i == 2999 {
+            sections.push(("random literals", cases.len()));
+        }
+    }
+
+    // The reference's answers. Its check bounds neither its time nor its memory (one literal can hold gigabytes), so
+    // it runs in worker processes that a watchdog stops at a bound; what a small bound stops is asked again, one
+    // at a time, under a large one. The first 40000 literals the rules lexer passes on unchanged are also asked
+    // through `Rules::compile`.
+    let mut through_left = 40_000usize;
+    let jobs: Vec<RegexJob> = cases
+        .iter()
+        .map(|(pattern, ci)| {
+            let through = through_left > 0 && regex_spellable(pattern);
+            through_left -= usize::from(through);
+            RegexJob { pattern: pattern.clone(), ci: *ci, through }
+        })
+        .collect();
+    let mut replies = regex_ask_workers(&jobs, &(0..jobs.len()).collect::<Vec<_>>(), 6, 4 << 20, 30);
+    let stopped: Vec<usize> = (0..jobs.len()).filter(|&i| replies[i].is_none()).collect();
+    for (&i, reply) in stopped.iter().zip(regex_ask_workers(&jobs, &stopped, 1, 32 << 20, 600)) {
+        replies[i] = reply;
+    }
+    // A literal the reference cannot answer within 32 GiB and ten minutes has no expected answer: C must not admit it.
+    let unanswered: Vec<usize> = (0..jobs.len()).filter(|&i| replies[i].is_none()).collect();
+    let expected: Vec<&'static str> = replies.iter().map(|reply| reply.map_or("unanswered", |(kind, _)| kind)).collect();
+
+    // What the records say must be what the reference says.
+    let index: std::collections::HashMap<&(String, bool), usize> = cases.iter().enumerate().map(|(i, case)| (case, i)).collect();
+    let (mut loaded, mut refused) = (0usize, 0usize);
+    for (pattern, ci, official) in &fixtures {
+        let want = expected[index[&(pattern.clone(), *ci)]];
+        match official {
+            Some(true) => {
+                loaded += 1;
+                assert_eq!(want, "ok", "the official emulator loaded /{pattern}/ (i: {ci}); the reference answers {want}");
+            }
+            Some(false) => {
+                refused += 1;
+                assert_eq!(want, "resource", "the official emulator refused /{pattern}/ (i: {ci}); the reference answers {want}");
+            }
+            None => {}
+        }
+    }
+
+    if let Ok(path) = std::env::var("FEMU_RTDB_REGEX_GOLDEN_OUT") {
+        let mut text = String::from(
+            "# Regular-expression literals of rules and the answers of the reference's regex_admission::check, written by\n# tools/diff-oracle (FEMU_RTDB_REGEX_GOLDEN_OUT): <pattern, UTF-8 in hex> TAB <flag i: 0|1> TAB\n# <ok|resource|case-range|grammar>.\n",
+        );
+        let mut from = 0;
+        for (title, to) in &sections {
+            text.push_str(&format!("# --- {title} ---\n"));
+            for ((pattern, ci), want) in cases[from..*to].iter().zip(&expected[from..*to]) {
+                if pattern.len() <= 8000 && *want != "unanswered" {
+                    text.push_str(&format!("{}\t{}\t{want}\n", hex(pattern.as_bytes()), u8::from(*ci)));
+                }
+            }
+            from = *to;
+        }
+        std::fs::write(&path, text).expect("write the golden admissions");
+    }
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-rtdb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-rtdb");
+    let mut stdin = child.stdin.take().unwrap();
+    let lines: Vec<String> = cases.iter().map(|(p, ci)| format!("R\t{}\t{}", hex(p.as_bytes()), u8::from(*ci))).collect();
+    let writer = std::thread::spawn(move || {
+        for line in &lines {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-rtdb");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-rtdb failed on the admissions: {:?}", out.status);
+    let answers: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect();
+    assert_eq!(answers.len(), cases.len(), "femu_cli answered {} of {} admissions", answers.len(), cases.len());
+    let (mut divergences, mut loose, mut limited) = (0usize, 0usize, 0usize);
+    for (((pattern, ci), want), got) in cases.iter().zip(&expected).zip(&answers) {
+        if *want == "unanswered" {
+            eprintln!("[diff-oracle] rtdb regex: the reference did not answer /{pattern}/ (i: {ci}) within its bound; C: {got}");
+            assert_ne!(got, "ok", "C admits /{pattern}/ (i: {ci}), which the reference could not answer");
+            continue;
+        }
+        if got != want {
+            divergences += 1;
+            if got == "ok" {
+                loose += 1;
+            }
+            if got == "limit" {
+                limited += 1;
+            }
+            if divergences <= 20 {
+                eprintln!("[diff-oracle] rtdb regex divergence: /{pattern}/ (i: {ci})\n  reference: {want}\n  C:         {got}");
+            }
+        }
+    }
+    assert_eq!(divergences, 0, "{divergences} RTDB regex admission divergences ({loose} admitted by C alone, {limited} stopped by the C bounds)");
+
+    // The same answers through the crate's public interface.
+    let (mut seam, mut other) = (0usize, 0usize);
+    for (i, reply) in replies.iter().enumerate() {
+        match reply {
+            Some((_, RegexThrough::Answer(kind))) => {
+                seam += 1;
+                assert_eq!(*kind, answers[i], "Rules::compile answers {kind} for /{}/ (i: {}); C answers {}", cases[i].0, cases[i].1, answers[i]);
+            }
+            // The shape checks of the rules answered first.
+            Some((_, RegexThrough::Other)) => other += 1,
+            _ => {}
+        }
+    }
+    let count = |kind: &str| expected.iter().filter(|want| **want == kind).count();
+    println!(
+        "[diff-oracle] RTDB regex admission: {} literals ({} PICT rows, {} from the reference's tests, {} from the recorded rules files of which the official emulator loaded {loaded} and refused {refused}, {} at the guard, {random} random draws; {} admitted, {} resource, {} case-range, {} grammar) matched the reference's `regex_admission::check` 100% (0 divergences; {} more asked again under the large bound, {} left unanswered by the reference and not admitted by C); {seam} of them also matched through `Rules::compile` ({other} more were answered by the rules' shape checks first).",
+        cases.len(),
+        sections[0].1,
+        sections[1].1 - sections[0].1,
+        sections[2].1 - sections[1].1,
+        sections[3].1 - sections[2].1,
+        count("ok"),
+        count("resource"),
+        count("case-range"),
+        count("grammar"),
+        stopped.len(),
+        unanswered.len(),
+    );
+}
+
+struct RegexJob {
+    pattern: String,
+    ci: bool,
+    through: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RegexThrough {
+    NotAsked,
+    Other,
+    Answer(&'static str),
+}
+
+fn regex_static(kind: &str) -> &'static str {
+    ["ok", "resource", "case-range", "grammar"].into_iter().find(|known| *known == kind).unwrap_or_else(|| panic!("worker answer {kind}"))
+}
+
+/// The worker of `regex_ask_workers`: a line `<pattern in hex> TAB <0|1> TAB <0|1>` in, a line
+/// `<answer> TAB <answer through Rules::compile, other or ->` out.
+pub fn run_rtdb_regex_worker() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line.unwrap();
+        let cols: Vec<&str> = line.split('\t').collect();
+        let bytes: Vec<u8> = (0..cols[0].len() / 2).map(|i| u8::from_str_radix(&cols[0][2 * i..2 * i + 2], 16).unwrap()).collect();
+        let pattern = String::from_utf8(bytes).unwrap();
+        let ci = cols[1] == "1";
+        let kind = regex_reference(&pattern, ci);
+        let through = if cols[2] == "1" { regex_through_rules(&pattern, ci).unwrap_or("other") } else { "-" };
+        writeln!(stdout, "{kind}\t{through}").unwrap();
+        stdout.flush().unwrap();
+    }
+}
+
+/// The reference's answers for `jobs[which]`, from `workers` processes of this program, each stopped (and its
+/// literal left unanswered, `None`) when it holds more than `max_rss_kb` or spends more than `max_secs` on a literal.
+fn regex_ask_workers(
+    jobs: &[RegexJob],
+    which: &[usize],
+    workers: usize,
+    max_rss_kb: u64,
+    max_secs: u64,
+) -> Vec<Option<(&'static str, RegexThrough)>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let exe = std::env::current_exe().expect("the oracle's own path");
+    let next = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    // Per worker: its process id and when its literal began.
+    let running: Vec<Mutex<Option<(u32, std::time::Instant)>>> = (0..workers).map(|_| Mutex::new(None)).collect();
+    let results: Vec<Mutex<Option<(&'static str, RegexThrough)>>> = which.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let pids: Vec<(u32, std::time::Instant)> = running.iter().filter_map(|slot| *slot.lock().unwrap()).collect();
+                if pids.is_empty() {
+                    continue;
+                }
+                let list = pids.iter().map(|(pid, _)| pid.to_string()).collect::<Vec<_>>().join(",");
+                let ps = Command::new("/bin/ps").args(["-o", "pid=,rss=", "-p", &list]).output().expect("ps");
+                for row in String::from_utf8_lossy(&ps.stdout).lines() {
+                    let mut cols = row.split_whitespace();
+                    let (Some(pid), Some(rss)) = (cols.next().and_then(|c| c.parse::<u32>().ok()), cols.next().and_then(|c| c.parse::<u64>().ok())) else {
+                        continue;
+                    };
+                    let late = pids.iter().any(|(p, since)| *p == pid && since.elapsed().as_secs() > max_secs);
+                    if rss > max_rss_kb || late {
+                        // Still this oracle's worker on the same literal: stop it.
+                        let same = running.iter().any(|slot| slot.lock().unwrap().is_some_and(|(p, since)| p == pid && pids.contains(&(p, since))));
+                        if same {
+                            let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+                        }
+                    }
+                }
+            }
+        });
+        let handles: Vec<_> = (0..workers)
+            .map(|slot| {
+                let (exe, next, running, results) = (&exe, &next, &running, &results);
+                scope.spawn(move || {
+                    let spawn = || {
+                        let mut child = Command::new(exe).arg("rtdb-regex-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("spawn the regex worker");
+                        let stdin = child.stdin.take().unwrap();
+                        let stdout = BufReader::new(child.stdout.take().unwrap());
+                        (child, stdin, stdout)
+                    };
+                    let (mut child, mut stdin, mut stdout) = spawn();
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        if at >= which.len() {
+                            break;
+                        }
+                        let job = &jobs[which[at]];
+                        *running[slot].lock().unwrap() = Some((child.id(), std::time::Instant::now()));
+                        let sent = writeln!(stdin, "{}\t{}\t{}", hex(job.pattern.as_bytes()), u8::from(job.ci), u8::from(job.through)).and_then(|()| stdin.flush());
+                        let mut reply = String::new();
+                        let got = stdout.read_line(&mut reply).unwrap_or(0);
+                        *running[slot].lock().unwrap() = None;
+                        if sent.is_err() || got == 0 {
+                            // Stopped by the watchdog (or died): no answer for this literal, and a new worker.
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            (child, stdin, stdout) = spawn();
+                            continue;
+                        }
+                        let cols: Vec<&str> = reply.trim_end().split('\t').collect();
+                        let through = match cols[1] {
+                            "-" => RegexThrough::NotAsked,
+                            "other" => RegexThrough::Other,
+                            kind => RegexThrough::Answer(regex_static(kind)),
+                        };
+                        *results[at].lock().unwrap() = Some((regex_static(cols[0]), through));
+                    }
+                    drop(stdin);
+                    let _ = child.wait();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    results.into_iter().map(|slot| slot.into_inner().unwrap()).collect()
 }

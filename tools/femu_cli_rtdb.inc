@@ -9,6 +9,9 @@
      G <time> <12 digits hex> <rng> <times, comma-separated>   -> <current> <ids, comma-separated>
      S <sv> <extra key|-> <existing> <now>                     -> <err> [<num>]
      D <path> <path>...        -> the status of an update of every path to a number at the root
+     R <pattern> <0|1>         -> the admission of a regular-expression literal of rules, read without regard to case
+                                  for 1 (native/rtdb/femu_rtdb_regex_admission.h): ok, resource, case-range, grammar,
+                                  limit, encoding or oom
      @<script line>            -> the answer of the tree script (native/rtdb/femu_rtdb_script.h), one tree for
                                   the whole run
      %<script line>            -> the answer of the hash and query script (native/rtdb/femu_rtdb_query_script.h)
@@ -24,6 +27,7 @@
 #include "femu_rtdb_path.h"
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_query_script.h"
+#include "femu_rtdb_regex_admission.h"
 #include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
 
@@ -81,6 +85,22 @@ static femu_rtdb_json_kind_t rtdb_kind_letter(char c) {
     case 'o': return FEMU_RTDB_JSON_OBJECT;
     default: return FEMU_RTDB_JSON_NUMBER;
   }
+}
+
+/* `R`: the admission of the literal `hex` (any length). False when the request is malformed. */
+static bool rtdb_regex_answer(const char *hex, const char *flag) {
+  size_t hex_len = strlen(hex), len = 0U;
+  uint8_t *pattern = (uint8_t *)malloc(hex_len / 2U + 1U);
+  if (pattern == NULL) return false;
+  bool ok = (strcmp(flag, "0") == 0 || strcmp(flag, "1") == 0) && decode_hex(hex, hex_len, pattern, hex_len / 2U + 1U, &len);
+  if (ok) {
+    static const char *const names[] = {"ok", "resource", "case-range", "grammar", "limit", "encoding", "oom"};
+    femu_rtdb_regex_admission_t answer;
+    (void)femu_rtdb_regex_admission_check(pattern, len, flag[0] == '1', NULL, &answer);
+    printf("%s\n", names[answer.kind]);
+  }
+  free(pattern);
+  return ok;
 }
 
 static int cmd_diff_rtdb(void) {
@@ -219,6 +239,8 @@ static int cmd_diff_rtdb(void) {
         if (femu_rtdb_path_is_info(&paths[i])) err = FEMU_RTDB_ERR_READ_ONLY_PATH;
       }
       printf("%s\n", femu_rtdb_err_name(err));
+    } else if (strcmp(op, "R") == 0 && n == 3U) {
+      if (!rtdb_regex_answer(cols[1], cols[2])) return 2;
     } else {
       return 2;
     }

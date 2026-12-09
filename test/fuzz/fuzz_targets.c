@@ -626,6 +626,40 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_RTDB_REGEX)
+#include "femu_rtdb_regex_admission.h"
+/* RTDBのRulesの正規表現リテラルの受け入れ判定: 先頭1バイトがフラグ（bit0が`/i`）、残りがパターン。
+   既定の上限と小さい上限の両方で判定し、作業量とメモリが上限に収まること、同じ入力は同じ答えになること、
+   小さい上限が答えを変えるなら必ず「上限超過」になること（拒否が受理に化けない）を確かめる。 */
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size == 0U) return 0;
+  bool ci = (data[0] & 1U) != 0U;
+  const uint8_t *pattern = data + 1;
+  size_t len = size - 1U;
+
+  femu_rtdb_regex_admission_t full, again, small;
+  femu_rtdb_err_t err = femu_rtdb_regex_admission_check(pattern, len, ci, NULL, &full);
+  FUZZ_REQUIRE((err == FEMU_RTDB_OK) == (full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM));
+  FUZZ_REQUIRE(full.kind <= FEMU_RTDB_REGEX_UNCHECKED_OOM);
+  FUZZ_REQUIRE(full.message == femu_rtdb_regex_admission_message(full.kind));
+  FUZZ_REQUIRE((full.kind == FEMU_RTDB_REGEX_ADMITTED) == (full.message == NULL));
+  FUZZ_REQUIRE(full.work <= FEMU_RTDB_REGEX_DEFAULT_MAX_WORK);
+  FUZZ_REQUIRE(full.peak_bytes <= FEMU_RTDB_REGEX_DEFAULT_MAX_BYTES);
+
+  (void)femu_rtdb_regex_admission_check(pattern, len, ci, NULL, &again);
+  if (full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM && again.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
+    FUZZ_REQUIRE(again.kind == full.kind && again.work == full.work && again.peak_bytes == full.peak_bytes);
+  }
+
+  femu_rtdb_regex_admission_limits_t limits = {.max_work = 1U + ((uint64_t)(data[0] >> 1) << 9), .max_bytes = (size_t)1U << 20};
+  (void)femu_rtdb_regex_admission_check(pattern, len, ci, &limits, &small);
+  FUZZ_REQUIRE(small.work <= limits.max_work && small.peak_bytes <= limits.max_bytes);
+  if (small.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM && full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
+    FUZZ_REQUIRE(small.kind == full.kind || small.kind == FEMU_RTDB_REGEX_REFUSED_LIMIT);
+  }
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif

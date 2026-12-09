@@ -44,6 +44,8 @@ bool femu_rtdb_regex_adjacent(uint16_t hi, uint16_t lo)
   return (uint32_t)lo == (uint32_t)hi + 1U;
 }
 
+#ifndef C2PULSE
+
 /* --- Java 21 character facts (java21_case.rs) --- */
 
 bool femu_rtdb_java21_in_ranges(const femu_rtdb_java21_pair_t *ranges, size_t count, uint16_t unit) {
@@ -1278,3 +1280,5 @@ char *femu_rtdb_regex_admission_debug_case_range(uint16_t lo, uint16_t hi) {
   return debug_encode(&ctx, ast_case_range(&ctx, lo, hi));
 }
 #endif
+
+#endif /* C2PULSE */
