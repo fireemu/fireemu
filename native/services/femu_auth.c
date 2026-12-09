@@ -24,6 +24,15 @@ femu_slice_t auth_email_key(femu_arena_t *arena, femu_slice_t email) {
   return femu_slice_from_bytes(buf, 6U + email.len);
 }
 
+/* The address an account stores: under strict its canonical lowercase form, the one its index key is made of
+ * (`canonicalize_email`, store.rs 2002-2008; ASCII letters only, as the index key folds them); the emulator
+ * profile keeps it as given. A copy that cannot be made leaves the address as given. */
+static femu_slice_t auth_stored_email(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t email) {
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || email.len == 0U) return email;
+  femu_slice_t key = auth_email_key(arena, email);
+  return key.ptr != NULL ? femu_slice_from_bytes(key.ptr + 6U, email.len) : email;
+}
+
 femu_slice_t auth_phone_key(femu_arena_t *arena, femu_slice_t phone) {
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 6U + phone.len);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
@@ -315,6 +324,10 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("customAuth"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->custom_auth = v->u.bool_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("adminCreated"));
+  if (v != NULL && v->kind == FEMU_JSON_BOOL) out->admin_created = v->u.bool_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("tokensRevoked"));
+  if (v != NULL && v->kind == FEMU_JSON_BOOL) out->tokens_revoked = v->u.bool_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("mfaFactors"));
   if (v != NULL && v->kind == FEMU_JSON_ARRAY && v->u.array_val.count > 0U) out->mfa_factors = v;
   v = femu_json_object_get(ju, femu_slice_from_cstr("mfaPending"));
@@ -411,6 +424,8 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
     (void)femu_sbuf_put(&b, tb, (size_t)tn);
   }
   if (u->custom_auth) (void)femu_sbuf_puts(&b, ",\"customAuth\":true");
+  if (u->admin_created) (void)femu_sbuf_puts(&b, ",\"adminCreated\":true");
+  if (u->tokens_revoked) (void)femu_sbuf_puts(&b, ",\"tokensRevoked\":true");
   if (u->mfa_factors_json.ptr != NULL) {
     if (u->mfa_factors_json.len > 0U) {
       (void)femu_sbuf_puts(&b, ",\"mfaFactors\":");
@@ -590,8 +605,9 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u) {
       (void)femu_sbuf_put_byte(b, '"');
     }
   }
-  /* Reported once a password was set or a custom token signed the account in. */
-  if (u->has_valid_since && (auth_has_password(u) || u->custom_auth)) {
+  /* Reported once a password was set or a custom token signed the account in, and (strict) for an account an
+   * administrator created or whose sessions were revoked (`user_json`). */
+  if (u->has_valid_since && (auth_has_password(u) || u->custom_auth || u->admin_created || u->tokens_revoked)) {
     int tn = snprintf(tb, sizeof(tb), ",\"validSince\":\"%" PRId64 "\"", u->valid_since_sec);
     (void)femu_sbuf_put(b, tb, (size_t)tn);
   }
@@ -653,7 +669,7 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   auth_put_optional_str(b, ",\"displayName\":", u->display_name);
   auth_put_optional_str(b, ",\"photoUrl\":", u->photo_url);
   auth_put_optional_str(b, ",\"phoneNumber\":", u->phone_number);
-  if (u->disabled) (void)femu_sbuf_puts(b, ",\"disabled\":true");
+  if (u->disabled || u->admin_created) (void)femu_sbuf_puts(b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
   if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
       u->custom_claims->u.object_val.count > 0U) {
     femu_slice_t claims_text;
@@ -2696,6 +2712,19 @@ size_t auth_json_array_count(const femu_json_val_t *obj, const char *name) {
   return (v != NULL && v->kind == FEMU_JSON_ARRAY) ? v->u.array_val.count : 0U;
 }
 
+/* The identifiers an Admin lookup names (`lookup`: `id_list` reads a string as one, an array item by item), over
+ * every selector production reads, `federatedUserId` and `initialEmail` included. */
+static size_t auth_lookup_identifier_count(const femu_json_val_t *body) {
+  static const char *const kSelectors[] = {"localId", "email", "phoneNumber", "federatedUserId", "initialEmail"};
+  size_t total = 0U;
+  for (size_t i = 0U; i < sizeof(kSelectors) / sizeof(kSelectors[0]); i++) {
+    const femu_json_val_t *v = femu_json_object_get(body, femu_slice_from_cstr(kSelectors[i]));
+    if (v != NULL && v->kind == FEMU_JSON_ARRAY) total += v->u.array_val.count;
+    else if (v != NULL && v->kind == FEMU_JSON_STRING) total++;
+  }
+  return total;
+}
+
 /* Records a stored record as reported; `false` when it already was. */
 static bool auth_lookup_first_time(const uint8_t **seen, size_t *count, size_t cap, const uint8_t *record) {
   for (size_t i = 0U; i < *count; i++) {
@@ -3119,12 +3148,13 @@ static bool auth_admin_create(femu_services_t *svc,
     return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
   }
   char password_hex[65];
-  rec.email = want.email.ptr != NULL ? want.email : femu_slice_from_cstr("");
+  rec.email = want.email.ptr != NULL ? auth_stored_email(svc, arena, want.email) : femu_slice_from_cstr("");
   rec.email_verified = want.email.len > 0U && want.email_verified;
   rec.phone_number = want.phone;
   rec.display_name = want.display_name;
   rec.photo_url = want.photo_url;
   rec.disabled = want.disabled;
+  rec.admin_created = svc->profile.kind == FEMU_PROFILE_STRICT;
   rec.mfa_factors_json = factors_json;
   rec.token_version = svc->next_token_version;
   auth_mark_created(&rec, now);
@@ -3410,7 +3440,14 @@ static bool auth_admin_batch_create(femu_services_t *svc,
     /* `import_user_record`: the emulator's `validSince` is the row's own second. */
     rec.has_emulator_valid_since = rec.has_valid_since;
     rec.emulator_valid_since_sec = rec.valid_since_sec;
-    oom = (exists && !auth_staged_remove_user(&staged, &previous, arena)) || !auth_staged_put_user(&staged, &rec, arena);
+    /* Strict: an imported account is one an administrator created, revoked when its `validSince` is past its
+     * creation second (`import_users`, store.rs 2999-3001). */
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+      rec.admin_created = true;
+      rec.tokens_revoked = rec.has_valid_since && rec.has_created_at &&
+                           rec.valid_since_sec > auth_millis_whole_second(rec.created_at_ms);
+    }
+    oom =(exists && !auth_staged_remove_user(&staged, &previous, arena)) || !auth_staged_put_user(&staged, &rec, arena);
   }
   femu_slice_t error_rows;
   bool has_errors = errors.len > 0U;
@@ -6320,7 +6357,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t old_email = urec.email;
-      urec.email = email;
+      urec.email = auth_stored_email(svc, arena, email);
       if (jdn != NULL && jdn->kind == FEMU_JSON_STRING) urec.display_name = jdn->u.str_val;
       char pwh[65];
       auth_hash_password_hex(svc, jpw->u.str_val, pwh);
@@ -6353,7 +6390,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#SignupNewUserResponse\",\"localId\":");
       (void)femu_sbuf_put_json_str(&rb, up_uid);
       (void)femu_sbuf_puts(&rb, ",\"email\":");
-      (void)femu_sbuf_put_json_str(&rb, email);
+      (void)femu_sbuf_put_json_str(&rb, urec.email);
       (void)femu_sbuf_puts(&rb, ",\"idToken\":");
       (void)femu_sbuf_put_json_str(&rb, id_tok);
       (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
@@ -6413,7 +6450,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     memset(&urec, 0, sizeof(urec));
     uint64_t assigned_tv = svc->next_token_version;
     urec.uid = uid;
-    urec.email = email;
+    urec.email = auth_stored_email(svc, arena, email);
     urec.display_name = (jdn != NULL && jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_cstr("");
     urec.password_hash = femu_slice_from_bytes((const uint8_t *)pw_hex, strlen(pw_hex));
     urec.token_version = assigned_tv;
@@ -6488,7 +6525,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&rb, uid);
     if (!is_anon) {
       (void)femu_sbuf_puts(&rb, ",\"email\":");
-      (void)femu_sbuf_put_json_str(&rb, email);
+      (void)femu_sbuf_put_json_str(&rb, urec.email);
     }
     (void)femu_sbuf_puts(&rb, ",\"idToken\":");
     (void)femu_sbuf_put_json_str(&rb, id_tok);
@@ -6706,7 +6743,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       *out_content_type = "application/json";
       return true;
     }
-    if (!admin_bypass) {
+    bool strict_lookup = svc->profile.kind == FEMU_PROFILE_STRICT;
+    /* Production answers an Admin lookup without identifiers as if it lacked a token (`lookup`, 11107-11110). */
+    if (!admin_bypass || (strict_lookup && auth_lookup_identifier_count(&jb) == 0U)) {
       return auth_reply_invalid(arena, "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
     }
     femu_sbuf_t rb;
@@ -6773,7 +6812,14 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         }
       }
     }
-    (void)femu_sbuf_puts(&rb, "]}");
+    if (strict_lookup && em == 0U) {
+      /* No match is an absent `users`, not an empty list (`lookup`, 11148-11153). */
+      femu_sbuf_free(&rb);
+      femu_sbuf_init(&rb, arena, 64U);
+      (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\"}");
+    } else {
+      (void)femu_sbuf_puts(&rb, "]}");
+    }
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -7063,6 +7109,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           target_u.email_verified = true;
           /* `recycle_account_for_verified_idp_email`: nothing minted under the old owner survives. */
           auth_advance_valid_since(&target_u, now);
+          target_u.tokens_revoked = target_u.tokens_revoked || svc->profile.kind == FEMU_PROFILE_STRICT;
           auth_assign_emulator_valid_since(&target_u, now);
         }
       } else {
@@ -7267,6 +7314,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         live_u.provider_count = 0U;
         live_u.email_verified = true;
         auth_advance_valid_since(&live_u, now);
+        live_u.tokens_revoked = live_u.tokens_revoked || svc->profile.kind == FEMU_PROFILE_STRICT;
         auth_assign_emulator_valid_since(&live_u, now);
       } else {
         if (live_u.email.len == 0U && a_email.len > 0U) {
@@ -7949,7 +7997,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      urec.email = jem->u.str_val;
+      urec.email = auth_stored_email(svc, arena, jem->u.str_val);
       urec.token_version = svc->next_token_version;
       is_new = true;
       used_auto = true;
@@ -8441,7 +8489,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         if (femu_btree_get(&svc->auth_store, nek, &ex_u) && !femu_slice_eq(ex_u, uid)) {
           return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
         }
-        urec.email = jnem->u.str_val;
+        urec.email = auth_stored_email(svc, arena, jnem->u.str_val);
       }
       urec.email_verified = true;
       femu_slice_t ujson;
@@ -8581,7 +8629,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         urec.email_verified = false;
         email_changed = true;
       }
-      urec.email = jnew_em->u.str_val;
+      urec.email = auth_stored_email(svc, arena, jnew_em->u.str_val);
     }
 
     /* The administrator's `mfa` (`set_phone_factors`): its `enrollments` replace every factor, and without them
@@ -8741,6 +8789,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
      * A client's `validSince` revokes nothing but still answers tokens. */
     if (implicit_revocation || (disabling && svc->profile.kind != FEMU_PROFILE_STRICT)) {
       auth_advance_valid_since(&urec, now);
+    }
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && (implicit_revocation || (has_revoke_at && admin_bypass))) {
+      urec.tokens_revoked = true;
     }
     if (email_changed) auth_assign_emulator_valid_since(&urec, now);
     if (has_revoke_at && admin_bypass) {

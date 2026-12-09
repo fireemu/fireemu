@@ -119,6 +119,11 @@ typedef struct {
   int64_t valid_since_sec;
   /* Set by any custom-token sign-in (`identity_toolkit.rs`, `sign_in_with_custom_token`). */
   bool custom_auth;
+  /* Strict only: the account was created or imported by an administrator (`UserRecord::admin_created`), and its
+   * sessions were revoked at least once (`UserRecord::tokens_revoked`). Either makes an account's `validSince`
+   * part of its answers, and the first its `disabled` (`user_json`). */
+  bool admin_created;
+  bool tokens_revoked;
   /* Enrolled second factors as stored: an array of `{mfaEnrollmentId, displayName?, enrolledAt, phoneInfo}`
    * (a phone factor) or `{..., totpSecret}` (a TOTP factor; the secret never leaves the store). */
   const femu_json_val_t *mfa_factors;

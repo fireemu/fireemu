@@ -9,7 +9,8 @@
   X(test_strict_auth_2_session_rsa)       \
   X(test_strict_auth_2_refresh)           \
   X(test_strict_auth_2_custom_token)      \
-  X(test_strict_auth_2_api_keys)
+  X(test_strict_auth_2_api_keys)          \
+  X(test_strict_auth_2_account_fields)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -895,5 +896,83 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_api_keys(void) {
       CHECK(sac_has(&e, "bad@example.com") == (declared == 0));
       sac_close(&e);
     }
+  }
+}
+
+/* --- What an account's answer reports --- */
+
+/* `user_json` (identity_toolkit.rs 10882-10942): under strict an account an administrator created or imported reports
+ * `disabled` even when false, and its `validSince`; so does one whose sessions were revoked (the administrator's
+ * `validSince`). The emulator profile keeps `disabled` only when true and `validSince` only with a password or a
+ * custom-token sign-in. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)p);
+    bool strict = p != SAC_EMULATOR;
+    static const char kLookup[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup";
+    /* Created by the administrator without a password. */
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                         "{\"localId\":\"admin-made\",\"email\":\"made@example.com\"}") == 200U);
+    CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"admin-made\"]}") == 200U);
+    CHECK(sac_has(&e, "\"disabled\":false") == strict);
+    CHECK(sac_has(&e, "\"validSince\":") == strict);
+    /* Disabled: reported in both profiles. */
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                         "{\"localId\":\"admin-off\",\"disabled\":true}") == 200U);
+    CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"admin-off\"]}") == 200U);
+    CHECK(sac_has(&e, "\"disabled\":true") && !sac_has(&e, "\"disabled\":false"));
+    /* Imported. */
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate",
+                         "{\"users\":[{\"localId\":\"imported\",\"email\":\"imp@example.com\"}]}") == 200U);
+    CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"imported\"]}") == 200U);
+    CHECK(sac_has(&e, "\"disabled\":false") == strict);
+    CHECK(sac_has(&e, "\"validSince\":") == strict);
+    /* An anonymous account: neither, until the administrator revokes its sessions. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                  "{\"returnSecureToken\":true}") == 200U);
+    const char *uid = sa2_member(&e, "localId");
+    CHECK(uid != NULL);
+    char req[256];
+    snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
+    CHECK(sac_owner_post(&e, kLookup, req) == 200U);
+    CHECK(!sac_has(&e, "\"disabled\":") && !sac_has(&e, "\"validSince\":"));
+    snprintf(req, sizeof(req), "{\"localId\":\"%s\",\"validSince\":\"100\"}", uid);
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", req) == 200U);
+    snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
+    CHECK(sac_owner_post(&e, kLookup, req) == 200U);
+    CHECK(sac_has(&e, "\"validSince\":\"100\"") == strict);
+    CHECK(!sac_has(&e, "\"disabled\":"));
+    /* An Admin lookup naming nothing is refused as lacking a token, one matching nothing has no `users`
+     * (`lookup` 11107-11153). */
+    static const char *const kNothing[] = {"{}", "{\"localId\":[],\"email\":[]}", "{\"federatedUserId\":[]}"};
+    for (size_t i = 0U; i < sizeof(kNothing) / sizeof(kNothing[0]); i++) {
+      uint16_t st = sac_owner_post(&e, kLookup, kNothing[i]);
+      CHECK(strict ? (st == 400U && sac_has(&e, "\"MISSING_ID_TOKEN\"")) : st == 200U);
+    }
+    CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"nobody\"],\"email\":[\"none@example.com\"]}") == 200U);
+    CHECK(strict ? sac_body_is(&e, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\"}")
+                 : sac_body_is(&e, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[]}"));
+    /* An identifier is enough even when it matches nothing. */
+    CHECK(sac_owner_post(&e, kLookup, "{\"initialEmail\":[\"x@example.com\"]}") == 200U);
+    /* Strict stores an address in its canonical lowercase form (`canonicalize_email`); the emulator profile keeps
+     * it as given. Either finds it in any case. */
+    const char *want_case = strict ? "\"email\":\"mixed.case@example.com\"" : "\"email\":\"Mixed.Case@Example.COM\"";
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                  "{\"email\":\"Mixed.Case@Example.COM\",\"password\":\"secret-1\",\"returnSecureToken\":true}") == 200U);
+    CHECK(sac_has(&e, want_case));
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", "key=k", NULL,
+                  "{\"email\":\"MIXED.case@example.com\",\"password\":\"secret-1\",\"returnSecureToken\":true}") == 200U);
+    CHECK(sac_has(&e, want_case));
+    CHECK(sac_owner_post(&e, kLookup, "{\"email\":[\"mixed.CASE@example.com\"]}") == 200U);
+    CHECK(sac_has(&e, want_case));
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                         "{\"localId\":\"admin-case\",\"email\":\"Admin.Case@Example.com\"}") == 200U);
+    CHECK(sac_has(&e, strict ? "\"email\":\"admin.case@example.com\"" : "\"email\":\"Admin.Case@Example.com\""));
+    /* The same address in another case is still the same account. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                  "{\"email\":\"mixed.case@EXAMPLE.com\",\"password\":\"secret-1\"}") == 400U);
+    CHECK(sac_has(&e, "EMAIL_EXISTS"));
+    sac_close(&e);
   }
 }
