@@ -832,6 +832,31 @@ static void si_grpc_end(femu_server_t *srv, void *state, bool cancelled) {
   if (cancelled) s->ended_cancelled++;
 }
 
+/* Unary methods of the test product: `Publish` echoes its message, `Fail` answers NOT_FOUND, any other is not the
+ * product's (UNIMPLEMENTED). */
+static bool si_grpc_unary(femu_server_t *srv, femu_slice_t path, femu_slice_t auth_hdr, femu_slice_t pb_msg,
+                          femu_i128_t now, uint32_t *out_status, const char **out_message, uint8_t **out_framed,
+                          size_t *out_framed_len, bool *out_mutated) {
+  (void)srv;
+  (void)auth_hdr;
+  (void)now;
+  *out_mutated = false;
+  if (femu_slice_eq(path, femu_slice_from_cstr("/test.Publisher/Fail"))) {
+    *out_status = 5U;
+    *out_message = "nope";
+    return true;
+  }
+  if (!femu_slice_eq(path, femu_slice_from_cstr("/test.Publisher/Publish"))) return false;
+  uint8_t *framed = malloc(5U + pb_msg.len);
+  CHECK(framed != NULL);
+  femu_grpc_write_frame_header(framed, 0U, (uint32_t)pb_msg.len);
+  if (pb_msg.len > 0U) memcpy(framed + 5, pb_msg.ptr, pb_msg.len);
+  *out_status = FEMU_GRPC_OK;
+  *out_framed = framed;
+  *out_framed_len = 5U + pb_msg.len;
+  return true;
+}
+
 static const femu_grpc_stream_route_t k_si_routes[1] = {
     {"/test.Subscriber/StreamingPull", si_grpc_open, si_grpc_message, si_grpc_half_close, si_grpc_notify, si_grpc_end}};
 
@@ -847,6 +872,7 @@ static void si_ops(femu_product_ops_t *ops) {
   ops->on_tick = si_on_tick;
   ops->grpc_streams = k_si_routes;
   ops->grpc_stream_count = 1U;
+  ops->grpc_unary = si_grpc_unary;
 }
 
 static void si_config(femu_server_config_t *cfg, const femu_product_ops_t *ops) {
@@ -1993,14 +2019,16 @@ static FEMU_TEST_NOINLINE void test_server_infra_product_edges(void) {
     CHECK(shutdown(fd, SHUT_WR) == 0);
     static uint8_t got[(1U << 21U) + 4096U];
     size_t total = 0U;
-    for (int spin = 0; spin < 20000; spin++) {
+    bool eof = false;
+    for (int spin = 0; spin < 20000 && !eof; spin++) {
       (void)femu_server_step(&srv, 1);
       ssize_t r = read(fd, got + total, sizeof(got) - total);
       if (r > 0) total += (size_t)r;
-      if (r == 0) break;
+      eof = r == 0;
     }
+    /* ... and then the server ends the connection the client half-closed. */
     const uint8_t *eb = (const uint8_t *)memmem(got, total, "\r\n\r\n", 4U);
-    CHECK(eb != NULL && (size_t)(got + total - (eb + 4)) == sizeof(body_in));
+    CHECK(eof && eb != NULL && (size_t)(got + total - (eb + 4)) == sizeof(body_in));
     close(fd);
   }
 
@@ -2438,4 +2466,38 @@ static FEMU_TEST_NOINLINE void test_server_infra_last_slots(void) {
   close(wfd);
   close(ctl);
   femu_server_destroy(&srv);
+
+  /* Unary methods on a product port: the product's answer, its error status, and UNIMPLEMENTED for the rest; a
+   * product without a unary entry answers UNIMPLEMENTED to all. */
+  si_ops(&ops);
+  for (int round = 0; round < 2; round++) {
+    if (round == 1) ops.grpc_unary = NULL;
+    si_start(&srv, &ops);
+    memset(&rx, 0, sizeof(rx));
+    op = si_h2_preface(out);
+    op += si_h2_call(out + op, 1U, "/test.Publisher/Publish", true, "application/grpc", NULL, false);
+    op += si_h2_msg(out + op, 1U, "pub", true);
+    op += si_h2_call(out + op, 3U, "/test.Publisher/Fail", true, "application/grpc", NULL, false);
+    op += si_h2_msg(out + op, 3U, "x", true);
+    op += si_h2_call(out + op, 5U, "/test.Publisher/Other", true, "application/grpc", NULL, false);
+    op += si_h2_msg(out + op, 5U, "x", true);
+    fd = si_connect(&srv);
+    m7_send_all(&srv, fd, (const char *)out, op);
+    fws_pump(&srv, fd, &rx, 5U, 0U, 1000);
+    fws_pump(&srv, fd, &rx, 3U, 0U, 1000);
+    fws_pump(&srv, fd, &rx, 1U, 0U, 1000);
+    size_t mc = fws_msgs(&rx, 1U, concat, sizeof(concat), offs, 8U, &ended, &status);
+    if (round == 0) {
+      CHECK(mc == 1U && ended && status == 0 && offs[0][1] == 3U && memcmp(concat + offs[0][0], "pub", 3U) == 0);
+    } else {
+      CHECK(mc == 0U && ended && status == 12);
+    }
+    fws_msgs(&rx, 3U, concat, sizeof(concat), offs, 8U, &ended, &status);
+    CHECK(ended && status == (round == 0 ? 5 : 12));
+    if (round == 0) CHECK(memmem(rx.raw, rx.len, "nope", 4U) != NULL);
+    fws_msgs(&rx, 5U, concat, sizeof(concat), offs, 8U, &ended, &status);
+    CHECK(ended && status == 12);
+    close(fd);
+    femu_server_destroy(&srv);
+  }
 }
