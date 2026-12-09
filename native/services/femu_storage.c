@@ -7503,6 +7503,8 @@ static bool se_seg_is(const se_path_t *p, size_t i, const char *lit) {
 
 /* The catch-all: paths under the emulator's own prefixes are unimplemented surface, anything else
  * shaped `/{bucket}/{object}` is the XML-style read. */
+static void se_shape(se_ctx_t *c, femu_st_wire_t wire, bool list, bool object_read);
+
 static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
   femu_slice_t method = c->req->method;
   bool reserved = se_seg_is(p, 0U, "internal") || se_seg_is(p, 0U, "v0") ||
@@ -7521,6 +7523,8 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
    * `xml_style_delete`); the emulator profile keeps the official emulator's 501. */
   bool put = se_is(method, "PUT");
   if (c->strict && (put || se_is(method, "DELETE")) && p->count >= 2U && p->rest_after_first.len > 0U) {
+    /* The XML DELETE is framed as production's XML API answers it (reference `production_shape`: `Wire::Xml`). */
+    if (!put) se_shape(c, FEMU_ST_WIRE_XML, false, false);
     se_gate(c, SE_SURFACE_XML, p->seg[0], femu_slice_from_cstr(""), put);
     if (!se_principal(c, true)) return true;
     return put ? se_xml_style_put(c, p->seg[0], p->rest_after_first)

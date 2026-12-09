@@ -36,3 +36,4 @@ test_strict_storage3_v4_canonical
 test_strict_storage3_delete_framing
 test_strict_storage3_bucket_spellings
 test_strict_storage3_public_credentials
+test_strict_storage3_xml_delete

@@ -42,7 +42,8 @@
   X(test_strict_storage3_v4_canonical)          \
   X(test_strict_storage3_delete_framing)        \
   X(test_strict_storage3_bucket_spellings)      \
-  X(test_strict_storage3_public_credentials)
+  X(test_strict_storage3_public_credentials)    \
+  X(test_strict_storage3_xml_delete)
 
 #include "femu_storage_glob.h"
 
@@ -2948,5 +2949,57 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_public_credentials(void) {
   CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET "/o/a.txt/acl/allUsers", "") == 501U);
   CHECK(s3_call(&s, "DELETE", S3_B "/o/a.txt/acl/allUsers", "") == 501U);
   CHECK(s3_object(&s, "GET", "a.txt", "alt=media", "") == 200U && s2_body_is("hello"));
+  s2_close(&s);
+}
+
+/* --- The XML API's DELETE and the routes it must not capture --- */
+
+/* Ports `strict_xml_delete_removes_an_object_and_repeats_as_no_such_key`, `the_emulator_profile_keeps_the_501_for_an_
+ * xml_delete` and `strict_unrelated_deletes_and_unknown_routes_keep_their_501_and_their_unframed_headers`
+ * (storage_obs_v41.rs:897-990). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_xml_delete(void) {
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "gl%2Fa.txt", "hello");
+  CHECK(s3_call(&s, "DELETE", "/" S3_BUCKET "/gl/a.txt", "") == 204U && g_s2.body.len == 0U);
+  CHECK(s2_header_is("content-length", "0") && g_s2.ct == NULL);
+  CHECK(s2_header_is("vary", "Origin") && s2_header_is("cache-control", "private, max-age=0"));
+  CHECK(s2_header("expires") != NULL);
+  CHECK(s3_object(&s, "GET", "gl%2Fa.txt", "", "") == 404U);
+  CHECK(s3_call(&s, "DELETE", "/" S3_BUCKET "/gl/a.txt", "") == 404U);
+  CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "application/xml; charset=UTF-8") == 0);
+  CHECK(s2_header_is("vary", "Origin") && s2_header_is("cache-control", "private, max-age=0"));
+  CHECK(s2_body_is("<?xml version='1.0' encoding='UTF-8'?><Error><Code>NoSuchKey</Code><Message>The specified key does "
+                   "not exist.</Message><Details>No such object: " S3_BUCKET "/gl/a.txt</Details></Error>"));
+  /* Routes the XML DELETE must not capture keep their 501, unframed; the object survives all of them. */
+  (void)s3_upload(&s, "gl%2Fa.txt", "hello");
+  static const struct {
+    const char *method, *path;
+  } k_routes[] = {
+      {"DELETE", "/download/storage/v1/b/" S3_BUCKET "/o/gl%2Fa.txt"},
+      {"DELETE", "/" S3_BUCKET},
+      {"DELETE", "/storage/v1/b/" S3_BUCKET "/o"},
+      {"DELETE", "/upload/storage/v1/b/" S3_BUCKET "/o/x"},
+      {"PATCH", "/upload/storage/v1/b/" S3_BUCKET "/o"},
+      {"PUT", "/storage/v1/b/" S3_BUCKET},
+  };
+  for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
+    unsigned st = s3_call(&s, k_routes[i].method, k_routes[i].path, "");
+    /* Unframed: no `pragma` or `etag`. (The reference also answers `vary: Origin` without an `Origin` header; the C
+     * port adds the official emulator's CORS headers only to a request that has one.) */
+    bool ok = st == 501U && s2_header("pragma") == NULL && s2_header("etag") == NULL && s2_header("vary") == NULL;
+    if (!ok) {
+      fprintf(stderr, "%s %s: %u vary %s\n", k_routes[i].method, k_routes[i].path, st,
+              s2_header("vary") != NULL ? s2_header("vary") : "-");
+    }
+    CHECK(ok);
+  }
+  CHECK(s3_object(&s, "GET", "gl%2Fa.txt", "alt=media", "") == 200U && s2_body_is("hello"));
+  s2_close(&s);
+  /* The official emulator has no XML DELETE route. */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "gl%2Fa.txt", "hello");
+  CHECK(s3_call(&s, "DELETE", "/" S3_BUCKET "/gl/a.txt", "") == 501U);
+  CHECK(s3_object(&s, "GET", "gl%2Fa.txt", "alt=media", "") == 200U && s2_body_is("hello"));
   s2_close(&s);
 }
