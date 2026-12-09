@@ -24,7 +24,8 @@
   X(test_mut_auth_update_indexes) \
   X(test_mut_auth_idp_short_email) \
   X(test_mut_auth_callable_token) \
-  X(test_mut_auth_totp_sessions)
+  X(test_mut_auth_totp_sessions) \
+  X(test_mut_auth_project_config)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -1702,5 +1703,49 @@ static FEMU_TEST_NOINLINE void test_mut_auth_totp_sessions(void) {
   CHECK(mauth_has(m, "\"pendingEnrollment\":true"));
   mauth_lookup(m, "tt");
   CHECK(mauth_has(m, "totpInfo"));
+  mauth_close(m);
+}
+
+/* The administrator's project configuration (`PATCH v2/projects/{p}/config`): the body is a JSON object (an empty
+   one may be omitted), `signIn` holds only its known member, and `updateMask` names known fields, each a
+   non-empty dotted path. */
+static FEMU_TEST_NOINLINE void test_mut_auth_project_config(void) {
+  mauth_t *m = mauth_open();
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  static const struct {
+    const char *query;
+    const char *body;
+    uint16_t status;
+  } kPatches[] = {
+      {"", "", 200U},
+      {"", "x", 400U},
+      {"", "{}", 200U},
+      {"", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 200U},
+      {"", "{\"signIn\":{\"allowDuplicateEmails\":true,\"bogus\":1}}", 400U},
+      {"updateMask=signIn", "{\"signIn\":{\"allowDuplicateEmails\":false}}", 200U},
+      {"updateMask=signIn.allowDuplicateEmails", "{\"signIn\":{\"allowDuplicateEmails\":false}}", 200U},
+      {"updateMask=signIn,signIn", "{\"signIn\":{\"allowDuplicateEmails\":false}}", 200U},
+      {"updateMask=x", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
+      {"updateMask=signIn,", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
+      {"updateMask=,signIn", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
+      {"updateMask=signIn.", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
+      {"updateMask=.signIn", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
+      {"updateMask=signIn&updateMask=signIn", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
+  };
+  for (size_t i = 0U; i < sizeof(kPatches) / sizeof(kPatches[0]); i++) {
+    uint16_t st = mauth_req_h(m, "PATCH", "/v2/projects/p1/config", kPatches[i].query, &admin_h, 1U, kPatches[i].body);
+    if (st != kPatches[i].status) {
+      fprintf(stderr, "config PATCH ?%s %s: %u %s\n", kPatches[i].query, kPatches[i].body, (unsigned)st, m->body);
+      CHECK(false);
+    }
+  }
+  /* The refused patches changed nothing: the last accepted one left duplicates off. */
+  CHECK(mauth_req_h(m, "GET", "/v2/projects/p1/config", "", &admin_h, 1U, "") == 200U);
+  CHECK(mauth_has(m, "\"allowDuplicateEmails\":false"));
+
+  /* A letter-coded number in lower case is read on the keypad too. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts", "{\"localId\":\"kp\",\"phoneNumber\":\"+1555555calz\"}") == 200U);
+  mauth_lookup(m, "kp");
+  CHECK(mauth_user_str_is(m, -1, "phoneNumber", "+15555552259"));
   mauth_close(m);
 }
