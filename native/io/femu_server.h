@@ -24,6 +24,28 @@
 #define FEMU_SERVER_MAX_H2_DATA_BYTES (32U * 1024U * 1024U)
 #endif
 
+/* The bounds a configuration may raise the connection pool and the HTTP/2 concurrency to. */
+#define FEMU_SERVER_MAX_CONNS_LIMIT 4096U
+#define FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT 256U
+
+/* Product ports: a later product (Realtime Database, Pub/Sub) listens on its own port and owns what its
+ * connections carry (see `femu_product_port.h`). Reference `config.rs` 2131-2134: the default addresses. */
+#ifndef FEMU_SERVER_MAX_PRODUCT_PORTS
+#define FEMU_SERVER_MAX_PRODUCT_PORTS 4U
+#endif
+#define FEMU_PRODUCT_PORT_DATABASE_DEFAULT 9000U
+#define FEMU_PRODUCT_PORT_PUBSUB_DEFAULT 8085U
+
+struct femu_product_ops;
+struct femu_product_conn;
+struct femu_grpc_stream_route;
+
+typedef struct {
+  bool enabled;
+  uint16_t port;                      /* `0` = OS-assigned */
+  const struct femu_product_ops *ops; /* what the port serves (`femu_product_port.h`) */
+} femu_server_product_port_t;
+
 typedef struct {
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
@@ -44,6 +66,12 @@ typedef struct {
   femu_slice_t firestore_rules;     /* Security Rules loaded before the server is ready (empty = none) */
   femu_slice_t storage_rules;       /* Storage's own ruleset loaded likewise (empty = none) */
   const struct femu_storage_settings *storage_settings; /* The configuration's `storage` settings, borrowed (`NULL` = defaults) */
+  /* Connections the shared ports (control, data, Functions, Storage) hold at once (`0` = FEMU_SERVER_MAX_CONNS, at
+   * most FEMU_SERVER_MAX_CONNS_LIMIT). Each product port has its own quota on top (`femu_product_ops_t`). */
+  size_t max_conns;
+  /* Concurrent HTTP/2 streams per connection of the shared ports (`0` = FEMU_H2_MAX_CONCURRENT_STREAMS). */
+  uint32_t h2_max_concurrent_streams;
+  femu_server_product_port_t product_ports[FEMU_SERVER_MAX_PRODUCT_PORTS];
 } femu_server_config_t;
 
 typedef struct {
@@ -87,6 +115,10 @@ typedef struct {
   char bidi_close_msg[128];
   femu_grpc_listen_stream_t *listen_state;
   femu_grpc_write_stream_t *write_state;
+  /* A stream a product's route serves (`femu_grpc_stream_route_t`), with the state its `on_open` made. */
+  const struct femu_grpc_stream_route *route;
+  void *route_state;
+  bool route_half_closed; /* `on_half_close` ran */
 
   bool resp_waiting_window;
   bool resp_headers_sent;
@@ -150,7 +182,16 @@ typedef struct {
   int64_t h2_local_conn_window;
   uint32_t h2_conn_consumed_pending;
   femu_hpack_table_t *h2_hpack;
-  femu_h2_stream_t h2_streams[FEMU_H2_MAX_CONCURRENT_STREAMS];
+  /* The stream slots, allocated at the first stream (`h2_stream_slots` of them; `h2_stream_cap` is the limit the
+   * connection advertises). */
+  femu_h2_stream_t *h2_streams;
+  size_t h2_stream_slots;
+  uint32_t h2_stream_cap;
+  /* `1 +` the index of the product port that accepted the connection (`0` = a shared port), the generation that
+   * tells a reused slot from the connection a stale reference named, and the product port's per-connection state. */
+  uint8_t product_port;
+  uint64_t gen;
+  struct femu_product_conn *product;
 
   uint8_t *rbuf;
   size_t rlen;
@@ -199,7 +240,16 @@ typedef struct {
   femu_arena_t scratch_arena;
   size_t inflight_h2_data_bytes;
 
-  femu_conn_t conns[FEMU_SERVER_MAX_CONNS];
+  /* The connection pool (heap): the shared ports' `shared_max_conns` and each product port's quota. */
+  femu_conn_t *conns;
+  size_t max_conns;
+  size_t shared_max_conns;
+  uint64_t next_conn_gen;
+  uint32_t h2_max_streams;
+  int product_listen_fd[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  uint16_t bound_product_port[FEMU_SERVER_MAX_PRODUCT_PORTS]; /* `0` while that product port is not open */
+  const struct femu_product_ops *product_ops[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  void *product_ctx[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
 
   /* How long a write held by another transaction's locks waits before it is answered ABORTED, on
@@ -244,6 +294,51 @@ void femu_server_send_conn_json_cors(femu_server_t *srv,
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c);
 void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
+
+/* Helpers for the product ports (`femu_product_port.c`): queue bytes without flushing (false once the connection
+ * was closed for exceeding its write buffer), flush, close, and run the HTTP/2 framing on a product connection. */
+bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len);
+void femu_server_flush_conn(femu_server_t *srv, femu_conn_t *c);
+void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c);
+void femu_server_process_h2c(femu_server_t *srv, femu_conn_t *c);
+
+/* --- gRPC stream routes (bidirectional and server streams of a product) ---
+ * A product port lists its stream methods in `femu_product_ops_t.grpc_streams`; a stream whose `:path` names one
+ * of them, on a connection of that port, is served by the route (a path of another port never reaches it, and a
+ * product connection never reaches Firestore's `Listen`/`Write`). The callbacks run on the reactor thread. The
+ * stream answers through the reference below, now or later; a stale reference (the stream or its connection
+ * ended) is refused. `on_end` runs exactly once per opened stream (after `on_open` returned true): when the stream
+ * ended with the status the product chose (`cancelled` false), or when the client reset it, the connection closed,
+ * or the server stopped (`cancelled` true). It must free the state and must not call back into these functions
+ * for that stream. */
+
+typedef struct {
+  uint32_t conn_index;
+  uint64_t conn_gen;
+  uint32_t sid;
+} femu_grpc_stream_ref_t;
+
+typedef struct femu_grpc_stream_route {
+  const char *path; /* the exact `:path`, e.g. `/google.pubsub.v1.Subscriber/StreamingPull` */
+  /* `false` refuses the stream with `*status` and `*message` before any message is read. */
+  bool (*on_open)(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t auth_hdr, void **state,
+                  uint32_t *status, const char **message);
+  void (*on_message)(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state, femu_slice_t pb_msg);
+  /* The client half-closed; `NULL` ends the stream OK. */
+  void (*on_half_close)(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state);
+  /* `femu_server_grpc_stream_notify` woke the route; `NULL` = nothing to do. */
+  void (*on_notify)(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state);
+  void (*on_end)(femu_server_t *srv, void *state, bool cancelled);
+} femu_grpc_stream_route_t;
+
+/* Sends one message (gRPC-framed here, flow-controlled by HTTP/2). */
+bool femu_server_grpc_stream_send(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t pb_msg);
+/* Ends the stream with trailers carrying `status` and `message` once what was sent has drained. */
+bool femu_server_grpc_stream_close(femu_server_t *srv, femu_grpc_stream_ref_t ref, uint32_t status, const char *message);
+/* Bytes sent and not yet written to the socket (the product's back-pressure signal); 0 for a stale reference. */
+size_t femu_server_grpc_stream_pending_bytes(const femu_server_t *srv, femu_grpc_stream_ref_t ref);
+/* Calls `on_notify` for every open stream of `route`. */
+void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_route_t *route);
 
 /* --- Extra Routes ---
  * Tables the server consults before its own routes, so a product's new routes live in that product's file and

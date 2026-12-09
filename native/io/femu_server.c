@@ -21,12 +21,17 @@
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
+#include "femu_product_port.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
 #define TAG_OWNER_STDIN      ((void *)(uintptr_t)3U)
 #define TAG_LISTEN_FUNCTIONS ((void *)(uintptr_t)4U)
 #define TAG_LISTEN_STORAGE   ((void *)(uintptr_t)5U)
+/* Product port `i` listens under tag `TAG_LISTEN_PRODUCT_BASE + i`. */
+#define TAG_LISTEN_PRODUCT_BASE 16U
+#define TAG_IS_LISTEN_PRODUCT(ud) \
+  ((uintptr_t)(ud) >= TAG_LISTEN_PRODUCT_BASE && (uintptr_t)(ud) < TAG_LISTEN_PRODUCT_BASE + FEMU_SERVER_MAX_PRODUCT_PORTS)
 
 #define H2_DEFAULT_WINDOW_SIZE 65535LL
 #define H2_MAX_WINDOW_SIZE     2147483647LL
@@ -232,6 +237,15 @@ static void tx_wait_abandon(femu_server_t *srv, bool *paused, uint64_t *owner, u
 }
 
 static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
+  if (st->route != NULL) {
+    /* Detached first, so the product's `on_end` cannot reach this stream through a reference any more. */
+    const femu_grpc_stream_route_t *route = st->route;
+    void *state = st->route_state;
+    bool cancelled = !st->bidi_close_after_data;
+    st->route = NULL;
+    st->route_state = NULL;
+    if (route->on_end != NULL) route->on_end(srv, state, cancelled);
+  }
   tx_wait_abandon(srv, &st->paused_tx_lock, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
   if (srv != NULL && st->accounted_data_bytes > 0U) {
     if (srv->inflight_h2_data_bytes >= st->accounted_data_bytes) {
@@ -249,7 +263,7 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
 }
 
 static femu_h2_stream_t *h2_find_stream(femu_conn_t *c, uint32_t sid) {
-  for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS; i++) {
+  for (size_t i = 0U; i < c->h2_stream_slots; i++) {
     if (c->h2_streams[i].active && c->h2_streams[i].sid == sid) {
       return &c->h2_streams[i];
     }
@@ -258,7 +272,13 @@ static femu_h2_stream_t *h2_find_stream(femu_conn_t *c, uint32_t sid) {
 }
 
 static femu_h2_stream_t *h2_alloc_stream(femu_conn_t *c, uint32_t sid) {
-  for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS; i++) {
+  if (c->h2_streams == NULL && c->h2_stream_cap > 0U) {
+    /* The slots are allocated at the connection's first stream: an HTTP/1 connection holds none. */
+    c->h2_streams = (femu_h2_stream_t *)calloc(c->h2_stream_cap, sizeof(femu_h2_stream_t));
+    if (c->h2_streams == NULL) return NULL; /* refused like a stream past the limit */
+    c->h2_stream_slots = c->h2_stream_cap;
+  }
+  for (size_t i = 0U; i < c->h2_stream_slots; i++) {
     if (!c->h2_streams[i].active) {
       femu_h2_stream_t *st = &c->h2_streams[i];
       memset(st, 0, sizeof(*st));
@@ -277,6 +297,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   if (srv != NULL && srv->fn_rt != NULL) {
     femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
   }
+  if (c->product_port != 0U) femu_product_port_on_conn_close(srv, c);
   if (c->fd >= 0) {
     if (c->in_event_loop) {
       femu_event_loop_del(&srv->loop, c->fd);
@@ -285,9 +306,10 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
     femu_fd_close_safe(&c->fd);
   }
   tx_wait_abandon(srv, &c->paused_tx_lock, &c->tx_wait_owner, &c->tx_wait_deadline_ms);
-  for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS; i++) {
+  for (size_t i = 0U; i < c->h2_stream_slots; i++) {
     h2_stream_free(srv, &c->h2_streams[i]);
   }
+  free(c->h2_streams);
   free(c->h2_discard_hdr_buf);
   free(c->h2_hpack);
   free(c->rbuf);
@@ -383,6 +405,18 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
     break;
   }
   femu_server_sync_conn_events(srv, c);
+}
+
+bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len) {
+  return conn_queue_write(srv, c, bytes, len);
+}
+
+void femu_server_flush_conn(femu_server_t *srv, femu_conn_t *c) {
+  if (c->active) conn_flush_writes(srv, c);
+}
+
+void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c) {
+  conn_close(srv, c);
 }
 
 /* --- Snapshot Clock Side-Table Helpers --- */
@@ -1686,12 +1720,13 @@ static void send_h2_settings(femu_server_t *srv, femu_conn_t *c, bool ack) {
     (void)conn_queue_write(srv, c, frame, sizeof(frame));
     return;
   }
-  /* Advertise `SETTINGS_MAX_CONCURRENT_STREAMS (0x03) = FEMU_H2_MAX_CONCURRENT_STREAMS` */
+  /* Advertise `SETTINGS_MAX_CONCURRENT_STREAMS (0x03)`: the connection's limit (FEMU_H2_MAX_CONCURRENT_STREAMS
+   * unless configured) */
   uint8_t frame[15];
   femu_h2_write_frame_header(frame, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
   frame[9] = 0x00U;
   frame[10] = 0x03U;
-  uint32_t mcs = FEMU_H2_MAX_CONCURRENT_STREAMS;
+  uint32_t mcs = c->h2_stream_cap;
   frame[11] = (uint8_t)((mcs >> 24U) & 0xFFU);
   frame[12] = (uint8_t)((mcs >> 16U) & 0xFFU);
   frame[13] = (uint8_t)((mcs >> 8U) & 0xFFU);
@@ -2004,7 +2039,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
 }
 
 static void flush_all_waiting_h2_streams(femu_server_t *srv, femu_conn_t *c) {
-  for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS && c->active; i++) {
+  for (size_t i = 0U; i < c->h2_stream_slots && c->active; i++) {
     if (c->h2_streams[i].active && c->h2_streams[i].resp_waiting_window) {
       try_flush_h2_stream_response(srv, c, &c->h2_streams[i]);
     }
@@ -2126,11 +2161,12 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
 }
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
-  for (size_t ci = 0U; ci < FEMU_SERVER_MAX_CONNS; ci++) {
+  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
-    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C) continue;
+    /* A product's streams are its own: the session reset is Firestore's. */
+    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C || oc->product_port != 0U) continue;
     bool touched = false;
-    for (size_t si = 0U; si < FEMU_H2_MAX_CONCURRENT_STREAMS && oc->active; si++) {
+    for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
       if (ost->active && ost->is_bidi && !ost->bidi_close_after_data) {
         /* Preserve exact gRPC Length-Prefixed-Message boundary even across `memmove` compactions:
@@ -2159,11 +2195,11 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
 
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
-  for (size_t ci = 0U; ci < FEMU_SERVER_MAX_CONNS; ci++) {
+  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C) continue;
     bool touched = false;
-    for (size_t si = 0U; si < FEMU_H2_MAX_CONCURRENT_STREAMS && oc->active; si++) {
+    for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
       if (!ost->active || !ost->is_bidi || !ost->bidi_is_listen ||
           ost->bidi_close_after_data || ost->listen_state == NULL) {
@@ -2196,6 +2232,62 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
     }
     if (touched && oc->active && oc != exclude_flush) {
       conn_flush_writes(srv, oc);
+    }
+  }
+}
+
+/* --- gRPC stream routes: the product's side --- */
+
+static femu_h2_stream_t *routed_stream_at(const femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_conn_t **out_c) {
+  if (srv == NULL || srv->conns == NULL || ref.conn_index >= srv->max_conns || ref.conn_gen == 0ULL) return NULL;
+  femu_conn_t *c = &srv->conns[ref.conn_index];
+  if (!c->active || c->gen != ref.conn_gen || c->proto != FEMU_CONN_PROTO_H2C) return NULL;
+  femu_h2_stream_t *st = h2_find_stream(c, ref.sid);
+  if (st == NULL || st->route == NULL || st->bidi_close_after_data) return NULL;
+  *out_c = c;
+  return st;
+}
+
+bool femu_server_grpc_stream_send(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t pb_msg) {
+  femu_conn_t *c = NULL;
+  femu_h2_stream_t *st = routed_stream_at(srv, ref, &c);
+  if (st == NULL || pb_msg.len > FEMU_FIRESTORE_MAX_REQUEST_BYTES) return false;
+  uint8_t *framed = (uint8_t *)malloc(5U + pb_msg.len);
+  if (framed == NULL) return false;
+  femu_grpc_write_frame_header(framed, 0U, (uint32_t)pb_msg.len);
+  if (pb_msg.len > 0U) memcpy(framed + 5U, pb_msg.ptr, pb_msg.len);
+  queue_framed_grpc_or_wait_window(srv, c, st, framed, 5U + pb_msg.len);
+  bool alive = c->active && st->active && st->sid == ref.sid;
+  if (c->active) conn_flush_writes(srv, c);
+  return alive;
+}
+
+bool femu_server_grpc_stream_close(femu_server_t *srv, femu_grpc_stream_ref_t ref, uint32_t status, const char *message) {
+  femu_conn_t *c = NULL;
+  femu_h2_stream_t *st = routed_stream_at(srv, ref, &c);
+  if (st == NULL) return false;
+  close_bidi_stream_with_status(srv, c, st, status, message);
+  if (c->active) conn_flush_writes(srv, c);
+  return true;
+}
+
+size_t femu_server_grpc_stream_pending_bytes(const femu_server_t *srv, femu_grpc_stream_ref_t ref) {
+  femu_conn_t *c = NULL;
+  femu_h2_stream_t *st = routed_stream_at(srv, ref, &c);
+  if (st == NULL) return 0U;
+  return (st->resp_wire_len - st->resp_wire_pos) + (c->wlen - c->wpos);
+}
+
+void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_route_t *route) {
+  if (srv == NULL || route == NULL || route->on_notify == NULL) return;
+  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+    femu_conn_t *oc = &srv->conns[ci];
+    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C || oc->product_port == 0U) continue;
+    for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
+      femu_h2_stream_t *ost = &oc->h2_streams[si];
+      if (!ost->active || ost->route != route || ost->bidi_close_after_data) continue;
+      femu_grpc_stream_ref_t ref = {(uint32_t)ci, oc->gen, ost->sid};
+      route->on_notify(srv, ref, ost->route_state);
     }
   }
 }
@@ -2273,7 +2365,14 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
     size_t framed_len = 0U;
     bool mutated = false;
 
-    if (st->bidi_is_listen) {
+    if (st->route != NULL) {
+      /* A product's stream: the route answers through its reference, now or later. */
+      uint32_t sid = st->sid;
+      femu_grpc_stream_ref_t ref = {(uint32_t)(c - srv->conns), c->gen, sid};
+      if (st->route->on_message != NULL) st->route->on_message(srv, ref, st->route_state, pb_msg);
+      if (!c->active || !st->active || st->sid != sid) return;
+      gstatus = FEMU_GRPC_OK;
+    } else if (st->bidi_is_listen) {
       (void)femu_services_listen_stream_step(&srv->services,
                                              st->listen_state,
                                              auth_hdr,
@@ -2362,6 +2461,13 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
   if (c->active && st->active && !st->bidi_close_after_data && st->end_stream_seen) {
     if (st->data_len > 0U) {
       close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_INTERNAL, "truncated gRPC message frame");
+    } else if (st->route != NULL && st->route->on_half_close != NULL) {
+      /* The product may go on sending after the client half-closed; it ends the stream itself. */
+      if (!st->route_half_closed) {
+        st->route_half_closed = true;
+        femu_grpc_stream_ref_t ref = {(uint32_t)(c - srv->conns), c->gen, st->sid};
+        st->route->on_half_close(srv, ref, st->route_state);
+      }
     } else {
       close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_OK, "");
     }
@@ -2425,6 +2531,19 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   uint8_t *framed = NULL;
   size_t framed_len = 0U;
   bool mutated = false;
+  if (c->product_port != 0U) {
+    /* A product port's unary methods are the product's alone: none reaches Firestore's. */
+    femu_server_grpc_unary_route_fn_t fn = srv->product_ops[c->product_port - 1U]->grpc_unary;
+    if (fn == NULL || !fn(srv, path, auth_hdr, pb_msg, now, &gstatus, &gmsg, &framed, &framed_len, &mutated)) {
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Method not implemented");
+    } else if (gstatus == FEMU_GRPC_OK) {
+      queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
+    } else {
+      free(framed);
+      send_trailers_only_and_close_stream(srv, c, st, gstatus, gmsg);
+    }
+    return;
+  }
   for (size_t i = 0U; i < femu_server_grpc_unary_route_count(); i++) {
     if (!k_grpc_unary_routes[i](srv, path, auth_hdr, pb_msg, now, &gstatus, &gmsg, &framed, &framed_len, &mutated)) {
       continue;
@@ -2592,7 +2711,8 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   st->auth_hdr_len = hdrs.authorization.len;
   st->has_content_length = hdrs.has_content_length;
   st->expected_content_length = hdrs.content_length;
-  if (!admit_grpc_appcheck(srv, c, st, &hdrs)) return c->active; /* Denied: trailers-only PERMISSION_DENIED */
+  /* App Check gates Firestore's methods; a product port's are the product's. */
+  if (c->product_port == 0U && !admit_grpc_appcheck(srv, c, st, &hdrs)) return c->active; /* Denied: trailers-only PERMISSION_DENIED */
 
   free(st->hdr_buf);
   st->hdr_buf = NULL;
@@ -2600,8 +2720,38 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   st->hdr_cap = 0U;
   st->headers_done = true;
 
+  const femu_grpc_stream_route_t *route =
+      femu_product_port_stream_route(srv, c, femu_slice_from_bytes((const uint8_t *)st->path, st->path_len));
+  if (route != NULL) {
+    if (st->method_len != 4U || memcmp(st->method, "POST", 4U) != 0) {
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "gRPC requires :method POST");
+      return c->active;
+    }
+    if (!is_valid_grpc_content_type(st->content_type, st->content_type_len)) {
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "invalid content-type");
+      return c->active;
+    }
+    uint32_t ostatus = FEMU_GRPC_INTERNAL;
+    const char *omsg = "Internal error";
+    void *state = NULL;
+    femu_grpc_stream_ref_t ref = {(uint32_t)(c - srv->conns), c->gen, st->sid};
+    if (route->on_open == NULL ||
+        !route->on_open(srv, ref, femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len), &state,
+                        &ostatus, &omsg)) {
+      send_trailers_only_and_close_stream(srv, c, st, ostatus, omsg);
+      return c->active;
+    }
+    st->is_bidi = true;
+    st->route = route;
+    st->route_state = state;
+    st->resp_waiting_window = true;
+    try_flush_h2_stream_response(srv, c, st);
+    if (c->active && st->active && st->end_stream_seen) process_bidi_stream_data(srv, c, st);
+    return c->active;
+  }
+
   bool is_listen = false, is_write = false;
-  if (femu_services_grpc_classify_bidi(
+  if (c->product_port == 0U && femu_services_grpc_classify_bidi(
           femu_slice_from_bytes((const uint8_t *)st->path, st->path_len), &is_listen, &is_write)) {
     if (st->method_len != 4U || memcmp(st->method, "POST", 4U) != 0) {
       send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "gRPC requires :method POST");
@@ -2649,7 +2799,7 @@ static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
     c->h2_local_conn_window += (int64_t)inc;
     send_h2_window_update(srv, c, 0U, inc);
   }
-  for (size_t i = 0U; i < FEMU_H2_MAX_CONCURRENT_STREAMS && c->active; i++) {
+  for (size_t i = 0U; i < c->h2_stream_slots && c->active; i++) {
     femu_h2_stream_t *st = &c->h2_streams[i];
     /* A stream whose write is held takes no more input until it is answered (flow control holds the
      * client back, as the reference's unread inbound stream does). */
@@ -2754,7 +2904,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
             }
             int64_t delta = (int64_t)sval - c->h2_peer_init_stream_window;
             c->h2_peer_init_stream_window = (int64_t)sval;
-            for (size_t k = 0U; k < FEMU_H2_MAX_CONCURRENT_STREAMS; k++) {
+            for (size_t k = 0U; k < c->h2_stream_slots; k++) {
               if (c->h2_streams[k].active) {
                 if (delta > 0LL && c->h2_streams[k].peer_window > H2_MAX_WINDOW_SIZE - delta) {
                   send_h2_goaway(srv, c, FEMU_H2_FLOW_CONTROL_ERROR);
@@ -3310,8 +3460,16 @@ void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
+void femu_server_process_h2c(femu_server_t *srv, femu_conn_t *c) {
+  if (c->active) process_h2c_buffer(srv, c);
+}
+
 static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   uint8_t tmp[16384];
+  if (c->product_port != 0U) {
+    femu_product_port_on_readable(srv, c); /* a product port reads and answers in `femu_product_port.c` */
+    return;
+  }
 
   /* Allow one bounded socket read even while `paused_fn_proxy`/`paused_await_idle` when `rlen == 0`
    * so peer `FIN` (`r == 0`) or `RST` (`r < 0`) is detected immediately and disarmed without spinning. */
@@ -3430,21 +3588,29 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
+/* `product_slot` is `1 +` the product port's index, `0` for the shared ports. The shared ports hold at most
+ * `shared_max_conns` connections together and each product port its own quota, so long-lived product connections
+ * never take the shared ports' slots. A connection past its port's quota is accepted and closed at once. */
 static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool is_functions_port,
-                       bool is_storage_port) {
+                       bool is_storage_port, uint8_t product_slot) {
+  const femu_product_ops_t *ops = product_slot != 0U ? srv->product_ops[product_slot - 1U] : NULL;
+  size_t quota = ops != NULL ? (ops->max_conns != 0U ? ops->max_conns : FEMU_PRODUCT_DEFAULT_MAX_CONNS)
+                             : srv->shared_max_conns;
   for (size_t batch = 0U; batch < 16U; batch++) {
     int cfd = femu_tcp_accept_nonblocking(listen_fd);
     if (cfd < 0) {
       break;
     }
     femu_conn_t *slot = NULL;
-    for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
-      if (!srv->conns[i].active) {
+    size_t in_use = 0U;
+    for (size_t i = 0U; i < srv->max_conns; i++) {
+      if (srv->conns[i].active) {
+        if (srv->conns[i].product_port == product_slot) in_use++;
+      } else if (slot == NULL) {
         slot = &srv->conns[i];
-        break;
       }
     }
-    if (slot == NULL) {
+    if (slot == NULL || in_use >= quota) {
       close(cfd);
       continue;
     }
@@ -3456,6 +3622,15 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     slot->is_storage_port = is_storage_port;
     slot->proto = (is_control || is_functions_port || is_storage_port) ? FEMU_CONN_PROTO_HTTP1
                                                                        : FEMU_CONN_PROTO_NEED_MORE;
+    slot->gen = ++srv->next_conn_gen;
+    slot->h2_stream_cap = (ops != NULL && ops->h2_max_streams != 0U) ? ops->h2_max_streams : srv->h2_max_streams;
+    if (ops != NULL) {
+      slot->product_port = product_slot;
+      if (!femu_product_port_on_accept(srv, slot, product_slot - 1U)) {
+        conn_close(srv, slot);
+        continue;
+      }
+    }
     if (!femu_event_loop_add(&srv->loop, cfd, FEMU_EV_READ, slot)) {
       conn_close(srv, slot);
     } else {
@@ -3465,6 +3640,53 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
 }
 
 /* --- Public Server Lifecycle --- */
+
+/* The pool: the shared ports' connections and each enabled product port's quota (all on the heap, so a large pool
+ * costs only what its connections touch). False for a limit past its bound or a product port without handlers. */
+static bool init_conn_pool(femu_server_t *srv, const femu_server_config_t *cfg) {
+  size_t shared = cfg->max_conns != 0U ? cfg->max_conns : FEMU_SERVER_MAX_CONNS;
+  uint32_t h2_streams = cfg->h2_max_concurrent_streams != 0U ? cfg->h2_max_concurrent_streams
+                                                             : FEMU_H2_MAX_CONCURRENT_STREAMS;
+  if (shared > FEMU_SERVER_MAX_CONNS_LIMIT || h2_streams > FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT) return false;
+  size_t pool = shared;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    const femu_server_product_port_t *pp = &cfg->product_ports[i];
+    if (!pp->enabled) continue;
+    if (pp->ops == NULL || pp->ops->on_request == NULL || pp->ops->max_conns > FEMU_SERVER_MAX_CONNS_LIMIT ||
+        pp->ops->h2_max_streams > FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT) {
+      return false;
+    }
+    pool += pp->ops->max_conns != 0U ? pp->ops->max_conns : FEMU_PRODUCT_DEFAULT_MAX_CONNS;
+  }
+  srv->conns = (femu_conn_t *)calloc(pool, sizeof(femu_conn_t));
+  if (srv->conns == NULL) return false;
+  srv->max_conns = pool;
+  srv->shared_max_conns = shared;
+  srv->h2_max_streams = h2_streams;
+  for (size_t i = 0U; i < srv->max_conns; i++) srv->conns[i].fd = -1;
+  return true;
+}
+
+/* Opens the enabled product ports after the shared ones (reference `daemon.rs` binds each product's address only
+ * when the product is enabled) and makes each product's context. */
+static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *cfg) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    const femu_server_product_port_t *pp = &cfg->product_ports[i];
+    if (!pp->enabled) continue;
+    srv->product_ops[i] = pp->ops;
+    if (pp->ops->create != NULL) {
+      srv->product_ctx[i] = pp->ops->create(srv);
+      if (srv->product_ctx[i] == NULL) return false;
+    }
+    srv->product_listen_fd[i] = femu_tcp_listen_loopback(pp->port, &srv->bound_product_port[i]);
+    if (srv->product_listen_fd[i] < 0 ||
+        !femu_event_loop_add(&srv->loop, srv->product_listen_fd[i], FEMU_EV_READ,
+                             (void *)(uintptr_t)(TAG_LISTEN_PRODUCT_BASE + i))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   if (srv == NULL || cfg == NULL) return false;
@@ -3486,9 +3708,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   srv->functions_listen_fd = -1;
   srv->storage_listen_fd = -1;
   srv->owner_stdin_fd = -1;
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
-    srv->conns[i].fd = -1;
-  }
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) srv->product_listen_fd[i] = -1;
 
   const char *proj = (cfg->project_id != NULL && cfg->project_id[0] != '\0') ? cfg->project_id
                                                                              : "demo-fireemu";
@@ -3512,6 +3732,10 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     return false;
   }
   if (!femu_arena_init(&srv->scratch_arena, 65536U)) {
+    return false;
+  }
+  if (!init_conn_pool(srv, cfg)) {
+    femu_server_destroy(srv);
     return false;
   }
   femu_btree_init(&srv->store);
@@ -3578,6 +3802,11 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   if (!femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL) ||
       !femu_event_loop_add(
           &srv->loop, srv->firestore_listen_fd, FEMU_EV_READ, TAG_LISTEN_FIRESTORE)) {
+    femu_server_destroy(srv);
+    return false;
+  }
+
+  if (!init_product_ports(srv, cfg)) {
     femu_server_destroy(srv);
     return false;
   }
@@ -3697,8 +3926,23 @@ void femu_server_destroy(femu_server_t *srv) {
     femu_fn_runtime_destroy(srv->fn_rt);
     srv->fn_rt = NULL;
   }
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
+  for (size_t i = 0U; i < srv->max_conns; i++) {
     conn_close(srv, &srv->conns[i]);
+  }
+  free(srv->conns);
+  srv->conns = NULL;
+  srv->max_conns = 0U;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_listen_fd[i] >= 0) {
+      femu_event_loop_del(&srv->loop, srv->product_listen_fd[i]);
+      femu_fd_close_safe(&srv->product_listen_fd[i]);
+    }
+    if (srv->product_ops[i] != NULL && srv->product_ops[i]->destroy != NULL && srv->product_ctx[i] != NULL) {
+      srv->product_ops[i]->destroy(srv->product_ctx[i]);
+    }
+    srv->product_ctx[i] = NULL;
+    srv->product_ops[i] = NULL;
+    srv->bound_product_port[i] = 0U;
   }
   // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the loop is destroyed below, which drops stdin's registration anyway, and deleting fd -1 is a no-op
   if (srv->owner_stdin_fd >= 0) {
@@ -3731,9 +3975,10 @@ void femu_server_destroy(femu_server_t *srv) {
 
 static bool is_valid_conn_udata(const femu_server_t *srv, const void *ud) {
   if (srv == NULL || ud == NULL) return false;
+  if (srv->conns == NULL) return false;
   uintptr_t p = (uintptr_t)ud;
   uintptr_t base = (uintptr_t)&srv->conns[0];
-  uintptr_t end = (uintptr_t)&srv->conns[FEMU_SERVER_MAX_CONNS];
+  uintptr_t end = (uintptr_t)&srv->conns[srv->max_conns];
   return p >= base && p < end && ((p - base) % sizeof(femu_conn_t)) == 0U;
 }
 
@@ -3766,15 +4011,19 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
         srv->stop_requested = true;
         break;
       }
-    } else if ((ud == TAG_LISTEN_FIRESTORE || ud == TAG_LISTEN_FUNCTIONS || ud == TAG_LISTEN_STORAGE) &&
+    } else if ((ud == TAG_LISTEN_FIRESTORE || ud == TAG_LISTEN_FUNCTIONS || ud == TAG_LISTEN_STORAGE ||
+                TAG_IS_LISTEN_PRODUCT(ud)) &&
                srv->admission_closed_for_startup) {
       continue;
     } else if (ud == TAG_LISTEN_FIRESTORE) {
-      accept_all(srv, srv->firestore_listen_fd, false, false, false);
+      accept_all(srv, srv->firestore_listen_fd, false, false, false, 0U);
     } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
-      accept_all(srv, srv->functions_listen_fd, false, true, false);
+      accept_all(srv, srv->functions_listen_fd, false, true, false, 0U);
     } else if (ud == TAG_LISTEN_STORAGE && srv->storage_listen_fd >= 0) {
-      accept_all(srv, srv->storage_listen_fd, false, false, true);
+      accept_all(srv, srv->storage_listen_fd, false, false, true, 0U);
+    } else if (TAG_IS_LISTEN_PRODUCT(ud)) {
+      size_t pi = (size_t)((uintptr_t)ud - TAG_LISTEN_PRODUCT_BASE);
+      accept_all(srv, srv->product_listen_fd[pi], false, false, false, (uint8_t)(pi + 1U));
     } else if (ud == TAG_LISTEN_CONTROL) {
       continue;
     } else if (srv->fn_rt != NULL &&
@@ -3798,7 +4047,7 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
  * answered with its refusal. Runs once per reactor turn, which the run loop bounds at 100 ms, so a
  * release (a commit, a rollback, an expiry, a reset) is seen within one turn. */
 static void retry_tx_lock_waiters(femu_server_t *srv) {
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS && !srv->stop_requested; i++) {
+  for (size_t i = 0U; i < srv->max_conns && !srv->stop_requested; i++) {
     femu_conn_t *c = &srv->conns[i];
     if (!c->active || c->paused_reentrant) continue;
     if (c->paused_tx_lock) {
@@ -3808,7 +4057,7 @@ static void retry_tx_lock_waiters(femu_server_t *srv) {
     }
     if (c->proto != FEMU_CONN_PROTO_H2C) continue;
     bool any = false;
-    for (size_t s = 0U; s < FEMU_H2_MAX_CONCURRENT_STREAMS && c->active; s++) {
+    for (size_t s = 0U; s < c->h2_stream_slots && c->active; s++) {
       femu_h2_stream_t *st = &c->h2_streams[s];
       if (!st->active || !st->paused_tx_lock) continue;
       st->paused_tx_lock = false;
@@ -3870,13 +4119,16 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   for (int i = 0; i < n; i++) {
     void *ud = evs[i].user_data;
     if (ud == TAG_LISTEN_CONTROL) {
-      accept_all(srv, srv->control_listen_fd, true, false, false);
+      accept_all(srv, srv->control_listen_fd, true, false, false, 0U);
     } else if (ud == TAG_LISTEN_FIRESTORE) {
-      accept_all(srv, srv->firestore_listen_fd, false, false, false);
+      accept_all(srv, srv->firestore_listen_fd, false, false, false, 0U);
     } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
-      accept_all(srv, srv->functions_listen_fd, false, true, false);
+      accept_all(srv, srv->functions_listen_fd, false, true, false, 0U);
     } else if (ud == TAG_LISTEN_STORAGE && srv->storage_listen_fd >= 0) {
-      accept_all(srv, srv->storage_listen_fd, false, false, true);
+      accept_all(srv, srv->storage_listen_fd, false, false, true, 0U);
+    } else if (TAG_IS_LISTEN_PRODUCT(ud)) {
+      size_t pi = (size_t)((uintptr_t)ud - TAG_LISTEN_PRODUCT_BASE);
+      accept_all(srv, srv->product_listen_fd[pi], false, false, false, (uint8_t)(pi + 1U));
     } else if (ud == TAG_OWNER_STDIN) {
       uint8_t sink[64];
       ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));
@@ -3901,6 +4153,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     femu_fn_runtime_tick(srv->fn_rt);
   }
   retry_tx_lock_waiters(srv);
+  femu_product_port_tick(srv);
   femu_i128_t now_post = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   (void)femu_timer_queue_run_due(
       &srv->timers, now_post, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);

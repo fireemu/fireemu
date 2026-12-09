@@ -82,5 +82,10 @@ schedule_tlc FirestoreTxLocksWs "$TLC_WORKERS_LIGHT" verification/tla/FirestoreT
 schedule_tlc_violation FirestoreTxLocks ws_no_hold WsContentionWaits
 schedule_tlc_violation FirestoreTxLocks ws_overtake WsInOrder
 schedule_tlc_violation FirestoreTxLocks ws_no_cancel WsHeldOnlyLive
+# 製品ポートの接続のライフサイクル（native/io/femu_product_port.c）。約115万状態なのでワーカーを多めに使う。
+schedule_tlc ProductPortConn "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
+schedule_tlc_violation ProductPortConn no_quota QuotaRespected
+schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

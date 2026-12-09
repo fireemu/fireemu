@@ -125,6 +125,8 @@ module FemuCrypto native/crypto/generated \
   ct_memeq b64url_encode_sextet b64url_decode_byte b64std_encode_sextet b64std_decode_byte
 module FemuWireSpec native/wire/generated \
   grpc_msg_needs_pct_encode h2_read_frame_header grpc_read_frame_header hpack_decode_prefix_u32
+module FemuWsSpec native/wire/generated \
+  ws_read_frame_header ws_close_code_sendable
 module FemuRe2Spec native/re2/generated \
   re2_is_word_byte re2_is_word_boundary re2_ascii_lower re2_sparse_add
 module FemuCelSpec native/cel/generated \
