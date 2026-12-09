@@ -41,6 +41,7 @@ SERVICES_SRCS += native/services/femu_auth_config.c
 SERVICES_SRCS += native/services/femu_auth_session.c
 SERVICES_SRCS += native/services/femu_rules_report.c
 SERVICES_SRCS += native/services/femu_firestore_admin.c
+SERVICES_SRCS += native/services/femu_fs_index.c
 SERVICES_SRCS += native/services/femu_storage_versions.c
 SERVICES_SRCS += native/services/femu_storage_xml.c
 SERVICES_SRCS += native/services/femu_storage_production.c
