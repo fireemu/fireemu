@@ -1969,8 +1969,16 @@ static FEMU_TEST_NOINLINE void test_mut_auth_update_phone(void) {
    code created. */
 static FEMU_TEST_NOINLINE void test_mut_auth_password_reset_email(void) {
   mauth_t *m = mauth_open();
-  /* An account without an address, so "no address" is in the store. */
+  /* An account without an address, so "no address" is in the store; an update of it (by the administrator and
+     by its session) indexes no empty address. */
   CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{}") == 200U);
+  static char anon_uid[128], anon_tok[4096], upd[4600];
+  CHECK(mauth_field(m, "localId", anon_uid, sizeof(anon_uid)));
+  CHECK(mauth_field(m, "idToken", anon_tok, sizeof(anon_tok)));
+  snprintf(upd, sizeof(upd), "{\"localId\":\"%s\",\"displayName\":\"Anon\"}", anon_uid);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", upd) == 200U);
+  snprintf(upd, sizeof(upd), "{\"idToken\":\"%s\",\"photoUrl\":\"https://example.com/a.png\"}", anon_tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", upd) == 200U);
   CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp",
                   "{\"localId\":\"pr1\",\"email\":\"pr1@example.com\",\"password\":\"password123\"}") == 200U);
   static const char *const kMissing[] = {
