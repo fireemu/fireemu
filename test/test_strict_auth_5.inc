@@ -25,7 +25,8 @@
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
   X(test_strict_auth_5_verify_email_answer) \
-  X(test_strict_auth_5_tenant_second_factors)
+  X(test_strict_auth_5_tenant_second_factors) \
+  X(test_strict_auth_5_oidc_provider_configs)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1668,4 +1669,166 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
     CHECK(sac_has(&e, "\"registered\":true,\"displayName\":\"\"") == strict);
     sac_close(&e);
   }
+}
+
+/* --- OIDC provider configurations (Identity Platform Admin v2) --- */
+
+/* `.../v2/projects/p1[/tenants/<t>]/oauthIdpConfigs[/<id>]`. */
+static const char *sa5_idp_path(sac_env_t *e, const char *tenant, const char *id) {
+  return sa5_fmt(e, "/identitytoolkit.googleapis.com/v2/projects/p1%s%s/oauthIdpConfigs%s%s", tenant != NULL ? "/tenants/" : "",
+                 tenant != NULL ? tenant : "", id != NULL ? "/" : "", id != NULL ? id : "");
+}
+
+static const char kSa5Oidc[] = "{\"displayName\":\"atb provider\",\"enabled\":true,\"clientId\":\"atb-client\",\"issuer\":"
+                               "\"https://accounts.google.com\",\"responseType\":{\"idToken\":true}}";
+
+static bool sa5_not_found(sac_env_t *e, uint16_t st) {
+  return sat_v2_refusal(e, st, 404U, "CONFIGURATION_NOT_FOUND", "NOT_FOUND");
+}
+
+/* OIDC provider configurations of the project and of each tenant (`provider_config_management` 7783-7960,
+   `parse_oidc` 8359, `patch_oidc` 8527, `oidc_json` 8692), as production answers them under strict
+   (`management_answer` 3277-3380: the project by number, `responseType` with its true members, a false `enabled`
+   left out, an empty list `{}`, a configuration missing from the addressed scope CONFIGURATION_NOT_FOUND;
+   `strict_oidc_create_refusal` 8040-8110; recording atb/tenant/providers). A tenant's configurations are its own:
+   another tenant and the project neither see nor delete them. Only the owner's credential reaches them. The
+   emulator profile does not serve the route (unchanged). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
+  for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    const char *a = sat_create(&e, "{\"displayName\":\"prov-a\"}");
+    const char *b = sat_create(&e, "{\"displayName\":\"prov-b\"}");
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, a, NULL), "oauthIdpConfigId=oidc.atb-a", kSa5Oidc)));
+    const char *want = sa5_fmt(&e, "{\"name\":\"projects/123456789012/tenants/%s/oauthIdpConfigs/oidc.atb-a\",\"enabled\":true,"
+                                   "\"clientId\":\"atb-client\",\"issuer\":\"https://accounts.google.com\",\"responseType\":{\"idToken\":true},"
+                                   "\"displayName\":\"atb provider\"}", a);
+    CHECK(sac_body_is(&e, want));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "") == 200U && sac_body_is(&e, want));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, a, NULL), "", "") == 200U &&
+          sac_body_is(&e, sa5_fmt(&e, "{\"oauthIdpConfigs\":[%s]}", want)));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, b, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, b, "oidc.atb-a"), "", "")));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.atb-a"), "", "")));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "DELETE", sa5_idp_path(&e, b, "oidc.atb-a"), "", "")));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "DELETE", sa5_idp_path(&e, NULL, "oidc.atb-a"), "", "")));
+    /* Without the owner's credential nothing is read, written or deleted. */
+    CHECK(sac_req(&e, "GET", sa5_idp_path(&e, a, NULL), "key=fake-api-key", NULL, "") != 200U && !sac_has(&e, "atb-client"));
+    CHECK(sac_req(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "Bearer not-the-owner", "") != 200U && !sac_has(&e, "atb-client"));
+    CHECK(sac_req(&e, "DELETE", sa5_idp_path(&e, a, "oidc.atb-a"), "key=fake-api-key", NULL, "") != 200U);
+    CHECK(sac_req(&e, "POST", sa5_idp_path(&e, NULL, NULL), "key=fake-api-key&oauthIdpConfigId=oidc.sneak", NULL, kSa5Oidc) != 200U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "") == 200U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sa5_ok(&e, sac_owner(&e, "DELETE", sa5_idp_path(&e, a, "oidc.atb-a"), "", "")) && sac_body_is(&e, "{}"));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "")));
+    /* An unknown tenant holds none and gets none. */
+    CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, "nope-1", NULL), "oauthIdpConfigId=oidc.atb-a", kSa5Oidc) != 200U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+
+    /* Production's refusals of a creation; nothing is made. */
+    static const struct {
+      const char *id;
+      const char *body;
+      uint16_t status;
+      const char *message;
+    } kRefusals[] = {
+        {"oidc.", kSa5Oidc, 400U, "INVALID_CONFIG_ID : Oauth_idp_config_id must start with 'oidc.' and can only have alphanumeric characters, hyphens, underscores or periods. The part after 'oidc.' must also start with a lowercase letter, end with an alphanumeric character, and have at least 2 characters."},
+        {"saml.x1", kSa5Oidc, 400U, NULL},
+        {"oidc.a%20b", kSa5Oidc, 400U, NULL},
+        {"oidc.x1", "{\"issuer\":\"https://accounts.google.com\"}", 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"http://accounts.google.com\"}", 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://\"}", 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"responseType\":{\"idToken\":true,\"code\":true}}", 400U,
+         "INVALID_CONFIG : response_type should have exactly one of 'idToken' and 'code' being true. Setting both types to be true ('{code: true, idToken: true}') is not yet supported."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"responseType\":{\"code\":true}}", 400U,
+         "INVALID_CONFIG : client_secret cannot be empty for code flow."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"responseType\":{\"token\":true}}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"enabled\":\"yes\"}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"displayName\":7}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\\u0000d\",\"issuer\":\"https://a.example\"}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"displayName\":\"a\\nb\"}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "[]", 400U, NULL},
+        {NULL, kSa5Oidc, 400U, NULL},
+    };
+    for (size_t i = 0U; i < sizeof(kRefusals) / sizeof(kRefusals[0]); i++) {
+      const char *query = kRefusals[i].id != NULL ? sa5_fmt(&e, "oauthIdpConfigId=%s", kRefusals[i].id) : "";
+      uint16_t st = sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), query, kRefusals[i].body);
+      if (kRefusals[i].message != NULL && strlen(kRefusals[i].message) > 160U) {
+        /* Longer than `sat_v2_refusal`'s buffer. */
+        CHECK(st == kRefusals[i].status && sac_body_is(&e, sa5_fmt(&e, "{\"error\":{\"code\":400,\"message\":\"%s\",\"status\":"
+                                                                         "\"INVALID_ARGUMENT\"}}", kRefusals[i].message)));
+      } else if (kRefusals[i].message != NULL) {
+        CHECK(sat_v2_refusal(&e, st, kRefusals[i].status, kRefusals[i].message, "INVALID_ARGUMENT"));
+      } else {
+        CHECK(st == kRefusals[i].status && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\""));
+      }
+    }
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    /* A long member is bounded. */
+    size_t big = 9000U;
+    char *long_id = (char *)femu_arena_alloc(&e.arena, big + 1U);
+    CHECK(long_id != NULL);
+    memset(long_id, 'c', big);
+    long_id[big] = '\0';
+    CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.big",
+                    sa5_fmt(&e, "{\"clientId\":\"%s\",\"issuer\":\"https://a.example\"}", long_id)) == 400U);
+
+    /* The project's own: a code-flow configuration keeps its secret; the list pages in creation order. */
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.zz",
+                               "{\"clientId\":\"c1\",\"issuer\":\"https://a.example\",\"clientSecret\":\"s1\",\"responseType\":{\"code\":true}}")));
+    CHECK(sac_body_is(&e, "{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.zz\",\"clientId\":\"c1\",\"issuer\":\"https://a.example\","
+                          "\"responseType\":{\"code\":true},\"clientSecret\":\"s1\"}"));
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.aa", kSa5Oidc)));
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.mm", kSa5Oidc)));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.mm", kSa5Oidc), 409U,
+                         "CONFIGURATION_EXISTS : The OAuthIdpConfig already exists with config_id: oidc.mm", "ALREADY_EXISTS"));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2", "") == 200U);
+    const char *page = sa2_cstr(&e.arena, e.c.body);
+    CHECK(strstr(page, "oidc.zz") != NULL && strstr(page, "oidc.aa") != NULL && strstr(page, "oidc.mm") == NULL &&
+          strstr(page, "oidc.zz") < strstr(page, "oidc.aa") && sac_has(&e, "\"nextPageToken\":\"oidc.aa\""));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2&pageToken=oidc.aa", "") == 200U);
+    CHECK(sac_has(&e, "oidc.mm") && !sac_has(&e, "oidc.zz") && !sac_has(&e, "nextPageToken"));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageToken=oidc.none", "") == 400U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=0", "") == 200U && sac_has(&e, "oidc.zz") &&
+          !sac_has(&e, "oidc.aa") && sac_has(&e, "\"nextPageToken\":\"oidc.zz\""));
+    /* An update by mask: a false `enabled` is left out; an unknown path, or a type a response cannot have, changes
+       nothing. */
+    CHECK(sa5_ok(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=displayName,enabled",
+                               "{\"displayName\":\"renamed\",\"enabled\":false}")));
+    CHECK(sac_has(&e, "\"displayName\":\"renamed\"") && !sac_has(&e, "\"enabled\""));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=clientSecretX", "{}"), 400U,
+                         "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=responseType.code",
+                                       "{\"responseType\":{\"code\":true}}"),
+                         400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+    CHECK(sa5_ok(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=responseType.idToken,responseType.code,clientSecret",
+                               "{\"responseType\":{\"idToken\":false,\"code\":true},\"clientSecret\":\"s2\"}")));
+    CHECK(sac_has(&e, "\"responseType\":{\"code\":true}") && sac_has(&e, "\"clientSecret\":\"s2\""));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.none"), "updateMask=displayName", "{\"displayName\":\"x\"}")));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.aa"), "", "") == 200U && sac_has(&e, "\"displayName\":\"renamed\"") &&
+          sac_has(&e, "\"clientSecret\":\"s2\""));
+    sac_close(&e);
+  }
+  /* The emulator profile does not serve them: the service leaves the request to the server's fallback, or refuses
+     it. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  static const char *const kMethods[] = {"POST", "GET"};
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_http1_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.method = femu_slice_from_cstr(kMethods[i]);
+    req.path_raw = femu_slice_from_cstr(sa5_idp_path(&e, NULL, NULL));
+    req.query_raw = femu_slice_from_cstr("oauthIdpConfigId=oidc.atb-a");
+    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    req.header_count = 1U;
+    req.body = femu_slice_from_cstr(kSa5Oidc);
+    uint16_t st = 500U;
+    const char *rsn = NULL, *ct = NULL;
+    bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct,
+                                                 e.c.xh, &e.c.xhc, &e.c.body);
+    CHECK(!answered || st != 200U);
+  }
+  sac_close(&e);
 }

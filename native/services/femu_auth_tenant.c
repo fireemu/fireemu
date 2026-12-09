@@ -723,7 +723,8 @@ typedef enum {
   TN_ROUTE_END_USER,      /* v1/accounts:*, v2/accounts/mfa*, the legacy relying party */
   TN_ROUTE_PROJECT_ADMIN, /* v1/projects/{p}/accounts..., v1/projects/{p}:* */
   TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
-  TN_ROUTE_CLIENT_CONFIG  /* v2/passwordPolicy, v2/recaptchaConfig */
+  TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
+  TN_ROUTE_TENANT_IDP     /* v2/projects/{p}/tenants/{t}/oauthIdpConfigs[/{id}] (strict; femu_auth_providers.c) */
 } tn_route_t;
 
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
@@ -750,6 +751,14 @@ static tn_route_t tn_classify(const femu_rest_path_t *rp, femu_slice_t *out_tena
     for (size_t i = a + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
     out_rp->segment_count = n - 2U;
     return TN_ROUTE_TENANT_PATH;
+  }
+  /* A tenant's OIDC provider configurations: the path without its tenant, run in the tenant's store. */
+  if (tn_is(s[a], "v2") && tn_is(s[a + 1U], "projects") && (n == a + 6U || n == a + 7U) && tn_is(s[a + 3U], "tenants") &&
+      tn_is(s[a + 5U], "oauthIdpConfigs") && rp->custom_method.len == 0U) {
+    *out_tenant = s[a + 4U];
+    for (size_t i = a + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
+    out_rp->segment_count = n - 2U;
+    return TN_ROUTE_TENANT_IDP;
   }
   if (tn_is(s[a], "v1") && tn_is(s[a + 1U], "accounts") && n == a + 2U) return TN_ROUTE_END_USER;
   if (a == 1U && n == 4U && tn_is(s[1], "v2") && tn_is(s[2], "accounts")) return TN_ROUTE_END_USER;
@@ -994,6 +1003,21 @@ bool auth_tenant_enter(femu_services_t *svc,
   femu_slice_t path_tenant = femu_slice_from_bytes(NULL, 0U);
   tn_route_t route = tn_classify(rp, &path_tenant, &scope->rp);
   if (route == TN_ROUTE_NONE) return false;
+  if (route == TN_ROUTE_TENANT_IDP) {
+    /* Served under strict only, and only to the owner (any other caller gets the route's own refusal, which says
+     * nothing of the tenant): the named tenant must exist. */
+    if (!strict) return false;
+    scope->rp = *rp;
+    if (!admin_bypass) return false;
+    uint64_t inc;
+    const femu_json_val_t *doc;
+    if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) {
+      return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
+    }
+    (void)tn_classify(rp, &path_tenant, &scope->rp);
+    if (!tn_install(svc, path_tenant, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
+    return false;
+  }
 
   femu_slice_t target = femu_slice_from_bytes(NULL, 0U);
   femu_json_val_t body;
