@@ -24,7 +24,8 @@
   X(test_rtdb_1_push_ids)                   \
   X(test_rtdb_1_server_values)              \
   X(test_rtdb_1_limits_and_options)         \
-  X(test_rtdb_1_pict_int_keys)
+  X(test_rtdb_1_pict_int_keys)              \
+  X(test_rtdb_1_mutation_boundaries)
 
 /* --- Helpers --- */
 
@@ -1165,4 +1166,126 @@ static FEMU_TEST_NOINLINE void test_rtdb_1_pict_int_keys(void) {
   }
   fclose(fp);
   CHECK(rows >= 50U && ints > 0U);
+}
+
+/* --- Boundaries found by mutation testing --- */
+
+/* A heap copy of exactly `len` bytes, so AddressSanitizer reports any read past the end. */
+static uint8_t *rt1_exact(const char *text, size_t len) {
+  uint8_t *copy = (uint8_t *)malloc(len == 0U ? 1U : len);
+  CHECK(copy != NULL);
+  memcpy(copy, text, len);
+  return copy;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_1_mutation_boundaries(void) {
+  /* Scans stop at the end of the key and of the path text. */
+  static const char *const keys[] = {"abc", "0007", "-12", "2147483647", "x"};
+  for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); i++) {
+    size_t n = strlen(keys[i]);
+    uint8_t *key = rt1_exact(keys[i], n);
+    int32_t as_int = 0;
+    CHECK(femu_rtdb_validate_key(key, n) == FEMU_RTDB_OK);
+    (void)femu_rtdb_key_as_int(key, n, &as_int);
+    femu_rtdb_path_t path;
+    femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+    CHECK(femu_rtdb_path_parse(key, n, &limits, &path) == FEMU_RTDB_OK);
+    free(key);
+  }
+  {
+    uint8_t *one = rt1_exact("7", 1U);
+    int32_t as_int = 0;
+    CHECK(!femu_rtdb_key_as_int(one + 1, 0U, &as_int));
+    free(one);
+  }
+
+  /* The digit range is exactly '0'..'9'. */
+  int32_t value = 0;
+  CHECK(!femu_rtdb_key_as_int(RT1_S("1/"), &value));
+  CHECK(!femu_rtdb_key_as_int(RT1_S("1:"), &value));
+  CHECK(femu_rtdb_key_as_int(RT1_S("10"), &value) && value == 10);
+  CHECK(femu_rtdb_key_as_int(RT1_S("19"), &value) && value == 19);
+
+  /* U+D800 is the first code unit above the identity range. */
+  CHECK(femu_rtdb_utf16_rank(0xD7FFU) == 0xD7FFU);
+  CHECK(femu_rtdb_utf16_rank(0xD800U) == 0xD800U + 0x100000U);
+
+  /* Bytes that are not UTF-8 compare as bytes, including neighbours. */
+  CHECK(femu_rtdb_utf16_cmp(RT1_S("\x80"), RT1_S("\x81")) == -1);
+  CHECK(femu_rtdb_utf16_cmp(RT1_S("\x81"), RT1_S("\x80")) == 1);
+
+  /* Integer increments up to the exact maximum stay integers. */
+  CHECK(rt1_is_int(femu_rtdb_number_increment(femu_rtdb_number_int(INT64_MAX - 1), femu_rtdb_number_int(1)),
+                   INT64_MAX));
+  CHECK(rt1_is_int(femu_rtdb_number_increment(femu_rtdb_number_int(INT64_MAX - 5), femu_rtdb_number_int(5)),
+                   INT64_MAX));
+  CHECK(femu_rtdb_number_increment(femu_rtdb_number_int(INT64_MAX), femu_rtdb_number_int(1)).is_double);
+
+  /* A path limit below 768 applies as given; one above it reads as 768. */
+  {
+    char text[800];
+    memset(text, 'a', sizeof(text));
+    femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+    femu_rtdb_path_t path;
+    limits.max_path_bytes = 767U;
+    CHECK(femu_rtdb_path_parse((const uint8_t *)text, 767U, &limits, &path) == FEMU_RTDB_OK);
+    CHECK(femu_rtdb_path_parse((const uint8_t *)text, 768U, &limits, &path) == FEMU_RTDB_ERR_PATH_TOO_LONG);
+    limits.max_path_bytes = 769U;
+    CHECK(femu_rtdb_path_parse((const uint8_t *)text, 768U, &limits, &path) == FEMU_RTDB_OK);
+    CHECK(femu_rtdb_path_parse((const uint8_t *)text, 769U, &limits, &path) == FEMU_RTDB_ERR_PATH_TOO_LONG);
+  }
+
+  /* The parent written to a separate path carries the text. */
+  {
+    femu_rtdb_path_t path, parent;
+    rt1_path("/users/ada/name", &path);
+    memset(&parent, 'z', sizeof(parent));
+    CHECK(femu_rtdb_path_parent(&path, &parent));
+    CHECK(rt1_path_is(&parent, "/users/ada"));
+  }
+
+  /* A built path holds exactly FEMU_RTDB_PATH_CAP_BYTES. */
+  {
+    static uint8_t key[FEMU_RTDB_PATH_CAP_BYTES + 1U];
+    memset(key, 'k', sizeof(key));
+    femu_rtdb_path_t root, one, out;
+    femu_rtdb_path_root(&root);
+    CHECK(femu_rtdb_path_child(&root, key, FEMU_RTDB_PATH_CAP_BYTES, &out) == FEMU_RTDB_OK);
+    CHECK(out.len == FEMU_RTDB_PATH_CAP_BYTES);
+    CHECK(femu_rtdb_path_child(&root, key, FEMU_RTDB_PATH_CAP_BYTES + 1U, &out) == FEMU_RTDB_ERR_PATH_TOO_LONG);
+    rt1_path("/a", &one);
+    CHECK(femu_rtdb_path_child(&one, key, FEMU_RTDB_PATH_CAP_BYTES - 2U, &out) == FEMU_RTDB_OK);
+    CHECK(out.len == FEMU_RTDB_PATH_CAP_BYTES);
+    CHECK(femu_rtdb_path_child(&one, key, FEMU_RTDB_PATH_CAP_BYTES - 1U, &out) == FEMU_RTDB_ERR_PATH_TOO_LONG);
+
+    /* Joins: a one-byte relative path gets its separator, and the total is capped. */
+    femu_rtdb_path_t b, long_path;
+    rt1_path("/b", &b);
+    CHECK(femu_rtdb_path_join(&one, &b, &out) == FEMU_RTDB_OK && rt1_path_is(&out, "/a/b"));
+    CHECK(femu_rtdb_path_child(&root, key, FEMU_RTDB_PATH_CAP_BYTES - 2U, &long_path) == FEMU_RTDB_OK);
+    CHECK(femu_rtdb_path_join(&long_path, &b, &out) == FEMU_RTDB_OK && out.len == FEMU_RTDB_PATH_CAP_BYTES);
+    CHECK(femu_rtdb_path_child(&root, key, FEMU_RTDB_PATH_CAP_BYTES - 1U, &long_path) == FEMU_RTDB_OK);
+    CHECK(femu_rtdb_path_join(&long_path, &b, &out) == FEMU_RTDB_ERR_PATH_TOO_LONG);
+  }
+
+  /* Path order between neighbouring bytes, and a shorter path whose spare bytes are larger. */
+  {
+    femu_rtdb_path_t a, b;
+    rt1_path("/a", &a);
+    rt1_path("/b", &b);
+    CHECK(femu_rtdb_path_cmp(&a, &b) == -1 && femu_rtdb_path_cmp(&b, &a) == 1);
+    rt1_path("/x", &a);
+    a.text[1] = '~';
+    rt1_path("/xa", &b);
+    CHECK(femu_rtdb_path_cmp(&a, &b) == -1 && femu_rtdb_path_cmp(&b, &a) == 1);
+  }
+
+  /* A random digit of 62 increments to 63 without a carry. */
+  {
+    uint8_t digits[3] = {5U, 0U, 62U};
+    CHECK(femu_rtdb_push_id_increment_random(digits, 3U));
+    CHECK(digits[0] == 5U && digits[1] == 0U && digits[2] == 63U);
+    CHECK(femu_rtdb_push_id_increment_random(digits, 3U));
+    CHECK(digits[0] == 5U && digits[1] == 1U && digits[2] == 0U);
+  }
 }

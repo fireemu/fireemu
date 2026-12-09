@@ -12,3 +12,4 @@ test_rtdb_1_push_ids
 test_rtdb_1_server_values
 test_rtdb_1_limits_and_options
 test_rtdb_1_pict_int_keys
+test_rtdb_1_mutation_boundaries
