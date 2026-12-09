@@ -9724,6 +9724,7 @@ static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
 static const char *fs_tc_timestamp_problem(femu_slice_t text) {
   const uint8_t *b = text.ptr;
   size_t n = text.len;
+  // tmt:ignore[comparison-boundary] n >= 0 only reads the byte before an empty text, which is not checked further
   bool offset_ok = (n > 0U && b[n - 1U] == 'Z') || (n > 6U && (b[n - 6U] == '+' || b[n - 6U] == '-') && b[n - 3U] == ':');
   if (!offset_ok) {
     return "Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.";
@@ -9733,16 +9734,19 @@ static const char *fs_tc_timestamp_problem(femu_slice_t text) {
   bool year_zero = false;
   {
     size_t i = 0U;
+    // tmt:ignore[comparison-boundary,integer-threshold] a leading '+' makes year_len at least 1, and a lone '+' year is no digit either way
     if (year_len > 0U && b[0] == '+') i = 1U;
     bool digits = i < year_len;
     bool all_zero = true;
     for (size_t j = i; j < year_len; j++) {
+      // tmt:ignore[comparison-boundary,integer-threshold] the year counts only when every byte is '0', which is a digit whatever the bounds
       if (b[j] < '0' || b[j] > '9') digits = false;
       if (b[j] != '0') all_zero = false;
     }
     year_zero = digits && all_zero;
   }
   size_t fraction = 0U;
+  // tmt:ignore[comparison-boundary,comparison-margin] the text ends in 'Z' or an offset, so its last byte is never the '.'; one more only reads past it
   for (size_t i = 0U; i < n; i++) {
     if (b[i] == '.') {
       for (size_t j = i + 1U; j < n && b[j] >= '0' && b[j] <= '9'; j++) fraction++;
@@ -10081,6 +10085,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   }
 
   /* 5. Firestore REST v1 (`/v1/projects/{project}/databases/{db}/documents...`) */
+  // tmt:ignore[integer-threshold] the slots past the segment count are zeroed, so a fifth one never reads 'documents'
   if (rp.segment_count >= 6U &&
       femu_slice_eq(rp.segments[0], femu_slice_from_cstr("v1")) &&
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("projects")) &&
@@ -10191,6 +10196,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     }
     if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("listCollectionIds"))) {
       /* The parent is the database root or a document, never a collection. */
+      // tmt:ignore[integer-threshold] < 7 differs only at 7, which the parity check refuses as well
       if (rp.segment_count != 6U && (rp.segment_count < 8U || ((rp.segment_count - 6U) % 2U) != 0U)) {
         return reply_svc_err(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -10211,9 +10217,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("partitionQuery"))) {
       /* The parent is the database root (a document below it is an ancestor query, which is
        * refused after the body is read), never a collection. */
+      // tmt:ignore[integer-threshold] < 7 differs only at 7, which the parity check refuses as well
       if (rp.segment_count != 6U && (rp.segment_count < 8U || ((rp.segment_count - 6U) % 2U) != 0U)) {
         return reply_svc_err(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
+      // tmt:ignore[comparison-boundary,integer-threshold] the count is 6 or an even number from 8 here, and the slot past the count is zeroed
       femu_slice_t pq_parent = rp.segment_count > 6U ? rp.segments[6] : femu_slice_from_cstr("");
       return rest_partition_query(svc, proj, db, pq_parent, req->body, admin_bypass, now, arena, out_status,
                                   out_reason, out_content_type, out_body);
@@ -10267,6 +10275,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_svc_err_t qerr = femu_fs_run_query_ex(
           svc, proj, db, &sq, rtree, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped);
       if (qerr != FEMU_SVC_OK) {
+        // tmt:ignore[integer-threshold] a new transaction id is the base64 of its bytes, never a single character
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
         return reply_svc_err_stream(qerr, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -10285,6 +10294,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       (void)sbuf_put_byte(&rb, '[');
       {
         size_t elem = 0U;
+        // tmt:ignore[integer-threshold] a new transaction id is the base64 of its bytes, never a single character
         if (new_tx_b64.len > 0U) {
           (void)sbuf_puts(&rb, "{\"transaction\":\"");
           (void)sbuf_put(&rb, new_tx_b64.ptr, new_tx_b64.len);
@@ -10450,6 +10460,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       /* No documents is an empty stream. */
       size_t bg_cnt = jdocs != NULL ? jdocs->u.array_val.count : 0U;
       femu_slice_t *bg_names = NULL;
+      // tmt:ignore[comparison-boundary] the arena gives a usable pointer for a zero-size request, and nothing is written to it
       if (bg_cnt > 0U) {
         bg_names = (femu_slice_t *)femu_arena_alloc(arena, bg_cnt * sizeof(femu_slice_t));
         if (bg_names == NULL) {
@@ -10469,6 +10480,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             return reply_svc_err_stream(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
           }
           size_t mcnt = jfps->u.array_val.count;
+          // tmt:ignore[comparison-boundary] an empty array gives an empty mask either way, and a mask with no paths projects nothing
           if (mcnt > 0U) {
             femu_slice_t *arr = (femu_slice_t *)femu_arena_alloc(arena, mcnt * sizeof(femu_slice_t));
             if (arr == NULL) {
@@ -10527,6 +10539,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       sbuf_init(&rb, arena, 256U);
       (void)sbuf_put_byte(&rb, '[');
       size_t elem = 0U;
+      // tmt:ignore[integer-threshold] a new transaction id is the base64 of its bytes, never a single character
       if (new_tx_b64.len > 0U) {
         (void)sbuf_puts(&rb, "{\"transaction\":\"");
         (void)sbuf_put(&rb, new_tx_b64.ptr, new_tx_b64.len);
@@ -10708,8 +10721,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     }
 
     /* 5d. Collection routes (`rp.segment_count >= 7`, odd segment count: `CreateDocument` & `ListDocuments`) */
+    // tmt:ignore[integer-threshold] >= 6 adds only 6, which the parity check refuses
     if (rp.custom_method.len == 0U && rp.segment_count >= 7U && ((rp.segment_count - 6U) % 2U) == 1U) {
       femu_slice_t parent_rel = femu_slice_from_cstr("");
+      // tmt:ignore[comparison-boundary,integer-threshold] the count is odd here: 7 builds an empty parent either way, and 9 or more exceeds 8 as well
       if (rp.segment_count > 7U) {
         svc_buf_t pr;
         sbuf_init(&pr, arena, 128U);
@@ -10859,6 +10874,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           return reply_json_err(arena, 404U, "Not Found", "NOT_FOUND", fs_doc_not_found_msg(arena, doc_name),
                                 out_status, out_reason, out_content_type, out_body);
         }
+        // tmt:ignore[comparison-boundary] apply_projection_mask treats a mask with no paths as none
         if (!femu_fs_doc_to_json(&doc, mask.count > 0U ? &mask : NULL, arena, out_body)) {
           return reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }

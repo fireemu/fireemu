@@ -21,7 +21,8 @@
   X(test_mut_firestore_many_orders)         \
   X(test_mut_firestore_list_in_transaction) \
   X(test_mut_firestore_partition_pages)     \
-  X(test_mut_firestore_list_pages)
+  X(test_mut_firestore_list_pages)          \
+  X(test_mut_firestore_rest_routes)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1779,5 +1780,83 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_list_pages(void) {
   (void)snprintf(q, sizeof(q), "orderBy=__name__%%20desc&pageSize=2&pageToken=%s", tok);
   CHECK(mf_req(&e, "GET", FSC_DOCS "/nd", q, "") == 200U);
   CHECK(mf_has(&e, "/nd/a\"") && !fsc_has(e.rb, "/nd/c\"") && !fsc_has(e.rb, "nextPageToken"));
+  mf_env_destroy(&e);
+}
+
+/* --- REST routing: custom methods, parents below a document, masks, a failed query in a transaction --- */
+static FEMU_TEST_NOINLINE void test_mut_firestore_rest_routes(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/a/b", "", "{\"fields\":{\"x\":{\"integerValue\":\"1\"},\"y\":{\"integerValue\":\"2\"}}}") ==
+        200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/a/b/c/in", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/c/out", "", "{\"fields\":{}}") == 200U);
+
+  /* A one-letter custom method is an unknown one, answered like any other. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":nosuchmethod", "", "{}") == 404U);
+  char unknown[512];
+  CHECK(e.rb.len < sizeof(unknown));
+  (void)snprintf(unknown, sizeof(unknown), "%.*s", (int)e.rb.len, (const char *)e.rb.ptr);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":x", "", "{}") == 404U);
+  CHECK(mf_is(&e, unknown));
+
+  /* A collection is no parent: the query is refused, not run at the root. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS "/c:runQuery", "", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}") ==
+        400U);
+  /* Below a document: collection ids, a query and a partition query keep the parent. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS "/a/b:listCollectionIds", "", "{}") == 200U);
+  CHECK(mf_is(&e, "{\"collectionIds\":[\"c\"]}"));
+  CHECK(mf_req(&e, "POST", FSC_DOCS "/a/b:runQuery", "", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}") ==
+        200U);
+  CHECK(mf_has(&e, "/a/b/c/in\"") && !fsc_has(e.rb, "/c/out\""));
+  CHECK(mf_req(&e, "POST", FSC_DOCS "/a/b:partitionQuery", "",
+               "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\",\"allDescendants\":true}]},\"partitionCount\":\"1\"}") ==
+        400U);
+  CHECK(mf_message_is(&e, "Ancestor queries are not supported."));
+
+  /* A mask of one field keeps that field only. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/a/b", "mask.fieldPaths=x", "") == 200U);
+  CHECK(mf_has(&e, "\"x\":") && !fsc_has(e.rb, "\"y\":"));
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/a/b", "", "") == 200U);
+  CHECK(mf_has(&e, "\"x\":") && mf_has(&e, "\"y\":"));
+
+  /* A query that fails inside an existing transaction leaves the transaction alive. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":beginTransaction", "", "{}") == 200U);
+  char tx[256];
+  CHECK(fsc_json_str(e.rb, "transaction", tx, sizeof(tx)));
+  char body[1024];
+  (void)snprintf(body, sizeof(body),
+                 "{\"transaction\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],"
+                 "\"orderBy\":[{\"field\":{\"fieldPath\":\"x\"}}],"
+                 "\"startAt\":{\"values\":[{\"integerValue\":\"1\"},{\"referenceValue\":\"" FSC_NAME "/c/out\"},"
+                 "{\"integerValue\":\"3\"}]}}}",
+                 tx);
+  uint16_t st = mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body);
+  if (st != 400U) fprintf(stderr, "  failing query: %u %.*s\n", (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+  CHECK(st == 400U);
+  (void)snprintf(body, sizeof(body),
+                 "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/c/out\",\"fields\":{}}}]}", tx);
+  st = mf_req(&e, "POST", FSC_DOCS ":commit", "", body);
+  if (st != 200U) fprintf(stderr, "  commit: %u %.*s\n", (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+  CHECK(st == 200U);
+
+  /* DELETE of the documents root is not routed here at all (the server answers it), unlike a
+   * DELETE of a collection, which is a malformed document name. */
+  {
+    femu_http1_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.method = femu_slice_from_cstr("DELETE");
+    req.path_raw = femu_slice_from_cstr(FSC_DOCS);
+    req.headers[0].name = femu_slice_from_cstr("authorization");
+    req.headers[0].value = femu_slice_from_cstr("Bearer owner");
+    req.header_count = 1U;
+    femu_http_header_t xh[12];
+    size_t xhc = 0U;
+    uint16_t rst = 0U;
+    const char *rsn = NULL, *ct = NULL;
+    CHECK(!femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.now, &e.arena, &rst, &rsn, &ct, xh,
+                                        &xhc, &e.rb));
+  }
+  CHECK(mf_req(&e, "DELETE", FSC_DOCS "/c", "", "") == 400U);
   mf_env_destroy(&e);
 }
