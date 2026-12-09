@@ -36,7 +36,8 @@
   X(test_strict_storage4_resumable_checksums)          \
   X(test_strict_storage4_resumable_running_hashes)     \
   X(test_strict_storage4_unframed_stamps)              \
-  X(test_strict_storage4_checksum_profiles)
+  X(test_strict_storage4_checksum_profiles)            \
+  X(test_strict_storage4_ac_legacy_port_binding)
 
 #define A4_BUCKET "demo-app.appspot.com"
 #define A4_APP "1:1234567890:web:local-test-app"
@@ -1606,6 +1607,50 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_unframed_stamps(void) {
     CHECK((s2_header("x-content-type-options") != NULL) == (strict != 0));
     a4_close(&a);
   }
+}
+
+/* Security regression: the generic data-port dispatcher (`femu_services_dispatch_http1`) shares the resumable session
+ * table, so a session an `enforced` admission bound to one app is not continued there by another app either. */
+static FEMU_TEST_NOINLINE void test_strict_storage4_ac_legacy_port_binding(void) {
+  a4_env_t a;
+  a4_open(&a, "enforced");
+  const char *token = a4_token(&a);
+  CHECK(a4_start_resumable(&a, "legacy.bin", token) == 200U);
+  const char *session = a4_session_path(&a);
+  const char *other = a4_token_at(&a, "demo-app", A4_SECOND_APP, A4_START);
+  const char *const k_commands[] = {"upload, finalize", "cancel"};
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_http1_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.method = femu_slice_from_cstr("POST");
+    const char *q = strchr(session, '?');
+    CHECK(q != NULL);
+    req.path_raw = femu_slice_from_bytes((const uint8_t *)session, (size_t)(q - session));
+    req.query_raw = femu_slice_from_cstr(q + 1);
+    req.body = femu_slice_from_cstr("abcdef");
+    size_t n = 0U;
+    req.headers[n++] = (femu_http_header_t){femu_slice_from_cstr("Host"), femu_slice_from_cstr(A4_HOST)};
+    req.headers[n++] = (femu_http_header_t){femu_slice_from_cstr("x-goog-upload-protocol"), femu_slice_from_cstr("resumable")};
+    req.headers[n++] = (femu_http_header_t){femu_slice_from_cstr("x-goog-upload-command"), femu_slice_from_cstr(k_commands[i])};
+    req.headers[n++] = (femu_http_header_t){femu_slice_from_cstr("x-goog-upload-offset"), femu_slice_from_cstr("0")};
+    req.headers[n++] = (femu_http_header_t){femu_slice_from_cstr("X-Firebase-AppCheck"), femu_slice_from_cstr(other)};
+    req.header_count = n;
+    uint16_t status = 0U;
+    const char *reason = NULL, *ct = NULL;
+    femu_http_header_t xh[16];
+    size_t xn = 0U;
+    femu_slice_t body;
+    CHECK(femu_services_dispatch_http1(&a.e.svc, &req, femu_slice_from_cstr("demo-app"),
+                                       femu_i128_from_sec_nanos(a.now, 0U), &a.e.arena, &status, &reason, &ct, xh, &xn,
+                                       &body));
+    CHECK(status == 403U);
+    CHECK(strstr(a4_cstr(&a, body), "APP_CHECK_INVALID") != NULL);
+  }
+  /* The session is untouched: its owner app still completes it on the Storage port. */
+  CHECK(a4_req(&a, "POST", session,
+               A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "0"}), token,
+               "abcdef") == 200U);
+  a4_close(&a);
 }
 
 /* The capability setter: an over-long capability is refused and leaves the previous one in place; clearing it

@@ -1846,9 +1846,13 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                              "Invalid percent-encoding or UTF-8 in object name",
                              out_status, out_reason, out_content_type, out_body);
   }
-  if (!femu_appcheck_gate_storage_http1(svc->appcheck, req, default_project_id, is_gcs, admin_bypass, now, arena,
-                                        out_status, out_reason, out_content_type, out_body)) {
-    return true; /* App Check denied the request before the rules and any mutation */
+  /* App Check before the rules and any mutation. What it admitted is kept: this dispatcher shares the resumable
+   * session table with the Storage port, so a session bound to one app is continued here by that app only. */
+  femu_appcheck_storage_request_t ac_request = {is_gcs, is_gcs, admin_bypass, false, req->method};
+  femu_appcheck_storage_admission_t admitted;
+  if (!femu_appcheck_gate_storage_request(svc->appcheck, req, default_project_id, &ac_request, now, arena, &admitted,
+                                          out_status, out_reason, out_content_type, out_body)) {
+    return true;
   }
   if (is_gcs && !admin_bypass) {
     return femu_services_reply_svc_err(
@@ -2081,6 +2085,10 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       return reply_storage_err(false, arena, 404U, "Not Found", "notFound",
                                "Upload session not found",
                                out_status, out_reason, out_content_type, out_body);
+    }
+    if (!femu_appcheck_storage_may_continue(&admitted, u->ac_bound, u->ac_app_id, u->ac_epoch)) {
+      return femu_appcheck_storage_foreign_session(false, arena, out_status, out_reason, out_content_type, out_body) ||
+             true;
     }
 
     /* Verify or recover starter principal bound at `start` */
@@ -2409,6 +2417,10 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       return reply_storage_err(true, arena, 404U, "Not Found", "notFound",
                                "Upload session not found",
                                out_status, out_reason, out_content_type, out_body);
+    }
+    if (!femu_appcheck_storage_may_continue(&admitted, u->ac_bound, u->ac_app_id, u->ac_epoch)) {
+      return femu_appcheck_storage_foreign_session(true, arena, out_status, out_reason, out_content_type, out_body) ||
+             true;
     }
 
     if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
