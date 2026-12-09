@@ -31,7 +31,8 @@
   X(test_strict_storage4_ac_transport_evidence)         \
   X(test_strict_storage4_ac_preflight)                  \
   X(test_strict_storage4_ac_hostile_input)              \
-  X(test_strict_storage4_ac_capability_setter)
+  X(test_strict_storage4_ac_capability_setter)         \
+  X(test_strict_storage4_ac_admission_conjunction)
 
 #define A4_BUCKET "demo-app.appspot.com"
 #define A4_APP "1:1234567890:web:local-test-app"
@@ -931,12 +932,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_observation_labels(void) 
   femu_appcheck_destroy(ac);
 }
 
-/* Ports `every_json_api_route_is_server_side_and_no_other_route_is` (app_check_storage.rs:1967). */
-static FEMU_TEST_NOINLINE void test_strict_storage4_ac_routes(void) {
-  static const struct {
-    const char *method, *path;
-    bool json_api;
-  } k_routes[] = {
+/* The reference's route table (`server_side_properties::routes`): method, path, a Cloud Storage JSON API route. */
+static const struct {
+  const char *method, *path;
+  bool json_api;
+} k_a4_routes[] = {
       {"GET", "/storage/v1/b/" A4_BUCKET "/o", true},
       {"GET", "/storage/v1/b/" A4_BUCKET "/o/p%2Fo.txt", true},
       {"GET", "/download/storage/v1/b/" A4_BUCKET "/o/p%2Fo.txt?alt=media", true},
@@ -958,16 +958,19 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_routes(void) {
       {"GET", "/v0", false},
       {"POST", "/storage/v1/not-implemented", false},
       {"DELETE", "/" A4_BUCKET "/p/o.txt", false},
-  };
+};
+
+/* Ports `every_json_api_route_is_server_side_and_no_other_route_is` (app_check_storage.rs:1967). */
+static FEMU_TEST_NOINLINE void test_strict_storage4_ac_routes(void) {
   static const char *const k_modes[] = {"loopback", "capability"};
   for (size_t m = 0U; m < 2U; m++) {
     a4_env_t a;
     a4_open_with(&a, "enforced", k_modes[m], true);
-    for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
-      (void)a4_req(&a, k_routes[i].method, k_routes[i].path, A4_NONE, NULL, "");
+    for (size_t i = 0U; i < sizeof(k_a4_routes) / sizeof(k_a4_routes[0]); i++) {
+      (void)a4_req(&a, k_a4_routes[i].method, k_a4_routes[i].path, A4_NONE, NULL, "");
       bool admitted = !a4_app_check_required(&a);
-      if (admitted != (m == 0U && k_routes[i].json_api)) {
-        fprintf(stderr, "a4: %s: %s %s -> %u %.*s\n", k_modes[m], k_routes[i].method, k_routes[i].path, g_s2.status,
+      if (admitted != (m == 0U && k_a4_routes[i].json_api)) {
+        fprintf(stderr, "a4: %s: %s %s -> %u %.*s\n", k_modes[m], k_a4_routes[i].method, k_a4_routes[i].path, g_s2.status,
                 (int)g_s2.body.len, (const char *)g_s2.body.ptr);
         CHECK(false);
       }
@@ -1327,6 +1330,54 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_hostile_input(void) {
   CHECK(a4_req(&a, "DELETE", target, A4_NONE, NULL, "") == 403U);
   CHECK(a4_exists(&a, "tokened.txt"));
   a4_close(&a);
+}
+
+/* Ports `admission_is_the_conjunction_of_route_peer_and_browser_evidence` (app_check_storage.rs:2036), over the whole
+ * product instead of samples: every route of the table x each subset of the five browser evidence fields x
+ * `Sec-Fetch-Mode` x an end user's `Firebase` credential x four hosts x `loopback`/`capability`, under `enforced`
+ * without an App Check token. A request is admitted exactly when it is a JSON API route without browser evidence or
+ * client credential, its host is loopback and the setting is `loopback`. The reference's `remote` factor does not
+ * apply: the C listener binds loopback only (verification/pict/storage-appcheck-admission.pict is its pairwise
+ * model; this test covers every one of its rows). */
+static FEMU_TEST_NOINLINE void test_strict_storage4_ac_admission_conjunction(void) {
+  static const char *const k_evidence[5][2] = {{"origin", "http://127.0.0.1:5173"},
+                                                {"sec-fetch-site", "same-origin"},
+                                                {"sec-fetch-dest", "empty"},
+                                                {"referer", "http://127.0.0.1:5173/"},
+                                                {"cookie", "session=1"}};
+  static const char *const k_hosts[4] = {"127.0.0.1:9199", "localhost:9199", "evil.example:9199", NULL};
+  static const char *const k_modes[2] = {"loopback", "capability"};
+  size_t admitted_count = 0U;
+  for (size_t m = 0U; m < 2U; m++) {
+    for (size_t r = 0U; r < sizeof(k_a4_routes) / sizeof(k_a4_routes[0]); r++) {
+      a4_env_t a;
+      a4_open_with(&a, "enforced", k_modes[m], true);
+      for (unsigned bits = 0U; bits < 128U; bits++) {
+        for (size_t h = 0U; h < 4U; h++) {
+          s2_hdr_t extra[7];
+          size_t n = 0U;
+          for (size_t e = 0U; e < 5U; e++) {
+            if ((bits & (1U << e)) != 0U) extra[n++] = (s2_hdr_t){k_evidence[e][0], k_evidence[e][1]};
+          }
+          bool sec_fetch_mode = (bits & 32U) != 0U, client_credential = (bits & 64U) != 0U;
+          if (sec_fetch_mode) extra[n++] = (s2_hdr_t){"sec-fetch-mode", "cors"};
+          if (client_credential) extra[n++] = (s2_hdr_t){"authorization", "Firebase not-a-real-token"};
+          (void)a4_send(&a, k_hosts[h], k_a4_routes[r].method, k_a4_routes[r].path, extra, n, NULL, 0U, "", 0U);
+          bool admitted = !a4_app_check_required(&a);
+          bool expected = m == 0U && k_a4_routes[r].json_api && (bits & 31U) == 0U && !client_credential && h < 2U;
+          if (admitted != expected) {
+            fprintf(stderr, "a4: %s %s %s bits=%u host=%s -> %u\n", k_modes[m], k_a4_routes[r].method,
+                    k_a4_routes[r].path, bits, k_hosts[h] != NULL ? k_hosts[h] : "(none)", g_s2.status);
+            CHECK(false);
+          }
+          admitted_count += admitted ? 1U : 0U;
+        }
+      }
+      a4_close(&a);
+    }
+  }
+  /* 13 JSON API routes x 2 (`Sec-Fetch-Mode`) x 2 loopback hosts under `loopback`. */
+  CHECK(admitted_count == 13U * 2U * 2U);
 }
 
 /* The capability setter: an over-long capability is refused and leaves the previous one in place; clearing it

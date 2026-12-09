@@ -1,0 +1,10 @@
+Route	Evidence	SecFetchMode	ClientCredential	Host	ServerRequests
+json_list	none	absent	absent	ipv4_loopback	loopback
+json_upload	none	cors	absent	localhost	loopback
+json_list	none	absent	absent	ipv4_loopback	capability
+json_object	origin	absent	absent	ipv4_loopback	loopback
+json_object	none	absent	firebase	ipv4_loopback	loopback
+fb_object	none	absent	absent	ipv4_loopback	loopback
+xml_get	none	absent	absent	localhost	loopback
+json_list	none	absent	absent	foreign	loopback
+json_list	none	absent	absent	absent	loopback
