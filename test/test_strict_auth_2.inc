@@ -1,0 +1,200 @@
+/* Strict-profile compatibility of Auth, second unit: the Auth settings of the configuration
+   (`daemon.authProjectNumbers`, `auth.apiKeys`, `auth.idTokenSigning`, `auth.customTokenSigners`) and the strict
+   answers of the account, credential and token routes that the production recordings R5 (auth-account) and R6
+   (auth-credential) compare. test/test_main.c includes this file after test_strict_auth_config.inc, whose `sac_*`
+   helpers it shares; each suite is listed in FEMU_TEST_SUITES_STRICT_AUTH_2 and in test/suites/63-strict-auth-2.suite. */
+
+#define FEMU_TEST_SUITES_STRICT_AUTH_2(X) \
+  X(test_strict_auth_2_config)
+
+/* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
+   material only and signs nothing outside these tests. */
+static const femu_rsa2048_key_t kSa2TestSigner = {
+    {0x5af6df690d550d49ULL, 0xfe8ef7ba77004606ULL, 0xb09e94a46f605133ULL, 0x0325d8e737374688ULL,
+     0x931776abd3a5d75fULL, 0x25b924a4ae397983ULL, 0x01ac52e617987769ULL, 0xc243c9c1afaed125ULL,
+     0x4256443ee92a0cb0ULL, 0x316de9b330d54982ULL, 0x1ef26a45302b235cULL, 0xe91317900a894865ULL,
+     0xd5a7f5b224223407ULL, 0x7369e0ee9ce88bf4ULL, 0xac58df891388b82aULL, 0x63a8aac905818caeULL,
+     0x622b9ebdeb3b7baeULL, 0x710572069d659123ULL, 0xcfc2e59f03e9a63cULL, 0x840db48fbbf1796dULL,
+     0x057d1a5765581197ULL, 0x62474770d1a4a9f4ULL, 0xbedf6fc78f74788dULL, 0xe53f9661fc512eccULL,
+     0x1f627179e234ad8bULL, 0xfa60ea04c1df3346ULL, 0x0ddca98610f562c7ULL, 0x8d20c3bef2679b72ULL,
+     0x6e04a34f86dd090dULL, 0xa833fa978ad77f8dULL, 0x36a35c00b79eb87dULL, 0xd0cdd72dfaf54ecbULL},
+    {0xdba5222c9461bc19ULL, 0xbe8c266b856e41c7ULL, 0x23ee7d6668263e88ULL, 0xb562d0e7db48d093ULL,
+     0x8012f2b4809b4c1aULL, 0xd1a24a0a676b0b2eULL, 0x26a2898602627121ULL, 0x621e9f00ed06e2a8ULL,
+     0x3cda2c649f7eac3bULL, 0xb87448b0a02b2022ULL, 0xb8d2f13db1b8917aULL, 0x1b1dd7414f3ede69ULL,
+     0x8cc9be615013cc6eULL, 0x38692ee0949c3a95ULL, 0x70a76093c0c20a1dULL, 0xef1efcbeef4cb09fULL,
+     0xea6e93d60f83c5d3ULL, 0x1ed5f3edfef8ec09ULL, 0x9cc3356465ba8581ULL, 0x2641e549eb38d9c2ULL,
+     0x3e7dc6d29b04b8beULL, 0x6cb92dc1e0087b50ULL, 0x32f831c745df8512ULL, 0x455d99e3091533cbULL,
+     0xc1ce590e03a90c10ULL, 0x9d15f8b23ce2a74eULL, 0x147cf8cfe1bf85e7ULL, 0xd4f7395683e77984ULL,
+     0x4edf652c7f7c93a1ULL, 0x378926aa1401f6bbULL, 0xb2b04fa0f1cb164fULL, 0xae762e82669b2c58ULL}};
+
+/* The JWK set of the test signer, `{"keys":[{"kty":"RSA","alg":"RS256",["kid":<kid>,]"n":...,"e":"AQAB"}]}`. */
+static const char *sa2_signer_jwks(femu_arena_t *arena, const char *kid) {
+  uint8_t n_be[FEMU_RSA2048_BYTES];
+  femu_rsa2048_public_modulus(&kSa2TestSigner, n_be);
+  femu_slice_t n64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(n_be, sizeof(n_be)), arena, &n64) == FEMU_CRYPTO_OK);
+  size_t cap = n64.len + 256U;
+  char *out = (char *)femu_arena_alloc(arena, cap);
+  CHECK(out != NULL);
+  int w = snprintf(out, cap, "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"RS256\",%s%s%s\"n\":\"%.*s\",\"e\":\"AQAB\"}]}",
+                   kid != NULL ? "\"kid\":\"" : "", kid != NULL ? kid : "", kid != NULL ? "\"," : "", (int)n64.len,
+                   (const char *)n64.ptr);
+  CHECK(w > 0 && (size_t)w < cap);
+  return out;
+}
+
+/* Parses `doc`; `notes` (when given) collects what the configuration says this build ignores. */
+static bool sa2_parse(const char *doc, femu_config_t *cfg, char *err, size_t cap, char *notes) {
+  err[0] = '\0';
+  if (notes != NULL) notes[0] = '\0';
+  return femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", cfg, notes != NULL ? ci_collect_note : NULL,
+                           notes, err, cap);
+}
+
+/* The reference's refusals of the daemon and auth keys this unit reads (config.rs 5513-5542, 6832-6905,
+   custom_token.rs 85-200), each refused with nothing kept; then every key at once. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_config(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  static const struct {
+    const char *doc;
+    const char *error;
+  } k_refusals[] = {
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":[]}}", "daemon.authProjectNumbers must be an object"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"Demo\":\"1\"}}}",
+       "invalid Auth project ID in number mapping"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"\":\"1\"}}}", "invalid Auth project ID in number mapping"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"a_b\":\"1\"}}}",
+       "invalid Auth project ID in number mapping"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\\u0000\":\"1\"}}}",
+       "invalid Auth project ID in number mapping"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":1}}}",
+       "Auth project number must be a positive decimal string within u64"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":\"0\"}}}",
+       "Auth project number must be a positive decimal string within u64"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":\"012\"}}}",
+       "Auth project number must be a positive decimal string within u64"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":\"\"}}}",
+       "Auth project number must be a positive decimal string within u64"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":\"12a\"}}}",
+       "Auth project number must be a positive decimal string within u64"},
+      {"{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":\"18446744073709551616\"}}}",
+       "Auth project number must be a positive decimal string within u64"},
+      {"{\"schemaVersion\":1,\"auth\":{\"idTokenSigning\":1}}", "auth.idTokenSigning must be a string"},
+      {"{\"schemaVersion\":1,\"auth\":{\"idTokenSigning\":\"rsa\"}}", "unknown auth.idTokenSigning \"rsa\""},
+      {"{\"schemaVersion\":1,\"auth\":{\"idTokenSigning\":\"\"}}", "unknown auth.idTokenSigning \"\""},
+      {"{\"schemaVersion\":1,\"auth\":{\"apiKeys\":[]}}", "auth.apiKeys must be a non-empty array of keys"},
+      {"{\"schemaVersion\":1,\"auth\":{\"apiKeys\":\"k\"}}", "auth.apiKeys must be a non-empty array of keys"},
+      {"{\"schemaVersion\":1,\"auth\":{\"apiKeys\":[\"\"]}}",
+       "auth.apiKeys entries must be non-empty strings of [A-Za-z0-9._-]"},
+      {"{\"schemaVersion\":1,\"auth\":{\"apiKeys\":[\"ok\",\"a b\"]}}",
+       "auth.apiKeys entries must be non-empty strings of [A-Za-z0-9._-]"},
+      {"{\"schemaVersion\":1,\"auth\":{\"apiKeys\":[\"a\\u0000\"]}}",
+       "auth.apiKeys entries must be non-empty strings of [A-Za-z0-9._-]"},
+      {"{\"schemaVersion\":1,\"auth\":{\"apiKeys\":[7]}}",
+       "auth.apiKeys entries must be non-empty strings of [A-Za-z0-9._-]"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":[]}}", "auth.customTokenSigners must be an object"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"someone@example.com\":{}}}}",
+       "auth.customTokenSigners: \"someone@example.com\" is not a service-account address"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"no-at-sign\":{}}}}",
+       "auth.customTokenSigners: \"no-at-sign\" is not a service-account address"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"a@.iam.gserviceaccount.com\":{}}}}",
+       "auth.customTokenSigners: \"a@.iam.gserviceaccount.com\" is not a service-account address"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"@appspot.gserviceaccount.com\":{}}}}",
+       "auth.customTokenSigners: \"@appspot.gserviceaccount.com\" is not a service-account address"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: expected a JWK set with at least one key"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"p@appspot.gserviceaccount.com\":[]}}}",
+       "auth.customTokenSigners: p@appspot.gserviceaccount.com: expected a JWK set with at least one key"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[{\"kty\":"
+       "\"EC\"}]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: every key must have kty RSA"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[7]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: every key must have kty RSA"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[{\"kty\":"
+       "\"RSA\",\"alg\":\"RS512\"}]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: every key must be an RS256 key"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[{\"kty\":"
+       "\"RSA\",\"e\":\"AQAB\"}]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: every key needs a base64url n"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[{\"kty\":"
+       "\"RSA\",\"n\":\"AQAB\",\"e\":\"!\"}]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: every key needs a base64url e"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[{\"kty\":"
+       "\"RSA\",\"n\":\"AQAB\",\"e\":\"AQAB\"}]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: every RSA key must be at least 2048 bits"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[{\"kty\":"
+       "\"RSA\",\"n\":\"AQAC\",\"e\":\"AQAB\"}]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: an RSA public key is not valid"},
+      {"{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[{\"kty\":"
+       "\"RSA\",\"n\":\"AQAB\",\"e\":\"Ag\"}]}}}}",
+       "auth.customTokenSigners: s@p.iam.gserviceaccount.com: an RSA public key is not valid"},
+  };
+  for (size_t i = 0U; i < sizeof(k_refusals) / sizeof(k_refusals[0]); i++) {
+    femu_config_t cfg;
+    char err[512];
+    bool ok = sa2_parse(k_refusals[i].doc, &cfg, err, sizeof(err), NULL);
+    if (ok || strcmp(err, k_refusals[i].error) != 0) {
+      fprintf(stderr, "refusal %zu: %s -> %s\n", i, k_refusals[i].doc, ok ? "(accepted)" : err);
+    }
+    CHECK(!ok && strcmp(err, k_refusals[i].error) == 0);
+    CHECK(cfg.auth_arena == NULL);
+  }
+
+  /* Every key this unit reads, at once: nothing of it is noted as ignored, and the profile points at its values. */
+  const char *jwks = sa2_signer_jwks(&arena, "k1");
+  char doc[4096];
+  int w = snprintf(doc, sizeof(doc),
+                   "{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,"
+                   "\"daemon\":{\"authProjectNumbers\":{\"demo-a\":\"123456789012\",\"b-2\":\"18446744073709551615\"}},"
+                   "\"auth\":{\"idTokenSigning\":\"session-rsa\",\"apiKeys\":[\"fake-api-key\",\"A.b_c-9\"],"
+                   "\"customTokenSigners\":{\"signer@demo-a.iam.gserviceaccount.com\":%s,"
+                   "\"demo-a@appspot.gserviceaccount.com\":%s}}}",
+                   jwks, sa2_signer_jwks(&arena, NULL));
+  CHECK(w > 0 && (size_t)w < sizeof(doc));
+  femu_config_t cfg;
+  char err[512];
+  char notes[4096];
+  if (!sa2_parse(doc, &cfg, err, sizeof(err), notes)) fprintf(stderr, "%s\n", err);
+  CHECK(err[0] == '\0' && notes[0] == '\0');
+  const femu_profile_t *p = &cfg.profile;
+  CHECK(p->id_token_signing_session_rsa);
+  CHECK(p->auth_project_number_count == 2U);
+  /* Members come in key order, as the reference's map keeps them. */
+  CHECK(femu_slice_eq(p->auth_project_numbers[0].project, femu_slice_from_cstr("b-2")) &&
+        p->auth_project_numbers[0].number == UINT64_MAX);
+  CHECK(femu_slice_eq(p->auth_project_numbers[1].project, femu_slice_from_cstr("demo-a")) &&
+        p->auth_project_numbers[1].number == 123456789012ULL);
+  CHECK(p->auth_api_key_count == 2U && femu_slice_eq(p->auth_api_keys[0], femu_slice_from_cstr("fake-api-key")) &&
+        femu_slice_eq(p->auth_api_keys[1], femu_slice_from_cstr("A.b_c-9")));
+  CHECK(p->auth_custom_token_signer_count == 2U);
+  uint8_t n_be[FEMU_RSA2048_BYTES];
+  femu_rsa2048_public_modulus(&kSa2TestSigner, n_be);
+  CHECK(femu_slice_eq(p->auth_custom_token_signers[1].service_account,
+                      femu_slice_from_cstr("signer@demo-a.iam.gserviceaccount.com")));
+  CHECK(femu_slice_eq(p->auth_custom_token_signers[1].kid, femu_slice_from_cstr("k1")));
+  CHECK(memcmp(p->auth_custom_token_signers[1].n_be, n_be, sizeof(n_be)) == 0);
+  CHECK(femu_slice_eq(p->auth_custom_token_signers[0].service_account,
+                      femu_slice_from_cstr("demo-a@appspot.gserviceaccount.com")));
+  CHECK(p->auth_custom_token_signers[0].kid.len == 0U);
+  CHECK(memcmp(p->auth_custom_token_signers[0].n_be, n_be, sizeof(n_be)) == 0);
+  CHECK(cfg.auth_arena != NULL);
+  femu_config_destroy(&cfg);
+  CHECK(cfg.auth_arena == NULL);
+
+  /* The other signing mode, and a repeated project (the last number stands, as in the reference's map). */
+  CHECK(sa2_parse("{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":\"5\",\"q\":\"6\",\"p\":\"7\"}},"
+                  "\"auth\":{\"idTokenSigning\":\"unsigned-emulator\"}}",
+                  &cfg, err, sizeof(err), notes));
+  CHECK(!cfg.profile.id_token_signing_session_rsa && cfg.profile.auth_project_number_count == 2U);
+  CHECK(femu_slice_eq(cfg.profile.auth_project_numbers[0].project, femu_slice_from_cstr("p")) &&
+        cfg.profile.auth_project_numbers[0].number == 7U && cfg.profile.auth_project_numbers[1].number == 6U);
+  femu_config_destroy(&cfg);
+  /* Without these keys nothing is allocated and the profile names nothing. */
+  CHECK(sa2_parse("{\"schemaVersion\":1,\"auth\":{}}", &cfg, err, sizeof(err), notes));
+  CHECK(cfg.auth_arena == NULL && cfg.profile.auth_api_key_count == 0U && cfg.profile.auth_api_keys == NULL &&
+        cfg.profile.auth_custom_token_signer_count == 0U && cfg.profile.auth_project_number_count == 0U &&
+        !cfg.profile.id_token_signing_session_rsa);
+  femu_config_destroy(&cfg);
+  femu_arena_destroy(&arena);
+}

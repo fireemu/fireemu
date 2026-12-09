@@ -281,7 +281,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
       "\"rules\":{\"source\":\"firestore.rules\"},"
       "\"storage\":{\"rules\":\"/abs/storage.rules\",\"undeclaredBuckets\":\"create\"},"
       "\"functions\":{\"source\":\"functions\",\"taskNameReuse\":\"retained\",\"runner\":\"x\"},"
-      "\"auth\":{\"improvedEmailPrivacy\":false,\"apiKeys\":[\"k\"]},"
+      "\"auth\":{\"improvedEmailPrivacy\":false,\"logActionCodes\":true},"
       "\"firestore\":{\"rules\":\"ignored.rules\",\"edition\":\"standard\"},"
       "\"appCheck\":{\"enabled\":true,\"debugTokens\":\"any\",\"apps\":[]}}";
   femu_config_t cfg;
@@ -312,7 +312,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
       "daemon.hubPort is not implemented by femu_cli and is ignored\n"
       "daemon.uiPort is not implemented by femu_cli and is ignored\n"
       "functions.runner is not implemented by femu_cli and is ignored\n"
-      "auth.apiKeys is not implemented by femu_cli and is ignored\n";
+      "auth.logActionCodes is not implemented by femu_cli and is ignored\n";
   if (strcmp(notes, k_notes) != 0) fprintf(stderr, "notes:\n%s", notes);
   CHECK(strcmp(notes, k_notes) == 0);
   femu_config_destroy(&cfg);

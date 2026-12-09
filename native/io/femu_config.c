@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_crypto.h"
 #include "femu_json.h"
 
 /* Reference `crates/fireemu/src/config.rs`: `KNOWN_TOP_LEVEL` (4834), `DAEMON_KEYS` (2819), `FUNCTIONS_KEYS` (2873),
@@ -303,6 +304,65 @@ static bool read_port(cfg_ctx_t *c, const femu_json_val_t *d, const char *name, 
   return true;
 }
 
+/* The arena that keeps the Auth settings the profile points at, made on first use. */
+static femu_arena_t *auth_arena(cfg_ctx_t *c) {
+  if (c->cfg->auth_arena != NULL) return c->cfg->auth_arena;
+  femu_arena_t *arena = (femu_arena_t *)malloc(sizeof(*arena));
+  if (arena == NULL) return NULL;
+  if (!femu_arena_init(arena, 4096U)) {
+    free(arena);
+    return NULL;
+  }
+  c->cfg->auth_arena = arena;
+  return arena;
+}
+
+static bool auth_copy(cfg_ctx_t *c, femu_slice_t s, femu_slice_t *out) {
+  femu_arena_t *arena = auth_arena(c);
+  uint8_t *p = arena != NULL ? (uint8_t *)femu_arena_alloc(arena, s.len + 1U) : NULL;
+  if (p == NULL) return false;
+  if (s.len > 0U) memcpy(p, s.ptr, s.len);
+  p[s.len] = '\0';
+  *out = femu_slice_from_bytes(p, s.len);
+  return true;
+}
+
+/* `parse_auth_project_numbers` (config.rs 5513-5542): project IDs of lowercase letters, digits and `-`, numbers
+ * as positive decimal strings without a leading zero that fit u64. */
+static bool read_auth_project_numbers(cfg_ctx_t *c, const femu_json_val_t *v) {
+  femu_profile_t *p = &c->cfg->profile;
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon.authProjectNumbers must be an object");
+  size_t count = v->u.object_val.count;
+  femu_arena_t *arena = auth_arena(c);
+  femu_profile_project_number_t *rows =
+      arena != NULL ? (femu_profile_project_number_t *)femu_arena_alloc(arena, (count + 1U) * sizeof(*rows)) : NULL;
+  if (rows == NULL) return cfg_fail(c, "out of memory");
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t project = v->u.object_val.members[i].key;
+    bool project_ok = project.len > 0U;
+    for (size_t k = 0U; project_ok && k < project.len; k++) {
+      uint8_t ch = project.ptr[k];
+      project_ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-';
+    }
+    if (!project_ok) return cfg_fail(c, "invalid Auth project ID in number mapping");
+    const femu_json_val_t *n = v->u.object_val.members[i].value;
+    uint64_t number = 0U;
+    bool number_ok = n->kind == FEMU_JSON_STRING && n->u.str_val.len > 0U && n->u.str_val.ptr[0] != '0';
+    for (size_t k = 0U; number_ok && k < n->u.str_val.len; k++) {
+      uint8_t d = n->u.str_val.ptr[k];
+      number_ok = d >= '0' && d <= '9' && number <= (UINT64_MAX - (uint64_t)(d - '0')) / 10U;
+      if (number_ok) number = number * 10U + (uint64_t)(d - '0');
+    }
+    if (!number_ok) return cfg_fail(c, "Auth project number must be a positive decimal string within u64");
+    /* The parser keeps members sorted with the last of a repeated key, as the reference's map does. */
+    if (!auth_copy(c, project, &rows[i].project)) return cfg_fail(c, "out of memory");
+    rows[i].number = number;
+  }
+  p->auth_project_numbers = rows;
+  p->auth_project_number_count = count;
+  return true;
+}
+
 static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_config_t *cfg = c->cfg;
   const femu_json_val_t *d = member(root, "daemon");
@@ -326,6 +386,8 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     cfg->has_clock_start = true;
   }
+  const femu_json_val_t *numbers = member(d, "authProjectNumbers");
+  if (numbers != NULL && !read_auth_project_numbers(c, numbers)) return false;
   /* `clock_frozen`: `daemon.clock` decides; without it a pinned start stands still. */
   cfg->clock_frozen = cfg->has_clock_start;
   const femu_json_val_t *mode = member(d, "clock");
@@ -339,7 +401,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
   }
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "clockStart",
-                                       "clock"};
+                                       "clock", "authProjectNumbers"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -413,19 +475,160 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   return true;
 }
 
-static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root) {
+/* `auth.apiKeys` (config.rs 6850-6872): a non-empty array of non-empty `[A-Za-z0-9._-]` strings. */
+static bool read_auth_api_keys(cfg_ctx_t *c, const femu_json_val_t *v) {
+  femu_profile_t *p = &c->cfg->profile;
+  if (v->kind != FEMU_JSON_ARRAY || v->u.array_val.count == 0U) {
+    return cfg_fail(c, "auth.apiKeys must be a non-empty array of keys");
+  }
+  size_t count = v->u.array_val.count;
+  femu_arena_t *arena = auth_arena(c);
+  femu_slice_t *keys = arena != NULL ? (femu_slice_t *)femu_arena_alloc(arena, count * sizeof(*keys)) : NULL;
+  if (keys == NULL) return cfg_fail(c, "out of memory");
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *k = &v->u.array_val.items[i];
+    bool ok = k->kind == FEMU_JSON_STRING && k->u.str_val.len > 0U;
+    for (size_t j = 0U; ok && j < k->u.str_val.len; j++) {
+      uint8_t ch = k->u.str_val.ptr[j];
+      ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' ||
+           ch == '_' || ch == '-';
+    }
+    if (!ok) return cfg_fail(c, "auth.apiKeys entries must be non-empty strings of [A-Za-z0-9._-]");
+    if (!auth_copy(c, k->u.str_val, &keys[i])) return cfg_fail(c, "out of memory");
+  }
+  p->auth_api_keys = keys;
+  p->auth_api_key_count = count;
+  return true;
+}
+
+/* The project of a service-account address (`service_account_project`, custom_token.rs 70-77):
+ * `name@<project>.iam.gserviceaccount.com` or `<project>@appspot.gserviceaccount.com`. */
+static bool service_account_address(femu_slice_t address) {
+  const uint8_t *at = address.len > 0U ? (const uint8_t *)memchr(address.ptr, '@', address.len) : NULL;
+  if (at == NULL) return false;
+  size_t local = (size_t)(at - address.ptr);
+  femu_slice_t domain = femu_slice_from_bytes(at + 1U, address.len - local - 1U);
+  static const char kIam[] = ".iam.gserviceaccount.com";
+  size_t iam = sizeof(kIam) - 1U;
+  if (domain.len > iam && memcmp(domain.ptr + domain.len - iam, kIam, iam) == 0) return true;
+  return local > 0U && femu_slice_eq(domain, femu_slice_from_cstr("appspot.gserviceaccount.com"));
+}
+
+/* One JWK of a signer (`parse_jwk`, custom_token.rs 176-200). This build verifies RS256 with 2048-bit keys and the
+ * exponent 65537 only, so it refuses any other key it would otherwise have to ignore. */
+static bool read_signer_key(cfg_ctx_t *c, femu_slice_t account, const femu_json_val_t *key,
+                            femu_profile_signer_key_t *out, femu_arena_t *scratch) {
+  char who[160];
+  snprintf(who, sizeof(who), "%.*s", (int)(account.len < 120U ? account.len : 120U), (const char *)account.ptr);
+  const femu_json_val_t *kty = key->kind == FEMU_JSON_OBJECT ? member(key, "kty") : NULL;
+  if (kty == NULL || kty->kind != FEMU_JSON_STRING || !femu_slice_eq(kty->u.str_val, femu_slice_from_cstr("RSA"))) {
+    return cfg_fail(c, "auth.customTokenSigners: %s: every key must have kty RSA", who);
+  }
+  const femu_json_val_t *alg = member(key, "alg");
+  if (alg != NULL && alg->kind == FEMU_JSON_STRING && !femu_slice_eq(alg->u.str_val, femu_slice_from_cstr("RS256"))) {
+    return cfg_fail(c, "auth.customTokenSigners: %s: every key must be an RS256 key", who);
+  }
+  femu_slice_t parts[2];
+  static const char *const kNames[2] = {"n", "e"};
+  for (size_t i = 0U; i < 2U; i++) {
+    const femu_json_val_t *v = member(key, kNames[i]);
+    if (v == NULL || v->kind != FEMU_JSON_STRING ||
+        femu_base64url_decode_ex(v->u.str_val, false, scratch, &parts[i]) != FEMU_CRYPTO_OK || parts[i].len == 0U) {
+      return cfg_fail(c, "auth.customTokenSigners: %s: every key needs a base64url %s", who, kNames[i]);
+    }
+    while (parts[i].len > 0U && parts[i].ptr[0] == 0U) parts[i] = femu_slice_from_bytes(parts[i].ptr + 1U, parts[i].len - 1U);
+  }
+  femu_slice_t n = parts[0], e = parts[1];
+  /* `RsaPublicKey::new` refuses an even modulus and an exponent below 3; a key under 2048 bits is a mistake. */
+  if (n.len == 0U || (n.ptr[n.len - 1U] & 1U) == 0U || e.len == 0U || (e.len == 1U && e.ptr[0] < 3U)) {
+    return cfg_fail(c, "auth.customTokenSigners: %s: an RSA public key is not valid", who);
+  }
+  if (n.len < 256U || (n.len == 256U && n.ptr[0] < 0x80U)) {
+    return cfg_fail(c, "auth.customTokenSigners: %s: every RSA key must be at least 2048 bits", who);
+  }
+  static const uint8_t k65537[3] = {1U, 0U, 1U};
+  if (n.len != 256U || e.len != 3U || memcmp(e.ptr, k65537, 3U) != 0) {
+    return cfg_fail(c, "auth.customTokenSigners: %s: femu_cli verifies 2048-bit keys with the exponent 65537 only "
+                       "(unsupported)", who);
+  }
+  memcpy(out->n_be, n.ptr, 256U);
+  const femu_json_val_t *kid = member(key, "kid");
+  femu_slice_t kid_text = kid != NULL && kid->kind == FEMU_JSON_STRING ? kid->u.str_val : femu_slice_from_cstr("");
+  if (!auth_copy(c, account, &out->service_account) || !auth_copy(c, kid_text, &out->kid)) {
+    return cfg_fail(c, "out of memory");
+  }
+  return true;
+}
+
+/* `auth.customTokenSigners` (`CustomTokenTrust::from_jwks`, custom_token.rs 85-104):
+ * `{"<service account>": {"keys": [<RSA JWK>, ...]}}`. */
+static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v, femu_arena_t *scratch) {
+  femu_profile_t *p = &c->cfg->profile;
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.customTokenSigners must be an object");
+  size_t total = 0U;
+  for (size_t i = 0U; i < v->u.object_val.count; i++) {
+    femu_slice_t account = v->u.object_val.members[i].key;
+    if (!service_account_address(account)) {
+      char quoted[160];
+      debug_quote(account, quoted, sizeof(quoted));
+      return cfg_fail(c, "auth.customTokenSigners: %s is not a service-account address", quoted);
+    }
+    const femu_json_val_t *jwks = v->u.object_val.members[i].value;
+    const femu_json_val_t *keys = jwks->kind == FEMU_JSON_OBJECT ? member(jwks, "keys") : NULL;
+    if (keys == NULL || keys->kind != FEMU_JSON_ARRAY || keys->u.array_val.count == 0U) {
+      return cfg_fail(c, "auth.customTokenSigners: %.*s: expected a JWK set with at least one key",
+                      (int)(account.len < 120U ? account.len : 120U), (const char *)account.ptr);
+    }
+    total += keys->u.array_val.count;
+  }
+  femu_arena_t *arena = auth_arena(c);
+  femu_profile_signer_key_t *out =
+      arena != NULL ? (femu_profile_signer_key_t *)femu_arena_alloc(arena, (total + 1U) * sizeof(*out)) : NULL;
+  if (out == NULL) return cfg_fail(c, "out of memory");
+  size_t n = 0U;
+  for (size_t i = 0U; i < v->u.object_val.count; i++) {
+    const femu_json_val_t *keys = member(v->u.object_val.members[i].value, "keys");
+    for (size_t k = 0U; k < keys->u.array_val.count; k++) {
+      if (!read_signer_key(c, v->u.object_val.members[i].key, &keys->u.array_val.items[k], &out[n++], scratch)) {
+        return false;
+      }
+    }
+  }
+  p->auth_custom_token_signers = out;
+  p->auth_custom_token_signer_count = n;
+  return true;
+}
+
+static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *scratch) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *a = member(root, "auth");
   if (a == NULL) return true;
   if (a->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth must be an object");
   if (!check_known(c, "auth", a, k_auth_keys, COUNT_OF(k_auth_keys))) return false;
+  const femu_json_val_t *signing = member(a, "idTokenSigning");
+  if (signing != NULL) {
+    if (signing->kind != FEMU_JSON_STRING) return cfg_fail(c, "auth.idTokenSigning must be a string");
+    if (femu_slice_eq(signing->u.str_val, femu_slice_from_cstr("session-rsa"))) {
+      p->id_token_signing_session_rsa = true;
+    } else if (femu_slice_eq(signing->u.str_val, femu_slice_from_cstr("unsigned-emulator"))) {
+      p->id_token_signing_session_rsa = false;
+    } else {
+      char quoted[160];
+      debug_quote(signing->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "unknown auth.idTokenSigning %s", quoted);
+    }
+  }
+  const femu_json_val_t *keys = member(a, "apiKeys");
+  if (keys != NULL && !read_auth_api_keys(c, keys)) return false;
+  const femu_json_val_t *signers = member(a, "customTokenSigners");
+  if (signers != NULL && !read_custom_token_signers(c, signers, scratch)) return false;
   const femu_json_val_t *privacy = member(a, "improvedEmailPrivacy");
   if (privacy != NULL) {
     if (privacy->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.improvedEmailPrivacy must be a boolean");
     p->auth_improved_email_privacy = privacy->u.bool_val;
     p->auth_improved_email_privacy_explicit = true;
   }
-  static const char *const k_read[] = {"improvedEmailPrivacy"};
+  static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "customTokenSigners"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -498,7 +701,7 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_functions); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
   }
-  if (!read_auth(c, root) || !read_appcheck(c, root, arena)) return false;
+  if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
   static const char *const k_noted[] = {"bind", "firebaseJson"};
   for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
     if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
@@ -509,6 +712,11 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
 void femu_config_destroy(femu_config_t *cfg) {
   free(cfg->appcheck_json);
   cfg->appcheck_json = NULL;
+  if (cfg->auth_arena != NULL) {
+    femu_arena_destroy(cfg->auth_arena);
+    free(cfg->auth_arena);
+    cfg->auth_arena = NULL;
+  }
 }
 
 bool femu_config_parse(femu_slice_t text,

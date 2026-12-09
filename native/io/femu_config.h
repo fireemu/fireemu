@@ -41,6 +41,9 @@ typedef struct {
 
   /* `{"appCheck":<block>}` for `femu_appcheck_configure` (heap, NUL-terminated), or `NULL` when there is no block. */
   char *appcheck_json;
+  /* Owns the Auth settings `profile` points at (`daemon.authProjectNumbers`, `auth.apiKeys`,
+   * `auth.customTokenSigners`); `NULL` when the configuration declares none. */
+  femu_arena_t *auth_arena;
 } femu_config_t;
 
 /* Receives one note (a key this build ignores), without the `note: <label>: ` prefix. */
