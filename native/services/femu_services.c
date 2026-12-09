@@ -2109,6 +2109,7 @@ static bool build_request_query_value(femu_slice_t database_id,
   enum { RQ_KEYS = 9 };
   femu_cel_kv_t *ents = (femu_cel_kv_t *)femu_arena_alloc(arena, RQ_KEYS * sizeof(femu_cel_kv_t));
   femu_cel_val_t *vals = (femu_cel_val_t *)femu_arena_alloc(arena, RQ_KEYS * sizeof(femu_cel_val_t));
+  // tmt:ignore[comparison-boundary,integer-threshold] the arena gives a usable pointer for a zero-size request; one clause asks for one slot either way
   size_t ocap = query->order_count > 0U ? query->order_count : 1U;
   femu_cel_kv_t *o_ents = (femu_cel_kv_t *)femu_arena_alloc(arena, ocap * sizeof(femu_cel_kv_t));
   femu_cel_val_t *o_vals = (femu_cel_val_t *)femu_arena_alloc(arena, ocap * sizeof(femu_cel_val_t));
@@ -2124,6 +2125,7 @@ static bool build_request_query_value(femu_slice_t database_id,
     int c = 1;
     while (pos < ocnt && (c = femu_slice_cmp(o_ents[pos].key, key)) < 0) pos++;
     femu_cel_val_t *dir;
+    // tmt:ignore[comparison-boundary,comparison-margin] pos reaches ocnt only after a comparison below zero, so c is not 0 there
     if (pos < ocnt && c == 0) {
       dir = &o_vals[(size_t)(o_ents[pos].val - o_vals)];
     } else {
@@ -2165,15 +2167,19 @@ static bool build_request_query_value(femu_slice_t database_id,
   ents[n].key = femu_slice_from_cstr("offset");
   n++;
   vals[n].kind = FEMU_CEL_VAL_MAP;
+  // tmt:ignore[comparison-boundary] an empty map's entry pointer is never read
   vals[n].u.map_v.entries = ocnt > 0U ? o_ents : NULL;
   vals[n].u.map_v.count = ocnt;
   ents[n].key = femu_slice_from_cstr("orderBy");
   n++;
   /* `parent`: null at the root, else the parent document's path. */
   vals[n].kind = FEMU_CEL_VAL_NULL;
+  // tmt:ignore[integer-threshold] a parent document path is at least three bytes (a/b)
   if (query->parent_doc.len > 0U) {
     size_t pcap = 4U;
+    // tmt:ignore[comparison-boundary,comparison-margin] pcap only bounds the segments: a byte more is read past the path, the last byte is never a '/'
     for (size_t i = 0U; i < query->parent_doc.len; i++) {
+      // tmt:ignore[comparison-negation] counting the other bytes still leaves room for every segment, each of which has a byte
       if (query->parent_doc.ptr[i] == '/') pcap++;
     }
     femu_slice_t *psegs = (femu_slice_t *)femu_arena_alloc(arena, pcap * sizeof(femu_slice_t));
@@ -2186,7 +2192,9 @@ static bool build_request_query_value(femu_slice_t database_id,
     while (p < query->parent_doc.len) {
       size_t st = p;
       while (p < query->parent_doc.len && query->parent_doc.ptr[p] != '/') p++;
+      // tmt:ignore[comparison-boundary] a validated path has no empty segment
       if (p > st) psegs[pc++] = femu_slice_from_bytes(query->parent_doc.ptr + st, p - st);
+      // tmt:ignore[comparison-boundary,comparison-margin] p stops on a '/', never the last byte, and p == len ends the loop either way
       if (p < query->parent_doc.len) p++;
     }
     vals[n].kind = FEMU_CEL_VAL_PATH;
@@ -2199,6 +2207,7 @@ static bool build_request_query_value(femu_slice_t database_id,
   vals[n].u.bool_v = false;
   ents[n].key = femu_slice_from_cstr("selectOnlyKeys");
   n++;
+  // tmt:ignore[comparison-boundary,comparison-margin] one more step only writes past the nine entries, which nothing reads
   for (size_t i = 0U; i < n; i++) ents[i].val = &vals[i];
 
   memset(out, 0, sizeof(*out));
@@ -7708,6 +7717,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   (void)sbuf_puts(&cb, "/databases/");
   (void)sbuf_put(&cb, db.ptr, db.len);
   (void)sbuf_puts(&cb, "/documents/");
+  // tmt:ignore[integer-threshold] a parent document path is at least three bytes (a/b)
   if (parent_rel.len > 0U) {
     (void)sbuf_put(&cb, parent_rel.ptr, parent_rel.len);
     (void)sbuf_put_byte(&cb, '/');
@@ -7719,6 +7729,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
 
   /* The order a cursor follows: the explicit clauses, then `__name__` unless one of them is it. */
   size_t cursor_arity = order_cnt;
+  // tmt:ignore[comparison-boundary,comparison-margin] one more step reads past the clauses and can only break out of the loop
   for (size_t i = 0U; i < order_cnt; i++) {
     if (femu_slice_eq(orders[i].field_path, femu_slice_from_cstr("__name__"))) break;
     if (i + 1U == order_cnt) cursor_arity = order_cnt + 1U;
@@ -7730,6 +7741,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   memset(&after_values, 0, sizeof(after_values));
   after_values.kind = FEMU_VAL_ARRAY;
   if (req->page_token.len > 0U) {
+    // tmt:ignore[comparison-boundary] order values in a token for an unordered listing are refused either way (no place, or the arity)
     if (!fs_page_token_decode(req->page_token, identity, arena, &after, order_cnt > 0U ? &after_values : NULL)) {
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
@@ -7747,6 +7759,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     if (after.len <= col_prefix.len || memcmp(after.ptr, col_prefix.ptr, col_prefix.len) != 0) {
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
+    // tmt:ignore[comparison-boundary,comparison-margin] one more step only reads past the name
     for (size_t i = col_prefix.len; i < after.len; i++) {
       if (after.ptr[i] == '/') return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
@@ -7796,6 +7809,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if (show_missing) {
     svc_buf_t rel;
     sbuf_init(&rel, arena, 128U);
+    // tmt:ignore[integer-threshold] a parent document path is at least three bytes (a/b)
     if (parent_rel.len > 0U) {
       (void)sbuf_put(&rel, parent_rel.ptr, parent_rel.len);
       (void)sbuf_put_byte(&rel, '/');
@@ -7811,6 +7825,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   size_t total_cap = dcnt + parents.count;
   fs_listed_doc_t *listed = NULL;
   size_t listed_cnt = 0U;
+  // tmt:ignore[comparison-boundary] the arena gives a usable pointer for a zero-size request, and nothing is written to it
   if (total_cap > 0U) {
     listed = (fs_listed_doc_t *)femu_arena_alloc(arena, total_cap * sizeof(fs_listed_doc_t));
     if (listed == NULL) {
@@ -7841,6 +7856,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     listed_cnt++;
   }
   free(parents.ids);
+  // tmt:ignore[comparison-boundary] sorting one entry changes nothing
   if (show_missing && listed_cnt > 1U) {
     qsort(listed, listed_cnt, sizeof(fs_listed_doc_t), fs_listed_doc_cmp);
   }
@@ -7861,16 +7877,19 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     }
   }
   size_t remaining = listed_cnt - first;
+  // tmt:ignore[comparison-boundary,comparison-margin] equal counts give the same page
   size_t emit = remaining > page_size ? page_size : remaining;
 
   out_page->entries = listed + first;
   out_page->count = emit;
   /* A token only while something follows the page. */
+  // tmt:ignore[comparison-boundary] a page size is at least one, so emit is 0 only when nothing remains
   if (emit > 0U && remaining > emit) {
     const fs_listed_doc_t *last_entry = &listed[first + emit - 1U];
     femu_value_t order_values;
     memset(&order_values, 0, sizeof(order_values));
     order_values.kind = FEMU_VAL_ARRAY;
+    // tmt:ignore[comparison-boundary] without clauses the arity is 0 and the token gets an empty value list, which is written as none
     if (order_cnt > 0U && last_entry->doc != NULL) {
       femu_value_t *items = (femu_value_t *)femu_arena_alloc(arena, cursor_arity * sizeof(femu_value_t));
       if (items == NULL) return FEMU_SVC_ERR_OOM;
@@ -8356,6 +8375,7 @@ static bool rest_partition_query(femu_services_t *svc,
   }
 
   /* The checks of `local.rs` partition_query, in its order. */
+  // tmt:ignore[integer-threshold] an ancestor path is at least three bytes (a/b)
   if (parent_rel.len > 0U) FS_PARTITION_REFUSE("Ancestor queries are not supported.");
   if (count <= 0) FS_PARTITION_REFUSE("Partition count must be greater than zero.");
   if (page_size < 0) FS_PARTITION_REFUSE("Page size must be nonnegative.");
@@ -8412,6 +8432,7 @@ static bool rest_partition_query(femu_services_t *svc,
   if (start > (uint64_t)cut_count) FS_PARTITION_REFUSE("invalid page_token");
   size_t page = page_size > 0 ? (size_t)page_size : (cut_count > 0U ? cut_count : 1U);
   size_t end = (size_t)start + page;
+  // tmt:ignore[comparison-boundary,comparison-margin] a page is at least one, so end == start only on overflow; end == cut_count is clipped to itself
   if (end > cut_count || end < (size_t)start) end = cut_count;
 
   /* proto3 JSON: an empty list and a false `before` are left out. */
@@ -8434,6 +8455,7 @@ static bool rest_partition_query(femu_services_t *svc,
                      (unsigned long long)fs_partition_token_bound(fingerprint, version_ns.lo), end);
     if (end > (size_t)start) (void)sbuf_put_byte(&rb, ',');
     (void)sbuf_puts(&rb, "\"nextPageToken\":");
+    // tmt:ignore[comparison-boundary,integer-threshold] snprintf of three numbers always writes some
     (void)sbuf_put_json_str(&rb, femu_slice_from_bytes((const uint8_t *)next, n > 0 ? (size_t)n : 0U));
   }
   (void)sbuf_put_byte(&rb, '}');

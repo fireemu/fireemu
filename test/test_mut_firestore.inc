@@ -20,7 +20,8 @@
   X(test_mut_firestore_json_write_doubles)  \
   X(test_mut_firestore_many_orders)         \
   X(test_mut_firestore_list_in_transaction) \
-  X(test_mut_firestore_partition_pages)
+  X(test_mut_firestore_partition_pages)     \
+  X(test_mut_firestore_list_pages)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1743,5 +1744,40 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_partition_pages(void) {
   CHECK(mf_message_is(&e, "Query is required."));
   CHECK(mf_partition(&e, "7") == 400U);
   CHECK(!fsc_has(e.rb, "Query is required."));
+  mf_env_destroy(&e);
+}
+
+/* --- ListDocuments: showMissing order, one-character tokens, a token whose document left --- */
+static FEMU_TEST_NOINLINE void test_mut_firestore_list_pages(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  /* `sm/a` is missing but has a child; `sm/b` exists: two entries, the missing one first by name. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/sm/b", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/sm/a/sub/x", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/sm", "showMissing=true", "") == 200U);
+  size_t pa = mf_find(&e, "/sm/a\"");
+  size_t pb = mf_find(&e, "/sm/b\"");
+  CHECK(pa != SIZE_MAX && pb != SIZE_MAX && pa < pb);
+
+  /* A one-character page token is decoded (and refused), not taken as none. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/sm", "pageToken=x", "") == 400U);
+
+  /* Ordered by `__name__` alone the token's values are one reference; when that document is
+   * deleted, the next page continues after its place instead of starting over. */
+  static const char *const kNames[] = {"a", "b", "c"};
+  for (size_t i = 0U; i < 3U; i++) {
+    char path[128];
+    (void)snprintf(path, sizeof(path), FSC_DOCS "/nd/%s", kNames[i]);
+    CHECK(mf_req(&e, "PATCH", path, "", "{\"fields\":{}}") == 200U);
+  }
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/nd", "orderBy=__name__%20desc&pageSize=2", "") == 200U);
+  CHECK(mf_has(&e, "/nd/c\"") && mf_has(&e, "/nd/b\"") && !fsc_has(e.rb, "/nd/a\""));
+  char tok[1024];
+  CHECK(fsc_json_str(e.rb, "nextPageToken", tok, sizeof(tok)));
+  CHECK(mf_req(&e, "DELETE", FSC_DOCS "/nd/b", "", "") == 200U);
+  char q[1200];
+  (void)snprintf(q, sizeof(q), "orderBy=__name__%%20desc&pageSize=2&pageToken=%s", tok);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/nd", q, "") == 200U);
+  CHECK(mf_has(&e, "/nd/a\"") && !fsc_has(e.rb, "/nd/c\"") && !fsc_has(e.rb, "nextPageToken"));
   mf_env_destroy(&e);
 }
