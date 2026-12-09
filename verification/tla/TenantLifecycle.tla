@@ -5,14 +5,19 @@
    - テナントの鍵 tn/<id>/ には世代を持たせない。削除はその接頭辞の鍵をすべて消し、tgone/<id> を書く。
    - リフレッシュトークンは t.<id>.<世代>. を前に付け、MACにも世代を含める。IDトークンは firebase.tenant（id のみ）。
    - サービスは単一スレッドなので、1要求（enter → 処理 → leave）は1つの原子的な遷移。
-   ReuseIds = TRUE は「削除した id を作り直しで再利用する」設計の比較用（実装は tgone で再利用しない）。 *)
+   ReuseIds = TRUE は「削除した id を作り直しで再利用する」設計の比較用（実装は tgone で再利用しない）。
+   リセット（femu_services_reset_all）と、チェックポイントへの復元（femu_services_restore）も写す:
+   - 店は丸ごと置き換わる（リセットは空、復元はチェックポイント時点）。femu_auth_tenant_keep_history が置き換え前の
+     店から連番 tseq、削除の記録 tgone/<id>、消えたテナントの id（tpast/<id>）を引き継ぐ。
+   - 参照実装は next_tenant_id と deleted_tenants をリセットで消さない（store.rs apply_default_scope_reset）。
+   KeepHistory = FALSE は引き継がない設計（修正前の実装）の比較用で、連番と削除の記録が巻き戻る。 *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Ids, Uids, MaxSeq, ReuseIds
+CONSTANTS Ids, Uids, MaxSeq, ReuseIds, KeepHistory
 
-VARIABLES reg, gone, seq, accounts, refresh, idtok, accepted
+VARIABLES reg, gone, seq, accounts, refresh, idtok, accepted, past, snap
 
-vars == <<reg, gone, seq, accounts, refresh, idtok, accepted>>
+vars == <<reg, gone, seq, accounts, refresh, idtok, accepted, past, snap>>
 
 Incs == 1..MaxSeq
 
@@ -24,6 +29,13 @@ TypeOK ==
   /\ refresh \subseteq (Ids \X Incs \X Uids)
   /\ idtok \subseteq (Ids \X Incs \X Uids)
   /\ accepted \subseteq (Ids \X Incs \X Incs \X Uids)
+  /\ past \in [Ids -> BOOLEAN]
+  /\ snap.taken \in BOOLEAN
+  /\ snap.reg \in [Ids -> 0..MaxSeq]
+  /\ snap.gone \in [Ids -> SUBSET Incs]
+  /\ snap.seq \in 1..(MaxSeq + 1)
+  /\ snap.accounts \subseteq (Ids \X Incs \X Uids)
+  /\ snap.past \in [Ids -> BOOLEAN]
 
 Init ==
   /\ reg = [i \in Ids |-> 0]
@@ -33,16 +45,19 @@ Init ==
   /\ refresh = {}
   /\ idtok = {}
   /\ accepted = {}
+  /\ past = [i \in Ids |-> FALSE]
+  /\ snap = [taken |-> FALSE, reg |-> [i \in Ids |-> 0], gone |-> [i \in Ids |-> {}], seq |-> 1, accounts |-> {},
+             past |-> [i \in Ids |-> FALSE]]
 
-(* 生成IDの選択: 使用中の id は不可。ReuseIds = FALSE なら削除済みの id も不可（tn_new_id）。 *)
-CanCreate(i) == reg[i] = 0 /\ (ReuseIds \/ gone[i] = {})
+(* 生成IDの選択: 使用中の id は不可。ReuseIds = FALSE なら削除済みの id と、リセット・復元で消えた id も不可（tn_new_id）。 *)
+CanCreate(i) == reg[i] = 0 /\ (ReuseIds \/ (gone[i] = {} /\ ~past[i]))
 
 Create(i) ==
   /\ seq <= MaxSeq
   /\ CanCreate(i)
   /\ reg' = [reg EXCEPT ![i] = seq]
   /\ seq' = seq + 1
-  /\ UNCHANGED <<gone, accounts, refresh, idtok, accepted>>
+  /\ UNCHANGED <<gone, accounts, refresh, idtok, accepted, past, snap>>
 
 (* 削除: tenant/<id> を消し、tn/<id>/ の鍵（全世代のアカウント）を消し、tgone/<id> に世代を残す。 *)
 Delete(i) ==
@@ -50,7 +65,7 @@ Delete(i) ==
   /\ gone' = [gone EXCEPT ![i] = @ \cup {reg[i]}]
   /\ reg' = [reg EXCEPT ![i] = 0]
   /\ accounts' = {a \in accounts : a[1] # i}
-  /\ UNCHANGED <<seq, refresh, idtok, accepted>>
+  /\ UNCHANGED <<seq, refresh, idtok, accepted, past, snap>>
 
 (* テナント内のアカウント（tn/<id>/ の鍵に世代はない: 店の現在の世代で読まれる）。 *)
 InStore(i, u) == \E n \in Incs : <<i, n, u>> \in accounts
@@ -61,14 +76,14 @@ SignUp(i, u) ==
   /\ accounts' = accounts \cup {<<i, reg[i], u>>}
   /\ refresh' = refresh \cup {<<i, reg[i], u>>}
   /\ idtok' = idtok \cup {<<i, reg[i], u>>}
-  /\ UNCHANGED <<reg, gone, seq, accepted>>
+  /\ UNCHANGED <<reg, gone, seq, accepted, past, snap>>
 
 (* 管理者の作成（localId を指定できる）: トークンは出さない。 *)
 AdminCreate(i, u) ==
   /\ reg[i] # 0
   /\ ~InStore(i, u)
   /\ accounts' = accounts \cup {<<i, reg[i], u>>}
-  /\ UNCHANGED <<reg, gone, seq, refresh, idtok, accepted>>
+  /\ UNCHANGED <<reg, gone, seq, refresh, idtok, accepted, past, snap>>
 
 (* リフレッシュ: auth_tenant_enter は reg[i] = 世代 のときだけ店に入る。gone に世代があれば TENANT_DELETED。
    店の中では uid のアカウントが要る。受理を accepted に記録する（トークンの世代, 受理時の世代）。 *)
@@ -78,7 +93,7 @@ Refresh(i, n, u) ==
   /\ InStore(i, u)
   /\ idtok' = idtok \cup {<<i, n, u>>}
   /\ accepted' = accepted \cup {<<i, n, reg[i], u>>}
-  /\ UNCHANGED <<reg, gone, seq, accounts, refresh>>
+  /\ UNCHANGED <<reg, gone, seq, accounts, refresh, past, snap>>
 
 (* IDトークンの利用（lookup など）: verify_id_token_uid は firebase.tenant = 現在のテナントの id だけを見る。
    世代は見ない（トークンに世代はない）。店に uid のアカウントがあれば受理。 *)
@@ -87,12 +102,50 @@ UseIdToken(i, n, u) ==
   /\ reg[i] # 0
   /\ InStore(i, u)
   /\ accepted' = accepted \cup {<<i, n, reg[i], u>>}
-  /\ UNCHANGED <<reg, gone, seq, accounts, refresh, idtok>>
+  /\ UNCHANGED <<reg, gone, seq, accounts, refresh, idtok, past, snap>>
+
+(* 置き換え後の店（newReg, newGone, newPast は置き換え先がもともと持つ記録）への引き継ぎ: 削除の記録は、置き換え後に
+   生きておらず、置き換え先に削除の記録もないテナントにだけ写す。消えたテナント（置き換え前に生きていて、置き換え後に
+   生きても削除済みでもない）は past に入る。連番は戻らない（大きいほうを残す）。 *)
+KeptGone(newReg, newGone) ==
+  [i \in Ids |-> IF newReg[i] = 0 /\ newGone[i] = {} THEN gone[i] ELSE newGone[i]]
+
+KeptPast(newReg, newGone, newPast) ==
+  [i \in Ids |-> newPast[i] \/ ((past[i] \/ reg[i] # 0) /\ newReg[i] = 0 /\ KeptGone(newReg, newGone)[i] = {})]
+
+Replace(newReg, newGone, newSeq, newAccounts, newPast) ==
+  /\ reg' = newReg
+  /\ accounts' = newAccounts
+  /\ IF KeepHistory
+       THEN /\ gone' = KeptGone(newReg, newGone)
+            /\ past' = KeptPast(newReg, newGone, newPast)
+            /\ seq' = IF seq > newSeq THEN seq ELSE newSeq
+       ELSE /\ gone' = newGone
+            /\ past' = newPast
+            /\ seq' = newSeq
+  /\ UNCHANGED <<refresh, idtok, accepted>>
+
+(* リセット: 店は空になる。発行済みのトークンは利用者の手元に残る。 *)
+Reset ==
+  /\ Replace([i \in Ids |-> 0], [i \in Ids |-> {}], 1, {}, [i \in Ids |-> FALSE])
+  /\ UNCHANGED snap
+
+(* チェックポイント（1つ）と復元。 *)
+Checkpoint ==
+  /\ ~snap.taken
+  /\ snap' = [taken |-> TRUE, reg |-> reg, gone |-> gone, seq |-> seq, accounts |-> accounts, past |-> past]
+  /\ UNCHANGED <<reg, gone, seq, accounts, refresh, idtok, accepted, past>>
+
+Restore ==
+  /\ snap.taken
+  /\ Replace(snap.reg, snap.gone, snap.seq, snap.accounts, snap.past)
+  /\ UNCHANGED snap
 
 Next ==
   \/ \E i \in Ids : Create(i) \/ Delete(i)
   \/ \E i \in Ids, u \in Uids : SignUp(i, u) \/ AdminCreate(i, u)
   \/ \E i \in Ids, n \in Incs, u \in Uids : Refresh(i, n, u) \/ UseIdToken(i, n, u)
+  \/ Reset \/ Checkpoint \/ Restore
   (* 全テナントが削除済み、または世代の上限（MaxSeq）で操作が尽きた状態は終端であってデッドロックではない。 *)
   \/ UNCHANGED vars
 
@@ -110,4 +163,7 @@ NoStaleAcceptance == \A x \in accepted : x[2] = x[3]
 (* 世代は id をまたいで一意（リフレッシュトークンのMACと tgone の判定がこれに頼る）。 *)
 IncarnationsUnique ==
   \A i, j \in Ids : (i # j /\ reg[i] # 0) => (reg[i] # reg[j] /\ reg[i] \notin gone[j])
+
+(* id は二度と配られない: 生きている id は削除済みでも消えた id でもない。 *)
+IdsNeverReused == \A i \in Ids : reg[i] # 0 => (gone[i] = {} /\ ~past[i])
 =============================================================================

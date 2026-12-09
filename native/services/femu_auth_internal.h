@@ -370,6 +370,10 @@ femu_slice_t auth_tenant_current(void);
 uint64_t auth_tenant_current_incarnation(void);
 /* Copies the tenants' keys of the project's store `from` into `to` (the project's account wipe keeps them). */
 bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *to, femu_arena_t *arena);
+/* Called by `femu_services_reset_all` and `femu_services_restore` once the project's store is replaced, with a view
+ * of the replaced store (destroyed here): keeps the tenant creation sequence, the deletions of this run and the IDs
+ * of the tenants that disappeared, so that no tenant ID is ever handed out twice. `false` when out of memory. */
+bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before);
 /* The refresh token without its tenant prefix: `true` with `*out` the inner token when the prefix names the running
  * tenant, or when there is neither prefix nor tenant; `false` otherwise. */
 bool auth_tenant_strip_refresh_prefix(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out);
