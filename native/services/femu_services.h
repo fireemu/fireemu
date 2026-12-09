@@ -392,6 +392,10 @@ typedef struct {
   void *storage_note_ctx;
   size_t storage_noted_count;
   char storage_noted[FEMU_STORAGE_MAX_NOTED_BUCKETS][FEMU_STORAGE_NOTED_BUCKET_CAP];
+
+  /* The `storage` settings of the configuration (`femu_storage_config.h`: declared, public and default buckets, bucket
+   * CORS, signed-URL keys), borrowed from its owner for the server's lifetime; `NULL` keeps every default. */
+  const struct femu_storage_settings *storage_settings;
 } femu_services_t;
 
 bool femu_services_init_with_csprng(femu_services_t *svc,

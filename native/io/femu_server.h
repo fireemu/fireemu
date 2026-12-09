@@ -43,6 +43,7 @@ typedef struct {
   const femu_profile_t *profile;    /* The compatibility profile (`NULL` = the emulator profile); copied */
   femu_slice_t firestore_rules;     /* Security Rules loaded before the server is ready (empty = none) */
   femu_slice_t storage_rules;       /* Storage's own ruleset loaded likewise (empty = none) */
+  const struct femu_storage_settings *storage_settings; /* The configuration's `storage` settings, borrowed (`NULL` = defaults) */
 } femu_server_config_t;
 
 typedef struct {

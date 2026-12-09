@@ -25224,6 +25224,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_auth_config.inc"
 #include "test_strict_firestore.inc"
 #include "test_strict_storage.inc"
+#include "test_strict_storage_2.inc"
 #include "test_strict_functions.inc"
 #include "test_mut_firestore.inc"
 #include "test_mut_storage_appcheck.inc"
@@ -25370,6 +25371,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_AUTH_CONFIG(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \
+  FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   FEMU_TEST_SUITES_STRICT_FUNCTIONS(X)
 
 typedef struct {

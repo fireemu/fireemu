@@ -1,6 +1,8 @@
 #include "femu_services_internal.h"
 #include "femu_appcheck.h"
 #include "femu_storage_production.h"
+#include "femu_storage_config.h"
+#include "femu_storage_xml.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -4373,20 +4375,33 @@ static bool se_first_key_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   return false;
 }
 
-/* Reference `bucket_exists` as far as the C port's configuration reaches: a default bucket of the project, or a
- * bucket the store holds an object in. (Declared targets, `storage.buckets`, public and trigger buckets are not read
- * by the C configuration.) */
+static bool se_bucket_has_objects(se_ctx_t *c, femu_slice_t bucket);
+
+/* Reference `bucket_exists`: a default bucket of the project (under strict, the ones `storage.defaultBucket` names),
+ * under strict a bucket `storage.buckets` or `storage.publicBuckets` declares, or a bucket the store holds an object
+ * in. (Declared `firebase.json` targets and trigger buckets are not read by the C configuration.) */
 static bool se_bucket_exists(se_ctx_t *c, femu_slice_t bucket) {
   static const char k_appspot[] = ".appspot.com", k_app[] = ".firebasestorage.app";
   const femu_slice_t p = c->project;
-  if (bucket.len == p.len + sizeof(k_appspot) - 1U && memcmp(bucket.ptr, p.ptr, p.len) == 0 &&
-      memcmp(bucket.ptr + p.len, k_appspot, sizeof(k_appspot) - 1U) == 0) {
+  const femu_storage_settings_t *settings = c->svc->storage_settings;
+  femu_storage_default_buckets_t which =
+      c->strict ? femu_storage_settings_default_buckets(settings) : FEMU_STORAGE_DEFAULT_BUCKETS_BOTH;
+  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP && bucket.len == p.len + sizeof(k_appspot) - 1U &&
+      memcmp(bucket.ptr, p.ptr, p.len) == 0 && memcmp(bucket.ptr + p.len, k_appspot, sizeof(k_appspot) - 1U) == 0) {
     return true;
   }
-  if (bucket.len == p.len + sizeof(k_app) - 1U && memcmp(bucket.ptr, p.ptr, p.len) == 0 &&
-      memcmp(bucket.ptr + p.len, k_app, sizeof(k_app) - 1U) == 0) {
+  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_APPSPOT_COM && bucket.len == p.len + sizeof(k_app) - 1U &&
+      memcmp(bucket.ptr, p.ptr, p.len) == 0 && memcmp(bucket.ptr + p.len, k_app, sizeof(k_app) - 1U) == 0) {
     return true;
   }
+  if (c->strict && (femu_storage_settings_lists(settings, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, bucket) ||
+                    femu_storage_settings_lists(settings, FEMU_STORAGE_LIST_BUCKETS, bucket))) {
+    return true;
+  }
+  return se_bucket_has_objects(c, bucket);
+}
+
+static bool se_bucket_has_objects(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t lo = se_fmt(c, "obj/%.*s/", (int)bucket.len, (const char *)bucket.ptr);
   femu_slice_t hi = se_fmt(c, "obj/%.*s0", (int)bucket.len, (const char *)bucket.ptr);
   bool any = false;
@@ -5847,8 +5862,15 @@ static bool se_bucket_scan_cb(femu_slice_t key, femu_slice_t val, void *raw) {
   return true;
 }
 
+/* `gcs_list_buckets`: the default bucket (under strict, `firebasestorage.app` when `storage.defaultBucket` names only
+ * that one), every bucket the store holds an object in, and under strict the buckets the configuration declares,
+ * in name order, though they are empty. */
 static bool se_gcs_buckets(se_ctx_t *c) {
-  femu_slice_t def = se_fmt(c, "%.*s.appspot.com", (int)c->project.len, (const char *)c->project.ptr);
+  const femu_storage_settings_t *settings = c->svc->storage_settings;
+  bool app_only = c->strict && femu_storage_settings_default_buckets(settings) ==
+                                   FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
+  femu_slice_t def = se_fmt(c, app_only ? "%.*s.firebasestorage.app" : "%.*s.appspot.com", (int)c->project.len,
+                            (const char *)c->project.ptr);
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#buckets\",\"items\":[");
@@ -5858,6 +5880,26 @@ static bool se_gcs_buckets(se_ctx_t *c) {
                               (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("obj/")},
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("obj0")}, false, 0U, 0U,
                               se_bucket_scan_cb, &scan);
+  if (c->strict && settings != NULL) {
+    /* `declared_config_buckets`: both lists merged in name order, each name once. */
+    femu_slice_t last = femu_slice_from_bytes(NULL, 0U);
+    for (;;) {
+      femu_slice_t next = femu_slice_from_bytes(NULL, 0U);
+      const femu_storage_names_t *lists[2] = {&settings->buckets, &settings->public_buckets};
+      for (size_t l = 0U; l < 2U; l++) {
+        for (size_t i = 0U; i < lists[l]->count; i++) {
+          femu_slice_t name = lists[l]->items[i];
+          if (last.ptr != NULL && femu_slice_cmp(name, last) <= 0) continue;
+          if (next.ptr == NULL || femu_slice_cmp(name, next) < 0) next = name;
+        }
+      }
+      if (next.ptr == NULL) break;
+      last = next;
+      if (femu_slice_eq(next, def) || se_bucket_has_objects(c, next)) continue;
+      (void)femu_sbuf_put_byte(&b, ',');
+      se_put_bucket_resource(c, &b, next);
+    }
+  }
   (void)femu_sbuf_puts(&b, "]}");
   femu_slice_t out;
   if (scan.oom || !femu_sbuf_finish_arena(&b, &out)) return se_oom(c);

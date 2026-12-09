@@ -3507,6 +3507,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   /* The audience an ID token must name on Firestore, Storage and callables. */
   srv->services.project_id = femu_slice_from_cstr(srv->project_id);
   if (cfg->profile != NULL) srv->services.profile = *cfg->profile;
+  srv->services.storage_settings = cfg->storage_settings;
   /* Rules from the configuration are in force before the ready file says the server is up. */
   uint32_t rules_line = 0U, rules_col = 0U;
   if ((cfg->firestore_rules.len > 0U &&
