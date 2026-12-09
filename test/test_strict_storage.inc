@@ -13,7 +13,9 @@
   X(test_strict_storage_guard_values)           \
   X(test_strict_storage_media_headers)          \
   X(test_strict_storage_ranges)                 \
-  X(test_strict_storage_list_page_size)
+  X(test_strict_storage_list_page_size)         \
+  X(test_strict_storage_malformed_bearer)       \
+  X(test_strict_storage_id_token_bearer)
 
 #define SS_BUCKET "demo-app.appspot.com"
 #define SS_ALLOW_ALL \
@@ -414,6 +416,160 @@ static FEMU_TEST_NOINLINE void test_strict_storage_list_page_size(void) {
     CHECK(sp_body_has(&e.w, "l.txt"));
     ss_close(&e);
   }
+}
+
+static const char kSsInvalidCredentials[] =
+    "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Invalid Credentials\",\n    \"errors\": [\n      {\n        "
+    "\"message\": \"Invalid Credentials\",\n        \"domain\": \"global\",\n        \"reason\": \"authError\",\n        "
+    "\"locationType\": \"header\",\n        \"location\": \"Authorization\"\n      }\n    ]\n  }\n}\n";
+
+/* `Bearer <header>.<payload>.<signature>` with `payload` encoded as unpadded Base64url (the tests' `jwt`). */
+static const char *ss_bearer_jwt(femu_arena_t *arena, const char *payload) {
+  femu_slice_t h, p, s;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"RS256\",\"kid\":\"k\",\"typ\":\"JWT\"}"), arena, &h) ==
+        FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(payload), arena, &p) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("signature"), arena, &s) == FEMU_CRYPTO_OK);
+  size_t n = 7U + h.len + 1U + p.len + 1U + s.len + 1U;
+  char *out = (char *)femu_arena_alloc(arena, n);
+  CHECK(out != NULL);
+  snprintf(out, n, "Bearer %.*s.%.*s.%.*s", (int)h.len, (const char *)h.ptr, (int)p.len, (const char *)p.ptr,
+           (int)s.len, (const char *)s.ptr);
+  return out;
+}
+
+static bool ss_is_invalid_credentials(const sp_world_t *w) {
+  char buf[96];
+  return w->status == 401U && ss_body_is(w, kSsInvalidCredentials) && sp_ct_is(w, "application/json; charset=UTF-8") &&
+         ss_header_count(w, "vary") == 2U &&
+         strcmp(sp_header(w, "cache-control", buf, sizeof(buf)), "no-cache, no-store, max-age=0, must-revalidate") == 0 &&
+         strcmp(sp_header(w, "expires", buf, sizeof(buf)), "Mon, 01 Jan 1990 00:00:00 GMT") == 0;
+}
+
+/* Ports `strict_refuses_a_malformed_bearer_on_the_json_api_patch_as_production_does` (storage.rs:2527): any `Bearer`
+ * but the owner's on the JSON API object PATCH is the recorded 401, before the body or the object is read; the
+ * short spelling, other methods and an absent credential are not refused, nor is anything under the emulator
+ * profile. */
+static FEMU_TEST_NOINLINE void test_strict_storage_malformed_bearer(void) {
+  CHECK(strlen(kSsInvalidCredentials) == 285U);
+  ss_env_t e;
+  ss_open(&e, false, SS_ALLOW_ALL);
+  const char *malformed = "Bearer ya29.abcdefghijklmnopqrstuvwx";
+  CHECK(sp_text(&e.w, "POST", "/v0/b/" SS_BUCKET "/o", "name=present.txt&uploadType=media", NULL, "text/plain",
+                "hello") == 200U);
+  static const char *const k_names[] = {"present.txt", "present.txt", "absent.txt", "absent.txt"};
+  static const char *const k_bodies[] = {"{\"cacheControl\": \"no-store\"}", "{not json",
+                                         "{\"cacheControl\": \"no-store\"}", "{not json"};
+  for (size_t i = 0U; i < 4U; i++) {
+    char path[128];
+    snprintf(path, sizeof(path), "/storage/v1/b/" SS_BUCKET "/o/%s", k_names[i]);
+    (void)sp_text(&e.w, "PATCH", path, "", malformed, "application/json", k_bodies[i]);
+    CHECK(ss_is_invalid_credentials(&e.w));
+  }
+  /* `Bearer` alone, and a value with a control character, are refused the same way. */
+  CHECK(sp_text(&e.w, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/present.txt", "", "Bearer ", "application/json", "{}") ==
+        401U);
+  CHECK(sp_text(&e.w, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/present.txt", "", "Bearer owner\x01", "application/json",
+                "{}") == 401U);
+  CHECK(ss_owner(&e.w, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/present.txt", "", "application/json",
+                 "{\"cacheControl\": \"no-store\"}") == 200U);
+  char tmp[64];
+  CHECK(strcmp(ss_field(&e.w, "cacheControl", tmp, sizeof(tmp)), "no-store") == 0);
+  CHECK(strcmp(ss_field(&e.w, "metageneration", tmp, sizeof(tmp)), "2") == 0);
+  CHECK(sp_text(&e.w, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/present.txt", "", NULL, "application/json", "{}") != 401U);
+  CHECK(sp_text(&e.w, "PATCH", "/b/" SS_BUCKET "/o/present.txt", "", malformed, "application/json", "{}") != 401U);
+  CHECK(sp_text(&e.w, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/present.txt", "", "Basic abc", "application/json", "{}") !=
+        401U);
+  CHECK(sp_text(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/present.txt", "", malformed, NULL, NULL) == 200U);
+  ss_close(&e);
+
+  ss_open(&e, false, SS_ALLOW_ALL);
+  femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(sp_text(&e.w, "POST", "/v0/b/" SS_BUCKET "/o", "name=present.txt&uploadType=media", NULL, "text/plain",
+                "hello") == 200U);
+  CHECK(sp_text(&e.w, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/present.txt", "", malformed, "application/json",
+                "{\"cacheControl\": \"no-store\"}") == 200U);
+  ss_close(&e);
+}
+
+/* Ports the ID-token half of storage_permissive_gaps.rs (888-1048): a Firebase ID token presented as an OAuth bearer
+ * is the 401 on every JSON API route under strict and changes nothing; any other bearer is served; either claim makes
+ * a token an ID token; the emulator profile and the Firebase dialect do not refuse it. The ACL route is not served
+ * by the C port (501), so it is not among the routes. */
+static FEMU_TEST_NOINLINE void test_strict_storage_id_token_bearer(void) {
+  ss_env_t e;
+  ss_open(&e, false, SS_ALLOW_ALL);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=a.txt", "text/plain",
+                 "hello") == 200U);
+  const char *id_token = ss_bearer_jwt(&e.arena,
+                                       "{\"iss\":\"https://securetoken.google.com/demo-app\",\"aud\":\"demo-app\","
+                                       "\"sub\":\"alice\",\"firebase\":{\"sign_in_provider\":\"password\",\"identities\":{}}}");
+  static const struct {
+    const char *method, *path, *query, *body;
+  } k_routes[] = {
+      {"GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "alt=media", ""},
+      {"GET", "/storage/v1/b/" SS_BUCKET "/o", "", ""},
+      {"GET", "/b/" SS_BUCKET "/o", "", ""},
+      {"DELETE", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", ""},
+      {"POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=b.txt", "x"},
+      {"POST", "/storage/v1/b/" SS_BUCKET "/o/a.txt/copyTo/b/" SS_BUCKET "/o/c.txt", "", ""},
+      {"GET", "/" SS_BUCKET "/a.txt", "", ""},
+      {"GET", "/download/storage/v1/b/" SS_BUCKET "/o/a.txt", "", ""},
+      {"PATCH", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", "{}"},
+  };
+  for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
+    (void)sp_text(&e.w, k_routes[i].method, k_routes[i].path, k_routes[i].query, id_token, "application/json",
+                  k_routes[i].body);
+    /* The framing still applies its header plan to the routes it covers (a read is `private`), as the reference's
+     * `handle_framed` does after `handle_request`. */
+    CHECK(e.w.status == 401U && ss_body_is(&e.w, kSsInvalidCredentials));
+    CHECK(sp_ct_is(&e.w, "application/json; charset=UTF-8") && ss_header_count(&e.w, "vary") == 2U);
+  }
+  /* Nothing changed. */
+  CHECK(ss_owner(&e.w, "GET", "/" SS_BUCKET "/a.txt", "", NULL, NULL) == 200U && ss_body_is(&e.w, "hello"));
+  CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/b.txt", "", NULL, NULL) == 404U);
+  CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/c.txt", "", NULL, NULL) == 404U);
+
+  const char *served[] = {
+      "Bearer owner",
+      "Bearer ya29.a0AfH6SMBx",
+      "Bearer opaque",
+      ss_bearer_jwt(&e.arena, "{\"iss\":\"sa@demo-app.iam.gserviceaccount.com\",\"aud\":\"https://storage.googleapis.com/\"}"),
+      ss_bearer_jwt(&e.arena, "{\"iss\":\"https://example.com/securetoken.google.com/\",\"sub\":\"x\"}"),
+      ss_bearer_jwt(&e.arena, "{\"iss\":\"https://example.com/\",\"firebase\":\"yes\"}"),
+      ss_bearer_jwt(&e.arena, "[\"firebase\",{}]"),
+      ss_bearer_jwt(&e.arena, "{\"iss\":7}"),
+      ss_bearer_jwt(&e.arena, "{\"iss\":\"https://securetoken.google.com"),
+      "Bearer a.b.c",
+      "Bearer one.two",
+      "Bearer a.b.c.d",
+      "Bearer a..c",
+      "Bearer a.e30=.c",
+  };
+  for (size_t i = 0U; i < sizeof(served) / sizeof(served[0]); i++) {
+    CHECK(sp_text(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", served[i], NULL, NULL) == 200U);
+  }
+  const char *refused[] = {
+      ss_bearer_jwt(&e.arena, "{\"iss\":\"https://example.com/\",\"firebase\":{\"sign_in_provider\":\"custom\"}}"),
+      ss_bearer_jwt(&e.arena, "{\"iss\":\"https://securetoken.google.com/demo-app\",\"sub\":\"alice\"}"),
+      ss_bearer_jwt(&e.arena, "{\"iss\":\"https://securetoken.google.com/\"}"),
+  };
+  for (size_t i = 0U; i < sizeof(refused) / sizeof(refused[0]); i++) {
+    CHECK(sp_text(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", refused[i], NULL, NULL) == 401U);
+  }
+  /* The Firebase dialect reads the same token as an end user's credential, not as this refusal. */
+  char firebase[1024];
+  snprintf(firebase, sizeof(firebase), "Firebase %s", id_token + 7);
+  CHECK(sp_text(&e.w, "GET", "/v0/b/" SS_BUCKET "/o/a.txt", "", firebase, NULL, NULL) != 401U);
+  CHECK(!sp_body_has(&e.w, "Invalid Credentials"));
+  ss_close(&e);
+
+  ss_open(&e, false, SS_ALLOW_ALL);
+  femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=a.txt", "text/plain",
+                 "hello") == 200U);
+  CHECK(sp_text(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", id_token, NULL, NULL) == 200U);
+  ss_close(&e);
 }
 
 /* A storage answer with room for production's media header set, which passes the 16 headers `sp_world_t` keeps. */

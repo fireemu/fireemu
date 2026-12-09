@@ -4208,11 +4208,73 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
   return true;
 }
 
+/* Reference `looks_like_firebase_id_token`: three dot-separated parts whose middle one is unpadded Base64url of a JSON
+ * object with a `firebase` object or an `iss` of Firebase Auth. */
+static bool se_looks_like_id_token(se_ctx_t *c, femu_slice_t token) {
+  size_t dots[3], n = 0U;
+  for (size_t i = 0U; i < token.len; i++) {
+    if (token.ptr[i] != '.') continue;
+    if (n == 2U) return false;
+    dots[n++] = i;
+  }
+  if (n != 2U) return false;
+  femu_slice_t b64 = femu_slice_from_bytes(token.ptr + dots[0] + 1U, dots[1] - dots[0] - 1U), raw;
+  if (femu_base64url_decode_ex(b64, false, c->arena, &raw) != FEMU_CRYPTO_OK) return false;
+  femu_json_val_t root;
+  femu_slice_t copy = femu_svc_arena_dup(c->arena, raw);
+  if (raw.len == 0U || copy.ptr == NULL || femu_json_parse(copy, c->arena, &root) != FEMU_JSON_OK ||
+      root.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  const femu_json_val_t *fb = femu_json_object_get(&root, femu_slice_from_cstr("firebase"));
+  if (fb != NULL && fb->kind == FEMU_JSON_OBJECT) return true;
+  const femu_json_val_t *iss = femu_json_object_get(&root, femu_slice_from_cstr("iss"));
+  static const char k_issuer[] = "https://securetoken.google.com/";
+  return iss != NULL && iss->kind == FEMU_JSON_STRING && iss->u.str_val.len >= sizeof(k_issuer) - 1U &&
+         memcmp(iss->u.str_val.ptr, k_issuer, sizeof(k_issuer) - 1U) == 0;
+}
+
+/* `production_invalid_credentials`: the recorded 401 of a `Bearer` that is no OAuth access token. */
+static bool se_invalid_credentials(se_ctx_t *c) {
+  *c->hdr_cnt = 0U;
+  se_hdr_out(c, "vary", femu_slice_from_cstr("Origin"));
+  se_hdr_out(c, "vary", femu_slice_from_cstr("X-Origin"));
+  se_hdr_out(c, "cache-control", femu_slice_from_cstr("no-cache, no-store, max-age=0, must-revalidate"));
+  se_hdr_out(c, "expires", femu_slice_from_cstr("Mon, 01 Jan 1990 00:00:00 GMT"));
+  return se_reply(c, 401U, SE_CT_JSON_GOOGLE,
+                  femu_slice_from_cstr("{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Invalid Credentials\",\n"
+                                       "    \"errors\": [\n      {\n        \"message\": \"Invalid Credentials\",\n"
+                                       "        \"domain\": \"global\",\n        \"reason\": \"authError\",\n"
+                                       "        \"locationType\": \"header\",\n        \"location\": \"Authorization\"\n"
+                                       "      }\n    ]\n  }\n}\n"));
+}
+
+/* Strict refuses, before App Check and anything else about the request, a `Bearer` that is not the owner credential on
+ * the JSON API object PATCH (the recorded route), and a Firebase ID token presented as an OAuth bearer on every JSON
+ * API route (reference `handle_request`). */
+static bool se_strict_bearer_refused(se_ctx_t *c, bool owner_credential, bool has_auth, femu_slice_t presented) {
+  static const char k_bearer[] = "Bearer ";
+  if (!c->strict || owner_credential || !has_auth || presented.len < sizeof(k_bearer) - 1U ||
+      memcmp(presented.ptr, k_bearer, sizeof(k_bearer) - 1U) != 0) {
+    return false;
+  }
+  static const char k_v1[] = "/storage/v1/";
+  bool v1 = c->req->path_raw.len >= sizeof(k_v1) - 1U && memcmp(c->req->path_raw.ptr, k_v1, sizeof(k_v1) - 1U) == 0;
+  if (se_is(c->req->method, "PATCH") && v1 && c->shape.wire == FEMU_ST_WIRE_GCS) return true;
+  return se_looks_like_id_token(
+      c, femu_slice_from_bytes(presented.ptr + sizeof(k_bearer) - 1U, presented.len - (sizeof(k_bearer) - 1U)));
+}
+
 static bool se_principal(se_ctx_t *c, bool gcs) {
   /* App Check first: before the Auth credential, the rules and any mutation. The JSON API bypasses only with the
    * emulator's exact owner credential. */
   femu_slice_t presented = femu_slice_from_cstr("");
-  bool owner_credential = se_hdr(c, "authorization", &presented) && se_is(presented, "Bearer owner");
+  bool has_auth = se_hdr(c, "authorization", &presented);
+  bool owner_credential = has_auth && se_is(presented, "Bearer owner");
+  if (gcs && se_strict_bearer_refused(c, owner_credential, has_auth, presented)) {
+    (void)se_invalid_credentials(c);
+    return false;
+  }
   if (!femu_appcheck_gate_storage_http1(c->svc->appcheck, c->req, c->project, gcs, owner_credential, c->now, c->arena,
                                         c->status, c->reason, c->ct, c->body)) {
     return false;
