@@ -23,7 +23,10 @@
   X(test_strict_auth_3_import_hash_scope)            \
   X(test_strict_auth_3_custom_attributes)            \
   X(test_strict_auth_3_import_scrypt_largest)        \
-  X(test_strict_auth_3_refresh_custom_session)
+  X(test_strict_auth_3_refresh_custom_session)       \
+  X(test_strict_auth_3_refresh_auth_time)            \
+  X(test_strict_auth_3_send_code_shape)              \
+  X(test_strict_auth_3_import_stored_form)
 static const char kSa3Project[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
 
 static void sa3_allow_tenants(sac_env_t *e) {
@@ -1337,4 +1340,104 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_refresh_custom_session(void) {
   CHECK(sac_owner_post(&e, kSa3Update, revoke) == 200U);
   CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, custom_rt)), "TOKEN_EXPIRED"));
   sac_close(&e);
+}
+
+/* Strict (custom-token/sign-in#refresh, `RefreshSession.issued_at`): a renewed ID token's `auth_time` is the second
+   its own session began in, whatever sign-ins the account has had since. The emulator profile's refresh token does
+   not name that second, and the account's last sign-in stands for it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_refresh_auth_time(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    sac_env_t e;
+    sat_open(&e, strict ? SAC_EXACT : SAC_EMULATOR);
+    const int64_t t0 = 1700004000LL;
+    sa2_at(&e, t0, 0U);
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                         "{\"localId\":\"at\",\"email\":\"at@example.com\",\"password\":\"password123\"}") == 200U);
+    CHECK(sa3_sign_in(&e, "at", "password123", NULL) == 200U);
+    const char *first_rt = sa2_member(&e, "refreshToken");
+    sa2_at(&e, t0 + 40, 0U);
+    CHECK(sa3_sign_in(&e, "at", "password123", NULL) == 200U);
+    const char *second_rt = sa2_member(&e, "refreshToken");
+    sa2_at(&e, t0 + 90, 0U);
+    char want_first[48], want_second[48], want_iat[48];
+    snprintf(want_first, sizeof(want_first), "\"auth_time\":%" PRId64 ",", strict ? t0 : t0 + 40);
+    snprintf(want_second, sizeof(want_second), "\"auth_time\":%" PRId64 ",", t0 + 40);
+    snprintf(want_iat, sizeof(want_iat), "\"iat\":%" PRId64 ",", t0 + 90);
+    const char *claims = sa3_refreshed_claims(&e, first_rt);
+    CHECK(claims != NULL && strstr(claims, want_first) != NULL && strstr(claims, want_iat) != NULL);
+    claims = sa3_refreshed_claims(&e, second_rt);
+    CHECK(claims != NULL && strstr(claims, want_second) != NULL && strstr(claims, want_iat) != NULL);
+    sac_close(&e);
+  }
+}
+
+/* Strict (id-token/methods#phone-send-code): production answers `sendVerificationCode` with the session alone; the
+   emulator profile names the response's kind. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_send_code_shape(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    sac_env_t e;
+    sat_open(&e, strict ? SAC_EXACT : SAC_EMULATOR);
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber",
+                    "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550101\":\"123456\"}}}}") == 200U);
+    CHECK(sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550101\"}") == 200U);
+    CHECK(sac_has(&e, "\"sessionInfo\":\""));
+    CHECK(strict ? e.c.body.len > 16U && memcmp(e.c.body.ptr, "{\"sessionInfo\":\"", 16U) == 0 && !sac_has(&e, "kind")
+                 : sac_has(&e, "{\"kind\":\"identitytoolkit#IdentitytoolkitRelyingpartySendVerificationCodeResponse\",\"sessionInfo\":\""));
+    sac_close(&e);
+  }
+}
+
+/* The stored form of an imported hash (`auth_imported_hash_encode` / `auth_imported_hash_check`): every part of
+   the spec is read back (Argon2's associated data decides the match), a stored number outside its range is no spec
+   at all, and only text that opens an object is an imported hash. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_stored_form(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  CHECK(!auth_password_hash_is_imported(femu_slice_from_bytes((const uint8_t *)"", 0U)));
+  CHECK(!auth_password_hash_is_imported(femu_slice_from_bytes(NULL, 0U)));
+  CHECK(auth_password_hash_is_imported(femu_slice_from_cstr("{")));
+  CHECK(!auth_password_hash_is_imported(femu_slice_from_cstr("x{")));
+
+  femu_slice_t password = femu_slice_from_cstr("password123"), salt = femu_slice_from_cstr("salt-value-01");
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  uint8_t derived[32];
+  CHECK(femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 1U, 64U, 1U, password, salt, none, femu_slice_from_cstr("ad"), derived, sizeof(derived)));
+  femu_pwhash_spec_t spec;
+  memset(&spec, 0, sizeof(spec));
+  spec.algorithm = FEMU_PWHASH_ARGON2;
+  spec.variant = FEMU_ARGON2_ID;
+  spec.version = 0x13U;
+  spec.iterations = 1U;
+  spec.memory_kib = 64U;
+  spec.parallelism = 1U;
+  spec.hash_len = 32U;
+  spec.key = spec.separator = femu_slice_from_bytes((const uint8_t *)"", 0U);
+  spec.associated_data = femu_slice_from_cstr("ad");
+  femu_slice_t stored;
+  CHECK(auth_imported_hash_encode(&spec, femu_slice_from_bytes(derived, sizeof(derived)), salt, &arena, &stored));
+  CHECK(auth_password_hash_is_imported(stored));
+  CHECK(auth_imported_hash_check(true, stored, password, &arena) == AUTH_IMPORTED_MATCH);
+  CHECK(auth_imported_hash_check(true, stored, femu_slice_from_cstr("password124"), &arena) == AUTH_IMPORTED_NO_MATCH);
+  spec.associated_data = femu_slice_from_cstr("ae");
+  femu_slice_t other;
+  CHECK(auth_imported_hash_encode(&spec, femu_slice_from_bytes(derived, sizeof(derived)), salt, &arena, &other));
+  CHECK(auth_imported_hash_check(true, other, password, &arena) == AUTH_IMPORTED_NO_MATCH);
+
+  /* `"o"` (salt first) is 0 or 1: one beyond either end is not a spec, though the derivation would not read it. */
+  static const char kMember[] = "\"o\":0,";
+  char text[1024];
+  CHECK(stored.len < sizeof(text) - 4U);
+  memcpy(text, stored.ptr, stored.len);
+  text[stored.len] = '\0';
+  char *at = strstr(text, kMember);
+  CHECK(at != NULL);
+  at[4] = '1';
+  CHECK(auth_imported_hash_check(true, femu_slice_from_cstr(text), password, &arena) == AUTH_IMPORTED_MATCH);
+  at[4] = '2';
+  CHECK(auth_imported_hash_check(true, femu_slice_from_cstr(text), password, &arena) == AUTH_IMPORTED_NO_MATCH);
+  memmove(at + 5, at + 4, strlen(at + 4) + 1U);
+  at[4] = '-';
+  at[5] = '1';
+  CHECK(auth_imported_hash_check(true, femu_slice_from_cstr(text), password, &arena) == AUTH_IMPORTED_NO_MATCH);
+  femu_arena_destroy(&arena);
 }

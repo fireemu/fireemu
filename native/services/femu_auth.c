@@ -943,6 +943,7 @@ static bool issue_user_tokens(const femu_services_t *svc,
                               femu_slice_t sign_in_provider,
                               const auth_second_factor_t *second_factor,
                               bool refreshed,
+                              const int64_t *session_began,
                               femu_i128_t now,
                               femu_arena_t *arena,
                               femu_slice_t *out_id_tok,
@@ -958,7 +959,7 @@ static bool issue_user_jwt_and_refresh_mfa(const femu_services_t *svc,
                                            femu_arena_t *arena,
                                            femu_slice_t *out_id_tok,
                                            femu_slice_t *out_refresh_tok) {
-  return issue_user_tokens(svc, project_id, u, session_claims_opt, sign_in_provider, second_factor, false, now, arena,
+  return issue_user_tokens(svc, project_id, u, session_claims_opt, sign_in_provider, second_factor, false, NULL, now, arena,
                            out_id_tok, out_refresh_tok);
 }
 
@@ -986,6 +987,7 @@ static bool issue_user_tokens(const femu_services_t *svc,
                               femu_slice_t sign_in_provider,
                               const auth_second_factor_t *second_factor,
                               bool refreshed,
+                              const int64_t *session_began,
                               femu_i128_t now,
                                            femu_arena_t *arena,
                                            femu_slice_t *out_id_tok,
@@ -1005,7 +1007,10 @@ static bool issue_user_tokens(const femu_services_t *svc,
   {
     static const char kIssuerPrefix[] = "https://securetoken.google.com/";
     char auth_time_text[48];
+    /* A strict refresh token names the second its session began in (`RefreshSession.issued_at`); the emulator
+     * profile's does not, and the account's last sign-in stands for it. */
     int64_t auth_time = (refreshed && u->has_last_login_at) ? auth_millis_whole_second(u->last_login_at_ms) : iat;
+    if (refreshed && session_began != NULL) auth_time = *session_began;
     size_t issuer_len = sizeof(kIssuerPrefix) - 1U + project_id.len;
     uint8_t *issuer = (uint8_t *)femu_arena_alloc(arena, issuer_len + 1U);
     if (issuer == NULL) {
@@ -6017,6 +6022,7 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
                                       femu_slice_t *out_uid,
                                       auth_user_rec_t *out_user,
                                       const femu_json_val_t **out_custom_session,
+                                      int64_t *out_session_began,
                                       const char **out_err) {
   *out_err = "INVALID_REFRESH_TOKEN";
   *out_custom_session = NULL;
@@ -6086,6 +6092,7 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
   } else if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) {
     return true;
   }
+  *out_session_began = issued <= (uint64_t)INT64_MAX ? (int64_t)issued : INT64_MAX;
   bool found = false;
   if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, out_user, NULL)) return false;
   *out_uid = uid;
@@ -6519,7 +6526,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_slice_t uid;
     auth_user_rec_t urec;
     const femu_json_val_t *custom_session = NULL;
-    if (!auth_redeem_refresh_token(svc, rtok, strict, arena, &uid, &urec, &custom_session, &refresh_err)) {
+    int64_t session_began = 0;
+    if (!auth_redeem_refresh_token(svc, rtok, strict, arena, &uid, &urec, &custom_session, &session_began, &refresh_err)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (refresh_err != NULL) {
@@ -6529,7 +6537,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* A custom-token session stays one, with its developer claims (`refresh`: the session's provider and claims). */
     femu_slice_t prov = custom_session != NULL ? femu_slice_from_cstr("custom") : auth_record_provider(&urec);
     femu_slice_t id_tok, new_rt;
-    if (!issue_user_tokens(svc, default_project_id, &urec, custom_session, prov, NULL, true, now, arena, &id_tok, &new_rt)) {
+    if (!issue_user_tokens(svc, default_project_id, &urec, custom_session, prov, NULL, true, strict ? &session_began : NULL, now,
+                           arena, &id_tok, &new_rt)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     /* The issuance is recorded with the response (`finish_token_response`). */
@@ -8799,7 +8808,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
     femu_sbuf_t rb;
     femu_sbuf_init(&rb, arena, 192U);
-    (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#IdentitytoolkitRelyingpartySendVerificationCodeResponse\",\"sessionInfo\":");
+    /* Production's response is the session alone; the emulator profile names its kind. */
+    (void)femu_sbuf_puts(&rb, svc->profile.kind == FEMU_PROFILE_STRICT
+                                  ? "{\"sessionInfo\":"
+                                  : "{\"kind\":\"identitytoolkit#IdentitytoolkitRelyingpartySendVerificationCodeResponse\",\"sessionInfo\":");
     (void)femu_sbuf_put_json_str(&rb, sinfo);
     (void)femu_sbuf_put_byte(&rb, '}');
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
