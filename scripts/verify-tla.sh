@@ -99,5 +99,7 @@ schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 # Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
 schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
+# Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
+schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
