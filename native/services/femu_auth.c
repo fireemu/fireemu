@@ -746,6 +746,7 @@ static bool auth_put_stored_account_info(femu_sbuf_t *b,
                                          bool *out_written) {
   *out_written = false;
   femu_slice_t copy = femu_svc_arena_dup(arena, stored_json);
+  // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] copy.ptr is NULL only when the allocation fails (empty text gets a one-byte buffer)
   if (stored_json.len > 0U && copy.ptr == NULL) return false;
   femu_json_val_t parsed;
   if (femu_json_parse(copy, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) return true;
@@ -2136,6 +2137,7 @@ typedef struct {
 
 static bool auth_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx_raw) {
   auth_scan_ctx_t *ctx = (auth_scan_ctx_t *)ctx_raw;
+  // tmt:ignore[comparison-boundary] no stored key is a scan prefix by itself
   if (key.len <= ctx->pfx.len || memcmp(key.ptr, ctx->pfx.ptr, ctx->pfx.len) != 0) {
     return false;
   }
@@ -2147,6 +2149,7 @@ static bool auth_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx_raw) {
       ctx->oom = true;
       return false;
     }
+    // tmt:ignore[comparison-boundary,integer-threshold] growth happens at counts 0, 32, 64...; a zero-length copy does nothing
     if (ctx->count > 0U) {
       memcpy(nk, ctx->keys, ctx->count * sizeof(femu_slice_t));
       memcpy(nv, ctx->vals, ctx->count * sizeof(femu_slice_t));
@@ -2157,7 +2160,9 @@ static bool auth_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx_raw) {
   }
   ctx->keys[ctx->count] = femu_svc_arena_dup(ctx->arena, femu_slice_from_bytes(key.ptr + ctx->pfx.len, key.len - ctx->pfx.len));
   ctx->vals[ctx->count] = femu_svc_arena_dup(ctx->arena, val);
+  // tmt:ignore[comparison-boundary,comparison-negation,comparison-margin] the copy is NULL only when the allocation fails
   if ((key.len > ctx->pfx.len && ctx->keys[ctx->count].ptr == NULL) ||
+      // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the copy is NULL only when the allocation fails
       (val.len > 0U && ctx->vals[ctx->count].ptr == NULL)) {
     ctx->oom = true;
     return false;
@@ -2199,12 +2204,16 @@ static bool parse_idp_assertion(femu_slice_t raw_tok,
   *out_photo = femu_slice_from_cstr("");
 
   femu_slice_t json_sl = raw_tok;
+  // tmt:ignore[comparison-boundary,integer-threshold] the token is never empty here, and a one-byte token is refused by either path
   if (raw_tok.len > 0U && raw_tok.ptr[0] != '{') {
     /* Try 3-part JWT `header.payload.sig` */
     size_t d1 = 0U;
+    // tmt:ignore[comparison-boundary,comparison-margin] a dot at or past the end is refused the same way; variants only read one byte past the token
     while (d1 < raw_tok.len && raw_tok.ptr[d1] != '.') d1++;
+    // tmt:ignore[comparison-boundary,comparison-margin] a dot at the last byte leaves no payload and is refused below as well
     if (d1 >= raw_tok.len) return false;
     size_t d2 = d1 + 1U;
+    // tmt:ignore[comparison-boundary,comparison-margin] a second dot at or past the end is refused the same way; variants only read one byte past
     while (d2 < raw_tok.len && raw_tok.ptr[d2] != '.') d2++;
     if (d2 >= raw_tok.len) return false;
     if (femu_base64url_decode(femu_slice_from_bytes(raw_tok.ptr + d1 + 1U, d2 - d1 - 1U), arena, &json_sl) !=
@@ -2615,6 +2624,7 @@ static bool auth_normalize_phone(femu_slice_t phone, femu_arena_t *arena, femu_s
     else return false;
   }
   *out = femu_slice_from_bytes(buf, n);
+  // tmt:ignore[comparison-boundary,integer-threshold] a result of one or two bytes fails the E.164 check that follows (at least eight bytes)
   return n > 1U && buf[1] != (uint8_t)'0' && auth_phone_is_e164(*out);
 }
 
@@ -3028,7 +3038,9 @@ static bool auth_update_mask(const femu_qparams_t *qp, femu_slice_t *fields, siz
         at_part_start = true;
         continue;
       }
+      // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the only caller refuses any field outside its known names with the same INVALID_ARGUMENT
       bool alpha = (ch >= (uint8_t)'a' && ch <= (uint8_t)'z') || (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z') || ch == (uint8_t)'_';
+      // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the only caller refuses any field outside its known names with the same INVALID_ARGUMENT
       bool digit = ch >= (uint8_t)'0' && ch <= (uint8_t)'9';
       if (!(alpha || (!at_part_start && digit))) return false;
       at_part_start = false;
@@ -3067,11 +3079,13 @@ static bool auth_nested_bool(const femu_json_val_t *body, const char *outer, con
 /* Whether every `Origin` the request carries is a loopback page (`origin_is_local`); none is local too. A page on
  * another site, `null`, or an empty value is not. */
 static bool auth_origin_is_local(const femu_http1_req_t *req) {
+  // tmt:ignore[comparison-boundary,comparison-margin] reads the next entry of the fixed header array, which the parser leaves empty
   for (size_t i = 0U; i < req->header_count; i++) {
     femu_slice_t name = req->headers[i].name;
     bool is_origin = name.len == 6U;
     for (size_t k = 0U; is_origin && k < 6U; k++) {
       uint8_t ch = name.ptr[k];
+      // tmt:ignore[comparison-boundary,integer-threshold] folding the bytes next to 'A' or 'Z' cannot turn a name into "origin"
       if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + ('a' - 'A'));
       is_origin = ch == (uint8_t)"origin"[k];
     }
@@ -3216,9 +3230,11 @@ static bool auth_admin_project_config(femu_services_t *svc,
 
 /* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
 static bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project) {
+  // tmt:ignore[integer-threshold] the exact count check below needs at least four segments anyway
   if (rp->custom_method.len != 0U || rp->segment_count < 4U) return false;
   size_t at = 0U;
   if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) at = 1U;
+  // tmt:ignore[comparison-boundary,comparison-margin] segment_count is at least four here and at is at most one
   if (at < rp->segment_count && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("admin"))) at++;
   if (rp->segment_count == at + 4U && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
       femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U &&
@@ -3951,12 +3967,15 @@ bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
   }
   if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) {
     size_t at = 1U;
+    // tmt:ignore[comparison-boundary,comparison-margin] only one or two segments make these differ, and the count check below refuses both
     if (at < rp->segment_count && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("admin"))) at++;
+    // tmt:ignore[comparison-margin] one segment fewer leaves segments[at + 2] as the zeroed slot past the count, refused by .len > 0U
     return rp->segment_count >= at + 3U &&
            (femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v1")) ||
             femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2"))) &&
            femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U;
   }
+  // tmt:ignore[integer-threshold] with three segments segments[3] is the zeroed slot past the count, not "accounts"
   return rp->segment_count >= 4U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
          femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) && rp->segments[2].len > 0U &&
          femu_slice_eq(rp->segments[3], femu_slice_from_cstr("accounts"));
@@ -5784,7 +5803,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (has_cursor) {
       while (st < sc.count && femu_slice_cmp(sc.keys[st], cursor) <= 0) st++;
     }
+    // tmt:ignore[comparison-boundary] when equal both branches give 0
     size_t avail = sc.count > st ? (sc.count - st) : 0U;
+    // tmt:ignore[comparison-boundary,comparison-margin] when equal (or one apart in the margin variant's sense) both branches give the same value
     size_t take = avail > (size_t)clamped ? (size_t)clamped : avail;
     bool has_more = avail > take;
 
@@ -6646,6 +6667,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     /* Extract `query` and `#fragment` from `requestUri`, then merge `query < postBody < fragment` */
     femu_slice_t ru = jru->u.str_val;
     size_t qmark = SIZE_MAX, hash = SIZE_MAX;
+    // tmt:ignore[comparison-boundary,comparison-margin] a '?' or '#' as the last byte, or one past the end, leaves an empty part that sets nothing
     for (size_t i = 0U; i < ru.len; i++) {
       if (ru.ptr[i] == '#' && hash == SIZE_MAX) { hash = i; break; }
       if (ru.ptr[i] == '?' && qmark == SIZE_MAX) qmark = i;
@@ -6659,9 +6681,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + qmark + 1U, qe - qmark - 1U), arena, &qp_uri);
     }
     const femu_json_val_t *jpb = femu_json_object_get(&jb, femu_slice_from_cstr("postBody"));
+    // tmt:ignore[comparison-boundary,integer-threshold] an empty or one-byte postBody holds no key=value pair to read
     if (jpb != NULL && jpb->kind == FEMU_JSON_STRING && jpb->u.str_val.len > 0U) {
       femu_svc_parse_qparams(jpb->u.str_val, arena, &qp_post);
     }
+    // tmt:ignore[comparison-boundary,comparison-margin] an empty or one-byte fragment holds no key=value pair to read
     if (hash != SIZE_MAX && hash + 1U < ru.len) {
       femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + hash + 1U, ru.len - hash - 1U), arena, &qp_frag);
     }
@@ -6852,12 +6876,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     } else if (a_ev && a_email.len > 0U && ascii_case_eq(target_u.email, a_email)) {
       target_u.email_verified = true;
     }
+    // tmt:ignore[comparison-boundary] an empty name over an empty name changes nothing
     if (target_u.display_name.len == 0U && a_dname.len > 0U) target_u.display_name = a_dname;
+    // tmt:ignore[comparison-boundary] an empty photo over an empty photo changes nothing
     if (target_u.photo_url.len == 0U && a_photo.len > 0U) target_u.photo_url = a_photo;
 
     bool p_exists = false;
     for (size_t i = 0U; i < target_u.provider_count; i++) {
       if (femu_slice_eq(target_u.providers[i].provider_id, provider_id)) {
+        // tmt:ignore[comparison-boundary,integer-threshold] after a recycle the account has no identity left, so at most one is replaced here
         if (!femu_slice_eq(target_u.providers[i].raw_id, raw_sub) && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS) {
           removed_provs[removed_prov_cnt++] = target_u.providers[i];
         }
@@ -6893,6 +6920,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       femu_cow_btree_t gate_staged;
       femu_btree_fork_view(&svc->auth_store, &gate_staged);
       bool staged_ok = true;
+      // tmt:ignore[comparison-boundary,integer-threshold] removing an absent key succeeds, and a stored phone number is at least eight bytes
       if (recycled_old_phone.len > 0U) {
         femu_slice_t opk = auth_phone_key(arena, recycled_old_phone);
         staged_ok = opk.ptr != NULL && femu_btree_remove(&gate_staged, opk, NULL) == FEMU_STORE_OK;
@@ -7033,12 +7061,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
           live_u.email_verified = true;
         }
       }
+      // tmt:ignore[comparison-boundary] an empty name over an empty name changes nothing
       if (live_u.display_name.len == 0U && a_dname.len > 0U) live_u.display_name = a_dname;
+      // tmt:ignore[comparison-boundary] an empty photo over an empty photo changes nothing
       if (live_u.photo_url.len == 0U && a_photo.len > 0U) live_u.photo_url = a_photo;
 
       bool p_ex2 = false;
       for (size_t i = 0U; i < live_u.provider_count; i++) {
         if (femu_slice_eq(live_u.providers[i].provider_id, provider_id)) {
+          // tmt:ignore[comparison-boundary,integer-threshold] after a recycle the account has no identity left, so at most one is replaced here
           if (!femu_slice_eq(live_u.providers[i].raw_id, raw_sub) && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS) {
             removed_provs[removed_prov_cnt++] = live_u.providers[i];
           }
@@ -7051,6 +7082,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         }
       }
       if (!p_ex2) {
+        // tmt:ignore[comparison-boundary,integer-threshold] the limit was enforced before the blocking function ran, which cannot add identities
         if (live_u.provider_count >= FEMU_AUTH_MAX_PROVIDERS) {
           return auth_reply_invalid(arena, "PROVIDER_LIMIT_EXCEEDED",
                                               out_status, out_reason, out_content_type, out_body);
@@ -7082,6 +7114,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);
+    // tmt:ignore[comparison-boundary,integer-threshold] removing an absent key succeeds, and a stored phone number is at least eight bytes
     if (recycled_old_phone.len > 0U) {
       femu_slice_t opk = auth_phone_key(arena, recycled_old_phone);
       if (opk.ptr == NULL || femu_btree_remove(&staged, opk, NULL) != FEMU_STORE_OK) {
@@ -7447,6 +7480,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     /* In `checkActionCode` mode (`inspect_only`), accept any live OOB kind `1..=4` (`identity_toolkit.rs:14253-14257`);
      * in consume mode (`!inspect_only`), restrict strictly to `PASSWORD_RESET` (`1U`). */
+    // tmt:ignore[comparison-boundary,integer-threshold] stored codes have kind 1-4, and kind 1 selects 1 on either branch
     uint8_t req_kind = (inspect_only && o_kind >= 1U && o_kind <= 4U) ? o_kind : 1U;
     uint8_t trc = FemuStorageAuthSpec_auth_oob_transition(o_state, inspect_only, req_kind, o_kind);
     if (trc == 0U) {
@@ -7468,6 +7502,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                                  : femu_slice_from_cstr("PASSWORD_RESET");
     femu_slice_t oob_uid = (juid != NULL && juid->kind == FEMU_JSON_STRING) ? juid->u.str_val : femu_slice_from_cstr("");
     bool has_uid_tver = (jhtv != NULL && jhtv->kind == FEMU_JSON_BOOL && jhtv->u.bool_val &&
+                         // tmt:ignore[comparison-boundary,integer-threshold] stored codes carry the account's token version, which starts at 1
                          jtv != NULL && jtv->kind == FEMU_JSON_INT64 && jtv->u.int64_val >= 0LL);
     uint64_t uid_tver = has_uid_tver ? (uint64_t)jtv->u.int64_val : 0ULL;
     bool has_orig_email = (jhoe != NULL && jhoe->kind == FEMU_JSON_BOOL && jhoe->u.bool_val &&
@@ -8102,6 +8137,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       const femu_json_val_t *joe = femu_json_object_get(&jo, femu_slice_from_cstr("origEmail"));
       femu_slice_t uid = (juid != NULL && juid->kind == FEMU_JSON_STRING) ? juid->u.str_val : femu_slice_from_cstr("");
       bool has_uid_tver = (jhtv != NULL && jhtv->kind == FEMU_JSON_BOOL && jhtv->u.bool_val &&
+                           // tmt:ignore[comparison-boundary,integer-threshold] stored codes carry the account's token version, which starts at 1
                            jtv != NULL && jtv->kind == FEMU_JSON_INT64 && jtv->u.int64_val >= 0LL);
       uint64_t uid_tver = has_uid_tver ? (uint64_t)jtv->u.int64_val : 0ULL;
       bool has_orig_email = (jhoe != NULL && jhoe->kind == FEMU_JSON_BOOL && jhoe->u.bool_val &&
@@ -8212,6 +8248,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     femu_slice_t old_phone = urec.phone_number;
     auth_idp_info_t old_provs[FEMU_AUTH_MAX_PROVIDERS];
     size_t old_prov_cnt = urec.provider_count;
+    // tmt:ignore[comparison-boundary] copying zero identities does nothing
     if (old_prov_cnt > 0U) memcpy(old_provs, urec.providers, old_prov_cnt * sizeof(auth_idp_info_t));
 
     bool email_changed = false;
@@ -8313,12 +8350,14 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         size_t units = 0U;
         for (size_t pi = 0U; pi < jnew_pw->u.str_val.len; pi++) {
           uint8_t b = jnew_pw->u.str_val.ptr[pi];
+          // tmt:ignore[comparison-boundary,integer-threshold] only passwords the registration rule finds under six units reach here; counting 0xF0 as one keeps them under six
           if ((b & 0xC0U) != 0x80U) units += (b >= 0xF0U) ? 2U : 1U;
           if (b < 0x20U || b == 0x7FU ||
               (b == 0xC2U && pi + 1U < jnew_pw->u.str_val.len && jnew_pw->u.str_val.ptr[pi + 1U] <= 0x9FU)) {
             only_short = false;
           }
         }
+        // tmt:ignore[comparison-boundary,integer-threshold] a six-unit password without control characters passes the registration rule and never reaches here
         if (only_short && units < 6U) pw_refusal = NULL;
       }
       if (pw_refusal != NULL) {
