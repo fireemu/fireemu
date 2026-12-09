@@ -57,7 +57,7 @@ $(OBJ_ROOT)/cli/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
--include $(TEST_OBJS:.o=.d) $(CLI_OBJS:.o=.d)
+-include $(wildcard $(TEST_OBJS:.o=.d) $(CLI_OBJS:.o=.d))
 
 build/test_main: $(TEST_OBJS)
 	@mkdir -p build
@@ -85,7 +85,7 @@ $(SAN_OBJ_ROOT)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
 
--include $(SAN_OBJS:.o=.d)
+-include $(wildcard $(SAN_OBJS:.o=.d))
 
 build/test_main_asan: $(SAN_OBJS)
 	@mkdir -p build
@@ -114,7 +114,7 @@ $(FUZZ_OBJ_ROOT)/harness_%.o: test/fuzz/fuzz_targets.c
 	@mkdir -p $(dir $@)
 	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_FUZZ_STANDALONE -DFEMU_FUZZ_TARGET_$(shell echo $* | tr a-z A-Z) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
--include $(FUZZ_LIB_OBJS:.o=.d) $(patsubst %,$(FUZZ_OBJ_ROOT)/harness_%.d,$(FUZZ_TARGETS))
+-include $(wildcard $(FUZZ_LIB_OBJS:.o=.d) $(patsubst %,$(FUZZ_OBJ_ROOT)/harness_%.d,$(FUZZ_TARGETS)))
 
 build/fuzz/replay_%: $(FUZZ_LIB_OBJS) $(FUZZ_OBJ_ROOT)/harness_%.o
 	@mkdir -p build/fuzz
