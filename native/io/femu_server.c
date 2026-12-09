@@ -800,6 +800,7 @@ static const femu_server_http1_route_fn_t k_data_http1_routes[] = {
 };
 
 static const femu_server_grpc_unary_route_fn_t k_grpc_unary_routes[] = {
+    femu_fs_admin_grpc_route, /* femu_fs_admin_grpc.c */
     NULL,
 };
 

@@ -101,5 +101,7 @@ schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
 # リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）でも古いトークンが通る。
 schedule_tlc_violation TenantLifecycle forget NoStaleAcceptance
+# Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
+schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
