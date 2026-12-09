@@ -1139,5 +1139,36 @@ static FEMU_TEST_NOINLINE void test_rtdb_3_golden_scripts(void) {
 
 /* --- O12: boundaries the first mutation run left open --- */
 
+/* The hash of a string leaf of `len` bytes handed over directly, and the allocations it took. */
+static size_t rt3_leaf_text_steps(size_t len) {
+  char got[FEMU_RTDB_HASH_CAP], want[FEMU_RTDB_HASH_CAP];
+  uint8_t *text = (uint8_t *)malloc(len + 8U);
+  CHECK(text != NULL);
+  memcpy(text, "string:", 7U);
+  for (size_t i = 0U; i < len; i++) text[7U + i] = (uint8_t)('A' + i % 23U);
+  femu_rtdb_leaf_t leaf;
+  memset(&leaf, 0, sizeof(leaf));
+  leaf.kind = FEMU_RTDB_LEAF_STRING;
+  leaf.text = text + 7U;
+  leaf.text_len = len;
+  rt3_text_hash(text, 7U + len, want);
+  femu_rtdb_hash_debug_fail_at(0U);
+  CHECK(femu_rtdb_leaf_hash(&leaf, NULL, got) == FEMU_RTDB_OK && strcmp(got, want) == 0);
+  free(text);
+  return femu_rtdb_hash_debug_steps();
+}
+
 static FEMU_TEST_NOINLINE void test_rtdb_3_mutation_boundaries(void) {
+  /* The inline text holds 256 bytes: `string:` and 249 bytes fill it exactly without an allocation, one byte more
+     takes one. */
+  CHECK(rt3_leaf_text_steps(0U) == 0U);
+  CHECK(rt3_leaf_text_steps(248U) == 0U);
+  CHECK(rt3_leaf_text_steps(249U) == 0U);
+  CHECK(rt3_leaf_text_steps(250U) == 1U);
+  /* The grown text doubles until the bytes fit: 505 bytes fill 512 exactly, 506 need the next size (a text one
+     byte short of its buffer is what ASan sees). */
+  CHECK(rt3_leaf_text_steps(505U) == 1U);
+  CHECK(rt3_leaf_text_steps(506U) == 1U);
+  CHECK(rt3_leaf_text_steps(1017U) == 1U);
+  CHECK(rt3_leaf_text_steps(1018U) == 1U);
 }
