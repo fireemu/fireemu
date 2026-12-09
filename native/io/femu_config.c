@@ -288,9 +288,13 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     c->cfg->has_deleted_database_id_cooldown = true;
     c->cfg->deleted_database_id_cooldown_seconds = cooldown->u.int64_val;
   }
-  /* `firestore.indexFile`: the default database's `firestore.indexes.json` (reference `config.rs` 6591). */
+  /* `firestore.indexFile`: the default database's `firestore.indexes.json` (reference `config.rs` 6591, which reads
+   * any other kind as absent). An empty path, control characters or an oversized one are refused here. */
   const femu_json_val_t *index_file = member(fs, "indexFile");
-  if (index_file != NULL && !read_path(c, "firestore.indexFile", index_file, c->cfg->firestore_index_file)) return false;
+  if (index_file != NULL && index_file->kind == FEMU_JSON_STRING &&
+      !read_path(c, "firestore.indexFile", index_file, c->cfg->firestore_index_file)) {
+    return false;
+  }
   /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
   const femu_json_val_t *missing = member(fs, "missingIndexes");
   if (missing != NULL) {
