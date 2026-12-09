@@ -4947,12 +4947,13 @@ static FEMU_TEST_NOINLINE void test_m4_e2e_auth_rules_firestore_storage_snapshot
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 65536U));
 
-  /* 1. Auth `accounts:signUp` -> extract real HS256 `idToken` & `refreshToken` */
+  /* 1. Auth `accounts:signUp` -> extract real HS256 `idToken` & `refreshToken` (the administrator's, which may
+   *    choose the uid) */
   static const char kSignUpBody[] =
       "{\"localId\":\"alice\",\"email\":\"alice@example.com\",\"password\":\"s3cr3t!\"}";
   int n = snprintf(req, sizeof(req),
                    "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
-                   "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+                   "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
                    "Connection: close\r\n\r\n%s",
                    sizeof(kSignUpBody) - 1U, kSignUpBody);
   size_t rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
@@ -5310,9 +5311,12 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
   size_t xhc = 0U;
   femu_slice_t rbody;
 
-  /* Anonymous `signUp` (`{}`) */
+  /* Anonymous `signUp` (`{}`), by the administrator, who may choose the uid */
   hreq.method = femu_slice_from_cstr("POST");
   hreq.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:signUp");
+  hreq.headers[0].name = femu_slice_from_cstr("Authorization");
+  hreq.headers[0].value = femu_slice_from_cstr("Bearer owner");
+  hreq.header_count = 1U;
   hreq.body = femu_slice_from_cstr("{\"localId\":\"anon1\"}");
   CHECK(femu_services_dispatch_http1(&svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
@@ -5339,6 +5343,7 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
   hreq.body = femu_slice_from_cstr("{\"localId\":\"u_vip\",\"email\":\"a@b\",\"password\":\"pwpwpw\"}");
   CHECK(femu_services_dispatch_http1(&svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
+  hreq.header_count = 0U;
   CHECK(femu_json_parse(rbody, &arena, &jresp) == FEMU_JSON_OK);
   femu_slice_t ref_tok = femu_json_object_get(&jresp, femu_slice_from_cstr("refreshToken"))->u.str_val;
 
@@ -6049,7 +6054,7 @@ static FEMU_TEST_NOINLINE void test_m4_r2_review_regressions(void) {
    *    without a signer; no session epoch for the default project's store). */
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
-               "Host: localhost\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"localId\":\"victim\"}");
+               "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"localId\":\"victim\"}");
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
@@ -6068,6 +6073,9 @@ static FEMU_TEST_NOINLINE void test_m4_r2_review_regressions(void) {
   memset(&oreq, 0, sizeof(oreq));
   oreq.method = femu_slice_from_cstr("POST");
   oreq.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:signUp");
+  oreq.headers[0].name = femu_slice_from_cstr("Authorization"); /* the administrator chooses the uid */
+  oreq.headers[0].value = femu_slice_from_cstr("Bearer owner");
+  oreq.header_count = 1U;
   oreq.body = femu_slice_from_cstr("{\"localId\":\"victim\"}");
   uint16_t ost = 0U;
   const char *orsn = NULL, *oct = NULL;
@@ -6222,6 +6230,9 @@ static FEMU_TEST_NOINLINE void test_m4_r3_review_regressions(void) {
   memset(&hreq, 0, sizeof(hreq));
   hreq.method = femu_slice_from_cstr("POST");
   hreq.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:signUp");
+  hreq.headers[0].name = femu_slice_from_cstr("Authorization"); /* the administrator chooses the uid */
+  hreq.headers[0].value = femu_slice_from_cstr("Bearer owner");
+  hreq.header_count = 1U;
   hreq.body = femu_slice_from_cstr("{\"localId\":\"u_oom\",\"email\":\"oom@test.dev\",\"password\":\"pwpwpw\"}");
   uint16_t st = 0U;
   const char *rsn = NULL, *ct = NULL;
@@ -6231,6 +6242,7 @@ static FEMU_TEST_NOINLINE void test_m4_r3_review_regressions(void) {
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
+  hreq.header_count = 0U;
   femu_json_val_t js;
   CHECK(femu_json_parse(rbody, &arena, &js) == FEMU_JSON_OK);
   femu_slice_t rtok = femu_json_object_get(&js, femu_slice_from_cstr("refreshToken"))->u.str_val;
@@ -6526,6 +6538,9 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   CHECK(!femu_btree_get(&svc.auth_store, femu_slice_from_cstr("email/tight@test.dev"), &tight_uid));
 
   /* Sign up `u_em1` & `u_em2`, then update `u_em1`'s email and verify `signInWithPassword`! */
+  hreq.headers[0].name = femu_slice_from_cstr("Authorization"); /* the administrator chooses the uids of u_em1 and u_em2 */
+  hreq.headers[0].value = femu_slice_from_cstr("Bearer owner");
+  hreq.header_count = 1U;
   hreq.body = femu_slice_from_cstr("{\"localId\":\"u_em1\",\"email\":\"old@test.dev\",\"password\":\"pw1pw1\"}");
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
@@ -6538,6 +6553,7 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
   CHECK(st == 200U);
+  hreq.header_count = 0U;
 
   char upd_dup[1024];
   int udn = snprintf(upd_dup, sizeof(upd_dup), "{\"idToken\":\"%.*s\",\"email\":\"taken@test.dev\"}",
@@ -8917,6 +8933,11 @@ static uint16_t m6_dispatch_req(femu_services_t *svc,
   return st;
 }
 
+/* The administrator's credential, for fixtures that create accounts with a chosen uid (only the administrator's
+ * `accounts:signUp` takes `localId`). */
+static const femu_http_header_t kFixtureOwner = {{(const uint8_t *)"Authorization", 13U},
+                                                 {(const uint8_t *)"Bearer owner", 12U}};
+
 static FEMU_TEST_NOINLINE void run_pict_storage_auth_extended(void) {
   FILE *fp = fopen("verification/pict/storage-auth-extended.tsv", "r");
   CHECK(fp != NULL);
@@ -9317,10 +9338,10 @@ static FEMU_TEST_NOINLINE void run_pict_storage_auth_extended(void) {
         }
       }
     } else if (strcmp(ep, "AuthAdminListQuery") == 0) {
-      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                             femu_slice_from_cstr("{\"localId\":\"u1\",\"email\":\"b@example.com\",\"password\":\"pwpwpw\"}"),
                             xh, &xhc, &rbody) == 200U);
-      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                             femu_slice_from_cstr("{\"localId\":\"u2\",\"email\":\"a@example.com\",\"password\":\"pwpwpw\"}"),
                             xh, &xhc, &rbody) == 200U);
       if (strcmp(guard, "TokenInvalidOrUnverified") == 0) {
@@ -9849,10 +9870,10 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(femu_arena_init(&arena, 256U * 1024U));
 
   /* 3. Auto-UID collision avoidance across `signUp`, `signInWithIdp`, `signInWithEmailLink`, `signInWithPhoneNumber` */
-  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                         femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"custom1@example.com\",\"password\":\"pw111111\"}", 1)),
                         xh, &xhc, &rbody) == 200U);
-  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                         femu_slice_from_cstr(tu_body(&svc, "{\"localId\":\"%s\",\"email\":\"custom3@example.com\",\"password\":\"pw333333\"}", 3)),
                         xh, &xhc, &rbody) == 200U);
 
@@ -10400,7 +10421,7 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
 
   /* 2. `resetPassword` `checkActionCode` (without `newPassword`) across all OOB kinds,
    *    email-owner resolution after email change, and `USER_DISABLED` spending behavior! */
-  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                         femu_slice_from_cstr("{\"localId\":\"u-chg\",\"email\":\"chg-a@example.com\",\"password\":\"orig-pass\"}"),
                         xh, &xhc, &rbody) == 200U);
   char uchg_tok[1024], ve_oob[96], vc_oob[96], pw_oob[96];
@@ -10502,7 +10523,7 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
   /* 3. Delete-and-recreate with identical custom `localId`: the old `refreshToken` is TOKEN_EXPIRED and the old
    *    `idToken` predates the new account's password a second later (reference `validate_refresh_token`,
    *    `emulator_valid_since`). Storage and Firestore take the old `idToken` throughout. */
-  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                         femu_slice_from_cstr("{\"localId\":\"u-recreate\",\"email\":\"rec1@example.com\",\"password\":\"pass1111\"}"),
                         xh, &xhc, &rbody) == 200U);
   char del_idtok[1024], del_rtok[512], new_idtok[1024];
@@ -10528,7 +10549,7 @@ static FEMU_TEST_NOINLINE void test_m6_r3_review_regressions(void) {
 
   /* Recreate `u-recreate` with the EXACT same `localId` a second later. */
   now = femu_i128_from_sec_nanos(1700002001LL, 0U);
-  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                         femu_slice_from_cstr("{\"localId\":\"u-recreate\",\"email\":\"rec2@example.com\",\"password\":\"pass2222\"}"),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", new_idtok, sizeof(new_idtok)));
@@ -10688,7 +10709,7 @@ static FEMU_TEST_NOINLINE void test_m6_r4_review_regressions(void) {
 
   /* 1. `VERIFY_AND_CHANGE_EMAIL` codes invalidated when account email changes (either via another
    *    change-email code or via direct `accounts:update`) in BOTH check and apply modes! */
-  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", &kFixtureOwner, 1U,
                         femu_slice_from_cstr("{\"localId\":\"u-vc\",\"email\":\"vc-a@example.com\",\"password\":\"pw123456\"}"),
                         xh, &xhc, &rbody) == 200U);
   char uvc_tok[1024], vc1[96], vc2[96], vc3[96], buf[1400];
@@ -10820,7 +10841,7 @@ static FEMU_TEST_NOINLINE void test_m6_r4_review_regressions(void) {
 
   static const char kSeedSignup[] = "{\"email\":\" victim@example.com \",\"localId\":\"v1\",\"password\":\"secret11\"}";
   int n = snprintf(req, sizeof(req),
-                   "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
+                   "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n"
                    "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                    sizeof("{\"localId\":\"v1\",\"email\":\"victim@example.com\",\"password\":\"secret11\"}") - 1U,
                    "{\"localId\":\"v1\",\"email\":\"victim@example.com\",\"password\":\"secret11\"}");
@@ -10922,7 +10943,7 @@ static FEMU_TEST_NOINLINE void test_auth_origin_live(void) {
   static const char kOwner[] = "Authorization: Bearer owner\r\n";
   static const char kEvilOwner[] = "Origin: https://evil.example\r\nAuthorization: Bearer owner\r\nContent-Type: application/json\r\n";
   const uint16_t ports[2] = {srv.bound_firestore_port, srv.bound_http_port};
-  CHECK(strstr(ao_send(&srv, ports[0], "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "",
+  CHECK(strstr(ao_send(&srv, ports[0], "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", kOwner,
                        "{\"localId\":\"v1\",\"email\":\"victim@example.com\",\"password\":\"secret11\"}", resp, sizeof(resp)),
                "200 OK") != NULL);
   static const char *const kConfigPaths[] = {
@@ -12230,8 +12251,9 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
         strstr((const char *)resp, "BLOCKING_FUNCTION_ERROR_RESPONSE") != NULL);
 
   /* Allowed signup triggers re-entrant Firestore write inside `beforeCreate`, sets `tier:"gold"` + `loginTag:"sess-77"`,
-   * AND enqueues `onAuthCreatedV1` background trigger! */
-  static const char kGoldSignup[] = "{\"localId\":\"u-gold\",\"email\":\"gold@example.com\",\"password\":\"pw123456\"}";
+   * AND enqueues `onAuthCreatedV1` background trigger! An end user's signUp (the one the blocking function sees)
+   * cannot choose the uid, so the generated one is read from the reply. */
+  static const char kGoldSignup[] = "{\"email\":\"gold@example.com\",\"password\":\"pw123456\"}";
   n = snprintf(req, sizeof(req),
                "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -12242,8 +12264,14 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(gold_body != NULL);
   char gold_tok[1536];
   CHECK(m6_json_extract_string_field(gold_body + 4, "idToken", gold_tok, sizeof(gold_tok)));
+  char gold_uid[64];
+  CHECK(m6_json_extract_string_field(gold_body + 4, "localId", gold_uid, sizeof(gold_uid)) && gold_uid[0] != '\0');
+  char gold_uid_quoted[80];
+  CHECK(snprintf(gold_uid_quoted, sizeof(gold_uid_quoted), "\"%s\"", gold_uid) > 0);
+  char gold_uid_field[96];
+  CHECK(snprintf(gold_uid_field, sizeof(gold_uid_field), "\"uid\":\"%s\"", gold_uid) > 0);
 
-  /* Drain `onAuthCreatedV1` via `:awaitIdle` and verify BOTH `audit/before-create` and `auth_events/u-gold` exist!
+  /* Drain `onAuthCreatedV1` via `:awaitIdle` and verify BOTH `audit/before-create` and `auth_events/<gold uid>` exist!
    * Asked by a loopback page with the control token, the reply (held until the runtime is idle) carries `with_cors`. */
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
@@ -12261,8 +12289,9 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(rlen > 0U && strstr((const char *)resp, "gold@example.com") != NULL);
 
   n = snprintf(req, sizeof(req),
-               "GET /v1/projects/demo-m7/databases/(default)/documents/auth_events/u-gold HTTP/1.1\r\n"
-               "Host: localhost\r\nConnection: close\r\n\r\n");
+               "GET /v1/projects/demo-m7/databases/(default)/documents/auth_events/%s HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n",
+               gold_uid);
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "providers/firebase.auth/eventTypes/user.create") != NULL);
 
@@ -12296,7 +12325,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                gold_tok, sizeof(kCallMsg) - 1U, kCallMsg);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(rlen > 0U && strstr((const char *)resp, "\"uid\":\"u-gold\"") != NULL &&
+  CHECK(rlen > 0U && strstr((const char *)resp, gold_uid_field) != NULL &&
         strstr((const char *)resp, "\"tier\":\"gold\"") != NULL &&
         strstr((const char *)resp, "\"loginTag\":\"sess-77\"") != NULL);
 
@@ -12357,7 +12386,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"keyboard\"") != NULL &&
         strstr((const char *)resp, "\"api_key\"") != NULL &&
-        strstr((const char *)resp, "\"u-gold\"") != NULL);
+        strstr((const char *)resp, gold_uid_quoted) != NULL);
 
   n = snprintf(req, sizeof(req),
                "GET /v1/projects/demo-m7/databases/(default)/documents/storage_events/latest HTTP/1.1\r\n"
@@ -13054,12 +13083,12 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   static const char kR1IndexMjs[] =
       "import http from 'node:http';\n"
       "function attach(fn, ep) { fn.__endpoint = ep; return fn; }\n"
-      "function fsReq(method, path, bodyObj) {\n"
+      "function fsReq(method, path, bodyObj, extraHeaders) {\n"
       "  const [host, portStr] = process.env.FIRESTORE_EMULATOR_HOST.split(':');\n"
       "  const payload = bodyObj ? JSON.stringify(bodyObj) : '';\n"
       "  return new Promise((resolve, reject) => {\n"
       "    const r = http.request({ host, port: Number(portStr), method, path,\n"
-      "      headers: bodyObj ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}\n"
+      "      headers: Object.assign(bodyObj ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}, extraHeaders || {})\n"
       "    }, (res) => {\n"
       "      const chunks = [];\n"
       "      res.on('data', (c) => chunks.push(c));\n"
@@ -13088,15 +13117,15 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
       "    globalThis.__raceEmailFired = true;\n"
       "    const inner = await fsReq('POST', '/v1/accounts:signUp', {\n"
       "      localId: 'u-race-inner', email: 'race@example.com', password: 'pw123456'\n"
-      "    });\n"
+      "    }, { Authorization: 'Bearer owner' });\n"
       "    if (inner.status !== 200) throw new Error('inner signup failed: ' + inner.status);\n"
       "    return { customClaims: { role: 'outer' } };\n"
       "  }\n"
       "  if (email === 'dupuid-outer@example.com' && !globalThis.__raceUidFired) {\n"
       "    globalThis.__raceUidFired = true;\n"
       "    const inner = await fsReq('POST', '/v1/accounts:signUp', {\n"
-      "      localId: 'u-dup-shared', email: 'dupuid-inner@example.com', password: 'pw123456'\n"
-      "    });\n"
+      "      localId: event.data.uid, email: 'dupuid-inner@example.com', password: 'pw123456'\n"
+      "    }, { Authorization: 'Bearer owner' });\n"
       "    if (inner.status !== 200) throw new Error('inner uid signup failed: ' + inner.status);\n"
       "    return { customClaims: { role: 'outer' } };\n"
       "  }\n"
@@ -13307,7 +13336,8 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
         strstr((const char *)resp, "\"END999\"") != NULL);
 
   /* C. Concurrent re-entrant Blocking Auth uniqueness race (`EMAIL_EXISTS` & `DUPLICATE_LOCAL_ID`) */
-  static const char kRaceEmail[] = "{\"localId\":\"u-race-outer\",\"email\":\"race@example.com\",\"password\":\"pw123456\"}";
+  /* The outer requests are end users' sign-ups (no chosen uid); the hook's inner ones are the administrator's. */
+  static const char kRaceEmail[] = "{\"email\":\"race@example.com\",\"password\":\"pw123456\"}";
   n = snprintf(req, 16384U,
                "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -13316,7 +13346,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL &&
         strstr((const char *)resp, "EMAIL_EXISTS") != NULL);
 
-  /* Verify inner winner (`u-race-inner`) can sign in and was NOT clobbered by `u-race-outer`! */
+  /* Verify inner winner (`u-race-inner`) can sign in and was NOT clobbered by the outer sign-up! */
   static const char kRaceLogin[] = "{\"email\":\"race@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}";
   n = snprintf(req, 16384U,
                "POST /v1/accounts:signInWithPassword HTTP/1.1\r\nHost: localhost\r\n"
@@ -13326,7 +13356,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"u-race-inner\"") != NULL);
 
-  static const char kRaceUid[] = "{\"localId\":\"u-dup-shared\",\"email\":\"dupuid-outer@example.com\",\"password\":\"pw123456\"}";
+  static const char kRaceUid[] = "{\"email\":\"dupuid-outer@example.com\",\"password\":\"pw123456\"}";
   n = snprintf(req, 16384U,
                "POST /v1/accounts:signUp HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -16094,7 +16124,7 @@ static FEMU_TEST_NOINLINE void test_m8_refresh_token_mac(void) {
   c.arena = &arena;
   c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
   static char rt[512];
-  CHECK(al_req(&c, false, "POST", "/v1/accounts:signUp",
+  CHECK(al_req(&c, true, "POST", "/v1/accounts:signUp",
                "{\"localId\":\"mac-user\",\"email\":\"mac@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") ==
         200U);
   CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "refreshToken", rt, sizeof(rt)));
