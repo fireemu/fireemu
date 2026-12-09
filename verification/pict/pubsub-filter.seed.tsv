@@ -1,0 +1,8 @@
+Term	Wrap	KeyForm	KeywordCase	Value	Spacing
+exists	none	ident	upper	equal	single
+eq	none	ident	upper	equal	single
+ne	none	quoted_dot	upper	absent	single
+prefix	not_paren	quoted	mixed	unicode	multi
+empty_prefix	none	ident	lower	absent	single
+eq	and_true	quoted_dot	upper	quoted_chars	none
+prefix	or_false	ident	lower	prefix_of	single

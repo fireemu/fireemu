@@ -1,0 +1,25 @@
+#ifndef FEMU_PS_DIFF_H
+#define FEMU_PS_DIFF_H
+
+/* The C side of the Pub/Sub differential oracle (`femu_cli diff-pubsub`, tools/diff-oracle/src/pubsub.rs).
+ *
+ * Reads one request per line from `in` and writes one answer line per request to `out`. Fields are tab-separated;
+ * byte strings are lowercase hex ("" is the empty string); an attribute list is "-" or `hexkey=hexvalue` pairs joined
+ * by ",". Answers are `OK[\t...]` or `ERR\t<CODE>\t<hex message>`.
+ *
+ *   PROJ  <project>                       validate_project
+ *   RID   <kind> <id>                     validate_resource_id (kind is plain text)
+ *   TPARSE <full> / SPARSE <full>         TopicName / SubscriptionName::parse -> OK <to_full>
+ *   TNEW <project> <id> / SNEW ...        TopicName / SubscriptionName::new   -> OK <to_full>
+ *   FILTER <source> <attrs>               Filter::parse + matches             -> OK <as_str> <0|1>
+ *   MSG <data> <attrs> <ordering_key>     PubsubMessage::validate; <data> may be `*<n>` for n bytes of 0x61
+ *   LABEL <key> <value>                   configuration::validate_labels on one pair
+ *   CLASS <first> <last>                  one hex digit per scalar in [first, last] (hex numbers): bit 0 letter,
+ *                                         bit 1 letter-or-number, bit 2 label value char, bit 3 Debug escapes it
+ *   DBG <text>                            Rust `{:?}` of the string -> OK <escaped> */
+
+#include <stdio.h>
+
+int femu_ps_diff_main(FILE *in, FILE *out);
+
+#endif

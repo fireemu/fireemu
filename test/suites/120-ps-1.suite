@@ -1,0 +1,12 @@
+# PS-1: Pub/Sub names, message bounds, labels and filters (test/test_ps_1.inc).
+test_ps_1_names_lean_corpus
+test_ps_1_filter_lean_corpus
+test_ps_1_names_edges
+test_ps_1_message_limits
+test_ps_1_message_diagnostics
+test_ps_1_filter_errors
+test_ps_1_filter_eval
+test_ps_1_filter_pict
+test_ps_1_labels
+test_ps_1_label_tables
+test_ps_1_debug_escape
