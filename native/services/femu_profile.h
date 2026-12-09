@@ -82,6 +82,20 @@ typedef enum {
   FEMU_DEVDEF_COUNT
 } femu_devdef_key_t;
 
+/* One entry of `daemon.authProjectNumbers` (`auth_project_numbers`): the number production gives a project. */
+typedef struct {
+  femu_slice_t project;
+  uint64_t number;
+} femu_profile_project_number_t;
+
+/* One public key of `auth.customTokenSigners` (`CustomTokenTrust`): the service account it signs for, its `kid`
+ * (empty when the JWK names none) and its RS256 modulus. Only 2048-bit keys with the exponent 65537 are taken. */
+typedef struct {
+  femu_slice_t service_account;
+  femu_slice_t kid;
+  uint8_t n_be[256];
+} femu_profile_signer_key_t;
+
 /* Every value the profile and `productionExact` decide, in one place, so each product reads its own switches from
  * `femu_services_t.profile` (reference `RuntimeConfig` fields written by `set_profile` and `set_production_exact`).
  * Settings of products this build does not have (Eventarc, Pub/Sub, Realtime Database, Hosting, Cloud Tasks) are
@@ -130,6 +144,16 @@ typedef struct {
    * Firestore request naming another is production's PERMISSION_DENIED (reference `daemon.rs` scope decision C11).
    * Not derived from the profile; the configuration sets it. */
   bool refuse_unknown_projects;
+
+  /* Auth settings of the configuration (reference `RuntimeConfig`). The arrays belong to the `femu_config_t` that
+   * read them (or to a test) and outlive the services that copy this structure. */
+  const femu_profile_project_number_t *auth_project_numbers; /* `daemon.authProjectNumbers` */
+  size_t auth_project_number_count;
+  const femu_slice_t *auth_api_keys; /* `auth.apiKeys`: none declared accepts any key */
+  size_t auth_api_key_count;
+  bool id_token_signing_session_rsa; /* `auth.idTokenSigning`: `session-rsa` (true) or `unsigned-emulator` */
+  const femu_profile_signer_key_t *auth_custom_token_signers; /* `auth.customTokenSigners` */
+  size_t auth_custom_token_signer_count;
 
   /* What the configuration wrote itself (`FEMU_DEVDEF_*` bits), and whether it declared an `appCheck` block. */
   uint32_t explicit_keys;

@@ -9,6 +9,7 @@
 #include "femu_cel.h"
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
+#include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_profile.h"
@@ -415,6 +416,12 @@ typedef struct {
   /* The `storage` settings of the configuration (`femu_storage_config.h`: declared, public and default buckets, bucket
    * CORS, signed-URL keys), borrowed from its owner for the server's lifetime; `NULL` keeps every default. */
   const struct femu_storage_settings *storage_settings;
+
+  /* Auth's session signing key (`auth.idTokenSigning: session-rsa`, reference `RsaSigner`): drawn on the first
+   * Auth request that needs it and never written anywhere; `auth_session_kid` names it in each token header. */
+  bool auth_session_key_ready;
+  femu_rsa2048_key_t auth_session_key;
+  char auth_session_kid[41];
 } femu_services_t;
 
 /* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either

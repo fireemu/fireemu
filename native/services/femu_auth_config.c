@@ -3068,6 +3068,68 @@ static const femu_json_val_t *cfg_client_project(const femu_services_t *svc, fem
 
 static const char kNonAlphanumericOrder[] = "^$*.[]{}()?\"!@#%&/\\,><':;|_~`-";
 
+/* The project's password policy applied to a new or presented password (`validate_password_for`,
+ * `validate_existing_password_for_signin`, store.rs 4952-5017; `PasswordPolicy::violations`, password_policy.rs
+ * 189-217; `password_requirements_message`, identity_toolkit.rs 1183-1222). Only an enforced policy refuses, and
+ * a sign-in only when it forces an upgrade. Each unmet requirement is a sentence, in the policy's order; a password
+ * under the hard minimum of 6 is WEAK_PASSWORD instead. NULL when it holds, "" when out of memory. */
+const char *auth_config_password_policy_refusal(const femu_services_t *svc,
+                                                femu_slice_t password,
+                                                bool sign_in,
+                                                femu_arena_t *arena) {
+  cfg_policy_t p = cfg_policy_from_stored(cj_get(cfg_load_doc(svc, arena), "passwordPolicyConfig"));
+  if (p.state != CFG_POLICY_ENFORCE || (sign_in && !p.force_upgrade_on_signin)) return NULL;
+  int64_t units = 0;
+  bool lower = false, upper = false, digit = false, punct = false;
+  for (size_t i = 0U; i < password.len; i++) {
+    uint8_t b = password.ptr[i];
+    if ((b & 0xC0U) != 0x80U) units += (b >= 0xF0U) ? 2 : 1;
+    lower = lower || (b >= 'a' && b <= 'z');
+    upper = upper || (b >= 'A' && b <= 'Z');
+    digit = digit || (b >= '0' && b <= '9');
+    punct = punct || (b != 0U && memchr(kNonAlphanumericOrder, b, sizeof(kNonAlphanumericOrder) - 1U) != NULL);
+  }
+  bool too_short = units < p.min_length;
+  bool too_long = p.has_max && units > p.max_length;
+  bool missing[4] = {p.lower && !lower, p.upper && !upper, p.numeric && !digit, p.non_alphanumeric && !punct};
+  if (!too_short && !too_long && !missing[0] && !missing[1] && !missing[2] && !missing[3]) return NULL;
+  if (too_short && units < 6) return "WEAK_PASSWORD : Password should be at least 6 characters";
+  static const char *const kMissing[4] = {"Password must contain a lower case character",
+                                          "Password must contain an upper case character",
+                                          "Password must contain a numeric character",
+                                          "Password must contain a non-alphanumeric character"};
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 256U);
+  (void)femu_sbuf_puts(&b, "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Missing password requirements: [");
+  bool first = true;
+  char sentence[64];
+  if (too_short) {
+    (void)snprintf(sentence, sizeof(sentence), "Password must contain at least %" PRId64 " characters", p.min_length);
+    (void)femu_sbuf_puts(&b, sentence);
+    first = false;
+  }
+  if (too_long) {
+    (void)snprintf(sentence, sizeof(sentence), "%sPassword may contain at most %" PRId64 " characters", first ? "" : ", ",
+                   p.max_length);
+    (void)femu_sbuf_puts(&b, sentence);
+    first = false;
+  }
+  for (size_t i = 0U; i < 4U; i++) {
+    if (!missing[i]) continue;
+    if (!first) (void)femu_sbuf_puts(&b, ", ");
+    (void)femu_sbuf_puts(&b, kMissing[i]);
+    first = false;
+  }
+  (void)femu_sbuf_put_byte(&b, ']');
+  femu_slice_t text;
+  if (!femu_sbuf_finish_arena(&b, &text)) return "";
+  char *out = (char *)femu_arena_alloc(arena, text.len + 1U);
+  if (out == NULL) return "";
+  memcpy(out, text.ptr, text.len);
+  out[text.len] = '\0';
+  return out;
+}
+
 /* `password_policy_json`: production's default policy until one is configured. */
 static const femu_json_val_t *cfg_client_password_policy(const femu_services_t *svc, femu_arena_t *arena) {
   cfg_policy_t p = cfg_policy_from_stored(cj_get(cfg_load_doc(svc, arena), "passwordPolicyConfig"));

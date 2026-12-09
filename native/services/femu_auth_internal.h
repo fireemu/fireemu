@@ -119,6 +119,11 @@ typedef struct {
   int64_t valid_since_sec;
   /* Set by any custom-token sign-in (`identity_toolkit.rs`, `sign_in_with_custom_token`). */
   bool custom_auth;
+  /* Strict only: the account was created or imported by an administrator (`UserRecord::admin_created`), and its
+   * sessions were revoked at least once (`UserRecord::tokens_revoked`). Either makes an account's `validSince`
+   * part of its answers, and the first its `disabled` (`user_json`). */
+  bool admin_created;
+  bool tokens_revoked;
   /* Enrolled second factors as stored: an array of `{mfaEnrollmentId, displayName?, enrolledAt, phoneInfo}`
    * (a phone factor) or `{..., totpSecret}` (a TOTP factor; the secret never leaves the store). */
   const femu_json_val_t *mfa_factors;
@@ -236,6 +241,10 @@ typedef struct {
 #define FEMU_AUTH_ADJACENT_UNSET 0xFFU
 
 auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc);
+const char *auth_config_password_policy_refusal(const femu_services_t *svc,
+                                                femu_slice_t password,
+                                                bool sign_in,
+                                                femu_arena_t *arena);
 
 /* The sign-in providers and client permissions (`SignInConfig`, `ProjectAuthConfig`) as the sign-in routes read
  * them; a new project has every provider on and both permissions off. */
@@ -267,6 +276,32 @@ bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_
 /* The store keys of the configuration, which an account wipe keeps (`AuthStore::clear` leaves the config). */
 size_t auth_config_store_key_count(void);
 const char *auth_config_store_key_at(size_t index);
+
+/* --- Session Tokens (`femu_auth_session.c`) --- */
+
+/* Draws the session's RSA key when the configuration signs tokens and none is drawn yet; `false` when it cannot be
+ * drawn. `femu_auth_dispatch_http1` calls it before any route. */
+bool auth_session_key_ensure(femu_services_t *svc);
+/* A token of `payload_json`: RS256 under the session key when the configuration signs tokens, else unsigned. `typed`
+ * adds `typ: JWT` to the header (ID tokens); session cookies and legacy tokens have none. */
+bool auth_encode_session_jwt(const femu_services_t *svc,
+                             bool typed,
+                             femu_slice_t payload_json,
+                             femu_arena_t *arena,
+                             femu_slice_t *out);
+/* The claims of a token this session could have written: under signing, RS256 with the session `kid` and a valid
+ * signature; otherwise unsigned. Anything else is refused. */
+bool auth_decode_session_jwt(const femu_services_t *svc,
+                             femu_slice_t tok,
+                             femu_arena_t *arena,
+                             femu_json_val_t *out_claims);
+/* A custom token signed by a trusted service account of `project` (`auth.customTokenSigners`; reference
+ * `custom_token.rs`, `CustomTokenTrust::verify`): its claims, and `NULL`; or production's refusal message. */
+const char *auth_verify_signed_custom_token(const femu_services_t *svc,
+                                            femu_slice_t token,
+                                            femu_slice_t project,
+                                            femu_arena_t *arena,
+                                            femu_json_val_t *out_claims);
 
 /* --- Request Bodies --- */
 

@@ -45,6 +45,10 @@ typedef struct {
   /* `storage.buckets`, `publicBuckets`, `defaultBucket`, `cors` and `signedUrlKeys` (`femu_storage_config.h`), owned;
    * `NULL` when the configuration sets none of them. The key files are read by `femu_storage_settings_load_keys`. */
   struct femu_storage_settings *storage_settings;
+
+  /* Owns the Auth settings `profile` points at (`daemon.authProjectNumbers`, `auth.apiKeys`,
+   * `auth.customTokenSigners`); `NULL` when the configuration declares none. */
+  femu_arena_t *auth_arena;
 } femu_config_t;
 
 /* Receives one note (a key this build ignores), without the `note: <label>: ` prefix. */
