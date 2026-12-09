@@ -23,3 +23,4 @@ test_mut_auth_idp_short_email
 test_mut_auth_callable_token
 test_mut_auth_totp_sessions
 test_mut_auth_project_config
+test_mut_auth_project_account_routes

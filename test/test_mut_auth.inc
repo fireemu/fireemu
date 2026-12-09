@@ -25,7 +25,8 @@
   X(test_mut_auth_idp_short_email) \
   X(test_mut_auth_callable_token) \
   X(test_mut_auth_totp_sessions) \
-  X(test_mut_auth_project_config)
+  X(test_mut_auth_project_config) \
+  X(test_mut_auth_project_account_routes)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -1747,5 +1748,73 @@ static FEMU_TEST_NOINLINE void test_mut_auth_project_config(void) {
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts", "{\"localId\":\"kp\",\"phoneNumber\":\"+1555555calz\"}") == 200U);
   mauth_lookup(m, "kp");
   CHECK(mauth_user_str_is(m, -1, "phoneNumber", "+15555552259"));
+  mauth_close(m);
+}
+
+/* The administrator's project account routes, in both spellings: a one-character project is a project, an empty
+   one is no route (nothing is created); and `queryAccounts`' expression clauses. */
+static FEMU_TEST_NOINLINE void test_mut_auth_project_account_routes(void) {
+  mauth_t *m = mauth_open();
+  static const struct {
+    const char *path;
+    const char *body;
+    bool routed;
+  } kRoutes[] = {
+      {"/v1/projects/p/accounts", "{\"localId\":\"r1\"}", true},
+      {"/identitytoolkit.googleapis.com/v1/projects/p/accounts", "{\"localId\":\"r2\"}", true},
+      {"/v1/projects//accounts", "{\"localId\":\"r3\"}", false},
+      {"/identitytoolkit.googleapis.com/v1/projects//accounts", "{\"localId\":\"r4\"}", false},
+      {"/v1/projects/p:queryAccounts", "{}", true},
+      {"/identitytoolkit.googleapis.com/v1/projects/p:queryAccounts", "{}", true},
+      {"/v1/projects/:queryAccounts", "{}", false},
+      {"/identitytoolkit.googleapis.com/v1/projects/:queryAccounts", "{}", false},
+  };
+  for (size_t i = 0U; i < sizeof(kRoutes) / sizeof(kRoutes[0]); i++) {
+    uint16_t st = mauth_req(m, true, "POST", kRoutes[i].path, kRoutes[i].body);
+    if ((st == 200U) != kRoutes[i].routed) {
+      fprintf(stderr, "route %s: %u %s\n", kRoutes[i].path, (unsigned)st, m->body);
+      CHECK(false);
+    }
+  }
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"r1\",\"r2\",\"r3\",\"r4\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 2U && !mauth_has(m, "\"r3\"") && !mauth_has(m, "\"r4\""));
+
+  /* Expression clauses: an empty list or an empty clause value matches everyone; a one-character value is a
+     value to match. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+                  "{\"users\":[{\"localId\":\"k\",\"phoneNumber\":\"+15555550180\"},{\"localId\":\"q2\",\"email\":\"q2@example.com\"}]}") ==
+        200U);
+  char code[128], req[256];
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:sendOobCode",
+                  "{\"requestType\":\"VERIFY_AND_CHANGE_EMAIL\",\"localId\":\"q2\",\"newEmail\":\"q\",\"returnOobLink\":true}") ==
+        200U);
+  CHECK(mauth_field(m, "oobCode", code, sizeof(code)));
+  snprintf(req, sizeof(req), "{\"oobCode\":\"%s\"}", code);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", req) == 200U);
+  static const struct {
+    const char *expr;
+    size_t count;
+  } kExpr[] = {
+      {"[]", 4U},
+      {"[{\"email\":\"\"}]", 4U},
+      {"[{\"phoneNumber\":\"\"}]", 4U},
+      {"[{\"userId\":\"\"}]", 4U},
+      {"[{\"email\":\"q\"}]", 1U},
+      {"[{\"email\":\"z\"}]", 0U},
+      {"[{\"phoneNumber\":\"5\"}]", 0U},
+      {"[{\"phoneNumber\":\"+15555550180\"}]", 1U},
+      {"[{\"userId\":\"k\"}]", 1U},
+      {"[{\"userId\":\"z\"}]", 0U},
+  };
+  for (size_t i = 0U; i < sizeof(kExpr) / sizeof(kExpr[0]); i++) {
+    snprintf(req, sizeof(req), "{\"expression\":%s}", kExpr[i].expr);
+    CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", req) == 200U);
+    size_t got = mauth_array_len(m, "userInfo");
+    if (got == SIZE_MAX) got = 0U;
+    if (got != kExpr[i].count) {
+      fprintf(stderr, "expression %s: %zu %s\n", kExpr[i].expr, got, m->body);
+      CHECK(false);
+    }
+  }
   mauth_close(m);
 }
