@@ -1,0 +1,77 @@
+#ifndef FEMU_PS_ERROR_H
+#define FEMU_PS_ERROR_H
+
+/* Error model of the Pub/Sub core (`fireemu_core_pubsub::error`, `error.rs`): a canonical status class plus the
+ * human-readable message the reference formats. The core never speaks gRPC or HTTP; the adapter maps the class.
+ *
+ * Messages are heap strings because several of them echo request input of any length (a full resource name, an
+ * oversized attribute key). `femu_ps_error_reset` frees one; a validator that fails always leaves a message (or, when
+ * the allocation itself failed, a NULL message with `out_of_memory` set). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_slice.h"
+
+typedef enum {
+  FEMU_PS_OK = 0,
+  FEMU_PS_INVALID_ARGUMENT,
+  FEMU_PS_NOT_FOUND,
+  FEMU_PS_ALREADY_EXISTS,
+  FEMU_PS_FAILED_PRECONDITION,
+  FEMU_PS_RESOURCE_EXHAUSTED,
+  FEMU_PS_UNIMPLEMENTED
+} femu_ps_code_t;
+
+typedef struct {
+  femu_ps_code_t code;
+  char *message;      /* NUL-terminated; NULL while code is FEMU_PS_OK or after an allocation failure */
+  size_t message_len; /* bytes before the terminator */
+  bool out_of_memory; /* the message could not be allocated (the code is still set) */
+} femu_ps_error_t;
+
+/* The canonical upper-case name (`Code::as_str`), e.g. "INVALID_ARGUMENT"; "OK" for FEMU_PS_OK. */
+const char *femu_ps_code_name(femu_ps_code_t code);
+
+void femu_ps_error_init(femu_ps_error_t *err);
+/* Frees the message and returns the error to FEMU_PS_OK. */
+void femu_ps_error_reset(femu_ps_error_t *err);
+/* The message, or "" when there is none. */
+const char *femu_ps_error_message(const femu_ps_error_t *err);
+
+/* A growable byte buffer used to format messages. Any allocation failure is sticky (`failed`). */
+typedef struct {
+  char *ptr;
+  size_t len;
+  size_t cap;
+  bool failed;
+} femu_ps_buf_t;
+
+void femu_ps_buf_init(femu_ps_buf_t *b);
+void femu_ps_buf_free(femu_ps_buf_t *b);
+void femu_ps_buf_bytes(femu_ps_buf_t *b, const void *bytes, size_t len);
+void femu_ps_buf_str(femu_ps_buf_t *b, const char *s);
+void femu_ps_buf_slice(femu_ps_buf_t *b, femu_slice_t s);
+void femu_ps_buf_u64(femu_ps_buf_t *b, uint64_t v);
+/* Appends one Unicode scalar as UTF-8 (the caller passes a valid scalar). */
+void femu_ps_buf_scalar(femu_ps_buf_t *b, uint32_t scalar);
+/* Appends Rust's `{:?}` of a `&str` (`impl Debug for str`): the quoted string with `\"`, `\\`, `\n`, `\t`, `\r`, `\0`
+ * and `\u{hex}` for every scalar `char::escape_debug` escapes (control, private use, whitespace other than the ASCII
+ * space, grapheme extenders, default ignorables, format controls and unassigned scalars of Rust 1.100's Unicode).
+ * `text` must be valid UTF-8. */
+void femu_ps_buf_debug_str(femu_ps_buf_t *b, const uint8_t *text, size_t len);
+
+/* Moves the buffer into `err` as its message with `code` (the buffer is left empty). Returns false so a validator can
+ * `return femu_ps_fail_buf(...)`. A NULL `err` only frees the buffer. */
+bool femu_ps_fail_buf(femu_ps_error_t *err, femu_ps_code_t code, femu_ps_buf_t *b);
+/* Sets `err` to `code` with a copy of the C string `message`. Returns false. */
+bool femu_ps_fail(femu_ps_error_t *err, femu_ps_code_t code, const char *message);
+
+/* Whether `char::escape_debug` (in a `str`) writes `scalar` as `\u{...}` (generated/femu_ps_debug_table.c). */
+bool femu_ps_debug_escapes_scalar(uint32_t scalar);
+
+/* Decodes the UTF-8 scalar starting at `at` (the caller has validated `text`). `*step` receives its byte length. */
+uint32_t femu_ps_utf8_scalar_at(const uint8_t *text, size_t len, size_t at, size_t *step);
+
+#endif
