@@ -626,8 +626,10 @@ static FEMU_TEST_NOINLINE void test_strict_functions_blocking_own_timeout(void) 
       CHECK(fnac_status(resp) >= 400U);
       CHECK(strstr(resp, "\"idToken\"") == NULL);
       if (strict) {
-        CHECK(strstr(resp, "Function timeout exceeded.") != NULL);
-        CHECK(strstr(resp, "DEADLINE_EXCEEDED") != NULL);
+        /* The function's own timeout (504) is masked by Identity Platform as production answers it
+         * (`BlockingFunctionFailure::response`, identity_toolkit.rs 330-375). */
+        CHECK(fnac_status(resp) == 503U);
+        CHECK(strstr(resp, "\"Error code: 47\"") != NULL && strstr(resp, "\"backendError\"") != NULL);
       } else {
         CHECK(strstr(resp, "An unexpected error occurred.") != NULL);
       }

@@ -12,7 +12,8 @@
   X(test_strict_auth_2_api_keys)          \
   X(test_strict_auth_2_account_fields)    \
   X(test_strict_auth_2_password_policy)   \
-  X(test_strict_auth_2_api_key_pict)
+  X(test_strict_auth_2_api_key_pict)      \
+  X(test_strict_auth_2_blocking_failure)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -1159,5 +1160,84 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_api_key_pict(void) {
       if (end_user) CHECK(!sac_has(&e, "unregistered callers"));
     }
     sac_close(&e);
+  }
+}
+
+/* --- A Blocking function's failure --- */
+
+typedef struct {
+  uint16_t http;
+  const char *status;
+  const char *message;
+} sa2_blocking_failure_t;
+
+static bool sa2_blocking_refuse(void *ctx,
+                                uint8_t blocking_kind,
+                                femu_slice_t user_record_json,
+                                femu_slice_t event_context_json,
+                                uint16_t *out_http_status,
+                                char *out_err_status,
+                                size_t err_status_cap,
+                                char *out_err_msg,
+                                size_t err_msg_cap,
+                                char *out_overrides_json,
+                                size_t overrides_cap) {
+  (void)blocking_kind;
+  (void)user_record_json;
+  (void)event_context_json;
+  (void)out_overrides_json;
+  (void)overrides_cap;
+  const sa2_blocking_failure_t *f = (const sa2_blocking_failure_t *)ctx;
+  *out_http_status = f->http;
+  snprintf(out_err_status, err_status_cap, "%s", f->status);
+  snprintf(out_err_msg, err_msg_cap, "%s", f->message);
+  return false;
+}
+
+/* `BlockingFunctionFailure::response` (identity_toolkit.rs 300-375) under strict: the seven-second deadline is a 400
+ * naming it, the function's own timeout (504) and any 429 or 5xx are an opaque 503 (`Error code: 47`,
+ * `backendError`), any other refusal a 400 embedding the function's error body. The refused sign-up creates
+ * nothing. The emulator profile keeps the official emulator's wording. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_blocking_failure(void) {
+  static const char kMasked[] =
+      "{\"error\":{\"code\":503,\"message\":\"Error code: 47\",\"errors\":[{\"message\":\"Error code: 47\",\"domain\":"
+      "\"global\",\"reason\":\"backendError\"}]}}";
+  static const sa2_blocking_failure_t kCases[] = {
+      {400U, "DEADLINE_EXCEEDED", "Cloud function deadline exceeded."},
+      {504U, "DEADLINE_EXCEEDED", "Function timeout exceeded."},
+      {429U, "RESOURCE_EXHAUSTED", "slow down"},
+      {500U, "INTERNAL", "boom"},
+      {403U, "PERMISSION_DENIED", "Not \"allowed\""},
+      {400U, "DEADLINE_EXCEEDED", "The function's own deadline error"},
+  };
+  for (int p = SAC_EMULATOR; p <= SAC_STRICT; p++) {
+    for (size_t c = 0U; c < sizeof(kCases) / sizeof(kCases[0]); c++) {
+      sac_env_t e;
+      sac_open(&e, (sac_profile_t)p);
+      e.svc.trigger_ctx = (void *)&kCases[c];
+      e.svc.on_auth_blocking = sa2_blocking_refuse;
+      uint16_t st = sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                            "{\"email\":\"b@example.com\",\"password\":\"secret-1\"}");
+      if (p == SAC_EMULATOR) {
+        CHECK(st >= 400U && sac_has(&e, "HTTPCloudFunction returned an error"));
+      } else if (c == 0U) {
+        CHECK(st == 400U && sac_has(&e, "\"message\":\"BLOCKING_FUNCTION_ERROR_RESPONSE : Cloud function deadline exceeded.\""));
+      } else if (c <= 3U) {
+        CHECK(st == 503U && sac_body_is(&e, kMasked));
+      } else if (c == 4U) {
+        CHECK(st == 400U);
+        CHECK(sac_has(&e, "BLOCKING_FUNCTION_ERROR_RESPONSE : HTTP Cloud Function returned an error: "
+                          "{\\\"error\\\":{\\\"message\\\":\\\"Not \\\\\\\"allowed\\\\\\\"\\\",\\\"status\\\":"
+                          "\\\"PERMISSION_DENIED\\\"}}"));
+      } else {
+        /* A function's own 400 is its refusal, not the deadline. */
+        CHECK(st == 400U && sac_has(&e, "HTTP Cloud Function returned an error") && !sac_has(&e, "\"message\":\"BLOCKING_FUNCTION_ERROR_RESPONSE : Cloud function deadline exceeded.\""));
+      }
+      e.svc.on_auth_blocking = NULL;
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup",
+                           "{\"email\":[\"b@example.com\"]}") == 200U);
+      CHECK(!sac_has(&e, "b@example.com"));
+      sac_close(&e);
+    }
   }
 }

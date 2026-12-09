@@ -1528,6 +1528,48 @@ static bool auth_merged_claims_js_len(const femu_json_val_t *custom,
   return true;
 }
 
+/* A Blocking function's failure as production answers it (`BlockingFunctionFailure::response`, identity_toolkit.rs
+ * 300-375): Identity Platform's own seven-second deadline is a 400 naming it; a 429 or 5xx answer (the function's
+ * own timeout, 504, included) is masked behind an opaque 503 whose reason is `backendError`; any other refusal is a
+ * 400 embedding the function's error body. */
+static bool auth_reply_strict_blocking_refusal(femu_arena_t *arena,
+                                               uint16_t function_status,
+                                               const char *status_name,
+                                               const char *message,
+                                               uint16_t *out_status,
+                                               const char **out_reason,
+                                               const char **out_content_type,
+                                               femu_slice_t *out_body) {
+  static const char kDeadline[] = "Cloud function deadline exceeded.";
+  if (function_status == 400U && strcmp(status_name, "DEADLINE_EXCEEDED") == 0 && strcmp(message, kDeadline) == 0) {
+    return auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : Cloud function deadline exceeded.", AUTH_OUT);
+  }
+  if (function_status == 429U || function_status >= 500U) {
+    static const char kMasked[] =
+        "{\"error\":{\"code\":503,\"message\":\"Error code: 47\",\"errors\":[{\"message\":\"Error code: 47\",\"domain\":"
+        "\"global\",\"reason\":\"backendError\"}]}}";
+    *out_status = 503U;
+    *out_reason = "Service Unavailable";
+    *out_content_type = "application/json";
+    *out_body = femu_slice_from_cstr(kMasked);
+    return true;
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 256U);
+  (void)femu_sbuf_puts(&b, "BLOCKING_FUNCTION_ERROR_RESPONSE : HTTP Cloud Function returned an error: {\"error\":{\"message\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(message[0] != '\0' ? message : "An unexpected error occurred."));
+  (void)femu_sbuf_puts(&b, ",\"status\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(status_name[0] != '\0' ? status_name : "INVALID_ARGUMENT"));
+  (void)femu_sbuf_puts(&b, "}}");
+  femu_slice_t text;
+  if (!femu_sbuf_finish_arena(&b, &text)) return auth_reply_oom(arena, AUTH_OUT);
+  char *msg = (char *)femu_arena_alloc(arena, text.len + 1U);
+  if (msg == NULL) return auth_reply_oom(arena, AUTH_OUT);
+  memcpy(msg, text.ptr, text.len);
+  msg[text.len] = '\0';
+  return auth_reply_invalid(arena, msg, AUTH_OUT);
+}
+
 static bool auth_run_blocking_hook_classified(femu_services_t *svc,
                                               uint8_t blocking_kind,
                                               auth_user_rec_t *u,
@@ -1577,6 +1619,11 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
                              sizeof(b_err_msg),
                              overrides_buf,
                              kOverridesCap)) {
+    if (out_function_refused) *out_function_refused = true;
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+      (void)auth_reply_strict_blocking_refusal(arena, b_http, b_err_status, b_err_msg, AUTH_OUT);
+      return false;
+    }
     char full_msg[768];
     snprintf(full_msg,
              sizeof(full_msg),
