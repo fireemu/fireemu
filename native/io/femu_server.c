@@ -3558,6 +3558,7 @@ void femu_server_destroy(femu_server_t *srv) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
     conn_close(srv, &srv->conns[i]);
   }
+  // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the loop is destroyed below, which drops stdin's registration anyway, and deleting fd -1 is a no-op
   if (srv->owner_stdin_fd >= 0) {
     femu_event_loop_del(&srv->loop, srv->owner_stdin_fd);
     srv->owner_stdin_fd = -1;
