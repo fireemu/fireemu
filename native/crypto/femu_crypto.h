@@ -151,8 +151,10 @@ uint32_t femu_crc32_ieee(femu_slice_t data);
 void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]);
 
 /* --- The TOTP second factor: SHA-1, HMAC-SHA1, HOTP and base32 ---
- * FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 exist only for RFC 4226 HOTP / RFC 6238 TOTP, whose authenticator
- * apps use HMAC-SHA1; nothing else may rely on SHA-1's collision resistance. A `NULL` slice is the empty
+ * FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 exist for RFC 4226 HOTP / RFC 6238 TOTP, whose authenticator
+ * apps use HMAC-SHA1, and SHA-1 also for the node hashes of the Realtime Database (native/rtdb/femu_rtdb_hash.c),
+ * which the SDKs and the official emulator define with it and which only detect a changed value; nothing may
+ * rely on SHA-1's collision resistance. A `NULL` slice is the empty
  * input. `femu_hotp` truncates dynamically (RFC 4226 section 5.3) to `digits` (1 through 9) decimal digits.
  * Base32 is RFC 4648 section 6 (upper case, `=` padded); the decoder accepts upper case with optional
  * trailing padding and fails on anything else or when the result exceeds `cap`. */
