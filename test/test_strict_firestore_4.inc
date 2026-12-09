@@ -1,0 +1,1593 @@
+/* Compatibility regressions for the fourth strict Firestore unit. The first part ports the reference's planner tests
+   `crates/fireemu-core-firestore/tests/index_merge_lean_corpus.rs` and `index_missing_report.rs` onto
+   `femu_fs_index_plan`; the corpora under test/data/firestore are copies of the reference's
+   `tests/fixtures/lean-index-merge.corpus`, `index-merge-obs2-p1.tsv` and `index-merge-obs2-merges.tsv`.
+   test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_STRICT_FIRESTORE_4 and in
+   test/suites/47-strict-firestore-4.suite. */
+
+#define FEMU_TEST_SUITES_STRICT_FIRESTORE_4(X) \
+  X(test_strict_firestore_4_index_merge_lean_corpus) \
+  X(test_strict_firestore_4_index_merge_rows) \
+  X(test_strict_firestore_4_index_merge_obs2) \
+  X(test_strict_firestore_4_index_missing_report) \
+  X(test_strict_firestore_4_index_properties)
+
+/* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
+
+static char *sf4_dup(femu_arena_t *a, const char *s, size_t n) {
+  char *d = (char *)femu_arena_alloc(a, n + 1U);
+  CHECK(d != NULL);
+  memcpy(d, s, n);
+  d[n] = '\0';
+  return d;
+}
+
+/* Splits `s` in place at every `sep`; returns the number of parts (at most `cap`). */
+static size_t sf4_split(char *s, char sep, char **parts, size_t cap) {
+  size_t n = 0U;
+  parts[n++] = s;
+  for (char *p = s; *p != '\0'; p++) {
+    if (*p == sep && n < cap) {
+      *p = '\0';
+      parts[n++] = p + 1;
+    }
+  }
+  return n;
+}
+
+static femu_fs_index_mode_t sf4_mode(const char *tag, uint32_t *dimension) {
+  *dimension = 0U;
+  if (strcmp(tag, "asc") == 0) return FEMU_FS_INDEX_ASCENDING;
+  if (strcmp(tag, "desc") == 0) return FEMU_FS_INDEX_DESCENDING;
+  if (strcmp(tag, "contains") == 0) return FEMU_FS_INDEX_CONTAINS;
+  CHECK(strncmp(tag, "vector", 6U) == 0);
+  *dimension = (uint32_t)strtoul(tag + 6, NULL, 10);
+  return FEMU_FS_INDEX_VECTOR;
+}
+
+/* `<collection> <C|G> <field>:<mode>,...` */
+static femu_fs_index_def_t *sf4_index(femu_arena_t *a, const char *text) {
+  char *copy = sf4_dup(a, text, strlen(text));
+  char *w[3];
+  size_t nw = sf4_split(copy, ' ', w, 3U);
+  CHECK(nw >= 2U && (strcmp(w[1], "C") == 0 || strcmp(w[1], "G") == 0));
+  femu_fs_index_def_t *d = (femu_fs_index_def_t *)femu_arena_alloc(a, sizeof(*d));
+  CHECK(d != NULL);
+  memset(d, 0, sizeof(*d));
+  d->collection_group = w[0];
+  d->collection_group_scope = w[1][0] == 'G';
+  if (nw == 3U && w[2][0] != '\0') {
+    char *f[FEMU_FS_INDEX_MAX_FIELDS];
+    size_t nf = sf4_split(w[2], ',', f, FEMU_FS_INDEX_MAX_FIELDS);
+    d->fields = (femu_fs_index_field_t *)femu_arena_alloc(a, nf * sizeof(femu_fs_index_field_t));
+    CHECK(d->fields != NULL);
+    for (size_t i = 0U; i < nf; i++) {
+      char *colon = strrchr(f[i], ':');
+      CHECK(colon != NULL);
+      *colon = '\0';
+      d->fields[i].path = f[i];
+      d->fields[i].mode = sf4_mode(colon + 1, &d->fields[i].dimension);
+    }
+    d->field_count = nf;
+  }
+  return d;
+}
+
+typedef struct {
+  const femu_fs_index_def_t **comp;
+  size_t ncomp, comp_cap;
+  femu_fs_field_override_t *over;
+  size_t nover, over_cap;
+} sf4_set_t;
+
+static femu_fs_index_set_t sf4_set_view(const sf4_set_t *s) {
+  femu_fs_index_set_t v = {s->comp, s->ncomp, s->over, s->nover};
+  return v;
+}
+
+static void sf4_set_add_composite(femu_arena_t *a, sf4_set_t *s, const femu_fs_index_def_t *d) {
+  if (s->ncomp == s->comp_cap) {
+    size_t cap = s->comp_cap == 0U ? 8U : s->comp_cap * 2U;
+    const femu_fs_index_def_t **grown = (const femu_fs_index_def_t **)femu_arena_alloc(a, cap * sizeof(*grown));
+    CHECK(grown != NULL);
+    if (s->ncomp > 0U) memcpy(grown, s->comp, s->ncomp * sizeof(*grown));
+    s->comp = grown;
+    s->comp_cap = cap;
+  }
+  s->comp[s->ncomp++] = d;
+}
+
+/* `-` (no automatic index) or `<C|G>:<mode>,...`; `field` "" is the collection's default. */
+static void sf4_set_add_override(femu_arena_t *a, sf4_set_t *s, const char *collection, const char *field, const char *modes) {
+  if (s->nover == s->over_cap) {
+    size_t cap = s->over_cap == 0U ? 8U : s->over_cap * 2U;
+    femu_fs_field_override_t *grown = (femu_fs_field_override_t *)femu_arena_alloc(a, cap * sizeof(*grown));
+    CHECK(grown != NULL);
+    if (s->nover > 0U) memcpy(grown, s->over, s->nover * sizeof(*grown));
+    s->over = grown;
+    s->over_cap = cap;
+  }
+  femu_fs_field_override_t *o = &s->over[s->nover++];
+  o->collection_group = sf4_dup(a, collection, strlen(collection));
+  o->field = sf4_dup(a, field, strlen(field));
+  o->mode_count = 0U;
+  o->modes = NULL;
+  if (strcmp(modes, "-") == 0) return;
+  char *copy = sf4_dup(a, modes, strlen(modes));
+  char *m[8];
+  size_t nm = sf4_split(copy, ',', m, 8U);
+  femu_fs_sf_mode_t *list = (femu_fs_sf_mode_t *)femu_arena_alloc(a, nm * sizeof(*list));
+  CHECK(list != NULL);
+  for (size_t i = 0U; i < nm; i++) {
+    CHECK((m[i][0] == 'C' || m[i][0] == 'G') && m[i][1] == ':');
+    list[i].group = m[i][0] == 'G';
+    list[i].mode = sf4_mode(m[i] + 2, &list[i].dimension);
+  }
+  o->mode_count = nm;
+  o->modes = list;
+}
+
+/* One line of a corpus config: `default <collection> <modes>`, `override <collection> <field> <modes>` or
+ * `composite <index>`. */
+static void sf4_set_line(femu_arena_t *a, sf4_set_t *s, const char *line) {
+  if (strncmp(line, "composite ", 10U) == 0) {
+    sf4_set_add_composite(a, s, sf4_index(a, line + 10));
+    return;
+  }
+  char *copy = sf4_dup(a, line, strlen(line));
+  char *w[4];
+  size_t nw = sf4_split(copy, ' ', w, 4U);
+  if (strcmp(w[0], "default") == 0) {
+    CHECK(nw == 3U);
+    sf4_set_add_override(a, s, w[1], "", w[2]);
+  } else {
+    CHECK(strcmp(w[0], "override") == 0 && nw == 4U);
+    sf4_set_add_override(a, s, w[1], w[2], w[3]);
+  }
+}
+
+/* A set written on one line: config lines joined by `;`, or `-` for the builtin set. */
+static void sf4_set_parse(femu_arena_t *a, sf4_set_t *s, const char *text) {
+  memset(s, 0, sizeof(*s));
+  if (strcmp(text, "-") == 0 || text[0] == '\0') return;
+  char *copy = sf4_dup(a, text, strlen(text));
+  char *lines[32];
+  size_t n = sf4_split(copy, ';', lines, 32U);
+  for (size_t i = 0U; i < n; i++) sf4_set_line(a, s, lines[i]);
+}
+
+static femu_value_t sf4_int(int64_t v) {
+  femu_value_t out;
+  memset(&out, 0, sizeof(out));
+  out.kind = FEMU_VAL_INT64;
+  out.u.int64_val = v;
+  return out;
+}
+
+/* `[first, first + 1, ...]` of `n` integers. */
+static femu_value_t sf4_ints(femu_arena_t *a, int64_t first, size_t n) {
+  femu_value_t *items = (femu_value_t *)femu_arena_alloc(a, n * sizeof(femu_value_t));
+  CHECK(items != NULL);
+  for (size_t i = 0U; i < n; i++) items[i] = sf4_int(first + (int64_t)i);
+  femu_value_t out;
+  memset(&out, 0, sizeof(out));
+  out.kind = FEMU_VAL_ARRAY;
+  out.u.array_val.items = items;
+  out.u.array_val.count = n;
+  return out;
+}
+
+/* One filter `<kind>:<field>` on `collection`. A kind may end in the integer it compares (`eq2:a`; 1 when absent); a
+ * filter on `__name__` compares a document of the collection instead. */
+static void sf4_atom(femu_arena_t *a, const char *kind, const char *field, const char *collection, femu_query_filter_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->kind = FEMU_FILTER_FIELD;
+  out->field_path = femu_slice_from_cstr(sf4_dup(a, field, strlen(field)));
+  bool name = strcmp(field, "__name__") == 0;
+  char base[16];
+  size_t bn = strcspn(kind, "0123456789");
+  int64_t n = kind[bn] != '\0' ? (int64_t)strtol(kind + bn, NULL, 10) : 1;
+  static const char *const k_fixed[] = {"eqarr2", "in1", "in2", "any2"};
+  for (size_t i = 0U; i < sizeof(k_fixed) / sizeof(k_fixed[0]); i++) {
+    if (strcmp(kind, k_fixed[i]) == 0) bn = strlen(kind);
+  }
+  CHECK(bn < sizeof(base));
+  memcpy(base, kind, bn);
+  base[bn] = '\0';
+  femu_value_t scalar = sf4_int(n);
+  if (name) {
+    char ref[256];
+    int len = snprintf(ref, sizeof(ref), "projects/demo-app/databases/(default)/documents/%s/d1", collection);
+    scalar.kind = FEMU_VAL_REFERENCE;
+    scalar.u.slice_val = femu_slice_from_cstr(sf4_dup(a, ref, (size_t)len));
+  }
+  out->value = scalar;
+  if (strcmp(base, "eq") == 0) {
+    out->fop = FEMU_QOP_EQUAL;
+  } else if (strcmp(base, "ne") == 0) {
+    out->fop = FEMU_QOP_NOT_EQUAL;
+  } else if (strcmp(base, "gt") == 0) {
+    out->fop = FEMU_QOP_GREATER_THAN;
+  } else if (strcmp(base, "lt") == 0) {
+    out->fop = FEMU_QOP_LESS_THAN;
+  } else if (strcmp(base, "le") == 0) {
+    out->fop = FEMU_QOP_LESS_THAN_OR_EQUAL;
+  } else if (strcmp(base, "contains") == 0) {
+    out->fop = FEMU_QOP_ARRAY_CONTAINS;
+  } else if (strcmp(base, "isnull") == 0 || strcmp(base, "isnan") == 0) {
+    out->kind = FEMU_FILTER_UNARY;
+    out->uop = base[2] == 'n' && base[3] == 'u' ? FEMU_UOP_IS_NULL : FEMU_UOP_IS_NAN;
+  } else if (strcmp(base, "eqnull") == 0) {
+    out->fop = FEMU_QOP_EQUAL;
+    out->value.kind = FEMU_VAL_NULL;
+  } else if (strcmp(base, "eqnan") == 0) {
+    out->fop = FEMU_QOP_EQUAL;
+    out->value.kind = FEMU_VAL_DOUBLE;
+    out->value.u.double_val = (double)NAN;
+  } else if (strcmp(base, "eqarr") == 0) {
+    out->fop = FEMU_QOP_EQUAL;
+    out->value = sf4_ints(a, n, 1U);
+  } else if (strcmp(base, "eqarr2") == 0) {
+    out->fop = FEMU_QOP_EQUAL;
+    out->value = sf4_ints(a, 1, 2U);
+  } else if (strcmp(base, "containsany") == 0) {
+    out->fop = FEMU_QOP_ARRAY_CONTAINS_ANY;
+    out->value = sf4_ints(a, n, 1U);
+  } else if (strcmp(base, "any2") == 0) {
+    out->fop = FEMU_QOP_ARRAY_CONTAINS_ANY;
+    out->value = sf4_ints(a, 1, 2U);
+  } else if (strcmp(base, "in1") == 0) {
+    out->fop = FEMU_QOP_IN;
+    out->value = sf4_ints(a, 1, 1U);
+  } else if (strcmp(base, "in2") == 0) {
+    out->fop = FEMU_QOP_IN;
+    out->value = sf4_ints(a, 0, 2U);
+  } else {
+    CHECK(strcmp(base, "inpair") == 0);
+    out->fop = FEMU_QOP_IN;
+    out->value = sf4_ints(a, n, 2U);
+  }
+}
+
+#define SF4_MAX_LIST 128U
+
+static const char *sf4_filter_list(femu_arena_t *a, const char *p, const char *collection, femu_query_filter_t **items, size_t *count);
+
+/* One filter expression at `p`: `and(...)`, `or(...)` or an atom; returns the text after it. */
+static const char *sf4_filter_expr(femu_arena_t *a, const char *p, const char *collection, femu_query_filter_t *out) {
+  bool is_and = strncmp(p, "and(", 4U) == 0;
+  bool is_or = strncmp(p, "or(", 3U) == 0;
+  if (is_and || is_or) {
+    memset(out, 0, sizeof(*out));
+    out->kind = is_and ? FEMU_FILTER_AND : FEMU_FILTER_OR;
+    femu_query_filter_t *kids = NULL;
+    size_t n = 0U;
+    p = sf4_filter_list(a, p + (is_and ? 4 : 3), collection, &kids, &n);
+    CHECK(*p == ')');
+    out->subfilters = kids;
+    out->sub_count = n;
+    return p + 1;
+  }
+  size_t len = strcspn(p, ",)");
+  char atom[96];
+  CHECK(len < sizeof(atom));
+  memcpy(atom, p, len);
+  atom[len] = '\0';
+  char *colon = strchr(atom, ':');
+  CHECK(colon != NULL);
+  *colon = '\0';
+  sf4_atom(a, atom, colon + 1, collection, out);
+  return p + len;
+}
+
+/* A comma separated list of expressions up to `)` or the end of the text. */
+static const char *sf4_filter_list(femu_arena_t *a, const char *p, const char *collection, femu_query_filter_t **items, size_t *count) {
+  femu_query_filter_t *list = (femu_query_filter_t *)femu_arena_alloc(a, SF4_MAX_LIST * sizeof(femu_query_filter_t));
+  CHECK(list != NULL);
+  size_t n = 0U;
+  while (*p != '\0' && *p != ')') {
+    CHECK(n < SF4_MAX_LIST);
+    p = sf4_filter_expr(a, p, collection, &list[n++]);
+    if (*p == ',') p++;
+  }
+  *items = list;
+  *count = n;
+  return p;
+}
+
+typedef struct {
+  femu_structured_query_t q;
+  bool aggregation;
+  femu_aggregation_t agg;
+} sf4_query_t;
+
+/* `<collection> <C|G>|<filters>|<orders>|<aggregation>|<vector field>`: the filters are a list (none, the one filter, or
+ * their conjunction: the reference's `build_query`), the orders `<field>:<asc|desc>,...`, the aggregation `count`,
+ * `count1` (capped at one) or `sum:<field>`; a vector field adds a two-dimensional nearest-neighbour search. A
+ * collection `-` is the kindless query over every document. */
+static void sf4_query_parse(femu_arena_t *a, sf4_query_t *out, const char *text) {
+  memset(out, 0, sizeof(*out));
+  char *copy = sf4_dup(a, text, strlen(text));
+  char *part[5] = {NULL, NULL, NULL, NULL, NULL};
+  size_t np = sf4_split(copy, '|', part, 5U);
+  char *scope = strchr(part[0], ' ');
+  CHECK(scope != NULL && (scope[1] == 'C' || scope[1] == 'G') && scope[2] == '\0');
+  *scope = '\0';
+  const char *collection = part[0];
+  out->q.all_descendants = scope[1] == 'G';
+  if (strcmp(collection, "-") != 0) out->q.collection_id = femu_slice_from_cstr(collection);
+  if (np > 1U && part[1][0] != '\0') {
+    femu_query_filter_t *items = NULL;
+    size_t n = 0U;
+    const char *end = sf4_filter_list(a, part[1], collection, &items, &n);
+    CHECK(*end == '\0' && n > 0U);
+    if (n == 1U) {
+      out->q.where = &items[0];
+    } else {
+      femu_query_filter_t *conj = (femu_query_filter_t *)femu_arena_alloc(a, sizeof(*conj));
+      CHECK(conj != NULL);
+      memset(conj, 0, sizeof(*conj));
+      conj->kind = FEMU_FILTER_AND;
+      conj->subfilters = items;
+      conj->sub_count = n;
+      out->q.where = conj;
+    }
+  }
+  if (np > 2U && part[2][0] != '\0') {
+    char *o[8];
+    size_t no = sf4_split(part[2], ',', o, 8U);
+    femu_query_order_t *orders = (femu_query_order_t *)femu_arena_alloc(a, no * sizeof(*orders));
+    CHECK(orders != NULL);
+    for (size_t i = 0U; i < no; i++) {
+      char *colon = strrchr(o[i], ':');
+      CHECK(colon != NULL && (strcmp(colon + 1, "asc") == 0 || strcmp(colon + 1, "desc") == 0));
+      *colon = '\0';
+      orders[i].field_path = femu_slice_from_cstr(o[i]);
+      orders[i].descending = colon[1] == 'd';
+    }
+    out->q.order_by = orders;
+    out->q.order_count = no;
+  }
+  if (np > 3U && part[3][0] != '\0') {
+    out->aggregation = true;
+    out->agg.alias = femu_slice_from_cstr("x");
+    if (strncmp(part[3], "sum:", 4U) == 0) {
+      out->agg.op = FEMU_AGG_SUM;
+      out->agg.field_path = femu_slice_from_cstr(part[3] + 4);
+    } else {
+      CHECK(strcmp(part[3], "count") == 0 || strcmp(part[3], "count1") == 0);
+      out->agg.op = FEMU_AGG_COUNT;
+      out->agg.has_up_to = part[3][5] == '1';
+      out->agg.up_to = 1;
+    }
+  }
+  if (np > 4U && part[4][0] != '\0') {
+    static const double k_vector[2] = {0.0, 1.0};
+    out->q.find_nearest.present = true;
+    out->q.find_nearest.vector_field = femu_slice_from_cstr(part[4]);
+    out->q.find_nearest.query_dims = k_vector;
+    out->q.find_nearest.query_dim_count = 2U;
+    out->q.find_nearest.measure = FEMU_DIST_COSINE;
+    out->q.find_nearest.limit = 5U;
+  }
+}
+
+static femu_fs_index_policy_t sf4_policy(const char *name) {
+  if (strcmp(name, "production") == 0) return FEMU_FS_INDEX_POLICY_PRODUCTION;
+  if (strcmp(name, "report") == 0) return FEMU_FS_INDEX_POLICY_PRODUCTION_REPORT;
+  CHECK(strcmp(name, "emulator") == 0);
+  return FEMU_FS_INDEX_POLICY_EMULATOR;
+}
+
+static size_t sf4_put(char *out, size_t cap, size_t n, const char *s) {
+  size_t len = strlen(s);
+  CHECK(n + len < cap);
+  memcpy(out + n, s, len + 1U);
+  return n + len;
+}
+
+/* The reference test's `render_index`. */
+static size_t sf4_render_index(const femu_fs_index_def_t *d, char *out, size_t cap, size_t n) {
+  n = sf4_put(out, cap, n, d->collection_group);
+  n = sf4_put(out, cap, n, d->collection_group_scope ? " G " : " C ");
+  for (size_t i = 0U; i < d->field_count; i++) {
+    if (i > 0U) n = sf4_put(out, cap, n, ",");
+    n = sf4_put(out, cap, n, d->fields[i].path);
+    femu_fs_index_mode_t m = d->fields[i].mode;
+    n = sf4_put(out, cap, n,
+                m == FEMU_FS_INDEX_ASCENDING ? ":asc"
+                : m == FEMU_FS_INDEX_DESCENDING ? ":desc" : m == FEMU_FS_INDEX_CONTAINS ? ":contains" : ":vector");
+  }
+  return n;
+}
+
+static size_t sf4_render_scan(const femu_fs_planned_scan_t *scan, char *out, size_t cap, size_t n) {
+  for (size_t i = 0U; i < scan->count; i++) {
+    if (i > 0U) n = sf4_put(out, cap, n, " ; ");
+    n = sf4_render_index(&scan->indexes[i], out, cap, n);
+  }
+  return n;
+}
+
+/* The reference's `IndexDecision` as its test renders it (`render_decision`): the first merged disjunct of a merge,
+ * else the first disjunct's index (`decide_with_requirements`). */
+static void sf4_render(const femu_fs_plan_t *p, char *out, size_t cap) {
+  size_t n = 0U;
+  out[0] = '\0';
+  switch (p->kind) {
+    case FEMU_FS_PLAN_USE_INDEX:
+      CHECK(p->scan_count > 0U && !p->scans[0].merge);
+      n = sf4_put(out, cap, n, "use ");
+      (void)sf4_render_scan(&p->scans[0], out, cap, n);
+      break;
+    case FEMU_FS_PLAN_MERGE: {
+      n = sf4_put(out, cap, n, "merge ");
+      size_t at = 0U;
+      while (at < p->scan_count && !p->scans[at].merge) at++;
+      CHECK(at < p->scan_count);
+      (void)sf4_render_scan(&p->scans[at], out, cap, n);
+      break;
+    }
+    case FEMU_FS_PLAN_MISSING:
+      n = sf4_put(out, cap, n, "missing ");
+      (void)sf4_render_index(&p->requirement, out, cap, n);
+      break;
+    case FEMU_FS_PLAN_ASSUMED:
+      n = sf4_put(out, cap, n, "assumed ");
+      (void)sf4_render_index(&p->requirement, out, cap, n);
+      break;
+    case FEMU_FS_PLAN_KINDLESS:
+      (void)sf4_put(out, cap, n, "kindless");
+      break;
+    default:
+      (void)sf4_put(out, cap, n, "unplanned");
+      break;
+  }
+}
+
+/* The whole plan: the decision, every disjunct's scan and every missing index. */
+static void sf4_render_full(const femu_fs_plan_t *p, char *out, size_t cap) {
+  sf4_render(p, out, cap);
+  size_t n = strlen(out);
+  for (size_t i = 0U; i < p->scan_count; i++) {
+    n = sf4_put(out, cap, n, p->scans[i].merge ? " | merge " : " | index ");
+    n = sf4_render_scan(&p->scans[i], out, cap, n);
+  }
+  for (size_t i = 0U; i < p->missing_count; i++) {
+    n = sf4_put(out, cap, n, " | lacks ");
+    n = sf4_render_index(&p->missing[i], out, cap, n);
+  }
+}
+
+static void sf4_plan(femu_arena_t *a, const sf4_set_t *set, const sf4_query_t *q, femu_fs_index_policy_t policy, femu_fs_plan_t *plan) {
+  femu_fs_index_set_t view = sf4_set_view(set);
+  CHECK(femu_fs_index_plan(&q->q, q->aggregation, &q->agg, q->aggregation ? 1U : 0U, &view, policy, a, plan));
+}
+
+/* Plans `query` against `set` and renders the decision. */
+static void sf4_decide(femu_arena_t *a, const char *set_text, const char *query_text, const char *policy, char *out, size_t cap) {
+  sf4_set_t set;
+  sf4_query_t q;
+  femu_fs_plan_t plan;
+  sf4_set_parse(a, &set, set_text);
+  sf4_query_parse(a, &q, query_text);
+  sf4_plan(a, &set, &q, sf4_policy(policy), &plan);
+  sf4_render(&plan, out, cap);
+}
+
+static bool sf4_starts(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
+
+/* `want` is a whole decision, or only its kind (`missing`, `use`, `merge`, `assumed`), `served` (one index or a merge)
+ * or `!missing`. */
+static bool sf4_matches(const char *want, const char *got) {
+  if (strchr(want, ' ') != NULL) return strcmp(want, got) == 0;
+  if (strcmp(want, "served") == 0) return sf4_starts(got, "use ") || sf4_starts(got, "merge ");
+  if (strcmp(want, "!missing") == 0) return !sf4_starts(got, "missing ");
+  size_t n = strlen(want);
+  return strncmp(got, want, n) == 0 && got[n] == ' ';
+}
+
+/* --- The Lean corpus (`every_corpus_case_matches_the_lean_model` and its companions) --- */
+
+typedef struct {
+  char number[16];
+  char label[256];
+  size_t config;
+  char collection[32];
+  bool group;
+  char source[16];
+  char policy[16];
+  bool enterprise;
+  size_t nfilter;
+  char filter_kind[128][16];
+  char filter_field[128][32];
+  char orders[128];
+  bool has_production;
+  bool production_served;
+  char expect[4096];
+  char base[4096];
+  char guard[16];
+} sf4_case_t;
+
+static void sf4_copy(char *dst, size_t cap, const char *src) {
+  size_t n = strlen(src);
+  CHECK(n < cap);
+  memcpy(dst, src, n + 1U);
+}
+
+/* The corpus case as a query text (`corpus_decision`): the plain filters; `sharedArray` compares the array field with
+ * an array; `in1` and `or2` rewrite the one equality as a one-value `in` and as a disjunction of two values. */
+static void sf4_case_query(const sf4_case_t *c, char *out, size_t cap) {
+  size_t n = 0U;
+  n = sf4_put(out, cap, n, c->collection);
+  n = sf4_put(out, cap, n, c->group ? " G|" : " C|");
+  bool plain = c->source[0] == '\0' || strcmp(c->source, "count") == 0 || strcmp(c->source, "sharedArray") == 0;
+  if (plain) {
+    for (size_t i = 0U; i < c->nfilter; i++) {
+      if (i > 0U) n = sf4_put(out, cap, n, ",");
+      bool shared = strcmp(c->source, "sharedArray") == 0 && strcmp(c->filter_kind[i], "eq") == 0 &&
+                    strcmp(c->filter_field[i], "tags") == 0;
+      n = sf4_put(out, cap, n, shared ? "eqarr" : c->filter_kind[i]);
+      n = sf4_put(out, cap, n, ":");
+      n = sf4_put(out, cap, n, c->filter_field[i]);
+    }
+  } else {
+    CHECK(c->nfilter == 1U && strcmp(c->filter_kind[0], "eq") == 0);
+    if (strcmp(c->source, "in1") == 0) {
+      n = sf4_put(out, cap, n, "in1:");
+      n = sf4_put(out, cap, n, c->filter_field[0]);
+    } else {
+      CHECK(strcmp(c->source, "or2") == 0);
+      n = sf4_put(out, cap, n, "or(eq0:");
+      n = sf4_put(out, cap, n, c->filter_field[0]);
+      n = sf4_put(out, cap, n, ",eq1:");
+      n = sf4_put(out, cap, n, c->filter_field[0]);
+      n = sf4_put(out, cap, n, ")");
+    }
+  }
+  n = sf4_put(out, cap, n, "|");
+  n = sf4_put(out, cap, n, c->orders);
+  if (strcmp(c->source, "count") == 0) (void)sf4_put(out, cap, n, "|count");
+}
+
+/* Reference `tests/index_merge_lean_corpus.rs`: `every_corpus_case_matches_the_lean_model`,
+ * `every_corpus_case_without_a_guard_matches_the_base_model`, `every_recorded_production_verdict_matches_the_planner`
+ * and `the_corpus_covers_every_decision_kind_and_merge_shape`. The Enterprise cases are counted and skipped: this
+ * implementation plans the Standard edition only. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_lean_corpus(void) {
+  FILE *fp = fopen("test/data/firestore/lean-index-merge.corpus", "r");
+  CHECK(fp != NULL);
+  femu_arena_t corpus;
+  CHECK(femu_arena_init(&corpus, 1U << 20));
+  size_t nconfig = 0U, config_cap = 4096U;
+  sf4_set_t *configs = (sf4_set_t *)femu_arena_alloc(&corpus, config_cap * sizeof(sf4_set_t));
+  CHECK(configs != NULL);
+  bool in_config = false, in_case = false;
+  static sf4_case_t c;
+  size_t cases = 0U, planned = 0U, enterprise = 0U, failures = 0U, production_rows = 0U, pict_rows = 0U;
+  size_t kinds[4] = {0U, 0U, 0U, 0U}; /* use, merge, missing, assumed */
+  size_t fullscan = 0U;
+  size_t guards[9] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+  static const char *const k_guards[9] = {"none", "a", "b", "c", "reverse", "shared", "carrier", "groupOrdered", "arrayFirst"};
+  bool contains_member = false, desc_member = false, ordered_member = false, three_members = false;
+  char *line = NULL;
+  size_t cap = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    line[strcspn(line, "\n")] = '\0';
+    if (line[0] == '#' || line[0] == '\0') continue;
+    char *rest = strchr(line, ' ');
+    if (rest != NULL) {
+      *rest = '\0';
+      rest++;
+    } else {
+      rest = line + strlen(line);
+    }
+    const char *head = line;
+    if (in_config) {
+      if (strcmp(head, "endconfig") == 0) {
+        in_config = false;
+        nconfig++;
+      } else {
+        rest[-1] = ' ';
+        sf4_set_line(&corpus, &configs[nconfig], line);
+      }
+      continue;
+    }
+    if (strcmp(head, "config") == 0) {
+      CHECK((size_t)strtoul(rest, NULL, 10) == nconfig && nconfig < config_cap);
+      memset(&configs[nconfig], 0, sizeof(sf4_set_t));
+      in_config = true;
+      continue;
+    }
+    if (strcmp(head, "case") == 0) {
+      CHECK(!in_case);
+      memset(&c, 0, sizeof(c));
+      char *label = strchr(rest, ' ');
+      CHECK(label != NULL);
+      *label = '\0';
+      sf4_copy(c.number, sizeof(c.number), rest);
+      sf4_copy(c.label, sizeof(c.label), label + 1);
+      in_case = true;
+      continue;
+    }
+    CHECK(in_case);
+    if (strcmp(head, "uses") == 0) {
+      c.config = (size_t)strtoul(rest, NULL, 10);
+    } else if (strcmp(head, "query") == 0) {
+      char *g = strchr(rest, ' ');
+      CHECK(g != NULL);
+      *g = '\0';
+      sf4_copy(c.collection, sizeof(c.collection), rest);
+      c.group = strcmp(g + 1, "G") == 0;
+    } else if (strcmp(head, "source") == 0) {
+      sf4_copy(c.source, sizeof(c.source), rest);
+    } else if (strcmp(head, "ctx") == 0) {
+      char *e = strchr(rest, ' ');
+      CHECK(e != NULL);
+      *e = '\0';
+      sf4_copy(c.policy, sizeof(c.policy), rest);
+      c.enterprise = strcmp(e + 1, "enterprise") == 0;
+      CHECK(c.enterprise || strcmp(e + 1, "standard") == 0);
+    } else if (strcmp(head, "filter") == 0) {
+      char *f = strchr(rest, ' ');
+      CHECK(f != NULL && c.nfilter < 128U);
+      *f = '\0';
+      sf4_copy(c.filter_kind[c.nfilter], sizeof(c.filter_kind[0]), rest);
+      sf4_copy(c.filter_field[c.nfilter], sizeof(c.filter_field[0]), f + 1);
+      c.nfilter++;
+    } else if (strcmp(head, "order") == 0) {
+      char *d = strchr(rest, ' ');
+      CHECK(d != NULL);
+      *d = ':';
+      size_t n = strlen(c.orders);
+      if (n > 0U) n = sf4_put(c.orders, sizeof(c.orders), n, ",");
+      (void)sf4_put(c.orders, sizeof(c.orders), n, rest);
+    } else if (strcmp(head, "production") == 0) {
+      c.has_production = true;
+      c.production_served = sf4_starts(rest, "served ");
+      CHECK(c.production_served || sf4_starts(rest, "refused "));
+    } else if (strcmp(head, "expect") == 0) {
+      sf4_copy(c.expect, sizeof(c.expect), rest);
+    } else if (strcmp(head, "base") == 0) {
+      sf4_copy(c.base, sizeof(c.base), rest);
+    } else if (strcmp(head, "guard") == 0) {
+      sf4_copy(c.guard, sizeof(c.guard), rest);
+    } else {
+      CHECK(strcmp(head, "end") == 0);
+      in_case = false;
+      cases++;
+      CHECK(c.config < nconfig && c.expect[0] != '\0' && c.base[0] != '\0');
+      size_t g = 0U;
+      while (g < 9U && strcmp(c.guard, k_guards[g]) != 0) g++;
+      CHECK(g < 9U);
+      guards[g]++;
+      /* `head_eq_base_outside_guards`: a guard changes the base answer, and fires on Standard under the production
+       * rules only; without one the answer is the base model's. */
+      if (g == 0U) {
+        CHECK(strcmp(c.expect, c.base) == 0);
+      } else {
+        CHECK(strcmp(c.expect, c.base) != 0 && !c.enterprise && strcmp(c.policy, "emulator") != 0);
+        CHECK(!c.group || g == 1U || g == 2U || g == 3U || g == 8U);
+      }
+      if (sf4_starts(c.label, "pict/")) pict_rows++;
+      if (sf4_starts(c.expect, "fullscan ")) fullscan++;
+      if (sf4_starts(c.expect, "merge ")) {
+        contains_member |= strstr(c.expect, "tags:contains,__name__:asc") != NULL;
+        desc_member |= strstr(c.expect, ",__name__:desc") != NULL;
+        ordered_member |= strstr(c.expect, ",e:asc") != NULL;
+        const char *second = strstr(c.expect, " ; ");
+        three_members |= second != NULL && strstr(second + 3, " ; ") != NULL;
+      }
+      if (c.enterprise) {
+        enterprise++;
+        CHECK(!c.has_production);
+        continue;
+      }
+      planned++;
+      femu_arena_t a;
+      CHECK(femu_arena_init(&a, 65536U));
+      char query[8192], got[8192];
+      sf4_case_query(&c, query, sizeof(query));
+      sf4_query_t q;
+      femu_fs_plan_t plan;
+      sf4_query_parse(&a, &q, query);
+      sf4_plan(&a, &configs[c.config], &q, sf4_policy(c.policy), &plan);
+      sf4_render(&plan, got, sizeof(got));
+      if (plan.kind == FEMU_FS_PLAN_USE_INDEX) kinds[0]++;
+      if (plan.kind == FEMU_FS_PLAN_MERGE) kinds[1]++;
+      if (plan.kind == FEMU_FS_PLAN_MISSING) kinds[2]++;
+      if (plan.kind == FEMU_FS_PLAN_ASSUMED) kinds[3]++;
+      bool ok = strcmp(got, c.expect) == 0;
+      if (c.has_production) {
+        production_rows++;
+        ok = ok && sf4_matches("served", got) == c.production_served;
+      }
+      if (!ok) {
+        if (failures < 20U) {
+          fprintf(stderr, "corpus case %s %s (%s):\n  lean: %s\n  c:    %s\n", c.number, c.label, query, c.expect, got);
+        }
+        failures++;
+      }
+      femu_arena_destroy(&a);
+    }
+  }
+  free(line);
+  fclose(fp);
+  femu_arena_destroy(&corpus);
+  CHECK(!in_config && !in_case);
+  CHECK(failures == 0U);
+  CHECK(nconfig == 2770U && cases == 5708U && enterprise == 655U && planned == 5053U);
+  CHECK(production_rows == 249U && pict_rows == 105U);
+  CHECK(kinds[0] > 0U && kinds[1] > 0U && kinds[2] > 0U && kinds[3] > 0U && fullscan > 0U);
+  for (size_t g = 0U; g < 9U; g++) CHECK(guards[g] > 0U);
+  CHECK(contains_member && desc_member && ordered_member && three_members);
+}
+
+/* --- The reference's unit tests of the recorded merge boundaries, one row each --- */
+
+typedef struct {
+  const char *set;
+  const char *query;
+  const char *policy;
+  const char *expect;
+} sf4_row_t;
+
+/* The recorded F2 set (only the collection-scoped `a ASC`) and F1 set (`a` and `tags` exempt, `(a ASC, tags CONTAINS)`
+ * configured). */
+#define SF4_F2 "override qx a C:asc"
+#define SF4_EX_A_TAGS "override qx a -;override qx tags -"
+#define SF4_F1 SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains"
+#define SF4_Q_F1 "eq:a,eq:b,contains:tags"
+#define SF4_M_F1 "merge qx C a:asc,tags:contains ; qx C b:asc,__name__:asc"
+#define SF4_M_F3 "merge qx C tags:contains,__name__:desc ; qx C a:desc,__name__:desc"
+#define SF4_GROUP_F1 SF4_EX_A_TAGS ";override qx b C:asc,G:asc;composite qx G a:asc,tags:contains"
+#define SF4_TWO SF4_F1 ";composite qx C b:asc,tags:contains;override qx b -"
+#define SF4_M_TWO "merge qx C b:asc,tags:contains ; qx C a:asc,tags:contains"
+#define SF4_WIDE_Q "qx C|eq:a,eq:b,eq:c,contains:tags|__name__:desc"
+#define SF4_WIDE_EQ_FIRST "missing qx C a:asc,b:asc,c:asc,tags:contains,__name__:desc"
+#define SF4_GROUP_ORDERED "override qx a -;composite qx G a:asc,__name__:desc"
+#define SF4_DESC_PREFIX SF4_EX_A_TAGS ";composite qx C a:desc,tags:contains"
+#define SF4_MIXED_PREFIX SF4_F1 ";composite qx C a:desc,tags:contains"
+
+static const sf4_row_t k_sf4_rows[] = {
+    /* the_index_merge_observation_verdicts */
+    {SF4_F1, "qx C|" SF4_Q_F1, "production", SF4_M_F1},
+    {SF4_F1 ";override qx b -", "qx C|eq:a,contains:tags", "production", "use qx C a:asc,tags:contains"},
+    {SF4_F2, "qx C|eq:a|__name__:desc", "production", "missing qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eq:a,eq:b|__name__:desc", "production", "missing"},
+    {SF4_F2, "qx C|eq:a|__name__:asc", "production", "use qx C a:asc,__name__:asc"},
+    {"-", "qx C|contains:tags|__name__:desc", "production", "use"},
+    {"-", "qx C|eq:a,contains:tags|__name__:desc", "production", SF4_M_F3},
+    /* a_composite_carrying_the_array_field_joins_only_in_the_recorded_shape */
+    {SF4_F1, "qx C|" SF4_Q_F1 "|__name__:desc", "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains,e:asc;composite qx C b:asc,e:asc", "qx C|" SF4_Q_F1 "|e:asc",
+     "production", "missing"},
+    /* the_disabled_name_direction_refusal_is_production_only */
+    {SF4_F2, "qx C|eq:a|__name__:desc", "report", "assumed qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eq:a|__name__:desc", "emulator", "use qx C a:asc,__name__:desc"},
+    {"override qx a C:desc", "qx C|eq:a", "production", "missing qx C a:asc,__name__:asc"},
+    {"override qx a C:desc", "qx C|eq:a|__name__:asc", "production", "missing qx C a:asc,__name__:asc"},
+    {"override qx a C:desc", "qx C|eq:a", "emulator", "use qx C a:desc,__name__:asc"},
+    {"override qx a C:desc", "qx C|eq:a|__name__:asc", "emulator", "use qx C a:desc,__name__:asc"},
+    /* a_composite_repeating_a_field_is_a_one_member_merge */
+    {"default qx -;composite qx C a:asc,a:asc,b:asc", "qx C|eq:a,eq:b", "production", "merge qx C a:asc,a:asc,b:asc"},
+    {"default qx -;composite qx C a:asc,a:asc", "qx C|eq:a", "production", "missing"},
+    /* merge_members_follow_composite_insertion_order */
+    {"composite qx C a:asc,e:asc;composite qx C a:desc,e:asc;composite qx C b:asc,e:asc", "qx C|eq:a,eq:b|e:asc",
+     "production", "merge qx C a:asc,e:asc ; qx C b:asc,e:asc"},
+    {"composite qx C a:desc,e:asc;composite qx C a:asc,e:asc;composite qx C b:asc,e:asc", "qx C|eq:a,eq:b|e:asc",
+     "production", "merge qx C a:desc,e:asc ; qx C b:asc,e:asc"},
+    /* observation_2a_p5_uses_separate_shared_path_members_when_available */
+    {"override qx tags C:contains;override qx a C:asc", "qx C|eq:a,eqarr:tags,contains:tags|__name__:asc", "production",
+     "missing qx C tags:contains,a:asc,tags:asc,__name__:asc"},
+    {"override qx tags C:contains;override qx a C:asc", "qx C|eqarr:tags,contains:tags|__name__:asc", "production",
+     "missing qx C tags:contains,tags:asc,__name__:asc"},
+    {"override qx tags C:contains;override qx a C:desc", "qx C|eq:a,eqarr:tags,contains:tags|__name__:asc", "production",
+     "missing qx C tags:contains,a:asc,tags:asc,__name__:asc"},
+    {"override qx tags C:contains;override qx a C:desc", "qx C|eqarr:tags,contains:tags|__name__:asc", "production",
+     "missing qx C tags:contains,tags:asc,__name__:asc"},
+    {"override qx tags C:contains;override qx a C:desc", "qx C|eqarr:tags,contains:tags", "production",
+     "use qx C tags:contains,__name__:asc"},
+    {"override qx tags C:contains;override qx a C:desc", "qx C|eqarr:tags,contains:tags|__name__:asc", "emulator",
+     "use qx C tags:contains,__name__:asc"},
+    {"override qx a C:desc;override qx tags C:contains", "qx C|eq:a,eqarr:tags,contains:tags|__name__:desc", "production",
+     "missing"},
+    {"-", "qx C|eq:a,eqarr:tags,contains:tags|__name__:asc", "production",
+     "merge qx C tags:contains,__name__:asc ; qx C a:asc,__name__:asc ; qx C tags:asc,__name__:asc"},
+    {"-", "qx C|eq:a,eqarr:tags,contains:tags|__name__:desc", "production",
+     "merge qx C tags:contains,__name__:desc ; qx C a:desc,__name__:desc ; qx C tags:desc,__name__:desc"},
+    {SF4_F1, "qx C|eq:a,eq:b,eqarr:tags,contains:tags", "production", "missing"},
+    /* observation_2a_p1_refuses_group_and_equality_orders_under_production_rules */
+    {"override qx a G:asc", "qx G|eq:a|__name__:desc", "production", "missing qx G a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eq:a|a:desc", "production", "missing qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eq:a|a:asc,__name__:desc", "production", "missing qx C a:asc,__name__:desc"},
+    /* the_merges_keep_their_recorded_boundaries_and_member_order */
+    {SF4_GROUP_F1, "qx G|" SF4_Q_F1, "production", "merge qx G a:asc,tags:contains ; qx G b:asc,__name__:asc"},
+    {SF4_GROUP_F1, "qx G|" SF4_Q_F1 "|__name__:desc", "production",
+     "missing qx G tags:contains,a:asc,b:asc,__name__:desc"},
+    {SF4_GROUP_F1, "qx G|" SF4_Q_F1 "||count", "production", "missing"},
+    {"-", "qx C|eq:a,any2:tags|__name__:desc", "production", "missing"},
+    {"-", "qx C|eq:a,eq:b,eq:c,contains:tags|__name__:desc", "production",
+     "merge qx C tags:contains,__name__:desc ; qx C a:desc,__name__:desc ; qx C b:desc,__name__:desc ; qx C "
+     "c:desc,__name__:desc"},
+    {"-", "qx C|eq:a,contains:tags", "production", "merge qx C a:asc,__name__:asc ; qx C tags:contains,__name__:asc"},
+    /* the_single_equality_refusal_tests_the_whole_query: the neighbours of the recorded query keep the base answer */
+    {SF4_F2, "qx C|isnan:a|__name__:desc", "production", "use qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eqnull:a|__name__:desc", "production", "use qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eqnan:a|__name__:desc", "production", "use qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eq:a,eq2:a|__name__:desc", "production", "use qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eq:a,eq:__name__|__name__:desc", "production", "use qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|eq:a,lt:__name__|__name__:desc", "production", "use qx C a:asc,__name__:desc"},
+    {SF4_F2, "qx C|or(eq:a,eq:b)|__name__:desc", "production", "served"},
+    {SF4_F2, "qx C|eq:a|__name__:desc|count", "production", "missing qx C a:asc,__name__:desc"},
+    /* the_single_equality_refusal_keeps_the_plan_when_a_composite_serves */
+    {SF4_F2 ";composite qx C a:desc,__name__:desc", "qx C|eq:a|__name__:desc", "production",
+     "use qx C a:asc,__name__:desc"},
+    /* merge_b_keeps_to_the_recorded_query */
+    {SF4_F1, "qx C|eq:a,eq:b,any2:tags", "production", "missing"},
+    {SF4_F1, "qx C|or(and(" SF4_Q_F1 "),eq:c)", "production", "missing"},
+    {SF4_F1, "qx C|" SF4_Q_F1 "||count1", "production", "missing"},
+    {SF4_F1, "qx C|" SF4_Q_F1 "|__name__:asc|count", "production", "missing"},
+    {SF4_F1, "qx C|eq:a,eq:b,containsany:tags|__name__:asc", "production", "missing"},
+    {SF4_F1 ";override qx b -;composite qx C b:asc,__name__:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains,e:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {"override qx tags -;composite qx C tags:contains", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_F1, "qx C|" SF4_Q_F1, "production", "merge"},
+    /* merge_a_keeps_to_the_recorded_query */
+    {"override qx a -;composite qx C a:asc,__name__:desc", "qx C|eq:a,contains:tags|__name__:desc", "production",
+     "merge qx C tags:contains,__name__:desc ; qx C a:asc,__name__:desc"},
+    {"override qx a -;composite qx C a:asc,__name__:desc", "qx C|eq:a,contains:tags|__name__:asc", "production",
+     "missing qx C tags:contains,a:asc,__name__:asc"},
+    {"override qx a -;composite qx C a:asc,__name__:desc", "qx C|eq:a,containsany:tags|__name__:desc", "production",
+     "missing qx C a:asc,tags:contains,__name__:desc"},
+    {"-", "qx C|or(and(eq:a,contains:tags),eq:b)|__name__:desc", "production", "missing"},
+    {"-", "qx C|eq:a,contains:tags,eq:__name__|__name__:desc", "production", "missing"},
+    {"-", "qx C|eq:a,contains:tags,eq2:a|__name__:desc", "production", "missing"},
+    {"-", "qx C|eq:a,contains:tags|__name__:desc", "production", "merge"},
+    /* the_canonical_forms_of_the_recorded_queries_reach_the_overrides, the_probed_canonical_forms_reach_the_overrides */
+    {SF4_F2, "qx C|eq:a,eq:a|__name__:desc", "production", "missing"},
+    {SF4_F2, "qx C|or(eq:a)|__name__:desc", "production", "missing"},
+    {SF4_F1, "qx C|" SF4_Q_F1 "|__name__:asc", "production", SF4_M_F1},
+    {SF4_F2, "qx C|and(eq:a,eq:a)|__name__:desc", "production", "missing"},
+    {SF4_F2, "qx C|or(eq:a,eq:a)|__name__:desc", "production", "missing"},
+    {SF4_F2, "qx C|and(and(eq:a))|__name__:desc", "production", "missing"},
+    {SF4_F2, "qx C|and(eq:a,and())|__name__:desc", "production", "missing"},
+    {"-", "qx C|or(and(eq:a,contains:tags))|__name__:desc", "production", SF4_M_F3},
+    {"-", "qx C|and(eq:a,eq:a,contains:tags)|__name__:desc", "production", SF4_M_F3},
+    {SF4_F1, "qx C|or(and(" SF4_Q_F1 "))", "production", SF4_M_F1},
+    /* observation_2a_p6_enabling_contains_preserves_the_carrier_merge */
+    {"override qx a -;override qx tags C:contains;composite qx C a:asc,tags:contains", "qx C|" SF4_Q_F1, "production",
+     SF4_M_F1},
+    /* merge_b_serves_with_two_collection_carriers_or_one_group_carrier */
+    {SF4_GROUP_F1, "qx C|" SF4_Q_F1, "production", "served"},
+    {SF4_GROUP_F1, "qx C|" SF4_Q_F1 "||count", "production", "missing qx C a:asc,b:asc,tags:contains,__name__:asc"},
+    {"override qx tags -;override qx b C:asc,G:asc;composite qx G a:asc,tags:contains", "qx C|" SF4_Q_F1, "production",
+     "missing qx C a:asc,b:asc,tags:contains,__name__:asc"},
+    {"override qx a -;override qx b C:asc,G:asc;composite qx G a:asc,tags:contains", "qx C|" SF4_Q_F1, "production",
+     "missing qx C a:asc,b:asc,tags:contains,__name__:asc"},
+    {SF4_F1 ";composite qx C b:asc,tags:contains", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_TWO, "qx C|" SF4_Q_F1, "production", SF4_M_TWO},
+    {SF4_TWO, "qx C|" SF4_Q_F1 "||count", "production", SF4_M_TWO},
+    {SF4_TWO, "qx C|" SF4_Q_F1, "report", SF4_M_TWO},
+    {SF4_TWO, "qx C|" SF4_Q_F1 "||count", "report", SF4_M_TWO},
+    {SF4_TWO, "qx C|" SF4_Q_F1 "|__name__:desc", "production", "missing"},
+    {SF4_TWO, "qx C|eq:a,eq:b,containsany:tags", "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,b:asc,tags:contains", "qx C|" SF4_Q_F1, "production",
+     "use qx C a:asc,b:asc,tags:contains"},
+    /* collection_members_do_not_serve_the_group_merge */
+    {SF4_F1, "qx G|" SF4_Q_F1, "production", "missing"},
+    {"-", "qx G|eq:a,contains:tags|__name__:desc", "production", "missing"},
+    /* merge_b_prefers_the_descending_prefix_and_requires_its_name_direction */
+    {SF4_DESC_PREFIX, "qx C|" SF4_Q_F1, "production",
+     "merge qx C a:desc,tags:contains,__name__:asc ; qx C b:asc,__name__:asc"},
+    {SF4_DESC_PREFIX, "qx C|" SF4_Q_F1 "||count", "production", "missing qx C a:asc,b:asc,tags:contains,__name__:asc"},
+    {SF4_DESC_PREFIX, "qx C|eq:a,contains:tags|__name__:desc", "production",
+     "missing qx C tags:contains,a:asc,__name__:desc"},
+    {SF4_DESC_PREFIX, "qx C|eq:a,contains:tags|__name__:desc", "emulator", "use"},
+    {SF4_DESC_PREFIX, "qx C|" SF4_Q_F1 "|__name__:desc", "production", "missing"},
+    {SF4_MIXED_PREFIX, "qx C|" SF4_Q_F1, "production",
+     "merge qx C a:desc,tags:contains,__name__:asc ; qx C b:asc,__name__:asc"},
+    {SF4_MIXED_PREFIX, "qx C|" SF4_Q_F1 "||count", "production", SF4_M_F1},
+    {SF4_MIXED_PREFIX, "qx C|eq:a,contains:tags|__name__:desc", "production",
+     "missing qx C tags:contains,a:asc,__name__:desc"},
+    {SF4_MIXED_PREFIX, "qx C|eq:a,contains:tags|__name__:desc", "emulator", "use"},
+    {SF4_MIXED_PREFIX, "qx C|" SF4_Q_F1 "|__name__:desc", "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains,__name__:asc", "qx C|" SF4_Q_F1, "production",
+     "merge qx C a:asc,tags:contains,__name__:asc ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains,__name__:desc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C a:desc,tags:contains,__name__:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    /* merge_b_accepted_generalisations_are_pinned */
+    {"override qx a -;override qx tags C:asc,C:desc;composite qx C a:asc,tags:contains", "qx C|" SF4_Q_F1, "production",
+     SF4_M_F1},
+    {"override qx a -;override qx tags G:contains;composite qx C a:asc,tags:contains", "qx C|" SF4_Q_F1, "production",
+     SF4_M_F1},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,b:asc,tags:contains", "qx C|" SF4_Q_F1 ",eq:c", "production",
+     "merge qx C a:asc,b:asc,tags:contains ; qx C c:asc,__name__:asc"},
+    /* group_ordered_composite_refuses_only_the_recorded_collection_reads */
+    {SF4_GROUP_ORDERED, "qx C|eq:a|__name__:desc", "production", "missing qx C a:asc,__name__:desc"},
+    {SF4_GROUP_ORDERED, "qx C|eq:a|__name__:desc", "emulator", "use qx G a:asc,__name__:desc"},
+    {SF4_GROUP_ORDERED, "qx G|eq:a|__name__:desc", "production", "use qx G a:asc,__name__:desc"},
+    {SF4_GROUP_ORDERED, "qx C|eq:a|__name__:desc|count", "production", "use qx G a:asc,__name__:desc"},
+    {SF4_GROUP_ORDERED, "qx C||a:asc,__name__:desc", "production", "missing qx C a:asc,__name__:desc"},
+    {SF4_GROUP_ORDERED, "qx C||a:asc,__name__:desc", "emulator", "use qx G a:asc,__name__:desc"},
+    {SF4_GROUP_ORDERED, "qx G||a:asc,__name__:desc", "production", "use qx G a:asc,__name__:desc"},
+    {SF4_GROUP_ORDERED, "qx C||a:asc,__name__:desc|count", "production", "use qx G a:asc,__name__:desc"},
+    /* wide_carrier_refusal_suggests_the_array_field_first */
+    {"override qx a -;override qx b -;override qx tags -;composite qx C a:asc,b:asc,tags:contains", SF4_WIDE_Q,
+     "production", "missing qx C tags:contains,a:asc,b:asc,c:asc,__name__:desc"},
+    {"override qx a -;override qx b -;override qx tags -;composite qx C a:asc,b:asc,tags:contains", SF4_WIDE_Q "|count1",
+     "production", SF4_WIDE_EQ_FIRST},
+    /* shared_ascending_refusal_is_collection_only_and_ignores_unrelated_composites */
+    {"override qx tags C:contains,G:contains;composite qx C a:asc,b:asc", "qx C|eqarr:tags,contains:tags|__name__:asc",
+     "production", "missing qx C tags:contains,tags:asc,__name__:asc"},
+    {"override qx tags C:contains,G:contains;composite qx C a:asc,b:asc", "qx G|eqarr:tags,contains:tags|__name__:asc",
+     "production", "use qx G tags:contains,__name__:asc"},
+    /* shared_ascending_refusal_leaves_a_count_at_its_base_answer */
+    {"override qx tags C:contains", "qx C|eqarr:tags,contains:tags|__name__:asc", "production", "missing"},
+    {"override qx tags C:contains", "qx C|eqarr:tags,contains:tags|__name__:asc|count", "production", "!missing"},
+    /* descending_member_refusal_requires_a_read_and_both_exemptions */
+    {SF4_DESC_PREFIX, "qx C|eq:a,contains:tags|__name__:desc|count", "production", "use qx C a:desc,tags:contains"},
+    {"override qx a -;override qx tags C:contains;composite qx C a:desc,tags:contains",
+     "qx C|eq:a,contains:tags|__name__:desc", "production", "use qx C a:desc,tags:contains"},
+    /* unordered_pair_carrier_excludes_counts_with_singleton_array_contains_any */
+    {"override qx a -;composite qx C a:asc,tags:contains", "qx C|eq:a,eq:b,containsany:tags||count", "production",
+     "missing qx C a:asc,b:asc,tags:contains,__name__:asc"},
+    /* group_carrier_with_a_descending_alternative_keeps_the_base_refusal */
+    {"composite qx G a:asc,tags:contains;composite qx G a:desc,tags:contains;override qx b G:asc", "qx G|" SF4_Q_F1,
+     "production", "missing qx G a:asc,b:asc,tags:contains,__name__:asc"},
+    /* another_collection_id_preserves_the_recorded_group_plan */
+    {"composite qx G a:asc,tags:contains;composite other G c:asc,e:asc;" SF4_EX_A_TAGS ";override qx b C:asc,G:asc",
+     "qx G|" SF4_Q_F1, "production", "merge qx G a:asc,tags:contains ; qx G b:asc,__name__:asc"},
+    /* extra_group_carrier_with_an_unnamed_suffix_refuses_q9_and_q11 */
+    {"composite qx G a:asc,tags:contains;composite qx G b:asc,tags:contains,c:asc;" SF4_EX_A_TAGS
+     ";override qx b C:asc,G:asc",
+     "qx G|" SF4_Q_F1, "production", "missing qx G a:asc,b:asc,tags:contains,__name__:asc"},
+    {"composite qx G a:asc,tags:contains;composite qx G b:asc,tags:contains,c:asc;" SF4_EX_A_TAGS
+     ";override qx b C:asc,G:asc",
+     "qx C|" SF4_Q_F1, "production", "missing qx C a:asc,b:asc,tags:contains,__name__:asc"},
+    /* shared_path_with_builtin_equality_modes_keeps_the_base_merge */
+    {"override qx tags C:contains", "qx C|eq:a,eqarr2:tags,contains:tags|__name__:asc", "production",
+     "merge qx C a:asc,__name__:asc ; qx C tags:contains,__name__:asc"},
+    /* reverse_automatic_array_first_requires_a_missing_plan */
+    {"override qx a -;composite qx C a:asc,__name__:desc;composite qx C a:asc,tags:contains,__name__:asc",
+     "qx C|eq:a,contains:tags|__name__:asc", "production", "use qx C a:asc,tags:contains,__name__:asc"},
+    /* wide_carrier_array_first_checks_member_mode_prefix_and_remainder */
+    {"override qx a -;override qx b -;override qx tags -;composite qx C a:asc,b:asc,tags:asc", SF4_WIDE_Q, "production",
+     SF4_WIDE_EQ_FIRST},
+    {"override qx a -;override qx b -;override qx tags -;composite qx C a:asc,tags:contains", SF4_WIDE_Q, "production",
+     SF4_WIDE_EQ_FIRST},
+    {"override qx a -;override qx b -;override qx tags -;composite qx C a:desc,b:asc,tags:contains", SF4_WIDE_Q,
+     "production", SF4_WIDE_EQ_FIRST},
+    {"override qx b -;override qx tags -;composite qx C a:asc,b:asc,tags:contains", SF4_WIDE_Q, "production",
+     SF4_WIDE_EQ_FIRST},
+    {"override qx a -;override qx b -;override qx c -;override qx tags -;composite qx C a:asc,b:asc,tags:contains",
+     SF4_WIDE_Q, "production", SF4_WIDE_EQ_FIRST},
+    /* group_pair_array_first_requires_a_missing_plan */
+    {"override qx b G:asc;composite qx G a:asc,tags:contains;composite qx G a:asc,b:asc,tags:contains,__name__:desc",
+     "qx G|" SF4_Q_F1 "|__name__:desc", "production", "use qx G a:asc,b:asc,tags:contains,__name__:desc"},
+    /* index_missing_report.rs: report_mode_serves_a_query_production_refuses_and_names_the_same_index,
+     * report_mode_keeps_production_merges_where_the_emulator_policy_assumes */
+    {"-", "tasks C|eq:done,gt:owner", "production", "missing tasks C done:asc,owner:asc,__name__:asc"},
+    {"-", "tasks C|eq:done,gt:owner", "report", "assumed tasks C done:asc,owner:asc,__name__:asc"},
+    {"-", "tasks C|eq:state,eq:owner", "report", "merge"},
+    {"-", "tasks C|eq:state,eq:owner", "emulator", "assumed"},
+};
+
+/* Reference `tests/index_merge_lean_corpus.rs`, the unit tests after the corpus (the recorded production verdicts
+ * F1/F2/F3, observation 2a, rulings 9 to 13), and the first two tests of `index_missing_report.rs`. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_rows(void) {
+  size_t failures = 0U;
+  for (size_t i = 0U; i < sizeof(k_sf4_rows) / sizeof(k_sf4_rows[0]); i++) {
+    const sf4_row_t *r = &k_sf4_rows[i];
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    char got[1024];
+    sf4_decide(&a, r->set, r->query, r->policy, got, sizeof(got));
+    if (!sf4_matches(r->expect, got)) {
+      fprintf(stderr, "index row %zu [%s] %s (%s):\n  want: %s\n  got:  %s\n", i, r->set, r->query, r->policy, r->expect, got);
+      failures++;
+    }
+    femu_arena_destroy(&a);
+  }
+  CHECK(failures == 0U);
+
+  /* merge_b_prefers_the_descending_prefix_and_requires_its_name_direction: once a composite serves the reversed
+   * query alone, production answers what the emulator policy answered before it was added. */
+  static const char *const k_sets[2] = {SF4_DESC_PREFIX, SF4_MIXED_PREFIX};
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    char base[1024], got[1024], extended[512];
+    sf4_decide(&a, k_sets[i], "qx C|eq:a,contains:tags|__name__:desc", "emulator", base, sizeof(base));
+    snprintf(extended, sizeof(extended), "%s;composite qx C a:desc,tags:contains,__name__:desc", k_sets[i]);
+    sf4_decide(&a, extended, "qx C|eq:a,contains:tags|__name__:desc", "production", got, sizeof(got));
+    CHECK(sf4_starts(base, "use ") && strcmp(base, got) == 0);
+    femu_arena_destroy(&a);
+  }
+}
+
+/* --- Observation 2a (`observation_2a_p1_pict_matches_automatic_name_direction`,
+ * `observation_2a_p2_to_p6_pict_matches_recorded_merge_members`) --- */
+
+static bool sf4_is(const char *a, const char *b) { return strcmp(a, b) == 0; }
+
+static bool sf4_one_of(const char *s, const char *const *list, size_t n) {
+  for (size_t i = 0U; i < n; i++) {
+    if (sf4_is(s, list[i])) return true;
+  }
+  return false;
+}
+
+/* `obs2_equality_filters`. */
+static const char *sf4_obs2_filters(const char *shape) {
+  if (sf4_is(shape, "in1")) return "in1:a";
+  if (sf4_is(shape, "in2")) return "in2:a";
+  if (sf4_is(shape, "or2")) return "or(eq0:a,eq1:a)";
+  if (sf4_is(shape, "or3")) return "or(eq0:a,eq1:a,eq2:a)";
+  if (sf4_is(shape, "crossFieldOr")) return "or(eq:a,eq:b)";
+  if (sf4_is(shape, "isNull") || sf4_is(shape, "countNull")) return "isnull:a";
+  if (sf4_is(shape, "isNan")) return "isnan:a";
+  static const char *const k_plain[] = {"eq", "orderDesc", "orderAscName", "count", "cappedCount", "orderAscField",
+                                        "countOrderField"};
+  CHECK(sf4_one_of(shape, k_plain, 7U));
+  return "eq:a";
+}
+
+static size_t sf4_obs2_p1(void) {
+  FILE *fp = fopen("test/data/firestore/index-merge-obs2-p1.tsv", "r");
+  CHECK(fp != NULL);
+  char *line = NULL;
+  size_t cap = 0U, rows = 0U, failures = 0U, enterprise = 0U, refusals = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    line[strcspn(line, "\n")] = '\0';
+    if (rows++ == 0U) continue; /* the header */
+    char *f[6];
+    CHECK(sf4_split(line, '\t', f, 6U) == 6U);
+    const char *shape = f[0], *enabled = f[2], *name = f[3], *profile = f[4], *composite = f[5];
+    bool group = sf4_is(f[1], "group");
+    const char *s = group ? "G" : "C";
+    if (sf4_is(profile, "enterprise")) {
+      enterprise++;
+      continue;
+    }
+    char set[512], query[512], orders[64], want[128], got[1024];
+    char modes[32];
+    if (sf4_is(enabled, "ascOnly")) {
+      snprintf(modes, sizeof(modes), "%s:asc", s);
+    } else if (sf4_is(enabled, "descOnly")) {
+      snprintf(modes, sizeof(modes), "%s:desc", s);
+    } else {
+      CHECK(sf4_is(enabled, "both"));
+      snprintf(modes, sizeof(modes), "%s:asc,%s:desc", s, s);
+    }
+    /* The other OR arm has a matching automatic mode, to isolate the P1 gate. */
+    int n = snprintf(set, sizeof(set), "override qx b %s:%s;override qx a %s", s, name, modes);
+    if (sf4_is(composite, "serves")) {
+      snprintf(set + n, sizeof(set) - (size_t)n, ";composite qx %s a:%s,__name__:%s", s, name, name);
+    }
+    if (sf4_is(shape, "count") && sf4_is(name, "asc")) {
+      orders[0] = '\0';
+    } else if (sf4_is(shape, "orderDesc")) {
+      snprintf(orders, sizeof(orders), "a:desc");
+    } else if (sf4_is(shape, "orderAscName")) {
+      snprintf(orders, sizeof(orders), "a:asc,__name__:%s", name);
+    } else if (sf4_is(shape, "orderAscField") || sf4_is(shape, "countOrderField")) {
+      snprintf(orders, sizeof(orders), "a:%s", name);
+    } else {
+      snprintf(orders, sizeof(orders), "__name__:%s", name);
+    }
+    static const char *const k_counts[] = {"count", "cappedCount", "countOrderField", "countNull"};
+    const char *agg = !sf4_one_of(shape, k_counts, 4U) ? "" : sf4_is(shape, "cappedCount") ? "count1" : "count";
+    snprintf(query, sizeof(query), "qx %s|%s|%s|%s", s, sf4_obs2_filters(shape), orders, agg);
+    static const char *const k_asc_fallback[] = {"eq", "orderDesc", "orderAscName", "in1", "or2", "isNull", "count"};
+    bool refusal = sf4_is(composite, "absent") &&
+                   ((sf4_is(enabled, "ascOnly") && sf4_is(name, "desc") && sf4_one_of(shape, k_asc_fallback, 7U)) ||
+                    (sf4_is(enabled, "descOnly") && sf4_is(name, "asc") && sf4_is(shape, "eq")));
+    if (refusal && !sf4_is(profile, "emulator")) {
+      refusals++;
+      snprintf(want, sizeof(want), "%s qx %s a:asc,__name__:%s", sf4_is(profile, "production") ? "missing" : "assumed", s,
+               name);
+    } else {
+      snprintf(want, sizeof(want), "use");
+    }
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    sf4_decide(&a, set, query, profile, got, sizeof(got));
+    if (!sf4_matches(want, got)) {
+      fprintf(stderr, "obs2 p1 row %zu [%s] %s (%s):\n  want: %s\n  got:  %s\n", rows, set, query, profile, want, got);
+      failures++;
+    }
+    femu_arena_destroy(&a);
+  }
+  free(line);
+  fclose(fp);
+  CHECK(rows == 78U && enterprise == 15U && refusals > 0U);
+  return failures;
+}
+
+/* `obs2_merge_members`: the members of the recorded plan in join order, or NULL when production refuses. */
+static const char *sf4_obs2_members(const char *shape, bool group, const char *catalog, char *out, size_t cap) {
+  static const char *const k_desc[] = {"descPlain", "descAny", "sharedDesc"};
+  const char *dir = sf4_one_of(shape, k_desc, 3U) ? "desc" : "asc";
+  if ((sf4_is(shape, "descAny") && group) || sf4_is(catalog, "sharedCarrier")) return NULL;
+  static const char *const k_carrier[] = {"carrierExempt", "carrierEnabled", "mixedExempt"};
+  if (sf4_one_of(catalog, k_carrier, 3U)) {
+    snprintf(out, cap, "%s", SF4_M_F1);
+    return out;
+  }
+  const char *s = group ? "G" : "C";
+  char a[64], b[64], tags[64], ordered_tags[64];
+  snprintf(a, sizeof(a), "qx %s a:%s,__name__:%s", s, dir, dir);
+  snprintf(b, sizeof(b), "qx %s b:%s,__name__:%s", s, dir, dir);
+  snprintf(tags, sizeof(tags), "qx %s tags:contains,__name__:%s", s, dir);
+  snprintf(ordered_tags, sizeof(ordered_tags), "qx %s tags:%s,__name__:%s", s, dir, dir);
+  static const char *const k_equalities_first[] = {"twoCarriers", "descendingCarrier", "groupCarrier", "wrongNameCarrier",
+                                                   "mixedCarriers"};
+  if (sf4_is(shape, "twoEqNameAsc")) {
+    snprintf(out, cap, "merge %s ; %s", b, a);
+  } else if (sf4_is(shape, "twoEqContains") && sf4_one_of(catalog, k_equalities_first, 5U)) {
+    snprintf(out, cap, "merge %s ; %s ; %s", a, b, tags);
+  } else if (sf4_is(shape, "twoEqContains")) {
+    snprintf(out, cap, "merge %s ; %s ; %s", tags, b, a);
+  } else if (sf4_is(shape, "sharedAsc") && sf4_is(catalog, "sparseShared")) {
+    snprintf(out, cap, "merge %s ; %s", a, tags);
+  } else if (sf4_is(shape, "sharedAsc") || sf4_is(shape, "sharedDesc")) {
+    snprintf(out, cap, "merge %s ; %s ; %s", tags, a, ordered_tags);
+  } else {
+    snprintf(out, cap, "merge %s ; %s", tags, a);
+  }
+  return out;
+}
+
+#define SF4_ASC_CARRIER "composite qx C a:asc,tags:contains"
+#define SF4_DESC_CARRIER "composite qx C a:desc,tags:contains,__name__:asc"
+
+/* `obs2_merge_catalog`. */
+static void sf4_obs2_catalog(const char *catalog, bool group, char *set, size_t cap) {
+  size_t n = 0U;
+  set[0] = '\0';
+  if (sf4_is(catalog, "carrierExempt") || sf4_is(catalog, "mixedExempt")) n = sf4_put(set, cap, n, SF4_F1 ";");
+  if (sf4_is(catalog, "carrierEnabled") || sf4_is(catalog, "sharedCarrier")) n = sf4_put(set, cap, n, SF4_ASC_CARRIER ";");
+  if (sf4_is(catalog, "twoCarriers")) n = sf4_put(set, cap, n, SF4_ASC_CARRIER ";composite qx C b:asc,tags:contains;");
+  if (sf4_is(catalog, "descendingCarrier") || sf4_is(catalog, "mixedExempt")) n = sf4_put(set, cap, n, SF4_DESC_CARRIER ";");
+  if (sf4_is(catalog, "groupCarrier")) n = sf4_put(set, cap, n, "composite qx G a:asc,tags:contains;");
+  if (sf4_is(catalog, "wrongNameCarrier")) n = sf4_put(set, cap, n, "composite qx C a:asc,tags:contains,__name__:desc;");
+  if (sf4_is(catalog, "mixedCarriers")) n = sf4_put(set, cap, n, SF4_ASC_CARRIER ";" SF4_DESC_CARRIER ";");
+  if (sf4_is(catalog, "otherCollectionCarrier")) {
+    n = sf4_put(set, cap, n, "composite other C a:desc,tags:contains,__name__:asc;");
+  }
+  if (sf4_is(catalog, "sharedCarrier")) n = sf4_put(set, cap, n, "override qx a -;");
+  if (group) n = sf4_put(set, cap, n, "override qx a G:desc;override qx tags G:contains;");
+  if (sf4_is(catalog, "sparseShared")) n = sf4_put(set, cap, n, "override qx tags C:contains;");
+  if (n > 0U) set[n - 1U] = '\0';
+}
+
+static size_t sf4_obs2_merges(void) {
+  FILE *fp = fopen("test/data/firestore/index-merge-obs2-merges.tsv", "r");
+  CHECK(fp != NULL);
+  char *line = NULL;
+  size_t cap = 0U, rows = 0U, failures = 0U, merges = 0U, refused = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    line[strcspn(line, "\n")] = '\0';
+    if (rows++ == 0U) continue;
+    char *f[4];
+    CHECK(sf4_split(line, '\t', f, 4U) == 4U);
+    const char *shape = f[0], *catalog = f[2], *policy = f[3];
+    bool group = sf4_is(f[1], "group");
+    char set[1024];
+    sf4_obs2_catalog(catalog, group, set, sizeof(set));
+    /* `obs2_merge_query`. */
+    static const char *const k_two[] = {"count", "noOrderAny", "twoEqNameAsc", "twoEqContains"};
+    static const char *const k_name_desc[] = {"descPlain", "descAny", "sharedDesc"};
+    static const char *const k_name_asc[] = {"twoEqNameAsc", "oneEqNameAsc", "sharedAsc"};
+    char query[512];
+    snprintf(query, sizeof(query), "qx %s|eq:a%s%s%s|%s|%s", group ? "G" : "C", sf4_one_of(shape, k_two, 4U) ? ",eq:b" : "",
+             sf4_is(shape, "sharedAsc") || sf4_is(shape, "sharedDesc") ? ",eqarr:tags" : "",
+             sf4_is(shape, "twoEqNameAsc") ? ""
+             : sf4_is(shape, "descAny") || sf4_is(shape, "noOrderAny") ? ",containsany:tags" : ",contains:tags",
+             sf4_one_of(shape, k_name_desc, 3U) ? "__name__:desc" : sf4_one_of(shape, k_name_asc, 3U) ? "__name__:asc" : "",
+             sf4_is(shape, "count") ? "count" : "");
+    char members[512], got[1024];
+    const char *expected = sf4_obs2_members(shape, group, catalog, members, sizeof(members));
+    const char *want = expected;
+    if (sf4_is(policy, "emulator") || (sf4_is(policy, "report") && expected == NULL)) {
+      want = "assumed";
+    } else if (expected == NULL) {
+      want = "missing";
+      refused++;
+    } else {
+      merges++;
+    }
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    sf4_decide(&a, set, query, policy, got, sizeof(got));
+    if (!sf4_matches(want, got)) {
+      fprintf(stderr, "obs2 merge row %zu [%s] %s (%s):\n  want: %s\n  got:  %s\n", rows, set, query, policy, want, got);
+      failures++;
+    }
+    femu_arena_destroy(&a);
+  }
+  free(line);
+  fclose(fp);
+  CHECK(rows == 56U && merges > 0U && refused > 0U);
+  return failures;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_obs2(void) {
+  size_t p1 = sf4_obs2_p1();
+  size_t merges = sf4_obs2_merges();
+  CHECK(p1 == 0U && merges == 0U);
+}
+
+/* --- `index_missing_report.rs`: every missing index of a query --- */
+
+static bool sf4_def_has_field(const femu_fs_index_def_t *d, const char *path) {
+  for (size_t i = 0U; i < d->field_count; i++) {
+    if (sf4_is(d->fields[i].path, path)) return true;
+  }
+  return false;
+}
+
+/* `missing_requirements_preserve_aggregation_fields`, `missing_requirements_keep_vector_and_scope_semantics`: the
+ * missing set names one index per unserved disjunct (with the aggregated field, with the vector field last), and
+ * configuring them serves the query. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_missing_report(void) {
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 65536U));
+  sf4_set_t set;
+  sf4_query_t q;
+  femu_fs_plan_t plan, again;
+
+  sf4_set_parse(&a, &set, "-");
+  sf4_query_parse(&a, &q, "tasks C|or(eq:content,eq:status)|createdAt:desc|sum:amount");
+  sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION, &plan);
+  CHECK(plan.kind == FEMU_FS_PLAN_MISSING && plan.missing_count == 2U);
+  for (size_t i = 0U; i < plan.missing_count; i++) {
+    CHECK(sf4_def_has_field(&plan.missing[i], "amount"));
+    sf4_set_add_composite(&a, &set, &plan.missing[i]);
+  }
+  CHECK(sf4_def_has_field(&plan.missing[0], "content") && sf4_def_has_field(&plan.missing[1], "status"));
+  sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION, &again);
+  CHECK(again.kind == FEMU_FS_PLAN_USE_INDEX && again.missing_count == 0U && again.scan_count == 2U);
+  /* The report policy lists the same indexes and serves the query through them. */
+  sf4_set_parse(&a, &set, "-");
+  sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION_REPORT, &again);
+  CHECK(again.kind == FEMU_FS_PLAN_ASSUMED && again.missing_count == 2U && again.scan_count == 2U);
+  CHECK(femu_fs_index_same_with_implied_name(&again.requirement, &plan.requirement));
+
+  sf4_query_parse(&a, &q, "tasks C|or(eq:content,eq:status)|||embedding");
+  sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION, &plan);
+  CHECK(plan.kind == FEMU_FS_PLAN_MISSING && plan.missing_count == 2U);
+  for (size_t i = 0U; i < 2U; i++) {
+    const femu_fs_index_def_t *d = &plan.missing[i];
+    CHECK(d->field_count > 0U && d->fields[d->field_count - 1U].mode == FEMU_FS_INDEX_VECTOR &&
+          d->fields[d->field_count - 1U].dimension == 2U && sf4_is(d->fields[d->field_count - 1U].path, "embedding"));
+  }
+  CHECK(sf4_def_has_field(&plan.missing[0], "content") && sf4_def_has_field(&plan.missing[1], "status"));
+  sf4_set_add_composite(&a, &set, &plan.missing[0]);
+  sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION, &again);
+  CHECK(again.kind == FEMU_FS_PLAN_MISSING && again.missing_count == 1U);
+  char first[512], second[512];
+  (void)sf4_render_index(&again.missing[0], first, sizeof(first), 0U);
+  (void)sf4_render_index(&plan.missing[1], second, sizeof(second), 0U);
+  CHECK(sf4_is(first, second));
+  /* The kindless query needs no collection index. */
+  sf4_query_parse(&a, &q, "- G");
+  sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION, &again);
+  CHECK(again.kind == FEMU_FS_PLAN_KINDLESS && again.missing_count == 0U);
+  femu_arena_destroy(&a);
+}
+
+/* --- The reference's property tests, replayed over a fixed pseudo-random sequence --- */
+
+static uint64_t sf4_next(uint64_t *state) {
+  uint64_t x = *state;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *state = x;
+  return x;
+}
+
+static size_t sf4_below(uint64_t *state, size_t n) { return (size_t)((sf4_next(state) >> 11) % n); }
+
+static size_t sf4_appendf(char *out, size_t cap, size_t n, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int len = vsnprintf(out + n, cap - n, fmt, ap);
+  va_end(ap);
+  CHECK(len >= 0 && (size_t)len < cap - n);
+  return n + (size_t)len;
+}
+
+/* `report_mode_is_production_with_the_refusal_turned_into_an_assumption`: over `index_missing_report.rs`'s queries
+ * (`arb_query`) and index sets (`arb_indexes`), the report policy decides what production decides with the refusal
+ * turned into an assumption of the same index, and plans the same scans for a query production serves. */
+static size_t sf4_property_report(uint64_t *rng, size_t *refused, size_t *merged) {
+  static const char *const k_fields[4] = {"a", "b", "c", "tags"};
+  static const char *const k_order_fields[4] = {"a", "b", "c", "__name__"};
+  static const char *const k_modes[3] = {"asc", "desc", "contains"};
+  static const char *const k_kinds[6] = {"eq", "gt", "le", "contains", "inpair", "ne"};
+  size_t failures = 0U;
+  for (size_t round = 0U; round < 512U; round++) {
+    char set[1024], query[1024];
+    size_t n = 0U;
+    set[0] = '\0';
+    size_t composites = sf4_below(rng, 4U);
+    for (size_t i = 0U; i < composites; i++) {
+      n = sf4_appendf(set, sizeof(set), n, "composite tasks %s ", sf4_below(rng, 2U) ? "G" : "C");
+      size_t nf = 2U + sf4_below(rng, 2U);
+      for (size_t k = 0U; k < nf; k++) {
+        n = sf4_appendf(set, sizeof(set), n, "%s%s:%s", k ? "," : "", k_fields[sf4_below(rng, 4U)], k_modes[sf4_below(rng, 3U)]);
+      }
+      n = sf4_appendf(set, sizeof(set), n, ";");
+    }
+    /* `add_exemption`: the field loses its automatic indexes of one scope. */
+    size_t exemptions = sf4_below(rng, 2U);
+    for (size_t i = 0U; i < exemptions; i++) {
+      n = sf4_appendf(set, sizeof(set), n, "override tasks %s %s;", k_fields[sf4_below(rng, 4U)],
+                      sf4_below(rng, 2U) ? "C:asc,C:desc,C:contains" : "G:asc,G:desc,G:contains");
+    }
+    if (n > 0U) set[n - 1U] = '\0';
+    n = sf4_appendf(query, sizeof(query), 0U, "tasks %s|", sf4_below(rng, 2U) ? "G" : "C");
+    bool equalities = sf4_below(rng, 2U) == 1U;
+    size_t nfilter = equalities ? 2U + sf4_below(rng, 2U) : sf4_below(rng, 4U);
+    bool disjunction = sf4_below(rng, 2U) == 1U;
+    if (nfilter > 0U) n = sf4_appendf(query, sizeof(query), n, disjunction ? "or(" : "and(");
+    for (size_t i = 0U; i < nfilter; i++) {
+      n = sf4_appendf(query, sizeof(query), n, "%s%s%zu:%s", i ? "," : "", equalities ? "eq" : k_kinds[sf4_below(rng, 6U)],
+                      sf4_below(rng, 3U), k_fields[sf4_below(rng, 4U)]);
+    }
+    if (nfilter > 0U) n = sf4_appendf(query, sizeof(query), n, ")");
+    n = sf4_appendf(query, sizeof(query), n, "|");
+    bool name_only = sf4_below(rng, 2U) == 1U;
+    size_t norder = name_only ? sf4_below(rng, 2U) : sf4_below(rng, 3U);
+    for (size_t i = 0U; i < norder; i++) {
+      n = sf4_appendf(query, sizeof(query), n, "%s%s:%s", i ? "," : "",
+                      name_only ? "__name__" : k_order_fields[sf4_below(rng, 4U)], sf4_below(rng, 2U) ? "desc" : "asc");
+    }
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    sf4_set_t s;
+    sf4_query_t q;
+    femu_fs_plan_t production, report;
+    sf4_set_parse(&a, &s, set);
+    sf4_query_parse(&a, &q, query);
+    sf4_plan(&a, &s, &q, FEMU_FS_INDEX_POLICY_PRODUCTION, &production);
+    sf4_plan(&a, &s, &q, FEMU_FS_INDEX_POLICY_PRODUCTION_REPORT, &report);
+    char want[2048], got[2048];
+    bool ok;
+    if (production.kind == FEMU_FS_PLAN_MISSING) {
+      (*refused)++;
+      sf4_render(&production, want, sizeof(want));
+      sf4_render(&report, got, sizeof(got));
+      ok = report.kind == FEMU_FS_PLAN_ASSUMED && sf4_is(want + strlen("missing "), got + strlen("assumed "));
+    } else {
+      *merged += production.kind == FEMU_FS_PLAN_MERGE ? 1U : 0U;
+      sf4_render_full(&production, want, sizeof(want));
+      sf4_render_full(&report, got, sizeof(got));
+      ok = sf4_is(want, got) && production.missing_count == 0U;
+    }
+    if (!ok) {
+      fprintf(stderr, "report property [%s] %s:\n  production: %s\n  report:     %s\n", set, query, want, got);
+      failures++;
+    }
+    femu_arena_destroy(&a);
+  }
+  return failures;
+}
+
+/* `missing_requirements_match_the_unconfigured_field_set`: a disjunction of equalities on `field0..field7` ordered by
+ * `createdAt DESC` lacks exactly the index of each branch field that is not configured, in field order, and the
+ * decision names the first. */
+static size_t sf4_property_missing(uint64_t *rng) {
+  size_t failures = 0U;
+  for (size_t round = 0U; round < 256U; round++) {
+    size_t nbranch = 1U + sf4_below(rng, 24U);
+    unsigned configured = (unsigned)sf4_below(rng, 256U);
+    bool report = sf4_below(rng, 2U) == 1U;
+    bool used[8] = {false, false, false, false, false, false, false, false};
+    char set[1024], query[1024], want[2048], got[2048];
+    size_t n = sf4_appendf(query, sizeof(query), 0U, "tasks C|or(");
+    for (size_t i = 0U; i < nbranch; i++) {
+      size_t f = sf4_below(rng, 8U);
+      used[f] = true;
+      n = sf4_appendf(query, sizeof(query), n, "%seq%zu:field%zu", i ? "," : "", i, f);
+    }
+    (void)sf4_appendf(query, sizeof(query), n, ")|createdAt:desc");
+    n = 0U;
+    set[0] = '\0';
+    for (size_t f = 0U; f < 8U; f++) {
+      if ((configured & (1U << f)) != 0U) {
+        n = sf4_appendf(set, sizeof(set), n, "%scomposite tasks C field%zu:asc,createdAt:desc,__name__:desc", n ? ";" : "", f);
+      }
+    }
+    size_t lacks = 0U, w = 0U;
+    char list[1536];
+    list[0] = '\0';
+    char first[128] = "";
+    for (size_t f = 0U; f < 8U; f++) {
+      if (!used[f] || (configured & (1U << f)) != 0U) continue;
+      if (lacks++ == 0U) snprintf(first, sizeof(first), "tasks C field%zu:asc,createdAt:desc,__name__:desc", f);
+      w = sf4_appendf(list, sizeof(list), w, " | lacks tasks C field%zu:asc,createdAt:desc,__name__:desc", f);
+    }
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 1U << 18));
+    sf4_set_t s;
+    sf4_query_t q;
+    femu_fs_plan_t plan;
+    sf4_set_parse(&a, &s, set);
+    sf4_query_parse(&a, &q, query);
+    sf4_plan(&a, &s, &q, report ? FEMU_FS_INDEX_POLICY_PRODUCTION_REPORT : FEMU_FS_INDEX_POLICY_PRODUCTION, &plan);
+    got[0] = '\0';
+    size_t g = 0U;
+    for (size_t i = 0U; i < plan.missing_count; i++) {
+      g = sf4_put(got, sizeof(got), g, " | lacks ");
+      g = sf4_render_index(&plan.missing[i], got, sizeof(got), g);
+    }
+    bool ok = sf4_is(got, list);
+    if (lacks > 0U) {
+      sf4_render(&plan, want, sizeof(want));
+      ok = ok && plan.kind == (report ? FEMU_FS_PLAN_ASSUMED : FEMU_FS_PLAN_MISSING) && sf4_is(strchr(want, ' ') + 1, first);
+    } else {
+      ok = ok && plan.kind == FEMU_FS_PLAN_USE_INDEX;
+    }
+    if (!ok) {
+      fprintf(stderr, "missing property [%s] %s:\n  want:%s\n  got: %s\n", set, query, list, got);
+      failures++;
+    }
+    femu_arena_destroy(&a);
+  }
+  return failures;
+}
+
+/* The query shapes and index sets of `index_merge_lean_corpus.rs`'s properties (`shape_strategy`,
+ * `composite_strategy`, `overrides_strategy`). */
+typedef struct {
+  bool eq[3];
+  size_t neq;
+  bool contains;
+  size_t order; /* into `order_shapes` */
+  bool group;
+  size_t ncomposite;
+  char composite[6][96];
+  char overrides[512];
+} sf4_shape_t;
+
+static void sf4_shape_draw(uint64_t *rng, sf4_shape_t *s) {
+  static const char *const k_all[6] = {"a", "b", "c", "tags", "e", "__name__"};
+  static const char *const k_five[5] = {"a", "b", "c", "tags", "e"};
+  static const char *const k_scoped[6] = {"C:asc", "C:desc", "C:contains", "G:asc", "G:desc", "G:contains"};
+  memset(s, 0, sizeof(*s));
+  for (size_t i = 0U; i < 3U; i++) {
+    s->eq[i] = sf4_below(rng, 2U) == 1U;
+    s->neq += s->eq[i] ? 1U : 0U;
+  }
+  s->contains = sf4_below(rng, 2U) == 1U;
+  s->order = sf4_below(rng, 10U);
+  s->group = sf4_below(rng, 4U) == 0U;
+  s->ncomposite = sf4_below(rng, 6U);
+  for (size_t i = 0U; i < s->ncomposite; i++) {
+    size_t n = sf4_appendf(s->composite[i], sizeof(s->composite[i]), 0U, "composite %s %s ",
+                           sf4_below(rng, 10U) == 0U ? "other" : "qx", sf4_below(rng, 20U) < 3U ? "G" : "C");
+    size_t nf = 1U + sf4_below(rng, 4U);
+    bool seen[6] = {false, false, false, false, false, false};
+    bool any = false;
+    for (size_t k = 0U; k < nf; k++) {
+      size_t f = sf4_below(rng, 6U);
+      size_t m = sf4_below(rng, 6U); /* 3 asc : 2 desc : 1 contains */
+      if (seen[f]) continue;
+      seen[f] = true;
+      /* `__name__` is never an array field. */
+      const char *mode = m < 3U ? "asc" : m < 5U ? "desc" : f == 5U ? "asc" : "contains";
+      n = sf4_appendf(s->composite[i], sizeof(s->composite[i]), n, "%s%s:%s", any ? "," : "", k_all[f], mode);
+      any = true;
+    }
+  }
+  size_t n = 0U;
+  for (size_t f = 0U; f < 5U; f++) {
+    if (sf4_below(rng, 20U) >= 7U) continue;
+    n = sf4_appendf(s->overrides, sizeof(s->overrides), n, ";override qx %s ", k_five[f]);
+    bool any = false;
+    for (size_t m = 0U; m < 6U; m++) {
+      if (sf4_below(rng, 2U) == 0U) continue;
+      n = sf4_appendf(s->overrides, sizeof(s->overrides), n, "%s%s", any ? "," : "", k_scoped[m]);
+      any = true;
+    }
+    if (!any) n = sf4_appendf(s->overrides, sizeof(s->overrides), n, "-");
+  }
+}
+
+/* The set with the composites rotated left by `first`, or reversed. */
+static void sf4_shape_set(const sf4_shape_t *s, size_t first, bool reversed, char *out, size_t cap) {
+  size_t n = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < s->ncomposite; i++) {
+    size_t at = reversed ? s->ncomposite - 1U - i : (first + i) % s->ncomposite;
+    n = sf4_appendf(out, cap, n, "%s%s", n ? ";" : "", s->composite[at]);
+  }
+  (void)sf4_appendf(out, cap, n, "%s", n ? s->overrides : (s->overrides[0] ? s->overrides + 1 : ""));
+}
+
+/* `shape_query`, or with `ordered` the same equality and array filters ordered by that equality field ascending. */
+static void sf4_shape_query(const sf4_shape_t *s, const char *ordered, char *out, size_t cap) {
+  static const char *const k_extra[10] = {"", "", "", "", "", "", "gt:e", "gt:e", "gt:__name__", "gt:__name__"};
+  static const char *const k_orders[10] = {"", "__name__:asc", "__name__:desc", "e:asc", "e:desc", "e:asc,__name__:desc",
+                                           "", "e:desc", "", "__name__:desc"};
+  static const char *const k_eq[3] = {"a", "b", "c"};
+  size_t n = sf4_appendf(out, cap, 0U, "qx %s|", s->group ? "G" : "C");
+  bool any = false;
+  for (size_t i = 0U; i < 3U; i++) {
+    if (!s->eq[i]) continue;
+    n = sf4_appendf(out, cap, n, "%seq:%s", any ? "," : "", k_eq[i]);
+    any = true;
+  }
+  if (s->contains) {
+    n = sf4_appendf(out, cap, n, "%scontains:tags", any ? "," : "");
+    any = true;
+  }
+  if (ordered != NULL) {
+    (void)sf4_appendf(out, cap, n, "|%s:asc", ordered);
+    return;
+  }
+  if (k_extra[s->order][0] != '\0') n = sf4_appendf(out, cap, n, "%s%s", any ? "," : "", k_extra[s->order]);
+  (void)sf4_appendf(out, cap, n, "|%s", k_orders[s->order]);
+}
+
+/* `being_served_does_not_depend_on_composite_order` (`IM.decide_served_perm`) and `documented_refusals_never_merge`
+ * (`IM.merged_refuses_few`, `IM.merged_refuses_eq_ordered`). */
+static size_t sf4_property_shapes(uint64_t *rng, size_t *served_count, size_t *merged) {
+  static const char *const k_eq[3] = {"a", "b", "c"};
+  size_t failures = 0U;
+  for (size_t round = 0U; round < 1024U; round++) {
+    sf4_shape_t s;
+    sf4_shape_draw(rng, &s);
+    size_t rotation = s.ncomposite > 0U ? sf4_below(rng, 6U) % s.ncomposite : 0U;
+    size_t ordered = sf4_below(rng, 3U);
+    char set[1536], query[256], first[1024], got[1024];
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 1U << 18));
+    sf4_shape_query(&s, NULL, query, sizeof(query));
+    sf4_shape_set(&s, 0U, false, set, sizeof(set));
+    sf4_decide(&a, set, query, "production", first, sizeof(first));
+    bool served = sf4_matches("served", first);
+    *served_count += served ? 1U : 0U;
+    *merged += sf4_starts(first, "merge ") ? 1U : 0U;
+    bool ok = !(s.neq + (s.contains ? 1U : 0U) < 2U && sf4_starts(first, "merge "));
+    got[0] = '\0';
+    for (size_t variant = 0U; variant < 2U; variant++) {
+      char other[1536];
+      sf4_shape_set(&s, rotation, variant == 0U, other, sizeof(other));
+      sf4_decide(&a, other, query, "production", got, sizeof(got));
+      ok = ok && sf4_matches("served", got) == served;
+    }
+    if (s.neq > 0U) {
+      size_t pick = ordered % s.neq, at = 0U, seen = 0U;
+      for (size_t i = 0U; i < 3U; i++) {
+        if (s.eq[i] && seen++ == pick) at = i;
+      }
+      char by_field[256];
+      sf4_shape_query(&s, k_eq[at], by_field, sizeof(by_field));
+      sf4_decide(&a, set, by_field, "production", got, sizeof(got));
+      ok = ok && !sf4_starts(got, "merge ");
+    }
+    if (!ok) {
+      fprintf(stderr, "shape property [%s] %s: %s (last variant: %s)\n", set, query, first, got);
+      failures++;
+    }
+    femu_arena_destroy(&a);
+  }
+  return failures;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_properties(void) {
+  uint64_t rng = UINT64_C(0x9E3779B97F4A7C15);
+  size_t refused = 0U, merged = 0U, served = 0U, shape_merges = 0U;
+  size_t report = sf4_property_report(&rng, &refused, &merged);
+  size_t missing = sf4_property_missing(&rng);
+  size_t shapes = sf4_property_shapes(&rng, &served, &shape_merges);
+  CHECK(report == 0U && missing == 0U && shapes == 0U);
+  /* The sequence reaches each outcome often enough to mean something. */
+  CHECK(refused >= 50U && merged >= 20U && served >= 200U && shape_merges >= 30U);
+}
