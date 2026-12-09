@@ -34,7 +34,8 @@
   X(test_strict_storage4_ac_capability_setter)         \
   X(test_strict_storage4_ac_admission_conjunction)     \
   X(test_strict_storage4_resumable_checksums)          \
-  X(test_strict_storage4_resumable_running_hashes)
+  X(test_strict_storage4_resumable_running_hashes)     \
+  X(test_strict_storage4_unframed_stamps)
 
 #define A4_BUCKET "demo-app.appspot.com"
 #define A4_APP "1:1234567890:web:local-test-app"
@@ -1525,6 +1526,31 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_running_hashes(voi
     }
     CHECK(a4_req(&a, "PUT", session, A4_HDRS(A4_OWNER, {"content-range", "bytes */262147"}), NULL, "") == 308U);
     CHECK(strict == 0 ? s2_header("x-range-md5") == NULL : s2_header_is("x-range-md5", "fc47c91acf3074fb684c73ef7584605f"));
+    a4_close(&a);
+  }
+}
+
+/* An answer strict does not frame with production's header set carries the server's stamps whether or not the
+ * request has an `Origin` (reference `storage_server::serve`, `cors`): `x-content-type-options: nosniff`, the exposed
+ * headers and `vary: Origin`; the origin is reflected only when there is one. The emulator profile keeps its
+ * answers. */
+static FEMU_TEST_NOINLINE void test_strict_storage4_unframed_stamps(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    a4_env_t a;
+    a4_open_with(&a, "off", "loopback", strict != 0);
+    CHECK(a4_req(&a, "POST", "/storage/v1/not-implemented", A4_NONE, NULL, "") == 501U);
+    if (strict != 0) {
+      CHECK(s2_header_is("vary", "Origin"));
+      CHECK(s2_header_is("x-content-type-options", "nosniff"));
+      CHECK(s2_header("access-control-expose-headers") != NULL);
+    } else {
+      CHECK(s2_header("vary") == NULL && s2_header("x-content-type-options") == NULL);
+    }
+    CHECK(s2_header("access-control-allow-origin") == NULL);
+    CHECK(a4_req(&a, "POST", "/storage/v1/not-implemented", A4_HDRS({"origin", "http://localhost:5173"}), NULL, "") ==
+          501U);
+    CHECK(s2_header_is("vary", "Origin") && s2_header_is("access-control-allow-origin", "http://localhost:5173"));
+    CHECK((s2_header("x-content-type-options") != NULL) == (strict != 0));
     a4_close(&a);
   }
 }

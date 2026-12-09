@@ -8295,8 +8295,12 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     framed = femu_storage_production_frame(&c.shape, &answer, arena);
   }
   c.hdr_cap = out_header_cap;
-  if (!framed && has_origin && bucket_cors == NULL && !json_api_cors) {
-    se_hdr_out(&c, "access-control-allow-origin", origin);
+  /* The server's stamps on an answer not framed with production's header set (reference `storage_server::serve`,
+   * `cors`). Strict stamps every such answer, `Origin` or not, with `nosniff` too; the emulator profile keeps its
+   * stamps on a browser request only. */
+  if (!framed && c.strict) se_hdr_out(&c, "x-content-type-options", femu_slice_from_cstr("nosniff"));
+  if (!framed && (has_origin || c.strict) && bucket_cors == NULL && !(json_api_cors && has_origin)) {
+    if (has_origin) se_hdr_out(&c, "access-control-allow-origin", origin);
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
     se_hdr_out(&c, "vary", femu_slice_from_cstr("Origin"));
   }

@@ -546,7 +546,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage_id_token_bearer(void) {
     /* The framing still applies its header plan to the routes it covers (a read is `private`), as the reference's
      * `handle_framed` does after `handle_request`. */
     CHECK(e.w.status == 401U && ss_body_is(&e.w, kSsInvalidCredentials));
-    CHECK(sp_ct_is(&e.w, "application/json; charset=UTF-8") && ss_header_count(&e.w, "vary") == 2U);
+    /* The XML-style read is no shape the framing covers (`production_shape`), so the server stamps it as well:
+     * `vary: Origin` joins the refusal's own two (reference `storage_server::serve`). */
+    size_t want_vary = strcmp(k_routes[i].path, "/" SS_BUCKET "/a.txt") == 0 ? 3U : 2U;
+    CHECK(sp_ct_is(&e.w, "application/json; charset=UTF-8") && ss_header_count(&e.w, "vary") == want_vary);
   }
   /* Nothing changed. */
   CHECK(ss_owner(&e.w, "GET", "/" SS_BUCKET "/a.txt", "", NULL, NULL) == 200U && ss_body_is(&e.w, "hello"));
