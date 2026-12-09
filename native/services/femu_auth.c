@@ -962,6 +962,23 @@ static bool issue_user_jwt_and_refresh_mfa(const femu_services_t *svc,
                            out_id_tok, out_refresh_tok);
 }
 
+/* The MAC of a custom-token session's claims, bound to the refresh token they ride on by that token's own MAC
+ * (which covers the account, its epoch, the issue time and the tenant). */
+static bool auth_compute_refresh_session_mac(const femu_services_t *svc,
+                                             const uint8_t token_mac[16],
+                                             femu_slice_t session,
+                                             femu_arena_t *arena,
+                                             uint8_t out_mac[32]) {
+  static const char kLabel[] = "femu-refresh-session";
+  uint8_t *msg = (uint8_t *)femu_arena_alloc(arena, sizeof(kLabel) + 16U + session.len);
+  if (msg == NULL) return false;
+  memcpy(msg, kLabel, sizeof(kLabel));
+  memcpy(msg + sizeof(kLabel), token_mac, 16U);
+  if (session.len > 0U) memcpy(msg + sizeof(kLabel) + 16U, session.ptr, session.len);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) + 16U + session.len), out_mac);
+  return true;
+}
+
 static bool issue_user_tokens(const femu_services_t *svc,
                               femu_slice_t project_id,
                               const auth_user_rec_t *u,
@@ -1142,6 +1159,29 @@ static bool issue_user_tokens(const femu_services_t *svc,
     int in = snprintf(issued_text, sizeof(issued_text), "%" PRIu64, issued_sec);
     (void)femu_sbuf_put(&rb, issued_text, (size_t)in);
     (void)femu_sbuf_put_byte(&rb, '.');
+  }
+  /* Strict: a custom-token session's refresh token carries how the session was obtained,
+   * `rt.<uid>.<epoch>.<issued>.<claims>.<mac>`: renewed ID tokens keep `sign_in_provider: custom` and the token's
+   * developer claims (`RefreshSession.provider` / `.claims`). The reference keeps a session table; this token is
+   * stateless, so the claims travel in it. Their MAC is keyed on the plain token's MAC, which such a token never
+   * shows, so the claims can be neither changed nor dropped. */
+  if (strict && !refreshed && femu_slice_eq(sign_in_provider, femu_slice_from_cstr("custom"))) {
+    femu_slice_t session = femu_slice_from_cstr("{}");
+    if (session_claims_opt != NULL && session_claims_opt->kind == FEMU_JSON_OBJECT &&
+        femu_json_write(session_claims_opt, arena, &session) != FEMU_JSON_OK) {
+      return false;
+    }
+    uint8_t session_mac[32];
+    femu_slice_t b64_session, b64_session_mac;
+    if (!auth_compute_refresh_session_mac(svc, mac, session, arena, session_mac) ||
+        femu_base64url_encode(session, arena, &b64_session) != FEMU_CRYPTO_OK ||
+        femu_base64url_encode(femu_slice_from_bytes(session_mac, 16U), arena, &b64_session_mac) != FEMU_CRYPTO_OK) {
+      return false;
+    }
+    (void)femu_sbuf_put(&rb, b64_session.ptr, b64_session.len);
+    (void)femu_sbuf_put_byte(&rb, '.');
+    (void)femu_sbuf_put(&rb, b64_session_mac.ptr, b64_session_mac.len);
+    return femu_sbuf_finish_arena(&rb, out_refresh_tok);
   }
   (void)femu_sbuf_put(&rb, b64_mac.ptr, b64_mac.len);
   return femu_sbuf_finish_arena(&rb, out_refresh_tok);
@@ -5976,11 +6016,32 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
                                       femu_arena_t *arena,
                                       femu_slice_t *out_uid,
                                       auth_user_rec_t *out_user,
+                                      const femu_json_val_t **out_custom_session,
                                       const char **out_err) {
   *out_err = "INVALID_REFRESH_TOKEN";
+  *out_custom_session = NULL;
   /* A tenant's token renews only in the tenant it names (`auth_tenant_enter` chose it from the prefix). */
   if (!auth_tenant_strip_refresh_prefix(rtok, arena, &rtok)) return true;
-  const size_t want_parts = strict ? 4U : 3U;
+  /* Strict: a custom-token session's token has `<claims>.<mac>` where the plain one has its MAC (five dots, not four). */
+  femu_slice_t session_part = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t session_mac_part = femu_slice_from_bytes(NULL, 0U);
+  bool has_session = false;
+  if (strict) {
+    size_t dots = 0U, last = 0U, before_last = 0U;
+    for (size_t i = 0U; i < rtok.len; i++) {
+      if (rtok.ptr[i] != '.') continue;
+      dots++;
+      before_last = last;
+      last = i;
+    }
+    if (dots == 5U) {
+      has_session = true;
+      session_part = femu_slice_from_bytes(rtok.ptr + before_last + 1U, last - before_last - 1U);
+      session_mac_part = femu_slice_from_bytes(rtok.ptr + last + 1U, rtok.len - last - 1U);
+      rtok.len = before_last;
+    }
+  }
+  const size_t want_parts = strict && !has_session ? 4U : 3U;
   femu_slice_t parts[4];
   size_t part_count = 0U;
   bool shape_ok = rtok.len > 3U && memcmp(rtok.ptr, "rt.", 3U) == 0;
@@ -6006,12 +6067,25 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
   }
   femu_slice_t uid, mac_raw;
   if (femu_base64url_decode(parts[0], arena, &uid) != FEMU_CRYPTO_OK ||
-      femu_base64url_decode(parts[want_parts - 1U], arena, &mac_raw) != FEMU_CRYPTO_OK || mac_raw.len != 16U) {
+      femu_base64url_decode(has_session ? session_mac_part : parts[want_parts - 1U], arena, &mac_raw) != FEMU_CRYPTO_OK ||
+      mac_raw.len != 16U) {
     return true;
   }
   uint8_t exp_mac[32];
   if (!auth_compute_refresh_mac(svc, uid, epoch, strict ? &issued : NULL, arena, exp_mac)) return false;
-  if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) return true;
+  if (has_session) {
+    femu_slice_t session;
+    uint8_t exp_session_mac[32];
+    if (femu_base64url_decode(session_part, arena, &session) != FEMU_CRYPTO_OK) return true;
+    if (!auth_compute_refresh_session_mac(svc, exp_mac, session, arena, exp_session_mac)) return false;
+    if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_session_mac, 16U))) return true;
+    femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
+    if (claims == NULL) return false;
+    if (femu_json_parse(session, arena, claims) != FEMU_JSON_OK || claims->kind != FEMU_JSON_OBJECT) return true;
+    *out_custom_session = claims;
+  } else if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) {
+    return true;
+  }
   bool found = false;
   if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, out_user, NULL)) return false;
   *out_uid = uid;
@@ -6444,16 +6518,18 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     const char *refresh_err = NULL;
     femu_slice_t uid;
     auth_user_rec_t urec;
-    if (!auth_redeem_refresh_token(svc, rtok, strict, arena, &uid, &urec, &refresh_err)) {
+    const femu_json_val_t *custom_session = NULL;
+    if (!auth_redeem_refresh_token(svc, rtok, strict, arena, &uid, &urec, &custom_session, &refresh_err)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (refresh_err != NULL) {
       return strict ? auth_reply_secure_token_invalid(arena, refresh_err, AUTH_OUT)
                     : auth_reply_invalid(arena, refresh_err, out_status, out_reason, out_content_type, out_body);
     }
-    femu_slice_t prov = auth_record_provider(&urec);
+    /* A custom-token session stays one, with its developer claims (`refresh`: the session's provider and claims). */
+    femu_slice_t prov = custom_session != NULL ? femu_slice_from_cstr("custom") : auth_record_provider(&urec);
     femu_slice_t id_tok, new_rt;
-    if (!issue_user_tokens(svc, default_project_id, &urec, NULL, prov, NULL, true, now, arena, &id_tok, &new_rt)) {
+    if (!issue_user_tokens(svc, default_project_id, &urec, custom_session, prov, NULL, true, now, arena, &id_tok, &new_rt)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     /* The issuance is recorded with the response (`finish_token_response`). */

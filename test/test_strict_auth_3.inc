@@ -22,7 +22,8 @@
   X(test_strict_auth_3_import_times)                 \
   X(test_strict_auth_3_import_hash_scope)            \
   X(test_strict_auth_3_custom_attributes)            \
-  X(test_strict_auth_3_import_scrypt_largest)
+  X(test_strict_auth_3_import_scrypt_largest)        \
+  X(test_strict_auth_3_refresh_custom_session)
 static const char kSa3Project[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
 
 static void sa3_allow_tenants(sac_env_t *e) {
@@ -1233,5 +1234,107 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_scrypt_largest(void) {
                                     "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":2,\"blockSize\":131073,\"parallelization\":1,\"dkLen\":32",
                                     "scrypt-over", kUser),
                          "INVALID_HASH_PARAMETER"));
+  sac_close(&e);
+}
+
+/* --- A Custom-Token Session Across Refresh --- */
+
+/* The `id_token` claims of a refresh with `rt`, or NULL when it is refused. */
+static const char *sa3_refreshed_claims(sac_env_t *e, const char *rt) {
+  if (sa2_token(e, sa2_refresh_body(e, rt)) != 200U) return NULL;
+  return sa2_jwt(&e->arena, sa2_member(e, "id_token")).claims;
+}
+
+static size_t sa3_dots(const char *text) {
+  size_t dots = 0U;
+  for (; *text != '\0'; text++) dots += *text == '.' ? 1U : 0U;
+  return dots;
+}
+
+/* Strict (claims/precedence, refresh/exchange#custom-refresh; `RefreshSession.provider` / `.claims`): the ID tokens
+   a custom-token session renews stay `custom` and keep the token's developer claims, which win over the account's
+   claims of the same name; the account's current claims are read at each renewal. The claims ride in the refresh
+   token: one whose claims were changed, dropped or moved to another token is not this emulator's. A password
+   session of the same account has none of it, and the emulator profile's token is unchanged. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_refresh_custom_session(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  sa2_trust_signers(&e);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                       "{\"localId\":\"prec\",\"email\":\"prec@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(sac_owner_post(&e, kSa3Update, "{\"localId\":\"prec\",\"customAttributes\":\"{\\\"role\\\":\\\"account\\\",\\\"tier\\\":\\\"gold\\\"}\"}") == 200U);
+  int64_t now = femu_services_i128_to_ts(e.c.now).seconds;
+  const char *token = sa2_make_jwt(&e.arena, kSa2Rs256,
+                                   sa2_ct_claims(&e, kSa2OwnSigner, "\"prec\"", now, 3600,
+                                                 ",\"claims\":{\"role\":\"session\",\"only_session\":true}"),
+                                   &kSa2TestSigner);
+  CHECK(sa2_custom_sign_in(&e, token) == 200U);
+  const char *custom_rt = sa2_member(&e, "refreshToken");
+  CHECK(sa3_dots(custom_rt) == 5U);
+  const char *plain_token = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, kSa2OwnSigner, "\"prec\"", now, 3600, ""), &kSa2TestSigner);
+  CHECK(sa2_custom_sign_in(&e, plain_token) == 200U);
+  const char *plain_rt = sa2_member(&e, "refreshToken");
+  CHECK(sa3_dots(plain_rt) == 5U);
+  CHECK(sa3_sign_in(&e, "prec", "password123", NULL) == 200U);
+  const char *password_rt = sa2_member(&e, "refreshToken");
+  CHECK(sa3_dots(password_rt) == 4U);
+
+  CHECK(sac_owner_post(&e, kSa3Update, "{\"localId\":\"prec\",\"customAttributes\":\"{\\\"role\\\":\\\"changed\\\",\\\"tier\\\":\\\"platinum\\\",\\\"added\\\":1}\"}") == 200U);
+  const char *claims = sa3_refreshed_claims(&e, custom_rt);
+  CHECK(claims != NULL && strstr(claims, "\"sign_in_provider\":\"custom\"") != NULL);
+  CHECK(strstr(claims, "\"role\":\"session\"") != NULL && strstr(claims, "\"only_session\":true") != NULL);
+  CHECK(strstr(claims, "\"tier\":\"platinum\"") != NULL && strstr(claims, "\"added\":1") != NULL && strstr(claims, "changed") == NULL);
+  /* The response names the token it was asked with. */
+  CHECK(strcmp(sa2_member(&e, "refresh_token"), custom_rt) == 0);
+  claims = sa3_refreshed_claims(&e, plain_rt);
+  CHECK(claims != NULL && strstr(claims, "\"sign_in_provider\":\"custom\"") != NULL);
+  CHECK(strstr(claims, "\"role\":\"changed\"") != NULL && strstr(claims, "only_session") == NULL);
+  claims = sa3_refreshed_claims(&e, password_rt);
+  CHECK(claims != NULL && strstr(claims, "\"sign_in_provider\":\"password\"") != NULL);
+  CHECK(strstr(claims, "\"role\":\"changed\"") != NULL && strstr(claims, "only_session") == NULL);
+
+  CHECK(sac_owner_post(&e, kSa3Update, "{\"localId\":\"prec\",\"customAttributes\":\"{}\"}") == 200U);
+  claims = sa3_refreshed_claims(&e, custom_rt);
+  CHECK(claims != NULL && strstr(claims, "\"role\":\"session\"") != NULL && strstr(claims, "\"only_session\":true") != NULL);
+  CHECK(strstr(claims, "tier") == NULL && strstr(claims, "added") == NULL);
+
+  /* The pieces of the two custom sessions' tokens: `rt.<uid>.<epoch>.<issued>` + `.<claims>.<mac>`. */
+  const char *custom_claims_at = custom_rt, *plain_claims_at = plain_rt;
+  for (size_t dots = 0U; dots < 4U; custom_claims_at++) dots += *custom_claims_at == '.' ? 1U : 0U;
+  for (size_t dots = 0U; dots < 4U; plain_claims_at++) dots += *plain_claims_at == '.' ? 1U : 0U;
+  const char *custom_mac_at = strchr(custom_claims_at, '.') + 1;
+  const char *plain_mac_at = strchr(plain_claims_at, '.') + 1;
+  const char *password_mac_at = strrchr(password_rt, '.') + 1;
+  char forged[2048];
+  static const char kRefused[] = "INVALID_REFRESH_TOKEN";
+  /* The claims of one session under the MAC of the other, either way. */
+  snprintf(forged, sizeof(forged), "%.*s%s", (int)(custom_mac_at - custom_rt), custom_rt, plain_mac_at);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  snprintf(forged, sizeof(forged), "%.*s%s", (int)(plain_mac_at - plain_rt), plain_rt, custom_mac_at);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  /* The claims dropped: the session's MAC is not the plain token's, and a password session's MAC signs no claims. */
+  snprintf(forged, sizeof(forged), "%.*s%s", (int)(custom_claims_at - custom_rt), custom_rt, custom_mac_at);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  snprintf(forged, sizeof(forged), "%.*s%.*s%s", (int)(password_mac_at - password_rt), password_rt,
+           (int)(custom_mac_at - custom_claims_at), custom_claims_at, password_mac_at);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  /* Claims that are no base64url, no JSON object, or absent; a MAC of another length; one part too many. */
+  snprintf(forged, sizeof(forged), "%.*s!!!.%s", (int)(custom_claims_at - custom_rt), custom_rt, custom_mac_at);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  snprintf(forged, sizeof(forged), "%.*sW10.%s", (int)(custom_claims_at - custom_rt), custom_rt, custom_mac_at);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  snprintf(forged, sizeof(forged), "%.*s.%s", (int)(custom_claims_at - custom_rt), custom_rt, custom_mac_at);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  snprintf(forged, sizeof(forged), "%sAA", custom_rt);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  snprintf(forged, sizeof(forged), "%s.AA", custom_rt);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, forged)), kRefused));
+  CHECK(!sac_has(&e, "only_session"));
+  /* The session ends with the account's other sessions: after a revocation the token is expired. */
+  CHECK(sa3_refreshed_claims(&e, custom_rt) != NULL);
+  char revoke[96];
+  snprintf(revoke, sizeof(revoke), "{\"localId\":\"prec\",\"validSince\":\"%" PRId64 "\"}", now + 5);
+  CHECK(sac_owner_post(&e, kSa3Update, revoke) == 200U);
+  CHECK(sa2_refused_with(&e, sa2_token(&e, sa2_refresh_body(&e, custom_rt)), "TOKEN_EXPIRED"));
   sac_close(&e);
 }
