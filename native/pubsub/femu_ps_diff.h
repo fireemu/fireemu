@@ -17,7 +17,8 @@
  *   CLASS <first> <last>                  one hex digit per scalar in [first, last] (hex numbers): bit 0 letter,
  *                                         bit 1 letter-or-number, bit 2 label value char, bit 3 Debug escapes it
  *   DBG <text>                            Rust `{:?}` of the string -> OK <escaped>
- *   PBGEN / PBDEC                         the protobuf codec (femu_ps_pb_diff.c) */
+ *   PBGEN / PBDEC                         the protobuf codec (femu_ps_pb_diff.c)
+ *   REG <op> ...                          the registry (femu_ps_registry_diff.c) */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -26,5 +27,9 @@
 int femu_ps_diff_main(FILE *in, FILE *out);
 /* Handles one protobuf command; false when the request is not understood. */
 bool femu_ps_pb_diff_handle(FILE *out, char **fields, size_t nf);
+/* Handles one registry command; false when the request is not understood. */
+bool femu_ps_registry_diff_handle(FILE *out, char **fields, size_t nf);
+/* Frees the registry the commands worked on. */
+void femu_ps_registry_diff_end(void);
 
 #endif

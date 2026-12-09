@@ -557,6 +557,409 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_PS_REGISTRY)
+#include "femu_arena.h"
+#include "femu_ps_pb_delivery.h"
+#include "femu_ps_registry.h"
+#include "generated/femu_ps_pb_schema.h"
+/* Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）と配送系メッセージの変換（femu_ps_pb_delivery.c）。
+ * 先頭1バイトでプロファイル（bit0: strict）と経路（bit1-2）を選ぶ。
+ * 経路0: 残りを操作列として読み、1つのレジストリに流す（名前は小さな集合から選ぶので衝突・再作成・削除が起きる）。
+ *        操作のたびに: 作成に成功したら存在しポリシーが読める。トピックを消したらそのトピックの購読は
+ *        `_deleted-topic_`を報告し、トピックの購読一覧は空。etagが合わないSetIamPolicyはポリシーを変えない。
+ *        strictのページを最後までたどると全件がちょうど1回ずつ名前順に出る。失敗には必ずコードがある。
+ * 経路1: 残りをSubscriptionとして復号し、読めたら登録して組み立て直す（符号化できる）。
+ * 経路2: 残りをackトークンとして復号する（受理したものは符号化し直すと元に戻る）。pushエンドポイントの判定も通す。
+ * 経路3: 残りをPull・Acknowledge・ModifyAckDeadline・StreamingPull・Seek・UpdateSnapshot・UpdateSubscriptionの要求として読む。 */
+static femu_slice_t psr_s(const char *text) {
+  return femu_slice_from_bytes((const uint8_t *)text, strlen(text));
+}
+
+static const char *const kPsrTopics[] = {"projects/p-one/topics/t-0", "projects/p-one/topics/t-1",
+                                         "projects/q-two/topics/t-0", "projects/p-one/topics/ab"};
+static const char *const kPsrSubs[] = {"projects/p-one/subscriptions/s-0", "projects/p-one/subscriptions/s-1",
+                                       "projects/p-one/subscriptions/s-2", "projects/q-two/subscriptions/s-0",
+                                       "projects/p-one/subscriptions/1x"};
+static const char *const kPsrSnaps[] = {"projects/p-one/snapshots/n-0", "projects/q-two/snapshots/n-0", "",
+                                        "projects/p-one/snapshots/goog-x"};
+
+static void psr_check_failure(bool ok, femu_ps_error_t *err) {
+  FUZZ_REQUIRE(ok == (err->code == FEMU_PS_OK));
+  FUZZ_REQUIRE(ok || err->message != NULL || err->out_of_memory);
+  femu_ps_error_reset(err);
+}
+
+/* Walks every strict page of `names` with `page_size` and requires the pages to partition the list in order. */
+static void psr_walk_pages(femu_ps_registry_t *reg, const char *context, const femu_ps_names_t *names,
+                           int32_t page_size) {
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  char token[FEMU_PS_PAGE_TOKEN_LEN + 1U];
+  token[0] = '\0';
+  size_t seen = 0U;
+  for (size_t guard = 0U; guard <= names->count; guard++) {
+    femu_ps_page_t page;
+    bool ok = femu_ps_registry_paginate(reg, psr_s(context), names->items, names->count, page_size, psr_s(token), true,
+                                        &page, &err);
+    if (!ok) {
+      /* Only memory can fail here: the size is valid and the token was just issued. */
+      FUZZ_REQUIRE(err.code == FEMU_PS_RESOURCE_EXHAUSTED);
+      femu_ps_error_reset(&err);
+      return;
+    }
+    FUZZ_REQUIRE(page.first == seen && page.count <= (size_t)page_size);
+    seen += page.count;
+    if (page.next_page_token.len == 0U) {
+      FUZZ_REQUIRE(seen == names->count);
+      return;
+    }
+    FUZZ_REQUIRE(page.count == (size_t)page_size && page.next_page_token.len == FEMU_PS_PAGE_TOKEN_LEN);
+    memcpy(token, page.next_page_token.ptr, FEMU_PS_PAGE_TOKEN_LEN);
+    token[FEMU_PS_PAGE_TOKEN_LEN] = '\0';
+  }
+  FUZZ_REQUIRE(false);
+}
+
+static void psr_op_create_topic(femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_error_t *err) {
+  femu_ps_topic_t t;
+  memset(&t, 0, sizeof(t));
+  t.name = topic;
+  bool ok = femu_ps_registry_create_topic(reg, &t, err);
+  if (ok) {
+    femu_ps_policy_t policy;
+    FUZZ_REQUIRE(femu_ps_registry_topic_exists(reg, topic));
+    FUZZ_REQUIRE(femu_ps_registry_get_policy(reg, topic, &policy, err) && policy.etag.len == 4U);
+    FUZZ_REQUIRE(!policy.has_version && policy.binding_count == 0U);
+  }
+  psr_check_failure(ok, err);
+}
+
+static void psr_op_delete_topic(femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_error_t *err) {
+  femu_ps_names_t attached = {NULL, 0U};
+  bool listed = femu_ps_registry_topic_subscriptions(reg, topic, &attached, err);
+  femu_ps_error_reset(err);
+  bool ok = femu_ps_registry_delete_topic(reg, topic, err);
+  if (ok) {
+    FUZZ_REQUIRE(!femu_ps_registry_topic_exists(reg, topic));
+    for (size_t i = 0U; listed && i < attached.count; i++) {
+      femu_slice_t reported = femu_ps_registry_reported_topic(reg, attached.items[i]);
+      FUZZ_REQUIRE(reported.len == 15U && memcmp(reported.ptr, "_deleted-topic_", 15U) == 0);
+    }
+    femu_ps_names_t after = {NULL, 0U};
+    femu_ps_error_t probe;
+    femu_ps_error_init(&probe);
+    if (femu_ps_registry_topic_subscriptions(reg, topic, &after, &probe)) FUZZ_REQUIRE(after.count == 0U);
+    femu_ps_names_free(&after);
+    femu_ps_error_reset(&probe);
+  }
+  femu_ps_names_free(&attached);
+  psr_check_failure(ok, err);
+}
+
+static void psr_op_create_subscription(femu_ps_registry_t *reg, femu_slice_t sub, femu_slice_t topic, uint8_t a,
+                                       uint8_t b, femu_ps_error_t *err) {
+  femu_ps_subscription_config_t c;
+  memset(&c, 0, sizeof(c));
+  c.name = sub;
+  c.topic = topic;
+  c.ack_deadline_seconds = (uint32_t)(a >> 2U) * 12U;
+  c.retain_acked_messages = (b & 0x80U) != 0U;
+  c.has_message_retention = (b & 0x40U) != 0U;
+  c.message_retention.seconds = (int64_t)(b >> 3U) * 100000LL;
+  c.has_retry_policy = (b & 0x20U) != 0U;
+  c.retry_minimum_backoff.seconds = (int64_t)(a >> 4U) * 50LL;
+  c.retry_maximum_backoff.seconds = (int64_t)(a >> 2U) * 12LL;
+  c.has_dead_letter_policy = (a & 0x08U) != 0U;
+  c.dead_letter_topic = psr_s(kPsrTopics[(a >> 4U) % 4U]);
+  c.max_delivery_attempts = (uint32_t)(b >> 1U);
+  bool ok = femu_ps_registry_create_subscription(reg, &c, err);
+  if (ok) {
+    femu_ps_subscription_config_t got;
+    FUZZ_REQUIRE(femu_ps_registry_get_subscription(reg, sub, &got, err));
+    FUZZ_REQUIRE(got.ack_deadline_seconds >= 10U && got.ack_deadline_seconds <= 600U);
+    FUZZ_REQUIRE(got.topic.len == topic.len && memcmp(got.topic.ptr, topic.ptr, topic.len) == 0);
+  }
+  psr_check_failure(ok, err);
+}
+
+static void psr_op_update_subscription(femu_ps_registry_t *reg, femu_slice_t sub, uint8_t a, bool strict,
+                                       femu_ps_error_t *err) {
+  femu_ps_subscription_update_t u;
+  memset(&u, 0, sizeof(u));
+  u.set_ack_deadline = (a & 1U) != 0U;
+  u.ack_deadline_seconds = (uint32_t)a * 3U;
+  u.set_retry_policy = (a & 2U) != 0U;
+  u.has_retry_policy = (a & 4U) != 0U;
+  u.retry_maximum_backoff.seconds = (int64_t)a * 3LL;
+  u.set_message_retention = (a & 8U) != 0U;
+  u.has_message_retention = (a & 16U) != 0U;
+  u.message_retention.seconds = (int64_t)a * 20000LL;
+  femu_ps_subscription_config_t before, after;
+  bool had = femu_ps_registry_get_subscription(reg, sub, &before, err);
+  uint32_t ack_before = had ? before.ack_deadline_seconds : 0U;
+  femu_ps_error_reset(err);
+  bool ok = femu_ps_registry_update_subscription(reg, sub, &u, strict, err);
+  if (!ok && had) {
+    femu_ps_error_t probe;
+    femu_ps_error_init(&probe);
+    /* A refused update changes nothing. */
+    FUZZ_REQUIRE(femu_ps_registry_get_subscription(reg, sub, &after, &probe));
+    FUZZ_REQUIRE(after.ack_deadline_seconds == ack_before);
+    femu_ps_error_reset(&probe);
+  }
+  psr_check_failure(ok, err);
+}
+
+/* A write with the live etag changes the etag; a stale one changes nothing. */
+static void psr_op_policy(femu_ps_registry_t *reg, femu_slice_t resource, uint8_t a, femu_ps_error_t *err) {
+  femu_ps_policy_t policy;
+  if (!femu_ps_registry_get_policy(reg, resource, &policy, err)) {
+    femu_ps_error_reset(err);
+    return;
+  }
+  char live[FEMU_PS_ETAG_MAX_LEN + 1U];
+  size_t live_len = policy.etag.len;
+  FUZZ_REQUIRE(live_len <= FEMU_PS_ETAG_MAX_LEN);
+  memcpy(live, policy.etag.ptr, live_len);
+  femu_slice_t member = psr_s("user:a@example.com");
+  femu_ps_binding_t binding = {psr_s("roles/pubsub.publisher"), &member, 1U};
+  bool stale = (a & 2U) != 0U;
+  femu_slice_t etag = stale ? psr_s("AAAAAAAA") : femu_slice_from_bytes((const uint8_t *)live, live_len);
+  bool ok = femu_ps_registry_set_policy(reg, resource, etag, true, 1U, &binding, (a & 4U) != 0U ? 1U : 0U, &policy,
+                                        err);
+  FUZZ_REQUIRE(!stale || !ok);
+  if (ok) FUZZ_REQUIRE(policy.etag.len != live_len || memcmp(policy.etag.ptr, live, live_len) != 0);
+  if (!ok && err->code == FEMU_PS_FAILED_PRECONDITION) {
+    femu_ps_error_t probe;
+    femu_ps_error_init(&probe);
+    FUZZ_REQUIRE(femu_ps_registry_get_policy(reg, resource, &policy, &probe));
+    FUZZ_REQUIRE(policy.etag.len == live_len && memcmp(policy.etag.ptr, live, live_len) == 0);
+    femu_ps_error_reset(&probe);
+  }
+  psr_check_failure(ok, err);
+}
+
+static void psr_op_list(femu_ps_registry_t *reg, uint8_t a, uint8_t b) {
+  femu_ps_names_t names = {NULL, 0U};
+  bool first = (a & 1U) != 0U;
+  bool topics = (a & 2U) != 0U;
+  femu_slice_t project = psr_s(first ? "p-one" : "q-two");
+  bool ok = topics ? femu_ps_registry_list_topics(reg, project, &names)
+                   : femu_ps_registry_list_subscriptions(reg, project, &names);
+  if (ok) {
+    for (size_t i = 1U; i < names.count; i++) {
+      size_t n = names.items[i - 1U].len < names.items[i].len ? names.items[i - 1U].len : names.items[i].len;
+      int c = memcmp(names.items[i - 1U].ptr, names.items[i].ptr, n);
+      FUZZ_REQUIRE(c < 0 || (c == 0 && names.items[i - 1U].len < names.items[i].len));
+    }
+    const char *context = topics ? (first ? "projects/p-one/topics" : "projects/q-two/topics")
+                                 : (first ? "projects/p-one/subscriptions" : "projects/q-two/subscriptions");
+    psr_walk_pages(reg, context, &names, (int32_t)(b % 3U) + 1);
+  }
+  femu_ps_names_free(&names);
+}
+
+static void psr_ops(const uint8_t *in, size_t len, bool strict) {
+  femu_ps_registry_t *reg = femu_ps_registry_new();
+  if (reg == NULL) return;
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  int64_t now = 0;
+  for (size_t at = 0U; at + 2U < len; at += 3U) {
+    uint8_t op = in[at] % 12U;
+    uint8_t a = in[at + 1U];
+    uint8_t b = in[at + 2U];
+    femu_slice_t topic = psr_s(kPsrTopics[a % 4U]);
+    femu_slice_t sub = psr_s(kPsrSubs[b % 5U]);
+    if (op == 0U) {
+      psr_op_create_topic(reg, topic, &err);
+    } else if (op == 1U) {
+      psr_op_delete_topic(reg, topic, &err);
+    } else if (op == 2U) {
+      psr_op_create_subscription(reg, sub, topic, a, b, &err);
+    } else if (op == 3U) {
+      psr_check_failure(femu_ps_registry_delete_subscription(reg, sub, &err), &err);
+    } else if (op == 4U) {
+      psr_op_update_subscription(reg, sub, a, strict, &err);
+    } else if (op == 5U) {
+      femu_ps_snapshot_t snap;
+      femu_ps_snapshot_source_t source = {(a & 1U) != 0U, now - (int64_t)a * 3600000000000LL};
+      bool ok = femu_ps_registry_create_snapshot(reg, psr_s(kPsrSnaps[a % 4U]), sub, NULL, 0U, now, &source, &snap,
+                                                 &err);
+      FUZZ_REQUIRE(!ok || (snap.expire_at_nanos > now && snap.name.len > 0U));
+      psr_check_failure(ok, &err);
+    } else if (op == 6U) {
+      psr_check_failure(femu_ps_registry_delete_snapshot(reg, psr_s(kPsrSnaps[a % 4U]), now, &err), &err);
+    } else if (op == 7U) {
+      psr_op_policy(reg, (a & 1U) != 0U ? topic : sub, a, &err);
+    } else if (op == 8U) {
+      psr_op_list(reg, a, b);
+    } else if (op == 9U) {
+      /* Any token and size: a refusal is INVALID_ARGUMENT (or memory), an answer stays inside the list. */
+      femu_ps_names_t names = {NULL, 0U};
+      if (femu_ps_registry_list_topics(reg, psr_s("p-one"), &names)) {
+        femu_ps_page_t page;
+        size_t take = len - at - 3U < 40U ? len - at - 3U : 40U;
+        bool ok = femu_ps_registry_paginate(reg, psr_s("projects/p-one/topics"), names.items, names.count,
+                                            (int32_t)a - 3, femu_slice_from_bytes(in + at + 3U, take), strict, &page,
+                                            &err);
+        FUZZ_REQUIRE(!ok || page.first + page.count <= names.count);
+        FUZZ_REQUIRE(ok || err.code == FEMU_PS_INVALID_ARGUMENT || err.code == FEMU_PS_RESOURCE_EXHAUSTED);
+        femu_ps_error_reset(&err);
+      }
+      femu_ps_names_free(&names);
+    } else if (op == 10U) {
+      now += (int64_t)a * 3600000000000LL;
+      femu_ps_registry_clear_project(reg, psr_s((b & 1U) != 0U ? "p-one" : "q-two"));
+    } else {
+      femu_ps_names_t names = {NULL, 0U};
+      bool ok = femu_ps_registry_list_topic_snapshots(reg, topic, now, &names, &err);
+      femu_ps_names_free(&names);
+      psr_check_failure(ok, &err);
+    }
+  }
+  femu_ps_registry_free(reg);
+}
+
+static void psr_tokens(const uint8_t *in, size_t len) {
+  char internal[FEMU_PS_ACK_INTERNAL_LEN + 1U];
+  femu_slice_t input = femu_slice_from_bytes(in, len);
+  if (femu_ps_ack_token_decode(input, internal)) {
+    uint64_t seed = 0U;
+    char wire[FEMU_PS_ACK_WIRE_LEN + 1U];
+    FUZZ_REQUIRE(femu_ps_ack_token_seed(psr_s(internal), &seed));
+    size_t n = femu_ps_ack_token_encode(seed, len == FEMU_PS_ACK_REST_WIRE_LEN, wire);
+    FUZZ_REQUIRE(n == len && memcmp(wire, in, len) == 0);
+  }
+  if (femu_ps_pb_push_endpoint_is_http_uri(input)) (void)femu_ps_pb_push_endpoint_is_https(input);
+  if (femu_ps_pb_push_endpoint_is_local(input)) FUZZ_REQUIRE(len > 7U && memcmp(in, "http://", 7U) == 0);
+}
+
+static void psr_subscription(femu_arena_t *arena, femu_ps_registry_t *reg, const uint8_t *in, size_t len,
+                             bool strict) {
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  femu_ps_pb_error_t perr;
+  femu_ps_pb_msg_t *msg = femu_ps_pb_decode(arena, FEMU_PS_PB_DESC_SUBSCRIPTION, in, len, &perr);
+  femu_ps_subscription_config_t config;
+  if (msg != NULL && femu_ps_pb_subscription_read_with_policy(arena, msg, strict, &config, &err)) {
+    femu_ps_topic_t topic;
+    memset(&topic, 0, sizeof(topic));
+    topic.name = config.topic;
+    (void)femu_ps_registry_create_topic(reg, &topic, &err);
+    femu_ps_error_reset(&err);
+    if (femu_ps_registry_create_subscription(reg, &config, &err)) {
+      femu_ps_pb_msg_t *back = femu_ps_pb_subscription_of(arena, reg, config.name, strict, &err);
+      if (back != NULL) {
+        femu_ps_buf_t bytes;
+        femu_ps_buf_init(&bytes);
+        femu_ps_pb_normalize(back);
+        (void)femu_ps_pb_encode(back, &bytes);
+        FUZZ_REQUIRE(bytes.failed || bytes.len > 0U);
+        femu_ps_buf_free(&bytes);
+      }
+    }
+  }
+  femu_ps_error_reset(&err);
+}
+
+static void psr_requests(femu_arena_t *arena, femu_ps_registry_t *reg, const uint8_t *in, size_t len, bool strict) {
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  femu_ps_topic_t topic;
+  memset(&topic, 0, sizeof(topic));
+  topic.name = psr_s("projects/p-one/topics/t-0");
+  femu_ps_subscription_config_t config;
+  memset(&config, 0, sizeof(config));
+  config.name = psr_s("projects/p-one/subscriptions/s-0");
+  config.topic = topic.name;
+  config.ack_deadline_seconds = 10U;
+  if (femu_ps_registry_create_topic(reg, &topic, &err)) (void)femu_ps_registry_create_subscription(reg, &config, &err);
+  femu_ps_error_reset(&err);
+  uint8_t which = in[0] % 7U;
+  const femu_ps_pb_desc_t *desc =
+      which == 0U   ? FEMU_PS_PB_DESC_PULL_REQUEST
+      : which == 1U ? FEMU_PS_PB_DESC_ACKNOWLEDGE_REQUEST
+      : which == 2U ? FEMU_PS_PB_DESC_MODIFY_ACK_DEADLINE_REQUEST
+      : which == 3U ? FEMU_PS_PB_DESC_STREAMING_PULL_REQUEST
+      : which == 4U ? FEMU_PS_PB_DESC_SEEK_REQUEST
+      : which == 5U ? FEMU_PS_PB_DESC_UPDATE_SNAPSHOT_REQUEST
+                    : FEMU_PS_PB_DESC_UPDATE_SUBSCRIPTION_REQUEST;
+  femu_ps_pb_error_t perr;
+  femu_ps_pb_msg_t *msg = femu_ps_pb_decode(arena, desc, in + 1, len - 1U, &perr);
+  if (msg == NULL) return;
+  bool ok;
+  if (which == 0U) {
+    femu_ps_pb_pull_t out;
+    ok = femu_ps_pb_pull_request_read(reg, msg, strict, &out, &err);
+    FUZZ_REQUIRE(!ok || !strict || out.max_messages > 0U);
+  } else if (which == 1U) {
+    femu_ps_pb_ack_t out;
+    ok = femu_ps_pb_acknowledge_request_read(arena, msg, strict, &out, &err);
+    FUZZ_REQUIRE(!ok || !strict || out.ack_id_count > 0U);
+  } else if (which == 2U) {
+    femu_ps_pb_ack_t out;
+    ok = femu_ps_pb_modify_ack_deadline_request_read(arena, msg, strict, &out, &err);
+    FUZZ_REQUIRE(!ok || !strict || out.ack_deadline_seconds <= 600U);
+  } else if (which == 3U) {
+    femu_ps_pb_stream_open_t open;
+    femu_ps_pb_stream_frame_t frame;
+    (void)femu_ps_pb_streaming_pull_open_read(reg, msg, strict, &open, &err);
+    femu_ps_error_reset(&err);
+    ok = femu_ps_pb_streaming_pull_frame_read(arena, msg, strict, &frame, &err);
+    FUZZ_REQUIRE(!ok || frame.lease_seconds == 0U || (frame.lease_seconds >= 10U && frame.lease_seconds <= 600U));
+    for (size_t i = 0U; ok && strict && i < frame.modify_count; i++) FUZZ_REQUIRE(frame.modify_seconds[i] <= 600U);
+  } else if (which == 4U) {
+    femu_ps_pb_seek_t out;
+    ok = femu_ps_pb_seek_request_read(msg, strict, &out, &err);
+  } else if (which == 5U) {
+    femu_slice_t name;
+    const femu_ps_attr_t *labels = NULL;
+    size_t count = 0U;
+    ok = femu_ps_pb_update_snapshot_request_read(arena, msg, &name, &labels, &count, &err);
+  } else {
+    femu_slice_t name;
+    femu_ps_subscription_update_t update;
+    ok = femu_ps_pb_subscription_update_read(arena, reg, msg, strict, &name, &update, &err);
+    if (ok) {
+      femu_ps_error_t apply;
+      femu_ps_error_init(&apply);
+      (void)femu_ps_registry_update_subscription(reg, name, &update, strict, &apply);
+      femu_ps_error_reset(&apply);
+    }
+  }
+  FUZZ_REQUIRE(ok == (err.code == FEMU_PS_OK));
+  FUZZ_REQUIRE(ok || err.message != NULL || err.out_of_memory);
+  femu_ps_error_reset(&err);
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size < 1U) return 0;
+  bool strict = (data[0] & 1U) != 0U;
+  uint32_t mode = (uint32_t)(data[0] >> 1U) & 3U;
+  const uint8_t *in = data + 1;
+  size_t len = size - 1U;
+  if (mode == 0U) {
+    psr_ops(in, len, strict);
+    return 0;
+  }
+  if (mode == 2U) {
+    psr_tokens(in, len);
+    return 0;
+  }
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, (size_t)4096U, (size_t)1024U * 1024U)) return 0;
+  femu_ps_registry_t *reg = femu_ps_registry_new();
+  if (reg != NULL && mode == 1U) {
+    psr_subscription(&arena, reg, in, len, strict);
+  } else if (reg != NULL && len >= 1U) {
+    psr_requests(&arena, reg, in, len, strict);
+  }
+  femu_ps_registry_free(reg);
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif

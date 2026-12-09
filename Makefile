@@ -67,6 +67,7 @@ PUBSUB_SRCS += native/pubsub/femu_ps_pb_resource.c
 PUBSUB_SRCS += native/pubsub/femu_ps_pb_diff.c
 PUBSUB_SRCS += native/pubsub/femu_ps_registry.c
 PUBSUB_SRCS += native/pubsub/femu_ps_pb_delivery.c
+PUBSUB_SRCS += native/pubsub/femu_ps_registry_diff.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
@@ -155,6 +156,7 @@ test-leaks:
 FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
 FUZZ_TARGETS += pubsub
 FUZZ_TARGETS += ps_pb
+FUZZ_TARGETS += ps_registry
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 
