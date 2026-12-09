@@ -242,6 +242,9 @@ typedef struct {
   femu_arena_t tx_arena;
   /* Ended to break a lock cycle: its requests answer ABORTED with cross-transaction contention. */
   bool deadlock_victim;
+  /* Terminated because its write commit was refused while read-only (strict): reads and commits on it then answer
+   * INVALID_ARGUMENT, and a rollback OK (reference `store.rs` `TransactionState::CommitRefused`). */
+  bool commit_refused;
   /* While a commit of this transaction waits for another's locks: the request that waits (a
    * server-chosen owner id, never `0`) and the writes it would make. */
   uint64_t wait_owner;

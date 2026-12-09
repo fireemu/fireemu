@@ -8,7 +8,8 @@
   X(test_strict_firestore_implicit_database) \
   X(test_strict_firestore_contention_wait) \
   X(test_strict_firestore_lone_surrogates) \
-  X(test_strict_firestore_non_document_access)
+  X(test_strict_firestore_non_document_access) \
+  X(test_strict_firestore_read_only_commit_refused)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
 typedef struct {
@@ -413,6 +414,50 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_non_document_access(void) {
       if (got != (allows ? 404U : 403U)) fprintf(stderr, "non-document access: profile %d case %zu (%s) answered %u\n", strict, i, kCases[i].expr, got);
       CHECK(got == (allows ? 404U : 403U));
     }
+    sf_close(&c);
+  }
+}
+
+/* Reference core-firestore `store.rs` `validate_transaction_commit`: production ends a read-only transaction whose
+ * write commit it refused, so an empty commit or a read on that token then answers INVALID_ARGUMENT "The referenced
+ * transaction has expired or is no longer valid." and a rollback answers OK (`transactions/lifecycle
+ * #read-only-commit-without-writes`, P02/P02b); the emulator profile keeps the transaction open. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_read_only_commit_refused(void) {
+  static const char kGone[] = "The referenced transaction has expired or is no longer valid.";
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    char tok[128], body[512];
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
+                  "{\"options\":{\"readOnly\":{}}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "transaction", tok, sizeof(tok)));
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/c/b\",\"fields\":{}}}]}", tok);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 400U);
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+    if (strict) {
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 400U);
+      CHECK(fsc_has(rb, kGone) && fsc_has(rb, "INVALID_ARGUMENT"));
+      snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"documents\":[\"" FSC_NAME "/c/a\"]}", tok);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner", body, &rb) == 400U);
+      CHECK(fsc_has(rb, kGone));
+      snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":rollback", "", "owner", body, &rb) == 200U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":rollback", "", "owner", body, &rb) == 200U);
+    } else {
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 200U);
+    }
+    /* A read-write transaction and a read-only one that writes nothing are unaffected. */
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
+                  "{\"options\":{\"readOnly\":{}}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "transaction", tok, sizeof(tok)));
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner", "{}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "transaction", tok, sizeof(tok)));
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/c/b\",\"fields\":{}}}]}", tok);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 200U);
     sf_close(&c);
   }
 }

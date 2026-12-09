@@ -2224,6 +2224,9 @@ static bool build_request_query_value(femu_slice_t database_id,
 /* Records production's text for the error `err` the request is about to be answered with, under the strict
  * profile (the emulator profile keeps its generic texts), and returns `err`. `detail` is NUL-terminated, static
  * or in the request's arena. */
+/* Production's text for a transaction that is over (reference `store.rs` `TRANSACTION_NO_LONGER_VALID`). */
+static const char kFsTxGone[] = "The referenced transaction has expired or is no longer valid.";
+
 static femu_svc_err_t fs_fail(femu_services_t *svc, femu_svc_err_t err, const char *detail) {
   if (svc->profile.kind == FEMU_PROFILE_STRICT) {
     svc->fs_err_detail = detail;
@@ -6234,6 +6237,13 @@ static femu_svc_err_t tx_rollback(femu_services_t *svc,
     return FEMU_SVC_OK; /* Idempotent rollback even after 64-slot eviction */
   }
   femu_tx_entry_t *tx = tx_find_slot(svc, tx_id);
+  if (tx != NULL && tx->commit_refused) {
+    /* A rollback of a transaction whose refused commit ended it answers OK (reference P02). */
+    tx->commit_refused = false;
+    tx->state = FEMU_TX_SLOT_ROLLED_BACK;
+    tx_remember_rolled_back(svc, tx_id);
+    return FEMU_SVC_OK;
+  }
   if (tx == NULL || tx->state == FEMU_TX_SLOT_TERMINATED) {
     return FEMU_SVC_ERR_ABORTED;
   }
@@ -6264,6 +6274,7 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
   femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tok, &tx_id, NULL);
   if (ve != FEMU_SVC_OK) return ve;
   femu_tx_entry_t *tx = tx_find_slot(svc, tx_id);
+  if (tx != NULL && tx->commit_refused) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTxGone);
   if (tx == NULL || (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) {
     return tx != NULL && tx->deadlock_victim ? FEMU_SVC_ERR_DEADLOCK : FEMU_SVC_ERR_ABORTED;
   }
@@ -6826,6 +6837,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tx_tok, &tx_id, NULL);
     if (ve != FEMU_SVC_OK) return ve;
     tx = tx_find_slot(svc, tx_id);
+    if (tx != NULL && tx->commit_refused) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTxGone);
     if (tx == NULL || (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) {
       return tx != NULL && tx->deadlock_victim ? FEMU_SVC_ERR_DEADLOCK : FEMU_SVC_ERR_ABORTED;
     }
@@ -6835,7 +6847,13 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       return FEMU_SVC_ERR_ABORTED;
     }
     if (tx->state == FEMU_TX_SLOT_ACTIVE_RO && wcnt > 0U) {
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      /* Production ends the transaction it refused (reference `store.rs` `validate_transaction_commit`). */
+      if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+        tx_slot_release_resources(tx);
+        tx->state = FEMU_TX_SLOT_TERMINATED;
+        tx->commit_refused = true;
+      }
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cannot modify entities in a read-only transaction.");
     }
     if (tx->state == FEMU_TX_SLOT_ACTIVE_RW && tx->snapshot_pinned) {
       for (size_t k = 0U; k < tx->read_key_count; k++) {
