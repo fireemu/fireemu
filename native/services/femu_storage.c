@@ -5980,6 +5980,12 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       return se_fb_err(c, 400U, femu_slice_from_cstr("invalid X-Goog-Upload-Offset header"));
     }
     if (offset != (uint64_t)u->received) {
+      /* Production (recorded, lean-v5) answers a chunk at the wrong offset with this text. */
+      if (c->strict) {
+        return se_reply(c, 400U, SE_CT_PLAIN,
+                        se_fmt(c, "Client uploaded to the wrong offset (%llu instead of %zu).",
+                               (unsigned long long)offset, u->received));
+      }
       return se_fb_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received));
     }
     bool over_budget = false;
@@ -5989,6 +5995,8 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
   }
   if (!finalizing) {
     se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("active"));
+    /* Strict: production's empty text answer without the upload ID (reference `fb_resumable`). */
+    if (c->strict) return se_plain_text(c, 200U, "");
     se_hdr_out(c, "x-gupload-uploadid", id);
     return se_plain_status(c, 200U);
   }

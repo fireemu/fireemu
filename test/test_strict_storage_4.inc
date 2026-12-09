@@ -35,7 +35,8 @@
   X(test_strict_storage4_ac_admission_conjunction)     \
   X(test_strict_storage4_resumable_checksums)          \
   X(test_strict_storage4_resumable_running_hashes)     \
-  X(test_strict_storage4_unframed_stamps)
+  X(test_strict_storage4_unframed_stamps)              \
+  X(test_strict_storage4_checksum_profiles)
 
 #define A4_BUCKET "demo-app.appspot.com"
 #define A4_APP "1:1234567890:web:local-test-app"
@@ -1526,6 +1527,59 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_running_hashes(voi
     }
     CHECK(a4_req(&a, "PUT", session, A4_HDRS(A4_OWNER, {"content-range", "bytes */262147"}), NULL, "") == 308U);
     CHECK(strict == 0 ? s2_header("x-range-md5") == NULL : s2_header_is("x-range-md5", "fc47c91acf3074fb684c73ef7584605f"));
+    a4_close(&a);
+  }
+}
+
+/* Ports `declared_checksums_are_verified_only_under_strict` (storage.rs:8728), `a_rejected_checksum_stores_nothing`
+ * (:5714) and `resumable_offsets_and_308_checksums_differ_between_the_profiles` (:10983). */
+static FEMU_TEST_NOINLINE void test_strict_storage4_checksum_profiles(void) {
+  static const char k_media[] = "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=media&name=c.bin";
+  for (int strict = 1; strict >= 0; strict--) {
+    a4_env_t a;
+    a4_open_with(&a, "off", "loopback", strict != 0);
+    uint16_t status = a4_req(&a, "POST", k_media,
+                             A4_HDRS(A4_OWNER, {"content-type", "text/plain"}, {"x-goog-hash", "md5=AAAAAAAAAAAAAAAAAAAAAA=="}),
+                             NULL, "hello");
+    if (strict != 0) {
+      CHECK(status == 400U);
+      CHECK(s2_body_has("Provided MD5 hash \\\"AAAAAAAAAAAAAAAAAAAAAA==\\\" doesn't match calculated MD5 hash \\\""));
+      CHECK(!a4_exists(&a, "c.bin"));
+      CHECK(a4_req(&a, "POST", k_media,
+                   A4_HDRS(A4_OWNER, {"content-type", "text/plain"}, {"x-goog-hash", "crc32c=AAAAAA=="}), NULL,
+                   "hello") == 400U);
+      CHECK(s2_body_has("Provided CRC32C \\\"AAAAAA==\\\" doesn't match calculated CRC32C \\\""));
+      CHECK(!a4_exists(&a, "c.bin"));
+      CHECK(a4_req(&a, "POST", k_media,
+                   A4_HDRS(A4_OWNER, {"content-type", "text/plain"}, {"x-goog-hash", "md5=!not-base64!"}), NULL,
+                   "hello") == 400U);
+      CHECK(s2_body_has("Provided value (!not-base64!) is not a base64-encoded 128-bit MD5 hash."));
+      CHECK(a4_req(&a, "POST", k_media,
+                   A4_HDRS(A4_OWNER, {"content-type", "text/plain"}, {"x-goog-hash", "crc32c=AAA"}), NULL,
+                   "hello") == 400U);
+      CHECK(s2_body_has("Invalid argument."));
+    } else {
+      CHECK(status == 200U);
+      CHECK(a4_req(&a, "POST", k_media,
+                   A4_HDRS(A4_OWNER, {"content-type", "text/plain"}, {"x-goog-hash", "crc32c=AAAAAA=="}), NULL,
+                   "hello") == 200U);
+    }
+    /* Firebase dialect: a chunk at offset 1 of an empty session is refused, typed text/plain under strict only. */
+    CHECK(a4_v0_start(&a, "o.bin", "{\"name\":\"o.bin\"}") == 200U);
+    const char *session = a4_session_path(&a);
+    CHECK(a4_req(&a, "POST", session,
+                 A4_HDRS(A4_OWNER, {"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "upload"},
+                         {"x-goog-upload-offset", "1"}),
+                 NULL, "x") == 400U);
+    CHECK((g_s2.ct != NULL && strcmp(g_s2.ct, "text/plain; charset=utf-8") == 0) == (strict != 0));
+    /* JSON API: a status query before any chunk names no range and no checksum; after one, strict sends both. */
+    CHECK(a4_json_start(&a, "q.bin", "{}") == 200U);
+    const char *location = a4_location_path(&a);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */10"}), NULL, "") == 308U);
+    CHECK(s2_header("x-range-md5") == NULL && s2_header("range") == NULL);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-4/10"}), NULL, "hello") == 308U);
+    CHECK((s2_header("x-range-md5") != NULL) == (strict != 0));
+    CHECK((s2_header("x-goog-running-hash") != NULL) == (strict != 0));
     a4_close(&a);
   }
 }
