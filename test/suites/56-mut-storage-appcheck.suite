@@ -11,3 +11,4 @@ test_mut_storage_principal
 test_mut_storage_range
 test_mut_storage_names_and_links
 test_mut_storage_fb_list
+test_mut_storage_upload_bounds

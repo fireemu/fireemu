@@ -13,7 +13,8 @@
   X(test_mut_storage_principal)                  \
   X(test_mut_storage_range)                      \
   X(test_mut_storage_names_and_links)            \
-  X(test_mut_storage_fb_list)
+  X(test_mut_storage_fb_list)                    \
+  X(test_mut_storage_upload_bounds)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -1395,6 +1396,134 @@ static FEMU_TEST_NOINLINE void test_mut_storage_fb_list(void) {
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=l%2Fx", NULL, "text/plain", "x") == 200U);
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o", "prefix=l%2F&delimiter=x", NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "\"prefixes\":[\"l/d/x\",\"l/x\"]") && !sp_body_has(&w, "\"name\":\"l/x\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* A media upload on the JSON API with one header; the status. */
+static uint16_t mst_media(sp_world_t *w, const char *bucket, const char *query, const char *header, femu_slice_t value) {
+  femu_http_header_t h = {femu_slice_from_cstr(header), value};
+  return sp_call(w, "POST", mf_fmt("/upload/storage/v1/b/%s/o", bucket), query, &h, header != NULL ? 1U : 0U,
+                 femu_slice_from_cstr("m"));
+}
+
+/* Names and header values at their bounds: bucket names (length 222, the character class and its neighbours, the
+ * last character), object names (control characters and space, the reserved prefix, length 1024 on reads), and
+ * Content-Type values (one byte, 255 and 256 bytes, a control character) on each upload path. */
+static FEMU_TEST_NOINLINE void test_mut_storage_upload_bounds(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  femu_slice_t none = {NULL, 0U};
+
+  /* Bucket names. */
+  static char long_bucket[300];
+  memset(long_bucket, 'b', 223U);
+  long_bucket[222] = '\0';
+  CHECK(mst_media(&w, long_bucket, "uploadType=media&name=x", NULL, none) == 200U);
+  long_bucket[222] = 'b';
+  long_bucket[223] = '\0';
+  CHECK(mst_media(&w, long_bucket, "uploadType=media&name=x", NULL, none) == 400U);
+  CHECK(sp_body_has(&w, "invalid bucket name: name is too long"));
+  static const struct {
+    const char *bucket;
+    bool ok;
+  } k_buckets[] = {
+      {"az09-_.", true}, {"z", true},  {"0", true},  {"9", true},  {"a", true},  {"%60", false}, {"%7B", false},
+      {"%3A", false},    {"%2F", false}, {"A", false}, {"a%7B", false}, {"a%3A", false},
+  };
+  for (size_t i = 0U; i < sizeof(k_buckets) / sizeof(k_buckets[0]); i++) {
+    uint16_t st = mst_media(&w, k_buckets[i].bucket, "uploadType=media&name=x", NULL, none);
+    if ((st == 200U) != k_buckets[i].ok) {
+      fprintf(stderr, "bucket %s: %u\n", k_buckets[i].bucket, st);
+      CHECK(false);
+    }
+  }
+
+  /* Object names. */
+  static const struct {
+    const char *query;
+    uint16_t status;
+    const char *needle;
+  } k_names[] = {
+      {"uploadType=media&name=a", 200U, "\"name\":\"a\""},
+      {"uploadType=media&name=%2Fa", 200U, "\"name\":\"a\""},
+      {"uploadType=media&name=a%20b", 200U, "\"name\":\"a b\""},
+      {"uploadType=media&name=", 400U, NULL},
+      {"uploadType=media&name=%2F", 200U, "\"name\":\"/\""}, /* A lone slash is a name; only a longer one loses its leading slash */
+      {"uploadType=media&name=ab%01", 400U, "name contains a control character"},
+      {"uploadType=media&name=a%1Fb", 400U, "name contains a control character"},
+      {"uploadType=media&name=a%7Fb", 400U, "name contains a control character"},
+      {"uploadType=media&name=.well-known%2Facme-challenge%2F", 400U, "reserved .well-known/acme-challenge/ prefix"},
+      {"uploadType=media&name=.well-known%2Facme-challenge", 200U, NULL},
+  };
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    uint16_t st = mst_media(&w, "b1", k_names[i].query, NULL, none);
+    if (st != k_names[i].status || (k_names[i].needle != NULL && !sp_body_has(&w, k_names[i].needle))) {
+      fprintf(stderr, "name %s: %u %.*s\n", k_names[i].query, st, (int)w.body.len, (const char *)w.body.ptr);
+      CHECK(false);
+    }
+  }
+  /* No name at all is the plain 400 of the official emulator, not a name refusal. */
+  CHECK(mst_media(&w, "b1", "uploadType=media&name=", NULL, none) == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
+
+  /* Content-Type on a JSON API media upload. */
+  static char ct[300];
+  memset(ct, 'c', 256U);
+  ct[256] = '\0';
+  memcpy(ct, "t/", 2U);
+  CHECK(mst_media(&w, "b1", "uploadType=media&name=ct1", "Content-Type", femu_slice_from_cstr("x")) == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"x\""));
+  CHECK(mst_media(&w, "b1", "uploadType=media&name=ct255", "Content-Type", femu_slice_from_bytes((const uint8_t *)ct, 255U)) ==
+        200U);
+  CHECK(sp_body_has(&w, mf_fmt("\"contentType\":\"%.255s\"", ct)));
+  CHECK(mst_media(&w, "b1", "uploadType=media&name=ct256", "Content-Type", femu_slice_from_bytes((const uint8_t *)ct, 256U)) ==
+        200U);
+  CHECK(!sp_body_has(&w, "\"contentType\":\"t/cc"));
+  CHECK(mst_media(&w, "b1", "uploadType=media&name=ctctl", "Content-Type", femu_slice_from_cstr("a\x1f" "b")) == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"application/octet-stream\""));
+
+  /* Content-Type on a Firebase upload. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=f1", "Bearer owner", "x", "m") == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"x\""));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=f0", "Bearer owner", "", "m") == 200U);
+  CHECK(!sp_body_has(&w, "\"contentType\":\"\""));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=f255", "Bearer owner", mf_fmt("%.255s", ct), "m") == 200U);
+  CHECK(sp_body_has(&w, mf_fmt("\"contentType\":\"%.255s\"", ct)));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=f256", "Bearer owner", ct, "m") == 200U);
+  CHECK(!sp_body_has(&w, "\"contentType\":\"t/cc"));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a", "Bearer owner", "text/plain", "m") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=", "Bearer owner", "text/plain", "m") == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
+
+  /* A metadata patch: an empty contentType is the default, one byte is kept, 256 bytes are refused. */
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json", "{\"contentType\":\"y\"}") == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"y\""));
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json", "{\"contentType\":\"\"}") == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"application/octet-stream\""));
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json",
+                mf_fmt("{\"contentType\":\"%.255s\"}", ct)) == 200U);
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json",
+                mf_fmt("{\"contentType\":\"%s\"}", ct)) == 400U);
+  CHECK(sp_body_has(&w, "a header field holds a control character or is too long"));
+
+  /* Reads of names no object can have are absent objects before the rules are asked. */
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kStDenyAllRules), NULL, NULL) == FEMU_CEL_OK);
+  static char long_name[1100];
+  memset(long_name, 'n', 1025U);
+  long_name[1024] = '\0';
+  CHECK(sp_text(&w, "GET", mf_fmt("/v0/b/b1/o/%s", long_name), "", NULL, NULL, NULL) == 403U);
+  long_name[1024] = 'n';
+  long_name[1025] = '\0';
+  CHECK(sp_text(&w, "GET", mf_fmt("/v0/b/b1/o/%s", long_name), "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/a%0Ab", "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/ab%0A", "", NULL, NULL, NULL) == 404U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/ab", "", NULL, NULL, NULL) == 403U);
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
