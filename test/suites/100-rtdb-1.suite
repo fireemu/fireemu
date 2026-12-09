@@ -1,0 +1,14 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_rtdb_1_lean_key_order
+test_rtdb_1_lean_push_id
+test_rtdb_1_lean_server_value
+test_rtdb_1_lean_path_merge_status
+test_rtdb_1_key_validation
+test_rtdb_1_int_keys_and_order
+test_rtdb_1_paths
+test_rtdb_1_numbers
+test_rtdb_1_push_ids
+test_rtdb_1_server_values
+test_rtdb_1_limits_and_options
+test_rtdb_1_pict_int_keys

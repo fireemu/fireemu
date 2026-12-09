@@ -45,6 +45,14 @@ SERVICES_SRCS += native/services/femu_storage_production.c
 SERVICES_SRCS += native/services/femu_storage_config.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
+# Realtime Database (native/rtdb), one file per line.
+CPPFLAGS += -Inative/rtdb
+RTDB_SRCS += native/rtdb/femu_rtdb_key.c
+RTDB_SRCS += native/rtdb/femu_rtdb_path.c
+RTDB_SRCS += native/rtdb/femu_rtdb_number.c
+RTDB_SRCS += native/rtdb/femu_rtdb_push_id.c
+RTDB_SRCS += native/rtdb/femu_rtdb_server_value.c
+LIB_SRCS += $(RTDB_SRCS)
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
