@@ -8,3 +8,6 @@ test_mut_appcheck_gates
 test_mut_appcheck_routes_and_tokens
 test_mut_storage_rules_resource
 test_mut_storage_principal
+test_mut_storage_range
+test_mut_storage_names_and_links
+test_mut_storage_fb_list

@@ -10,7 +10,10 @@
   X(test_mut_appcheck_gates)                     \
   X(test_mut_appcheck_routes_and_tokens)         \
   X(test_mut_storage_rules_resource)             \
-  X(test_mut_storage_principal)
+  X(test_mut_storage_principal)                  \
+  X(test_mut_storage_range)                      \
+  X(test_mut_storage_names_and_links)            \
+  X(test_mut_storage_fb_list)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -1183,6 +1186,215 @@ static FEMU_TEST_NOINLINE void test_mut_storage_principal(void) {
   CHECK(mst_call(&w, femu_slice_from_bytes((const uint8_t *)kDemoX, 4U), "GET", kPath, "", NULL, 0U,
                  femu_slice_from_cstr("")) == 403U);
   CHECK(mst_call(&w, femu_slice_from_cstr("demo"), "GET", kPath, "", NULL, 0U, femu_slice_from_cstr("")) == 403U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* `Range: bytes=...` on a ten-byte object: the first and the last byte, the end clamped to the object, suffix
+ * ranges at, under and over the length, empty and inverted ranges, overflowing numbers and several ranges (served
+ * whole). */
+static FEMU_TEST_NOINLINE void test_mut_storage_range(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=ten.bin", NULL, "text/plain",
+                "0123456789") == 200U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=empty.bin", NULL, "text/plain", "") ==
+        200U);
+  static const struct {
+    const char *range;
+    const char *content_range; /* NULL: the whole object with 200 */
+    const char *body;
+  } k_ranges[] = {
+      {"bytes=0-0", "bytes 0-0/10", "0"},
+      {"bytes=9-9", "bytes 9-9/10", "9"},
+      {"bytes=9-", "bytes 9-9/10", "9"},
+      {"bytes=8-", "bytes 8-9/10", "89"},
+      {"bytes=0-9", "bytes 0-9/10", "0123456789"},
+      {"bytes=0-10", "bytes 0-9/10", "0123456789"},
+      {"bytes=8-100", "bytes 8-9/10", "89"},
+      {"bytes=5-5", "bytes 5-5/10", "5"},
+      {"bytes=5-6", "bytes 5-6/10", "56"},
+      {"bytes=-1", "bytes 9-9/10", "9"},
+      {"bytes=-9", "bytes 1-9/10", "123456789"},
+      {"bytes=-10", "bytes 0-9/10", "0123456789"},
+      {"bytes=-11", "bytes 0-9/10", "0123456789"},
+      {"bytes= 2 - 3 ", "bytes 2-3/10", "23"},
+      {"bytes=0-18446744073709551615", "bytes 0-9/10", "0123456789"},
+      {"bytes=-18446744073709551615", "bytes 0-9/10", "0123456789"},
+      {"bytes=10-", NULL, NULL},
+      {"bytes=10-10", NULL, NULL},
+      {"bytes=18446744073709551615-", NULL, NULL},
+      {"bytes=99999999999999999999-", NULL, NULL},
+      {"bytes=5-4", NULL, NULL},
+      {"bytes=-0", NULL, NULL},
+      {"bytes=-", NULL, NULL},
+      {"bytes=12", NULL, NULL},
+      {"bytes=5", NULL, NULL},
+      {"bytes=", NULL, NULL},
+      {"bytes", NULL, NULL},
+      {"Bytes=0-1", NULL, NULL},
+      {"bytes=0-1,4-5", NULL, NULL},
+      {"bytes=x-1", NULL, NULL},
+      {"bytes=1-x", NULL, NULL},
+  };
+  char hv[64];
+  for (size_t i = 0U; i < sizeof(k_ranges) / sizeof(k_ranges[0]); i++) {
+    femu_http_header_t h = {femu_slice_from_cstr("Range"), femu_slice_from_cstr(k_ranges[i].range)};
+    uint16_t st = sp_call(&w, "GET", "/storage/v1/b/b1/o/ten.bin", "alt=media", &h, 1U, femu_slice_from_cstr(""));
+    bool ok;
+    if (k_ranges[i].content_range != NULL) {
+      ok = st == 206U && sp_header(&w, "content-range", hv, sizeof(hv)) != NULL &&
+           strcmp(hv, k_ranges[i].content_range) == 0 && femu_slice_eq(w.body, femu_slice_from_cstr(k_ranges[i].body));
+    } else {
+      ok = st == 200U && sp_header(&w, "content-range", hv, sizeof(hv)) == NULL &&
+           femu_slice_eq(w.body, femu_slice_from_cstr("0123456789"));
+    }
+    if (!ok) {
+      fprintf(stderr, "range %s: %u\n", k_ranges[i].range, st);
+      CHECK(false);
+    }
+  }
+  /* An empty object has no satisfiable range. */
+  femu_http_header_t h0 = {femu_slice_from_cstr("Range"), femu_slice_from_cstr("bytes=0-0")};
+  CHECK(sp_call(&w, "GET", "/storage/v1/b/b1/o/empty.bin", "alt=media", &h0, 1U, femu_slice_from_cstr("")) == 200U);
+  CHECK(w.body.len == 0U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Download headers and links: the RFC 5987 file name keeps letters, digits and `-_.!~|`^` (the neighbours of each
+ * range are escaped), and the links name the request's Host when it is usable. */
+static FEMU_TEST_NOINLINE void test_mut_storage_names_and_links(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char hv[512];
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=r%2Faz%7B%40AZ%5B09%3A%60%5E~%7C-_.!%20",
+                NULL, "text/plain", "n") == 200U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/r%2Faz%7B%40AZ%5B09%3A%60%5E~%7C-_.!%20", "alt=media", NULL, NULL, NULL) ==
+        200U);
+  CHECK(sp_header(&w, "content-disposition", hv, sizeof(hv)) != NULL);
+  if (strcmp(hv, "attachment; filename*=az%7B%40AZ%5B09%3A`^~|-_.!%20") != 0) {
+    fprintf(stderr, "disposition %s\n", hv);
+    CHECK(false);
+  }
+
+  /* Links: a one-byte Host and a 255-byte Host are used, an empty or a 256-byte one is not. */
+  static char host[300];
+  memset(host, 'h', 256U);
+  host[256] = '\0';
+  const struct {
+    const char *host;
+    size_t len;
+    const char *origin;
+  } k_hosts[] = {
+      {"h", 1U, "http://h"},
+      {host, 255U, NULL},
+      {host, 256U, "http://127.0.0.1"},
+      {"", 0U, "http://127.0.0.1"},
+  };
+  for (size_t i = 0U; i < sizeof(k_hosts) / sizeof(k_hosts[0]); i++) {
+    femu_http_header_t h = {femu_slice_from_cstr("Host"), femu_slice_from_bytes((const uint8_t *)k_hosts[i].host,
+                                                                                k_hosts[i].len)};
+    CHECK(sp_call(&w, "GET", "/storage/v1/b/b1/o/r%2Faz%7B%40AZ%5B09%3A%60%5E~%7C-_.!%20", "", &h, 1U,
+                  femu_slice_from_cstr("")) == 200U);
+    char want_self[400], want_media[400];
+    if (k_hosts[i].origin != NULL) {
+      snprintf(want_self, sizeof(want_self), "\"selfLink\":\"%s/storage/v1/b/b1/o/", k_hosts[i].origin);
+      snprintf(want_media, sizeof(want_media), "\"mediaLink\":\"%s/download/storage/v1/b/b1/o/", k_hosts[i].origin);
+    } else {
+      snprintf(want_self, sizeof(want_self), "\"selfLink\":\"http://%.*s/storage/v1/b/b1/o/", (int)k_hosts[i].len,
+               k_hosts[i].host);
+      snprintf(want_media, sizeof(want_media), "\"mediaLink\":\"http://%.*s/download/storage/v1/b/b1/o/",
+               (int)k_hosts[i].len, k_hosts[i].host);
+    }
+    if (!sp_body_has(&w, want_self) || !sp_body_has(&w, want_media)) {
+      fprintf(stderr, "host %zu\n", i);
+      CHECK(false);
+    }
+  }
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Firebase listing: the prefix shapes, the rules path of the prefix (without its slash), the page token (Base64
+ * of the last entry served, or the raw entry when it does not decode), page sizes 0 and 1, and the last entry. */
+static FEMU_TEST_NOINLINE void test_mut_storage_fb_list(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  static const char *const k_names[] = {"l%2Fa", "l%2Fb", "l%2Fc", "l%2Fd%2Fx", "e%2Fonly"};
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", mf_fmt("uploadType=media&name=%s", k_names[i]), NULL,
+                  "text/plain", "x") == 200U);
+  }
+  CHECK(femu_services_set_storage_rules(&svc,
+                                        femu_slice_from_cstr("rules_version = '2';\nservice firebase.storage {\n"
+                                                             "  match /b/{bucket}/o {\n"
+                                                             "    match /{f} { allow list: if true; }\n"
+                                                             "    match /l/{f} { allow list: if true; }\n"
+                                                             "    match /e/{f} { allow list: if true; }\n"
+                                                             "    match /z/{f} { allow list: if true; }\n"
+                                                             "  }\n}\n"),
+                                        NULL, NULL) == FEMU_CEL_OK);
+  static const struct {
+    const char *query;
+    uint16_t status;
+    const char *body;
+  } k_lists[] = {
+      {"prefix=l%2F&delimiter=%2F", 200U,
+       "{\"prefixes\":[\"l/d/\"],\"items\":[{\"name\":\"l/a\",\"bucket\":\"b1\"},{\"name\":\"l/b\",\"bucket\":\"b1\"},"
+       "{\"name\":\"l/c\",\"bucket\":\"b1\"}]}"},
+      {"delimiter=%2F", 200U, "{\"prefixes\":[\"e/\",\"l/\"],\"items\":[]}"},
+      {"prefix=l%2F&delimiter=%2F&maxResults=1", 200U,
+       "{\"prefixes\":[],\"items\":[{\"name\":\"l/a\",\"bucket\":\"b1\"}],\"nextPageToken\":\"bC9h\"}"},
+      {"prefix=l%2F&delimiter=%2F&pageToken=bC9h", 200U,
+       "{\"prefixes\":[\"l/d/\"],\"items\":[{\"name\":\"l/b\",\"bucket\":\"b1\"},{\"name\":\"l/c\",\"bucket\":\"b1\"}]}"},
+      {"prefix=l%2F&delimiter=%2F&pageToken=bC9kLw%3D%3D", 200U, "{\"prefixes\":[],\"items\":[]}"},
+      {"prefix=l%2F&delimiter=%2F&pageToken=z", 200U, "{\"prefixes\":[],\"items\":[]}"},
+      {"prefix=l%2F&delimiter=%2F&pageToken=", 200U,
+       "{\"prefixes\":[\"l/d/\"],\"items\":[{\"name\":\"l/a\",\"bucket\":\"b1\"},{\"name\":\"l/b\",\"bucket\":\"b1\"},"
+       "{\"name\":\"l/c\",\"bucket\":\"b1\"}]}"},
+      {"prefix=l%2F&delimiter=%2F&maxResults=0", 200U, "{\"prefixes\":[],\"items\":[],\"nextPageToken\":\"l/a\"}"},
+      {"prefix=e%2F&delimiter=%2F&maxResults=0", 200U, "{\"prefixes\":[],\"items\":[],\"nextPageToken\":\"e/only\"}"},
+      {"prefix=z%2F&delimiter=%2F&maxResults=0", 200U, "{\"prefixes\":[],\"items\":[]}"},
+      {"prefix=l%2F&delimiter=%2F&maxResults=3", 200U,
+       "{\"prefixes\":[],\"items\":[{\"name\":\"l/a\",\"bucket\":\"b1\"},{\"name\":\"l/b\",\"bucket\":\"b1\"},"
+       "{\"name\":\"l/c\",\"bucket\":\"b1\"}],\"nextPageToken\":\"bC9j\"}"},
+      {"prefix=l%2F&delimiter=%2F&maxResults=4", 200U,
+       "{\"prefixes\":[\"l/d/\"],\"items\":[{\"name\":\"l/a\",\"bucket\":\"b1\"},{\"name\":\"l/b\",\"bucket\":\"b1\"},"
+       "{\"name\":\"l/c\",\"bucket\":\"b1\"}]}"},
+  };
+  for (size_t i = 0U; i < sizeof(k_lists) / sizeof(k_lists[0]); i++) {
+    uint16_t st = sp_text(&w, "GET", "/v0/b/b1/o", k_lists[i].query, NULL, NULL, NULL);
+    if (st != k_lists[i].status || !femu_slice_eq(w.body, femu_slice_from_cstr(k_lists[i].body))) {
+      fprintf(stderr, "list %s: %u %.*s\n", k_lists[i].query, st, (int)w.body.len, (const char *)w.body.ptr);
+      CHECK(false);
+    }
+  }
+  /* Prefix shapes: one byte without the slash, and the slash alone (an empty segment). */
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "prefix=a&delimiter=%2F", NULL, NULL, NULL) == 400U);
+  CHECK(sp_body_has(&w, "The prefix parameter is required to be empty or ends with a single / character."));
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "prefix=%2F&delimiter=%2F", NULL, NULL, NULL) == 400U);
+  CHECK(sp_body_has(&w, "The path may not end with '/' or contain two consecutive '/'s"));
+
+  /* The JSON API folds at a delimiter that ends the name. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=l%2Fx", NULL, "text/plain", "x") == 200U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o", "prefix=l%2F&delimiter=x", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"prefixes\":[\"l/d/x\",\"l/x\"]") && !sp_body_has(&w, "\"name\":\"l/x\""));
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
