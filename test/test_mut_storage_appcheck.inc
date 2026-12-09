@@ -21,7 +21,8 @@
   X(test_mut_storage_events)                     \
   X(test_mut_storage_tokens_and_routes)          \
   X(test_mut_storage_resumable_chunks)           \
-  X(test_mut_storage_serve_bounds)
+  X(test_mut_storage_serve_bounds)               \
+  X(test_mut_storage_documents)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -2194,6 +2195,74 @@ static FEMU_TEST_NOINLINE void test_mut_storage_serve_bounds(void) {
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("x")));
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/x/y", "", "Bearer owner", NULL, NULL) != 200U);
   CHECK(!sp_body_has(&w, "\"items\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Metadata documents up to 64 KiB, upload names from the query or the document, and the Firebase multipart refusal
+ * that echoes at most 200 bytes of the content type. */
+static FEMU_TEST_NOINLINE void test_mut_storage_documents(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  static char doc[65540];
+
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=d", NULL, "text/plain", "d") == 200U);
+  /* `{` + spaces + `}`: exactly 64 KiB parses, one byte more does not. */
+  memset(doc, ' ', sizeof(doc));
+  doc[0] = '{';
+  doc[65535] = '}';
+  doc[65536] = '\0';
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/d", "", NULL, "application/json", doc) == 200U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=r64", NULL, "application/json",
+                doc) == 200U);
+  doc[65535] = ' ';
+  doc[65536] = '}';
+  doc[65537] = '\0';
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/d", "", NULL, "application/json", doc) == 400U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=r65", NULL, "application/json",
+                doc) == 400U);
+
+  /* The JSON API takes the name from the document when the query has none, and only a non-empty one. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable", NULL, "application/json",
+                "{\"name\":\"\"}") == 400U);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=", NULL, "application/json",
+                "{\"name\":\"q\"}") == 200U);
+  char location[512];
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  {
+    const char *q = strchr(location, '?');
+    CHECK(q != NULL);
+    femu_http_header_t cr = {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 0-0/1")};
+    CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", q != NULL ? q + 1 : "", &cr, 1U, femu_slice_from_cstr("q")) ==
+          200U);
+    CHECK(sp_body_has(&w, "\"name\":\"q\""));
+  }
+
+  /* The Firebase dialect needs a non-empty name. */
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=", "Bearer owner", "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=f", "Bearer owner", "text/plain", "x") == 200U);
+  CHECK(sp_body_has(&w, "\"name\":\"f\""));
+
+  /* A multipart upload without a boundary: the refusal echoes the first 200 bytes of the content type. */
+  {
+    static char ct[260], want[260];
+    memset(ct, 'c', 201U);
+    ct[201] = '\0';
+    femu_http_header_t h[3] = {{femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
+                               {femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("multipart")},
+                               {femu_slice_from_cstr("Content-Type"), femu_slice_from_bytes((const uint8_t *)ct, 200U)}};
+    snprintf(want, sizeof(want), "Bad content type. %.200s", ct);
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=m", h, 3U, femu_slice_from_cstr("x")) == 400U);
+    CHECK(femu_slice_eq(w.body, femu_slice_from_cstr(want)));
+    h[2].value = femu_slice_from_bytes((const uint8_t *)ct, 201U);
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=m", h, 3U, femu_slice_from_cstr("x")) == 400U);
+    CHECK(femu_slice_eq(w.body, femu_slice_from_cstr(want)));
+  }
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
