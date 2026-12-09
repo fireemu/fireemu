@@ -24,7 +24,8 @@
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
-  X(test_strict_auth_5_verify_email_answer)
+  X(test_strict_auth_5_verify_email_answer) \
+  X(test_strict_auth_5_tenant_second_factors)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1499,6 +1500,172 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_verify_email_answer(void) {
     }
     /* The code is spent. */
     CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"oobCode\":\"%s\"}", code)), "INVALID_OOB_CODE"));
+    sac_close(&e);
+  }
+}
+
+/* --- Second factors under production's rules --- */
+
+static const char kSa5MfaEnrollStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start";
+static const char kSa5MfaEnrollFinalize[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:finalize";
+static const char kSa5MfaSignInStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:start";
+static const char kSa5MfaSignInFinalize[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize";
+static const char kSa5SmsOff[] = "OPERATION_NOT_ALLOWED : SMS based MFA not enabled.";
+
+static uint16_t sa5_v2(sac_env_t *e, const char *path, const char *body) {
+  return sac_req(e, "POST", path, "key=fake-api-key", NULL, body);
+}
+
+/* String member `name` (the first one, at any depth) of the last answer. */
+static const char *sa5_field(sac_env_t *e, const char *name) {
+  char *out = (char *)femu_arena_alloc(&e->arena, 4096U);
+  CHECK(out != NULL);
+  CHECK(m6_json_extract_string_field(sa2_cstr(&e->arena, e->c.body), name, out, 4096U));
+  return out;
+}
+
+/* A version-4 UUID in lower case (store.rs `new_enrollment_id` 5826-5850). */
+static bool sa5_is_uuid4(const char *s) {
+  if (strlen(s) != 36U) return false;
+  for (size_t i = 0U; i < 36U; i++) {
+    bool dash = i == 8U || i == 13U || i == 18U || i == 23U;
+    if (dash ? s[i] != '-' : !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
+  }
+  return s[14] == '4' && (s[19] == '8' || s[19] == '9' || s[19] == 'a' || s[19] == 'b');
+}
+
+/* `email` signs in to `tenant` (NULL: the project) with the password of `sa5_account`. */
+static uint16_t sa5_sign_in(sac_env_t *e, const char *email, const char *tenant) {
+  return sac_client(e, "signInWithPassword", sat_password_body(e, email, tenant));
+}
+
+/* Production's second factors (store.rs `second_factor_rules_are_production` 4036-4043, the strict profile): a
+   tenant's follow its own MFA configuration, not the project's. A phone factor needs the scope's SMS second factors
+   (`mfa_enrollment_start` 13408-13414; recording atb/tenant/inheritance#phone-enroll-in-tenant, mfa#phone-start-n1),
+   and a tenant's phone sign-in finalize checks them before the session (13666-13672, mfa#sms-finalize-m1-in-n).
+   Enrollment IDs are version-4 UUIDs (`new_enrollment_id` 5826), a user's factor time is kept in microseconds and an
+   administrator's in milliseconds, written as a protobuf Timestamp (`factor_time` 5803, `mfa_info` 13799). The TOTP
+   enrollment answer names `totpAuthInfo` (13575-13581). A sign-in asks for a factor only while the scope's MFA is on,
+   except that a project account with a TOTP factor is still asked (`second_factor_required_for` 4026-4034;
+   mfa#sign-in-n1-with-factor, sign-in-m1-mfa-off), and the pending answer keeps the password sign-in's displayName
+   (identity_toolkit.rs 10800-10812, mfa#second-factor-m1). The emulator profile keeps the official emulator's rules. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
+  static const char kV1[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
+  for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    e.c.now = femu_i128_from_sec_nanos(1700004000LL, 123456789U);
+    const char *m = sat_create(&e, "{\"displayName\":\"mfa-m\",\"allowPasswordSignup\":true,\"mfaConfig\":{\"state\":\"ENABLED\",\"enabledProviders\":[\"PHONE_SMS\"],"
+                                   "\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]},"
+                                   "\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}");
+    const char *n = sat_create(&e, "{\"displayName\":\"mfa-n\",\"allowPasswordSignup\":true,\"testPhoneNumbers\":{\"+16505550101\":\"123456\"}}");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kV1, m, "accounts"),
+                                    "{\"localId\":\"m1\",\"email\":\"m1@example.com\",\"emailVerified\":true,\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kV1, n, "accounts"),
+                                    "{\"localId\":\"n1\",\"email\":\"n1@example.com\",\"emailVerified\":true,\"password\":\"password123\"}")));
+
+    /* Tenant N has no MFA configuration of its own: no phone factor, whatever the project enables; nothing is kept. */
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "n1@example.com", n)));
+    const char *n_tok = sa2_member(&e, "idToken");
+    CHECK(sat_v2_refusal(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":"
+                                                                         "\"+16505550101\"},\"tenantId\":\"%s\"}", n_tok, n)),
+                         400U, kSa5SmsOff, "INVALID_ARGUMENT"));
+    CHECK(sac_owner_post(&e, sat_path(&e, kV1, n, "accounts:lookup"), "{\"localId\":[\"n1\"]}") == 200U && !sac_has(&e, "mfaInfo"));
+
+    /* Tenant M enables them: the factor's ID is a UUID and its time is in microseconds. */
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
+    const char *m_tok = sa2_member(&e, "idToken");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":"
+                                                                 "\"+16505550100\"},\"tenantId\":\"%s\"}", m_tok, m))));
+    const char *session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
+                                                                    "\"code\":\"123456\"},\"displayName\":\"Phone\",\"tenantId\":\"%s\"}",
+                                                                    m_tok, session, m))));
+    const char *claims = sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims;
+    CHECK(sac_owner_post(&e, sat_path(&e, kV1, m, "accounts:lookup"), "{\"localId\":[\"m1\"]}") == 200U);
+    const char *phone_id = sa5_field(&e, "mfaEnrollmentId");
+    CHECK(sa5_is_uuid4(phone_id) && strstr(claims, sa5_fmt(&e, "\"second_factor_identifier\":\"%s\"", phone_id)) != NULL);
+    CHECK(sac_has(&e, "\"enrolledAt\":\"2023-11-14T23:20:00.123456Z\""));
+
+    /* The pending answer keeps the display name; the phone finalize in tenant N is refused before its session. */
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
+    CHECK(sac_has(&e, "\"mfaPendingCredential\"") && sac_has(&e, "\"displayName\":\"\"") && !sac_has(&e, "idToken"));
+    const char *pending = sa2_member(&e, "mfaPendingCredential");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaSignInStart, sa5_fmt(&e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\","
+                                                                 "\"phoneSignInInfo\":{},\"tenantId\":\"%s\"}", pending, phone_id, m))));
+    const char *sign_in_session = sa5_field(&e, "sessionInfo");
+    const char *finalize = "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
+                           "\"code\":\"123456\"},\"tenantId\":\"%s\"}";
+    CHECK(sat_v2_refusal(&e, sa5_v2(&e, kSa5MfaSignInFinalize, sa5_fmt(&e, finalize, pending, phone_id, sign_in_session, n)), 400U,
+                         kSa5SmsOff, "INVALID_ARGUMENT"));
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaSignInFinalize, sa5_fmt(&e, finalize, pending, phone_id, sign_in_session, m))));
+    m_tok = sa2_member(&e, "idToken");
+
+    /* A TOTP factor: a UUID, and the answer names its kind. */
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{},\"tenantId\":\"%s\"}", m_tok, m))));
+    const char *secret = sa5_field(&e, "sharedSecretKey");
+    session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize,
+                            sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"},"
+                                        "\"displayName\":\"Authenticator\",\"tenantId\":\"%s\"}",
+                                    m_tok, session, mf_totp_code(secret, 1700004000LL), m))));
+    CHECK(sac_has(&e, "\"totpAuthInfo\":{}") && sac_has(&e, "\"idToken\""));
+    claims = sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims;
+    const char *totp_at = strstr(claims, "\"second_factor_identifier\":\"");
+    CHECK(totp_at != NULL);
+    CHECK(sa5_is_uuid4(sa5_fmt(&e, "%.36s", totp_at + strlen("\"second_factor_identifier\":\""))));
+
+    /* An administrator's factor in tenant N: a UUID and milliseconds; N's MFA is off, so the sign-in is not asked
+       for it. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kV1, n, "accounts:update"),
+                                    "{\"localId\":\"n1\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+16505550101\",\"displayName\":\"Phone\"}]}}")));
+    CHECK(sac_owner_post(&e, sat_path(&e, kV1, n, "accounts:lookup"), "{\"localId\":[\"n1\"]}") == 200U);
+    CHECK(sa5_is_uuid4(sa5_field(&e, "mfaEnrollmentId")) && sac_has(&e, "\"enrolledAt\":\"2023-11-14T23:20:00.123Z\""));
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "n1@example.com", n)));
+    CHECK(sac_has(&e, "\"idToken\"") && !sac_has(&e, "mfaPendingCredential"));
+    CHECK(strcmp(sat_token_tenant(&e, sa2_member(&e, "idToken")), n) == 0);
+
+    /* Tenant M switched off: its accounts sign in without a factor, TOTP included. */
+    CHECK(sac_owner(&e, "PATCH", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", m, ""), "updateMask=mfaConfig", "{\"mfaConfig\":{\"state\":\"DISABLED\"}}") == 200U);
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
+    CHECK(sac_has(&e, "\"idToken\"") && !sac_has(&e, "mfaPendingCredential"));
+    sac_close(&e);
+  }
+
+  /* The project, MFA off: a phone factor alone is not asked for under strict, a TOTP factor still is; the emulator
+     profile asks for any factor. */
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    e.c.now = femu_i128_from_sec_nanos(1700004000LL, 123456789U);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"pp\",\"email\":\"pp@example.com\",\"emailVerified\":true,\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"pp\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+16505550102\"}]}}")));
+    CHECK(sa5_lookup_has(&e, "pp", "\"mfaEnrollmentId\""));
+    const char *pp_id = sa5_field(&e, "mfaEnrollmentId");
+    CHECK(sa5_is_uuid4(pp_id) == strict && (strict || strlen(pp_id) == 28U));
+    CHECK(sac_has(&e, strict ? "\"enrolledAt\":\"2023-11-14T23:20:00.123Z\"" : "\"enrolledAt\":\"2023-11-14T23:20:00.123456789Z\""));
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa",
+                    "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+    const char *tt_tok = sa5_account(&e, "tt", "tt@example.com");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"tt\",\"emailVerified\":true}")));
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "tt@example.com", NULL)));
+    tt_tok = sa2_member(&e, "idToken");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tt_tok))));
+    const char *secret = sa5_field(&e, "sharedSecretKey");
+    const char *session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize,
+                            sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                                    tt_tok, session, mf_totp_code(secret, 1700004000LL)))));
+    CHECK(sac_has(&e, "\"totpAuthInfo\":{}") == strict);
+    CHECK(sa5_lookup_has(&e, "tt", "\"mfaEnrollmentId\""));
+    CHECK(sac_has(&e, strict ? "\"enrolledAt\":\"2023-11-14T23:20:00.123456Z\"" : "\"enrolledAt\":\"2023-11-14T23:20:00.123456789Z\""));
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"DISABLED\"}}") == 200U);
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "pp@example.com", NULL)));
+    CHECK(sac_has(&e, "mfaPendingCredential") == !strict && sac_has(&e, "\"idToken\"") == strict);
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "tt@example.com", NULL)));
+    CHECK(sac_has(&e, "mfaPendingCredential") && !sac_has(&e, "\"idToken\""));
+    CHECK(sac_has(&e, "\"registered\":true,\"displayName\":\"\"") == strict);
     sac_close(&e);
   }
 }

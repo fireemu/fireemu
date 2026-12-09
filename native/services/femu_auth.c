@@ -846,6 +846,55 @@ static void auth_generated_uid(femu_slice_t secret, uint64_t seq, char out[FEMU_
   auth_id28(secret, "femu-auto-uid", seq, out);
 }
 
+/* Production's second-factor rules (store.rs `second_factor_rules_are_production` 4036-4043, set for the strict
+ * profile by `set_production_mfa(!stateless_refresh_tokens)`, identity_toolkit.rs 5136). */
+static bool auth_mfa_production(const femu_services_t *svc) {
+  return svc->profile.kind == FEMU_PROFILE_STRICT;
+}
+
+#define AUTH_ENROLLMENT_ID_MAX 36U
+
+/* A version-4 UUID in lower case drawn from `msg` (store.rs `new_enrollment_id` 5826-5850): the first 16 bytes of
+ * the service's HMAC of it, with the version and variant bits set. */
+static void auth_uuid4(femu_slice_t secret, femu_slice_t msg, char out[AUTH_ENROLLMENT_ID_MAX]) {
+  static const char kHex[] = "0123456789abcdef";
+  uint8_t mac[32];
+  femu_hmac_sha256(secret, msg, mac);
+  mac[6] = (uint8_t)((mac[6] & 0x0FU) | 0x40U);
+  mac[8] = (uint8_t)((mac[8] & 0x3FU) | 0x80U);
+  size_t n = 0U;
+  for (size_t i = 0U; i < 16U; i++) {
+    if (i == 4U || i == 6U || i == 8U || i == 10U) out[n++] = '-';
+    out[n++] = kHex[mac[i] >> 4U];
+    out[n++] = kHex[mac[i] & 0x0FU];
+  }
+}
+
+/* A new factor's enrollment ID for sequence number `seq`: a version-4 UUID under production's rules, else the
+ * 28-character ID of the official emulator's shape (`new_enrollment_id`). `NULL` when out of memory. */
+static femu_slice_t auth_new_enrollment_id(const femu_services_t *svc, uint64_t seq, femu_arena_t *arena) {
+  char id[AUTH_ENROLLMENT_ID_MAX];
+  if (!auth_mfa_production(svc)) {
+    auth_id28(svc->jwt_secret, "femu-mfa-enrollment", seq, id);
+    return femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)id, FEMU_AUTH_GENERATED_UID_CHARS));
+  }
+  uint8_t msg[32];
+  static const char kLabel[] = "femu-mfa-enrollment-v4";
+  memcpy(msg, kLabel, sizeof(kLabel) - 1U);
+  femu_tx_pack_u64_be(msg + sizeof(kLabel) - 1U, seq);
+  auth_uuid4(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) - 1U + 8U), id);
+  return femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)id, sizeof(id)));
+}
+
+/* A factor's enrollment time at the precision production keeps (store.rs `factor_time` 5803-5809): microseconds
+ * when the user enrolls it, milliseconds when an administrator writes it; unchanged under the emulator's rules. */
+static femu_i128_t auth_factor_time(const femu_services_t *svc, femu_i128_t now, bool by_admin) {
+  if (!auth_mfa_production(svc)) return now;
+  femu_timestamp_t ts = femu_services_i128_to_ts(now);
+  uint32_t unit = by_admin ? 1000000U : 1000U;
+  return femu_i128_from_sec_nanos(ts.seconds, (ts.nanos / unit) * unit);
+}
+
 static bool alloc_unique_auto_uid(femu_slice_t secret,
                                   const femu_cow_btree_t *tree,
                                   uint64_t start_seq,
@@ -4010,10 +4059,12 @@ static void auth_put_stored_phone_factor(femu_sbuf_t *b,
                                          femu_slice_t enrollment_id,
                                          femu_slice_t display_name,
                                          femu_i128_t enrolled_at,
+                                         bool proto_time,
                                          femu_slice_t phone) {
+  /* Production writes the time as a protobuf Timestamp (`mfa_info` 13799-13806). */
   char when[FEMU_RFC3339_MAX_BYTES];
   size_t when_len = 0U;
-  if (femu_format_rfc3339(enrolled_at, false, when, &when_len) != FEMU_CLOCK_OK) when_len = 0U;
+  if (femu_format_rfc3339(enrolled_at, proto_time, when, &when_len) != FEMU_CLOCK_OK) when_len = 0U;
   (void)femu_sbuf_puts(b, "{\"mfaEnrollmentId\":");
   (void)femu_sbuf_put_json_str(b, enrollment_id);
   if (display_name.ptr != NULL) {
@@ -4028,8 +4079,10 @@ static void auth_put_stored_phone_factor(femu_sbuf_t *b,
 }
 
 /* The phone factors of an imported row (`batch_row_factors`): they need a verified address, default to the
- * id `<uid>-mfa-<index>` and to the import's instant. A TOTP factor is not imported here. */
-static const char *auth_batch_row_factors(const femu_json_val_t *row,
+ * id `<uid>-mfa-<index>` and to the import's instant; under production's rules to a version-4 UUID and the instant
+ * in milliseconds (`imported_factor_defaults` 5815-5821). A TOTP factor is not imported here. */
+static const char *auth_batch_row_factors(const femu_services_t *svc,
+                                          const femu_json_val_t *row,
                                           femu_i128_t now,
                                           femu_arena_t *arena,
                                           auth_user_rec_t *rec) {
@@ -4045,20 +4098,29 @@ static const char *auth_batch_row_factors(const femu_json_val_t *row,
     femu_slice_t phone = auth_json_str_member(item, "phoneInfo");
     femu_slice_t enrollment_id = auth_json_str_member(item, "mfaEnrollmentId");
     femu_slice_t enrolled_text = auth_json_str_member(item, "enrolledAt");
-    femu_i128_t enrolled_at = now;
+    bool production = auth_mfa_production(svc);
+    femu_i128_t enrolled_at = auth_factor_time(svc, now, true);
     char default_id[200];
     if (phone.ptr == NULL || !auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id) ||
         enrollment_id.len > 128U || rec->uid.len > 128U) {
       femu_sbuf_free(&b);
       return phone.ptr == NULL ? "Importing TOTP MFA is not supported." : "Phone number format is invalid";
     }
-    if (enrollment_id.len == 0U) {
+    if (enrollment_id.len == 0U && production) {
+      /* Drawn from the account and the factor's place, so two factors of one row never share an ID. */
+      int n = snprintf(default_id, sizeof(default_id), "femu-mfa-import/%.*s/%zu", (int)rec->uid.len, (const char *)rec->uid.ptr, i);
+      char id[AUTH_ENROLLMENT_ID_MAX];
+      auth_uuid4(svc->jwt_secret, femu_slice_from_bytes((const uint8_t *)default_id, (size_t)n), id);
+      enrollment_id = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)id, sizeof(id)));
+    } else if (enrollment_id.len == 0U) {
       int n = snprintf(default_id, sizeof(default_id), "%.*s-mfa-%zu", (int)rec->uid.len, (const char *)rec->uid.ptr, i);
       enrollment_id = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)default_id, (size_t)n));
     }
-    if (enrolled_text.ptr != NULL && femu_parse_rfc3339(enrolled_text, &enrolled_at, NULL) != FEMU_CLOCK_OK) enrolled_at = now;
+    if (enrolled_text.ptr != NULL && femu_parse_rfc3339(enrolled_text, &enrolled_at, NULL) != FEMU_CLOCK_OK) {
+      enrolled_at = auth_factor_time(svc, now, true);
+    }
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
-    auth_put_stored_phone_factor(&b, enrollment_id, auth_json_str_member(item, "displayName"), enrolled_at, phone);
+    auth_put_stored_phone_factor(&b, enrollment_id, auth_json_str_member(item, "displayName"), enrolled_at, production, phone);
   }
   (void)femu_sbuf_put_byte(&b, ']');
   return femu_sbuf_finish_arena(&b, &rec->mfa_factors_json) ? NULL : "";
@@ -4180,7 +4242,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
     rec->custom_claims = claims;
   }
   const char *refusal = auth_batch_row_providers(row, rec);
-  if (refusal == NULL) refusal = auth_batch_row_factors(row, now, arena, rec);
+  if (refusal == NULL) refusal = auth_batch_row_factors(svc, row, now, arena, rec);
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
@@ -4408,10 +4470,13 @@ static const char *auth_admin_phone_factors(const femu_services_t *svc,
     const femu_json_val_t *item = &entries->u.array_val.items[i];
     femu_slice_t name;
     (void)auth_opt_str(item, "displayName", &name);
-    char id_buf[FEMU_AUTH_GENERATED_UID_CHARS];
-    auth_id28(svc->jwt_secret, "femu-mfa-enrollment", svc->next_oob_seq + (uint64_t)i, id_buf);
+    femu_slice_t id = auth_new_enrollment_id(svc, svc->next_oob_seq + (uint64_t)i, arena);
+    if (id.ptr == NULL) {
+      femu_sbuf_free(&b);
+      return "";
+    }
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
-    auth_put_stored_phone_factor(&b, femu_slice_from_bytes((const uint8_t *)id_buf, sizeof(id_buf)), name, now,
+    auth_put_stored_phone_factor(&b, id, name, auth_factor_time(svc, now, true), auth_mfa_production(svc),
                                  auth_json_str_member(item, "phoneInfo"));
   }
   (void)femu_sbuf_put_byte(&b, ']');
@@ -5367,6 +5432,7 @@ typedef struct {
   femu_slice_t phone;
   femu_slice_t totp_secret;
   uint64_t last_step;
+  bool proto_time; /* its time is written as a protobuf Timestamp (production's rules) */
 } auth_new_factor_t;
 
 /* One stored TOTP factor: `{"mfaEnrollmentId","displayName"?,"enrolledAt","totpSecret","lastStep"}`. The secret
@@ -5423,11 +5489,11 @@ static bool auth_factors_rebuild(auth_user_rec_t *u,
   if (add != NULL) {
     if (n++ > 0U) (void)femu_sbuf_put_byte(&b, ',');
     if (add->phone.ptr != NULL) {
-      auth_put_stored_phone_factor(&b, add->enrollment_id, add->display_name, now, add->phone);
+      auth_put_stored_phone_factor(&b, add->enrollment_id, add->display_name, now, add->proto_time, add->phone);
     } else {
       char when[FEMU_RFC3339_MAX_BYTES];
       size_t when_len = 0U;
-      if (femu_format_rfc3339(now, false, when, &when_len) != FEMU_CLOCK_OK) when_len = 0U;
+      if (femu_format_rfc3339(now, add->proto_time, when, &when_len) != FEMU_CLOCK_OK) when_len = 0U;
       auth_put_stored_totp_factor(&b, add->enrollment_id, add->display_name,
                                   femu_slice_from_bytes((const uint8_t *)when, when_len), add->totp_secret, add->last_step);
     }
@@ -5567,6 +5633,23 @@ static size_t auth_totp_factor_count(const auth_user_rec_t *u) {
     if (auth_json_str_member(&u->mfa_factors->u.array_val.items[i], "phoneInfo").ptr == NULL) n++;
   }
   return n;
+}
+
+/* Whether a sign-in of an account must ask for one of its factors (store.rs `second_factor_required_for`
+ * 4017-4034): always under the emulator's rules; under production's while the scope's MFA is on, and in the project
+ * also for an account with a TOTP factor (production skipped only a phone factor; fail closed). A tenant with its
+ * MFA off asks for none. */
+static bool auth_second_factor_required(const femu_services_t *svc, const auth_user_rec_t *u) {
+  if (u->mfa_factors == NULL) return false;
+  if (!auth_mfa_production(svc)) return true;
+  if (auth_load_mfa_config(svc).state != AUTH_MFA_DISABLED) return true;
+  return auth_tenant_current().len == 0U && auth_totp_factor_count(u) > 0U;
+}
+
+/* Whether the scope enables SMS second factors (`MfaProjectConfig::sms_enabled`, mfa_config.rs 52-54). */
+static bool auth_sms_factors_enabled(const femu_services_t *svc) {
+  auth_mfa_config_t c = auth_load_mfa_config(svc);
+  return c.state != AUTH_MFA_DISABLED && c.phone_sms;
 }
 
 /* Rewrites the account's factors with the TOTP factor `enrollment_id` now last used at `step`. */
@@ -6035,6 +6118,11 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
   if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
   const femu_json_val_t *jphone = femu_json_object_get(jb, femu_slice_from_cstr("phoneEnrollmentInfo"));
   if (jphone != NULL) {
+    /* Production refuses a phone factor while the scope does not enable SMS second factors (13408-13414); a tenant
+     * is judged by its own configuration, not the project's. */
+    if (auth_mfa_production(svc) && !auth_sms_factors_enabled(svc)) {
+      return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED : SMS based MFA not enabled.", AUTH_OUT);
+    }
     femu_slice_t number = auth_json_str_member(jphone, "phoneNumber");
     if (number.ptr == NULL) number = femu_slice_from_cstr("");
     refusal = auth_phone_enrollment_refusal(provider, &u, &number, true);
@@ -6154,13 +6242,11 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
   if (u->mfa_factors != NULL && u->mfa_factors->u.array_val.count >= FEMU_AUTH_MAX_FACTORS_PER_USER) {
     return auth_reply_invalid(arena, "SECOND_FACTOR_LIMIT_EXCEEDED", AUTH_OUT);
   }
-  char id_buf[FEMU_AUTH_GENERATED_UID_CHARS];
-  auth_id28(svc->jwt_secret, "femu-mfa-enrollment", svc->next_oob_seq, id_buf);
-  auth_new_factor_t factor = {femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)id_buf, sizeof(id_buf))),
-                              display_name, femu_slice_from_bytes(NULL, 0U), secret, step};
+  auth_new_factor_t factor = {auth_new_enrollment_id(svc, svc->next_oob_seq, arena), display_name, femu_slice_from_bytes(NULL, 0U),
+                              secret, step, auth_mfa_production(svc)};
   bool dropped = false;
   if (factor.enrollment_id.ptr == NULL ||
-      !auth_factors_rebuild(u, femu_slice_from_bytes(NULL, 0U), &dropped, &factor, now, arena) ||
+      !auth_factors_rebuild(u, femu_slice_from_bytes(NULL, 0U), &dropped, &factor, auth_factor_time(svc, now, false), arena) ||
       !auth_totp_sessions_rebuild(u, session, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), now, arena)) {
     return auth_reply_oom(arena, AUTH_OUT);
   }
@@ -6169,7 +6255,16 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
                                     false, now, arena, AUTH_OUT)) {
     return false;
   }
-  if (*out_status == 200U) svc->next_oob_seq++;
+  if (*out_status != 200U) return true;
+  svc->next_oob_seq++;
+  /* Production's answer names the factor's kind (13575-13581). */
+  if (auth_mfa_production(svc) && out_body->len > 1U && out_body->ptr[0] == '{') {
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, arena, out_body->len + 24U);
+    (void)femu_sbuf_puts(&b, "{\"totpAuthInfo\":{},");
+    (void)femu_sbuf_put(&b, out_body->ptr + 1U, out_body->len - 1U);
+    if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, AUTH_OUT);
+  }
   return true;
 }
 
@@ -6215,13 +6310,11 @@ static bool auth_mfa_enrollment_finalize(femu_services_t *svc,
   if (u.mfa_factors != NULL && u.mfa_factors->u.array_val.count >= FEMU_AUTH_MAX_FACTORS_PER_USER) {
     return auth_reply_invalid(arena, "SECOND_FACTOR_LIMIT_EXCEEDED", AUTH_OUT);
   }
-  char id_buf[FEMU_AUTH_GENERATED_UID_CHARS];
-  auth_id28(svc->jwt_secret, "femu-mfa-enrollment", svc->next_oob_seq, id_buf);
-  auth_new_factor_t factor = {femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)id_buf, sizeof(id_buf))),
-                              display_name, verified.phone, femu_slice_from_bytes(NULL, 0U), 0U};
+  auth_new_factor_t factor = {auth_new_enrollment_id(svc, svc->next_oob_seq, arena), display_name, verified.phone,
+                              femu_slice_from_bytes(NULL, 0U), 0U, auth_mfa_production(svc)};
   bool dropped = false;
   if (factor.enrollment_id.ptr == NULL ||
-      !auth_factors_rebuild(&u, femu_slice_from_bytes(NULL, 0U), &dropped, &factor, now, arena)) {
+      !auth_factors_rebuild(&u, femu_slice_from_bytes(NULL, 0U), &dropped, &factor, auth_factor_time(svc, now, false), arena)) {
     return auth_reply_oom(arena, AUTH_OUT);
   }
   auth_second_factor_t second = {femu_slice_from_cstr("phone"), factor.enrollment_id};
@@ -6390,6 +6483,11 @@ static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
   if (pending.ptr == NULL) return auth_reply_invalid(arena, "MISSING_MFA_PENDING_CREDENTIAL", AUTH_OUT);
   const femu_json_val_t *jphone = femu_json_object_get(jb, femu_slice_from_cstr("phoneVerificationInfo"));
   if (jphone != NULL) {
+    /* A tenant's SMS second factors are judged before the verification session (13666-13672). */
+    if (auth_mfa_production(svc) && jphone->kind != FEMU_JSON_NULL && auth_tenant_current().len > 0U &&
+        !auth_sms_factors_enabled(svc)) {
+      return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED : SMS based MFA not enabled.", AUTH_OUT);
+    }
     return auth_mfa_sign_in_finalize_phone(svc, pending, jphone, project_id, now, arena, AUTH_OUT);
   }
   femu_slice_t enrollment_id = auth_str_field(jb, "mfaEnrollmentId");
@@ -8075,11 +8173,20 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (upgrade != NULL) return auth_reply_invalid(arena, upgrade, AUTH_OUT);
     }
     /* Enrolled second factors: the sign-in continues at `mfaSignIn`, where beforeSignIn runs. */
-    if (urec.mfa_factors != NULL) {
-      return auth_begin_second_factor(
-          svc, &urec, femu_slice_from_cstr("password"),
-          femu_slice_from_cstr("{\"kind\":\"identitytoolkit#VerifyPasswordResponse\",\"registered\":true"),
-          femu_slice_from_bytes(NULL, 0U), now, arena, AUTH_OUT);
+    if (auth_second_factor_required(svc, &urec)) {
+      /* Production keeps the password sign-in's displayName, empty when the account has none (10690-10698,
+       * 10800-10812); the official emulator's pending answer has no profile member. */
+      femu_slice_t prefix = femu_slice_from_cstr("{\"kind\":\"identitytoolkit#VerifyPasswordResponse\",\"registered\":true");
+      if (auth_mfa_production(svc)) {
+        femu_sbuf_t pb;
+        femu_sbuf_init(&pb, arena, 128U + urec.display_name.len);
+        (void)femu_sbuf_put(&pb, prefix.ptr, prefix.len);
+        (void)femu_sbuf_puts(&pb, ",\"displayName\":");
+        (void)femu_sbuf_put_json_str(&pb, urec.display_name);
+        if (!femu_sbuf_finish_arena(&pb, &prefix)) return auth_reply_oom(arena, AUTH_OUT);
+      }
+      return auth_begin_second_factor(svc, &urec, femu_slice_from_cstr("password"), prefix, femu_slice_from_bytes(NULL, 0U), now,
+                                      arena, AUTH_OUT);
     }
     uint64_t pre_tver = urec.token_version;
     const femu_json_val_t *sess_claims = NULL;
@@ -8705,7 +8812,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* An existing account with second factors stops at them (reference `finish_sign_in_with_attributes_and_credentials`,
      * which every IdP result reaches, a link included): the identity is linked as the assertion asks, the answer is
      * the assertion's own members with a pending credential, and the hooks run when the second factor completes. */
-    if (!is_new_user && target_u.mfa_factors != NULL) {
+    if (!is_new_user && auth_second_factor_required(svc, &target_u)) {
       femu_cow_btree_t gate_staged;
       femu_btree_fork_view(&svc->auth_store, &gate_staged);
       bool staged_ok = true;
@@ -9513,7 +9620,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       /* Enrolled second factors: the link proves the address and is spent; the sign-in continues at
        * `mfaSignIn`, where beforeSignIn runs. */
-      if (urec.mfa_factors != NULL) {
+      if (auth_second_factor_required(svc, &urec)) {
         urec.email_verified = true;
         return auth_begin_second_factor(
             svc, &urec, femu_slice_from_cstr("password"),
@@ -9753,7 +9860,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
         }
         /* Enrolled second factors: the code is spent; the sign-in continues at `mfaSignIn`. */
-        if (urec.mfa_factors != NULL) {
+        if (auth_second_factor_required(svc, &urec)) {
           femu_sbuf_t pb;
           femu_sbuf_init(&pb, arena, 64U);
           (void)femu_sbuf_puts(&pb, "{\"phoneNumber\":");
