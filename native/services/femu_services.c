@@ -429,6 +429,7 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   svc->next_tx_id = 1ULL;
   svc->next_write_stream_seq = 1ULL;
   svc->jwt_secret = femu_slice_from_bytes(svc->jwt_secret_buf, sizeof(svc->jwt_secret_buf));
+  femu_profile_init(&svc->profile);
   tx_clear_all_and_history(svc, true);
   return true;
 }

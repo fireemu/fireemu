@@ -1,10 +1,10 @@
-#include "femu_services_internal.h"
+#include "femu_auth_internal.h"
 
 #include <math.h>
 
 /* --- Auth Store Key Builders (Collision-Free Namespace Prefixes) --- */
 
-static femu_slice_t auth_uid_key(femu_arena_t *arena, femu_slice_t uid) {
+femu_slice_t auth_uid_key(femu_arena_t *arena, femu_slice_t uid) {
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 4U + uid.len);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
   memcpy(buf, "uid/", 4U);
@@ -12,7 +12,7 @@ static femu_slice_t auth_uid_key(femu_arena_t *arena, femu_slice_t uid) {
   return femu_slice_from_bytes(buf, 4U + uid.len);
 }
 
-static femu_slice_t auth_email_key(femu_arena_t *arena, femu_slice_t email) {
+femu_slice_t auth_email_key(femu_arena_t *arena, femu_slice_t email) {
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 6U + email.len);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
   memcpy(buf, "email/", 6U);
@@ -23,7 +23,7 @@ static femu_slice_t auth_email_key(femu_arena_t *arena, femu_slice_t email) {
   return femu_slice_from_bytes(buf, 6U + email.len);
 }
 
-static femu_slice_t auth_phone_key(femu_arena_t *arena, femu_slice_t phone) {
+femu_slice_t auth_phone_key(femu_arena_t *arena, femu_slice_t phone) {
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 6U + phone.len);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
   memcpy(buf, "phone/", 6U);
@@ -66,14 +66,14 @@ static femu_slice_t auth_vcode_key(femu_arena_t *arena, femu_slice_t sinfo) {
 
 /* Identity Toolkit's error of `status` (`api_error.rs`, `identity_invalid`): the message twice, once in a fixed
  * global/invalid detail, and no canonical `status`. */
-static bool auth_reply_identity_error(femu_arena_t *arena,
-                                      uint16_t status,
-                                      const char *reason,
-                                      const char *message,
-                                      uint16_t *out_status,
-                                      const char **out_reason,
-                                      const char **out_content_type,
-                                      femu_slice_t *out_body) {
+bool auth_reply_identity_error(femu_arena_t *arena,
+                               uint16_t status,
+                               const char *reason,
+                               const char *message,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 192U);
   femu_slice_t text = femu_slice_from_cstr(message);
@@ -94,12 +94,12 @@ static bool auth_reply_identity_error(femu_arena_t *arena,
 }
 
 /* Identity Toolkit's `BadRequestError`: every 400 this API answers has this shape. */
-static bool auth_reply_invalid(femu_arena_t *arena,
-                               const char *message,
-                               uint16_t *out_status,
-                               const char **out_reason,
-                               const char **out_content_type,
-                               femu_slice_t *out_body) {
+bool auth_reply_invalid(femu_arena_t *arena,
+                        const char *message,
+                        uint16_t *out_status,
+                        const char **out_reason,
+                        const char **out_content_type,
+                        femu_slice_t *out_body) {
   return auth_reply_identity_error(arena, 400U, "Bad Request", message, out_status, out_reason, out_content_type,
                                    out_body);
 }
@@ -148,73 +148,7 @@ static bool valid_email_identifier(femu_slice_t s) {
 
 /* --- User Account Model & Serializer --- */
 
-typedef struct {
-  femu_slice_t provider_id;
-  femu_slice_t raw_id;
-  femu_slice_t email;
-  femu_slice_t display_name;
-  femu_slice_t photo_url;
-} auth_idp_info_t;
-
-#define FEMU_AUTH_MAX_PROVIDERS 16U
-
-typedef struct {
-  femu_slice_t uid;
-  femu_slice_t email;
-  bool email_verified;
-  femu_slice_t phone_number;
-  femu_slice_t display_name;
-  femu_slice_t photo_url;
-  femu_slice_t password_hash;
-  bool disabled;
-  uint64_t token_version;
-  /* What the account's refresh tokens are bound to: the `token_version` it was created with, so a token outlives
-   * credential changes and ends with the account (`store.rs`, `stateless_refresh_session`). Zero until stored. */
-  uint64_t refresh_epoch;
-  /* The emulator profile's own `validSince` (`store.rs`, `UserRecord::emulator_valid_since`), in Unix seconds: an
-   * ID token whose `iat` is before it is revoked on Identity Toolkit. Set by a password set through the API, an
-   * address change, the administrator's `validSince` and an identity provider's takeover; absent otherwise. */
-  bool has_emulator_valid_since;
-  int64_t emulator_valid_since_sec;
-  const femu_json_val_t *custom_claims;
-  auth_idp_info_t providers[FEMU_AUTH_MAX_PROVIDERS];
-  size_t provider_count;
-  /* Millisecond epochs. An account an admin created, or one imported without them, has no sign-in and no
-   * token issuance; a record stored before these existed has no creation time either. */
-  bool has_created_at;
-  int64_t created_at_ms;
-  bool has_last_login_at;
-  int64_t last_login_at_ms;
-  bool has_last_refresh_at;
-  int64_t last_refresh_at_ms;
-  /* When the password was last set through the API; kept after the password is removed
-   * (`store.rs`, `password_fields`: `removed_password_updated_at`). */
-  bool has_password_updated_at;
-  int64_t password_updated_at_ms;
-  /* `validSince` in whole seconds: the creation second, moved forward by a password or address change
-   * (`store.rs`, `tokens_valid_after`). A record stored before this existed has none. */
-  bool has_valid_since;
-  int64_t valid_since_sec;
-  /* Set by any custom-token sign-in (`identity_toolkit.rs`, `sign_in_with_custom_token`). */
-  bool custom_auth;
-  /* Enrolled second factors as stored: an array of `{mfaEnrollmentId, displayName?, enrolledAt, phoneInfo}`
-   * (a phone factor) or `{..., totpSecret}` (a TOTP factor; the secret never leaves the store). */
-  const femu_json_val_t *mfa_factors;
-  /* When set (`ptr != NULL`), the JSON array text written instead of `mfa_factors`; empty for no factor. */
-  femu_slice_t mfa_factors_json;
-  /* Unfinished second-factor sign-ins (`mfa.rs`, `PendingSignIn`): an array of `{key, at, provider}`, the
-   * key of the pending credential, its start in milliseconds and the first factor's provider. They live in
-   * the account's own record, so they end with it. */
-  const femu_json_val_t *mfa_pending;
-  /* When set (`ptr != NULL`), the JSON array text written instead of `mfa_pending`; empty for none. */
-  femu_slice_t mfa_pending_json;
-  /* Open TOTP enrollment sessions `[{session, secret, at}]` (`pending_enrollments`), and their override text. */
-  const femu_json_val_t *mfa_totp_enroll;
-  femu_slice_t mfa_totp_enroll_json;
-} auth_user_rec_t;
-
-/* The reply out-parameters every handler passes on. */
-#define AUTH_OUT out_status, out_reason, out_content_type, out_body
+/* `auth_idp_info_t`, `auth_user_rec_t` and `AUTH_OUT` are in `femu_auth_internal.h`. */
 
 /* Second factors (`store.rs`, `mfa.rs`): a phone code's life, a pending sign-in's life, and how many of each an
  * account may hold. */
@@ -319,7 +253,7 @@ static void auth_mark_signed_in(auth_user_rec_t *u, femu_i128_t now) {
   auth_mark_token_issued(u, now);
 }
 
-static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
+void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   memset(out, 0, sizeof(*out));
   if (ju == NULL || ju->kind != FEMU_JSON_OBJECT) return;
   const femu_json_val_t *v;
@@ -408,7 +342,7 @@ static void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
 }
 
-static bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_slice_t *out_json) {
+bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_slice_t *out_json) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 384U);
   (void)femu_sbuf_puts(&b, "{\"localId\":");
@@ -662,7 +596,7 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u) {
   }
 }
 
-static femu_slice_t auth_json_str_member(const femu_json_val_t *obj, const char *name) {
+femu_slice_t auth_json_str_member(const femu_json_val_t *obj, const char *name) {
   const femu_json_val_t *v = obj != NULL && obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(name)) : NULL;
   return (v != NULL && v->kind == FEMU_JSON_STRING) ? v->u.str_val : femu_slice_from_bytes(NULL, 0U);
 }
@@ -758,12 +692,12 @@ static bool auth_put_stored_account_info(femu_sbuf_t *b,
   return true;
 }
 
-static bool load_user_by_uid(const femu_cow_btree_t *tree,
-                             femu_slice_t uid,
-                             femu_arena_t *arena,
-                             bool *out_found,
-                             auth_user_rec_t *out_rec,
-                             femu_slice_t *out_raw_copy) {
+bool load_user_by_uid(const femu_cow_btree_t *tree,
+                      femu_slice_t uid,
+                      femu_arena_t *arena,
+                      bool *out_found,
+                      auth_user_rec_t *out_rec,
+                      femu_slice_t *out_raw_copy) {
   *out_found = false;
   if (uid.len == 0U) return true;
   femu_slice_t uk = auth_uid_key(arena, uid);
@@ -2501,10 +2435,10 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
 
 /* The envelope of an Identity Toolkit path that is not served (`api_error.rs`, `identity_not_found`): it
  * carries `status` and an `errors` list without a `domain`, unlike every 400 of this API. */
-static bool auth_reply_not_found(uint16_t *out_status,
-                                 const char **out_reason,
-                                 const char **out_content_type,
-                                 femu_slice_t *out_body) {
+bool auth_reply_not_found(uint16_t *out_status,
+                          const char **out_reason,
+                          const char **out_content_type,
+                          femu_slice_t *out_body) {
   *out_status = 404U;
   *out_reason = "Not Found";
   /* The reference builds the `identity_not_found` envelope and its server renders exactly that envelope as
@@ -2517,7 +2451,7 @@ static bool auth_reply_not_found(uint16_t *out_status,
 
 /* --- Shared Pieces of the Administrator's Account Routes --- */
 
-static size_t auth_json_array_count(const femu_json_val_t *obj, const char *name) {
+size_t auth_json_array_count(const femu_json_val_t *obj, const char *name) {
   const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
   return (v != NULL && v->kind == FEMU_JSON_ARRAY) ? v->u.array_val.count : 0U;
 }
@@ -2531,20 +2465,20 @@ static bool auth_lookup_first_time(const uint8_t **seen, size_t *count, size_t c
   return true;
 }
 
-static bool auth_reply_oom(femu_arena_t *arena,
-                           uint16_t *out_status,
-                           const char **out_reason,
-                           const char **out_content_type,
-                           femu_slice_t *out_body) {
+bool auth_reply_oom(femu_arena_t *arena,
+                    uint16_t *out_status,
+                    const char **out_reason,
+                    const char **out_content_type,
+                    femu_slice_t *out_body) {
   return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
 }
 
-static bool auth_reply_json_ok(femu_sbuf_t *b,
-                               femu_arena_t *arena,
-                               uint16_t *out_status,
-                               const char **out_reason,
-                               const char **out_content_type,
-                               femu_slice_t *out_body) {
+bool auth_reply_json_ok(femu_sbuf_t *b,
+                        femu_arena_t *arena,
+                        uint16_t *out_status,
+                        const char **out_reason,
+                        const char **out_content_type,
+                        femu_slice_t *out_body) {
   if (!femu_sbuf_finish_arena(b, out_body)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
   *out_status = 200U;
   *out_reason = "OK";
@@ -2553,10 +2487,10 @@ static bool auth_reply_json_ok(femu_sbuf_t *b,
 }
 
 /* Production's generic backend failure (`backend_internal_error`). */
-static bool auth_reply_backend_error(uint16_t *out_status,
-                                     const char **out_reason,
-                                     const char **out_content_type,
-                                     femu_slice_t *out_body) {
+bool auth_reply_backend_error(uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_content_type,
+                              femu_slice_t *out_body) {
   *out_status = 500U;
   *out_reason = "Internal Server Error";
   *out_content_type = "application/json";
@@ -2714,7 +2648,7 @@ static auth_project_config_t auth_load_project_config(const femu_cow_btree_t *tr
   return config;
 }
 
-static const femu_json_val_t *auth_json_path2(const femu_json_val_t *obj, const char *outer, const char *inner) {
+const femu_json_val_t *auth_json_path2(const femu_json_val_t *obj, const char *outer, const char *inner) {
   const femu_json_val_t *o = obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(outer)) : NULL;
   return (o != NULL && o->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(o, femu_slice_from_cstr(inner)) : NULL;
 }
@@ -2871,7 +2805,7 @@ static bool auth_mfa_state_member(const femu_json_val_t *v,
   return true;
 }
 
-static bool auth_json_only_members(const femu_json_val_t *obj, const char *const *names, size_t count) {
+bool auth_json_only_members(const femu_json_val_t *obj, const char *const *names, size_t count) {
   for (size_t i = 0U; i < obj->u.object_val.count; i++) {
     bool known = false;
     for (size_t j = 0U; j < count; j++) {
@@ -3170,7 +3104,7 @@ static bool auth_update_mask(const femu_qparams_t *qp, femu_slice_t *fields, siz
   return true;
 }
 
-static bool auth_json_has_non_null(const femu_json_val_t *v) {
+bool auth_json_has_non_null(const femu_json_val_t *v) {
   return v != NULL && v->kind != FEMU_JSON_NULL;
 }
 
@@ -4107,7 +4041,7 @@ static bool auth_expired_ms(int64_t created_ms, int64_t ttl_seconds, femu_i128_t
   return auth_instant_millis(now) - created_ms > ttl_seconds * 1000LL;
 }
 
-static bool auth_json_int_member(const femu_json_val_t *obj, const char *name, int64_t *out) {
+bool auth_json_int_member(const femu_json_val_t *obj, const char *name, int64_t *out) {
   const femu_json_val_t *v = obj != NULL && obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(name)) : NULL;
   if (v == NULL || v->kind != FEMU_JSON_INT64) return false;
   *out = v->u.int64_val;
@@ -4115,7 +4049,7 @@ static bool auth_json_int_member(const femu_json_val_t *obj, const char *name, i
 }
 
 /* A request member read as the reference's `str_field` reads it: a string, else absent (`ptr == NULL`). */
-static femu_slice_t auth_str_field(const femu_json_val_t *obj, const char *name) {
+femu_slice_t auth_str_field(const femu_json_val_t *obj, const char *name) {
   femu_slice_t v = auth_json_str_member(obj, name);
   if (v.ptr == NULL && obj != NULL && obj->kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *raw = femu_json_object_get(obj, femu_slice_from_cstr(name));
@@ -4701,7 +4635,7 @@ static bool auth_totp_sessions_rebuild(auth_user_rec_t *u,
 }
 
 /* Stores the account as it now stands. */
-static bool auth_store_user(femu_services_t *svc, const auth_user_rec_t *u, femu_arena_t *arena) {
+bool auth_store_user(femu_services_t *svc, const auth_user_rec_t *u, femu_arena_t *arena) {
   femu_slice_t ujson;
   femu_slice_t uk = auth_uid_key(arena, u->uid);
   if (uk.ptr == NULL || !serialize_stored_user(u, arena, &ujson)) return false;
@@ -5528,6 +5462,25 @@ static bool auth_dispatch_mfa(femu_services_t *svc,
 
 /* --- Public Auth HTTP/1.1 Dispatcher --- */
 
+/* --- Extra Routes (`femu_auth_internal.h`) ---
+ * Each file that adds Auth routes owns one entry; an entry declines what it does not serve, so the routes below
+ * answer everything no entry takes. Keep one entry per line, each file's line apart from the others. */
+static const femu_auth_route_fn_t k_auth_extra_routes[] = {
+    femu_auth_public_route, /* femu_auth_public.c */
+
+    femu_auth_providers_route, /* femu_auth_providers.c */
+
+    femu_auth_config_route, /* femu_auth_config.c */
+};
+
+size_t femu_auth_extra_route_count(void) {
+  return sizeof(k_auth_extra_routes) / sizeof(k_auth_extra_routes[0]);
+}
+
+femu_auth_route_fn_t femu_auth_extra_route_at(size_t index) {
+  return index < femu_auth_extra_route_count() ? k_auth_extra_routes[index] : NULL;
+}
+
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -5540,6 +5493,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const char **out_reason,
                               const char **out_content_type,
                               femu_slice_t *out_body) {
+  for (size_t i = 0U; i < femu_auth_extra_route_count(); i++) {
+    if (k_auth_extra_routes[i](svc, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT)) return true;
+  }
   /* =========================================================================
    * 1. Emulator Inspection & Account Wipe Routes:
    *    `GET /emulator/v1/projects/{project}/[tenants/{t}/]{oobCodes,verificationCodes}`

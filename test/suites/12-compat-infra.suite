@@ -1,3 +1,10 @@
 # tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
 # 名前順に実行されるので、速いグループほど番号を小さくする。
-test_compat_infra_placeholder
+test_compat_infra_profile_derivations
+test_compat_infra_profile_matrix
+test_compat_infra_config_json
+test_compat_infra_config_toml
+test_compat_infra_config_refusals
+test_compat_infra_server_profile
+test_compat_infra_route_tables_decline
+test_compat_infra_cli

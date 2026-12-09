@@ -2,7 +2,764 @@
    test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_COMPAT_INFRA and in
    test/suites/12-compat-infra.suite, so the main table and the shared files need no edit to add one. */
 
-#define FEMU_TEST_SUITES_COMPAT_INFRA(X) X(test_compat_infra_placeholder)
+#include "femu_auth_internal.h"
+#include "femu_config.h"
+#include "femu_profile.h"
 
-static FEMU_TEST_NOINLINE void test_compat_infra_placeholder(void) {
+#define FEMU_TEST_SUITES_COMPAT_INFRA(X)        \
+  X(test_compat_infra_profile_derivations)      \
+  X(test_compat_infra_profile_matrix)           \
+  X(test_compat_infra_config_json)              \
+  X(test_compat_infra_config_toml)              \
+  X(test_compat_infra_config_refusals)          \
+  X(test_compat_infra_server_profile)           \
+  X(test_compat_infra_route_tables_decline)     \
+  X(test_compat_infra_cli)
+
+/* The values `set_profile` and `set_production_exact` write (reference `config.rs` 264-369, 5030-5155). */
+static FEMU_TEST_NOINLINE void test_compat_infra_profile_derivations(void) {
+  femu_profile_t p;
+  memset(&p, 0xA5, sizeof(p));
+  femu_profile_init(&p);
+  /* This build's default: the emulator profile, every development default, nothing explicit. */
+  CHECK(p.kind == FEMU_PROFILE_EMULATOR && !p.production_exact && p.explicit_keys == 0U && !p.appcheck_block);
+  CHECK(!p.enforce_limits && p.missing_indexes == FEMU_MISSING_INDEXES_REPORT);
+  CHECK(p.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_CREATE && !p.storage_cors_unlisted_none);
+  CHECK(p.lone_surrogates == FEMU_LONE_SURROGATES_OFFICIAL && p.token_acceptance == FEMU_TOKEN_ACCEPTANCE_EMULATOR_MOCK);
+  CHECK(p.implicit_database_creation && !p.refuse_without_ruleset && p.end_user_transactions && p.official_query_answers);
+  CHECK(p.functions_task_name_reuse == FEMU_TASK_NAME_REUSE_RETAINED);
+  CHECK(p.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_REGISTERED && !p.auth_improved_email_privacy);
+  CHECK(p.auth_allow_unsigned_custom_tokens && p.auth_allow_unsigned_id_tokens && p.auth_totp_reveal_codes);
+  CHECK(!p.caller_times_clock && !p.auth_idp_assertions_signed && !p.eventarc_authentication_production);
+  CHECK(!p.listen_stream_lifetime_one_hour && !p.auth_tenant_id_format_generated && !p.pubsub_dead_letter_iam);
+  CHECK(!p.database_default_access_locked && !p.functions_auth_blocking_token_production);
+  CHECK(p.functions_task_dispatch_deadline_seconds == 60U && !p.functions_task_retry_defaults_production);
+  CHECK(!p.functions_task_retry_backoff_production && !p.functions_isolation_function);
+  CHECK(!p.hosting_cache_control_production && !p.hosting_client_country_ignored);
+  CHECK(femu_profile_effective_allow_tenants(&p) == FEMU_TRISTATE_UNSET);
+  CHECK(femu_profile_effective_mfa_state(&p) == FEMU_MFA_STATE_UNSET);
+
+  /* `strict`: every derived switch flips, and the setup-free project enablement applies. */
+  femu_profile_set(&p, FEMU_PROFILE_STRICT);
+  femu_profile_set_production_exact(&p, false);
+  CHECK(p.kind == FEMU_PROFILE_STRICT && !p.production_exact);
+  CHECK(p.enforce_limits && p.missing_indexes == FEMU_MISSING_INDEXES_REFUSE);
+  CHECK(p.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_WARN && !p.storage_cors_unlisted_none);
+  CHECK(p.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION && p.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED);
+  CHECK(!p.implicit_database_creation && p.refuse_without_ruleset && !p.end_user_transactions && !p.official_query_answers);
+  CHECK(p.functions_task_name_reuse == FEMU_TASK_NAME_REUSE_IMMEDIATE);
+  CHECK(p.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_ANY && p.auth_improved_email_privacy);
+  CHECK(p.auth_allow_unsigned_custom_tokens && p.auth_allow_unsigned_id_tokens && p.auth_totp_reveal_codes);
+  CHECK(femu_profile_effective_allow_tenants(&p) == FEMU_TRISTATE_TRUE);
+  CHECK(femu_profile_effective_mfa_state(&p) == FEMU_MFA_STATE_ENABLED);
+
+  /* `productionExact`: production's value of every development default; the strict enablement no longer applies. */
+  femu_profile_set_production_exact(&p, true);
+  CHECK(p.production_exact && p.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_REFUSE && p.storage_cors_unlisted_none);
+  CHECK(!p.auth_allow_unsigned_custom_tokens && !p.auth_allow_unsigned_id_tokens && !p.auth_totp_reveal_codes);
+  CHECK(p.caller_times_clock && p.auth_idp_assertions_signed && p.eventarc_authentication_production);
+  CHECK(p.listen_stream_lifetime_one_hour && p.auth_tenant_id_format_generated && p.pubsub_dead_letter_iam);
+  CHECK(p.database_default_access_locked && p.functions_auth_blocking_token_production);
+  CHECK(p.functions_task_name_reuse == FEMU_TASK_NAME_REUSE_PRODUCTION);
+  CHECK(p.functions_task_dispatch_deadline_seconds == 600U && p.functions_task_retry_defaults_production);
+  CHECK(p.functions_task_retry_backoff_production && p.functions_isolation_function);
+  CHECK(p.hosting_cache_control_production && p.hosting_client_country_ignored);
+  CHECK(p.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_REGISTERED);
+  CHECK(femu_profile_effective_allow_tenants(&p) == FEMU_TRISTATE_UNSET);
+  CHECK(femu_profile_effective_mfa_state(&p) == FEMU_MFA_STATE_UNSET);
+  /* Leaving `productionExact` restores the strict profile's development defaults. */
+  femu_profile_set_production_exact(&p, false);
+  CHECK(p.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_WARN && p.functions_task_name_reuse == FEMU_TASK_NAME_REUSE_IMMEDIATE);
+  CHECK(p.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_ANY && !p.storage_cors_unlisted_none);
+
+  /* A configured multi-tenant switch or MFA state wins over the enablement in both directions. */
+  p.auth_allow_tenants_configured = FEMU_TRISTATE_FALSE;
+  p.auth_mfa_configured = FEMU_MFA_STATE_MANDATORY;
+  CHECK(femu_profile_effective_allow_tenants(&p) == FEMU_TRISTATE_FALSE);
+  CHECK(femu_profile_effective_mfa_state(&p) == FEMU_MFA_STATE_MANDATORY);
+  femu_profile_set_production_exact(&p, true);
+  CHECK(femu_profile_effective_allow_tenants(&p) == FEMU_TRISTATE_FALSE);
+
+  /* An explicit `auth.improvedEmailPrivacy` survives a later profile choice. */
+  femu_profile_init(&p);
+  p.auth_improved_email_privacy_explicit = true;
+  p.auth_improved_email_privacy = false;
+  femu_profile_set(&p, FEMU_PROFILE_STRICT);
+  CHECK(!p.auth_improved_email_privacy);
+  p.auth_improved_email_privacy_explicit = false;
+  femu_profile_set(&p, FEMU_PROFILE_STRICT);
+  CHECK(p.auth_improved_email_privacy);
+  femu_profile_set(&p, FEMU_PROFILE_EMULATOR);
+  CHECK(!p.auth_improved_email_privacy);
+
+  /* Names (`parse_config` / `as_str`): only the two canonical spellings. */
+  femu_profile_kind_t k = FEMU_PROFILE_STRICT;
+  CHECK(femu_profile_parse(femu_slice_from_cstr("emulator"), &k) && k == FEMU_PROFILE_EMULATOR);
+  CHECK(femu_profile_parse(femu_slice_from_cstr("strict"), &k) && k == FEMU_PROFILE_STRICT);
+  static const char *const k_refused[] = {"", "Strict", "firebase", "strict ", "emulato", "emulators"};
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    CHECK(!femu_profile_parse(femu_slice_from_cstr(k_refused[i]), &k) && k == FEMU_PROFILE_STRICT);
+  }
+  CHECK(strcmp(femu_profile_name(FEMU_PROFILE_STRICT), "strict") == 0);
+  CHECK(strcmp(femu_profile_name(FEMU_PROFILE_EMULATOR), "emulator") == 0);
+
+  /* The banner line (`main.rs` 5032-5037), as `firestore-probe` reads it: `^  profile: (strict|emulator) \(...\)$`. */
+  CHECK(strcmp(femu_profile_banner_line(FEMU_PROFILE_STRICT),
+               "  profile: strict (behaves like production Firebase where the official emulators do not)") == 0);
+  CHECK(strcmp(femu_profile_banner_line(FEMU_PROFILE_EMULATOR),
+               "  profile: emulator (reproduces the official emulators, including their documented limitations)") == 0);
+}
+
+/* `fireemu capabilities --config` of the reference over a PICT table of profile x productionExact x the explicit keys
+ * this build reads (verification model: scratchpad profile-matrix.pict with its seed rows). A row without a profile
+ * was asked of the reference with "emulator" written in: this build's default profile is emulator. */
+typedef struct {
+  const char *config;
+  bool ok;
+  const char *expected; /* the manifest's profile part, or the error message */
+} ci_matrix_row_t;
+
+static const ci_matrix_row_t k_ci_matrix[] = {
+    {"{\"schemaVersion\":1}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"default\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"default\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"default\",\"value\":\"retained\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"emulator\"}"}, /* absent absent absent absent absent */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"productionExact\",\"value\":\"false\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"productionExact\",\"value\":\"false\"},{\"key\":\"auth.idpAssertions\",\"source\":\"productionExact\",\"value\":\"signed\"},{\"key\":\"eventarc.authentication\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"productionExact\",\"value\":\"oneHour\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"productionExact\",\"value\":\"generated\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"productionExact\",\"value\":\"unset\"},{\"key\":\"auth.mfa.state\",\"source\":\"productionExact\",\"value\":\"unset\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"productionExact\",\"value\":\"iam\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"productionExact\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"productionExact\",\"value\":\"locked\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"functions.isolation\",\"source\":\"productionExact\",\"value\":\"function\"},{\"key\":\"hosting.cacheControl\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"hosting.clientCountry\",\"source\":\"productionExact\",\"value\":\"ignored\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"productionExact\",\"value\":\"refuse\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"productionExact\",\"value\":\"600\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"productionExact\",\"value\":\"false\"},{\"key\":\"daemon.callerTimes\",\"source\":\"productionExact\",\"value\":\"clock\"}],\"productionExact\":true,\"profile\":\"strict\"}"}, /* strict true absent absent absent */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"productionExact\":true}", false, "productionExact requires the strict profile"}, /* emulator true absent absent absent */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":false,\"storage\":{\"undeclaredBuckets\":\"warn\"},\"functions\":{\"taskNameReuse\":\"production\"},\"appCheck\":{\"debugTokens\":\"any\"}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"ENABLED\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"explicit\",\"value\":\"any\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"warn\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"production\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"strict\"}"}, /* strict false warn production any */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"storage\":{\"undeclaredBuckets\":\"warn\"}}", false, "storage.undeclaredBuckets \"warn\" requires the strict profile"}, /* emulator absent warn absent absent */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,\"storage\":{\"undeclaredBuckets\":\"create\"},\"functions\":{\"taskNameReuse\":\"immediate\"},\"appCheck\":{}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"productionExact\",\"value\":\"false\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"productionExact\",\"value\":\"false\"},{\"key\":\"auth.idpAssertions\",\"source\":\"productionExact\",\"value\":\"signed\"},{\"key\":\"eventarc.authentication\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"productionExact\",\"value\":\"oneHour\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"productionExact\",\"value\":\"generated\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"productionExact\",\"value\":\"unset\"},{\"key\":\"auth.mfa.state\",\"source\":\"productionExact\",\"value\":\"unset\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"productionExact\",\"value\":\"iam\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"productionExact\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"productionExact\",\"value\":\"locked\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"functions.isolation\",\"source\":\"productionExact\",\"value\":\"function\"},{\"key\":\"hosting.cacheControl\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"hosting.clientCountry\",\"source\":\"productionExact\",\"value\":\"ignored\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"immediate\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"productionExact\",\"value\":\"600\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"productionExact\",\"value\":\"production\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"productionExact\",\"value\":\"false\"},{\"key\":\"daemon.callerTimes\",\"source\":\"productionExact\",\"value\":\"clock\"}],\"productionExact\":true,\"profile\":\"strict\"}"}, /* strict true create immediate empty */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\"}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"ENABLED\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"default\",\"value\":\"any\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"default\",\"value\":\"warn\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"default\",\"value\":\"immediate\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"strict\"}"}, /* strict absent absent absent absent */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\"}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"default\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"default\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"default\",\"value\":\"retained\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"emulator\"}"}, /* emulator absent absent absent absent */
+    {"{\"schemaVersion\":1,\"productionExact\":true,\"storage\":{\"undeclaredBuckets\":\"refuse\"},\"functions\":{\"taskNameReuse\":\"production\"},\"appCheck\":{\"debugTokens\":\"registered\"}}", false, "productionExact requires the strict profile"}, /* absent true refuse production registered */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"storage\":{\"undeclaredBuckets\":\"refuse\"},\"functions\":{\"taskNameReuse\":\"immediate\"},\"appCheck\":{\"debugTokens\":\"any\"}}", false, "storage.undeclaredBuckets \"refuse\" requires the strict profile"}, /* emulator absent refuse immediate any */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"productionExact\":false,\"functions\":{\"taskNameReuse\":\"production\"},\"appCheck\":{}}", false, "functions.taskNameReuse \"production\" requires the strict profile"}, /* emulator false absent production empty */
+    {"{\"schemaVersion\":1,\"productionExact\":false,\"storage\":{\"undeclaredBuckets\":\"create\"},\"appCheck\":{\"debugTokens\":\"any\"}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"explicit\",\"value\":\"any\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"default\",\"value\":\"retained\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"emulator\"}"}, /* absent false create absent any */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"storage\":{\"undeclaredBuckets\":\"create\"},\"functions\":{\"taskNameReuse\":\"retained\"},\"appCheck\":{\"enabled\":false}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"derived from the appCheck block\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"retained\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"emulator\"}"}, /* emulator absent create retained disabled */
+    {"{\"schemaVersion\":1,\"productionExact\":false,\"storage\":{\"undeclaredBuckets\":\"warn\"},\"functions\":{\"taskNameReuse\":\"immediate\"}}", false, "storage.undeclaredBuckets \"warn\" requires the strict profile"}, /* absent false warn immediate absent */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":false,\"storage\":{\"undeclaredBuckets\":\"create\"},\"functions\":{\"taskNameReuse\":\"retained\"},\"appCheck\":{\"debugTokens\":\"registered\"}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"ENABLED\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"explicit\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"retained\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"strict\"}"}, /* strict false create retained registered */
+    {"{\"schemaVersion\":1,\"productionExact\":true,\"storage\":{\"undeclaredBuckets\":\"warn\"},\"functions\":{\"taskNameReuse\":\"retained\"},\"appCheck\":{\"enabled\":false}}", false, "productionExact requires the strict profile"}, /* absent true warn retained disabled */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"functions\":{\"taskNameReuse\":\"immediate\"},\"appCheck\":{\"debugTokens\":\"registered\"}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"unset\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"explicit\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"default\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"immediate\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"emulator\"}"}, /* emulator absent absent immediate registered */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":false,\"storage\":{\"undeclaredBuckets\":\"refuse\"},\"functions\":{\"taskNameReuse\":\"retained\"}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"ENABLED\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"default\",\"value\":\"any\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"refuse\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"retained\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"strict\"}"}, /* strict false refuse retained absent */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"storage\":{\"undeclaredBuckets\":\"warn\"},\"appCheck\":{\"debugTokens\":\"registered\"}}", false, "storage.undeclaredBuckets \"warn\" requires the strict profile"}, /* emulator absent warn absent registered */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":false,\"storage\":{\"undeclaredBuckets\":\"create\"},\"functions\":{\"taskNameReuse\":\"production\"},\"appCheck\":{\"enabled\":false}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"ENABLED\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"derived from the appCheck block\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"production\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"strict\"}"}, /* strict false create production disabled */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":false,\"appCheck\":{\"enabled\":false}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"ENABLED\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"derived from the appCheck block\",\"value\":\"registered\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"default\",\"value\":\"warn\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"default\",\"value\":\"immediate\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"strict\"}"}, /* strict false absent absent disabled */
+    {"{\"schemaVersion\":1,\"profile\":\"strict\",\"storage\":{\"undeclaredBuckets\":\"create\"},\"functions\":{\"taskNameReuse\":\"production\"}}", true, "{\"developmentDefaults\":[{\"key\":\"auth.allowUnsignedCustomTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.allowUnsignedIdTokens\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.idpAssertions\",\"source\":\"default\",\"value\":\"fixture\"},{\"key\":\"eventarc.authentication\",\"source\":\"default\",\"value\":\"permissive\"},{\"key\":\"firestore.listenStreamLifetime\",\"source\":\"default\",\"value\":\"unlimited\"},{\"key\":\"auth.tenantIdFormat\",\"source\":\"default\",\"value\":\"readable\"},{\"key\":\"auth.multiTenant.allowTenants\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"auth.mfa.state\",\"source\":\"default\",\"value\":\"ENABLED\"},{\"key\":\"pubsub.deadLetterAuthorization\",\"source\":\"default\",\"value\":\"implicit\"},{\"key\":\"appCheck.debugTokens\",\"source\":\"default\",\"value\":\"any\"},{\"key\":\"database.defaultAccess\",\"source\":\"default\",\"value\":\"open\"},{\"key\":\"functions.authBlockingToken\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.isolation\",\"source\":\"default\",\"value\":\"codebase\"},{\"key\":\"hosting.cacheControl\",\"source\":\"default\",\"value\":\"none\"},{\"key\":\"hosting.clientCountry\",\"source\":\"default\",\"value\":\"honoured\"},{\"key\":\"storage.undeclaredBuckets\",\"source\":\"explicit\",\"value\":\"create\"},{\"key\":\"functions.taskNameReuse\",\"source\":\"explicit\",\"value\":\"production\"},{\"key\":\"functions.taskDispatchDeadlineSeconds\",\"source\":\"default\",\"value\":\"60\"},{\"key\":\"functions.taskRetryDefaults\",\"source\":\"default\",\"value\":\"emulated\"},{\"key\":\"functions.taskRetryBackoff\",\"source\":\"default\",\"value\":\"declared\"},{\"key\":\"auth.totp.revealCodes\",\"source\":\"default\",\"value\":\"true\"},{\"key\":\"daemon.callerTimes\",\"source\":\"default\",\"value\":\"clockOrWall\"}],\"productionExact\":false,\"profile\":\"strict\"}"}, /* strict absent create production absent */
+    {"{\"schemaVersion\":1,\"storage\":{\"undeclaredBuckets\":\"refuse\"},\"appCheck\":{}}", false, "storage.undeclaredBuckets \"refuse\" requires the strict profile"}, /* absent absent refuse absent empty */
+    {"{\"schemaVersion\":1,\"productionExact\":true,\"functions\":{\"taskNameReuse\":\"retained\"},\"appCheck\":{\"debugTokens\":\"any\"}}", false, "productionExact requires the strict profile"}, /* absent true absent retained any */
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"storage\":{\"undeclaredBuckets\":\"refuse\"},\"functions\":{\"taskNameReuse\":\"immediate\"},\"appCheck\":{\"enabled\":false}}", false, "storage.undeclaredBuckets \"refuse\" requires the strict profile"}, /* emulator absent refuse immediate disabled */
+    {"{\"schemaVersion\":1,\"productionExact\":false,\"storage\":{\"undeclaredBuckets\":\"warn\"},\"functions\":{\"taskNameReuse\":\"retained\"},\"appCheck\":{}}", false, "storage.undeclaredBuckets \"warn\" requires the strict profile"}, /* absent false warn retained empty */
+};
+
+static void ci_collect_note(void *ctx, const char *text) {
+  char *buf = (char *)ctx;
+  size_t used = strlen(buf);
+  int n = snprintf(buf + used, 4096U - used, "%s\n", text);
+  CHECK(n > 0 && (size_t)n < 4096U - used);
+}
+
+static FEMU_TEST_NOINLINE void test_compat_infra_profile_matrix(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  for (size_t i = 0U; i < sizeof(k_ci_matrix) / sizeof(k_ci_matrix[0]); i++) {
+    const ci_matrix_row_t *row = &k_ci_matrix[i];
+    femu_config_t cfg;
+    char err[512] = {0};
+    char notes[4096] = {0};
+    bool ok = femu_config_parse(femu_slice_from_cstr(row->config), false, "t.json", &cfg, ci_collect_note, notes, err,
+                                sizeof(err));
+    if (ok != row->ok) fprintf(stderr, "row %zu: %s -> %s\n", i, row->config, err);
+    CHECK(ok == row->ok);
+    if (!ok) {
+      if (strcmp(err, row->expected) != 0) fprintf(stderr, "row %zu: got %s\n", i, err);
+      CHECK(strcmp(err, row->expected) == 0);
+      continue;
+    }
+    femu_slice_t defaults;
+    CHECK(femu_profile_development_defaults_json(&cfg.profile, &arena, &defaults));
+    char got[4096];
+    int n = snprintf(got, sizeof(got), "{\"developmentDefaults\":%.*s,\"productionExact\":%s,\"profile\":\"%s\"}",
+                     (int)defaults.len, (const char *)defaults.ptr, cfg.profile.production_exact ? "true" : "false",
+                     femu_profile_name(cfg.profile.kind));
+    CHECK(n > 0 && (size_t)n < sizeof(got));
+    if (strcmp(got, row->expected) != 0) fprintf(stderr, "row %zu: got %s\n", i, got);
+    CHECK(strcmp(got, row->expected) == 0);
+    /* The block the App Check service receives is the configuration's own block. */
+    CHECK((cfg.appcheck_json != NULL) == (strstr(row->config, "\"appCheck\"") != NULL));
+    CHECK(notes[0] == '\0');
+    femu_config_destroy(&cfg);
+    CHECK(cfg.appcheck_json == NULL);
+    femu_arena_reset_state(&arena);
+  }
+  femu_arena_destroy(&arena);
+}
+
+typedef struct {
+  const char *config;
+  const char *error;
+} ci_refusal_t;
+
+/* The reference's messages (`fireemu capabilities --config t.json`, 0.79.0), without `error: t.json: `. */
+static const ci_refusal_t k_ci_refusals[] = {
+    {"{\"schemaVersion\":1,\"bogus\":1}", "unknown config key \"bogus\""},
+    {"{\"schemaVersion\":1,\"profile\":\"firebase\"}",
+     "profile \"firebase\" was renamed to \"emulator\" in fireemu 0.7.0; the profiles are \"strict\" (production "
+     "behaviour, the default) and \"emulator\" (the pinned official emulators)"},
+    {"{\"schemaVersion\":1,\"profile\":\"lenient\"}", "unknown profile \"lenient\""},
+    {"{\"schemaVersion\":1,\"profile\":\"str\\u0000ict\"}", "unknown profile \"str\\0ict\""},
+    {"{\"schemaVersion\":1,\"profile\":\"a\\\"b\\\\c\\n\"}", "unknown profile \"a\\\"b\\\\c\\n\""},
+    {"{\"schemaVersion\":1,\"profile\":true}", "profile must be a string"},
+    {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"productionExact\":true}", "productionExact requires the strict profile"},
+    {"{\"schemaVersion\":1,\"productionExact\":\"yes\"}", "productionExact must be a boolean"},
+    {"{\"schemaVersion\":2}", "schemaVersion must be 1"},
+    {"{\"schemaVersion\":\"1\"}", "schemaVersion must be 1"},
+    {"{\"schemaVersion\":1.0}", "schemaVersion must be 1"},
+    {"{\"profile\":\"strict\"}", "schemaVersion must be 1"},
+    {"[1]", "config must be a JSON object"},
+    {"{\"schemaVersion\":1,\"daemon\":\"x\"}", "daemon must be an object"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"bogus\":1}}", "unknown config key daemon.bogus"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"httpPort\":\"x\"}}", "daemon.httpPort must be an integer, found a string"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"httpPort\":1.5}}", "daemon.httpPort must be an integer, found a number"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"firestorePort\":70000}}", "daemon.firestorePort must be at most 65535"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"storagePort\":65536}}", "daemon.storagePort must be at most 65535"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"functionsPort\":-1}}", "daemon.functionsPort must be at least 0"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"clock\":\"slow\"}}", "daemon.clock must be \"realtime\" or \"frozen\""},
+    {"{\"schemaVersion\":1,\"daemon\":{\"clockStart\":5}}", "daemon.clockStart must be an RFC 3339 time string"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"clockStart\":\"yesterday\"}}",
+     "daemon.clockStart: invalid RFC 3339 timestamp at byte 0"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"eventarcPort\":0}}",
+     "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"tasksPort\":9}}",
+     "daemon.tasksPort: femu_cli has no Cloud Tasks emulator (unsupported)"},
+    {"{\"schemaVersion\":1,\"firestore\":\"x\"}", "firestore must be an object, found a string"},
+    {"{\"schemaVersion\":1,\"firestore\":{\"bogus\":1}}", "unknown config key firestore.bogus"},
+    {"{\"schemaVersion\":1,\"firestore\":{\"rules\":5}}", "firestore.rules must be a string, found an integer"},
+    {"{\"schemaVersion\":1,\"rules\":\"x\"}", "rules must be an object, found a string"},
+    {"{\"schemaVersion\":1,\"rules\":{\"bogus\":5}}", "unknown config key rules.bogus"},
+    {"{\"schemaVersion\":1,\"rules\":{\"source\":5}}", "rules.source must be a string, found an integer"},
+    {"{\"schemaVersion\":1,\"storage\":\"x\"}", "storage must be an object, found a string"},
+    {"{\"schemaVersion\":1,\"storage\":{\"bogus\":1}}", "unknown config key storage.bogus"},
+    {"{\"schemaVersion\":1,\"storage\":{\"rules\":5}}", "storage.rules must be a string, found an integer"},
+    {"{\"schemaVersion\":1,\"storage\":{\"undeclaredBuckets\":\"maybe\"}}",
+     "storage.undeclaredBuckets must be \"create\", \"warn\" or \"refuse\""},
+    {"{\"schemaVersion\":1,\"functions\":\"x\"}", "functions must be an object, found a string"},
+    {"{\"schemaVersion\":1,\"functions\":{\"bogus\":1}}", "unknown config key functions.bogus"},
+    {"{\"schemaVersion\":1,\"functions\":{\"source\":5}}", "functions.source must be a string, found an integer"},
+    {"{\"schemaVersion\":1,\"functions\":{\"taskNameReuse\":\"x\"}}",
+     "functions.taskNameReuse must be \"retained\", \"immediate\" or \"production\""},
+    {"{\"schemaVersion\":1,\"appCheck\":\"x\"}", "appCheck must be an object"},
+    {"{\"schemaVersion\":1,\"appCheck\":{\"bogus\":1}}", "unknown config key appCheck.bogus"},
+    {"{\"schemaVersion\":1,\"appCheck\":{\"debugTokens\":\"some\"}}", "appCheck.debugTokens must be \"any\" or \"registered\""},
+    {"{\"schemaVersion\":1,\"appCheck\":{\"enabled\":\"yes\"}}", "appCheck.enabled must be a boolean"},
+    {"{\"schemaVersion\":1,\"auth\":\"x\"}", "auth must be an object"},
+    {"{\"schemaVersion\":1,\"auth\":{\"bogus\":1}}", "unknown config key auth.bogus"},
+    {"{\"schemaVersion\":1,\"auth\":{\"improvedEmailPrivacy\":\"x\"}}", "auth.improvedEmailPrivacy must be a boolean"},
+    {"{\"schemaVersion\":1,\"projects\":{\"bogus\":1}}", "unknown config key projects.bogus"},
+    {"{\"schemaVersion\":1,\"profile\":\"strict\"} x", "config does not parse"},
+    {"", "config does not parse"},
+};
+
+static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
+  for (size_t i = 0U; i < sizeof(k_ci_refusals) / sizeof(k_ci_refusals[0]); i++) {
+    femu_config_t cfg;
+    char err[512] = {0};
+    bool ok = femu_config_parse(femu_slice_from_cstr(k_ci_refusals[i].config), false, "t.json", &cfg, NULL, NULL, err,
+                                sizeof(err));
+    if (ok || strcmp(err, k_ci_refusals[i].error) != 0) {
+      fprintf(stderr, "refusal %zu: %s -> %s\n", i, k_ci_refusals[i].config, ok ? "(accepted)" : err);
+    }
+    CHECK(!ok && strcmp(err, k_ci_refusals[i].error) == 0);
+    CHECK(cfg.appcheck_json == NULL);
+  }
+
+  /* Every key this build reads, at once. */
+  static const char k_full[] =
+      "{\"$schema\":\"https://raw.githubusercontent.com/fireemu/fireemu/v0.79.0/spec/config/fireemu.schema.json\","
+      "\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,"
+      "\"daemon\":{\"httpPort\":9101,\"firestorePort\":0,\"storagePort\":9199,\"functionsPort\":65535,"
+      "\"clockStart\":\"2026-01-02T03:04:05Z\",\"hubPort\":0,\"uiPort\":4000},"
+      "\"rules\":{\"source\":\"firestore.rules\"},"
+      "\"storage\":{\"rules\":\"/abs/storage.rules\",\"undeclaredBuckets\":\"create\"},"
+      "\"functions\":{\"source\":\"functions\",\"taskNameReuse\":\"retained\",\"runner\":\"x\"},"
+      "\"auth\":{\"improvedEmailPrivacy\":false,\"apiKeys\":[\"k\"]},"
+      "\"firestore\":{\"rules\":\"ignored.rules\",\"edition\":\"standard\"},"
+      "\"appCheck\":{\"enabled\":true,\"debugTokens\":\"any\",\"apps\":[]}}";
+  femu_config_t cfg;
+  char err[512] = {0};
+  char notes[4096] = {0};
+  CHECK(femu_config_parse(femu_slice_from_cstr(k_full), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
+  CHECK(cfg.profile.kind == FEMU_PROFILE_STRICT && cfg.profile.production_exact);
+  CHECK(cfg.has_http_port && cfg.http_port == 9101U && cfg.has_firestore_port && cfg.firestore_port == 0U);
+  CHECK(cfg.has_storage_port && cfg.storage_port == 9199U && cfg.has_functions_port && cfg.functions_port == 65535U);
+  CHECK(cfg.has_clock_start && cfg.clock_frozen);
+  CHECK(femu_i128_eq(cfg.clock_start, femu_i128_from_sec_nanos(1767323045LL, 0U)));
+  CHECK(strcmp(cfg.rules_source, "firestore.rules") == 0 && strcmp(cfg.storage_rules, "/abs/storage.rules") == 0);
+  CHECK(strcmp(cfg.functions_source, "functions") == 0);
+  /* Explicit keys beat productionExact, and are reported as explicit. */
+  CHECK(cfg.profile.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_CREATE);
+  CHECK(cfg.profile.functions_task_name_reuse == FEMU_TASK_NAME_REUSE_RETAINED);
+  CHECK(cfg.profile.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_ANY && cfg.profile.appcheck_block);
+  CHECK(cfg.profile.explicit_keys == ((1U << FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS) |
+                                      (1U << FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE) |
+                                      (1U << FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS)));
+  CHECK(!cfg.profile.auth_improved_email_privacy && cfg.profile.auth_improved_email_privacy_explicit);
+  CHECK(strcmp(cfg.appcheck_json, "{\"appCheck\":{\"apps\":[],\"debugTokens\":\"any\",\"enabled\":true}}") == 0);
+  /* Each key the reference reads and this build does not is named once, in the reference's reading order. */
+  static const char k_notes[] =
+      "firestore.edition is not implemented by femu_cli and is ignored\n"
+      "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or firestore.rules in "
+      "firebase.json)\n"
+      "daemon.hubPort is not implemented by femu_cli and is ignored\n"
+      "daemon.uiPort is not implemented by femu_cli and is ignored\n"
+      "functions.runner is not implemented by femu_cli and is ignored\n"
+      "auth.apiKeys is not implemented by femu_cli and is ignored\n";
+  if (strcmp(notes, k_notes) != 0) fprintf(stderr, "notes:\n%s", notes);
+  CHECK(strcmp(notes, k_notes) == 0);
+  femu_config_destroy(&cfg);
+
+  /* The clock: a pinned start stands still unless `daemon.clock` says realtime; without one it follows real time
+   * unless `daemon.clock` says frozen. */
+  static const struct {
+    const char *daemon;
+    bool has_start;
+    bool frozen;
+  } k_clocks[] = {
+      {"{}", false, false},
+      {"{\"clock\":\"frozen\"}", false, true},
+      {"{\"clockStart\":\"2026-01-01T00:00:00Z\"}", true, true},
+      {"{\"clockStart\":\"2026-01-01T00:00:00Z\",\"clock\":\"realtime\"}", true, false},
+      {"{\"clockStart\":\"2026-01-01T00:00:00Z\",\"clock\":\"frozen\"}", true, true},
+  };
+  for (size_t i = 0U; i < sizeof(k_clocks) / sizeof(k_clocks[0]); i++) {
+    char doc[256];
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"daemon\":%s}", k_clocks[i].daemon);
+    CHECK(femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(cfg.has_clock_start == k_clocks[i].has_start && cfg.clock_frozen == k_clocks[i].frozen);
+    CHECK(!cfg.has_http_port && !cfg.has_firestore_port && !cfg.has_storage_port && !cfg.has_functions_port);
+    CHECK(cfg.rules_source[0] == '\0' && cfg.storage_rules[0] == '\0' && cfg.functions_source[0] == '\0');
+    CHECK(cfg.appcheck_json == NULL && cfg.profile.kind == FEMU_PROFILE_EMULATOR);
+    femu_config_destroy(&cfg);
+  }
+
+  /* An `appCheck` block without `debugTokens` takes the registered tokens, whatever the profile defaults to. */
+  CHECK(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"profile\":\"strict\",\"appCheck\":{}}"), false,
+                          "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_REGISTERED && cfg.profile.appcheck_block);
+  CHECK(cfg.profile.explicit_keys == 0U && strcmp(cfg.appcheck_json, "{\"appCheck\":{}}") == 0);
+  femu_config_destroy(&cfg);
+
+  /* `femu_config_load` picks the format from the extension and prefixes nothing itself. */
+  char dir[] = "/tmp/femu_ci_cfg_XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char json_path[128], toml_path[128], missing[128];
+  snprintf(json_path, sizeof(json_path), "%s/fireemu.json", dir);
+  snprintf(toml_path, sizeof(toml_path), "%s/fireemu.TOML", dir);
+  snprintf(missing, sizeof(missing), "%s/none.json", dir);
+  FILE *fp = fopen(json_path, "wb");
+  CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"profile\":\"strict\"}", fp) >= 0 && fclose(fp) == 0);
+  fp = fopen(toml_path, "wb");
+  CHECK(fp != NULL && fputs("schemaVersion = 1\nprofile = \"strict\"\n", fp) >= 0 && fclose(fp) == 0);
+  CHECK(femu_config_load(json_path, &cfg, NULL, NULL, err, sizeof(err)) && cfg.profile.kind == FEMU_PROFILE_STRICT);
+  femu_config_destroy(&cfg);
+  CHECK(femu_config_load(toml_path, &cfg, NULL, NULL, err, sizeof(err)) && cfg.profile.kind == FEMU_PROFILE_STRICT);
+  femu_config_destroy(&cfg);
+  CHECK(!femu_config_load(missing, &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strncmp(err, "cannot read: ", 13U) == 0);
+  CHECK(unlink(json_path) == 0 && unlink(toml_path) == 0 && rmdir(dir) == 0);
+}
+
+typedef struct {
+  const char *toml;
+  const char *json; /* the same document, or NULL when refused */
+  const char *error;
+} ci_toml_case_t;
+
+static const ci_toml_case_t k_ci_toml[] = {
+    {"schemaVersion = 1\nprofile = \"strict\"\n", "{\"schemaVersion\":1,\"profile\":\"strict\"}", NULL},
+    {"# comment\n\n  schemaVersion=1 # trailing\r\nproductionExact = true\n[daemon]\nhttpPort = 9_099\n"
+     "clockStart = '2026-01-02T03:04:05Z'\n[ storage ]\nrules = \"a\\\\b\\u00e9\\t\"\n",
+     "{\"schemaVersion\":1,\"productionExact\":true,\"daemon\":{\"httpPort\":9099,\"clockStart\":\"2026-01-02T03:04:05Z\"},"
+     "\"storage\":{\"rules\":\"a\\\\b\\u00e9\\t\"}}",
+     NULL},
+    {"auth.improvedEmailPrivacy = false\n\"app\".'x y' = -3\n[a.b]\nc = [1, 'two', [true], {d = +4}, ]\n"
+     "e = [\n  1, # one\n  2,\n]\nf = {}\n",
+     "{\"auth\":{\"improvedEmailPrivacy\":false},\"app\":{\"x y\":-3},\"a\":{\"b\":{\"c\":[1,\"two\",[true],{\"d\":4}],"
+     "\"e\":[1,2],\"f\":{}}}}",
+     NULL},
+    {"[x]\n[x.y]\nz = 1\n[w]\n", "{\"x\":{\"y\":{\"z\":1}},\"w\":{}}", NULL},
+    {"schemaVersion = 1\nprofile = \"strict\n", NULL, "t.toml:2:11: unterminated string"},
+    {"a = 1\na = 2\n", NULL, "t.toml:2:1: duplicate key a"},
+    {"[a]\n[a]\n", NULL, "t.toml:2:1: table a is defined twice"},
+    {"a = 1\n[a]\n", NULL, "t.toml:2:1: a is not a table"},
+    {"a = 1\na.b = 2\n", NULL, "t.toml:2:1: a is not a table"},
+    {"a = 1.5\n", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = 1979-05-27\n", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = 0x10\n", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = \"\"\"x\"\"\"\n", NULL, "t.toml:1:5: multi-line strings are not supported"},
+    {"[[a]]\n", NULL, "t.toml:1:1: arrays of tables are not supported"},
+    {"a = \"\\q\"\n", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\ud800\"\n", NULL, "t.toml:1:5: invalid escape"},
+    {"a = 1 b\n", NULL, "t.toml:1:7: expected the end of the line"},
+    {"= 1\n", NULL, "t.toml:1:1: expected a key"},
+    {"a 1\n", NULL, "t.toml:1:3: expected ="},
+    {"a = [1,\n", NULL, "t.toml:2:1: unterminated array"},
+    {"a = {b = 1\n", NULL, "t.toml:1:11: unterminated inline table"},
+    {"a = 99999999999999999999\n", NULL, "t.toml:1:5: integer out of range"},
+    {"a = 01\n", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = \"x\ty\"\n", "{\"a\":\"x\\ty\"}", NULL},
+    {"a = \"x\x01y\"\n", NULL, "t.toml:1:5: control character in a string"},
+    {"[a\n", NULL, "t.toml:1:3: expected ]"},
+};
+
+static FEMU_TEST_NOINLINE void test_compat_infra_config_toml(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  for (size_t i = 0U; i < sizeof(k_ci_toml) / sizeof(k_ci_toml[0]); i++) {
+    const ci_toml_case_t *tc = &k_ci_toml[i];
+    femu_slice_t json;
+    char err[256] = {0};
+    bool ok = femu_config_toml_to_json(femu_slice_from_cstr(tc->toml), "t.toml", &arena, &json, err, sizeof(err));
+    if (ok != (tc->json != NULL)) fprintf(stderr, "toml %zu: %s\n", i, ok ? "(accepted)" : err);
+    CHECK(ok == (tc->json != NULL));
+    if (!ok) {
+      if (strcmp(err, tc->error) != 0) fprintf(stderr, "toml %zu: got %s\n", i, err);
+      CHECK(strcmp(err, tc->error) == 0);
+      continue;
+    }
+    femu_json_val_t got, want;
+    CHECK(femu_json_parse(json, &arena, &got) == FEMU_JSON_OK);
+    CHECK(femu_json_parse(femu_slice_from_cstr(tc->json), &arena, &want) == FEMU_JSON_OK);
+    if (!femu_json_value_eq(&got, &want)) fprintf(stderr, "toml %zu: got %.*s\n", i, (int)json.len, (const char *)json.ptr);
+    CHECK(femu_json_value_eq(&got, &want));
+    femu_arena_reset_state(&arena);
+  }
+  femu_arena_destroy(&arena);
+
+  /* Through `femu_config_parse`, a TOML document reads as its JSON twin, and its syntax errors keep their position. */
+  femu_config_t cfg;
+  char err[256] = {0};
+  CHECK(femu_config_parse(femu_slice_from_cstr("schemaVersion = 1\nprofile = \"strict\"\n[daemon]\nhttpPort = 7\n"), true,
+                          "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.kind == FEMU_PROFILE_STRICT && cfg.has_http_port && cfg.http_port == 7U);
+  femu_config_destroy(&cfg);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("schemaVersion = 1\nbogus = 2\n"), true, "t.toml", &cfg, NULL, NULL, err,
+                           sizeof(err)));
+  CHECK(strcmp(err, "unknown config key \"bogus\"") == 0);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("schemaVersion = 1\nprofile = \"emulator\n"), true, "t.toml", &cfg, NULL,
+                           NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "t.toml:2:11: unterminated string") == 0);
+}
+
+/* Hostile documents: a NUL byte, invalid UTF-8, an oversized file, nesting deeper than the parser allows, control
+ * characters and overlong paths are refused before anything is used. */
+static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
+  femu_config_t cfg;
+  char err[512] = {0};
+  static const uint8_t k_nul[] = "{\"schemaVersion\":1,\x00\"profile\":\"strict\"}";
+  CHECK(!femu_config_parse(femu_slice_from_bytes(k_nul, sizeof(k_nul) - 1U), false, "t.json", &cfg, NULL, NULL, err,
+                           sizeof(err)));
+  CHECK(strcmp(err, "config holds a NUL byte") == 0);
+  CHECK(!femu_config_parse(femu_slice_from_bytes(k_nul, sizeof(k_nul) - 1U), true, "t.toml", &cfg, NULL, NULL, err,
+                           sizeof(err)));
+  CHECK(strcmp(err, "config holds a NUL byte") == 0);
+  static const uint8_t k_utf8[] = "{\"schemaVersion\":1,\"profile\":\"\xff\"}";
+  CHECK(!femu_config_parse(femu_slice_from_bytes(k_utf8, sizeof(k_utf8) - 1U), false, "t.json", &cfg, NULL, NULL, err,
+                           sizeof(err)));
+  CHECK(strcmp(err, "config does not parse") == 0);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("profile = \"\xc3\""), true, "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "config is not UTF-8") == 0);
+
+  size_t big = (size_t)FEMU_CONFIG_MAX_BYTES + 1U;
+  char *doc = (char *)malloc(big + 1U);
+  CHECK(doc != NULL);
+  memset(doc, ' ', big);
+  doc[big] = '\0';
+  memcpy(doc, "{\"schemaVersion\":1}", 19U);
+  CHECK(!femu_config_parse(femu_slice_from_bytes((const uint8_t *)doc, big), false, "t.json", &cfg, NULL, NULL, err,
+                           sizeof(err)));
+  CHECK(strcmp(err, "config is larger than 1048576 bytes") == 0);
+  /* Exactly at the bound it is read. */
+  CHECK(femu_config_parse(femu_slice_from_bytes((const uint8_t *)doc, big - 1U), false, "t.json", &cfg, NULL, NULL, err,
+                          sizeof(err)));
+  femu_config_destroy(&cfg);
+  free(doc);
+
+  char deep[400];
+  size_t n = 0U;
+  n += (size_t)snprintf(deep, sizeof(deep), "{\"schemaVersion\":1,\"auth\":{\"configOverrides\":");
+  for (size_t i = 0U; i < 100U; i++) deep[n++] = '[';
+  for (size_t i = 0U; i < 100U; i++) deep[n++] = ']';
+  deep[n++] = '}';
+  deep[n++] = '}';
+  deep[n] = '\0';
+  CHECK(!femu_config_parse(femu_slice_from_cstr(deep), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "config does not parse") == 0);
+  char deep_toml[400];
+  n = (size_t)snprintf(deep_toml, sizeof(deep_toml), "a = ");
+  for (size_t i = 0U; i < 100U; i++) deep_toml[n++] = '[';
+  for (size_t i = 0U; i < 100U; i++) deep_toml[n++] = ']';
+  deep_toml[n] = '\0';
+  CHECK(!femu_config_parse(femu_slice_from_cstr(deep_toml), true, "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "t.toml:1:37: nested too deeply") == 0);
+
+  /* A path may not hold a control character, and must fit. */
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"rules\":{\"source\":\"a\\u0000b\"}}"), false,
+                           "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "rules.source must be a path without control characters") == 0);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"storage\":{\"rules\":\"a\\nb\"}}"), false, "t.json",
+                           &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "storage.rules must be a path without control characters") == 0);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"functions\":{\"source\":\"\\u007f\"}}"), false,
+                           "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "functions.source must be a path without control characters") == 0);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"rules\":{\"source\":\"\"}}"), false, "t.json", &cfg,
+                           NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "rules.source must not be empty") == 0);
+  char longpath[FEMU_CONFIG_MAX_PATH + 64U];
+  n = (size_t)snprintf(longpath, sizeof(longpath), "{\"schemaVersion\":1,\"rules\":{\"source\":\"");
+  for (size_t i = 0U; i < FEMU_CONFIG_MAX_PATH; i++) longpath[n++] = 'a';
+  memcpy(longpath + n, "\"}}", 4U);
+  CHECK(!femu_config_parse(femu_slice_from_cstr(longpath), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strcmp(err, "rules.source is longer than 1023 bytes") == 0);
+  /* One byte shorter fits. */
+  memcpy(longpath + n - 1U, "\"}}", 4U);
+  CHECK(femu_config_parse(femu_slice_from_cstr(longpath), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strlen(cfg.rules_source) == FEMU_CONFIG_MAX_PATH - 1U);
+  femu_config_destroy(&cfg);
+  /* A message names at most what fits in the caller's buffer. */
+  char tiny[8];
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":2}"), false, "t.json", &cfg, NULL, NULL, tiny,
+                           sizeof(tiny)));
+  CHECK(strcmp(tiny, "schemaV") == 0);
+}
+
+/* The server takes the profile it is given (the emulator profile when none) into the services, and the control
+ * plane's capability manifest reports it as the reference does (`control.rs` 1040-1052). */
+static FEMU_TEST_NOINLINE void test_compat_infra_server_profile(void) {
+  static uint8_t resp[16384];
+  for (int round = 0; round < 3; round++) {
+    femu_profile_t profile;
+    femu_profile_init(&profile);
+    if (round >= 1) femu_profile_set(&profile, FEMU_PROFILE_STRICT);
+    if (round == 2) femu_profile_set_production_exact(&profile, true);
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "demo-test";
+    cfg.pinned_clock = true;
+    cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+    cfg.profile = round == 0 ? NULL : &profile;
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    CHECK(srv.services.profile.kind == (round == 0 ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT));
+    CHECK(srv.services.profile.production_exact == (round == 2));
+    CHECK(srv.services.profile.token_acceptance ==
+          (round == 0 ? FEMU_TOKEN_ACCEPTANCE_EMULATOR_MOCK : FEMU_TOKEN_ACCEPTANCE_VERIFIED));
+    /* The services keep their own copy: the caller's struct may go away. */
+    profile.kind = FEMU_PROFILE_EMULATOR;
+    CHECK(srv.services.profile.kind == (round == 0 ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT));
+    const char *r = ao_send(&srv, srv.bound_http_port, "GET", "/v1/capabilities", "", "", resp, sizeof(resp));
+    CHECK(strncmp(r, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+    const char *body = strstr(r, "\r\n\r\n");
+    CHECK(body != NULL);
+    body += 4;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 16384U));
+    femu_slice_t want;
+    CHECK(femu_profile_capabilities_json(&srv.services.profile, &arena, &want));
+    CHECK(strlen(body) == want.len && memcmp(body, want.ptr, want.len) == 0);
+    femu_json_val_t root;
+    CHECK(femu_json_parse(want, &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT);
+    const femu_json_val_t *prof = femu_json_object_get(&root, femu_slice_from_cstr("profile"));
+    CHECK(prof != NULL && femu_slice_eq(prof->u.str_val, femu_slice_from_cstr(round == 0 ? "emulator" : "strict")));
+    const femu_json_val_t *exact = femu_json_object_get(&root, femu_slice_from_cstr("productionExact"));
+    CHECK(exact != NULL && exact->kind == FEMU_JSON_BOOL && exact->u.bool_val == (round == 2));
+    const femu_json_val_t *ver = femu_json_object_get(&root, femu_slice_from_cstr("version"));
+    CHECK(ver != NULL && femu_slice_eq(ver->u.str_val, femu_slice_from_cstr(FEMU_VERSION)));
+    const femu_json_val_t *defs = femu_json_object_get(&root, femu_slice_from_cstr("developmentDefaults"));
+    CHECK(defs != NULL && defs->kind == FEMU_JSON_ARRAY && defs->u.array_val.count == (size_t)FEMU_DEVDEF_COUNT);
+    /* This build's own feature flags stay. */
+    static const char *const k_flags[] = {"functions", "h2cGrpc", "snapshots", "virtualClock"};
+    for (size_t i = 0U; i < 4U; i++) {
+      const femu_json_val_t *f = femu_json_object_get(&root, femu_slice_from_cstr(k_flags[i]));
+      CHECK(f != NULL && f->kind == FEMU_JSON_BOOL && f->u.bool_val);
+    }
+    const femu_json_val_t *sv = femu_json_object_get(&root, femu_slice_from_cstr("schemaVersion"));
+    CHECK(sv != NULL && sv->kind == FEMU_JSON_INT64 && sv->u.int64_val == 1);
+    femu_arena_destroy(&arena);
+    femu_server_destroy(&srv);
+  }
+}
+
+/* The extra-route tables are empty receivers: every registered entry declines, so a route nothing implements is
+ * answered as before (404 on the data port, 404 on the control port, UNIMPLEMENTED for an unknown gRPC method). */
+static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/demo-test/nothing");
+  femu_rest_path_t rp;
+  memset(&rp, 0, sizeof(rp));
+  CHECK(femu_rest_split_and_decode_path(req.path_raw, &arena, &rp) == FEMU_WIRE_OK);
+  femu_qparams_t qp;
+  memset(&qp, 0, sizeof(qp));
+
+  /* Auth: every entry of the table declines and leaves the reply untouched. */
+  CHECK(femu_auth_extra_route_count() == 3U);
+  for (size_t i = 0U; i < femu_auth_extra_route_count(); i++) {
+    uint16_t st = 999U;
+    const char *reason = "untouched", *ct = "untouched";
+    femu_slice_t body = femu_slice_from_cstr("untouched");
+    femu_auth_route_fn_t fn = femu_auth_extra_route_at(i);
+    CHECK(fn != NULL);
+    CHECK(!fn(&srv.services, &req, &rp, &qp, femu_slice_from_cstr("demo-test"), false, femu_i128_zero(), &arena, &st,
+              &reason, &ct, &body));
+    CHECK(st == 999U && strcmp(reason, "untouched") == 0 && strcmp(ct, "untouched") == 0);
+    CHECK(femu_slice_eq(body, femu_slice_from_cstr("untouched")));
+  }
+  CHECK(femu_auth_extra_route_at(femu_auth_extra_route_count()) == NULL);
+
+  /* Server tables. */
+  static const femu_server_table_t k_tables[] = {FEMU_SERVER_TABLE_CONTROL_HTTP1, FEMU_SERVER_TABLE_DATA_HTTP1};
+  for (size_t t = 0U; t < 2U; t++) {
+    CHECK(femu_server_http1_route_count(k_tables[t]) == 1U);
+    for (size_t i = 0U; i < femu_server_http1_route_count(k_tables[t]); i++) {
+      femu_server_route_reply_t reply;
+      memset(&reply, 0, sizeof(reply));
+      reply.status = 999U;
+      femu_server_http1_route_fn_t fn = femu_server_http1_route_at(k_tables[t], i);
+      CHECK(fn != NULL && !fn(&srv, &req, true, femu_i128_zero(), &reply));
+      CHECK(reply.status == 999U && reply.header_count == 0U && reply.body.len == 0U);
+    }
+    CHECK(femu_server_http1_route_at(k_tables[t], femu_server_http1_route_count(k_tables[t])) == NULL);
+  }
+  CHECK(femu_server_grpc_unary_route_count() == 0U && femu_server_grpc_unary_route_at(0U) == NULL);
+  CHECK(femu_server_http1_route_count((femu_server_table_t)7) == 0U);
+  CHECK(femu_server_http1_route_at((femu_server_table_t)7, 0U) == NULL);
+
+  /* Live: the answers of routes nothing serves are unchanged. */
+  static uint8_t resp[16384];
+  const char *r = ao_send(&srv, srv.bound_http_port, "GET", "/v1/no-such-route", "", "", resp, sizeof(resp));
+  CHECK(strncmp(r, "HTTP/1.1 404 Not Found\r\n", 24U) == 0);
+  r = ao_send(&srv, srv.bound_firestore_port, "GET", "/v1/no-such-route", "", "", resp, sizeof(resp));
+  CHECK(strstr(r, "HTTP/1.1 400 Bad Request\r\n") == r &&
+        strstr(r, "\r\n\r\n{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}") != NULL);
+  r = ao_send(&srv, srv.bound_firestore_port, "GET", "/emulator/v1/no-such-route", "", "", resp, sizeof(resp));
+  CHECK(strstr(r, "HTTP/1.1 404 Not Found\r\n") == r && strstr(r, "\r\n\r\nNot Found\n") != NULL);
+  r = ao_send(&srv, srv.bound_firestore_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:nothing?key=k", "",
+              "{}", resp, sizeof(resp));
+  CHECK(strstr(r, "HTTP/1.1 404 Not Found\r\n") == r && strstr(r, "<title>Error 404 (Not Found)</title>") != NULL);
+  femu_arena_destroy(&arena);
+  femu_server_destroy(&srv);
+}
+
+/* Runs `./build/femu_cli` with `args` (NULL-terminated) and `stdin` from /dev/null; collects stdout and stderr. */
+static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *errout, size_t err_cap) {
+  int po[2], pe[2];
+  CHECK(pipe(po) == 0 && pipe(pe) == 0);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    int devnull = open("/dev/null", O_RDONLY);
+    if (devnull < 0 || dup2(devnull, 0) < 0 || dup2(po[1], 1) < 0 || dup2(pe[1], 2) < 0) _exit(127);
+    close(po[0]);
+    close(pe[0]);
+    execv("./build/femu_cli", (char *const *)(uintptr_t)args);
+    _exit(127);
+  }
+  close(po[1]);
+  close(pe[1]);
+  size_t on = 0U, en = 0U;
+  bool o_open = true, e_open = true;
+  while (o_open || e_open) {
+    if (o_open) {
+      ssize_t k = read(po[0], out + on, out_cap - 1U - on);
+      if (k <= 0) o_open = false;
+      else on += (size_t)k;
+    }
+    if (e_open) {
+      ssize_t k = read(pe[0], errout + en, err_cap - 1U - en);
+      if (k <= 0) e_open = false;
+      else en += (size_t)k;
+    }
+  }
+  out[on] = '\0';
+  errout[en] = '\0';
+  close(po[0]);
+  close(pe[0]);
+  int wstatus = 0;
+  CHECK(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus));
+  return WEXITSTATUS(wstatus);
+}
+
+/* `femu_cli --version` (`main.rs` 328-332) and `femu_cli up --config`: a configuration error stops the start with the
+ * reference's `error: <file>: <message>`; a strict configuration starts the daemon under it and prints the banner
+ * line exactly once. */
+static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
+  static char out[8192], errout[8192];
+  static const char *const k_version[] = {"femu_cli", "--version", NULL};
+  CHECK(ci_run_cli(k_version, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strcmp(out, "femu_cli " FEMU_VERSION "\n") == 0 && errout[0] == '\0');
+  static const char *const k_short[] = {"femu_cli", "-V", NULL};
+  CHECK(ci_run_cli(k_short, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strcmp(out, "femu_cli " FEMU_VERSION "\n") == 0);
+  static const char *const k_extra[] = {"femu_cli", "--version", "x", NULL};
+  CHECK(ci_run_cli(k_extra, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(out[0] == '\0' && strcmp(errout, "usage: femu_cli --version\n") == 0);
+
+  char dir[] = "/tmp/femu_ci_cli_XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char bad[128], strict_cfg[128], ready[128], rules[128];
+  snprintf(bad, sizeof(bad), "%s/bad.json", dir);
+  snprintf(strict_cfg, sizeof(strict_cfg), "%s/strict.json", dir);
+  snprintf(ready, sizeof(ready), "%s/ready.json", dir);
+  snprintf(rules, sizeof(rules), "%s/firestore.rules", dir);
+  FILE *fp = fopen(bad, "wb");
+  CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"profile\":\"lenient\"}", fp) >= 0 && fclose(fp) == 0);
+  const char *const k_bad[] = {"femu_cli", "up", "--config", bad, "--http-port", "0", "--firestore-port", "0", NULL};
+  CHECK(ci_run_cli(k_bad, out, sizeof(out), errout, sizeof(errout)) == 2);
+  char want[512];
+  snprintf(want, sizeof(want), "error: %s: unknown profile \"lenient\"\n", bad);
+  CHECK(out[0] == '\0' && strcmp(errout, want) == 0);
+
+  /* A rules source that does not compile stops the start too. */
+  fp = fopen(rules, "wb");
+  CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { nope", fp) >= 0 && fclose(fp) == 0);
+  fp = fopen(strict_cfg, "wb");
+  CHECK(fp != NULL);
+  fprintf(fp, "{\"schemaVersion\":1,\"profile\":\"strict\",\"rules\":{\"source\":\"%s\"},\"auth\":{\"apiKeys\":[]}}", rules);
+  CHECK(fclose(fp) == 0);
+  const char *const k_strict[] = {"femu_cli", "up", "--config", strict_cfg, "--http-port", "0", "--firestore-port", "0",
+                                  "--ready-file", ready, "--owner-stdin", NULL};
+  CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(strstr(errout, "does not compile") != NULL && access(ready, F_OK) != 0);
+
+  /* A good one: the daemon starts (and stops at once, its stdin being /dev/null) under the strict profile. */
+  fp = fopen(rules, "wb");
+  CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", fp) >= 0 &&
+        fclose(fp) == 0);
+  CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
+  char banner[256];
+  snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
+  CHECK(strstr(out, banner) != NULL && strstr(strstr(out, banner) + 1, "  profile: ") == NULL);
+  snprintf(want, sizeof(want), "note: %s: auth.apiKeys is not implemented by femu_cli and is ignored\n", strict_cfg);
+  CHECK(strstr(errout, want) != NULL);
+  /* Without a configuration the banner names the emulator profile. */
+  const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--owner-stdin", NULL};
+  CHECK(ci_run_cli(k_plain, out, sizeof(out), errout, sizeof(errout)) == 0);
+  snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_EMULATOR));
+  CHECK(strstr(out, banner) != NULL);
+  /* Flags this build has no product for are refused, never dropped. */
+  const char *const k_eventarc[] = {"femu_cli", "up", "--eventarc-port", "0", NULL};
+  CHECK(ci_run_cli(k_eventarc, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(strcmp(errout, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n") == 0);
+  const char *const k_tasks[] = {"femu_cli", "up", "--tasks-port", "0", NULL};
+  CHECK(ci_run_cli(k_tasks, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(strcmp(errout, "femu_cli up: --tasks-port: femu_cli has no Cloud Tasks emulator (unsupported)\n") == 0);
+  CHECK(unlink(bad) == 0 && unlink(strict_cfg) == 0 && unlink(rules) == 0 && rmdir(dir) == 0);
 }

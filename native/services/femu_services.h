@@ -11,6 +11,7 @@
 #include "femu_cow_btree.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
+#include "femu_profile.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
 
@@ -377,6 +378,10 @@ typedef struct {
 
   /* App Check (`femu_appcheck.h`), owned by the server; `NULL` admits everything. */
   struct femu_appcheck *appcheck;
+
+  /* The compatibility profile with its derived switches (`femu_profile.h`): the emulator profile unless the
+   * server was given another. Every product reads its switches here. */
+  femu_profile_t profile;
 } femu_services_t;
 
 bool femu_services_init_with_csprng(femu_services_t *svc,

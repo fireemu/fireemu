@@ -40,6 +40,9 @@ typedef struct {
   bool storage_port_enabled; /* Open the dedicated Cloud Storage port (`--storage-port`) */
   uint16_t storage_port;     /* Its port (`0` = ephemeral) */
   const char *appcheck_config_json; /* Optional configuration document carrying `appCheck` (`NULL` = disabled) */
+  const femu_profile_t *profile;    /* The compatibility profile (`NULL` = the emulator profile); copied */
+  femu_slice_t firestore_rules;     /* Security Rules loaded before the server is ready (empty = none) */
+  femu_slice_t storage_rules;       /* Storage's own ruleset loaded likewise (empty = none) */
 } femu_server_config_t;
 
 typedef struct {
@@ -236,5 +239,68 @@ void femu_server_send_conn_json_cors(femu_server_t *srv,
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c);
 void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
+
+/* --- Extra Routes ---
+ * Tables the server consults before its own routes, so a product's new routes live in that product's file and
+ * the server's dispatch does not change. An entry returns `false`, leaving the reply untouched, for a request it
+ * does not serve; otherwise it fills the reply and returns `true`. An HTTP/1 entry runs after the server's
+ * admission checks (Host, Origin, the control token where the port requires it); `control_token_ok` says whether
+ * the request carried the control token. To add an entry, declare it here and list it in its table in
+ * `femu_server.c`, one line per file. */
+
+#define FEMU_SERVER_ROUTE_MAX_HEADERS 16U
+
+typedef struct {
+  uint16_t status;
+  const char *reason;
+  const char *content_type;
+  femu_http_header_t headers[FEMU_SERVER_ROUTE_MAX_HEADERS];
+  size_t header_count;
+  femu_slice_t body;
+  bool notify_listeners; /* the request changed documents: wake this connection's listen streams */
+} femu_server_route_reply_t;
+
+typedef bool (*femu_server_http1_route_fn_t)(femu_server_t *srv,
+                                             const femu_http1_req_t *req,
+                                             bool control_token_ok,
+                                             femu_i128_t now,
+                                             femu_server_route_reply_t *reply);
+
+/* A unary gRPC method on the data port. The outputs are those of `femu_services_dispatch_grpc_framed`: a status
+ * with its message, or `FEMU_GRPC_OK` with the framed answer (`malloc`ed; the server frees it). */
+typedef bool (*femu_server_grpc_unary_route_fn_t)(femu_server_t *srv,
+                                                  femu_slice_t path,
+                                                  femu_slice_t auth_hdr,
+                                                  femu_slice_t pb_msg,
+                                                  femu_i128_t now,
+                                                  uint32_t *out_status,
+                                                  const char **out_message,
+                                                  uint8_t **out_framed,
+                                                  size_t *out_framed_len,
+                                                  bool *out_mutated);
+
+typedef enum {
+  FEMU_SERVER_TABLE_CONTROL_HTTP1 = 0, /* the control port (`http_port`) */
+  FEMU_SERVER_TABLE_DATA_HTTP1 = 1,    /* the data port's HTTP/1 requests (`firestore_port`) */
+} femu_server_table_t;
+
+/* The tables as the server walks them, in order (`NULL` past the end or for an unknown table). */
+size_t femu_server_http1_route_count(femu_server_table_t table);
+femu_server_http1_route_fn_t femu_server_http1_route_at(femu_server_table_t table, size_t index);
+size_t femu_server_grpc_unary_route_count(void);
+femu_server_grpc_unary_route_fn_t femu_server_grpc_unary_route_at(size_t index);
+
+/* Entries (each defined in the file it names). */
+/* femu_rules_report.c */
+bool femu_rules_report_control_route(femu_server_t *srv,
+                                     const femu_http1_req_t *req,
+                                     bool control_token_ok,
+                                     femu_i128_t now,
+                                     femu_server_route_reply_t *reply);
+bool femu_rules_report_data_route(femu_server_t *srv,
+                                  const femu_http1_req_t *req,
+                                  bool control_token_ok,
+                                  femu_i128_t now,
+                                  femu_server_route_reply_t *reply);
 
 #endif
