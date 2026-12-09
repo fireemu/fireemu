@@ -2283,6 +2283,70 @@ static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) {
   return out;
 }
 
+/* Production's text for a document name the parser refused, or NULL where none is known (reference adapter-grpc
+ * `decode.rs` `observed_document_path_error` over core-firestore `path.rs` `DocumentPath::parse` and core-types
+ * `ids.rs` `validate_path_segment`). The first fault decides, in the reference's order: an odd number of segments;
+ * then each segment in turn (empty, over 1500 bytes, a control character, `.` or `..`, `__.*__`), worded only for a
+ * collection id; then more than 100 collections; then a name charged more than 6144 bytes. A name longer than
+ * 8192 bytes is not quoted back. */
+static const char *fs_doc_name_refusal(femu_arena_t *arena, femu_slice_t name) {
+  static const char kProjects[] = "projects/";
+  if (name.ptr == NULL || name.len < sizeof(kProjects) - 1U || memcmp(name.ptr, kProjects, sizeof(kProjects) - 1U) != 0) {
+    return NULL;
+  }
+  size_t after_db = fs_after_first(name, sizeof(kProjects) - 1U, "/databases/");
+  size_t start = after_db <= name.len ? fs_after_first(name, after_db, "/documents/") : after_db;
+  if (start >= name.len) return NULL;
+  bool quotable = name.len <= 8192U;
+  int name_len = (int)name.len;
+  size_t segments = 1U;
+  for (size_t i = start; i < name.len; i++) segments += name.ptr[i] == '/' ? 1U : 0U;
+  if ((segments & 1U) != 0U) {
+    return quotable ? fs_fmt(arena, "Document name \"%.*s\" lacks \"/\" at index %zu.", name_len, (const char *)name.ptr, name.len)
+                    : NULL;
+  }
+  size_t seg_start = start;
+  size_t index = 0U;
+  for (size_t i = start; i <= name.len; i++) {
+    if (i != name.len && name.ptr[i] != '/') continue;
+    femu_slice_t seg = femu_slice_from_bytes(name.ptr + seg_start, i - seg_start);
+    bool collection = (index & 1U) == 0U;
+    if (seg.len == 0U) return NULL;
+    if (seg.len > FEMU_MAX_ID_UTF8_BYTES) {
+      return collection ? "The key path element kind is longer than 1500 bytes." : NULL;
+    }
+    femu_path_err_t fault = femu_firestore_validate_id(seg);
+    if (fault == FEMU_PATH_ERR_DOT_RESERVED) {
+      return collection && quotable
+                 ? fs_fmt(arena, "Document name \"%.*s\" contains a collection id \"%.*s\" at index %zu.", name_len,
+                          (const char *)name.ptr, (int)seg.len, (const char *)seg.ptr, seg_start)
+                 : NULL;
+    }
+    if (fault == FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED) {
+      return collection ? fs_fmt(arena, "Collection id \"%.*s\" is invalid because it is reserved.", (int)seg.len,
+                                 (const char *)seg.ptr)
+                        : NULL;
+    }
+    if (fault != FEMU_PATH_OK) return NULL;
+    seg_start = i + 1U;
+    index++;
+  }
+  if (segments / 2U > FEMU_MAX_SUBCOLLECTION_DEPTH) return "Key path is too long. Cannot exceed 100 elements.";
+  if (name.len - start + 17U > FEMU_MAX_DOCUMENT_NAME_BYTES) return "The document name is longer than 6144 bytes.";
+  return NULL;
+}
+
+/* `femu_firestore_parse_document_path` for a name a request gave: a refusal leaves production's text for it (when
+ * one is known) where `fs_err_text` finds it under the strict profile. */
+static femu_path_err_t fs_parse_doc_name(femu_arena_t *arena, femu_slice_t name, femu_doc_path_view_t *out_view) {
+  femu_path_err_t err = femu_firestore_parse_document_path(name, out_view);
+  if (err != FEMU_PATH_OK) {
+    const char *text = fs_doc_name_refusal(arena, name);
+    if (text != NULL) s_fs_decode_detail = text;
+  }
+  return err;
+}
+
 /* Whether an end user's request is refused because no Firestore ruleset is loaded (reference `rules.rs`
  * `without_ruleset`): production refuses every client request to a database without a `cloud.firestore` release
  * with its usual denial (the strict profile); the official emulator allows it (the emulator profile). */
@@ -2479,7 +2543,7 @@ femu_svc_err_t femu_fs_get_doc(femu_services_t *svc,
                                femu_arena_t *arena,
                                femu_fs_doc_t *out_doc) {
   femu_doc_path_view_t vw;
-  if (femu_firestore_parse_document_path(doc_name, &vw) != FEMU_PATH_OK) {
+  if (fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   bool exists = false;
@@ -2526,7 +2590,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
                                   femu_fs_doc_t *out_doc) {
   femu_doc_path_view_t vw;
   if (fields_map == NULL || fields_map->kind != FEMU_VAL_MAP ||
-      femu_firestore_parse_document_path(doc_name, &vw) != FEMU_PATH_OK ||
+      fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK ||
       !validate_fields_map_write(fields_map) ||
       !fs_document_within_size_limit(doc_name, fields_map)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -2610,7 +2674,7 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
                                   femu_fs_doc_t *out_doc) {
   femu_doc_path_view_t vw;
   if (fields_map == NULL || fields_map->kind != FEMU_VAL_MAP ||
-      femu_firestore_parse_document_path(doc_name, &vw) != FEMU_PATH_OK ||
+      fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK ||
       !validate_fields_map_write(fields_map)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
@@ -2736,7 +2800,7 @@ femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
                                   femu_i128_t now,
                                   femu_arena_t *arena) {
   femu_doc_path_view_t vw;
-  if (femu_firestore_parse_document_path(doc_name, &vw) != FEMU_PATH_OK) {
+  if (fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   bool exists = false;
@@ -8077,7 +8141,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     const fs_write_op_t *op = &ops[i];
     memset(&staged[i], 0, sizeof(staged[i]));
     /* Validate operation shape & transaction requirement BEFORE reading document or checking preconditions */
-    if (femu_firestore_parse_document_path(op->doc_name, &staged[i].vw) != FEMU_PATH_OK ||
+    if (fs_parse_doc_name(arena, op->doc_name, &staged[i].vw) != FEMU_PATH_OK ||
         !femu_slice_eq(staged[i].vw.project_id, proj) ||
         !femu_slice_eq(staged[i].vw.database_id, db)) {
       femu_btree_destroy(out_final_tree);
@@ -9792,7 +9856,7 @@ static femu_svc_err_t fs_batch_write_check(femu_slice_t proj,
                                            femu_arena_t *arena) {
   for (size_t i = 0U; i < wcnt; i++) {
     femu_doc_path_view_t vw;
-    if (femu_firestore_parse_document_path(ops[i].doc_name, &vw) != FEMU_PATH_OK ||
+    if (fs_parse_doc_name(arena, ops[i].doc_name, &vw) != FEMU_PATH_OK ||
         !femu_slice_eq(vw.project_id, proj) || !femu_slice_eq(vw.database_id, db) ||
         !fs_mask_paths_are_valid(&ops[i].update_mask)) {
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -12019,7 +12083,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
         bg_names[i] = jdocs->u.array_val.items[i].u.str_val;
         femu_doc_path_view_t dvw;
-        if (femu_firestore_parse_document_path(jdocs->u.array_val.items[i].u.str_val, &dvw) != FEMU_PATH_OK ||
+        if (fs_parse_doc_name(arena, jdocs->u.array_val.items[i].u.str_val, &dvw) != FEMU_PATH_OK ||
             !femu_slice_eq(dvw.project_id, proj) ||
             !femu_slice_eq(dvw.database_id, db)) {
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
@@ -12350,7 +12414,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
 
         femu_doc_path_view_t dvw;
-        if (femu_firestore_parse_document_path(doc_name, &dvw) != FEMU_PATH_OK) {
+        if (fs_parse_doc_name(arena, doc_name, &dvw) != FEMU_PATH_OK) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
         bool exists = false;
@@ -14463,9 +14527,9 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     }
 
     femu_doc_path_view_t dvw;
-    if (femu_firestore_parse_document_path(doc_name, &dvw) != FEMU_PATH_OK) {
+    if (fs_parse_doc_name(arena, doc_name, &dvw) != FEMU_PATH_OK) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid document path";
+      *out_grpc_msg = fs_err_text(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid document path");
       return true;
     }
     femu_tx_entry_t *rtx = NULL;
@@ -15187,10 +15251,10 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
           (void)FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)pb_req.ptr, lim, pos, lim, &pf, &pl);
           dnames[di] = femu_slice_from_bytes(pb_req.ptr + pf, (size_t)(pl - pf));
           femu_doc_path_view_t dvw;
-          if (femu_firestore_parse_document_path(dnames[di], &dvw) != FEMU_PATH_OK ||
+          if (fs_parse_doc_name(arena, dnames[di], &dvw) != FEMU_PATH_OK ||
               !femu_slice_eq(dvw.project_id, proj) || !femu_slice_eq(dvw.database_id, db)) {
             *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-            *out_grpc_msg = "Invalid document path";
+            *out_grpc_msg = fs_err_text(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid document path");
             return true;
           }
           di++;
@@ -16363,7 +16427,7 @@ static femu_svc_err_t eval_listen_target_view(femu_services_t *svc,
     for (size_t i = 0U; i < t->doc_count; i++) {
       femu_slice_t dn = femu_slice_from_bytes((const uint8_t *)t->doc_names[i], t->doc_name_lens[i]);
       femu_doc_path_view_t dvw;
-      if (femu_firestore_parse_document_path(dn, &dvw) != FEMU_PATH_OK ||
+      if (fs_parse_doc_name(arena, dn, &dvw) != FEMU_PATH_OK ||
           !femu_slice_eq(dvw.project_id, proj) || !femu_slice_eq(dvw.database_id, db)) {
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }

@@ -14,7 +14,8 @@
   X(test_strict_firestore_4_index_properties) \
   X(test_strict_firestore_4_rules_many_siblings) \
   X(test_strict_firestore_4_session_signed_tokens) \
-  X(test_strict_firestore_4_rules_before_preconditions)
+  X(test_strict_firestore_4_rules_before_preconditions) \
+  X(test_strict_firestore_4_document_name_refusals)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -1909,4 +1910,150 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_before_precondition
     CHECK(sf4_commit(&c, "owner", "own/alice/docs/x", kAbsent, NULL, NULL, &rb) == 409U);
     sf_close(&c);
   }
+}
+
+/* --- Production's wording for a document name it refuses --- */
+
+/* `count` copies of `fill` appended to `out` at `n`. */
+static size_t sf4_fill(char *out, size_t cap, size_t n, char fill, size_t count) {
+  CHECK(n + count < cap);
+  memset(out + n, fill, count);
+  out[n + count] = '\0';
+  return n + count;
+}
+
+/* The answers to one relative document name: a commit that writes it and a batchGet that reads it, as the owner.
+ * Both must answer `status`; with `text` both bodies must hold it, and without it neither holds production wording
+ * (`"message":"Invalid argument"` is the generic text). Returns whether all of that held. */
+static bool sf4_name_case(sf_ctx_t *c, const char *relative, uint16_t status, const char *text) {
+  size_t cap = strlen(relative) + 512U;
+  char *body = (char *)malloc(cap);
+  CHECK(body != NULL);
+  femu_slice_t rb;
+  bool ok = true;
+  snprintf(body, cap, "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "%s\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}}}]}", relative);
+  uint16_t got = fsc_req(&c->svc, &c->arena, c->now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb);
+  ok = ok && got == status && (text == NULL || fsc_has(rb, text));
+  if (status == 400U && text == NULL) ok = ok && fsc_has(rb, "\"Invalid argument\"");
+  snprintf(body, cap, "{\"documents\":[\"" SF4_NAME "%s\"]}", relative);
+  got = fsc_req(&c->svc, &c->arena, c->now, "POST", FSC_DOCS ":batchGet", "", "owner", body, &rb);
+  ok = ok && got == status && (text == NULL || fsc_has(rb, text));
+  if (!ok) fprintf(stderr, "name case %.60s (%zu bytes): expected %u %s, last answer %u %.*s\n", relative, strlen(relative),
+                   status, text != NULL ? text : "(generic)", got, (int)(rb.len < 300U ? rb.len : 300U), (const char *)rb.ptr);
+  free(body);
+  return ok;
+}
+
+/* Reference `fireemu-adapter-grpc/src/decode.rs` `observed_document_path_error` (101-146) over
+ * `fireemu-core-firestore/src/path.rs` `DocumentPath::parse` (79-131) and `fireemu-core-types/src/ids.rs`
+ * `validate_path_segment` (103-126): the first fault found decides, in the order odd segment count, then each
+ * segment in turn (empty, over 1500 bytes, control character, `.`/`..`, `__.*__`), then more than 100 collections,
+ * then a name charged more than 6144 bytes (its relative bytes plus 17). Production's wording is known for a
+ * collection id's faults, the odd count, the depth and the length; the rest keeps the generic text.
+ * The limits themselves are the same in both profiles; only the strict profile words them. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_document_name_refusals(void) {
+  enum { CAP = 20000 };
+  char *rel = (char *)malloc(CAP);
+  char *text = (char *)malloc(CAP + 256);
+  CHECK(rel != NULL && text != NULL);
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    size_t n;
+#define SF4_WORDED(text_) (strict ? (text_) : NULL)
+
+    /* A collection id of 1500 bytes is written; 1501 is refused. A document id's length has no wording. */
+    n = sf4_fill(rel, CAP, 0U, 'c', 1500U);
+    (void)sf4_appendf(rel, CAP, n, "/d");
+    CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    n = sf4_fill(rel, CAP, 0U, 'c', 1501U);
+    (void)sf4_appendf(rel, CAP, n, "/d");
+    CHECK(sf4_name_case(&c, rel, 400U, SF4_WORDED("The key path element kind is longer than 1500 bytes.")));
+    n = sf4_appendf(rel, CAP, 0U, "a/b/");
+    n = sf4_fill(rel, CAP, n, 'c', 1501U);
+    (void)sf4_appendf(rel, CAP, n, "/d");
+    CHECK(sf4_name_case(&c, rel, 400U, SF4_WORDED("The key path element kind is longer than 1500 bytes.")));
+    n = sf4_appendf(rel, CAP, 0U, "c/");
+    n = sf4_fill(rel, CAP, n, 'd', 1500U);
+    CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    n = sf4_appendf(rel, CAP, 0U, "c/");
+    n = sf4_fill(rel, CAP, n, 'd', 1501U);
+    CHECK(sf4_name_case(&c, rel, 400U, NULL));
+
+    /* 100 collections deep is written; 101 is refused. */
+    n = 0U;
+    for (int i = 0; i < 100; i++) n = sf4_appendf(rel, CAP, n, "%sc/d", i == 0 ? "" : "/");
+    CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    (void)sf4_appendf(rel, CAP, n, "/c/d");
+    CHECK(sf4_name_case(&c, rel, 400U, SF4_WORDED("Key path is too long. Cannot exceed 100 elements.")));
+
+    /* A name charged 6144 bytes (6127 relative bytes) is written; one more byte is refused. */
+    n = 0U;
+    for (int i = 0; i < 4; i++) {
+      n = sf4_appendf(rel, CAP, n, "%sc/", i == 0 ? "" : "/");
+      n = sf4_fill(rel, CAP, n, 'd', 1500U);
+    }
+    n = sf4_appendf(rel, CAP, n, "/c/");
+    CHECK(n < 6127U);
+    size_t tail = 6127U - n;
+    n = sf4_fill(rel, CAP, n, 'e', tail);
+    CHECK(strlen(rel) == 6127U);
+    CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    (void)sf4_fill(rel, CAP, n, 'e', 1U);
+    CHECK(sf4_name_case(&c, rel, 400U, SF4_WORDED("The document name is longer than 6144 bytes.")));
+
+    /* `.` and `..` as a collection id, with the byte offset of the segment in the whole name (the prefix is 42). */
+    CHECK(sf4_name_case(&c, "./x", 400U,
+                        SF4_WORDED("Document name \\\"" SF4_NAME "./x\\\" contains a collection id \\\".\\\" at index 42.")));
+    CHECK(sf4_name_case(&c, "../x", 400U,
+                        SF4_WORDED("Document name \\\"" SF4_NAME "../x\\\" contains a collection id \\\"..\\\" at index 42.")));
+    CHECK(sf4_name_case(&c, "ab/cde/./x", 400U,
+                        SF4_WORDED("Document name \\\"" SF4_NAME "ab/cde/./x\\\" contains a collection id \\\".\\\" at index 49.")));
+    CHECK(sf4_name_case(&c, "c/.", 400U, NULL));
+    CHECK(sf4_name_case(&c, "c/..", 400U, NULL));
+    /* A reserved collection id; a reserved document id has no wording. */
+    CHECK(sf4_name_case(&c, "__reserved__/x", 400U, SF4_WORDED("Collection id \\\"__reserved__\\\" is invalid because it is reserved.")));
+    CHECK(sf4_name_case(&c, "a/b/__c__/x", 400U, SF4_WORDED("Collection id \\\"__c__\\\" is invalid because it is reserved.")));
+    CHECK(sf4_name_case(&c, "c/__x__", 400U, NULL));
+    /* An odd number of segments names a collection: the fault is at the end of the name, whatever its segments are. */
+    CHECK(sf4_name_case(&c, "bad/inside/x", 400U,
+                        SF4_WORDED("Document name \\\"" SF4_NAME "bad/inside/x\\\" lacks \\\"/\\\" at index 54.")));
+    CHECK(sf4_name_case(&c, "c", 400U, SF4_WORDED("Document name \\\"" SF4_NAME "c\\\" lacks \\\"/\\\" at index 43.")));
+    CHECK(sf4_name_case(&c, "__r__/x/.", 400U,
+                        SF4_WORDED("Document name \\\"" SF4_NAME "__r__/x/.\\\" lacks \\\"/\\\" at index 51.")));
+    /* The first faulty segment decides: an over-long collection id before a dot, a dot before a reserved id. */
+    n = sf4_fill(rel, CAP, 0U, 'c', 1501U);
+    (void)sf4_appendf(rel, CAP, n, "/d/./x");
+    CHECK(sf4_name_case(&c, rel, 400U, SF4_WORDED("The key path element kind is longer than 1500 bytes.")));
+    CHECK(sf4_name_case(&c, "./x/__r__/y", 400U,
+                        SF4_WORDED("Document name \\\"" SF4_NAME "./x/__r__/y\\\" contains a collection id \\\".\\\" at index 42.")));
+    CHECK(sf4_name_case(&c, "c//__r__/y", 400U, NULL));
+    CHECK(sf4_name_case(&c, "c/\\u0001/__r__/y", 400U, NULL));
+    CHECK(sf4_name_case(&c, "\\u0000/x", 400U, NULL));
+    CHECK(sf4_name_case(&c, "c\\u007f/x", 400U, NULL));
+    /* A name longer than 8192 bytes is not quoted back: the dot and the odd count keep the generic text there. */
+    n = sf4_appendf(rel, CAP, 0U, "./x");
+    for (int i = 0; i < 6; i++) {
+      n = sf4_appendf(rel, CAP, n, "/c/");
+      n = sf4_fill(rel, CAP, n, 'd', 1400U);
+    }
+    CHECK(sf4_name_case(&c, rel, 400U, NULL));
+    (void)sf4_appendf(rel, CAP, n, "/c");
+    CHECK(sf4_name_case(&c, rel, 400U, NULL));
+    /* The document REST routes word the same refusals. */
+    n = sf4_appendf(text, CAP, 0U, FSC_DOCS "/");
+    n = sf4_fill(text, CAP, n, 'c', 1501U);
+    (void)sf4_appendf(text, CAP, n, "/d");
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", text, "", "owner", NULL, &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? "The key path element kind is longer than 1500 bytes." : "\"Invalid argument\""));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", text, "", "owner", "{\"fields\":{}}", &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? "The key path element kind is longer than 1500 bytes." : "\"Invalid argument\""));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", text, "", "owner", NULL, &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? "The key path element kind is longer than 1500 bytes." : "\"Invalid argument\""));
+#undef SF4_WORDED
+    sf_close(&c);
+  }
+  free(text);
+  free(rel);
 }
