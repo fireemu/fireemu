@@ -263,6 +263,26 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_implicit_database(void) {
     /* Declarations are ids: an invalid one is refused, and the table is bounded. */
     CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("Bad_Id")));
     CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("")));
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abc")));
+    CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcd")));
+    for (int i = 2; i < 16; i++) {
+      char id[16];
+      snprintf(id, sizeof(id), "db-%d", i);
+      CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr(id)));
+    }
+    CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("db-16")));
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("db-15")));
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/db-15/documents/c/a", &msg) == 5U);
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/db-16/documents/c/a", &msg) == 5U);
+    CHECK((msg != NULL && strncmp(msg, "The database db-16 does not exist", 33U) == 0) == (strict != 0));
+    /* With `projects.unknownProjects` `refuse` (strict only) another project is production's PERMISSION_DENIED. */
+    c.svc.project_id = femu_slice_from_cstr("p1");
+    c.svc.profile.refuse_unknown_projects = true;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", "/v1/projects/p2/databases/(default)/documents/c/a", "", "owner", NULL,
+                  &rb) == (strict ? 403U : 404U));
+    if (strict) CHECK(fsc_has(rb, "Permission denied on resource project p2."));
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p2/databases/(default)/documents/c/a", &msg) == (strict ? 7U : 5U));
+    CHECK(sf_grpc_get(&c, "Bearer owner", FSC_NAME "/c/a", &msg) == 0U);
     sf_close(&c);
   }
 }
