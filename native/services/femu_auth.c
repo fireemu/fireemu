@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_pwhash.h"
 
 #include <math.h>
 #include <time.h>
@@ -3313,9 +3314,177 @@ static bool auth_admin_create(femu_services_t *svc,
   return true;
 }
 
-/* --- Admin `accounts:batchCreate` (`admin_batch_create`, emulator profile) --- */
+/* --- Admin `accounts:batchCreate` (`admin_batch_create`) --- */
 
 #define FEMU_AUTH_BATCH_MAX_ROWS 1000U
+
+/* A proto3 JSON decoding refusal as production sends it (reference `proto_field_error`): the gRPC status name, an
+ * `errors` entry without a domain, and a `BadRequest` violation naming the proto field. */
+static bool auth_reply_proto_field_error(femu_arena_t *arena,
+                                         femu_slice_t field,
+                                         femu_slice_t message,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_content_type,
+                                         femu_slice_t *out_body) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 4U * message.len + 2U * field.len + 256U);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
+  (void)femu_sbuf_put_json_str(&b, message);
+  (void)femu_sbuf_puts(&b, ",\"errors\":[{\"message\":");
+  (void)femu_sbuf_put_json_str(&b, message);
+  (void)femu_sbuf_puts(&b, ",\"reason\":\"invalid\"}],\"status\":\"INVALID_ARGUMENT\"");
+  (void)femu_sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":");
+  (void)femu_sbuf_put_json_str(&b, field);
+  (void)femu_sbuf_puts(&b, ",\"description\":");
+  (void)femu_sbuf_put_json_str(&b, message);
+  (void)femu_sbuf_puts(&b, "}]}]}}");
+  if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, AUTH_OUT);
+  *out_status = 400U;
+  *out_reason = "Bad Request";
+  *out_content_type = "application/json";
+  return true;
+}
+
+static bool auth_batch_has_prefix(femu_slice_t text, femu_slice_t prefix) {
+  return text.len >= prefix.len && memcmp(text.ptr, prefix.ptr, prefix.len) == 0;
+}
+
+/* A decimal `i64` as Rust's `str::parse` reads it: an optional sign, then digits, no overflow. */
+static bool auth_text_i64(femu_slice_t text, int64_t *out) {
+  size_t i = 0U;
+  bool negative = false;
+  if (text.len > 0U && (text.ptr[0] == '+' || text.ptr[0] == '-')) {
+    negative = text.ptr[0] == '-';
+    i = 1U;
+  }
+  if (i == text.len) return false;
+  uint64_t magnitude = 0ULL;
+  uint64_t limit = negative ? (uint64_t)INT64_MAX + 1ULL : (uint64_t)INT64_MAX;
+  for (; i < text.len; i++) {
+    if (text.ptr[i] < '0' || text.ptr[i] > '9') return false;
+    uint64_t digit = (uint64_t)(text.ptr[i] - '0');
+    if (magnitude > (limit - digit) / 10ULL) return false;
+    magnitude = magnitude * 10ULL + digit;
+  }
+  *out = negative ? (magnitude == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)magnitude) : (int64_t)magnitude;
+  return true;
+}
+
+/* A row's millisecond timestamp (`createdAt`, `lastLoginAt`): an integer or its decimal text. `*present` is false
+ * for an absent or null member; `false` for a value that is neither. */
+static bool auth_batch_millis(const femu_json_val_t *row, const char *name, bool *present, int64_t *out) {
+  const femu_json_val_t *v = row->kind == FEMU_JSON_OBJECT ? femu_json_object_get(row, femu_slice_from_cstr(name)) : NULL;
+  *present = false;
+  if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
+  *present = true;
+  if (v->kind == FEMU_JSON_INT64) {
+    *out = v->u.int64_val;
+    return true;
+  }
+  return v->kind == FEMU_JSON_STRING && auth_text_i64(v->u.str_val, out);
+}
+
+/* Strict: the int64 and bytes fields of the rows are decoded with the request, before any row is judged
+ * (`decode_batch_rows`); a malformed one refuses the whole request. `true` when a reply was written. A hash in the
+ * emulator's `fakeHash:` form is not bytes to decode. */
+static bool auth_batch_rows_undecodable(const femu_json_val_t *rows,
+                                        femu_arena_t *arena,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_content_type,
+                                        femu_slice_t *out_body) {
+  static const char *const kMillis[2][2] = {{"createdAt", "created_at"}, {"lastLoginAt", "last_login_at"}};
+  static const char *const kBytes[2][2] = {{"passwordHash", "password"}, {"salt", "salt"}};
+  for (size_t i = 0U; i < rows->u.array_val.count; i++) {
+    const femu_json_val_t *row = &rows->u.array_val.items[i];
+    if (row->kind != FEMU_JSON_OBJECT) continue;
+    const char *type = NULL;
+    const char *member = NULL;
+    const femu_json_val_t *value = NULL;
+    for (size_t k = 0U; k < 2U && type == NULL; k++) {
+      bool present;
+      int64_t millis;
+      if (auth_batch_millis(row, kMillis[k][0], &present, &millis)) continue;
+      type = "TYPE_INT64";
+      member = kMillis[k][1];
+      value = femu_json_object_get(row, femu_slice_from_cstr(kMillis[k][0]));
+    }
+    for (size_t k = 0U; k < 2U && type == NULL; k++) {
+      const femu_json_val_t *v = femu_json_object_get(row, femu_slice_from_cstr(kBytes[k][0]));
+      if (v == NULL || v->kind != FEMU_JSON_STRING || auth_batch_has_prefix(v->u.str_val, femu_slice_from_cstr("fakeHash:")) ||
+          femu_pwhash_base64_valid(v->u.str_val)) {
+        continue;
+      }
+      type = "TYPE_BYTES";
+      member = kBytes[k][1];
+      value = v;
+    }
+    if (type == NULL) continue;
+    char field[64];
+    int fn = snprintf(field, sizeof(field), "users[%zu].%s", i, member);
+    femu_sbuf_t msg;
+    femu_sbuf_init(&msg, arena, 160U);
+    (void)femu_sbuf_puts(&msg, "Invalid value at '");
+    (void)femu_sbuf_put(&msg, field, (size_t)fn);
+    (void)femu_sbuf_puts(&msg, "' (");
+    (void)femu_sbuf_puts(&msg, type);
+    (void)femu_sbuf_puts(&msg, "), ");
+    if (type[5] == 'B') {
+      (void)femu_sbuf_puts(&msg, "Base64 decoding failed for ");
+      auth_put_rust_debug_str(&msg, value->u.str_val);
+    } else {
+      femu_slice_t text;
+      if (femu_json_write(value, arena, &text) != FEMU_JSON_OK) {
+        femu_sbuf_free(&msg);
+        return auth_reply_oom(arena, AUTH_OUT);
+      }
+      (void)femu_sbuf_put(&msg, text.ptr, text.len);
+    }
+    femu_slice_t message;
+    if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+    return auth_reply_proto_field_error(arena, femu_slice_from_bytes((const uint8_t *)field, (size_t)fn), message, AUTH_OUT);
+  }
+  return false;
+}
+
+typedef struct {
+  femu_slice_t key; /* the address in its canonical form */
+  size_t index;
+} auth_batch_email_t;
+
+static int auth_batch_email_cmp(const void *pa, const void *pb) {
+  const auth_batch_email_t *a = (const auth_batch_email_t *)pa;
+  const auth_batch_email_t *b = (const auth_batch_email_t *)pb;
+  size_t shared = a->key.len < b->key.len ? a->key.len : b->key.len;
+  int order = shared > 0U ? memcmp(a->key.ptr, b->key.ptr, shared) : 0;
+  if (order != 0) return order;
+  if (a->key.len != b->key.len) return a->key.len < b->key.len ? -1 : 1;
+  return a->index < b->index ? -1 : (a->index > b->index ? 1 : 0);
+}
+
+/* Strict with `sanityCheck`: the first row whose address an earlier row of the request already names, compared in
+ * canonical form (`production_batch_request_refusal`). `*out_row` is the row count when there is none; `false`
+ * when out of memory. Sorted, so a request of any size is judged in O(n log n). */
+static bool auth_batch_repeated_email(const femu_json_val_t *rows, femu_arena_t *arena, size_t *out_row) {
+  size_t count = rows->u.array_val.count, used = 0U;
+  *out_row = count;
+  auth_batch_email_t *seen = (auth_batch_email_t *)femu_arena_calloc(arena, count, sizeof(auth_batch_email_t));
+  if (seen == NULL) return false;
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t email = auth_json_str_member(&rows->u.array_val.items[i], "email");
+    if (email.len == 0U) continue;
+    femu_slice_t key = auth_email_key(arena, email);
+    if (key.ptr == NULL) return false;
+    seen[used].key = key;
+    seen[used++].index = i;
+  }
+  if (used > 1U) qsort(seen, used, sizeof(seen[0]), auth_batch_email_cmp);
+  for (size_t i = 1U; i < used; i++) {
+    if (femu_slice_eq(seen[i].key, seen[i - 1U].key) && seen[i].index < *out_row) *out_row = seen[i].index;
+  }
+  return true;
+}
 
 static void auth_put_row_error(femu_sbuf_t *errors, size_t index, femu_slice_t local_id, const char *message) {
   char head[48];
@@ -3428,10 +3597,77 @@ static const char *auth_batch_row_factors(const femu_json_val_t *row,
   return femu_sbuf_finish_arena(&b, &rec->mfa_factors_json) ? NULL : "";
 }
 
-/* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). A
- * password hash in the row is not imported: this emulator cannot verify a foreign hash, so the account is
- * created without a password. */
-static const char *auth_batch_row_user(const femu_json_val_t *row,
+/* `validate_imported_password`: production stores a raw password below the minimum length; the maximum and the
+ * control-character refusal are local bounds. */
+static const char *auth_imported_password_refusal(femu_slice_t pw) {
+  if (auth_utf16_units(pw) > 4096U) return "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Password cannot be longer than 4096 characters";
+  if (auth_has_control_character(pw)) return "WEAK_PASSWORD : Password should be at least 6 characters";
+  return NULL;
+}
+
+/* Strict: the password credential of an imported row (`batch_row_password`, `batch_row_imported_hash`), or the
+ * row's refusal ("" when out of memory). A `rawPassword`, or a hash in the emulator's reversible `fakeHash` form,
+ * is stored as this emulator's own digest; any other hash is kept with the request's spec (`spec`, NULL when the
+ * request names no algorithm: such a hash is a credential no password matches) and checked at sign-in. An empty
+ * hash is no credential. Production stamps an imported password, raw or hashed, with the import time. */
+static const char *auth_batch_row_password(const femu_services_t *svc,
+                                           const femu_json_val_t *row,
+                                           const femu_pwhash_spec_t *spec,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena,
+                                           auth_user_rec_t *rec) {
+  femu_slice_t raw, hash_text, salt_text;
+  femu_slice_t plain = femu_slice_from_bytes(NULL, 0U);
+  if (!auth_opt_str(row, "rawPassword", &raw) || !auth_opt_str(row, "passwordHash", &hash_text) ||
+      !auth_opt_str(row, "salt", &salt_text)) {
+    return "INVALID_ARGUMENT : a member has the wrong type";
+  }
+  static const char kFake[] = "fakeHash:salt=";
+  static const char kFakePassword[] = ":password=";
+  if (raw.ptr != NULL) {
+    const char *refusal = auth_imported_password_refusal(raw);
+    if (refusal != NULL) return refusal;
+    plain = raw;
+  } else if (hash_text.ptr == NULL) {
+    return NULL;
+  } else if (auth_batch_has_prefix(hash_text, femu_slice_from_cstr(kFake))) {
+    size_t at = sizeof(kFake) - 1U;
+    size_t mark = sizeof(kFakePassword) - 1U;
+    while (at + mark <= hash_text.len && memcmp(hash_text.ptr + at, kFakePassword, mark) != 0) at++;
+    if (at + mark <= hash_text.len) {
+      plain = femu_slice_from_bytes(hash_text.ptr + at + mark, hash_text.len - at - mark);
+      if (plain.ptr == NULL) plain = femu_slice_from_cstr("");
+      const char *refusal = auth_registration_password_refusal(plain);
+      if (refusal != NULL) return refusal;
+    }
+  }
+  if (plain.ptr != NULL) {
+    char *hex = (char *)femu_arena_alloc(arena, 65U);
+    if (hex == NULL) return "";
+    auth_hash_password_hex(svc, plain, hex);
+    rec->password_hash = femu_slice_from_bytes((const uint8_t *)hex, 64U);
+  } else {
+    femu_slice_t hash, salt = femu_slice_from_cstr("");
+    if (!femu_pwhash_base64_valid(hash_text)) return "INVALID_PASSWORD_HASH";
+    if (!femu_pwhash_base64_decode(hash_text, arena, &hash)) return "";
+    if (hash.len == 0U) return NULL;
+    if (salt_text.ptr != NULL) {
+      if (!femu_pwhash_base64_valid(salt_text)) return "INVALID_SALT";
+      if (!femu_pwhash_base64_decode(salt_text, arena, &salt)) return "";
+    }
+    if (!auth_imported_hash_encode(spec, hash, salt, arena, &rec->password_hash)) return "";
+  }
+  rec->has_password_updated_at = true;
+  rec->password_updated_at_ms = auth_instant_millis(now);
+  return NULL;
+}
+
+/* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
+ * profile imports no password and stamps the import's instant; strict (`svc` strict) takes the row's password
+ * credential and its `createdAt` and `lastLoginAt`. */
+static const char *auth_batch_row_user(const femu_services_t *svc,
+                                       const femu_json_val_t *row,
+                                       const femu_pwhash_spec_t *spec,
                                        femu_i128_t now,
                                        femu_arena_t *arena,
                                        auth_user_rec_t *rec) {
@@ -3473,6 +3709,17 @@ static const char *auth_batch_row_user(const femu_json_val_t *row,
   if (refusal == NULL) refusal = auth_batch_row_factors(row, now, arena, rec);
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
+  if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
+  refusal = auth_batch_row_password(svc, row, spec, now, arena, rec);
+  if (refusal != NULL) return refusal;
+  /* The row's own times (`millis_field`); `validSince` stays the import's second. */
+  bool present = false;
+  int64_t millis = 0;
+  if (auth_batch_millis(row, "createdAt", &present, &millis) && present) rec->created_at_ms = millis;
+  if (auth_batch_millis(row, "lastLoginAt", &present, &millis) && present) {
+    rec->has_last_login_at = true;
+    rec->last_login_at_ms = millis;
+  }
   return NULL;
 }
 
@@ -3492,6 +3739,7 @@ static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
              (int)(rec->email.len > 320U ? 320U : rec->email.len), (const char *)rec->email.ptr);
     return why;
   }
+  /* Strict passes `allow_overwrite`: production upserts by localId whatever the request says. */
   if (exists && !allow_overwrite) return "localId belongs to an existing account - can not overwrite.";
   if (rec->phone_number.len > 0U && auth_index_names(tree, auth_phone_key(arena, rec->phone_number), &owner) &&
       !femu_slice_eq(owner, rec->uid)) {
@@ -3522,7 +3770,9 @@ static bool auth_admin_batch_create(femu_services_t *svc,
   if (rows == NULL || rows->kind != FEMU_JSON_ARRAY || rows->u.array_val.count == 0U) {
     return auth_reply_invalid(arena, "MISSING_USER_ACCOUNT", out_status, out_reason, out_content_type, out_body);
   }
-  if (rows->u.array_val.count > FEMU_AUTH_BATCH_MAX_ROWS) {
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  /* Production takes more than 1000 rows (sandbox recording, `import-1001`); the request's size is its bound. */
+  if (!strict && rows->u.array_val.count > FEMU_AUTH_BATCH_MAX_ROWS) {
     return auth_reply_invalid(arena, "INVALID_ARGUMENT : at most 1000 users can be imported at once", out_status,
                               out_reason, out_content_type, out_body);
   }
@@ -3530,8 +3780,36 @@ static bool auth_admin_batch_create(femu_services_t *svc,
     return auth_reply_invalid(arena, "INVALID_ARGUMENT : allowOverwrite must be a boolean", out_status, out_reason,
                               out_content_type, out_body);
   }
-  if (!allow_overwrite && auth_batch_duplicate_local_id(rows, why, sizeof(why))) {
+  if (!strict && !allow_overwrite && auth_batch_duplicate_local_id(rows, why, sizeof(why))) {
     return auth_reply_invalid(arena, why, out_status, out_reason, out_content_type, out_body);
+  }
+  femu_pwhash_spec_t spec;
+  bool has_spec = false;
+  if (strict) {
+    /* `production_batch_request_refusal`, `decode_batch_rows`, then the hash algorithm and its parameters, which
+     * apply to every row: each refuses the whole request before anything is imported. */
+    const femu_json_val_t *sanity = femu_json_object_get(jb, femu_slice_from_cstr("sanityCheck"));
+    if (sanity != NULL && sanity->kind == FEMU_JSON_BOOL && sanity->u.bool_val) {
+      size_t repeated = 0U;
+      if (!auth_batch_repeated_email(rows, arena, &repeated)) return auth_reply_oom(arena, AUTH_OUT);
+      if (repeated < rows->u.array_val.count) {
+        femu_slice_t email = auth_json_str_member(&rows->u.array_val.items[repeated], "email");
+        char *message = (char *)femu_arena_alloc(arena, email.len + 32U);
+        if (message == NULL) return auth_reply_oom(arena, AUTH_OUT);
+        int n = snprintf(message, 32U, "DUPLICATE_EMAIL : ");
+        memcpy(message + n, email.ptr, email.len);
+        message[(size_t)n + email.len] = '\0';
+        return auth_reply_invalid(arena, message, AUTH_OUT);
+      }
+    }
+    if (auth_batch_rows_undecodable(rows, arena, AUTH_OUT)) return true;
+    const femu_json_val_t *algorithm = femu_json_object_get(jb, femu_slice_from_cstr("hashAlgorithm"));
+    if (algorithm != NULL && algorithm->kind != FEMU_JSON_NULL) {
+      const char *refusal = femu_pwhash_spec_from_options(jb, arena, &spec);
+      if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+      if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
+      has_spec = true;
+    }
   }
   femu_sbuf_t errors;
   femu_sbuf_init(&errors, arena, 256U);
@@ -3542,11 +3820,11 @@ static bool auth_admin_batch_create(femu_services_t *svc,
   for (size_t i = 0U; i < rows->u.array_val.count && !oom; i++) {
     auth_user_rec_t rec, previous;
     bool exists = false;
-    const char *refusal = auth_batch_row_user(&rows->u.array_val.items[i], now, arena, &rec);
+    const char *refusal = auth_batch_row_user(svc, &rows->u.array_val.items[i], has_spec ? &spec : NULL, now, arena, &rec);
     if (refusal == NULL) {
       oom = !load_user_by_uid(&staged, rec.uid, arena, &exists, &previous, NULL);
       if (oom) break;
-      refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite, arena, why, sizeof(why));
+      refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite || strict, arena, why, sizeof(why));
     }
     if (refusal != NULL) {
       oom = refusal[0] == '\0';
@@ -3559,7 +3837,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
     rec.emulator_valid_since_sec = rec.valid_since_sec;
     /* Strict: an imported account is one an administrator created, revoked when its `validSince` is past its
      * creation second (`import_users`, store.rs 2999-3001). */
-    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+    if (strict) {
       rec.admin_created = true;
       rec.tokens_revoked = rec.has_valid_since && rec.has_created_at &&
                            rec.valid_since_sec > auth_millis_whole_second(rec.created_at_ms);
@@ -6760,8 +7038,20 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (urec.disabled) {
       return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
-    if (urec.password_hash.len != 64U ||
-        !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
+    /* An imported foreign hash is checked under its spec (`verify_password_with_imports`); one that cannot be
+     * evaluated fails the sign-in internally, as production does. */
+    femu_slice_t imported_hash = femu_slice_from_bytes(NULL, 0U);
+    if (auth_password_hash_is_imported(urec.password_hash)) {
+      imported_hash = urec.password_hash;
+      auth_imported_verdict_t verdict =
+          auth_imported_hash_check(svc->profile.kind == FEMU_PROFILE_STRICT, imported_hash, jpw->u.str_val, arena);
+      if (verdict == AUTH_IMPORTED_OOM) return auth_reply_oom(arena, AUTH_OUT);
+      if (verdict == AUTH_IMPORTED_FAILURE) return auth_reply_backend_error(AUTH_OUT);
+      if (verdict != AUTH_IMPORTED_MATCH) {
+        return auth_reply_invalid(arena, private_answers ? "INVALID_LOGIN_CREDENTIALS" : "INVALID_PASSWORD", AUTH_OUT);
+      }
+    } else if (urec.password_hash.len != 64U ||
+               !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
       return auth_reply_invalid(arena, private_answers ? "INVALID_LOGIN_CREDENTIALS" : "INVALID_PASSWORD", out_status,
                                 out_reason, out_content_type, out_body);
     }
@@ -6809,11 +7099,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!still_found) {
         return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
-      if (live_u.token_version != pre_tver ||
-          live_u.password_hash.len != 64U ||
-          !femu_ct_slice_eq(live_u.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
+      /* The credential the password was checked against must still be the account's: the imported hash itself,
+       * or this emulator's digest of the password. */
+      femu_slice_t checked = imported_hash.ptr != NULL ? imported_hash : femu_slice_from_bytes((const uint8_t *)got_hex, 64U);
+      if (live_u.token_version != pre_tver || live_u.password_hash.len != checked.len ||
+          !femu_ct_slice_eq(live_u.password_hash, checked)) {
         return auth_reply_invalid(arena, "INVALID_PASSWORD", out_status, out_reason, out_content_type, out_body);
       }
+      /* The first successful sign-in against an imported hash replaces it with the digest of the now-known
+       * password; `passwordUpdatedAt` stays the import's. */
+      if (imported_hash.ptr != NULL) live_u.password_hash = femu_slice_from_bytes((const uint8_t *)got_hex, 64U);
       if (live_u.disabled) {
         return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
