@@ -4076,6 +4076,14 @@ static bool se_remove(se_ctx_t *c, const se_obj_meta_t *m) {
 static bool se_finish_new(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
   m->size = (uint64_t)bytes.len;
   m->generation = c->svc->next_storage_gen;
+  if (c->strict) {
+    /* Production draws a microsecond timestamp that never repeats or runs backwards (reference
+     * `next_generation_preview` with `production_order`). */
+    __int128 micros = femu_i128_to_native(c->now) / (__int128)1000;
+    if (micros > 0 && (unsigned __int128)micros > (unsigned __int128)m->generation && micros <= (__int128)INT64_MAX) {
+      m->generation = (uint64_t)micros;
+    }
+  }
   m->metageneration = 1ULL;
   uint32_t crc = femu_crc32c(bytes);
   uint8_t crc_be[4] = {(uint8_t)(crc >> 24U), (uint8_t)(crc >> 16U), (uint8_t)(crc >> 8U), (uint8_t)crc};
@@ -4926,6 +4934,12 @@ static bool se_mint_token(se_ctx_t *c, se_obj_meta_t *m) {
     return true;
   }
   if (se_csv_count(m->download_tokens) >= SE_MAX_DOWNLOAD_TOKENS) return true;
+  if (c->strict) {
+    /* Production lists the newest token first (reference `add_download_token` with `production_order`). */
+    m->download_tokens = se_fmt(c, "%.*s,%.*s", (int)tok.len, (const char *)tok.ptr, (int)m->download_tokens.len,
+                                (const char *)m->download_tokens.ptr);
+    return m->download_tokens.len > 0U;
+  }
   m->download_tokens = se_fmt(c, "%.*s,%.*s", (int)m->download_tokens.len, (const char *)m->download_tokens.ptr,
                               (int)tok.len, (const char *)tok.ptr);
   return m->download_tokens.len > 0U;

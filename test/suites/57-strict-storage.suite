@@ -10,3 +10,4 @@ test_strict_storage_list_page_size
 test_strict_storage_malformed_bearer
 test_strict_storage_id_token_bearer
 test_strict_storage_put_replaces
+test_strict_storage_generations

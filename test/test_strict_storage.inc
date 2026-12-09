@@ -16,7 +16,10 @@
   X(test_strict_storage_list_page_size)         \
   X(test_strict_storage_malformed_bearer)       \
   X(test_strict_storage_id_token_bearer)        \
-  X(test_strict_storage_put_replaces)
+  X(test_strict_storage_put_replaces)           \
+  X(test_strict_storage_generations)
+
+#include "femu_storage_production.h"
 
 #define SS_BUCKET "demo-app.appspot.com"
 #define SS_ALLOW_ALL \
@@ -611,6 +614,48 @@ static FEMU_TEST_NOINLINE void test_strict_storage_put_replaces(void) {
       CHECK(ss_owner(&e.w, "GET", k_reads[i].path, k_reads[i].query, NULL, NULL) == 404U);
       CHECK((e.w.ct != NULL && strncmp(e.w.ct, "application/json", 16U) == 0) == k_reads[i].json);
       if (i == 2U) CHECK(sp_body_has(&e.w, "No such object"));
+    }
+    ss_close(&e);
+  }
+}
+
+/* Ports `strict_generations_are_timestamps_and_tokens_are_newest_first` (storage.rs:10542): strict draws microsecond
+ * timestamps that never repeat or run backwards and carry production's etag, and lists a minted token first; the
+ * emulator profile counts from 1 and appends. */
+static FEMU_TEST_NOINLINE void test_strict_storage_generations(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    ss_env_t e;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    if (strict == 0) femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    char tmp[96], etag[64], first_token[96], tokens[256];
+    uint64_t gens[3];
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", i == 2U ? "uploadType=media&name=h.bin"
+                                                                                  : "uploadType=media&name=g.bin",
+                     "text/plain", "second") == 200U);
+      gens[i] = strtoull(ss_field(&e.w, "generation", tmp, sizeof(tmp)), NULL, 10);
+      if (strict == 1) {
+        (void)femu_storage_production_etag(gens[i], 1U, etag, sizeof(etag));
+        CHECK(strcmp(ss_field(&e.w, "etag", tmp, sizeof(tmp)), etag) == 0);
+      }
+    }
+    CHECK(gens[1] > gens[0] && gens[2] > gens[1]);
+    if (strict == 1) {
+      CHECK(gens[0] == 1700002000000000ULL && gens[1] == gens[0] + 1U && gens[2] == gens[0] + 2U);
+    } else {
+      CHECK(gens[0] < 1000U);
+    }
+    CHECK(ss_owner(&e.w, "POST", "/v0/b/" SS_BUCKET "/o/g.bin", "create_token=true", NULL, NULL) == 200U);
+    CHECK(ss_field(&e.w, "downloadTokens", first_token, sizeof(first_token))[0] != '\0');
+    CHECK(strchr(first_token, ',') == NULL);
+    CHECK(ss_owner(&e.w, "POST", "/v0/b/" SS_BUCKET "/o/g.bin", "create_token=true", NULL, NULL) == 200U);
+    CHECK(ss_field(&e.w, "downloadTokens", tokens, sizeof(tokens))[0] != '\0');
+    const char *comma = strchr(tokens, ',');
+    CHECK(comma != NULL && strchr(comma + 1, ',') == NULL);
+    if (strict == 1) {
+      CHECK(strcmp(comma + 1, first_token) == 0);
+    } else {
+      CHECK(strncmp(tokens, first_token, (size_t)(comma - tokens)) == 0 && strlen(first_token) == (size_t)(comma - tokens));
     }
     ss_close(&e);
   }
