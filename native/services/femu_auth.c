@@ -6538,6 +6538,146 @@ static bool auth_is_end_user_route(const femu_rest_path_t *rp) {
   return false;
 }
 
+/* The code of a phone sign-in (`sign_in_with_phone_number`): the session's record key and its number, or the
+ * refusal ("" when out of memory). A code lives ten minutes, and one sent for a second factor signs nobody in by its
+ * number (`verified.purpose != VerificationPurpose::SignIn`). Under strict an unknown session is
+ * INVALID_SESSION_INFO (recording auth-account/phone#invalid-session-info). */
+static const char *auth_check_sign_in_code(const femu_services_t *svc,
+                                           const femu_json_val_t *jb,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena,
+                                           femu_slice_t *out_key,
+                                           femu_slice_t *out_phone) {
+  const femu_json_val_t *jsi = femu_json_object_get(jb, femu_slice_from_cstr("sessionInfo"));
+  const femu_json_val_t *jcd = femu_json_object_get(jb, femu_slice_from_cstr("code"));
+  if (jsi == NULL || jsi->kind != FEMU_JSON_STRING || jsi->u.str_val.len == 0U ||
+      jcd == NULL || jcd->kind != FEMU_JSON_STRING || jcd->u.str_val.len == 0U) {
+    return "MISSING_CODE";
+  }
+  *out_key = auth_vcode_key(arena, jsi->u.str_val);
+  femu_slice_t vref;
+  if (out_key->ptr == NULL || !femu_btree_get(&svc->auth_store, *out_key, &vref)) {
+    return svc->profile.kind == FEMU_PROFILE_STRICT ? "INVALID_SESSION_INFO" : "SESSION_EXPIRED";
+  }
+  femu_slice_t vcopy = femu_svc_arena_dup(arena, vref);
+  femu_json_val_t jv;
+  if (femu_json_parse(vcopy, arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) return "";
+  const femu_json_val_t *jst = femu_json_object_get(&jv, femu_slice_from_cstr("state"));
+  const femu_json_val_t *jexp_cd = femu_json_object_get(&jv, femu_slice_from_cstr("code"));
+  const femu_json_val_t *jph = femu_json_object_get(&jv, femu_slice_from_cstr("phoneNumber"));
+  if ((jst != NULL && jst->kind == FEMU_JSON_INT64 && jst->u.int64_val != 1LL) ||
+      jexp_cd == NULL || jexp_cd->kind != FEMU_JSON_STRING ||
+      jph == NULL || jph->kind != FEMU_JSON_STRING ||
+      !femu_ct_slice_eq(jexp_cd->u.str_val, jcd->u.str_val)) {
+    return "INVALID_CODE";
+  }
+  int64_t created_ms = 0;
+  if (auth_json_int_member(&jv, "createdAt", &created_ms) && auth_expired_ms(created_ms, FEMU_AUTH_SMS_CODE_TTL_SECONDS, now)) {
+    return "SESSION_EXPIRED";
+  }
+  if (femu_json_object_get(&jv, femu_slice_from_cstr("purpose")) != NULL) return "INVALID_SESSION_INFO";
+  *out_phone = jph->u.str_val;
+  return NULL;
+}
+
+/* A temporary proof (store.rs `issue_temporary_proof` 4305, `check_temporary_proof` 4322): what production answers
+ * a link to a number another account holds, and a credential for that number's owner for an hour. It is stored
+ * beside the phone codes as `vcode/proof-<sequence>-<128 keyed bits>` in state 2, which no code check accepts and
+ * no listing shows, so that whatever ends the codes (a reset, a restore, a project's removal) ends it too. */
+#define FEMU_AUTH_TEMPORARY_PROOF_TTL_SECONDS 3600LL
+#define FEMU_AUTH_TEMPORARY_PROOF_STATE 2LL
+#define FEMU_AUTH_TEMPORARY_PROOF_MAX_LEN 96U
+
+/* Spends the code `code_key` and answers a proof of `phone`. */
+static bool auth_reply_temporary_proof(femu_services_t *svc,
+                                       femu_slice_t code_key,
+                                       femu_slice_t phone,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       const char **out_content_type,
+                                       femu_slice_t *out_body) {
+  uint64_t seq = svc->next_oob_seq;
+  uint8_t msg[20] = {'t', 'p', 'r', 'f'};
+  femu_tx_pack_u64_be(msg + 4U, svc->db_incarnation);
+  femu_tx_pack_u64_be(msg + 12U, seq);
+  uint8_t mac[32];
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(msg)), mac);
+  char proof_buf[FEMU_AUTH_TEMPORARY_PROOF_MAX_LEN];
+  int pn = snprintf(proof_buf, sizeof(proof_buf), "proof-%" PRIu64 "-", seq);
+  for (size_t i = 0U; i < 16U; i++) pn += snprintf(proof_buf + pn, sizeof(proof_buf) - (size_t)pn, "%02x", mac[i]);
+  femu_slice_t proof = femu_slice_from_bytes((const uint8_t *)proof_buf, (size_t)pn);
+  femu_slice_t key = auth_vcode_key(arena, proof);
+  femu_sbuf_t vb, rb;
+  femu_sbuf_init(&vb, arena, 192U);
+  char number[96];
+  int nn = snprintf(number, sizeof(number), "{\"state\":%lld,\"createdAt\":%" PRId64 ",\"purpose\":\"temporaryProof\",\"phoneNumber\":",
+                    (long long)FEMU_AUTH_TEMPORARY_PROOF_STATE, auth_instant_millis(now));
+  (void)femu_sbuf_put(&vb, number, (size_t)nn);
+  (void)femu_sbuf_put_json_str(&vb, phone);
+  (void)femu_sbuf_put_byte(&vb, '}');
+  femu_sbuf_init(&rb, arena, 192U);
+  (void)femu_sbuf_puts(&rb, "{\"temporaryProof\":");
+  (void)femu_sbuf_put_json_str(&rb, proof);
+  (void)femu_sbuf_puts(&rb, ",\"phoneNumber\":");
+  (void)femu_sbuf_put_json_str(&rb, phone);
+  (void)femu_sbuf_puts(&rb, ",\"temporaryProofExpiresIn\":\"3600\"}");
+  femu_slice_t record, answer;
+  if (key.ptr == NULL || !femu_sbuf_finish_arena(&vb, &record) || !femu_sbuf_finish_arena(&rb, &answer)) {
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (femu_btree_remove(&staged, code_key, NULL) != FEMU_STORE_OK || femu_btree_upsert(&staged, key, record, NULL) != FEMU_STORE_OK) {
+    femu_btree_destroy(&staged);
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  svc->next_oob_seq = seq + 1ULL;
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  *out_body = answer;
+  return true;
+}
+
+/* Whether `proof` is a live proof of the number the request names: its record key and the number, or the refusal
+ * ("" when out of memory). */
+static const char *auth_check_temporary_proof(const femu_services_t *svc,
+                                              const femu_json_val_t *jb,
+                                              femu_slice_t proof,
+                                              femu_i128_t now,
+                                              femu_arena_t *arena,
+                                              femu_slice_t *out_key,
+                                              femu_slice_t *out_phone) {
+  static const char kPrefix[] = "proof-";
+  const femu_json_val_t *jphone = femu_json_object_get(jb, femu_slice_from_cstr("phoneNumber"));
+  if (jphone == NULL || jphone->kind != FEMU_JSON_STRING) return "MISSING_PHONE_NUMBER";
+  if (proof.len < sizeof(kPrefix) || proof.len >= FEMU_AUTH_TEMPORARY_PROOF_MAX_LEN ||
+      memcmp(proof.ptr, kPrefix, sizeof(kPrefix) - 1U) != 0 || auth_has_control_character(proof)) {
+    return "INVALID_TEMPORARY_PROOF";
+  }
+  *out_key = auth_vcode_key(arena, proof);
+  if (out_key->ptr == NULL) return "";
+  femu_slice_t stored;
+  if (!femu_btree_get(&svc->auth_store, *out_key, &stored)) return "INVALID_TEMPORARY_PROOF";
+  femu_slice_t copy = femu_svc_arena_dup(arena, stored);
+  femu_json_val_t record;
+  if (copy.ptr == NULL) return "";
+  if (femu_json_parse(copy, arena, &record) != FEMU_JSON_OK || record.kind != FEMU_JSON_OBJECT) return "INVALID_TEMPORARY_PROOF";
+  int64_t state = 0, created_ms = 0;
+  femu_slice_t number = auth_json_str_member(&record, "phoneNumber");
+  if (!auth_json_int_member(&record, "state", &state) || state != FEMU_AUTH_TEMPORARY_PROOF_STATE ||
+      !auth_json_int_member(&record, "createdAt", &created_ms) ||
+      auth_expired_ms(created_ms, FEMU_AUTH_TEMPORARY_PROOF_TTL_SECONDS, now) || number.ptr == NULL ||
+      !femu_ct_slice_eq(number, jphone->u.str_val)) {
+    return "INVALID_TEMPORARY_PROOF";
+  }
+  *out_phone = number;
+  return NULL;
+}
+
 /* Production's sign-up answer names the account's display name (`sign_up`, identity_toolkit.rs 10251-10266). */
 static void auth_put_sign_up_display_name(const femu_services_t *svc, femu_sbuf_t *b, const auth_user_rec_t *u) {
   if (svc->profile.kind != FEMU_PROFILE_STRICT || u->display_name.len == 0U) return;
@@ -9308,52 +9448,24 @@ static bool auth_dispatch_routes(femu_services_t *svc,
   }
 
   if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithPhoneNumber"))) {
-    const femu_json_val_t *jsi = femu_json_object_get(&jb, femu_slice_from_cstr("sessionInfo"));
-    const femu_json_val_t *jcd = femu_json_object_get(&jb, femu_slice_from_cstr("code"));
-    if (jsi == NULL || jsi->kind != FEMU_JSON_STRING || jsi->u.str_val.len == 0U ||
-        jcd == NULL || jcd->kind != FEMU_JSON_STRING || jcd->u.str_val.len == 0U) {
-      return auth_reply_invalid(arena, "MISSING_CODE", out_status, out_reason, out_content_type, out_body);
+    /* The verified number: by a proof of it under strict (`sign_in_with_temporary_proof`), else by a code. A proof
+     * signs in to the number's owner whatever session the request names, and is not spent. */
+    const femu_json_val_t *jproof =
+        svc->profile.kind == FEMU_PROFILE_STRICT ? femu_json_object_get(&jb, femu_slice_from_cstr("temporaryProof")) : NULL;
+    bool by_proof = jproof != NULL && jproof->kind == FEMU_JSON_STRING;
+    femu_slice_t vkey, phone;
+    const char *code_refusal = by_proof ? auth_check_temporary_proof(svc, &jb, jproof->u.str_val, now, arena, &vkey, &phone)
+                                        : auth_check_sign_in_code(svc, &jb, now, arena, &vkey, &phone);
+    if (code_refusal != NULL) {
+      return code_refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, code_refusal, AUTH_OUT);
     }
-    femu_slice_t vkey = auth_vcode_key(arena, jsi->u.str_val);
-    femu_slice_t vref;
-    if (vkey.ptr == NULL || !femu_btree_get(&svc->auth_store, vkey, &vref)) {
-      return auth_reply_invalid(arena, "SESSION_EXPIRED", out_status, out_reason, out_content_type, out_body);
-    }
-    femu_slice_t vcopy = femu_svc_arena_dup(arena, vref);
-    femu_json_val_t jv;
-    if (femu_json_parse(vcopy, arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) {
-      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
-    const femu_json_val_t *jst = femu_json_object_get(&jv, femu_slice_from_cstr("state"));
-    const femu_json_val_t *jexp_cd = femu_json_object_get(&jv, femu_slice_from_cstr("code"));
-    const femu_json_val_t *jph = femu_json_object_get(&jv, femu_slice_from_cstr("phoneNumber"));
-    if ((jst != NULL && jst->kind == FEMU_JSON_INT64 && jst->u.int64_val != 1LL) ||
-        jexp_cd == NULL || jexp_cd->kind != FEMU_JSON_STRING ||
-        jph == NULL || jph->kind != FEMU_JSON_STRING ||
-        !femu_ct_slice_eq(jexp_cd->u.str_val, jcd->u.str_val)) {
-      return auth_reply_invalid(arena, "INVALID_CODE", out_status, out_reason, out_content_type, out_body);
-    }
-    /* A code lives ten minutes, and one sent for a second factor signs nobody in by its number
-     * (`sign_in_with_phone_number`: `verified.purpose != VerificationPurpose::SignIn`). */
-    {
-      int64_t created_ms = 0;
-      if (auth_json_int_member(&jv, "createdAt", &created_ms) &&
-          auth_expired_ms(created_ms, FEMU_AUTH_SMS_CODE_TTL_SECONDS, now)) {
-        return auth_reply_invalid(arena, "SESSION_EXPIRED", out_status, out_reason, out_content_type, out_body);
-      }
-      if (femu_json_object_get(&jv, femu_slice_from_cstr("purpose")) != NULL) {
-        return auth_reply_invalid(arena, "INVALID_SESSION_INFO", out_status, out_reason, out_content_type, out_body);
-      }
-    }
-
-    femu_slice_t phone = jph->u.str_val;
     femu_slice_t pkey = auth_phone_key(arena, phone);
     if (pkey.ptr == NULL) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
     const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
-    bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+    bool has_tok = (!by_proof && jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
     auth_user_rec_t urec;
     memset(&urec, 0, sizeof(urec));
     bool is_new = false, used_auto = false;
@@ -9369,6 +9481,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       femu_slice_t ex_puid;
       if (femu_btree_get(&svc->auth_store, pkey, &ex_puid) && !femu_slice_eq(ex_puid, sess_uid)) {
+        if (svc->profile.kind == FEMU_PROFILE_STRICT) return auth_reply_temporary_proof(svc, vkey, phone, now, arena, AUTH_OUT);
         return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
@@ -9397,7 +9510,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           (void)femu_sbuf_puts(&pb, ",\"isNewUser\":false");
           femu_slice_t prefix;
           if (!femu_sbuf_finish_arena(&pb, &prefix)) return auth_reply_oom(arena, AUTH_OUT);
-          return auth_begin_second_factor(svc, &urec, femu_slice_from_cstr("phone"), prefix, vkey, now, arena, AUTH_OUT);
+          return auth_begin_second_factor(svc, &urec, femu_slice_from_cstr("phone"), prefix,
+                                          by_proof ? femu_slice_from_cstr("") : vkey, now, arena, AUTH_OUT);
         }
       } else {
         if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
@@ -9520,7 +9634,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
         femu_btree_upsert(&staged, pkey, urec.uid, NULL) != FEMU_STORE_OK ||
-        femu_btree_remove(&staged, vkey, NULL) != FEMU_STORE_OK) {
+        (!by_proof && femu_btree_remove(&staged, vkey, NULL) != FEMU_STORE_OK)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }

@@ -6,3 +6,4 @@ test_strict_auth_5_query_sorted
 test_strict_auth_5_batch_get
 test_strict_auth_5_admin_without_credential
 test_strict_auth_5_sign_up_display_name
+test_strict_auth_5_temporary_proof

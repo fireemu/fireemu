@@ -13,7 +13,8 @@
   X(test_strict_auth_5_query_sorted) \
   X(test_strict_auth_5_batch_get) \
   X(test_strict_auth_5_admin_without_credential) \
-  X(test_strict_auth_5_sign_up_display_name)
+  X(test_strict_auth_5_sign_up_display_name) \
+  X(test_strict_auth_5_temporary_proof)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -637,6 +638,110 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_sign_up_display_name(void) {
     const char *anonymous = sa2_member(&e, "idToken");
     st = sac_client(&e, "signUp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"email\":\"n3@example.com\",\"password\":\"password123\",\"displayName\":\"Yan\",\"returnSecureToken\":true}", anonymous));
     CHECK(st == 200U && sac_has(&e, "\"displayName\":\"Yan\"") == strict);
+    sac_close(&e);
+  }
+}
+
+/* Sends a code to the test number `phone` (configured code 123456) and returns its session. */
+static const char *sa5_phone_session(sac_env_t *e, const char *phone) {
+  CHECK(sac_client(e, "sendVerificationCode", sa5_fmt(e, "{\"phoneNumber\":\"%s\"}", phone)) == 200U);
+  return sa2_member(e, "sessionInfo");
+}
+
+static uint16_t sa5_proof_sign_in(sac_env_t *e, const char *proof, const char *phone) {
+  return sac_client(e, "signInWithPhoneNumber", sa5_fmt(e, "{\"temporaryProof\":\"%s\",\"phoneNumber\":\"%s\"}", proof, phone));
+}
+
+/* A link to a number another account holds, under strict (`sign_in_with_phone_number` 15017-15040,
+   `sign_in_with_temporary_proof` 15089-15110; store.rs `issue_temporary_proof` 4305, `check_temporary_proof` 4322,
+   TEMPORARY_PROOF_TTL_SECONDS; recording auth-account/phone#link-taken-phone and the two sign-ins after it): the code
+   is spent and the answer is a proof of the verified number, which signs in to the number's owner until it expires,
+   more than once. The proof is a credential: it is for one number, it is not a code session, no listing shows it,
+   and anything else is refused without a session. An unknown code session is INVALID_SESSION_INFO. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_temporary_proof(void) {
+  static const char kTestNumbers[] =
+      "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550101\":\"123456\",\"+16505550102\":\"123456\"}}}}";
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    sa2_at(&e, 1700005000LL, 0U);
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", kTestNumbers) == 200U);
+    /* The owner of the number, and another account with a session. */
+    const char *session = sa5_phone_session(&e, "+16505550101");
+    CHECK(sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", session)) == 200U);
+    const char *owner = sa2_member(&e, "localId");
+    CHECK(strlen(owner) > 0U);
+    const char *other_token = sa5_account(&e, "tp-other", "tp-other@example.com");
+
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", "{\"sessionInfo\":\"vsess-999-00000000\",\"code\":\"123456\"}"),
+                           strict ? "INVALID_SESSION_INFO" : "SESSION_EXPIRED"));
+
+    session = sa5_phone_session(&e, "+16505550101");
+    uint16_t st = sac_client(&e, "signInWithPhoneNumber",
+                             sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"%s\"}", session, other_token));
+    if (!strict) {
+      CHECK(sa2_refused_with(&e, st, "PHONE_NUMBER_EXISTS"));
+      /* The emulator profile reads no proof. */
+      CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, "proof-1", "+16505550101"), "MISSING_CODE"));
+      sac_close(&e);
+      continue;
+    }
+    CHECK(st == 200U && sac_has(&e, "\"phoneNumber\":\"+16505550101\"") && sac_has(&e, "\"temporaryProofExpiresIn\":\"3600\""));
+    CHECK(!sac_has(&e, "idToken") && !sac_has(&e, "refreshToken") && !sac_has(&e, "localId"));
+    const char *proof = sa2_member(&e, "temporaryProof");
+    /* 128 bits that the code session does not show. */
+    CHECK(strlen(proof) >= 38U && strstr(proof, session) == NULL);
+    /* The code is spent, and the linking account has no number. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", session)),
+                           "INVALID_SESSION_INFO"));
+    CHECK(sa5_lookup_lacks(&e, "tp-other", "phoneNumber"));
+    /* No listing shows the proof. */
+    CHECK(sac_req(&e, "GET", "/emulator/v1/projects/p1/verificationCodes", "", NULL, "") == 200U && !sac_has(&e, "proof"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, sa5_fmt(&e, "{\"localId\":[\"%s\",\"tp-other\"]}", owner))) && !sac_has(&e, "proof"));
+
+    /* It signs in to the owner, twice. */
+    for (int round = 0; round < 2; round++) {
+      st = sa5_proof_sign_in(&e, proof, "+16505550101");
+      CHECK(st == 200U && sac_has(&e, "\"isNewUser\":false") && sac_has(&e, "\"phoneNumber\":\"+16505550101\""));
+      CHECK(strcmp(sa2_member(&e, "localId"), owner) == 0 && strlen(sa2_member(&e, "idToken")) > 0U);
+      CHECK(strstr(sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims, "\"sign_in_provider\":\"phone\"") != NULL);
+    }
+    /* Only for its number, only whole, and only as a proof. */
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, proof, "+16505550102"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"temporaryProof\":\"%s\"}", proof)), "MISSING_PHONE_NUMBER"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"temporaryProof\":\"%s\",\"phoneNumber\":7}", proof)),
+                           "MISSING_PHONE_NUMBER"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, "", "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, "proof-1", "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "%.*s", (int)strlen(proof) - 1, proof), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "%sA", proof), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "%s\\u0000", proof), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "../uid/%s", owner), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    char *huge = (char *)femu_arena_alloc(&e.arena, 5001U);
+    CHECK(huge != NULL);
+    memset(huge, 'p', 5000U);
+    huge[5000] = '\0';
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, huge, "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    /* A live code session is no proof, and the proof is no code session. */
+    session = sa5_phone_session(&e, "+16505550101");
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, session, "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    st = sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", proof));
+    CHECK(st == 400U && !sac_has(&e, "idToken"));
+    st = sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"\"}", proof));
+    CHECK(st == 400U && !sac_has(&e, "idToken"));
+    /* The refusals spent nothing. */
+    CHECK(sa5_proof_sign_in(&e, proof, "+16505550101") == 200U);
+
+    /* A disabled owner is not signed in. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"%s\",\"disableUser\":true}", owner))));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, proof, "+16505550101"), "USER_DISABLED"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"%s\",\"disableUser\":false}", owner))));
+    /* It lives an hour. */
+    sa2_at(&e, 1700005000LL + 3600LL, 0U);
+    CHECK(sa5_proof_sign_in(&e, proof, "+16505550101") == 200U);
+    sa2_at(&e, 1700005000LL + 3600LL, 1000000U);
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, proof, "+16505550101"), "INVALID_TEMPORARY_PROOF"));
     sac_close(&e);
   }
 }
