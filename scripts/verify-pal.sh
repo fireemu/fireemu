@@ -200,5 +200,13 @@ verify_kernel "femu_rtdb_query" "native/rtdb/femu_rtdb_query.c" \
 verify_kernel "femu_rtdb_json" "native/rtdb/femu_rtdb_json.c" \
   femu_rtdb_java_double_is_plain femu_rtdb_java_double_length
 
+# 18. Realtime Database REST: namespace names, percent escapes, timeouts, limits, access without rules (6 kernels)
+verify_kernel "femu_rtdb_namespace" "native/rtdb/femu_rtdb_namespace.c" \
+  femu_rtdb_namespace_byte_ok
+verify_kernel "femu_rtdb_request" "native/rtdb/femu_rtdb_request.c" \
+  femu_rtdb_percent_value femu_rtdb_timeout_class femu_rtdb_limit_clamp
+verify_kernel "femu_rtdb_rest" "native/rtdb/femu_rtdb_rest.c" \
+  femu_rtdb_access_allowed femu_rtdb_access_administers
+
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"
