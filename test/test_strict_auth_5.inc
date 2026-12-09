@@ -14,7 +14,10 @@
   X(test_strict_auth_5_batch_get) \
   X(test_strict_auth_5_admin_without_credential) \
   X(test_strict_auth_5_sign_up_display_name) \
-  X(test_strict_auth_5_temporary_proof)
+  X(test_strict_auth_5_temporary_proof) \
+  X(test_strict_auth_5_legacy_token_issue) \
+  X(test_strict_auth_5_legacy_token_edges) \
+  X(test_strict_auth_5_legacy_token_pict)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -744,4 +747,407 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_temporary_proof(void) {
     CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, proof, "+16505550101"), "INVALID_TEMPORARY_PROOF"));
     sac_close(&e);
   }
+}
+
+/* --- The legacy Identity Toolkit token (jwt.rs `legacy_token_payload` 914-952, `verify_legacy_token` 956-1024;
+   identity_toolkit.rs `wants_legacy_token` 10605, `legacy_sign_in_token` 10612, `verify_session_accepting_with_leeway`
+   1497-1522; recording auth-credential/id-token/without-return-secure-token) --- */
+
+static const char kSa5LegacyIssuer[] = "https://identitytoolkit.google.com/";
+#define SA5_LEGACY_T0 1700006000LL
+#define SA5_LEGACY_TTL 1209600LL
+
+/* Signs the holder in without `returnSecureToken` and returns the answer's token ("" when it carries none). */
+static const char *sa5_legacy_sign_in(sac_env_t *e, const char *email) {
+  uint16_t st = sac_client(e, "signInWithPassword", sa5_fmt(e, "{\"email\":\"%s\",\"password\":\"password123\"}", email));
+  if (st != 200U) fprintf(stderr, "legacy sign-in: %u\n", (unsigned)st);
+  CHECK(st == 200U);
+  return sa2_member(e, "idToken");
+}
+
+static bool sa5_claims_have(sac_env_t *e, const char *tok, const char *needle) {
+  return strstr(sa2_jwt(&e->arena, tok).claims, needle) != NULL;
+}
+
+/* What production answers a sign-in that does not ask for a secure token: a two-week token of Identity Toolkit's own
+   issuer with the provider at the top level and no session behind it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_issue(void) {
+  for (int signing = 0; signing < 2; signing++) {
+    sac_env_t e;
+    sat_open(&e, SAC_STRICT);
+    e.svc.profile.id_token_signing_session_rsa = signing == 1;
+    sa2_at(&e, SA5_LEGACY_T0, 0U);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg1\",\"email\":\"lg1@example.com\",\"password\":\"password123\",\"emailVerified\":true}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg2\",\"email\":\"lg2@example.com\",\"password\":\"password123\"}")));
+    static const char *const kAsks[] = {"", ",\"returnSecureToken\":false", ",\"returnSecureToken\":\"true\"", ",\"returnSecureToken\":null",
+                                        ",\"returnSecureToken\":1"};
+    for (size_t i = 0U; i < sizeof(kAsks) / sizeof(kAsks[0]); i++) {
+      uint16_t st = sac_client(&e, "signInWithPassword", sa5_fmt(&e, "{\"email\":\"lg1@example.com\",\"password\":\"password123\"%s}", kAsks[i]));
+      CHECK(st == 200U && !sac_has(&e, "refreshToken") && !sac_has(&e, "expiresIn"));
+      CHECK(sac_has(&e, "\"kind\":\"identitytoolkit#VerifyPasswordResponse\"") && sac_has(&e, "\"registered\":true") &&
+            sac_has(&e, "\"localId\":\"lg1\"") && sac_has(&e, "\"email\":\"lg1@example.com\"") && sac_has(&e, "\"displayName\":\"\""));
+      const char *tok = sa2_member(&e, "idToken");
+      sa2_jwt_t jwt = sa2_jwt(&e.arena, tok);
+      CHECK(strstr(jwt.header, "typ") == NULL);
+      CHECK(strstr(jwt.header, signing == 1 ? "\"alg\":\"RS256\"" : "\"alg\":\"none\"") != NULL);
+      CHECK(sa5_claims_have(&e, tok, "\"iss\":\"https://identitytoolkit.google.com/\"") && sa5_claims_have(&e, tok, "\"aud\":\"p1\""));
+      CHECK(sa5_claims_have(&e, tok, "\"iat\":1700006000") && sa5_claims_have(&e, tok, "\"exp\":1701215600"));
+      CHECK(sa5_claims_have(&e, tok, "\"user_id\":\"lg1\"") && sa5_claims_have(&e, tok, "\"sign_in_provider\":\"password\""));
+      CHECK(sa5_claims_have(&e, tok, "\"email\":\"lg1@example.com\"") && sa5_claims_have(&e, tok, "\"verified\":true"));
+      CHECK(!sa5_claims_have(&e, tok, "\"sub\"") && !sa5_claims_have(&e, tok, "auth_time") && !sa5_claims_have(&e, tok, "firebase") &&
+            !sa5_claims_have(&e, tok, "extra_claims") && !sa5_claims_have(&e, tok, "tenant") && !sa5_claims_have(&e, tok, "email_verified"));
+      /* Unsigned, it names the session epoch as an ID token does; signed, the key stands for it. */
+      CHECK(sa5_claims_have(&e, tok, "\"fireemu_session_epoch\":\"") == (signing == 0));
+    }
+    CHECK(sa5_claims_have(&e, sa5_legacy_sign_in(&e, "lg2@example.com"), "\"verified\":false"));
+    /* A sign-in, and no token issuance: `lastLoginAt` moves and `lastRefreshAt` does not. */
+    CHECK(sa5_lookup_has(&e, "lg1", "\"lastLoginAt\":\"1700006000000\""));
+    CHECK(!sac_has(&e, "lastRefreshAt"));
+    /* Asked for, the secure token and its session. */
+    uint16_t st = sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}");
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"expiresIn\":\"3600\""));
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+    /* A wrong password answers no token of either kind. */
+    CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password124\"}") == 400U && !sac_has(&e, "idToken"));
+
+    /* A custom token: the developer's claims under `extra_claims`, absent when it has none. */
+    sa2_trust_signers(&e);
+    const char *with_claims = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, kSa2OwnSigner, "\"lgc\"", SA5_LEGACY_T0, 3600,
+                                                                              ",\"claims\":{\"role\":\"developer\"}"), &kSa2TestSigner);
+    const char *bare = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, kSa2OwnSigner, "\"lgc\"", SA5_LEGACY_T0, 3600, ""), &kSa2TestSigner);
+    st = sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\"}", with_claims));
+    CHECK(st == 200U && sac_has(&e, "\"kind\":\"identitytoolkit#VerifyCustomTokenResponse\"") && sac_has(&e, "\"isNewUser\":true") &&
+          !sac_has(&e, "refreshToken") && !sac_has(&e, "expiresIn"));
+    const char *custom = sa2_member(&e, "idToken");
+    CHECK(sa5_claims_have(&e, custom, "\"sign_in_provider\":\"custom\"") && sa5_claims_have(&e, custom, "\"extra_claims\":{\"role\":\"developer\"}") &&
+          sa5_claims_have(&e, custom, "\"user_id\":\"lgc\"") && !sa5_claims_have(&e, custom, "\"email\"") && !sa5_claims_have(&e, custom, "verified") &&
+          sa5_claims_have(&e, custom, "\"exp\":1701215600") && sa5_claims_have(&e, custom, kSa5LegacyIssuer));
+    st = sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\",\"returnSecureToken\":false}", bare));
+    CHECK(st == 200U && sac_has(&e, "\"isNewUser\":false") && !sac_has(&e, "refreshToken"));
+    CHECK(!sa5_claims_have(&e, sa2_member(&e, "idToken"), "extra_claims"));
+    CHECK(sa5_lookup_lacks(&e, "lgc", "lastRefreshAt"));
+    /* The legacy token of a custom sign-in is the account's on lookup. */
+    CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", custom)) == 200U && sac_has(&e, "\"localId\":\"lgc\""));
+    st = sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\",\"returnSecureToken\":true}", bare));
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"expiresIn\":\"3600\""));
+
+    /* A tenant's sign-in keeps the secure token (`wants_legacy_token`: `tenant_id().is_none()`). */
+    sa3_allow_tenants(&e);
+    const char *tenant = sat_create(&e, "{\"displayName\":\"lg-tenant\",\"allowPasswordSignup\":true}");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kSa3Project, tenant, "accounts"), "{\"localId\":\"lg1\",\"email\":\"lgt@example.com\",\"password\":\"password123\"}")));
+    st = sac_client(&e, "signInWithPassword", sa5_fmt(&e, "{\"email\":\"lgt@example.com\",\"password\":\"password123\",\"tenantId\":\"%s\"}", tenant));
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\""));
+    const char *tenant_token = sa2_member(&e, "idToken");
+    CHECK(sa5_claims_have(&e, tenant_token, "\"iss\":\"https://securetoken.google.com/p1\""));
+    /* Its password change without `returnSecureToken` answers a legacy token naming the tenant, and no session
+       (`update` 12074-12091; recording atb/tenant/settings#password-off-update-password). */
+    sa2_at(&e, SA5_LEGACY_T0 + 5LL, 0U);
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"password\":\"password456\",\"tenantId\":\"%s\"}", tenant_token, tenant));
+    CHECK(st == 200U && !sac_has(&e, "refreshToken") && !sac_has(&e, "expiresIn"));
+    const char *tenant_legacy = sa2_member(&e, "idToken");
+    CHECK(sa5_claims_have(&e, tenant_legacy, "\"iss\":\"https://identitytoolkit.google.com/\"") &&
+          sa5_claims_have(&e, tenant_legacy, sa5_fmt(&e, "\"tenant\":\"%s\"", tenant)) && sa5_claims_have(&e, tenant_legacy, "\"user_id\":\"lg1\"") &&
+          sa5_claims_have(&e, tenant_legacy, "\"sign_in_provider\":\"password\"") && sa5_claims_have(&e, tenant_legacy, "\"exp\":1701215605"));
+    /* No store takes it: the tenant honours no legacy token, and the project none that names a tenant. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\",\"tenantId\":\"%s\"}", tenant_legacy, tenant)), "INVALID_ID_TOKEN"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tenant_legacy)), "INVALID_ID_TOKEN"));
+    /* With `returnSecureToken` the tenant's change answers the secure token. */
+    st = sac_client(&e, "signInWithPassword", sa5_fmt(&e, "{\"email\":\"lgt@example.com\",\"password\":\"password456\",\"returnSecureToken\":true,\"tenantId\":\"%s\"}", tenant));
+    CHECK(st == 200U);
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"password\":\"password789\",\"returnSecureToken\":true,\"tenantId\":\"%s\"}",
+                                          sa2_member(&e, "idToken"), tenant));
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\"") && sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+    sac_close(&e);
+  }
+  /* The emulator profile issues no legacy token and honours none. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg1\",\"email\":\"lg1@example.com\",\"password\":\"password123\"}")));
+  CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(sac_has(&e, "\"refreshToken\":\"") && sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+  const char *forged = sa2_make_jwt(&e.arena, "{\"alg\":\"none\"}",
+                                    "{\"iss\":\"https://identitytoolkit.google.com/\",\"aud\":\"p1\",\"iat\":1700006000,\"exp\":1701215600,"
+                                    "\"user_id\":\"lg1\",\"sign_in_provider\":\"password\"}", NULL);
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", forged)) == 400U && !sac_has(&e, "lg1@example.com"));
+  sac_close(&e);
+}
+
+/* The edges of what a legacy token is honoured for: its two weeks and Identity Toolkit's 300 seconds, the second it
+   was issued in against `validSince`, a store that issued none, and the routes beside lookup, update and delete. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_edges(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg1\",\"email\":\"lg1@example.com\",\"password\":\"password123\"}")));
+  /* Before the store issued one, a token in the right shape with the right epoch is still not honoured
+     (`legacy_tokens_issued`). */
+  CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+  const char *epoch = sa4_token_epoch(&e, sa2_member(&e, "idToken"));
+  CHECK(epoch != NULL);
+  const char *early = sa2_make_jwt(&e.arena, "{\"alg\":\"none\"}",
+                                   sa5_fmt(&e, "{\"iss\":\"%s\",\"aud\":\"p1\",\"iat\":1700006000,\"exp\":1701215600,\"user_id\":\"lg1\","
+                                               "\"sign_in_provider\":\"password\",\"fireemu_session_epoch\":\"%s\"}", kSa5LegacyIssuer, epoch), NULL);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", early)), "INVALID_ID_TOKEN"));
+  const char *tok = sa5_legacy_sign_in(&e, "lg1@example.com");
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", early)) == 200U);
+
+  /* Honoured up to 300 seconds past `exp`, not at them. */
+  sa2_at(&e, SA5_LEGACY_T0 + SA5_LEGACY_TTL + 299LL, 999999999U);
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U && sac_has(&e, "\"localId\":\"lg1\""));
+  sa2_at(&e, SA5_LEGACY_T0 + SA5_LEGACY_TTL + 300LL, 0U);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)), "INVALID_ID_TOKEN"));
+  /* Issued in the second the clock shows is not early; a second before is. */
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+  sa2_at(&e, SA5_LEGACY_T0 - 1LL, 999999999U);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)), "INVALID_ID_TOKEN"));
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  /* Claims of the wrong type are no token: a text `exp` or `iat`, a missing `exp`, a number for the account. */
+  static const char *const kBad[][2] = {{"\"exp\":1701215600", "\"exp\":\"1701215600\""}, {"\"exp\":1701215600", "\"ex\":1701215600"},
+                                        {"\"iat\":1700006000", "\"iat\":\"1700006000\""}, {"\"iat\":1700006000", "\"iat\":1700006000.5"},
+                                        {"\"user_id\":\"lg1\"", "\"user_id\":1"},         {"\"user_id\":\"lg1\"", "\"sub\":\"lg1\""},
+                                        {"\"aud\":\"p1\"", "\"aud\":[\"p1\"]"},           {"\"aud\":\"p1\"", "\"aud\":\"p1x\""},
+                                        {"\"aud\":\"p1\"", "\"aud\":\"p\""}};
+  for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+    const char *bad = sa4_retoken(&e, tok, kBad[i][0], kBad[i][1]);
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", bad)), "INVALID_ID_TOKEN"));
+  }
+  /* The account's own password change in the same second keeps the token; one a second later ends it. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg1\",\"password\":\"password456\"}")));
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+  sa2_at(&e, SA5_LEGACY_T0 + 1LL, 0U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg1\",\"password\":\"password789\"}")));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)), "TOKEN_EXPIRED"));
+
+  /* Where only an ID token stands: the secure token exchange knows no legacy token, and neither do the routes that
+     were not observed to honour one. */
+  sa2_at(&e, SA5_LEGACY_T0 + 2LL, 0U);
+  CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password789\"}") == 200U);
+  tok = sa2_member(&e, "idToken");
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+  CHECK(sac_req(&e, "POST", "/securetoken.googleapis.com/v1/token", "key=fake-api-key", NULL, sa2_refresh_body(&e, tok)) == 400U);
+  CHECK(!sac_has(&e, "\"id_token\"") && !sac_has(&e, "\"access_token\""));
+  CHECK(sac_client(&e, "signInWithIdp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22g1%%22%%7D\",\"requestUri\":\"http://localhost\"}", tok)) != 200U);
+  CHECK(sa5_lookup_lacks(&e, "lg1", "google.com"));
+  sac_close(&e);
+}
+
+typedef enum { LR_LOOKUP, LR_UPDATE, LR_DELETE, LR_COOKIE, LR_CALLABLE } sa5_legacy_route_t;
+typedef enum {
+  LT_ISSUED, LT_OTHER_ACCOUNT, LT_CUT, LT_UNSIGNED_COPY, LT_EXPIRED, LT_EARLY, LT_DELETED, LT_DISABLED, LT_REVOKED,
+  LT_TENANT, LT_RESET, LT_RESTORED, LT_AUDIENCE, LT_NO_EPOCH, LT_ISSUER
+} sa5_legacy_token_t;
+typedef struct {
+  sa5_legacy_route_t route;
+  sa5_legacy_token_t token;
+  bool signing;
+} sa5_legacy_row_t;
+
+static void sa5_legacy_fixture(sac_env_t *e) {
+  CHECK(sa5_ok(e, sac_owner_post(e, kSa5Accounts, "{\"localId\":\"lg-holder\",\"email\":\"h@example.com\",\"password\":\"password123\",\"displayName\":\"Holder\"}")));
+  CHECK(sa5_ok(e, sac_owner_post(e, kSa5Accounts, "{\"localId\":\"lg-victim\",\"email\":\"v@example.com\",\"password\":\"password123\",\"displayName\":\"Victim\"}")));
+}
+
+/* One row of the table: `true` when the request did what the row allows and nothing else. */
+static bool sa5_legacy_row(const sa5_legacy_row_t *row) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  e.svc.profile.id_token_signing_session_rsa = row->signing;
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  sa5_legacy_fixture(&e);
+  if (row->token == LT_RESTORED) CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+  const char *tok = sa5_legacy_sign_in(&e, "h@example.com");
+  bool holder_gone = false;
+  switch (row->token) {
+    case LT_ISSUED:
+    case LT_OTHER_ACCOUNT:
+      break;
+    case LT_CUT: {
+      const char *second = strchr(strchr(tok, '.') + 1, '.');
+      tok = sa5_fmt(&e, "%.*s%s", (int)(second - tok) - 2, tok, second);
+      break;
+    }
+    case LT_UNSIGNED_COPY:
+      tok = sa4_retoken(&e, tok, "lg-holder", "lg-victim");
+      break;
+    case LT_EXPIRED:
+      sa2_at(&e, SA5_LEGACY_T0 + SA5_LEGACY_TTL + 300LL, 0U);
+      break;
+    case LT_EARLY:
+      sa2_at(&e, SA5_LEGACY_T0 - 1LL, 0U);
+      break;
+    case LT_DELETED:
+      CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"lg-holder\"}")));
+      holder_gone = true;
+      break;
+    case LT_DISABLED:
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg-holder\",\"disableUser\":true}")));
+      break;
+    case LT_REVOKED:
+      sa2_at(&e, SA5_LEGACY_T0 + 1LL, 0U);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg-holder\",\"password\":\"password456\"}")));
+      break;
+    case LT_TENANT: {
+      /* The same local ID in a tenant, whose password change answers a legacy token naming the tenant. */
+      sa3_allow_tenants(&e);
+      const char *tenant = sat_create(&e, "{\"displayName\":\"lg-tenant\",\"allowPasswordSignup\":true}");
+      const char *secure = sa3_victim(&e, tenant, "lg-holder", "ht@example.com", NULL);
+      CHECK(sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"password\":\"password456\",\"tenantId\":\"%s\"}", secure, tenant)) == 200U);
+      tok = sa2_member(&e, "idToken");
+      CHECK(sa5_claims_have(&e, tok, kSa5LegacyIssuer) && sa5_claims_have(&e, tok, "\"tenant\":\""));
+      break;
+    }
+    case LT_RESET:
+    case LT_RESTORED:
+      if (row->token == LT_RESET) {
+        CHECK(femu_services_reset_all(&e.svc));
+        sa5_legacy_fixture(&e);
+      } else {
+        CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+      }
+      /* The new epoch has issued a legacy token of its own. */
+      CHECK(strlen(sa5_legacy_sign_in(&e, "h@example.com")) > 0U);
+      break;
+    case LT_AUDIENCE:
+      tok = sa4_retoken(&e, tok, "\"aud\":\"p1\"", "\"aud\":\"p2\"");
+      break;
+    case LT_NO_EPOCH:
+      tok = sa4_retoken(&e, tok, "\"fireemu_session_epoch\"", "\"fireemu_session_epoc_\"");
+      break;
+    case LT_ISSUER:
+      tok = sa4_retoken(&e, tok, kSa5LegacyIssuer, "https://identitytoolkit.google.com");
+      break;
+  }
+  bool honoured = row->route == LR_LOOKUP || row->route == LR_UPDATE || row->route == LR_DELETE;
+  bool allowed = honoured && (row->token == LT_ISSUED || row->token == LT_OTHER_ACCOUNT);
+  const char *beside = row->token == LT_OTHER_ACCOUNT ? ",\"localId\":\"lg-victim\"" : "";
+  bool ok = true;
+  uint16_t st = 0U;
+  switch (row->route) {
+    case LR_LOOKUP:
+      st = sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"%s}", tok, beside));
+      ok = allowed ? st == 200U && sac_has(&e, "\"localId\":\"lg-holder\"") && !sac_has(&e, "lg-victim") : st == 400U && !sac_has(&e, "example.com");
+      break;
+    case LR_UPDATE:
+      st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"displayName\":\"Changed\"%s}", tok, beside));
+      ok = allowed ? st == 200U && sac_has(&e, "\"localId\":\"lg-holder\"") : st == 400U;
+      break;
+    case LR_DELETE:
+      st = sac_client(&e, "delete", sa5_fmt(&e, "{\"idToken\":\"%s\"%s}", tok, beside));
+      ok = allowed ? st == 200U : st == 400U;
+      break;
+    case LR_COOKIE:
+      st = sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie",
+                          sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":\"300\"}", tok));
+      ok = st == 400U && !sac_has(&e, "sessionCookie");
+      break;
+    case LR_CALLABLE:
+      ok = !sa4_callable(&e, tok);
+      break;
+  }
+  /* The refusal names what the reference names. */
+  if (ok && honoured && !allowed) {
+    const char *want = row->token == LT_DELETED ? "USER_NOT_FOUND" : row->token == LT_DISABLED ? "USER_DISABLED"
+                     : row->token == LT_REVOKED ? "TOKEN_EXPIRED" : "INVALID_ID_TOKEN";
+    ok = sac_has(&e, sa5_fmt(&e, "\"message\":\"%s\"", want));
+  }
+  /* The state: the other account untouched, the holder changed only by an allowed update or delete. */
+  sa2_at(&e, SA5_LEGACY_T0 + 2LL, 0U);
+  ok = ok && sa5_lookup_has(&e, "lg-victim", "\"displayName\":\"Victim\"");
+  bool holder_changed = allowed && row->route == LR_UPDATE;
+  if (allowed && row->route == LR_DELETE) holder_gone = true;
+  if (holder_gone) ok = ok && sa5_lookup_lacks(&e, "lg-holder", "\"localId\"");
+  else ok = ok && sa5_lookup_has(&e, "lg-holder", holder_changed ? "\"displayName\":\"Changed\"" : "\"displayName\":\"Holder\"");
+  if (!ok) fprintf(stderr, "legacy row route=%d token=%d signing=%d: status %u\n", (int)row->route, (int)row->token, (int)row->signing, (unsigned)st);
+  sac_close(&e);
+  return ok;
+}
+
+/* The rows of verification/pict/auth-legacy-token.tsv (`sh scripts/verify-pict.sh` keeps the file; pict-check: every
+   required case present). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_pict(void) {
+  static const sa5_legacy_row_t kRows[] = {
+    {LR_LOOKUP, LT_ISSUED, false},
+    {LR_UPDATE, LT_ISSUED, false},
+    {LR_DELETE, LT_ISSUED, false},
+    {LR_COOKIE, LT_ISSUED, false},
+    {LR_CALLABLE, LT_ISSUED, false},
+    {LR_LOOKUP, LT_ISSUED, true},
+    {LR_UPDATE, LT_ISSUED, true},
+    {LR_DELETE, LT_ISSUED, true},
+    {LR_COOKIE, LT_ISSUED, true},
+    {LR_CALLABLE, LT_ISSUED, true},
+    {LR_UPDATE, LT_OTHER_ACCOUNT, true},
+    {LR_DELETE, LT_OTHER_ACCOUNT, false},
+    {LR_LOOKUP, LT_TENANT, true},
+    {LR_UPDATE, LT_TENANT, false},
+    {LR_LOOKUP, LT_RESET, false},
+    {LR_UPDATE, LT_RESET, true},
+    {LR_DELETE, LT_RESTORED, true},
+    {LR_DELETE, LT_UNSIGNED_COPY, true},
+    {LR_UPDATE, LT_EXPIRED, true},
+    {LR_LOOKUP, LT_REVOKED, false},
+    {LR_CALLABLE, LT_DISABLED, false},
+    {LR_CALLABLE, LT_REVOKED, true},
+    {LR_DELETE, LT_REVOKED, true},
+    {LR_CALLABLE, LT_DELETED, true},
+    {LR_LOOKUP, LT_DISABLED, true},
+    {LR_LOOKUP, LT_OTHER_ACCOUNT, true},
+    {LR_COOKIE, LT_OTHER_ACCOUNT, false},
+    {LR_COOKIE, LT_AUDIENCE, false},
+    {LR_COOKIE, LT_UNSIGNED_COPY, true},
+    {LR_CALLABLE, LT_NO_EPOCH, false},
+    {LR_LOOKUP, LT_EARLY, false},
+    {LR_LOOKUP, LT_CUT, false},
+    {LR_DELETE, LT_AUDIENCE, false},
+    {LR_COOKIE, LT_EARLY, true},
+    {LR_UPDATE, LT_AUDIENCE, false},
+    {LR_CALLABLE, LT_EXPIRED, false},
+    {LR_COOKIE, LT_REVOKED, true},
+    {LR_LOOKUP, LT_UNSIGNED_COPY, true},
+    {LR_UPDATE, LT_REVOKED, true},
+    {LR_DELETE, LT_CUT, true},
+    {LR_DELETE, LT_EXPIRED, true},
+    {LR_CALLABLE, LT_RESET, true},
+    {LR_COOKIE, LT_DELETED, false},
+    {LR_UPDATE, LT_ISSUER, false},
+    {LR_UPDATE, LT_DISABLED, true},
+    {LR_LOOKUP, LT_EXPIRED, true},
+    {LR_CALLABLE, LT_EARLY, false},
+    {LR_COOKIE, LT_CUT, true},
+    {LR_COOKIE, LT_RESET, true},
+    {LR_CALLABLE, LT_CUT, false},
+    {LR_LOOKUP, LT_RESTORED, false},
+    {LR_COOKIE, LT_NO_EPOCH, false},
+    {LR_COOKIE, LT_TENANT, true},
+    {LR_DELETE, LT_TENANT, true},
+    {LR_UPDATE, LT_DELETED, false},
+    {LR_CALLABLE, LT_UNSIGNED_COPY, true},
+    {LR_UPDATE, LT_RESTORED, false},
+    {LR_DELETE, LT_ISSUER, false},
+    {LR_CALLABLE, LT_AUDIENCE, false},
+    {LR_UPDATE, LT_CUT, false},
+    {LR_LOOKUP, LT_NO_EPOCH, false},
+    {LR_LOOKUP, LT_ISSUER, false},
+    {LR_CALLABLE, LT_RESTORED, false},
+    {LR_CALLABLE, LT_OTHER_ACCOUNT, true},
+    {LR_CALLABLE, LT_ISSUER, false},
+    {LR_DELETE, LT_RESET, false},
+    {LR_UPDATE, LT_EARLY, false},
+    {LR_DELETE, LT_DELETED, false},
+    {LR_DELETE, LT_EARLY, true},
+    {LR_CALLABLE, LT_TENANT, false},
+    {LR_COOKIE, LT_EXPIRED, true},
+    {LR_DELETE, LT_DISABLED, false},
+    {LR_DELETE, LT_NO_EPOCH, false},
+    {LR_COOKIE, LT_DISABLED, false},
+    {LR_LOOKUP, LT_DELETED, false},
+    {LR_COOKIE, LT_ISSUER, false},
+    {LR_LOOKUP, LT_AUDIENCE, false},
+    {LR_COOKIE, LT_RESTORED, true},
+    {LR_UPDATE, LT_NO_EPOCH, false},
+    {LR_UPDATE, LT_UNSIGNED_COPY, true},
+  };
+  for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) CHECK(sa5_legacy_row(&kRows[i]));
 }

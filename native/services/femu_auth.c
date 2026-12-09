@@ -257,10 +257,15 @@ static void auth_mark_token_issued(auth_user_rec_t *u, femu_i128_t now) {
   u->has_last_refresh_at = true;
 }
 
-/* A completed sign-in (`record_sign_in`), which always issues a token as well. */
-static void auth_mark_signed_in(auth_user_rec_t *u, femu_i128_t now) {
+/* A completed sign-in that opens no session (`record_sign_in` alone: a legacy token is no issuance). */
+static void auth_mark_signed_in_without_token(auth_user_rec_t *u, femu_i128_t now) {
   u->has_last_login_at = true;
   u->last_login_at_ms = auth_instant_millis(now);
+}
+
+/* A completed sign-in (`record_sign_in`) with a secure token. */
+static void auth_mark_signed_in(auth_user_rec_t *u, femu_i128_t now) {
+  auth_mark_signed_in_without_token(u, now);
   auth_mark_token_issued(u, now);
 }
 
@@ -2244,6 +2249,157 @@ static bool auth_claim_i64(const femu_json_val_t *claims, const char *name, int6
   return true;
 }
 
+/* --- The legacy Identity Toolkit token (jwt.rs `legacy_token_payload` 914-952, `verify_legacy_token` 956-1024) ---
+ *
+ * What production answers a password or custom-token sign-in that does not ask for a secure token, under strict: two
+ * weeks, Identity Toolkit's own issuer, no `sub`, `auth_time` or `firebase` block, and no refresh session. It is a
+ * second kind of credential, so:
+ *  - only `auth_verify_account_token` reads it (account lookup, update, delete and the second-factor enrollment
+ *    session); every other verifier accepts the Secure Token issuer alone and so refuses it;
+ *  - a store honours it only once it has issued one (`legacy/issued`, `legacy_tokens_issued`), which a reset and a
+ *    restore undo with the store; the emulator profile never issues one;
+ *  - a tenant honours none, and the project none that names a tenant (the reference checks the store's tenant only;
+ *    a tenant's token for a local ID the project also has would otherwise be the project account's);
+ *  - unsigned, it names the session epoch at the top level as an ID token does under `firebase`; signed, a reset or a
+ *    restore retires the key. */
+#define FEMU_AUTH_LEGACY_TOKEN_ISSUER "https://identitytoolkit.google.com/"
+#define FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS 1209600LL
+static const char kAuthLegacyIssuedKey[] = "legacy/issued";
+
+/* Whether a sign-in answers the legacy token (`wants_legacy_token`): strict, outside tenants, unless the request's
+ * `returnSecureToken` is the boolean true. */
+static bool auth_wants_legacy_token(const femu_services_t *svc, const femu_json_val_t *jb) {
+  const femu_json_val_t *secure = femu_json_object_get(jb, femu_slice_from_cstr("returnSecureToken"));
+  return svc->profile.kind == FEMU_PROFILE_STRICT && auth_tenant_current().len == 0U &&
+         !(secure != NULL && secure->kind == FEMU_JSON_BOOL && secure->u.bool_val);
+}
+
+/* A legacy token for `u` issued now. The caller stores `kAuthLegacyIssuedKey` with the sign-in. */
+static bool auth_issue_legacy_token(const femu_services_t *svc,
+                                    femu_slice_t project,
+                                    const auth_user_rec_t *u,
+                                    femu_slice_t sign_in_provider,
+                                    const femu_json_val_t *developer_claims,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena,
+                                    femu_slice_t *out_token) {
+  int64_t iat = femu_services_i128_to_ts(now).seconds;
+  femu_sbuf_t pb;
+  femu_sbuf_init(&pb, arena, 512U);
+  (void)femu_sbuf_puts(&pb, "{\"iss\":\"" FEMU_AUTH_LEGACY_TOKEN_ISSUER "\",\"aud\":");
+  (void)femu_sbuf_put_json_str(&pb, project);
+  char times[96];
+  int tn = snprintf(times, sizeof(times), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"user_id\":", iat,
+                    iat + FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS);
+  (void)femu_sbuf_put(&pb, times, (size_t)tn);
+  (void)femu_sbuf_put_json_str(&pb, u->uid);
+  (void)femu_sbuf_puts(&pb, ",\"sign_in_provider\":");
+  (void)femu_sbuf_put_json_str(&pb, sign_in_provider);
+  if (u->email.len > 0U) {
+    (void)femu_sbuf_puts(&pb, ",\"email\":");
+    (void)femu_sbuf_put_json_str(&pb, u->email);
+    (void)femu_sbuf_puts(&pb, u->email_verified ? ",\"verified\":true" : ",\"verified\":false");
+  }
+  if (developer_claims != NULL && developer_claims->kind == FEMU_JSON_OBJECT && developer_claims->u.object_val.count > 0U) {
+    femu_slice_t text;
+    if (femu_json_write(developer_claims, arena, &text) != FEMU_JSON_OK) {
+      femu_sbuf_free(&pb);
+      return false;
+    }
+    (void)femu_sbuf_puts(&pb, ",\"extra_claims\":");
+    (void)femu_sbuf_put(&pb, text.ptr, text.len);
+  }
+  femu_slice_t tenant = auth_tenant_current();
+  if (tenant.len > 0U) {
+    (void)femu_sbuf_puts(&pb, ",\"tenant\":");
+    (void)femu_sbuf_put_json_str(&pb, tenant);
+  }
+  if (!svc->profile.id_token_signing_session_rsa) {
+    char session_epoch[65];
+    auth_session_epoch_text(svc, session_epoch);
+    (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
+    (void)femu_sbuf_put(&pb, session_epoch, 64U);
+    (void)femu_sbuf_put_byte(&pb, '"');
+  }
+  (void)femu_sbuf_put_byte(&pb, '}');
+  femu_slice_t payload;
+  return femu_sbuf_finish_arena(&pb, &payload) && auth_encode_session_jwt(svc, false, payload, arena, out_token);
+}
+
+/* Whether `claims` are a legacy token's (its issuer, exactly). */
+static bool auth_claims_are_legacy(const femu_json_val_t *claims) {
+  const femu_json_val_t *iss = femu_json_object_get(claims, femu_slice_from_cstr("iss"));
+  return iss != NULL && iss->kind == FEMU_JSON_STRING && femu_slice_eq(iss->u.str_val, femu_slice_from_cstr(FEMU_AUTH_LEGACY_TOKEN_ISSUER));
+}
+
+/* The account a legacy token names (`verify_legacy_token`): this session's signature mode, the legacy issuer in a
+ * store that issued one, no tenant on either side, the session epoch, this project's audience, not 300 seconds past
+ * a whole-number `exp`, a whole-number `iat` not in the future, an existing (USER_NOT_FOUND), enabled (USER_DISABLED)
+ * account whose `validSince` the `iat` is not before (TOKEN_EXPIRED). Anything else is INVALID_ID_TOKEN. */
+static bool auth_verify_legacy_token(const femu_services_t *svc,
+                                     femu_slice_t project,
+                                     femu_slice_t tok,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     femu_slice_t *out_uid,
+                                     const char **out_err) {
+  *out_err = "INVALID_ID_TOKEN";
+  femu_json_val_t claims;
+  femu_slice_t issued;
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || !auth_decode_session_jwt(svc, tok, arena, &claims)) return false;
+  if (!auth_claims_are_legacy(&claims) || !femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthLegacyIssuedKey), &issued)) return false;
+  if (auth_tenant_current().len > 0U || femu_json_object_get(&claims, femu_slice_from_cstr("tenant")) != NULL) return false;
+  if (!svc->profile.id_token_signing_session_rsa) {
+    char want[65];
+    auth_session_epoch_text(svc, want);
+    femu_slice_t got = auth_json_str_member(&claims, "fireemu_session_epoch");
+    if (got.ptr == NULL || !femu_ct_slice_eq(got, femu_slice_from_bytes((const uint8_t *)want, 64U))) return false;
+  }
+  femu_slice_t aud = auth_json_str_member(&claims, "aud");
+  if (aud.ptr == NULL || !femu_slice_eq(aud, project)) return false;
+  int64_t exp_at = 0, iat = 0;
+  int64_t now_secs = femu_services_i128_to_ts(now).seconds;
+  if (!auth_claim_i64(&claims, "exp", &exp_at) || exp_at > INT64_MAX - AUTH_ID_TOKEN_EXPIRY_LEEWAY_SECONDS ||
+      now_secs >= exp_at + AUTH_ID_TOKEN_EXPIRY_LEEWAY_SECONDS) {
+    return false;
+  }
+  if (!auth_claim_i64(&claims, "iat", &iat) || iat > now_secs) return false;
+  femu_slice_t named = auth_json_str_member(&claims, "user_id");
+  if (named.ptr == NULL) return false;
+  *out_uid = femu_svc_arena_dup(arena, named);
+  if (out_uid->ptr == NULL && named.len > 0U) return false;
+  bool found = false;
+  auth_user_rec_t u;
+  if (!load_user_by_uid(&svc->auth_store, *out_uid, arena, &found, &u, NULL)) return false;
+  if (!found) {
+    *out_err = "USER_NOT_FOUND";
+    return false;
+  }
+  if (u.disabled) {
+    *out_err = "USER_DISABLED";
+    return false;
+  }
+  if (u.has_valid_since && iat < u.valid_since_sec) {
+    *out_err = "TOKEN_EXPIRED";
+    return false;
+  }
+  return true;
+}
+
+/* The session of a route production honours the legacy token on (`verify_honouring_legacy`): an ID token, or, when
+ * that verifier names no account, a legacy token. */
+static bool auth_verify_account_token(const femu_services_t *svc,
+                                      femu_slice_t project,
+                                      femu_slice_t tok,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      femu_slice_t *out_uid,
+                                      const char **out_err) {
+  if (verify_id_token_uid(svc, project, tok, now, arena, out_uid, out_err)) return true;
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || strcmp(*out_err, "INVALID_ID_TOKEN") != 0) return false;
+  return auth_verify_legacy_token(svc, project, tok, now, arena, out_uid, out_err);
+}
+
 /* The callable verifier (reference `callable.rs`, `CallableTrust::is_verified_user`, through a `RulesEnforcer` with
  * the default `TokenAcceptance::Verified` and `TokenSemantics::IdToken`; `jwt.rs`, `validate_token_claims` and
  * `verify_id_token_account` under `FutureClaims::Refuse`, no leeway, no mock fallback):
@@ -2302,6 +2458,8 @@ static femu_slice_t auth_id_token_sign_in_provider(const femu_services_t *svc, f
   femu_json_val_t claims;
   if (!auth_decode_session_jwt(svc, tok, arena, &claims)) return femu_slice_from_cstr("");
   const femu_json_val_t *jfb = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
+  /* A legacy token names its provider at the top level (`verify_session_accepting_with_leeway`, 1524-1534). */
+  if (auth_claims_are_legacy(&claims)) jfb = &claims;
   if (jfb == NULL || jfb->kind != FEMU_JSON_OBJECT) return femu_slice_from_cstr("");
   const femu_json_val_t *jp = femu_json_object_get(jfb, femu_slice_from_cstr("sign_in_provider"));
   if (jp == NULL || jp->kind != FEMU_JSON_STRING) return femu_slice_from_cstr("");
@@ -2343,7 +2501,7 @@ static bool resolve_account_uid(const femu_services_t *svc,
   bool has_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
   femu_slice_t tok_uid = femu_slice_from_cstr("");
 
-  if (has_tok && !verify_id_token_uid(svc, project, jtok->u.str_val, now, arena, &tok_uid, out_err_code)) {
+  if (has_tok && !auth_verify_account_token(svc, project, jtok->u.str_val, now, arena, &tok_uid, out_err_code)) {
     return false;
   }
   if (!admin_bypass && svc->profile.kind == FEMU_PROFILE_STRICT) {
@@ -2899,29 +3057,38 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
                                         out_reason, out_content_type, out_body);
   }
   urec.custom_auth = true;
-  auth_mark_signed_in(&urec, now);
+  /* Without `returnSecureToken` production answers the legacy token and opens no session (`sign_in_with_custom_token`
+   * 10454-10468). */
+  bool legacy = auth_wants_legacy_token(svc, jb);
+  if (legacy) auth_mark_signed_in_without_token(&urec, now);
+  else auth_mark_signed_in(&urec, now);
 
-  femu_slice_t ujson, id_tok, ref_tok;
+  femu_slice_t ujson, id_tok, ref_tok = femu_slice_from_cstr("");
   femu_slice_t uk = auth_uid_key(arena, uid);
   if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &ujson) ||
-      !issue_user_jwt_and_refresh_ex(svc, project_id, &urec, developer_claims, femu_slice_from_cstr("custom"), now,
-                                     arena, &id_tok, &ref_tok)) {
+      (legacy ? !auth_issue_legacy_token(svc, project_id, &urec, femu_slice_from_cstr("custom"), developer_claims, now, arena, &id_tok)
+              : !issue_user_jwt_and_refresh_ex(svc, project_id, &urec, developer_claims, femu_slice_from_cstr("custom"), now,
+                                               arena, &id_tok, &ref_tok))) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
   femu_sbuf_t rb;
   femu_sbuf_init(&rb, arena, 512U);
   (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyCustomTokenResponse\",\"idToken\":");
   (void)femu_sbuf_put_json_str(&rb, id_tok);
-  (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
-  (void)femu_sbuf_put_json_str(&rb, ref_tok);
-  (void)femu_sbuf_puts(&rb, is_new ? ",\"expiresIn\":\"3600\",\"isNewUser\":true}" : ",\"expiresIn\":\"3600\",\"isNewUser\":false}");
+  if (!legacy) {
+    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+    (void)femu_sbuf_put_json_str(&rb, ref_tok);
+    (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"");
+  }
+  (void)femu_sbuf_puts(&rb, is_new ? ",\"isNewUser\":true}" : ",\"isNewUser\":false}");
   if (!femu_sbuf_finish_arena(&rb, out_body)) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
 
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
-  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK) {
+  if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
+      (legacy && femu_btree_upsert(&staged, femu_slice_from_cstr(kAuthLegacyIssuedKey), femu_slice_from_cstr("1"), NULL) != FEMU_STORE_OK)) {
     femu_btree_destroy(&staged);
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
@@ -5627,7 +5794,7 @@ static const char *auth_mfa_session(const femu_services_t *svc,
   if (jtok->kind != FEMU_JSON_STRING) return "INVALID_ID_TOKEN";
   femu_slice_t uid;
   const char *token_err = "INVALID_ID_TOKEN";
-  if (!verify_id_token_uid(svc, project, jtok->u.str_val, now, arena, &uid, &token_err)) return token_err;
+  if (!auth_verify_account_token(svc, project, jtok->u.str_val, now, arena, &uid, &token_err)) return token_err;
   bool found = false;
   if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, out_user, NULL)) return "";
   if (!found) return "USER_NOT_FOUND";
@@ -7895,8 +8062,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       urec = live_u;
     }
-    /* Every completed sign-in is stored: it moves lastLoginAt and lastRefreshAt. */
-    auth_mark_signed_in(&urec, now);
+    /* Every completed sign-in is stored: it moves lastLoginAt and, with a secure token, lastRefreshAt. A legacy
+     * token is no issuance (`sign_in_with_password` 10715-10731: `record_sign_in` alone). */
+    bool legacy = auth_wants_legacy_token(svc, &jb);
+    if (legacy) auth_mark_signed_in_without_token(&urec, now);
+    else auth_mark_signed_in(&urec, now);
     /* Staged here, adopted only once the response is built (`finish_token_response`). */
     femu_cow_btree_t staged_u;
     {
@@ -7906,14 +8076,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       femu_btree_fork_view(&svc->auth_store, &staged_u);
-      if (femu_btree_upsert(&staged_u, uk, nujson, NULL) != FEMU_STORE_OK) {
+      if (femu_btree_upsert(&staged_u, uk, nujson, NULL) != FEMU_STORE_OK ||
+          (legacy && femu_btree_upsert(&staged_u, femu_slice_from_cstr(kAuthLegacyIssuedKey), femu_slice_from_cstr("1"), NULL) != FEMU_STORE_OK)) {
         femu_btree_destroy(&staged_u);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
     }
-    femu_slice_t id_tok, ref_tok;
-    if (!issue_user_jwt_and_refresh_ex(
-            svc, eff_proj, &urec, sess_claims, femu_slice_from_cstr("password"), now, arena, &id_tok, &ref_tok)) {
+    femu_slice_t id_tok, ref_tok = femu_slice_from_cstr("");
+    if (legacy ? !auth_issue_legacy_token(svc, eff_proj, &urec, femu_slice_from_cstr("password"), NULL, now, arena, &id_tok)
+               : !issue_user_jwt_and_refresh_ex(svc, eff_proj, &urec, sess_claims, femu_slice_from_cstr("password"), now, arena,
+                                                &id_tok, &ref_tok)) {
       femu_btree_destroy(&staged_u);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -7931,9 +8103,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     (void)femu_sbuf_puts(&rb, ",\"idToken\":");
     (void)femu_sbuf_put_json_str(&rb, id_tok);
-    (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
-    (void)femu_sbuf_put_json_str(&rb, ref_tok);
-    (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"}");
+    if (!legacy) {
+      (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+      (void)femu_sbuf_put_json_str(&rb, ref_tok);
+      (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"");
+    }
+    (void)femu_sbuf_put_byte(&rb, '}');
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       femu_btree_destroy(&staged_u);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -7960,7 +8135,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       femu_slice_t uid = femu_slice_from_cstr("");
       const char *terr = "INVALID_ID_TOKEN";
-      if (!verify_id_token_uid(svc, eff_proj, tok_sl, now, arena, &uid, &terr)) {
+      if (!auth_verify_account_token(svc, eff_proj, tok_sl, now, arena, &uid, &terr)) {
         return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ujson;
@@ -10156,13 +10331,19 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         session_provider = femu_svc_arena_dup(arena, auth_id_token_sign_in_provider(svc, jsess->u.str_val, arena));
       }
     }
-    if (answers_tokens) auth_mark_token_issued(&urec, now);
+    /* A tenant's credential change without `returnSecureToken` answers a legacy token naming the tenant, and no
+     * session (`update` 12074-12091; recording atb/tenant/settings#password-off-update-password). */
+    const femu_json_val_t *jsecure = femu_json_object_get(&jb, femu_slice_from_cstr("returnSecureToken"));
+    bool secure_asked = jsecure != NULL && jsecure->kind == FEMU_JSON_BOOL && jsecure->u.bool_val;
+    bool answers_legacy = answers_tokens && strict_update && auth_tenant_current().len > 0U && !secure_asked;
+    if (answers_tokens && !answers_legacy) auth_mark_token_issued(&urec, now);
     femu_slice_t nujson;
     femu_slice_t id_tok = femu_slice_from_cstr("");
     femu_slice_t ref_tok = femu_slice_from_cstr("");
     femu_slice_t uk = auth_uid_key(arena, uid);
     if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson) ||
-        (answers_tokens &&
+        (answers_legacy && !auth_issue_legacy_token(svc, eff_proj, &urec, session_provider, NULL, now, arena, &id_tok)) ||
+        (answers_tokens && !answers_legacy &&
          !issue_user_jwt_and_refresh(svc, eff_proj, &urec, session_provider, now, arena, &id_tok, &ref_tok))) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -10227,8 +10408,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_puts(&rb, ",\"idToken\":");
       (void)femu_sbuf_put_json_str(&rb, id_tok);
       /* The refresh token and its lifetime only when the request asks with `returnSecureToken`. */
-      const femu_json_val_t *jrst = femu_json_object_get(&jb, femu_slice_from_cstr("returnSecureToken"));
-      if (jrst != NULL && jrst->kind == FEMU_JSON_BOOL && jrst->u.bool_val) {
+      if (secure_asked) {
         (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
         (void)femu_sbuf_put_json_str(&rb, ref_tok);
         (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"");
