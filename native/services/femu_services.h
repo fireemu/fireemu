@@ -442,6 +442,8 @@ typedef struct {
   bool auth_session_key_ready;
   femu_rsa2048_key_t auth_session_key;
   char auth_session_kid[41];
+  /* Counts the resets and restores of the Auth store; an ID token names the epoch it was issued in. */
+  uint64_t auth_session_epoch;
 
   /* The Firestore Admin catalog (`femu_firestore_admin.h`): created on first use, freed by `femu_services_destroy`. */
   struct femu_fs_admin *fs_admin;
@@ -465,7 +467,7 @@ void femu_services_destroy(femu_services_t *svc);
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
-void femu_services_reset_all(femu_services_t *svc);
+bool femu_services_reset_all(femu_services_t *svc); /* false: out of memory, nothing was reset */
 void femu_services_bump_incarnation(femu_services_t *svc);
 
 /* Forgets the wait record of the request `owner` (it was answered, timed out, or its client went

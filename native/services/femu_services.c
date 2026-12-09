@@ -542,12 +542,14 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
     }
   }
   if (!auth_ok || !st_ok) return FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND;
-  /* As for a reset: a restore neither rewinds the tenant sequence nor forgets a deletion. */
-  bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before); /* femu_auth_tenant.c */
-  femu_cow_btree_t auth_before;
-  femu_btree_fork_view(&svc->auth_store, &auth_before);
+  /* As for a reset: a restore neither rewinds the tenant sequence nor forgets a deletion. The store that replaces
+   * the project's is built first, history included, so a restore that cannot write it changes nothing. */
+  bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next); /* femu_auth_tenant.c */
+  femu_cow_btree_t auth_next;
+  if (!femu_auth_tenant_stage_replacement(svc, &name, &auth_next)) return FEMU_STORE_ERR_OOM;
   (void)femu_btree_restore(&svc->auth_store, name);
-  (void)femu_auth_tenant_keep_history(svc, &auth_before);
+  femu_btree_adopt_fork(&svc->auth_store, &auth_next);
+  svc->auth_session_epoch++; /* ID tokens issued before a restore stop verifying (store.rs `restore_into`) */
   (void)femu_btree_restore(&svc->storage_store, name);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = svc->snap_uid_seq[slot];
@@ -589,7 +591,13 @@ femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slic
   return femu_btree_delete_checkpoint(&svc->storage_store, name);
 }
 
-void femu_services_reset_all(femu_services_t *svc) {
+bool femu_services_reset_all(femu_services_t *svc) {
+  /* Tenant IDs and deletions outlive a reset: no ID is handed out twice, so no earlier token names a later tenant.
+   * The store that replaces the project's is built first, history included: a reset that cannot write it changes
+   * nothing and says so. */
+  bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next); /* femu_auth_tenant.c */
+  femu_cow_btree_t auth_next;
+  if (!femu_auth_tenant_stage_replacement(svc, NULL, &auth_next)) return false;
   /* The reference's session reset forgets the Admin catalog's databases, indexes and operations (`catalog.rs` `reset`). */
   femu_fs_admin_reset(svc->fs_admin);
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
@@ -608,12 +616,9 @@ void femu_services_reset_all(femu_services_t *svc) {
       (void)femu_btree_delete_checkpoint(&svc->storage_store, sn);
     }
   }
-  /* Tenant IDs and deletions outlive a reset: no ID is handed out twice, so no earlier token names a later tenant. */
-  bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before); /* femu_auth_tenant.c */
-  femu_cow_btree_t auth_before;
-  femu_btree_fork_view(&svc->auth_store, &auth_before);
   (void)femu_btree_reset_state(&svc->auth_store);
-  (void)femu_auth_tenant_keep_history(svc, &auth_before);
+  femu_btree_adopt_fork(&svc->auth_store, &auth_next);
+  svc->auth_session_epoch++; /* ID tokens issued before a reset stop verifying (store.rs `clear`) */
   (void)femu_btree_reset_state(&svc->storage_store);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = 1ULL;
@@ -626,6 +631,7 @@ void femu_services_reset_all(femu_services_t *svc) {
   svc->mutation_seq++;
   tx_clear_all_and_history(svc, true);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a reset stop verifying */
+  return true;
 }
 
 void femu_services_bump_incarnation(femu_services_t *svc) {

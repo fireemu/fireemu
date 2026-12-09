@@ -401,6 +401,15 @@ bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *t
  * of the replaced store (destroyed here): keeps the tenant creation sequence, the deletions of this run and the IDs
  * of the tenants that disappeared, so that no tenant ID is ever handed out twice. `false` when out of memory. */
 bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before);
+/* The store that replaces the project's at a reset (`checkpoint` NULL) or a restore, with that history in it, built
+ * before anything is replaced; `false` leaves the service as it was. Published with `femu_btree_adopt_fork`. */
+bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next);
+/* The session epoch of the running scope (the project, or the tenant the request is in) as an ID token names it in
+ * `firebase.fireemu_session_epoch`: 64 hex digits and a NUL. A reset and a restore start another epoch. */
+void auth_session_epoch_text(const femu_services_t *svc, char out[65]);
+/* Whether an ID token's claims name the running scope's epoch (jwt.rs `validate_token_claims`, WrongSessionEpoch).
+ * A token without the claim is refused under strict and taken as a foreign unsigned token by the emulator profile. */
+bool auth_session_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims);
 /* The refresh token without its tenant prefix: `true` with `*out` the inner token when the prefix names the running
  * tenant, or when there is neither prefix nor tenant; `false` otherwise. */
 bool auth_tenant_strip_refresh_prefix(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out);

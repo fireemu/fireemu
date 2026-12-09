@@ -1055,6 +1055,16 @@ static bool issue_user_tokens(const femu_services_t *svc,
       (void)femu_sbuf_puts(&pb, ",\"tenant\":");
       (void)femu_sbuf_put_json_str(&pb, tenant);
     }
+    /* Strict: the session epoch the token was issued in (`IdTokenClaims`, `firebase.fireemu_session_epoch`). A reset
+     * or a restore starts another, and the token is refused from then on. The emulator profile's tokens keep their
+     * shape and carry none. */
+    if (strict) {
+      char session_epoch[65];
+      auth_session_epoch_text(svc, session_epoch);
+      (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
+      (void)femu_sbuf_put(&pb, session_epoch, 64U);
+      (void)femu_sbuf_put_byte(&pb, '"');
+    }
     (void)femu_sbuf_put_byte(&pb, '}');
   }
   char tbuf[96];
@@ -2135,6 +2145,8 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   femu_slice_t tenant = auth_tenant_current();
   bool token_names_tenant = jtenant != NULL && jtenant->kind == FEMU_JSON_STRING;
   if (tenant.len > 0U ? !(token_names_tenant && femu_slice_eq(jtenant->u.str_val, tenant)) : token_names_tenant) return false;
+  /* The epoch it was issued in is still the session's (`WrongSessionEpoch`): no reset or restore since. */
+  if (!auth_session_epoch_holds(svc, &claims)) return false;
   double exp_at;
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
@@ -2207,6 +2219,7 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
   const femu_json_val_t *jtenant =
       (jfb != NULL && jfb->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(jfb, femu_slice_from_cstr("tenant")) : NULL;
   if (jtenant != NULL && jtenant->kind == FEMU_JSON_STRING) return false;
+  if (!auth_session_epoch_holds(svc, &claims)) return false;
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at, issued_at, auth_time;
   if (!auth_claim_i64(&claims, "exp", &exp_at) || now_secs >= exp_at) return false;
