@@ -317,6 +317,12 @@ typedef struct {
   bool ac_bound;
   char ac_app_id[257];
   char ac_epoch[33];
+  /* The running digests of the bytes held: the MD5 state over the first `run_md5_len` bytes (whole 64-byte blocks)
+   * and the CRC32C of the first `run_crc_len`. They catch up when a checksum is asked for. */
+  uint32_t run_md5[4];
+  size_t run_md5_len;
+  uint32_t run_crc32c;
+  size_t run_crc_len;
 } femu_storage_upload_t;
 
 #define FEMU_FS_MAX_DECLARED_DATABASES 16U
