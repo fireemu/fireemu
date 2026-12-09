@@ -1025,6 +1025,10 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     psr_requests(&arena, reg, in, len, strict);
   }
   femu_ps_registry_free(reg);
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_RTDB_JSON)
 #include "femu_rtdb_json.h"
 
