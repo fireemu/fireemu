@@ -2,3 +2,6 @@
 # 名前順に実行されるので、速いグループほど番号を小さくする。
 test_mut_firestore_boundaries
 test_mut_firestore_transcoder
+test_mut_firestore_rust_debug_str
+test_mut_firestore_field_paths
+test_mut_firestore_list_order_by
