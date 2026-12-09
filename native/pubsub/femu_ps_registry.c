@@ -1,0 +1,1782 @@
+#include "femu_ps_registry.h"
+
+/* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
+
+bool femu_ps_page_size_ok(bool strict, int32_t page_size)
+  _ensures(return == (!strict || (page_size >= 0 && page_size <= 1000)))
+{
+  if (!strict) {
+    return true;
+  }
+  return page_size >= 0 && page_size <= 1000;
+}
+
+uint32_t femu_ps_page_limit(bool strict, int32_t page_size)
+  _ensures(return >= 1)
+  _ensures((strict && page_size <= 0) ==> return == 4294967295U)
+  _ensures((!strict && page_size <= 0) ==> return == 1000)
+{
+  if (page_size <= 0) {
+    if (strict) {
+      return 4294967295U;
+    }
+    return 1000U;
+  }
+  return (uint32_t)page_size;
+}
+
+uint32_t femu_ps_page_end(uint32_t start, uint32_t limit, uint32_t count)
+  _requires(start <= count)
+  _ensures(return >= start && return <= count)
+  _ensures(return - start <= limit)
+{
+  if (limit >= count - start) {
+    return count;
+  }
+  return start + limit;
+}
+
+int32_t femu_ps_duration_cmp(int64_t a_seconds, int32_t a_nanos, int64_t b_seconds, int32_t b_nanos)
+  _requires(a_nanos >= 0 && a_nanos <= 999999999 && b_nanos >= 0 && b_nanos <= 999999999)
+  _ensures(return >= -1 && return <= 1)
+  _ensures((a_seconds == b_seconds && a_nanos == b_nanos) ==> return == 0)
+  _ensures(a_seconds < b_seconds ==> return == -1)
+  _ensures(a_seconds > b_seconds ==> return == 1)
+{
+  if (a_seconds < b_seconds) {
+    return -1;
+  }
+  if (a_seconds > b_seconds) {
+    return 1;
+  }
+  if (a_nanos < b_nanos) {
+    return -1;
+  }
+  if (a_nanos > b_nanos) {
+    return 1;
+  }
+  return 0;
+}
+
+bool femu_ps_retention_in_bounds(int64_t seconds, int32_t nanos)
+  _requires(nanos >= 0 && nanos <= 999999999)
+  _ensures(return == (seconds >= 600 && (seconds < 2678400 || (seconds == 2678400 && nanos == 0))))
+{
+  if (seconds < 600LL) {
+    return false;
+  }
+  if (seconds < 2678400LL) {
+    return true;
+  }
+  return seconds == 2678400LL && nanos == 0;
+}
+
+bool femu_ps_backoff_in_bounds(int64_t seconds, int32_t nanos)
+  _requires(nanos >= 0 && nanos <= 999999999)
+  _ensures(return == (seconds >= 0 && (seconds < 600 || (seconds == 600 && nanos == 0))))
+{
+  if (seconds < 0LL) {
+    return false;
+  }
+  if (seconds < 600LL) {
+    return true;
+  }
+  return seconds == 600LL && nanos == 0;
+}
+
+uint32_t femu_ps_policy_next_incarnation(uint32_t current)
+  _ensures(current < 16777215U ==> return == current + 1)
+  _ensures(current >= 16777215U ==> return == 0)
+{
+  if (current >= 16777215U) {
+    return 0U;
+  }
+  return current + 1U;
+}
+
+uint64_t femu_ps_policy_next_revision(uint64_t current)
+  _ensures(current < 281474976710655ULL ==> return == current + 1)
+  _ensures(current >= 281474976710655ULL ==> return == 0)
+{
+  if (current >= 281474976710655ULL) {
+    return 0ULL;
+  }
+  return current + 1ULL;
+}
+
+uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
+  _requires(six_bits < 64)
+  _ensures(return >= 43 && return <= 122)
+{
+  if (six_bits < 26U) {
+    return (uint8_t)(65U + six_bits);
+  }
+  if (six_bits < 52U) {
+    return (uint8_t)(97U + (six_bits - 26U));
+  }
+  if (six_bits < 62U) {
+    return (uint8_t)(48U + (six_bits - 52U));
+  }
+  if (six_bits == 62U) {
+    if (url_safe) {
+      return 45U;
+    }
+    return 43U;
+  }
+  if (url_safe) {
+    return 95U;
+  }
+  return 47U;
+}
+
+#ifndef C2PULSE
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "femu_ps_label.h"
+#include "femu_ps_name.h"
+
+/* --- Allocation (the test hook fails a chosen one) --- */
+
+#if defined(FEMU_TEST_ALLOC_COUNTERS)
+static size_t g_fail_at = 0U;
+static size_t g_allocs = 0U;
+
+void femu_ps_registry_debug_fail_at(size_t n) {
+  g_fail_at = n;
+  g_allocs = 0U;
+}
+
+size_t femu_ps_registry_debug_allocs(void) { return g_allocs; }
+
+static bool alloc_allowed(void) {
+  g_allocs++;
+  return g_fail_at == 0U || g_allocs != g_fail_at;
+}
+#else
+static bool alloc_allowed(void) { return true; }
+#endif
+
+static void *ps_alloc(size_t size) {
+  if (!alloc_allowed()) return NULL;
+  return malloc(size > 0U ? size : 1U);
+}
+
+static void *ps_realloc(void *ptr, size_t size) {
+  if (!alloc_allowed()) return NULL;
+  return realloc(ptr, size > 0U ? size : 1U);
+}
+
+static bool fail_oom(femu_ps_error_t *err) {
+  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+  if (err != NULL) err->out_of_memory = true;
+  return false;
+}
+
+/* --- Small helpers --- */
+
+static femu_slice_t lit(const char *s) {
+  return femu_slice_from_bytes((const uint8_t *)s, strlen(s));
+}
+
+static int slice_cmp(femu_slice_t a, femu_slice_t b) {
+  size_t n = a.len < b.len ? a.len : b.len;
+  int c = n > 0U ? memcmp(a.ptr, b.ptr, n) : 0;
+  if (c != 0) return c;
+  return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+}
+
+static bool slice_eq(femu_slice_t a, femu_slice_t b) {
+  return a.len == b.len && (a.len == 0U || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+static bool slice_starts_with(femu_slice_t s, femu_slice_t prefix) {
+  return s.len >= prefix.len && (prefix.len == 0U || memcmp(s.ptr, prefix.ptr, prefix.len) == 0);
+}
+
+static femu_slice_t sentinel_topic(void) {
+  return lit(FEMU_PS_DELETED_TOPIC);
+}
+
+static void buf_i64(femu_ps_buf_t *b, int64_t v) {
+  if (v < 0) {
+    femu_ps_buf_bytes(b, "-", 1U);
+    femu_ps_buf_u64(b, (uint64_t)(-(v + 1)) + 1U);
+  } else {
+    femu_ps_buf_u64(b, (uint64_t)v);
+  }
+}
+
+/* "<a><name><b>" as an error of `code`. Returns false. */
+static bool fail_named(femu_ps_error_t *err, femu_ps_code_t code, const char *a, femu_slice_t name, const char *b) {
+  femu_ps_buf_t m;
+  femu_ps_buf_init(&m);
+  femu_ps_buf_str(&m, a);
+  femu_ps_buf_slice(&m, name);
+  femu_ps_buf_str(&m, b);
+  return femu_ps_fail_buf(err, code, &m);
+}
+
+/* "the maximum of <n> <what> has been reached". */
+static bool fail_limit(femu_ps_error_t *err, uint64_t limit, const char *what) {
+  femu_ps_buf_t m;
+  femu_ps_buf_init(&m);
+  femu_ps_buf_str(&m, "the maximum of ");
+  femu_ps_buf_u64(&m, limit);
+  femu_ps_buf_bytes(&m, " ", 1U);
+  femu_ps_buf_str(&m, what);
+  femu_ps_buf_str(&m, " has been reached");
+  return femu_ps_fail_buf(err, FEMU_PS_RESOURCE_EXHAUSTED, &m);
+}
+
+/* --- Durations (configuration.rs:9-78) --- */
+
+static femu_ps_duration_t seconds_of(int64_t seconds) {
+  femu_ps_duration_t d = {seconds, 0};
+  return d;
+}
+
+static int32_t duration_cmp(femu_ps_duration_t a, femu_ps_duration_t b) {
+  return femu_ps_duration_cmp(a.seconds, a.nanos, b.seconds, b.nanos);
+}
+
+/* The duration in whole seconds, truncated toward zero as the reference's `as_nanos() / 1_000_000_000`. */
+static int64_t whole_seconds(femu_ps_duration_t d) {
+  return d.seconds < 0 && d.nanos > 0 ? d.seconds + 1 : d.seconds;
+}
+
+void femu_ps_human_duration(femu_ps_buf_t *out, femu_ps_duration_t d) {
+  bool negative = d.seconds < 0;
+  uint64_t seconds;
+  uint32_t fraction;
+  if (negative) {
+    uint64_t magnitude = (uint64_t)(-(d.seconds + 1)) + 1U;
+    seconds = d.nanos > 0 ? magnitude - 1U : magnitude;
+    fraction = d.nanos > 0 ? 1000000000U - (uint32_t)d.nanos : 0U;
+    femu_ps_buf_bytes(out, "-", 1U);
+  } else {
+    seconds = (uint64_t)d.seconds;
+    fraction = (uint32_t)d.nanos;
+  }
+  uint64_t hours = seconds / 3600U;
+  uint64_t minutes = seconds % 3600U / 60U;
+  uint64_t rest = seconds % 60U;
+  if (hours > 0U) {
+    femu_ps_buf_u64(out, hours);
+    femu_ps_buf_bytes(out, "h", 1U);
+  }
+  if (minutes > 0U) {
+    femu_ps_buf_u64(out, minutes);
+    femu_ps_buf_bytes(out, "m", 1U);
+  }
+  if (fraction > 0U) {
+    char digits[9];
+    size_t n = 9U;
+    uint32_t f = fraction;
+    for (size_t i = 0U; i < 9U; i++) {
+      digits[8U - i] = (char)('0' + (int)(f % 10U));
+      f /= 10U;
+    }
+    while (digits[n - 1U] == '0') n--;
+    femu_ps_buf_u64(out, rest);
+    femu_ps_buf_bytes(out, ".", 1U);
+    femu_ps_buf_bytes(out, digits, n);
+    femu_ps_buf_bytes(out, "s", 1U);
+  } else if (rest > 0U || (hours == 0U && minutes == 0U)) {
+    femu_ps_buf_u64(out, rest);
+    femu_ps_buf_bytes(out, "s", 1U);
+  }
+}
+
+/* "<a><human duration><b>" as INVALID_ARGUMENT. */
+static bool fail_duration(femu_ps_error_t *err, const char *a, femu_ps_duration_t d, const char *b) {
+  femu_ps_buf_t m;
+  femu_ps_buf_init(&m);
+  femu_ps_buf_str(&m, a);
+  femu_ps_human_duration(&m, d);
+  femu_ps_buf_str(&m, b);
+  return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+}
+
+bool femu_ps_validate_retention(femu_ps_duration_t d, femu_ps_error_t *err) {
+  if (femu_ps_retention_in_bounds(d.seconds, d.nanos)) return true;
+  return fail_duration(err, "The value for message retention duration is out of bounds. You passed ", d,
+                       " in the request, but the value must be between 10m and 744h.");
+}
+
+/* --- Subscription configuration (subscription.rs:139-207) --- */
+
+static bool fail_attempts(femu_ps_error_t *err, uint32_t attempts, const char *size, const char *bound,
+                          uint32_t limit) {
+  femu_ps_buf_t m;
+  femu_ps_buf_init(&m);
+  femu_ps_buf_str(&m, "The value for max_delivery_attempts is too ");
+  femu_ps_buf_str(&m, size);
+  femu_ps_buf_str(&m, ". You passed ");
+  femu_ps_buf_u64(&m, attempts);
+  femu_ps_buf_str(&m, " in the request, but the ");
+  femu_ps_buf_str(&m, bound);
+  femu_ps_buf_str(&m, " value is ");
+  femu_ps_buf_u64(&m, limit);
+  femu_ps_buf_bytes(&m, ".", 1U);
+  return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+}
+
+static bool check_backoff(femu_ps_duration_t value, const char *field, femu_ps_error_t *err) {
+  if (femu_ps_backoff_in_bounds(value.seconds, value.nanos)) return true;
+  femu_ps_buf_t m;
+  femu_ps_buf_init(&m);
+  femu_ps_buf_str(&m, "The value for ");
+  femu_ps_buf_str(&m, field);
+  femu_ps_buf_str(&m, " is out of bounds. You passed ");
+  femu_ps_human_duration(&m, value);
+  femu_ps_buf_str(&m, " in the request, but the value must be between 0 and 10m.");
+  return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+}
+
+bool femu_ps_subscription_config_validate(const femu_ps_subscription_config_t *c, femu_ps_error_t *err) {
+  if (c->ack_deadline_seconds == 0U || c->ack_deadline_seconds > FEMU_PS_MAX_ACK_DEADLINE_SECONDS) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ackDeadlineSeconds must be 1..=600");
+  }
+  if (c->has_message_retention && !femu_ps_validate_retention(c->message_retention, err)) return false;
+  if (c->has_dead_letter_policy) {
+    if (c->max_delivery_attempts < FEMU_PS_MIN_DEAD_LETTER_ATTEMPTS) {
+      return fail_attempts(err, c->max_delivery_attempts, "small", "minimum", FEMU_PS_MIN_DEAD_LETTER_ATTEMPTS);
+    }
+    if (c->max_delivery_attempts > FEMU_PS_MAX_DEAD_LETTER_ATTEMPTS) {
+      return fail_attempts(err, c->max_delivery_attempts, "large", "maximum", FEMU_PS_MAX_DEAD_LETTER_ATTEMPTS);
+    }
+  }
+  if (c->has_retry_policy) {
+    if (!check_backoff(c->retry_minimum_backoff, "minimum_backoff", err)) return false;
+    if (!check_backoff(c->retry_maximum_backoff, "maximum_backoff", err)) return false;
+    if (duration_cmp(c->retry_minimum_backoff, c->retry_maximum_backoff) > 0) {
+      femu_ps_buf_t m;
+      femu_ps_buf_init(&m);
+      femu_ps_buf_str(&m, "The specified maximum_backoff ");
+      femu_ps_human_duration(&m, c->retry_maximum_backoff);
+      femu_ps_buf_str(&m, " cannot be smaller than minimum_backoff ");
+      femu_ps_human_duration(&m, c->retry_minimum_backoff);
+      femu_ps_buf_bytes(&m, ".", 1U);
+      return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+    }
+  }
+  return true;
+}
+
+femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *c) {
+  return c->has_message_retention ? c->message_retention : seconds_of(604800);
+}
+
+/* `validate_labels` over a map: pair by pair in key byte order (the reference iterates a `BTreeMap`). A sorted input
+ * (every decoded protobuf map) takes one pass; otherwise each step selects the next key. */
+static bool validate_labels_in_key_order(const femu_ps_attr_t *labels, size_t count, femu_ps_error_t *err) {
+  bool sorted = true;
+  for (size_t i = 1U; i < count && sorted; i++) {
+    sorted = slice_cmp(labels[i - 1U].key, labels[i].key) < 0;
+  }
+  if (sorted) {
+    for (size_t i = 0U; i < count; i++) {
+      if (!femu_ps_label_validate(labels[i].key, labels[i].value, err)) return false;
+    }
+    return true;
+  }
+  const femu_ps_attr_t *previous = NULL;
+  for (size_t done = 0U; done < count; done++) {
+    const femu_ps_attr_t *next = NULL;
+    for (size_t i = 0U; i < count; i++) {
+      if (previous != NULL && slice_cmp(labels[i].key, previous->key) <= 0) continue;
+      if (next == NULL || slice_cmp(labels[i].key, next->key) < 0) next = &labels[i];
+    }
+    if (next == NULL) break; /* repeated keys: every distinct key was visited */
+    if (!femu_ps_label_validate(next->key, next->value, err)) return false;
+    previous = next;
+  }
+  return true;
+}
+
+bool femu_ps_subscription_config_validate_production(const femu_ps_subscription_config_t *c, femu_ps_error_t *err) {
+  if (c->ack_deadline_seconds < FEMU_PS_MIN_ACK_DEADLINE_SECONDS ||
+      c->ack_deadline_seconds > FEMU_PS_MAX_ACK_DEADLINE_SECONDS) {
+    femu_ps_buf_t m;
+    femu_ps_buf_init(&m);
+    femu_ps_buf_str(&m, "Invalid ack deadline given (ack_deadline=");
+    femu_ps_buf_u64(&m, c->ack_deadline_seconds);
+    femu_ps_buf_str(&m, "). The ack deadline must be between 10 and 600 seconds.");
+    return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+  }
+  if (!validate_labels_in_key_order(c->labels, c->label_count, err)) return false;
+  /* No policy means the service default of 31 days; a policy without a TTL never expires. */
+  bool has_ttl = !c->has_expiration_policy || c->has_expiration_ttl;
+  femu_ps_duration_t ttl = c->has_expiration_policy ? c->expiration_ttl : seconds_of(2678400);
+  if (!has_ttl) return true;
+  if (duration_cmp(ttl, seconds_of(86400)) < 0) {
+    return fail_duration(err, "The value for expiration duration is too small. You passed ", ttl,
+                         " in the request, but the minimum value is 24h.");
+  }
+  femu_ps_duration_t retention = femu_ps_subscription_resolved_retention(c);
+  if (duration_cmp(retention, ttl) > 0) {
+    femu_ps_buf_t m;
+    femu_ps_buf_init(&m);
+    femu_ps_buf_str(&m, "The subscription's message retention duration (");
+    buf_i64(&m, whole_seconds(retention));
+    femu_ps_buf_str(&m, " seconds) cannot be greater than the TTL in the subscription's expiration policy (");
+    buf_i64(&m, whole_seconds(ttl));
+    femu_ps_buf_str(&m, " seconds), since messages cannot be retained past subscription expiration.");
+    return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+  }
+  return true;
+}
+
+/* --- Tokens (pagination.rs:107, iam.rs:92) --- */
+
+/* Encodes `len` bytes three at a time; a trailing chunk of n bytes gives n + 1 characters, as both references do
+ * (the etag only ever has whole chunks). Returns the characters written. */
+size_t femu_ps_base64_nopad(const uint8_t *bytes, size_t len, bool url_safe, char *out) {
+  size_t n = 0U;
+  for (size_t at = 0U; at < len; at += 3U) {
+    size_t chunk = len - at < 3U ? len - at : 3U;
+    uint32_t bits = (uint32_t)bytes[at] << 16;
+    if (chunk > 1U) bits |= (uint32_t)bytes[at + 1U] << 8;
+    if (chunk > 2U) bits |= (uint32_t)bytes[at + 2U];
+    for (size_t index = 0U; index <= chunk; index++) {
+      out[n++] = (char)femu_ps_base64_char((bits >> (18U - index * 6U)) & 63U, url_safe);
+    }
+  }
+  out[n] = '\0';
+  return n;
+}
+
+static void put_be64(uint8_t *out, uint64_t v) {
+  for (size_t i = 0U; i < 8U; i++) out[i] = (uint8_t)(v >> (56U - 8U * i));
+}
+
+void femu_ps_page_token(const uint8_t *name, size_t len, char out[FEMU_PS_PAGE_TOKEN_LEN + 1U]) {
+  static const uint64_t kSeeds[3] = {0xcbf29ce484222325ULL, 0x84222325cbf29ce4ULL, 0x9e3779b97f4a7c15ULL};
+  uint8_t bytes[24];
+  for (size_t s = 0U; s < 3U; s++) {
+    uint64_t hash = kSeeds[s];
+    for (size_t i = 0U; i < len; i++) {
+      hash = (hash ^ (uint64_t)name[i]) * 0x0100000001b3ULL;
+    }
+    put_be64(bytes + 8U * s, hash);
+  }
+  /* 19 bytes: two whole hashes and the first three bytes of the third. */
+  (void)femu_ps_base64_nopad(bytes, 19U, true, out);
+}
+
+void femu_ps_policy_etag(uint32_t incarnation, uint64_t revision, bool revised,
+                         char out[FEMU_PS_ETAG_MAX_LEN + 1U]) {
+  uint8_t bytes[9];
+  bytes[0] = (uint8_t)(incarnation >> 16);
+  bytes[1] = (uint8_t)(incarnation >> 8);
+  bytes[2] = (uint8_t)incarnation;
+  for (size_t i = 0U; i < 6U; i++) bytes[3U + i] = (uint8_t)(revision >> (40U - 8U * i));
+  (void)femu_ps_base64_nopad(bytes, revised ? 9U : 3U, false, out);
+}
+
+/* --- Pagination (pagination.rs:34-103) --- */
+
+bool femu_ps_paginate(const femu_slice_t *names, size_t count, int32_t page_size, femu_slice_t page_token, bool strict,
+                      const femu_slice_t *issued_boundary, femu_ps_page_t *out, femu_ps_error_t *err) {
+  out->first = 0U;
+  out->count = 0U;
+  out->next_page_token = femu_slice_from_bytes((const uint8_t *)out->token, 0U);
+  out->token[0] = '\0';
+  if (!femu_ps_page_size_ok(strict, page_size)) {
+    femu_ps_buf_t m;
+    femu_ps_buf_init(&m);
+    femu_ps_buf_str(&m, "The value for page_size is out of bounds. You passed ");
+    buf_i64(&m, page_size);
+    femu_ps_buf_str(&m, " in the request, but the value must be between 0 and 1000.");
+    return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+  }
+  if (count > (size_t)UINT32_MAX) return fail_oom(err);
+  uint32_t total = (uint32_t)count;
+  uint32_t start = 0U;
+  if (page_token.len != 0U) {
+    if (strict) {
+      bool found = false;
+      if (page_token.len == FEMU_PS_PAGE_TOKEN_LEN) {
+        char token[FEMU_PS_PAGE_TOKEN_LEN + 1U];
+        for (uint32_t i = 0U; i < total && !found; i++) {
+          femu_ps_page_token(names[i].ptr, names[i].len, token);
+          if (memcmp(token, page_token.ptr, FEMU_PS_PAGE_TOKEN_LEN) == 0) {
+            start = i + 1U;
+            found = true;
+          }
+        }
+      }
+      if (!found && issued_boundary != NULL) {
+        start = total;
+        for (uint32_t i = 0U; i < total; i++) {
+          if (slice_cmp(names[i], *issued_boundary) > 0) {
+            start = i;
+            break;
+          }
+        }
+        found = true;
+      }
+      if (!found) return fail_named(err, FEMU_PS_INVALID_ARGUMENT, "Invalid page token given (token=", page_token, ").");
+    } else {
+      start = total;
+      for (uint32_t i = 0U; i < total; i++) {
+        if (slice_cmp(names[i], page_token) >= 0) {
+          start = i;
+          break;
+        }
+      }
+    }
+  }
+  uint32_t end = femu_ps_page_end(start, femu_ps_page_limit(strict, page_size), total);
+  out->first = start;
+  out->count = end - start;
+  if (end < total) {
+    if (strict) {
+      femu_ps_page_token(names[end - 1U].ptr, names[end - 1U].len, out->token);
+      out->next_page_token = femu_slice_from_bytes((const uint8_t *)out->token, FEMU_PS_PAGE_TOKEN_LEN);
+    } else {
+      out->next_page_token = names[end];
+    }
+  }
+  return true;
+}
+
+/* --- Entry storage: one allocation per entry body, built by running the same copier twice (measure, then fill) --- */
+
+typedef struct {
+  uint8_t *base; /* NULL while measuring */
+  size_t used;
+} blob_t;
+
+static void *blob_take(blob_t *b, size_t size, size_t align) {
+  size_t at = (b->used + (align - 1U)) & ~(align - 1U);
+  b->used = at + size;
+  return b->base != NULL ? b->base + at : NULL;
+}
+
+static femu_slice_t blob_str(blob_t *b, femu_slice_t s) {
+  uint8_t *p = blob_take(b, s.len + 1U, 1U);
+  if (p != NULL) {
+    if (s.len > 0U) memcpy(p, s.ptr, s.len);
+    p[s.len] = 0U;
+  }
+  return femu_slice_from_bytes(p, s.len);
+}
+
+static int attr_key_cmp(const void *a, const void *b) {
+  return slice_cmp(((const femu_ps_attr_t *)a)->key, ((const femu_ps_attr_t *)b)->key);
+}
+
+/* Copies a map and sorts it by key (the reference keeps a `BTreeMap`). */
+static const femu_ps_attr_t *blob_attrs(blob_t *b, const femu_ps_attr_t *src, size_t count) {
+  femu_ps_attr_t *dst = blob_take(b, count * sizeof(femu_ps_attr_t), _Alignof(femu_ps_attr_t));
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t key = blob_str(b, src[i].key);
+    femu_slice_t value = blob_str(b, src[i].value);
+    if (dst != NULL) {
+      dst[i].key = key;
+      dst[i].value = value;
+    }
+  }
+  if (dst != NULL && count > 1U) qsort(dst, count, sizeof(femu_ps_attr_t), attr_key_cmp);
+  return dst;
+}
+
+static const femu_slice_t *blob_slices(blob_t *b, const femu_slice_t *src, size_t count) {
+  femu_slice_t *dst = blob_take(b, count * sizeof(femu_slice_t), _Alignof(femu_slice_t));
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t item = blob_str(b, src[i]);
+    if (dst != NULL) dst[i] = item;
+  }
+  return dst;
+}
+
+/* Runs `copy(blob, src, view)` to measure and then to fill one allocation. NULL when memory runs out. */
+typedef void (*blob_copier_t)(blob_t *b, const void *src, void *view);
+
+static void *blob_build(blob_copier_t copy, const void *src, void *view) {
+  blob_t b = {NULL, 0U};
+  copy(&b, src, view);
+  uint8_t *base = ps_alloc(b.used);
+  if (base == NULL) return NULL;
+  b.base = base;
+  b.used = 0U;
+  copy(&b, src, view);
+  return base;
+}
+
+static void copy_topic(blob_t *b, const void *src_, void *view_) {
+  const femu_ps_topic_t *src = src_;
+  femu_ps_topic_t v = *src;
+  v.name = blob_str(b, src->name);
+  v.labels = blob_attrs(b, src->labels, src->label_count);
+  v.allowed_persistence_regions =
+      src->has_storage_policy ? blob_slices(b, src->allowed_persistence_regions, src->region_count) : NULL;
+  v.region_count = src->has_storage_policy ? src->region_count : 0U;
+  v.enforce_in_transit = src->has_storage_policy && src->enforce_in_transit;
+  v.kms_key_name = blob_str(b, src->kms_key_name);
+  v.tags = blob_attrs(b, src->tags, src->tag_count);
+  *(femu_ps_topic_t *)view_ = v;
+}
+
+/* The source of a subscription body: its configuration and the parsed filter to keep (NULL: always true). */
+typedef struct {
+  const femu_ps_subscription_config_t *config;
+  const femu_ps_filter_t *filter;
+} sub_source_t;
+
+typedef struct {
+  femu_ps_subscription_config_t config;
+  const femu_ps_filter_t *filter;
+} sub_view_t;
+
+static void copy_subscription(blob_t *b, const void *src_, void *view_) {
+  const sub_source_t *src = src_;
+  const femu_ps_subscription_config_t *c = src->config;
+  sub_view_t v;
+  v.config = *c;
+  v.filter = NULL;
+  if (src->filter != NULL) {
+    femu_ps_filter_t *f = blob_take(b, sizeof(femu_ps_filter_t), _Alignof(femu_ps_filter_t));
+    if (f != NULL) memcpy(f, src->filter, sizeof(femu_ps_filter_t));
+    v.filter = f;
+  }
+  v.config.has_expiration_ttl = c->has_expiration_policy && c->has_expiration_ttl;
+  v.config.name = blob_str(b, c->name);
+  v.config.topic = blob_str(b, c->topic);
+  v.config.labels = blob_attrs(b, c->labels, c->label_count);
+  v.config.filter = blob_str(b, c->filter);
+  v.config.dead_letter_topic = blob_str(b, c->has_dead_letter_policy ? c->dead_letter_topic : lit(""));
+  v.config.push_endpoint = blob_str(b, c->push_endpoint);
+  v.config.push_attributes = blob_attrs(b, c->push_attributes, c->push_attribute_count);
+  *(sub_view_t *)view_ = v;
+}
+
+static void copy_snapshot(blob_t *b, const void *src_, void *view_) {
+  const femu_ps_snapshot_t *src = src_;
+  femu_ps_snapshot_t v = *src;
+  v.name = blob_str(b, src->name);
+  v.owner_project = blob_str(b, src->owner_project);
+  v.topic = blob_str(b, src->topic);
+  v.labels = blob_attrs(b, src->labels, src->label_count);
+  *(femu_ps_snapshot_t *)view_ = v;
+}
+
+typedef struct {
+  const femu_ps_binding_t *bindings;
+  size_t count;
+} bindings_t;
+
+/* Bindings keep the caller's order, repeats included (iam.rs:19). */
+static void copy_bindings(blob_t *b, const void *src_, void *view_) {
+  const bindings_t *src = src_;
+  femu_ps_binding_t *dst = blob_take(b, src->count * sizeof(femu_ps_binding_t), _Alignof(femu_ps_binding_t));
+  for (size_t i = 0U; i < src->count; i++) {
+    femu_slice_t role = blob_str(b, src->bindings[i].role);
+    const femu_slice_t *members = blob_slices(b, src->bindings[i].members, src->bindings[i].member_count);
+    if (dst != NULL) {
+      dst[i].role = role;
+      dst[i].members = members;
+      dst[i].member_count = src->bindings[i].member_count;
+    }
+  }
+  bindings_t v = {dst, src->count};
+  *(bindings_t *)view_ = v;
+}
+
+/* --- Registry state --- */
+
+typedef struct {
+  uint32_t incarnation;
+  uint64_t revision;
+  bool has_version;
+  void *block; /* owns `bindings` (NULL: none) */
+  bindings_t bindings;
+  char etag[FEMU_PS_ETAG_MAX_LEN + 1U];
+  size_t etag_len;
+} policy_state_t;
+
+typedef struct {
+  void *block; /* owns the strings of `view` */
+  femu_ps_topic_t view;
+  femu_slice_t project;
+  policy_state_t policy;
+} topic_entry_t;
+
+typedef struct {
+  void *block; /* owns the strings of `view` and the parsed filter */
+  sub_view_t view;
+  femu_slice_t project;
+  policy_state_t policy;
+  /* Whether the subscription is a member of its topic's set (`topic_subs`): true from creation until that topic is
+   * deleted. `view.config.topic` is the membership key while attached. */
+  bool attached;
+  bool function_owned;
+} sub_entry_t;
+
+typedef struct {
+  void *block;
+  femu_ps_snapshot_t view;
+} snapshot_entry_t;
+
+typedef struct {
+  char token[FEMU_PS_PAGE_TOKEN_LEN + 1U];
+  char *boundary; /* NULL once two different boundaries produced this token */
+  size_t boundary_len;
+} issued_token_t;
+
+typedef struct {
+  char *context;
+  size_t context_len;
+  issued_token_t *tokens;
+  size_t count;
+  size_t cap;
+} issued_context_t;
+
+/* Pointers in ascending key order. */
+typedef struct {
+  void **items;
+  size_t count;
+  size_t cap;
+} vec_t;
+
+struct femu_ps_registry {
+  vec_t topics;    /* topic_entry_t, by full name */
+  vec_t subs;      /* sub_entry_t, by full name */
+  vec_t snapshots; /* snapshot_entry_t, by full name */
+  vec_t issued;    /* issued_context_t, unordered */
+  uint64_t topic_counter;
+  uint32_t policy_incarnation;
+  uint64_t snapshot_counter;
+  bool has_next_snapshot_expiry; /* may be earlier than every live snapshot after a deletion */
+  int64_t next_snapshot_expiry;
+};
+
+static bool vec_reserve(vec_t *v, size_t extra) {
+  if (v->count + extra <= v->cap) return true;
+  size_t cap = v->cap < 8U ? 8U : v->cap * 2U;
+  while (cap < v->count + extra) cap *= 2U;
+  void **grown = ps_realloc(v->items, cap * sizeof(void *));
+  if (grown == NULL) return false;
+  v->items = grown;
+  v->cap = cap;
+  return true;
+}
+
+/* Room was reserved by the caller. */
+static void vec_insert(vec_t *v, size_t at, void *item) {
+  memmove(v->items + at + 1U, v->items + at, (v->count - at) * sizeof(void *));
+  v->items[at] = item;
+  v->count++;
+}
+
+static void vec_remove(vec_t *v, size_t at) {
+  memmove(v->items + at, v->items + at + 1U, (v->count - at - 1U) * sizeof(void *));
+  v->count--;
+}
+
+typedef femu_slice_t (*key_of_t)(const void *entry);
+
+static femu_slice_t topic_key(const void *e) { return ((const topic_entry_t *)e)->view.name; }
+static femu_slice_t sub_key(const void *e) { return ((const sub_entry_t *)e)->view.config.name; }
+static femu_slice_t snapshot_key(const void *e) { return ((const snapshot_entry_t *)e)->view.name; }
+
+/* Binary search: true and the index when `key` is present, else false and where it would be inserted. */
+static bool vec_find(const vec_t *v, key_of_t key_of, femu_slice_t key, size_t *at) {
+  size_t lo = 0U;
+  size_t hi = v->count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2U;
+    int c = slice_cmp(key_of(v->items[mid]), key);
+    if (c == 0) {
+      *at = mid;
+      return true;
+    }
+    if (c < 0) {
+      lo = mid + 1U;
+    } else {
+      hi = mid;
+    }
+  }
+  *at = lo;
+  return false;
+}
+
+static topic_entry_t *find_topic(const femu_ps_registry_t *reg, femu_slice_t key) {
+  size_t at;
+  return vec_find(&reg->topics, topic_key, key, &at) ? reg->topics.items[at] : NULL;
+}
+
+static sub_entry_t *find_sub(const femu_ps_registry_t *reg, femu_slice_t key) {
+  size_t at;
+  return vec_find(&reg->subs, sub_key, key, &at) ? reg->subs.items[at] : NULL;
+}
+
+/* --- Policies (iam.rs) --- */
+
+static void policy_init(policy_state_t *p, uint32_t incarnation) {
+  memset(p, 0, sizeof(*p));
+  p->incarnation = incarnation;
+  femu_ps_policy_etag(incarnation, 0U, false, p->etag);
+  p->etag_len = strlen(p->etag);
+}
+
+static void policy_free(policy_state_t *p) {
+  free(p->block);
+  p->block = NULL;
+}
+
+static void policy_view(const policy_state_t *p, femu_ps_policy_t *out) {
+  out->has_version = p->has_version;
+  out->version = p->has_version ? 1U : 0U;
+  out->bindings = p->bindings.bindings;
+  out->binding_count = p->bindings.count;
+  out->etag = femu_slice_from_bytes((const uint8_t *)p->etag, p->etag_len);
+}
+
+static policy_state_t *find_policy(const femu_ps_registry_t *reg, femu_slice_t resource) {
+  topic_entry_t *topic = find_topic(reg, resource);
+  if (topic != NULL) return &topic->policy;
+  sub_entry_t *sub = find_sub(reg, resource);
+  return sub != NULL ? &sub->policy : NULL;
+}
+
+static bool fail_no_resource(femu_ps_error_t *err, femu_slice_t resource) {
+  return fail_named(err, FEMU_PS_NOT_FOUND, "resource ", resource, " not found");
+}
+
+bool femu_ps_registry_get_policy(const femu_ps_registry_t *reg, femu_slice_t resource, femu_ps_policy_t *out,
+                                 femu_ps_error_t *err) {
+  const policy_state_t *p = find_policy(reg, resource);
+  if (p == NULL) return fail_no_resource(err, resource);
+  policy_view(p, out);
+  return true;
+}
+
+bool femu_ps_registry_set_policy(femu_ps_registry_t *reg, femu_slice_t resource, femu_slice_t etag, bool has_version,
+                                 uint32_t version, const femu_ps_binding_t *bindings, size_t binding_count,
+                                 femu_ps_policy_t *out, femu_ps_error_t *err) {
+  policy_state_t *p = find_policy(reg, resource);
+  if (p == NULL) return fail_no_resource(err, resource);
+  if (!slice_eq(etag, femu_slice_from_bytes((const uint8_t *)p->etag, p->etag_len))) {
+    return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION, "resource policy etag does not match");
+  }
+  if (has_version && version != 0U && version != 1U && version != 3U) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "unsupported resource policy version");
+  }
+  uint64_t revision = femu_ps_policy_next_revision(p->revision);
+  if (revision == 0U) {
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "resource policy revision space exhausted");
+  }
+  bindings_t source = {bindings, binding_count};
+  bindings_t stored = {NULL, 0U};
+  void *block = NULL;
+  if (binding_count > 0U) {
+    block = blob_build(copy_bindings, &source, &stored);
+    if (block == NULL) return fail_oom(err);
+  }
+  free(p->block);
+  p->block = block;
+  p->bindings = stored;
+  p->revision = revision;
+  p->has_version = true;
+  femu_ps_policy_etag(p->incarnation, revision, true, p->etag);
+  p->etag_len = strlen(p->etag);
+  if (out != NULL) policy_view(p, out);
+  return true;
+}
+
+bool femu_ps_registry_policy_grants(const femu_ps_registry_t *reg, femu_slice_t resource, femu_slice_t role,
+                                    femu_slice_t member) {
+  const policy_state_t *p = find_policy(reg, resource);
+  if (p == NULL) return false;
+  for (size_t i = 0U; i < p->bindings.count; i++) {
+    const femu_ps_binding_t *binding = &p->bindings.bindings[i];
+    if (!slice_eq(binding->role, role)) continue;
+    for (size_t m = 0U; m < binding->member_count; m++) {
+      if (slice_eq(binding->members[m], member)) return true;
+    }
+  }
+  return false;
+}
+
+/* --- Issued page boundaries (state.rs:518-548) --- */
+
+static void issued_context_free(issued_context_t *c) {
+  for (size_t i = 0U; i < c->count; i++) free(c->tokens[i].boundary);
+  free(c->tokens);
+  free(c->context);
+  free(c);
+}
+
+static issued_context_t *issued_find(const femu_ps_registry_t *reg, femu_slice_t context) {
+  for (size_t i = 0U; i < reg->issued.count; i++) {
+    issued_context_t *c = reg->issued.items[i];
+    if (c->context_len == context.len && (context.len == 0U || memcmp(c->context, context.ptr, context.len) == 0)) {
+      return c;
+    }
+  }
+  return NULL;
+}
+
+static issued_token_t *issued_token_find(const issued_context_t *c, femu_slice_t token) {
+  if (token.len != FEMU_PS_PAGE_TOKEN_LEN) return NULL;
+  for (size_t i = 0U; i < c->count; i++) {
+    if (memcmp(c->tokens[i].token, token.ptr, FEMU_PS_PAGE_TOKEN_LEN) == 0) return &c->tokens[i];
+  }
+  return NULL;
+}
+
+/* Drops every context `drop(context, arg)` selects. */
+static void issued_retain(femu_ps_registry_t *reg, bool (*drop)(femu_slice_t context, const void *arg),
+                          const void *arg) {
+  size_t kept = 0U;
+  for (size_t i = 0U; i < reg->issued.count; i++) {
+    issued_context_t *c = reg->issued.items[i];
+    if (drop(femu_slice_from_bytes((const uint8_t *)c->context, c->context_len), arg)) {
+      issued_context_free(c);
+    } else {
+      reg->issued.items[kept++] = c;
+    }
+  }
+  reg->issued.count = kept;
+}
+
+static char *dup_bytes(femu_slice_t s) {
+  char *copy = ps_alloc(s.len + 1U);
+  if (copy == NULL) return NULL;
+  if (s.len > 0U) memcpy(copy, s.ptr, s.len);
+  copy[s.len] = '\0';
+  return copy;
+}
+
+/* Remembers that `token` was issued after `boundary` in `context`. False when memory runs out (nothing changed). */
+static bool issued_record(femu_ps_registry_t *reg, femu_slice_t context, femu_slice_t token, femu_slice_t boundary) {
+  issued_context_t *c = issued_find(reg, context);
+  if (c != NULL) {
+    issued_token_t *known = issued_token_find(c, token);
+    if (known != NULL) {
+      if (known->boundary != NULL &&
+          !slice_eq(femu_slice_from_bytes((const uint8_t *)known->boundary, known->boundary_len), boundary)) {
+        free(known->boundary);
+        known->boundary = NULL;
+        known->boundary_len = 0U;
+      }
+      return true;
+    }
+  }
+  char *boundary_copy = dup_bytes(boundary);
+  if (boundary_copy == NULL) return false;
+  issued_context_t *fresh = NULL;
+  if (c == NULL) {
+    fresh = ps_alloc(sizeof(*fresh));
+    char *context_copy = fresh != NULL ? dup_bytes(context) : NULL;
+    if (context_copy == NULL || !vec_reserve(&reg->issued, 1U)) {
+      free(context_copy);
+      free(fresh);
+      free(boundary_copy);
+      return false;
+    }
+    memset(fresh, 0, sizeof(*fresh));
+    fresh->context = context_copy;
+    fresh->context_len = context.len;
+    c = fresh;
+  }
+  if (c->count == c->cap) {
+    size_t cap = c->cap < 4U ? 4U : c->cap * 2U;
+    issued_token_t *grown = ps_realloc(c->tokens, cap * sizeof(issued_token_t));
+    if (grown == NULL) {
+      if (fresh != NULL) issued_context_free(fresh);
+      free(boundary_copy);
+      return false;
+    }
+    c->tokens = grown;
+    c->cap = cap;
+  }
+  issued_token_t *slot = &c->tokens[c->count++];
+  memcpy(slot->token, token.ptr, FEMU_PS_PAGE_TOKEN_LEN);
+  slot->token[FEMU_PS_PAGE_TOKEN_LEN] = '\0';
+  slot->boundary = boundary_copy;
+  slot->boundary_len = boundary.len;
+  if (fresh != NULL) reg->issued.items[reg->issued.count++] = fresh;
+  return true;
+}
+
+bool femu_ps_registry_paginate(femu_ps_registry_t *reg, femu_slice_t context, const femu_slice_t *names, size_t count,
+                               int32_t page_size, femu_slice_t page_token, bool strict, femu_ps_page_t *out,
+                               femu_ps_error_t *err) {
+  femu_slice_t boundary;
+  const femu_slice_t *issued_boundary = NULL;
+  const issued_context_t *c = issued_find(reg, context);
+  const issued_token_t *known = c != NULL ? issued_token_find(c, page_token) : NULL;
+  if (known != NULL && known->boundary != NULL) {
+    boundary = femu_slice_from_bytes((const uint8_t *)known->boundary, known->boundary_len);
+    issued_boundary = &boundary;
+  }
+  if (!femu_ps_paginate(names, count, page_size, page_token, strict, issued_boundary, out, err)) return false;
+  if (strict && out->next_page_token.len != 0U) {
+    femu_slice_t last = names[out->first + out->count - 1U];
+    if (!issued_record(reg, context, out->next_page_token, last)) return fail_oom(err);
+  }
+  return true;
+}
+
+/* --- Lifecycle --- */
+
+femu_ps_registry_t *femu_ps_registry_new(void) {
+  femu_ps_registry_t *reg = ps_alloc(sizeof(*reg));
+  if (reg != NULL) memset(reg, 0, sizeof(*reg));
+  return reg;
+}
+
+static void topic_free(topic_entry_t *t) {
+  policy_free(&t->policy);
+  free(t->block);
+  free(t);
+}
+
+static void sub_free(sub_entry_t *s) {
+  policy_free(&s->policy);
+  free(s->block);
+  free(s);
+}
+
+static void snapshot_free(snapshot_entry_t *s) {
+  free(s->block);
+  free(s);
+}
+
+void femu_ps_registry_clear(femu_ps_registry_t *reg) {
+  for (size_t i = 0U; i < reg->topics.count; i++) topic_free(reg->topics.items[i]);
+  for (size_t i = 0U; i < reg->subs.count; i++) sub_free(reg->subs.items[i]);
+  for (size_t i = 0U; i < reg->snapshots.count; i++) snapshot_free(reg->snapshots.items[i]);
+  for (size_t i = 0U; i < reg->issued.count; i++) issued_context_free(reg->issued.items[i]);
+  reg->topics.count = 0U;
+  reg->subs.count = 0U;
+  reg->snapshots.count = 0U;
+  reg->issued.count = 0U;
+  reg->snapshot_counter = 0U;
+  reg->has_next_snapshot_expiry = false;
+  /* Topic and policy incarnations stay monotonic across a reset (state.rs:696). */
+}
+
+void femu_ps_registry_free(femu_ps_registry_t *reg) {
+  if (reg == NULL) return;
+  femu_ps_registry_clear(reg);
+  free(reg->topics.items);
+  free(reg->subs.items);
+  free(reg->snapshots.items);
+  free(reg->issued.items);
+  free(reg);
+}
+
+void femu_ps_names_free(femu_ps_names_t *names) {
+  free(names->items);
+  names->items = NULL;
+  names->count = 0U;
+}
+
+/* Collects the keys of the entries `select(entry, arg)` accepts, in order. */
+static bool collect_names(const vec_t *v, key_of_t key_of, bool (*select)(const void *entry, const void *arg),
+                          const void *arg, femu_ps_names_t *out) {
+  out->items = NULL;
+  out->count = 0U;
+  size_t matches = 0U;
+  for (size_t i = 0U; i < v->count; i++) {
+    if (select(v->items[i], arg)) matches++;
+  }
+  if (matches == 0U) return true;
+  out->items = ps_alloc(matches * sizeof(femu_slice_t));
+  if (out->items == NULL) return false;
+  for (size_t i = 0U; i < v->count; i++) {
+    if (select(v->items[i], arg)) out->items[out->count++] = key_of(v->items[i]);
+  }
+  return true;
+}
+
+/* --- Topics (state.rs:1090-1295) --- */
+
+static bool fail_no_topic(femu_ps_error_t *err, femu_slice_t key) {
+  return fail_named(err, FEMU_PS_NOT_FOUND, "topic ", key, " not found");
+}
+
+bool femu_ps_registry_create_topic(femu_ps_registry_t *reg, const femu_ps_topic_t *topic, femu_ps_error_t *err) {
+  femu_ps_name_t name;
+  if (!femu_ps_topic_name_parse(topic->name, &name, err)) return false;
+  if (topic->has_message_retention && !femu_ps_validate_retention(topic->message_retention, err)) return false;
+  size_t at;
+  if (vec_find(&reg->topics, topic_key, topic->name, &at)) {
+    return fail_named(err, FEMU_PS_ALREADY_EXISTS, "topic ", topic->name, " already exists");
+  }
+  if (reg->topics.count >= FEMU_PS_MAX_TOPICS) return fail_limit(err, FEMU_PS_MAX_TOPICS, "topics");
+  if (reg->topic_counter == UINT64_MAX) {
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "topic incarnation space exhausted");
+  }
+  uint32_t incarnation = femu_ps_policy_next_incarnation(reg->policy_incarnation);
+  if (incarnation == 0U) {
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "resource policy incarnation space exhausted");
+  }
+  topic_entry_t *entry = ps_alloc(sizeof(*entry));
+  void *block = entry != NULL ? blob_build(copy_topic, topic, &entry->view) : NULL;
+  if (block == NULL || !vec_reserve(&reg->topics, 1U)) {
+    free(block);
+    free(entry);
+    return fail_oom(err);
+  }
+  entry->block = block;
+  entry->view.incarnation = reg->topic_counter + 1U;
+  entry->project = femu_slice_from_bytes(entry->view.name.ptr + (name.project.ptr - topic->name.ptr), name.project.len);
+  policy_init(&entry->policy, incarnation);
+  reg->topic_counter++;
+  reg->policy_incarnation = incarnation;
+  vec_insert(&reg->topics, at, entry);
+  return true;
+}
+
+bool femu_ps_registry_get_topic(const femu_ps_registry_t *reg, femu_slice_t name, femu_ps_topic_t *out,
+                                femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  if (!femu_ps_topic_name_parse(name, &parsed, err)) return false;
+  const topic_entry_t *entry = find_topic(reg, name);
+  if (entry == NULL) return fail_no_topic(err, name);
+  *out = entry->view;
+  return true;
+}
+
+bool femu_ps_registry_topic_exists(const femu_ps_registry_t *reg, femu_slice_t name) {
+  return find_topic(reg, name) != NULL;
+}
+
+bool femu_ps_registry_update_topic(femu_ps_registry_t *reg, femu_slice_t name, const femu_ps_topic_update_t *update,
+                                   bool strict, femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  if (!femu_ps_topic_name_parse(name, &parsed, err)) return false;
+  if (strict && update->set_labels && !validate_labels_in_key_order(update->labels, update->label_count, err)) {
+    return false;
+  }
+  topic_entry_t *entry = find_topic(reg, name);
+  if (entry == NULL) return fail_no_topic(err, name);
+  femu_ps_topic_t candidate = entry->view;
+  if (update->set_labels) {
+    candidate.labels = update->labels;
+    candidate.label_count = update->label_count;
+  }
+  if (update->set_storage_policy) {
+    candidate.has_storage_policy = update->has_storage_policy;
+    candidate.allowed_persistence_regions = update->allowed_persistence_regions;
+    candidate.region_count = update->region_count;
+    candidate.enforce_in_transit = update->enforce_in_transit;
+  }
+  if (update->set_kms_key_name) candidate.kms_key_name = update->kms_key_name;
+  femu_ps_topic_t stored;
+  void *block = blob_build(copy_topic, &candidate, &stored);
+  if (block == NULL) return fail_oom(err);
+  size_t project_at = (size_t)(entry->project.ptr - entry->view.name.ptr);
+  free(entry->block);
+  entry->block = block;
+  entry->view = stored;
+  entry->project = femu_slice_from_bytes(stored.name.ptr + project_at, entry->project.len);
+  return true;
+}
+
+static bool context_under(femu_slice_t context, const void *arg) {
+  /* `{key}/...` */
+  const femu_slice_t *key = arg;
+  return context.len > key->len && slice_starts_with(context, *key) && context.ptr[key->len] == '/';
+}
+
+/* Removes the topic at `at` with everything `delete_topic` does (state.rs:1269). Never allocates. */
+static void remove_topic_at(femu_ps_registry_t *reg, size_t at) {
+  topic_entry_t *entry = reg->topics.items[at];
+  femu_slice_t key = entry->view.name;
+  issued_retain(reg, context_under, &key);
+  for (size_t i = 0U; i < reg->subs.count; i++) {
+    sub_entry_t *sub = reg->subs.items[i];
+    if (sub->attached && slice_eq(sub->view.config.topic, key)) {
+      sub->attached = false;
+      sub->view.config.topic = sentinel_topic();
+    }
+  }
+  vec_remove(&reg->topics, at);
+  topic_free(entry);
+}
+
+bool femu_ps_registry_delete_topic(femu_ps_registry_t *reg, femu_slice_t name, femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  if (!femu_ps_topic_name_parse(name, &parsed, err)) return false;
+  size_t at;
+  if (!vec_find(&reg->topics, topic_key, name, &at)) return fail_no_topic(err, name);
+  remove_topic_at(reg, at);
+  return true;
+}
+
+static bool topic_in_project(const void *entry, const void *arg) {
+  return slice_eq(((const topic_entry_t *)entry)->project, *(const femu_slice_t *)arg);
+}
+
+bool femu_ps_registry_list_topics(const femu_ps_registry_t *reg, femu_slice_t project, femu_ps_names_t *out) {
+  return collect_names(&reg->topics, topic_key, topic_in_project, &project, out);
+}
+
+static bool sub_attached_to(const void *entry, const void *arg) {
+  const sub_entry_t *sub = entry;
+  return sub->attached && slice_eq(sub->view.config.topic, *(const femu_slice_t *)arg);
+}
+
+bool femu_ps_registry_topic_subscriptions(const femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_names_t *out,
+                                          femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  out->items = NULL;
+  out->count = 0U;
+  if (!femu_ps_topic_name_parse(topic, &parsed, err)) return false;
+  return collect_names(&reg->subs, sub_key, sub_attached_to, &topic, out) || fail_oom(err);
+}
+
+size_t femu_ps_registry_topic_count(const femu_ps_registry_t *reg) { return reg->topics.count; }
+
+/* --- Subscriptions (state.rs:1297-1614) --- */
+
+static bool fail_no_sub(femu_ps_error_t *err, femu_slice_t key) {
+  return fail_named(err, FEMU_PS_NOT_FOUND, "subscription ", key, " not found");
+}
+
+static bool is_push(const femu_ps_subscription_config_t *c) { return c->push_endpoint.len != 0U; }
+
+bool femu_ps_registry_create_subscription(femu_ps_registry_t *reg, const femu_ps_subscription_config_t *config,
+                                          femu_ps_error_t *err) {
+  femu_ps_name_t name;
+  femu_ps_name_t topic;
+  femu_ps_name_t dead_letter;
+  femu_ps_filter_t filter;
+  if (!femu_ps_subscription_name_parse(config->name, &name, err)) return false;
+  if (!femu_ps_topic_name_parse(config->topic, &topic, err)) return false;
+  if (!femu_ps_filter_parse(&filter, config->filter.ptr, config->filter.len, err)) return false;
+  if (config->has_dead_letter_policy && !femu_ps_topic_name_parse(config->dead_letter_topic, &dead_letter, err)) {
+    return false;
+  }
+  if (!femu_ps_subscription_config_validate(config, err)) return false;
+  size_t at;
+  if (vec_find(&reg->subs, sub_key, config->name, &at)) {
+    return fail_named(err, FEMU_PS_ALREADY_EXISTS, "subscription ", config->name, " already exists");
+  }
+  if (!topic.deleted_sentinel && find_topic(reg, config->topic) == NULL) return fail_no_topic(err, config->topic);
+  if (config->has_dead_letter_policy && find_topic(reg, config->dead_letter_topic) == NULL) {
+    return fail_named(err, FEMU_PS_NOT_FOUND, "dead-letter topic ", config->dead_letter_topic, " not found");
+  }
+  if (reg->subs.count >= FEMU_PS_MAX_SUBSCRIPTIONS) return fail_limit(err, FEMU_PS_MAX_SUBSCRIPTIONS, "subscriptions");
+  uint32_t incarnation = femu_ps_policy_next_incarnation(reg->policy_incarnation);
+  if (incarnation == 0U) {
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "resource policy incarnation space exhausted");
+  }
+  /* A filter of only whitespace is stored as the empty, always-true filter (filter.rs:69). */
+  femu_ps_subscription_config_t stored = *config;
+  stored.filter = femu_ps_filter_source(&filter);
+  sub_source_t source = {&stored, filter.node_count != 0U ? &filter : NULL};
+  sub_entry_t *entry = ps_alloc(sizeof(*entry));
+  void *block = entry != NULL ? blob_build(copy_subscription, &source, &entry->view) : NULL;
+  if (block == NULL || !vec_reserve(&reg->subs, 1U)) {
+    free(block);
+    free(entry);
+    return fail_oom(err);
+  }
+  entry->block = block;
+  entry->project =
+      femu_slice_from_bytes(entry->view.config.name.ptr + (name.project.ptr - config->name.ptr), name.project.len);
+  policy_init(&entry->policy, incarnation);
+  entry->attached = true;
+  entry->function_owned = false;
+  reg->policy_incarnation = incarnation;
+  vec_insert(&reg->subs, at, entry);
+  return true;
+}
+
+/* Parses `name` and finds the subscription, or fails as `subscription_config` does. */
+static sub_entry_t *lookup_sub(const femu_ps_registry_t *reg, femu_slice_t name, femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  if (!femu_ps_subscription_name_parse(name, &parsed, err)) return NULL;
+  sub_entry_t *entry = find_sub(reg, name);
+  if (entry == NULL) fail_no_sub(err, name);
+  return entry;
+}
+
+bool femu_ps_registry_get_subscription(const femu_ps_registry_t *reg, femu_slice_t name,
+                                       femu_ps_subscription_config_t *out, femu_ps_error_t *err) {
+  const sub_entry_t *entry = lookup_sub(reg, name, err);
+  if (entry == NULL) return false;
+  *out = entry->view.config;
+  return true;
+}
+
+const femu_ps_filter_t *femu_ps_registry_subscription_filter(const femu_ps_registry_t *reg, femu_slice_t name) {
+  const sub_entry_t *entry = find_sub(reg, name);
+  return entry != NULL ? entry->view.filter : NULL;
+}
+
+femu_slice_t femu_ps_registry_reported_topic(const femu_ps_registry_t *reg, femu_slice_t name) {
+  const sub_entry_t *entry = find_sub(reg, name);
+  if (entry == NULL) return lit("");
+  return find_topic(reg, entry->view.config.topic) != NULL ? entry->view.config.topic : sentinel_topic();
+}
+
+bool femu_ps_registry_delete_subscription(femu_ps_registry_t *reg, femu_slice_t name, femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  if (!femu_ps_subscription_name_parse(name, &parsed, err)) return false;
+  size_t at;
+  if (!vec_find(&reg->subs, sub_key, name, &at)) return fail_no_sub(err, name);
+  sub_entry_t *entry = reg->subs.items[at];
+  vec_remove(&reg->subs, at);
+  sub_free(entry);
+  return true;
+}
+
+bool femu_ps_registry_update_ack_deadline(femu_ps_registry_t *reg, femu_slice_t name, uint32_t seconds,
+                                          femu_ps_error_t *err) {
+  sub_entry_t *entry = lookup_sub(reg, name, err);
+  if (entry == NULL) return false;
+  if (seconds < FEMU_PS_MIN_ACK_DEADLINE_SECONDS || seconds > FEMU_PS_MAX_ACK_DEADLINE_SECONDS) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ackDeadlineSeconds must be 10..=600");
+  }
+  entry->view.config.ack_deadline_seconds = seconds;
+  return true;
+}
+
+/* Stores `candidate` (whose slices may point into the current body) as the subscription's configuration. */
+static bool replace_config(sub_entry_t *entry, const femu_ps_subscription_config_t *candidate, femu_ps_error_t *err) {
+  sub_source_t source = {candidate, entry->view.filter};
+  sub_view_t stored;
+  void *block = blob_build(copy_subscription, &source, &stored);
+  if (block == NULL) return fail_oom(err);
+  size_t project_at = (size_t)(entry->project.ptr - entry->view.config.name.ptr);
+  free(entry->block);
+  entry->block = block;
+  entry->view = stored;
+  entry->project = femu_slice_from_bytes(stored.config.name.ptr + project_at, entry->project.len);
+  return true;
+}
+
+bool femu_ps_registry_update_push_config(femu_ps_registry_t *reg, femu_slice_t name, femu_slice_t endpoint,
+                                         const femu_ps_attr_t *attributes, size_t attribute_count,
+                                         femu_ps_error_t *err) {
+  sub_entry_t *entry = lookup_sub(reg, name, err);
+  if (entry == NULL) return false;
+  femu_ps_subscription_config_t candidate = entry->view.config;
+  candidate.push_endpoint = endpoint;
+  candidate.push_attributes = attributes;
+  candidate.push_attribute_count = attribute_count;
+  return replace_config(entry, &candidate, err);
+}
+
+bool femu_ps_registry_update_subscription(femu_ps_registry_t *reg, femu_slice_t name,
+                                          const femu_ps_subscription_update_t *u, bool strict,
+                                          femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  femu_ps_name_t dead_letter;
+  if (!femu_ps_subscription_name_parse(name, &parsed, err)) return false;
+  if (u->set_dead_letter_policy && u->has_dead_letter_policy &&
+      !femu_ps_topic_name_parse(u->dead_letter_topic, &dead_letter, err)) {
+    return false;
+  }
+  sub_entry_t *entry = find_sub(reg, name);
+  if (entry == NULL) return fail_no_sub(err, name);
+  femu_ps_subscription_config_t c = entry->view.config;
+  if (u->set_ack_deadline) c.ack_deadline_seconds = u->ack_deadline_seconds;
+  if (u->set_labels) {
+    c.labels = u->labels;
+    c.label_count = u->label_count;
+  }
+  if (u->set_retain_acked_messages) c.retain_acked_messages = u->retain_acked_messages;
+  if (u->set_message_retention) {
+    c.has_message_retention = u->has_message_retention;
+    c.message_retention = u->message_retention;
+  }
+  if (u->set_expiration_policy) {
+    c.has_expiration_policy = u->has_expiration_policy;
+    c.has_expiration_ttl = u->has_expiration_policy && u->has_expiration_ttl;
+    c.expiration_ttl = u->expiration_ttl;
+  }
+  if (u->set_retry_policy) {
+    c.has_retry_policy = u->has_retry_policy;
+    c.retry_minimum_backoff = u->retry_minimum_backoff;
+    c.retry_maximum_backoff = u->retry_maximum_backoff;
+  }
+  if (u->set_dead_letter_policy) {
+    c.has_dead_letter_policy = u->has_dead_letter_policy;
+    c.dead_letter_topic = u->dead_letter_topic;
+    c.max_delivery_attempts = u->max_delivery_attempts;
+  }
+  if (u->set_push_config) {
+    c.push_endpoint = u->push_endpoint;
+    c.push_attributes = u->push_attributes;
+    c.push_attribute_count = u->push_attribute_count;
+  }
+  if (!femu_ps_subscription_config_validate(&c, err)) return false;
+  if (strict && !femu_ps_subscription_config_validate_production(&c, err)) return false;
+  return replace_config(entry, &c, err);
+}
+
+static bool sub_in_project(const void *entry, const void *arg) {
+  return slice_eq(((const sub_entry_t *)entry)->project, *(const femu_slice_t *)arg);
+}
+
+bool femu_ps_registry_list_subscriptions(const femu_ps_registry_t *reg, femu_slice_t project, femu_ps_names_t *out) {
+  return collect_names(&reg->subs, sub_key, sub_in_project, &project, out);
+}
+
+static bool sub_pushes_to(const void *entry, const void *arg) {
+  return sub_attached_to(entry, arg) && is_push(&((const sub_entry_t *)entry)->view.config);
+}
+
+bool femu_ps_registry_push_subscriptions(const femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_names_t *out,
+                                         femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  out->items = NULL;
+  out->count = 0U;
+  if (!femu_ps_topic_name_parse(topic, &parsed, err)) return false;
+  return collect_names(&reg->subs, sub_key, sub_pushes_to, &topic, out) || fail_oom(err);
+}
+
+bool femu_ps_registry_mark_function_subscription(femu_ps_registry_t *reg, femu_slice_t name, femu_ps_error_t *err) {
+  sub_entry_t *entry = lookup_sub(reg, name, err);
+  if (entry == NULL) return false;
+  entry->function_owned = true;
+  return true;
+}
+
+bool femu_ps_registry_is_function_subscription(const femu_ps_registry_t *reg, femu_slice_t name) {
+  const sub_entry_t *entry = find_sub(reg, name);
+  return entry != NULL && entry->function_owned;
+}
+
+size_t femu_ps_registry_subscription_count(const femu_ps_registry_t *reg) { return reg->subs.count; }
+
+/* --- Snapshots (state.rs:1616-2002) --- */
+
+/* `parse_snapshot_name`: `projects/{p}/snapshots/{s}`, split at the first `/snapshots/`. */
+static bool parse_snapshot_name(femu_slice_t name, femu_slice_t *project, femu_ps_error_t *err) {
+  static const char kShape[] = "snapshot name must be projects/{p}/snapshots/{s}";
+  femu_slice_t prefix = lit("projects/");
+  femu_slice_t separator = lit("/snapshots/");
+  if (!slice_starts_with(name, prefix)) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, kShape);
+  femu_slice_t rest = femu_slice_from_bytes(name.ptr + prefix.len, name.len - prefix.len);
+  size_t at = 0U;
+  bool found = false;
+  for (; at + separator.len <= rest.len; at++) {
+    if (memcmp(rest.ptr + at, separator.ptr, separator.len) == 0) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, kShape);
+  *project = femu_slice_from_bytes(rest.ptr, at);
+  femu_slice_t id = femu_slice_from_bytes(rest.ptr + at + separator.len, rest.len - at - separator.len);
+  return femu_ps_validate_project(*project, err) && femu_ps_validate_resource_id(id, "snapshot", err);
+}
+
+static void remove_snapshot_at(femu_ps_registry_t *reg, size_t at) {
+  snapshot_entry_t *entry = reg->snapshots.items[at];
+  vec_remove(&reg->snapshots, at);
+  snapshot_free(entry);
+}
+
+/* `remove_expired_snapshots` (state.rs:1628). */
+static void remove_expired_snapshots(femu_ps_registry_t *reg, int64_t now) {
+  if (!reg->has_next_snapshot_expiry || reg->next_snapshot_expiry > now) return;
+  bool has_next = false;
+  int64_t next = 0;
+  size_t kept = 0U;
+  for (size_t i = 0U; i < reg->snapshots.count; i++) {
+    snapshot_entry_t *entry = reg->snapshots.items[i];
+    if (entry->view.expire_at_nanos <= now) {
+      snapshot_free(entry);
+      continue;
+    }
+    if (!has_next || entry->view.expire_at_nanos < next) next = entry->view.expire_at_nanos;
+    has_next = true;
+    reg->snapshots.items[kept++] = entry;
+  }
+  reg->snapshots.count = kept;
+  reg->has_next_snapshot_expiry = has_next;
+  reg->next_snapshot_expiry = next;
+}
+
+static bool fail_no_snapshot(femu_ps_error_t *err, femu_slice_t name) {
+  return fail_named(err, FEMU_PS_NOT_FOUND, "snapshot ", name, " not found");
+}
+
+/* `snapshot_lifetime` (state.rs:1754): seven days less the age of the oldest unacknowledged message, in nanoseconds;
+ * refused under an hour. */
+static bool snapshot_lifetime(const femu_ps_snapshot_source_t *source, int64_t now, int64_t *lifetime,
+                              femu_ps_error_t *err) {
+  const int64_t maximum = FEMU_PS_SNAPSHOT_TTL_SECONDS * 1000000000LL;
+  const int64_t minimum = FEMU_PS_MIN_SNAPSHOT_TTL_SECONDS * 1000000000LL;
+  int64_t result = maximum;
+  if (source != NULL && source->has_oldest_unacked && now > source->oldest_unacked_publish_nanos) {
+    /* The age as an unsigned distance, so the extremes of the clock cannot overflow. */
+    uint64_t age = (uint64_t)now - (uint64_t)source->oldest_unacked_publish_nanos;
+    result = age >= (uint64_t)maximum ? 0 : maximum - (int64_t)age;
+  }
+  if (result < minimum) {
+    return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION, "snapshot lifetime must be at least 3600 seconds");
+  }
+  *lifetime = result;
+  return true;
+}
+
+bool femu_ps_registry_create_snapshot(femu_ps_registry_t *reg, femu_slice_t requested_name, femu_slice_t subscription,
+                                      const femu_ps_attr_t *labels, size_t label_count, int64_t now,
+                                      const femu_ps_snapshot_source_t *source, femu_ps_snapshot_t *out,
+                                      femu_ps_error_t *err) {
+  femu_ps_name_t sub_name;
+  if (!femu_ps_subscription_name_parse(subscription, &sub_name, err)) return false;
+  remove_expired_snapshots(reg, now);
+  const sub_entry_t *sub = find_sub(reg, subscription);
+  if (sub == NULL) return fail_no_sub(err, subscription);
+  femu_slice_t topic = sub->view.config.topic;
+  const topic_entry_t *topic_entry = find_topic(reg, topic);
+  if (slice_eq(topic, sentinel_topic()) || topic_entry == NULL) return fail_no_topic(err, topic);
+  femu_ps_buf_t generated;
+  femu_ps_buf_init(&generated);
+  femu_slice_t name = requested_name;
+  uint64_t counter = reg->snapshot_counter;
+  bool numbered = requested_name.len == 0U;
+  size_t at = 0U;
+  bool ok = true;
+  while (numbered) {
+    /* `available_snapshot_name` (state.rs:1777): the next number whose name is free. */
+    if (counter == UINT64_MAX) {
+      ok = femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "snapshot identifier space exhausted");
+      break;
+    }
+    counter++;
+    generated.len = 0U;
+    femu_ps_buf_str(&generated, "projects/");
+    femu_ps_buf_slice(&generated, sub_name.project);
+    femu_ps_buf_str(&generated, "/snapshots/snapshot-");
+    femu_ps_buf_u64(&generated, counter);
+    if (generated.failed) {
+      ok = fail_oom(err);
+      break;
+    }
+    name = femu_slice_from_bytes((const uint8_t *)generated.ptr, generated.len);
+    if (!vec_find(&reg->snapshots, snapshot_key, name, &at)) break;
+  }
+  femu_slice_t project = lit("");
+  ok = ok && parse_snapshot_name(name, &project, err);
+  if (ok && !slice_eq(project, sub_name.project)) {
+    ok = femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "snapshot and subscription must belong to the same project");
+  }
+  if (ok && vec_find(&reg->snapshots, snapshot_key, name, &at)) {
+    ok = fail_named(err, FEMU_PS_ALREADY_EXISTS, "snapshot ", name, " already exists");
+  }
+  if (ok && reg->snapshots.count >= FEMU_PS_MAX_SNAPSHOTS) ok = fail_limit(err, FEMU_PS_MAX_SNAPSHOTS, "snapshots");
+  int64_t lifetime = 0;
+  ok = ok && snapshot_lifetime(source, now, &lifetime, err);
+  if (ok) {
+    femu_ps_snapshot_t fresh;
+    fresh.name = name;
+    fresh.owner_project = project;
+    fresh.topic = topic;
+    fresh.topic_incarnation = topic_entry->view.incarnation;
+    fresh.created_at_nanos = now;
+    fresh.expire_at_nanos = now > INT64_MAX - lifetime ? INT64_MAX : now + lifetime;
+    fresh.labels = labels;
+    fresh.label_count = label_count;
+    snapshot_entry_t *entry = ps_alloc(sizeof(*entry));
+    void *block = entry != NULL ? blob_build(copy_snapshot, &fresh, &entry->view) : NULL;
+    if (block == NULL || !vec_reserve(&reg->snapshots, 1U)) {
+      free(block);
+      free(entry);
+      ok = fail_oom(err);
+    } else {
+      entry->block = block;
+      if (numbered) reg->snapshot_counter = counter;
+      if (!reg->has_next_snapshot_expiry || fresh.expire_at_nanos < reg->next_snapshot_expiry) {
+        reg->next_snapshot_expiry = fresh.expire_at_nanos;
+      }
+      reg->has_next_snapshot_expiry = true;
+      vec_insert(&reg->snapshots, at, entry);
+      if (out != NULL) *out = entry->view;
+    }
+  }
+  femu_ps_buf_free(&generated);
+  return ok;
+}
+
+/* Parses the name, drops expired snapshots and finds the entry's index. */
+static bool lookup_snapshot(femu_ps_registry_t *reg, femu_slice_t name, int64_t now, size_t *at,
+                            femu_ps_error_t *err) {
+  femu_slice_t project;
+  if (!parse_snapshot_name(name, &project, err)) return false;
+  remove_expired_snapshots(reg, now);
+  if (!vec_find(&reg->snapshots, snapshot_key, name, at)) return fail_no_snapshot(err, name);
+  return true;
+}
+
+bool femu_ps_registry_get_snapshot(femu_ps_registry_t *reg, femu_slice_t name, int64_t now, femu_ps_snapshot_t *out,
+                                   femu_ps_error_t *err) {
+  size_t at;
+  if (!lookup_snapshot(reg, name, now, &at, err)) return false;
+  *out = ((const snapshot_entry_t *)reg->snapshots.items[at])->view;
+  return true;
+}
+
+bool femu_ps_registry_update_snapshot(femu_ps_registry_t *reg, femu_slice_t name, const femu_ps_attr_t *labels,
+                                      size_t label_count, int64_t now, femu_ps_snapshot_t *out,
+                                      femu_ps_error_t *err) {
+  size_t at;
+  if (!lookup_snapshot(reg, name, now, &at, err)) return false;
+  snapshot_entry_t *entry = reg->snapshots.items[at];
+  femu_ps_snapshot_t candidate = entry->view;
+  candidate.labels = labels;
+  candidate.label_count = label_count;
+  femu_ps_snapshot_t stored;
+  void *block = blob_build(copy_snapshot, &candidate, &stored);
+  if (block == NULL) return fail_oom(err);
+  free(entry->block);
+  entry->block = block;
+  entry->view = stored;
+  if (out != NULL) *out = stored;
+  return true;
+}
+
+bool femu_ps_registry_delete_snapshot(femu_ps_registry_t *reg, femu_slice_t name, int64_t now, femu_ps_error_t *err) {
+  size_t at;
+  if (!lookup_snapshot(reg, name, now, &at, err)) return false;
+  remove_snapshot_at(reg, at);
+  return true;
+}
+
+static bool snapshot_owned_by(const void *entry, const void *arg) {
+  return slice_eq(((const snapshot_entry_t *)entry)->view.owner_project, *(const femu_slice_t *)arg);
+}
+
+bool femu_ps_registry_list_snapshots(femu_ps_registry_t *reg, femu_slice_t project, int64_t now,
+                                     femu_ps_names_t *out) {
+  remove_expired_snapshots(reg, now);
+  return collect_names(&reg->snapshots, snapshot_key, snapshot_owned_by, &project, out);
+}
+
+static bool snapshot_of_topic(const void *entry, const void *arg) {
+  const femu_ps_snapshot_t *snapshot = &((const snapshot_entry_t *)entry)->view;
+  const femu_ps_topic_t *topic = arg;
+  return snapshot->topic_incarnation == topic->incarnation && slice_eq(snapshot->topic, topic->name);
+}
+
+bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t topic, int64_t now,
+                                           femu_ps_names_t *out, femu_ps_error_t *err) {
+  femu_ps_name_t parsed;
+  out->items = NULL;
+  out->count = 0U;
+  if (!femu_ps_topic_name_parse(topic, &parsed, err)) return false;
+  remove_expired_snapshots(reg, now);
+  const topic_entry_t *entry = find_topic(reg, topic);
+  if (entry == NULL) return fail_no_topic(err, topic);
+  return collect_names(&reg->snapshots, snapshot_key, snapshot_of_topic, &entry->view, out) || fail_oom(err);
+}
+
+size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg) { return reg->snapshots.count; }
+
+/* --- Project reset (state.rs:699-762) --- */
+
+/* `projects/{project}/...` */
+static bool context_in_project(femu_slice_t context, const void *arg) {
+  const femu_slice_t *project = arg;
+  femu_slice_t prefix = lit("projects/");
+  if (!slice_starts_with(context, prefix)) return false;
+  femu_slice_t rest = femu_slice_from_bytes(context.ptr + prefix.len, context.len - prefix.len);
+  return rest.len > project->len && slice_starts_with(rest, *project) && rest.ptr[project->len] == '/';
+}
+
+void femu_ps_registry_clear_project(femu_ps_registry_t *reg, femu_slice_t project) {
+  issued_retain(reg, context_in_project, &project);
+  size_t kept = 0U;
+  for (size_t i = 0U; i < reg->subs.count; i++) {
+    sub_entry_t *sub = reg->subs.items[i];
+    if (slice_eq(sub->project, project)) {
+      sub_free(sub);
+    } else {
+      reg->subs.items[kept++] = sub;
+    }
+  }
+  reg->subs.count = kept;
+  for (size_t i = reg->topics.count; i > 0U; i--) {
+    if (slice_eq(((const topic_entry_t *)reg->topics.items[i - 1U])->project, project)) remove_topic_at(reg, i - 1U);
+  }
+  kept = 0U;
+  for (size_t i = 0U; i < reg->snapshots.count; i++) {
+    snapshot_entry_t *snapshot = reg->snapshots.items[i];
+    if (slice_eq(snapshot->view.owner_project, project)) {
+      snapshot_free(snapshot);
+    } else {
+      reg->snapshots.items[kept++] = snapshot;
+    }
+  }
+  reg->snapshots.count = kept;
+}
+
+/* The project a list context belongs to (`context.split('/').nth(1)`), for contexts `clear_project` can remove. */
+static bool context_project(const issued_context_t *c, femu_slice_t *project) {
+  femu_slice_t context = femu_slice_from_bytes((const uint8_t *)c->context, c->context_len);
+  femu_slice_t prefix = lit("projects/");
+  if (!slice_starts_with(context, prefix)) return false;
+  const uint8_t *start = context.ptr + prefix.len;
+  const uint8_t *slash = memchr(start, '/', context.len - prefix.len);
+  if (slash == NULL) return false;
+  *project = femu_slice_from_bytes(start, (size_t)(slash - start));
+  return true;
+}
+
+/* One project that owns something and that `matches` accepts. */
+static bool next_matching_project(const femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx,
+                                  femu_slice_t *project) {
+  for (size_t i = 0U; i < reg->issued.count; i++) {
+    if (context_project(reg->issued.items[i], project) && matches(ctx, *project)) return true;
+  }
+  for (size_t i = 0U; i < reg->topics.count; i++) {
+    *project = ((const topic_entry_t *)reg->topics.items[i])->project;
+    if (matches(ctx, *project)) return true;
+  }
+  for (size_t i = 0U; i < reg->subs.count; i++) {
+    *project = ((const sub_entry_t *)reg->subs.items[i])->project;
+    if (matches(ctx, *project)) return true;
+  }
+  for (size_t i = 0U; i < reg->snapshots.count; i++) {
+    *project = ((const snapshot_entry_t *)reg->snapshots.items[i])->view.owner_project;
+    if (matches(ctx, *project)) return true;
+  }
+  return false;
+}
+
+bool femu_ps_registry_clear_projects_where(femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx) {
+  /* Each round clears everything the chosen project owns, so the project cannot be chosen again; the copy keeps its
+   * name alive while its own entries are freed. */
+  femu_slice_t project;
+  while (next_matching_project(reg, matches, ctx, &project)) {
+    char *copy = dup_bytes(project);
+    if (copy == NULL) return false;
+    femu_ps_registry_clear_project(reg, femu_slice_from_bytes((const uint8_t *)copy, project.len));
+    free(copy);
+  }
+  return true;
+}
+
+#if defined(FEMU_TEST_ALLOC_COUNTERS)
+void femu_ps_registry_debug_set_policy_incarnation(femu_ps_registry_t *reg, uint32_t value) {
+  reg->policy_incarnation = value;
+}
+
+bool femu_ps_registry_debug_set_policy_revision(femu_ps_registry_t *reg, femu_slice_t resource, uint64_t value) {
+  policy_state_t *p = find_policy(reg, resource);
+  if (p == NULL) return false;
+  p->revision = value;
+  return true;
+}
+
+void femu_ps_registry_debug_set_snapshot_counter(femu_ps_registry_t *reg, uint64_t value) {
+  reg->snapshot_counter = value;
+}
+#endif
+
+#endif

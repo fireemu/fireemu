@@ -11,7 +11,7 @@
 #include "femu_ps_message.h"
 #include "femu_ps_name.h"
 
-#define DIFF_MAX_FIELDS 8U
+#define DIFF_MAX_FIELDS 10U
 #define DIFF_MAX_ATTRS 128U
 
 typedef struct {
@@ -233,7 +233,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
       femu_ps_buf_free(&b);
     }
   } else {
-    understood = femu_ps_pb_diff_handle(out, f, nf);
+    understood = femu_ps_pb_diff_handle(out, f, nf) || femu_ps_registry_diff_handle(out, f, nf);
   }
   for (size_t i = 0U; i < nstore; i++) free(store[i].ptr);
   femu_ps_error_reset(&err);
@@ -255,6 +255,7 @@ int femu_ps_diff_main(FILE *in, FILE *out) {
     }
   }
   free(line);
+  femu_ps_registry_diff_end();
   fflush(out);
   return status;
 }
