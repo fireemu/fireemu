@@ -73,6 +73,52 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
       {"int(-9223372036854774784.0) == -9223372036854774784", FEMU_CEL_DECISION_ALLOW},
       {"int(9223372036854775808.0) == 9223372036854775807", FEMU_CEL_DECISION_SOFT_ERROR},
       {"int(-9223372036854775808.0) == -9223372036854775807 - 1", FEMU_CEL_DECISION_SOFT_ERROR},
+      /* `int(string)` is Rust's `i64::from_str`: one optional sign, then ASCII digits (`eval.rs:5808`) */
+      {"int('0') == 0 && int('9') == 9 && int('123') == 123", FEMU_CEL_DECISION_ALLOW},
+      {"int('-123') == -123 && int('+7') == 7", FEMU_CEL_DECISION_ALLOW},
+      {"int('9223372036854775807') == 9223372036854775807", FEMU_CEL_DECISION_ALLOW},
+      {"int('-9223372036854775808') == -9223372036854775807 - 1", FEMU_CEL_DECISION_ALLOW},
+      {"int('9223372036854775808') == 0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('-9223372036854775809') == 0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('') == 0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('-') == 0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('+') == 0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('1a') == 1", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int(' 1') == 1", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('/') == 0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int(':') == 0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('--1') == 1", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int(5) == 5 && int(5) is int", FEMU_CEL_DECISION_ALLOW},
+      {"int(true) == 1", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int('1', '2') == 1", FEMU_CEL_DECISION_SOFT_ERROR},
+      /* `float(string)` is Rust's `f64::from_str`: no blanks, no hex, `inf` / `infinity` / `nan` in any case */
+      {"float('1.5') == 1.5 && float('-2.5e1') == -25.0 && float('+1e2') == 100.0", FEMU_CEL_DECISION_ALLOW},
+      {"float('.5') == 0.5 && float('1.') == 1.0 && float('1.e5') == 100000.0", FEMU_CEL_DECISION_ALLOW},
+      {"float('1E-5') == 0.00001 && float('00012') == 12.0", FEMU_CEL_DECISION_ALLOW},
+      {"float('inf') == 1.0 / 0.0 && float('-Infinity') == -1.0 / 0.0 && float('INF') == 1.0 / 0.0", FEMU_CEL_DECISION_ALLOW},
+      {"math.isNaN(float('NaN')) && math.isNaN(float('-nan'))", FEMU_CEL_DECISION_ALLOW},
+      {"float(' 1.5') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('\\t1') == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('0x10') == 16.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"math.isNaN(float('nan(1)'))", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('infinit') > 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('1e') == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('1e+') == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('e5') == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('.') == 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('-.e1') == 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('') == 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('-') == 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('1.5x') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('1.5 ') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('1,5') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('+-1') == -1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float(3) == 3.0 && float(3) is float && float(2.5) == 2.5", FEMU_CEL_DECISION_ALLOW},
+      {"float(true) == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      /* Infinities and NaN as strings, and a path */
+      {"string(1.0 / 0.0) == 'inf' && string(-1.0 / 0.0) == '-inf'", FEMU_CEL_DECISION_ALLOW},
+      {"string(0.0 / 0.0) == 'NaN'", FEMU_CEL_DECISION_ALLOW},
+      {"string(path('/a/b')) == '/a/b'", FEMU_CEL_DECISION_ALLOW},
       /* `hashing.sha256` takes bytes as well as a string */
       {"hashing.sha256('abc'.toUtf8()) == hashing.sha256('abc')", FEMU_CEL_DECISION_ALLOW},
       {"hashing.sha256('abc'.toUtf8()).size() == 32", FEMU_CEL_DECISION_ALLOW},
@@ -134,6 +180,18 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
     n = snprintf(expr, sizeof(expr), "path('%s') == path('%s')", seg257, seg257);
     CHECK(n > 0 && (size_t)n < sizeof(expr));
     CHECK(cel_probe_decision(&arena, expr, FEMU_CEL_METHOD_GET) == FEMU_CEL_DECISION_SOFT_ERROR);
+  }
+  /* `float(string)` has no length limit of its own: 127 and 300 characters read as Rust reads them */
+  {
+    char digits[400];
+    char expr[512];
+    for (size_t len = 127U; len <= 300U; len += 173U) {
+      memset(digits, '0', len - 3U);
+      memcpy(digits + len - 3U, "1.5", 4U);
+      int n = snprintf(expr, sizeof(expr), "float('%s') == 1.5", digits);
+      CHECK(n > 0 && (size_t)n < sizeof(expr));
+      CHECK(cel_probe_decision(&arena, expr, FEMU_CEL_METHOD_GET) == FEMU_CEL_DECISION_ALLOW);
+    }
   }
   femu_arena_destroy(&arena);
 }
