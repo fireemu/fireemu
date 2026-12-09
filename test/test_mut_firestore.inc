@@ -19,7 +19,8 @@
   X(test_mut_firestore_double_output)       \
   X(test_mut_firestore_json_write_doubles)  \
   X(test_mut_firestore_many_orders)         \
-  X(test_mut_firestore_list_in_transaction)
+  X(test_mut_firestore_list_in_transaction) \
+  X(test_mut_firestore_partition_pages)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1658,5 +1659,89 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_list_in_transaction(void) {
   (void)snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tx);
   CHECK(mf_req(&e, "POST", FSC_DOCS ":rollback", "", body) == 200U);
   CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/b", "", "{\"fields\":{}}") == 200U);
+  mf_env_destroy(&e);
+}
+
+/* --- PartitionQuery pages, tokens and bodies (`local.rs` partition_query, `rest/mod.rs`) --- */
+
+#define MF_GROUP_QUERY                                                                    \
+  "\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}]," \
+  "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}]}"
+
+static uint16_t mf_partition(mf_env_t *e, const char *body) {
+  return mf_req(e, "POST", FSC_DOCS ":partitionQuery", "", body);
+}
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_partition_pages(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  /* Sampled keys of the reference's corpus (`lean-firestore-partition-query.corpus`, wide/root):
+   * seven cursors are item1197, item613, é900, 🐦1370, 🐦391, 🐦470, 🐦58. */
+  static const char *const kSamples[] = {"items/item1197", "items/item613", "items/é1300", "items/é248",
+                                         "items/é900",     "items/🐦1046",  "items/🐦1370", "items/🐦1431",
+                                         "items/🐦1595",   "items/🐦391",   "items/🐦470",  "items/🐦58"};
+  for (size_t i = 0U; i < sizeof(kSamples) / sizeof(kSamples[0]); i++) {
+    char path[128];
+    (void)snprintf(path, sizeof(path), FSC_DOCS "/%s", kSamples[i]);
+    CHECK(mf_req(&e, "PATCH", path, "", "{\"fields\":{}}") == 200U);
+  }
+  char update_time[64];
+  CHECK(fsc_json_str(e.rb, "updateTime", update_time, sizeof(update_time)));
+
+  /* Pages of one: each holds a single cursor and a token while one follows. */
+  char body[1024], tok[256];
+  CHECK(mf_partition(&e, "{" MF_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":1}") == 200U);
+  CHECK(mf_has(&e, "{\"partitions\":[{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/item1197\"}]}],"
+                   "\"nextPageToken\":"));
+  CHECK(fsc_count(e.rb, "referenceValue") == 1U);
+  CHECK(fsc_json_str(e.rb, "nextPageToken", tok, sizeof(tok)));
+  (void)snprintf(body, sizeof(body), "{" MF_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":1,\"pageToken\":\"%s\"}",
+                 tok);
+  CHECK(mf_partition(&e, body) == 200U);
+  CHECK(fsc_count(e.rb, "referenceValue") == 1U && mf_has(&e, "/items/item613\"") && mf_has(&e, "\"nextPageToken\""));
+
+  /* The token is `version:bound:start`; the bound does not cover the start. A start at the end
+   * gives an empty page, one past it is refused. */
+  char *last_colon = strrchr(tok, ':');
+  CHECK(last_colon != NULL);
+  if (last_colon != NULL) {
+    static const struct {
+      const char *start;
+      uint16_t status;
+      const char *want;
+    } kStarts[] = {
+        {"7", 200U, "{}"},
+        {"6", 200U, "{\"partitions\":[{\"values\":[{\"referenceValue\":\"" FSC_NAME "/items/🐦58\"}]}]}"},
+        {"8", 400U, NULL},
+    };
+    for (size_t i = 0U; i < sizeof(kStarts) / sizeof(kStarts[0]); i++) {
+      char edited[256];
+      (void)snprintf(edited, sizeof(edited), "%.*s%s", (int)(last_colon + 1 - tok), tok, kStarts[i].start);
+      (void)snprintf(body, sizeof(body),
+                     "{" MF_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageSize\":5,\"pageToken\":\"%s\"}", edited);
+      CHECK(mf_partition(&e, body) == kStarts[i].status);
+      if (kStarts[i].want != NULL) {
+        CHECK(mf_is(&e, kStarts[i].want));
+      } else {
+        CHECK(mf_message_is(&e, "invalid page_token"));
+      }
+    }
+  }
+  /* A one-character token is still a token. */
+  CHECK(mf_partition(&e, "{" MF_GROUP_QUERY ",\"partitionCount\":\"7\",\"pageToken\":\"x\"}") == 400U);
+  CHECK(mf_message_is(&e, "invalid page token"));
+
+  /* A read time is honoured: at the last write's time every sample is there. */
+  (void)snprintf(body, sizeof(body), "{" MF_GROUP_QUERY ",\"partitionCount\":\"100\",\"readTime\":\"%s\"}",
+                 update_time);
+  CHECK(mf_partition(&e, body) == 200U);
+  CHECK(fsc_count(e.rb, "referenceValue") == 12U);
+  CHECK(mf_partition(&e, "{" MF_GROUP_QUERY ",\"partitionCount\":\"7\",\"readTime\":\"yesterday\"}") == 400U);
+
+  /* An empty body is an empty request (no query); a one-byte body is read as JSON. */
+  CHECK(mf_partition(&e, "") == 400U);
+  CHECK(mf_message_is(&e, "Query is required."));
+  CHECK(mf_partition(&e, "7") == 400U);
+  CHECK(!fsc_has(e.rb, "Query is required."));
   mf_env_destroy(&e);
 }
