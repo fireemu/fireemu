@@ -27,7 +27,8 @@
   X(test_mut_server_h2_stream_window_update) \
   X(test_mut_server_h2_bidi_content_length) \
   X(test_mut_server_answer_in_same_turn) \
-  X(test_mut_server_fn_app_check_refusal_names)
+  X(test_mut_server_fn_app_check_refusal_names) \
+  X(test_mut_server_grpc_appcheck_repeated)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1484,4 +1485,35 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_app_check_refusal_names(void) 
   CHECK(strstr(err, want) != NULL);
 #undef MS_N40
 #undef MS_N54
+}
+
+/* --- `admit_grpc_appcheck`: repeated App Check metadata --- */
+
+/* Firestore gRPC under enforced App Check: one valid `x-firebase-appcheck` value is admitted, and the same valid value
+ * sent two, four or five times is refused with PERMISSION_DENIED (more values than the gate keeps are still several),
+ * as is the valid value after an invalid one. */
+static FEMU_TEST_NOINLINE void test_mut_server_grpc_appcheck_repeated(void) {
+  static const char kConfig[] =
+      "{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\",\"tokenTtlSeconds\":3600,"
+      "\"apps\":[{\"projectId\":\"" ACE_PROJECT "\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\","
+      "\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]}],"
+      "\"services\":{\"auth\":\"unenforced\",\"firestore\":\"enforced\",\"storage\":\"unenforced\"}}}";
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = ACE_PROJECT;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  cfg.appcheck_config_json = kConfig;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static char token[4096];
+  ace_exchange(&srv, token, sizeof(token));
+  const char *five[5] = {token, token, token, token, token};
+  const char *after_bad[2] = {"not-a-token", token};
+  CHECK(ace_grpc_get(&srv, NULL, five, 1U) == 5); /* admitted: the document does not exist */
+  CHECK(ace_grpc_get(&srv, NULL, five, 2U) == 7);
+  CHECK(ace_grpc_get(&srv, NULL, five, 4U) == 7);
+  CHECK(ace_grpc_get(&srv, NULL, five, 5U) == 7);
+  CHECK(ace_grpc_get(&srv, NULL, after_bad, 2U) == 7);
+  femu_server_destroy(&srv);
 }
