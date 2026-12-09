@@ -987,7 +987,6 @@ bool auth_tenant_enter(femu_services_t *svc,
                        const char **out_content_type,
                        femu_slice_t *out_body) {
   (void)default_project_id;
-  (void)admin_bypass;
   (void)now;
   memset(scope, 0, sizeof(*scope));
   g_tenant.active = false;
@@ -1095,6 +1094,13 @@ bool auth_tenant_enter(femu_services_t *svc,
     if (denial != NULL) {
       return secure_token && strict ? auth_config_reply_v2(arena, 400U, denial, AUTH_OUT) : auth_reply_invalid(arena, denial, AUTH_OUT);
     }
+  }
+  /* A disabled tenant refuses its administrators' lookups too (identity_toolkit.rs 4956-4964). Only the
+   * administrator is told so: any other caller gets the route's own refusal, which says nothing of the tenant. */
+  if (strict && admin_bypass && (route == TN_ROUTE_TENANT_PATH || route == TN_ROUTE_PROJECT_ADMIN) &&
+      tn_method_is(tn_method(&scope->rp), "lookup") && tn_is(scope->rp.segments[scope->rp.segment_count - 1U], "accounts")) {
+    const femu_json_val_t *jdisable = femu_json_object_get(doc, femu_slice_from_cstr("disableAuth"));
+    if (jdisable != NULL && jdisable->kind == FEMU_JSON_BOOL && jdisable->u.bool_val) return auth_reply_invalid(arena, "TENANT_DISABLED", AUTH_OUT);
   }
   if (!tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
   return false;

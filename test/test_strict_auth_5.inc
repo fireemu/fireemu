@@ -21,7 +21,9 @@
   X(test_strict_auth_5_legacy_token_routes) \
   X(test_strict_auth_5_session_cookie_duration) \
   X(test_strict_auth_5_mfa_refusal_shape) \
-  X(test_strict_auth_5_wipe_starts_epoch)
+  X(test_strict_auth_5_wipe_starts_epoch) \
+  X(test_strict_auth_5_disabled_tenant_admin_lookup) \
+  X(test_strict_auth_5_reset_password_policy)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1370,6 +1372,98 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_wipe_starts_epoch(void) {
       const char *reset_epoch = sa4_token_epoch(&e, sa2_member(&e, "idToken"));
       CHECK(reset_epoch != NULL && strcmp(reset_epoch, before) != 0 && strcmp(reset_epoch, sa4_token_epoch(&e, secure)) != 0);
     }
+    sac_close(&e);
+  }
+}
+
+/* A disabled tenant refuses its administrators' lookups too under strict (identity_toolkit.rs 4956-4964,
+   settings#auth-off-admin-lookup), by the tenant's path and by `tenantId` in the body. Other administrative
+   routes, another tenant and the project still answer, and the emulator profile's lookup is not refused. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_disabled_tenant_admin_lookup(void) {
+  static const char kProject[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
+  static const char kLookup[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup";
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    bool strict = profile == (int)SAC_STRICT;
+    sa3_allow_tenants(&e);
+    const char *off = sat_create(&e, "{\"displayName\":\"dt-off\",\"allowPasswordSignup\":true}");
+    const char *on = sat_create(&e, "{\"displayName\":\"dt-on\",\"allowPasswordSignup\":true}");
+    (void)sa3_victim(&e, off, "dt1", "dt1@example.com", NULL);
+    (void)sa3_victim(&e, on, "dt1", "dt1-on@example.com", NULL);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"dt1\",\"email\":\"dt1-p@example.com\",\"password\":\"password123\"}")));
+    const char *by_path = sat_path(&e, kProject, off, "accounts:lookup");
+    const char *by_body = sa5_fmt(&e, "{\"localId\":[\"dt1\"],\"tenantId\":\"%s\"}", off);
+    CHECK(sac_owner_post(&e, by_path, "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "dt1@example.com"));
+    CHECK(sac_owner_post(&e, kLookup, by_body) == 200U && sac_has(&e, "dt1@example.com"));
+    CHECK(sac_owner(&e, "PATCH", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", off, ""), "updateMask=disableAuth",
+                    "{\"disableAuth\":true}") == 200U);
+    uint16_t st = sac_owner_post(&e, by_path, "{\"localId\":[\"dt1\"]}");
+    if (strict) CHECK(sa2_refused_with(&e, st, "TENANT_DISABLED") && !sac_has(&e, "dt1@example.com"));
+    else CHECK(st == 200U && sac_has(&e, "dt1@example.com"));
+    st = sac_owner_post(&e, kLookup, by_body);
+    if (strict) CHECK(sa2_refused_with(&e, st, "TENANT_DISABLED") && !sac_has(&e, "dt1@example.com"));
+    else CHECK(st == 200U && sac_has(&e, "dt1@example.com"));
+    /* Without the owner's credential the refusal is the caller's, not the tenant's state. */
+    if (strict) {
+      st = sac_req(&e, "POST", by_path, "", "", "{\"localId\":[\"dt1\"]}");
+      CHECK(st != 200U && !sac_has(&e, "TENANT_DISABLED") && !sac_has(&e, "dt1@example.com"));
+    }
+    /* The administrator still updates the tenant's account; the other tenant and the project answer. */
+    CHECK(sac_owner_post(&e, sat_path(&e, kProject, off, "accounts:update"), "{\"localId\":\"dt1\",\"displayName\":\"kept\"}") == 200U);
+    CHECK(sac_owner_post(&e, sat_path(&e, kProject, on, "accounts:lookup"), "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "dt1-on@example.com"));
+    CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "dt1-p@example.com"));
+    /* Enabled again, the lookup answers. */
+    CHECK(sac_owner(&e, "PATCH", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", off, ""), "updateMask=disableAuth",
+                    "{\"disableAuth\":false}") == 200U);
+    CHECK(sac_owner_post(&e, by_path, "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "\"displayName\":\"kept\""));
+    sac_close(&e);
+  }
+}
+
+/* A password reset judges the new password as a registration does and by the project's policy (`reset_password`
+   14274-14302: `validate_password_for(Operation::Reset)`), after the code's address is looked up and before the
+   code is spent: the refusal leaves the code usable and the old password in place. Without an enforced policy a
+   seven-character password is taken. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_reset_password_policy(void) {
+  static const char kCodes[] = "/emulator/v1/projects/p1/oobCodes";
+  static const char kShort[] = "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Missing password requirements: [Password must contain at least 8 characters";
+  for (int enforced = 0; enforced < 2; enforced++) {
+    sac_env_t e;
+    sat_open(&e, SAC_STRICT);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"rp1\",\"email\":\"rp1@example.com\",\"password\":\"password123\"}")));
+    if (enforced != 0) sa2_set_policy(&e, false);
+    CHECK(sac_client(&e, "sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"rp1@example.com\"}") == 200U);
+    CHECK(sac_owner(&e, "GET", kCodes, "", "") == 200U);
+    /* The one code in the list. */
+    static const char kMark[] = "\"oobCode\":\"";
+    const char *listed = (const char *)sa2_cstr(&e.arena, e.c.body);
+    const char *at = strstr(listed, kMark);
+    CHECK(at != NULL);
+    at += sizeof(kMark) - 1U;
+    const char *code = sa5_fmt(&e, "%.*s", (int)strcspn(at, "\""), at);
+    CHECK(code[0] != '\0');
+    /* Under six characters, a control character and an over-long password are refused whatever the policy. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!x\"}", code)),
+                           "WEAK_PASSWORD : Password should be at least 6 characters"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!xy\\u0000z9\"}", code)),
+                           "WEAK_PASSWORD : Password should be at least 6 characters"));
+    uint16_t st = sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!xyz\"}", code));
+    if (enforced != 0) {
+      CHECK(st == 400U && sac_has(&e, kShort));
+      /* Long enough, but without the digit the policy asks for. */
+      st = sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Abc!wxyz\"}", code));
+      CHECK(st == 400U && sac_has(&e, "Password must contain a numeric character"));
+      /* Nothing was changed and the code is still good. */
+      CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "rp1@example.com", NULL)) == 200U);
+      CHECK(sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!wxyz\"}", code)) == 200U);
+      CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPassword", sat_password_body(&e, "rp1@example.com", NULL)), "INVALID_LOGIN_CREDENTIALS"));
+    } else {
+      CHECK(st == 200U);
+    }
+    /* Spent by the reset that held. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!wxyz\"}", code)),
+                           "INVALID_OOB_CODE"));
     sac_close(&e);
   }
 }

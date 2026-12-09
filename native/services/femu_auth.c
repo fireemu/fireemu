@@ -9406,6 +9406,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     bool epoch_invalid = (!has_owner || !found ||
                           (oob_uid.len > 0U && !femu_slice_eq(cur_uid, oob_uid)) ||
                           (has_uid_tver && urec.token_version != uid_tver));
+    /* Strict: the new password is judged as a registration's and by the project's policy once the code's account
+     * is known and before the code is spent (`reset_password` 14274-14302, `validate_password_for`). */
+    if (!epoch_invalid && svc->profile.kind == FEMU_PROFILE_STRICT) {
+      const char *weak = auth_registration_password_refusal(jnpw->u.str_val);
+      if (weak == NULL) weak = auth_policy_refusal(svc, jnpw->u.str_val, false, arena);
+      if (weak != NULL && weak[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+      if (weak != NULL) return auth_reply_invalid(arena, weak, AUTH_OUT);
+    }
     if (epoch_invalid || urec.disabled) {
       /* Spend the stale or disabled-account code (`identity_toolkit.rs:14295, 14308`) */
       femu_cow_btree_t staged_rm;
