@@ -279,6 +279,16 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_transcoder(void) {
       "(type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \\\"AND\\\"\\n"
       "Invalid value at 'structured_query.where.composite_filter.filters[3].field_filter.value.null_value' "
       "(type.googleapis.com/google.protobuf.NullValue), \\\"NULL_VALUEX\\\""));
+  /* A name of the right length that differs only in its last character. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "",
+               "{\"structuredQuery\":{\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" MF_NOPE_FILTER ","
+               "{\"unaryFilter\":{\"op\":\"is_nax\",\"field\":{\"fieldPath\":\"a\"}}}]}}}}") == 400U);
+  CHECK(mf_message_is(
+      &e,
+      "Invalid value at 'structured_query.where.composite_filter.filters[0].field_filter.op' "
+      "(type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), \\\"NOPE\\\"\\n"
+      "Invalid value at 'structured_query.where.composite_filter.filters[1].unary_filter.op' "
+      "(type.googleapis.com/google.firestore.v1.StructuredQuery.UnaryFilter.Operator), \\\"is_nax\\\""));
 
   /* Scalars: integers as numbers, integral doubles and decimal text; doubles as text. */
   CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "",
