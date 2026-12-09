@@ -94,6 +94,10 @@ make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
 
+### Mutation testing
+
+`sh scripts/run-mutation.sh [tmtc analyze options]` (what `make verify-mutation` runs) prepares the tree and runs `tmtc`. The test suites are grouped in `test/suites/*.suite` (each suite in exactly one group, checked by `scripts/check-test-suites.sh`); `tmtc` runs each group once to record which mutation sites it reaches, then replays a mutant against only those groups and stops at the first that kills it. Builds are incremental (objects under `build/obj/<compiler>/`), so a mutant that needs a rebuild recompiles one file, and `tmt.toml` runs 16 jobs, since the suites mostly wait on sockets and the Node worker. On the first 781 mutants of the compatibility work this took 5 min 45 s instead of 34 min 54 s, with identical verdicts. Do not rebuild `build/` in the same tree while `tmtc` runs: the probes run the instrumented binaries there.
+
 ### Reference conformance
 
 `tools/conformance/run-check.sh <script>` runs one script of the Rust reference's conformance suite (`~/work/firebase-emulator/conformance`) against this checkout's `femu_cli`, through the `exec` adapter `tools/conformance/femu-exec`. Runs are serialized across worktrees because the suite binds fixed ports. Scripts: `check` (SDK scenarios), `auth-probe:check`, `firestore:check`, `matrix:check`, `programs:check`, `storage-probe:check`.

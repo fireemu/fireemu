@@ -1316,7 +1316,7 @@ static size_t auth_js_number_text(double d, char out[40]) {
   const char *p = sci;
   size_t o = 0U;
   if (*p == '-') out[o++] = *p++;
-  char digits[20];
+  char digits[20] = {0};
   size_t k = 0U;
   for (; *p != 'e' && *p != '\0'; p++) {
     if (*p != '.' && k < sizeof(digits)) digits[k++] = *p;
@@ -3895,6 +3895,7 @@ static bool auth_create_session_cookie(const femu_services_t *svc,
   const char *refusal = NULL;
   femu_slice_t uid;
   femu_json_val_t claims;
+  memset(&claims, 0, sizeof(claims));
   if (jtok == NULL || jtok->kind == FEMU_JSON_NULL) refusal = "MISSING_ID_TOKEN";
   else if (jtok->kind != FEMU_JSON_STRING) refusal = "INVALID_ID_TOKEN";
   else if (lifetime < FEMU_AUTH_SESSION_COOKIE_MIN_SECONDS || lifetime > FEMU_AUTH_SESSION_COOKIE_MAX_SECONDS) {

@@ -1371,7 +1371,7 @@ static bool ac_authority_is_loopback(femu_slice_t authority) {
  * `Firebase` client credential. The listener itself accepts loopback peers only. */
 static bool ac_storage_server_side_shape(const femu_http1_req_t *req) {
   static const char *const k_browser[] = {"origin", "sec-fetch-site", "sec-fetch-dest", "referer", "cookie"};
-  femu_slice_t value;
+  femu_slice_t value = {NULL, 0U};
   size_t count = 0U;
   if (!ac_header(req, "host", &value, &count) || count != 1U || !ac_authority_is_loopback(value)) return false;
   for (size_t i = 0U; i < sizeof(k_browser) / sizeof(k_browser[0]); i++) {

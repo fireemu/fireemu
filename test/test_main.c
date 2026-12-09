@@ -18067,7 +18067,7 @@ static uint16_t fsc_req(femu_services_t *svc,
                         const char *bearer,
                         const char *body,
                         femu_slice_t *out_rbody) {
-  femu_http_header_t hdrs[1];
+  femu_http_header_t hdrs[1] = {{{NULL, 0U}, {NULL, 0U}}};
   size_t hdr_cnt = 0U;
   char auth_val[600];
   if (bearer != NULL) {
@@ -21877,7 +21877,7 @@ static uint16_t sp_call(sp_world_t *w, const char *method, const char *path, con
 
 static uint16_t sp_text(sp_world_t *w, const char *method, const char *path, const char *query, const char *auth,
                         const char *content_type, const char *body) {
-  femu_http_header_t h[2];
+  femu_http_header_t h[2] = {{{NULL, 0U}, {NULL, 0U}}, {{NULL, 0U}, {NULL, 0U}}};
   size_t n = 0U;
   if (auth != NULL) h[n++] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(auth)};
   if (content_type != NULL) {
