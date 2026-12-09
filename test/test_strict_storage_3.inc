@@ -39,7 +39,9 @@
   X(test_strict_storage3_query_occurrences)     \
   X(test_strict_storage3_signed_url_edges)      \
   X(test_strict_storage3_signing_parameters)    \
-  X(test_strict_storage3_v4_canonical)
+  X(test_strict_storage3_v4_canonical)          \
+  X(test_strict_storage3_delete_framing)        \
+  X(test_strict_storage3_bucket_spellings)
 
 #include "femu_storage_glob.h"
 
@@ -2821,4 +2823,69 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_v4_canonical(void) {
                                s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_NOT_V4);
   femu_arena_destroy(&arena);
   femu_storage_settings_free(keys);
+}
+
+/* --- Delete framing and the bucket spellings over many names --- */
+
+static bool s3_zero_204(void) {
+  bool ok = g_s2.status == 204U && g_s2.body.len == 0U && s2_header_is("content-length", "0");
+  if (!ok) fprintf(stderr, "delete: %u, %zu bytes\n", (unsigned)g_s2.status, g_s2.body.len);
+  return ok;
+}
+
+/* Ports `every_outcome_of_an_object_delete_answers_204_with_a_zero_content_length` (storage_versioning.rs:1236): a
+ * removal, a delete by generation and an archive all answer 204 with `content-length: 0` and no body in strict. The
+ * emulator profile has no versioning in the C port, so only its removal is checked there. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_delete_framing(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    s2_env_t s;
+    s3_open_profile(&s, strict != 0);
+    (void)s3_upload(&s, "plain.txt", "1");
+    /* The emulator profile's 204 carries no explicit length in the C port (the reference adds one in both). */
+    CHECK(s3_call(&s, "DELETE", S3_B "/o/plain.txt", "") == 204U && g_s2.body.len == 0U);
+    CHECK(strict == 0 ? s2_header("content-length") == NULL : s3_zero_204());
+    CHECK(s3_object(&s, "GET", "plain.txt", "", "") == 404U);
+    if (strict != 0) {
+      s3_set_versioning(&s, true);
+      uint64_t first = s3_upload(&s, "o.txt", "1");
+      (void)s3_upload(&s, "o.txt", "22");
+      char target[128];
+      snprintf(target, sizeof(target), S3_B "/o/o.txt?generation=%" PRIu64, first);
+      CHECK(s3_call(&s, "DELETE", target, "") == 204U && s3_zero_204());
+      CHECK(s3_call(&s, "DELETE", S3_B "/o/o.txt", "") == 204U && s3_zero_204());
+      /* Both generations are gone from the live view; the archived one is still listed as a version. */
+      CHECK(s3_object(&s, "GET", "o.txt", "", "") == 404U);
+      CHECK(s3_call(&s, "GET", S3_B "/o?versions=true", "") == 200U && s3_names_are(&s, "items", "o.txt"));
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports `the_spellings_agree_and_only_declared_buckets_exist` and `the_emulator_profile_never_serves_the_short_spelling`
+ * (storage_versioning.rs:1490, 1507, proptest) over a fixed set of names: in strict both spellings answer alike and
+ * exactly the declared (`storage.buckets`) and default buckets exist; the emulator profile never serves the short one. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_spellings(void) {
+  static const char *const k_names[] = {"abc", "a-1", "zz9-bucket", "q0123456789abcdefghij", "m-m-m"};
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    for (int declared = 0; declared < 2; declared++) {
+      char long_path[96], short_path[96];
+      snprintf(long_path, sizeof(long_path), "/storage/v1/b/%s", k_names[i]);
+      snprintf(short_path, sizeof(short_path), "/b/%s", k_names[i]);
+      s2_env_t s;
+      s3_open(&s);
+      if (declared != 0) s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, k_names[i]);
+      unsigned long_status = s3_call(&s, "GET", long_path, "");
+      char long_body[2048];
+      snprintf(long_body, sizeof(long_body), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+      CHECK(long_status == (declared != 0 ? 200U : 404U));
+      CHECK(s3_call(&s, "GET", short_path, "") == long_status && s3_body_eq(&s, long_body));
+      s2_close(&s);
+
+      s3_open_profile(&s, false);
+      if (declared != 0) s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, k_names[i]);
+      CHECK(s3_call(&s, "GET", short_path, "") == 404U);
+      CHECK(s3_call(&s, "PATCH", short_path, "{\"versioning\":{\"enabled\":true}}") == 501U);
+      s2_close(&s);
+    }
+  }
 }
