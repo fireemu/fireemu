@@ -3772,8 +3772,8 @@ static bool fs_field_path_scan(femu_slice_t fp, fs_fp_fault_t *fault) {
       seg_len = i - st;
       raw_len = seg_len;
     }
-    // tmt:ignore[integer-threshold] a 1501-byte segment also exceeds the total limit checked right after
     if (seg_len == 0U) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, st);
+    // tmt:ignore[integer-threshold] a 1501-byte segment also exceeds the total limit checked right after, with the same fault
     if (seg_len > FEMU_FS_MAX_PATH_BYTES) return fs_fp_fail(fault, FS_FP_TOO_LONG, segment, st);
     /* An escape writes out a backtick or a backslash, never `_`, so the written-out segment is
      * `__x__` exactly when its quoted form is. */
@@ -4278,46 +4278,30 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
     return qauth_err;
   }
 
-  /* Tight B+Tree prefix scan bounds over `"projects/{p}/databases/{db}/documents/..."` */
-  char pfx[512];
-  char pfx_hi[512];
-  int n = 0;
+  /* Tight B+Tree prefix scan bounds over `"projects/{p}/databases/{db}/documents/..."`, in the arena: a parent path
+   * and a collection id of up to 1500 bytes each fit. */
+  const char *pfx;
   if (!query->all_descendants && query->collection_id.len > 0U) {
     if (query->parent_doc.len > 0U) {
-      n = snprintf(pfx,
-                   sizeof(pfx),
-                   "projects/%.*s/databases/%.*s/documents/%.*s/%.*s/",
-                   (int)project_id.len,
-                   (const char *)project_id.ptr,
-                   (int)database_id.len,
-                   (const char *)database_id.ptr,
-                   (int)query->parent_doc.len,
-                   (const char *)query->parent_doc.ptr,
-                   (int)query->collection_id.len,
+      pfx = fs_fmt(arena, "projects/%.*s/databases/%.*s/documents/%.*s/%.*s/", (int)project_id.len,
+                   (const char *)project_id.ptr, (int)database_id.len, (const char *)database_id.ptr,
+                   (int)query->parent_doc.len, (const char *)query->parent_doc.ptr, (int)query->collection_id.len,
                    (const char *)query->collection_id.ptr);
     } else {
-      n = snprintf(pfx,
-                   sizeof(pfx),
-                   "projects/%.*s/databases/%.*s/documents/%.*s/",
-                   (int)project_id.len,
-                   (const char *)project_id.ptr,
-                   (int)database_id.len,
-                   (const char *)database_id.ptr,
-                   (int)query->collection_id.len,
-                   (const char *)query->collection_id.ptr);
+      pfx = fs_fmt(arena, "projects/%.*s/databases/%.*s/documents/%.*s/", (int)project_id.len,
+                   (const char *)project_id.ptr, (int)database_id.len, (const char *)database_id.ptr,
+                   (int)query->collection_id.len, (const char *)query->collection_id.ptr);
     }
   } else {
-    n = snprintf(pfx,
-                 sizeof(pfx),
-                 "projects/%.*s/databases/%.*s/documents/",
-                 (int)project_id.len,
-                 (const char *)project_id.ptr,
-                 (int)database_id.len,
-                 (const char *)database_id.ptr);
+    pfx = fs_fmt(arena, "projects/%.*s/databases/%.*s/documents/", (int)project_id.len, (const char *)project_id.ptr,
+                 (int)database_id.len, (const char *)database_id.ptr);
   }
-  if (n <= 0 || (size_t)n >= sizeof(pfx)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  memcpy(pfx_hi, pfx, (size_t)n + 1U);
-  pfx_hi[n - 1] = '0'; /* `'/' + 1` */
+  if (pfx == NULL) return FEMU_SVC_ERR_OOM;
+  size_t n = strlen(pfx);
+  char *pfx_hi = (char *)femu_arena_alloc(arena, n + 1U);
+  if (pfx_hi == NULL) return FEMU_SVC_ERR_OOM;
+  memcpy(pfx_hi, pfx, n + 1U);
+  pfx_hi[n - 1U] = '0'; /* `'/' + 1` */
 
   query_scan_ctx_t sctx;
   memset(&sctx, 0, sizeof(sctx));
@@ -4331,8 +4315,8 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
 
   const femu_cow_btree_t *scan_tree =
       read_tree_override != NULL ? read_tree_override : svc->firestore_store;
-  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)pfx, (size_t)n)};
-  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)pfx_hi, (size_t)n)};
+  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)pfx, n)};
+  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)pfx_hi, n)};
   (void)femu_btree_range_scan(scan_tree, lo, hi, false, 0U, 0U, query_scan_visit_cb, &sctx);
   if (sctx.oom) {
     free(sctx.cands);

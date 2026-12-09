@@ -23,7 +23,9 @@
   X(test_strict_firestore_2_admin_cooldown_setting) \
   X(test_strict_firestore_2_firebase_json_edges) \
   X(test_strict_firestore_2_admin_hostile_input) \
-  X(test_strict_firestore_2_admin_pict)
+  X(test_strict_firestore_2_admin_pict) \
+  X(test_strict_firestore_2_firebase_json_small_buffers) \
+  X(test_strict_firestore_2_query_refusal_edges)
 
 /* Collects notes, one per line. */
 static void sf2_collect_note(void *ctx, const char *text) {
@@ -1529,4 +1531,119 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_pict(void) {
     /* The data plane follows the catalog: a database that exists after the step serves documents. */
     sf_close(&c);
   }
+}
+
+/* One-byte error buffers on the profile check and the declaration, and an empty functions array. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_small_buffers(void) {
+  femu_firebase_json_t fb;
+  char err[512] = {0}, notes[4096] = {0};
+  CHECK(sf2_parse("{\"firestore\":[{\"database\":\"Bad_Name\"}]}", "/w", &fb, notes, err, sizeof(err)));
+  char one[1] = {'X'};
+  CHECK(!femu_firebase_json_check_profile(&fb, FEMU_PROFILE_STRICT, one, 1U));
+  CHECK(one[0] == '\0');
+  CHECK(!femu_firebase_json_check_profile(&fb, FEMU_PROFILE_STRICT, NULL, 0U));
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_EMULATOR);
+  one[0] = 'X';
+  CHECK(!femu_firebase_json_declare(&fb, &c.svc, one, 1U));
+  CHECK(one[0] == '\0');
+  CHECK(!femu_firebase_json_declare(&fb, &c.svc, NULL, 0U));
+  sf_close(&c);
+  CHECK(sf2_parse("{\"functions\":[]}", "/w", &fb, notes, err, sizeof(err)));
+  CHECK(fb.functions_source[0] == '\0');
+}
+
+/* The edges of the query refusal texts (strict): the 1024-byte echo and its cut at a character boundary, an unquoted
+ * `[` at the end, collection ids at 1500 bytes and the dot names, an overfull IN inside a composite filter, and a
+ * valid mask beside a malformed precondition. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_edges(void) {
+  static const char k_grammar_tail[] =
+      ". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), and quoted property paths must match "
+      "regex (`(?:[^`\\\\]|(?:\\\\.))+`)";
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  static char path[1100], query[6000], want[1400];
+  /* 1024 bytes are echoed whole; 1025 are cut to 1024 and marked. */
+  for (size_t len = 1023U; len <= 1025U; len++) {
+    memset(path, 'a', len - 3U);
+    memcpy(path + len - 3U, "..b", 4U);
+    snprintf(query, sizeof(query), "{" SF2_FROM ",\"where\":" SF2_FF("%s", "EQUAL", "{\"integerValue\":\"1\"}") "}", path);
+    snprintf(want, sizeof(want), "Invalid property path \"%.*s%s\"%s", (int)(len > 1024U ? 1024U : len), path,
+             len > 1024U ? "..." : "", k_grammar_tail);
+    CHECK(sf2_query_refused_with(&c, query, want));
+  }
+  /* A two-byte character across the 1024th byte is left out whole. */
+  memset(path, 'a', 1023U);
+  memcpy(path + 1023, "\xc3\xa9", 3U);
+  snprintf(query, sizeof(query), "{" SF2_FROM ",\"where\":" SF2_FF("%s", "EQUAL", "{\"integerValue\":\"1\"}") "}", path);
+  snprintf(want, sizeof(want), "Invalid property path \"%.*s...\"%s", 1023, path, k_grammar_tail);
+  CHECK(sf2_query_refused_with(&c, query, want));
+  /* An unquoted `[`, last or alone, is refused without the grammar. */
+  CHECK(sf2_query_refused_with(&c, "{" SF2_FROM ",\"where\":" SF2_FF("a[", "EQUAL", "{\"integerValue\":\"1\"}") "}",
+                               "Invalid property path"));
+  CHECK(sf2_query_refused_with(&c, "{" SF2_FROM ",\"where\":" SF2_FF("[", "EQUAL", "{\"integerValue\":\"1\"}") "}",
+                               "Invalid property path"));
+  /* Collection ids: 1500 bytes run, 1501 are refused; `.` and `..` are reserved, other short names are not. */
+  femu_slice_t rb;
+  static char id[1600];
+  memset(id, 'c', 1500U);
+  id[1500] = '\0';
+  snprintf(query, sizeof(query), "{\"from\":[{\"collectionId\":\"%s\"}]}", id);
+  CHECK(sf2_run_query(&c, query, &rb) == 200U);
+  /* Below a parent whose id is 1500 bytes too (the scan prefix is not bounded by a fixed buffer). */
+  {
+    static char url[2000], body[2000];
+    snprintf(url, sizeof(url), SF2_DBS "/(default)/documents/p/%s:runQuery", id);
+    snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}]}}", id);
+    uint16_t st = fsc_req(&c.svc, &c.arena, c.now, "POST", url, "", "owner", body, &rb);
+    if (st != 200U) fprintf(stderr, "deep: %u %.*s\n", (unsigned)st, (int)(rb.len > 300U ? 300U : rb.len), (const char *)rb.ptr);
+    CHECK(st == 200U);
+  }
+  id[1500] = 'c';
+  id[1501] = '\0';
+  snprintf(query, sizeof(query), "{\"from\":[{\"collectionId\":\"%s\"}]}", id);
+  CHECK(sf2_query_refused_with(&c, query, "The query kind is longer than 1500 bytes."));
+  CHECK(sf2_query_refused_with(&c, "{\"from\":[{\"collectionId\":\".\"}]}",
+                               "Collection id \".\" is invalid because it is reserved."));
+  CHECK(sf2_query_refused_with(&c, "{\"from\":[{\"collectionId\":\"..\"}]}",
+                               "Collection id \"..\" is invalid because it is reserved."));
+  static const char *const k_fine[] = {"a", "ab", ".a", "a.", "..."};
+  for (size_t i = 0U; i < sizeof(k_fine) / sizeof(k_fine[0]); i++) {
+    snprintf(query, sizeof(query), "{\"from\":[{\"collectionId\":\"%s\"}]}", k_fine[i]);
+    uint16_t st = sf2_run_query(&c, query, &rb);
+    if (st != 200U) fprintf(stderr, "collection %s: %u %.*s\n", k_fine[i], (unsigned)st, (int)rb.len, (const char *)rb.ptr);
+    CHECK(st == 200U);
+  }
+  /* An IN of 31 values as the second filter of an AND. */
+  char values[2048];
+  size_t n = (size_t)snprintf(values, sizeof(values), "{\"arrayValue\":{\"values\":[");
+  for (int k = 0; k < 31; k++) n += (size_t)snprintf(values + n, sizeof(values) - n, "%s{\"integerValue\":\"%d\"}", k ? "," : "", k);
+  snprintf(values + n, sizeof(values) - n, "]}}");
+  snprintf(query, sizeof(query),
+           "{" SF2_FROM ",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" SF2_FF("b", "EQUAL",
+                                                                                            "{\"integerValue\":\"1\"}") ","
+           "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"ARRAY_CONTAINS_ANY\",\"value\":%s}}]}}}",
+           values);
+  CHECK(sf2_query_refused_with(&c, query, "'ARRAY_CONTAINS_ANY' supports up to 30 comparison values."));
+  /* A valid mask beside a malformed precondition: the generic refusal, no property-path text. */
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c",
+                "mask.fieldPaths=a&mask.fieldPaths=b&currentDocument.exists=maybe", "owner", NULL, &rb) == 400U);
+  CHECK(!fsc_has(rb, "property path"));
+  /* gRPC ListDocuments: valid mask paths beside a malformed field keep the generic text. */
+  {
+    uint8_t pb[256], mask[32];
+    size_t mn = fsc_pb_str(mask, 0U, 1U, "a");
+    mn = fsc_pb_str(mask, mn, 1U, "b");
+    size_t pn = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+    pn = fsc_pb_str(pb, pn, 2U, "c");
+    pb[pn++] = (uint8_t)((7U << 3) | 2U);
+    pb[pn++] = (uint8_t)mn;
+    memcpy(pb + pn, mask, mn);
+    pn += mn;
+    pn = fsc_pb_str(pb, pn, 3U, "not-a-varint");
+    const char *msg = NULL;
+    CHECK(sf_grpc(&c, "ListDocuments", "Bearer owner", pb, pn, &msg) == 3U);
+    CHECK(msg != NULL && strcmp(msg, "Malformed ListDocumentsRequest") == 0);
+  }
+  sf_close(&c);
 }
