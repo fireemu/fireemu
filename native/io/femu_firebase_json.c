@@ -81,14 +81,15 @@ static bool fbj_path(fbj_ctx_t *c, const femu_json_val_t *v, const char *key, ch
   return true;
 }
 
-static const char *const k_firestore_entry_keys[] = {"database", "rules", "indexes", "index", "predeploy", "postdeploy"};
+static const char *const k_firestore_entry_keys[] = {"database", "rules", "indexes", "index", "predeploy", "postdeploy",
+                                                      NULL};
 
 static bool fbj_firestore_entry(fbj_ctx_t *c, const femu_json_val_t *entry, const char *label) {
   for (size_t i = 0U; i < entry->u.object_val.count; i++) {
     femu_slice_t key = entry->u.object_val.members[i].key;
     bool known = false;
-    for (size_t k = 0U; k < sizeof(k_firestore_entry_keys) / sizeof(k_firestore_entry_keys[0]); k++) {
-      if (femu_slice_eq(key, femu_slice_from_cstr(k_firestore_entry_keys[k]))) known = true;
+    for (const char *const *k = k_firestore_entry_keys; *k != NULL; k++) {
+      if (femu_slice_eq(key, femu_slice_from_cstr(*k))) known = true;
     }
     if (!known) {
       return fbj_fail(c, "firebase.json: unknown key %s.%.*s", label, (int)(key.len > 200U ? 200U : key.len),
@@ -156,8 +157,9 @@ static bool fbj_firestore(fbj_ctx_t *c, const femu_json_val_t *section) {
   return true;
 }
 
-/* The default codebase's source (the entry without `codebase` or with `"default"`, else the first). The rest of the
- * section belongs to the Functions configuration, which this build reads elsewhere. */
+/* The default codebase's source (the entry without `codebase` or with `"default"`, else the first). Two entries of
+ * the default codebase are refused (reference `config.rs` `apply_functions`, "declares the codebase ... twice"). The
+ * rest of the section belongs to the Functions configuration, which this build reads elsewhere. */
 static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
   if (section == NULL) return true;
   const femu_json_val_t *chosen = NULL;
@@ -166,20 +168,26 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
   if (section->kind == FEMU_JSON_OBJECT) {
     chosen = section;
   } else if (section->kind == FEMU_JSON_ARRAY) {
+    const femu_json_val_t *default_entry = NULL;
+    size_t default_index = 0U;
     for (size_t i = 0U; i < section->u.array_val.count; i++) {
       const femu_json_val_t *e = &section->u.array_val.items[i];
       if (e->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: functions[%zu] must be an object", i);
       const femu_json_val_t *cb = fbj_member(e, "codebase");
       bool is_default = cb == NULL || (cb->kind == FEMU_JSON_STRING && femu_slice_eq(cb->u.str_val, femu_slice_from_cstr("default")));
-      if (is_default && (chosen == NULL || fbj_member(chosen, "codebase") != NULL)) {
-        chosen = e;
-        (void)snprintf(item_label, sizeof(item_label), "functions[%zu]", i);
-        label = item_label;
-      } else if (chosen == NULL && i == 0U) {
-        chosen = e;
-        (void)snprintf(item_label, sizeof(item_label), "functions[%zu]", i);
-        label = item_label;
+      if (is_default && default_entry != NULL) {
+        return fbj_fail(c, "firebase.json: functions declares the codebase \"default\" twice");
       }
+      if (is_default) {
+        default_entry = e;
+        default_index = i;
+      }
+    }
+    if (default_entry == NULL && section->u.array_val.count > 0U) default_entry = &section->u.array_val.items[0];
+    if (default_entry != NULL) {
+      chosen = default_entry;
+      (void)snprintf(item_label, sizeof(item_label), "functions[%zu]", default_index);
+      label = item_label;
     }
   } else {
     return fbj_fail(c, "firebase.json: functions must be an object or an array");

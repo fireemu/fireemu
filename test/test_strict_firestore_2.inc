@@ -20,7 +20,10 @@
   X(test_strict_firestore_2_query_refusal_texts) \
   X(test_strict_firestore_2_mask_refusal_texts) \
   X(test_strict_firestore_2_config_projects_and_cooldown) \
-  X(test_strict_firestore_2_admin_cooldown_setting)
+  X(test_strict_firestore_2_admin_cooldown_setting) \
+  X(test_strict_firestore_2_firebase_json_edges) \
+  X(test_strict_firestore_2_admin_hostile_input) \
+  X(test_strict_firestore_2_admin_pict)
 
 /* Collects notes, one per line. */
 static void sf2_collect_note(void *ctx, const char *text) {
@@ -1194,4 +1197,336 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_cooldown_setting(vo
   CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/cool", NULL, "owner", NULL, &rb) == 200U);
   CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=cool", "owner", SF2_NATIVE, &rb) == 200U);
   sf_close(&c);
+}
+
+/* The edges of the firebase.json reader: the error buffer's size, the control-character range, path joining at the
+ * buffer's capacity, the truncation of echoed keys, the directory a loaded file's paths follow, the functions
+ * codebase choice and the lookup of a database no entry names. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_edges(void) {
+  femu_firebase_json_t fb;
+  char err[2048] = {0};
+  char notes[4096] = {0};
+  /* An error buffer of one byte holds the empty string. */
+  {
+    char one[1] = {'X'};
+    CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("[]"), "firebase.json", "/w", &fb, NULL, NULL, one, 1U));
+    CHECK(one[0] == '\0');
+  }
+  /* A one-byte document that is a NUL byte is refused as such. */
+  {
+    static const char k_nul[] = {'\0'};
+    CHECK(!femu_firebase_json_parse(femu_slice_from_bytes((const uint8_t *)k_nul, 1U), "firebase.json", "/w", &fb, NULL,
+                                    NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "firebase.json: holds a NUL byte") == 0);
+  }
+  /* A space is no control character; 0x1F is. */
+  CHECK(sf2_parse("{\"firestore\":{\"rules\":\"my rules.rules\"}}", "/w", &fb, notes, err, sizeof(err)));
+  CHECK(strcmp(fb.databases[0].rules, "/w/my rules.rules") == 0);
+  CHECK(sf2_parse("{\"firestore\":{\"rules\":\" \"}}", "/w", &fb, notes, err, sizeof(err)));
+  CHECK(strcmp(fb.databases[0].rules, "/w/ ") == 0);
+  CHECK(!sf2_parse("{\"firestore\":{\"rules\":\"a\\u001fb\"}}", "/w", &fb, notes, err, sizeof(err)));
+  CHECK(strcmp(err, "firebase.json: firestore.rules must be a path without control characters") == 0);
+  /* An empty base leaves a relative path as written. */
+  CHECK(sf2_parse("{\"firestore\":{\"rules\":\"r.rules\"}}", "", &fb, notes, err, sizeof(err)));
+  CHECK(strcmp(fb.databases[0].rules, "r.rules") == 0);
+  /* Joining at the capacity: the result and its NUL must fit. */
+  {
+    char out[8];
+    CHECK(femu_firebase_json_join("dir/x.json", "r", out, 6U) && strcmp(out, "dir/r") == 0);
+    memset(out, 'Z', sizeof(out));
+    CHECK(!femu_firebase_json_join("dir/x.json", "r", out, 5U));
+    CHECK(femu_firebase_json_join("dir/x.json", "", out, 5U) && strcmp(out, "dir/") == 0);
+    CHECK(!femu_firebase_json_join("dir/x.json", "", out, 4U));
+    CHECK(femu_firebase_json_join("/x.json", "", out, 2U) && strcmp(out, "/") == 0);
+    CHECK(!femu_firebase_json_join("/x.json", "", out, 1U));
+    CHECK(femu_firebase_json_join("/x.json", "r", out, 3U) && strcmp(out, "/r") == 0);
+    CHECK(!femu_firebase_json_join("/x.json", "r", out, 2U));
+    CHECK(femu_firebase_json_join("x.json", "r", out, 4U) && strcmp(out, "./r") == 0);
+    CHECK(femu_firebase_json_join("dir/x.json", "/abs", out, 5U) && strcmp(out, "/abs") == 0);
+    CHECK(!femu_firebase_json_join("dir/x.json", "/abs", out, 4U));
+  }
+  /* A configuration whose directory is 1023 bytes is joined; one of 1024 is refused. */
+  {
+    static char path[1100], out[2100];
+    memset(path, 'a', 1023U);
+    memcpy(path + 1023, "/x.json", 8U);
+    CHECK(femu_firebase_json_join(path, "r", out, sizeof(out)));
+    CHECK(strlen(out) == 1025U && out[1023] == '/' && out[1024] == 'r');
+    memset(path, 'a', 1024U);
+    memcpy(path + 1024, "/x.json", 8U);
+    CHECK(!femu_firebase_json_join(path, "r", out, sizeof(out)));
+    /* The loader: the same directory lengths, as "too long" and as a file that is not there. */
+    memset(path, 'a', 1024U);
+    memcpy(path + 1024, "/x.json", 8U);
+    CHECK(!femu_firebase_json_load(path, &fb, NULL, NULL, err, sizeof(err)));
+    CHECK(strstr(err, ": the path is too long") != NULL);
+    memset(path, 'a', 1023U);
+    memcpy(path + 1023, "/x.json", 8U);
+    CHECK(!femu_firebase_json_load(path, &fb, NULL, NULL, err, sizeof(err)));
+    CHECK(strstr(err, ": cannot read: ") != NULL);
+  }
+  /* An unknown key is echoed up to 200 bytes, in a firestore entry and at the top level. */
+  {
+    static char doc[600];
+    char key[202];
+    for (size_t len = 199U; len <= 201U; len++) {
+      memset(key, 'k', len);
+      key[len] = '\0';
+      snprintf(doc, sizeof(doc), "{\"firestore\":{\"%s\":1}}", key);
+      CHECK(!sf2_parse(doc, "/w", &fb, notes, err, sizeof(err)));
+      char want[300];
+      snprintf(want, sizeof(want), "firebase.json: unknown key firestore.%.*s", (int)(len > 200U ? 200U : len), key);
+      CHECK(strcmp(err, want) == 0);
+      notes[0] = '\0';
+      snprintf(doc, sizeof(doc), "{\"%s\":1}", key);
+      CHECK(sf2_parse(doc, "/w", &fb, notes, err, sizeof(err)));
+      snprintf(want, sizeof(want), "%.*s in firebase.json is not read by femu_cli and is ignored\n",
+               (int)(len > 200U ? 200U : len), key);
+      CHECK(strcmp(notes, want) == 0);
+    }
+  }
+  /* Every known entry key is accepted, alone. */
+  static const char *const k_known[] = {"database", "rules", "indexes", "index", "predeploy", "postdeploy"};
+  for (size_t i = 0U; i < sizeof(k_known) / sizeof(k_known[0]); i++) {
+    char doc[128];
+    snprintf(doc, sizeof(doc), "{\"firestore\":[{\"%s\":\"x\"}]}", k_known[i]);
+    CHECK(sf2_parse(doc, "/w", &fb, notes, err, sizeof(err)));
+  }
+  /* A database no entry names, the empty name included, is not found. */
+  CHECK(sf2_parse("{\"firestore\":[{\"database\":\"a\"}]}", "/w", &fb, notes, err, sizeof(err)));
+  CHECK(femu_firebase_json_database(&fb, "a") != NULL);
+  CHECK(femu_firebase_json_database(&fb, "") == NULL);
+  CHECK(femu_firebase_json_database(&fb, "(default)") == NULL);
+  /* Functions: two entries of the default codebase are refused (reference `config.rs` 4622). */
+  CHECK(!sf2_parse("{\"functions\":[{\"source\":\"a\"},{\"source\":\"b\"}]}", "/w", &fb, notes, err, sizeof(err)));
+  CHECK(strcmp(err, "firebase.json: functions declares the codebase \"default\" twice") == 0);
+  CHECK(!sf2_parse("{\"functions\":[{\"source\":\"a\"},{\"codebase\":\"default\",\"source\":\"b\"}]}", "/w", &fb, notes,
+                   err, sizeof(err)));
+  CHECK(strcmp(err, "firebase.json: functions declares the codebase \"default\" twice") == 0);
+  CHECK(sf2_parse("{\"functions\":[{\"codebase\":\"x\",\"source\":\"a\"},{\"codebase\":\"y\",\"source\":\"b\"}]}", "/w",
+                  &fb, notes, err, sizeof(err)));
+  CHECK(strcmp(fb.functions_source, "/w/a") == 0);
+  /* A loaded file's relative paths follow the file's directory. */
+  {
+    char dir[] = "/tmp/femu-sf2e-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[96], want[128];
+    snprintf(path, sizeof(path), "%s/f.json", dir);
+    FILE *fp = fopen(path, "wb");
+    CHECK(fp != NULL);
+    fputs("{\"firestore\":{\"rules\":\"r.rules\"}}", fp);
+    fclose(fp);
+    CHECK(femu_firebase_json_load(path, &fb, NULL, NULL, err, sizeof(err)));
+    snprintf(want, sizeof(want), "%s/r.rules", dir);
+    CHECK(strcmp(fb.databases[0].rules, want) == 0);
+    unlink(path);
+    rmdir(dir);
+  }
+}
+
+/* Hostile input on the Admin API and in the echoed refusal texts: control characters and NUL in ids and paths, a
+ * huge body, another project's records (IDOR), and callers that are not the owner. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_hostile_input(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  femu_slice_t rb;
+  /* Control characters and NUL in the id: refused by the id rule, nothing is created. */
+  static const char *const k_ids[] = {"databaseId=a%01b", "databaseId=ab%00cd", "databaseId=ab%0Acd", "databaseId=%7F"};
+  for (size_t i = 0U; i < sizeof(k_ids) / sizeof(k_ids[0]); i++) {
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, k_ids[i], "owner", SF2_NATIVE, &rb) == 400U);
+    CHECK(fsc_has(rb, "\"status\":\"INVALID_ARGUMENT\""));
+  }
+  CHECK(sf2_admin(&c, "GET", SF2_DBS, NULL, "owner", NULL, &rb) == 200U);
+  CHECK(!fsc_has(rb, "databases/a") && !fsc_has(rb, "\\u"));
+  /* A huge id and a huge body. */
+  {
+    static char query[70000];
+    memcpy(query, "databaseId=", 11U);
+    memset(query + 11, 'a', 65536U);
+    query[11 + 65536] = '\0';
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, query, "owner", SF2_NATIVE, &rb) == 400U);
+    size_t big = 4U * 1024U * 1024U;
+    char *body = (char *)malloc(big + 64U);
+    CHECK(body != NULL);
+    if (body != NULL) {
+      int n = snprintf(body, 64U, "{\"type\":\"FIRESTORE_NATIVE\",\"locationId\":\"");
+      memset(body + n, 'x', big);
+      memcpy(body + n + big, "\"}", 3U);
+      uint16_t st = sf2_admin(&c, "POST", SF2_DBS, "databaseId=big", "owner", body, &rb);
+      CHECK(st == 400U);
+      free(body);
+    }
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/big", NULL, "owner", NULL, &rb) == 404U);
+  }
+  /* A control character in a path segment: not found (the record cannot exist), and the reply escapes it. */
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/a\x01" "b", NULL, "owner", NULL, &rb) >= 400U);
+  for (size_t i = 0U; i < rb.len; i++) CHECK(rb.ptr[i] >= 0x20U || rb.ptr[i] == '\n');
+  /* IDOR: p1's database, its indexes and operations are not reachable through p2, and p2's owner call cannot
+   * delete them. */
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=mine", "owner", SF2_NATIVE, &rb) == 200U);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS "/mine/collectionGroups/c/indexes", NULL, "owner", SF2_COMPOSITE, &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p2/databases/mine", NULL, "owner", NULL, &rb) == 404U);
+  CHECK(sf2_admin(&c, "DELETE", "/v1/projects/p2/databases/mine", NULL, "owner", NULL, &rb) == 404U);
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p2/databases/mine/collectionGroups/-/indexes", NULL, "owner", NULL, &rb) ==
+        404U);
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p2/databases/mine/operations", NULL, "owner", NULL, &rb) == 404U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/mine", NULL, "owner", NULL, &rb) == 200U);
+  /* Callers that are not the owner: a user's token, a forged "owner"-like token, none. Nothing changes. */
+  const char *bearers[] = {sf_user(&c, "alice"), "owner2", "Owner", ""};
+  for (size_t i = 0U; i < sizeof(bearers) / sizeof(bearers[0]); i++) {
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/mine", NULL, bearers[i], NULL, &rb) == 403U);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=theirs", bearers[i], SF2_NATIVE, &rb) == 403U);
+  }
+  CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/mine", NULL, NULL, NULL, &rb) == 403U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/mine", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/theirs", NULL, "owner", NULL, &rb) == 404U);
+  sf_close(&c);
+
+  /* A field path with a control character is echoed in the refusal; the JSON reply escapes it. */
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c", "mask.fieldPaths=a%01.b", "owner",
+                NULL, &rb) == 400U);
+  CHECK(fsc_has(rb, "Invalid property path \\\"a\\u0001.b\\\""));
+  for (size_t i = 0U; i < rb.len; i++) CHECK(rb.ptr[i] >= 0x20U || rb.ptr[i] == '\n');
+  sf_close(&c);
+}
+
+/* --- The Admin API over the PICT table (Profile x Caller x Target x Operation; scratch ledger
+ * `pict/admin.pict`, required rows `admin.seed.tsv`) --- */
+
+typedef struct {
+  const char *profile, *caller, *target, *operation;
+} sf2_pict_row_t;
+
+static const sf2_pict_row_t k_sf2_admin_pict[] = {
+    {"strict", "owner", "default", "dbGet"},
+    {"strict", "owner", "deleted", "dbGet"},
+    {"strict", "owner", "created", "dbDelete"},
+    {"strict", "owner", "deleted", "dbCreate"},
+    {"emulator", "owner", "declared", "idxCreate"},
+    {"strict", "user", "created", "dbList"},
+    {"emulator", "owner", "default", "dbGet"},
+    {"emulator", "anonymous", "created", "idxList"},
+    {"emulator", "anonymous", "default", "dbList"},
+    {"strict", "anonymous", "declared", "dbGet"},
+    {"strict", "user", "missing", "idxList"},
+    {"emulator", "user", "missing", "dbGet"},
+    {"strict", "user", "deleted", "idxCreate"},
+    {"emulator", "user", "default", "dbPatch"},
+    {"emulator", "user", "created", "dbCreate"},
+    {"emulator", "anonymous", "default", "idxCreate"},
+    {"emulator", "anonymous", "missing", "idxCreate"},
+    {"emulator", "owner", "missing", "dbList"},
+    {"strict", "user", "declared", "opGet"},
+    {"strict", "anonymous", "created", "dbGet"},
+    {"emulator", "anonymous", "deleted", "opGet"},
+    {"strict", "owner", "deleted", "dbPatch"},
+    {"emulator", "user", "deleted", "dbDelete"},
+    {"strict", "anonymous", "missing", "dbDelete"},
+    {"strict", "anonymous", "missing", "dbPatch"},
+    {"emulator", "owner", "missing", "opGet"},
+    {"strict", "anonymous", "declared", "dbPatch"},
+    {"strict", "anonymous", "missing", "dbCreate"},
+    {"emulator", "owner", "declared", "idxList"},
+    {"strict", "owner", "declared", "dbList"},
+    {"strict", "owner", "created", "opGet"},
+    {"emulator", "owner", "default", "dbCreate"},
+    {"strict", "anonymous", "deleted", "idxList"},
+    {"strict", "owner", "deleted", "dbList"},
+    {"strict", "owner", "created", "dbPatch"},
+    {"strict", "anonymous", "default", "opGet"},
+    {"emulator", "user", "created", "idxCreate"},
+    {"strict", "anonymous", "default", "idxList"},
+    {"strict", "user", "declared", "dbDelete"},
+    {"strict", "user", "default", "dbDelete"},
+    {"emulator", "owner", "declared", "dbCreate"},
+};
+
+/* The database id a target names, set up in `c`: `(default)`, a declared one, one the Admin API created, one it
+ * deleted, one nothing made. */
+static const char *sf2_pict_target(sf_ctx_t *c, const char *target) {
+  femu_slice_t rb;
+  if (strcmp(target, "default") == 0) return "(default)";
+  if (strcmp(target, "declared") == 0) {
+    CHECK(femu_services_declare_database(&c->svc, femu_slice_from_cstr("decl")));
+    return "decl";
+  }
+  if (strcmp(target, "created") == 0) {
+    CHECK(sf2_admin(c, "POST", SF2_DBS, "databaseId=made", "owner", SF2_NATIVE, &rb) == 200U);
+    return "made";
+  }
+  if (strcmp(target, "deleted") == 0) {
+    CHECK(sf2_admin(c, "POST", SF2_DBS, "databaseId=gone", "owner", SF2_NATIVE, &rb) == 200U);
+    CHECK(sf2_admin(c, "DELETE", SF2_DBS "/gone", NULL, "owner", NULL, &rb) == 200U);
+    return "gone";
+  }
+  return "nope";
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_pict(void) {
+  for (size_t i = 0U; i < sizeof(k_sf2_admin_pict) / sizeof(k_sf2_admin_pict[0]); i++) {
+    const sf2_pict_row_t *row = &k_sf2_admin_pict[i];
+    sf_ctx_t c;
+    sf_open(&c, strcmp(row->profile, "strict") == 0 ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    const char *db = sf2_pict_target(&c, row->target);
+    bool exists = strcmp(row->target, "deleted") != 0 && strcmp(row->target, "missing") != 0;
+    const char *bearer = strcmp(row->caller, "owner") == 0 ? "owner" : strcmp(row->caller, "user") == 0 ? sf_user(&c, "alice") : NULL;
+    char path[256], query[128];
+    snprintf(path, sizeof(path), SF2_DBS "/%s", db);
+    femu_slice_t rb;
+    uint16_t st = 0U, want = 0U;
+    const char *want_message = NULL;
+    const char *op = row->operation;
+    if (strcmp(op, "dbGet") == 0) {
+      st = sf2_admin(&c, "GET", path, NULL, bearer, NULL, &rb);
+      want = exists ? 200U : 404U;
+      if (strcmp(row->target, "deleted") == 0) want_message = "Requested database was not found.";
+    } else if (strcmp(op, "dbList") == 0) {
+      st = sf2_admin(&c, "GET", SF2_DBS, NULL, bearer, NULL, &rb);
+      want = 200U;
+    } else if (strcmp(op, "dbCreate") == 0) {
+      snprintf(query, sizeof(query), "databaseId=%s", db);
+      st = sf2_admin(&c, "POST", SF2_DBS, query, bearer, SF2_NATIVE, &rb);
+      want = exists ? 409U : strcmp(row->target, "deleted") == 0 ? 400U : 200U;
+    } else if (strcmp(op, "dbPatch") == 0) {
+      st = sf2_admin(&c, "PATCH", path, "updateMask=deleteProtectionState", bearer,
+                     "{\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\"}", &rb);
+      want = exists ? 200U : 404U;
+      if (!exists) want_message = "Requested database was not found.";
+    } else if (strcmp(op, "dbDelete") == 0) {
+      st = sf2_admin(&c, "DELETE", path, NULL, bearer, NULL, &rb);
+      want = exists ? 200U : 404U;
+      if (!exists) want_message = "Requested database was not found.";
+    } else if (strcmp(op, "idxCreate") == 0) {
+      snprintf(path, sizeof(path), SF2_DBS "/%s/collectionGroups/c/indexes", db);
+      st = sf2_admin(&c, "POST", path, NULL, bearer, SF2_COMPOSITE, &rb);
+      want = exists ? 200U : 404U;
+    } else if (strcmp(op, "idxList") == 0) {
+      snprintf(path, sizeof(path), SF2_DBS "/%s/collectionGroups/-/indexes", db);
+      st = sf2_admin(&c, "GET", path, NULL, bearer, NULL, &rb);
+      want = exists ? 200U : 404U;
+    } else {
+      snprintf(path, sizeof(path), SF2_DBS "/%s/operations/nothing", db);
+      st = sf2_admin(&c, "GET", path, NULL, bearer, NULL, &rb);
+      want = 404U;
+      want_message = "Operation does not exist";
+    }
+    if (bearer == NULL || strcmp(bearer, "owner") != 0) {
+      want = 403U;
+      want_message = "Admin database inventory requires owner credentials";
+    }
+    bool ok = st == want;
+    if (ok && want_message != NULL) {
+      char needle[256];
+      snprintf(needle, sizeof(needle), "\"message\":\"%s\"", want_message);
+      ok = fsc_has(rb, needle);
+    }
+    if (!ok) {
+      fprintf(stderr, "pict row %zu (%s %s %s %s): %u %.*s\n", i, row->profile, row->caller, row->target, op,
+              (unsigned)st, (int)rb.len, (const char *)rb.ptr);
+    }
+    CHECK(ok);
+    /* The data plane follows the catalog: a database that exists after the step serves documents. */
+    sf_close(&c);
+  }
 }
