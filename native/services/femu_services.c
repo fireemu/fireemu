@@ -484,6 +484,12 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
     }
   }
   if (slot >= 0 && name.len <= FEMU_BTREE_MAX_SNAP_NAME_LEN) {
+    /* App Check's dynamic debug tokens are session state (reference `snapshots.rs` `AppCheck`). */
+    if (!femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot)) {
+      (void)femu_btree_delete_checkpoint(&svc->auth_store, name);
+      (void)femu_btree_delete_checkpoint(&svc->storage_store, name);
+      return FEMU_STORE_ERR_OOM;
+    }
     svc->snap_valid[slot] = true;
     svc->snap_name_len[slot] = (uint8_t)name.len;
     memcpy(svc->snap_name[slot], name.ptr, name.len);
@@ -540,6 +546,8 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   svc->db_incarnation++;
   svc->mutation_seq++;
   tx_clear_all_and_history(svc, false);
+  /* Replaces the dynamic debug tokens; the rotation after it drops the replaced state's observations. */
+  (void)femu_appcheck_restore_dynamic_tokens(svc->appcheck, (size_t)slot);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
   svc->history_head = svc->snap_history_head[slot];
   svc->history_count = svc->snap_history_count[slot];
@@ -559,6 +567,7 @@ femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slic
     svc->snap_valid[slot] = false;
     svc->snap_name_len[slot] = 0U;
     clear_snap_history_slot(svc, (size_t)slot);
+    femu_appcheck_drop_dynamic_tokens_capture(svc->appcheck, (size_t)slot);
   }
   (void)femu_btree_delete_checkpoint(&svc->auth_store, name);
   return femu_btree_delete_checkpoint(&svc->storage_store, name);
@@ -569,6 +578,7 @@ void femu_services_reset_all(femu_services_t *svc) {
     svc->snap_valid[i] = false;
     svc->snap_name_len[i] = 0U;
     clear_snap_history_slot(svc, i);
+    femu_appcheck_drop_dynamic_tokens_capture(svc->appcheck, i); /* The dynamic tokens themselves survive a reset */
     if (svc->auth_store.snapshots[i].valid) {
       femu_slice_t sn = femu_slice_from_bytes(
           (const uint8_t *)svc->auth_store.snapshots[i].name, svc->auth_store.snapshots[i].name_len);

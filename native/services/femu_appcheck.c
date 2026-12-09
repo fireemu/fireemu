@@ -93,8 +93,28 @@ typedef struct {
   size_t counter_cap;
 } ac_observed_project_t;
 
+/* The services snapshot slot is the capture slot. */
+_Static_assert(FEMU_APPCHECK_MAX_CAPTURES == FEMU_BTREE_MAX_SNAPSHOTS, "one App Check capture per services snapshot slot");
+
+/* One app's dynamic debug tokens in a snapshot, named by its project and app ID. */
+typedef struct {
+  char project[FEMU_APPCHECK_MAX_PROJECT_ID_BYTES + 1U];
+  char *app_id;
+  size_t app_id_len;
+  ac_dynamic_token_t *tokens;
+  size_t count;
+} ac_captured_app_t;
+
+/* A snapshot's dynamic debug tokens (reference `DynamicDebugTokens`). Process memory only, never serialized. */
+typedef struct {
+  bool valid;
+  ac_captured_app_t *apps;
+  size_t app_count;
+} ac_capture_t;
+
 struct femu_appcheck {
   ac_registry_t reg;
+  ac_capture_t captures[FEMU_APPCHECK_MAX_CAPTURES];
   /* The instance signing key. Never serialized, logged or returned; wiped on destroy. */
   femu_rsa2048_key_t key;
   bool has_key;
@@ -419,8 +439,116 @@ static void ac_observations_clear(femu_appcheck_t *ac) {
   ac->observed_count = 0U;
 }
 
+static void ac_capture_free(ac_capture_t *capture) {
+  for (size_t i = 0U; i < capture->app_count; i++) {
+    free(capture->apps[i].app_id);
+    if (capture->apps[i].tokens != NULL) {
+      memset(capture->apps[i].tokens, 0, capture->apps[i].count * sizeof(ac_dynamic_token_t)); /* Digests */
+      free(capture->apps[i].tokens);
+    }
+  }
+  free(capture->apps);
+  memset(capture, 0, sizeof(*capture));
+}
+
+bool femu_appcheck_capture_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
+  if (ac == NULL) return true;
+  if (slot >= FEMU_APPCHECK_MAX_CAPTURES) return false;
+  ac_capture_t next;
+  memset(&next, 0, sizeof(next));
+  next.valid = true;
+  if (ac->reg.app_count > 0U) {
+    next.apps = (ac_captured_app_t *)calloc(ac->reg.app_count, sizeof(ac_captured_app_t));
+    if (next.apps == NULL) return false;
+  }
+  for (size_t i = 0U; i < ac->reg.app_count; i++) {
+    const ac_app_t *app = &ac->reg.apps[i];
+    ac_captured_app_t *out = &next.apps[next.app_count++];
+    memcpy(out->project, ac->reg.projects[app->project].id, sizeof(out->project));
+    out->app_id = (char *)malloc(app->app_id_len + 1U);
+    out->tokens = app->dynamic_count > 0U ? (ac_dynamic_token_t *)malloc(app->dynamic_count * sizeof(ac_dynamic_token_t))
+                                          : NULL;
+    if (out->app_id == NULL || (app->dynamic_count > 0U && out->tokens == NULL)) {
+      ac_capture_free(&next);
+      return false;
+    }
+    memcpy(out->app_id, app->app_id, app->app_id_len);
+    out->app_id[app->app_id_len] = '\0';
+    out->app_id_len = app->app_id_len;
+    if (app->dynamic_count > 0U) memcpy(out->tokens, app->dynamic, app->dynamic_count * sizeof(ac_dynamic_token_t));
+    out->count = app->dynamic_count;
+  }
+  ac_capture_free(&ac->captures[slot]);
+  ac->captures[slot] = next;
+  return true;
+}
+
+bool femu_appcheck_restore_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
+  if (ac == NULL) return true;
+  if (slot >= FEMU_APPCHECK_MAX_CAPTURES || !ac->captures[slot].valid) return false;
+  const ac_capture_t *capture = &ac->captures[slot];
+  /* Every allocation first, so a failure leaves the registry as it was. */
+  ac_dynamic_token_t **replacement = NULL;
+  size_t *counts = NULL;
+  if (ac->reg.app_count > 0U) {
+    replacement = (ac_dynamic_token_t **)calloc(ac->reg.app_count, sizeof(ac_dynamic_token_t *));
+    counts = (size_t *)calloc(ac->reg.app_count, sizeof(size_t));
+    if (replacement == NULL || counts == NULL) {
+      free(replacement);
+      free(counts);
+      return false;
+    }
+  }
+  bool ok = true;
+  for (size_t i = 0U; ok && i < ac->reg.app_count; i++) {
+    const ac_app_t *app = &ac->reg.apps[i];
+    const char *project = ac->reg.projects[app->project].id;
+    for (size_t j = 0U; j < capture->app_count; j++) {
+      const ac_captured_app_t *c = &capture->apps[j];
+      if (c->app_id_len != app->app_id_len || memcmp(c->app_id, app->app_id, app->app_id_len) != 0 ||
+          strcmp(c->project, project) != 0) {
+        continue;
+      }
+      if (c->count > 0U) {
+        replacement[i] = (ac_dynamic_token_t *)malloc(c->count * sizeof(ac_dynamic_token_t));
+        if (replacement[i] == NULL) {
+          ok = false;
+          break;
+        }
+        memcpy(replacement[i], c->tokens, c->count * sizeof(ac_dynamic_token_t));
+      }
+      counts[i] = c->count;
+      break;
+    }
+  }
+  if (!ok) {
+    for (size_t i = 0U; i < ac->reg.app_count; i++) free(replacement[i]);
+    free(replacement);
+    free(counts);
+    return false;
+  }
+  /* Replace, never merge: a registration made after the capture disappears, one deleted after it returns, and an app
+   * the capture does not name has none. The sequence of the next registration is kept, so no ID is reused. */
+  for (size_t i = 0U; i < ac->reg.app_count; i++) {
+    ac_app_t *app = &ac->reg.apps[i];
+    if (app->dynamic != NULL) memset(app->dynamic, 0, app->dynamic_count * sizeof(ac_dynamic_token_t));
+    free(app->dynamic);
+    app->dynamic = replacement[i];
+    app->dynamic_count = counts[i];
+  }
+  free(replacement);
+  free(counts);
+  return true;
+}
+
+void femu_appcheck_drop_dynamic_tokens_capture(femu_appcheck_t *ac, size_t slot) {
+  if (ac == NULL || slot >= FEMU_APPCHECK_MAX_CAPTURES) return;
+  ac_capture_free(&ac->captures[slot]);
+}
+
 void femu_appcheck_destroy(femu_appcheck_t *ac) {
   if (ac == NULL) return;
+  for (size_t i = 0U; i < FEMU_APPCHECK_MAX_CAPTURES; i++) ac_capture_free(&ac->captures[i]);
   ac_registry_free(&ac->reg);
   ac_observations_clear(ac);
   femu_rsa2048_wipe(&ac->key);

@@ -127,6 +127,21 @@ femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_
  * with `WRONG_EPOCH`, and the observations that described the replaced state are dropped. */
 void femu_appcheck_rotate_epochs(femu_appcheck_t *ac);
 
+/* Snapshots (reference `snapshots.rs` `AppCheck`, registry `capture_dynamic_debug_tokens` and
+ * `restore_dynamic_debug_tokens`): the dynamic debug-token registrations are session state, captured with a snapshot
+ * into one of `FEMU_APPCHECK_MAX_CAPTURES` slots (the services' snapshot slots) and put back by its restore, which
+ * replaces rather than merges (an app the capture does not name gets none). Static registrations are configuration
+ * and are never captured. A restore is followed by `femu_appcheck_rotate_epochs`. A reset keeps the dynamic tokens. */
+#define FEMU_APPCHECK_MAX_CAPTURES 16U
+
+/* Captures every app's dynamic debug tokens into `slot`, replacing what it held. `false` (nothing changed) on a slot
+ * out of range or without memory. A `NULL` App Check has nothing to capture. */
+bool femu_appcheck_capture_dynamic_tokens(femu_appcheck_t *ac, size_t slot);
+/* Puts `slot`'s capture back. `false` (nothing changed) on a slot without a capture or without memory. */
+bool femu_appcheck_restore_dynamic_tokens(femu_appcheck_t *ac, size_t slot);
+/* Frees `slot`'s capture (the snapshot was deleted or reset away). */
+void femu_appcheck_drop_dynamic_tokens_capture(femu_appcheck_t *ac, size_t slot);
+
 /* The key ID of this process's signing key (`fireemu-app-check-` and 16 hexadecimal characters), or
  * `NULL` when the key cannot be generated. Generates the key on first use. */
 const char *femu_appcheck_key_id(femu_appcheck_t *ac);

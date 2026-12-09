@@ -10,7 +10,9 @@
   X(test_compat_fnac_accept_event_stream_rule)   \
   X(test_compat_fnac_admin_verify_verdicts)      \
   X(test_compat_fnac_admin_verify_frames)        \
-  X(test_compat_fnac_admin_verify_through_runner)
+  X(test_compat_fnac_admin_verify_through_runner) \
+  X(test_compat_fnac_dynamic_tokens_capture_restore) \
+  X(test_compat_fnac_dynamic_tokens_follow_snapshots)
 
 /* --- Shared helpers --- */
 
@@ -998,4 +1000,205 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_through_runner(void
   CHECK(strcmp(fnac_admin_get(&srv, "replay", NULL, resp, sizeof(resp)),
                "{\"ok\":false,\"code\":null,\"message\":\"stock: would call Google\"}") == 0);
   fnac_admin_stop(&srv, fn_dir);
+}
+
+/* --- App Check: dynamic debug tokens are session state (reference `snapshots.rs` `AppCheck`, registry
+ * `capture_dynamic_debug_tokens` / `restore_dynamic_debug_tokens`) --- */
+
+/* The token IDs an app's list shows, in order, joined with `,`. */
+static void fnac_token_ids(femu_appcheck_t *ac, femu_arena_t *arena, const char *app, char *out, size_t cap) {
+  char path[256];
+  snprintf(path, sizeof(path), "/emulator/v1/projects/demo-ac/apps/%s/debugTokens", app);
+  femu_slice_t body;
+  CHECK(ac_http(ac, arena, true, "GET", path, NULL, &body) == 200U);
+  femu_json_val_t doc;
+  CHECK(femu_json_parse(body, arena, &doc) == FEMU_JSON_OK);
+  const femu_json_val_t *list = femu_json_object_get(&doc, femu_slice_from_cstr("debugTokens"));
+  CHECK(list != NULL && list->kind == FEMU_JSON_ARRAY);
+  size_t used = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < list->u.array_val.count; i++) {
+    const femu_json_val_t *id = femu_json_object_get(&list->u.array_val.items[i], femu_slice_from_cstr("tokenId"));
+    CHECK(id != NULL && id->kind == FEMU_JSON_STRING);
+    int n = snprintf(out + used, cap - used, "%s%.*s", i > 0U ? "," : "", (int)id->u.str_val.len, (const char *)id->u.str_val.ptr);
+    CHECK(n > 0 && (size_t)n < cap - used);
+    used += (size_t)n;
+  }
+}
+
+/* Registers a generated debug token for `app`; its secret goes to `secret` (37 bytes). */
+static void fnac_generate(femu_appcheck_t *ac, femu_arena_t *arena, const char *app, char secret[37]) {
+  char path[256];
+  snprintf(path, sizeof(path), "/emulator/v1/projects/demo-ac/apps/%s/debugTokens", app);
+  femu_slice_t body;
+  CHECK(ac_http(ac, arena, true, "POST", path, "{\"generate\":true}", &body) == 200U);
+  femu_slice_t s = ac_json_str(arena, body, "debugToken");
+  CHECK(s.len == 36U);
+  memcpy(secret, s.ptr, 36U);
+  secret[36] = '\0';
+}
+
+static uint16_t fnac_exchange_with(femu_appcheck_t *ac, femu_arena_t *arena, const char *app, const char *secret) {
+  char path[256], body_text[128];
+  snprintf(path, sizeof(path), "/v1/projects/demo-ac/apps/%s:exchangeDebugToken", app);
+  snprintf(body_text, sizeof(body_text), "{\"debugToken\":\"%s\",\"limitedUse\":false}", secret);
+  femu_slice_t body;
+  return ac_http(ac, arena, false, "POST", path, body_text, &body);
+}
+
+static FEMU_TEST_NOINLINE void test_compat_fnac_dynamic_tokens_capture_restore(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  char err[256], ids[256];
+  char a[37], b[37], c[37];
+  femu_appcheck_t *ac = femu_appcheck_create();
+  CHECK(ac != NULL);
+  /* Without App Check there is nothing to capture; a slot past the services' snapshots is refused. */
+  CHECK(femu_appcheck_capture_dynamic_tokens(NULL, 0U) && femu_appcheck_restore_dynamic_tokens(NULL, 0U));
+  femu_appcheck_drop_dynamic_tokens_capture(NULL, 0U);
+  CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  CHECK(!femu_appcheck_capture_dynamic_tokens(ac, FEMU_APPCHECK_MAX_CAPTURES));
+  CHECK(!femu_appcheck_restore_dynamic_tokens(ac, FEMU_APPCHECK_MAX_CAPTURES));
+  femu_appcheck_drop_dynamic_tokens_capture(ac, FEMU_APPCHECK_MAX_CAPTURES);
+  /* A slot never captured restores nothing. */
+  CHECK(!femu_appcheck_restore_dynamic_tokens(ac, 3U));
+
+  fnac_generate(ac, &arena, AC_APP, a);
+  CHECK(femu_appcheck_capture_dynamic_tokens(ac, 3U));
+  fnac_generate(ac, &arena, AC_APP, b);
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0,dbg-1") == 0);
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
+                &(femu_slice_t){0}) == 200U);
+  CHECK(fnac_exchange_with(ac, &arena, AC_APP, a) == 403U && fnac_exchange_with(ac, &arena, AC_APP, b) == 200U);
+
+  /* Replace, never merge: the token made after the capture is gone, the one deleted after it is back, and the next
+   * registration does not reuse an ID. The static registration was never captured and stays. */
+  CHECK(femu_appcheck_restore_dynamic_tokens(ac, 3U));
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0") == 0);
+  CHECK(fnac_exchange_with(ac, &arena, AC_APP, a) == 200U && fnac_exchange_with(ac, &arena, AC_APP, b) == 403U);
+  CHECK(fnac_exchange_with(ac, &arena, AC_APP, AC_SECRET) == 200U);
+  fnac_generate(ac, &arena, AC_APP, c);
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0,dbg-2") == 0);
+  /* The capture stays usable for another restore; a second capture into the slot replaces the first. */
+  CHECK(femu_appcheck_restore_dynamic_tokens(ac, 3U));
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0") == 0);
+  fnac_generate(ac, &arena, AC_APP, c);
+  CHECK(femu_appcheck_capture_dynamic_tokens(ac, 3U));
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
+                &(femu_slice_t){0}) == 200U);
+  CHECK(femu_appcheck_restore_dynamic_tokens(ac, 3U));
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0,dbg-3") == 0);
+  /* Another slot is its own capture. */
+  CHECK(femu_appcheck_capture_dynamic_tokens(ac, 0U));
+  fnac_generate(ac, &arena, AC_APP, c);
+  CHECK(femu_appcheck_restore_dynamic_tokens(ac, 0U));
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0,dbg-3") == 0);
+
+  /* A dropped capture restores nothing and changes nothing. */
+  femu_appcheck_drop_dynamic_tokens_capture(ac, 3U);
+  CHECK(!femu_appcheck_restore_dynamic_tokens(ac, 3U));
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0,dbg-3") == 0);
+
+  /* An app the capture does not name gets none: capture with an empty registry, then configure apps and restore. */
+  femu_appcheck_t *later = femu_appcheck_create();
+  CHECK(later != NULL);
+  CHECK(femu_appcheck_capture_dynamic_tokens(later, 1U));
+  CHECK(femu_appcheck_configure(later, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  fnac_generate(later, &arena, AC_APP, c);
+  CHECK(femu_appcheck_restore_dynamic_tokens(later, 1U));
+  fnac_token_ids(later, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "") == 0);
+  femu_appcheck_destroy(later); /* Frees the captures it still holds */
+
+  femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
+/* Through the session routes: a snapshot captures the dynamic tokens and its restore puts them back (with a fresh
+ * epoch and no observations of the replaced state); a reset keeps them and drops every snapshot. */
+static FEMU_TEST_NOINLINE void test_compat_fnac_dynamic_tokens_follow_snapshots(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fnac";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  cfg.appcheck_config_json = kFnacAdminConfig;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t cport = srv.bound_http_port;
+  static char resp[65536];
+  char control[160];
+  snprintf(control, sizeof(control), "Authorization: Bearer %s\r\n", srv.control_token);
+  static const char k_tokens[] = "/emulator/v1/projects/demo-fnac/apps/" FNAC_APP "/debugTokens";
+  static const char k_exchange[] = "/v1/projects/demo-fnac/apps/" FNAC_APP ":exchangeDebugToken";
+  char a[40], b[40], body[128];
+
+  CHECK(ace_call(&srv, cport, "POST", k_tokens, control, NULL, "{\"generate\":true}", resp, sizeof(resp)) == 200U);
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "debugToken", a, sizeof(a)));
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/snapshots", control, NULL, "{\"name\":\"fnac-s1\"}", resp,
+                 sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "POST", k_tokens, control, NULL, "{\"generate\":true}", resp, sizeof(resp)) == 200U);
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "debugToken", b, sizeof(b)));
+  CHECK(ace_call(&srv, cport, "DELETE", "/emulator/v1/projects/demo-fnac/apps/" FNAC_APP "/debugTokens/dbg-0", control, NULL,
+                 NULL, resp, sizeof(resp)) == 200U);
+  snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"limitedUse\":false}", b);
+  CHECK(ace_call(&srv, cport, "POST", k_exchange, NULL, NULL, body, resp, sizeof(resp)) == 200U);
+  static char issued[4096];
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", issued, sizeof(issued)));
+  CHECK(ace_call(&srv, cport, "GET", "/v1/sessions/default/appCheck/observations", control, NULL, NULL, resp, sizeof(resp)) ==
+        200U);
+  CHECK(strstr(resp, "\"operation\":\"exchangeDebugToken\"") != NULL);
+
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/snapshots/fnac-s1:restore", control, NULL, "{}", resp,
+                 sizeof(resp)) == 200U);
+  /* The replaced state's observations are gone. */
+  CHECK(ace_call(&srv, cport, "GET", "/v1/sessions/default/appCheck/observations", control, NULL, NULL, resp, sizeof(resp)) ==
+        200U);
+  CHECK(strstr(resp, "\"observations\":[]") != NULL);
+  CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"tokenId\":\"dbg-0\"") != NULL && strstr(resp, "\"tokenId\":\"dbg-1\"") == NULL);
+  snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"limitedUse\":false}", a);
+  CHECK(ace_call(&srv, cport, "POST", k_exchange, NULL, NULL, body, resp, sizeof(resp)) == 200U);
+  snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"limitedUse\":false}", b);
+  CHECK(ace_call(&srv, cport, "POST", k_exchange, NULL, NULL, body, resp, sizeof(resp)) == 403U);
+  /* The token issued before the restore no longer verifies. */
+  {
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 1U << 14U));
+    femu_slice_t app_id, claims;
+    CHECK(femu_appcheck_verify_token(srv.services.appcheck, femu_slice_from_cstr(issued), femu_slice_from_cstr("demo-fnac"),
+                                     femu_i128_from_sec_nanos(AC_NOW_S, 0U), &arena, &app_id,
+                                     &claims) == FEMU_APPCHECK_FAIL_WRONG_EPOCH);
+    femu_arena_destroy(&arena);
+  }
+
+  /* A reset keeps the dynamic tokens and drops the snapshot. */
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/reset", control, NULL, "{}", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"tokenId\":\"dbg-0\"") != NULL);
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/snapshots/fnac-s1:restore", control, NULL, "{}", resp,
+                 sizeof(resp)) == 404U);
+
+  /* A deleted snapshot's capture goes with it; a new snapshot of the same name captures afresh. */
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/snapshots", control, NULL, "{\"name\":\"fnac-s2\"}", resp,
+                 sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "DELETE", "/v1/sessions/default/snapshots/fnac-s2", control, NULL, NULL, resp, sizeof(resp)) ==
+        200U);
+  CHECK(ace_call(&srv, cport, "POST", k_tokens, control, NULL, "{\"generate\":true}", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/snapshots", control, NULL, "{\"name\":\"fnac-s2\"}", resp,
+                 sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "DELETE", "/emulator/v1/projects/demo-fnac/apps/" FNAC_APP "/debugTokens/dbg-2", control, NULL,
+                 NULL, resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/snapshots/fnac-s2:restore", control, NULL, "{}", resp,
+                 sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"tokenId\":\"dbg-0\"") != NULL && strstr(resp, "\"tokenId\":\"dbg-2\"") != NULL);
+  femu_server_destroy(&srv);
 }
