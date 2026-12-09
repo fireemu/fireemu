@@ -2120,6 +2120,21 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_range_and_type(void)
   CHECK(s2_put(&s, k_target, k_five, 3U, "1234") == 400U && s2_body_has("EntityTooSmall"));
   CHECK(s2_put(&s, k_target, k_five, 3U, "123456789") == 200U);
   CHECK(s2_put(&s, k_target, k_five, 3U, "1234567890") == 400U && s2_body_has("EntityTooLarge"));
+  /* Strict reads every spelling of X-Goog-SignedHeaders in the byte order of the spellings, whatever the URL's order:
+   * the canonical spelling sorts first, so its missing header is the one named. */
+  static const s2_hdr_t k_range_only[] = {{"authorization", NULL}, {"x-goog-content-length-range", "0,10"}};
+  CHECK(s2_put(&s,
+               "/" SS_BUCKET "/s.png?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600"
+               "&x-goog-signedheaders=x-foo%3Bhost%3Bx-goog-content-length-range"
+               "&X-Goog-SignedHeaders=content-type%3Bhost%3Bx-goog-content-length-range",
+               k_range_only, 2U, "png!") == 400U);
+  CHECK(s2_body_has("<ParameterName>content-type</ParameterName>"));
+  /* A signed header list naming an empty header. */
+  CHECK(s2_put(&s,
+               "/" SS_BUCKET "/s.png?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600"
+               "&X-Goog-SignedHeaders=host%3B%3Bx-goog-content-length-range",
+               k_range_only, 2U, "png!") == 400U);
+  CHECK(s2_body_is(S2_XML_HEAD "InvalidArgument</Code><Message>Missing signed header.</Message></Error>"));
   /* The content type is the request's. None stores the default; so do an empty one (the reference stores it empty: a known divergence, the C metadata reads an empty type as the default) and one over 255 bytes, which the C port refuses to store on every upload route. */
   static const char k_plain[] = "/" SS_BUCKET "/t.bin?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600";
   char type255[256], type256[257];
@@ -2184,6 +2199,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_cors_exposed_lists(void) {
         s2_exposes("X-Goog-Generation") && s2_exposes("X-Goog-Hash") && s2_exposes("X-Goog-Metageneration") &&
         s2_exposes("X-Goog-Gcs-Base-Ts") && !s2_exposes("Location"));
   CHECK(s2_exposes("ETag") == (s2_header("etag") != NULL));
+  /* A refusal (a bucket name Cloud Storage refuses) is no media read and exposes `Pragma`. */
+  CHECK(s2_send(&s, "GET", "/storage/v1/b/Bad_Bucket/o/a.txt?alt=media", k_origin, 1U) >= 400U);
+  CHECK(!s2_exposes("Content-Disposition") && !s2_exposes("X-Goog-Hash") && s2_exposes("Pragma") && !s2_exposes("ETag"));
   /* A media read under another method is not one. */
   CHECK(s2_send(&s, "DELETE", "/storage/v1/b/" SS_BUCKET "/o/missing.txt?alt=media", k_origin, 1U) == 404U);
   CHECK(!s2_exposes("Content-Disposition") && s2_exposes("Pragma"));
