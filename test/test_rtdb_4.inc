@@ -1468,9 +1468,13 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_render(void) {
   rt4_stored(&db, "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\":\":5}");
   rt4_expect_answer(&db, FEMU_RTDB_FORMAT_PLAIN, FEMU_RTDB_JSON_COMPACT,
                     "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\":\":5}");
+  rt4_expect_answer(&db, FEMU_RTDB_FORMAT_EXPORT, FEMU_RTDB_JSON_COMPACT,
+                    "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\":\":5}");
   rt4_db_close(&db);
   rt4_stored(&db, "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\"1:\":5}");
   rt4_expect_answer(&db, FEMU_RTDB_FORMAT_PLAIN, FEMU_RTDB_JSON_COMPACT,
+                    "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\"1:\":5}");
+  rt4_expect_answer(&db, FEMU_RTDB_FORMAT_EXPORT, FEMU_RTDB_JSON_COMPACT,
                     "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\"1:\":5}");
   rt4_db_close(&db);
 }
@@ -2079,6 +2083,11 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_push_fits(void) {
     CHECK(femu_rtdb_body_push_fits(read.json, &deep, 20U, &limits));
     limits.max_path_bytes = 25U;
     CHECK(!femu_rtdb_body_push_fits(read.json, &deep, 20U, &limits));
+    /* At the root there is no separator to take away: the 20 bytes of the child alone. */
+    limits.max_path_bytes = 20U;
+    CHECK(femu_rtdb_body_push_fits(read.json, &root, 20U, &limits));
+    limits.max_path_bytes = 19U;
+    CHECK(!femu_rtdb_body_push_fits(read.json, &root, 20U, &limits));
     /* A leaf is measured by both: the keys without separators (26) and the path with them (29). */
     CHECK(femu_rtdb_json_read((const uint8_t *)"1", 1U, NULL, &arena, &read) == FEMU_RTDB_JSON_READ_OK);
     limits.max_path_bytes = 29U;
