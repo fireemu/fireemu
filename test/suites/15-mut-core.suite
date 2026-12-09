@@ -1,3 +1,10 @@
 # tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
 # 名前順に実行されるので、速いグループほど番号を小さくする。
 test_mut_core_boundaries
+test_mut_core_cel_values
+test_mut_core_cel_call_graph
+test_mut_core_hashes
+test_mut_core_base32_hotp
+test_mut_core_rsa_limbs
+test_mut_core_chunked
+test_mut_core_h2_status_origin

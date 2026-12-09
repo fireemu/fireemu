@@ -1399,6 +1399,7 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
   memcpy(odd, p, sizeof(odd));
   odd[0] &= ~1ULL;
   size_t s = 0U;
+  // tmt:ignore[comparison-negation] then a Fermat test; a composite passes 12 random bases with negligible probability
   while ((odd[0] & 1ULL) == 0ULL) {
     for (size_t i = 0U; i + 1U < k; i++) {
       odd[i] = (odd[i] >> 1U) | (odd[i + 1U] << 63U);
@@ -1417,7 +1418,9 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
     }
     rsa_limbs_from_be(base, k, raw);
     base[k - 1U] &= (UINT64_MAX >> 1U); /* below 2^1023, hence below p */
+    // tmt:ignore[comparison-boundary] a random 1023-bit base below 3 has probability 2^-1021, and base 2 is valid anyway
     bool tiny = base[0] < 2ULL;
+    // tmt:ignore[comparison-boundary] a random 1023-bit base below 3 has probability 2^-1021, and base 2 is valid anyway
     for (size_t i = 1U; i < k && tiny; i++) {
       tiny = base[i] == 0ULL;
     }
@@ -1450,6 +1453,7 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
 static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS]) {
   uint8_t composite[RSA_SIEVE_LIMIT];
   memset(composite, 0, sizeof(composite));
+  // tmt:ignore[comparison-boundary] 45^2 < 2047..2049 < 46^2; an unsieved table only adds composite trial divisors
   for (uint32_t i = 2U; i * i < RSA_SIEVE_LIMIT; i++) {
     if (composite[i]) continue;
     for (uint32_t j = i * i; j < RSA_SIEVE_LIMIT; j += i) {
@@ -1464,6 +1468,7 @@ static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS]) {
     rsa_limbs_from_be(p, RSA_PRIME_LIMBS, raw);
     secure_zero_mem(raw, sizeof(raw));
     bool divisible = false;
+    // tmt:ignore[comparison-boundary] d is odd so never 2048, 2049 = 3 * 683; without trial division Miller-Rabin still rejects composites
     for (uint32_t d = 3U; d < RSA_SIEVE_LIMIT && !divisible; d += 2U) {
       if (!composite[d] && rsa_mod_small(p, RSA_PRIME_LIMBS, d) == 0ULL) divisible = true;
     }

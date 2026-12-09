@@ -2844,6 +2844,64 @@ static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
   return exists ? dval : (femu_cel_val_t){.kind = FEMU_CEL_VAL_NULL};
 }
 
+/* The byte of `s` at `at`, or -1 past its end */
+static int cel_text_byte(femu_slice_t s, size_t at) {
+  return at < s.len ? (int)s.ptr[at] : -1;
+}
+
+static bool cel_is_ascii_digit(int c) {
+  return c >= '0' && c <= '9';
+}
+
+/* `s[at..)` is the lower-case `word` in any letter case: `| 0x20` lowers a letter, and maps nothing else onto
+ * a lower-case letter */
+static bool cel_ascii_ieq_tail(femu_slice_t s, size_t at, const char *word) {
+  size_t n = strlen(word);
+  if (s.len - at != n) return false;
+  for (size_t i = 0U; i < n; i++) {
+    if ((uint8_t)(s.ptr[at + i] | 0x20U) != (uint8_t)word[i]) return false;
+  }
+  return true;
+}
+
+/* The text Rust's `f64::from_str` accepts: one optional sign, then `inf`, `infinity` or `nan` in any letter
+ * case, or digits with an optional `.` (digits on at least one side) and an optional exponent with digits. */
+static bool cel_is_rust_float_text(femu_slice_t s) {
+  size_t at = 0U;
+  int c = cel_text_byte(s, 0U);
+  if (c == '+' || c == '-') at = 1U;
+  if (cel_ascii_ieq_tail(s, at, "inf") || cel_ascii_ieq_tail(s, at, "infinity") ||
+      cel_ascii_ieq_tail(s, at, "nan")) {
+    return true;
+  }
+  size_t digits = 0U;
+  while (cel_is_ascii_digit(cel_text_byte(s, at))) {
+    at++;
+    digits++;
+  }
+  if (cel_text_byte(s, at) == '.') {
+    at++;
+    while (cel_is_ascii_digit(cel_text_byte(s, at))) {
+      at++;
+      digits++;
+    }
+  }
+  if (digits == 0U) return false;
+  c = cel_text_byte(s, at);
+  if (c == 'e' || c == 'E') {
+    at++;
+    c = cel_text_byte(s, at);
+    if (c == '+' || c == '-') at++;
+    size_t exp_digits = 0U;
+    while (cel_is_ascii_digit(cel_text_byte(s, at))) {
+      at++;
+      exp_digits++;
+    }
+    if (exp_digits == 0U) return false;
+  }
+  return at == s.len;
+}
+
 static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
                                           femu_slice_t name,
                                           const femu_cel_val_t *args,
@@ -2908,15 +2966,17 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
     if (args[0].kind == FEMU_CEL_VAL_FLOAT) return args[0];
     if (args[0].kind == FEMU_CEL_VAL_INT) return make_float_val((double)args[0].u.int_v);
     if (args[0].kind == FEMU_CEL_VAL_STRING) {
-      char nbuf[128];
-      if (args[0].u.slice_v.len == 0U || args[0].u.slice_v.len >= sizeof(nbuf)) {
-        return make_soft_err();
-      }
-      memcpy(nbuf, args[0].u.slice_v.ptr, args[0].u.slice_v.len);
-      nbuf[args[0].u.slice_v.len] = '\0';
+      /* Only what Rust's `f64::from_str` reads (`eval.rs:5815`): `strtod` alone would also take leading
+       * blanks, hexadecimal and `nan(...)` */
+      femu_slice_t s = args[0].u.slice_v;
+      if (!cel_is_rust_float_text(s)) return make_soft_err();
+      char *nbuf = (char *)femu_arena_alloc(vm->arena, s.len + 1U);
+      if (nbuf == NULL) return make_hard_err();
+      memcpy(nbuf, s.ptr, s.len);
+      nbuf[s.len] = '\0';
       char *ep = NULL;
       double dv = strtod(nbuf, &ep);
-      if (ep != nbuf + args[0].u.slice_v.len) return make_soft_err();
+      if (ep != nbuf + s.len) return make_soft_err();
       return make_float_val(dv);
     }
     return make_soft_err();
