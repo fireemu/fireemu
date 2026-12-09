@@ -232,7 +232,9 @@ bool femu_pwhash_pbkdf2(femu_pwhash_family_t family, femu_slice_t password, femu
 
 /* --- scrypt (RFC 7914) --- */
 
-/* PBKDF2-HMAC-SHA256 with one iteration, streaming the (possibly large) salt. */
+/* PBKDF2-HMAC-SHA256 with one iteration, streaming the (possibly large) salt. The two pads and the salt are
+ * hashed once and every output block continues from those states: scrypt's first call writes megabytes from a short
+ * salt and its second reads megabytes of salt, and the event loop waits for both. */
 static void pw_pbkdf2_sha256_once(femu_slice_t password, const uint8_t *salt, size_t salt_len, uint8_t *out, size_t out_len) {
   uint8_t k0[64], pad[64];
   memset(k0, 0, sizeof(k0));
@@ -241,20 +243,22 @@ static void pw_pbkdf2_sha256_once(femu_slice_t password, const uint8_t *salt, si
   } else if (password.len > 0U) {
     memcpy(k0, password.ptr, password.len);
   }
+  femu_sha256_ctx_t inner_salted, outer_keyed;
+  for (size_t i = 0U; i < 64U; i++) pad[i] = k0[i] ^ 0x36U;
+  femu_sha256_init(&inner_salted);
+  femu_sha256_update(&inner_salted, pad, 64U);
+  if (salt_len > 0U) femu_sha256_update(&inner_salted, salt, salt_len);
+  for (size_t i = 0U; i < 64U; i++) pad[i] = k0[i] ^ 0x5cU;
+  femu_sha256_init(&outer_keyed);
+  femu_sha256_update(&outer_keyed, pad, 64U);
   size_t done = 0U;
   for (uint32_t block_index = 1U; done < out_len; block_index++) {
-    femu_sha256_ctx_t ctx;
+    femu_sha256_ctx_t ctx = inner_salted;
     uint8_t counter[4], inner[FEMU_SHA256_DIGEST_BYTES], t[FEMU_SHA256_DIGEST_BYTES];
     pw_put_be32(counter, block_index);
-    for (size_t i = 0U; i < 64U; i++) pad[i] = k0[i] ^ 0x36U;
-    femu_sha256_init(&ctx);
-    femu_sha256_update(&ctx, pad, 64U);
-    if (salt_len > 0U) femu_sha256_update(&ctx, salt, salt_len);
     femu_sha256_update(&ctx, counter, 4U);
     femu_sha256_final(&ctx, inner);
-    for (size_t i = 0U; i < 64U; i++) pad[i] = k0[i] ^ 0x5cU;
-    femu_sha256_init(&ctx);
-    femu_sha256_update(&ctx, pad, 64U);
+    ctx = outer_keyed;
     femu_sha256_update(&ctx, inner, sizeof(inner));
     femu_sha256_final(&ctx, t);
     size_t take = out_len - done < sizeof(t) ? out_len - done : sizeof(t);
@@ -264,6 +268,8 @@ static void pw_pbkdf2_sha256_once(femu_slice_t password, const uint8_t *salt, si
     pw_wipe(inner, sizeof(inner));
     pw_wipe(t, sizeof(t));
   }
+  pw_wipe(&inner_salted, sizeof(inner_salted));
+  pw_wipe(&outer_keyed, sizeof(outer_keyed));
   pw_wipe(k0, sizeof(k0));
   pw_wipe(pad, sizeof(pad));
 }

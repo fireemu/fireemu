@@ -105,8 +105,13 @@ schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
 # Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
 schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
-# リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）でも古いトークンが通る。
-schedule_tlc_violation TenantLifecycle forget NoStaleAcceptance
+# リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）は世代を配り直す（古いリフレッシュトークンが通る）。
+schedule_tlc_violation TenantLifecycle forget NoIncarnationReuse
+# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。期を見ない設計はリセット・復元より前のIDトークンを通す。
+schedule_tlc_violation TenantLifecycle torn NoIncarnationReuse
+schedule_tlc_violation TenantLifecycle no_epoch IdTokensOfThisEpoch
+# 到達可能性: 削除したテナントが復元で生き返る列がある（NeverRevivedは破れる）。
+schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
 # femu-registry-end

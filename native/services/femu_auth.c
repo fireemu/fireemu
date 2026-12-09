@@ -1055,6 +1055,17 @@ static bool issue_user_tokens(const femu_services_t *svc,
       (void)femu_sbuf_puts(&pb, ",\"tenant\":");
       (void)femu_sbuf_put_json_str(&pb, tenant);
     }
+    /* Strict: the session epoch the token was issued in (`IdTokenClaims`, `firebase.fireemu_session_epoch`). A reset
+     * or a restore starts another, and the token is refused from then on. The emulator profile's tokens keep their
+     * shape and carry none. Neither does a signed token: its claims are production's, and a reset or a restore
+     * retires the key that signed it instead (`femu_services_reset_all`, `femu_services_restore`). */
+    if (strict && !svc->profile.id_token_signing_session_rsa) {
+      char session_epoch[65];
+      auth_session_epoch_text(svc, session_epoch);
+      (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
+      (void)femu_sbuf_put(&pb, session_epoch, 64U);
+      (void)femu_sbuf_put_byte(&pb, '"');
+    }
     (void)femu_sbuf_put_byte(&pb, '}');
   }
   char tbuf[96];
@@ -2135,6 +2146,8 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   femu_slice_t tenant = auth_tenant_current();
   bool token_names_tenant = jtenant != NULL && jtenant->kind == FEMU_JSON_STRING;
   if (tenant.len > 0U ? !(token_names_tenant && femu_slice_eq(jtenant->u.str_val, tenant)) : token_names_tenant) return false;
+  /* The epoch it was issued in is still the session's (`WrongSessionEpoch`): no reset or restore since. */
+  if (!auth_session_epoch_holds(svc, &claims)) return false;
   double exp_at;
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
@@ -2207,6 +2220,7 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
   const femu_json_val_t *jtenant =
       (jfb != NULL && jfb->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(jfb, femu_slice_from_cstr("tenant")) : NULL;
   if (jtenant != NULL && jtenant->kind == FEMU_JSON_STRING) return false;
+  if (!auth_session_epoch_holds(svc, &claims)) return false;
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at, issued_at, auth_time;
   if (!auth_claim_i64(&claims, "exp", &exp_at) || now_secs >= exp_at) return false;
@@ -6306,6 +6320,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                  const char **out_content_type,
                                  femu_slice_t *out_body);
 
+#define AUTH_STRICT_MAX_BODY_BYTES (256U * 1024U)
+
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -6318,6 +6334,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const char **out_reason,
                               const char **out_content_type,
                               femu_slice_t *out_body) {
+  /* Strict bounds the body of an Auth request before anything reads it, as the reference does for every route
+   * (server.rs 55 `MAX_BODY_BYTES`, 270-275). It is what bounds one `accounts:batchCreate`, which has no row limit
+   * under strict, and with it the work a single request can ask of this single-threaded service. */
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len > AUTH_STRICT_MAX_BODY_BYTES) {
+    *out_status = 413U;
+    *out_reason = "Payload Too Large";
+    *out_content_type = "application/json";
+    *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
+    return true;
+  }
   if (auth_refuse_caller(svc, req, rp, qp, arena, AUTH_OUT)) return true;
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);

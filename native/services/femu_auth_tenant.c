@@ -415,6 +415,23 @@ static bool tn_past(const femu_cow_btree_t *store, femu_slice_t id) {
   return tn_id_ok(id) && tn_has(store, kPastPrefix, id);
 }
 
+/* One record of the history. A test build can make the n-th write from now, and every one after it, fail as
+ * allocations fail once memory is out (`femu_auth_tenant_debug_fail_history_write`; 0 switches it off). */
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static size_t g_tn_history_fail_in;
+void femu_auth_tenant_debug_fail_history_write(size_t nth) {
+  g_tn_history_fail_in = nth;
+}
+#endif
+
+static bool tn_history_put(femu_cow_btree_t *to, femu_slice_t key, femu_slice_t val) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (g_tn_history_fail_in == 1U) return false;
+  if (g_tn_history_fail_in > 1U) g_tn_history_fail_in--;
+#endif
+  return femu_btree_upsert(to, key, val, NULL) == FEMU_STORE_OK;
+}
+
 typedef struct {
   femu_cow_btree_t *to;
   size_t prefix_len;
@@ -434,8 +451,7 @@ static bool tn_keep_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   (void)tn_parse_u64(val, &inc, NULL);
   char text[24];
   int n = snprintf(text, sizeof(text), "%" PRIu64, inc);
-  if (femu_btree_upsert(k->to, tn_fixed_key(buf, k->as_prefix, id), femu_slice_from_bytes((const uint8_t *)text, (size_t)n), NULL) !=
-      FEMU_STORE_OK) {
+  if (!tn_history_put(k->to, tn_fixed_key(buf, k->as_prefix, id), femu_slice_from_bytes((const uint8_t *)text, (size_t)n))) {
     k->failed = true;
     return false;
   }
@@ -449,34 +465,114 @@ static uint64_t tn_stored_seq(const femu_cow_btree_t *store) {
   return seq;
 }
 
-/* After a reset or a restore replaced the project's store (`before` is a view of the replaced one, destroyed
- * here): the creation sequence never goes back, a tenant deleted in this run stays deleted, and a tenant that
- * merely disappeared keeps its ID taken. The reference keeps `next_tenant_id` and `deleted_tenants` through
- * `apply_default_scope_reset` (store.rs 7460-7560); an ID token names its tenant by ID alone, so an ID handed out
- * twice would admit the earlier tenant's tokens to the later one (verification/tla/TenantLifecycle.tla). `false`
- * when a record could not be written. */
-bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before) {
-  femu_cow_btree_t *now = &svc->auth_store;
-  bool ok = true;
+/* Writes into `to` (the store that replaces `before`) what outlives the replacement: the creation sequence never
+ * goes back, a tenant deleted in this run stays deleted, and a tenant that merely disappeared keeps its ID taken. `false` when a record could not be written (`to` is then incomplete
+ * and must not be used). The scans themselves allocate nothing; only a write can fail. */
+static bool tn_write_history(const femu_cow_btree_t *before, femu_cow_btree_t *to) {
   uint64_t seq = tn_stored_seq(before);
-  if (seq > tn_stored_seq(now)) {
+  if (seq > tn_stored_seq(to)) {
     char text[24];
     int n = snprintf(text, sizeof(text), "%" PRIu64, seq);
-    ok = femu_btree_upsert(now, femu_slice_from_cstr(kSeqKey), femu_slice_from_bytes((const uint8_t *)text, (size_t)n), NULL) ==
-         FEMU_STORE_OK;
+    if (!tn_history_put(to, femu_slice_from_cstr(kSeqKey), femu_slice_from_bytes((const uint8_t *)text, (size_t)n))) return false;
   }
   /* Deletions first: a tenant deleted before is recorded as deleted, not as merely gone. */
   static const char *const kKept[][3] = {
       {kGonePrefix, kGoneEnd, kGonePrefix}, {kRegPrefix, kRegEnd, kPastPrefix}, {kPastPrefix, kPastEnd, kPastPrefix}};
   for (size_t r = 0U; r < sizeof(kKept) / sizeof(kKept[0]); r++) {
-    tn_keep_t keep = {now, strlen(kKept[r][0]), kKept[r][2], false};
+    tn_keep_t keep = {to, strlen(kKept[r][0]), kKept[r][2], false};
     femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kKept[r][0])};
-    femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kKept[r][1])};
-    (void)femu_btree_range_scan(before, from, to, false, 0U, 0U, tn_keep_cb, &keep);
-    if (keep.failed) ok = false;
+    femu_range_bound_t upto = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kKept[r][1])};
+    (void)femu_btree_range_scan(before, from, upto, false, 0U, 0U, tn_keep_cb, &keep);
+    if (keep.failed) return false;
+  }
+  return true;
+}
+
+/* After a reset or a restore replaced the project's store (`before` is a view of the replaced one, destroyed
+ * here): the history of `tn_write_history` is written to a fork and published at once, so the store either has all
+ * of it or is left as it was. The reference keeps `next_tenant_id` and `deleted_tenants` through
+ * `apply_default_scope_reset` (store.rs 7460-7560); an ID token names its tenant by ID alone, so an ID handed out
+ * twice would admit the earlier tenant's tokens to the later one (verification/tla/TenantLifecycle.tla). `false`
+ * when a record could not be written: the caller must not go on with the store. */
+bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before) {
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  bool ok = tn_write_history(before, &staged);
+  if (ok) {
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+  } else {
+    femu_btree_destroy(&staged);
   }
   femu_btree_destroy(before);
   return ok;
+}
+
+/* The store that replaces the project's at a reset (`checkpoint` NULL) or at a restore of `*checkpoint`, with the
+ * history already in it, built before anything is replaced: `false` (out of memory, or no such checkpoint) leaves
+ * the service exactly as it was, so a failed reset or restore neither rewinds the sequence nor loses a deletion.
+ * The caller publishes `*out_next` with `femu_btree_adopt_fork` once the store is reset or restored. */
+bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next) {
+  femu_cow_btree_t *live = &svc->auth_store;
+  femu_cow_btree_t before, back;
+  femu_btree_fork_view(live, &before);
+  femu_btree_fork_view(live, &back);
+  const uint64_t version = live->commit_version;
+  const uint64_t epoch = live->epoch;
+  /* Looking at the target takes no allocation and is undone below: the live store is back before any write. */
+  femu_store_err_t e = checkpoint != NULL ? femu_btree_restore(live, *checkpoint) : femu_btree_reset_state(live);
+  femu_btree_fork_view(live, out_next);
+  femu_btree_adopt_fork(live, &back);
+  live->commit_version = version;
+  live->epoch = epoch;
+  bool ok = e == FEMU_STORE_OK && tn_write_history(&before, out_next);
+  femu_btree_destroy(&before);
+  if (!ok) femu_btree_destroy(out_next);
+  return ok;
+}
+
+/* --- The Session Epoch (store.rs `AuthLifecycleEpoch`, jwt.rs `validate_token_claims`) --- */
+
+/* The epoch of a scope as an ID token names it: 64 hex digits that neither repeat across a reset or a restore
+ * (`svc->auth_session_epoch` counts them and never goes back) nor between the project and a tenant or two
+ * incarnations of a tenant. `incarnation` and `tenant` are the scope's (incarnation 0 and no tenant: the project). */
+static void tn_epoch_text(const femu_services_t *svc, uint64_t incarnation, femu_slice_t tenant, char out[65]) {
+  static const char kLabel[] = "femu-session-epoch";
+  static const char kHex[] = "0123456789abcdef";
+  uint8_t msg[sizeof(kLabel) + 16U + TN_ID_MAX];
+  uint8_t mac[32];
+  memcpy(msg, kLabel, sizeof(kLabel));
+  femu_tx_pack_u64_be(msg + sizeof(kLabel), svc->auth_session_epoch);
+  femu_tx_pack_u64_be(msg + sizeof(kLabel) + 8U, incarnation);
+  if (tenant.len > 0U) memcpy(msg + sizeof(kLabel) + 16U, tenant.ptr, tenant.len);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) + 16U + tenant.len), mac);
+  for (size_t i = 0U; i < 32U; i++) {
+    out[2U * i] = kHex[mac[i] >> 4];
+    out[2U * i + 1U] = kHex[mac[i] & 15U];
+  }
+  out[64] = '\0';
+}
+
+void auth_session_epoch_text(const femu_services_t *svc, char out[65]) {
+  tn_epoch_text(svc, auth_tenant_current_incarnation(), auth_tenant_current(), out);
+}
+
+/* Whether `claims` name the epoch `want`. A token without the claim was not issued here: strict refuses it, the
+ * emulator profile takes it as the official emulator takes any unsigned token. */
+static bool tn_epoch_claim_holds(const femu_services_t *svc, const femu_json_val_t *claims, const char want[65]) {
+  const femu_json_val_t *fb = claims != NULL && claims->kind == FEMU_JSON_OBJECT ? femu_json_object_get(claims, femu_slice_from_cstr("firebase")) : NULL;
+  const femu_json_val_t *got = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? femu_json_object_get(fb, femu_slice_from_cstr("fireemu_session_epoch")) : NULL;
+  /* A signed token carries no claim: a reset or a restore retires the key that signed it (`femu_services_reset_all`). */
+  if (got == NULL) return svc->profile.kind != FEMU_PROFILE_STRICT || svc->profile.id_token_signing_session_rsa;
+  if (got->kind != FEMU_JSON_STRING || got->u.str_val.len != 64U) return false;
+  uint8_t diff = 0U;
+  for (size_t i = 0U; i < 64U; i++) diff |= (uint8_t)(got->u.str_val.ptr[i] ^ (uint8_t)want[i]);
+  return diff == 0U;
+}
+
+bool auth_session_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims) {
+  char want[65];
+  auth_session_epoch_text(svc, want);
+  return tn_epoch_claim_holds(svc, claims, want);
 }
 
 /* Draws the next sequence number and the ID of a new tenant (a taken or deleted ID moves on to the next one). */
@@ -995,5 +1091,11 @@ bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json
   if (t->kind != FEMU_JSON_STRING) return false;
   if (t->u.str_val.len == 0U) return true;
   uint64_t inc;
-  return tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL) || tn_gone(&svc->auth_store, t->u.str_val, arena, &inc);
+  if (!tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL) && !tn_gone(&svc->auth_store, t->u.str_val, arena, &inc)) return false;
+  /* The epoch the tenant's tokens carry: a reset or a restore since started another, so a token from before
+   * either, and one of another incarnation of the name, is refused (`verify_firestore_rules_token_of_removed_tenant`:
+   * a deleted tenant's token stands only while the project's epoch is the one it was deleted in). */
+  char want[65];
+  tn_epoch_text(svc, inc, t->u.str_val, want);
+  return tn_epoch_claim_holds(svc, claims, want);
 }
