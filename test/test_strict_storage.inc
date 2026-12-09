@@ -23,7 +23,10 @@
   X(test_strict_storage_invalid_bucket_names)   \
   X(test_strict_storage_upload_names)           \
   X(test_strict_storage_guard_matrix)           \
-  X(test_strict_storage_production_helpers)
+  X(test_strict_storage_production_helpers)     \
+  X(test_strict_storage_value_edges)            \
+  X(test_strict_storage_recorded_header_names)  \
+  X(test_strict_storage_media_metadata)
 
 #include "femu_storage_production.h"
 
@@ -819,6 +822,20 @@ static FEMU_TEST_NOINLINE void test_strict_storage_undeclared_notes(void) {
   }
   CHECK(notes.count == 0U);
 
+  /* Once per bucket by its whole name: a bucket that vanished with its last object and is written again is not noted
+   * a second time, and a name that is a prefix of a noted one is its own bucket. */
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/gone-bucket-2/o", "uploadType=media&name=a.txt", "text/plain",
+                 "x") == 200U);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/gone-bucket/o", "uploadType=media&name=a.txt", "text/plain", "x") ==
+        200U);
+  CHECK(ss_owner(&e.w, "DELETE", "/storage/v1/b/gone-bucket/o/a.txt", "", NULL, NULL) == 204U);
+  CHECK(!ss_has_bucket(&e, "gone-bucket"));
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/gone-bucket/o", "uploadType=media&name=a.txt", "text/plain", "x") ==
+        200U);
+  CHECK(notes.count == 2U && strcmp(notes.buckets[0], "gone-bucket-2") == 0 &&
+        strcmp(notes.buckets[1], "gone-bucket") == 0);
+  notes.count = 0U;
+
   /* Default and imported buckets are not noted. */
   ss_seed(&e, "imported-bucket", "seed.txt");
   static const char *const k_known[] = {SS_BUCKET, "demo-app.firebasestorage.app", "imported-bucket"};
@@ -941,6 +958,14 @@ static FEMU_TEST_NOINLINE void test_strict_storage_refuse_missing_buckets(void) 
   char loc[512];
   CHECK(sp_header(&e.w, "location", loc, sizeof(loc)) != NULL);
   CHECK(ss_owner(&e.w, "PUT", "/upload/storage/v1/b/typo-bucket/o", strchr(loc, '?') + 1, NULL, "hello") == 404U);
+  CHECK(sp_body_has(&e.w, "\"message\": \"The specified bucket does not exist.\""));
+  /* An upload id that names no session is no continuation either, on both dialects. */
+  CHECK(ss_owner(&e.w, "PUT", "/upload/storage/v1/b/typo-bucket/o", "upload_id=bogus", NULL, "hello") == 404U);
+  CHECK(sp_body_has(&e.w, "\"message\": \"The specified bucket does not exist.\""));
+  femu_http_header_t upload[1] = {{femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("upload, finalize")}};
+  CHECK(sp_call(&e.w, "POST", "/v0/b/typo-bucket/o", "name=r.txt&upload_id=bogus", upload, 1U,
+                femu_slice_from_cstr("hello")) == 404U);
+  CHECK(ss_body_is(&e.w, "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Not Found.\"\n  }\n}"));
   CHECK(ss_owner(&e.w, "PUT", "/upload/storage/v1/b/" SS_BUCKET "/o", strchr(loc, '?') + 1, NULL, "hello") == 200U);
   CHECK(!ss_has_bucket(&e, "typo-bucket"));
   /* Existing and default buckets are served; the emulator profile ignores the mode. */
@@ -1688,4 +1713,182 @@ static FEMU_TEST_NOINLINE void test_strict_storage_production_helpers(void) {
   CHECK(ss_frame(&s, &r, 16U, &arena));
   CHECK(ss_slice_is(r.body, "{\"kind\":\"k\"}"));
   femu_arena_destroy(&arena);
+}
+
+/* Whether strict refuses `bucket` for its name (`Invalid bucket name`) on a JSON API read. */
+static bool ss_bucket_name_refused(ss_env_t *e, const char *bucket) {
+  char path[320];
+  snprintf(path, sizeof(path), "/storage/v1/b/%s/o/a.txt", bucket);
+  uint16_t status = ss_owner(&e->w, "GET", path, "", NULL, NULL);
+  bool refused = status == 400U && sp_body_has(&e->w, "Invalid bucket name");
+  CHECK(refused || status == 404U);
+  return refused;
+}
+
+/* Whether the strict Firebase list refuses `token` as a page token. */
+static bool ss_page_token_refused(ss_env_t *e, const char *token) {
+  char query[96];
+  snprintf(query, sizeof(query), "pageToken=%s", token);
+  uint16_t status = sp_text(&e->w, "GET", "/v0/b/" SS_BUCKET "/o", query, NULL, NULL, NULL);
+  bool refused = status == 400U && sp_body_has(&e->w, "Invalid pageToken.");
+  CHECK(refused || status == 200U);
+  return refused;
+}
+
+/* The boundary values of the strict parsers: bucket names (`name::bucket_name_violation`; the store's own alphabet and
+ * length refuse every other byte first), the Firebase page token (lenient Base64 of UTF-8), the guards' `i64`, and the
+ * ID-token shape of a `Bearer`. */
+static FEMU_TEST_NOINLINE void test_strict_storage_value_edges(void) {
+  ss_env_t e;
+  ss_open(&e, false, SS_ALLOW_ALL);
+#define SS_A63 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  static const char *const k_valid[] = {"9ab", "zab", "bca", "abz", "ab0", SS_A63, SS_A63 ".b", "agoogl"};
+  for (size_t i = 0U; i < sizeof(k_valid) / sizeof(k_valid[0]); i++) CHECK(!ss_bucket_name_refused(&e, k_valid[i]));
+  static const char *const k_invalid[] = {"goog", "xgoogle", SS_A63 "a", "b." SS_A63 "a"};
+#undef SS_A63
+  for (size_t i = 0U; i < sizeof(k_invalid) / sizeof(k_invalid[0]); i++) CHECK(ss_bucket_name_refused(&e, k_invalid[i]));
+  /* A copy's destination is checked even when its name is one byte. */
+  ss_seed(&e, SS_BUCKET, "src.txt");
+  CHECK(ss_owner(&e.w, "POST", "/storage/v1/b/" SS_BUCKET "/o/src.txt/copyTo/b/x/o/b.txt", "", NULL, "") == 400U);
+  CHECK(sp_body_has(&e.w, "Invalid bucket name: 'x'"));
+
+  /* Page tokens: each end of each Base64 range is read; a byte outside them, a `/` read as 63 (`A/A` decodes to
+   * 0x03 0xF0, a truncated sequence) and a fourth character that completes a lone continuation byte are refused. */
+  static const char *const k_tokens_ok[] = {"A", "Z", "a", "z", "0", "9", "AAAA"};
+  for (size_t i = 0U; i < sizeof(k_tokens_ok) / sizeof(k_tokens_ok[0]); i++) CHECK(!ss_page_token_refused(&e, k_tokens_ok[i]));
+  static const char *const k_tokens_bad[] = {"@", "[", "`", "{", ":", "A/A", "AACA"};
+  for (size_t i = 0U; i < sizeof(k_tokens_bad) / sizeof(k_tokens_bad[0]); i++) CHECK(ss_page_token_refused(&e, k_tokens_bad[i]));
+
+  /* Guards read Rust's `i64`: its extremes are numbers, one past them and the bytes beside the digits are not. */
+  char want[512];
+  CHECK(ss_guard_upload(&e.w, "l.bin", "") == 200U);
+  static const char *const k_not_long[] = {"/", ":", "9223372036854775808", "-9223372036854775809"};
+  for (size_t i = 0U; i < 4U; i++) {
+    char q[96];
+    snprintf(q, sizeof(q), "ifGenerationMatch=%s", k_not_long[i]);
+    CHECK(ss_guard_call(&e.w, "GET", "l.bin", q, "") == 400U);
+    CHECK(ss_body_is(&e.w, ss_invalid_long(want, sizeof(want), k_not_long[i], "ifGenerationMatch")));
+  }
+  CHECK(ss_guard_call(&e.w, "GET", "l.bin", "ifGenerationMatch=9223372036854775807", "") == 412U);
+  CHECK(ss_guard_call(&e.w, "GET", "l.bin", "ifGenerationMatch=-9223372036854775808", "") == 412U);
+  CHECK(ss_guard_call(&e.w, "GET", "l.bin", "ifGenerationNotMatch=-9223372036854775808", "") == 200U);
+
+  /* An ID token whose signature part is empty still has three parts. */
+  femu_slice_t h, p;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"RS256\"}"), &e.arena, &h) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"firebase\":{}}"), &e.arena, &p) == FEMU_CRYPTO_OK);
+  char bearer[256];
+  snprintf(bearer, sizeof(bearer), "Bearer %.*s.%.*s.", (int)h.len, (const char *)h.ptr, (int)p.len, (const char *)p.ptr);
+  CHECK(sp_text(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o", "", bearer, NULL, NULL) == 401U);
+  ss_close(&e);
+}
+
+/* The sorted, distinct header names of an answer (the tests' `header_names`), `content-type` included. */
+static const char *ss_wide_names(const ss_wide_t *r, char *out, size_t cap) {
+  const char *names[40];
+  size_t n = 0U;
+  if (r->ct != NULL) names[n++] = "content-type";
+  char lowered[32][64];
+  for (size_t i = 0U; i < r->xhc && i < 32U; i++) {
+    size_t len = r->xh[i].name.len < 63U ? r->xh[i].name.len : 63U;
+    for (size_t k = 0U; k < len; k++) {
+      char ch = (char)r->xh[i].name.ptr[k];
+      lowered[i][k] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+    }
+    lowered[i][len] = '\0';
+    names[n++] = lowered[i];
+  }
+  for (size_t i = 1U; i < n; i++) {
+    for (size_t j = i; j > 0U && strcmp(names[j - 1U], names[j]) > 0; j--) {
+      const char *t = names[j];
+      names[j] = names[j - 1U];
+      names[j - 1U] = t;
+    }
+  }
+  size_t o = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < n; i++) {
+    if (i > 0U && strcmp(names[i], names[i - 1U]) == 0) continue;
+    o += (size_t)snprintf(out + o, cap - o, "%s%s", o == 0U ? "" : ",", names[i]);
+  }
+  return out;
+}
+
+/* Ports `strict_json_api_answers_carry_exactly_the_recorded_header_names` (storage.rs:8436, without the 204's
+ * `content-length`, which the server adds when it writes the answer) and
+ * `strict_firebase_answers_carry_exactly_the_recorded_header_names` (storage.rs:8513). */
+static FEMU_TEST_NOINLINE void test_strict_storage_recorded_header_names(void) {
+  ss_env_t e;
+  ss_open(&e, false, SS_ALLOW_ALL);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=g.bin",
+                 "application/octet-stream", "hello") == 200U);
+  ss_wide_t r;
+  char names[1024];
+  const char *object = "/storage/v1/b/" SS_BUCKET "/o/g.bin";
+  CHECK(ss_wide(&e.w, &r, object, "", "Bearer owner", NULL) == 200U);
+  CHECK(strcmp(ss_wide_names(&r, names, sizeof(names)), "cache-control,content-type,etag,expires,vary") == 0);
+  CHECK(ss_wide(&e.w, &r, object, "alt=media", "Bearer owner", NULL) == 200U);
+  CHECK(strcmp(ss_wide_names(&r, names, sizeof(names)),
+               "cache-control,content-disposition,content-type,etag,expires,last-modified,pragma,vary,x-goog-generation,"
+               "x-goog-hash,x-goog-metageneration,x-goog-storage-class,x-goog-stored-content-encoding,"
+               "x-goog-stored-content-length") == 0);
+  CHECK(ss_wide_is(&r, "content-disposition", "attachment") && ss_wide_is(&r, "expires", "Mon, 01 Jan 1990 00:00:00 GMT"));
+  CHECK(ss_wide(&e.w, &r, "/storage/v1/b/" SS_BUCKET "/o/absent.bin", "alt=media", "Bearer owner", NULL) == 404U);
+  CHECK(strcmp(ss_wide_names(&r, names, sizeof(names)), "cache-control,content-type,expires,vary") == 0);
+  CHECK(ss_wide_is(&r, "cache-control", "private, max-age=0"));
+
+  const char *fb = "/v0/b/" SS_BUCKET "/o/g.bin";
+  CHECK(ss_wide(&e.w, &r, fb, "", "Bearer owner", NULL) == 200U);
+  CHECK(strcmp(ss_wide_names(&r, names, sizeof(names)),
+               "access-control-allow-origin,access-control-expose-headers,cache-control,content-type,expires,"
+               "x-content-type-options") == 0);
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media", "Bearer owner", NULL) == 200U);
+  CHECK(strcmp(ss_wide_names(&r, names, sizeof(names)),
+               "accept-ranges,cache-control,content-type,etag,expires,last-modified,pragma,x-goog-generation,x-goog-hash,"
+               "x-goog-meta-firebasestoragedownloadtokens,x-goog-metageneration,x-goog-storage-class,"
+               "x-goog-stored-content-encoding,x-goog-stored-content-length") == 0);
+  CHECK(ss_wide_is(&r, "etag", "\"5d41402abc4b2a76b9719d911017c592\""));
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media", "Bearer owner", "bytes=50-60") == 416U);
+  CHECK(ss_wide_is(&r, "cache-control", "private, max-age=0") && ss_wide_is(&r, "pragma", NULL));
+  CHECK(ss_wide_is(&r, "content-disposition", NULL));
+
+  ss_close(&e);
+}
+
+/* A Firebase media read's stored metadata of one byte each, an object without a disposition or tokens, and the
+ * end user's private caching (a download token, or a `Firebase` ID token other than the owner's). */
+static FEMU_TEST_NOINLINE void test_strict_storage_media_metadata(void) {
+  ss_env_t e;
+  ss_open(&e, false, SS_ALLOW_ALL);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=plain.txt", "text/plain",
+                 "hello") == 200U);
+  ss_wide_t r;
+  const char *fb = "/v0/b/" SS_BUCKET "/o/plain.txt";
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media", "Bearer owner", NULL) == 200U);
+  CHECK(ss_wide_is(&r, "content-disposition", NULL) && ss_wide_is(&r, "x-goog-meta-firebasestoragedownloadtokens", NULL));
+  CHECK(ss_wide_is(&r, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(ss_owner(&e.w, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/plain.txt", "", "application/json",
+                 "{\"cacheControl\":\"a\",\"contentDisposition\":\"b\",\"contentEncoding\":\"c\","
+                 "\"metadata\":{\"firebaseStorageDownloadTokens\":\"d\"}}") == 200U);
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media", "Bearer owner", NULL) == 200U);
+  CHECK(ss_wide_is(&r, "content-disposition", "b") && ss_wide_is(&r, "x-goog-stored-content-encoding", "c"));
+  CHECK(ss_wide_is(&r, "x-goog-meta-firebasestoragedownloadtokens", "d"));
+  /* The framing sets the caching of every media answer: the stored `cacheControl` is not sent. */
+  CHECK(ss_wide_is(&r, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+
+  /* The owner's read is not cached; a token's read and a non-owner `Firebase` credential's read are private. */
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media", "Firebase owner", NULL) == 200U);
+  CHECK(ss_wide_is(&r, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media&token=d", NULL, NULL) == 200U);
+  CHECK(ss_wide_is(&r, "cache-control", "private, max-age=0") && ss_wide_is(&r, "pragma", NULL));
+  char firebase[1024];
+  snprintf(firebase, sizeof(firebase), "Firebase %s",
+           ss_bearer_jwt(&e.arena, "{\"iss\":\"https://securetoken.google.com/demo-app\",\"aud\":\"demo-app\","
+                                   "\"sub\":\"alice\",\"firebase\":{}}") + 7);
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media", firebase, NULL) == 200U);
+  CHECK(ss_wide_is(&r, "cache-control", "private, max-age=0"));
+  /* The JSON API's media read has no end user: a token does not make it private. */
+  CHECK(ss_wide(&e.w, &r, "/storage/v1/b/" SS_BUCKET "/o/plain.txt", "alt=media&token=d", "Bearer owner", NULL) == 200U);
+  CHECK(ss_wide_is(&r, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  ss_close(&e);
 }
