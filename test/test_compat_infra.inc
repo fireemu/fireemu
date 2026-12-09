@@ -1045,7 +1045,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { nope", fp) >= 0 && fclose(fp) == 0);
   fp = fopen(strict_cfg, "wb");
   CHECK(fp != NULL);
-  fprintf(fp, "{\"schemaVersion\":1,\"profile\":\"strict\",\"rules\":{\"source\":\"%s\"},\"auth\":{\"apiKeys\":[]}}", rules);
+  fprintf(fp, "{\"schemaVersion\":1,\"profile\":\"strict\",\"rules\":{\"source\":\"%s\"},\"auth\":{\"logActionCodes\":true}}", rules);
   CHECK(fclose(fp) == 0);
   const char *const k_strict[] = {"femu_cli", "up", "--config", strict_cfg, "--http-port", "0", "--firestore-port", "0",
                                   "--ready-file", ready, "--owner-stdin", NULL};
@@ -1060,7 +1060,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
   CHECK(strstr(out, banner) != NULL && strstr(strstr(out, banner) + 1, "  profile: ") == NULL);
-  snprintf(want, sizeof(want), "note: %s: auth.apiKeys is not implemented by femu_cli and is ignored\n", strict_cfg);
+  snprintf(want, sizeof(want), "note: %s: auth.logActionCodes is not implemented by femu_cli and is ignored\n", strict_cfg);
   CHECK(strstr(errout, want) != NULL);
   /* Without a configuration the banner names the emulator profile. */
   const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--owner-stdin", NULL};
