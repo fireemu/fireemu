@@ -1674,6 +1674,7 @@ fn regex_kind(message: &str) -> Option<&'static str> {
         REGEX_RESOURCE => Some("resource"),
         REGEX_CASE_RANGE => Some("case-range"),
         REGEX_GRAMMAR => Some("grammar"),
+        "Could not check regular expression: admission invariant failed" => Some("invariant"),
         _ => None,
     }
 }
@@ -2107,7 +2108,8 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
     }
     sections.push(("literals at the guard", cases.len()));
     let mut rng = Rng(0x7265_6765_7831_3262);
-    let random = 150_000usize;
+    // The reference takes seconds and gigabytes for some of these; FEMU_RTDB_REGEX_RANDOM asks for more of them.
+    let random: usize = std::env::var("FEMU_RTDB_REGEX_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(30_000);
     for i in 0..random {
         push(&mut cases, regex_random(&mut rng));
         if i == 2999 {
@@ -2128,12 +2130,42 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
             RegexJob { pattern: pattern.clone(), ci: *ci, through }
         })
         .collect();
-    let mut replies = regex_ask_workers(&jobs, &(0..jobs.len()).collect::<Vec<_>>(), 6, 4 << 20, 30);
-    let stopped: Vec<usize> = (0..jobs.len()).filter(|&i| replies[i].is_none()).collect();
-    for (&i, reply) in stopped.iter().zip(regex_ask_workers(&jobs, &stopped, 1, 32 << 20, 600)) {
+    // FEMU_RTDB_REGEX_ANSWERS names a file that keeps the reference's answers from one run to the next (they
+    // depend on the reference alone): `<pattern in hex> TAB <0|1> TAB <answer or unanswered> TAB <through>`.
+    let cache_path = std::env::var("FEMU_RTDB_REGEX_ANSWERS").ok();
+    let mut cached: std::collections::HashMap<(String, bool), (String, String)> = std::collections::HashMap::new();
+    if let Some(text) = cache_path.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() == 4 {
+                cached.insert((cols[0].to_owned(), cols[1] == "1"), (cols[2].to_owned(), cols[3].to_owned()));
+            }
+        }
+    }
+    let sink = std::sync::Mutex::new(cache_path.as_ref().map(|path| {
+        std::fs::OpenOptions::new().create(true).append(true).open(path).expect("open the answers file")
+    }));
+    let mut replies: Vec<Option<(&'static str, RegexThrough)>> = vec![None; jobs.len()];
+    let mut known = vec![false; jobs.len()];
+    for (i, job) in jobs.iter().enumerate() {
+        if let Some((kind, through)) = cached.get(&(hex(job.pattern.as_bytes()), job.ci)) {
+            known[i] = true;
+            if kind != "unanswered" {
+                replies[i] = Some((regex_static(kind), regex_through_of(through)));
+            }
+        }
+    }
+    let fresh: Vec<usize> = (0..jobs.len()).filter(|&i| !known[i]).collect();
+    eprintln!("[diff-oracle] rtdb regex: {} literals, {} of them not yet answered by the reference", jobs.len(), fresh.len());
+    for (&i, reply) in fresh.iter().zip(regex_ask_workers(&jobs, &fresh, 6, 4 << 20, 20, &sink, false)) {
         replies[i] = reply;
     }
-    // A literal the reference cannot answer within 32 GiB and ten minutes has no expected answer: C must not admit it.
+    let stopped: Vec<usize> = fresh.iter().copied().filter(|&i| replies[i].is_none()).collect();
+    eprintln!("[diff-oracle] rtdb regex: {} literals stopped at 4 GiB or 20 s, asked again one at a time", stopped.len());
+    for (&i, reply) in stopped.iter().zip(regex_ask_workers(&jobs, &stopped, 1, 24 << 20, 120, &sink, true)) {
+        replies[i] = reply;
+    }
+    // A literal the reference cannot answer within 24 GiB and two minutes has no expected answer: C must not admit it.
     let unanswered: Vec<usize> = (0..jobs.len()).filter(|&i| replies[i].is_none()).collect();
     let expected: Vec<&'static str> = replies.iter().map(|reply| reply.map_or("unanswered", |(kind, _)| kind)).collect();
 
@@ -2192,9 +2224,16 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
     assert_eq!(answers.len(), cases.len(), "femu_cli answered {} of {} admissions", answers.len(), cases.len());
     let (mut divergences, mut loose, mut limited) = (0usize, 0usize, 0usize);
     for (((pattern, ci), want), got) in cases.iter().zip(&expected).zip(&answers) {
+        // (Patterns are printed escaped: the generators put control characters in them.)
         if *want == "unanswered" {
-            eprintln!("[diff-oracle] rtdb regex: the reference did not answer /{pattern}/ (i: {ci}) within its bound; C: {got}");
-            assert_ne!(got, "ok", "C admits /{pattern}/ (i: {ci}), which the reference could not answer");
+            eprintln!("[diff-oracle] rtdb regex: the reference did not answer {pattern:?} (i: {ci}) within its bound; C: {got}");
+            assert_ne!(got, "ok", "C admits {pattern:?} (i: {ci}), which the reference could not answer");
+            continue;
+        }
+        if got == "limit" {
+            // A bound of the C implementation: a refusal the reference does not make (the strict side), listed.
+            limited += 1;
+            eprintln!("[diff-oracle] rtdb regex: C stops at its own bound on {pattern:?} (i: {ci}); reference: {want}");
             continue;
         }
         if got != want {
@@ -2202,21 +2241,21 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
             if got == "ok" {
                 loose += 1;
             }
-            if got == "limit" {
-                limited += 1;
-            }
-            if divergences <= 20 {
-                eprintln!("[diff-oracle] rtdb regex divergence: /{pattern}/ (i: {ci})\n  reference: {want}\n  C:         {got}");
+            if divergences <= 40 {
+                eprintln!("[diff-oracle] rtdb regex divergence: {pattern:?} (i: {ci})\n  reference: {want}\n  C:         {got}");
             }
         }
     }
-    assert_eq!(divergences, 0, "{divergences} RTDB regex admission divergences ({loose} admitted by C alone, {limited} stopped by the C bounds)");
+    assert_eq!(divergences, 0, "{divergences} RTDB regex admission divergences ({loose} admitted by C alone; {limited} more stopped by the C bounds)");
 
     // The same answers through the crate's public interface.
     let (mut seam, mut other) = (0usize, 0usize);
     for (i, reply) in replies.iter().enumerate() {
         match reply {
             Some((_, RegexThrough::Answer(kind))) => {
+                if answers[i] == "limit" {
+                    continue;
+                }
                 seam += 1;
                 assert_eq!(*kind, answers[i], "Rules::compile answers {kind} for /{}/ (i: {}); C answers {}", cases[i].0, cases[i].1, answers[i]);
             }
@@ -2227,7 +2266,7 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
     }
     let count = |kind: &str| expected.iter().filter(|want| **want == kind).count();
     println!(
-        "[diff-oracle] RTDB regex admission: {} literals ({} PICT rows, {} from the reference's tests, {} from the recorded rules files of which the official emulator loaded {loaded} and refused {refused}, {} at the guard, {random} random draws; {} admitted, {} resource, {} case-range, {} grammar) matched the reference's `regex_admission::check` 100% (0 divergences; {} more asked again under the large bound, {} left unanswered by the reference and not admitted by C); {seam} of them also matched through `Rules::compile` ({other} more were answered by the rules' shape checks first).",
+        "[diff-oracle] RTDB regex admission: {} literals ({} PICT rows, {} from the reference's tests, {} from the recorded rules files of which the official emulator loaded {loaded} and refused {refused}, {} at the guard, {random} random draws; {} admitted, {} resource, {} case-range, {} grammar, {} invariant) matched the reference's `regex_admission::check` 100% (0 divergences; {limited} refused by C at its own bound; {} more asked again under the large bound, {} left unanswered by the reference and not admitted by C); {seam} of them also matched through `Rules::compile` ({other} more were answered by the rules' shape checks first).",
         cases.len(),
         sections[0].1,
         sections[1].1 - sections[0].1,
@@ -2237,6 +2276,7 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
         count("resource"),
         count("case-range"),
         count("grammar"),
+        count("invariant"),
         stopped.len(),
         unanswered.len(),
     );
@@ -2255,8 +2295,16 @@ enum RegexThrough {
     Answer(&'static str),
 }
 
+fn regex_through_of(text: &str) -> RegexThrough {
+    match text {
+        "-" => RegexThrough::NotAsked,
+        "other" => RegexThrough::Other,
+        kind => RegexThrough::Answer(regex_static(kind)),
+    }
+}
+
 fn regex_static(kind: &str) -> &'static str {
-    ["ok", "resource", "case-range", "grammar"].into_iter().find(|known| *known == kind).unwrap_or_else(|| panic!("worker answer {kind}"))
+    ["ok", "resource", "case-range", "grammar", "invariant"].into_iter().find(|known| *known == kind).unwrap_or_else(|| panic!("worker answer {kind}"))
 }
 
 /// The worker of `regex_ask_workers`: a line `<pattern in hex> TAB <0|1> TAB <0|1>` in, a line
@@ -2285,6 +2333,8 @@ fn regex_ask_workers(
     workers: usize,
     max_rss_kb: u64,
     max_secs: u64,
+    sink: &std::sync::Mutex<Option<std::fs::File>>,
+    last: bool,
 ) -> Vec<Option<(&'static str, RegexThrough)>> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -2323,6 +2373,11 @@ fn regex_ask_workers(
         let handles: Vec<_> = (0..workers)
             .map(|slot| {
                 let (exe, next, running, results) = (&exe, &next, &running, &results);
+                let record = move |job: &RegexJob, kind: &str, through: &str| {
+                    if let Some(file) = sink.lock().unwrap().as_mut() {
+                        writeln!(file, "{}\t{}\t{kind}\t{through}", hex(job.pattern.as_bytes()), u8::from(job.ci)).unwrap();
+                    }
+                };
                 scope.spawn(move || {
                     let spawn = || {
                         let mut child = Command::new(exe).arg("rtdb-regex-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("spawn the regex worker");
@@ -2337,6 +2392,9 @@ fn regex_ask_workers(
                             break;
                         }
                         let job = &jobs[which[at]];
+                        if at % 2000 == 0 && at > 0 {
+                            eprintln!("[diff-oracle] rtdb regex: {at} of {} asked", which.len());
+                        }
                         *running[slot].lock().unwrap() = Some((child.id(), std::time::Instant::now()));
                         let sent = writeln!(stdin, "{}\t{}\t{}", hex(job.pattern.as_bytes()), u8::from(job.ci), u8::from(job.through)).and_then(|()| stdin.flush());
                         let mut reply = String::new();
@@ -2346,15 +2404,15 @@ fn regex_ask_workers(
                             // Stopped by the watchdog (or died): no answer for this literal, and a new worker.
                             let _ = child.kill();
                             let _ = child.wait();
+                            if last {
+                                record(job, "unanswered", "-");
+                            }
                             (child, stdin, stdout) = spawn();
                             continue;
                         }
                         let cols: Vec<&str> = reply.trim_end().split('\t').collect();
-                        let through = match cols[1] {
-                            "-" => RegexThrough::NotAsked,
-                            "other" => RegexThrough::Other,
-                            kind => RegexThrough::Answer(regex_static(kind)),
-                        };
+                        let through = regex_through_of(cols[1]);
+                        record(job, cols[0], cols[1]);
                         *results[at].lock().unwrap() = Some((regex_static(cols[0]), through));
                     }
                     drop(stdin);

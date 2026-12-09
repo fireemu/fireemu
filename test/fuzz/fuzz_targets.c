@@ -627,10 +627,15 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_RTDB_REGEX)
-#include "femu_rtdb_regex_admission.h"
+#include "../rtdb12b/femu_rtdb_regex_probe.h"
+#include "../rtdb12b/femu_rtdb_java21_case.c"
+#include "../rtdb12b/femu_rtdb_regex_admission.c"
+#include "../rtdb12b/femu_rtdb_regex_admission_dfa.c"
 /* RTDBのRulesの正規表現リテラルの受け入れ判定: 先頭1バイトがフラグ（bit0が`/i`）、残りがパターン。
-   既定の上限と小さい上限の両方で判定し、作業量とメモリが上限に収まること、同じ入力は同じ答えになること、
-   小さい上限が答えを変えるなら必ず「上限超過」になること（拒否が受理に化けない）を確かめる。 */
+   製品の判定（rt12b_admit経由のfemu_rtdb_rules_regex_admit）と、テスト専用の第2実装（test/rtdb12b）に同じ入力を掛け、
+   答えが一致すること（どちらかが自前の上限で止まった場合は、製品が受理していないこと）を確かめる。
+   第2実装については、既定の上限と小さい上限の両方で判定し、作業量とメモリが上限に収まること、同じ入力は同じ答えに
+   なること、小さい上限が答えを変えるなら必ず「上限超過」になること（拒否が受理に化けない）も確かめる。 */
 static int fuzz_one(const uint8_t *data, size_t size) {
   if (size == 0U) return 0;
   bool ci = (data[0] & 1U) != 0U;
@@ -656,6 +661,19 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   FUZZ_REQUIRE(small.work <= limits.max_work && small.peak_bytes <= limits.max_bytes);
   if (small.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM && full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
     FUZZ_REQUIRE(small.kind == full.kind || small.kind == FEMU_RTDB_REGEX_REFUSED_LIMIT);
+  }
+
+  rt12b_answer_t product = rt12b_admit(pattern, len, ci);
+  FUZZ_REQUIRE(product != RT12B_UNKNOWN);
+  if (product != RT12B_OOM && full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
+    switch (full.kind) {
+      case FEMU_RTDB_REGEX_ADMITTED: FUZZ_REQUIRE(product == RT12B_OK || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_RESOURCE: FUZZ_REQUIRE(product == RT12B_RESOURCE || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_CASE_RANGE: FUZZ_REQUIRE(product == RT12B_CASE_RANGE || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_GRAMMAR: FUZZ_REQUIRE(product == RT12B_GRAMMAR || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_ENCODING: FUZZ_REQUIRE(product == RT12B_ENCODING); break;
+      default: break; /* 第2実装の上限: 比べる答えが無い */
+    }
   }
   return 0;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""native/rtdb/femu_rtdb_java21_case.cを、参照実装の表（regex_admission/java21_case.rs）から生成する。
+"""test/rtdb12b/femu_rtdb_java21_case.cを、参照実装の表（regex_admission/java21_case.rs）から生成する。
 
     python3 scripts/gen-rtdb-java21-case.py            生成して書き出す
     python3 scripts/gen-rtdb-java21-case.py --check    生成結果とコミット済みのファイルを比べる（差があれば1）
@@ -15,7 +15,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REFERENCE = os.environ.get("FEMU_REFERENCE_ROOT", os.path.expanduser("~/work/firebase-emulator"))
 SOURCE = os.path.join(REFERENCE, "crates/fireemu-core-database/src/rules/regex_admission/java21_case.rs")
-TARGET = os.path.join(ROOT, "native/rtdb/femu_rtdb_java21_case.c")
+TARGET = os.path.join(ROOT, "test/rtdb12b/femu_rtdb_java21_case.c")
 
 
 def table(text, name):

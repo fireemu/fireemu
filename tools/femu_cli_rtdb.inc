@@ -10,8 +10,8 @@
      S <sv> <extra key|-> <existing> <now>                     -> <err> [<num>]
      D <path> <path>...        -> the status of an update of every path to a number at the root
      R <pattern> <0|1>         -> the admission of a regular-expression literal of rules, read without regard to case
-                                  for 1 (native/rtdb/femu_rtdb_regex_admission.h): ok, resource, case-range, grammar,
-                                  limit, encoding or oom
+                                  for 1 (rt12b_admit, test/rtdb12b/femu_rtdb_regex_probe.h): ok, resource, case-range,
+                                  grammar, invariant, limit, encoding, oom or unknown
      @<script line>            -> the answer of the tree script (native/rtdb/femu_rtdb_script.h), one tree for
                                   the whole run
      %<script line>            -> the answer of the hash and query script (native/rtdb/femu_rtdb_query_script.h)
@@ -27,7 +27,7 @@
 #include "femu_rtdb_path.h"
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_query_script.h"
-#include "femu_rtdb_regex_admission.h"
+#include "../test/rtdb12b/femu_rtdb_regex_probe.h"
 #include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
 #include "femu_cli_rtdb_rules.inc"
@@ -95,10 +95,7 @@ static bool rtdb_regex_answer(const char *hex, const char *flag) {
   if (pattern == NULL) return false;
   bool ok = (strcmp(flag, "0") == 0 || strcmp(flag, "1") == 0) && decode_hex(hex, hex_len, pattern, hex_len / 2U + 1U, &len);
   if (ok) {
-    static const char *const names[] = {"ok", "resource", "case-range", "grammar", "limit", "encoding", "oom"};
-    femu_rtdb_regex_admission_t answer;
-    (void)femu_rtdb_regex_admission_check(pattern, len, flag[0] == '1', NULL, &answer);
-    printf("%s\n", names[answer.kind]);
+    printf("%s\n", rt12b_name(rt12b_admit(pattern, len, flag[0] == '1')));
   }
   free(pattern);
   return ok;

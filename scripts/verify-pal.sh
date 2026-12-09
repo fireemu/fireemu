@@ -190,7 +190,7 @@ verify_kernel "femu_rtdb_hash" "native/rtdb/femu_rtdb_hash.c" \
 verify_kernel "femu_rtdb_query" "native/rtdb/femu_rtdb_query.c" \
   femu_rtdb_rank_cmp femu_rtdb_order_then femu_rtdb_bound_key_tie femu_rtdb_bound_admits
 # 18. Realtime Database regular-expression admission: femu_rtdb_regex_admission (3 kernels)
-verify_kernel "femu_rtdb_regex_admission" "native/rtdb/femu_rtdb_regex_admission.c" \
+verify_kernel "femu_rtdb_regex_admission" "test/rtdb12b/femu_rtdb_regex_admission.c" \
   femu_rtdb_regex_guard_exceeded femu_rtdb_regex_count_push femu_rtdb_regex_adjacent
 
 # femu-registry-end

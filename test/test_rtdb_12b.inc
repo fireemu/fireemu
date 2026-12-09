@@ -1,11 +1,18 @@
-/* Realtime Database unit 12b: load-time admission of the regular-expression literals of rules
-   (native/rtdb/femu_rtdb_regex_admission.h). test/test_main.c includes this file; each suite here is listed in
-   FEMU_TEST_SUITES_RTDB_12B and in test/suites/113-rtdb-12b.suite. The expectations are the reference's
+/* Realtime Database unit 12b: load-time admission of the regular-expression literals of rules, checked twice.
+   The product's check is femu_rtdb_rules_regex_admit (native/rtdb/femu_rtdb_rules_regex.c), asked through
+   rt12b_admit (test/rtdb12b/femu_rtdb_regex_probe.h). test/rtdb12b/ holds a second implementation of the same
+   decision, written independently from the reference and compiled into the tests only; every literal these suites
+   check is put to both, and the two must agree (rx_check_n). The suites that look inside (trees, automata, bounds,
+   allocation failures) look inside the second implementation. test/test_main.c includes this file; each suite here
+   is listed in FEMU_TEST_SUITES_RTDB_12B and in test/suites/113-rtdb-12b.suite. The expectations are the reference's
    (fireemu-core-database/src/rules/regex_admission/tests.rs, tests/regex_admission.rs) and, in
-   test/data/rtdb/regex-admission.golden, the reference's answers for the literals of the recorded rules files. */
+   test/data/rtdb/regex-admission.golden, the reference's answers for the literals of the recorded rules files and
+   of the differential oracle's generators. */
 
-#include "femu_rtdb_java21_case.h"
-#include "femu_rtdb_regex_admission.h"
+#include "rtdb12b/femu_rtdb_regex_probe.h"
+#include "rtdb12b/femu_rtdb_java21_case.c"
+#include "rtdb12b/femu_rtdb_regex_admission.c"
+#include "rtdb12b/femu_rtdb_regex_admission_dfa.c"
 
 #define FEMU_TEST_SUITES_RTDB_12B(X)       \
   X(test_rtdb_12b_kernels)                 \
@@ -35,12 +42,40 @@
 /* Expectations that did not hold, so that one run reports all of them; every suite ends by checking for none. */
 static size_t rx_failures = 0U;
 
+/* The product's answers that were a bound of its own rather than the reference's answer. */
+static size_t rx_product_limited = 0U;
+
+/* The product against the second implementation's answer `second` for the same literal: the same answer, or a
+   bound of the product (which refuses; counted). It never admits what the second implementation refuses. */
+static void rx_expect_product(const char *pattern, size_t len, bool ci, femu_rtdb_regex_admission_kind_t second) {
+  rt12b_answer_t want;
+  switch (second) {
+    case FEMU_RTDB_REGEX_ADMITTED: want = RT12B_OK; break;
+    case FEMU_RTDB_REGEX_REFUSED_RESOURCE: want = RT12B_RESOURCE; break;
+    case FEMU_RTDB_REGEX_REFUSED_CASE_RANGE: want = RT12B_CASE_RANGE; break;
+    case FEMU_RTDB_REGEX_REFUSED_GRAMMAR: want = RT12B_GRAMMAR; break;
+    case FEMU_RTDB_REGEX_REFUSED_ENCODING: want = RT12B_ENCODING; break;
+    default: return; /* a bound of the second implementation: nothing to compare with */
+  }
+  rt12b_answer_t got = rt12b_admit((const uint8_t *)pattern, len, ci);
+  if (got == RT12B_LIMIT) {
+    rx_product_limited++;
+    return;
+  }
+  if (got != want) {
+    fprintf(stderr, "rtdb-12b: /%.300s/%s: the product answers %s, the second implementation %s\n", pattern,
+            ci ? "i" : "", rt12b_name(got), rt12b_name(want));
+    rx_failures++;
+  }
+}
+
 static femu_rtdb_regex_admission_kind_t rx_check_n(const char *pattern, size_t len, bool ci) {
   femu_rtdb_regex_admission_t out;
   memset(&out, 0x5a, sizeof(out));
   CHECK(femu_rtdb_regex_admission_check((const uint8_t *)pattern, len, ci, NULL, &out) == FEMU_RTDB_OK);
   CHECK((out.kind == FEMU_RTDB_REGEX_ADMITTED) == (out.message == NULL));
   if (out.message != NULL) CHECK(strcmp(out.message, femu_rtdb_regex_admission_message(out.kind)) == 0);
+  rx_expect_product(pattern, len, ci, out.kind);
   return out.kind;
 }
 

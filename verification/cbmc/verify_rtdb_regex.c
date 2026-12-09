@@ -1,4 +1,5 @@
-/* The admission of regular-expression literals (native/rtdb/femu_rtdb_regex_admission.c): what the PAL contracts
+/* The admission of regular-expression literals (test/rtdb12b/femu_rtdb_regex_admission.c, the
+ * second implementation the tests and the fuzz target hold the product's check against): what the PAL contracts
  * leave open.
  *
  * - A repetition count of any number of digits, folded with femu_rtdb_regex_count_push, is the number the digits
@@ -17,7 +18,7 @@
 #include <string.h>
 
 #include "../../native/base/femu_utf8.c"
-#include "../../native/rtdb/femu_rtdb_regex_admission.c"
+#include "../../test/rtdb12b/femu_rtdb_regex_admission.c"
 
 uint8_t nondet_u8(void);
 uint16_t nondet_u16(void);
