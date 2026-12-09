@@ -2169,9 +2169,10 @@ static FEMU_TEST_NOINLINE void test_mut_auth_dispatch_answers(void) {
   CHECK(mauth_req(m, false, "POST", "/v1/accounts:resetPassword", body) == 200U);
   CHECK(mauth_has(m, "PASSWORD_RESET") && !mauth_has(m, "newEmail"));
 
-  /* A listing token past every account lists none. */
+  /* A listing token past every account lists none. `~` sorts after every character of a uid this suite makes, the
+   * generated ones included (62 alphanumerics drawn from a per-run secret, so `z` was passed by one in ~1 run of 62). */
   femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
-  CHECK(mauth_req_h(m, "GET", "/v1/projects/p1/accounts:batchGet", "maxResults=10&nextPageToken=z", &admin_h, 1U, "") == 200U);
+  CHECK(mauth_req_h(m, "GET", "/v1/projects/p1/accounts:batchGet", "maxResults=10&nextPageToken=~", &admin_h, 1U, "") == 200U);
   CHECK(!mauth_has(m, "\"localId\""));
   mauth_close(m);
 }
