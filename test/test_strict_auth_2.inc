@@ -15,7 +15,12 @@
   X(test_strict_auth_2_api_key_pict)      \
   X(test_strict_auth_2_blocking_failure)  \
   X(test_strict_auth_2_policy_edges)      \
-  X(test_strict_auth_2_token_shapes)
+  X(test_strict_auth_2_token_shapes)      \
+  X(test_strict_auth_2_mutation_edges)    \
+  X(test_strict_auth_2_config_edges)      \
+  X(test_strict_auth_2_profile_claims)    \
+  X(test_strict_auth_2_blocking_499)      \
+  X(test_strict_auth_2_caller_routes)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -1341,4 +1346,226 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_token_shapes(void) {
     }
     sac_close(&e);
   }
+}
+
+/* The policy's minimum one unit short, its WEAK_PASSWORD below 6 for the administrator (who may otherwise set a short
+ * password), and a one-character `kid` on a trusted key. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_mutation_edges(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                       "{\"localId\":\"short-pw\",\"email\":\"short@example.com\",\"password\":\"Aa1!Aa1!\"}") == 200U);
+  sa2_set_policy(&e, false);
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                "{\"email\":\"seven@example.com\",\"password\":\"Aa1!Aa1\"}") == 400U);
+  CHECK(sac_has(&e, "Password must contain at least 8 characters"));
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                       "{\"localId\":\"short-pw\",\"password\":\"Aa1!x\"}") == 400U);
+  CHECK(sac_has(&e, "WEAK_PASSWORD") && !sac_has(&e, "PASSWORD_DOES_NOT_MEET_REQUIREMENTS"));
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                       "{\"localId\":\"short-pw\",\"password\":\"Aa1!xy\"}") == 400U);
+  CHECK(sac_has(&e, "Password must contain at least 8 characters"));
+  sac_close(&e);
+
+  sac_open(&e, SAC_STRICT);
+  const int64_t t0 = 1700004000LL;
+  sa2_at(&e, t0, 0U);
+  memset(g_sa2_signers, 0, sizeof(g_sa2_signers));
+  g_sa2_signers[0].service_account = femu_slice_from_cstr(kSa2OwnSigner);
+  g_sa2_signers[0].kid = femu_slice_from_cstr("k");
+  femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[0].n_be);
+  e.svc.profile.auth_custom_token_signers = g_sa2_signers;
+  e.svc.profile.auth_custom_token_signer_count = 1U;
+  const char *claims = sa2_ct_claims(&e, kSa2OwnSigner, "\"kid-1\"", t0 - 10, 3600, "");
+  CHECK(sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\",\"kid\":\"k\"}", claims, &kSa2TestSigner)) ==
+        200U);
+  CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\",\"kid\":\"z\"}", claims,
+                                                                    &kSa2TestSigner)),
+                         "INVALID_CUSTOM_TOKEN"));
+  sac_close(&e);
+}
+
+/* A signer document for `account` with one key of modulus `n` (`n_len` bytes) and exponent text `e64`. */
+static const char *sa2_signer_doc(femu_arena_t *arena, const char *account, const uint8_t *n, size_t n_len, const char *e64) {
+  femu_slice_t n64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(n, n_len), arena, &n64) == FEMU_CRYPTO_OK);
+  size_t cap = n64.len + strlen(account) + 256U;
+  char *out = (char *)femu_arena_alloc(arena, cap);
+  CHECK(out != NULL);
+  int w = snprintf(out, cap,
+                   "{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"%s\":{\"keys\":[{\"kty\":\"RSA\",\"n\":\"%.*s\","
+                   "\"e\":\"%s\"}]}}}}",
+                   account, (int)n64.len, (const char *)n64.ptr, e64);
+  CHECK(w > 0 && (size_t)w < cap);
+  return out;
+}
+
+/* The configuration's character classes at their edges (project IDs `[a-z0-9-]`, numbers `[0-9]`, API keys
+ * `[A-Za-z0-9._-]`), a one-character key, and the signer key's limits: a modulus of exactly 2048 bits (a leading
+ * 0x80 byte) or one bit short (0x7F, or 255 bytes), the exponent 3 (valid, but not supported here), an exponent of
+ * only zero bytes, and a 119-character address named in a refusal whole. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_config_edges(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 20));
+  char err[512];
+  femu_config_t cfg;
+  static const char *const kAccepted[] = {
+      "{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"az09-\":\"190\"}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"apiKeys\":[\"azAZ09._-\",\"k\"]}}",
+  };
+  for (size_t i = 0U; i < sizeof(kAccepted) / sizeof(kAccepted[0]); i++) {
+    CHECK(sa2_parse(kAccepted[i], &cfg, err, sizeof(err), NULL));
+    femu_config_destroy(&cfg);
+  }
+  CHECK(sa2_parse(kAccepted[0], &cfg, err, sizeof(err), NULL) && cfg.profile.auth_project_number_count == 1U &&
+        cfg.profile.auth_project_numbers[0].number == 190ULL);
+  femu_config_destroy(&cfg);
+  static const char *const kBadProject[] = {"a`", "a{", "a/", "a:"};
+  for (size_t i = 0U; i < sizeof(kBadProject) / sizeof(kBadProject[0]); i++) {
+    char doc[128];
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"%s\":\"1\"}}}", kBadProject[i]);
+    CHECK(!sa2_parse(doc, &cfg, err, sizeof(err), NULL) && strstr(err, "invalid Auth project ID") != NULL);
+  }
+  static const char *const kBadNumber[] = {"1/", "1:"};
+  for (size_t i = 0U; i < sizeof(kBadNumber) / sizeof(kBadNumber[0]); i++) {
+    char doc[128];
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"daemon\":{\"authProjectNumbers\":{\"p\":\"%s\"}}}", kBadNumber[i]);
+    CHECK(!sa2_parse(doc, &cfg, err, sizeof(err), NULL) && strstr(err, "positive decimal string") != NULL);
+  }
+  static const char *const kBadKey[] = {"a`", "a{", "a@", "a[", "a/", "a:"};
+  for (size_t i = 0U; i < sizeof(kBadKey) / sizeof(kBadKey[0]); i++) {
+    char doc[128];
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"auth\":{\"apiKeys\":[\"%s\"]}}", kBadKey[i]);
+    CHECK(!sa2_parse(doc, &cfg, err, sizeof(err), NULL) && strstr(err, "auth.apiKeys entries") != NULL);
+  }
+
+  static const char kAccount[] = "s@p.iam.gserviceaccount.com";
+  uint8_t n[256];
+  memset(n, 0, sizeof(n));
+  n[0] = 0x80U;
+  n[255] = 0x01U;
+  CHECK(sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "AQAB"), &cfg, err, sizeof(err), NULL));
+  femu_config_destroy(&cfg);
+  n[0] = 0x7FU;
+  CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "AQAB"), &cfg, err, sizeof(err), NULL) &&
+        strstr(err, "at least 2048 bits") != NULL);
+  n[0] = 0xFFU;
+  CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n + 1, 255U, "AQAB"), &cfg, err, sizeof(err), NULL) &&
+        strstr(err, "at least 2048 bits") != NULL);
+  CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "Aw"), &cfg, err, sizeof(err), NULL) &&
+        strstr(err, "exponent 65537 only") != NULL);
+  CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "AA"), &cfg, err, sizeof(err), NULL) &&
+        strstr(err, "an RSA public key is not valid") != NULL);
+
+  /* A 119-character address: `s` + 94 `x` + `@p.iam.gserviceaccount.com` (2 + 24). */
+  char account[128];
+  memset(account, 'x', sizeof(account));
+  account[0] = 's';
+  memcpy(account + 93, "@p.iam.gserviceaccount.com", 26U);
+  account[119] = '\0';
+  CHECK(strlen(account) == 119U);
+  char doc[512], want[256];
+  snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"%s\":{\"keys\":[]}}}}", account);
+  snprintf(want, sizeof(want), "auth.customTokenSigners: %s: expected a JWK set", account);
+  CHECK(!sa2_parse(doc, &cfg, err, sizeof(err), NULL) && strstr(err, want) != NULL);
+  femu_arena_destroy(&arena);
+}
+
+/* An ID token's `name` and `picture` under strict (`canonical_json`): written from a one-character profile, and
+ * taking the place of a developer claim of the same name only when the account has that value; a stored address
+ * keeps its letters lowered at the alphabet's ends. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_profile_claims(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                "{\"email\":\"AZaz@example.com\",\"password\":\"secret-1\",\"returnSecureToken\":true}") == 200U);
+  CHECK(sac_has(&e, "\"email\":\"azaz@example.com\""));
+  const char *uid = sa2_member(&e, "localId");
+  CHECK(uid != NULL);
+  char body[512];
+  snprintf(body, sizeof(body),
+           "{\"localId\":\"%s\",\"customAttributes\":\"{\\\"name\\\":\\\"dev-name\\\",\\\"picture\\\":\\\"dev-pic\\\"}\"}", uid);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", body) == 200U);
+  static const char kSignIn[] = "{\"email\":\"azaz@example.com\",\"password\":\"secret-1\",\"returnSecureToken\":true}";
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", "key=k", NULL, kSignIn) ==
+        200U);
+  sa2_jwt_t t = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
+  CHECK(strstr(t.claims, "\"name\":\"dev-name\"") != NULL && strstr(t.claims, "\"picture\":\"dev-pic\"") != NULL);
+  snprintf(body, sizeof(body), "{\"localId\":\"%s\",\"displayName\":\"N\",\"photoUrl\":\"p\"}", uid);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", body) == 200U);
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", "key=k", NULL, kSignIn) ==
+        200U);
+  t = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
+  CHECK(strstr(t.claims, "\"name\":\"N\"") != NULL && strstr(t.claims, "\"picture\":\"p\"") != NULL);
+  CHECK(strstr(t.claims, "dev-name") == NULL && strstr(t.claims, "dev-pic") == NULL);
+  sac_close(&e);
+}
+
+/* A function's 499 is its own refusal, not a masked failure (only 429 and 5xx are). */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_blocking_499(void) {
+  static const sa2_blocking_failure_t k499 = {499U, "CANCELLED", "gone"};
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  e.svc.trigger_ctx = (void *)&k499;
+  e.svc.on_auth_blocking = sa2_blocking_refuse;
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                "{\"email\":\"c@example.com\",\"password\":\"secret-1\"}") == 400U);
+  CHECK(sac_has(&e, "HTTP Cloud Function returned an error") && !sac_has(&e, "Error code: 47"));
+  e.svc.on_auth_blocking = NULL;
+  sac_close(&e);
+}
+
+/* One request with the given headers. */
+static uint16_t sa2_req_headers(sac_env_t *e, const char *method, const char *path, const char *query,
+                                const femu_http_header_t *h, size_t n, const char *body) {
+  return m6_dispatch_req(&e->svc, &e->arena, e->c.now, method, path, query, h, n, femu_slice_from_cstr(body), e->c.xh,
+                         &e->c.xhc, &e->c.body);
+}
+
+/* The caller's identity on the routes and headers the first tests left out: the v3 relying-party routes and the
+ * second-factor enrollment routes are end-user routes; a header other than `Authorization` is no credential, and
+ * the header's name is matched in any case. An anonymous account's upgrade meets the password policy too. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_caller_routes(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  static const char *const kEndUser[] = {
+      "/www.googleapis.com/identitytoolkit/v3/relyingparty/getAccountInfo",
+      "/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPassword",
+      "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start",
+      "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:start",
+  };
+  for (size_t i = 0U; i < sizeof(kEndUser) / sizeof(kEndUser[0]); i++) {
+    CHECK(sac_req(&e, "POST", kEndUser[i], "", NULL, "{}") == 403U && sac_has(&e, "unregistered callers"));
+    /* (This build serves no v3 route: only the refusal is asked of them.) */
+    if (i < 2U) continue;
+    (void)sac_req(&e, "POST", kEndUser[i], "key=k", NULL, "{}");
+    CHECK(!sac_has(&e, "unregistered callers"));
+  }
+  static const femu_http_header_t kOther[] = {{{(const uint8_t *)"X-Other", 7U}, {(const uint8_t *)"Bearer owner", 12U}}};
+  CHECK(sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "", kOther, 1U, "{}") == 403U);
+  CHECK(sac_has(&e, "unregistered callers"));
+  static const femu_http_header_t kAuthz[] = {{{(const uint8_t *)"Authorizatiom", 13U}, {(const uint8_t *)"Bearer owner", 12U}}};
+  CHECK(sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "", kAuthz, 1U, "{}") == 403U);
+  static const femu_http_header_t kShort[] = {{{(const uint8_t *)"Authorizatio", 12U}, {(const uint8_t *)"Bearer owner", 12U}}};
+  CHECK(sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "", kShort, 1U, "{}") == 403U);
+  static const femu_http_header_t kUpper[] = {{{(const uint8_t *)"AUTHORIZATION", 13U}, {(const uint8_t *)"Bearer owner", 12U}}};
+  CHECK(sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "", kUpper, 1U,
+                        "{\"localId\":[\"x\"]}") == 200U);
+  static const femu_http_header_t kLower[] = {{{(const uint8_t *)"authorization", 13U}, {(const uint8_t *)"Bearer owner", 12U}}};
+  CHECK(sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "", kLower, 1U,
+                        "{\"localId\":[\"x\"]}") == 200U);
+
+  /* An anonymous account's upgrade with a password the policy refuses. */
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                "{\"returnSecureToken\":true}") == 200U);
+  const char *anon = sa2_member(&e, "idToken");
+  CHECK(anon != NULL);
+  sa2_set_policy(&e, false);
+  char body[4096];
+  snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"email\":\"up@example.com\",\"password\":\"weakweak\"}", anon);
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL, body) == 400U);
+  CHECK(sac_has(&e, "PASSWORD_DOES_NOT_MEET_REQUIREMENTS"));
+  snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"email\":\"up@example.com\",\"password\":\"Strong1!x\"}", anon);
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL, body) == 200U);
+  sac_close(&e);
 }
