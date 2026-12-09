@@ -100,6 +100,7 @@ verify_kernel() {
 }
 
 FEMU_SUMMARY_RE='^pal-summary:'
+# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 # 1. femu_arena.{h,c} (5 kernels)
 verify_kernel "femu_arena" "native/base/femu_arena.c" \
@@ -158,4 +159,5 @@ verify_kernel "femu_functions" "native/functions/femu_functions.c" \
 verify_kernel "femu_ws" "native/wire/femu_ws.c" \
   femu_ws_unmask femu_ws_encode_header
 
+# femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

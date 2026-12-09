@@ -104,6 +104,7 @@ harness() {
 }
 
 FEMU_SUMMARY_RE='^\*\* [0-9]+ of [0-9]+ failed'
+# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 # 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
 BTREE_UPSERT_ARGS="--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
@@ -151,4 +152,5 @@ for fn in proof_functions_outbox_stage_add_first proof_functions_outbox_stage_ad
   harness verification/cbmc/verify_functions.c "$fn" 0 "$TWO_PHASE_CPP" "$TWO_PHASE_ARGS"
 done
 
+# femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

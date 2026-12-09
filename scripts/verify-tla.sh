@@ -69,6 +69,7 @@ schedule_tlc_violation() {
 }
 
 FEMU_SUMMARY_RE='^tla-summary:'
+# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
             FirestoreTxListen FunctionsOutboxLifecycle BlockingAuthRevalidation RunnerSecretEnvQueue \
@@ -88,4 +89,5 @@ schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 
+# femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

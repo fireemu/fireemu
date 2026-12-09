@@ -55,7 +55,9 @@ femu_verify_init() {
   FEMU_SCRATCH=$(mktemp -d "${FEMU_CACHE_DIR}/run.XXXXXX")
   # 検証手順そのもの（呼び出し元スクリプトとこのライブラリ）もキャッシュキーに入れる。
   # 判定処理やフラグの組み立てを直したのに、古い成功証跡で CACHED になるのを防ぐ。
-  FEMU_SCRIPT_ID=$(cat "$0" scripts/verify-lib.sh | femu_sha256_stdin)
+  # ただし検証項目の登録（`# femu-registry-begin`〜`# femu-registry-end`の行）は外す。各項目のキーが自分の引数と
+  # 入力を含むので、項目を足したり消したりしても、他の項目の証跡はそのまま使える。
+  FEMU_SCRIPT_ID=$({ sed '/^# femu-registry-begin/,/^# femu-registry-end/d' "$0"; cat scripts/verify-lib.sh; } | femu_sha256_stdin)
   trap 'femu_cleanup' EXIT
   trap 'femu_cleanup; exit 130' INT
   trap 'femu_cleanup; exit 143' TERM

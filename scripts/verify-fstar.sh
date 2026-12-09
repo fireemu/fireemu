@@ -113,6 +113,7 @@ module() {
 }
 
 FEMU_SUMMARY_RE='^fstar-summary:'
+# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 module FemuOrderSpec
 module FemuBTreeSpec
@@ -138,6 +139,7 @@ module FemuStorageAuthSpec native/services/generated \
 module FemuFunctionsSpec native/functions/generated \
   fn_event_is_terminal fn_event_step fn_retry_step_ms fn_https_error_http_status fn_frame_prefix_step fn_is_quiescent
 
+# femu-registry-end
 if [ "$update" = "1" ]; then
   femu_finish "All F* modules verified and KaRaMeL extractions regenerated"
 else
