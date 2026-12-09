@@ -18,3 +18,4 @@ test_server_infra_conn_limits
 test_server_infra_product_edges
 test_server_infra_h2_stream_limit
 test_server_infra_grpc_stream_route
+test_server_infra_last_slots

@@ -26,7 +26,8 @@
   X(test_server_infra_conn_limits)         \
   X(test_server_infra_product_edges)       \
   X(test_server_infra_h2_stream_limit)     \
-  X(test_server_infra_grpc_stream_route)
+  X(test_server_infra_grpc_stream_route)   \
+  X(test_server_infra_last_slots)
 
 #define SI_LIMIT (1U << 20U)
 
@@ -959,6 +960,8 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     CHECK(srv.product_listen_fd[i] == -1 && srv.bound_product_port[i] == 0U);
   }
+  /* Free slots hold no descriptor (not 0, which is the process's standard input). */
+  for (size_t i = 0U; i < srv.max_conns; i++) CHECK(srv.conns[i].fd == -1 && !srv.conns[i].active);
   femu_server_destroy(&srv);
   CHECK(srv.conns == NULL && srv.max_conns == 0U);
   femu_server_destroy(&srv); /* twice is harmless */
@@ -2361,4 +2364,78 @@ static FEMU_TEST_NOINLINE void test_server_infra_grpc_stream_route(void) {
   femu_server_destroy(&srv);
   CHECK(g_si.ended == 4 && g_si.ended_cancelled == 3 && g_si.closes == 2 && g_si.destroyed == 1);
   close(fd);
+}
+
+/* The last pool slot and the last stream slot are visited like the others: a product stream there is notified, and a
+ * Firestore Write stream there is ended by a session reset; a product message is bounded like a Firestore one. */
+static FEMU_TEST_NOINLINE void test_server_infra_last_slots(void) {
+  femu_product_ops_t ops;
+  si_ops(&ops);
+  ops.max_conns = 1U;
+  ops.h2_max_streams = 1U;
+  memset(&g_si, 0, sizeof(g_si));
+  femu_server_config_t cfg;
+  si_config(&cfg, &ops);
+  cfg.max_conns = 1U;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.max_conns == 2U);
+  static uint8_t out[8192], concat[16384];
+  static fws_rx_t rx;
+  size_t offs[8][2];
+  bool ended = false;
+  int status = -1;
+  static const char kPath[] = "/test.Subscriber/StreamingPull";
+
+  int shared = m7_connect_loopback(srv.bound_firestore_port);
+  for (int i = 0; i < 10; i++) (void)femu_server_step(&srv, 1);
+  memset(&rx, 0, sizeof(rx));
+  size_t op = si_h2_preface(out);
+  op += si_h2_call(out + op, 1U, kPath, true, "application/grpc", NULL, false);
+  int fd = si_connect(&srv);
+  m7_send_all(&srv, fd, (const char *)out, op);
+  for (int i = 0; i < 50 && g_si.opened < 1; i++) (void)femu_server_step(&srv, 1);
+  femu_grpc_stream_ref_t sref = g_si.sref;
+  CHECK(g_si.opened == 1 && sref.conn_index == 1U && srv.conns[1].h2_stream_slots == 1U);
+  femu_server_grpc_stream_notify(&srv, &k_si_routes[0]);
+  fws_pump(&srv, fd, &rx, 1U, 1U, 1000);
+  CHECK(fws_msgs(&rx, 1U, concat, sizeof(concat), offs, 8U, &ended, &status) == 1U && g_si.notified == 1);
+  /* A message of the Firestore request bound is sent; one byte more is refused. */
+  uint8_t *huge = malloc(FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U);
+  CHECK(huge != NULL);
+  memset(huge, 'h', FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U);
+  CHECK(!femu_server_grpc_stream_send(&srv, sref, femu_slice_from_bytes(huge, FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U)));
+  CHECK(femu_server_grpc_stream_send(&srv, sref, femu_slice_from_bytes(huge, FEMU_FIRESTORE_MAX_REQUEST_BYTES)));
+  free(huge);
+  close(fd);
+  close(shared);
+  femu_server_destroy(&srv);
+
+  /* Firestore: a Write stream on the last slot, the only stream slot, is aborted by a session reset. */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.max_conns = 2U;
+  cfg.h2_max_concurrent_streams = 1U;
+  CHECK(femu_server_init(&srv, &cfg));
+  int ctl = m7_connect_loopback(srv.bound_http_port);
+  for (int i = 0; i < 10; i++) (void)femu_server_step(&srv, 1);
+  uint8_t wtok[16];
+  int wfd = fws_open(&srv, srv.bound_firestore_port, &rx, wtok);
+  CHECK(srv.conns[1].active && srv.conns[1].h2_stream_slots == 1U);
+  char req[512];
+  snprintf(req, sizeof(req),
+           "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+           "Authorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}",
+           (unsigned)srv.bound_http_port, srv.control_token);
+  static uint8_t resp[8192];
+  si_ask(&srv, ctl, req, resp, sizeof(resp), "\r\n\r\n", &ended);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  fws_pump(&srv, wfd, &rx, 1U, 0U, 2000);
+  CHECK(fws_msgs(&rx, 1U, concat, sizeof(concat), offs, 8U, &ended, &status) >= 1U && ended && status == 10);
+  CHECK(memmem(rx.raw, rx.len, "the session was reset", 21U) != NULL);
+  close(wfd);
+  close(ctl);
+  femu_server_destroy(&srv);
 }
