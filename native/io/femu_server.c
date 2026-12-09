@@ -1014,6 +1014,13 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         if (jw && jw->kind == FEMU_JSON_BOOL) wait_for_fn = jw->u.bool_val;
       }
     }
+    /* The services go first: theirs is the only step that can fail (out of memory while Auth stages the store that
+     * replaces the project's), and it fails before it changes anything. Nothing of the server's own is touched until
+     * it has succeeded, so a reset is whole or did not happen; the steps after it only release and cannot fail. */
+    if (!femu_services_reset_all(&srv->services)) {
+      send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+      return;
+    }
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
       if (srv->store.snapshots[i].valid) {
         femu_slice_t sname = femu_slice_from_bytes(
@@ -1023,7 +1030,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       srv->snap_clock_valid[i] = false;
     }
     (void)femu_btree_reset_state(&srv->store);
-    femu_services_reset_all(&srv->services);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
     if (srv->fn_rt != NULL &&
@@ -1168,12 +1174,17 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
-      if (femu_btree_restore(&srv->store, sname) != FEMU_STORE_OK ||
-          femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+      /* The services go first: their restore can fail (their checkpoint is missing, or memory runs out while Auth
+       * stages the store that replaces the project's) and then has changed nothing. The server's own store is
+       * restored only after it, from a checkpoint and a name already found valid above, which cannot fail; so a
+       * restore is whole or did not happen. */
+      if (femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
         send_http1_json(srv, c, 500U, "Internal Server Error",
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
+      /* Cannot fail: `sidx` found this checkpoint under a valid name, and a restore only swaps the root. */
+      (void)femu_btree_restore(&srv->store, sname);
       bool wait_for_fn = true;
       if (req->body.len > 0U) {
         femu_json_val_t jrb;

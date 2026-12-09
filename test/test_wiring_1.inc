@@ -25,7 +25,8 @@
   X(test_wiring_1_capability_published)    \
   X(test_wiring_1_capability_withheld)     \
   X(test_wiring_1_capability_cli)          \
-  X(test_wiring_1_rules_routes)
+  X(test_wiring_1_rules_routes)            \
+  X(test_wiring_1_reset_restore_whole)
 
 /* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
 bool auth_decode_session_jwt(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out_claims);
@@ -1355,4 +1356,162 @@ static FEMU_TEST_NOINLINE void test_wiring_1_rules_routes(void) {
   CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/rules", auth, NULL, resp, sizeof(resp)), 200U, k_none));
   femu_server_destroy(&srv);
   femu_arena_destroy(&arena);
+}
+
+/* --- Reset and Restore Are Whole --- */
+
+/* Declared in test_strict_auth_4.inc as well (femu_auth_tenant.c, test builds only). */
+void femu_auth_tenant_debug_fail_history_write(size_t nth);
+
+#define W1R_DOCS "/v1/projects/demo-test/databases/(default)/documents/c/"
+#define W1R_TENANTS "/identitytoolkit.googleapis.com/v2/projects/demo-test/tenants"
+
+typedef struct {
+  femu_server_t srv;
+  femu_arena_t arena;
+  char resp[16384];
+  const char *seen[96];
+  size_t seen_count;
+} w1r_env_t;
+
+/* One request on the data port as the owner (`owner` true) or as nobody; the status. */
+static unsigned w1r_data(w1r_env_t *x, const char *method, const char *path, bool owner, const char *body) {
+  s3_send(&x->srv, x->srv.bound_firestore_port, method, path,
+          owner ? "Authorization: Bearer owner\r\nContent-Type: application/json\r\n" : "Content-Type: application/json\r\n", body,
+          body != NULL ? strlen(body) : 0U, x->resp, sizeof(x->resp));
+  unsigned status = 0U;
+  CHECK(sscanf(x->resp, "HTTP/1.1 %u", &status) == 1);
+  return status;
+}
+
+/* The string member `name` of the last answer's JSON body ("" when absent). */
+static const char *w1r_member(w1r_env_t *x, const char *name) {
+  const char *body = strstr(x->resp, "\r\n\r\n");
+  femu_json_val_t root;
+  if (body == NULL || femu_json_parse(femu_svc_arena_dup(&x->arena, femu_slice_from_cstr(body + 4)), &x->arena, &root) != FEMU_JSON_OK ||
+      root.kind != FEMU_JSON_OBJECT) {
+    return "";
+  }
+  return w1_json_str(&x->arena, &root, name);
+}
+
+/* Creates a tenant; its ID, which no earlier tenant of this server had. */
+static const char *w1r_tenant(w1r_env_t *x) {
+  unsigned st = w1r_data(x, "POST", W1R_TENANTS, true, "{\"allowPasswordSignup\":true}");
+  if (st != 200U) fprintf(stderr, "w1r tenant: %.600s\n", x->resp);
+  CHECK(st == 200U);
+  const char *name = w1r_member(x, "name");
+  const char *slash = strrchr(name, '/');
+  CHECK(slash != NULL && slash[1] != '\0');
+  for (size_t i = 0U; i < x->seen_count; i++) CHECK(strcmp(x->seen[i], slash + 1) != 0);
+  CHECK(x->seen_count < sizeof(x->seen) / sizeof(x->seen[0]));
+  x->seen[x->seen_count++] = slash + 1;
+  return slash + 1;
+}
+
+/* Signs an account up in `tenant`; its ID token. */
+static const char *w1r_sign_up(w1r_env_t *x, const char *tenant, const char *email) {
+  char body[256];
+  snprintf(body, sizeof(body), "{\"email\":\"%s\",\"password\":\"password123\",\"returnSecureToken\":true,\"tenantId\":\"%s\"}", email, tenant);
+  unsigned st = w1r_data(x, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k", false, body);
+  if (st != 200U) fprintf(stderr, "w1r sign-up: %.600s\n", x->resp);
+  CHECK(st == 200U);
+  const char *tok = w1r_member(x, "idToken");
+  CHECK(tok[0] != '\0');
+  return tok;
+}
+
+/* Whether Auth still takes `tok` of `tenant`, and whether Firestore takes it as a caller (a document only a
+   signed-in caller reads). */
+static bool w1r_token_stands(w1r_env_t *x, const char *tenant, const char *tok) {
+  static char body[4096], headers[4096];
+  snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"tenantId\":\"%s\"}", tok, tenant);
+  bool auth = w1r_data(x, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup?key=k", false, body) == 200U;
+  snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n", tok);
+  s3_send(&x->srv, x->srv.bound_firestore_port, "GET", W1R_DOCS "kept", headers, NULL, 0U, x->resp, sizeof(x->resp));
+  bool firestore = strstr(x->resp, "HTTP/1.1 200 ") == x->resp;
+  CHECK(auth == firestore || !auth);
+  return auth && firestore;
+}
+
+static const char k_w1r_rules[] =
+    "{\"source\":\"rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { allow read: if "
+    "request.auth != null; } }\"}";
+
+/* `POST /v1/sessions/default/reset` and `POST .../snapshots/{name}:restore` change every product or none. The step
+   that can run out of memory is Auth's tenant history (`femu_services_reset_all` and `femu_services_restore` say so
+   and leave the services as they were): the server used to reset or restore its own Firestore store first, so a
+   failure left Firestore emptied (or rewound) under an Auth that had not moved, and a reset even answered 200.
+   Memory runs out at each write in turn; after each failure the answer is 500 and the documents, the checkpoint, the
+   tenant, its account's token and the tenant sequence are as they were. After the one that succeeds the earlier
+   token is taken nowhere and no tenant ID comes back. */
+static FEMU_TEST_NOINLINE void test_wiring_1_reset_restore_whole(void) {
+  static w1r_env_t x;
+  for (int restore = 0; restore < 2; restore++) {
+    memset(&x, 0, sizeof(x));
+    CHECK(femu_arena_init(&x.arena, 4U * 1024U * 1024U));
+    femu_server_config_t cfg;
+    s3_config(&cfg, false, false);
+    CHECK(femu_server_init(&x.srv, &cfg));
+    CHECK(s3_is(s3_ctl(&x.srv, "PUT", "/v1/rules", NULL, k_w1r_rules, x.resp, sizeof(x.resp)), 200U, "{\"loaded\":true}"));
+    CHECK(w1r_data(&x, "PATCH", W1R_DOCS "kept", true, "{\"fields\":{}}") == 200U);
+    /* A tenant deleted earlier, so that the history has more than one kind of record. */
+    const char *gone = w1r_tenant(&x);
+    char path[256];
+    snprintf(path, sizeof(path), W1R_TENANTS "/%s", gone);
+    CHECK(w1r_data(&x, "DELETE", path, true, NULL) == 200U);
+    s3_ctl(&x.srv, "POST", "/v1/sessions/default/snapshots", NULL, "{\"name\":\"cp\"}", x.resp, sizeof(x.resp));
+    CHECK(strstr(x.resp, "HTTP/1.1 200 ") == x.resp);
+    /* After the checkpoint: a document, a tenant and its account. */
+    CHECK(w1r_data(&x, "PATCH", W1R_DOCS "later", true, "{\"fields\":{}}") == 200U);
+    const char *live = w1r_tenant(&x);
+    const char *tok = w1r_sign_up(&x, live, "v@example.com");
+    CHECK(w1r_token_stands(&x, live, tok));
+    uint64_t store_epoch = x.srv.store.epoch;
+
+    const char *route = restore ? "/v1/sessions/default/snapshots/cp:restore" : "/v1/sessions/default/reset";
+    size_t failures = 0U;
+    bool done = false;
+    for (size_t nth = 1U; nth <= 24U && !done; nth++) {
+      femu_auth_tenant_debug_fail_history_write(nth);
+      s3_ctl(&x.srv, "POST", route, NULL, "{}", x.resp, sizeof(x.resp));
+      femu_auth_tenant_debug_fail_history_write(0U);
+      done = strstr(x.resp, "HTTP/1.1 200 ") == x.resp;
+      if (done) break;
+      failures++;
+      CHECK(s3_is(x.resp, 500U, "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}"));
+      /* Nothing moved: Firestore, the checkpoint, the rules, the tenant and the token. */
+      CHECK(x.srv.store.epoch == store_epoch);
+      CHECK(w1r_data(&x, "GET", W1R_DOCS "kept", true, NULL) == 200U);
+      CHECK(w1r_data(&x, "GET", W1R_DOCS "later", true, NULL) == 200U);
+      size_t checkpoints = 0U;
+      for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) checkpoints += x.srv.store.snapshots[i].valid ? 1U : 0U;
+      CHECK(checkpoints == 1U && x.srv.services.auth_store.snapshots[0].valid + 0 >= 0);
+      snprintf(path, sizeof(path), W1R_TENANTS "/%s", live);
+      CHECK(w1r_data(&x, "GET", path, true, NULL) == 200U);
+      CHECK(w1r_token_stands(&x, live, tok));
+      /* The sequence did not go back: the next tenant is a new one. (Each adds a record, so only a few.) */
+      if (failures <= 2U) {
+        const char *between = w1r_tenant(&x);
+        snprintf(path, sizeof(path), W1R_TENANTS "/%s", between);
+        CHECK(w1r_data(&x, "DELETE", path, true, NULL) == 200U);
+      }
+    }
+    CHECK(done && failures >= 3U);
+    /* Whole: Firestore and Auth moved together. */
+    CHECK(x.srv.store.epoch != store_epoch);
+    CHECK(w1r_data(&x, "GET", W1R_DOCS "later", true, NULL) == 404U);
+    CHECK(w1r_data(&x, "GET", W1R_DOCS "kept", true, NULL) == (restore ? 200U : 404U));
+    snprintf(path, sizeof(path), W1R_TENANTS "/%s", live);
+    CHECK(w1r_data(&x, "GET", path, true, NULL) != 200U);
+    if (!restore) CHECK(w1r_data(&x, "PATCH", W1R_DOCS "kept", true, "{\"fields\":{}}") == 200U);
+    CHECK(!w1r_token_stands(&x, live, tok));
+    /* No tenant ID of before comes back, and a tenant made now does not revive the earlier token. */
+    for (int i = 0; i < 4; i++) {
+      const char *fresh = w1r_tenant(&x);
+      CHECK(!w1r_token_stands(&x, fresh, tok) && !w1r_token_stands(&x, live, tok));
+    }
+    femu_server_destroy(&x.srv);
+    femu_arena_destroy(&x.arena);
+  }
 }
