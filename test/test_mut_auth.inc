@@ -8,7 +8,10 @@
   X(test_mut_auth_emulator_routes)    \
   X(test_mut_auth_admin_listing)      \
   X(test_mut_auth_sign_up_fields)     \
-  X(test_mut_auth_refresh_epoch)
+  X(test_mut_auth_refresh_epoch)      \
+  X(test_mut_auth_idp_assertion)      \
+  X(test_mut_auth_idp_link_profile)   \
+  X(test_mut_auth_idp_provider_limit)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -392,4 +395,241 @@ static FEMU_TEST_NOINLINE void test_mut_auth_refresh_epoch(void) {
   CHECK(mauth_req(m, false, "POST", "/v1/token", req) == 400U);
   CHECK(mauth_has(m, "INVALID_REFRESH_TOKEN"));
   mauth_close(m);
+}
+
+/* `accounts:signInWithIdp` with an unsigned assertion `{"alg":"none"}.<payload>.` carrying `payload_json`, the
+   provider and the token in `postBody`. */
+static uint16_t mauth_idp(mauth_t *m, const char *provider, const char *payload_json, const char *extra_members) {
+  femu_slice_t p64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(payload_json), &m->arena, &p64) == FEMU_CRYPTO_OK);
+  static char req[8192];
+  int n = snprintf(req, sizeof(req),
+                   "{\"requestUri\":\"https://localhost/cb\",\"returnSecureToken\":true%s%s,"
+                   "\"postBody\":\"providerId=%s&id_token=eyJhbGciOiJub25lIn0.%.*s.\"}",
+                   extra_members[0] != '\0' ? "," : "", extra_members, provider, (int)p64.len, (const char *)p64.ptr);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  return mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp", req);
+}
+
+/* The stored account `uid` as the administrator's lookup reports it, into `m->body`. */
+static void mauth_lookup(mauth_t *m, const char *uid) {
+  char req[256];
+  snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", req) == 200U);
+  CHECK(mauth_array_len(m, "users") == 1U);
+}
+
+/* Whether signing in with `provider`/`sub` now finds the account `uid` (else it makes a new account). */
+static bool mauth_idp_finds(mauth_t *m, const char *provider, const char *sub, const char *uid) {
+  char payload[256];
+  snprintf(payload, sizeof(payload), "{\"sub\":\"%s\"}", sub);
+  CHECK(mauth_idp(m, provider, payload, "") == 200U);
+  char want[128];
+  snprintf(want, sizeof(want), "\"localId\":\"%s\"", uid);
+  return mauth_has(m, want);
+}
+
+/* The assertion's members (`parse_idp_assertion`) and where the request carries them (`requestUri` query, then
+   `postBody`, then the fragment; an empty value does not override, a one-character one does). */
+static FEMU_TEST_NOINLINE void test_mut_auth_idp_assertion(void) {
+  mauth_t *m = mauth_open();
+  /* `email_verified`, `displayName` and `photoUrl` by those names, for a provider whose addresses are not
+     verified by default. */
+  CHECK(mauth_idp(m, "facebook.com",
+                  "{\"sub\":\"fb-1\",\"email\":\"fb1@example.com\",\"email_verified\":true,\"displayName\":\"Fay\","
+                  "\"photoUrl\":\"https://p.example/f.png\"}",
+                  "") == 200U);
+  CHECK(mauth_has(m, "\"isNewUser\":true"));
+  char uid[128];
+  CHECK(mauth_field(m, "localId", uid, sizeof(uid)));
+  mauth_lookup(m, uid);
+  CHECK(mauth_has(m, "\"emailVerified\":true") && mauth_has(m, "\"displayName\":\"Fay\"") &&
+        mauth_has(m, "\"photoUrl\":\"https://p.example/f.png\""));
+  /* Their other spellings: `emailVerified`, `name`, `picture`. */
+  CHECK(mauth_idp(m, "facebook.com",
+                  "{\"sub\":\"fb-2\",\"email\":\"fb2@example.com\",\"emailVerified\":true,\"name\":\"Gus\","
+                  "\"picture\":\"https://p.example/g.png\"}",
+                  "") == 200U);
+  CHECK(mauth_field(m, "localId", uid, sizeof(uid)));
+  mauth_lookup(m, uid);
+  CHECK(mauth_has(m, "\"emailVerified\":true") && mauth_has(m, "\"displayName\":\"Gus\"") &&
+        mauth_has(m, "\"photoUrl\":\"https://p.example/g.png\""));
+  /* A non-boolean `email_verified` leaves the provider's default. */
+  CHECK(mauth_idp(m, "facebook.com", "{\"sub\":\"fb-3\",\"email\":\"fb3@example.com\",\"email_verified\":\"yes\"}", "") ==
+        200U);
+  CHECK(mauth_field(m, "localId", uid, sizeof(uid)));
+  mauth_lookup(m, uid);
+  CHECK(mauth_has(m, "\"emailVerified\":false"));
+
+  /* An unsigned JWT needs both dots: `header.payload` without the second is no assertion. */
+  femu_slice_t p64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"sub\":\"two-part\"}"), &m->arena, &p64) == FEMU_CRYPTO_OK);
+  static char req[4096];
+  snprintf(req, sizeof(req),
+           "{\"requestUri\":\"https://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=eyJhbGciOiJub25lIn0.%.*sA\"}",
+           (int)p64.len, (const char *)p64.ptr);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp", req) == 400U);
+  CHECK(mauth_has(m, "INVALID_IDP_RESPONSE"));
+
+  /* The members in the `requestUri` query alone. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp",
+                  "{\"requestUri\":\"https://localhost/cb?providerId=google.com&id_token=%7B%22sub%22%3A%22q-1%22%7D\"}") ==
+        200U);
+  CHECK(mauth_has(m, "\"federatedId\":\"q-1\""));
+  /* An empty `postBody` value does not override the query's. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp",
+                  "{\"requestUri\":\"https://localhost/cb?providerId=google.com&id_token=%7B%22sub%22%3A%22q-2%22%7D\","
+                  "\"postBody\":\"providerId=&id_token=&oauthIdToken=\"}") == 200U);
+  CHECK(mauth_has(m, "\"federatedId\":\"q-2\""));
+  /* A one-character value does: the token `x` is read, and is no assertion. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp",
+                  "{\"requestUri\":\"https://localhost/cb\",\"postBody\":\"providerId=google.com&id_token=x\"}") == 400U);
+  CHECK(mauth_has(m, "INVALID_IDP_RESPONSE"));
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp",
+                  "{\"requestUri\":\"https://localhost/cb\",\"postBody\":\"providerId=google.com&oauthIdToken=x\"}") == 400U);
+  CHECK(mauth_has(m, "INVALID_IDP_RESPONSE"));
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp",
+                  "{\"requestUri\":\"https://localhost/cb\",\"postBody\":\"providerId=x&id_token=%7B%22sub%22%3A%22one%22%7D\"}") ==
+        200U);
+  CHECK(mauth_has(m, "\"providerId\":\"x\""));
+  /* The fragment comes last and wins. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithIdp",
+                  "{\"requestUri\":\"https://localhost/cb?providerId=google.com&id_token=%7B%22sub%22%3A%22q-3%22%7D"
+                  "#id_token=%7B%22sub%22%3A%22f-3%22%7D\"}") == 200U);
+  CHECK(mauth_has(m, "\"federatedId\":\"f-3\""));
+  mauth_close(m);
+}
+
+/* Linking an identity to an account that exists (found by its verified address or by the identity): the profile
+   fills only what the account lacks, the provider entry takes the assertion's non-empty members, a replaced or
+   recycled identity's index entries go. Once without and once with a second factor, whose gate writes the link
+   before the second step. */
+static FEMU_TEST_NOINLINE void test_mut_auth_idp_link_profile(void) {
+  for (int with_mfa = 0; with_mfa < 2; with_mfa++) {
+    mauth_t *m = mauth_open();
+    const char *mfa = with_mfa ? ",\"mfaInfo\":[{\"phoneInfo\":\"+15555550190\"}]" : "";
+    static char users[16384];
+    int n = snprintf(users, sizeof(users),
+                     "{\"users\":["
+                     /* ivy: verified address, nothing else; an old facebook identity. */
+                     "{\"localId\":\"ivy\",\"email\":\"ivy@example.com\",\"emailVerified\":true,"
+                     "\"providerUserInfo\":[{\"providerId\":\"facebook.com\",\"rawId\":\"fb-ivy-old\"}]%s},"
+                     /* jan: a name, a photo and a facebook entry with its own name. */
+                     "{\"localId\":\"jan\",\"email\":\"jan@example.com\",\"emailVerified\":true,\"displayName\":\"Old\","
+                     "\"photoUrl\":\"https://p.example/old.png\",\"providerUserInfo\":[{\"providerId\":\"facebook.com\","
+                     "\"rawId\":\"fb-jan\",\"displayName\":\"PN\",\"photoUrl\":\"https://p.example/pn.png\","
+                     "\"email\":\"pe@example.com\"}]%s},"
+                     /* kim: no address; found by its github identity. */
+                     "{\"localId\":\"kim\",\"providerUserInfo\":[{\"providerId\":\"github.com\",\"rawId\":\"gh-kim\"}]},"
+                     /* lea: an unverified address with a password, a phone and a github identity. */
+                     "{\"localId\":\"lea\",\"email\":\"lea@example.com\",\"emailVerified\":false,"
+                     "\"passwordHash\":\"aGFzaA\",\"phoneNumber\":\"+15555550180\","
+                     "\"providerUserInfo\":[{\"providerId\":\"github.com\",\"rawId\":\"gh-lea\"}]}"
+                     "]}",
+                     mfa, mfa);
+    CHECK(n > 0 && (size_t)n < sizeof(users));
+    CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate", users) == 200U);
+    CHECK(!mauth_has(m, "\"error\""));
+    if (with_mfa) {
+      CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                      "{\"localId\":\"kim\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550193\"}]}}") == 200U);
+      CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                      "{\"localId\":\"lea\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550194\"}]}}") == 200U);
+    }
+
+    /* ivy: one-character name and photo fill the empty ones; the facebook entry takes the new identity. */
+    CHECK(mauth_idp(m, "facebook.com",
+                    "{\"sub\":\"fb-ivy-new\",\"email\":\"ivy@example.com\",\"email_verified\":true,\"displayName\":\"I\","
+                    "\"photoUrl\":\"p\"}",
+                    "") == 200U);
+    CHECK(mauth_has(m, "\"localId\":\"ivy\""));
+    CHECK(mauth_has(m, "mfaPendingCredential") == (with_mfa != 0));
+    if (with_mfa) CHECK(mauth_has(m, "\"emailVerified\":true"));
+    mauth_lookup(m, "ivy");
+    CHECK(mauth_has(m, "\"displayName\":\"I\"") && mauth_has(m, "\"photoUrl\":\"p\""));
+    CHECK(mauth_has(m, "\"rawId\":\"fb-ivy-new\"") && !mauth_has(m, "fb-ivy-old"));
+    /* The old identity no longer finds ivy. */
+    CHECK(!mauth_idp_finds(m, "facebook.com", "fb-ivy-old", "ivy"));
+
+    /* jan: what it has stays; an assertion without a name or photo leaves the provider entry's. */
+    CHECK(mauth_idp(m, "facebook.com",
+                    "{\"sub\":\"fb-jan\",\"email\":\"jan@example.com\",\"email_verified\":true,\"displayName\":\"New\","
+                    "\"photoUrl\":\"https://p.example/new.png\"}",
+                    "") == 200U);
+    CHECK(mauth_has(m, "\"localId\":\"jan\""));
+    mauth_lookup(m, "jan");
+    CHECK(mauth_has(m, "\"displayName\":\"Old\"") && mauth_has(m, "\"photoUrl\":\"https://p.example/old.png\""));
+    CHECK(mauth_idp(m, "facebook.com", "{\"sub\":\"fb-jan\"}", "") == 200U);
+    mauth_lookup(m, "jan");
+    {
+      const char *pui = strstr(m->body, "\"providerUserInfo\"");
+      CHECK(pui != NULL);
+      CHECK(strstr(pui, "\"displayName\":\"New\"") != NULL && strstr(pui, "https://p.example/new.png") != NULL &&
+            strstr(pui, "\"email\":\"jan@example.com\"") != NULL);
+    }
+
+    /* kim: the identity's address is claimed, and finds kim afterwards. */
+    CHECK(mauth_idp(m, "github.com", "{\"sub\":\"gh-kim\",\"email\":\"kim@example.com\"}", "") == 200U);
+    CHECK(mauth_has(m, "\"localId\":\"kim\""));
+    CHECK(mauth_has(m, "mfaPendingCredential") == (with_mfa != 0));
+    if (with_mfa) CHECK(mauth_has(m, "\"emailVerified\":false"));
+    CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"email\":[\"kim@example.com\"]}") == 200U);
+    CHECK(mauth_has(m, "\"localId\":\"kim\""));
+    /* An assertion without an address claims none. */
+    CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+                    "{\"users\":[{\"localId\":\"kip\",\"providerUserInfo\":[{\"providerId\":\"github.com\","
+                    "\"rawId\":\"gh-kip\"}]}]}") == 200U);
+    if (with_mfa) {
+      CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                      "{\"localId\":\"kip\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+15555550191\"}]}}") == 200U);
+    }
+    CHECK(mauth_idp(m, "github.com", "{\"sub\":\"gh-kip\"}", "") == 200U);
+    CHECK(mauth_has(m, "\"localId\":\"kip\""));
+    CHECK(mauth_has(m, "mfaPendingCredential") == (with_mfa != 0));
+    if (with_mfa) CHECK(!mauth_has(m, "emailVerified"));
+    mauth_lookup(m, "kip");
+    CHECK(!mauth_has(m, "\"email\":"));
+
+    /* lea: a verified assertion of the unverified address recycles the account: no password, no phone, none of
+       the old identities. */
+    CHECK(mauth_idp(m, "google.com", "{\"sub\":\"g-lea\",\"email\":\"lea@example.com\",\"email_verified\":true}", "") ==
+          200U);
+    CHECK(mauth_has(m, "\"localId\":\"lea\""));
+    CHECK(mauth_has(m, "mfaPendingCredential") == (with_mfa != 0));
+    if (with_mfa) CHECK(mauth_has(m, "\"emailRecycled\":true"));
+    mauth_lookup(m, "lea");
+    CHECK(!mauth_has(m, "passwordHash") && !mauth_has(m, "+15555550180") && !mauth_has(m, "gh-lea"));
+    CHECK(mauth_has(m, "\"rawId\":\"g-lea\""));
+    CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+15555550180\"]}") == 200U);
+    CHECK(mauth_array_len(m, "users") == 0U);
+    CHECK(!mauth_idp_finds(m, "github.com", "gh-lea", "lea"));
+    mauth_close(m);
+  }
+}
+
+/* An account holds at most 16 identities: linking a 17th is refused, replacing one of the 16 is not. */
+static FEMU_TEST_NOINLINE void test_mut_auth_idp_provider_limit(void) {
+  for (int with_mfa = 0; with_mfa < 2; with_mfa++) {
+    mauth_t *m = mauth_open();
+    static char users[8192];
+    size_t o = (size_t)snprintf(users, sizeof(users),
+                                "{\"users\":[{\"localId\":\"max\",\"email\":\"max@example.com\",\"emailVerified\":true,"
+                                "\"providerUserInfo\":[");
+    for (int i = 0; i < 16; i++) {
+      o += (size_t)snprintf(users + o, sizeof(users) - o, "%s{\"providerId\":\"p%d.example\",\"rawId\":\"r%d\"}",
+                            i > 0 ? "," : "", i, i);
+    }
+    snprintf(users + o, sizeof(users) - o, "]%s}]}", with_mfa ? ",\"mfaInfo\":[{\"phoneInfo\":\"+15555550192\"}]" : "");
+    CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate", users) == 200U);
+    CHECK(!mauth_has(m, "\"error\""));
+    mauth_lookup(m, "max");
+    CHECK(mauth_has(m, "\"rawId\":\"r15\""));
+    CHECK(mauth_idp(m, "google.com", "{\"sub\":\"g-max\",\"email\":\"max@example.com\",\"email_verified\":true}", "") ==
+          400U);
+    CHECK(mauth_has(m, "PROVIDER_LIMIT_EXCEEDED"));
+    CHECK(mauth_idp(m, "p3.example", "{\"sub\":\"r3-new\",\"email\":\"max@example.com\",\"email_verified\":true}", "") ==
+          200U);
+    CHECK(mauth_has(m, "\"localId\":\"max\""));
+    mauth_close(m);
+  }
 }

@@ -6,3 +6,6 @@ test_mut_auth_emulator_routes
 test_mut_auth_admin_listing
 test_mut_auth_sign_up_fields
 test_mut_auth_refresh_epoch
+test_mut_auth_idp_assertion
+test_mut_auth_idp_link_profile
+test_mut_auth_idp_provider_limit
