@@ -259,6 +259,15 @@ femu_cel_err_t femu_cel_compile(femu_slice_t source,
                                 uint32_t *out_err_line,
                                 uint32_t *out_err_col);
 
+/* `femu_cel_compile` with the meaning of a lone surrogate escape (reference `ast::LoneSurrogates`): under
+ * `lone_surrogates_production` (the strict profile) it is its own unit, not U+FFFD, and a regular expression call it
+ * takes part in fails; `femu_cel_compile` is the official emulator's U+FFFD. */
+femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
+                                     bool lone_surrogates_production,
+                                     femu_cel_ruleset_t **out_rules,
+                                     uint32_t *out_err_line,
+                                     uint32_t *out_err_col);
+
 void femu_cel_destroy(femu_cel_ruleset_t *rules);
 
 uint8_t femu_cel_get_rules_version(const femu_cel_ruleset_t *rules);

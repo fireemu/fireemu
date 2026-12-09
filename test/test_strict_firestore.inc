@@ -6,7 +6,8 @@
   X(test_strict_firestore_refuse_without_ruleset) \
   X(test_strict_firestore_end_user_transactions) \
   X(test_strict_firestore_implicit_database) \
-  X(test_strict_firestore_contention_wait)
+  X(test_strict_firestore_contention_wait) \
+  X(test_strict_firestore_lone_surrogates)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
 typedef struct {
@@ -297,5 +298,65 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_contention_wait(void) {
     for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
     CHECK(fsw_held_count(&srv) == 0U && femu_services_tx_wait_count(&srv.services) == 0U);
     femu_server_destroy(&srv);
+  }
+}
+
+/* Reference core-rules `ast.rs` `LoneSurrogates` and `eval.rs` `ill_formed_string_call`: under the strict profile a lone
+ * surrogate escape is its own unit, not U+FFFD and not the half an index cuts from a pair (production answered false to
+ * `"é🔥x"[1] == "\ud83d"`, `string-escape#esc-high`); a pattern holding one does not compile when it is evaluated
+ * (`m-hi-lit`), and replace() or split() with one fails (`rep-hi`, `split-hi`), each failing only its own rule. The
+ * emulator profile keeps U+FFFD for both. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
+  /* Each case: its expression, and whether its rule allows under the emulator profile and under strict. */
+  static const struct {
+    const char *expr;
+    bool emulator_allows;
+    bool strict_allows;
+  } kCases[] = {
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'[1] == '\\ud83d'", true, false},
+      {"'\\ud83d' == '\\ufffd'", true, false},
+      {"'\\udd25' == '\\ufffd'", true, false},
+      {"'\\ud83d' == '\\ud83d'", true, true},
+      {"'\\ud83d' != '\\udd25'", false, true},
+      {"'\\ud83d\\udd25' == '\xF0\x9F\x94\xA5'", true, true},
+      {"'\\ud83d'.size() == 1", true, true},
+      {"('a' + '\\ud83d' + 'b').size() == 3", true, true},
+      {"'a\\ud83db'[1] == '\\ud83d'", true, true},
+      {"'a\\ud83db'[1:3] == '\\ud83db'", true, true},
+      {"'\\ud83d'.matches('\\ud83d')", true, false},
+      {"'x'.matches('x|\\ud83d')", true, false},
+      {"'x'.matches('x')", true, true},
+      {"'a'.replace('a', '\\ud83d') == '\\ud83d'", true, false},
+      {"'a'.replace('\\ud83d', 'b') == 'a'", true, false},
+      {"'a\\ud83d'.replace('z', 'b').size() == 2", true, false},
+      {"'a\\ud83d'.split(',').size() == 1", true, false},
+      {"'a,b'.split('\\ud83d').size() == 1", true, false},
+      {"'a,b'.split(',').size() == 2", true, true},
+  };
+  const size_t n = sizeof(kCases) / sizeof(kCases[0]);
+  char rules[8192];
+  size_t used = (size_t)snprintf(rules, sizeof(rules), "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents {");
+  for (size_t i = 0U; i < n; i++) {
+    used += (size_t)snprintf(rules + used, sizeof(rules) - used, " match /c%zu/{d} { allow get: if %s; }", i, kCases[i].expr);
+    CHECK(used < sizeof(rules));
+  }
+  used += (size_t)snprintf(rules + used, sizeof(rules) - used, " } }");
+  CHECK(used < sizeof(rules));
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    /* The ruleset compiles in both profiles: a pattern holding a lone surrogate fails only where it is evaluated. */
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(rules), NULL, NULL) == FEMU_CEL_OK);
+    const char *user = sf_user(&c, "alice");
+    for (size_t i = 0U; i < n; i++) {
+      char path[96];
+      snprintf(path, sizeof(path), FSC_DOCS "/c%zu/x", i);
+      femu_slice_t rb;
+      bool allows = strict ? kCases[i].strict_allows : kCases[i].emulator_allows;
+      uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", path, "", user, NULL, &rb);
+      if (got != (allows ? 404U : 403U)) fprintf(stderr, "lone surrogates: profile %d case %zu (%s) answered %u\n", strict, i, kCases[i].expr, got);
+      CHECK(got == (allows ? 404U : 403U));
+    }
+    sf_close(&c);
   }
 }

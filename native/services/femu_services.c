@@ -651,7 +651,8 @@ femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
   }
 
   femu_cel_ruleset_t *compiled = NULL;
-  femu_cel_err_t err = femu_cel_compile(rules_source, &compiled, out_line, out_col);
+  femu_cel_err_t err = femu_cel_compile_lone(rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
+                                             &compiled, out_line, out_col);
   if (err != FEMU_CEL_OK) {
     return err;
   }
@@ -682,7 +683,8 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
   femu_cel_ruleset_t *compiled = NULL;
   char *scopy = NULL;
   if (rules_source.len > 0U) {
-    femu_cel_err_t err = femu_cel_compile(rules_source, &compiled, out_line, out_col);
+    femu_cel_err_t err = femu_cel_compile_lone(
+        rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION, &compiled, out_line, out_col);
     if (err != FEMU_CEL_OK) return err;
     scopy = (char *)malloc(rules_source.len + 1U);
     if (scopy == NULL) {
