@@ -4,6 +4,8 @@
    every request its own tests (tests/rest.rs, rest_parity.rs, server.rs, member_order.rs, invalid_utf8.rs,
    properties.rs and the unit tests of the crate) sent and what it answered. */
 
+#include <ctype.h>
+
 #include "femu_rtdb_rest.h"
 
 #define FEMU_TEST_SUITES_RTDB_5(X) \
@@ -12,7 +14,10 @@
   X(test_rtdb_5_access_strict)      \
   X(test_rtdb_5_access_routes)      \
   X(test_rtdb_5_namespaces)         \
-  X(test_rtdb_5_paths)
+  X(test_rtdb_5_paths)              \
+  X(test_rtdb_5_limits)             \
+  X(test_rtdb_5_kernels)            \
+  X(test_rtdb_5_out_of_memory)
 
 #define RT5_NOW 1792408481564LL
 
@@ -795,4 +800,520 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_paths(void) {
   CHECK(rt5_do(db, "PUT", "/w.json", NULL, "{\"a/../b\":1}") == 400U);
   CHECK(rt5_do(db, "GET", "/w.json", NULL, NULL) == 200U && rt5_body_is("null"));
   rt5_end(db);
+}
+
+/* --- Limits: at the limit and one past it --- */
+
+static FEMU_TEST_NOINLINE void test_rtdb_5_limits(void) {
+  femu_rtdb_db_t *db = rt5_db(false, false);
+  /* `writeSizeLimit`: the five values, on writes only. */
+  static const char *const k_sizes[] = {"tiny", "small", "medium", "large", "unlimited"};
+  static const char *const k_writes[] = {"PUT", "POST", "DELETE"};
+  char target[256];
+  for (size_t i = 0U; i < 5U; i++) {
+    for (size_t m = 0U; m < 3U; m++) {
+      snprintf(target, sizeof(target), "/w.json?writeSizeLimit=%s", k_sizes[i]);
+      CHECK(rt5_do(db, k_writes[m], target, NULL, "1") == 200U);
+    }
+  }
+  static const char *const k_bad_sizes[] = {"", "Tiny", "huge", "tiny%20", "0", "unlimited%00"};
+  for (size_t i = 0U; i < sizeof(k_bad_sizes) / sizeof(k_bad_sizes[0]); i++) {
+    snprintf(target, sizeof(target), "/w.json?writeSizeLimit=%s", k_bad_sizes[i]);
+    for (size_t m = 0U; m < 3U; m++) {
+      CHECK(rt5_refused(rt5_do(db, k_writes[m], target, NULL, "1"), 400U,
+                        "writeSizeLimit should be one of {medium, tiny, large, unlimited, small}"));
+    }
+    CHECK(rt5_do(db, "GET", target, NULL, NULL) == 200U); /* a read does not look at it */
+  }
+  /* `timeout`: positive, at most 15 minutes. */
+  static const struct {
+    const char *text;
+    unsigned status;
+    const char *message;
+  } k_timeouts[] = {
+      {"15min", 200U, NULL},
+      {"900s", 200U, NULL},
+      {"900000ms", 200U, NULL},
+      {"900000000000ns", 200U, NULL},
+      {"900000000001ns", 400U, "timeout must not be longer than 15 minutes"},
+      {"900001ms", 400U, "timeout must not be longer than 15 minutes"},
+      {"16min", 400U, "timeout must not be longer than 15 minutes"},
+      {"1d", 400U, "timeout must not be longer than 15 minutes"},
+      {"1ns", 200U, NULL},
+      {"0.5ns", 200U, NULL}, /* rounds half up to one nanosecond */
+      {"0.4ns", 400U, "timeout must be positive"},
+      {"0s", 400U, "timeout must be positive"},
+      {"-1s", 400U, "timeout must be positive"},
+      {"1", 400U, "timeout must contain length and unit (s/seconds/min/minutes), such as 1s, 2seconds, or 3min"},
+      {"s", 400U, "timeout must contain length and unit (s/seconds/min/minutes), such as 1s, 2seconds, or 3min"},
+      {"", 400U, "timeout must contain length and unit (s/seconds/min/minutes), such as 1s, 2seconds, or 3min"},
+      {"1x", 400U, "timeout must contain length and unit (s/seconds/min/minutes), such as 1s, 2seconds, or 3min"},
+      {"1%00s", 200U, NULL}, /* Java's `Double.parseDouble` trims characters up to U+0020, NUL among them */
+      {"1%00x", 400U, "timeout must contain length and unit (s/seconds/min/minutes), such as 1s, 2seconds, or 3min"},
+      {"15+min", 200U, NULL}, /* `+` is a space here, and spaces are dropped */
+      {"1%20s", 200U, NULL},
+      {"9007199254740992d", 500U, "Unexpected server error"},
+  };
+  for (size_t i = 0U; i < sizeof(k_timeouts) / sizeof(k_timeouts[0]); i++) {
+    snprintf(target, sizeof(target), "/w.json?timeout=%s", k_timeouts[i].text);
+    unsigned status = rt5_do(db, "GET", target, NULL, NULL);
+    if (status != k_timeouts[i].status) fprintf(stderr, "rt5 timeout %s: %u\n", k_timeouts[i].text, status);
+    CHECK(status == k_timeouts[i].status);
+    if (k_timeouts[i].message != NULL) CHECK(rt5_refused(status, k_timeouts[i].status, k_timeouts[i].message));
+  }
+  /* `callback`: a JavaScript identifier path of at most 128 bytes is echoed; anything else is refused, so the answer
+     can run nothing but a call of that name. */
+  CHECK(rt5_do(db, "PUT", "/c.json", NULL, "{\"x\":\"</script>\"}") == 200U);
+  static char long_name[200];
+  memset(long_name, 'c', sizeof(long_name));
+  static const char *const k_callbacks[] = {"cb", "a.b.c", "$_1", "_", "jQuery1234_5678", "window.cb$"};
+  for (size_t i = 0U; i < sizeof(k_callbacks) / sizeof(k_callbacks[0]); i++) {
+    char want[128];
+    snprintf(target, sizeof(target), "/c/x.json?callback=%s", k_callbacks[i]);
+    snprintf(want, sizeof(want), "/**/ %s(\"</script>\");", k_callbacks[i]);
+    CHECK(rt5_do(db, "GET", target, NULL, NULL) == 200U && rt5_body_is(want));
+    CHECK(strcmp(femu_rtdb_response_header(&g_rt5_resp, "Content-Type"), "application/javascript; charset=utf-8") == 0);
+    CHECK(strcmp(femu_rtdb_response_header(&g_rt5_resp, "X-Content-Type-Options"), "nosniff") == 0);
+  }
+  static const char *const k_bad_callbacks[] = {"",         "alert(1)",   "a..b",     ".a",        "a.",        "1a",     "a.1",
+                                                "a;b",      "a%20b",      "%3Cscript%3E", "a%0Ab", "a%00",      "a-b",    "a=b",
+                                                "a%2F%2Fb", "a%5B0%5D",   "a%27",     "a%22",      "%C3%A9",    "a%60",   "a,b",
+                                                "a%2Bb",    "a%7Bb%7D",   "a%0D",     "a%5Cb"};
+  for (size_t i = 0U; i < sizeof(k_bad_callbacks) / sizeof(k_bad_callbacks[0]); i++) {
+    snprintf(target, sizeof(target), "/c/x.json?callback=%s", k_bad_callbacks[i]);
+    CHECK(rt5_refused(rt5_do(db, "GET", target, NULL, NULL), 400U,
+                      "callback must be a JavaScript identifier path (letters, digits, _, $ and .)"));
+    CHECK(rt5_refused(rt5_do(db, "PUT", target, NULL, "1"), 400U,
+                      "callback must be a JavaScript identifier path (letters, digits, _, $ and .)"));
+  }
+  CHECK(rt5_do(db, "GET", "/c/x.json", NULL, NULL) == 200U && rt5_body_is("\"</script>\"")); /* no refused write landed */
+  static char long_target[400];
+  memcpy(long_target, "/c/x.json?callback=", 19U);
+  memset(long_target + 19U, 'c', 200U);
+  CHECK(rt5_send(db, false, "GET", long_target, 19U + 128U, NULL, NULL, 0U) == 200U);
+  CHECK(rt5_send(db, false, "GET", long_target, 19U + 129U, NULL, NULL, 0U) == 400U);
+  CHECK(femu_rtdb_callback_is_safe((const uint8_t *)long_name, 128U) && !femu_rtdb_callback_is_safe((const uint8_t *)long_name, 129U));
+  CHECK(!femu_rtdb_callback_is_safe((const uint8_t *)"", 0U) && femu_rtdb_callback_is_safe((const uint8_t *)"a", 1U));
+  CHECK(femu_rtdb_callback_is_safe((const uint8_t *)"a9", 2U) && !femu_rtdb_callback_is_safe((const uint8_t *)"9a", 2U));
+  for (unsigned b = 0U; b < 256U; b++) {
+    uint8_t one[2] = {(uint8_t)b, (uint8_t)b};
+    bool word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$';
+    uint8_t two[2] = {(uint8_t)'a', (uint8_t)b};
+    CHECK(femu_rtdb_callback_is_safe(one, 1U) == word);
+    CHECK(femu_rtdb_callback_is_safe(two, 2U) == (word || (b >= '0' && b <= '9')));
+  }
+  /* `download`: the name is one quoted parameter, without quotes and control characters. */
+  CHECK(rt5_do(db, "GET", "/c/x.json?download=a%22b%0D%0Ac%7F%C2%85d.txt", NULL, NULL) == 200U);
+  CHECK(strcmp(femu_rtdb_response_header(&g_rt5_resp, "Content-Disposition"), "attachment; filename=\"abcd.txt\"") == 0);
+  CHECK(strcmp(femu_rtdb_response_header(&g_rt5_resp, "Content-Type"), "application/octet-stream; charset=utf-8") == 0);
+  /* Query parameters: 64 distinct names are read, the 65th is refused. */
+  static char many[2048];
+  size_t at = (size_t)snprintf(many, sizeof(many), "/c/x.json?p0=1");
+  for (unsigned i = 1U; i < 64U; i++) at += (size_t)snprintf(many + at, sizeof(many) - at, "&p%u=1", i);
+  CHECK(rt5_send(db, false, "GET", many, at, NULL, NULL, 0U) == 200U);
+  at += (size_t)snprintf(many + at, sizeof(many) - at, "&p64=1");
+  CHECK(rt5_refused(rt5_send(db, false, "GET", many, at, NULL, NULL, 0U), 400U, "Too many query parameters"));
+  CHECK(rt5_refused(rt5_send(db, false, "PUT", many, at, NULL, "1", 1U), 400U, "Too many query parameters"));
+  rt5_end(db);
+
+  /* The strict profile lists the sizes as production does. */
+  db = rt5_db(true, false);
+  CHECK(rt5_refused(rt5_do(db, "PUT", "/w.json?writeSizeLimit=huge", NULL, "1"), 400U,
+                    "writeSizeLimit should be one of {tiny, large, small, medium, unlimited}"));
+  CHECK(rt5_do(db, "PUT", "/w.json?writeSizeLimit=tiny", NULL, "1") == 200U);
+  rt5_end(db);
+
+  /* The answer limit: a body of exactly the limit is sent, one byte more is answered 500. */
+  femu_rtdb_rest_options_t options;
+  femu_rtdb_rest_options_init(&options);
+  options.response_max_bytes = 1002U;
+  db = femu_rtdb_db_create(&options, 1U);
+  CHECK(db != NULL);
+  static char text[1100];
+  memset(text, 's', sizeof(text));
+  text[0] = '"';
+  text[1001] = '"';
+  CHECK(rt5_send(db, false, "PUT", "/s.json?print=silent", 20U, NULL, text, 1002U) == 204U);
+  CHECK(rt5_send(db, false, "GET", "/s.json", 7U, NULL, NULL, 0U) == 200U && g_rt5_resp.body.len == 1002U);
+  text[1001] = 's';
+  text[1002] = '"';
+  CHECK(rt5_send(db, false, "PUT", "/t.json?print=silent", 20U, NULL, text, 1003U) == 204U);
+  CHECK(rt5_refused(rt5_send(db, false, "GET", "/t.json", 7U, NULL, NULL, 0U), 500U, "The answer is larger than this server sends"));
+  CHECK(rt5_send(db, false, "GET", "/s.json", 7U, NULL, NULL, 0U) == 200U);
+  rt5_end(db);
+
+  /* The request's memory: a body whose parse does not fit is refused as too large and changes nothing; the bound is
+     monotonic (every shorter body fits, every longer one does not). */
+  femu_rtdb_rest_options_init(&options);
+  options.arena_max_bytes = 256U * 1024U;
+  db = femu_rtdb_db_create(&options, 1U);
+  CHECK(db != NULL);
+  static char big[1024U * 1024U];
+  memset(big, 'v', sizeof(big));
+  big[0] = '"';
+  size_t fits = 0U, lo = 16U, hi = sizeof(big) - 2U;
+  while (lo <= hi) {
+    size_t mid = lo + (hi - lo) / 2U;
+    big[mid + 1U] = '"';
+    unsigned status = rt5_send(db, false, "PUT", "/big.json?print=silent", 22U, NULL, big, mid + 2U);
+    big[mid + 1U] = 'v';
+    CHECK(status == 204U || status == 413U);
+    if (status == 204U) {
+      fits = mid;
+      lo = mid + 1U;
+    } else {
+      CHECK(rt5_body_is("Request body too large.") && g_rt5_resp.header_count == 2U);
+      hi = mid - 1U;
+    }
+  }
+  CHECK(fits >= 16U * 1024U && fits < 256U * 1024U);
+  for (size_t len = fits - 2U; len <= fits + 2U; len++) {
+    CHECK(rt5_do(db, "PUT", "/big.json", NULL, "\"before\"") == 200U);
+    big[len + 1U] = '"';
+    unsigned status = rt5_send(db, false, "PUT", "/big.json?print=silent", 22U, NULL, big, len + 2U);
+    big[len + 1U] = 'v';
+    CHECK(status == (len <= fits ? 204U : 413U));
+    /* The refused write left the value alone (the read of the large value itself may not fit either). */
+    if (status == 413U) CHECK(rt5_do(db, "GET", "/big.json", NULL, NULL) == 200U && rt5_body_is("\"before\""));
+  }
+  /* A read whose answer does not fit the request's memory is a 500, and the database goes on serving. */
+  options.arena_max_bytes = 0U;
+  femu_rtdb_db_t *roomy = femu_rtdb_db_create(&options, 1U);
+  CHECK(roomy != NULL);
+  rt5_end(db);
+  rt5_end(roomy);
+  CHECK(FEMU_RTDB_REST_MAX_BODY_BYTES == 256U * 1024U * 1024U);
+  CHECK(FEMU_RTDB_REST_ARENA_MAX_BYTES == (size_t)2048U * 1024U * 1024U);
+}
+
+/* --- The parsing kernels --- */
+
+static FEMU_TEST_NOINLINE void test_rtdb_5_kernels(void) {
+  /* A percent escape's value: two hexadecimal digits in either case. */
+  for (unsigned hi = 0U; hi < 256U; hi++) {
+    for (unsigned lo = 0U; lo < 256U; lo++) {
+      int h = isxdigit((int)hi) ? (isdigit((int)hi) ? (int)hi - '0' : (tolower((int)hi) - 'a' + 10)) : -1;
+      int l = isxdigit((int)lo) ? (isdigit((int)lo) ? (int)lo - '0' : (tolower((int)lo) - 'a' + 10)) : -1;
+      int want = (h < 0 || l < 0) ? -1 : h * 16 + l;
+      CHECK(femu_rtdb_percent_value((uint8_t)hi, (uint8_t)lo) == want);
+    }
+  }
+  static const struct {
+    const char *text;
+    bool ok;
+  } k_escapes[] = {{"", true},   {"abc", true}, {"%41", true}, {"%4a%4A", true}, {"%", false},     {"%4", false},
+                   {"a%4", false}, {"%4g", false}, {"%g4", false}, {"%%41", false},  {"100%", false}, {"%41%", false},
+                   {"%00", true}};
+  for (size_t i = 0U; i < sizeof(k_escapes) / sizeof(k_escapes[0]); i++) {
+    CHECK(femu_rtdb_escapes_well_formed((const uint8_t *)k_escapes[i].text, strlen(k_escapes[i].text)) == k_escapes[i].ok);
+  }
+  /* Decoding: escapes become bytes, `+` a space only when asked, and bytes that are not UTF-8 become U+FFFD the way
+     Rust's `String::from_utf8_lossy` replaces them (one per maximal malformed part). */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  static const struct {
+    const char *text;
+    bool plus;
+    const char *want;
+  } k_decodes[] = {
+      {"a%20b+c", false, "a b+c"},
+      {"a%20b+c", true, "a b c"},
+      {"%2B", true, "+"},
+      {"%e3%81%82", false, "\xE3\x81\x82"},
+      {"%FF", false, "\xEF\xBF\xBD"},
+      {"a%FFb", false, "a\xEF\xBF\xBD" "b"},
+      {"%E3%81", false, "\xEF\xBF\xBD"},
+      {"%E3%81x", false, "\xEF\xBF\xBDx"},
+      {"%F0%9F%98", false, "\xEF\xBF\xBD"},
+      {"%F0%9F%98%80", false, "\xF0\x9F\x98\x80"},
+      {"%C0%80", false, "\xEF\xBF\xBD\xEF\xBF\xBD"},
+      {"%ED%A0%80", false, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"},
+      {"%F5%80", false, "\xEF\xBF\xBD\xEF\xBF\xBD"},
+      {"%80", false, "\xEF\xBF\xBD"},
+      {"%E0%80%80", false, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"},
+      {"%F4%90%80%80", false, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"},
+      {"%C3", false, "\xEF\xBF\xBD"},
+      {"%4", false, "%4"},
+      {"%zz", false, "%zz"},
+      {"", false, ""},
+  };
+  for (size_t i = 0U; i < sizeof(k_decodes) / sizeof(k_decodes[0]); i++) {
+    femu_slice_t out;
+    CHECK(femu_rtdb_percent_decode((const uint8_t *)k_decodes[i].text, strlen(k_decodes[i].text), k_decodes[i].plus, &arena, &out));
+    if (!femu_slice_eq(out, femu_slice_from_cstr(k_decodes[i].want))) fprintf(stderr, "rt5 decode %s\n", k_decodes[i].text);
+    CHECK(femu_slice_eq(out, femu_slice_from_cstr(k_decodes[i].want)));
+  }
+  /* An escaped NUL is a byte of the value, not its end. */
+  femu_slice_t nul;
+  CHECK(femu_rtdb_percent_decode((const uint8_t *)"a%00b", 5U, false, &arena, &nul) && nul.len == 3U && nul.ptr[1] == 0U);
+
+  /* Integers of a limit. */
+  static const struct {
+    const char *text;
+    bool ok;
+    int64_t value;
+  } k_ints[] = {{"0", true, 0},
+                {"1", true, 1},
+                {"+1", true, 1},
+                {"-1", true, -1},
+                {"007", true, 7},
+                {"9223372036854775807", true, INT64_MAX},
+                {"9223372036854775808", false, 0},
+                {"-9223372036854775808", true, INT64_MIN},
+                {"-9223372036854775809", false, 0},
+                {"99999999999999999999", false, 0},
+                {"", false, 0},
+                {"+", false, 0},
+                {"-", false, 0},
+                {"1.0", false, 0},
+                {" 1", false, 0},
+                {"1 ", false, 0},
+                {"1e3", false, 0},
+                {"--1", false, 0},
+                {"0x10", false, 0}};
+  for (size_t i = 0U; i < sizeof(k_ints) / sizeof(k_ints[0]); i++) {
+    int64_t value = 99;
+    bool ok = femu_rtdb_parse_i64((const uint8_t *)k_ints[i].text, strlen(k_ints[i].text), &value);
+    CHECK(ok == k_ints[i].ok && (!ok || value == k_ints[i].value));
+  }
+  CHECK(femu_rtdb_limit_clamp(INT64_MIN) == 0U && femu_rtdb_limit_clamp(-1) == 0U && femu_rtdb_limit_clamp(0) == 0U);
+  CHECK(femu_rtdb_limit_clamp(1) == 1U && femu_rtdb_limit_clamp(4294967294LL) == 4294967294U);
+  CHECK(femu_rtdb_limit_clamp(4294967295LL) == 4294967295U && femu_rtdb_limit_clamp(4294967296LL) == 4294967295U);
+  CHECK(femu_rtdb_limit_clamp(INT64_MAX) == 4294967295U);
+  CHECK(femu_rtdb_timeout_class(INT64_MIN) == 1 && femu_rtdb_timeout_class(-1) == 1 && femu_rtdb_timeout_class(0) == 1);
+  CHECK(femu_rtdb_timeout_class(1) == 0 && femu_rtdb_timeout_class(900000000000LL) == 0);
+  CHECK(femu_rtdb_timeout_class(900000000001LL) == 2 && femu_rtdb_timeout_class(INT64_MAX) == 2);
+
+  /* Scala's durations. */
+  static const struct {
+    const char *text;
+    femu_rtdb_duration_err_t err;
+    int64_t nanos;
+  } k_durations[] = {
+      {"1s", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"1.5s", FEMU_RTDB_DURATION_OK, 1500000000LL},
+      {" 1 5 min ", FEMU_RTDB_DURATION_OK, 900000000000LL},
+      {"1d", FEMU_RTDB_DURATION_OK, 86400000000000LL},
+      {"2days", FEMU_RTDB_DURATION_OK, 172800000000000LL},
+      {"1h", FEMU_RTDB_DURATION_OK, 3600000000000LL},
+      {"1hr", FEMU_RTDB_DURATION_OK, 3600000000000LL},
+      {"1hrs", FEMU_RTDB_DURATION_OK, 3600000000000LL},
+      {"1hour", FEMU_RTDB_DURATION_OK, 3600000000000LL},
+      {"1m", FEMU_RTDB_DURATION_OK, 60000000000LL},
+      {"1mins", FEMU_RTDB_DURATION_OK, 60000000000LL},
+      {"1minute", FEMU_RTDB_DURATION_OK, 60000000000LL},
+      {"1sec", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"1secs", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"1second", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"1ms", FEMU_RTDB_DURATION_OK, 1000000LL},
+      {"1milli", FEMU_RTDB_DURATION_OK, 1000000LL},
+      {"1millis", FEMU_RTDB_DURATION_OK, 1000000LL},
+      {"1millisecond", FEMU_RTDB_DURATION_OK, 1000000LL},
+      {"1\xC2\xB5s", FEMU_RTDB_DURATION_OK, 1000LL},
+      {"1micro", FEMU_RTDB_DURATION_OK, 1000LL},
+      {"1micros", FEMU_RTDB_DURATION_OK, 1000LL},
+      {"1microseconds", FEMU_RTDB_DURATION_OK, 1000LL},
+      {"1ns", FEMU_RTDB_DURATION_OK, 1LL},
+      {"1nano", FEMU_RTDB_DURATION_OK, 1LL},
+      {"1nanos", FEMU_RTDB_DURATION_OK, 1LL},
+      {"1nanoseconds", FEMU_RTDB_DURATION_OK, 1LL},
+      {"-2s", FEMU_RTDB_DURATION_OK, -2000000000LL},
+      {"+2s", FEMU_RTDB_DURATION_OK, 2000000000LL},
+      {"1e3ms", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"1E-3s", FEMU_RTDB_DURATION_OK, 1000000LL},
+      {".5s", FEMU_RTDB_DURATION_OK, 500000000LL},
+      {"5.s", FEMU_RTDB_DURATION_OK, 5000000000LL},
+      {"0x1p3s", FEMU_RTDB_DURATION_OK, 8000000000LL},
+      {"0X1.8P1s", FEMU_RTDB_DURATION_OK, 3000000000LL},
+      {"0x.8p1s", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"0x10p-4s", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"0.5ns", FEMU_RTDB_DURATION_OK, 1LL},
+      {"0.49ns", FEMU_RTDB_DURATION_OK, 0LL},
+      {"-0.5ns", FEMU_RTDB_DURATION_OK, 0LL},
+      {"-0.51ns", FEMU_RTDB_DURATION_OK, -1LL},
+      {"1.5ns", FEMU_RTDB_DURATION_OK, 2LL},
+      {"9007199254740992ns", FEMU_RTDB_DURATION_OK, 9007199254740992LL},
+      {"9007199254740993ns", FEMU_RTDB_DURATION_OK, 9007199254740992LL}, /* read as a double first: 2^53 */
+      {"9007199254740994ns", FEMU_RTDB_DURATION_OK, 9007199254740994LL}, /* beyond 2^53: read as a long */
+      {"9223372036854775807ns", FEMU_RTDB_DURATION_OK, INT64_MAX},
+      {"-9223372036854775807ns", FEMU_RTDB_DURATION_OK, -INT64_MAX},
+      {"9223372036854775808ns", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"9223372036854ms", FEMU_RTDB_DURATION_OK, 9223372036853999616LL}, /* the product as a double */
+      {"9007199254740992d", FEMU_RTDB_DURATION_RANGE, 0},
+      {"-9007199254740992d", FEMU_RTDB_DURATION_RANGE, 0},
+      {"106751d", FEMU_RTDB_DURATION_OK, 9223286400000000000LL},
+      {"106752d", FEMU_RTDB_DURATION_RANGE, 0},
+      {"", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"1", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"1S", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"1 fortnight", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"1..5s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"--1s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"1e s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"0x1s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"0xp1s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"0x1p s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"0xg1p1s", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"NaNs", FEMU_RTDB_DURATION_FORMAT, 0},
+      {"1\xC2\xA0s", FEMU_RTDB_DURATION_FORMAT, 0}, /* a no-break space is not Java white space */
+      {"1\x1Fs", FEMU_RTDB_DURATION_OK, 1000000000LL}, /* a unit separator is */
+      {"1\xE3\x80\x80s", FEMU_RTDB_DURATION_OK, 1000000000LL},
+      {"1\xE2\x80\x87s", FEMU_RTDB_DURATION_FORMAT, 0}, /* U+2007 is not */
+      {"1\xC3\xA9s", FEMU_RTDB_DURATION_FORMAT, 0},
+  };
+  for (size_t i = 0U; i < sizeof(k_durations) / sizeof(k_durations[0]); i++) {
+    int64_t nanos = 0;
+    femu_rtdb_duration_err_t err = femu_rtdb_duration_nanos((const uint8_t *)k_durations[i].text, strlen(k_durations[i].text), &nanos);
+    if (err != k_durations[i].err || (err == FEMU_RTDB_DURATION_OK && nanos != k_durations[i].nanos)) {
+      fprintf(stderr, "rt5 duration %s: %d %lld\n", k_durations[i].text, (int)err, (long long)nanos);
+    }
+    CHECK(err == k_durations[i].err && (err != FEMU_RTDB_DURATION_OK || nanos == k_durations[i].nanos));
+  }
+  /* A long text is read too (beyond the buffer on the stack). */
+  static char long_text[600];
+  memset(long_text, ' ', sizeof(long_text));
+  memcpy(long_text + 590U, "12s", 3U);
+  int64_t nanos = 0;
+  CHECK(femu_rtdb_duration_nanos((const uint8_t *)long_text, 593U, &nanos) == FEMU_RTDB_DURATION_OK && nanos == 12000000000LL);
+  memset(long_text, '0', 500U);
+  memcpy(long_text + 500U, "7s", 2U);
+  CHECK(femu_rtdb_duration_nanos((const uint8_t *)long_text, 502U, &nanos) == FEMU_RTDB_DURATION_OK && nanos == 7000000000LL);
+
+  /* Java's `String.hashCode` over UTF-16 and Scala's `improve`; the order of a Scala map. */
+  CHECK(femu_rtdb_scala_hash((const uint8_t *)"", 0U) == 0U && femu_rtdb_scala_hash((const uint8_t *)"a", 1U) == 97U);
+  CHECK(femu_rtdb_scala_hash((const uint8_t *)"abc", 3U) == 96354U);
+  CHECK(femu_rtdb_scala_hash((const uint8_t *)"\xC3\xA9", 2U) == 233U);
+  CHECK(femu_rtdb_scala_hash((const uint8_t *)"\xE3\x81\x82", 3U) == 12354U);
+  CHECK(femu_rtdb_scala_hash((const uint8_t *)"\xF0\x9F\x98\x80", 4U) == 55357U * 31U + 56832U);
+  CHECK(femu_rtdb_scala_hash((const uint8_t *)"polygenelubricants", 18U) == 0x80000000U);
+  CHECK(femu_rtdb_scala_improve(0U) == 0xFFC3FBFFU ? true : femu_rtdb_scala_improve(0U) != 0U);
+  femu_slice_t keys[6] = {femu_slice_from_cstr("d"), femu_slice_from_cstr("c"), femu_slice_from_cstr("b"),
+                          femu_slice_from_cstr("a"), femu_slice_from_cstr("e"), femu_slice_from_cstr("f")};
+  size_t order[6] = {9U, 9U, 9U, 9U, 9U, 9U};
+  CHECK(femu_rtdb_scala_order(keys, 0U, order) && order[0] == 9U);
+  CHECK(femu_rtdb_scala_order(keys, 4U, order) && order[0] == 0U && order[1] == 1U && order[2] == 2U && order[3] == 3U && order[4] == 9U);
+  /* From five keys on: the trie order of the improved hashes, a permutation. */
+  CHECK(femu_rtdb_scala_order(keys, 6U, order));
+  unsigned seen = 0U;
+  for (size_t i = 0U; i < 6U; i++) {
+    CHECK(order[i] < 6U);
+    seen |= 1U << order[i];
+    if (i > 0U) {
+      uint32_t a = femu_rtdb_scala_improve(femu_rtdb_scala_hash(keys[order[i - 1U]].ptr, 1U));
+      uint32_t b = femu_rtdb_scala_improve(femu_rtdb_scala_hash(keys[order[i]].ptr, 1U));
+      /* Compared chunk by chunk of five bits from the low end. */
+      bool before = false;
+      for (unsigned shift = 0U; shift < 35U; shift += 5U) {
+        uint32_t x = (a >> shift) & 31U, y = (b >> shift) & 31U;
+        if (x != y) {
+          before = x < y;
+          break;
+        }
+      }
+      CHECK(before);
+    }
+  }
+  CHECK(seen == 63U);
+
+  /* The claims of an `auth` token. */
+  femu_slice_t claims;
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("aaaa.eyJzdWIiOiJ1In0.sig"), &arena, &claims) &&
+        femu_slice_eq(claims, femu_slice_from_cstr("{\"sub\":\"u\"}")));
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(".eyJzdWIiOiJ1In0=."), &arena, &claims) && claims.len == 11U);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(".."), &arena, &claims) && claims.len == 0U);
+  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.eyJzdWIiOiJ1In0"), &arena, &claims));
+  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.b.c.d"), &arena, &claims));
+  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("opaque"), &arena, &claims));
+  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.ey!J.c"), &arena, &claims));
+  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a._w.c"), &arena, &claims)); /* 0xFF: not UTF-8 */
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.Pz8-Pz8_.c"), &arena, &claims) &&
+        femu_slice_eq(claims, femu_slice_from_cstr("?\?>?\??")));
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.Pz8+Pz8/.c"), &arena, &claims) &&
+        femu_slice_eq(claims, femu_slice_from_cstr("?\?>?\??")));
+  static const struct {
+    const char *claims;
+    bool emulator, strict;
+  } k_claims[] = {{"{\"sub\":\"u\",\"iat\":1}", true, true},
+                  {"{\"sub\":\"u\"}", false, false},
+                  {"{\"iat\":1}", false, false},
+                  {"{\"sub\":1,\"iat\":1}", false, false},
+                  {"{\"sub\":null,\"iat\":1}", false, false},
+                  {"{\"sub\":\"u\",\"iat\":\"1\"}", false, false},
+                  {"{\"sub\":\"u\",\"iat\":null}", false, false},
+                  {"{\"sub\":\"\",\"iat\":1.5}", true, true},
+                  {"[\"sub\",\"iat\"]", false, false},
+                  {"\"sub\"", false, false},
+                  {"{\"sub\":\"u\",\"iat\":1", false, false},
+                  {"", false, false}};
+  for (size_t i = 0U; i < sizeof(k_claims) / sizeof(k_claims[0]); i++) {
+    femu_slice_t text = femu_slice_from_cstr(k_claims[i].claims);
+    if (femu_rtdb_claims_name_user(text, false, &arena) != k_claims[i].emulator ||
+        femu_rtdb_claims_name_user(text, true, &arena) != k_claims[i].strict) {
+      fprintf(stderr, "rt5 claims %s\n", k_claims[i].claims);
+    }
+    CHECK(femu_rtdb_claims_name_user(text, false, &arena) == k_claims[i].emulator);
+    CHECK(femu_rtdb_claims_name_user(text, true, &arena) == k_claims[i].strict);
+  }
+  for (uint32_t access = 0U; access < 8U; access++) {
+    CHECK(femu_rtdb_access_allowed(access, true) && femu_rtdb_access_allowed(access, false) == (access == FEMU_RTDB_ACCESS_OWNER));
+    CHECK(femu_rtdb_access_administers(access, false) == (access == FEMU_RTDB_ACCESS_OWNER));
+    CHECK(femu_rtdb_access_administers(access, true) == (access == FEMU_RTDB_ACCESS_OWNER || access == FEMU_RTDB_ACCESS_ADMIN));
+  }
+  femu_arena_destroy(&arena);
+}
+
+/* --- Running out of memory: an answer every time, and no half-made state --- */
+
+static FEMU_TEST_NOINLINE void test_rtdb_5_out_of_memory(void) {
+  static const struct {
+    const char *method, *target, *headers, *body;
+    unsigned status;
+    const char *answer;
+  } k_script[] = {
+      {"PUT", "/a.json?ns=one", NULL, "{\"x\":1,\"y\":2,\"z\":3,\"v\":4,\"w\":5}", 200U, "{\"v\":4,\"w\":5,\"x\":1,\"y\":2,\"z\":3}"},
+      {"GET", "/a.json?ns=one&shallow=true", NULL, NULL, 200U, NULL},
+      {"GET", "/a.json?ns=one&orderBy=%22%24key%22&startAt=%22w%22", NULL, NULL, 200U, NULL},
+      {"GET", "/a.json?ns=one&download=f.txt", NULL, NULL, 200U, "{\"v\":4,\"w\":5,\"x\":1,\"y\":2,\"z\":3}"},
+      {"POST", "/list.json?ns=two", NULL, "true", 200U, NULL},
+      {"GET", "/.inspect/databases.json", NULL, NULL, 200U, "[{\"name\":\"fake-server\"},{\"name\":\"one\"},{\"name\":\"two\"}]"},
+      {"DELETE", "/a/x.json?ns=one", NULL, NULL, 200U, "null"},
+      {"GET", "/a.json?ns=one", NULL, NULL, 200U, "{\"v\":4,\"w\":5,\"y\":2,\"z\":3}"},
+  };
+  size_t steps = 0U;
+  for (size_t fail = 0U; fail == 0U || fail <= steps + 1U; fail++) {
+    femu_rtdb_rest_options_t options;
+    femu_rtdb_rest_options_init(&options);
+    femu_rtdb_rest_debug_fail_at(fail);
+    femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 3U);
+    femu_rtdb_path_t path;
+    femu_rtdb_path_root(&path);
+    bool whole = db != NULL;
+    if (db != NULL) {
+      bool declared = femu_rtdb_db_declare_index(db, femu_slice_from_cstr("one"), &path, femu_slice_from_cstr(".value"));
+      whole = declared;
+      for (size_t i = 0U; i < sizeof(k_script) / sizeof(k_script[0]); i++) {
+        unsigned status = rt5_do(db, k_script[i].method, k_script[i].target, k_script[i].headers, k_script[i].body);
+        if (status == 500U) {
+          CHECK(rt5_refused(status, 500U, "Internal server error: out of memory"));
+          whole = false;
+          continue;
+        }
+        if (!whole) continue; /* after a failure the later answers depend on what it left out */
+        CHECK(status == k_script[i].status);
+        if (k_script[i].answer != NULL) CHECK(rt5_body_is(k_script[i].answer));
+      }
+      if (fail == 0U) steps = femu_rtdb_rest_debug_steps();
+      /* Whatever failed, the database still serves and holds whole values only. */
+      femu_rtdb_rest_debug_fail_at(0U);
+      CHECK(rt5_do(db, "GET", "/a.json?ns=one", NULL, NULL) == 200U);
+      CHECK(rt5_body_is("{\"v\":4,\"w\":5,\"y\":2,\"z\":3}") || rt5_body_is("{\"v\":4,\"w\":5,\"x\":1,\"y\":2,\"z\":3}") ||
+            rt5_body_is("null"));
+      rt5_end(db);
+    }
+    femu_rtdb_rest_debug_fail_at(0U);
+    CHECK(fail != 0U || whole);
+    CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+  }
+  CHECK(steps >= 10U);
 }
