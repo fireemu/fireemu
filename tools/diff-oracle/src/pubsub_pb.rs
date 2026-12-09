@@ -205,14 +205,14 @@ fn crafted(cases: &mut Vec<(&'static str, &'static str, Vec<u8>)>) {
         // ListValue.values = 1 (Value), Value.list_value = 6 (ListValue): two messages per pair.
         let mut body = Vec::new();
         for i in 0..levels {
-            let number = if i % 2 == 0 { 1 } else { 6 };
+            let number = if (levels - 1 - i) % 2 == 0 { 1 } else { 6 };
             body = nested(number, 1, &body);
         }
         cases.push(("recursion", "google.protobuf.ListValue", body));
         // Struct.fields = 1 (map entry), entry value = 2 (Value), Value.struct_value = 5 (Struct).
         let mut body = Vec::new();
         for i in 0..levels {
-            let number = [1u64, 2, 5][i % 3];
+            let number = [1u64, 2, 5][(levels - 1 - i) % 3];
             body = nested(number, 1, &body);
         }
         cases.push(("recursion", "google.protobuf.Struct", body));
@@ -222,7 +222,7 @@ fn crafted(cases: &mut Vec<(&'static str, &'static str, Vec<u8>)>) {
         cases.push(("recursion", "google.protobuf.ListValue", {
             let mut body = vec![0xa0, 0x1f, 0x01]; // unknown varint field 500
             for i in 0..levels {
-                let number = if i % 2 == 0 { 1 } else { 6 };
+                let number = if (levels - 1 - i) % 2 == 0 { 1 } else { 6 };
                 body = nested(number, 1, &body);
             }
             body
