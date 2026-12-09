@@ -12,7 +12,9 @@
   X(test_mut_firestore_request_query)       \
   X(test_mut_firestore_auto_id_and_doubles) \
   X(test_mut_firestore_query_limits)        \
-  X(test_mut_firestore_value_limits)
+  X(test_mut_firestore_value_limits)        \
+  X(test_mut_firestore_query_shape)         \
+  X(test_mut_firestore_token_audience)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1182,5 +1184,122 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_value_limits(void) {
   CHECK(mf_req(&e, "PATCH", FSC_DOCS "/vl/t", "",
                "{\"fields\":{\"a\":{\"timestampValue\":\"0001-01-01T00:00:00Z\"},"
                "\"b\":{\"timestampValue\":\"9999-12-31T23:59:59.999999999Z\"}}}") == 200U);
+  mf_env_destroy(&e);
+}
+
+/* --- Query validation: filter nesting, OR with NOT_IN, implicit order of inequalities, cursor length --- */
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_query_shape(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+
+  /* NOT_IN with an OR of one distinct filter is allowed (the OR is that filter), with two it is not. */
+#define MF_NOT_IN(f) \
+  "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" f "\"},\"op\":\"NOT_IN\",\"value\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}}}"
+  CHECK(mf_where(&e, MF_AND(MF_NOT_IN("n") "," MF_OR(MF_EQ("a")))) == 200U);
+  CHECK(mf_where(&e, MF_AND(MF_NOT_IN("n") "," MF_OR(MF_EQ("a") "," MF_EQ("a")))) == 200U);
+  CHECK(mf_where(&e, MF_AND(MF_NOT_IN("n") "," MF_OR(MF_EQ("a") "," MF_EQ("b")))) == 400U);
+#undef MF_NOT_IN
+
+  /* Inequality fields join the order in field path order, not in the order the filters name them. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/iq/d1", "", "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"integerValue\":\"2\"}}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/iq/d2", "", "{\"fields\":{\"a\":{\"integerValue\":\"2\"},\"b\":{\"integerValue\":\"1\"}}}") == 200U);
+#define MF_GT(f) "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" f "\"},\"op\":\"GREATER_THAN\",\"value\":{\"integerValue\":\"0\"}}}"
+  static const char *const kIneq[] = {MF_AND(MF_GT("b") "," MF_GT("a")), MF_AND(MF_GT("a") "," MF_GT("b"))};
+  for (size_t i = 0U; i < 2U; i++) {
+    char body[1024];
+    (void)snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"iq\"}],\"where\":%s}}", kIneq[i]);
+    CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body) == 200U);
+    const char *d1 = strstr((const char *)e.rb.ptr, "/iq/d1\"");
+    const char *d2 = strstr((const char *)e.rb.ptr, "/iq/d2\"");
+    CHECK(d1 != NULL && d2 != NULL && d1 < d2);
+  }
+  /* Three of them, named last to first, order the same way: by a, then b, then c. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/iq/d1", "",
+               "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"integerValue\":\"2\"},\"c\":{\"integerValue\":\"2\"}}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/iq/d2", "",
+               "{\"fields\":{\"a\":{\"integerValue\":\"2\"},\"b\":{\"integerValue\":\"1\"},\"c\":{\"integerValue\":\"1\"}}}") == 200U);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "",
+               "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"iq\"}],\"where\":" MF_AND(MF_GT("c") "," MF_GT("b") "," MF_GT("a")) "}}") ==
+        200U);
+  {
+    const char *d1 = strstr((const char *)e.rb.ptr, "/iq/d1\"");
+    const char *d2 = strstr((const char *)e.rb.ptr, "/iq/d2\"");
+    CHECK(d1 != NULL && d2 != NULL && d1 < d2);
+  }
+#undef MF_GT
+
+  /* A cursor holds at most one value per clause of the effective order (here `a`, then `__name__`). */
+  static const struct {
+    const char *values;
+    uint16_t status;
+  } kCursor[] = {
+      {"{\"integerValue\":\"1\"}", 200U},
+      {"{\"integerValue\":\"1\"},{\"referenceValue\":\"projects/p1/databases/(default)/documents/iq/d1\"}", 200U},
+      {"{\"integerValue\":\"1\"},{\"referenceValue\":\"projects/p1/databases/(default)/documents/iq/d1\"},{\"integerValue\":\"1\"}",
+       400U},
+  };
+  for (size_t i = 0U; i < sizeof(kCursor) / sizeof(kCursor[0]); i++) {
+    for (int end = 0; end < 2; end++) {
+      char body[1024];
+      (void)snprintf(body, sizeof(body),
+                     "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"iq\"}],\"orderBy\":[" MF_ORD("a", "ASCENDING")
+                     "],\"%s\":{\"values\":[%s]}}}",
+                     end ? "endAt" : "startAt", kCursor[i].values);
+      uint16_t st = mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body);
+      if (st != kCursor[i].status) fprintf(stderr, "  cursor row %zu/%d: %u %.*s\n", i, end, (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+      CHECK(st == kCursor[i].status);
+    }
+  }
+
+  /* A filter's timestamp may be the last second of year 9999. */
+  CHECK(mf_where(&e, "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"t\"},\"op\":\"LESS_THAN\",\"value\":"
+                     "{\"timestampValue\":\"9999-12-31T23:59:59.999999999Z\"}}}") == 200U);
+  CHECK(mf_where(&e, "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"t\"},\"op\":\"GREATER_THAN\",\"value\":"
+                     "{\"timestampValue\":\"0001-01-01T00:00:00Z\"}}}") == 200U);
+  /* `z` inside a plain segment, and a plain segment of one `z`. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/iq/d1", "mask.fieldPaths=az", NULL) == 200U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/iq/d1", "mask.fieldPaths=z.zz", NULL) == 200U);
+  mf_env_destroy(&e);
+}
+
+/* --- The project a token must name: from the path of a REST request, the resource of a gRPC one --- */
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_token_audience(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  e.svc.project_id = femu_slice_from_cstr("p1");
+  static const char kNone[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+  const char *tok_x = it_unsigned(&e.arena, kNone, "{\"aud\":\"x\",\"sub\":\"u1\"}");
+  const char *tok_p1 = it_unsigned(&e.arena, kNone, "{\"aud\":\"p1\",\"sub\":\"u1\"}");
+  const char *tok_other = it_unsigned(&e.arena, kNone, "{\"aud\":\"other-proj\",\"sub\":\"u1\"}");
+  static char h_x[1024], h_p1[1024];
+  (void)snprintf(h_x, sizeof(h_x), "Bearer %s", tok_x);
+  (void)snprintf(h_p1, sizeof(h_p1), "Bearer %s", tok_p1);
+  femu_http_header_t hx = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(h_x)};
+  femu_http_header_t hp = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(h_p1)};
+  femu_http_header_t xh[16];
+  size_t xhc = 0U;
+  femu_slice_t body;
+  femu_slice_t empty = femu_slice_from_cstr("");
+  /* A one-character project names that project: x's token passes, p1's does not. */
+  static const char kX[] = "/v1/projects/x/databases/(default)/documents/c/d";
+  uint16_t sx = m6_dispatch_req(&e.svc, &e.arena, e.now, "GET", kX, "", &hx, 1U, empty, xh, &xhc, &body);
+  uint16_t sp = m6_dispatch_req(&e.svc, &e.arena, e.now, "GET", kX, "", &hp, 1U, empty, xh, &xhc, &body);
+  if (sx == 401U || sp != 401U) fprintf(stderr, "  /v1/projects/x: %u %u\n", (unsigned)sx, (unsigned)sp);
+  CHECK(sx != 401U && sp == 401U);
+  /* An empty project segment names none: the emulator's own project is the audience. */
+  static const char kEmpty[] = "/v1/projects//databases/(default)/documents/c/d";
+  uint16_t ep = m6_dispatch_req(&e.svc, &e.arena, e.now, "GET", kEmpty, "", &hp, 1U, empty, xh, &xhc, &body);
+  uint16_t ex = m6_dispatch_req(&e.svc, &e.arena, e.now, "GET", kEmpty, "", &hx, 1U, empty, xh, &xhc, &body);
+  if (ep == 401U || ex != 401U) fprintf(stderr, "  empty project: %u %u\n", (unsigned)ep, (unsigned)ex);
+  CHECK(ep != 401U && ex == 401U);
+  /* gRPC: `projects/other-proj` with nothing after it still names other-proj. */
+  uint8_t pb[200];
+  size_t n = m5_pb_cstr(pb, 1U, "projects/other-proj");
+  uint32_t go = aud_grpc(&e.svc, &e.arena, "/google.firestore.v1.Firestore/GetDocument", tok_other, pb, n);
+  uint32_t gp = aud_grpc(&e.svc, &e.arena, "/google.firestore.v1.Firestore/GetDocument", tok_p1, pb, n);
+  if (go == 16U || gp != 16U) fprintf(stderr, "  grpc projects/other-proj: %u %u\n", (unsigned)go, (unsigned)gp);
+  CHECK(go != 16U && gp == 16U);
   mf_env_destroy(&e);
 }

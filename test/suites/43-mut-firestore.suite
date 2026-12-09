@@ -10,3 +10,5 @@ test_mut_firestore_request_query
 test_mut_firestore_auto_id_and_doubles
 test_mut_firestore_query_limits
 test_mut_firestore_value_limits
+test_mut_firestore_query_shape
+test_mut_firestore_token_audience
