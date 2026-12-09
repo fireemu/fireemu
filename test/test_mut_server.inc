@@ -22,7 +22,8 @@
   X(test_mut_server_fn_timeout_log) \
   X(test_mut_server_last_header_fields) \
   X(test_mut_server_fn_startup_admission) \
-  X(test_mut_server_fn_callable_verified_headers)
+  X(test_mut_server_fn_callable_verified_headers) \
+  X(test_mut_server_h2_held_all_slots)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -850,7 +851,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_held_writes(void) {
   CHECK(femu_services_tx_wait_count(&srv.services) == 1U);
 
   /* `b` sends its next request while held. */
-  static const char kNext[] = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  static const char kNext[] = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
   m7_send_all(&srv, b, kNext, sizeof(kNext) - 1U);
   CHECK(fsw_poll(&srv, b, resp, sizeof(resp), 150) == 0U);
   CHECK(fsw_held_count(&srv) == 1U);
@@ -858,15 +859,27 @@ static FEMU_TEST_NOINLINE void test_mut_server_held_writes(void) {
   snprintf(body, sizeof(body),
            "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
            "\"fields\":{\"v\":{\"integerValue\":\"3\"}}}}]}", tok);
-  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", body, resp, sizeof(resp));
-  CHECK(strstr((const char *)resp, "200 OK") != NULL);
-  size_t got = fsw_poll(&srv, b, resp, sizeof(resp), 2000);
+  /* The reactor turn that takes the holder's commit answers `b` (both requests, kept alive) and sends the answers
+   * at once: they are read without turning the reactor again. */
+  int holder = fsw_send(&srv, fport, "POST", FSW_DOCS ":commit", body);
+  for (int spin = 0; spin < 200 && fsw_held_count(&srv) > 0U; spin++) (void)femu_server_step(&srv, 1);
+  CHECK(fsw_held_count(&srv) == 0U);
+  size_t got = 0U;
+  for (int spin = 0; spin < 50; spin++) {
+    ssize_t r = read(b, resp + got, sizeof(resp) - 1U - got);
+    if (r > 0) got += (size_t)r;
+    struct timespec ts = {0, 1000000L};
+    nanosleep(&ts, NULL);
+  }
+  resp[got] = '\0';
   CHECK(got > 0U && strncmp((const char *)resp, "HTTP/1.1 200 OK\r\n", 17U) == 0 &&
         strstr((const char *)resp, "commitTime") != NULL);
   const char *second = strstr((const char *)resp + 1, "HTTP/1.1 ");
   CHECK(second != NULL && strncmp(second, "HTTP/1.1 200 OK\r\n", 17U) == 0 &&
         strstr(second, "\"emulator\":\"firestore\"") != NULL);
   close(b);
+  CHECK(fsw_poll(&srv, holder, resp, sizeof(resp), 2000) > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  close(holder);
   CHECK(fsw_held_count(&srv) == 0U && femu_services_tx_wait_count(&srv.services) == 0U);
   femu_server_destroy(&srv);
 }
@@ -1160,4 +1173,98 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_callable_verified_headers(void
   CHECK(strstr((const char *)resp, "\"x-fireemu-verified-appcheck\":\"") != NULL);
   femu_server_destroy(&srv);
   ms_fake_fn_cleanup(&f);
+}
+
+/* --- `retry_tx_lock_waiters`: every stream slot of an h2c connection --- */
+
+/* A unary gRPC Commit of `tx/counter` (no fields) on stream `sid`, ending the stream. */
+static size_t ms_grpc_commit_frames(uint8_t *out, uint32_t sid) {
+  static const char kDb[] = "projects/demo-txw/databases/(default)";
+  static const char kName[] = FSW_NAME "/tx/counter";
+  uint8_t pb[256];
+  size_t p = 0U;
+  pb[p++] = 0x0AU;
+  pb[p++] = (uint8_t)(sizeof(kDb) - 1U);
+  memcpy(pb + p, kDb, sizeof(kDb) - 1U);
+  p += sizeof(kDb) - 1U;
+  pb[p++] = 0x12U; /* writes */
+  pb[p++] = (uint8_t)(2U + 2U + sizeof(kName) - 1U);
+  pb[p++] = 0x0AU; /* update */
+  pb[p++] = (uint8_t)(2U + sizeof(kName) - 1U);
+  pb[p++] = 0x0AU; /* name */
+  pb[p++] = (uint8_t)(sizeof(kName) - 1U);
+  memcpy(pb + p, kName, sizeof(kName) - 1U);
+  p += sizeof(kName) - 1U;
+  uint8_t hb[128];
+  size_t b = oh_common_fields(hb);
+  size_t fp = oh_headers_frame(out, sid, hb, b);
+  femu_h2_write_frame_header(out + fp, (uint32_t)(5U + p), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, sid);
+  femu_grpc_write_frame_header(out + fp + 9U, 0U, (uint32_t)p);
+  memcpy(out + fp + 14U, pb, p);
+  return fp + 14U + p;
+}
+
+/* Eight unary Commits held at once on one connection (every stream slot, the last included) all go through once the
+ * holder commits, and their answers are sent without waiting for another event. */
+static FEMU_TEST_NOINLINE void test_mut_server_h2_held_all_slots(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t fport = srv.bound_firestore_port;
+  static uint8_t resp[8192], out[8192], in[65536];
+  char tok[128], body[512];
+  fsw_http(&srv, fport, "POST", FSW_DOCS ":commit",
+           "{\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\",\"fields\":{\"v\":{\"integerValue\":\"0\"}}}}]}",
+           resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+
+  size_t op = 0U;
+  memcpy(out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24U);
+  op += 24U;
+  femu_h2_write_frame_header(out + op, 0U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  op += 9U;
+  for (uint32_t s = 0U; s < FEMU_H2_MAX_CONCURRENT_STREAMS; s++) op += ms_grpc_commit_frames(out + op, 2U * s + 1U);
+  int fd = m7_connect_loopback(fport);
+  m7_send_all(&srv, fd, (const char *)out, op);
+  size_t got = 0U;
+  for (int spin = 0; spin < 100 && fsw_held_count(&srv) < FEMU_H2_MAX_CONCURRENT_STREAMS; spin++) {
+    (void)femu_server_step(&srv, 1);
+    ssize_t r = read(fd, in + got, sizeof(in) - got);
+    if (r > 0) got += (size_t)r;
+  }
+  CHECK(fsw_held_count(&srv) == FEMU_H2_MAX_CONCURRENT_STREAMS);
+  size_t last = FEMU_SERVER_MAX_CONNS;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
+    if (srv.conns[i].active && srv.conns[i].proto == FEMU_CONN_PROTO_H2C) last = i;
+  }
+  CHECK(last < FEMU_SERVER_MAX_CONNS && srv.conns[last].h2_streams[FEMU_H2_MAX_CONCURRENT_STREAMS - 1U].paused_tx_lock);
+
+  snprintf(body, sizeof(body),
+           "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/tx/counter\","
+           "\"fields\":{\"v\":{\"integerValue\":\"3\"}}}}]}", tok);
+  /* The reactor turn that takes the holder's commit retries them all; the answers are on the wire after it, read
+   * without turning the reactor again. */
+  int holder = fsw_send(&srv, fport, "POST", FSW_DOCS ":commit", body);
+  for (int spin = 0; spin < 200 && fsw_held_count(&srv) > 0U; spin++) (void)femu_server_step(&srv, 1);
+  CHECK(fsw_held_count(&srv) == 0U);
+  for (int spin = 0; spin < 50; spin++) {
+    ssize_t r = read(fd, in + got, sizeof(in) - got);
+    if (r > 0) got += (size_t)r;
+    struct timespec ts = {0, 1000000L};
+    nanosleep(&ts, NULL);
+  }
+  ms_h2_stream_t st[FEMU_H2_MAX_CONCURRENT_STREAMS];
+  ms_h2_streams(in, got, st, FEMU_H2_MAX_CONCURRENT_STREAMS);
+  for (size_t s = 0U; s < FEMU_H2_MAX_CONCURRENT_STREAMS; s++) {
+    CHECK(st[s].ended && !st[s].rst && st[s].data_frames == 1U);
+  }
+  CHECK(fsw_poll(&srv, holder, resp, sizeof(resp), 2000) > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  close(holder);
+  close(fd);
+  femu_server_destroy(&srv);
 }
