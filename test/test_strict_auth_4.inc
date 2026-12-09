@@ -11,6 +11,7 @@
   X(test_strict_auth_4_restore_revives_tenant) \
   X(test_strict_auth_4_one_derivation)        \
   X(test_strict_auth_4_refresh_tampering)     \
+  X(test_strict_auth_4_refresh_tampering_table) \
   X(test_strict_auth_4_batch_create_scope)    \
   X(test_strict_auth_4_batch_create_size)     \
   X(test_strict_auth_4_imported_key_secrecy)
@@ -232,13 +233,15 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch(void) {
   const char *tok3 = sa2_member(&e, "idToken");
   CHECK(strcmp(sa4_token_epoch(&e, tok3), epoch) != 0 && strcmp(sa4_token_epoch(&e, tok3), epoch2) != 0);
   CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok3, NULL)) == 200U);
+  char first_epoch[65];
+  snprintf(first_epoch, sizeof(first_epoch), "%s", epoch);
   sac_close(&e);
 
   /* Another session's epoch for the same counters differs (it is keyed on the session's secret). */
   sat_open(&e, SAC_STRICT);
   sa4_admin_create(&e, NULL, "victim", "v@example.com");
   CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  CHECK(strcmp(sa4_token_epoch(&e, sa2_member(&e, "idToken")), epoch) != 0);
+  CHECK(strlen(first_epoch) == 64U && strcmp(sa4_token_epoch(&e, sa2_member(&e, "idToken")), first_epoch) != 0);
   sac_close(&e);
 
   /* The emulator profile: no epoch in the token, and a token made elsewhere without one is taken as before; one that
@@ -398,11 +401,15 @@ static const char *sa4_join(sac_env_t *e, const sa4_parts_t *parts) {
   for (size_t i = 0U; i < parts->count; i++) cap += strlen(parts->part[i]) + 1U;
   char *out = (char *)femu_arena_alloc(&e->arena, cap);
   CHECK(out != NULL);
-  out[0] = '\0';
+  size_t at = 0U;
   for (size_t i = 0U; i < parts->count; i++) {
-    if (i > 0U) strcat(out, ".");
-    strcat(out, parts->part[i]);
+    size_t len = strlen(parts->part[i]);
+    if (i > 0U) out[at++] = '.';
+    memcpy(out + at, parts->part[i], len);
+    at += len;
   }
+  CHECK(at < cap);
+  out[at] = '\0';
   return out;
 }
 
@@ -488,9 +495,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_refresh_tampering(void) {
   /* The tenant's token in the project (its prefix cut), and the project's in the tenant (the prefix put on). */
   changed[n++] = strstr(rt_a, ".rt.") + 1;
   {
-    char *prefixed = (char *)femu_arena_alloc(&e.arena, strlen(rt_p) + strlen(pa.part[1]) + strlen(pa.part[2]) + 8U);
+    char *prefixed = (char *)femu_arena_alloc(&e.arena, 4096U);
     CHECK(prefixed != NULL);
-    sprintf(prefixed, "t.%s.%s.%s", pa.part[1], pa.part[2], rt_p);
+    snprintf(prefixed, 4096U, "t.%s.%s.%s", pa.part[1], pa.part[2], rt_p);
     changed[n++] = prefixed;
   }
   /* Another account of the same tenant, and of the project. */
@@ -525,9 +532,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_refresh_tampering(void) {
     changed[n++] = sa4_with_part(&e, tokens[t], last, one);
     changed[n++] = sa4_with_part(&e, tokens[t], last, "");
     changed[n++] = sa4_with_part(&e, tokens[t], last, NULL);
-    char *longer = (char *)femu_arena_alloc(&e.arena, len + 2U);
+    char *longer = (char *)femu_arena_alloc(&e.arena, 4096U);
     CHECK(longer != NULL);
-    sprintf(longer, "%sA", mac);
+    snprintf(longer, 4096U, "%sA", mac);
     changed[n++] = sa4_with_part(&e, tokens[t], last, longer);
   }
   changed[n++] = sa4_with_part(&e, rt_p, 4U, ppo.part[4]);
@@ -545,13 +552,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_refresh_tampering(void) {
   /* Another account's password session given this session's part (the same account's, issued in the same second,
      would be the custom session's own token). */
   {
-    char *grown = (char *)femu_arena_alloc(&e.arena, strlen(rt_p_other) + strlen(pc.part[4]) + strlen(pc.part[5]) + 4U);
+    char *grown = (char *)femu_arena_alloc(&e.arena, 4096U);
     CHECK(grown != NULL);
-    sprintf(grown, "rt.%s.%s.%s.%s.%s", ppo.part[1], ppo.part[2], ppo.part[3], pc.part[4], pc.part[5]);
+    snprintf(grown, 4096U, "rt.%s.%s.%s.%s.%s", ppo.part[1], ppo.part[2], ppo.part[3], pc.part[4], pc.part[5]);
     changed[n++] = grown;
-    grown = (char *)femu_arena_alloc(&e.arena, strlen(rt_p_other) + strlen(pc.part[4]) + 4U);
+    grown = (char *)femu_arena_alloc(&e.arena, 4096U);
     CHECK(grown != NULL);
-    sprintf(grown, "rt.%s.%s.%s.%s.%s", ppo.part[1], ppo.part[2], ppo.part[3], pc.part[4], ppo.part[4]);
+    snprintf(grown, 4096U, "rt.%s.%s.%s.%s.%s", ppo.part[1], ppo.part[2], ppo.part[3], pc.part[4], ppo.part[4]);
     changed[n++] = grown;
   }
   CHECK(n <= sizeof(changed) / sizeof(changed[0]));
@@ -585,6 +592,155 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_refresh_tampering(void) {
   const char *claims = sa3_refreshed_claims(&e, again);
   CHECK(claims != NULL && strstr(claims, "\"sign_in_provider\":\"custom\"") != NULL && strstr(claims, "\"role\":\"session\"") != NULL);
   sac_close(&e);
+}
+
+/* The rows of verification/pict/auth-refresh-tampering.tsv (`sh scripts/verify-pict.sh` keeps the file; the test
+   below checks the count). */
+static const struct {
+  const char *profile, *scope, *part, *change, *clock;
+} kSa4TamperRows[] = {
+    {"exact", "project", "mac", "flip", "same"},
+    {"exact", "tenant", "tenant", "other", "same"},
+    {"exact", "tenant", "incarnation", "other", "later"},
+    {"exact", "project", "uid", "other", "same"},
+    {"exact", "tenant", "uid", "other", "same"},
+    {"exact", "custom", "claims", "flip", "same"},
+    {"exact", "custom", "claims", "remove", "later"},
+    {"exact", "custom", "claims", "other", "same"},
+    {"exact", "project", "mac", "cut", "same"},
+    {"exact", "tenant", "mac", "empty", "same"},
+    {"strict", "custom", "mac", "remove", "same"},
+    {"strict", "tenant", "tenant", "remove", "same"},
+    {"strict", "project", "mac", "other", "later"},
+    {"strict", "tenant", "epoch", "flip", "later"},
+    {"strict", "custom", "uid", "grow", "later"},
+    {"strict", "custom", "claims", "empty", "later"},
+    {"exact", "project", "epoch", "remove", "same"},
+    {"strict", "custom", "epoch", "cut", "later"},
+    {"strict", "tenant", "issued", "other", "later"},
+    {"strict", "project", "epoch", "empty", "later"},
+    {"exact", "project", "issued", "grow", "same"},
+    {"strict", "tenant", "tenant", "cut", "later"},
+    {"exact", "tenant", "tenant", "empty", "later"},
+    {"exact", "custom", "issued", "remove", "same"},
+    {"strict", "tenant", "incarnation", "cut", "same"},
+    {"exact", "tenant", "uid", "cut", "later"},
+    {"strict", "custom", "claims", "grow", "later"},
+    {"exact", "tenant", "issued", "cut", "later"},
+    {"strict", "tenant", "epoch", "grow", "same"},
+    {"exact", "project", "mac", "grow", "later"},
+    {"strict", "tenant", "tenant", "flip", "same"},
+    {"exact", "project", "epoch", "other", "same"},
+    {"exact", "project", "uid", "empty", "later"},
+    {"strict", "custom", "issued", "flip", "later"},
+    {"exact", "tenant", "issued", "empty", "same"},
+    {"exact", "tenant", "incarnation", "grow", "same"},
+    {"exact", "tenant", "tenant", "grow", "later"},
+    {"strict", "tenant", "incarnation", "empty", "later"},
+    {"strict", "custom", "claims", "cut", "later"},
+    {"exact", "project", "uid", "remove", "same"},
+    {"strict", "custom", "uid", "flip", "later"},
+    {"strict", "tenant", "incarnation", "flip", "later"},
+    {"exact", "tenant", "incarnation", "remove", "later"},
+};
+
+/* Where `part` sits in a token of `scope` (see the shapes in test_strict_auth_4_refresh_tampering). */
+static size_t sa4_part_index(const char *scope, const char *part) {
+  static const char *const kProject[] = {"rt", "uid", "epoch", "issued", "mac"};
+  static const char *const kTenantShape[] = {"t", "tenant", "incarnation", "rt", "uid", "epoch", "issued", "mac"};
+  static const char *const kCustom[] = {"rt", "uid", "epoch", "issued", "claims", "mac"};
+  const char *const *shape = scope[0] == 'p' ? kProject : scope[0] == 't' ? kTenantShape : kCustom;
+  size_t count = scope[0] == 'p' ? 5U : scope[0] == 't' ? 8U : 6U;
+  for (size_t i = 0U; i < count; i++) {
+    if (strcmp(shape[i], part) == 0) return i;
+  }
+  CHECK(false);
+  return 0U;
+}
+
+/* Every row of the pairwise table over profile x token scope x part x change x clock: the changed token is refused
+   and the untouched one still renews. `other` takes the part from a second token of the same shape whose every part
+   differs; `flip` changes the part's first character, `cut` drops its last, `grow` adds one (a digit to a number),
+   `empty` leaves the dots, `remove` takes the part and its dot away. */
+static FEMU_TEST_NOINLINE void test_strict_auth_4_refresh_tampering_table(void) {
+  const size_t rows = sizeof(kSa4TamperRows) / sizeof(kSa4TamperRows[0]);
+  CHECK(rows == 43U);
+  for (size_t r = 0U; r < rows; r++) {
+    const char *scope = kSa4TamperRows[r].scope, *part = kSa4TamperRows[r].part, *change = kSa4TamperRows[r].change;
+    sac_env_t e;
+    sat_open(&e, strcmp(kSa4TamperRows[r].profile, "exact") == 0 ? SAC_EXACT : SAC_STRICT);
+    sa2_trust_signers(&e);
+    int64_t now = femu_services_i128_to_ts(e.c.now).seconds;
+    const char *mine = NULL, *other = NULL;
+    if (scope[0] == 't') {
+      const char *a = sat_create(&e, kSa4Tenant);
+      const char *b = sat_create(&e, kSa4Tenant);
+      (void)sa3_victim(&e, a, "victim", "v@example.com", &mine);
+      sa2_at(&e, now + 7, 0U);
+      sa4_admin_create(&e, b, "other", "o@example.com");
+      CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, b, "accounts:update"), "{\"localId\":\"other\",\"password\":\"password123\"}") == 200U);
+      CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "o@example.com", b)) == 200U);
+      other = sa2_member(&e, "refreshToken");
+    } else {
+      sa4_admin_create(&e, NULL, "victim", "v@example.com");
+      sa4_admin_create(&e, NULL, "other", "o@example.com");
+      CHECK(sac_owner_post(&e, kSa3Update, "{\"localId\":\"other\",\"password\":\"password123\"}") == 200U);
+      if (scope[0] == 'p') {
+        CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+        mine = sa2_member(&e, "refreshToken");
+        sa2_at(&e, now + 7, 0U);
+        CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "o@example.com", NULL)) == 200U);
+        other = sa2_member(&e, "refreshToken");
+      } else {
+        CHECK(sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, kSa2Rs256,
+                                                  sa2_ct_claims(&e, kSa2OwnSigner, "\"victim\"", now, 3600, ",\"claims\":{\"role\":\"session\"}"),
+                                                  &kSa2TestSigner)) == 200U);
+        mine = sa2_member(&e, "refreshToken");
+        sa2_at(&e, now + 7, 0U);
+        CHECK(sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, kSa2Rs256,
+                                                  sa2_ct_claims(&e, kSa2OwnSigner, "\"other\"", now + 7, 3600, ",\"claims\":{\"role\":\"admin\"}"),
+                                                  &kSa2TestSigner)) == 200U);
+        other = sa2_member(&e, "refreshToken");
+      }
+    }
+    sa2_at(&e, now, 0U);
+    size_t at = sa4_part_index(scope, part);
+    sa4_parts_t pm = sa4_split(&e, mine), po = sa4_split(&e, other);
+    CHECK(pm.count == po.count && at < pm.count);
+    const char *was = pm.part[at];
+    size_t len = strlen(was);
+    bool number = strcmp(part, "incarnation") == 0 || strcmp(part, "epoch") == 0 || strcmp(part, "issued") == 0;
+    const char *changed = NULL;
+    if (strcmp(change, "other") == 0) {
+      CHECK(strcmp(was, po.part[at]) != 0);
+      changed = sa4_with_part(&e, mine, at, po.part[at]);
+    } else if (strcmp(change, "flip") == 0) {
+      changed = sa4_with_part(&e, mine, at, sa4_flip(&e, was, 0U));
+    } else if (strcmp(change, "cut") == 0) {
+      char *cut = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(was));
+      CHECK(len > 0U);
+      cut[len - 1U] = '\0';
+      changed = sa4_with_part(&e, mine, at, cut);
+    } else if (strcmp(change, "grow") == 0) {
+      char *grown = (char *)femu_arena_alloc(&e.arena, 4096U);
+      CHECK(grown != NULL);
+      snprintf(grown, len + 2U, "%s%c", was, number ? '0' : 'A');
+      changed = sa4_with_part(&e, mine, at, grown);
+    } else if (strcmp(change, "empty") == 0) {
+      changed = sa4_with_part(&e, mine, at, "");
+    } else {
+      CHECK(strcmp(change, "remove") == 0);
+      changed = sa4_with_part(&e, mine, at, NULL);
+    }
+    CHECK(strcmp(changed, mine) != 0);
+    if (strcmp(kSa4TamperRows[r].clock, "later") == 0) sa2_at(&e, now + 60, 0U);
+    bool refused = sa4_refresh_refused(&e, changed);
+    if (!refused) fprintf(stderr, "row %zu: %s %s %s\n", r, scope, part, change);
+    CHECK(refused);
+    CHECK(sa2_token(&e, sa2_refresh_body(&e, mine)) == 200U && strcmp(sa2_member(&e, "user_id"), "victim") == 0);
+    CHECK(sa2_token(&e, sa2_refresh_body(&e, other)) == 200U && strcmp(sa2_member(&e, "user_id"), "other") == 0);
+    sac_close(&e);
+  }
 }
 
 /* --- batchCreate: Whose Store a Row Is Written To --- */
@@ -709,11 +865,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_size(void) {
       CHECK(!sa4_account_in(&e, NULL, "edge-1"));
     }
   }
+  /* The emulator profile: 1000 rows are taken, 1001 are not (unchanged). The rows outlive the first arena. */
+  char *rows = (char *)malloc(text.len + 1U);
+  CHECK(rows != NULL);
+  memcpy(rows, text.ptr, text.len);
+  rows[text.len] = '\0';
   sac_close(&e);
-  /* The emulator profile: 1000 rows are taken, 1001 are not (unchanged). */
   sat_open(&e, SAC_EMULATOR);
-  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, sa2_cstr(&e.arena, text)), "INVALID_ARGUMENT : at most 1000 users can be imported at once"));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, rows), "INVALID_ARGUMENT : at most 1000 users can be imported at once"));
   sac_close(&e);
+  free(rows);
 }
 
 /* --- The Keys of an Import Stay Inside --- */
