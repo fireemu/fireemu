@@ -20,6 +20,7 @@
   X(test_strict_firestore_3_decode_texts) \
   X(test_strict_firestore_3_explain_options) \
   X(test_strict_firestore_3_config_keys) \
+  X(test_strict_firestore_3_planner_reference) \
   X(test_strict_firestore_3_pict_index_gate)
 
 #define SF3_DBS "/v1/projects/p1/databases"
@@ -2068,6 +2069,182 @@ static void sf3_strip_read_times(char *s) {
     *v = 'x';
     memmove(v + 1, end, strlen(end) + 1U);
   }
+}
+
+/* A filter on `tasks`-like collections, written compactly for the planner table. */
+#define SF3_F(field, op, value) \
+  "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" field "\"},\"op\":\"" op "\",\"value\":" value "}}"
+#define SF3_AND(...) "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" __VA_ARGS__ "]}}"
+#define SF3_OR(...) "{\"compositeFilter\":{\"op\":\"OR\",\"filters\":[" __VA_ARGS__ "]}}"
+#define SF3_S(s) "{\"stringValue\":\"" s "\"}"
+#define SF3_I(i) "{\"integerValue\":\"" #i "\"}"
+#define SF3_ORDER(field, dir) "{\"field\":{\"fieldPath\":\"" field "\"},\"direction\":\"" dir "\"}"
+#define SF3_IDX(group, ...) "{\"collectionGroup\":\"" group "\",\"queryScope\":\"COLLECTION\",\"fields\":[" __VA_ARGS__ "]}"
+#define SF3_ASC(f) "{\"fieldPath\":\"" f "\",\"order\":\"ASCENDING\"}"
+#define SF3_DESC(f) "{\"fieldPath\":\"" f "\",\"order\":\"DESCENDING\"}"
+#define SF3_VEC_IDX(f, d) "{\"fieldPath\":\"" f "\",\"vectorConfig\":{\"dimension\":" #d ",\"flat\":{}}}"
+#define SF3_NEAREST                                                                                             \
+  ",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"embedding\"},\"queryVector\":{\"mapValue\":{\"fields\":{"   \
+  "\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0},"     \
+  "{\"doubleValue\":1}]}}}}},\"distanceMeasure\":\"COSINE\",\"limit\":5}"
+#define SF3_NAME_REF(id)"{\"referenceValue\":\"projects/p1/databases/(default)/documents/tasks/" id "\"}"
+
+/* Reference `tests/index.rs` (the planner's decisions: automatic indexes, merges of single-field and composite indexes,
+ * the disjunctions of an `or`, the document name, vector indexes), observed through the strict profile: a served
+ * query's plan-only explain names its indexes in DNF order (a merge lists its members); a refused one answers
+ * FAILED_PRECONDITION. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_planner_reference(void) {
+  static const struct {
+    const char *file;   /* firestore.indexes.json, or NULL */
+    const char *coll;   /* the collection */
+    const char *where;  /* NULL: no filter */
+    const char *order;  /* NULL: no order */
+    const char *extra;  /* more structured query members (",\"findNearest\":..."), or "" */
+    const char *used;   /* the indexesUsed properties in order joined by "|", or NULL when refused */
+  } k_rows[] = {
+      /* production_merges_single_field_indexes_for_scalar_equality_queries */
+      {NULL, "tasks", SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("owner", "EQUAL", SF3_S("u1"))), NULL, "",
+       "(owner ASC, __name__ ASC)|(state ASC, __name__ ASC)"},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_ASC("owner") "," SF3_ASC("state")) "]}", "tasks",
+       SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("owner", "EQUAL", SF3_S("u1"))), NULL, "",
+       "(owner ASC, state ASC, __name__ ASC)"},
+      {"{\"fieldOverrides\":[{\"collectionGroup\":\"tasks\",\"fieldPath\":\"owner\",\"indexes\":[]}]}", "tasks",
+       SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("owner", "EQUAL", SF3_S("u1"))), NULL, "", NULL},
+      {NULL, "tasks", SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("owner", "EQUAL", SF3_S("u1"))),
+       SF3_ORDER("__name__", "DESCENDING"), "", "(owner DESC, __name__ DESC)|(state DESC, __name__ DESC)"},
+      {"{\"fieldOverrides\":[{\"collectionGroup\":\"tasks\",\"fieldPath\":\"owner\",\"indexes\":[{\"order\":"
+       "\"ASCENDING\",\"queryScope\":\"COLLECTION\"}]}]}",
+       "tasks", SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("owner", "EQUAL", SF3_S("u1"))),
+       SF3_ORDER("__name__", "DESCENDING"), "", NULL},
+      /* firebase_policy_index_merge_stops_at_ordering_arrays_and_inequalities */
+      {NULL, "tasks", SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("owner", "EQUAL", SF3_S("u1"))),
+       SF3_ORDER("createdAt", "ASCENDING"), "", NULL},
+      {NULL, "tasks", SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("tags", "ARRAY_CONTAINS", SF3_S("t"))),
+       NULL, "", "(state ASC, __name__ ASC)|(tags ARRAY_CONTAINS, __name__ ASC)"},
+      {NULL, "tasks", SF3_AND(SF3_F("state", "EQUAL", SF3_S("open")) "," SF3_F("priority", "GREATER_THAN", SF3_I(1))),
+       NULL, "", NULL},
+      {NULL, "tasks",
+       SF3_AND(SF3_F("state", "IN", "{\"arrayValue\":{\"values\":[" SF3_S("open") "," SF3_S("done") "]}}") "," SF3_F(
+           "owner", "EQUAL", SF3_S("u1"))),
+       NULL, "", "(owner ASC, __name__ ASC)|(state ASC, __name__ ASC)|(owner ASC, __name__ ASC)|(state ASC, __name__ ASC)"},
+      /* or_queries_require_every_disjunction_to_be_servable */
+      {NULL, "tasks",
+       SF3_OR(SF3_F("done", "EQUAL", "{\"booleanValue\":true}") "," SF3_AND(
+           SF3_F("owner", "EQUAL", SF3_S("u")) "," SF3_F("priority", "GREATER_THAN", SF3_I(1)))),
+       NULL, "", NULL},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_ASC("owner") "," SF3_ASC("priority")) "]}", "tasks",
+       SF3_OR(SF3_F("done", "EQUAL", "{\"booleanValue\":true}") "," SF3_AND(
+           SF3_F("owner", "EQUAL", SF3_S("u")) "," SF3_F("priority", "GREATER_THAN", SF3_I(1)))),
+       NULL, "", NULL},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_ASC("owner") "," SF3_ASC("priority")) "," SF3_IDX(
+           "tasks", SF3_ASC("done") "," SF3_ASC("priority")) "]}",
+       "tasks",
+       SF3_OR(SF3_F("done", "EQUAL", "{\"booleanValue\":true}") "," SF3_AND(
+           SF3_F("owner", "EQUAL", SF3_S("u")) "," SF3_F("priority", "GREATER_THAN", SF3_I(1)))),
+       NULL, "", "(done ASC, priority ASC, __name__ ASC)|(owner ASC, priority ASC, __name__ ASC)"},
+      /* production_merges_composite_indexes_sharing_the_order_suffix */
+      {"{\"indexes\":[" SF3_IDX("restaurants", SF3_ASC("category") "," SF3_ASC("star_rating")) "," SF3_IDX(
+           "restaurants", SF3_ASC("city") "," SF3_ASC("star_rating")) "," SF3_IDX("restaurants", SF3_ASC("editors_pick") "," SF3_ASC("star_rating")) "]}",
+       "restaurants", SF3_AND(SF3_F("category", "EQUAL", SF3_S("burgers")) "," SF3_F("city", "EQUAL", SF3_S("SF"))),
+       SF3_ORDER("star_rating", "ASCENDING"), "",
+       "(category ASC, star_rating ASC, __name__ ASC)|(city ASC, star_rating ASC, __name__ ASC)"},
+      {"{\"indexes\":[" SF3_IDX("restaurants", SF3_ASC("category") "," SF3_ASC("star_rating")) "," SF3_IDX(
+           "restaurants", SF3_ASC("city") "," SF3_ASC("star_rating")) "," SF3_IDX("restaurants", SF3_ASC("editors_pick") "," SF3_ASC("star_rating")) "]}",
+       "restaurants",
+       SF3_AND(SF3_F("category", "EQUAL", SF3_S("burgers")) "," SF3_F("city", "EQUAL", SF3_S("SF")) "," SF3_F(
+           "editors_pick", "EQUAL", "{\"booleanValue\":true}")),
+       SF3_ORDER("star_rating", "ASCENDING"), "",
+       "(category ASC, star_rating ASC, __name__ ASC)|(city ASC, star_rating ASC, __name__ ASC)|(editors_pick ASC, "
+       "star_rating ASC, __name__ ASC)"},
+      {"{\"indexes\":[" SF3_IDX("restaurants", SF3_ASC("category") "," SF3_ASC("star_rating")) "]}", "restaurants",
+       SF3_AND(SF3_F("category", "EQUAL", SF3_S("burgers")) "," SF3_F("city", "EQUAL", SF3_S("SF"))),
+       SF3_ORDER("star_rating", "ASCENDING"), "", NULL},
+      {"{\"indexes\":[" SF3_IDX("restaurants", SF3_ASC("category") "," SF3_ASC("star_rating")) "," SF3_IDX(
+           "restaurants", SF3_ASC("city") "," SF3_DESC("star_rating")) "]}",
+       "restaurants", SF3_AND(SF3_F("category", "EQUAL", SF3_S("burgers")) "," SF3_F("city", "EQUAL", SF3_S("SF"))),
+       SF3_ORDER("star_rating", "ASCENDING"), "", NULL},
+      /* production_merges_a_composite_index_with_automatic_indexes */
+      {"{\"indexes\":[" SF3_IDX("restaurants", SF3_ASC("category") "," SF3_ASC("city")) "]}", "restaurants",
+       SF3_AND(SF3_F("category", "EQUAL", SF3_S("burgers")) "," SF3_F("city", "EQUAL", SF3_S("SF")) "," SF3_F(
+           "editors_pick", "EQUAL", "{\"booleanValue\":true}")),
+       NULL, "", "(category ASC, city ASC, __name__ ASC)|(editors_pick ASC, __name__ ASC)"},
+      /* document_name_equality_is_served_without_field_indexes */
+      {"{\"fieldOverrides\":[{\"collectionGroup\":\"tasks\",\"fieldPath\":\"*\",\"indexes\":[]}]}", "tasks",
+       SF3_F("__name__", "EQUAL", SF3_NAME_REF("a")), NULL, "", "(__name__ ASC)"},
+      {"{\"fieldOverrides\":[{\"collectionGroup\":\"tasks\",\"fieldPath\":\"*\",\"indexes\":[]}]}", "tasks",
+       SF3_F("__name__", "IN", "{\"arrayValue\":{\"values\":[" SF3_NAME_REF("a") "," SF3_NAME_REF("b") "]}}"), NULL, "",
+       "(__name__ ASC)|(__name__ ASC)"},
+      {"{\"fieldOverrides\":[{\"collectionGroup\":\"tasks\",\"fieldPath\":\"*\",\"indexes\":[]}]}", "tasks",
+       SF3_AND(SF3_F("__name__", "EQUAL", SF3_NAME_REF("a")) "," SF3_F("done", "EQUAL", "{\"booleanValue\":true}")),
+       NULL, "", NULL},
+      {NULL, "tasks",
+       SF3_AND(SF3_F("__name__", "EQUAL", SF3_NAME_REF("a")) "," SF3_F("done", "EQUAL", "{\"booleanValue\":true}")),
+       NULL, "", "(done ASC, __name__ ASC)"},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_ASC("done") "," SF3_ASC("owner")) "]}", "tasks",
+       SF3_AND(SF3_F("__name__", "EQUAL", SF3_NAME_REF("a")) "," SF3_F("done", "EQUAL", "{\"booleanValue\":true}") "," SF3_F(
+           "owner", "EQUAL", SF3_S("u1"))),
+       NULL, "", "(done ASC, owner ASC, __name__ ASC)"},
+      /* plan_scans_name_the_index_of_each_disjunct */
+      {NULL, "tasks", NULL, NULL, "", "(__name__ ASC)"},
+      {NULL, "tasks", SF3_OR(SF3_F("g", "EQUAL", SF3_I(1)) "," SF3_F("h", "EQUAL", SF3_I(0))), NULL, "",
+       "(g ASC, __name__ ASC)|(h ASC, __name__ ASC)"},
+      {NULL, "tasks", SF3_AND(SF3_F("g", "EQUAL", SF3_I(1)) "," SF3_F("n", "GREATER_THAN", SF3_I(3))), NULL, "", NULL},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_ASC("g") "," SF3_ASC("n")) "]}", "tasks",
+       SF3_AND(SF3_F("g", "EQUAL", SF3_I(1)) "," SF3_F("n", "GREATER_THAN", SF3_I(3))), NULL, "",
+       "(g ASC, n ASC, __name__ ASC)"},
+      /* an_order_on_an_equality_field_disables_the_merge */
+      {NULL, "tasks", SF3_AND(SF3_F("a", "EQUAL", SF3_I(1)) "," SF3_F("b", "EQUAL", SF3_I(1))), NULL, "",
+       "(a ASC, __name__ ASC)|(b ASC, __name__ ASC)"},
+      {NULL, "tasks", SF3_AND(SF3_F("a", "EQUAL", SF3_I(1)) "," SF3_F("b", "EQUAL", SF3_I(1))),
+       SF3_ORDER("a", "ASCENDING"), "", NULL},
+      /* vector_queries_require_a_dimensioned_vector_index_in_production; the prefilter needs the same composite. */
+      {NULL, "tasks", NULL, NULL, SF3_NEAREST, NULL},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_VEC_IDX("embedding", 3)) "]}", "tasks", NULL, NULL, SF3_NEAREST, NULL},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_VEC_IDX("embedding", 2)) "]}", "tasks", NULL, NULL, SF3_NEAREST,
+       "(__name__ ASC, embedding VECTOR<2>)"},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_VEC_IDX("embedding", 2)) "]}", "tasks",
+       SF3_F("category", "EQUAL", SF3_S("book")), NULL, SF3_NEAREST, NULL},
+      {"{\"indexes\":[" SF3_IDX("tasks", SF3_ASC("category") "," SF3_VEC_IDX("embedding", 2)) "]}", "tasks",
+       SF3_F("category", "EQUAL", SF3_S("book")), NULL, SF3_NEAREST, "(category ASC, __name__ ASC, embedding VECTOR<2>)"},
+  };
+  size_t failures = 0U;
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    if (k_rows[i].file != NULL) sf3_configure(&c, k_rows[i].file);
+    char body[8192], want[2048];
+    snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}]%s%s%s%s%s%s},"
+                                 "\"explainOptions\":{}}",
+             k_rows[i].coll, k_rows[i].where ? ",\"where\":" : "", k_rows[i].where ? k_rows[i].where : "",
+             k_rows[i].order ? ",\"orderBy\":[" : "", k_rows[i].order ? k_rows[i].order : "",
+             k_rows[i].order ? "]" : "", k_rows[i].extra);
+    femu_slice_t rb;
+    uint16_t st = sf3_post(&c, "runQuery", body, &rb);
+    bool ok;
+    if (k_rows[i].used == NULL) {
+      ok = st == 400U && fsc_has(rb, "\"status\":\"FAILED_PRECONDITION\"");
+    } else {
+      /* Every index of the plan, in order: `{"properties":"(...)","query_scope":"Collection"}` each. */
+      size_t n = 0U;
+      n += (size_t)snprintf(want + n, sizeof(want) - n, "{\"planSummary\":{\"indexesUsed\":[");
+      const char *p = k_rows[i].used;
+      bool first = true;
+      while (*p != '\0') {
+        const char *bar = strchr(p, '|');
+        size_t len = bar != NULL ? (size_t)(bar - p) : strlen(p);
+        n += (size_t)snprintf(want + n, sizeof(want) - n, "%s{\"properties\":\"%.*s\",\"query_scope\":\"Collection\"}",
+                              first ? "" : ",", (int)len, p);
+        first = false;
+        p += len + (bar != NULL ? 1U : 0U);
+      }
+      (void)snprintf(want + n, sizeof(want) - n, "]}");
+      ok = st == 200U && fsc_has(rb, want);
+    }
+    if (!ok) fprintf(stderr, "planner row %zu: %u %.*s\n", i, st, (int)rb.len, (const char *)rb.ptr);
+    failures += ok ? 0U : 1U;
+    sf_close(&c);
+  }
+  CHECK(failures == 0U);
 }
 
 /* The properties over every row:
