@@ -85,6 +85,8 @@ RTDB_SRCS += native/rtdb/femu_rtdb_server_value.c
 RTDB_SRCS += native/rtdb/femu_rtdb_tree.c
 RTDB_SRCS += native/rtdb/femu_rtdb_hash.c
 RTDB_SRCS += native/rtdb/femu_rtdb_query.c
+RTDB_SRCS += native/rtdb/femu_rtdb_json.c
+RTDB_SRCS += native/rtdb/femu_rtdb_body.c
 LIB_SRCS += $(RTDB_SRCS)
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
@@ -165,6 +167,7 @@ FUZZ_TARGETS += pubsub
 FUZZ_TARGETS += ps_pb
 FUZZ_TARGETS += pwhash
 FUZZ_TARGETS += ps_registry
+FUZZ_TARGETS += rtdb_json
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

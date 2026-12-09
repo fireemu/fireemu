@@ -150,6 +150,9 @@ harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_double_text 0 "" "-
 harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_integer_text 0 "" "--unwind 24"
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_index_order 0 "" "--unwind 8"
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_bounds_split 0 "" "--unwind 8"
+# Realtime Database JSON: the layout of Java's Double.toString against its length kernel, the malformed length of the body decoding.
+harness verification/cbmc/verify_rtdb_json.c proof_rtdb_java_double_layout 0 "" "--unwind 34"
+harness verification/cbmc/verify_rtdb_json.c proof_rtdb_body_malformed_len 0 "" "--unwind 7"
 # Pub/Sub protobuf codec: varint writer against the verified reader, key split and scalar kernels, reader safety.
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
