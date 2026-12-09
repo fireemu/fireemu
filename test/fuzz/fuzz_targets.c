@@ -379,6 +379,75 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_PWHASH)
+#include "femu_auth_internal.h"
+#include "femu_pwhash.h"
+/* 取り込みパスワードハッシュ（accounts:batchCreateのhashAlgorithm）: 入力を改行で
+ * 「オプションのJSON」「passwordHashのbase64」「saltのbase64」「パスワード」に分ける。
+ * - base64は、妥当と判定した文字列だけが復号でき、長さは入力の3/4を超えない。
+ * - 受理したオプションは作業量の上限に収まる（BCRYPTと128バイト超のPBKDF出力を除く）。
+ * - 上限に収まり導出が軽い仕様は、照合が決定的で、保存形式へ書いて読み戻した照合と一致する。 */
+static bool fuzz_pwhash_cheap(const femu_pwhash_spec_t *spec, femu_slice_t hash) {
+  switch (spec->algorithm) {
+    case FEMU_PWHASH_MD5:
+    case FEMU_PWHASH_SHA: return spec->rounds <= 64U;
+    case FEMU_PWHASH_HMAC: return true;
+    case FEMU_PWHASH_PBKDF: return spec->rounds <= 16U;
+    case FEMU_PWHASH_FIREBASE_SCRYPT: return spec->memory_cost <= 6U && spec->rounds <= 2U;
+    case FEMU_PWHASH_STANDARD_SCRYPT: return spec->log_n <= 6U && spec->block_size <= 2U && spec->parallelization <= 2U;
+    case FEMU_PWHASH_BCRYPT:
+      return hash.len > 7U && hash.ptr[0] == '$' && hash.ptr[4] == '0' && (hash.ptr[5] == '4' || hash.ptr[5] == '5') && hash.ptr[6] == '$';
+    case FEMU_PWHASH_ARGON2: return spec->memory_kib <= 64U && spec->iterations <= 2U;
+    default: return false;
+  }
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 4096U, 16U * 1024U * 1024U)) return 0;
+  femu_slice_t options_text, rest, hash_text, salt_text, password;
+  fuzz_split(data, size, (uint8_t)'\n', &options_text, &rest);
+  fuzz_split(rest.ptr, rest.len, (uint8_t)'\n', &hash_text, &rest);
+  fuzz_split(rest.ptr, rest.len, (uint8_t)'\n', &salt_text, &password);
+  femu_slice_t hash = femu_slice_from_bytes((const uint8_t *)"", 0U), salt = hash;
+  bool hash_valid = femu_pwhash_base64_valid(hash_text);
+  bool hash_read = femu_pwhash_base64_decode(hash_text, &arena, &hash);
+  FUZZ_REQUIRE(!hash_read || hash_valid);
+  FUZZ_REQUIRE(!hash_read || hash.len <= hash_text.len / 4U * 3U + 2U);
+  if (!femu_pwhash_base64_decode(salt_text, &arena, &salt)) salt = femu_slice_from_bytes((const uint8_t *)"", 0U);
+  femu_json_val_t options;
+  femu_pwhash_spec_t spec;
+  if (hash_read && femu_json_parse(femu_svc_arena_dup(&arena, options_text), &arena, &options) == FEMU_JSON_OK) {
+    const char *refusal = femu_pwhash_spec_from_options(&options, &arena, &spec);
+    if (refusal == NULL) {
+      bool bounded = femu_pwhash_within_work_bounds(&spec, hash);
+      FUZZ_REQUIRE(bounded || spec.algorithm == FEMU_PWHASH_BCRYPT ||
+                   (spec.algorithm == FEMU_PWHASH_PBKDF && hash.len > FEMU_PWHASH_MAX_PBKDF_OUTPUT_BYTES));
+      if (bounded && fuzz_pwhash_cheap(&spec, hash)) {
+        bool first = femu_pwhash_verify(&spec, password, salt, hash);
+        FUZZ_REQUIRE(first == femu_pwhash_verify(&spec, password, salt, hash));
+        femu_slice_t stored;
+        if (auth_imported_hash_encode(&spec, hash, salt, &arena, &stored)) {
+          FUZZ_REQUIRE(auth_password_hash_is_imported(stored));
+          auth_imported_verdict_t verdict = auth_imported_hash_check(true, stored, password, &arena);
+          if (verdict != AUTH_IMPORTED_OOM) {
+            bool keyless = spec.algorithm == FEMU_PWHASH_HMAC && spec.key.len == 0U;
+            FUZZ_REQUIRE(verdict == (keyless ? AUTH_IMPORTED_FAILURE : (first ? AUTH_IMPORTED_MATCH : AUTH_IMPORTED_NO_MATCH)));
+          }
+        }
+      }
+    } else {
+      FUZZ_REQUIRE(refusal[0] == '\0' || strlen(refusal) > 8U);
+    }
+  }
+  /* 保存形式として読めない文字列は、導出せずに「一致しない」と答える。 */
+  if (size < 64U && (size == 0U || memchr(data, '}', size) == NULL)) {
+    FUZZ_REQUIRE(auth_imported_hash_check(true, femu_slice_from_bytes(data, size), password, &arena) != AUTH_IMPORTED_MATCH);
+  }
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_PUBSUB)
 #include "femu_ps_filter.h"
 #include "femu_ps_label.h"

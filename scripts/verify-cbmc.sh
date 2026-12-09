@@ -148,6 +148,9 @@ harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_round_trip 
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_reader_safety 0 "-Inative/pubsub" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_pwhash.c proof_pwhash_work_bounds 0 "" "--object-bits 12 --unwind 12"
+harness verification/cbmc/verify_pwhash.c proof_pwhash_bcrypt_parse 0 "" "--object-bits 12 --unwind 12"
+harness verification/cbmc/verify_pwhash.c proof_pwhash_base64 0 "" "--object-bits 12 --unwind 12"
 
 # 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める

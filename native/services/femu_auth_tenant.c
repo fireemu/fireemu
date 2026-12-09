@@ -24,6 +24,9 @@ static const char kRegEnd[] = "tenant0";
 static const char kGonePrefix[] = "tgone/";
 static const char kGoneEnd[] = "tgone0";
 static const char kSeqKey[] = "tseq";
+/* Tenants a reset or a restore removed without a deletion: unknown to requests, and their IDs stay taken. */
+static const char kPastPrefix[] = "tpast/";
+static const char kPastEnd[] = "tpast0";
 static const char kDataPrefix[] = "tn/";
 static const char kDataEnd[] = "tn0";
 
@@ -190,7 +193,8 @@ static bool tn_data_range(femu_arena_t *arena, femu_slice_t id, femu_slice_t *lo
 }
 
 bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *to, femu_arena_t *arena) {
-  static const char *const kRanges[][2] = {{kRegPrefix, kRegEnd}, {kGonePrefix, kGoneEnd}, {kDataPrefix, kDataEnd}};
+  static const char *const kRanges[][2] = {
+      {kRegPrefix, kRegEnd}, {kGonePrefix, kGoneEnd}, {kPastPrefix, kPastEnd}, {kDataPrefix, kDataEnd}};
   for (size_t r = 0U; r < sizeof(kRanges) / sizeof(kRanges[0]); r++) {
     tn_scan_t s;
     if (!tn_scan(from, femu_slice_from_cstr(kRanges[r][0]), femu_slice_from_cstr(kRanges[r][1]), arena, &s)) return false;
@@ -390,6 +394,91 @@ static bool tn_list(const femu_services_t *svc, const femu_qparams_t *qp, femu_s
   return tn_reply_text(arena, text, AUTH_OUT);
 }
 
+/* --- What Outlives a Reset or a Restore --- */
+
+/* `<prefix><id>` in `buf` (an ID is at most `TN_ID_MAX` bytes, a prefix at most 8). */
+static femu_slice_t tn_fixed_key(uint8_t buf[TN_ID_MAX + 8U], const char *prefix, femu_slice_t id) {
+  size_t p = strlen(prefix);
+  memcpy(buf, prefix, p);
+  memcpy(buf + p, id.ptr, id.len);
+  return femu_slice_from_bytes(buf, p + id.len);
+}
+
+static bool tn_has(const femu_cow_btree_t *store, const char *prefix, femu_slice_t id) {
+  uint8_t buf[TN_ID_MAX + 8U];
+  femu_slice_t stored;
+  return femu_btree_get(store, tn_fixed_key(buf, prefix, id), &stored);
+}
+
+/* Whether a reset or a restore removed tenant `id` (its ID is not handed out again). */
+static bool tn_past(const femu_cow_btree_t *store, femu_slice_t id) {
+  return tn_id_ok(id) && tn_has(store, kPastPrefix, id);
+}
+
+typedef struct {
+  femu_cow_btree_t *to;
+  size_t prefix_len;
+  /* The prefix a record of a tenant that is no longer there is written under. */
+  const char *as_prefix;
+  bool failed;
+} tn_keep_t;
+
+/* One registry record of the store before: kept unless its tenant lives in the store after, and unless the store
+ * after already says the tenant was deleted. */
+static bool tn_keep_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  tn_keep_t *k = (tn_keep_t *)ctx;
+  femu_slice_t id = femu_slice_from_bytes(key.ptr + k->prefix_len, key.len - k->prefix_len);
+  if (!tn_id_ok(id) || tn_has(k->to, kRegPrefix, id) || tn_has(k->to, kGonePrefix, id)) return true;
+  uint8_t buf[TN_ID_MAX + 8U];
+  uint64_t inc = 0ULL;
+  (void)tn_parse_u64(val, &inc, NULL);
+  char text[24];
+  int n = snprintf(text, sizeof(text), "%" PRIu64, inc);
+  if (femu_btree_upsert(k->to, tn_fixed_key(buf, k->as_prefix, id), femu_slice_from_bytes((const uint8_t *)text, (size_t)n), NULL) !=
+      FEMU_STORE_OK) {
+    k->failed = true;
+    return false;
+  }
+  return true;
+}
+
+static uint64_t tn_stored_seq(const femu_cow_btree_t *store) {
+  uint64_t seq = 1ULL;
+  femu_slice_t stored;
+  if (femu_btree_get(store, femu_slice_from_cstr(kSeqKey), &stored)) (void)tn_parse_u64(stored, &seq, NULL);
+  return seq;
+}
+
+/* After a reset or a restore replaced the project's store (`before` is a view of the replaced one, destroyed
+ * here): the creation sequence never goes back, a tenant deleted in this run stays deleted, and a tenant that
+ * merely disappeared keeps its ID taken. The reference keeps `next_tenant_id` and `deleted_tenants` through
+ * `apply_default_scope_reset` (store.rs 7460-7560); an ID token names its tenant by ID alone, so an ID handed out
+ * twice would admit the earlier tenant's tokens to the later one (verification/tla/TenantLifecycle.tla). `false`
+ * when a record could not be written. */
+bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before) {
+  femu_cow_btree_t *now = &svc->auth_store;
+  bool ok = true;
+  uint64_t seq = tn_stored_seq(before);
+  if (seq > tn_stored_seq(now)) {
+    char text[24];
+    int n = snprintf(text, sizeof(text), "%" PRIu64, seq);
+    ok = femu_btree_upsert(now, femu_slice_from_cstr(kSeqKey), femu_slice_from_bytes((const uint8_t *)text, (size_t)n), NULL) ==
+         FEMU_STORE_OK;
+  }
+  /* Deletions first: a tenant deleted before is recorded as deleted, not as merely gone. */
+  static const char *const kKept[][3] = {
+      {kGonePrefix, kGoneEnd, kGonePrefix}, {kRegPrefix, kRegEnd, kPastPrefix}, {kPastPrefix, kPastEnd, kPastPrefix}};
+  for (size_t r = 0U; r < sizeof(kKept) / sizeof(kKept[0]); r++) {
+    tn_keep_t keep = {now, strlen(kKept[r][0]), kKept[r][2], false};
+    femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kKept[r][0])};
+    femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kKept[r][1])};
+    (void)femu_btree_range_scan(before, from, to, false, 0U, 0U, tn_keep_cb, &keep);
+    if (keep.failed) ok = false;
+  }
+  femu_btree_destroy(before);
+  return ok;
+}
+
 /* Draws the next sequence number and the ID of a new tenant (a taken or deleted ID moves on to the next one). */
 static bool tn_new_id(const femu_cow_btree_t *store, const femu_json_val_t *display, femu_arena_t *arena, femu_slice_t *out_id,
                       uint64_t *out_seq) {
@@ -400,7 +489,7 @@ static bool tn_new_id(const femu_cow_btree_t *store, const femu_json_val_t *disp
     femu_slice_t id = tn_generated_id(arena, display, seq);
     uint64_t inc;
     if (id.ptr == NULL) return false;
-    if (tn_load(store, id, arena, &inc, NULL) || tn_gone(store, id, arena, &inc)) continue;
+    if (tn_load(store, id, arena, &inc, NULL) || tn_gone(store, id, arena, &inc) || tn_past(store, id)) continue;
     *out_id = id;
     *out_seq = seq;
     return true;

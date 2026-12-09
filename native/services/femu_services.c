@@ -542,7 +542,12 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
     }
   }
   if (!auth_ok || !st_ok) return FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND;
+  /* As for a reset: a restore neither rewinds the tenant sequence nor forgets a deletion. */
+  bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before); /* femu_auth_tenant.c */
+  femu_cow_btree_t auth_before;
+  femu_btree_fork_view(&svc->auth_store, &auth_before);
   (void)femu_btree_restore(&svc->auth_store, name);
+  (void)femu_auth_tenant_keep_history(svc, &auth_before);
   (void)femu_btree_restore(&svc->storage_store, name);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = svc->snap_uid_seq[slot];
@@ -603,7 +608,12 @@ void femu_services_reset_all(femu_services_t *svc) {
       (void)femu_btree_delete_checkpoint(&svc->storage_store, sn);
     }
   }
+  /* Tenant IDs and deletions outlive a reset: no ID is handed out twice, so no earlier token names a later tenant. */
+  bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before); /* femu_auth_tenant.c */
+  femu_cow_btree_t auth_before;
+  femu_btree_fork_view(&svc->auth_store, &auth_before);
   (void)femu_btree_reset_state(&svc->auth_store);
+  (void)femu_auth_tenant_keep_history(svc, &auth_before);
   (void)femu_btree_reset_state(&svc->storage_store);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = 1ULL;
