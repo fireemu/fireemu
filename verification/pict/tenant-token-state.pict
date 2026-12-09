@@ -1,0 +1,21 @@
+# An ID token Auth issued (or, for a tenant the store does not know, one made outside it), presented to Cloud Storage
+# or Firestore after the state it names changed (native/services/femu_bearer.c, femu_auth_view.c;
+# test/test_strict_storage_6.inc test_strict_storage6_state_matrix runs every row).
+# - signing: the session signs its tokens (auth.idTokenSigning: session-rsa) or issues unsigned ones.
+# - scope: the token is the project's or a tenant's.
+# - account: the account of the token as it is when the token is presented.
+# - tenant: the token's tenant when it is presented (unknown: never made, or removed by a reset).
+# - epoch: the token was issued in the current session epoch, or before a reset or a restore.
+profile: strict, emulator
+product: storage, firestore
+signing: signed, unsigned
+scope:   project, tenant
+account: active, disabled, gone
+tenant:  na, live, deleted, unknown
+epoch:   current, before_reset, before_restore
+
+IF [scope] = "project" THEN [tenant] = "na" ELSE [tenant] <> "na";
+# A tenant's accounts go with it.
+IF [tenant] IN {"deleted", "unknown"} THEN [account] = "gone";
+# A reset removes every tenant and its ID is never handed out again.
+IF [scope] = "tenant" AND [epoch] = "before_reset" THEN [tenant] = "unknown";

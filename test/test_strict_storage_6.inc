@@ -1,0 +1,354 @@
+/* Cloud Storage under the strict profile, sixth part: the ID tokens of a tenant as Cloud Storage and Firestore judge
+   them (the tenant must exist, its account must exist and be enabled, and the token must be of the session epoch),
+   the unsigned tokens of a strict session that does not sign, and the startup's entropy. test/test_main.c includes
+   this file after test_wiring_1.inc, whose `w1_*` helpers it uses (with the `sac_*`, `sat_*` and `sa2_*` helpers of
+   the Auth files); each suite here is listed in FEMU_TEST_SUITES_STRICT_STORAGE_6 and in
+   test/suites/62-strict-storage-6.suite.
+
+   Reference: adapter-http `storage.rs` `principal_or_message` 2684-2801 (the tenant's store is looked up before any
+   claim is read: `unknown tenant`), core-auth `jwt.rs` `SignatureCheckedToken::verify_for_project` 834-871,
+   `validate_token_claims` 1380-1470, `verify_id_token_account` 1220-1262, `mock_fallback` 1117-1149 and
+   `is_sdk_mock_token` 678-688; adapter-grpc `rules.rs` 932-1039 for Firestore. No test prints a token. */
+
+#define FEMU_TEST_SUITES_STRICT_STORAGE_6(X)    \
+  X(test_strict_storage6_tenant_accounts)       \
+  X(test_strict_storage6_tenant_lifecycle)      \
+  X(test_strict_storage6_tenant_reset_restore)  \
+  X(test_strict_storage6_unsigned_strict)
+
+#define S6_IDTK "/identitytoolkit.googleapis.com/v1/projects/p1"
+#define S6_IDTK2 "/identitytoolkit.googleapis.com/v2/projects/p1"
+
+/* `GET` of the object every environment holds, with `token` under `scheme`. */
+static uint16_t s6_read(w1_env_t *x, const char *scheme, const char *token) {
+  return w1_storage(x, "GET", W1_OBJECT, "", w1_authz(x, scheme, token), "");
+}
+
+static uint16_t s6_doc(w1_env_t *x, const char *token) { return w1_firestore(x, W1_DOC, w1_authz(x, "Bearer", token)); }
+
+/* The account `u1` of `tenant` (the rules name that uid), signed in: its ID token. */
+static const char *s6_tenant_account(w1_env_t *x, const char *tenant, const char *email) {
+  char body[256];
+  snprintf(body, sizeof(body), "{\"localId\":\"u1\",\"email\":\"%s\",\"password\":\"password123\"}", email);
+  CHECK(sac_owner_post(&x->e, sat_path(&x->e, S6_IDTK, tenant, "accounts"), body) == 200U);
+  uint16_t st = sac_client(&x->e, "signInWithPassword", sat_password_body(&x->e, email, tenant));
+  if (st != 200U) fprintf(stderr, "s6 tenant sign-in: %u %.*s\n", st, (int)x->e.c.body.len, (const char *)x->e.c.body.ptr);
+  CHECK(st == 200U);
+  const char *tok = sa2_member(&x->e, "idToken");
+  CHECK(strcmp(sat_token_tenant(&x->e, tok), tenant) == 0);
+  return tok;
+}
+
+static void s6_tenant_update(w1_env_t *x, const char *tenant, const char *method, const char *body) {
+  uint16_t st = sac_owner_post(&x->e, sat_path(&x->e, S6_IDTK, tenant, method), body);
+  if (st != 200U) fprintf(stderr, "s6 %s: %u %.*s\n", method, st, (int)x->e.c.body.len, (const char *)x->e.c.body.ptr);
+  CHECK(st == 200U);
+}
+
+/* A token of `u1` whose claims name `tenant` (NULL: no claim), made outside Auth: signed with the session key while
+   the session signs, and otherwise unsigned, in the shape this build issues but without a session epoch. */
+static const char *s6_forged(w1_env_t *x, bool signing, const char *tenant) {
+  w1_spec_t s = w1_good();
+  s.tenant = tenant;
+  if (!signing) {
+    s.alg = W1_ALG_NONE;
+    s.signature = W1_SIG_EMPTY;
+    s.kid = W1_KID_ABSENT;
+  }
+  return w1_token(x, &s);
+}
+
+/* What a refused account answers on Storage: the emulator profile takes an unsigned token as a mock token whatever
+   its account is (`mock_fallback`), every other configuration answers 401 with `why`. */
+static bool s6_account_refused(w1_env_t *x, bool strict, bool signing, uint16_t st, const char *why) {
+  if (!strict && !signing) return st == 200U;
+  return st == 401U && w1_storage_has(x, why) && !w1_storage_has(x, "eyJ");
+}
+
+/* A tenant's token is judged against the tenant's own accounts (`principal_or_message`: `tenant_store`, then
+   `verify_for_project` against that store): the same uid in the project or in another tenant does not stand in for
+   it, a disabled account's token is refused, and so is a deleted one's. Firestore does not read the account
+   (`verify_firestore_token`). */
+static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_accounts(void) {
+  for (int cfg = 0; cfg < 4; cfg++) {
+    bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0;
+    w1_env_t x;
+    w1_open_with(&x, strict, signing);
+    const char *a = w1_tenant(&x, "s6-tenant-a");
+    const char *b = w1_tenant(&x, "s6-tenant-b");
+    const char *tok_a = s6_tenant_account(&x, a, "a@example.com");
+    const char *tok_b = s6_tenant_account(&x, b, "b@example.com");
+    CHECK(strcmp(a, b) != 0);
+    /* The same tenant: allowed, on both surfaces and both schemes. */
+    CHECK(s6_read(&x, "Firebase", tok_a) == 200U && s6_read(&x, "Bearer", tok_a) == 200U && s6_doc(&x, tok_a) == 200U);
+    CHECK(s6_read(&x, "Firebase", tok_b) == 200U && s6_doc(&x, tok_b) == 200U);
+
+    /* The project's account of the same uid is another account. */
+    CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts:delete", "{\"localId\":\"u1\"}") == 200U);
+    CHECK(s6_read(&x, "Firebase", tok_a) == 200U);
+
+    /* Disabled in tenant A: refused there, read or delete; tenant B's account of the same uid is untouched. */
+    s6_tenant_update(&x, a, "accounts:update", "{\"localId\":\"u1\",\"disableUser\":true}");
+    CHECK(s6_account_refused(&x, strict, signing, s6_read(&x, "Firebase", tok_a), "invalid ID token: user is disabled"));
+    if (strict || signing) CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", tok_a), "") == 401U);
+    CHECK(s6_read(&x, "Firebase", tok_b) == 200U);
+    CHECK(s6_doc(&x, tok_a) == 200U);
+    s6_tenant_update(&x, a, "accounts:update", "{\"localId\":\"u1\",\"disableUser\":false}");
+    CHECK(s6_read(&x, "Firebase", tok_a) == 200U);
+
+    /* Revoked refresh tokens: Storage still honours the ID token (`JwtError::Revoked` is taken). */
+    s6_tenant_update(&x, a, "accounts:update", "{\"localId\":\"u1\",\"validSince\":\"1800000000\"}");
+    CHECK(s6_read(&x, "Firebase", tok_a) == 200U);
+
+    /* Deleted in tenant A while tenant B still has that uid. */
+    s6_tenant_update(&x, a, "accounts:delete", "{\"localId\":\"u1\"}");
+    CHECK(s6_account_refused(&x, strict, signing, s6_read(&x, "Firebase", tok_a),
+                             "invalid ID token: token subject is not a known user"));
+    CHECK(s6_read(&x, "Firebase", tok_b) == 200U);
+    CHECK(s6_doc(&x, tok_a) == 200U);
+    /* The owner credential and the object are untouched. */
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+    w1_close(&x);
+  }
+}
+
+/* A token names its tenant by ID, and Cloud Storage looks the tenant up before it reads a claim: a tenant that was
+   deleted, one the project never made and the empty name are `unknown tenant` in both profiles, whatever else the
+   token says. Firestore still honours a deleted tenant's unexpired token and refuses one of a tenant never made. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_lifecycle(void) {
+  for (int cfg = 0; cfg < 4; cfg++) {
+    bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0;
+    w1_env_t x;
+    w1_open_with(&x, strict, signing);
+    const char *a = w1_tenant(&x, "s6-tenant-a");
+    const char *b = w1_tenant(&x, "s6-tenant-b");
+    const char *tok_a = s6_tenant_account(&x, a, "a@example.com");
+    const char *tok_b = s6_tenant_account(&x, b, "b@example.com");
+    char unknown[256];
+
+    /* A tenant the project never made. */
+    const char *ghost = s6_forged(&x, signing, "ghost-tenant-1");
+    CHECK(s6_read(&x, "Firebase", ghost) == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: unknown tenant \\\"ghost-tenant-1\\\"") && !w1_storage_has(&x, "eyJ"));
+    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", ghost), "") == 401U);
+    CHECK(s6_doc(&x, ghost) == (strict ? 403U : signing ? 401U : 200U));
+    /* The empty name is a tenant claim, and names none. */
+    const char *empty = s6_forged(&x, signing, "");
+    CHECK(s6_read(&x, "Firebase", empty) == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: unknown tenant \\\"\\\""));
+    /* A name no tenant can have never reaches the store, and is not written back. */
+    const char *odd = s6_forged(&x, signing, "a/../b");
+    CHECK(s6_read(&x, "Firebase", odd) == 401U && w1_storage_has(&x, "unknown tenant"));
+    CHECK(s6_doc(&x, odd) == (strict ? 403U : signing ? 401U : 200U));
+
+    /* Tenant B is deleted: its token names no tenant on Storage; tenant A is untouched. */
+    w1_delete_tenant(&x, b);
+    snprintf(unknown, sizeof(unknown), "invalid ID token: unknown tenant \\\"%s\\\"", b);
+    CHECK(s6_read(&x, "Firebase", tok_b) == 401U && w1_storage_has(&x, unknown) && !w1_storage_has(&x, "eyJ"));
+    CHECK(s6_read(&x, "Bearer", tok_b) == 401U);
+    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", tok_b), "") == 401U);
+    CHECK(s6_read(&x, "Firebase", tok_a) == 200U);
+    /* Firestore honours the deleted tenant's token until it expires. */
+    CHECK(s6_doc(&x, tok_b) == 200U && s6_doc(&x, tok_a) == 200U);
+    /* The object the refused deletes named is still there. */
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+
+    /* Another project: the tenant's token on a request that names p2, and a token whose audience is p2. */
+    CHECK(w1_firestore(&x, "/v1/projects/p2/databases/(default)/documents/c/a", w1_authz(&x, "Bearer", tok_a)) ==
+          (strict ? 403U : 401U));
+    w1_spec_t s = w1_good();
+    s.audience = "p2";
+    s.issuer = "p2";
+    s.tenant = a;
+    if (!signing) {
+      s.alg = W1_ALG_NONE;
+      s.signature = W1_SIG_EMPTY;
+      s.kid = W1_KID_ABSENT;
+    }
+    uint16_t foreign = s6_read(&x, "Firebase", w1_token(&x, &s));
+    if (strict) {
+      CHECK(foreign == 403U);
+    } else {
+      CHECK(foreign == 401U && w1_storage_has(&x, "invalid ID token: tenant claims require a registered project"));
+    }
+    w1_close(&x);
+  }
+}
+
+/* A reset removes every tenant, and a restore brings back the tenants of the checkpoint under another session epoch
+   (a strict signing session retires its key instead): under strict a tenant's token of before either names nobody
+   afterwards, on Storage or on Firestore, even when the restore brought its tenant and its account back. The
+   emulator profile reads no epoch: after a reset the tenant is unknown and its token refused on Storage, and after
+   a restore the token of a tenant that is there again stands, as before. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
+  for (int cfg = 0; cfg < 8; cfg++) {
+    bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0, restore = (cfg & 4) != 0;
+    w1_env_t x;
+    w1_open_with(&x, strict, signing);
+    const char *a = w1_tenant(&x, "s6-tenant-a");
+    const char *before = s6_tenant_account(&x, a, "a@example.com");
+    if (restore) CHECK(femu_services_checkpoint(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(s6_read(&x, "Firebase", before) == 200U && s6_doc(&x, before) == 200U);
+
+    if (restore) CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    else CHECK(femu_services_reset_all(&x.e.svc));
+    if (!restore) {
+      CHECK(sac_req(&x.e, "PATCH", W1_DOC, "", "Bearer owner", "{\"fields\":{}}") == 200U);
+      CHECK(w1_storage(&x, "POST", "/v0/b/p1.appspot.com/o", "name=f.txt", "Bearer owner", "x") == 200U);
+    }
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+
+    uint16_t st = s6_read(&x, "Firebase", before);
+    const uint16_t refused = 401U;
+    if (!strict && restore) {
+      /* The tenant and its account are there again, and the emulator profile reads no epoch: its unsigned token is
+         a mock token, and its signing session keeps the key through a restore (`femu_auth_retire_session_key`
+         retires it under strict only; the reference refuses this token, see the ledger's handover). */
+      CHECK(st == 200U);
+    } else {
+      if (st != refused) fprintf(stderr, "s6 reset/restore cfg %d: %u\n", cfg, st);
+      CHECK(st == refused && !w1_storage_has(&x, "eyJ"));
+      CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == refused);
+    }
+    CHECK(s6_doc(&x, before) == (strict ? 403U : !signing || restore ? 200U : 401U));
+
+    if (restore) {
+      /* The restored tenant's account signs in again, and that token stands. */
+      CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "a@example.com", a)) == 200U);
+      const char *after = sa2_member(&x.e, "idToken");
+      CHECK((strcmp(after, before) != 0) == strict);
+      CHECK(s6_read(&x, "Firebase", after) == 200U && s6_doc(&x, after) == 200U);
+    } else {
+      /* A tenant made after the reset has another ID, and does not revive the token. */
+      const char *fresh = w1_tenant(&x, "s6-tenant-a");
+      CHECK(strcmp(fresh, a) != 0);
+      (void)s6_tenant_account(&x, fresh, "a@example.com");
+      CHECK(s6_read(&x, "Firebase", before) == refused);
+    }
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+    w1_close(&x);
+  }
+}
+
+/* An unsigned token of `claims` under `header`. */
+static const char *s6_unsigned(w1_env_t *x, const char *header, const char *claims) {
+  return sa2_make_jwt(&x->e.arena, header, claims, NULL);
+}
+
+#define S6_ISSUED_HEADER "{\"alg\":\"none\",\"typ\":\"JWT\"}"
+#define S6_MOCK_HEADER "{\"alg\":\"none\",\"type\":\"JWT\"}"
+
+/* A strict session that does not sign (`decode_token` without a signer, then every check of
+   `verify_for_project`): the token Auth issued is judged in full (issuer, audience, session epoch, expiry, times,
+   account), exactly as a signed one is. Only while unsigned ID tokens are allowed (not production-exact) is the SDK's
+   mock token taken as well, and only in its exact shape (`is_sdk_mock_token`): an unsigned token of any other shape
+   that fails a check is refused, where it used to be taken as a mock token (a token of before a reset or a restore,
+   of a deleted or disabled account, or made outside the session, read the object). */
+static FEMU_TEST_NOINLINE void test_strict_storage6_unsigned_strict(void) {
+  for (int exact = 0; exact <= 1; exact++) {
+    w1_env_t x;
+    w1_open_with(&x, true, false);
+    femu_profile_set_production_exact(&x.e.svc.profile, exact != 0);
+    CHECK(x.e.svc.profile.auth_allow_unsigned_id_tokens == (exact == 0));
+    CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+    const char *issued = sa2_member(&x.e, "idToken");
+    CHECK(strstr(sa2_jwt(&x.e.arena, issued).header, "\"alg\":\"none\"") != NULL);
+    CHECK(s6_read(&x, "Firebase", issued) == 200U && s6_read(&x, "Bearer", issued) == 200U && s6_doc(&x, issued) == 200U);
+
+    /* Made outside the session, in the shape the session issues: no epoch. */
+    const char *forged = s6_forged(&x, false, NULL);
+    CHECK(s6_read(&x, "Firebase", forged) == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: fireemu session epoch does not match") && !w1_storage_has(&x, "eyJ"));
+    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", forged), "") == 401U);
+    CHECK(s6_doc(&x, forged) == 403U);
+
+    /* The SDK's mock token: taken while unsigned ID tokens are allowed, for this project and a subject only. */
+    char claims[512];
+    const char *mock = s6_unsigned(&x, S6_MOCK_HEADER, "{\"aud\":\"p1\",\"sub\":\"u1\",\"user_id\":\"u1\"}");
+    CHECK(s6_read(&x, "Firebase", mock) == (exact ? 401U : 200U));
+    CHECK(s6_doc(&x, mock) == (exact ? 403U : 200U));
+    CHECK(s6_read(&x, "Firebase", s6_unsigned(&x, S6_MOCK_HEADER, "{\"aud\":\"p2\",\"sub\":\"u1\"}")) == 403U);
+    CHECK(s6_read(&x, "Firebase", s6_unsigned(&x, S6_MOCK_HEADER, "{\"aud\":\"p1\",\"user_id\":\"u1\"}")) == 401U);
+    CHECK(s6_read(&x, "Firebase", s6_unsigned(&x, S6_MOCK_HEADER, "{\"aud\":\"p1\",\"sub\":7}")) == 401U);
+    /* Another member order, spacing or an extra member is not the SDK's shape. */
+    static const char *const k_near_mock[] = {"{\"type\":\"JWT\",\"alg\":\"none\"}", "{\"alg\":\"none\", \"type\":\"JWT\"}",
+                                              "{\"alg\":\"none\",\"type\":\"JWT\",\"x\":1}", "{\"alg\":\"none\"}"};
+    for (size_t i = 0U; i < sizeof(k_near_mock) / sizeof(k_near_mock[0]); i++) {
+      CHECK(s6_read(&x, "Firebase", s6_unsigned(&x, k_near_mock[i], "{\"aud\":\"p1\",\"sub\":\"u1\",\"user_id\":\"u1\"}")) == 401U);
+    }
+    /* A mock token that names a tenant is routed like any other: the tenant must exist. */
+    CHECK(s6_read(&x, "Firebase",
+                  s6_unsigned(&x, S6_MOCK_HEADER, "{\"aud\":\"p1\",\"sub\":\"u1\",\"firebase\":{\"tenant\":\"ghost-tenant-1\"}}")) == 401U);
+    CHECK(w1_storage_has(&x, "unknown tenant"));
+
+    /* A token that is not unsigned is no token of this session: 401, except the recorded anonymous shape. */
+    const char *rs = sa2_make_jwt(&x.e.arena, "{\"alg\":\"RS256\",\"kid\":\"" W1_OTHER_KID "\",\"typ\":\"JWT\"}",
+                                  "{\"aud\":\"p1\",\"sub\":\"u1\"}", w1_other_key());
+    CHECK(s6_read(&x, "Firebase", rs) == 401U && w1_storage_has(&x, "invalid ID token: unsupported token algorithm RS256"));
+    CHECK(s6_read(&x, "Firebase", "abc.def") == 401U && w1_storage_has(&x, "invalid ID token: malformed token"));
+    CHECK(s6_read(&x, "Bearer", "not-a-token") == 401U);
+    CHECK(s6_read(&x, "Firebase", "not-a-token") == 403U); /* Anonymous: the rules deny */
+
+    /* The claims of an issued-shape token with the session's epoch are still judged one by one. The epoch is read
+       from the issued token; nothing prints it. */
+    sa2_jwt_t jwt = sa2_jwt(&x.e.arena, issued);
+    const char *epoch_at = strstr(jwt.claims, "\"fireemu_session_epoch\":\"");
+    CHECK(epoch_at != NULL);
+    char epoch[65];
+    memcpy(epoch, epoch_at + strlen("\"fireemu_session_epoch\":\""), 64U);
+    epoch[64] = '\0';
+    typedef struct {
+      const char *iss, *aud, *sub;
+      int64_t iat, auth_time, exp;
+      uint16_t want;
+      const char *why;
+    } s6_row_t;
+    const int64_t now = x.now_s;
+    const s6_row_t rows[] = {
+        {"p1", "p1", "\"u1\"", now - 10, now - 10, now + 3590, 200U, ""},
+        {"p1", "p1", "\"u1\"", now, now, now + 1, 200U, ""},
+        {"p1", "p1", "\"u1\"", now - 10, now - 10, now, 401U, "invalid ID token: token expired"},
+        {"p1", "p1", "\"u1\"", now - 10, now - 10, now - 1, 401U, "invalid ID token: token expired"},
+        {"p1", "p1", "\"u1\"", now + 1, now - 10, now + 3590, 401U, "invalid ID token: malformed token"},
+        {"p1", "p1", "\"u1\"", now - 10, now + 1, now + 3590, 401U, "invalid ID token: malformed token"},
+        {"p2", "p1", "\"u1\"", now - 10, now - 10, now + 3590, 401U, "invalid ID token: issuer https://securetoken.google.com/p2 != https://securetoken.google.com/p1"},
+        {"p1", "p2", "\"u1\"", now - 10, now - 10, now + 3590, 403U, "Permission denied."},
+        {"p1", "p1", "\"ghost\"", now - 10, now - 10, now + 3590, 401U, "invalid ID token: token subject is not a known user"},
+        {"p1", "p1", "7", now - 10, now - 10, now + 3590, 401U, "invalid ID token: malformed token"},
+    };
+    for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+      snprintf(claims, sizeof(claims),
+               "{\"iss\":\"https://securetoken.google.com/%s\",\"aud\":\"%s\",\"auth_time\":%lld,\"sub\":%s,\"iat\":%lld,"
+               "\"exp\":%lld,\"firebase\":{\"fireemu_session_epoch\":\"%s\"}}",
+               rows[i].iss, rows[i].aud, (long long)rows[i].auth_time, rows[i].sub, (long long)rows[i].iat, (long long)rows[i].exp, epoch);
+      uint16_t st = s6_read(&x, "Firebase", s6_unsigned(&x, S6_ISSUED_HEADER, claims));
+      if (st != rows[i].want || !w1_storage_has(&x, rows[i].why)) fprintf(stderr, "s6 unsigned row %zu (exact %d): %u\n", i, exact, st);
+      CHECK(st == rows[i].want && w1_storage_has(&x, rows[i].why));
+      CHECK(!w1_storage_has(&x, epoch));
+    }
+
+    /* The account: disabled, then deleted. Firestore does not read it. */
+    CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts:update", "{\"localId\":\"u1\",\"disableUser\":true}") == 200U);
+    CHECK(s6_read(&x, "Firebase", issued) == 401U && w1_storage_has(&x, "invalid ID token: user is disabled"));
+    CHECK(s6_doc(&x, issued) == 200U);
+    CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts:update", "{\"localId\":\"u1\",\"disableUser\":false}") == 200U);
+    CHECK(s6_read(&x, "Firebase", issued) == 200U);
+    CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts:delete", "{\"localId\":\"u1\"}") == 200U);
+    CHECK(s6_read(&x, "Firebase", issued) == 401U && w1_storage_has(&x, "invalid ID token: token subject is not a known user"));
+    CHECK(s6_doc(&x, issued) == 200U);
+    /* The mock token names no account, and is still the mock user. */
+    CHECK(s6_read(&x, "Firebase", mock) == (exact ? 401U : 200U));
+
+    /* The issued token past its `exp`: Storage has no allowance. */
+    CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts", "{\"localId\":\"u1\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
+    CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+    const char *again = sa2_member(&x.e, "idToken");
+    CHECK(s6_read(&x, "Firebase", again) == 200U);
+    sa2_at(&x.e, x.now_s + 3599, 0U);
+    CHECK(s6_read(&x, "Firebase", again) == 200U);
+    sa2_at(&x.e, x.now_s + 3600, 0U);
+    CHECK(s6_read(&x, "Firebase", again) == 401U && w1_storage_has(&x, "invalid ID token: token expired"));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+    w1_close(&x);
+  }
+}

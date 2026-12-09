@@ -186,6 +186,10 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
 /* Operating-system CSPRNG (`arc4random_buf` on the BSDs and macOS, `/dev/urandom` elsewhere). Returns `false`
  * when the source cannot be read; `out` then holds nothing a caller may use. */
 bool femu_crypto_random_bytes(uint8_t *out, size_t len);
+#if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
+/* Test builds only: the `nth` draw from now, and every later one, fails (`out` is zeroed); 0 switches it off. */
+void femu_crypto_debug_fail_random(size_t nth);
+#endif
 
 /* RSA-2048 with the public exponent 65537 and RSASSA-PKCS1-v1_5 over SHA-256 (RFC 8017 sections 8.2 and 9.2),
  * the `RS256` of RFC 7518. Big-endian octet strings on the wire; `d` and the modulus are kept as

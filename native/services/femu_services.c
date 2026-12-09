@@ -5872,8 +5872,9 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
   int64_t exp_at = 0, issued_at = 0, auth_time = 0;
   bool expired = false;
   /* A project token of an earlier session epoch (before a reset or a restore) is not this session's
-   * (`WrongSessionEpoch`, judged before the expiry). */
-  if (verified && femu_bearer_unsigned_epoch_refused(svc, claims)) verified = false;
+   * (`WrongSessionEpoch`, judged before the expiry), and a tenant's token must name a tenant the project made (one
+   * that exists, or was deleted in this run) and that tenant's epoch (`WrongTenant`). */
+  if (verified && femu_bearer_unsigned_claims_refused(svc, claims, arena)) verified = false;
   if (verified) {
     if (!fs_claim_i64(claims, "exp", &exp_at)) {
       verified = false;

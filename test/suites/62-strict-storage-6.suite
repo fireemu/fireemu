@@ -1,0 +1,5 @@
+# Storage strict 6: テナントのトークン（存在・アカウント・期）、署名しないstrictセッションの未署名トークン、起動時の乱数（test/test_strict_storage_6.inc）。
+test_strict_storage6_tenant_accounts
+test_strict_storage6_tenant_lifecycle
+test_strict_storage6_tenant_reset_restore
+test_strict_storage6_unsigned_strict

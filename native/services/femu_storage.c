@@ -4400,42 +4400,89 @@ static bool se_json_to_cel(const femu_json_val_t *j, femu_arena_t *arena, femu_c
   }
 }
 
-/* The caller a token names while the session signs its tokens (`auth.idTokenSigning: session-rsa`; reference
- * `storage.rs` `principal_or_message` 2684-2801 with a signer installed). Only a token the session key signed names a
- * caller; no unsigned token does (`mock_fallback`). A token whose header or signature does not stand is 401 under
- * strict, except the recorded anonymous shape (the `Firebase` scheme and a non-empty value without a dot), and no
- * caller in the emulator profile. A token the session signed is then judged: another project's audience is a plain
- * 403 under strict, and a wrong issuer or audience, a tenant the project never made, an expired token (Storage
- * honours nothing past `exp`) or a subject that is no account or a disabled one is 401 with the reference's reason. The token is never written to the answer.
- * Returns `false` after writing the refusal. */
-static bool se_resolve_signed_principal(se_ctx_t *c, femu_slice_t tok, bool firebase_scheme) {
-  femu_bearer_result_t verified;
-  if (femu_bearer_decode(c->svc, tok, c->arena, &verified) != FEMU_BEARER_OK) {
-    bool recorded_anonymous = firebase_scheme && tok.len > 0U && memchr(tok.ptr, '.', tok.len) == NULL;
-    if (!c->strict || recorded_anonymous) return true; /* Anonymous */
-  } else {
-    femu_bearer_policy_t policy = {c->svc->project_id, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
-    femu_bearer_verdict_t verdict = femu_bearer_check_claims(c->svc, &policy, c->arena, &verified);
-    if (verdict == FEMU_BEARER_OK) verdict = femu_bearer_check_account(c->svc, c->arena, &verified);
-    const femu_json_val_t *aud = femu_json_object_get(&verified.claims, femu_slice_from_cstr("aud"));
-    bool foreign = aud == NULL || aud->kind != FEMU_JSON_STRING || !femu_slice_eq(aud->u.str_val, c->svc->project_id);
-    if (c->strict && foreign) {
-      (void)se_prod_err(c, 403U, "Permission denied.");
-      return false;
-    }
-    const femu_json_val_t *sub = femu_json_object_get(&verified.claims, femu_slice_from_cstr("sub"));
-    femu_cel_val_t *claims = (femu_cel_val_t *)femu_arena_alloc(c->arena, sizeof(femu_cel_val_t));
-    if (verdict == FEMU_BEARER_OK && claims != NULL && se_json_to_cel(&verified.claims, c->arena, claims, 0U)) {
-      c->auth.present = true;
-      c->auth.uid = sub->u.str_val;
-      c->auth.token_map = claims;
-      return true;
-    }
-    if (verdict == FEMU_BEARER_OK) verified.verdict = FEMU_BEARER_MALFORMED;
-  }
-  femu_slice_t why = femu_bearer_refusal_text(&verified, c->arena);
+/* Writes the 401 of a token that was read and refused: the reference's reason, never the token. */
+static bool se_refuse_token(se_ctx_t *c, const femu_bearer_result_t *refused) {
+  femu_slice_t why = femu_bearer_refusal_text(refused, c->arena);
   (void)se_rpc_err(c, 401U, se_fmt(c, "invalid ID token: %.*s", (int)why.len, (const char *)why.ptr), "UNAUTHENTICATED");
   return false;
+}
+
+/* Whether the claims' audience is not this project's (`foreign`; a token without a string `aud` names none). */
+static bool se_foreign_audience(const se_ctx_t *c, const femu_json_val_t *claims) {
+  const femu_json_val_t *aud = femu_json_object_get(claims, femu_slice_from_cstr("aud"));
+  return aud == NULL || aud->kind != FEMU_JSON_STRING || !femu_slice_eq(aud->u.str_val, c->svc->project_id);
+}
+
+/* The claims as the caller of the request (`request.auth`). `false`: out of memory, or no string `sub`. */
+static bool se_adopt_claims(se_ctx_t *c, const femu_json_val_t *token_claims) {
+  const femu_json_val_t *sub = femu_json_object_get(token_claims, femu_slice_from_cstr("sub"));
+  femu_cel_val_t *claims = (femu_cel_val_t *)femu_arena_alloc(c->arena, sizeof(femu_cel_val_t));
+  if (sub == NULL || sub->kind != FEMU_JSON_STRING || claims == NULL || !se_json_to_cel(token_claims, c->arena, claims, 0U)) {
+    return false;
+  }
+  c->auth.present = true;
+  c->auth.uid = sub->u.str_val;
+  c->auth.token_map = claims;
+  return true;
+}
+
+/* The caller a token names where a token is verified: every session that signs its tokens
+ * (`auth.idTokenSigning: session-rsa`), and the strict profile's unsigned session (reference `storage.rs`
+ * `principal_or_message` 2684-2801; `jwt.rs` `verify_for_project`, `mock_fallback`), in the reference's order:
+ *   1. the header and the signature (`SignatureCheckedToken::decode`): a signing session takes only a token its key
+ *      signed, any other only an unsigned one. A value that does not stand is 401 under strict, except the recorded
+ *      anonymous shape (the `Firebase` scheme and a non-empty value without a dot), and no caller in the emulator
+ *      profile;
+ *   2. another project's audience is a plain 403 under strict;
+ *   3. a token that names a tenant is judged against that tenant, which must exist now (`unknown tenant`);
+ *   4. the claims (issuer, audience, the tenant's or the project's session epoch, expiry with no allowance, the
+ *      times) and the account of that store (known, not disabled; revoked refresh tokens are honoured);
+ *   5. failing 4, an unsigned session that allows unsigned ID tokens still takes the SDK's mock token, in its exact
+ *      shape only, for this project and a subject.
+ * Any other refusal is 401 with the reference's reason. The token is never written to the answer.
+ * Returns `false` after writing the refusal. */
+static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool firebase_scheme) {
+  const femu_services_t *svc = c->svc;
+  bool signs = femu_bearer_session_signs(svc);
+  femu_bearer_result_t verified;
+  femu_bearer_verdict_t verdict = signs ? femu_bearer_decode(svc, tok, c->arena, &verified)
+                                        : femu_bearer_decode_unsigned(tok, c->arena, &verified);
+  if (verdict != FEMU_BEARER_OK) {
+    bool recorded_anonymous = firebase_scheme && tok.len > 0U && memchr(tok.ptr, '.', tok.len) == NULL;
+    if (!c->strict || recorded_anonymous) return true; /* Anonymous */
+    return se_refuse_token(c, &verified);
+  }
+  bool foreign = se_foreign_audience(c, &verified.claims);
+  if (c->strict && foreign) {
+    (void)se_prod_err(c, 403U, "Permission denied.");
+    return false;
+  }
+  if (femu_bearer_route_storage_tenant(svc, foreign, c->arena, &verified) != FEMU_BEARER_OK) {
+    return se_refuse_token(c, &verified);
+  }
+  femu_bearer_policy_t policy = {svc->project_id, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
+  verdict = femu_bearer_check_claims(svc, &policy, c->arena, &verified);
+  if (verdict == FEMU_BEARER_OK) verdict = femu_bearer_check_account(svc, c->arena, &verified);
+  bool mock = verdict != FEMU_BEARER_OK && !signs && svc->profile.auth_allow_unsigned_id_tokens &&
+              femu_bearer_is_sdk_mock_token(tok, c->arena);
+  if (verdict == FEMU_BEARER_OK || mock) {
+    if (se_adopt_claims(c, &verified.claims)) return true;
+    /* A mock token without a subject keeps the refusal of its verification (`mock_fallback`). */
+    if (verdict == FEMU_BEARER_OK) verified.verdict = FEMU_BEARER_MALFORMED;
+  }
+  return se_refuse_token(c, &verified);
+}
+
+/* The emulator profile's unsigned session takes an unsigned token as the mock user it names
+ * (`se_resolve_principal`), but routes it first as the reference does: one that names a tenant must name a tenant
+ * that exists, and be of this project. `false` after writing the 401. */
+static bool se_route_mock_tenant(se_ctx_t *c, femu_slice_t tok) {
+  femu_bearer_result_t decoded;
+  if (femu_bearer_decode_unsigned(tok, c->arena, &decoded) != FEMU_BEARER_OK) return true;
+  if (femu_bearer_route_storage_tenant(c->svc, se_foreign_audience(c, &decoded.claims), c->arena, &decoded) == FEMU_BEARER_OK) {
+    return true;
+  }
+  return se_refuse_token(c, &decoded);
 }
 
 /* Resolves the caller from an `Authorization` value. `Bearer owner` is the owner; a token the Auth
@@ -4462,19 +4509,12 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
     c->owner = true;
     return true;
   }
-  if (femu_bearer_session_signs(c->svc)) return se_resolve_signed_principal(c, tok, header.ptr[0] == 'F');
-  if (c->strict && !c->svc->profile.auth_allow_unsigned_id_tokens && tok.len <= 8192U) {
-    /* An unsigned strict session that admits no mock token (`mock_fallback`): a project token must carry the epoch
-     * the session is in, so one of before a reset or a restore names nobody (`WrongSessionEpoch`). The epochs are
-     * not written to the answer. */
-    femu_jwt_verified_t issued;
-    if (femu_jwt_decode_and_verify(tok, c->svc->jwt_secret, true, c->arena, &issued) == FEMU_CRYPTO_OK &&
-        femu_bearer_unsigned_epoch_refused(c->svc, &issued.payload)) {
-      (void)se_rpc_err(c, 401U, femu_slice_from_cstr("invalid ID token: fireemu session epoch does not match"),
-                       "UNAUTHENTICATED");
-      return false;
-    }
+  /* A signing session reads a token of any length as a token (and refuses a longer one); an unsigned session's
+   * over-long value is no token at all, in either profile, as before. */
+  if (femu_bearer_session_signs(c->svc) || (c->strict && tok.len <= 8192U)) {
+    return se_resolve_verified_principal(c, tok, header.ptr[0] == 'F');
   }
+  if (!c->strict && !se_route_mock_tenant(c, tok)) return false;
   femu_slice_t bearer = se_fmt(c, "Bearer %.*s", (int)(tok.len > 8192U ? 0U : tok.len), (const char *)tok.ptr);
   bool admin = false;
   if (tok.len <= 8192U && femu_auth_extract_bearer(c->svc, bearer, c->now, c->arena, &c->auth, &admin) && !admin &&
