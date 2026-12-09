@@ -499,6 +499,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_numbers(void) {
   static const char *const bad[] = {"00",   "-01", "1.e1", "1e+",  "1e-",      "--1", "0x1", "1.5.5", "1..5", "-.5",
                                     "1e1.5", "1ee1", "NaN",  "Infinity", "-Infinity", "-a",  "1a",  "0b1",   "1_000", "١"};
   for (size_t i = 0U; i < RT4_COUNT(bad); i++) rt4_refused(bad[i]);
+  /* The bytes on either side of the digits (`/` and `:`) are not digits, wherever a digit may stand. */
+  static const char *const beside[] = {"-/", "1/", "1./", "1.5/", "1e/", "1e5/", "/", ":", "-:", "1:", "1.:", "1e:"};
+  for (size_t i = 0U; i < RT4_COUNT(beside); i++) rt4_refused(beside[i]);
   /* Long digit strings: the digits kept decide the value, a digit dropped after them only tips a tie. */
   {
     char *zeros = rt4_repeat("9007199254740993.", "0", 900U, "");
@@ -629,6 +632,14 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_strings(void) {
     "\"a\" \"b\"",    "{\"a\":\"b\" \"c\":1}",
   };
   for (size_t i = 0U; i < RT4_COUNT(bad); i++) rt4_refused(bad[i]);
+  /* The hex digits in both cases, and the bytes on either side of each range, which are not. */
+  rt4_expect('p', "\"\\u000A\\u00aF\\u0a0f\\u0009\"", "\"\\n\xc2\xaf\xe0\xa8\x8f\\t\"");
+  static const char *const not_hex[] = {"\"\\u000/\"", "\"\\u000:\"", "\"\\u:000\"", "\"\\u000@\"", "\"\\u000G\"",
+                                        "\"\\u000`\"", "\"\\u000g\"", "\"\\u@000\"", "\"\\u`000\""};
+  for (size_t i = 0U; i < RT4_COUNT(not_hex); i++) rt4_refused(not_hex[i]);
+  /* Two low surrogates are two lone ones, not a pair. */
+  rt4_refused("\"\\uDC00\\uDC00\"");
+  rt4_refused("\"\\udc00\\udfff\"");
   /* A NUL byte: refused raw (in a string, in a key, outside), stored when escaped. */
   rt4_expect_bytes('p', "\"a\0b\"", 5U, "ERR");
   rt4_expect_bytes('p', "{\"a\0\":1}", 9U, "ERR");
@@ -1453,6 +1464,15 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_render(void) {
     free(want.text);
     free(body.text);
   }
+  /* `:` (the byte after `9`) is not a digit of an index: read as one it would be 10, below twice the six children. */
+  rt4_stored(&db, "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\":\":5}");
+  rt4_expect_answer(&db, FEMU_RTDB_FORMAT_PLAIN, FEMU_RTDB_JSON_COMPACT,
+                    "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\":\":5}");
+  rt4_db_close(&db);
+  rt4_stored(&db, "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\"1:\":5}");
+  rt4_expect_answer(&db, FEMU_RTDB_FORMAT_PLAIN, FEMU_RTDB_JSON_COMPACT,
+                    "{\"0\":0,\"1\":1,\"2\":2,\"3\":3,\"4\":4,\"1:\":5}");
+  rt4_db_close(&db);
 }
 
 /* --- O10: the answers read from the tree --- */
@@ -1956,6 +1976,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_push_fits(void) {
     {"{\"a\":1,\".priority\":null}", "9"},
     {"{\"abcdefghij\":1,\".priority\":2}", "10"},
     {"{\"abcdefghi\":1,\".priority\":2}", "9"},
+    /* A key one byte shorter than `.priority`, before it and after it. */
+    {"{\"-abcdefg\":1,\".priority\":2}", "9"},
+    {"{\"abcdefgh\":1,\".priority\":2}", "9"},
     {"{\"a\":{\"bcd\":1}}", "4"},
     /* The two maxima are taken separately, even when they come from different children. */
     {"{\"long\":1,\"b\":{\"cde\":1}}", "7"},
@@ -2230,6 +2253,66 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_limits(void) {
       free(text);
       femu_arena_destroy(&arena);
     }
+    free(body.text);
+  }
+  /* A body in a heap block of exactly its length: the reader does not look past the end (seen by the sanitizer). */
+  {
+    static const char *const exact[][2] = {
+      {"1.5", "1.5"},         {"1e5", "100000.0"}, {"-2.5E-3", "-0.0025"}, {"12", "12"},     {"\"abc\"", "\"abc\""},
+      {"[1.5]", "[1.5]"},     {"\"abc", "ERR"},     {"\"ab\\", "ERR"},     {"\"\\u00", "ERR"}, {"\"\\ud83d\\u", "ERR"},
+      {"tru", "ERR"},         {"-", "ERR"},        {"1.", "ERR"},          {"1e", "ERR"},    {"[1,", "ERR"},
+      {"{\"a\"", "ERR"},      {"{\"a\":", "ERR"},  {"\"", "ERR"},          {"\\", "ERR"},
+    };
+    for (size_t i = 0U; i < RT4_COUNT(exact); i++) {
+      size_t len = strlen(exact[i][0]);
+      uint8_t *block = (uint8_t *)malloc(len);
+      CHECK(block != NULL);
+      memcpy(block, exact[i][0], len);
+      rt4_expect_bytes('p', block, len, exact[i][1]);
+      free(block);
+    }
+  }
+  /* The members of an object in a heap block of exactly their size: a lookup that misses stops at the last one. */
+  {
+    static const femu_rtdb_json_t value = {FEMU_RTDB_JSON_BOOL, true, {false, 0, 0.0}, NULL, 0U, NULL, NULL, 0U};
+    femu_rtdb_member_t *members = (femu_rtdb_member_t *)calloc(2U, sizeof(*members));
+    femu_rtdb_json_t object;
+    CHECK(members != NULL);
+    memset(&object, 0, sizeof(object));
+    members[0].key = (const uint8_t *)"a";
+    members[0].key_len = 1U;
+    members[0].value = &value;
+    members[1].key = (const uint8_t *)"b";
+    members[1].key_len = 1U;
+    members[1].value = &value;
+    object.kind = FEMU_RTDB_JSON_OBJECT;
+    object.members = members;
+    object.count = 2U;
+    CHECK(femu_rtdb_json_member(&object, "b") == &value);
+    CHECK(femu_rtdb_json_member(&object, "c") == NULL);
+    CHECK(femu_rtdb_json_member(&value, "a") == NULL);
+    free(members);
+  }
+  /* Many members of a few keys, the same key often twice in a row: the last of each wins in every mode that keeps
+   * one. */
+  {
+    femu_rtdb_json_script_out_t body = {NULL, 0U, 0U, false};
+    char want[160];
+    long last[7] = {0, 0, 0, 0, 0, 0, 0};
+    femu_rtdb_json_script_puts(&body, "{");
+    for (long i = 0; i < 600; i++) {
+      char member[48];
+      long key = (i / 2 + i / 9) % 7;
+      (void)snprintf(member, sizeof(member), "%s\"k%ld\":%ld", i == 0 ? "" : ",", key, i);
+      femu_rtdb_json_script_puts(&body, member);
+      last[key] = i;
+    }
+    femu_rtdb_json_script_puts(&body, "}");
+    (void)snprintf(want, sizeof(want), "{\"k0\":%ld,\"k1\":%ld,\"k2\":%ld,\"k3\":%ld,\"k4\":%ld,\"k5\":%ld,\"k6\":%ld}",
+                   last[0], last[1], last[2], last[3], last[4], last[5], last[6]);
+    rt4_expect('p', body.text, want);
+    rt4_expect('u', body.text, want);
+    rt4_expect('o', body.text, want);
     free(body.text);
   }
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
