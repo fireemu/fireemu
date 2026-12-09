@@ -28,7 +28,8 @@
   X(test_mut_auth_project_config) \
   X(test_mut_auth_project_account_routes) \
   X(test_mut_auth_sign_up_local_id) \
-  X(test_mut_auth_update_phone)
+  X(test_mut_auth_update_phone) \
+  X(test_mut_auth_password_reset_email)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -1959,5 +1960,53 @@ static FEMU_TEST_NOINLINE void test_mut_auth_update_phone(void) {
   snprintf(sbody, sizeof(sbody), "{\"idToken\":\"%s\",\"phoneNumber\":\"+0555\"}", tok);
   CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", sbody) == 400U);
   CHECK(mauth_has(m, "INVALID_PHONE_NUMBER"));
+  mauth_close(m);
+}
+
+/* PASSWORD_RESET reads `email` as present when it is a string (reference `send_oob_code`): only an absent,
+   null or non-string one is MISSING_EMAIL. The empty address is looked up like any other: no account has it,
+   so it is EMAIL_NOT_FOUND, or under improved email privacy the answer as if a mail had been sent, with no
+   code created. */
+static FEMU_TEST_NOINLINE void test_mut_auth_password_reset_email(void) {
+  mauth_t *m = mauth_open();
+  /* An account without an address, so "no address" is in the store. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{}") == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp",
+                  "{\"localId\":\"pr1\",\"email\":\"pr1@example.com\",\"password\":\"password123\"}") == 200U);
+  static const char *const kMissing[] = {
+      "{\"requestType\":\"PASSWORD_RESET\"}",
+      "{\"requestType\":\"PASSWORD_RESET\",\"email\":null}",
+      "{\"requestType\":\"PASSWORD_RESET\",\"email\":7}",
+      "{\"requestType\":\"PASSWORD_RESET\",\"email\":[\"pr1@example.com\"]}",
+  };
+  for (int admin = 0; admin < 2; admin++) {
+    for (size_t i = 0U; i < sizeof(kMissing) / sizeof(kMissing[0]); i++) {
+      CHECK(mauth_req(m, admin != 0, "POST", "/v1/accounts:sendOobCode", kMissing[i]) == 400U);
+      CHECK(mauth_has(m, "MISSING_EMAIL"));
+    }
+    CHECK(mauth_req(m, admin != 0, "POST", "/v1/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"\"}") ==
+          400U);
+    CHECK(mauth_has(m, "EMAIL_NOT_FOUND") && !mauth_has(m, "MISSING_EMAIL"));
+    CHECK(mauth_req(m, admin != 0, "POST", "/v1/accounts:sendOobCode",
+                    "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"nobody@example.com\"}") == 400U);
+    CHECK(mauth_has(m, "EMAIL_NOT_FOUND"));
+  }
+  CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p1/oobCodes", "") == 200U);
+  CHECK(mauth_array_len(m, "oobCodes") == 0U);
+  /* A known address still gets its code. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:sendOobCode",
+                  "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"pr1@example.com\"}") == 200U);
+  CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p1/oobCodes", "") == 200U);
+  CHECK(mauth_array_len(m, "oobCodes") == 1U);
+
+  /* Improved email privacy: the empty address is answered as hidden, and no code is created. */
+  CHECK(mauth_req(m, false, "PATCH", "/emulator/v1/projects/p1/config",
+                  "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}") == 200U);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"\"}") == 200U);
+  CHECK(mauth_has(m, "\"kind\":\"identitytoolkit#GetOobConfirmationCodeResponse\",\"email\":\"\"}"));
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\"}") == 400U);
+  CHECK(mauth_has(m, "MISSING_EMAIL"));
+  CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p1/oobCodes", "") == 200U);
+  CHECK(mauth_array_len(m, "oobCodes") == 1U);
   mauth_close(m);
 }

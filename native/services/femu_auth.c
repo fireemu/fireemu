@@ -7215,11 +7215,17 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (femu_slice_eq(rtype, femu_slice_from_cstr("PASSWORD_RESET"))) {
       kind_id = 1U;
       mode_str = "resetPassword";
-      if (email.len == 0U) {
+      /* Only a missing address is MISSING_EMAIL (reference `send_oob_code`: `str_field`); the empty one is
+       * looked up, and no account has it. */
+      if (jem == NULL || jem->kind != FEMU_JSON_STRING) {
         return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t uid_r;
-      if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
+      femu_slice_t reset_key = auth_email_key(arena, email);
+      if (reset_key.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!femu_btree_get(&svc->auth_store, reset_key, &uid_r)) {
         /* Improved email privacy: an unknown address is answered as if a mail had been sent, and no code
          * is created, for the Admin link generator too (`send_oob_code`, `hidden`). */
         if (auth_load_project_config(&svc->auth_store).improved_email_privacy) {
