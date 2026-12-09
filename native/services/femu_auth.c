@@ -5480,6 +5480,188 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
   return true;
 }
 
+/* --- The Caller's Identity --- */
+
+/* The Google API a path addresses, as the front end names it (`api_service`), or NULL for a path neither Identity
+ * Toolkit's nor Secure Token's. */
+static const char *auth_api_service(const femu_rest_path_t *rp) {
+  if (rp->segment_count == 0U) return NULL;
+  if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("securetoken.googleapis.com"))) {
+    return "securetoken.googleapis.com";
+  }
+  if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) ||
+      (rp->segment_count >= 2U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("www.googleapis.com")) &&
+       femu_slice_eq(rp->segments[1], femu_slice_from_cstr("identitytoolkit")))) {
+    return "identitytoolkit.googleapis.com";
+  }
+  return NULL;
+}
+
+static bool auth_slice_in(femu_slice_t s, const char *const *names, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (femu_slice_eq(s, femu_slice_from_cstr(names[i]))) return true;
+  }
+  return false;
+}
+
+/* Whether the path is one of the end-user routes (`routes.rs`, every `end_user` route, whatever its method). */
+static bool auth_is_end_user_route(const femu_rest_path_t *rp) {
+  static const char *const kV1Accounts[] = {
+      "signUp",         "signInWithPassword",   "signInWithCustomToken", "lookup",        "update",
+      "delete",         "sendOobCode",          "resetPassword",         "signInWithEmailLink",
+      "sendVerificationCode", "signInWithPhoneNumber", "signInWithIdp", "createAuthUri"};
+  static const char *const kMfaMethods[] = {"start", "finalize", "withdraw"};
+  static const char *const kRelyingParty[] = {"signupNewUser", "verifyPassword", "getAccountInfo", "verifyCustomToken"};
+  const femu_slice_t *s = rp->segments;
+  const size_t n = rp->segment_count;
+  femu_slice_t cm = rp->custom_method;
+  if (n == 3U && femu_slice_eq(s[0], femu_slice_from_cstr("securetoken.googleapis.com"))) {
+    return cm.len == 0U && femu_slice_eq(s[1], femu_slice_from_cstr("v1")) &&
+           femu_slice_eq(s[2], femu_slice_from_cstr("token"));
+  }
+  if (n == 5U && femu_slice_eq(s[0], femu_slice_from_cstr("www.googleapis.com"))) {
+    return cm.len == 0U && femu_slice_eq(s[1], femu_slice_from_cstr("identitytoolkit")) &&
+           femu_slice_eq(s[2], femu_slice_from_cstr("v3")) && femu_slice_eq(s[3], femu_slice_from_cstr("relyingparty")) &&
+           auth_slice_in(s[4], kRelyingParty, sizeof(kRelyingParty) / sizeof(kRelyingParty[0]));
+  }
+  if (n < 3U || !femu_slice_eq(s[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) return false;
+  if (n == 3U && femu_slice_eq(s[1], femu_slice_from_cstr("v1"))) {
+    if (femu_slice_eq(s[2], femu_slice_from_cstr("accounts"))) {
+      return auth_slice_in(cm, kV1Accounts, sizeof(kV1Accounts) / sizeof(kV1Accounts[0]));
+    }
+    return cm.len == 0U &&
+           (femu_slice_eq(s[2], femu_slice_from_cstr("projects")) || femu_slice_eq(s[2], femu_slice_from_cstr("recaptchaParams")));
+  }
+  if (n == 3U && femu_slice_eq(s[1], femu_slice_from_cstr("v2"))) {
+    return cm.len == 0U && (femu_slice_eq(s[2], femu_slice_from_cstr("passwordPolicy")) ||
+                            femu_slice_eq(s[2], femu_slice_from_cstr("recaptchaConfig")));
+  }
+  if (n == 4U && femu_slice_eq(s[1], femu_slice_from_cstr("v2")) && femu_slice_eq(s[2], femu_slice_from_cstr("accounts"))) {
+    if (femu_slice_eq(s[3], femu_slice_from_cstr("mfaEnrollment"))) {
+      return auth_slice_in(cm, kMfaMethods, sizeof(kMfaMethods) / sizeof(kMfaMethods[0]));
+    }
+    return femu_slice_eq(s[3], femu_slice_from_cstr("mfaSignIn")) && auth_slice_in(cm, kMfaMethods, 2U);
+  }
+  return false;
+}
+
+/* The API key a request names (`query_selectors_reading`: `key` or `apiKey`, once, with a value); none when it names
+ * none, or names one in a way production refuses. */
+static bool auth_request_api_key(const femu_qparams_t *qp, femu_slice_t *out_key) {
+  bool found = false;
+  for (size_t i = 0U; qp != NULL && i < qp->count; i++) {
+    if (!femu_slice_eq(qp->keys[i], femu_slice_from_cstr("key")) && !femu_slice_eq(qp->keys[i], femu_slice_from_cstr("apiKey"))) {
+      continue;
+    }
+    if (found || qp->vals[i].len == 0U) return false;
+    *out_key = qp->vals[i];
+    found = true;
+  }
+  return found;
+}
+
+static bool auth_header_present(const femu_http1_req_t *req, const char *lower_name) {
+  size_t n = strlen(lower_name);
+  for (size_t i = 0U; i < req->header_count; i++) {
+    femu_slice_t name = req->headers[i].name;
+    bool same = name.len == n;
+    for (size_t k = 0U; same && k < n; k++) {
+      uint8_t ch = name.ptr[k];
+      if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + ('a' - 'A'));
+      same = ch == (uint8_t)lower_name[k];
+    }
+    if (same) return true;
+  }
+  return false;
+}
+
+/* `unregistered_caller` (identity_toolkit.rs 1722); Secure Token's has no `errors` (`secure_token_error_shape`). */
+static bool auth_reply_unregistered(femu_arena_t *arena,
+                                    bool with_errors,
+                                    uint16_t *out_status,
+                                    const char **out_reason,
+                                    const char **out_content_type,
+                                    femu_slice_t *out_body) {
+  static const char kMessage[] =
+      "Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other "
+      "form of API consumer identity to call this API.";
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 512U);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":403,\"message\":\"");
+  (void)femu_sbuf_puts(&b, kMessage);
+  if (with_errors) {
+    (void)femu_sbuf_puts(&b, "\",\"errors\":[{\"message\":\"");
+    (void)femu_sbuf_puts(&b, kMessage);
+    (void)femu_sbuf_puts(&b, "\",\"domain\":\"global\",\"reason\":\"forbidden\"}],\"status\":\"PERMISSION_DENIED\"}}");
+  } else {
+    (void)femu_sbuf_puts(&b, "\",\"status\":\"PERMISSION_DENIED\"}}");
+  }
+  if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  *out_status = 403U;
+  *out_reason = "Forbidden";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* `invalid_api_key` (identity_toolkit.rs 1626-1660): Identity Toolkit adds its `errors` list, Secure Token does not. */
+static bool auth_reply_invalid_api_key(femu_arena_t *arena,
+                                       const char *service,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       const char **out_content_type,
+                                       femu_slice_t *out_body) {
+  static const char kMessage[] = "API key not valid. Please pass a valid API key.";
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 640U);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\","
+                           "\"domain\":\"googleapis.com\",\"metadata\":{\"service\":\"");
+  (void)femu_sbuf_puts(&b, service);
+  (void)femu_sbuf_puts(&b, "\"},\"reason\":\"API_KEY_INVALID\"},{\"@type\":\"type.googleapis.com/google.rpc.LocalizedMessage\","
+                           "\"locale\":\"en-US\",\"message\":\"");
+  (void)femu_sbuf_puts(&b, kMessage);
+  (void)femu_sbuf_puts(&b, "\"}],");
+  if (strcmp(service, "identitytoolkit.googleapis.com") == 0) {
+    (void)femu_sbuf_puts(&b, "\"errors\":[{\"domain\":\"global\",\"message\":\"");
+    (void)femu_sbuf_puts(&b, kMessage);
+    (void)femu_sbuf_puts(&b, "\",\"reason\":\"badRequest\"}],");
+  }
+  (void)femu_sbuf_puts(&b, "\"message\":\"");
+  (void)femu_sbuf_puts(&b, kMessage);
+  (void)femu_sbuf_puts(&b, "\",\"status\":\"INVALID_ARGUMENT\"}}");
+  if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  *out_status = 400U;
+  *out_reason = "Bad Request";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* The caller's identity, before any route reads the request (`handle` 4370-4388): under strict an end-user route
+ * without a credential needs an API key (`caller_identity_check`), and a key the configuration did not declare is
+ * refused in every profile when it declared any (`declared_api_key_check`). `true` when it answered. */
+static bool auth_refuse_caller(const femu_services_t *svc,
+                               const femu_http1_req_t *req,
+                               const femu_rest_path_t *rp,
+                               const femu_qparams_t *qp,
+                               femu_arena_t *arena,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body) {
+  const char *service = auth_api_service(rp);
+  if (service == NULL) return false;
+  femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
+  bool has_key = auth_request_api_key(qp, &key);
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && !has_key && !auth_header_present(req, "authorization") &&
+      auth_is_end_user_route(rp)) {
+    return auth_reply_unregistered(arena, strcmp(service, "securetoken.googleapis.com") != 0, AUTH_OUT);
+  }
+  if (!has_key || svc->profile.auth_api_key_count == 0U) return false;
+  for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
+    if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
+  }
+  return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
+}
+
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -5492,6 +5674,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const char **out_reason,
                               const char **out_content_type,
                               femu_slice_t *out_body) {
+  if (auth_refuse_caller(svc, req, rp, qp, arena, AUTH_OUT)) return true;
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   }

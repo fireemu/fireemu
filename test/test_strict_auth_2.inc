@@ -8,7 +8,8 @@
   X(test_strict_auth_2_config)            \
   X(test_strict_auth_2_session_rsa)       \
   X(test_strict_auth_2_refresh)           \
-  X(test_strict_auth_2_custom_token)
+  X(test_strict_auth_2_custom_token)      \
+  X(test_strict_auth_2_api_keys)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -800,6 +801,98 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
                              "{\"localId\":\"u-1\",\"disableUser\":true}") == 200U);
         CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, good), "USER_DISABLED"));
       }
+      sac_close(&e);
+    }
+  }
+}
+
+/* --- API keys --- */
+
+static const char kSa2Unregistered[] =
+    "Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other "
+    "form of API consumer identity to call this API.";
+
+/* `invalid_api_key` (identity_toolkit.rs 1626-1660), keys in serde_json's order. */
+static const char *sa2_invalid_key_body(char *buf, size_t cap, const char *service, bool with_errors) {
+  static const char kMsg[] = "API key not valid. Please pass a valid API key.";
+  char errors[160] = "";
+  if (with_errors) snprintf(errors, sizeof(errors), "\"errors\":[{\"domain\":\"global\",\"message\":\"%s\",\"reason\":\"badRequest\"}],", kMsg);
+  snprintf(buf, cap,
+           "{\"error\":{\"code\":400,\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":"
+           "\"googleapis.com\",\"metadata\":{\"service\":\"%s\"},\"reason\":\"API_KEY_INVALID\"},{\"@type\":"
+           "\"type.googleapis.com/google.rpc.LocalizedMessage\",\"locale\":\"en-US\",\"message\":\"%s\"}],%s"
+           "\"message\":\"%s\",\"status\":\"INVALID_ARGUMENT\"}}",
+           service, kMsg, errors, kMsg);
+  return buf;
+}
+
+static const femu_slice_t kSa2ApiKeys[] = {{(const uint8_t *)"fake-api-key", 12U}, {(const uint8_t *)"second.key_2", 12U}};
+
+/* The caller's identity (`caller_identity_check` 5418-5470, `declared_api_key_check` 1703): under strict an end-user
+ * route (Identity Toolkit's `v1/accounts:*`, `v1/projects`, `v2/passwordPolicy`, the second-factor routes, Secure
+ * Token's `v1/token`) refuses a caller with neither a credential nor an API key (403; Secure Token without
+ * `errors`), and with `auth.apiKeys` declared, any profile refuses a key not declared (400 API_KEY_INVALID; Identity
+ * Toolkit adds `errors`). A declared key, or a credential, passes; nothing changes in the emulator profile without
+ * declared keys. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_api_keys(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    for (int declared = 0; declared < 2; declared++) {
+      sac_env_t e;
+      sac_open(&e, (sac_profile_t)p);
+      bool strict = p != SAC_EMULATOR;
+      if (declared == 1) {
+        e.svc.profile.auth_api_keys = kSa2ApiKeys;
+        e.svc.profile.auth_api_key_count = 2U;
+      }
+      static const char kSignUp[] = "/identitytoolkit.googleapis.com/v1/accounts:signUp";
+      static const char kToken[] = "/securetoken.googleapis.com/v1/token";
+      static const char kBody[] = "{\"email\":\"k@example.com\",\"password\":\"secret-1\",\"returnSecureToken\":true}";
+      /* No key, no credential. */
+      uint16_t st = sac_req(&e, "POST", kSignUp, "", NULL, kBody);
+      if (strict) {
+        char want[512];
+        snprintf(want, sizeof(want),
+                 "{\"error\":{\"code\":403,\"message\":\"%s\",\"errors\":[{\"message\":\"%s\",\"domain\":\"global\","
+                 "\"reason\":\"forbidden\"}],\"status\":\"PERMISSION_DENIED\"}}",
+                 kSa2Unregistered, kSa2Unregistered);
+        CHECK(st == 403U && sac_body_is(&e, want));
+        CHECK(sac_req(&e, "POST", kToken, "", NULL, "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"x\"}") == 403U);
+        snprintf(want, sizeof(want), "{\"error\":{\"code\":403,\"message\":\"%s\",\"status\":\"PERMISSION_DENIED\"}}",
+                 kSa2Unregistered);
+        CHECK(sac_body_is(&e, want));
+        CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v2/passwordPolicy", "", NULL, "") == 403U);
+        CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "key=", NULL, "{}") == 403U);
+        /* A key, or any credential, is an identity. */
+        CHECK(sac_req(&e, "POST", kSignUp, "", "Bearer owner", "{\"email\":\"o@example.com\",\"password\":\"secret-1\"}") ==
+              200U);
+      } else {
+        CHECK(st == 200U);
+      }
+      CHECK(sac_req(&e, "POST", kSignUp, "key=fake-api-key", NULL,
+                    "{\"email\":\"k2@example.com\",\"password\":\"secret-1\"}") == 200U);
+      CHECK(sac_req(&e, "POST", kSignUp, "key=second.key_2", NULL,
+                    "{\"email\":\"k3@example.com\",\"password\":\"secret-1\"}") == 200U);
+      /* An undeclared key. */
+      static const char *const kBadKeys[] = {"key=other", "key=fake-api-key2", "key=FAKE-API-KEY", "key=%00"};
+      for (size_t k = 0U; k < sizeof(kBadKeys) / sizeof(kBadKeys[0]); k++) {
+        char want[1024];
+        st = sac_req(&e, "POST", kSignUp, kBadKeys[k], NULL, "{\"email\":\"bad@example.com\",\"password\":\"secret-1\"}");
+        if (declared == 1) {
+          CHECK(st == 400U && sac_body_is(&e, sa2_invalid_key_body(want, sizeof(want), "identitytoolkit.googleapis.com", true)));
+          st = sac_req(&e, "POST", kToken, kBadKeys[k], NULL, "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"x\"}");
+          CHECK(st == 400U && sac_body_is(&e, sa2_invalid_key_body(want, sizeof(want), "securetoken.googleapis.com", false)));
+          /* With a credential too: the key is still refused. */
+          CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", kBadKeys[k],
+                        "Bearer owner", "{\"localId\":[\"x\"]}") == 400U);
+        } else {
+          CHECK(st == 200U || st == 400U);
+          CHECK(!sac_has(&e, "API_KEY_INVALID"));
+        }
+      }
+      /* Nothing was created by a refused request. */
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup",
+                           "{\"email\":[\"bad@example.com\"]}") == 200U);
+      CHECK(sac_has(&e, "bad@example.com") == (declared == 0));
       sac_close(&e);
     }
   }
