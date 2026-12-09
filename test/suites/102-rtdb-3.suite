@@ -1,0 +1,13 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_rtdb_3_kernels
+test_rtdb_3_lean_node_hash
+test_rtdb_3_lean_query_window
+test_rtdb_3_hash_reference_cases
+test_rtdb_3_hash_boundaries
+test_rtdb_3_query_reference_cases
+test_rtdb_3_query_validation
+test_rtdb_3_top_k_matches_full_sort
+test_rtdb_3_oom
+test_rtdb_3_golden_scripts
+test_rtdb_3_mutation_boundaries
