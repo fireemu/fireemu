@@ -319,4 +319,108 @@ bool auth_json_only_members(const femu_json_val_t *obj, const char *const *names
 /* Whether `v` is present and not JSON null. */
 bool auth_json_has_non_null(const femu_json_val_t *v);
 
+/* --- Tenants (`femu_auth_tenant.c`, the document in `femu_auth_config.c`) --- */
+
+/* The tenant management routes `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/tenants[/{t}]`. */
+bool femu_auth_tenant_route(femu_services_t *svc,
+                            const femu_http1_req_t *req,
+                            const femu_rest_path_t *rp,
+                            const femu_qparams_t *qp,
+                            femu_slice_t default_project_id,
+                            bool admin_bypass,
+                            femu_i128_t now,
+                            femu_arena_t *arena,
+                            uint16_t *out_status,
+                            const char **out_reason,
+                            const char **out_content_type,
+                            femu_slice_t *out_body);
+
+/* A request running in a tenant: `femu_auth_dispatch_http1` enters it before the routes and leaves it after. While
+ * entered, `svc->auth_store` is the tenant's own store and `rp` the route without its `tenants/{t}` segments. */
+typedef struct {
+  bool active;
+  femu_slice_t id;
+  uint64_t incarnation;
+  femu_cow_btree_t project_store;
+  const void *installed_root;
+  femu_rest_path_t rp;
+} auth_tenant_scope_t;
+
+/* Picks the tenant a request is for (`strict_named_tenant`, `select_store`) and enters it. `true` when the request
+ * was answered (a refusal); otherwise `scope->active` says whether it runs in a tenant. */
+bool auth_tenant_enter(femu_services_t *svc,
+                       const femu_http1_req_t *req,
+                       const femu_rest_path_t *rp,
+                       const femu_qparams_t *qp,
+                       femu_slice_t default_project_id,
+                       bool admin_bypass,
+                       femu_i128_t now,
+                       femu_arena_t *arena,
+                       auth_tenant_scope_t *scope,
+                       uint16_t *out_status,
+                       const char **out_reason,
+                       const char **out_content_type,
+                       femu_slice_t *out_body);
+/* Writes what the request changed in the tenant back to the project's store and leaves the tenant; `false` when
+ * out of memory (nothing written). */
+bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_arena_t *arena);
+/* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
+femu_slice_t auth_tenant_current(void);
+uint64_t auth_tenant_current_incarnation(void);
+/* Copies the tenants' keys of the project's store `from` into `to` (the project's account wipe keeps them). */
+bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *to, femu_arena_t *arena);
+/* The refresh token without its tenant prefix: `true` with `*out` the inner token when the prefix names the running
+ * tenant, or when there is neither prefix nor tenant; `false` otherwise. */
+bool auth_tenant_strip_refresh_prefix(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out);
+
+/* Whether an ID token's `firebase.tenant` claim may stand for Firestore and Storage Rules (jwt.rs
+ * `validate_token_claims` with `TenantRule::Store`, `verify_firestore_rules_token_of_removed_tenant`): no claim or an
+ * empty one, or a tenant of this project that exists or was deleted in this run. A tenant never made, or a claim
+ * that is not a string, is refused. */
+bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
+
+/* A tenant's stored document written by a create (`current` NULL) or an update: `true` when the request was answered
+ * (a refusal), else `*out_doc` is the new document. */
+bool auth_config_tenant_write(const femu_json_val_t *current,
+                              const femu_http1_req_t *req,
+                              const femu_qparams_t *qp,
+                              bool create,
+                              bool strict,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              const femu_json_val_t **out_doc,
+                              uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_content_type,
+                              femu_slice_t *out_body);
+/* The tenant document production answers, `name` first; `hash_label` (`{NULL, 0}` for none) adds `hashConfig`. */
+bool auth_config_tenant_answer(femu_arena_t *arena,
+                               const femu_json_val_t *doc,
+                               femu_slice_t name,
+                               femu_slice_t hash_label,
+                               femu_slice_t *out_text);
+/* The stored document's text and back. */
+const femu_json_val_t *auth_config_parse_stored(femu_arena_t *arena, femu_slice_t text);
+femu_slice_t auth_config_stored_text(femu_arena_t *arena, const femu_json_val_t *doc);
+/* Writes the tenant's configuration keys into its own store. */
+bool auth_config_install_tenant(femu_cow_btree_t *tree, const femu_json_val_t *doc, femu_arena_t *arena);
+bool auth_config_known_writable_tenant_path(femu_slice_t path);
+/* Production's v2 refusal: 400 `INVALID_ARGUMENT` or 404 `NOT_FOUND` with `message`. */
+bool auth_config_reply_v2(femu_arena_t *arena,
+                          uint16_t code,
+                          const char *message,
+                          uint16_t *out_status,
+                          const char **out_reason,
+                          const char **out_content_type,
+                          femu_slice_t *out_body);
+/* The administrator routes' refusal of a caller without the owner credential, and their origin check. */
+bool auth_config_reply_admin_refusal(const femu_http1_req_t *req,
+                                     const femu_qparams_t *qp,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body);
+bool auth_config_origin_is_local(const femu_http1_req_t *req);
+
 #endif /* FEMU_AUTH_INTERNAL_H */

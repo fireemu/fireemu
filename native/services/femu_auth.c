@@ -680,6 +680,12 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   auth_put_provider_user_info(b, u);
   auth_put_password_hash(b, u);
   auth_put_account_times(b, u);
+  /* A tenant's account names its tenant (`user_json`: `tenantId`). */
+  femu_slice_t tenant = auth_tenant_current();
+  if (tenant.len > 0U) {
+    (void)femu_sbuf_puts(b, ",\"tenantId\":");
+    (void)femu_sbuf_put_json_str(b, tenant);
+  }
   if (u->custom_auth) (void)femu_sbuf_puts(b, ",\"customAuth\":true");
   if (u->mfa_factors != NULL) {
     (void)femu_sbuf_puts(b, ",\"mfaInfo\":");
@@ -808,6 +814,24 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
    * HMAC(secret, password) over arbitrary bytes), and a strict token's from an emulator one's. */
   static const char kLabel[] = "femu-refresh";
   static const char kStrictLabel[] = "femu-refresh-strict";
+  /* A tenant's token also binds the tenant and its incarnation, so it never renews in another tenant, in the
+   * project, or in a tenant made again under the same name. */
+  static const char kTenantLabel[] = "femu-refresh-tenant";
+  femu_slice_t tenant = auth_tenant_current();
+  if (tenant.len > 0U) {
+    const size_t head = sizeof(kTenantLabel) + 32U;
+    uint8_t *tmsg = (uint8_t *)femu_arena_alloc(arena, head + tenant.len + uid.len);
+    if (tmsg == NULL) return false;
+    memcpy(tmsg, kTenantLabel, sizeof(kTenantLabel));
+    femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel), refresh_epoch);
+    femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel) + 8U, issued != NULL ? *issued : 0ULL);
+    femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel) + 16U, auth_tenant_current_incarnation());
+    femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel) + 24U, (uint64_t)tenant.len);
+    memcpy(tmsg + head, tenant.ptr, tenant.len);
+    if (uid.len > 0U) memcpy(tmsg + head + tenant.len, uid.ptr, uid.len);
+    femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(tmsg, head + tenant.len + uid.len), out_mac);
+    return true;
+  }
   const char *label = issued != NULL ? kStrictLabel : kLabel;
   const size_t label_len = issued != NULL ? sizeof(kStrictLabel) : sizeof(kLabel);
   const size_t fixed = label_len + (issued != NULL ? 16U : 8U);
@@ -971,7 +995,8 @@ static bool issue_user_tokens(const femu_services_t *svc,
   }
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   if (strict) auth_put_strict_profile_claims(&pb, u, sign_in_provider);
-  if (sign_in_provider.len > 0U || strict) {
+  femu_slice_t tenant = auth_tenant_current();
+  if (sign_in_provider.len > 0U || strict || tenant.len > 0U) {
     (void)femu_sbuf_puts(&pb, ",\"firebase\":{");
     if (strict) {
       auth_put_identities_claim(&pb, u);
@@ -984,6 +1009,11 @@ static bool issue_user_tokens(const femu_services_t *svc,
       (void)femu_sbuf_put_json_str(&pb, second_factor->kind);
       (void)femu_sbuf_puts(&pb, ",\"second_factor_identifier\":");
       (void)femu_sbuf_put_json_str(&pb, second_factor->enrollment_id);
+    }
+    /* A tenant's session names its tenant (`firebase.tenant`, actions#link-in-a). */
+    if (tenant.len > 0U) {
+      (void)femu_sbuf_puts(&pb, ",\"tenant\":");
+      (void)femu_sbuf_put_json_str(&pb, tenant);
     }
     (void)femu_sbuf_put_byte(&pb, '}');
   }
@@ -1072,6 +1102,18 @@ static bool issue_user_tokens(const femu_services_t *svc,
   int en = snprintf(epoch_text, sizeof(epoch_text), "%" PRIu64, epoch);
   femu_sbuf_t rb;
   femu_sbuf_init(&rb, arena, 128U);
+  /* A tenant's token is `t.<tenant>.<incarnation>.rt...`: the tenant it renews in (`refresh_token_tenant`). */
+  if (tenant.len > 0U) {
+    femu_slice_t b64_tenant;
+    char inc_text[24];
+    int inc_n = snprintf(inc_text, sizeof(inc_text), "%" PRIu64, auth_tenant_current_incarnation());
+    if (femu_base64url_encode(tenant, arena, &b64_tenant) != FEMU_CRYPTO_OK) return false;
+    (void)femu_sbuf_puts(&rb, "t.");
+    (void)femu_sbuf_put(&rb, b64_tenant.ptr, b64_tenant.len);
+    (void)femu_sbuf_put_byte(&rb, '.');
+    (void)femu_sbuf_put(&rb, inc_text, (size_t)inc_n);
+    (void)femu_sbuf_put_byte(&rb, '.');
+  }
   (void)femu_sbuf_puts(&rb, "rt.");
   (void)femu_sbuf_put(&rb, b64_uid.ptr, b64_uid.len);
   (void)femu_sbuf_put_byte(&rb, '.');
@@ -2023,7 +2065,10 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   const femu_json_val_t *jfb = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
   const femu_json_val_t *jtenant =
       (jfb != NULL && jfb->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(jfb, femu_slice_from_cstr("tenant")) : NULL;
-  if (jtenant != NULL && jtenant->kind == FEMU_JSON_STRING) return false;
+  /* The token's tenant is the store's (`TenantRule::Store`): none in the project, the running tenant in a tenant. */
+  femu_slice_t tenant = auth_tenant_current();
+  bool token_names_tenant = jtenant != NULL && jtenant->kind == FEMU_JSON_STRING;
+  if (tenant.len > 0U ? !(token_names_tenant && femu_slice_eq(jtenant->u.str_val, tenant)) : token_names_tenant) return false;
   double exp_at;
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
@@ -2590,6 +2635,9 @@ static size_t auth_utf8_chars(femu_slice_t s) {
 /* The refusal of a custom token's claims under production's rules, or NULL (`sign_in_with_custom_token`,
  * 10350-10414): a `tenant_id` this project is not, then the user (1 to 128 characters), then `claims` (an object
  * without an empty or reserved name; no size bound). `buf` holds a composed message. */
+/* The marker `auth_production_custom_token_refusal` returns for production's 500 backend error. */
+static const char kAuthCustomTokenBackendError[] = "BACKEND_ERROR";
+
 static const char *auth_production_custom_token_refusal(const femu_json_val_t *payload,
                                                         femu_slice_t uid,
                                                         const femu_json_val_t **out_claims,
@@ -2597,10 +2645,16 @@ static const char *auth_production_custom_token_refusal(const femu_json_val_t *p
                                                         size_t cap) {
   *out_claims = NULL;
   const femu_json_val_t *tenant = femu_json_object_get(payload, femu_slice_from_cstr("tenant_id"));
+  femu_slice_t current = auth_tenant_current();
   if (tenant != NULL) {
-    /* The parent project is no tenant, so any tenant is another. */
-    return tenant->kind != FEMU_JSON_STRING ? "INVALID_CUSTOM_TOKEN : tenant_id must be a string"
-                                            : "TENANT_ID_MISMATCH : Specified tenant ID does not match the custom token.";
+    /* The token's tenant must be the one it is exchanged in; the project is no tenant (custom-token program). */
+    if (tenant->kind != FEMU_JSON_STRING) return "INVALID_CUSTOM_TOKEN : tenant_id must be a string";
+    if (current.len == 0U || !femu_slice_eq(tenant->u.str_val, current)) {
+      return "TENANT_ID_MISMATCH : Specified tenant ID does not match the custom token.";
+    }
+  } else if (current.len > 0U) {
+    /* Production fails with a backend error for a token without a tenant in a tenant (custom-plain-in-a). */
+    return kAuthCustomTokenBackendError;
   }
   if (!auth_custom_token_names_uid(payload)) return "MISSING_IDENTIFIER";
   if (uid.len == 0U || auth_utf8_chars(uid) > FEMU_AUTH_CUSTOM_TOKEN_UID_MAX_CHARS) {
@@ -2677,6 +2731,7 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
       }
     }
   }
+  if (refusal == kAuthCustomTokenBackendError) return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   if (refusal != NULL) {
     return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
   }
@@ -3099,6 +3154,11 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
       femu_btree_destroy(&empty_auth);
       return false;
     }
+  }
+  /* The project's wipe leaves its tenants alone (`AuthStore::clear` is the project store's). */
+  if (!auth_tenant_copy_registry(&svc->auth_store, &empty_auth, arena)) {
+    femu_btree_destroy(&empty_auth);
+    return false;
   }
   femu_btree_adopt_fork(&svc->auth_store, &empty_auth);
   return true;
@@ -5447,6 +5507,8 @@ static const femu_auth_route_fn_t k_auth_extra_routes[] = {
     femu_auth_providers_route, /* femu_auth_providers.c */
 
     femu_auth_config_route, /* femu_auth_config.c */
+
+    femu_auth_tenant_route, /* femu_auth_tenant.c */
 };
 
 size_t femu_auth_extra_route_count(void) {
@@ -5524,6 +5586,8 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
                                       auth_user_rec_t *out_user,
                                       const char **out_err) {
   *out_err = "INVALID_REFRESH_TOKEN";
+  /* A tenant's token renews only in the tenant it names (`auth_tenant_enter` chose it from the prefix). */
+  if (!auth_tenant_strip_refresh_prefix(rtok, arena, &rtok)) return true;
   const size_t want_parts = strict ? 4U : 3U;
   femu_slice_t parts[4];
   size_t part_count = 0U;
@@ -5756,6 +5820,19 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
 }
 
+static bool auth_dispatch_routes(femu_services_t *svc,
+                                 const femu_http1_req_t *req,
+                                 const femu_rest_path_t *rp,
+                                 const femu_qparams_t *qp,
+                                 femu_slice_t default_project_id,
+                                 bool admin_bypass,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_slice_t *out_body);
+
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -5772,6 +5849,27 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   }
+  /* A request for a tenant runs in that tenant's store (`femu_auth_tenant.c`). */
+  auth_tenant_scope_t scope;
+  if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, &scope, AUTH_OUT)) return true;
+  if (!scope.active) return auth_dispatch_routes(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
+  bool answered = auth_dispatch_routes(svc, req, &scope.rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
+  if (!auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
+  return answered;
+}
+
+static bool auth_dispatch_routes(femu_services_t *svc,
+                                 const femu_http1_req_t *req,
+                                 const femu_rest_path_t *rp,
+                                 const femu_qparams_t *qp,
+                                 femu_slice_t default_project_id,
+                                 bool admin_bypass,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_slice_t *out_body) {
   for (size_t i = 0U; i < femu_auth_extra_route_count(); i++) {
     if (k_auth_extra_routes[i](svc, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT)) return true;
   }
