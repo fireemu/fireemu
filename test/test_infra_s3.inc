@@ -25,6 +25,7 @@
   X(test_infra_s3_sessions_pict)            \
   X(test_infra_s3_control_admission)        \
   X(test_infra_s3_control_hostile)          \
+  X(test_infra_s3_edges)                    \
   X(test_infra_s3_cli)
 
 /* --- The configuration --- */
@@ -1874,6 +1875,115 @@ static FEMU_TEST_NOINLINE void test_infra_s3_control_hostile(void) {
               S3_ERR(404, "NOT_FOUND : no session \\\"a%00b\\\" (POST /v1/sessions creates one)")));
   CHECK(femu_sessions_count(srv.sessions) == 1U && femu_sessions_consistent(srv.sessions));
   femu_server_destroy(&srv);
+}
+
+/* Boundaries the first mutation run left: reason phrases, one-character projects, the ends of the API key
+ * alphabet, the order of the kept sets, the 64th session over HTTP, and the smallest message buffers. */
+static FEMU_TEST_NOINLINE void test_infra_s3_edges(void) {
+  static char resp[16384];
+  char auth[128];
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.sessions_allow_non_demo_projects = true;
+  CHECK(femu_server_init(&srv, &cfg));
+  s3_bearer(&srv, auth);
+  /* The reason phrases. */
+  CHECK(strstr(s3_ctl(&srv, "GET", "/v1/sessions", NULL, NULL, resp, sizeof(resp)), "HTTP/1.1 200 OK\r\n") == resp);
+  CHECK(strstr(s3_ctl(&srv, "POST", "/v1/sessions", auth, "{}", resp, sizeof(resp)), "HTTP/1.1 400 Bad Request\r\n") == resp);
+  CHECK(strstr(s3_ctl(&srv, "GET", "/v1/sessions/nope", NULL, NULL, resp, sizeof(resp)), "HTTP/1.1 404 Not Found\r\n") == resp);
+  CHECK(strstr(s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"demo-test\"}", resp, sizeof(resp)),
+               "HTTP/1.1 409 Conflict\r\n") == resp);
+  /* A one-character project owns its conventional bucket names. */
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"0\",\"apiKeys\":[\"azAZ09._-\",\"a\",\"Z\",\"z\",\"A\"]}", resp,
+                     sizeof(resp)),
+              200U, "{\"buckets\":[],\"created\":true,\"name\":\"0\",\"project\":\"0\"}"));
+  CHECK(strcmp(femu_sessions_project_of_bucket(srv.sessions, femu_slice_from_cstr("0.appspot.com")), "0") == 0);
+  CHECK(strcmp(femu_sessions_project_of_bucket(srv.sessions, femu_slice_from_cstr("0.firebasestorage.app")), "0") == 0);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"1\",\"buckets\":[\"0.appspot.com\"]}", resp, sizeof(resp)),
+              409U, S3_ERR(409, "ALREADY_EXISTS : bucket \\\"0.appspot.com\\\" belongs to project \\\"0\\\"")));
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"1\",\"buckets\":[\"2.appspot.com\"]}", resp, sizeof(resp)),
+              409U, S3_ERR(409, "ALREADY_EXISTS : bucket \\\"2.appspot.com\\\" is another project's default bucket")));
+  /* The kept set is in byte order, a prefix before the longer name, adjacent letters in order. */
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions", auth,
+                     "{\"project\":\"1\",\"buckets\":[\"ab\",\"a\",\"abc\",\"b\",\"a\",\"c\",\"b\",\"aa\"],\"apiKeys\":[\"b\",\"c\",\"ab\"]}",
+                     resp, sizeof(resp)),
+              200U, "{\"buckets\":[\"ab\",\"a\",\"abc\",\"b\",\"a\",\"c\",\"b\",\"aa\"],\"created\":true,\"name\":\"1\",\"project\":\"1\"}"));
+  CHECK(femu_sessions_consistent(srv.sessions));
+  CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions", NULL, NULL, resp, sizeof(resp)), 200U,
+              "{\"sessions\":[{\"buckets\":[],\"name\":\"0\",\"project\":\"0\"},{\"buckets\":[\"a\",\"aa\",\"ab\",\"abc\",\"b\",\"c\"],"
+              "\"name\":\"1\",\"project\":\"1\"},{\"buckets\":[],\"name\":\"default\",\"project\":\"demo-test\"}]}"));
+  /* A lone `:` after a session's name is an action, not the session. */
+  CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/1:", NULL, NULL, resp, sizeof(resp)), 404U,
+              S3_ERR(404, "NOT_FOUND : femu_cli serves this route for the default session only")));
+  /* Printable names are repeated up to `~`; a name whose last byte is not ASCII is not. */
+  CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/a~b!", NULL, NULL, resp, sizeof(resp)), 404U,
+              S3_ERR(404, "NOT_FOUND : no session \\\"a~b!\\\" (POST /v1/sessions creates one)")));
+  s3_ctl(&srv, "GET", "/v1/sessions/a\xe9", NULL, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 4") == resp && strstr(resp, "no session") == NULL);
+  femu_server_destroy(&srv);
+
+  /* `demo-` alone is a project with the prefix. The 64th session over HTTP is refused with 429. */
+  s3_config(&cfg, false, false);
+  CHECK(femu_server_init(&srv, &cfg));
+  s3_bearer(&srv, auth);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"demo-\"}", resp, sizeof(resp)), 200U,
+              "{\"buckets\":[],\"created\":true,\"name\":\"demo-\",\"project\":\"demo-\"}"));
+  for (unsigned i = 2U; i < FEMU_SESSIONS_MAX; i++) {
+    char body[64];
+    snprintf(body, sizeof(body), "{\"project\":\"demo-%02u\"}", i);
+    CHECK(strstr(s3_ctl(&srv, "POST", "/v1/sessions", auth, body, resp, sizeof(resp)), "HTTP/1.1 200 OK\r\n") == resp);
+  }
+  CHECK(femu_sessions_count(srv.sessions) == FEMU_SESSIONS_MAX);
+  s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"demo-more\",\"apiKeys\":[\"k\"],\"buckets\":[\"b\"]}", resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 429 Too Many Requests\r\n") == resp &&
+        s3_is(resp, 429U, S3_ERR(429, "RESOURCE_EXHAUSTED : femu_cli holds at most 64 sessions")));
+  /* The lookups walk exactly the registered rows of a full registry. */
+  CHECK(femu_sessions_project_of_api_key(srv.sessions, femu_slice_from_cstr("k")) == NULL);
+  CHECK(strcmp(femu_sessions_project_of_bucket(srv.sessions, femu_slice_from_cstr("b")), "demo-test") == 0);
+  CHECK(femu_sessions_project(srv.sessions, femu_slice_from_cstr("demo-more")) == NULL);
+  CHECK(femu_sessions_consistent(srv.sessions));
+  femu_server_destroy(&srv);
+
+  /* A one-byte message buffer holds the terminator only. */
+  femu_session_registry_t *reg = femu_sessions_create("demo-x", true);
+  femu_session_request_t rq;
+  memset(&rq, 0, sizeof(rq));
+  char one[2] = {'x', 'y'};
+  CHECK(femu_sessions_add(reg, &rq, one, 1U) == 400U && one[0] == '\0' && one[1] == 'y');
+  femu_sessions_destroy(reg);
+  femu_product_selection_t sel;
+  one[0] = 'x';
+  CHECK(!femu_product_selection_parse("pubsub:a", &sel, one, 1U) && one[0] == '\0' && one[1] == 'y');
+  /* Applying touches only the products' own slots. */
+  femu_server_config_t pc;
+  memset(&pc, 0, sizeof(pc));
+  pc.product_ports[2].enabled = true;
+  pc.product_ports[2].port = 7U;
+  pc.product_ports[2].ready_env = "KEPT";
+  femu_product_port_request_t requests[FEMU_PRODUCT_COUNT + 1U];
+  memset(requests, 0, sizeof(requests));
+  CHECK(femu_product_selection_parse(NULL, &sel, NULL, 0U));
+  femu_product_ports_apply(&pc, &sel, requests);
+  CHECK(pc.product_ports[2].enabled && pc.product_ports[2].port == 7U && strcmp(pc.product_ports[2].ready_env, "KEPT") == 0);
+
+  /* A long unknown `emulators` entry is named by its first 200 bytes. */
+  static femu_firebase_json_t fb;
+  static char doc[1024], notes[4096], want[512];
+  char err[256];
+  for (size_t len = 199U; len <= 201U; len++) {
+    size_t n = (size_t)snprintf(doc, sizeof(doc), "{\"emulators\":{\"");
+    memset(doc + n, 'k', len);
+    n += len;
+    memcpy(doc + n, "\":1}}", 6U);
+    notes[0] = '\0';
+    CHECK(femu_firebase_json_parse(femu_slice_from_cstr(doc), "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
+    n = (size_t)snprintf(want, sizeof(want), "emulators.");
+    memset(want + n, 'k', len < 200U ? len : 200U);
+    n += len < 200U ? len : 200U;
+    snprintf(want + n, sizeof(want) - n, " in firebase.json is not read by femu_cli and is ignored\n");
+    CHECK(strcmp(notes, want) == 0);
+  }
 }
 
 /* --- femu_cli --- */
