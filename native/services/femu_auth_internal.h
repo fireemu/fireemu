@@ -342,7 +342,10 @@ typedef struct {
   femu_slice_t id;
   uint64_t incarnation;
   femu_cow_btree_t project_store;
+  /* The tenant store as installed: a request changed it when its version or its root differs (a root alone could
+   * be a freed node's address reused). */
   const void *installed_root;
+  uint64_t installed_version;
   femu_rest_path_t rp;
 } auth_tenant_scope_t;
 

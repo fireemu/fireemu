@@ -569,7 +569,40 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_emulator(void) {
   CHECK(strcmp(sat_token_tenant(&e, tok), a) == 0);
   CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "e@example.com", NULL)) == 400U);
   CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "e@example.com", a)) == 200U);
+  /* The project's account of the same address stays the project's. */
+  (void)sat_sign_up(&e, "p@example.com", NULL, NULL);
   CHECK(sac_owner(&e, "DELETE", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", a, ""), "", "") == 200U);
+  /* A tenant deleted in this run is refused, never read as the project: clearing it on the emulator's own routes
+     leaves the project's accounts, its codes are not listed, and a client call naming it makes nothing. */
+  CHECK(sac_req(&e, "DELETE", sat_path(&e, "/emulator/v1/projects/p1", a, "accounts"), "", NULL, "") == 404U &&
+        sac_has(&e, "TENANT_NOT_FOUND"));
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "p@example.com", NULL)) == 200U);
+  CHECK(sac_client(&e, "sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"p@example.com\"}") == 200U);
+  CHECK(sac_req(&e, "GET", sat_path(&e, "/emulator/v1/projects/p1", a, "oobCodes"), "", NULL, "") == 404U && !sac_has(&e, "p@example.com"));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signUp", sat_password_body(&e, "n@example.com", a)), "TENANT_DELETED"));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPassword", sat_password_body(&e, "p@example.com", a)), "TENANT_DELETED"));
+  CHECK(sac_owner_post(&e, sat_path(&e, "/identitytoolkit.googleapis.com/v1/projects/p1", a, "accounts:lookup"), "{\"localId\":[\"x\"]}") == 404U &&
+        sac_has(&e, "TENANT_NOT_FOUND"));
+  /* An Admin operation on the project's path with a body tenant acts in that tenant only (`official_admin_account_handler`). */
+  const char *b = sat_create(&e, "{\"displayName\":\"emu-b\"}");
+  char create[256];
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts", "{\"localId\":\"same-1\",\"email\":\"sp@example.com\"}") == 200U);
+  snprintf(create, sizeof(create), "{\"localId\":\"same-1\",\"email\":\"sb@example.com\",\"tenantId\":\"%s\"}", b);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts", create) == 200U);
+  char batch[256];
+  snprintf(batch, sizeof(batch), "{\"localIds\":[\"same-1\"],\"force\":true,\"tenantId\":\"%s\"}", b);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchDelete", batch) == 200U);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "{\"localId\":[\"same-1\"]}") == 200U &&
+        sac_has(&e, "sp@example.com"));
+  snprintf(batch, sizeof(batch), "{\"localId\":[\"same-1\"],\"tenantId\":\"%s\"}", b);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", batch) == 200U && !sac_has(&e, "sb@example.com"));
+  sac_close(&e);
+  /* Under strict an unknown tenant on the emulator's routes is not found (it is never made). */
+  sat_open(&e, SAC_EXACT);
+  (void)sat_sign_up(&e, "p@example.com", NULL, NULL);
+  CHECK(sac_req(&e, "DELETE", sat_path(&e, "/emulator/v1/projects/p1", "ghost-1", "accounts"), "", NULL, "") == 404U &&
+        sac_has(&e, "TENANT_NOT_FOUND"));
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "p@example.com", NULL)) == 200U);
   sac_close(&e);
 }
 

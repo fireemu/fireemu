@@ -707,6 +707,7 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   scope->project_store = svc->auth_store;
   svc->auth_store = tree;
   scope->installed_root = (const void *)svc->auth_store.root;
+  scope->installed_version = svc->auth_store.commit_version;
   scope->active = true;
   scope->id = id;
   scope->incarnation = inc;
@@ -717,6 +718,19 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   return true;
 }
 
+/* The official Admin account operations on the project's path (`official_admin_account_handler`): the create
+ * (`POST accounts`), lookup, update, delete, batchCreate, batchDelete, query, sendOobCode and createSessionCookie. */
+static bool tn_official_admin_method(const femu_http1_req_t *req, const femu_rest_path_t *rp) {
+  static const char *const kMethods[] = {"lookup", "update", "delete", "batchCreate", "batchDelete", "query", "sendOobCode",
+                                         "createSessionCookie"};
+  femu_slice_t m = rp->custom_method;
+  if (m.len == 0U) return tn_is(req->method, "POST") && tn_is(rp->segments[rp->segment_count - 1U], "accounts");
+  for (size_t i = 0U; i < sizeof(kMethods) / sizeof(kMethods[0]); i++) {
+    if (tn_method_is(m, kMethods[i])) return true;
+  }
+  return false;
+}
+
 bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_arena_t *arena) {
   if (!scope->active) return true;
   femu_cow_btree_t tree = svc->auth_store;
@@ -724,7 +738,7 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
   scope->active = false;
   g_tenant.active = false;
   bool ok = true;
-  if ((const void *)tree.root != scope->installed_root) {
+  if ((const void *)tree.root != scope->installed_root || tree.commit_version != scope->installed_version) {
     /* The tenant's keys are replaced by what the request left, its configuration keys excepted. */
     femu_slice_t lo, hi;
     tn_scan_t old_keys, new_keys;
@@ -800,9 +814,7 @@ bool auth_tenant_enter(femu_services_t *svc,
     if (!femu_svc_get_qparam(qp, "tenantId", &named) || named.len == 0U) return false;
     target = named;
   } else if (route == TN_ROUTE_EMULATOR_PATH) {
-    /* An unknown tenant keeps the routes' earlier reading (the project's codes and accounts). */
-    uint64_t inc;
-    if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, NULL)) return false;
+    /* Never the project's codes or accounts: an unknown tenant is made empty (emulator) or not found (strict). */
     target = path_tenant;
   } else {
     /* A body that is no JSON object names no tenant; the route refuses it itself. */
@@ -837,7 +849,9 @@ bool auth_tenant_enter(femu_services_t *svc,
       target = named.ptr != NULL ? named : token_tenant;
     } else {
       /* On the project's path the body's tenant scopes the Admin lookup, and the ID token's the session cookie
-       * (`select_store`, strict); another route stays in the project once the named tenant is known to exist. */
+       * (`select_store`, strict); another route stays in the project once the named tenant is known to exist. The
+       * emulator profile scopes every official Admin account operation by the body's tenant, else the token's
+       * (`official_admin_account_handler`). */
       bool lookup = tn_method_is(rp->custom_method, "lookup");
       bool cookie = tn_method_is(rp->custom_method, "createSessionCookie");
       if (strict && body_tenant.ptr != NULL) {
@@ -846,15 +860,29 @@ bool auth_tenant_enter(femu_services_t *svc,
       }
       if (strict && lookup) target = body_tenant;
       if (strict && cookie && target.ptr == NULL) target = token_tenant;
+      if (!strict && tn_official_admin_method(req, rp)) target = body_tenant.ptr != NULL ? body_tenant : token_tenant;
     }
   }
   if (target.ptr == NULL) return false;
   uint64_t inc;
   const femu_json_val_t *doc;
   if (!tn_load(&svc->auth_store, target, arena, &inc, &doc)) {
-    /* The emulator profile keeps reading an unknown tenant of a client request as the project. */
-    if (!strict && route != TN_ROUTE_TENANT_PATH) return false;
-    if (!strict) return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
+    if (strict) {
+      if (route == TN_ROUTE_EMULATOR_PATH) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
+      return tn_reply_missing(svc, target, route, strict, arena, AUTH_OUT);
+    }
+    /* The emulator profile keeps its earlier reading of a tenant that never existed (the project's store; the
+     * reference makes it on the way, `emulator_creates_named_tenant`, which this build does not). A tenant deleted
+     * in this run is refused rather than read as the project, so a request for it never touches the project's
+     * accounts or codes. */
+    uint64_t gone;
+    if (!tn_gone(&svc->auth_store, target, arena, &gone)) {
+      if (route == TN_ROUTE_TENANT_PATH) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
+      return false;
+    }
+    if (route == TN_ROUTE_TENANT_PATH || route == TN_ROUTE_EMULATOR_PATH) {
+      return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
+    }
     return tn_reply_missing(svc, target, route, strict, arena, AUTH_OUT);
   }
   if (route == TN_ROUTE_END_USER || route == TN_ROUTE_SECURE_TOKEN) {
