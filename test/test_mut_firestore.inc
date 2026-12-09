@@ -17,7 +17,8 @@
   X(test_mut_firestore_token_audience)      \
   X(test_mut_firestore_database_ids)        \
   X(test_mut_firestore_double_output)       \
-  X(test_mut_firestore_json_write_doubles)
+  X(test_mut_firestore_json_write_doubles)  \
+  X(test_mut_firestore_many_orders)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1500,4 +1501,135 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_json_write_doubles(void) {
   CHECK(femu_json_format_f64(-0.000012345678901234567, buf) == strlen("-0.000012345678901234568") &&
         strcmp(buf, "-0.000012345678901234568") == 0);
   femu_arena_destroy(&arena);
+}
+
+/* --- Order clauses past 32 (the reference has no such bound: `rest/json.rs` structured query,
+ * `local.rs` list_order_by; the 100-component limit is only observed under its default profile) --- */
+
+/* The first position of `needle` in the last response, or SIZE_MAX. */
+static size_t mf_find(const mf_env_t *e, const char *needle) {
+  size_t nl = strlen(needle);
+  for (size_t i = 0U; i + nl <= e->rb.len; i++) {
+    if (memcmp(e->rb.ptr + i, needle, nl) == 0) return i;
+  }
+  return SIZE_MAX;
+}
+
+/* Byte position of `needle` in `hay`, or SIZE_MAX. */
+static size_t mf_find_bytes(const uint8_t *hay, size_t len, const char *needle) {
+  size_t nl = strlen(needle);
+  for (size_t i = 0U; i + nl <= len; i++) {
+    if (memcmp(hay + i, needle, nl) == 0) return i;
+  }
+  return SIZE_MAX;
+}
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_many_orders(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  enum { kFields = 70 };
+  /* Two documents equal in f00..f68 and told apart by f69 only: d1 has the larger value. */
+  for (int d = 1; d <= 2; d++) {
+    char body[8192];
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"fields\":{");
+    for (int f = 0; f < kFields; f++) {
+      int v = (f == kFields - 1) ? (d == 1 ? 2 : 1) : 0;
+      n += (size_t)snprintf(body + n, sizeof(body) - n, "%s\"f%02d\":{\"integerValue\":\"%d\"}", f > 0 ? "," : "", f, v);
+    }
+    (void)snprintf(body + n, sizeof(body) - n, "}}");
+    char path[128];
+    (void)snprintf(path, sizeof(path), FSC_DOCS "/mo/d%d", d);
+    CHECK(mf_req(&e, "PATCH", path, "", body) == 200U);
+  }
+
+  /* runQuery over REST: 33, 40 and 70 explicit clauses, the last one deciding. */
+  static const int kCounts[] = {33, 40, 70};
+  for (size_t c = 0U; c < sizeof(kCounts) / sizeof(kCounts[0]); c++) {
+    int cnt = kCounts[c];
+    char body[16384];
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mo\"}],\"orderBy\":[");
+    for (int i = 0; i < cnt; i++) {
+      int f = kFields - cnt + i; /* the last `cnt` fields, ending with f69 */
+      n += (size_t)snprintf(body + n, sizeof(body) - n, "%s{\"field\":{\"fieldPath\":\"f%02d\"},\"direction\":\"%s\"}",
+                            i > 0 ? "," : "", f, i == cnt - 1 ? "DESCENDING" : "ASCENDING");
+    }
+    (void)snprintf(body + n, sizeof(body) - n, "]}}");
+    uint16_t st = mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body);
+    if (st != 200U) fprintf(stderr, "  %d orderBy clauses: %u %.*s\n", cnt, (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+    CHECK(st == 200U);
+    size_t p1 = mf_find(&e, "/mo/d1\"");
+    size_t p2 = mf_find(&e, "/mo/d2\"");
+    CHECK(p1 != SIZE_MAX && p2 != SIZE_MAX && p1 < p2); /* f69 descending: d1 (2) first */
+  }
+
+  /* 70 inequality filters, one per field: their implicit order (field path order) reaches f69. */
+  {
+    char body[16384];
+    size_t n = (size_t)snprintf(body, sizeof(body),
+                                "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mo\"}],\"where\":{\"compositeFilter\":{"
+                                "\"op\":\"AND\",\"filters\":[");
+    for (int f = kFields - 1; f >= 0; f--) {
+      n += (size_t)snprintf(body + n, sizeof(body) - n,
+                            "%s{\"fieldFilter\":{\"field\":{\"fieldPath\":\"f%02d\"},\"op\":\"GREATER_THAN\","
+                            "\"value\":{\"integerValue\":\"-1\"}}}",
+                            f < kFields - 1 ? "," : "", f);
+    }
+    (void)snprintf(body + n, sizeof(body) - n, "]}},\"orderBy\":[{\"field\":{\"fieldPath\":\"f00\"},\"direction\":\"DESCENDING\"}]}}");
+    uint16_t st = mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body);
+    if (st != 200U) fprintf(stderr, "  70 inequality fields: %u %.*s\n", (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+    CHECK(st == 200U);
+    size_t p1 = mf_find(&e, "/mo/d1\"");
+    size_t p2 = mf_find(&e, "/mo/d2\"");
+    CHECK(p1 != SIZE_MAX && p2 != SIZE_MAX && p1 < p2); /* the implicit f69 inherits DESCENDING */
+  }
+
+  /* ListDocuments: 40 clauses. */
+  {
+    char q[4096];
+    size_t n = (size_t)snprintf(q, sizeof(q), "orderBy=");
+    for (int i = 0; i < 40; i++) {
+      int f = kFields - 40 + i;
+      n += (size_t)snprintf(q + n, sizeof(q) - n, "%sf%02d%s", i > 0 ? "," : "", f, i == 39 ? "%20desc" : "");
+    }
+    uint16_t st = mf_req(&e, "GET", FSC_DOCS "/mo", q, NULL);
+    if (st != 200U) fprintf(stderr, "  ListDocuments 40 clauses: %u %.*s\n", (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+    CHECK(st == 200U);
+    size_t p1 = mf_find(&e, "/mo/d1\"");
+    size_t p2 = mf_find(&e, "/mo/d2\"");
+    CHECK(p1 != SIZE_MAX && p2 != SIZE_MAX && p1 < p2);
+  }
+
+  /* runQuery over gRPC: 40 clauses (`StructuredQuery.order_by` = 4, `Order.field` = 1,
+   * `FieldReference.field_path` = 2, `Order.direction` = 2). */
+  {
+    static uint8_t sq[8192];
+    size_t sn = 0U;
+    uint8_t from[16];
+    size_t fn = fsc_pb_str(from, 0U, 2U, "mo");
+    sn = fsc_pb_bytes(sq, sn, 2U, from, fn);
+    for (int i = 0; i < 40; i++) {
+      char fp[8];
+      (void)snprintf(fp, sizeof(fp), "f%02d", kFields - 40 + i);
+      uint8_t ref[16], ord[32];
+      size_t rn = fsc_pb_str(ref, 0U, 2U, fp);
+      size_t on = fsc_pb_bytes(ord, 0U, 1U, ref, rn);
+      ord[on++] = (2U << 3) | 0U;
+      ord[on++] = i == 39 ? 2U : 1U; /* DESCENDING last */
+      sn = fsc_pb_bytes(sq, sn, 4U, ord, on);
+    }
+    static uint8_t req[8400];
+    size_t qn = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+    qn = fsc_pb_bytes(req, qn, 2U, sq, sn);
+    const char *msg = NULL;
+    uint8_t *framed = NULL;
+    size_t flen = 0U;
+    uint32_t gst = fsc_grpc(&e.svc, &e.arena, e.now, "RunQuery", "Bearer owner", req, qn, &msg, &framed, &flen, NULL);
+    if (gst != 0U) fprintf(stderr, "  gRPC 40 orders: %u %s\n", (unsigned)gst, msg != NULL ? msg : "");
+    CHECK(gst == 0U);
+    size_t p1 = mf_find_bytes(framed, flen, "/mo/d1");
+    size_t p2 = mf_find_bytes(framed, flen, "/mo/d2");
+    CHECK(p1 != SIZE_MAX && p2 != SIZE_MAX && p1 < p2);
+    free(framed);
+  }
+  mf_env_destroy(&e);
 }

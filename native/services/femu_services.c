@@ -3456,10 +3456,18 @@ static int cmp_field_path_qsort(const void *a, const void *b) {
   return cmp_field_path_canonical(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
 }
 
-static void collect_inequality_fields(const femu_query_filter_t *f,
-                                      femu_slice_t out_fps[32],
-                                      size_t *io_cnt) {
-  if (f == NULL || *io_cnt >= 32U) return;
+/* Field, unary and empty composite filters of `f`: a bound on its distinct inequality fields. */
+static size_t fs_filter_leaf_count(const femu_query_filter_t *f) {
+  if (f == NULL) return 0U;
+  if (f->kind != FEMU_FILTER_AND && f->kind != FEMU_FILTER_OR) return 1U;
+  size_t n = 0U;
+  for (size_t i = 0U; i < f->sub_count; i++) n += fs_filter_leaf_count(&f->subfilters[i]);
+  return n;
+}
+
+/* Appends the distinct inequality fields of `f` to `out_fps`, which holds a leaf count of them. */
+static void collect_inequality_fields(const femu_query_filter_t *f, femu_slice_t *out_fps, size_t *io_cnt) {
+  if (f == NULL) return;
   if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
     for (size_t i = 0U; i < f->sub_count; i++) {
       collect_inequality_fields(&f->subfilters[i], out_fps, io_cnt);
@@ -3482,6 +3490,30 @@ static void collect_inequality_fields(const femu_query_filter_t *f,
     if (cmp_field_path_canonical(out_fps[i], f->field_path) == 0) return;
   }
   out_fps[(*io_cnt)++] = f->field_path;
+}
+
+/* The distinct inequality fields of `f` in field path order, in `arena`, however many there are
+ * (the reference only observes its 10-field limit under its default profile). False when out of
+ * memory. */
+static bool fs_sorted_inequality_fields(const femu_query_filter_t *f,
+                                        femu_arena_t *arena,
+                                        femu_slice_t **out_fps,
+                                        size_t *out_cnt) {
+  *out_fps = NULL;
+  *out_cnt = 0U;
+  size_t leaves = fs_filter_leaf_count(f);
+  if (leaves == 0U) return true;
+  femu_slice_t *fps = (femu_slice_t *)femu_arena_alloc(arena, leaves * sizeof(femu_slice_t));
+  if (fps == NULL) return false;
+  size_t cnt = 0U;
+  collect_inequality_fields(f, fps, &cnt);
+  // tmt:ignore[comparison-boundary] sorting one field changes nothing
+  if (cnt > 1U) {
+    qsort(fps, cnt, sizeof(femu_slice_t), cmp_field_path_qsort);
+  }
+  *out_fps = fps;
+  *out_cnt = cnt;
+  return true;
 }
 
 typedef struct {
@@ -3910,11 +3942,16 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
    * 2. Implicit distinct inequality fields (`<, <=, >, >=, !=, NOT_IN, IS_NOT_NULL, IS_NOT_NAN`)
    *    in canonical `FieldPath` order (excluding `__name__`), inheriting `last_desc`.
    * 3. Trailing `__name__` tiebreaker inheriting `last_desc` if not already present. */
-  femu_query_order_t eff_orders[72];
+  /* No bound on either count (the reference has none): the array holds them all. */
+  femu_slice_t *ineq_fps = NULL;
+  size_t ineq_cnt = 0U;
+  if (!fs_sorted_inequality_fields(query->where, arena, &ineq_fps, &ineq_cnt)) return FEMU_SVC_ERR_OOM;
+  femu_query_order_t *eff_orders =
+      (femu_query_order_t *)femu_arena_alloc(arena, (query->order_count + ineq_cnt + 1U) * sizeof(femu_query_order_t));
+  if (eff_orders == NULL) return FEMU_SVC_ERR_OOM;
   size_t eff_cnt = 0U;
   bool has_name_order = false;
-  // tmt:ignore[comparison-boundary,integer-threshold] the decoders allow at most 32 orderBy clauses, so eff_cnt never nears 66
-  for (size_t i = 0U; i < query->order_count && eff_cnt < 67U; i++) {
+  for (size_t i = 0U; i < query->order_count; i++) {
     eff_orders[eff_cnt++] = query->order_by[i];
     if (femu_slice_eq(query->order_by[i].field_path, femu_slice_from_cstr("__name__"))) {
       has_name_order = true;
@@ -3923,15 +3960,7 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
   // tmt:ignore[comparison-boundary] eff_cnt >= 0 only reads before eff_orders when there is no explicit order
   bool last_desc = (eff_cnt > 0U) ? eff_orders[eff_cnt - 1U].descending : false;
 
-  femu_slice_t ineq_fps[32];
-  size_t ineq_cnt = 0U;
-  collect_inequality_fields(query->where, ineq_fps, &ineq_cnt);
-  // tmt:ignore[comparison-boundary] sorting one field changes nothing
-  if (ineq_cnt > 1U) {
-    qsort(ineq_fps, ineq_cnt, sizeof(femu_slice_t), cmp_field_path_qsort);
-  }
-  // tmt:ignore[comparison-boundary,integer-threshold] at most 32 orderBy clauses and 32 inequality fields: eff_cnt stays below 65
-  for (size_t i = 0U; i < ineq_cnt && eff_cnt < 70U; i++) {
+  for (size_t i = 0U; i < ineq_cnt; i++) {
     if (femu_slice_eq(ineq_fps[i], femu_slice_from_cstr("__name__"))) continue;
     bool already = false;
     for (size_t k = 0U; k < query->order_count; k++) {
@@ -4380,21 +4409,18 @@ static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query
     qsort(out_req_fields, req_field_cnt, sizeof(femu_slice_t), cmp_field_path_qsort);
   }
   if (req_field_cnt > 0U) {
-    femu_query_order_t *norm_orders =
-        (femu_query_order_t *)femu_arena_alloc(arena, 72U * sizeof(femu_query_order_t));
+    femu_slice_t *ineq_fps = NULL;
+    size_t ineq_cnt = 0U;
+    if (!fs_sorted_inequality_fields(query->where, arena, &ineq_fps, &ineq_cnt)) return FEMU_SVC_ERR_OOM;
+    femu_query_order_t *norm_orders = (femu_query_order_t *)femu_arena_alloc(
+        arena, (query->order_count + ineq_cnt + req_field_cnt) * sizeof(femu_query_order_t));
     if (norm_orders == NULL) return FEMU_SVC_ERR_OOM;
     size_t n_ord = 0U;
-    for (size_t i = 0U; i < query->order_count && n_ord < 32U; i++) {
+    for (size_t i = 0U; i < query->order_count; i++) {
       norm_orders[n_ord++] = query->order_by[i];
     }
     bool last_desc = (n_ord > 0U) ? norm_orders[n_ord - 1U].descending : false;
-    femu_slice_t ineq_fps[32];
-    size_t ineq_cnt = 0U;
-    collect_inequality_fields(query->where, ineq_fps, &ineq_cnt);
-    if (ineq_cnt > 1U) {
-      qsort(ineq_fps, ineq_cnt, sizeof(femu_slice_t), cmp_field_path_qsort);
-    }
-    for (size_t i = 0U; i < ineq_cnt && n_ord < 62U; i++) {
+    for (size_t i = 0U; i < ineq_cnt; i++) {
       if (femu_slice_eq(ineq_fps[i], femu_slice_from_cstr("__name__"))) continue;
       bool present = false;
       for (size_t k = 0U; k < n_ord; k++) {
@@ -4409,7 +4435,7 @@ static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query
         n_ord++;
       }
     }
-    for (size_t r = 0U; r < req_field_cnt && n_ord < 67U; r++) {
+    for (size_t r = 0U; r < req_field_cnt; r++) {
       /* Skip synthetic `distanceResultField` injected by `findNearest` (`store.rs:5975`) */
       if (query->find_nearest.present && query->find_nearest.distance_result_field.len > 0U &&
           cmp_field_path_canonical(out_req_fields[r], query->find_nearest.distance_result_field) == 0) {
@@ -4868,7 +4894,7 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
 
   const femu_json_val_t *jord = femu_json_object_get(jsq, femu_slice_from_cstr("orderBy"));
   if (jord != NULL) {
-    if (jord->kind != FEMU_JSON_ARRAY || jord->u.array_val.count > 32U) return false;
+    if (jord->kind != FEMU_JSON_ARRAY) return false; /* no bound on the clause count, as `rest/json.rs` */
     size_t cnt = jord->u.array_val.count;
     femu_query_order_t *ords = (femu_query_order_t *)femu_arena_alloc(arena, (cnt == 0U ? 1U : cnt) * sizeof(femu_query_order_t));
     if (ords == NULL) return false;
@@ -7641,9 +7667,13 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   }
   bool show_missing = req->show_missing;
   femu_slice_t order_text = req->order_by;
-  femu_query_order_t orders[32];
+  /* As many clauses as the text has commas plus one, with no other bound (`local.rs` list_order_by). */
+  size_t order_cap = 1U;
+  for (size_t i = 0U; i < order_text.len; i++) order_cap += order_text.ptr[i] == ',' ? 1U : 0U;
+  femu_query_order_t *orders = (femu_query_order_t *)femu_arena_alloc(arena, order_cap * sizeof(femu_query_order_t));
+  if (orders == NULL) return FEMU_SVC_ERR_OOM;
   size_t order_cnt = 0U;
-  if (!fs_parse_list_order_by(order_text, orders, 32U, &order_cnt)) {
+  if (!fs_parse_list_order_by(order_text, orders, order_cap, &order_cnt)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT; /* "Invalid order by clause" */
   }
   if (show_missing && order_cnt > 0U) {
@@ -11909,7 +11939,7 @@ static bool pb_parse_structured_query_msg(femu_slice_t pb,
       pos = sn;
     }
   }
-  if (from_cnt > 1U || ord_cnt > 32U) return false;
+  if (from_cnt > 1U) return false;
 
   femu_query_order_t *ords = NULL;
   size_t ord_idx = 0U;
