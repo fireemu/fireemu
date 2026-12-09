@@ -296,6 +296,14 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
     CHECK(ac_body_has(obs, want));
     memset(want + 13U, 'q', 96U);
     CHECK(ac_body_has(obs, want));
+    /* One byte under the cap: the label is the operation alone, never the byte after it. */
+    memset(op, 'p', 95U);
+    op[95] = '\0';
+    (void)mac_admit(ac, &arena, FEMU_APPCHECK_SVC_AUTH, "obs-op", op, FEMU_APPCHECK_BYPASS_NONE, NULL, 0U, mac_now());
+    obs = mac_obs(ac, &arena, "obs-op");
+    memset(want + 13U, 'p', 95U);
+    memcpy(want + 108U, "\",", 3U);
+    CHECK(ac_body_has(obs, want));
   }
 
   /* One counter is listed alone. */
@@ -303,6 +311,15 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
   obs = mac_obs(ac, &arena, "obs-one");
   CHECK(ac_body_has(obs, "\"counters\":[{\"service\":\"auth\",\"appId\":\"unknown\",\"function\":null,\"category\":"
                          "\"missing\",\"outcome\":\"denied\",\"count\":1}],\"observations\":"));
+
+  /* Two counters that differ only in adjacent categories, recorded already in order, stay in order. */
+  (void)mac_admit(ac, &arena, FEMU_APPCHECK_SVC_AUTH, "obs-cat", "signUp", FEMU_APPCHECK_BYPASS_CONTROL_API, NULL, 0U,
+                  mac_now());
+  (void)mac_admit(ac, &arena, FEMU_APPCHECK_SVC_AUTH, "obs-cat", "signUp", FEMU_APPCHECK_BYPASS_NONE, NULL, 0U, mac_now());
+  obs = mac_obs(ac, &arena, "obs-cat");
+  CHECK(ac_body_has(obs, "\"counters\":[{\"service\":\"auth\",\"appId\":\"unknown\",\"function\":null,\"category\":"
+                         "\"bypass\",\"outcome\":\"admitted\",\"count\":1},{\"service\":\"auth\",\"appId\":\"unknown\","
+                         "\"function\":null,\"category\":\"missing\",\"outcome\":\"denied\",\"count\":1}]"));
 
   /* Counters sort by service, app, callable, category; recorded in another order. */
   {
@@ -557,6 +574,33 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_gates(void) {
   CHECK(!mac_gate_auth(ac, &arena, "/v1/token", false, &body));
   CHECK(mac_last_obs_has(ac, &arena, "demo-def", "\"operation\":\"token\""));
   CHECK(mac_gate_auth(ac, &arena, "/v1/other", false, &body));
+  /* Segments past the count are never read: each of these paths is not an Auth route by its counted segments,
+   * whatever the array holds after them. */
+  {
+    static const struct {
+      size_t count;
+      const char *segs[4];
+    } k_past[] = {
+        {0U, {"identitytoolkit.googleapis.com", "v1", "accounts", NULL}},
+        {1U, {"v1", "accounts", NULL, NULL}},
+        {3U, {"v1", "projects", "demo-past", "accounts"}},
+    };
+    for (size_t i = 0U; i < sizeof(k_past) / sizeof(k_past[0]); i++) {
+      femu_http1_req_t past_req;
+      mac_req(&past_req, "POST", femu_slice_from_cstr("/past"));
+      femu_rest_path_t rp;
+      memset(&rp, 0, sizeof(rp));
+      rp.segment_count = k_past[i].count;
+      for (size_t k = 0U; k < 4U; k++) {
+        if (k_past[i].segs[k] != NULL) rp.segments[k] = femu_slice_from_cstr(k_past[i].segs[k]);
+      }
+      rp.custom_method = femu_slice_from_cstr(i == 0U ? "signUp" : "");
+      uint16_t st = 0U;
+      const char *rsn = NULL, *ct = NULL;
+      CHECK(femu_appcheck_gate_auth_http1(ac, &past_req, &rp, femu_slice_from_cstr("demo-def"), false, mac_now(), &arena,
+                                          &st, &rsn, &ct, &body));
+    }
+  }
 
   /* Firestore: the custom method, however short, names the operation; otherwise the HTTP method does. The
    * header name is matched case-insensitively and in full, wherever it is among the headers. */
@@ -616,6 +660,11 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_gates(void) {
         {"Referer", "", NULL, NULL, true},
         {"AuthoriZation", "Firebase abc", NULL, NULL, false},
         {"Authorization", "Bearer owner", NULL, NULL, true},
+        {"Authorization", "Bearer owner", "authorization", "Bearer owner", false},
+        {"Authorization", " \tFirebase abc", NULL, NULL, false},
+        {"Authorization", "Firebase", NULL, NULL, false},
+        {"Authorization", "Firebase\tabc", NULL, NULL, false},
+        {"Authorization", "   ", NULL, NULL, true},
     };
     for (size_t i = 0U; i < sizeof(k_shapes) / sizeof(k_shapes[0]); i++) {
       mac_req(&req, "GET", femu_slice_from_cstr("/storage/v1/b/b/o"));
@@ -634,6 +683,32 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_gates(void) {
     req.headers[1].value = femu_slice_from_cstr("localhost");
     CHECK(mac_gate_storage(ac, &arena, &req, true, &body));
     CHECK(mac_last_obs_has(ac, &arena, "demo-ac", "\"category\":\"bypass\""));
+    /* A `Firebase` scheme that ends the value is still the scheme, and the byte after the value is not part
+     * of it. */
+    static const char k_fb_x[] = "Firebasex";
+    mac_req(&req, "GET", femu_slice_from_cstr("/storage/v1/b/b/o"));
+    mac_hdr(&req, "Authorization", femu_slice_from_bytes((const uint8_t *)k_fb_x, 8U));
+    mac_hdr(&req, "Host", femu_slice_from_cstr("localhost"));
+    CHECK(!mac_gate_storage(ac, &arena, &req, true, &body));
+
+    /* Loopback authorities: `localhost`, `127.0.0.1` and `[::1]`, each with an optional all-digit port. */
+    static const struct {
+      const char *host;
+      bool loopback;
+    } k_hosts[] = {
+        {"[::1]", true},       {"[::1]:9199", true},  {"[::1]x", false},      {"[::2]", false},
+        {"[::1", false},       {"[::1x", false},      {"[", false},           {"localhost:0", true},
+        {"localhost:9", true}, {"LocalHost", true},   {"127.0.0.1:80", true}, {"localhost:/", false},
+        {"localhost::", false}, {"localhost:8x", false}, {"localhost:", false}, {"127.0.0.2", false},
+    };
+    for (size_t i = 0U; i < sizeof(k_hosts) / sizeof(k_hosts[0]); i++) {
+      mac_req(&req, "GET", femu_slice_from_cstr("/storage/v1/b/b/o"));
+      mac_hdr(&req, "Host", femu_slice_from_cstr(k_hosts[i].host));
+      if (mac_gate_storage(ac, &arena, &req, true, &body) != k_hosts[i].loopback) {
+        fprintf(stderr, "host %s\n", k_hosts[i].host);
+        CHECK(false);
+      }
+    }
   }
   /* Under `capability` the server-side shape bypasses only an unenforced mode, where it is still classified. */
   {
@@ -765,6 +840,7 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_routes_and_tokens(void) {
       "/emulator/v1/projects/12345678%3`0/apps/" AC_APP "/debugTokens",
       "/emulator/v1/projects/12345678%3@0/apps/" AC_APP "/debugTokens",
       "/emulator/v1/projects/123456789%2G/apps/" AC_APP "/debugTokens",
+      "/emulator/v1/projects/12345678%3g/apps/" AC_APP "/debugTokens",
   };
   for (size_t i = 0U; i < sizeof(k_bad_escapes) / sizeof(k_bad_escapes[0]); i++) {
     CHECK(mac_route(ac, &arena, true, "GET", femu_slice_from_cstr(k_bad_escapes[i]), NULL, &body) == 404U);
@@ -812,6 +888,19 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_routes_and_tokens(void) {
   CHECK(ac_body_has(body, "no such debug token"));
   CHECK(ac_http(ac, &arena, true, "GET", MAC_TOKENS, NULL, &body) == 200U);
   CHECK(mac_count(body, "\"tokenId\"") == 1U && ac_body_has(body, "\"tokenId\":\"dbg-0\""));
+  /* The variant nibble is one of `89ab`: `a` and `b` are accepted, `7` and `c` are not. */
+  static const struct {
+    const char *body;
+    uint16_t status;
+  } k_variants[] = {
+      {"{\"debugToken\":\"cccccccc-0000-4000-a000-00000000000c\"}", 200U},
+      {"{\"debugToken\":\"dddddddd-0000-4000-B000-00000000000d\"}", 200U},
+      {"{\"debugToken\":\"eeeeeeee-0000-4000-7000-00000000000e\"}", 400U},
+      {"{\"debugToken\":\"ffffffff-0000-4000-c000-00000000000f\"}", 400U},
+  };
+  for (size_t i = 0U; i < sizeof(k_variants) / sizeof(k_variants[0]); i++) {
+    CHECK(ac_http(ac, &arena, true, "POST", MAC_TOKENS, k_variants[i].body, &body) == k_variants[i].status);
+  }
 
   /* The protobuf spellings may repeat the JSON ones when they agree. */
   CHECK(ac_http(ac, &arena, false, "POST", MAC_EXCHANGE,
