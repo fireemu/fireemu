@@ -3,3 +3,4 @@
 test_strict_firestore_refuse_without_ruleset
 test_strict_firestore_end_user_transactions
 test_strict_firestore_implicit_database
+test_strict_firestore_contention_wait

@@ -101,6 +101,7 @@ typedef struct {
   bool paused_tx_lock;
   uint64_t tx_wait_owner;
   uint64_t tx_wait_deadline_ms;
+  femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */
 } femu_h2_stream_t;
 
 typedef struct {
@@ -118,6 +119,7 @@ typedef struct {
   bool paused_tx_lock;
   uint64_t tx_wait_owner;
   uint64_t tx_wait_deadline_ms;
+  femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */
   bool in_event_loop;
   bool await_idle_scope_all;
   bool await_idle_keep_alive;
@@ -200,12 +202,14 @@ typedef struct {
   struct femu_fn_runtime *fn_rt;
 
   /* How long a write held by another transaction's locks waits before it is answered ABORTED, on
-   * the wall clock (reference `local.rs` DEFAULT_CONTENTION_WAIT, the emulator profile's 15 s). */
+   * the wall clock (reference `local.rs` DEFAULT_CONTENTION_WAIT, the emulator profile's 15 s), and under the
+   * strict profile on the virtual clock too (STRICT_CONTENTION_WAIT, 20 s). */
   uint32_t tx_contention_wait_ms;
   uint64_t next_tx_wait_owner;
 } femu_server_t;
 
 #define FEMU_SERVER_TX_CONTENTION_WAIT_MS 15000U
+#define FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS 20000U
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
 void femu_server_destroy(femu_server_t *srv);

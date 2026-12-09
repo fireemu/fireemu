@@ -5,7 +5,8 @@
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE(X) \
   X(test_strict_firestore_refuse_without_ruleset) \
   X(test_strict_firestore_end_user_transactions) \
-  X(test_strict_firestore_implicit_database)
+  X(test_strict_firestore_implicit_database) \
+  X(test_strict_firestore_contention_wait)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
 typedef struct {
@@ -206,5 +207,95 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_implicit_database(void) {
     CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("Bad_Id")));
     CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("")));
     sf_close(&c);
+  }
+}
+
+/* `fsw_send` as the owner. */
+static int sf_owner_send(femu_server_t *srv, uint16_t port, const char *method, const char *path, const char *body) {
+  char req[2048];
+  int n = snprintf(req, sizeof(req),
+                   "%s %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: %zu\r\n"
+                   "Connection: close\r\n\r\n%s",
+                   method, path, strlen(body), body);
+  int fd = m7_connect_loopback(port);
+  m7_send_all(srv, fd, req, (size_t)n);
+  return fd;
+}
+
+static void sf_owner_http(femu_server_t *srv, uint16_t port, const char *method, const char *path, const char *body,
+                          uint8_t *resp, size_t cap) {
+  int fd = sf_owner_send(srv, port, method, path, body);
+  (void)fsw_poll(srv, fd, resp, cap, 2000);
+  close(fd);
+  (void)femu_server_step(srv, 0);
+}
+
+static femu_i128_t sf_monotonic_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
+}
+
+/* Reference `daemon.rs` `contention_for` and `local.rs` (the virtual-clock deadline): a write held behind another
+ * transaction's locks waits 20 s under strict, counted on the virtual clock as well as the wall clock, so a test that
+ * moves the clock past it gets production's ABORTED at once; the emulator profile waits 15 s of wall time whatever
+ * the virtual clock does. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_contention_wait(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    femu_profile_t prof;
+    femu_profile_init(&prof);
+    femu_profile_set(&prof, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_profile_set_production_exact(&prof, false);
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "demo-txw";
+    cfg.pinned_clock = true;
+    cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    cfg.profile = &prof;
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    CHECK(srv.tx_contention_wait_ms == (strict ? 20000U : 15000U));
+    const uint16_t fport = srv.bound_firestore_port;
+    uint8_t resp[8192];
+    char tok[128], body[512];
+    sf_owner_http(&srv, fport, "PATCH", FSW_DOCS "/tx/counter", "{\"fields\":{\"v\":{\"integerValue\":\"0\"}}}", resp,
+                  sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+    /* The owner's transaction reads the document, so it holds its lock. */
+    sf_owner_http(&srv, fport, "POST", FSW_DOCS ":beginTransaction", "{}", resp, sizeof(resp));
+    const char *rb = strstr((const char *)resp, "\r\n\r\n");
+    CHECK(rb != NULL && fsc_json_str(femu_slice_from_cstr(rb + 4), "transaction", tok, sizeof(tok)));
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"documents\":[\"" FSW_NAME "/tx/counter\"]}", tok);
+    sf_owner_http(&srv, fport, "POST", FSW_DOCS ":batchGet", body, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+    int held = sf_owner_send(&srv, fport, "PATCH", FSW_DOCS "/tx/counter", "{\"fields\":{\"v\":{\"integerValue\":\"7\"}}}");
+    CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 150) == 0U);
+    CHECK(fsw_held_count(&srv) == 1U);
+    /* Short of the wait on the virtual clock, the write is still held. */
+    CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(19LL, 999000000U), sf_monotonic_ns()) ==
+          FEMU_CLOCK_OK);
+    CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 100) == 0U);
+    CHECK(fsw_held_count(&srv) == 1U);
+    /* The virtual clock reaches the wait: strict answers ABORTED now; the emulator profile keeps waiting. */
+    CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(0LL, 1000000U), sf_monotonic_ns()) == FEMU_CLOCK_OK);
+    size_t got = fsw_poll(&srv, held, resp, sizeof(resp), strict ? 2000 : 200);
+    if (strict) {
+      CHECK(got > 0U && strstr((const char *)resp, "409 Conflict") != NULL &&
+            strstr((const char *)resp, "Too much contention on these documents. Please try again.") != NULL);
+      CHECK(fsw_held_count(&srv) == 0U);
+    } else {
+      CHECK(got == 0U && fsw_held_count(&srv) == 1U);
+    }
+    /* The holder's rollback releases the lock; a write still held then goes through. */
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+    sf_owner_http(&srv, fport, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
+    if (!strict) {
+      CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 2000) > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+    close(held);
+    for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+    CHECK(fsw_held_count(&srv) == 0U && femu_services_tx_wait_count(&srv.services) == 0U);
+    femu_server_destroy(&srv);
   }
 }
