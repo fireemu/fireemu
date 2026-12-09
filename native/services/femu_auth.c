@@ -7223,7 +7223,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       kind_id = 3U;
       mode_str = "verifyEmail";
       const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
-      if (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U) {
+      /* Any string `idToken`, the empty one included, selects the account by its session (reference
+       * `send_oob_code`: `str_field(body, "idToken").is_some()`). */
+      if (jtok != NULL && jtok->kind == FEMU_JSON_STRING) {
         const char *terr = "INVALID_ID_TOKEN";
         if (!verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &target_uid, &terr)) {
           return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
