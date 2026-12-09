@@ -53,10 +53,10 @@ static bool fs_ascii_ieq(const uint8_t *p, size_t len, const char *lower) {
 
 /* A double written as text, by the grammar of Rust's `f64::from_str` (the reference parses a JSON
  * string `doubleValue` with it): an optional sign, then `inf` / `infinity` / `nan` in any case, or
- * decimal digits with an optional fraction and exponent. No whitespace, no hex. */
+ * decimal digits with an optional fraction and exponent. No whitespace, no hex. Any length, as
+ * `str::parse::<f64>` takes (`rest/json.rs` doubleValue). */
 static bool fs_parse_double_text(femu_slice_t text, double *out) {
-  char buf[512];
-  if (text.len == 0U || text.len >= sizeof(buf)) return false;
+  if (text.len == 0U) return false;
   size_t i = 0U;
   bool neg = false;
   if (text.ptr[0] == '+' || text.ptr[0] == '-') {
@@ -98,11 +98,15 @@ static bool fs_parse_double_text(femu_slice_t text, double *out) {
     if (exp_digits == 0U) return false;
   }
   if (i != text.len) return false;
+  char *buf = (char *)malloc(text.len + 1U);
+  if (buf == NULL) return false;
   memcpy(buf, text.ptr, text.len);
   buf[text.len] = '\0';
   char *end = NULL;
   double dv = strtod(buf, &end);
-  if (end != buf + text.len) return false;
+  bool whole = end == buf + text.len;
+  free(buf);
+  if (!whole) return false;
   *out = dv;
   return true;
 }
@@ -4754,6 +4758,23 @@ static bool parse_json_cursor(const femu_json_val_t *jc,
   return true;
 }
 
+static bool fs_rust_parse_int(femu_slice_t text, int64_t min, int64_t max, int64_t *out);
+
+/* A query's `offset` / `limit` as the reference reads it (`rest/json.rs` int32): a number, its
+ * decimal text, or `{"value": ...}` of either. Absent and null are no value (`*present` false). */
+static bool fs_json_query_count(const femu_json_val_t *v, bool *present, int64_t *out) {
+  *present = false;
+  *out = 0LL;
+  while (v != NULL && v->kind == FEMU_JSON_OBJECT) v = femu_json_object_get(v, femu_slice_from_cstr("value"));
+  if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
+  *present = true;
+  if (v->kind == FEMU_JSON_INT64) {
+    *out = v->u.int64_val;
+    return true;
+  }
+  return v->kind == FEMU_JSON_STRING && fs_rust_parse_int(v->u.str_val, INT32_MIN, INT32_MAX, out);
+}
+
 static bool parse_json_structured_query(const femu_json_val_t *jsq,
                                         femu_slice_t parent_rel,
                                         femu_arena_t *arena,
@@ -4815,23 +4836,21 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
   const femu_json_val_t *jend = femu_json_object_get(jsq, femu_slice_from_cstr("endAt"));
   if (jend != NULL && !parse_json_cursor(jend, false, arena, &out->end_at)) return false;
 
-  const femu_json_val_t *joff = femu_json_object_get(jsq, femu_slice_from_cstr("offset"));
-  if (joff != NULL) {
-    if (joff->kind != FEMU_JSON_INT64 || joff->u.int64_val < 0LL) return false;
-    out->offset = (uint32_t)joff->u.int64_val;
+  bool count_present = false;
+  int64_t count = 0LL;
+  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("offset")), &count_present, &count) ||
+      count < 0LL) {
+    return false;
   }
+  out->offset = (uint32_t)count;
 
-  const femu_json_val_t *jlim = femu_json_object_get(jsq, femu_slice_from_cstr("limit"));
-  if (jlim != NULL) {
-    int64_t lv = -1LL;
-    if (jlim->kind == FEMU_JSON_INT64) lv = jlim->u.int64_val;
-    else if (jlim->kind == FEMU_JSON_OBJECT) {
-      const femu_json_val_t *jv = femu_json_object_get(jlim, femu_slice_from_cstr("value"));
-      if (jv != NULL && jv->kind == FEMU_JSON_INT64) lv = jv->u.int64_val;
-    }
-    if (lv < 0LL) return false;
+  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("limit")), &count_present, &count) ||
+      count < 0LL) {
+    return false;
+  }
+  if (count_present) {
     out->has_limit = true;
-    out->limit = (uint32_t)lv;
+    out->limit = (uint32_t)count;
   }
 
   const femu_json_val_t *jsel = femu_json_object_get(jsq, femu_slice_from_cstr("select"));
