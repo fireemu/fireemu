@@ -1330,6 +1330,9 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 1;
   }
+  if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
+    femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
+  }
   if (!up_declare_firebase_json(&srv, &owned)) {
     femu_server_destroy(&srv);
     free(appcheck_config);

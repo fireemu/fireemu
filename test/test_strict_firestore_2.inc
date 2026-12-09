@@ -16,7 +16,11 @@
   X(test_strict_firestore_2_admin_indexes) \
   X(test_strict_firestore_2_admin_configured_indexes) \
   X(test_strict_firestore_2_admin_data_plane) \
-  X(test_strict_firestore_2_admin_server_route)
+  X(test_strict_firestore_2_admin_server_route) \
+  X(test_strict_firestore_2_query_refusal_texts) \
+  X(test_strict_firestore_2_mask_refusal_texts) \
+  X(test_strict_firestore_2_config_projects_and_cooldown) \
+  X(test_strict_firestore_2_admin_cooldown_setting)
 
 /* Collects notes, one per line. */
 static void sf2_collect_note(void *ctx, const char *text) {
@@ -967,4 +971,227 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_server_route(void) 
     CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
     femu_server_destroy(&srv);
   }
+}
+
+/* --- Query refusals in production's words (reference `query_messages.rs`, `query.rs` `check_standard_limits`) --- */
+
+/* `runQuery` of `where_json` (a filter, or NULL) with `extra` members, on `(default)`; the reply body. */
+static uint16_t sf2_run_query(sf_ctx_t *c, const char *query_json, femu_slice_t *rb) {
+  char body[8192];
+  snprintf(body, sizeof(body), "{\"structuredQuery\":%s}", query_json);
+  return fsc_req(&c->svc, &c->arena, c->now, "POST", SF2_DBS "/(default)/documents:runQuery", "", "owner", body, rb);
+}
+
+/* The message of the first element of a `runQuery` refusal (`[{"error":{...}}]`). */
+static bool sf2_query_refused_with(sf_ctx_t *c, const char *query_json, const char *message) {
+  femu_slice_t rb;
+  uint16_t st = sf2_run_query(c, query_json, &rb);
+  char want[2048];
+  char quoted[1800];
+  size_t q = 0U;
+  for (const char *p = message; *p != '\0' && q + 3U < sizeof(quoted); p++) {
+    if (*p == '"' || *p == '\\') quoted[q++] = '\\';
+    quoted[q++] = *p;
+  }
+  quoted[q] = '\0';
+  snprintf(want, sizeof(want), "\"message\":\"%s\"", quoted);
+  bool ok = st == 400U && fsc_has(rb, want);
+  if (!ok) fprintf(stderr, "status %u body %.*s\nwant %s\n", (unsigned)st, (int)rb.len, (const char *)rb.ptr, want);
+  return ok;
+}
+
+#define SF2_FROM "\"from\":[{\"collectionId\":\"c\"}]"
+#define SF2_FF(path, op, value) \
+  "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" path "\"},\"op\":\"" op "\",\"value\":" value "}}"
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_texts(void) {
+  static const struct {
+    const char *query;
+    const char *message;
+  } k_cases[] = {
+      {"{" SF2_FROM ",\"where\":" SF2_FF("", "EQUAL", "{\"integerValue\":\"1\"}") "}", "Invalid empty property path string."},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("a..b", "EQUAL", "{\"integerValue\":\"1\"}") "}",
+       "Invalid property path \"a..b\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), and quoted "
+       "property paths must match regex (`(?:[^`\\\\]|(?:\\\\.))+`)"},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("a.", "EQUAL", "{\"integerValue\":\"1\"}") "}",
+       "Invalid property path \"a.\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), and quoted "
+       "property paths must match regex (`(?:[^`\\\\]|(?:\\\\.))+`)"},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("a[0]", "EQUAL", "{\"integerValue\":\"1\"}") "}", "Invalid property path"},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("a.__x__", "EQUAL", "{\"integerValue\":\"1\"}") "}",
+       "Invalid reserved name in field path __x__"},
+      {"{" SF2_FROM ",\"orderBy\":[{\"field\":{\"fieldPath\":\"__y__\"}}]}", "Invalid reserved name in field path __y__"},
+      {"{" SF2_FROM ",\"select\":{\"fields\":[{\"fieldPath\":\"a..b\"}]}}",
+       "Invalid property path \"a..b\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), and quoted "
+       "property paths must match regex (`(?:[^`\\\\]|(?:\\\\.))+`)"},
+      {"{\"from\":[{\"collectionId\":\"__bad__\"}]}", "Collection id \"__bad__\" is invalid because it is reserved."},
+      {"{\"from\":[{\"collectionId\":\"a/b\"}]}", "Collection id \"a/b\" is invalid because it contains \"/\"."},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("a", "IN", "{\"integerValue\":\"1\"}") "}", "'IN' requires an ArrayValue."},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("a", "NOT_IN", "{\"arrayValue\":{}}") "}", "'NOT_IN' requires an non-empty ArrayValue."},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("a", "ARRAY_CONTAINS_ANY", "{\"integerValue\":\"1\"}") "}",
+       "'ARRAY_CONTAINS_ANY' requires an ArrayValue."},
+      {"{" SF2_FROM ",\"where\":" SF2_FF("__name__", "EQUAL", "{\"integerValue\":\"1\"}") "}",
+       "__key__ filter value must be a Key"},
+      {"{" SF2_FROM ",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" SF2_FF("a", "NOT_EQUAL",
+                                                                                          "{\"integerValue\":\"1\"}") "," SF2_FF("b", "NOT_EQUAL", "{\"integerValue\":\"1\"}") "]}}}",
+       "Only a single 'NOT_EQUAL', 'NOT_IN', 'IS_NOT_NAN', or 'IS_NOT_NULL' filter allowed per query."},
+      {"{" SF2_FROM ",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" SF2_FF("a", "NOT_IN",
+                                                                                          "{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}") "," SF2_FF("b", "IN", "{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}") "]}}}",
+       "'NOT_IN' cannot be used in the same query with 'IN', 'ARRAY_CONTAINS_ANY' or 'OR'."},
+      {"{" SF2_FROM ",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" SF2_FF("a", "ARRAY_CONTAINS",
+                                                                                          "{\"integerValue\":\"1\"}") "," SF2_FF("b", "ARRAY_CONTAINS", "{\"integerValue\":\"1\"}") "]}}}",
+       "A maximum of 1 'ARRAY_CONTAINS' filter is allowed per disjunction."},
+  };
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+      /* Strict: production's text; the emulator profile keeps its generic text. */
+      if (!sf2_query_refused_with(&c, k_cases[i].query, strict ? k_cases[i].message : "Invalid argument")) {
+        fprintf(stderr, "case %zu (strict=%d)\n", i, strict);
+        CHECK(false);
+      }
+    }
+    /* IN with 31 values names the operator; 6 x 6 disjunctions name the count. */
+    char values[2048];
+    size_t n = (size_t)snprintf(values, sizeof(values), "{\"arrayValue\":{\"values\":[");
+    for (int k = 0; k < 31; k++) n += (size_t)snprintf(values + n, sizeof(values) - n, "%s{\"integerValue\":\"%d\"}", k ? "," : "", k);
+    snprintf(values + n, sizeof(values) - n, "]}}");
+    char query[4096];
+    snprintf(query, sizeof(query),
+             "{" SF2_FROM ",\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"IN\",\"value\":%s}}}", values);
+    CHECK(sf2_query_refused_with(&c, query, strict ? "'IN' supports up to 30 comparison values." : "Invalid argument"));
+    static const char k_six[] =
+        "{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"integerValue\":\"2\"},{\"integerValue\":\"3\"},"
+        "{\"integerValue\":\"4\"},{\"integerValue\":\"5\"},{\"integerValue\":\"6\"}]}}";
+    snprintf(query, sizeof(query),
+             "{" SF2_FROM ",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":["
+             "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"IN\",\"value\":%s}},"
+             "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"b\"},\"op\":\"IN\",\"value\":%s}}]}}}",
+             k_six, k_six);
+    CHECK(sf2_query_refused_with(&c, query,
+                                 strict ? "Too many disjunctions after normalization. Result had 36 disjunctions which is "
+                                          "more than the maximum of 30"
+                                        : "Invalid argument"));
+    sf_close(&c);
+  }
+}
+
+/* A mask path that does not parse: production's text on the listing, the read and gRPC `ListDocuments` (strict). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_mask_refusal_texts(void) {
+  static const char k_grammar[] =
+      "Invalid property path \\\"a..b\\\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), and quoted "
+      "property paths must match regex (`(?:[^`\\\\\\\\]|(?:\\\\\\\\.))+`)";
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c", "mask.fieldPaths=a..b", "owner", NULL,
+                  &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? k_grammar : "\"message\":\"Invalid argument\""));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c", "mask.fieldPaths=", "owner", NULL,
+                  &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? "Invalid empty property path string." : "\"message\":\"Invalid argument\""));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c/d", "mask.fieldPaths=a..b", "owner",
+                  NULL, &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? k_grammar : "\"message\":\"Invalid argument\""));
+    /* gRPC ListDocuments with `mask` (7) `{field_paths: "a..b"}`. */
+    uint8_t pb[256], mask[32];
+    size_t mn = fsc_pb_str(mask, 0U, 1U, "a..b");
+    size_t n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+    n = fsc_pb_str(pb, n, 2U, "c");
+    pb[n++] = (uint8_t)((7U << 3) | 2U);
+    pb[n++] = (uint8_t)mn;
+    memcpy(pb + n, mask, mn);
+    n += mn;
+    const char *msg = NULL;
+    CHECK(sf_grpc(&c, "ListDocuments", "Bearer owner", pb, n, &msg) == 3U);
+    CHECK(msg != NULL && strcmp(msg, strict ? "Invalid property path \"a..b\". Unquoted property paths must match regex "
+                                              "([a-zA-Z_][a-zA-Z_0-9]*), and quoted property paths must match regex "
+                                              "(`(?:[^`\\\\]|(?:\\\\.))+`)"
+                                            : "Malformed ListDocumentsRequest") == 0);
+    sf_close(&c);
+  }
+}
+
+/* Reference `config.rs` 6651 (`projects.unknownProjects`) and 6608 (`firestore.deletedDatabaseIdCooldownSeconds`). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_config_projects_and_cooldown(void) {
+  static const struct {
+    const char *doc;
+    bool ok;
+    bool refuse;
+    bool has_cooldown;
+    int64_t cooldown;
+    const char *text; /* the error, or the notes */
+  } k_rows[] = {
+      {"{\"schemaVersion\":1}", true, false, false, 0, ""},
+      {"{\"schemaVersion\":1,\"projects\":{\"unknownProjects\":\"refuse\"}}", true, true, false, 0, ""},
+      {"{\"schemaVersion\":1,\"projects\":{\"unknownProjects\":\"serve\"}}", true, false, false, 0, ""},
+      {"{\"schemaVersion\":1,\"projects\":{\"unknownProjects\":\"refuse\",\"requireDemoPrefix\":false}}", true, true,
+       false, 0, "projects.requireDemoPrefix is not implemented by femu_cli and is ignored\n"},
+      {"{\"schemaVersion\":1,\"projects\":{\"unknownProjects\":\"Refuse\"}}", false, false, false, 0,
+       "projects.unknownProjects must be \"serve\" or \"refuse\""},
+      {"{\"schemaVersion\":1,\"projects\":{\"unknownProjects\":true}}", false, false, false, 0,
+       "projects.unknownProjects must be \"serve\" or \"refuse\""},
+      {"{\"schemaVersion\":1,\"firestore\":{\"deletedDatabaseIdCooldownSeconds\":5}}", true, false, true, 5, ""},
+      {"{\"schemaVersion\":1,\"firestore\":{\"deletedDatabaseIdCooldownSeconds\":0}}", true, false, true, 0, ""},
+      {"{\"schemaVersion\":1,\"firestore\":{\"deletedDatabaseIdCooldownSeconds\":300}}", true, false, true, 300, ""},
+      {"{\"schemaVersion\":1,\"firestore\":{\"deletedDatabaseIdCooldownSeconds\":301}}", false, false, false, 0,
+       "firestore.deletedDatabaseIdCooldownSeconds must be a whole number of seconds from 0 to production's 300"},
+      {"{\"schemaVersion\":1,\"firestore\":{\"deletedDatabaseIdCooldownSeconds\":-1}}", false, false, false, 0,
+       "firestore.deletedDatabaseIdCooldownSeconds must be a whole number of seconds from 0 to production's 300"},
+      {"{\"schemaVersion\":1,\"firestore\":{\"deletedDatabaseIdCooldownSeconds\":\"5\"}}", false, false, false, 0,
+       "firestore.deletedDatabaseIdCooldownSeconds must be a whole number of seconds from 0 to production's 300"},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    femu_config_t cfg;
+    char err[512] = {0}, notes[4096] = {0};
+    bool ok = femu_config_parse(femu_slice_from_cstr(k_rows[i].doc), false, "t.json", &cfg, sf2_collect_note, notes, err,
+                                sizeof(err));
+    if (ok != k_rows[i].ok) fprintf(stderr, "row %zu: %s\n", i, err);
+    CHECK(ok == k_rows[i].ok);
+    if (!ok) {
+      CHECK(strcmp(err, k_rows[i].text) == 0);
+      continue;
+    }
+    CHECK(cfg.profile.refuse_unknown_projects == k_rows[i].refuse);
+    CHECK(cfg.has_deleted_database_id_cooldown == k_rows[i].has_cooldown);
+    CHECK(cfg.deleted_database_id_cooldown_seconds == k_rows[i].cooldown);
+    if (strcmp(notes, k_rows[i].text) != 0) fprintf(stderr, "row %zu notes: %s", i, notes);
+    CHECK(strcmp(notes, k_rows[i].text) == 0);
+    femu_config_destroy(&cfg);
+  }
+  /* A profile written after `projects` does not undo it. */
+  femu_config_t cfg;
+  char err[256] = {0};
+  CHECK(femu_config_parse(femu_slice_from_cstr("{\"projects\":{\"unknownProjects\":\"refuse\"},\"schemaVersion\":1,"
+                                               "\"profile\":\"strict\"}"),
+                          false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.kind == FEMU_PROFILE_STRICT && cfg.profile.refuse_unknown_projects);
+  femu_config_destroy(&cfg);
+}
+
+/* The Admin catalog's cooldown of a deleted database id is the configuration's (reference `catalog.rs`
+ * `set_deleted_id_cooldown`). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_cooldown_setting(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  femu_fs_admin_set_deleted_id_cooldown(&c.svc, 5);
+  femu_slice_t rb;
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=cool", "owner", SF2_NATIVE, &rb) == 200U);
+  CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/cool", NULL, "owner", NULL, &rb) == 200U);
+  sf2_advance(&c, 1000000000LL);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=cool", "owner", SF2_NATIVE, &rb) == 400U);
+  CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION",
+                     "Database ID 'cool' is not available in project 'p1'. Please retry in 4 seconds."));
+  sf2_advance(&c, 4000000000LL);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=cool", "owner", SF2_NATIVE, &rb) == 200U);
+  /* Zero: the id is free at once; a reset keeps the setting. */
+  femu_fs_admin_set_deleted_id_cooldown(&c.svc, 0);
+  CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/cool", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=cool", "owner", SF2_NATIVE, &rb) == 200U);
+  femu_services_reset_all(&c.svc);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=cool", "owner", SF2_NATIVE, &rb) == 200U);
+  CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/cool", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=cool", "owner", SF2_NATIVE, &rb) == 200U);
+  sf_close(&c);
 }

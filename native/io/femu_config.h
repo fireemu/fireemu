@@ -42,6 +42,10 @@ typedef struct {
    * when absent. The caller reads it (`femu_firebase_json.h`). */
   char firebase_json[FEMU_CONFIG_MAX_PATH];
 
+  /* `firestore.deletedDatabaseIdCooldownSeconds` (0..300): how long a deleted database id stays taken. */
+  bool has_deleted_database_id_cooldown;
+  int64_t deleted_database_id_cooldown_seconds;
+
   /* `{"appCheck":<block>}` for `femu_appcheck_configure` (heap, NUL-terminated), or `NULL` when there is no block. */
   char *appcheck_json;
 } femu_config_t;

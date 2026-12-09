@@ -92,6 +92,7 @@ typedef struct {
 } fsa_withdrawn_t;
 
 struct femu_fs_admin {
+  int64_t cooldown_seconds;
   bool started;
   femu_i128_t created_at;
   uint64_t uid_seed;
@@ -236,6 +237,7 @@ static femu_fs_admin_t *fsa_of(femu_services_t *svc) {
     svc->fs_admin = (femu_fs_admin_t *)calloc(1U, sizeof(femu_fs_admin_t));
     if (svc->fs_admin == NULL) return NULL;
     svc->fs_admin->uid_seed = 0x41444d494e554944ULL;
+    svc->fs_admin->cooldown_seconds = FSA_COOLDOWN_SECONDS;
     svc->fs_admin->index_seed = 0x1d3e5a1700000001ULL;
   }
   return svc->fs_admin;
@@ -1400,7 +1402,7 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
     has_last = true;
   }
   if (has_last) {
-    __int128 left = last + (__int128)FSA_COOLDOWN_SECONDS * 1000000000 - femu_i128_to_native(c->now);
+    __int128 left = last + (__int128)c->a->cooldown_seconds * 1000000000 - femu_i128_to_native(c->now);
     if (left > 0) {
       return fsa_errorf(&c->r, "FAILED_PRECONDITION",
                         "Database ID '%.*s' is not available in project '%.*s'. Please retry in %lld seconds.",
@@ -2054,6 +2056,11 @@ bool femu_fs_admin_http1(femu_services_t *svc,
     return true;
   }
   return fsa_not_found_text(&c);
+}
+
+void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds) {
+  femu_fs_admin_t *a = fsa_of(svc);
+  if (a != NULL) a->cooldown_seconds = seconds < 0 ? 0 : (seconds > FSA_COOLDOWN_SECONDS ? FSA_COOLDOWN_SECONDS : seconds);
 }
 
 /* --- Configured indexes (`firestore.indexes.json`) --- */

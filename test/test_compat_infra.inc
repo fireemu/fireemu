@@ -539,7 +539,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
 static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
   static const char *const k_sections[] = {"limits", "network", "projects", "events", "eventarc", "pubsub",
                                            "database", "hosting", "scheduler", "remoteConfig", "trace"};
-  static const char *const k_known[] = {"catalog", "allowedHosts", "unknownProjects", "delivery", "authentication",
+  static const char *const k_known[] = {"catalog", "allowedHosts", "requireDemoPrefix", "delivery", "authentication",
                                         "projectNumbers", "defaultAccess", "cacheControl", "overlap", "updateUser",
                                         "enabled"};
   for (size_t i = 0U; i < sizeof(k_sections) / sizeof(k_sections[0]); i++) {

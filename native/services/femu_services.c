@@ -3689,13 +3689,33 @@ bool femu_services_canonical_field_path(femu_slice_t field_path, femu_arena_t *a
 
 /* `FieldPath::parse` (`field_path.rs`): dot-separated segments, each either
  * `[A-Za-z_][A-Za-z0-9_]*` or backtick-quoted with only `` \` `` and `\\` as escapes. */
-static bool fs_field_path_is_valid(femu_slice_t fp) {
-  if (fp.len == 0U) return false;
+/* Why a field path does not parse (`FieldPathError`), for production's refusal text. */
+typedef enum { FS_FP_OK = 0, FS_FP_EMPTY, FS_FP_GRAMMAR, FS_FP_RESERVED, FS_FP_TOO_LONG } fs_fp_fault_kind_t;
+
+typedef struct {
+  fs_fp_fault_kind_t kind;
+  size_t segment; /* FS_FP_RESERVED: the index of the reserved segment */
+  size_t offset;  /* FS_FP_GRAMMAR: the byte the grammar stopped at */
+} fs_fp_fault_t;
+
+static bool fs_fp_fail(fs_fp_fault_t *fault, fs_fp_fault_kind_t kind, size_t segment, size_t offset) {
+  if (fault != NULL) {
+    fault->kind = kind;
+    fault->segment = segment;
+    fault->offset = offset;
+  }
+  return false;
+}
+
+static bool fs_field_path_scan(femu_slice_t fp, fs_fp_fault_t *fault) {
+  if (fault != NULL) fault->kind = FS_FP_OK;
+  if (fp.len == 0U) return fs_fp_fail(fault, FS_FP_EMPTY, 0U, 0U);
   size_t i = 0U;
+  size_t segment = 0U;
   size_t total = 0U; /* segment bytes plus separating dots, quotes not counted */
   for (;;) {
     // tmt:ignore[comparison-boundary,comparison-margin] i > len differs only by reading one byte past an empty trailing segment
-    if (i >= fp.len) return false; /* empty segment after a dot */
+    if (i >= fp.len) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i); /* empty segment after a dot */
     size_t st;
     size_t seg_len;
     size_t raw_len;
@@ -3709,7 +3729,9 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
         uint8_t ch = fp.ptr[i];
         if (ch == '\\') {
           // tmt:ignore[comparison-boundary,comparison-margin] a backslash in the last two bytes leaves no closing backtick: refused either way
-          if (i + 1U >= fp.len || (fp.ptr[i + 1U] != '`' && fp.ptr[i + 1U] != '\\')) return false;
+          if (i + 1U >= fp.len || (fp.ptr[i + 1U] != '`' && fp.ptr[i + 1U] != '\\')) {
+            return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+          }
           i += 2U;
           escapes++;
           continue;
@@ -3719,27 +3741,31 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
           break;
         }
         /* `char::is_control`: C0, DEL and the C1 controls U+0080..U+009F (UTF-8 `C2 80`..`C2 9F`). */
-        if (ch < 0x20U || ch == 0x7FU) return false;
+        if (ch < 0x20U || ch == 0x7FU) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
         // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] C2 in the last two bytes leaves no closing backtick; C2 7F is refused at the 7F (DEL)
-        if (ch == 0xC2U && i + 1U < fp.len && fp.ptr[i + 1U] >= 0x80U && fp.ptr[i + 1U] <= 0x9FU) return false;
+        if (ch == 0xC2U && i + 1U < fp.len && fp.ptr[i + 1U] >= 0x80U && fp.ptr[i + 1U] <= 0x9FU) {
+          return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+        }
         i++;
       }
-      if (!closed) return false;
+      if (!closed) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
       raw_len = i - st;
       /* The limits count the segment as written out, one byte per escaped character. */
       seg_len = raw_len - escapes;
       i++; /* closing backtick */
       // tmt:ignore[comparison-margin] a byte after a closing backtick at len-2 leaves an empty segment: refused either way
-      if (i < fp.len && fp.ptr[i] != '.') return false;
+      if (i < fp.len && fp.ptr[i] != '.') return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
     } else {
       st = i;
       uint8_t c0 = fp.ptr[i];
-      if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) return false;
+      if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+        return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+      }
       i++;
       while (i < fp.len && fp.ptr[i] != '.') {
         uint8_t ch = fp.ptr[i];
         if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) {
-          return false;
+          return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
         }
         i++;
       }
@@ -3747,18 +3773,87 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
       raw_len = seg_len;
     }
     // tmt:ignore[integer-threshold] a 1501-byte segment also exceeds the total limit checked right after
-    if (seg_len == 0U || seg_len > FEMU_FS_MAX_PATH_BYTES) return false;
+    if (seg_len == 0U) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, st);
+    if (seg_len > FEMU_FS_MAX_PATH_BYTES) return fs_fp_fail(fault, FS_FP_TOO_LONG, segment, st);
     /* An escape writes out a backtick or a backslash, never `_`, so the written-out segment is
      * `__x__` exactly when its quoted form is. */
     if (fs_name_is_reserved(fp.ptr + st, raw_len) && !(raw_len == 8U && memcmp(fp.ptr + st, "__name__", 8U) == 0)) {
-      return false;
+      return fs_fp_fail(fault, FS_FP_RESERVED, segment, st);
     }
     total += seg_len;
-    if (total > FEMU_FS_MAX_PATH_BYTES) return false;
+    if (total > FEMU_FS_MAX_PATH_BYTES) return fs_fp_fail(fault, FS_FP_TOO_LONG, segment, st);
     if (i == fp.len) return true;
     i++; /* the dot */
     total++;
+    segment++;
   }
+}
+
+static bool fs_field_path_is_valid(femu_slice_t fp) { return fs_field_path_scan(fp, NULL); }
+
+/* At most 1024 bytes of `text` as production echoes it, cut at a character boundary and marked `...` (reference
+ * `codec.rs` `echo`). */
+static int fs_echo_len(femu_slice_t text, bool *cut) {
+  size_t n = text.len;
+  *cut = false;
+  if (n > 1024U) {
+    n = 1024U;
+    while (n > 0U && (text.ptr[n] & 0xC0U) == 0x80U) n--;
+    *cut = true;
+  }
+  return (int)n;
+}
+
+/* Production's refusal of a property path (`query_messages.rs` `property_path_error`); NULL for a path that parses. */
+static const char *fs_field_path_refusal(femu_arena_t *arena, femu_slice_t fp) {
+  fs_fp_fault_t fault;
+  if (fs_field_path_scan(fp, &fault)) return NULL;
+  bool cut = false;
+  int n;
+  switch (fault.kind) {
+    case FS_FP_EMPTY:
+      return "Invalid empty property path string.";
+    case FS_FP_TOO_LONG:
+      return "property path is longer than 1500 bytes.";
+    case FS_FP_RESERVED: {
+      /* The segment as the request spelled it: the `segment`-th piece between dots. */
+      size_t st = 0U, k = 0U;
+      for (size_t i = 0U; i <= fp.len; i++) {
+        if (i == fp.len || fp.ptr[i] == '.') {
+          if (k == fault.segment) {
+            femu_slice_t piece = femu_slice_from_bytes(fp.ptr + st, i - st);
+            n = fs_echo_len(piece, &cut);
+            return fs_fmt(arena, "Invalid reserved name in field path %.*s%s", n, (const char *)piece.ptr, cut ? "..." : "");
+          }
+          k++;
+          st = i + 1U;
+        }
+      }
+      break;
+    }
+    case FS_FP_GRAMMAR:
+      /* An unquoted `[` is refused without the grammar. */
+      if (fault.offset < fp.len && fp.ptr[fault.offset] == '[') return "Invalid property path";
+      break;
+    case FS_FP_OK:
+      break;
+  }
+  n = fs_echo_len(fp, &cut);
+  return fs_fmt(arena,
+                "Invalid property path \"%.*s%s\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), "
+                "and quoted property paths must match regex (`(?:[^`\\\\]|(?:\\\\.))+`)",
+                n, (const char *)fp.ptr, cut ? "..." : "");
+}
+
+/* The refusal of a mask with a path that does not parse, with production's text for its first such path (strict,
+ * `fs_fail`). */
+static femu_svc_err_t fs_mask_failure(femu_services_t *svc, femu_arena_t *arena, const femu_fs_mask_t *mask) {
+  for (size_t i = 0U; mask != NULL && i < mask->count; i++) {
+    if (!fs_field_path_is_valid(mask->field_paths[i])) {
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, mask->field_paths[i]));
+    }
+  }
+  return FEMU_SVC_ERR_INVALID_ARGUMENT;
 }
 
 static bool fs_mask_paths_are_valid(const femu_fs_mask_t *mask) {
@@ -3845,11 +3940,29 @@ typedef struct {
   bool has_or;        /* an OR that keeps two or more distinct children */
 } fs_filter_census_t;
 
+/* The operator's name in production's refusals. */
+static const char *fs_fop_name(femu_query_fop_t op) {
+  switch (op) {
+    case FEMU_QOP_IN:
+      return "IN";
+    case FEMU_QOP_NOT_IN:
+      return "NOT_IN";
+    case FEMU_QOP_ARRAY_CONTAINS_ANY:
+      return "ARRAY_CONTAINS_ANY";
+    default:
+      break;
+  }
+  return "ARRAY_CONTAINS";
+}
+
+/* `*why`: production's text for the refusal (NULL: none recorded), formatted in `arena`. */
 static bool fs_validate_filter_node(const femu_query_filter_t *f,
                                     femu_slice_t proj,
                                     femu_slice_t db,
                                     uint32_t depth,
-                                    fs_filter_census_t *census) {
+                                    fs_filter_census_t *census,
+                                    femu_arena_t *arena,
+                                    const char **why) {
   if (f == NULL) return true;
   // tmt:ignore[comparison-boundary,integer-threshold] parse_json_filter and pb_parse_filter_msg refuse filters nested more than 16 deep
   if (depth > 32U) return false;
@@ -3858,12 +3971,15 @@ static bool fs_validate_filter_node(const femu_query_filter_t *f,
     for (size_t i = 0U; i < f->sub_count; i++) {
       if (fs_filter_child_is_duplicate(f, i)) continue;
       distinct++;
-      if (!fs_validate_filter_node(&f->subfilters[i], proj, db, depth + 1U, census)) return false;
+      if (!fs_validate_filter_node(&f->subfilters[i], proj, db, depth + 1U, census, arena, why)) return false;
     }
     if (f->kind == FEMU_FILTER_OR && distinct >= 2U) census->has_or = true;
     return true;
   }
-  if (!fs_field_path_is_valid(f->field_path)) return false;
+  if (!fs_field_path_is_valid(f->field_path)) {
+    *why = fs_field_path_refusal(arena, f->field_path);
+    return false;
+  }
   if (f->kind == FEMU_FILTER_UNARY) {
     if (f->uop == FEMU_UOP_IS_NOT_NAN || f->uop == FEMU_UOP_IS_NOT_NULL) census->negations++;
     return true;
@@ -3871,14 +3987,25 @@ static bool fs_validate_filter_node(const femu_query_filter_t *f,
   if (!fs_value_timestamps_in_range(&f->value, 0U)) return false;
   bool wants_array =
       f->fop == FEMU_QOP_IN || f->fop == FEMU_QOP_NOT_IN || f->fop == FEMU_QOP_ARRAY_CONTAINS_ANY;
-  if (wants_array && (f->value.kind != FEMU_VAL_ARRAY || f->value.u.array_val.count == 0U)) return false;
+  if (wants_array && f->value.kind != FEMU_VAL_ARRAY) {
+    *why = fs_fmt(arena, "'%s' requires an ArrayValue.", fs_fop_name(f->fop));
+    return false;
+  }
+  if (wants_array && f->value.u.array_val.count == 0U) {
+    *why = fs_fmt(arena, "'%s' requires an non-empty ArrayValue.", fs_fop_name(f->fop));
+    return false;
+  }
   if (femu_slice_eq(f->field_path, femu_slice_from_cstr("__name__"))) {
     /* "__key__ filter value must be a Key", and a key of this database. */
     if (wants_array) {
       for (size_t i = 0U; i < f->value.u.array_val.count; i++) {
-        if (!fs_reference_in_database(&f->value.u.array_val.items[i], proj, db)) return false;
+        if (!fs_reference_in_database(&f->value.u.array_val.items[i], proj, db)) {
+          *why = "__key__ filter value must be a Key";
+          return false;
+        }
       }
     } else if (!fs_reference_in_database(&f->value, proj, db)) {
+      *why = "__key__ filter value must be a Key";
       return false;
     }
   }
@@ -3890,14 +4017,13 @@ static bool fs_validate_filter_node(const femu_query_filter_t *f,
 
 /* Disjunctions of the DNF: IN and ARRAY_CONTAINS_ANY contribute one per value, AND multiplies,
  * OR adds. Saturates just above the limit. */
-static uint64_t fs_filter_disjunctions(const femu_query_filter_t *f) {
-  const uint64_t cap = (uint64_t)FEMU_FS_MAX_DISJUNCTIONS + 1U;
+static uint64_t fs_filter_disjunctions_upto(const femu_query_filter_t *f, uint64_t cap) {
   if (f == NULL) return 1U;
   if (f->kind == FEMU_FILTER_AND) {
     uint64_t prod = 1U;
     for (size_t i = 0U; i < f->sub_count; i++) {
       if (fs_filter_child_is_duplicate(f, i)) continue;
-      prod *= fs_filter_disjunctions(&f->subfilters[i]);
+      prod *= fs_filter_disjunctions_upto(&f->subfilters[i], cap);
       // tmt:ignore[comparison-boundary,integer-threshold] the count is only compared with the limit (30): saturating one step either side keeps a value above it above it
       if (prod > cap) prod = cap;
     }
@@ -3907,7 +4033,7 @@ static uint64_t fs_filter_disjunctions(const femu_query_filter_t *f) {
     uint64_t sum = 0U;
     for (size_t i = 0U; i < f->sub_count; i++) {
       if (fs_filter_child_is_duplicate(f, i)) continue;
-      sum += fs_filter_disjunctions(&f->subfilters[i]);
+      sum += fs_filter_disjunctions_upto(&f->subfilters[i], cap);
       // tmt:ignore[comparison-boundary,integer-threshold] the count is only compared with the limit (30): saturating one step either side keeps a value above it above it
       if (sum > cap) sum = cap;
     }
@@ -3920,6 +4046,25 @@ static uint64_t fs_filter_disjunctions(const femu_query_filter_t *f) {
     return n > cap ? cap : n;
   }
   return 1U;
+}
+
+static uint64_t fs_filter_disjunctions(const femu_query_filter_t *f) {
+  return fs_filter_disjunctions_upto(f, (uint64_t)FEMU_FS_MAX_DISJUNCTIONS + 1U);
+}
+
+/* The first `IN` or `ARRAY_CONTAINS_ANY` filter with more than 30 values (production names its operator first,
+ * `query.rs` `check_value_counts`); NULL when none. */
+static const femu_query_filter_t *fs_filter_overfull_in(const femu_query_filter_t *f) {
+  if (f == NULL) return NULL;
+  if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
+    for (size_t i = 0U; i < f->sub_count; i++) {
+      const femu_query_filter_t *hit = fs_filter_overfull_in(&f->subfilters[i]);
+      if (hit != NULL) return hit;
+    }
+    return NULL;
+  }
+  bool in = f->kind == FEMU_FILTER_FIELD && (f->fop == FEMU_QOP_IN || f->fop == FEMU_QOP_ARRAY_CONTAINS_ANY);
+  return in && f->value.kind == FEMU_VAL_ARRAY && f->value.u.array_val.count > FEMU_FS_MAX_DISJUNCTIONS ? f : NULL;
 }
 
 /* The most filters of operator `op` that any one disjunction holds. */
@@ -3944,33 +4089,83 @@ static size_t fs_filter_max_per_disjunction(const femu_query_filter_t *f, femu_q
   return (f->kind == FEMU_FILTER_FIELD && f->fop == op) ? 1U : 0U;
 }
 
-static femu_svc_err_t validate_structured_query(const femu_structured_query_t *q,
+/* Production's refusal of a collection id in a query's `from` (`query_messages.rs` `collection_id_error`); NULL when
+ * production's text is not known. */
+static const char *fs_collection_id_refusal(femu_arena_t *arena, femu_slice_t id) {
+  bool cut = false;
+  int n = fs_echo_len(id, &cut);
+  if (id.len > FEMU_FS_MAX_PATH_BYTES) return "The query kind is longer than 1500 bytes.";
+  if (memchr(id.ptr, '/', id.len) != NULL) {
+    return fs_fmt(arena, "Collection id \"%.*s%s\" is invalid because it contains \"/\".", n, (const char *)id.ptr,
+                  cut ? "..." : "");
+  }
+  bool dot = (id.len == 1U && id.ptr[0] == '.') || (id.len == 2U && id.ptr[0] == '.' && id.ptr[1] == '.');
+  if (dot || fs_name_is_reserved(id.ptr, id.len)) {
+    return fs_fmt(arena, "Collection id \"%.*s%s\" is invalid because it is reserved.", n, (const char *)id.ptr,
+                  cut ? "..." : "");
+  }
+  return NULL;
+}
+
+/* The shape of a query every profile refuses, INVALID_ARGUMENT; under the strict profile the refusal carries
+ * production's text (`fs_fail`). */
+static femu_svc_err_t validate_structured_query(femu_services_t *svc,
+                                                femu_arena_t *arena,
+                                                const femu_structured_query_t *q,
                                                 femu_slice_t proj,
                                                 femu_slice_t db) {
-  if (!fs_collection_id_is_valid(q->collection_id) || !fs_parent_doc_is_valid(q->parent_doc)) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (!fs_collection_id_is_valid(q->collection_id)) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_collection_id_refusal(arena, q->collection_id));
   }
+  if (!fs_parent_doc_is_valid(q->parent_doc)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   fs_filter_census_t census;
   memset(&census, 0, sizeof(census));
-  if (!fs_validate_filter_node(q->where, proj, db, 0U, &census)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  for (size_t i = 0U; i < q->order_count; i++) {
-    if (!fs_field_path_is_valid(q->order_by[i].field_path)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  const char *why = NULL;
+  if (!fs_validate_filter_node(q->where, proj, db, 0U, &census, arena, &why)) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, why);
   }
-  if (!fs_mask_paths_are_valid(&q->select_mask)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  for (size_t i = 0U; i < q->order_count; i++) {
+    if (!fs_field_path_is_valid(q->order_by[i].field_path)) {
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, q->order_by[i].field_path));
+    }
+  }
+  for (size_t i = 0U; i < q->select_mask.count; i++) {
+    if (!fs_field_path_is_valid(q->select_mask.field_paths[i])) {
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, q->select_mask.field_paths[i]));
+    }
+  }
   for (size_t i = 0U; i < q->start_at.value_count; i++) {
     if (!fs_value_timestamps_in_range(&q->start_at.values[i], 0U)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   for (size_t i = 0U; i < q->end_at.value_count; i++) {
     if (!fs_value_timestamps_in_range(&q->end_at.values[i], 0U)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
-  /* "Only a single 'NOT_EQUAL', 'NOT_IN', 'IS_NOT_NAN', or 'IS_NOT_NULL' filter allowed per query." */
-  if (census.negations > 1U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  /* "'NOT_IN' cannot be used in the same query with 'IN', 'ARRAY_CONTAINS_ANY' or 'OR'." */
-  if (census.has_not_in && (census.has_in_or_any || census.has_or)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  if (fs_filter_disjunctions(q->where) > (uint64_t)FEMU_FS_MAX_DISJUNCTIONS) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (census.negations > 1U) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                   "Only a single 'NOT_EQUAL', 'NOT_IN', 'IS_NOT_NAN', or 'IS_NOT_NULL' filter allowed per query.");
+  }
+  if (census.has_not_in && (census.has_in_or_any || census.has_or)) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                   "'NOT_IN' cannot be used in the same query with 'IN', 'ARRAY_CONTAINS_ANY' or 'OR'.");
+  }
+  const femu_query_filter_t *overfull = fs_filter_overfull_in(q->where);
+  if (overfull != NULL) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                   fs_fmt(arena, "'%s' supports up to 30 comparison values.", fs_fop_name(overfull->fop)));
+  }
+  if (fs_filter_disjunctions(q->where) > (uint64_t)FEMU_FS_MAX_DISJUNCTIONS) {
+    /* Production names the count, uncapped (`query.rs` `check_standard_limits`). */
+    uint64_t count = fs_filter_disjunctions_upto(q->where, UINT32_MAX);
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                   fs_fmt(arena,
+                          "Too many disjunctions after normalization. Result had %llu disjunctions which is more than "
+                          "the maximum of 30",
+                          (unsigned long long)count));
+  }
   if (fs_filter_max_per_disjunction(q->where, FEMU_QOP_ARRAY_CONTAINS) > 1U ||
       fs_filter_max_per_disjunction(q->where, FEMU_QOP_ARRAY_CONTAINS_ANY) > 1U) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                   "A maximum of 1 'ARRAY_CONTAINS' filter is allowed per disjunction.");
   }
   return FEMU_SVC_OK;
 }
@@ -4008,7 +4203,7 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
   *out_count = 0U;
   if (out_skipped != NULL) *out_skipped = 0U;
 
-  femu_svc_err_t shape_err = validate_structured_query(query, project_id, database_id);
+  femu_svc_err_t shape_err = validate_structured_query(svc, arena, query, project_id, database_id);
   if (shape_err != FEMU_SVC_OK) return shape_err;
 
   double fn_query_norm = 0.0;
@@ -7990,7 +8185,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   sq.collection_id = col_id;
   sq.order_by = orders;
   sq.order_count = order_cnt;
-  femu_svc_err_t shape_err = validate_structured_query(&sq, proj, db);
+  femu_svc_err_t shape_err = validate_structured_query(svc, arena, &sq, proj, db);
   if (shape_err != FEMU_SVC_OK) return shape_err;
 
   /* The listing a token belongs to: parent, collection, mask, order, `showMissing` and session. */
@@ -8249,7 +8444,7 @@ static bool rest_list_documents(femu_services_t *svc,
   (void)femu_svc_get_qparam(qp, "orderBy", &lreq.order_by);
   femu_fs_precond_t pc_unused;
   if (!extract_query_masks_and_precond(qp, "mask.fieldPaths", arena, &lreq.mask, &pc_unused)) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    FS_LIST_FAIL(fs_mask_failure(svc, arena, &lreq.mask));
   }
   lreq.page_token = femu_slice_from_cstr("");
   (void)femu_svc_get_qparam(qp, "pageToken", &lreq.page_token);
@@ -11233,7 +11428,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_fs_mask_t mask;
         femu_fs_precond_t pc_unused;
         if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &mask, &pc_unused)) {
-          return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+          return reply_svc_err(svc, fs_mask_failure(svc, arena, &mask), arena, out_status, out_reason, out_content_type,
+                               out_body);
         }
         femu_slice_t q_tx = femu_slice_from_cstr("");
         femu_slice_t q_rt = femu_slice_from_cstr("");
@@ -13124,6 +13320,14 @@ static void grpc_list_documents(femu_services_t *svc,
     if (!ok) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
       *out_grpc_msg = "Malformed ListDocumentsRequest";
+      /* A mask path that does not parse: production's text under the strict profile. */
+      for (size_t i = 0U; svc->profile.kind == FEMU_PROFILE_STRICT && i < lreq.mask.count; i++) {
+        const char *why = fs_field_path_refusal(arena, lreq.mask.field_paths[i]);
+        if (why != NULL) {
+          *out_grpc_msg = why;
+          break;
+        }
+      }
       return;
     }
   }

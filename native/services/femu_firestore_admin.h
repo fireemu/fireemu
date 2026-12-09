@@ -57,7 +57,11 @@ bool femu_fs_database_id_creatable(femu_slice_t id);
 
 void femu_fs_admin_destroy(femu_fs_admin_t *admin);
 
-/* Forgets what requests created (databases, indexes, operations); the configured index files stay. */
+/* How long a deleted database id stays taken, in seconds (`firestore.deletedDatabaseIdCooldownSeconds`, 0..300;
+ * production's 300 by default). A reset keeps it. */
+void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds);
+
+/* Forgets what requests created (databases, indexes, operations); the configured index files and the cooldown stay. */
 void femu_fs_admin_reset(femu_fs_admin_t *admin);
 
 /* Serves `method` `path_raw` (`/v1/projects/...`) when it is an Admin route; `false` for any other request. The reply is
