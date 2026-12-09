@@ -15,3 +15,6 @@ test_ps_2_update_masks
 test_ps_2_time
 test_ps_2_wire_error_message
 test_ps_2_builders
+test_ps_2_synthetic_schema
+test_ps_2_map_order
+test_ps_2_index_bounds

@@ -25,7 +25,10 @@
   X(test_ps_2_update_masks)               \
   X(test_ps_2_time)                       \
   X(test_ps_2_wire_error_message)         \
-  X(test_ps_2_builders)
+  X(test_ps_2_builders)                   \
+  X(test_ps_2_synthetic_schema)           \
+  X(test_ps_2_map_order)                  \
+  X(test_ps_2_index_bounds)
 
 /* --- Shared helpers --- */
 
@@ -1551,5 +1554,145 @@ static FEMU_TEST_NOINLINE void test_ps_2_builders(void) {
   }
   CHECK(failed);
   femu_arena_destroy(&tiny);
+  ps2_end();
+}
+
+/* --- Shapes pubsub.proto does not use today (a packed repeated number, a double without presence), driven through
+   a descriptor written here, so the generic engine stays right if the schema grows them --- */
+
+static const femu_ps_pb_field_t ps2_synthetic_fields[] = {
+    {1U, FEMU_PS_PB_KIND_INT32, FEMU_PS_PB_CARD_REPEATED, 0U, 1U, "nums", "nums", "nums", NULL},
+    {2U, FEMU_PS_PB_KIND_DOUBLE, FEMU_PS_PB_CARD_SINGULAR, 0U, 0U, "ratio", "ratio", "ratio", NULL},
+    {3U, FEMU_PS_PB_KIND_STRING, FEMU_PS_PB_CARD_SINGULAR, 0U, 0U, "note", "note", "note", NULL},
+};
+static const uint16_t ps2_synthetic_order[] = {0U, 1U, 2U};
+static const femu_ps_pb_desc_t ps2_synthetic_desc = {"test.Synthetic", "Synthetic", ps2_synthetic_fields,
+                                                     ps2_synthetic_order, 3U};
+
+static FEMU_TEST_NOINLINE void test_ps_2_synthetic_schema(void) {
+  ps2_begin();
+  const femu_ps_pb_desc_t *desc = &ps2_synthetic_desc;
+  /* Packed stays packed; the unpacked form is read too and written packed. An empty list writes nothing. */
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x0a, 0x03, 0x01, 0xac, 0x02), PS2_BYTES(0x0a, 0x03, 0x01, 0xac, 0x02)));
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x08, 0x01, 0x08, 0xac, 0x02), PS2_BYTES(0x0a, 0x03, 0x01, 0xac, 0x02)));
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x0a, 0x00), NULL, 0U));
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x0a, 0x01, 0x07), PS2_BYTES(0x0a, 0x01, 0x07)));
+  /* A negative element takes ten bytes inside the packed run. */
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x08, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x08, 0x02),
+                    PS2_BYTES(0x0a, 0x0b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02)));
+  femu_ps_pb_msg_t *msg = ps2_decode(desc, PS2_BYTES(0x0a, 0x03, 0x01, 0xac, 0x02));
+  CHECK(msg != NULL && femu_ps_pb_count(msg, 0U) == 2U);
+  CHECK(femu_ps_pb_item_i64(msg, 0U, 0U) == 1 && femu_ps_pb_item_i64(msg, 0U, 1U) == 300);
+  /* A packed run that ends inside a varint is refused. */
+  CHECK(ps2_refused(desc, PS2_BYTES(0x0a, 0x02, 0x01, 0xac), "Synthetic.nums: invalid varint"));
+
+  /* A double keeps its eight bytes in order; both zeros are the default and are left out. */
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08),
+                    PS2_BYTES(0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08)));
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00), NULL, 0U));
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80), NULL, 0U));
+  CHECK(ps2_recodes(desc, PS2_BYTES(0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40),
+                    PS2_BYTES(0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40)));
+  msg = ps2_decode(desc, PS2_BYTES(0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08));
+  CHECK(msg != NULL && femu_ps_pb_i64(msg, 1U) == 0x0807060504030201LL);
+
+  /* The same double as a oneof member of google.protobuf.Value is written even when zero, and a later member of
+     the group replaces an earlier one whichever end of the field table it sits at. */
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_VALUE, PS2_BYTES(0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+                    PS2_BYTES(0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)));
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_VALUE, PS2_BYTES(0x32, 0x00, 0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08),
+                    PS2_BYTES(0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08)));
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_VALUE, PS2_BYTES(0x08, 0x00, 0x32, 0x00), PS2_BYTES(0x32, 0x00)));
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_VALUE, PS2_BYTES(0x32, 0x00, 0x08, 0x00), PS2_BYTES(0x08, 0x00)));
+
+  /* A message is "default" only when no field at all is set, the last one of the table included. */
+  femu_ps_pb_msg_t *stamp = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_TIMESTAMP);
+  CHECK(stamp != NULL && femu_ps_pb_is_default(stamp));
+  CHECK(femu_ps_pb_set_i64(stamp, FEMU_PS_PB_TIMESTAMP__NANOS, 5));
+  CHECK(!femu_ps_pb_is_default(stamp));
+  stamp = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_TIMESTAMP);
+  CHECK(stamp != NULL && femu_ps_pb_set_i64(stamp, FEMU_PS_PB_TIMESTAMP__SECONDS, 5));
+  CHECK(!femu_ps_pb_is_default(stamp));
+  ps2_end();
+}
+
+/* --- Map entries are written sorted by key bytes (a prefix sorts first), and the last value of a key wins, also
+   across a normalization --- */
+
+static FEMU_TEST_NOINLINE void test_ps_2_map_order(void) {
+  ps2_begin();
+  femu_ps_pb_msg_t *topic = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_TOPIC);
+  CHECK(topic != NULL);
+  static const char *const kPuts[][2] = {{"b", "1"}, {"ab", "2"}, {"a", "3"}, {"a", "4"}, {"b", "5"}, {"a", "6"}};
+  for (size_t i = 0U; i < 6U; i++) {
+    CHECK(femu_ps_pb_map_put_str(&ps2_arena, topic, FEMU_PS_PB_TOPIC__LABELS, ps2_s(kPuts[i][0]), ps2_s(kPuts[i][1])));
+  }
+  CHECK(ps2_encodes(topic, PS2_BYTES(0x12, 0x06, 0x0a, 0x01, 'a', 0x12, 0x01, '6',
+                                     0x12, 0x07, 0x0a, 0x02, 'a', 'b', 0x12, 0x01, '2',
+                                     0x12, 0x06, 0x0a, 0x01, 'b', 0x12, 0x01, '5')));
+  CHECK(femu_ps_pb_count(topic, FEMU_PS_PB_TOPIC__LABELS) == 3U);
+  /* Entries put after the encode replace the ones kept by it, the last kept one included. */
+  CHECK(femu_ps_pb_map_put_str(&ps2_arena, topic, FEMU_PS_PB_TOPIC__LABELS, ps2_s("b"), ps2_s("8")));
+  CHECK(femu_ps_pb_map_put_str(&ps2_arena, topic, FEMU_PS_PB_TOPIC__LABELS, ps2_s("a"), ps2_s("9")));
+  CHECK(femu_ps_pb_map_put_str(&ps2_arena, topic, FEMU_PS_PB_TOPIC__LABELS, ps2_s("ab"), ps2_s("7")));
+  CHECK(femu_ps_pb_map_put_str(&ps2_arena, topic, FEMU_PS_PB_TOPIC__LABELS, ps2_s("aa"), ps2_s("0")));
+  CHECK(ps2_encodes(topic, PS2_BYTES(0x12, 0x06, 0x0a, 0x01, 'a', 0x12, 0x01, '9',
+                                     0x12, 0x07, 0x0a, 0x02, 'a', 'a', 0x12, 0x01, '0',
+                                     0x12, 0x07, 0x0a, 0x02, 'a', 'b', 0x12, 0x01, '7',
+                                     0x12, 0x06, 0x0a, 0x01, 'b', 0x12, 0x01, '8')));
+  /* The same from the wire: three values of one key, then a longer key with the same first byte. */
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_TOPIC,
+                    PS2_BYTES(0x12, 0x06, 0x0a, 0x01, 'k', 0x12, 0x01, '1', 0x12, 0x06, 0x0a, 0x01, 'k', 0x12, 0x01, '2',
+                              0x12, 0x07, 0x0a, 0x02, 'k', 'a', 0x12, 0x01, 'x', 0x12, 0x06, 0x0a, 0x01, 'k', 0x12, 0x01, '3',
+                              0x12, 0x06, 0x0a, 0x01, 'j', 0x12, 0x01, 'y'),
+                    PS2_BYTES(0x12, 0x06, 0x0a, 0x01, 'j', 0x12, 0x01, 'y', 0x12, 0x06, 0x0a, 0x01, 'k', 0x12, 0x01, '3',
+                              0x12, 0x07, 0x0a, 0x02, 'k', 'a', 0x12, 0x01, 'x')));
+  /* Values of one key put back to back: the last still wins (their insertion numbers differ by one). */
+  femu_ps_pb_msg_t *run = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_TOPIC);
+  CHECK(run != NULL);
+  static const char *const kRun[][2] = {{"z", "1"}, {"z", "2"}, {"z", "3"}, {"y", "4"}, {"y", "5"},
+                                        {"x", "6"}, {"x", "7"}, {"x", "8"}, {"x", "9"}};
+  for (size_t i = 0U; i < 9U; i++) {
+    CHECK(femu_ps_pb_map_put_str(&ps2_arena, run, FEMU_PS_PB_TOPIC__LABELS, ps2_s(kRun[i][0]), ps2_s(kRun[i][1])));
+  }
+  CHECK(ps2_encodes(run, PS2_BYTES(0x12, 0x06, 0x0a, 0x01, 'x', 0x12, 0x01, '9',
+                                   0x12, 0x06, 0x0a, 0x01, 'y', 0x12, 0x01, '5',
+                                   0x12, 0x06, 0x0a, 0x01, 'z', 0x12, 0x01, '3')));
+  /* Messages nested in a repeated field have their maps normalized too. */
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_PUBLISH_REQUEST,
+                    PS2_BYTES(0x12, 0x10, 0x12, 0x06, 0x0a, 0x01, 'b', 0x12, 0x01, '1', 0x12, 0x06, 0x0a, 0x01, 'a', 0x12,
+                              0x01, '2'),
+                    PS2_BYTES(0x12, 0x10, 0x12, 0x06, 0x0a, 0x01, 'a', 0x12, 0x01, '2', 0x12, 0x06, 0x0a, 0x01, 'b', 0x12,
+                              0x01, '1')));
+  ps2_end();
+}
+
+/* --- An index at or past the count reads as the default, also after the field was cleared --- */
+
+static FEMU_TEST_NOINLINE void test_ps_2_index_bounds(void) {
+  ps2_begin();
+  femu_ps_pb_msg_t *mask = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_FIELD_MASK);
+  CHECK(mask != NULL && femu_ps_pb_add_str(&ps2_arena, mask, FEMU_PS_PB_FIELD_MASK__PATHS, ps2_s("labels")));
+  CHECK(femu_ps_pb_add_str(&ps2_arena, mask, FEMU_PS_PB_FIELD_MASK__PATHS, ps2_s("tags")));
+  CHECK(ps2_slice_is(femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, 1U), "tags"));
+  CHECK(femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, 2U).len == 0U);
+  femu_ps_pb_clear(mask, FEMU_PS_PB_FIELD_MASK__PATHS);
+  CHECK(femu_ps_pb_count(mask, FEMU_PS_PB_FIELD_MASK__PATHS) == 0U);
+  CHECK(femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, 0U).len == 0U);
+
+  femu_ps_pb_msg_t *pull = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_STREAMING_PULL_REQUEST);
+  CHECK(pull != NULL);
+  CHECK(femu_ps_pb_add_i64(&ps2_arena, pull, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS, 30));
+  CHECK(femu_ps_pb_item_i64(pull, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS, 0U) == 30);
+  CHECK(femu_ps_pb_item_i64(pull, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS, 1U) == 0);
+  femu_ps_pb_clear(pull, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS);
+  CHECK(femu_ps_pb_item_i64(pull, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS, 0U) == 0);
+
+  femu_ps_pb_msg_t *publish = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_PUBLISH_REQUEST);
+  CHECK(publish != NULL && femu_ps_pb_add_sub(&ps2_arena, publish, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES) != NULL);
+  CHECK(femu_ps_pb_item_sub(publish, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES, 0U) != NULL);
+  CHECK(femu_ps_pb_item_sub(publish, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES, 1U) == NULL);
+  femu_ps_pb_clear(publish, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES);
+  CHECK(femu_ps_pb_item_sub(publish, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES, 0U) == NULL);
   ps2_end();
 }
