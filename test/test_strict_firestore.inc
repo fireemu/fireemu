@@ -11,7 +11,8 @@
   X(test_strict_firestore_non_document_access) \
   X(test_strict_firestore_read_only_commit_refused) \
   X(test_strict_firestore_token_acceptance) \
-  X(test_strict_firestore_list_documents_wording)
+  X(test_strict_firestore_list_documents_wording) \
+  X(test_strict_firestore_gate_pairs)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
 typedef struct {
@@ -647,6 +648,120 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
     snprintf(q, sizeof(q), "pageToken=%s&orderBy=a", tok);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", q, "owner", NULL, &rb) == 400U);
     CHECK(fsc_has(rb, strict ? "\"Invalid page token.\"" : "\"Invalid argument\""));
+    sf_close(&c);
+  }
+}
+
+/* The gate before Rules over profile x caller x ruleset x operation x transport, as the PICT table of the unit's
+ * ledger generated it (gate.pict with gate.seed.tsv: 25 rows, every pair). Expected answers from the reference
+ * (`rules.rs` `principal_from_authorization_with_project`, `without_ruleset`, `check_new_transaction`): under strict
+ * an expired token is refused before anything else; an end user without a ruleset, or opening a read-write
+ * transaction, is denied; a read-only transaction always opens. The emulator profile lets every one through. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_gate_pairs(void) {
+  static const char *const kRows[][5] = {
+      {"emulator", "owner", "loaded", "get", "rest"},      {"strict", "anonymous", "none", "write", "rest"},
+      {"strict", "mock", "loaded", "beginRW", "rest"},     {"strict", "verified", "loaded", "beginRO", "grpc"},
+      {"strict", "expired", "loaded", "get", "grpc"},      {"emulator", "expired", "none", "query", "rest"},
+      {"emulator", "mock", "none", "get", "grpc"},         {"emulator", "verified", "none", "get", "rest"},
+      {"emulator", "expired", "none", "beginRO", "rest"},  {"emulator", "expired", "loaded", "write", "grpc"},
+      {"emulator", "verified", "none", "beginRW", "grpc"}, {"strict", "mock", "loaded", "write", "rest"},
+      {"strict", "owner", "loaded", "query", "grpc"},      {"emulator", "mock", "none", "query", "grpc"},
+      {"emulator", "owner", "loaded", "write", "grpc"},    {"strict", "owner", "loaded", "beginRO", "grpc"},
+      {"strict", "verified", "none", "query", "grpc"},     {"emulator", "mock", "none", "beginRO", "rest"},
+      {"emulator", "anonymous", "loaded", "beginRW", "grpc"}, {"strict", "owner", "loaded", "beginRW", "rest"},
+      {"emulator", "expired", "loaded", "beginRW", "grpc"}, {"strict", "anonymous", "loaded", "beginRO", "rest"},
+      {"emulator", "anonymous", "loaded", "query", "grpc"}, {"emulator", "verified", "loaded", "write", "rest"},
+      {"emulator", "anonymous", "none", "get", "grpc"},
+  };
+  static const char kTyp[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+  static const char kMock[] = "{\"alg\":\"none\",\"type\":\"JWT\"}";
+  for (size_t r = 0U; r < sizeof(kRows) / sizeof(kRows[0]); r++) {
+    bool strict = strcmp(kRows[r][0], "strict") == 0;
+    const char *caller = kRows[r][1];
+    bool ruled = strcmp(kRows[r][2], "loaded") == 0;
+    const char *op = kRows[r][3];
+    bool grpc = strcmp(kRows[r][4], "grpc") == 0;
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    if (ruled) sf_allow_all(&c);
+    int64_t now_s = femu_services_i128_to_ts(c.now).seconds;
+    char expired_exp[64];
+    snprintf(expired_exp, sizeof(expired_exp), ",\"exp\":%lld", (long long)(now_s - 30));
+    const char *authz = NULL; /* the whole Authorization value */
+    if (strcmp(caller, "owner") == 0) authz = "Bearer owner";
+    else if (strcmp(caller, "mock") == 0) authz = sf_id_token(&c, kMock, "", "iss,iat,auth_time,exp");
+    else if (strcmp(caller, "verified") == 0) authz = sf_id_token(&c, kTyp, "", "");
+    else if (strcmp(caller, "expired") == 0) authz = sf_id_token(&c, kTyp, expired_exp, "exp");
+    /* The oracle. */
+    bool end_user = strcmp(caller, "owner") != 0;
+    int want = 0; /* 0 OK, 1 denied, 2 credential refused */
+    if (strict && strcmp(caller, "expired") == 0) {
+      want = 2;
+    } else if (strict && end_user && strcmp(op, "beginRO") != 0 && (!ruled || strcmp(op, "beginRW") == 0)) {
+      want = 1;
+    }
+    bool ro = strcmp(op, "beginRO") == 0;
+    if (!grpc) {
+      static const uint16_t kRest[] = {200U, 403U, 401U};
+      femu_http_header_t hdrs[1] = {{{NULL, 0U}, {NULL, 0U}}};
+      size_t hn = 0U;
+      if (authz != NULL) {
+        hdrs[0].name = femu_slice_from_cstr("authorization");
+        hdrs[0].value = femu_slice_from_cstr(authz);
+        hn = 1U;
+      }
+      const char *method = "GET", *path = FSC_DOCS "/c/a", *body = "";
+      if (strcmp(op, "write") == 0) {
+        method = "PATCH";
+        path = FSC_DOCS "/c/b";
+        body = "{\"fields\":{}}";
+      } else if (strcmp(op, "query") == 0) {
+        method = "POST";
+        path = FSC_DOCS ":runQuery";
+        body = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}";
+      } else if (strncmp(op, "begin", 5U) == 0) {
+        method = "POST";
+        path = FSC_DOCS ":beginTransaction";
+        body = ro ? "{\"options\":{\"readOnly\":{}}}" : "{}";
+      }
+      femu_http_header_t xh[12];
+      size_t xhc = 0U;
+      uint16_t got = m6_dispatch_req(&c.svc, &c.arena, c.now, method, path, "", hdrs, hn, femu_slice_from_cstr(body), xh,
+                                     &xhc, &rb);
+      if (got != kRest[want]) fprintf(stderr, "gate pairs: row %zu answered %u\n", r, got);
+      CHECK(got == kRest[want]);
+    } else {
+      static const uint32_t kGrpc[] = {0U, 7U, 16U};
+      uint8_t pb[512], inner[256], inner2[128];
+      size_t n = 0U;
+      const char *rpc = "GetDocument";
+      if (strcmp(op, "get") == 0) {
+        n = fsc_pb_str(pb, 0U, 1U, FSC_NAME "/c/a");
+      } else if (strcmp(op, "write") == 0) {
+        rpc = "Commit";
+        size_t d = fsc_pb_str(inner2, 0U, 1U, FSC_NAME "/c/b");     /* Document.name */
+        size_t w = fsc_pb_bytes(inner, 0U, 1U, inner2, d);           /* Write.update */
+        n = fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/(default)"); /* CommitRequest.database */
+        n = fsc_pb_bytes(pb, n, 2U, inner, w);                        /* CommitRequest.writes */
+      } else if (strcmp(op, "query") == 0) {
+        rpc = "RunQuery";
+        size_t f = fsc_pb_str(inner2, 0U, 2U, "c");     /* CollectionSelector.collection_id */
+        size_t q = fsc_pb_bytes(inner, 0U, 2U, inner2, f); /* StructuredQuery.from */
+        n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);              /* RunQueryRequest.parent */
+        n = fsc_pb_bytes(pb, n, 2U, inner, q);             /* RunQueryRequest.structured_query */
+      } else {
+        rpc = "BeginTransaction";
+        size_t o = fsc_pb_bytes(inner, 0U, ro ? 2U : 3U, "", 0U); /* TransactionOptions.read_only / read_write */
+        n = fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/(default)");
+        n = fsc_pb_bytes(pb, n, 2U, inner, o);
+      }
+      const char *msg = NULL;
+      uint32_t got = sf_grpc(&c, rpc, authz != NULL ? authz : "", pb, n, &msg);
+      if (got != kGrpc[want]) fprintf(stderr, "gate pairs: row %zu answered grpc %u %s\n", r, got, msg != NULL ? msg : "");
+      CHECK(got == kGrpc[want]);
+    }
     sf_close(&c);
   }
 }
