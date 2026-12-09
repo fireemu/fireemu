@@ -145,4 +145,36 @@ for n, u in enumerate(["https://example.com/x", "https://EXAMPLE.COM/x", "https:
     R.append({"id": "edge-oob-%d" % n, "m": "POST", "p": OOB, "q": "key=fake-api-key", "admin": False,
               "b": json.dumps({"requestType": "PASSWORD_RESET", "email": "a@example.com", "continueUrl": u})})
 
+# Character-class boundaries: the bytes just outside 0-9, A-Z and a-z ('/', ':', '@', '[', '`', '{') and the ends.
+EDGE = ["/", ":", "@", "[", "`", "{", "0", "9", "A", "Z", "a", "z", "-", ".", "+", "_"]
+for n, ch in enumerate(EDGE):
+    R.append({"id": "edge-oob-scheme-%d" % n, "m": "POST", "p": OOB, "q": "key=fake-api-key", "admin": False,
+              "b": json.dumps({"requestType": "PASSWORD_RESET", "email": "a@example.com",
+                               "continueUrl": "x%s://example.com/" % ch})})
+    R.append({"id": "edge-oob-scheme-lead-%d" % n, "m": "POST", "p": OOB, "q": "key=fake-api-key", "admin": False,
+              "b": json.dumps({"requestType": "PASSWORD_RESET", "email": "a@example.com",
+                               "continueUrl": "%sx://example.com/" % ch})})
+    R.append({"id": "edge-oob-host-%d" % n, "m": "POST", "p": OOB, "q": "key=fake-api-key", "admin": False,
+              "b": json.dumps({"requestType": "PASSWORD_RESET", "email": "a@example.com",
+                               "continueUrl": "https://%sxample.com/" % ch})})
+    patch("domain-char-%d" % n, "authorizedDomains", json.dumps({"authorizedDomains": ["e%sample.com" % ch]}))
+    patch("mask-char-%d" % n, "signIn.email.enable%s" % ch, '{"signIn":{"email":{"enabled":true}}}')
+    patch("int-char-%d" % n, "quota.signUpQuotaConfig",
+          '{"quota":{"signUpQuotaConfig":{"quota":"1%s","quotaDuration":"3600s"}}}' % ch)
+    patch("float-char-%d" % n, "recaptchaConfig",
+          '{"recaptchaConfig":{"emailPasswordEnforcementState":"ENFORCE","managedRules":[{"endScore":"0.%s","action":"BLOCK"}]}}' % ch)
+    patch("duration-char-%d" % n, "quota.signUpQuotaConfig",
+          '{"quota":{"signUpQuotaConfig":{"quota":"5","quotaDuration":"1%ss"}}}' % ch)
+    patch("region-char-%d" % n, "smsRegionConfig", json.dumps({"smsRegionConfig": {"allowlistOnly": {"allowedRegions": ["U" + ch]}}}))
+    patch("phone-char-%d" % n, "signIn.phoneNumber.testPhoneNumbers",
+          json.dumps({"signIn": {"phoneNumber": {"enabled": True, "testPhoneNumbers": {"+165055501%s0" % ch: "123456"}}}}))
+    patch("code-char-%d" % n, "signIn.phoneNumber.testPhoneNumbers",
+          json.dumps({"signIn": {"phoneNumber": {"enabled": True, "testPhoneNumbers": {"+16505550190": "12345%s" % ch}}}}))
+    patch("bool-char-%d" % n, "signIn.allowDuplicateEmails", '{"signIn":{"allowDuplicateEmails":"tru%s"}}' % ch)
+for n, f in enumerate(['"1e5"', '"1E5"', '"1.5e-1"', '"-0.5"', '"+0.5"', '".5"', '"5."', '"0.5e"', '"e1"', '"0..5"', '"0.5.1"',
+                       '"Infinity"', '"NaN"', '"-Infinity"', '"1e400"']):
+    patch("float-%d" % n, "recaptchaConfig",
+          '{"recaptchaConfig":{"emailPasswordEnforcementState":"ENFORCE","managedRules":[{"endScore":%s,"action":"BLOCK"}]}}' % f)
+get("chars")
+
 json.dump(R, open(sys.argv[1], "w"), indent=1)
