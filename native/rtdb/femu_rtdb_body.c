@@ -96,7 +96,7 @@ bool femu_rtdb_body_decode(const uint8_t *bytes, size_t len, femu_arena_t *arena
   return true;
 }
 
-static bool key_is(const uint8_t *key, size_t key_len, const char *name) {
+static bool body_key_is(const uint8_t *key, size_t key_len, const char *name) {
   return key_len == strlen(name) && memcmp(key, name, key_len) == 0;
 }
 
@@ -104,9 +104,9 @@ static bool key_is(const uint8_t *key, size_t key_len, const char *name) {
 static const femu_rtdb_json_key_at_t *first_refused_key(const femu_rtdb_json_key_at_t *keys, size_t count) {
   for (size_t i = 0U; i < count; i++) {
     const femu_rtdb_json_key_at_t *at = &keys[i];
-    bool special = key_is(at->key, at->key_len, FEMU_RTDB_PRIORITY_KEY) ||
-                   key_is(at->key, at->key_len, FEMU_RTDB_VALUE_KEY) ||
-                   key_is(at->key, at->key_len, FEMU_RTDB_SERVER_VALUE_KEY);
+    bool special = body_key_is(at->key, at->key_len, FEMU_RTDB_PRIORITY_KEY) ||
+                   body_key_is(at->key, at->key_len, FEMU_RTDB_VALUE_KEY) ||
+                   body_key_is(at->key, at->key_len, FEMU_RTDB_SERVER_VALUE_KEY);
     if (!special && femu_rtdb_validate_key(at->key, at->key_len) != FEMU_RTDB_OK) {
       return at;
     }
@@ -222,7 +222,7 @@ bool femu_rtdb_body_extra_key_bytes(const femu_rtdb_json_t *json, size_t *out) {
   for (size_t i = 0U; i < json->count; i++) {
     const femu_rtdb_member_t *member = &json->members[i];
     size_t below = 0U;
-    if (key_is(member->key, member->key_len, FEMU_RTDB_PRIORITY_KEY)) {
+    if (body_key_is(member->key, member->key_len, FEMU_RTDB_PRIORITY_KEY)) {
       /* `.priority` counts as a key when present, even null. */
       longest = sizeof(FEMU_RTDB_PRIORITY_KEY) - 1U > longest ? sizeof(FEMU_RTDB_PRIORITY_KEY) - 1U : longest;
     } else if (femu_rtdb_body_extra_key_bytes(member->value, &below)) {

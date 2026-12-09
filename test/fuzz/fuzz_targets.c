@@ -559,7 +559,6 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 
 #elif defined(FEMU_FUZZ_TARGET_RTDB_JSON)
 #include "femu_rtdb_json.h"
-#include "femu_utf8.h"
 
 /* A Realtime Database request body: the byte decoding the emulator profile shares with the official emulator, then
    every reading of the JSON text, the rendering of what was read, the REST reading of the bytes, and the value
