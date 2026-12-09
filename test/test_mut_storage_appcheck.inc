@@ -16,7 +16,8 @@
   X(test_mut_storage_fb_list)                    \
   X(test_mut_storage_upload_bounds)              \
   X(test_mut_storage_metadata)                   \
-  X(test_mut_storage_resumable)
+  X(test_mut_storage_resumable)                  \
+  X(test_mut_storage_records_and_paging)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -1728,6 +1729,105 @@ static FEMU_TEST_NOINLINE void test_mut_storage_resumable(void) {
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
   CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", "upload_id=x", NULL, NULL, NULL) == 404U);
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Not Found")));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Stores an object record as an earlier version of the emulator (or an import) left it. */
+static void mst_put_record(femu_services_t *svc, const char *name, const char *json) {
+  char key[256];
+  int n = snprintf(key, sizeof(key), "obj/b1/%s", name);
+  CHECK(n > 0 && (size_t)n < sizeof(key));
+  CHECK(femu_btree_upsert(&svc->storage_store, femu_slice_from_bytes((const uint8_t *)key, (size_t)n),
+                          femu_slice_from_cstr(json), NULL) == FEMU_STORE_OK);
+}
+
+/* Records written before a field existed, or with values a live upload never produces: the MD5 derived from the
+ * bytes only when none was recorded, the default content type for an empty one, object times cut to milliseconds
+ * (or the epoch when unreadable), and counters past INT64_MAX clamped for the rules. Then JSON API paging. */
+static FEMU_TEST_NOINLINE void test_mut_storage_records_and_paging(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  mst_put_record(&svc, "legacy",
+                 "{\"name\":\"legacy\",\"bucket\":\"b1\",\"generation\":\"9223372036854775808\","
+                 "\"metageneration\":\"9223372036854775808\",\"size\":\"9223372036854775808\",\"dataB64\":\"aGk=\","
+                 "\"contentType\":\"\",\"timeCreated\":\"2024-01-02T03:04:05Z\",\"updated\":\"bad\"}");
+  mst_put_record(&svc, "recorded",
+                 "{\"name\":\"recorded\",\"bucket\":\"b1\",\"generation\":\"1\",\"metageneration\":\"1\",\"size\":\"2\","
+                 "\"dataB64\":\"aGk=\",\"md5Hash\":\"AAAA\",\"contentType\":\"x\","
+                 "\"timeCreated\":\"2024-01-02T03:04:05.123456Z\",\"updated\":\"\"}");
+  mst_put_record(&svc, "short",
+                 "{\"name\":\"short\",\"bucket\":\"b1\",\"generation\":\"1\",\"metageneration\":\"1\",\"size\":\"0\","
+                 "\"timeCreated\":\"2024-01-02T03:04:05.5Z\",\"updated\":\"2024-01-02T03:04:05.5Z\"}");
+
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/legacy", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"md5Hash\":\"SfaKXIST7CwL9ImCHCH8Ow==\""));
+  CHECK(sp_body_has(&w, "\"contentType\":\"application/octet-stream\""));
+  CHECK(sp_body_has(&w, "\"timeCreated\":\"2024-01-02T03:04:05.000Z\""));
+  CHECK(sp_body_has(&w, "\"updated\":\"1970-01-01T00:00:00.000Z\""));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/recorded", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"md5Hash\":\"AAAA\""));
+  CHECK(sp_body_has(&w, "\"contentType\":\"x\""));
+  CHECK(sp_body_has(&w, "\"timeCreated\":\"2024-01-02T03:04:05.123Z\""));
+  CHECK(sp_body_has(&w, "\"updated\":\"1970-01-01T00:00:00.000Z\""));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/short", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"timeCreated\":\"2024-01-02T03:04:05.500Z\""));
+
+  /* Counters at 2^63 reach the rules as INT64_MAX. */
+  femu_slice_t anon = {NULL, 0U};
+  CHECK(mst_read(&w,
+                 "resource.generation == 9223372036854775807 && resource.metageneration == 9223372036854775807 && "
+                 "resource.size == 9223372036854775807",
+                 "/v0/b/b1/o/legacy", anon) == 200U);
+  CHECK(mst_read(&w, "resource.generation < 0", "/v0/b/b1/o/legacy", anon) == 403U);
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+
+  /* JSON API paging: the token names the first entry of the next page, which that page then starts at. */
+  static const char *const k_names[] = {"p%2Fa", "p%2Fb", "p%2Fc"};
+  for (size_t i = 0U; i < 3U; i++) {
+    CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", mf_fmt("uploadType=media&name=%s", k_names[i]), NULL,
+                  "text/plain", "x") == 200U);
+  }
+  static const struct {
+    const char *query;
+    const char *names;  /* The item names in order, comma-separated */
+    const char *token;  /* NULL: none */
+  } k_pages[] = {
+      {"prefix=p%2F", "p/a,p/b,p/c", NULL},
+      {"prefix=p%2F&maxResults=1", "p/a", "p/b"},
+      {"prefix=p%2F&maxResults=2", "p/a,p/b", "p/c"},
+      {"prefix=p%2F&maxResults=3", "p/a,p/b,p/c", NULL},
+      {"prefix=p%2F&pageToken=p%2Fb", "p/b,p/c", NULL},
+      {"prefix=p%2F&pageToken=p%2Fb&maxResults=1", "p/b", "p/c"},
+      {"prefix=p%2F&pageToken=p%2Fbb", "p/c", NULL},
+  };
+  for (size_t i = 0U; i < sizeof(k_pages) / sizeof(k_pages[0]); i++) {
+    CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o", k_pages[i].query, NULL, NULL, NULL) == 200U);
+    femu_json_val_t doc;
+    bool ok = femu_json_parse(w.body, &arena, &doc) == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT;
+    const femu_json_val_t *items = ok ? femu_json_object_get(&doc, femu_slice_from_cstr("items")) : NULL;
+    const femu_json_val_t *token = ok ? femu_json_object_get(&doc, femu_slice_from_cstr("nextPageToken")) : NULL;
+    char got[256] = "";
+    size_t n = 0U;
+    for (size_t k = 0U; items != NULL && k < items->u.array_val.count; k++) {
+      const femu_json_val_t *nm = femu_json_object_get(&items->u.array_val.items[k], femu_slice_from_cstr("name"));
+      if (nm == NULL) continue;
+      n += (size_t)snprintf(got + n, sizeof(got) - n, "%s%.*s", k > 0U ? "," : "", (int)nm->u.str_val.len,
+                            (const char *)nm->u.str_val.ptr);
+    }
+    ok = ok && strcmp(got, k_pages[i].names) == 0 &&
+         (k_pages[i].token == NULL ? token == NULL
+                                   : token != NULL && femu_slice_eq(token->u.str_val, femu_slice_from_cstr(k_pages[i].token)));
+    if (!ok) {
+      fprintf(stderr, "page %s: %s\n", k_pages[i].query, got);
+      CHECK(false);
+    }
+  }
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
