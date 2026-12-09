@@ -19,7 +19,8 @@
   X(test_mut_storage_resumable)                  \
   X(test_mut_storage_records_and_paging)         \
   X(test_mut_storage_events)                     \
-  X(test_mut_storage_tokens_and_routes)
+  X(test_mut_storage_tokens_and_routes)          \
+  X(test_mut_storage_resumable_chunks)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -2041,6 +2042,53 @@ static FEMU_TEST_NOINLINE void test_mut_storage_tokens_and_routes(void) {
     big[1024U * 1024U] = ' ';
     CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", big) == 413U);
   }
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* One JSON API resumable PUT with a Content-Range header. */
+static uint16_t mst_gcs_put(sp_world_t *w, const char *query, const char *range, const char *body) {
+  femu_http_header_t h = {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr(range)};
+  return sp_call(w, "PUT", "/upload/storage/v1/b/b1/o", query, &h, 1U, femu_slice_from_cstr(body));
+}
+
+/* JSON API resumable chunks: the received range a 308 reports (none before the first byte), a chunk must start at the
+ * received offset and end at or after it, and a finished session answers a probe with the stored object rather than
+ * committing it again. */
+static FEMU_TEST_NOINLINE void test_mut_storage_resumable_chunks(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char location[512], hv[64], gen[32], gen_probe[32];
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rc", NULL, "application/json",
+                "{}") == 200U);
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  const char *q = strchr(location, '?');
+  CHECK(q != NULL);
+  q = q != NULL ? q + 1 : "";
+  static char query[512];
+  snprintf(query, sizeof(query), "%s", q);
+
+  CHECK(mst_gcs_put(&w, query, "bytes */*", "") == 308U);
+  CHECK(sp_header(&w, "range", hv, sizeof(hv)) == NULL);
+  CHECK(mst_gcs_put(&w, query, "bytes 0-0/*", "a") == 308U);
+  CHECK(sp_header(&w, "range", hv, sizeof(hv)) != NULL && strcmp(hv, "bytes=0-0") == 0);
+  CHECK(mst_gcs_put(&w, query, "bytes 1-1/*", "b") == 308U);
+  CHECK(sp_header(&w, "range", hv, sizeof(hv)) != NULL && strcmp(hv, "bytes=0-1") == 0);
+  CHECK(mst_gcs_put(&w, query, "bytes 2-1/*", "") == 400U);
+  CHECK(sp_body_has(&w, "upload offset mismatch, expected 2"));
+  CHECK(mst_gcs_put(&w, query, "bytes 1-1/*", "b") == 400U);
+  CHECK(mst_gcs_put(&w, query, "bytes 2-2/3", "c") == 200U);
+  CHECK(sp_body_has(&w, "\"size\":\"3\""));
+  CHECK(mst_field(&w, "generation", gen, sizeof(gen)));
+  CHECK(mst_gcs_put(&w, query, "bytes */3", "") == 200U);
+  CHECK(mst_field(&w, "generation", gen_probe, sizeof(gen_probe)));
+  CHECK(strcmp(gen, gen_probe) == 0);
+  CHECK(mst_gcs_put(&w, query, "bytes 3-3/4", "d") == 400U);
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
