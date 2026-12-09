@@ -9,6 +9,7 @@
 #include "femu_cel.h"
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
+#include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_profile.h"
@@ -392,6 +393,12 @@ typedef struct {
   void *storage_note_ctx;
   size_t storage_noted_count;
   char storage_noted[FEMU_STORAGE_MAX_NOTED_BUCKETS][FEMU_STORAGE_NOTED_BUCKET_CAP];
+
+  /* Auth's session signing key (`auth.idTokenSigning: session-rsa`, reference `RsaSigner`): drawn on the first
+   * Auth request that needs it and never written anywhere; `auth_session_kid` names it in each token header. */
+  bool auth_session_key_ready;
+  femu_rsa2048_key_t auth_session_key;
+  char auth_session_kid[41];
 } femu_services_t;
 
 bool femu_services_init_with_csprng(femu_services_t *svc,

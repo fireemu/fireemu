@@ -268,6 +268,25 @@ bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_
 size_t auth_config_store_key_count(void);
 const char *auth_config_store_key_at(size_t index);
 
+/* --- Session Tokens (`femu_auth_session.c`) --- */
+
+/* Draws the session's RSA key when the configuration signs tokens and none is drawn yet; `false` when it cannot be
+ * drawn. `femu_auth_dispatch_http1` calls it before any route. */
+bool auth_session_key_ensure(femu_services_t *svc);
+/* A token of `payload_json`: RS256 under the session key when the configuration signs tokens, else unsigned. `typed`
+ * adds `typ: JWT` to the header (ID tokens); session cookies and legacy tokens have none. */
+bool auth_encode_session_jwt(const femu_services_t *svc,
+                             bool typed,
+                             femu_slice_t payload_json,
+                             femu_arena_t *arena,
+                             femu_slice_t *out);
+/* The claims of a token this session could have written: under signing, RS256 with the session `kid` and a valid
+ * signature; otherwise unsigned. Anything else is refused. */
+bool auth_decode_session_jwt(const femu_services_t *svc,
+                             femu_slice_t tok,
+                             femu_arena_t *arena,
+                             femu_json_val_t *out_claims);
+
 /* --- Request Bodies --- */
 
 /* A member as a string (`{NULL, 0}` when absent or not a string). */

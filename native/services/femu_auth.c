@@ -798,20 +798,68 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
   return true;
 }
 
-/* `<base64url(header)>.<base64url(payload)>.`: a token without a signature (`encode_payload_shaped`). */
-static bool auth_encode_unsigned_jwt(const char *header_json, femu_slice_t payload_json, femu_arena_t *arena, femu_slice_t *out) {
-  femu_slice_t header_b64, payload_b64;
-  if (femu_base64url_encode(femu_slice_from_cstr(header_json), arena, &header_b64) != FEMU_CRYPTO_OK ||
-      femu_base64url_encode(payload_json, arena, &payload_b64) != FEMU_CRYPTO_OK) {
-    return false;
+/* The claims the strict profile adds to an ID token (`claims.rs`, `IdTokenClaims::canonical_json` 444-500; `store.rs`,
+ * `id_token_claims_with_auth_time` 6076-6120): the account's `name` and `picture`, and `provider_id: anonymous` for
+ * an anonymous session. */
+static bool auth_is_anonymous_provider(femu_slice_t sign_in_provider) {
+  return femu_slice_eq(sign_in_provider, femu_slice_from_cstr("anonymous"));
+}
+
+static void auth_put_strict_profile_claims(femu_sbuf_t *pb, const auth_user_rec_t *u, femu_slice_t sign_in_provider) {
+  if (u->display_name.len > 0U) {
+    (void)femu_sbuf_puts(pb, ",\"name\":");
+    (void)femu_sbuf_put_json_str(pb, u->display_name);
   }
-  femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, header_b64.len + payload_b64.len + 4U);
-  (void)femu_sbuf_put(&b, header_b64.ptr, header_b64.len);
-  (void)femu_sbuf_put_byte(&b, '.');
-  (void)femu_sbuf_put(&b, payload_b64.ptr, payload_b64.len);
-  (void)femu_sbuf_put_byte(&b, '.');
-  return femu_sbuf_finish_arena(&b, out);
+  if (u->photo_url.len > 0U) {
+    (void)femu_sbuf_puts(pb, ",\"picture\":");
+    (void)femu_sbuf_put_json_str(pb, u->photo_url);
+  }
+  if (auth_is_anonymous_provider(sign_in_provider)) (void)femu_sbuf_puts(pb, ",\"provider_id\":\"anonymous\"");
+}
+
+/* Whether a custom claim named `ck` gives way to a claim the strict profile writes itself (`canonical_json`: the
+ * standard claims are inserted over the custom ones). */
+static bool auth_strict_claim_taken(const auth_user_rec_t *u, femu_slice_t sign_in_provider, femu_slice_t ck) {
+  return (u->display_name.len > 0U && femu_slice_eq(ck, femu_slice_from_cstr("name"))) ||
+         (u->photo_url.len > 0U && femu_slice_eq(ck, femu_slice_from_cstr("picture"))) ||
+         (auth_is_anonymous_provider(sign_in_provider) && femu_slice_eq(ck, femu_slice_from_cstr("provider_id")));
+}
+
+/* `firebase.identities`: the address under `email`, the number under `phone`, and each federated provider's raw
+ * identifiers under its provider id, in link order (`store.rs` 6087-6098). */
+static void auth_put_identities_claim(femu_sbuf_t *pb, const auth_user_rec_t *u) {
+  (void)femu_sbuf_puts(pb, "\"identities\":{");
+  bool first = true;
+  if (u->email.len > 0U) {
+    (void)femu_sbuf_puts(pb, "\"email\":[");
+    (void)femu_sbuf_put_json_str(pb, u->email);
+    (void)femu_sbuf_put_byte(pb, ']');
+    first = false;
+  }
+  if (u->phone_number.len > 0U) {
+    (void)femu_sbuf_puts(pb, first ? "\"phone\":[" : ",\"phone\":[");
+    (void)femu_sbuf_put_json_str(pb, u->phone_number);
+    (void)femu_sbuf_put_byte(pb, ']');
+    first = false;
+  }
+  for (size_t i = 0U; i < u->provider_count; i++) {
+    bool seen = false;
+    for (size_t j = 0U; j < i && !seen; j++) seen = femu_slice_eq(u->providers[j].provider_id, u->providers[i].provider_id);
+    if (seen) continue;
+    if (!first) (void)femu_sbuf_put_byte(pb, ',');
+    first = false;
+    (void)femu_sbuf_put_json_str(pb, u->providers[i].provider_id);
+    (void)femu_sbuf_puts(pb, ":[");
+    bool first_id = true;
+    for (size_t k = i; k < u->provider_count; k++) {
+      if (!femu_slice_eq(u->providers[k].provider_id, u->providers[i].provider_id)) continue;
+      if (!first_id) (void)femu_sbuf_put_byte(pb, ',');
+      first_id = false;
+      (void)femu_sbuf_put_json_str(pb, u->providers[k].raw_id);
+    }
+    (void)femu_sbuf_put_byte(pb, ']');
+  }
+  (void)femu_sbuf_put_byte(pb, '}');
 }
 
 /* A verified second factor an ID token names (`claims.rs`, `SecondFactorAssertion`): its kind (`phone` or
@@ -898,8 +946,15 @@ static bool issue_user_tokens(const femu_services_t *svc,
     (void)femu_sbuf_puts(&pb, ",\"phone_number\":");
     (void)femu_sbuf_put_json_str(&pb, u->phone_number);
   }
-  if (sign_in_provider.len > 0U) {
-    (void)femu_sbuf_puts(&pb, ",\"firebase\":{\"sign_in_provider\":");
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  if (strict) auth_put_strict_profile_claims(&pb, u, sign_in_provider);
+  if (sign_in_provider.len > 0U || strict) {
+    (void)femu_sbuf_puts(&pb, ",\"firebase\":{");
+    if (strict) {
+      auth_put_identities_claim(&pb, u);
+      (void)femu_sbuf_put_byte(&pb, ',');
+    }
+    (void)femu_sbuf_puts(&pb, "\"sign_in_provider\":");
     (void)femu_sbuf_put_json_str(&pb, sign_in_provider);
     if (second_factor != NULL && second_factor->kind.len > 0U) {
       (void)femu_sbuf_puts(&pb, ",\"sign_in_second_factor\":");
@@ -923,7 +978,8 @@ static bool issue_user_tokens(const femu_services_t *svc,
           femu_slice_eq(ck, femu_slice_from_cstr("exp")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("iss")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("auth_time")) ||
-          femu_slice_eq(ck, femu_slice_from_cstr("firebase"))) {
+          femu_slice_eq(ck, femu_slice_from_cstr("firebase")) ||
+          (strict && auth_strict_claim_taken(u, sign_in_provider, ck))) {
         continue;
       }
       if (session_claims_opt != NULL && session_claims_opt->kind == FEMU_JSON_OBJECT &&
@@ -951,7 +1007,8 @@ static bool issue_user_tokens(const femu_services_t *svc,
           femu_slice_eq(ck, femu_slice_from_cstr("exp")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("iss")) ||
           femu_slice_eq(ck, femu_slice_from_cstr("auth_time")) ||
-          femu_slice_eq(ck, femu_slice_from_cstr("firebase"))) {
+          femu_slice_eq(ck, femu_slice_from_cstr("firebase")) ||
+          (strict && auth_strict_claim_taken(u, sign_in_provider, ck))) {
         continue;
       }
       femu_slice_t cv_json;
@@ -970,7 +1027,7 @@ static bool issue_user_tokens(const femu_services_t *svc,
   femu_slice_t payload_json;
   if (!femu_sbuf_finish_arena(&pb, &payload_json)) return false;
   /* Unsigned, as the emulator profile issues it (`jwt.rs`, `encode_payload_shaped` without a signer). */
-  if (!auth_encode_unsigned_jwt("{\"alg\":\"none\",\"typ\":\"JWT\"}", payload_json, arena, out_id_tok)) return false;
+  if (!auth_encode_session_jwt(svc, true, payload_json, arena, out_id_tok)) return false;
 
   /* `rt.<uid>.<epoch>.<mac>`: the epoch is in the clear so that a token of a deleted account is still recognised
    * as this emulator's own (USER_NOT_FOUND, or TOKEN_EXPIRED once the identifier is taken again). */
@@ -1705,17 +1762,7 @@ static bool auth_reply_kept_new_account(const auth_new_account_refusal_t *refusa
   return true;
 }
 
-/* The claims of an unsigned token (`jwt.rs`, `decode_token` without a signer): `alg: none`, an empty
- * signature and an object of claims; anything else, a signed token included, is refused. */
-static bool auth_decode_unsigned(femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out_claims) {
-  femu_jwt_verified_t jv;
-  if (femu_jwt_decode_and_verify(tok, femu_slice_from_bytes(NULL, 0U), true, arena, &jv) != FEMU_CRYPTO_OK ||
-      !femu_slice_eq(jv.alg, femu_slice_from_cstr("none")) || jv.payload.kind != FEMU_JSON_OBJECT) {
-    return false;
-  }
-  *out_claims = jv.payload;
-  return true;
-}
+
 
 /* The length of the JavaScript white space or line terminator at `p` (`jwt.rs`, `string_to_number`: what
  * `String.prototype.trim` drops, U+FEFF included and U+0085 not), or 0. */
@@ -1875,7 +1922,7 @@ static bool verify_id_token_uid(const femu_services_t *svc,
                                 const char **out_err) {
   *out_err = "INVALID_ID_TOKEN";
   femu_json_val_t claims;
-  if (!auth_decode_unsigned(tok, arena, &claims)) return false;
+  if (!auth_decode_session_jwt(svc, tok, arena, &claims)) return false;
   static const char kIssuerPrefix[] = "https://securetoken.google.com/";
   const femu_json_val_t *jiss = femu_json_object_get(&claims, femu_slice_from_cstr("iss"));
   size_t prefix_len = sizeof(kIssuerPrefix) - 1U;
@@ -1945,7 +1992,7 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
                                      femu_slice_t *out_uid,
                                      femu_json_val_t *out_claims) {
   femu_json_val_t claims;
-  if (!auth_decode_unsigned(token, arena, &claims)) return false;
+  if (!auth_decode_session_jwt(svc, token, arena, &claims)) return false;
   static const char kIssuerPrefix[] = "https://securetoken.google.com/";
   size_t prefix_len = sizeof(kIssuerPrefix) - 1U;
   const femu_json_val_t *jiss = femu_json_object_get(&claims, femu_slice_from_cstr("iss"));
@@ -1984,9 +2031,9 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
 
 /* The `firebase.sign_in_provider` of an ID token; empty when the token does not decode or names none. Only for a
  * token `verify_id_token_uid` already accepted. */
-static femu_slice_t auth_id_token_sign_in_provider(femu_slice_t tok, femu_arena_t *arena) {
+static femu_slice_t auth_id_token_sign_in_provider(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena) {
   femu_json_val_t claims;
-  if (!auth_decode_unsigned(tok, arena, &claims)) return femu_slice_from_cstr("");
+  if (!auth_decode_session_jwt(svc, tok, arena, &claims)) return femu_slice_from_cstr("");
   const femu_json_val_t *jfb = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
   if (jfb == NULL || jfb->kind != FEMU_JSON_OBJECT) return femu_slice_from_cstr("");
   const femu_json_val_t *jp = femu_json_object_get(jfb, femu_slice_from_cstr("sign_in_provider"));
@@ -1995,8 +2042,8 @@ static femu_slice_t auth_id_token_sign_in_provider(femu_slice_t tok, femu_arena_
 }
 
 /* The claims of an ID token `verify_id_token_uid` already accepted. */
-static bool auth_id_token_claims(femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out) {
-  return auth_decode_unsigned(tok, arena, out);
+static bool auth_id_token_claims(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out) {
+  return auth_decode_session_jwt(svc, tok, arena, out);
 }
 
 /* `SetAccountInfoResponse` up to, and without, its closing brace (`account_update_answer`): the account's
@@ -3434,12 +3481,12 @@ static bool auth_create_session_cookie(const femu_services_t *svc,
   } else {
     const char *token_err = "INVALID_ID_TOKEN";
     if (!verify_id_token_uid(svc, project_id, jtok->u.str_val, now, arena, &uid, &token_err)) refusal = token_err;
-    else if (!auth_id_token_claims(jtok->u.str_val, arena, &claims)) refusal = "INVALID_ID_TOKEN";
+    else if (!auth_id_token_claims(svc, jtok->u.str_val, arena, &claims)) refusal = "INVALID_ID_TOKEN";
   }
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
   femu_slice_t payload, cookie;
   if (!auth_session_cookie_payload(&claims, project_id, femu_services_i128_to_ts(now).seconds, lifetime, arena, &payload) ||
-      !auth_encode_unsigned_jwt("{\"alg\":\"none\"}", payload, arena, &cookie)) {
+      !auth_encode_session_jwt(svc, false, payload, arena, &cookie)) {
     return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
   }
   femu_sbuf_t b;
@@ -4438,7 +4485,7 @@ static const char *auth_mfa_session(const femu_services_t *svc,
   bool found = false;
   if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, out_user, NULL)) return "";
   if (!found) return "USER_NOT_FOUND";
-  *out_provider = auth_id_token_sign_in_provider(jtok->u.str_val, arena);
+  *out_provider = auth_id_token_sign_in_provider(svc, jtok->u.str_val, arena);
   return NULL;
 }
 
@@ -5135,6 +5182,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const char **out_reason,
                               const char **out_content_type,
                               femu_slice_t *out_body) {
+  if (!auth_session_key_ensure(svc)) {
+    return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
+  }
   for (size_t i = 0U; i < femu_auth_extra_route_count(); i++) {
     if (k_auth_extra_routes[i](svc, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT)) return true;
   }
@@ -8246,7 +8296,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (answers_tokens && !password_changed) {
       const femu_json_val_t *jsess = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
       if (jsess != NULL && jsess->kind == FEMU_JSON_STRING) {
-        session_provider = femu_svc_arena_dup(arena, auth_id_token_sign_in_provider(jsess->u.str_val, arena));
+        session_provider = femu_svc_arena_dup(arena, auth_id_token_sign_in_provider(svc, jsess->u.str_val, arena));
       }
     }
     if (answers_tokens) auth_mark_token_issued(&urec, now);

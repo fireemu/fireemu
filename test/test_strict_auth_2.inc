@@ -5,7 +5,8 @@
    helpers it shares; each suite is listed in FEMU_TEST_SUITES_STRICT_AUTH_2 and in test/suites/63-strict-auth-2.suite. */
 
 #define FEMU_TEST_SUITES_STRICT_AUTH_2(X) \
-  X(test_strict_auth_2_config)
+  X(test_strict_auth_2_config)            \
+  X(test_strict_auth_2_session_rsa)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -197,4 +198,167 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_config(void) {
         !cfg.profile.id_token_signing_session_rsa);
   femu_config_destroy(&cfg);
   femu_arena_destroy(&arena);
+}
+
+/* --- Answers of the account and token routes --- */
+
+/* A NUL-terminated copy of `s` in the arena. */
+static const char *sa2_cstr(femu_arena_t *arena, femu_slice_t s) {
+  char *out = (char *)femu_arena_alloc(arena, s.len + 1U);
+  CHECK(out != NULL);
+  if (s.len > 0U) memcpy(out, s.ptr, s.len);
+  out[s.len] = '\0';
+  return out;
+}
+
+/* The string member `name` of the last answer's top-level object, NUL-terminated in the arena ("" when absent). */
+static const char *sa2_member(sac_env_t *e, const char *name) {
+  femu_json_val_t root;
+  femu_slice_t copy = femu_svc_arena_dup(&e->arena, e->c.body);
+  if (femu_json_parse(copy, &e->arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) return "";
+  const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(name));
+  if (v == NULL || v->kind != FEMU_JSON_STRING) return "";
+  return (const char *)sa2_cstr(&e->arena, v->u.str_val);
+}
+
+/* The segments of a compact JWT: decoded header and claims text, the raw signature and the signed input. */
+typedef struct {
+  const char *header;
+  const char *claims;
+  femu_slice_t signature;
+  femu_slice_t signing_input;
+} sa2_jwt_t;
+
+static sa2_jwt_t sa2_jwt(femu_arena_t *arena, const char *token) {
+  sa2_jwt_t out;
+  memset(&out, 0, sizeof(out));
+  const char *dot1 = strchr(token, '.');
+  CHECK(dot1 != NULL);
+  const char *dot2 = strchr(dot1 + 1, '.');
+  CHECK(dot2 != NULL && strchr(dot2 + 1, '.') == NULL);
+  femu_slice_t header, claims;
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)token, (size_t)(dot1 - token)), arena, &header) ==
+        FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)dot1 + 1, (size_t)(dot2 - dot1 - 1)), arena,
+                              &claims) == FEMU_CRYPTO_OK);
+  if (dot2[1] != '\0') {
+    CHECK(femu_base64url_decode(femu_slice_from_cstr(dot2 + 1), arena, &out.signature) == FEMU_CRYPTO_OK);
+  }
+  out.header = sa2_cstr(arena, header);
+  out.claims = sa2_cstr(arena, claims);
+  out.signing_input = femu_slice_from_bytes((const uint8_t *)token, (size_t)(dot2 - token));
+  return out;
+}
+
+/* A token of a header and claims text, signed with `key` (unsigned when `key` is NULL). */
+static const char *sa2_make_jwt(femu_arena_t *arena, const char *header, const char *claims,
+                                const femu_rsa2048_key_t *key) {
+  femu_slice_t h64, c64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(header), arena, &h64) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(claims), arena, &c64) == FEMU_CRYPTO_OK);
+  size_t cap = h64.len + c64.len + 400U;
+  char *out = (char *)femu_arena_alloc(arena, cap);
+  CHECK(out != NULL);
+  int n = snprintf(out, cap, "%.*s.%.*s.", (int)h64.len, (const char *)h64.ptr, (int)c64.len, (const char *)c64.ptr);
+  CHECK(n > 0);
+  if (key != NULL) {
+    uint8_t sig[FEMU_RSA2048_BYTES];
+    CHECK(femu_rsa2048_sign_pkcs1_sha256(key, femu_slice_from_bytes((const uint8_t *)out, (size_t)n - 1U), sig));
+    femu_slice_t s64;
+    CHECK(femu_base64url_encode(femu_slice_from_bytes(sig, sizeof(sig)), arena, &s64) == FEMU_CRYPTO_OK);
+    CHECK((size_t)n + s64.len < cap);
+    memcpy(out + n, s64.ptr, s64.len);
+    out[(size_t)n + s64.len] = '\0';
+  }
+  return out;
+}
+
+/* A JSON body with one string member. */
+static const char *sa2_body1(femu_arena_t *arena, const char *name, const char *value) {
+  size_t cap = strlen(name) + strlen(value) + 16U;
+  char *out = (char *)femu_arena_alloc(arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "{\"%s\":\"%s\"}", name, value);
+  return out;
+}
+
+/* The session key's `kid`: the first 8 bytes of SHA-256 of its modulus, in hex (reference signing.rs 60-70). */
+static void sa2_session_kid(const sac_env_t *e, char out[17], uint8_t n_be[FEMU_RSA2048_BYTES]) {
+  femu_rsa2048_public_modulus(&e->svc.auth_session_key, n_be);
+  uint8_t digest[32];
+  femu_sha256(femu_slice_from_bytes(n_be, FEMU_RSA2048_BYTES), digest);
+  for (size_t i = 0U; i < 8U; i++) snprintf(out + 2U * i, 3U, "%02x", digest[i]);
+}
+
+/* ID tokens of the strict profile (reference claims.rs 444-500, store.rs 6063-6120): every token carries
+   `firebase.identities`, the account's `name` and `picture`, and `provider_id` for an anonymous account; the emulator
+   profile keeps the official emulator's claims. With `auth.idTokenSigning: session-rsa` the token is RS256 under the
+   session key, and Identity Toolkit takes only tokens that key signed: an unsigned one, one with a bad signature,
+   another `kid`, or another key's signature is INVALID_ID_TOKEN. (The reference's JWKS routes, which publish the key,
+   are not served by the C server.) */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_session_rsa(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    for (int signed_mode = 0; signed_mode < 2; signed_mode++) {
+      sac_env_t e;
+      sac_open(&e, (sac_profile_t)p);
+      e.svc.profile.id_token_signing_session_rsa = signed_mode == 1;
+      bool strict = p != SAC_EMULATOR;
+      CHECK(sac_client(&e, "signUp",
+                       "{\"email\":\"rich@example.com\",\"password\":\"secret-1\",\"displayName\":\"Rich User\","
+                       "\"returnSecureToken\":true}") == 200U);
+      const char *id_token = sa2_member(&e, "idToken");
+      sa2_jwt_t t = sa2_jwt(&e.arena, id_token);
+      if (signed_mode == 1) {
+        uint8_t n_be[FEMU_RSA2048_BYTES];
+        char kid[17];
+        CHECK(e.svc.auth_session_key_ready);
+        sa2_session_kid(&e, kid, n_be);
+        char want_header[96];
+        snprintf(want_header, sizeof(want_header), "{\"alg\":\"RS256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
+        CHECK(strcmp(t.header, want_header) == 0);
+        CHECK(femu_rsa2048_verify_pkcs1_sha256(n_be, t.signing_input, t.signature));
+      } else {
+        CHECK(strcmp(t.header, "{\"alg\":\"none\",\"typ\":\"JWT\"}") == 0 && t.signature.len == 0U);
+        CHECK(!e.svc.auth_session_key_ready);
+      }
+      /* The claims production writes. */
+      CHECK((strstr(t.claims, "\"identities\":{\"email\":[\"rich@example.com\"]}") != NULL) == strict);
+      CHECK((strstr(t.claims, "\"name\":\"Rich User\"") != NULL) == strict);
+      CHECK(strstr(t.claims, "\"provider_id\"") == NULL);
+      CHECK(strstr(t.claims, "\"sign_in_provider\":\"password\"") != NULL);
+      /* The token is taken by Identity Toolkit. */
+      CHECK(sac_client(&e, "lookup", sa2_body1(&e.arena, "idToken", id_token)) == 200U);
+      if (signed_mode == 1) {
+        /* Refused: the same claims unsigned, a broken signature, another kid, another key. */
+        const char *unsigned_tok = sa2_make_jwt(&e.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", t.claims, NULL);
+        char *broken = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(id_token));
+        size_t bl = strlen(broken);
+        broken[bl - 2U] = broken[bl - 2U] == 'A' ? 'B' : 'A';
+        const char *other_kid = sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\",\"kid\":\"0000000000000000\",\"typ\":\"JWT\"}",
+                                             t.claims, &e.svc.auth_session_key);
+        const char *other_key = sa2_make_jwt(&e.arena, t.header, t.claims, &kSa2TestSigner);
+        const char *hs256 = sa2_make_jwt(&e.arena, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", t.claims, NULL);
+        const char *refused[] = {unsigned_tok, broken, other_kid, other_key, hs256};
+        for (size_t k = 0U; k < sizeof(refused) / sizeof(refused[0]); k++) {
+          CHECK(sac_is(&e, sac_client(&e, "lookup", sa2_body1(&e.arena, "idToken", refused[k])), 400U,
+                       "\"message\":\"INVALID_ID_TOKEN\""));
+        }
+        /* The session key itself signs a token the route takes (the kid and the key are what decide). */
+        const char *resigned = sa2_make_jwt(&e.arena, t.header, t.claims, &e.svc.auth_session_key);
+        CHECK(sac_client(&e, "lookup", sa2_body1(&e.arena, "idToken", resigned)) == 200U);
+      } else {
+        /* An unsigned session takes no signed token. */
+        const char *signed_tok = sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\",\"kid\":\"0000000000000000\",\"typ\":\"JWT\"}",
+                                              t.claims, &kSa2TestSigner);
+        CHECK(sac_is(&e, sac_client(&e, "lookup", sa2_body1(&e.arena, "idToken", signed_tok)), 400U,
+                     "\"message\":\"INVALID_ID_TOKEN\""));
+      }
+      /* An anonymous account: `provider_id` and empty identities. */
+      CHECK(sac_client(&e, "signUp", "{\"returnSecureToken\":true}") == 200U);
+      sa2_jwt_t anon = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
+      CHECK((strstr(anon.claims, "\"provider_id\":\"anonymous\"") != NULL) == strict);
+      CHECK((strstr(anon.claims, "\"identities\":{}") != NULL) == strict);
+      sac_close(&e);
+    }
+  }
 }

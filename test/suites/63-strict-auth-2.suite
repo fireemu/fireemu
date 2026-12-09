@@ -1,2 +1,3 @@
 # tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
 test_strict_auth_2_config
+test_strict_auth_2_session_rsa
