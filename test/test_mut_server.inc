@@ -1020,7 +1020,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_last_header_fields(void) {
   CHECK(og_header((const char *)resp, "access-control-allow-headers", v, sizeof(v)) && strcmp(v, "x-last") == 0);
 
   CHECK(strstr(ao_send(&srv, fport, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "",
-                       "{\"localId\":\"last1\",\"email\":\"last@example.com\",\"password\":\"secret11\"}", resp,
+                       "{\"email\":\"last@example.com\",\"password\":\"secret11\"}", resp,
                        sizeof(resp)),
                "200 OK") != NULL);
   for (int with_token = 0; with_token <= 1; with_token++) {
@@ -1031,10 +1031,10 @@ static FEMU_TEST_NOINLINE void test_mut_server_last_header_fields(void) {
     got = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
     if (with_token) {
       CHECK(got > 0U && strstr((const char *)resp, "200 OK") != NULL &&
-            strstr((const char *)resp, "\"localId\":\"last1\"") != NULL);
+            strstr((const char *)resp, "\"email\":\"last@example.com\"") != NULL);
     } else {
       CHECK(got > 0U && strstr((const char *)resp, "200 OK") == NULL &&
-            strstr((const char *)resp, "last1") == NULL);
+            strstr((const char *)resp, "last@example.com") == NULL);
     }
   }
   femu_server_destroy(&srv);
