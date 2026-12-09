@@ -25220,6 +25220,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_mut_auth.inc"
 #include "test_mut_server.inc"
 #include "test_compat_infra.inc"
+#include "test_server_infra.inc"
 #include "test_compat_fnac.inc"
 #include "test_strict_auth_config.inc"
 #include "test_strict_firestore.inc"
@@ -25366,6 +25367,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_MUT_AUTH(X) \
   FEMU_TEST_SUITES_MUT_SERVER(X) \
   FEMU_TEST_SUITES_COMPAT_INFRA(X) \
+  FEMU_TEST_SUITES_SERVER_INFRA(X) \
   FEMU_TEST_SUITES_COMPAT_FNAC(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_CONFIG(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE(X) \

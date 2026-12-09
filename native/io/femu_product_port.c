@@ -94,16 +94,19 @@ static femu_conn_t *conn_of(const femu_server_t *srv, femu_conn_ref_t ref) {
 
 /* --- Output --- */
 
-/* Queues bytes for the client; a client that lets more than the port's bound pile up is closed as too slow. */
-static bool product_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len) {
+/* Before each frame, chunk or answer: a client that let more than the port's bound pile up unread is closed as too
+ * slow (one message larger than the bound still goes out to a client that reads it). */
+static bool product_room(femu_server_t *srv, femu_conn_t *c) {
   if (!c->active) return false;
-  size_t pending = c->wlen - c->wpos;
-  size_t limit = ops_max_pending(port_ops(srv, c));
-  if (pending > limit || len > limit - pending) {
+  if (c->wlen - c->wpos > ops_max_pending(port_ops(srv, c))) {
     femu_server_close_conn(srv, c);
     return false;
   }
-  return femu_server_queue_conn(srv, c, bytes, len);
+  return true;
+}
+
+static bool product_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len) {
+  return c->active && femu_server_queue_conn(srv, c, bytes, len);
 }
 
 static bool header_list_valid(const femu_http_header_t *headers, size_t count) {
@@ -157,7 +160,7 @@ bool femu_product_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
   femu_slice_t wire;
   bool ok = femu_http1_format_response(&tmp, status, reason, content_type, header_count > 0U ? headers : NULL,
                                        header_count, body, keep_alive && pc->keep_alive, &wire);
-  if (ok) ok = product_write(srv, c, wire.ptr, wire.len);
+  if (ok) ok = product_room(srv, c) && product_write(srv, c, wire.ptr, wire.len);
   femu_arena_destroy(&tmp);
   if (!ok) {
     if (c->active) femu_server_close_conn(srv, c);
@@ -249,6 +252,7 @@ bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_sl
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING) return false;
   if (data.len == 0U) return true; /* an empty chunk would end the answer */
+  if (!product_room(srv, c)) return false;
   if (c->product->http10) {
     if (!product_write(srv, c, data.ptr, data.len)) return false;
   } else {
@@ -360,6 +364,7 @@ bool femu_product_ws_accept(femu_server_t *srv, femu_conn_ref_t conn, const femu
 }
 
 static bool ws_write_frame(femu_server_t *srv, femu_conn_t *c, uint8_t opcode, femu_slice_t payload) {
+  if (!product_room(srv, c)) return false;
   uint8_t hdr[FEMU_WS_MAX_SERVER_HEADER];
   size_t hn = femu_ws_encode_header(hdr, sizeof(hdr), opcode, (uint64_t)payload.len);
   return product_write(srv, c, hdr, hn) && (payload.len == 0U || product_write(srv, c, payload.ptr, payload.len));
