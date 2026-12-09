@@ -617,17 +617,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_token_claim(void) {
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
   const char *a = sat_create(&e, "{\"displayName\":\"atb-fs-a\",\"allowPasswordSignup\":true}");
-  const char *gone = sat_create(&e, "{\"displayName\":\"atb-fs-gone\"}");
+  const char *gone = sat_create(&e, "{\"displayName\":\"atb-fs-gone\",\"allowPasswordSignup\":true}");
+  /* The tokens are the tenants' own: one names the session epoch of its tenant (test_strict_auth_4_session_epoch). */
+  const char *a_tok = sat_sign_up(&e, "fs-a@example.com", a, NULL);
+  const char *gone_tok = sat_sign_up(&e, "fs-gone@example.com", gone, NULL);
   CHECK(sac_owner(&e, "DELETE", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", gone, ""), "", "") == 200U);
   femu_json_val_t claims;
-  char text[256];
   CHECK(femu_json_parse(femu_slice_from_cstr("{\"sub\":\"u\"}"), &e.arena, &claims) == FEMU_JSON_OK);
   CHECK(femu_auth_token_tenant_admitted(&e.svc, &claims, &e.arena));
-  snprintf(text, sizeof(text), "{\"sub\":\"u\",\"firebase\":{\"tenant\":\"%s\"}}", a);
-  CHECK(femu_json_parse(femu_slice_from_cstr(sa2_cstr(&e.arena, femu_slice_from_cstr(text))), &e.arena, &claims) == FEMU_JSON_OK);
+  CHECK(femu_json_parse(femu_slice_from_cstr(sa2_jwt(&e.arena, a_tok).claims), &e.arena, &claims) == FEMU_JSON_OK);
   CHECK(femu_auth_token_tenant_admitted(&e.svc, &claims, &e.arena));
-  snprintf(text, sizeof(text), "{\"sub\":\"u\",\"firebase\":{\"tenant\":\"%s\"}}", gone);
-  CHECK(femu_json_parse(femu_slice_from_cstr(sa2_cstr(&e.arena, femu_slice_from_cstr(text))), &e.arena, &claims) == FEMU_JSON_OK);
+  CHECK(femu_json_parse(femu_slice_from_cstr(sa2_jwt(&e.arena, gone_tok).claims), &e.arena, &claims) == FEMU_JSON_OK);
   CHECK(femu_auth_token_tenant_admitted(&e.svc, &claims, &e.arena));
   CHECK(femu_json_parse(femu_slice_from_cstr("{\"sub\":\"u\",\"firebase\":{\"tenant\":\"never-12345\"}}"), &e.arena, &claims) == FEMU_JSON_OK);
   CHECK(!femu_auth_token_tenant_admitted(&e.svc, &claims, &e.arena));

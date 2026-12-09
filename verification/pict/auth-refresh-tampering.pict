@@ -1,0 +1,8 @@
+Profile: strict, exact
+Scope: project, tenant, custom
+Part: tenant, incarnation, uid, epoch, issued, claims, mac
+Change: other, flip, cut, empty, remove, grow
+Clock: same, later
+
+IF [Part] IN {"tenant", "incarnation"} THEN [Scope] = "tenant";
+IF [Part] = "claims" THEN [Scope] = "custom";

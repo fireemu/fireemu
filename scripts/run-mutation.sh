@@ -49,6 +49,23 @@ if [ "$slots" -gt 0 ]; then
   trap 'release_slot; exit 143' TERM
 fi
 
+# 枠を取っても、マシンがほかの仕事（別セッションのVM、検査、ビルド）で過負荷なら始めない。過負荷のまま始めると
+# 基準テストがタイムアウトして1件も判定できない（2026-12-10、枠2本でもload average 109、うち別セッションのVMが6コア）。
+# 1分平均のloadがFEMU_MUT_MAX_LOAD（既定はCPU数の3倍、0で無効）を下回るまで、最長FEMU_MUT_LOAD_WAIT秒（既定1800）待つ。
+ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)
+max_load=${FEMU_MUT_MAX_LOAD:-$((ncpu * 3))}
+load_wait=${FEMU_MUT_LOAD_WAIT:-1800}
+load_now() { LC_ALL=C uptime | sed 's/.*load average[s]*: *//' | awk '{gsub(",", "", $1); printf "%d", $1}'; }
+if [ "$max_load" -gt 0 ]; then
+  waited_s=0
+  while [ "$(load_now)" -ge "$max_load" ] && [ "$waited_s" -lt "$load_wait" ]; do
+    [ "$waited_s" = 0 ] && echo "run-mutation: load average $(load_now) >= ${max_load}なので、下がるのを待つ（最長${load_wait}秒）" >&2
+    sleep 30
+    waited_s=$((waited_s + 30))
+  done
+  [ "$waited_s" -ge "$load_wait" ] && echo "run-mutation: ${load_wait}秒待ってもloadが下がらないので、このまま始める（load $(load_now)）" >&2
+fi
+
 tmtc=${TMTC_EXE:-tmtc}
 make -j"${TMT_BUILD_JOBS:-8}" CC=/usr/bin/clang build/test_main build/femu_cli >/dev/null
 sh scripts/check-test-suites.sh

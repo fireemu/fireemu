@@ -94,7 +94,7 @@ schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
 
 # Storageのバージョン管理（native/services/femu_storage_versions.c）。約173万状態。
 schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
-# テナントの作成・削除とアカウント操作（native/services/femu_auth_tenants.c）。削除したIDを使い直すと古いトークンが通る。
+# テナントの作成・削除とアカウント操作（native/services/femu_auth_tenant.c）。リセットと復元を含む。削除したIDを使い直すと古いトークンが通る。
 schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
@@ -105,6 +105,13 @@ schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
 # Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
 schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
+# リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）は世代を配り直す（古いリフレッシュトークンが通る）。
+schedule_tlc_violation TenantLifecycle forget NoIncarnationReuse
+# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。期を見ない設計はリセット・復元より前のIDトークンを通す。
+schedule_tlc_violation TenantLifecycle torn NoIncarnationReuse
+schedule_tlc_violation TenantLifecycle no_epoch IdTokensOfThisEpoch
+# 到達可能性: 削除したテナントが復元で生き返る列がある（NeverRevivedは破れる）。
+schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
 # femu-registry-end
