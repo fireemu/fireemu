@@ -981,13 +981,20 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_request_edges(void) {
   static const char kRelease[] = "GET /demo-fnac/us-central1/release HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   bool eof = false;
 
-  static const char kLastAccept[] = "POST /demo-fnac/us-central1/streamer HTTP/1.1\r\nHost: localhost\r\n"
+  /* The runner answers SSE for that header either way; what the proxy decides is whether the first record is relayed
+     before the handler returns. */
+  static const char kLastAccept[] = "POST /demo-fnac/us-central1/held HTTP/1.1\r\nHost: localhost\r\n"
                                     "Content-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n"
                                     "Accept: text/event-stream\r\n\r\n{\"data\":{}}";
-  size_t n = fnac_exchange(&srv, fport, kLastAccept, resp, sizeof(resp));
-  CHECK(fnac_status(resp) == 200U && !fnac_has_header(resp, "Content-Type:"));
-  static const char kFirstRecord[] = "data: {\"message\":{\"ordinal\":1}}\n\n";
-  CHECK(fnac_dechunk(resp, n, body, sizeof(body)) == 1 && strncmp(body, kFirstRecord, sizeof(kFirstRecord) - 1U) == 0);
+  int fd = m7_connect_loopback(fport);
+  m7_send_all(&srv, fd, kLastAccept, strlen(kLastAccept));
+  size_t n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, "{\"step\":\"first\"}", 10000, &eof);
+  CHECK(!eof && strstr(resp, "{\"step\":\"first\"}") != NULL);
+  (void)fnac_exchange(&srv, fport, kRelease, side, sizeof(side));
+  CHECK(strstr(m7_http_body((const uint8_t *)side), "\"released\":true") != NULL);
+  n = fnac_read(&srv, fd, resp, sizeof(resp), n, NULL, 10000, &eof);
+  close(fd);
+  CHECK(eof && fnac_dechunk(resp, n, body, sizeof(body)) == 1);
 
   /* Origins of the refusal. */
   static char origin[1100];
@@ -1014,7 +1021,7 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_request_edges(void) {
 
   /* A half-closed caller of a stream: the handler's signal aborts. */
   fnac_post(req, sizeof(req), "held", "Accept: text/event-stream\r\n", "{\"data\":{}}");
-  int fd = m7_connect_loopback(fport);
+  fd = m7_connect_loopback(fport);
   m7_send_all(&srv, fd, req, strlen(req));
   n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, "{\"step\":\"first\"}", 10000, &eof);
   CHECK(!eof && strstr(resp, "\"first\"") != NULL);
