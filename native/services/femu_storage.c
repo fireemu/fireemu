@@ -4463,6 +4463,18 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
     return true;
   }
   if (femu_bearer_session_signs(c->svc)) return se_resolve_signed_principal(c, tok, header.ptr[0] == 'F');
+  if (c->strict && !c->svc->profile.auth_allow_unsigned_id_tokens && tok.len <= 8192U) {
+    /* An unsigned strict session that admits no mock token (`mock_fallback`): a project token must carry the epoch
+     * the session is in, so one of before a reset or a restore names nobody (`WrongSessionEpoch`). The epochs are
+     * not written to the answer. */
+    femu_jwt_verified_t issued;
+    if (femu_jwt_decode_and_verify(tok, c->svc->jwt_secret, true, c->arena, &issued) == FEMU_CRYPTO_OK &&
+        femu_bearer_unsigned_epoch_refused(c->svc, &issued.payload)) {
+      (void)se_rpc_err(c, 401U, femu_slice_from_cstr("invalid ID token: fireemu session epoch does not match"),
+                       "UNAUTHENTICATED");
+      return false;
+    }
+  }
   femu_slice_t bearer = se_fmt(c, "Bearer %.*s", (int)(tok.len > 8192U ? 0U : tok.len), (const char *)tok.ptr);
   bool admin = false;
   if (tok.len <= 8192U && femu_auth_extract_bearer(c->svc, bearer, c->now, c->arena, &c->auth, &admin) && !admin &&

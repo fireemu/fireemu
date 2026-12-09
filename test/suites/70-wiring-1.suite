@@ -14,3 +14,4 @@ test_wiring_1_capability_withheld
 test_wiring_1_capability_cli
 test_wiring_1_rules_routes
 test_wiring_1_reset_restore_whole
+test_wiring_1_unsigned_epoch

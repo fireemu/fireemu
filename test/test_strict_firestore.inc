@@ -571,9 +571,14 @@ static uint16_t sf_get_authz(sf_ctx_t *c, const char *path, const char *authz, f
                          out_rbody);
 }
 
+/* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
+void auth_session_epoch_text(const femu_services_t *svc, char out[65]);
+
 /* `Bearer ` and an unsigned token of `header` whose claims are the standard ID token claims of uid alice for project
  * p1 at `now` (issuer, audience, subject, issued and signed in 10 s ago, expiring in an hour), with `edit` (a JSON
- * member list starting with a comma, or "") appended and the members `drop` names (comma-separated) left out. */
+ * member list starting with a comma, or "") appended and the members `drop` names (comma-separated) left out. A token
+ * that keeps its issuer is one the session issued, so it carries the session epoch an unsigned strict session binds
+ * its tokens to (`femu_bearer_unsigned_epoch_refused`); the SDK's mock token, which has no issuer, does not. */
 static const char *sf_id_token(sf_ctx_t *c, const char *header, const char *edit, const char *drop) {
   int64_t now_s = femu_services_i128_to_ts(c->now).seconds;
   static const char *const kNames[] = {"iss", "aud", "sub", "iat", "auth_time", "exp"};
@@ -593,6 +598,13 @@ static const char *sf_id_token(sf_ctx_t *c, const char *header, const char *edit
     snprintf(hay, sizeof(hay), ",%s,", drop);
     if (strstr(hay, needle) != NULL) continue;
     used += (size_t)snprintf(claims + used, sizeof(claims) - used, ",\"%s\":%s", kNames[i], vals[i]);
+  }
+  char epoch[65];
+  auth_session_epoch_text(&c->svc, epoch);
+  char drops[128];
+  snprintf(drops, sizeof(drops), ",%s,", drop);
+  if (strstr(drops, ",iss,") == NULL) {
+    used += (size_t)snprintf(claims + used, sizeof(claims) - used, ",\"firebase\":{\"fireemu_session_epoch\":\"%s\"}", epoch);
   }
   snprintf(claims + used, sizeof(claims) - used, "%s}", edit);
   const char *tok = it_unsigned(&c->arena, header, claims);

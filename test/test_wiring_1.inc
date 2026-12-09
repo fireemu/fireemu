@@ -26,7 +26,8 @@
   X(test_wiring_1_capability_withheld)     \
   X(test_wiring_1_capability_cli)          \
   X(test_wiring_1_rules_routes)            \
-  X(test_wiring_1_reset_restore_whole)
+  X(test_wiring_1_reset_restore_whole)     \
+  X(test_wiring_1_unsigned_epoch)
 
 /* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
 bool auth_decode_session_jwt(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out_claims);
@@ -898,8 +899,16 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_sessions_keep(void) {
     s.alg = W1_ALG_NONE;
     s.signature = W1_SIG_EMPTY;
     s.kid = W1_KID_ABSENT;
+    /* The session's own unsigned token names its account in both profiles. A forged one without the session epoch is
+       an unsigned token of the project to the emulator profile and to strict Storage (a mock token), and not this
+       session's to strict Firestore (`test_wiring_1_unsigned_epoch`). */
+    CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+    const char *issued = sa2_member(&x.e, "idToken");
+    CHECK(strstr(sa2_jwt(&x.e.arena, issued).header, "\"alg\":\"none\"") != NULL);
+    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", issued)) == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", issued), "") == 200U);
     const char *unsigned_token = w1_token(&x, &s);
-    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", unsigned_token)) == 200U);
+    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", unsigned_token)) == (strict ? 403U : 200U));
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", unsigned_token), "") == 200U);
     /* An RS256 token signed by some key: refused on Firestore, no caller on Storage. */
     const char *rs = sa2_make_jwt(&x.e.arena, "{\"alg\":\"RS256\",\"kid\":\"" W1_OTHER_KID "\",\"typ\":\"JWT\"}", w1_claims(&x, &s), w1_other_key());
@@ -1514,4 +1523,83 @@ static FEMU_TEST_NOINLINE void test_wiring_1_reset_restore_whole(void) {
     femu_server_destroy(&x.srv);
     femu_arena_destroy(&x.arena);
   }
+}
+
+/* --- The Session Epoch of an Unsigned Strict Session --- */
+
+/* Re-creates what a reset removed (the account `u1` and the object) and signs `u1` in; its ID token. */
+static const char *w1_sign_in_again(w1_env_t *x, bool recreate) {
+  if (recreate) {
+    CHECK(sac_owner_post(&x->e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                         "{\"localId\":\"u1\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
+    CHECK(w1_storage(x, "POST", "/v0/b/p1.appspot.com/o", "name=f.txt", "Bearer owner", "x") == 200U);
+  }
+  CHECK(sac_client(&x->e, "signInWithPassword", sat_password_body(&x->e, "u1@example.com", NULL)) == 200U);
+  return sa2_member(&x->e, "idToken");
+}
+
+/* An unsigned strict session binds its ID tokens to the session epoch (`firebase.fireemu_session_epoch`; reference
+   jwt.rs 1420-1430 `WrongSessionEpoch`): a reset and a restore start another epoch, and a project token of before
+   names nobody on Firestore or Cloud Storage afterwards. A token without the claim, or with an invented one, was not
+   issued by this session. Under production-exact nothing else admits it; the non-exact strict profile still takes an
+   unsigned token on Storage as a mock token (`mock_fallback`), as before. The emulator profile is unchanged. */
+static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_epoch(void) {
+  for (int exact = 0; exact <= 1; exact++) {
+    for (int restore = 0; restore <= 1; restore++) {
+      w1_env_t x;
+      w1_open_with(&x, true, false);
+      femu_profile_set_production_exact(&x.e.svc.profile, exact != 0);
+      if (restore) CHECK(femu_services_checkpoint(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+      const char *before = w1_sign_in_again(&x, false);
+      sa2_jwt_t jwt = sa2_jwt(&x.e.arena, before);
+      CHECK(strstr(jwt.header, "\"alg\":\"none\"") != NULL && strstr(jwt.claims, "fireemu_session_epoch") != NULL);
+      CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", before)) == 200U);
+      CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", before), "") == 200U);
+
+      /* Forged for the same account: no epoch claim, an invented one, one of the wrong kind. */
+      static const char *const k_forged_epoch[] = {
+          "", ",\"fireemu_session_epoch\":\"0000000000000000000000000000000000000000000000000000000000000000\"",
+          ",\"fireemu_session_epoch\":7", ",\"fireemu_session_epoch\":\"\""};
+      for (size_t i = 0U; i < sizeof(k_forged_epoch) / sizeof(k_forged_epoch[0]); i++) {
+        char claims[768];
+        snprintf(claims, sizeof(claims),
+                 "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"auth_time\":%lld,\"user_id\":\"u1\",\"sub\":\"u1\","
+                 "\"iat\":%lld,\"exp\":%lld,\"firebase\":{\"identities\":{},\"sign_in_provider\":\"password\"%s}}",
+                 (long long)x.now_s - 10, (long long)x.now_s - 10, (long long)x.now_s + 3590, k_forged_epoch[i]);
+        const char *forged = sa2_make_jwt(&x.e.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", claims, NULL);
+        CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", forged)) == 403U);
+        uint16_t st = w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", forged), "");
+        CHECK(st == (exact ? 401U : 200U));
+        if (exact) {
+          CHECK(w1_storage_has(&x, "invalid ID token: fireemu session epoch does not match"));
+          CHECK(!w1_storage_has(&x, "00000000") && !w1_storage_has(&x, "eyJ"));
+        }
+      }
+
+      if (restore) CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+      else CHECK(femu_services_reset_all(&x.e.svc));
+      const char *after = w1_sign_in_again(&x, !restore);
+      if (restore) CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+      CHECK(strcmp(before, after) != 0);
+      /* The new epoch's token names its caller; the earlier one names nobody. */
+      CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", after)) == 200U);
+      CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", after), "") == 200U);
+      CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", before)) == 403U);
+      CHECK(sac_has(&x.e, "Missing or insufficient permissions."));
+      uint16_t st = w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", before), "");
+      CHECK(st == (exact ? 401U : 200U));
+      if (exact) CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 401U);
+      CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+      w1_close(&x);
+    }
+  }
+  /* The emulator profile reads no epoch: its token of before a reset is still an unsigned token of the project. */
+  w1_env_t x;
+  w1_open_with(&x, false, false);
+  const char *before = w1_sign_in_again(&x, false);
+  CHECK(femu_services_reset_all(&x.e.svc));
+  (void)w1_sign_in_again(&x, true);
+  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", before)) == 200U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", before), "") == 200U);
+  w1_close(&x);
 }

@@ -188,6 +188,15 @@ femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu
   return FEMU_BEARER_OK;
 }
 
+bool femu_bearer_unsigned_epoch_refused(const femu_services_t *svc, const femu_json_val_t *claims) {
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || femu_bearer_session_signs(svc)) return false;
+  if (claims == NULL || claims->kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));
+  const femu_json_val_t *tenant = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? bearer_string(fb, "tenant") : NULL;
+  if (tenant != NULL && tenant->u.str_val.len > 0U) return false;
+  return !auth_session_epoch_holds(svc, claims);
+}
+
 /* Whether a value the token carried may be quoted in a message: short, printable ASCII, no quote or backslash. */
 static bool bearer_plain(femu_slice_t s) {
   if (s.len == 0U || s.len > 256U) return false;

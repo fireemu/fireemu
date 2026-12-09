@@ -74,6 +74,12 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
  * reachable only inside an Auth request. */
 femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io);
 
+/* Whether an unsigned strict session refuses `claims` for their session epoch (jwt.rs `validate_token_claims`,
+ * `WrongSessionEpoch`): a project token must carry the epoch the session is in, which a reset and a restore replace.
+ * Always `false` for the emulator profile, for a session that signs (its key is retired instead) and for a token of
+ * a tenant (the tenant's epoch is Auth's to judge). */
+bool femu_bearer_unsigned_epoch_refused(const femu_services_t *svc, const femu_json_val_t *claims);
+
 /* The reference's text for a refusal (`JwtError`'s `Display`), in the arena; a value the token carried is quoted only
  * when it is plain printable ASCII, and a refusal without one is `malformed token`. Never contains the token. */
 femu_slice_t femu_bearer_refusal_text(const femu_bearer_result_t *result, femu_arena_t *arena);
