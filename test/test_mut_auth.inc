@@ -30,7 +30,9 @@
   X(test_mut_auth_sign_up_local_id) \
   X(test_mut_auth_update_phone) \
   X(test_mut_auth_password_reset_email) \
-  X(test_mut_auth_dispatch_answers)
+  X(test_mut_auth_dispatch_answers) \
+  X(test_mut_auth_update_delete_attribute) \
+  X(test_mut_auth_admin_sign_up_empty_password)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -2170,5 +2172,167 @@ static FEMU_TEST_NOINLINE void test_mut_auth_dispatch_answers(void) {
   femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
   CHECK(mauth_req_h(m, "GET", "/v1/projects/p1/accounts:batchGet", "maxResults=10&nextPageToken=z", &admin_h, 1U, "") == 200U);
   CHECK(!mauth_has(m, "\"localId\""));
+  mauth_close(m);
+}
+
+/* `accounts:update`'s `deleteAttribute` (reference `parse_update`): a list of strings naming DISPLAY_NAME,
+   PHOTO_URL, PASSWORD, EMAIL or USER_ATTRIBUTE_NAME_UNSPECIFIED (nothing), on the administrator's route and the
+   session's. EMAIL removes the address and frees its index; the administrator's removal keeps a true
+   `emailVerified`, the session's clears it, and under improved email privacy the session may not remove it.
+   PASSWORD removes the password. Another value is the proto enum refusal naming its index, a non-list or a
+   non-string entry a type error; a refused request changes nothing. */
+static FEMU_TEST_NOINLINE void test_mut_auth_update_delete_attribute(void) {
+  mauth_t *m = mauth_open();
+  static char body[6144], tok[4096];
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp",
+                  "{\"localId\":\"da1\",\"email\":\"da1@example.com\",\"password\":\"password123\",\"displayName\":\"D\"}") ==
+        200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"emailVerified\":true,\"photoUrl\":\"https://example.com/d.png\"}") == 200U);
+
+  /* Refusals change nothing. */
+  static const struct {
+    const char *list;
+    const char *error;
+  } kRefused[] = {
+      {"\"EMAIL\"", "INVALID_ARGUMENT : deleteAttribute must be an array"},
+      {"null", "INVALID_ARGUMENT : deleteAttribute must be an array"},
+      {"{}", "INVALID_ARGUMENT : deleteAttribute must be an array"},
+      {"[\"EMAIL\",7]", "INVALID_ARGUMENT : deleteAttribute entries must be strings"},
+      {"[null]", "INVALID_ARGUMENT : deleteAttribute entries must be strings"},
+      {"[\"DISPLAY_NAME\",\"FOO\"]",
+       "Invalid value at 'delete_attribute[1]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"FOO\\\""},
+      {"[\"email\"]",
+       "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"email\\\""},
+      {"[\"\"]",
+       "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"\\\""},
+      {"[\"EMAIL\\u0000\"]",
+       "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"EMAIL\\\\0\\\""},
+      {"[\"E\\u0001\\n\\\"\\\\\"]",
+       "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"E\\\\u{1}\\\\n\\\\\\\"\\\\\\\\\\\""},
+  };
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    snprintf(body, sizeof(body), "{\"localId\":\"da1\",\"displayName\":\"Changed\",\"deleteAttribute\":%s}", kRefused[i].list);
+    uint16_t st = mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", body);
+    if (st != 400U || !mauth_has(m, kRefused[i].error)) {
+      fprintf(stderr, "deleteAttribute %s: %u %s\n", kRefused[i].list, (unsigned)st, m->body);
+      CHECK(false);
+    }
+  }
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"deleteAttribute\":[\"FOO\"]}") == 400U);
+  CHECK(mauth_has(m, "\"fieldViolations\":[{\"field\":\"delete_attribute[0]\""));
+  CHECK(mauth_has(m, "\"status\":\"INVALID_ARGUMENT\"") && mauth_has(m, "\"reason\":\"invalid\""));
+  mauth_lookup(m, "da1");
+  CHECK(mauth_user_str_is(m, -1, "displayName", "D") && mauth_user_str_is(m, -1, "email", "da1@example.com"));
+  CHECK(mauth_has(m, "\"passwordHash\""));
+
+  /* USER_ATTRIBUTE_NAME_UNSPECIFIED is nothing. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"deleteAttribute\":[\"USER_ATTRIBUTE_NAME_UNSPECIFIED\"]}") == 200U);
+  mauth_lookup(m, "da1");
+  CHECK(mauth_user_str_is(m, -1, "displayName", "D") && mauth_user_str_is(m, -1, "email", "da1@example.com"));
+
+  /* The administrator's EMAIL: the address goes, its index with it, a true emailVerified stays. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"da1\",\"deleteAttribute\":[\"EMAIL\"]}") ==
+        200U);
+  CHECK(!mauth_has(m, "da1@example.com"));
+  mauth_lookup(m, "da1");
+  CHECK(!mauth_has(m, "\"email\"") && mauth_has(m, "\"emailVerified\":true"));
+  CHECK(mauth_count_under(m, "email", "da1@example.com") == 0U);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithPassword",
+                  "{\"email\":\"da1@example.com\",\"password\":\"password123\"}") == 400U);
+  CHECK(mauth_has(m, "EMAIL_NOT_FOUND"));
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{\"email\":\"da1@example.com\",\"password\":\"password123\"}") == 200U);
+
+  /* PASSWORD: the password goes. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"email\":\"da1b@example.com\"}") == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"da1\",\"deleteAttribute\":[\"PASSWORD\"]}") ==
+        200U);
+  mauth_lookup(m, "da1");
+  CHECK(!mauth_has(m, "\"passwordHash\"") && mauth_user_str_is(m, -1, "email", "da1b@example.com"));
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithPassword",
+                  "{\"email\":\"da1b@example.com\",\"password\":\"password123\"}") == 400U);
+  /* A new password in the same request is set after the removal, so it stays. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"password\":\"another123\",\"deleteAttribute\":[\"PASSWORD\"]}") == 200U);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithPassword",
+                  "{\"email\":\"da1b@example.com\",\"password\":\"another123\"}") == 200U);
+
+  /* An address set and removed in one request is set, then removed: neither it nor the old one stays indexed. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"email\":\"da1c@example.com\",\"deleteAttribute\":[\"EMAIL\",\"DISPLAY_NAME\"]}") == 200U);
+  mauth_lookup(m, "da1");
+  CHECK(!mauth_has(m, "\"email\"") && !mauth_has(m, "\"displayName\""));
+  CHECK(mauth_count_under(m, "email", "da1b@example.com") == 0U);
+  CHECK(mauth_count_under(m, "email", "da1c@example.com") == 0U);
+
+  /* The session's EMAIL: the address goes and emailVerified with it. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{\"email\":\"da2@example.com\",\"password\":\"password123\"}") == 200U);
+  char uid[128];
+  CHECK(mauth_field(m, "idToken", tok, sizeof(tok)));
+  CHECK(mauth_field(m, "localId", uid, sizeof(uid)));
+  snprintf(body, sizeof(body), "{\"localId\":\"%s\",\"emailVerified\":true}", uid);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", body) == 200U);
+  snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"deleteAttribute\":[\"PHOTO_URL\",\"FOO\"]}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", body) == 400U);
+  CHECK(mauth_has(m, "delete_attribute[1]"));
+  snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"deleteAttribute\":[\"EMAIL\"]}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", body) == 200U);
+  mauth_lookup(m, uid);
+  CHECK(!mauth_has(m, "\"email\"") && !mauth_has(m, "emailVerified"));
+  CHECK(mauth_count_under(m, "email", "da2@example.com") == 0U);
+
+  /* Improved email privacy: the session may not remove its address; the administrator may. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{\"email\":\"da3@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(mauth_field(m, "idToken", tok, sizeof(tok)));
+  CHECK(mauth_field(m, "localId", uid, sizeof(uid)));
+  CHECK(mauth_req(m, false, "PATCH", "/emulator/v1/projects/p1/config",
+                  "{\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}") == 200U);
+  snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"deleteAttribute\":[\"EMAIL\"]}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", body) == 400U);
+  CHECK(mauth_has(m, "OPERATION_NOT_ALLOWED : Please verify the new email before changing email."));
+  CHECK(mauth_count_under(m, "email", "da3@example.com") == 1U);
+  snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"deleteAttribute\":[\"DISPLAY_NAME\"]}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", body) == 200U);
+  snprintf(body, sizeof(body), "{\"localId\":\"%s\",\"deleteAttribute\":[\"EMAIL\"]}", uid);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", body) == 200U);
+  CHECK(mauth_count_under(m, "email", "da3@example.com") == 0U);
+  mauth_close(m);
+}
+
+/* The administrator's `accounts:signUp` with `password: ""` is refused as the reference `sign_up` refuses
+   anyone's: MISSING_EMAIL without an address, MISSING_PASSWORD with one; nothing is created. */
+static FEMU_TEST_NOINLINE void test_mut_auth_admin_sign_up_empty_password(void) {
+  mauth_t *m = mauth_open();
+  static const struct {
+    const char *body;
+    const char *error;
+  } kRefused[] = {
+      {"{\"localId\":\"ep1\",\"password\":\"\"}", "MISSING_EMAIL"},
+      {"{\"localId\":\"ep1\",\"email\":\"\",\"password\":\"\"}", "MISSING_EMAIL"},
+      {"{\"localId\":\"ep1\",\"email\":\"ep1@example.com\",\"password\":\"\"}", "MISSING_PASSWORD"},
+      {"{\"password\":\"\"}", "MISSING_EMAIL"},
+  };
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    for (int admin = 0; admin < 2; admin++) {
+      uint16_t st = mauth_req(m, admin != 0, "POST", "/v1/accounts:signUp", kRefused[i].body);
+      if (admin == 0 && strstr(kRefused[i].body, "localId") != NULL) continue;
+      if (st != 400U || !mauth_has(m, kRefused[i].error)) {
+        fprintf(stderr, "signUp (admin %d) %s: %u %s\n", admin, kRefused[i].body, (unsigned)st, m->body);
+        CHECK(false);
+      }
+    }
+  }
+  CHECK(mauth_count_under(m, "localId", "ep1") == 0U);
+  CHECK(mauth_count_under(m, "email", "ep1@example.com") == 0U);
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  CHECK(mauth_req_h(m, "GET", "/v1/projects/p1/accounts:batchGet", "maxResults=10", &admin_h, 1U, "") == 200U);
+  CHECK(!mauth_has(m, "\"localId\""));
+  /* A one-character password and an absent one stay the administrator's to give. */
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp", "{\"localId\":\"ep2\",\"email\":\"ep2@example.com\",\"password\":\"p\"}") ==
+        200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp", "{\"localId\":\"ep3\"}") == 200U);
   mauth_close(m);
 }

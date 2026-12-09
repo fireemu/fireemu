@@ -3012,6 +3012,117 @@ static bool auth_reply_mfa_config_refusal(const auth_mfa_refusal_t *r,
   return true;
 }
 
+/* `accounts:update`'s `deleteAttribute` (reference `parse_update`), as bits. */
+enum {
+  AUTH_DELETE_DISPLAY_NAME = 1U,
+  AUTH_DELETE_PHOTO_URL = 2U,
+  AUTH_DELETE_PASSWORD = 4U,
+  AUTH_DELETE_EMAIL = 8U,
+};
+
+/* Reads `deleteAttribute` (absent: nothing). Returns NULL with `*out_mask` set, or the refusal: a message
+ * (`string_list`: not a list, or an entry not a string), or "" for a value that names no attribute, the
+ * entry's index in `*out_bad_index`. */
+static const char *auth_delete_attributes(const femu_json_val_t *jda, unsigned *out_mask, size_t *out_bad_index) {
+  *out_mask = 0U;
+  *out_bad_index = 0U;
+  if (jda == NULL) return NULL;
+  if (jda->kind != FEMU_JSON_ARRAY) return "INVALID_ARGUMENT : deleteAttribute must be an array";
+  for (size_t i = 0U; i < jda->u.array_val.count; i++) {
+    if (jda->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+      return "INVALID_ARGUMENT : deleteAttribute entries must be strings";
+    }
+  }
+  static const struct {
+    const char *name;
+    unsigned bit;
+  } kAttributes[] = {
+      {"USER_ATTRIBUTE_NAME_UNSPECIFIED", 0U}, {"DISPLAY_NAME", AUTH_DELETE_DISPLAY_NAME},
+      {"PHOTO_URL", AUTH_DELETE_PHOTO_URL},    {"PASSWORD", AUTH_DELETE_PASSWORD},
+      {"EMAIL", AUTH_DELETE_EMAIL},
+  };
+  for (size_t i = 0U; i < jda->u.array_val.count; i++) {
+    femu_slice_t name = jda->u.array_val.items[i].u.str_val;
+    bool known = false;
+    for (size_t k = 0U; !known && k < sizeof(kAttributes) / sizeof(kAttributes[0]); k++) {
+      if (femu_slice_eq(name, femu_slice_from_cstr(kAttributes[k].name))) {
+        known = true;
+        *out_mask |= kAttributes[k].bit;
+      }
+    }
+    if (!known) {
+      *out_bad_index = i;
+      return "";
+    }
+  }
+  return NULL;
+}
+
+/* A string as Rust's `{:?}` writes it: quoted, with `"` and `\` escaped, `\0`, `\t`, `\r`, `\n`, and other
+ * control characters as `\u{hex}`. */
+static void auth_put_rust_debug_str(femu_sbuf_t *b, femu_slice_t s) {
+  (void)femu_sbuf_put_byte(b, '"');
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    char esc[16];
+    if (c == '"' || c == '\\') {
+      (void)femu_sbuf_put_byte(b, '\\');
+      (void)femu_sbuf_put_byte(b, c);
+    } else if (c == 0U) {
+      (void)femu_sbuf_puts(b, "\\0");
+    } else if (c == '\t') {
+      (void)femu_sbuf_puts(b, "\\t");
+    } else if (c == '\r') {
+      (void)femu_sbuf_puts(b, "\\r");
+    } else if (c == '\n') {
+      (void)femu_sbuf_puts(b, "\\n");
+    } else if (c < 0x20U || c == 0x7FU) {
+      int n = snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)c);
+      (void)femu_sbuf_put(b, esc, (size_t)n);
+    } else {
+      (void)femu_sbuf_put_byte(b, c);
+    }
+  }
+  (void)femu_sbuf_put_byte(b, '"');
+}
+
+/* The proto enum decoder's refusal of `deleteAttribute[index]` (reference `proto_field_error`). */
+static bool auth_reply_delete_attribute_value(femu_arena_t *arena,
+                                              size_t index,
+                                              femu_slice_t value,
+                                              uint16_t *out_status,
+                                              const char **out_reason,
+                                              const char **out_content_type,
+                                              femu_slice_t *out_body) {
+  char field[48];
+  int fn = snprintf(field, sizeof(field), "delete_attribute[%zu]", index);
+  femu_sbuf_t msg;
+  femu_sbuf_init(&msg, arena, 160U + value.len * 2U);
+  (void)femu_sbuf_puts(&msg, "Invalid value at '");
+  (void)femu_sbuf_put(&msg, field, (size_t)fn);
+  (void)femu_sbuf_puts(&msg, "' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), ");
+  auth_put_rust_debug_str(&msg, value);
+  femu_slice_t message;
+  if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 4U * message.len + 256U);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
+  (void)femu_sbuf_put_json_str(&b, message);
+  (void)femu_sbuf_puts(&b, ",\"errors\":[{\"message\":");
+  (void)femu_sbuf_put_json_str(&b, message);
+  (void)femu_sbuf_puts(&b, ",\"reason\":\"invalid\"}],\"status\":\"INVALID_ARGUMENT\"");
+  (void)femu_sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_bytes((const uint8_t *)field, (size_t)fn));
+  (void)femu_sbuf_puts(&b, ",\"description\":");
+  (void)femu_sbuf_put_json_str(&b, message);
+  (void)femu_sbuf_puts(&b, "}]}]}}");
+  if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, AUTH_OUT);
+  *out_status = 400U;
+  *out_reason = "Bad Request";
+  *out_content_type = "application/json";
+  return true;
+}
+
 /* `update_mask_with`: the `updateMask` query parameter's fields (named once; each a dotted path of identifiers;
  * a repeated field counted once). `*out_masked` false when the request has none. */
 static bool auth_update_mask(const femu_qparams_t *qp, femu_slice_t *fields, size_t cap, size_t *out_count, bool *out_masked) {
@@ -6054,6 +6165,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         return auth_reply_invalid(arena, "MISSING_PASSWORD", out_status, out_reason, out_content_type, out_body);
       }
     }
+    /* An empty password is no password for the administrator either (reference `sign_up`, which refuses it
+     * from any caller): the address is missing first, then the password. */
+    if (admin_bypass && pw_is_string && jpw->u.str_val.len == 0U) {
+      return auth_reply_invalid(arena, email.len == 0U ? "MISSING_EMAIL" : "MISSING_PASSWORD", out_status, out_reason,
+                                out_content_type, out_body);
+    }
     if (!has_tok) {
       if (email.len > 0U && !auth_email_storable(email)) {
         return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
@@ -8281,11 +8398,28 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       urec.phone_number = phone;
     }
 
+    /* `deleteAttribute` is read whole before anything is applied (`parse_update`), on both routes. */
+    const femu_json_val_t *jda = femu_json_object_get(&jb, femu_slice_from_cstr("deleteAttribute"));
+    unsigned delete_mask = 0U;
+    size_t delete_bad_index = 0U;
+    const char *delete_refusal = auth_delete_attributes(jda, &delete_mask, &delete_bad_index);
+    if (delete_refusal != NULL && delete_refusal[0] == '\0') {
+      return auth_reply_delete_attribute_value(arena, delete_bad_index, jda->u.array_val.items[delete_bad_index].u.str_val,
+                                               AUTH_OUT);
+    }
+    if (delete_refusal != NULL) return auth_reply_invalid(arena, delete_refusal, AUTH_OUT);
+
     bool email_changed = false;
     const femu_json_val_t *jnew_em = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
-    /* Improved email privacy takes the address change away from the session itself: the new address has to
-     * be proved through an out-of-band code. The administrator's update stays (`update`, `self_service`). */
-    if (jnew_em != NULL && !admin_bypass && auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+    /* Improved email privacy takes the address change, and its removal, away from the session itself: the new
+     * address has to be proved through an out-of-band code. The administrator's update stays (`update`,
+     * `self_service`). */
+    if ((jnew_em != NULL || (delete_mask & AUTH_DELETE_EMAIL) != 0U) && !admin_bypass &&
+        auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+      if (jnew_em == NULL) {
+        return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED : Please verify the new email before changing email.",
+                                  AUTH_OUT);
+      }
       bool has_at = jnew_em->kind == FEMU_JSON_STRING && jnew_em->u.str_val.len > 0U &&
                     memchr(jnew_em->u.str_val.ptr, '@', jnew_em->u.str_val.len) != NULL;
       return auth_reply_invalid(arena,
@@ -8336,6 +8470,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jpu = femu_json_object_get(&jb, femu_slice_from_cstr("photoUrl"));
     if (jpu != NULL && jpu->kind == FEMU_JSON_STRING) urec.photo_url = jpu->u.str_val;
     const femu_json_val_t *jev = femu_json_object_get(&jb, femu_slice_from_cstr("emailVerified"));
+    bool verified_before_request = urec.email_verified;
     if (jev != NULL && jev->kind == FEMU_JSON_BOOL) urec.email_verified = jev->u.bool_val;
     const femu_json_val_t *jdis = femu_json_object_get(&jb, femu_slice_from_cstr("disableUser"));
     if (jdis != NULL && jdis->kind == FEMU_JSON_BOOL) urec.disabled = jdis->u.bool_val;
@@ -8409,15 +8544,17 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       urec.custom_claims = &parsed_claims;
     }
 
-    const femu_json_val_t *jda = femu_json_object_get(&jb, femu_slice_from_cstr("deleteAttribute"));
-    if (jda != NULL && jda->kind == FEMU_JSON_ARRAY) {
-      for (size_t i = 0U; i < jda->u.array_val.count; i++) {
-        if (jda->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
-        femu_slice_t attr = jda->u.array_val.items[i].u.str_val;
-        if (femu_slice_eq(attr, femu_slice_from_cstr("DISPLAY_NAME"))) urec.display_name = femu_slice_from_cstr("");
-        else if (femu_slice_eq(attr, femu_slice_from_cstr("PHOTO_URL"))) urec.photo_url = femu_slice_from_cstr("");
-      }
+    /* The deletions (`update`): the address after a new one was set, so both go (`clear_email`), with its
+     * verification, which the administrator's removal keeps when it was true and the request's `emailVerified`
+     * still sets; the password before a new one is set, so a new one stays (`clear_password`). */
+    if ((delete_mask & AUTH_DELETE_DISPLAY_NAME) != 0U) urec.display_name = femu_slice_from_cstr("");
+    if ((delete_mask & AUTH_DELETE_PHOTO_URL) != 0U) urec.photo_url = femu_slice_from_cstr("");
+    if ((delete_mask & AUTH_DELETE_EMAIL) != 0U) {
+      urec.email = femu_slice_from_cstr("");
+      urec.email_verified = admin_bypass && verified_before_request;
+      if (jev != NULL && jev->kind == FEMU_JSON_BOOL) urec.email_verified = jev->u.bool_val;
     }
+    if ((delete_mask & AUTH_DELETE_PASSWORD) != 0U && !password_changed) urec.password_hash = femu_slice_from_cstr("");
 
     const femu_json_val_t *jdp = femu_json_object_get(&jb, femu_slice_from_cstr("deleteProvider"));
     if (jdp != NULL && jdp->kind == FEMU_JSON_ARRAY) {
