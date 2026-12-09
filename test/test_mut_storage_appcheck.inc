@@ -2373,8 +2373,8 @@ static FEMU_TEST_NOINLINE void test_mut_storage_fb_session_states(void) {
   femu_arena_destroy(&arena);
 }
 
-/* Production-shaped JSON API errors carry no location fields, and the reserved ACME prefix is refused even as the
- * whole name. */
+/* Production-shaped JSON API errors carry no location fields, one-byte page tokens, request.path for reads and lists
+ * under the rules, and the reserved ACME prefix refused even as the whole name. */
 static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   femu_arena_t arena;
   femu_cow_btree_t fs_store;
@@ -2406,6 +2406,19 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   CHECK(!sp_body_has(&w, "\"name\":\"a\"") && sp_body_has(&w, "\"name\":\"b\"") && sp_body_has(&w, "\"name\":\"c\""));
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b2/o", "pageToken=z", NULL, NULL, NULL) == 200U);
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"kind\":\"storage#objects\"}")));
+
+  /* request.path under the rules: concrete for a read and for a list without a delimiter, undetermined for a list
+   * with another delimiter. */
+  {
+    static const char k_path_rules[] =
+        "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n"
+        "    match /{all=**} { allow read: if request.path != null; }\n  }\n}\n";
+    CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(k_path_rules), NULL, NULL) == FEMU_CEL_OK);
+    CHECK(sp_text(&w, "GET", "/v0/b/b2/o/a", "", NULL, NULL, NULL) == 200U);
+    CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "", NULL, NULL, NULL) == 200U);
+    CHECK(sp_text(&w, "GET", "/v0/b/b2/o", "delimiter=x", NULL, NULL, NULL) == 403U);
+    CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+  }
 
   /* `.well-known/acme-challenge/` is 27 bytes: refused alone and as a prefix; one byte short is a plain name. */
   static const struct {
