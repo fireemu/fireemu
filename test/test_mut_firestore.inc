@@ -15,7 +15,9 @@
   X(test_mut_firestore_value_limits)        \
   X(test_mut_firestore_query_shape)         \
   X(test_mut_firestore_token_audience)      \
-  X(test_mut_firestore_database_ids)
+  X(test_mut_firestore_database_ids)        \
+  X(test_mut_firestore_double_output)       \
+  X(test_mut_firestore_json_write_doubles)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -87,20 +89,20 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_boundaries(void) {
     const char *text;
     const char *json;
   } kDoubles[] = {
-      {"15", "\"a\":{\"doubleValue\":15}"},
-      {"10", "\"a\":{\"doubleValue\":10}"},
-      {"9", "\"a\":{\"doubleValue\":9}"},
-      {"90", "\"a\":{\"doubleValue\":90}"},
+      {"15", "\"a\":{\"doubleValue\":15.0}"},
+      {"10", "\"a\":{\"doubleValue\":10.0}"},
+      {"9", "\"a\":{\"doubleValue\":9.0}"},
+      {"90", "\"a\":{\"doubleValue\":90.0}"},
       {"1.05", "\"a\":{\"doubleValue\":1.05}"},
       {"2.5", "\"a\":{\"doubleValue\":2.5}"},
-      {"0.9", "\"a\":{\"doubleValue\":0.9"},
-      {"1.09", "\"a\":{\"doubleValue\":1.09"},
-      {"1e+5", "\"a\":{\"doubleValue\":100000}"},
-      {"1e-1", "\"a\":{\"doubleValue\":0.1"},
-      {"1e10", "\"a\":{\"doubleValue\":10000000000}"},
-      {"1e9", "\"a\":{\"doubleValue\":1000000000}"},
+      {"0.9", "\"a\":{\"doubleValue\":0.9}"},
+      {"1.09", "\"a\":{\"doubleValue\":1.09}"},
+      {"1e+5", "\"a\":{\"doubleValue\":100000.0}"},
+      {"1e-1", "\"a\":{\"doubleValue\":0.1}"},
+      {"1e10", "\"a\":{\"doubleValue\":10000000000.0}"},
+      {"1e9", "\"a\":{\"doubleValue\":1000000000.0}"},
       {"1E19", "\"a\":{\"doubleValue\":1e+19}"},
-      {"-0", "\"a\":{\"doubleValue\":-0}"},
+      {"-0", "\"a\":{\"doubleValue\":-0.0}"},
       {"+Infinity", "\"a\":{\"doubleValue\":\"Infinity\"}"},
       {"INF", "\"a\":{\"doubleValue\":\"Infinity\"}"},
       {"-nan", "\"a\":{\"doubleValue\":\"NaN\"}"},
@@ -1349,4 +1351,153 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_database_ids(void) {
     CHECK(st == 404U);
   }
   mf_env_destroy(&e);
+}
+
+/* --- Doubles as the reference writes them: serde_json 1.0.157 (`zmij` format_finite), the shortest
+ * digits that read back as the same double, plain from 1e-5 below 1e16, otherwise `1e+16` / `1e-7`.
+ * The expected texts were printed by serde_json 1.0.157 itself (`serde_json::to_string(&f64)`). --- */
+
+static const struct {
+  const char *in;  /* JSON number as sent */
+  const char *out; /* serde_json's text of the double it reads as */
+} kMfDoubles[] = {
+    {"1.9", "1.9"},
+    {"1.0", "1.0"},
+    {"-0.0", "-0.0"},
+    {"0.0", "0.0"},
+    {"1e15", "1000000000000000.0"},
+    {"9999999999999998.0", "9999999999999998.0"},
+    {"1e16", "1e+16"},
+    {"1.5e16", "1.5e+16"},
+    {"1e21", "1e+21"},
+    {"1e-5", "0.00001"},
+    {"0.000015", "0.000015"},
+    {"1e-6", "1e-6"},
+    {"1e-7", "1e-7"},
+    {"0.1", "0.1"},
+    {"5e-324", "5e-324"},
+    {"1.7976931348623157e308", "1.7976931348623157e+308"},
+    {"7.120236347223045e-307", "7.120236347223045e-307"}, /* 2^-1017: the interval below is half as wide */
+    {"-2.5", "-2.5"},
+    {"123456.789", "123456.789"},
+    {"2.9802322387695312e-08", "2.9802322387695312e-8"},
+    {"9007199254740993.0", "9007199254740992.0"},
+    {"-1.9e-300", "-1.9e-300"},
+};
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_double_output(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  const size_t nd = sizeof(kMfDoubles) / sizeof(kMfDoubles[0]);
+
+  /* A document's doubleValue fields (`rest/json.rs` value_to_json: `json!({"doubleValue": d})`). */
+  char body[4096];
+  size_t n = (size_t)snprintf(body, sizeof(body), "{\"fields\":{");
+  for (size_t i = 0U; i < nd; i++) {
+    n += (size_t)snprintf(body + n, sizeof(body) - n, "%s\"f%02zu\":{\"doubleValue\":%s}", i > 0U ? "," : "", i,
+                          kMfDoubles[i].in);
+  }
+  n += (size_t)snprintf(body + n, sizeof(body) - n,
+                        ",\"nan\":{\"doubleValue\":\"NaN\"},\"inf\":{\"doubleValue\":\"Infinity\"},"
+                        "\"ninf\":{\"doubleValue\":\"-Infinity\"}}}");
+  CHECK(n < sizeof(body));
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/dbl/d", "", body) == 200U);
+  for (int pass = 0; pass < 2; pass++) {
+    /* The write's answer, then a read of the stored document. */
+    if (pass == 1) CHECK(mf_req(&e, "GET", FSC_DOCS "/dbl/d", "", NULL) == 200U);
+    for (size_t i = 0U; i < nd; i++) {
+      char want[128];
+      (void)snprintf(want, sizeof(want), "\"f%02zu\":{\"doubleValue\":%s}", i, kMfDoubles[i].out);
+      if (!fsc_has(e.rb, want)) fprintf(stderr, "  document double %s: want %s in %.*s\n", kMfDoubles[i].in, want, (int)e.rb.len, (const char *)e.rb.ptr);
+      CHECK(fsc_has(e.rb, want));
+    }
+    CHECK(fsc_has(e.rb, "\"nan\":{\"doubleValue\":\"NaN\"}"));
+    CHECK(fsc_has(e.rb, "\"inf\":{\"doubleValue\":\"Infinity\"}"));
+    CHECK(fsc_has(e.rb, "\"ninf\":{\"doubleValue\":\"-Infinity\"}"));
+  }
+
+  /* A geo point leaves out a coordinate whose bits are zero (`-0.0` stays), as proto3 JSON does. */
+  static const struct {
+    const char *in;
+    const char *out;
+  } kGeo[] = {
+      {"{\"latitude\":1.9,\"longitude\":-2.5}", "{\"geoPointValue\":{\"latitude\":1.9,\"longitude\":-2.5}}"},
+      {"{\"latitude\":0.0,\"longitude\":1.9}", "{\"geoPointValue\":{\"longitude\":1.9}}"},
+      {"{\"latitude\":1e-7,\"longitude\":0}", "{\"geoPointValue\":{\"latitude\":1e-7}}"},
+      {"{\"latitude\":-0.0,\"longitude\":0.0}", "{\"geoPointValue\":{\"latitude\":-0.0}}"},
+      {"{\"latitude\":0,\"longitude\":-0.0}", "{\"geoPointValue\":{\"longitude\":-0.0}}"},
+      {"{}", "{\"geoPointValue\":{}}"},
+  };
+  for (size_t i = 0U; i < sizeof(kGeo) / sizeof(kGeo[0]); i++) {
+    (void)snprintf(body, sizeof(body), "{\"fields\":{\"g\":{\"geoPointValue\":%s}}}", kGeo[i].in);
+    CHECK(mf_req(&e, "PATCH", FSC_DOCS "/dbl/g", "", body) == 200U);
+    if (!fsc_has(e.rb, kGeo[i].out)) fprintf(stderr, "  geo point %s: %.*s\n", kGeo[i].in, (int)e.rb.len, (const char *)e.rb.ptr);
+    CHECK(fsc_has(e.rb, kGeo[i].out));
+  }
+
+  /* A vector's dimensions. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/dbl/v", "",
+               "{\"fields\":{\"v\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+               "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.9},{\"doubleValue\":-0.0},"
+               "{\"doubleValue\":1e16},{\"doubleValue\":1e-7}]}}}}}}}") == 200U);
+  CHECK(fsc_has(e.rb, "{\"doubleValue\":1.9},{\"doubleValue\":-0.0},{\"doubleValue\":1e+16},{\"doubleValue\":1e-7}]"));
+
+  /* A commit's update is read back from its JSON text before it is applied: its doubles keep
+   * their value and sign there too. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":commit", "",
+               "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/dbl/c\",\"fields\":{\"z\":{\"doubleValue\":-0.0},"
+               "\"p\":{\"doubleValue\":7.120236347223045e-307},\"q\":{\"doubleValue\":1.9}}}}]}") == 200U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/dbl/c", "", NULL) == 200U);
+  CHECK(fsc_has(e.rb, "\"z\":{\"doubleValue\":-0.0}"));
+  CHECK(fsc_has(e.rb, "\"p\":{\"doubleValue\":7.120236347223045e-307}"));
+  CHECK(fsc_has(e.rb, "\"q\":{\"doubleValue\":1.9}"));
+
+  /* A query's document rows go through the same writer. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"dbl\"}]}}") == 200U);
+  CHECK(fsc_has(e.rb, "\"f00\":{\"doubleValue\":1.9}"));
+
+  /* The transcoder's echo of a double in a refused request. */
+  static const char *const kEchoIn[] = {"7.120236347223045e-307", "-0.0", "1e-7", "1.9"};
+  static const char *const kEchoOut[] = {"7.120236347223045e-307", "-0.0", "1e-7", "1.9"};
+  for (size_t i = 0U; i < sizeof(kEchoIn) / sizeof(kEchoIn[0]); i++) {
+    char want[512];
+    (void)snprintf(body, sizeof(body),
+                   "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":%s}}}}", kEchoIn[i]);
+    (void)snprintf(want, sizeof(want),
+                   "Invalid value at 'structured_query.where.field_filter.op' "
+                   "(type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), %s",
+                   kEchoOut[i]);
+    CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body) == 400U);
+    CHECK(mf_message_is(&e, want));
+  }
+  mf_env_destroy(&e);
+}
+
+/* `femu_json_write`, which Auth, Storage, App Check and Functions answer through, writes a double
+ * the same way serde_json does there (`serde_json::to_string`). */
+static FEMU_TEST_NOINLINE void test_mut_firestore_json_write_doubles(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  const size_t nd = sizeof(kMfDoubles) / sizeof(kMfDoubles[0]);
+  for (size_t i = 0U; i < nd; i++) {
+    femu_json_val_t v;
+    CHECK(femu_json_parse(femu_slice_from_cstr(kMfDoubles[i].in), &arena, &v) == FEMU_JSON_OK);
+    CHECK(v.kind == FEMU_JSON_DOUBLE);
+    femu_slice_t out;
+    CHECK(femu_json_write(&v, &arena, &out) == FEMU_JSON_OK);
+    if (!femu_slice_eq(out, femu_slice_from_cstr(kMfDoubles[i].out))) {
+      fprintf(stderr, "  femu_json_write %s: %.*s, want %s\n", kMfDoubles[i].in, (int)out.len, (const char *)out.ptr, kMfDoubles[i].out);
+    }
+    CHECK(femu_slice_eq(out, femu_slice_from_cstr(kMfDoubles[i].out)));
+  }
+  /* The shared formatter alone: finite values only, and a length that fits its buffer. */
+  char buf[FEMU_JSON_F64_MAX_BYTES];
+  CHECK(femu_json_format_f64(NAN, buf) == 0U);
+  CHECK(femu_json_format_f64(INFINITY, buf) == 0U);
+  CHECK(femu_json_format_f64(-INFINITY, buf) == 0U);
+  CHECK(femu_json_format_f64(-1.2345678901234567e-300, buf) == strlen("-1.2345678901234568e-300") &&
+        strcmp(buf, "-1.2345678901234568e-300") == 0);
+  CHECK(femu_json_format_f64(-0.000012345678901234567, buf) == strlen("-0.000012345678901234568") &&
+        strcmp(buf, "-0.000012345678901234568") == 0);
+  femu_arena_destroy(&arena);
 }

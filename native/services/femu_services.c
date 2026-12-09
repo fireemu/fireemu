@@ -969,9 +969,10 @@ static bool write_value_json(svc_buf_t *b, const femu_value_t *fv) {
         return sbuf_puts(b, fv->u.double_val < 0.0 ? "{\"doubleValue\":\"-Infinity\"}"
                                                    : "{\"doubleValue\":\"Infinity\"}");
       }
-      char tmp[96];
-      int n = snprintf(tmp, sizeof(tmp), "{\"doubleValue\":%.17g}", fv->u.double_val);
-      return sbuf_put(b, tmp, (size_t)n);
+      /* `rest/json.rs` value_to_json: `json!({"doubleValue": d})`, serde_json's shortest text. */
+      char num[FEMU_JSON_F64_MAX_BYTES];
+      size_t n = femu_json_format_f64(fv->u.double_val, num);
+      return n > 0U && sbuf_puts(b, "{\"doubleValue\":") && sbuf_put(b, num, n) && sbuf_put_byte(b, '}');
     }
     case FEMU_VAL_TIMESTAMP: {
       char rfc[FEMU_RFC3339_MAX_BYTES];
@@ -995,13 +996,22 @@ static bool write_value_json(svc_buf_t *b, const femu_value_t *fv) {
              sbuf_put_json_str(b, fv->u.slice_val) &&
              sbuf_put_byte(b, '}');
     case FEMU_VAL_GEOPOINT: {
-      char tmp[160];
-      int n = snprintf(tmp,
-                       sizeof(tmp),
-                       "{\"geoPointValue\":{\"latitude\":%.17g,\"longitude\":%.17g}}",
-                       fv->u.geopoint_val.latitude,
-                       fv->u.geopoint_val.longitude);
-      return sbuf_put(b, tmp, (size_t)n);
+      /* `rest/json.rs` value_to_json: a coordinate whose bits are zero is left out, as proto3 JSON
+       * leaves out a default value (`-0.0` is kept). */
+      const double coords[2] = {fv->u.geopoint_val.latitude, fv->u.geopoint_val.longitude};
+      static const char *const kNames[2] = {"\"latitude\":", "\"longitude\":"};
+      if (!sbuf_puts(b, "{\"geoPointValue\":{")) return false;
+      bool first = true;
+      for (size_t c = 0U; c < 2U; c++) {
+        if (coords[c] == 0.0 && !signbit(coords[c])) continue;
+        char num[FEMU_JSON_F64_MAX_BYTES];
+        size_t n = femu_json_format_f64(coords[c], num);
+        if (n == 0U || (!first && !sbuf_put_byte(b, ',')) || !sbuf_puts(b, kNames[c]) || !sbuf_put(b, num, n)) {
+          return false;
+        }
+        first = false;
+      }
+      return sbuf_puts(b, "}}");
     }
     case FEMU_VAL_ARRAY: {
       if (!sbuf_puts(b, "{\"arrayValue\":{")) return false;
@@ -1021,9 +1031,11 @@ static bool write_value_json(svc_buf_t *b, const femu_value_t *fv) {
       }
       for (size_t i = 0U; i < fv->u.vector_val.count; i++) {
         if (i > 0U && !sbuf_put_byte(b, ',')) return false;
-        char tmp[64];
-        int n = snprintf(tmp, sizeof(tmp), "{\"doubleValue\":%.17g}", fv->u.vector_val.dims[i]);
-        if (!sbuf_put(b, tmp, (size_t)n)) return false;
+        char num[FEMU_JSON_F64_MAX_BYTES];
+        size_t n = femu_json_format_f64(fv->u.vector_val.dims[i], num);
+        if (n == 0U || !sbuf_puts(b, "{\"doubleValue\":") || !sbuf_put(b, num, n) || !sbuf_put_byte(b, '}')) {
+          return false;
+        }
       }
       return sbuf_puts(b, "]}}}}}") ;
     }
@@ -9395,63 +9407,6 @@ static void fs_tc_bounded_puts(fs_tc_bounded_t *w, const char *text) {
   fs_tc_bounded_put(w, (const uint8_t *)text, strlen(text));
 }
 
-/* A finite double as the reference echoes it (serde_json's `Display`): the shortest digits that
- * read back as the same double, in plain notation from 1e-5 below 1e16 (`100.0`, `0.00001`),
- * otherwise in scientific notation with a signed exponent (`1e+16`, `1e-6`). */
-static size_t fs_format_f64_shortest(double v, char out[40]) {
-  if (v == 0.0) return (size_t)snprintf(out, 40U, "%s", signbit(v) ? "-0.0" : "0.0");
-  char sci[40];
-  // tmt:ignore[integer-threshold] 17 significant digits (prec 16) always read back as the same double
-  for (int prec = 0; prec <= 16; prec++) {
-    (void)snprintf(sci, sizeof(sci), "%.*e", prec, v);
-    if (strtod(sci, NULL) == v) break;
-  }
-  char digits[24];
-  size_t nd = 0U;
-  const char *p = sci;
-  bool neg = *p == '-';
-  if (neg) p++;
-  while (*p != '\0' && *p != 'e') {
-    // tmt:ignore[comparison-boundary,integer-threshold] %.*e writes no '/' or ':' and at most 17 digits, far below 23
-    if (*p >= '0' && *p <= '9' && nd < sizeof(digits)) digits[nd++] = *p;
-    p++;
-  }
-  long e10 = *p == 'e' ? strtol(p + 1, NULL, 10) : 0L;
-  // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the shortest digits never end in 0 (a shorter precision would read back), and 0.0 returns early
-  while (nd > 1U && digits[nd - 1U] == '0') nd--;
-  long length = (long)nd;
-  long k = e10 - (length - 1L);
-  long kk = length + k;
-  size_t n = 0U;
-  if (neg) out[n++] = '-';
-  if (k >= 0 && kk <= 16) {
-    for (long i = 0; i < length; i++) out[n++] = digits[i];
-    for (long i = 0; i < k; i++) out[n++] = '0';
-    out[n++] = '.';
-    out[n++] = '0';
-  } else if (kk > 0 && kk <= 16) {
-    for (long i = 0; i < length; i++) {
-      if (i == kk) out[n++] = '.';
-      out[n++] = digits[i];
-    }
-  // tmt:ignore[integer-threshold] kk == 1 with k < 0 is taken by the branch above
-  } else if (kk > -5 && kk <= 0) {
-    out[n++] = '0';
-    out[n++] = '.';
-    for (long i = 0; i < -kk; i++) out[n++] = '0';
-    for (long i = 0; i < length; i++) out[n++] = digits[i];
-  } else {
-    out[n++] = digits[0];
-    if (length > 1) {
-      out[n++] = '.';
-      for (long i = 1; i < length; i++) out[n++] = digits[i];
-    }
-    n += (size_t)snprintf(out + n, 40U - n, kk - 1L >= 0 ? "e+%ld" : "e%ld", kk - 1L);
-  }
-  out[n] = '\0';
-  return n;
-}
-
 /* Compact JSON of `v` as serde_json writes it (members in key order), within the echo bound. */
 static void fs_tc_echo_json(fs_tc_bounded_t *w, const femu_json_val_t *v) {
   if (w->cut) return;
@@ -9465,8 +9420,8 @@ static void fs_tc_echo_json(fs_tc_bounded_t *w, const femu_json_val_t *v) {
       return;
     }
     case FEMU_JSON_DOUBLE: {
-      char n[40];
-      (void)fs_format_f64_shortest(v->u.double_val, n);
+      char n[FEMU_JSON_F64_MAX_BYTES];
+      (void)femu_json_format_f64(v->u.double_val, n);
       fs_tc_bounded_puts(w, n);
       return;
     }
