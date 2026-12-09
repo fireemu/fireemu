@@ -1,0 +1,1146 @@
+#include "femu_config.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "femu_json.h"
+
+/* Reference `crates/fireemu/src/config.rs`: `KNOWN_TOP_LEVEL` (4834), `DAEMON_KEYS` (2819), `FUNCTIONS_KEYS` (2873),
+ * `AUTH_KEYS` (2889), `inspect_json` (6411-7200, the reading order kept here), `parse_daemon` (5404),
+ * `parse_app_check` (6199); the other sections' keys are those of `spec/config/fireemu.schema.json`. Messages are the
+ * reference's (`fireemu capabilities --config`, 0.79.0) except where this build says what it does not implement. */
+
+/* --- Messages --- */
+
+typedef struct {
+  femu_config_t *cfg;
+  char *err;
+  size_t err_cap;
+  femu_config_note_fn_t note;
+  void *note_ctx;
+} cfg_ctx_t;
+
+static bool cfg_fail(cfg_ctx_t *c, const char *fmt, ...) {
+  if (c->err != NULL && c->err_cap > 0U) {
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(c->err, c->err_cap, fmt, ap);
+    va_end(ap);
+  }
+  return false;
+}
+
+static void cfg_note(cfg_ctx_t *c, const char *fmt, ...) {
+  if (c->note == NULL) return;
+  char text[512];
+  va_list ap;
+  va_start(ap, fmt);
+  (void)vsnprintf(text, sizeof(text), fmt, ap);
+  va_end(ap);
+  c->note(c->note_ctx, text);
+}
+
+static void cfg_note_ignored(cfg_ctx_t *c, const char *section, femu_slice_t key) {
+  cfg_note(c, "%s%s%.*s is not implemented by femu_cli and is ignored", section, section[0] != '\0' ? "." : "",
+           (int)key.len, (const char *)key.ptr);
+}
+
+/* How the reference's shape check names a JSON value's kind (`found a string`). */
+static const char *kind_phrase(const femu_json_val_t *v) {
+  switch (v->kind) {
+    case FEMU_JSON_NULL:
+      return "null";
+    case FEMU_JSON_BOOL:
+      return "a boolean";
+    case FEMU_JSON_INT64:
+      return "an integer";
+    case FEMU_JSON_DOUBLE:
+      return "a number";
+    case FEMU_JSON_STRING:
+      return "a string";
+    case FEMU_JSON_ARRAY:
+      return "an array";
+    case FEMU_JSON_OBJECT:
+      break;
+  }
+  return "an object";
+}
+
+/* Text quoted as Rust's `{:?}` quotes a string: `"`, `\`, NUL, tab, newline and carriage return escaped, any other
+ * control character as `\u{..}`. Truncated to `cap`. */
+static void debug_quote(femu_slice_t s, char *out, size_t cap) {
+  size_t n = 0U;
+  if (cap < 3U) {
+    if (cap > 0U) out[0] = '\0';
+    return;
+  }
+  out[n++] = '"';
+  for (size_t i = 0U; i < s.len; i++) {
+    char esc[12];
+    uint8_t ch = s.ptr[i];
+    if (ch == '"') {
+      strcpy(esc, "\\\"");
+    } else if (ch == '\\') {
+      strcpy(esc, "\\\\");
+    } else if (ch == 0U) {
+      strcpy(esc, "\\0");
+    } else if (ch == '\t') {
+      strcpy(esc, "\\t");
+    } else if (ch == '\n') {
+      strcpy(esc, "\\n");
+    } else if (ch == '\r') {
+      strcpy(esc, "\\r");
+    } else if (ch < 0x20U || ch == 0x7FU) {
+      (void)snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)ch);
+    } else {
+      esc[0] = (char)ch;
+      esc[1] = '\0';
+    }
+    size_t k = strlen(esc);
+    if (n + k + 2U > cap) break;
+    memcpy(out + n, esc, k);
+    n += k;
+  }
+  out[n++] = '"';
+  out[n] = '\0';
+}
+
+/* --- Key sets --- */
+
+static bool key_in(femu_slice_t key, const char *const *set, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (femu_slice_eq(key, femu_slice_from_cstr(set[i]))) return true;
+  }
+  return false;
+}
+
+#define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
+
+static const char *const k_top_level[] = {
+    "$schema", "schemaVersion", "firebaseJson", "profile", "productionExact", "bind", "network", "projects",
+    "limits", "firestore", "rules", "auth", "appCheck", "storage", "events", "pubsub", "database", "hosting",
+    "eventarc", "scheduler", "functions", "remoteConfig", "trace", "daemon"};
+static const char *const k_daemon_keys[] = {
+    "firestorePort", "storagePort", "httpPort", "functionsPort", "hostingPort", "eventarcPort", "tasksPort",
+    "pubsubPort", "databasePort", "hubPort", "uiPort", "loggingPort", "clockStart", "clock", "callerTimes", "seed",
+    "authProject", "authProjectNumbers"};
+static const char *const k_functions_keys[] = {
+    "manifest", "source", "runner", "maxGlobalConcurrency", "unservedTriggers", "isolation", "authBlockingToken",
+    "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
+static const char *const k_auth_keys[] = {
+    "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
+    "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "idpSigners", "idpAssertions", "providers", "totp", "mfa",
+    "authorizedDomains", "multiTenant", "tenants", "tenantIdFormat", "secretMaterialization",
+    "forwardInboundCredentials", "improvedEmailPrivacy", "logActionCodes", "passwordPolicy",
+    "passwordPolicyOverrides", "signIn", "client", "configOverrides", "blockingFunctions", "quota",
+    "quotaSimulation"};
+static const char *const k_firestore_keys[] = {
+    "apiMode", "databaseCreateTime", "deletedDatabaseIdCooldownSeconds", "edition", "enforceLimits", "explain",
+    "history", "indexFile", "listenStreamLifetime", "location", "missingIndexes", "pipeline", "rules",
+    "textIndexDefinitionFile", "textSearch", "ttlSweepIntervalSeconds"};
+static const char *const k_storage_keys[] = {
+    "buckets", "bufferedBodyBudgetBytes", "cors", "defaultBucket", "maxObjectBytes", "maxStoredBytes", "mode",
+    "objectNameNormalization", "persistence", "publicBuckets", "rules", "signedUrlKeys", "spillObjectBytes",
+    "undeclaredBuckets"};
+static const char *const k_rules_keys[] = {"compiledSize", "denialLog", "diagnostics", "executionMode",
+                                           "runtimeBudgets", "source", "staticLimitChecks"};
+static const char *const k_appcheck_keys[] = {"enabled", "tokenSigning", "tokenTtlSeconds", "apps",
+                                              "services", "debugTokens", "storageServerRequests"};
+
+/* Sections this build reads nothing from: each key the reference knows is noted, any other refused. */
+typedef struct {
+  const char *name;
+  const char *const *keys;
+  size_t count;
+} cfg_section_t;
+
+static const char *const k_network_keys[] = {"allowNonLoopbackHosts", "allowedHosts"};
+static const char *const k_projects_keys[] = {"requireDemoPrefix", "unknownProjects"};
+static const char *const k_limits_keys[] = {"catalog", "enforcement", "firestorePlan", "perLimitWarningThresholds",
+                                            "queryCatalog", "quotaAccounting", "rulesCatalog", "warningThresholds",
+                                            "warningsAsErrors"};
+static const char *const k_trace_keys[] = {"canonical", "enabled"};
+static const char *const k_events_keys[] = {"delivery", "maxAttempts"};
+static const char *const k_scheduler_keys[] = {"catchUp", "clock", "defaultTimeZone", "maxCatchUpRuns", "overlap"};
+static const char *const k_eventarc_keys[] = {"authentication", "oauthCredentials"};
+static const char *const k_pubsub_keys[] = {"pushMinimumRedeliveryIntervalMillis", "projectNumbers", "authentication",
+                                            "deadLetterAuthorization", "restNegativeCache"};
+static const char *const k_database_keys[] = {"defaultAccess"};
+static const char *const k_hosting_keys[] = {"cacheControl", "clientCountry"};
+static const char *const k_remote_config_keys[] = {"updateUser"};
+
+/* In the reference's reading order around the sections this build reads. */
+static const cfg_section_t k_sections_before_firestore[] = {
+    {"limits", k_limits_keys, COUNT_OF(k_limits_keys)},
+    {"network", k_network_keys, COUNT_OF(k_network_keys)},
+};
+static const cfg_section_t k_sections_after_firestore[] = {
+    {"projects", k_projects_keys, COUNT_OF(k_projects_keys)},
+};
+static const cfg_section_t k_sections_after_functions[] = {
+    {"events", k_events_keys, COUNT_OF(k_events_keys)},
+    {"eventarc", k_eventarc_keys, COUNT_OF(k_eventarc_keys)},
+    {"pubsub", k_pubsub_keys, COUNT_OF(k_pubsub_keys)},
+    {"database", k_database_keys, COUNT_OF(k_database_keys)},
+    {"hosting", k_hosting_keys, COUNT_OF(k_hosting_keys)},
+    {"scheduler", k_scheduler_keys, COUNT_OF(k_scheduler_keys)},
+    {"remoteConfig", k_remote_config_keys, COUNT_OF(k_remote_config_keys)},
+    {"trace", k_trace_keys, COUNT_OF(k_trace_keys)},
+};
+
+static const femu_json_val_t *member(const femu_json_val_t *obj, const char *name) {
+  return femu_json_object_get(obj, femu_slice_from_cstr(name));
+}
+
+/* Refuses the first member of `obj` the reference does not know (`unknown config key <section>.<key>`). */
+static bool check_known(cfg_ctx_t *c, const char *section, const femu_json_val_t *obj, const char *const *keys,
+                        size_t count) {
+  for (size_t i = 0U; i < obj->u.object_val.count; i++) {
+    femu_slice_t key = obj->u.object_val.members[i].key;
+    if (!key_in(key, keys, count)) {
+      return cfg_fail(c, "unknown config key %s.%.*s", section, (int)key.len, (const char *)key.ptr);
+    }
+  }
+  return true;
+}
+
+/* Notes every member of `obj` outside `implemented`. */
+static void note_unimplemented(cfg_ctx_t *c, const char *section, const femu_json_val_t *obj,
+                               const char *const *implemented, size_t count) {
+  for (size_t i = 0U; i < obj->u.object_val.count; i++) {
+    femu_slice_t key = obj->u.object_val.members[i].key;
+    if (!key_in(key, implemented, count)) cfg_note_ignored(c, section, key);
+  }
+}
+
+static bool read_unimplemented_section(cfg_ctx_t *c, const femu_json_val_t *root, const cfg_section_t *s) {
+  const femu_json_val_t *v = member(root, s->name);
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object, found %s", s->name, kind_phrase(v));
+  if (!check_known(c, s->name, v, s->keys, s->count)) return false;
+  note_unimplemented(c, s->name, v, NULL, 0U);
+  return true;
+}
+
+/* A path a configuration names: a non-empty string without control characters that fits `FEMU_CONFIG_MAX_PATH`. */
+static bool read_path(cfg_ctx_t *c, const char *name, const femu_json_val_t *v, char out[FEMU_CONFIG_MAX_PATH]) {
+  if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s must be a string, found %s", name, kind_phrase(v));
+  femu_slice_t s = v->u.str_val;
+  if (s.len == 0U) return cfg_fail(c, "%s must not be empty", name);
+  if (s.len >= FEMU_CONFIG_MAX_PATH) return cfg_fail(c, "%s is longer than %u bytes", name, FEMU_CONFIG_MAX_PATH - 1U);
+  for (size_t i = 0U; i < s.len; i++) {
+    if (s.ptr[i] < 0x20U || s.ptr[i] == 0x7FU) return cfg_fail(c, "%s must be a path without control characters", name);
+  }
+  memcpy(out, s.ptr, s.len);
+  out[s.len] = '\0';
+  return true;
+}
+
+/* --- Sections --- */
+
+static bool read_profile(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *v = member(root, "profile");
+  if (v != NULL) {
+    if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "profile must be a string");
+    femu_profile_kind_t kind;
+    if (!femu_profile_parse(v->u.str_val, &kind)) {
+      if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("firebase"))) {
+        return cfg_fail(c,
+                        "profile \"firebase\" was renamed to \"emulator\" in fireemu 0.7.0; the profiles are \"strict\" "
+                        "(production behaviour, the default) and \"emulator\" (the pinned official emulators)");
+      }
+      char quoted[160];
+      debug_quote(v->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "unknown profile %s", quoted);
+    }
+    femu_profile_set(p, kind);
+    femu_profile_set_production_exact(p, false);
+  }
+  v = member(root, "productionExact");
+  if (v != NULL) {
+    if (v->kind != FEMU_JSON_BOOL) return cfg_fail(c, "productionExact must be a boolean");
+    if (v->u.bool_val && p->kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "productionExact requires the strict profile");
+    }
+    femu_profile_set_production_exact(p, v->u.bool_val);
+  }
+  return true;
+}
+
+static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *fs = member(root, "firestore");
+  if (fs == NULL) return true;
+  if (fs->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "firestore must be an object, found %s", kind_phrase(fs));
+  if (!check_known(c, "firestore", fs, k_firestore_keys, COUNT_OF(k_firestore_keys))) return false;
+  const femu_json_val_t *rules = member(fs, "rules");
+  if (rules != NULL && rules->kind != FEMU_JSON_STRING) {
+    return cfg_fail(c, "firestore.rules must be a string, found %s", kind_phrase(rules));
+  }
+  for (size_t i = 0U; i < fs->u.object_val.count; i++) {
+    femu_slice_t key = fs->u.object_val.members[i].key;
+    if (femu_slice_eq(key, femu_slice_from_cstr("rules"))) {
+      cfg_note(c, "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or "
+                  "firestore.rules in firebase.json)");
+    } else {
+      cfg_note_ignored(c, "firestore", key);
+    }
+  }
+  return true;
+}
+
+static bool read_port(cfg_ctx_t *c, const femu_json_val_t *d, const char *name, bool *has, uint16_t *port) {
+  const femu_json_val_t *v = member(d, name);
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_INT64) return cfg_fail(c, "daemon.%s must be an integer, found %s", name, kind_phrase(v));
+  if (v->u.int64_val < 0) return cfg_fail(c, "daemon.%s must be at least 0", name);
+  if (v->u.int64_val > 65535) return cfg_fail(c, "daemon.%s must be at most 65535", name);
+  *has = true;
+  *port = (uint16_t)v->u.int64_val;
+  return true;
+}
+
+static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_config_t *cfg = c->cfg;
+  const femu_json_val_t *d = member(root, "daemon");
+  if (d == NULL) return true;
+  if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon must be an object");
+  if (!check_known(c, "daemon", d, k_daemon_keys, COUNT_OF(k_daemon_keys))) return false;
+  if (member(d, "eventarcPort") != NULL) return cfg_fail(c, "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)");
+  if (member(d, "tasksPort") != NULL) return cfg_fail(c, "daemon.tasksPort: femu_cli has no Cloud Tasks emulator (unsupported)");
+  if (!read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
+      !read_port(c, d, "firestorePort", &cfg->has_firestore_port, &cfg->firestore_port) ||
+      !read_port(c, d, "httpPort", &cfg->has_http_port, &cfg->http_port) ||
+      !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port)) {
+    return false;
+  }
+  const femu_json_val_t *start = member(d, "clockStart");
+  if (start != NULL) {
+    if (start->kind != FEMU_JSON_STRING) return cfg_fail(c, "daemon.clockStart must be an RFC 3339 time string");
+    size_t at = 0U;
+    if (femu_parse_rfc3339(start->u.str_val, &cfg->clock_start, &at) != FEMU_CLOCK_OK) {
+      return cfg_fail(c, "daemon.clockStart: invalid RFC 3339 timestamp at byte %zu", at);
+    }
+    cfg->has_clock_start = true;
+  }
+  /* `clock_frozen`: `daemon.clock` decides; without it a pinned start stands still. */
+  cfg->clock_frozen = cfg->has_clock_start;
+  const femu_json_val_t *mode = member(d, "clock");
+  if (mode != NULL) {
+    if (mode->kind == FEMU_JSON_STRING && femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("realtime"))) {
+      cfg->clock_frozen = false;
+    } else if (mode->kind == FEMU_JSON_STRING && femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("frozen"))) {
+      cfg->clock_frozen = true;
+    } else {
+      return cfg_fail(c, "daemon.clock must be \"realtime\" or \"frozen\"");
+    }
+  }
+  static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "clockStart",
+                                       "clock"};
+  note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
+  return true;
+}
+
+static bool read_rules(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *r = member(root, "rules");
+  if (r == NULL) return true;
+  if (r->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "rules must be an object, found %s", kind_phrase(r));
+  if (!check_known(c, "rules", r, k_rules_keys, COUNT_OF(k_rules_keys))) return false;
+  const femu_json_val_t *source = member(r, "source");
+  if (source != NULL && !read_path(c, "rules.source", source, c->cfg->rules_source)) return false;
+  static const char *const k_read[] = {"source"};
+  note_unimplemented(c, "rules", r, k_read, COUNT_OF(k_read));
+  return true;
+}
+
+static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *s = member(root, "storage");
+  if (s == NULL) return true;
+  if (s->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "storage must be an object, found %s", kind_phrase(s));
+  if (!check_known(c, "storage", s, k_storage_keys, COUNT_OF(k_storage_keys))) return false;
+  const femu_json_val_t *rules = member(s, "rules");
+  if (rules != NULL && !read_path(c, "storage.rules", rules, c->cfg->storage_rules)) return false;
+  const femu_json_val_t *v = member(s, "undeclaredBuckets");
+  if (v != NULL) {
+    static const char *const k_modes[] = {"create", "warn", "refuse"};
+    size_t mode = COUNT_OF(k_modes);
+    for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_modes); i++) {
+      if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr(k_modes[i]))) mode = i;
+    }
+    if (mode == COUNT_OF(k_modes)) return cfg_fail(c, "storage.undeclaredBuckets must be \"create\", \"warn\" or \"refuse\"");
+    /* The emulator profile creates every bucket on first use, as the official emulator does. */
+    if (mode != 0U && p->kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "storage.undeclaredBuckets \"%s\" requires the strict profile", k_modes[mode]);
+    }
+    p->undeclared_buckets = (femu_undeclared_buckets_t)mode;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS;
+  }
+  static const char *const k_read[] = {"rules", "undeclaredBuckets"};
+  note_unimplemented(c, "storage", s, k_read, COUNT_OF(k_read));
+  return true;
+}
+
+static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *f = member(root, "functions");
+  if (f == NULL) return true;
+  if (f->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions must be an object, found %s", kind_phrase(f));
+  if (!check_known(c, "functions", f, k_functions_keys, COUNT_OF(k_functions_keys))) return false;
+  const femu_json_val_t *v = member(f, "taskNameReuse");
+  if (v != NULL) {
+    static const char *const k_modes[] = {"retained", "immediate", "production"};
+    size_t mode = COUNT_OF(k_modes);
+    for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_modes); i++) {
+      if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr(k_modes[i]))) mode = i;
+    }
+    if (mode == COUNT_OF(k_modes)) {
+      return cfg_fail(c, "functions.taskNameReuse must be \"retained\", \"immediate\" or \"production\"");
+    }
+    if (mode == 2U && p->kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "functions.taskNameReuse \"production\" requires the strict profile");
+    }
+    p->functions_task_name_reuse = (femu_task_name_reuse_t)mode;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE;
+  }
+  const femu_json_val_t *source = member(f, "source");
+  if (source != NULL && !read_path(c, "functions.source", source, c->cfg->functions_source)) return false;
+  static const char *const k_read[] = {"source", "taskNameReuse"};
+  note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
+  return true;
+}
+
+static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *a = member(root, "auth");
+  if (a == NULL) return true;
+  if (a->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth must be an object");
+  if (!check_known(c, "auth", a, k_auth_keys, COUNT_OF(k_auth_keys))) return false;
+  const femu_json_val_t *privacy = member(a, "improvedEmailPrivacy");
+  if (privacy != NULL) {
+    if (privacy->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.improvedEmailPrivacy must be a boolean");
+    p->auth_improved_email_privacy = privacy->u.bool_val;
+    p->auth_improved_email_privacy_explicit = true;
+  }
+  static const char *const k_read[] = {"improvedEmailPrivacy"};
+  note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
+  return true;
+}
+
+/* The `appCheck` block: its own keys and the two switches the profile reports are checked here; the rest of it is
+ * checked by the App Check service when the server starts (`femu_appcheck_configure`). */
+static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *ac = member(root, "appCheck");
+  if (ac == NULL) return true;
+  if (ac->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "appCheck must be an object");
+  for (size_t i = 0U; i < ac->u.object_val.count; i++) {
+    femu_slice_t key = ac->u.object_val.members[i].key;
+    if (!key_in(key, k_appcheck_keys, COUNT_OF(k_appcheck_keys))) {
+      return cfg_fail(c, "unknown config key appCheck.%.*s", (int)key.len, (const char *)key.ptr);
+    }
+  }
+  const femu_json_val_t *enabled = member(ac, "enabled");
+  if (enabled != NULL && enabled->kind != FEMU_JSON_BOOL) return cfg_fail(c, "appCheck.enabled must be a boolean");
+  /* A block asks for production's rule (registered tokens) unless it says otherwise. */
+  femu_appcheck_debug_tokens_t tokens = FEMU_APPCHECK_DEBUG_TOKENS_REGISTERED;
+  const femu_json_val_t *dt = member(ac, "debugTokens");
+  if (dt != NULL) {
+    if (dt->kind == FEMU_JSON_STRING && femu_slice_eq(dt->u.str_val, femu_slice_from_cstr("any"))) {
+      tokens = FEMU_APPCHECK_DEBUG_TOKENS_ANY;
+    } else if (!(dt->kind == FEMU_JSON_STRING && femu_slice_eq(dt->u.str_val, femu_slice_from_cstr("registered")))) {
+      return cfg_fail(c, "appCheck.debugTokens must be \"any\" or \"registered\"");
+    }
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS;
+  }
+  p->appcheck_debug_tokens = tokens;
+  p->appcheck_block = true;
+  femu_slice_t block;
+  if (femu_json_write(ac, arena, &block) != FEMU_JSON_OK) return cfg_fail(c, "out of memory");
+  static const char k_head[] = "{\"appCheck\":";
+  size_t n = sizeof(k_head) - 1U + block.len + 1U;
+  char *doc = (char *)malloc(n + 1U);
+  if (doc == NULL) return cfg_fail(c, "out of memory");
+  memcpy(doc, k_head, sizeof(k_head) - 1U);
+  memcpy(doc + sizeof(k_head) - 1U, block.ptr, block.len);
+  doc[n - 1U] = '}';
+  doc[n] = '\0';
+  c->cfg->appcheck_json = doc;
+  return true;
+}
+
+static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+  if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
+  for (size_t i = 0U; i < root->u.object_val.count; i++) {
+    femu_slice_t key = root->u.object_val.members[i].key;
+    if (!key_in(key, k_top_level, COUNT_OF(k_top_level))) {
+      char quoted[160];
+      debug_quote(key, quoted, sizeof(quoted));
+      return cfg_fail(c, "unknown config key %s", quoted);
+    }
+  }
+  const femu_json_val_t *version = member(root, "schemaVersion");
+  if (version == NULL || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) {
+    return cfg_fail(c, "schemaVersion must be 1");
+  }
+  if (!read_profile(c, root)) return false;
+  for (size_t i = 0U; i < COUNT_OF(k_sections_before_firestore); i++) {
+    if (!read_unimplemented_section(c, root, &k_sections_before_firestore[i])) return false;
+  }
+  if (!read_firestore(c, root)) return false;
+  for (size_t i = 0U; i < COUNT_OF(k_sections_after_firestore); i++) {
+    if (!read_unimplemented_section(c, root, &k_sections_after_firestore[i])) return false;
+  }
+  if (!read_daemon(c, root) || !read_rules(c, root) || !read_storage(c, root) || !read_functions(c, root)) return false;
+  for (size_t i = 0U; i < COUNT_OF(k_sections_after_functions); i++) {
+    if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
+  }
+  if (!read_auth(c, root) || !read_appcheck(c, root, arena)) return false;
+  static const char *const k_noted[] = {"bind", "firebaseJson"};
+  for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
+    if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
+  }
+  return true;
+}
+
+void femu_config_destroy(femu_config_t *cfg) {
+  free(cfg->appcheck_json);
+  cfg->appcheck_json = NULL;
+}
+
+bool femu_config_parse(femu_slice_t text,
+                       bool is_toml,
+                       const char *label,
+                       femu_config_t *out,
+                       femu_config_note_fn_t note,
+                       void *note_ctx,
+                       char *err,
+                       size_t err_cap) {
+  memset(out, 0, sizeof(*out));
+  femu_profile_init(&out->profile);
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
+  if (text.len > FEMU_CONFIG_MAX_BYTES) return cfg_fail(&c, "config is larger than %u bytes", FEMU_CONFIG_MAX_BYTES);
+  if (text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) return cfg_fail(&c, "config holds a NUL byte");
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 65536U)) return cfg_fail(&c, "out of memory");
+  femu_slice_t json = text;
+  bool ok = true;
+  if (is_toml) {
+    if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
+      ok = cfg_fail(&c, "config is not UTF-8");
+    } else {
+      ok = femu_config_toml_to_json(text, label, &arena, &json, err, err_cap);
+    }
+  }
+  femu_json_val_t root;
+  femu_json_parse_opts_t opts = {32U, false};
+  if (ok && femu_json_parse_ex(json, &arena, opts, &root, NULL) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
+  if (ok) ok = read_document(&c, &root, &arena);
+  femu_arena_destroy(&arena);
+  if (!ok) femu_config_destroy(out);
+  return ok;
+}
+
+static bool ends_with_toml(const char *path) {
+  size_t n = strlen(path);
+  if (n < 5U) return false;
+  const char *ext = path + n - 5U;
+  static const char k_ext[] = ".toml";
+  for (size_t i = 0U; i < 5U; i++) {
+    char ch = ext[i];
+    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    if (ch != k_ext[i]) return false;
+  }
+  return true;
+}
+
+bool femu_config_load(const char *path,
+                      femu_config_t *out,
+                      femu_config_note_fn_t note,
+                      void *note_ctx,
+                      char *err,
+                      size_t err_cap) {
+  memset(out, 0, sizeof(*out));
+  femu_profile_init(&out->profile);
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
+  FILE *fp = fopen(path, "rb");
+  if (fp == NULL) return cfg_fail(&c, "cannot read: %s", strerror(errno));
+  char *buf = (char *)malloc((size_t)FEMU_CONFIG_MAX_BYTES + 1U);
+  if (buf == NULL) {
+    fclose(fp);
+    return cfg_fail(&c, "out of memory");
+  }
+  size_t n = fread(buf, 1U, (size_t)FEMU_CONFIG_MAX_BYTES + 1U, fp);
+  bool read_failed = ferror(fp) != 0;
+  fclose(fp);
+  bool ok = read_failed ? cfg_fail(&c, "cannot read: I/O error")
+                        : femu_config_parse(femu_slice_from_bytes((const uint8_t *)buf, n), ends_with_toml(path), path,
+                                            out, note, note_ctx, err, err_cap);
+  free(buf);
+  return ok;
+}
+
+/* --- TOML subset --- */
+
+#define TOML_MAX_DEPTH 32U
+
+typedef struct toml_node {
+  femu_slice_t key;
+  bool is_table;
+  bool header_defined;     /* opened by its own `[header]` */
+  femu_slice_t value_json; /* a leaf's value */
+  struct toml_node *first;
+  struct toml_node *last;
+  struct toml_node *next;
+} toml_node_t;
+
+/* A growable output buffer (heap; copied into the arena when done). */
+typedef struct {
+  char *buf;
+  size_t len;
+  size_t cap;
+  bool oom;
+} toml_buf_t;
+
+static void tb_put(toml_buf_t *b, const void *src, size_t n) {
+  if (b->oom || n == 0U) return;
+  if (b->len + n + 1U > b->cap) {
+    size_t cap = b->cap == 0U ? 256U : b->cap;
+    while (cap < b->len + n + 1U) cap *= 2U;
+    char *nb = (char *)realloc(b->buf, cap);
+    if (nb == NULL) {
+      b->oom = true;
+      return;
+    }
+    b->buf = nb;
+    b->cap = cap;
+  }
+  memcpy(b->buf + b->len, src, n);
+  b->len += n;
+  b->buf[b->len] = '\0';
+}
+
+static void tb_puts(toml_buf_t *b, const char *s) {
+  tb_put(b, s, strlen(s));
+}
+
+/* `bytes` as a JSON string (they are valid UTF-8: the document was checked). */
+static void tb_put_json_string(toml_buf_t *b, femu_slice_t bytes) {
+  tb_puts(b, "\"");
+  for (size_t i = 0U; i < bytes.len; i++) {
+    uint8_t ch = bytes.ptr[i];
+    if (ch == '"' || ch == '\\') {
+      char esc[2] = {'\\', (char)ch};
+      tb_put(b, esc, 2U);
+    } else if (ch < 0x20U || ch == 0x7FU) {
+      char esc[8];
+      (void)snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)ch);
+      tb_puts(b, esc);
+    } else {
+      tb_put(b, &ch, 1U);
+    }
+  }
+  tb_puts(b, "\"");
+}
+
+typedef struct {
+  const uint8_t *s;
+  size_t len;
+  size_t pos;
+  const char *label;
+  char *err;
+  size_t err_cap;
+  femu_arena_t *arena;
+  bool failed;
+} toml_t;
+
+static bool toml_fail_at(toml_t *t, size_t at, const char *fmt, ...) {
+  if (t->failed) return false;
+  t->failed = true;
+  size_t line = 1U, col = 1U;
+  for (size_t i = 0U; i < at && i < t->len; i++) {
+    if (t->s[i] == '\n') {
+      line++;
+      col = 1U;
+    } else {
+      col++;
+    }
+  }
+  if (t->err != NULL && t->err_cap > 0U) {
+    char why[256];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(why, sizeof(why), fmt, ap);
+    va_end(ap);
+    (void)snprintf(t->err, t->err_cap, "%s:%zu:%zu: %s", t->label, line, col, why);
+  }
+  return false;
+}
+
+static int toml_peek(const toml_t *t, size_t ahead) {
+  return t->pos + ahead < t->len ? (int)t->s[t->pos + ahead] : -1;
+}
+
+static void toml_skip_spaces(toml_t *t) {
+  while (t->pos < t->len && (t->s[t->pos] == ' ' || t->s[t->pos] == '\t')) t->pos++;
+}
+
+/* Spaces, a comment, and then the end of the line (or of the document). */
+static bool toml_end_of_line(toml_t *t) {
+  toml_skip_spaces(t);
+  if (toml_peek(t, 0U) == '#') {
+    while (t->pos < t->len && t->s[t->pos] != '\n') t->pos++;
+  }
+  if (toml_peek(t, 0U) == '\r' && toml_peek(t, 1U) == '\n') t->pos++;
+  if (t->pos < t->len && t->s[t->pos] != '\n') return toml_fail_at(t, t->pos, "expected the end of the line");
+  if (t->pos < t->len) t->pos++;
+  return true;
+}
+
+/* Spaces, newlines and comments (inside an array). */
+static void toml_skip_blank(toml_t *t) {
+  for (;;) {
+    toml_skip_spaces(t);
+    int ch = toml_peek(t, 0U);
+    if (ch == '#') {
+      while (t->pos < t->len && t->s[t->pos] != '\n') t->pos++;
+    } else if (ch == '\n' || ch == '\r') {
+      t->pos++;
+    } else {
+      return;
+    }
+  }
+}
+
+static int hex_value(uint8_t ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+static void put_utf8(toml_buf_t *b, uint32_t cp) {
+  uint8_t u[4];
+  size_t n;
+  if (cp < 0x80U) {
+    u[0] = (uint8_t)cp;
+    n = 1U;
+  } else if (cp < 0x800U) {
+    u[0] = (uint8_t)(0xC0U | (cp >> 6));
+    u[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+    n = 2U;
+  } else if (cp < 0x10000U) {
+    u[0] = (uint8_t)(0xE0U | (cp >> 12));
+    u[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+    u[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    n = 3U;
+  } else {
+    u[0] = (uint8_t)(0xF0U | (cp >> 18));
+    u[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
+    u[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+    u[3] = (uint8_t)(0x80U | (cp & 0x3FU));
+    n = 4U;
+  }
+  tb_put(b, u, n);
+}
+
+/* A basic (`"`) or literal (`'`) string on one line, decoded into `out` (arena). */
+static bool toml_string(toml_t *t, femu_slice_t *out) {
+  size_t start = t->pos;
+  uint8_t quote = t->s[t->pos];
+  if (toml_peek(t, 1U) == quote && toml_peek(t, 2U) == quote) {
+    return toml_fail_at(t, start, "multi-line strings are not supported");
+  }
+  t->pos++;
+  toml_buf_t b = {NULL, 0U, 0U, false};
+  for (;;) {
+    if (t->pos >= t->len || t->s[t->pos] == '\n') {
+      free(b.buf);
+      return toml_fail_at(t, start, "unterminated string");
+    }
+    uint8_t ch = t->s[t->pos];
+    if (ch == quote) {
+      t->pos++;
+      break;
+    }
+    if ((ch < 0x20U && ch != '\t') || ch == 0x7FU) {
+      free(b.buf);
+      return toml_fail_at(t, start, "control character in a string");
+    }
+    if (ch == '\\' && quote == '"') {
+      int e = toml_peek(t, 1U);
+      static const char k_simple[] = "btnfr\"\\";
+      static const char k_value[] = "\b\t\n\f\r\"\\";
+      const char *hit = e > 0 ? strchr(k_simple, e) : NULL;
+      if (hit != NULL) {
+        char v = k_value[hit - k_simple];
+        tb_put(&b, &v, 1U);
+        t->pos += 2U;
+        continue;
+      }
+      size_t digits = e == 'u' ? 4U : (e == 'U' ? 8U : 0U);
+      uint32_t cp = 0U;
+      bool good = digits > 0U && t->pos + 2U + digits <= t->len;
+      for (size_t i = 0U; good && i < digits; i++) {
+        int h = hex_value(t->s[t->pos + 2U + i]);
+        if (h < 0) good = false;
+        else cp = (cp << 4) | (uint32_t)h;
+      }
+      if (!good || cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+        free(b.buf);
+        return toml_fail_at(t, start, "invalid escape");
+      }
+      put_utf8(&b, cp);
+      t->pos += 2U + digits;
+      continue;
+    }
+    tb_put(&b, &ch, 1U);
+    t->pos++;
+  }
+  if (b.oom) {
+    free(b.buf);
+    return toml_fail_at(t, start, "out of memory");
+  }
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(t->arena, b.len + 1U);
+  if (dst == NULL) {
+    free(b.buf);
+    return toml_fail_at(t, start, "out of memory");
+  }
+  if (b.len > 0U) memcpy(dst, b.buf, b.len);
+  free(b.buf);
+  *out = femu_slice_from_bytes(dst, b.len);
+  return true;
+}
+
+static bool is_bare_key_char(int ch) {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+}
+
+#define TOML_MAX_KEY_PARTS 16U
+
+/* A dotted key: up to `TOML_MAX_KEY_PARTS` bare or quoted parts. */
+static bool toml_key(toml_t *t, femu_slice_t *parts, size_t *count) {
+  *count = 0U;
+  for (;;) {
+    toml_skip_spaces(t);
+    int ch = toml_peek(t, 0U);
+    femu_slice_t part;
+    if (ch == '"' || ch == '\'') {
+      if (!toml_string(t, &part)) return false;
+    } else {
+      size_t s = t->pos;
+      while (is_bare_key_char(toml_peek(t, 0U))) t->pos++;
+      if (t->pos == s) return toml_fail_at(t, s, "expected a key");
+      part = femu_slice_from_bytes(t->s + s, t->pos - s);
+    }
+    if (*count == TOML_MAX_KEY_PARTS) return toml_fail_at(t, t->pos, "key has too many parts");
+    parts[(*count)++] = part;
+    toml_skip_spaces(t);
+    if (toml_peek(t, 0U) != '.') return true;
+    t->pos++;
+  }
+}
+
+static toml_node_t *node_new(toml_t *t, femu_slice_t key, bool is_table) {
+  toml_node_t *n = (toml_node_t *)femu_arena_alloc(t->arena, sizeof(toml_node_t));
+  if (n == NULL) return NULL;
+  memset(n, 0, sizeof(*n));
+  n->key = key;
+  n->is_table = is_table;
+  return n;
+}
+
+static toml_node_t *node_child(toml_node_t *table, femu_slice_t key) {
+  for (toml_node_t *n = table->first; n != NULL; n = n->next) {
+    if (femu_slice_eq(n->key, key)) return n;
+  }
+  return NULL;
+}
+
+static void node_append(toml_node_t *table, toml_node_t *child) {
+  if (table->last == NULL) table->first = child;
+  else table->last->next = child;
+  table->last = child;
+}
+
+/* `parts[0..count)` joined with dots, for messages. */
+static void key_name(const femu_slice_t *parts, size_t count, char *out, size_t cap) {
+  size_t n = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < count; i++) {
+    int k = snprintf(out + n, cap - n, "%s%.*s", i > 0U ? "." : "", (int)parts[i].len, (const char *)parts[i].ptr);
+    if (k < 0 || (size_t)k >= cap - n) return;
+    n += (size_t)k;
+  }
+}
+
+/* The table `parts[0..count)` names below `root`, made as needed; `NULL` (after failing) when a part is a value. */
+static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const femu_slice_t *parts, size_t count, size_t at) {
+  toml_node_t *cur = root;
+  for (size_t i = 0U; i < count; i++) {
+    toml_node_t *next = node_child(cur, parts[i]);
+    if (next == NULL) {
+      next = node_new(t, parts[i], true);
+      if (next == NULL) {
+        (void)toml_fail_at(t, at, "out of memory");
+        return NULL;
+      }
+      node_append(cur, next);
+    } else if (!next->is_table) {
+      char name[256];
+      key_name(parts, i + 1U, name, sizeof(name));
+      (void)toml_fail_at(t, at, "%s is not a table", name);
+      return NULL;
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth);
+static bool toml_serialize(const toml_node_t *table, toml_buf_t *out);
+
+/* An inline table on one line, serialized at once (it cannot be extended later). */
+static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
+  t->pos++;
+  toml_node_t *root = node_new(t, femu_slice_from_bytes(NULL, 0U), true);
+  if (root == NULL) return toml_fail_at(t, t->pos, "out of memory");
+  toml_skip_spaces(t);
+  if (toml_peek(t, 0U) == '}') {
+    t->pos++;
+    return toml_serialize(root, out);
+  }
+  for (;;) {
+    toml_skip_spaces(t);
+    if (t->pos >= t->len || t->s[t->pos] == '\n' || t->s[t->pos] == '\r') {
+      return toml_fail_at(t, t->pos, "unterminated inline table");
+    }
+    size_t key_at = t->pos;
+    femu_slice_t parts[TOML_MAX_KEY_PARTS];
+    size_t count = 0U;
+    if (!toml_key(t, parts, &count)) return false;
+    if (toml_peek(t, 0U) != '=') return toml_fail_at(t, t->pos, "expected =");
+    t->pos++;
+    toml_skip_spaces(t);
+    toml_buf_t value = {NULL, 0U, 0U, false};
+    if (!toml_value(t, &value, depth)) {
+      free(value.buf);
+      return false;
+    }
+    toml_node_t *table = toml_walk(t, root, parts, count - 1U, key_at);
+    bool ok = table != NULL && !value.oom;
+    if (ok && node_child(table, parts[count - 1U]) != NULL) {
+      char name[256];
+      key_name(parts, count, name, sizeof(name));
+      ok = toml_fail_at(t, key_at, "duplicate key %s", name);
+    }
+    toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], false) : NULL;
+    uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value.len + 1U) : NULL;
+    if (ok && copy == NULL) ok = toml_fail_at(t, key_at, "out of memory");
+    if (ok) {
+      memcpy(copy, value.buf, value.len);
+      leaf->value_json = femu_slice_from_bytes(copy, value.len);
+      node_append(table, leaf);
+    }
+    free(value.buf);
+    if (!ok) return false;
+    toml_skip_spaces(t);
+    int ch = toml_peek(t, 0U);
+    if (ch == ',') {
+      t->pos++;
+      continue;
+    }
+    if (ch == '}') {
+      t->pos++;
+      return toml_serialize(root, out);
+    }
+    if (ch < 0 || ch == '\n' || ch == '\r') return toml_fail_at(t, t->pos, "unterminated inline table");
+    return toml_fail_at(t, t->pos, "expected , or }");
+  }
+}
+
+static bool toml_array(toml_t *t, toml_buf_t *out, uint32_t depth) {
+  t->pos++;
+  tb_puts(out, "[");
+  bool first = true;
+  for (;;) {
+    toml_skip_blank(t);
+    if (t->pos >= t->len) return toml_fail_at(t, t->pos, "unterminated array");
+    if (t->s[t->pos] == ']') {
+      t->pos++;
+      tb_puts(out, "]");
+      return true;
+    }
+    if (!first) tb_puts(out, ",");
+    first = false;
+    if (!toml_value(t, out, depth)) return false;
+    toml_skip_blank(t);
+    if (t->pos >= t->len) return toml_fail_at(t, t->pos, "unterminated array");
+    if (t->s[t->pos] == ',') {
+      t->pos++;
+    } else if (t->s[t->pos] != ']') {
+      return toml_fail_at(t, t->pos, "expected , or ]");
+    }
+  }
+}
+
+static bool is_token_char(int ch) {
+  return is_bare_key_char(ch) || ch == '+' || ch == '.' || ch == ':';
+}
+
+static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
+  size_t start = t->pos;
+  int ch = toml_peek(t, 0U);
+  if (ch == '"' || ch == '\'') {
+    femu_slice_t s;
+    if (!toml_string(t, &s)) return false;
+    tb_put_json_string(out, s);
+    return true;
+  }
+  if (ch == '[' || ch == '{') {
+    if (depth + 1U > TOML_MAX_DEPTH) return toml_fail_at(t, start, "nested too deeply");
+    return ch == '[' ? toml_array(t, out, depth + 1U) : toml_inline_table(t, out, depth + 1U);
+  }
+  while (is_token_char(toml_peek(t, 0U))) t->pos++;
+  femu_slice_t tok = femu_slice_from_bytes(t->s + start, t->pos - start);
+  if (femu_slice_eq(tok, femu_slice_from_cstr("true")) || femu_slice_eq(tok, femu_slice_from_cstr("false"))) {
+    tb_put(out, tok.ptr, tok.len);
+    return true;
+  }
+  /* A decimal integer: an optional sign, no leading zero, `_` only between digits. */
+  size_t i = 0U;
+  bool negative = false;
+  if (i < tok.len && (tok.ptr[i] == '+' || tok.ptr[i] == '-')) negative = tok.ptr[i++] == '-';
+  bool integer = i < tok.len && !(tok.ptr[i] == '0' && i + 1U < tok.len);
+  uint64_t magnitude = 0U;
+  bool overflow = false;
+  for (size_t k = i; integer && k < tok.len; k++) {
+    uint8_t d = tok.ptr[k];
+    if (d == '_' && k > i && k + 1U < tok.len && tok.ptr[k - 1U] != '_' && tok.ptr[k + 1U] != '_') continue;
+    if (d < '0' || d > '9') {
+      integer = false;
+    } else if (magnitude > (UINT64_MAX - (uint64_t)(d - '0')) / 10U) {
+      overflow = true;
+    } else {
+      magnitude = magnitude * 10U + (uint64_t)(d - '0');
+    }
+  }
+  if (!integer) {
+    return toml_fail_at(t, start,
+                        "unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)");
+  }
+  if (overflow || magnitude > (negative ? (uint64_t)INT64_MAX + 1U : (uint64_t)INT64_MAX)) {
+    return toml_fail_at(t, start, "integer out of range");
+  }
+  char num[24];
+  (void)snprintf(num, sizeof(num), "%s%llu", negative && magnitude > 0U ? "-" : "", (unsigned long long)magnitude);
+  tb_puts(out, num);
+  return true;
+}
+
+static bool toml_serialize(const toml_node_t *table, toml_buf_t *out) {
+  tb_puts(out, "{");
+  for (const toml_node_t *n = table->first; n != NULL; n = n->next) {
+    if (n != table->first) tb_puts(out, ",");
+    tb_put_json_string(out, n->key);
+    tb_puts(out, ":");
+    if (n->is_table) {
+      (void)toml_serialize(n, out);
+    } else {
+      tb_put(out, n->value_json.ptr, n->value_json.len);
+    }
+  }
+  tb_puts(out, "}");
+  return true;
+}
+
+/* `[a.b]`: opens the table, which must not have been opened by a header before. */
+static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current) {
+  size_t at = t->pos;
+  if (toml_peek(t, 1U) == '[') return toml_fail_at(t, at, "arrays of tables are not supported");
+  t->pos++;
+  femu_slice_t parts[TOML_MAX_KEY_PARTS];
+  size_t count = 0U;
+  if (!toml_key(t, parts, &count)) return false;
+  if (toml_peek(t, 0U) != ']') return toml_fail_at(t, t->pos, "expected ]");
+  t->pos++;
+  toml_node_t *table = toml_walk(t, root, parts, count, at);
+  if (table == NULL) return false;
+  if (table->header_defined) {
+    char name[256];
+    key_name(parts, count, name, sizeof(name));
+    return toml_fail_at(t, at, "table %s is defined twice", name);
+  }
+  table->header_defined = true;
+  *current = table;
+  return toml_end_of_line(t);
+}
+
+static bool toml_key_value(toml_t *t, toml_node_t *current) {
+  size_t at = t->pos;
+  femu_slice_t parts[TOML_MAX_KEY_PARTS];
+  size_t count = 0U;
+  if (!toml_key(t, parts, &count)) return false;
+  if (toml_peek(t, 0U) != '=') return toml_fail_at(t, t->pos, "expected =");
+  t->pos++;
+  toml_skip_spaces(t);
+  toml_node_t *table = toml_walk(t, current, parts, count - 1U, at);
+  if (table == NULL) return false;
+  if (node_child(table, parts[count - 1U]) != NULL) {
+    char name[256];
+    key_name(parts, count, name, sizeof(name));
+    return toml_fail_at(t, at, "duplicate key %s", name);
+  }
+  toml_buf_t value = {NULL, 0U, 0U, false};
+  bool ok = toml_value(t, &value, 0U);
+  toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], false) : NULL;
+  uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value.len + 1U) : NULL;
+  if (ok && (copy == NULL || value.oom)) ok = toml_fail_at(t, at, "out of memory");
+  if (ok) {
+    memcpy(copy, value.buf, value.len);
+    leaf->value_json = femu_slice_from_bytes(copy, value.len);
+    node_append(table, leaf);
+  }
+  free(value.buf);
+  return ok && toml_end_of_line(t);
+}
+
+bool femu_config_toml_to_json(femu_slice_t text,
+                              const char *label,
+                              femu_arena_t *arena,
+                              femu_slice_t *out_json,
+                              char *err,
+                              size_t err_cap) {
+  toml_t t = {text.ptr, text.len, 0U, label, err, err_cap, arena, false};
+  toml_node_t *root = node_new(&t, femu_slice_from_bytes(NULL, 0U), true);
+  if (root == NULL) return toml_fail_at(&t, 0U, "out of memory");
+  toml_node_t *current = root;
+  while (t.pos < t.len) {
+    toml_skip_spaces(&t);
+    int ch = toml_peek(&t, 0U);
+    bool ok;
+    if (ch == '#' || ch == '\n' || ch == '\r' || ch < 0) {
+      ok = toml_end_of_line(&t);
+    } else if (ch == '[') {
+      ok = toml_header(&t, root, &current);
+    } else {
+      ok = toml_key_value(&t, current);
+    }
+    if (!ok) return false;
+  }
+  toml_buf_t out = {NULL, 0U, 0U, false};
+  (void)toml_serialize(root, &out);
+  uint8_t *dst = out.oom ? NULL : (uint8_t *)femu_arena_alloc(arena, out.len + 1U);
+  if (dst == NULL) {
+    free(out.buf);
+    return toml_fail_at(&t, t.pos, "out of memory");
+  }
+  memcpy(dst, out.buf, out.len);
+  dst[out.len] = '\0';
+  free(out.buf);
+  *out_json = femu_slice_from_bytes(dst, out.len);
+  return true;
+}

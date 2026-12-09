@@ -7,12 +7,14 @@
 #include "femu_arena.h"
 #include "femu_cel.h"
 #include "femu_clock.h"
+#include "femu_config.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_functions.h"
 #include "femu_tzdb_bundle.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
+#include "femu_profile.h"
 #include "femu_re2.h"
 #include "femu_server.h"
 #include "femu_services.h"
@@ -1026,6 +1028,91 @@ static char *read_appcheck_config(const char *path) {
   return buf;
 }
 
+/* --- `up --config` --- */
+
+static void print_config_note(void *ctx, const char *text) {
+  fprintf(stderr, "note: %s: %s\n", (const char *)ctx, text);
+}
+
+/* A rules file a configuration names (read from the working directory when relative); `NULL` after printing
+ * the reference's `error: <path>: <why>`. A source that does not compile is refused here, before anything
+ * listens. */
+static char *read_config_rules(const char *path, size_t *out_len) {
+  char *text = read_appcheck_config(path);
+  if (text == NULL) {
+    fprintf(stderr, "error: %s: cannot read the rules file\n", path);
+    return NULL;
+  }
+  *out_len = strlen(text);
+  femu_cel_ruleset_t *compiled = NULL;
+  uint32_t line = 0U, col = 0U;
+  if (femu_cel_compile(femu_slice_from_bytes((const uint8_t *)text, *out_len), &compiled, &line, &col) != FEMU_CEL_OK) {
+    fprintf(stderr, "error: %s: does not compile (line %u, column %u)\n", path, (unsigned)line, (unsigned)col);
+    free(text);
+    return NULL;
+  }
+  femu_cel_destroy(compiled);
+  return text;
+}
+
+/* What `up` keeps alive for the server's lifetime. */
+typedef struct {
+  femu_config_t config;
+  bool has_config;
+  char *firestore_rules;
+  char *storage_rules;
+  char *appcheck_config;
+} up_owned_t;
+
+static void up_owned_free(up_owned_t *o) {
+  if (o->has_config) femu_config_destroy(&o->config);
+  free(o->firestore_rules);
+  free(o->storage_rules);
+  free(o->appcheck_config);
+  memset(o, 0, sizeof(*o));
+}
+
+/* Applies `--config <path>` to `cfg` (flags given on the command line win afterwards). `false` after printing
+ * the error. */
+static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owned_t *o) {
+  char err[512] = {0};
+  if (!femu_config_load(path, &o->config, print_config_note, (void *)(uintptr_t)path, err, sizeof(err))) {
+    fprintf(stderr, "error: %s: %s\n", path, err);
+    return false;
+  }
+  o->has_config = true;
+  const femu_config_t *c = &o->config;
+  if (c->has_http_port) cfg->http_port = c->http_port;
+  if (c->has_firestore_port) cfg->firestore_port = c->firestore_port;
+  if (c->has_functions_port) cfg->functions_port = c->functions_port;
+  if (c->has_storage_port) {
+    cfg->storage_port_enabled = true;
+    cfg->storage_port = c->storage_port;
+  }
+  if (c->has_clock_start || c->clock_frozen) {
+    struct timespec ts;
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    cfg->clock_start = c->has_clock_start ? c->clock_start : femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
+    cfg->pinned_clock = c->clock_frozen;
+  }
+  if (c->rules_source[0] != '\0') {
+    size_t n = 0U;
+    o->firestore_rules = read_config_rules(c->rules_source, &n);
+    if (o->firestore_rules == NULL) return false;
+    cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
+  }
+  if (c->storage_rules[0] != '\0') {
+    size_t n = 0U;
+    o->storage_rules = read_config_rules(c->storage_rules, &n);
+    if (o->storage_rules == NULL) return false;
+    cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
+  }
+  if (c->functions_source[0] != '\0') cfg->functions_dir = c->functions_source;
+  if (c->appcheck_json != NULL) cfg->appcheck_config_json = c->appcheck_json;
+  cfg->profile = &c->profile;
+  return true;
+}
+
 static int cmd_up(int argc, char **argv) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -1035,10 +1122,39 @@ static int cmd_up(int argc, char **argv) {
   cfg.project_id = "demo-fireemu";
   const char *only_arg = NULL;
   char auto_fn_dir[512] = {0};
+  up_owned_t owned;
+  memset(&owned, 0, sizeof(owned));
   char *appcheck_config = NULL;
 
+  /* The configuration first, so the flags given beside it override what it says. */
+  for (int i = 2; i + 1 < argc; i++) {
+    if (strcmp(argv[i], "--config") != 0) continue;
+    if (owned.has_config) {
+      fprintf(stderr, "femu_cli up: --config given twice\n");
+      up_owned_free(&owned);
+      return 2;
+    }
+    if (!apply_up_config(argv[i + 1], &cfg, &owned)) {
+      up_owned_free(&owned);
+      return 2;
+    }
+    i++;
+  }
+
   for (int i = 2; i < argc; i++) {
-    if (strcmp(argv[i], "--firestore-port") == 0 && i + 1 < argc) {
+    if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+      ++i; /* applied above */
+    } else if (strcmp(argv[i], "--eventarc-port") == 0) {
+      fprintf(stderr, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n");
+      up_owned_free(&owned);
+      free(appcheck_config);
+      return 2;
+    } else if (strcmp(argv[i], "--tasks-port") == 0) {
+      fprintf(stderr, "femu_cli up: --tasks-port: femu_cli has no Cloud Tasks emulator (unsupported)\n");
+      up_owned_free(&owned);
+      free(appcheck_config);
+      return 2;
+    } else if (strcmp(argv[i], "--firestore-port") == 0 && i + 1 < argc) {
       cfg.firestore_port = (uint16_t)strtoul(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--http-port") == 0 && i + 1 < argc) {
       cfg.http_port = (uint16_t)strtoul(argv[++i], NULL, 10);
@@ -1079,6 +1195,7 @@ static int cmd_up(int argc, char **argv) {
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
       free(appcheck_config);
+      up_owned_free(&owned);
       return 2;
     }
   }
@@ -1094,19 +1211,38 @@ static int cmd_up(int argc, char **argv) {
     cfg.functions_dir = NULL;
   }
 
+  /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
+  femu_profile_kind_t kind = cfg.profile != NULL ? cfg.profile->kind : FEMU_PROFILE_EMULATOR;
+  printf("%s\n", femu_profile_banner_line(kind));
+  fflush(stdout);
+  if (kind == FEMU_PROFILE_STRICT) {
+    fprintf(stderr, "note: femu_cli applies the strict profile only where a product implements it; the rest answers as "
+                    "the emulator profile\n");
+  }
+
   femu_server_t srv;
   if (!femu_server_init(&srv, &cfg)) {
     fprintf(stderr, "femu_cli up: failed to initialize server\n");
     free(appcheck_config);
+    up_owned_free(&owned);
     return 1;
   }
   int rc = femu_server_run(&srv);
   femu_server_destroy(&srv);
   free(appcheck_config);
+  up_owned_free(&owned);
   return rc;
 }
 
 int main(int argc, char **argv) {
+  if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
+    if (argc != 2) {
+      fprintf(stderr, "usage: femu_cli --version\n");
+      return 2;
+    }
+    printf("femu_cli %s\n", FEMU_VERSION);
+    return 0;
+  }
   if (argc >= 2 && strcmp(argv[1], "up") == 0) {
     return cmd_up(argc, argv);
   }
@@ -1719,7 +1855,7 @@ int main(int argc, char **argv) {
     return cmd_bench(iters);
   }
   fprintf(stderr,
-          "Usage: %s <up|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
+          "Usage: %s <--version|up [--config fireemu.json|fireemu.toml] ...|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
           argv[0]);
   return 1;
 }

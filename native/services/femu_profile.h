@@ -1,0 +1,166 @@
+#ifndef FEMU_PROFILE_H
+#define FEMU_PROFILE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_arena.h"
+#include "femu_slice.h"
+
+/* The version `femu_cli --version` and `GET /v1/capabilities` report. */
+#define FEMU_VERSION "0.1.0"
+
+/* The compatibility profile (reference `config.rs` `CompatibilityProfile`): `emulator` reproduces the pinned official
+ * emulators, `strict` behaves like production Firebase where they do not. The reference's default is `strict`; this
+ * build's default stays `emulator` until every product implements its strict differences (see README). */
+typedef enum { FEMU_PROFILE_EMULATOR = 0, FEMU_PROFILE_STRICT = 1 } femu_profile_kind_t;
+
+/* `firestore.missingIndexes` (`MissingIndexes`). */
+typedef enum { FEMU_MISSING_INDEXES_REPORT = 0, FEMU_MISSING_INDEXES_REFUSE = 1 } femu_missing_indexes_t;
+
+/* `storage.undeclaredBuckets` (`storage::UndeclaredBuckets`). */
+typedef enum {
+  FEMU_UNDECLARED_BUCKETS_CREATE = 0,
+  FEMU_UNDECLARED_BUCKETS_WARN = 1,
+  FEMU_UNDECLARED_BUCKETS_REFUSE = 2
+} femu_undeclared_buckets_t;
+
+/* How Security Rules treat a lone surrogate (`ast::LoneSurrogates`). */
+typedef enum { FEMU_LONE_SURROGATES_OFFICIAL = 0, FEMU_LONE_SURROGATES_PRODUCTION = 1 } femu_lone_surrogates_t;
+
+/* How a caller's ID token is taken on the Security Rules surfaces (`jwt::TokenAcceptance`). */
+typedef enum { FEMU_TOKEN_ACCEPTANCE_EMULATOR_MOCK = 0, FEMU_TOKEN_ACCEPTANCE_VERIFIED = 1 } femu_token_acceptance_t;
+
+/* `functions.taskNameReuse` (`TaskNameReuse`). */
+typedef enum {
+  FEMU_TASK_NAME_REUSE_RETAINED = 0,
+  FEMU_TASK_NAME_REUSE_IMMEDIATE = 1,
+  FEMU_TASK_NAME_REUSE_PRODUCTION = 2
+} femu_task_name_reuse_t;
+
+/* `appCheck.debugTokens` (`AppCheckDebugTokens`). */
+typedef enum { FEMU_APPCHECK_DEBUG_TOKENS_REGISTERED = 0, FEMU_APPCHECK_DEBUG_TOKENS_ANY = 1 } femu_appcheck_debug_tokens_t;
+
+/* A setting that is either unset or a boolean (`Option<bool>`). */
+typedef enum { FEMU_TRISTATE_UNSET = 0, FEMU_TRISTATE_FALSE = 1, FEMU_TRISTATE_TRUE = 2 } femu_tristate_t;
+
+/* The state of the seeded multi-factor configuration (`effective_auth_mfa`); `UNSET` seeds none. */
+typedef enum {
+  FEMU_MFA_STATE_UNSET = 0,
+  FEMU_MFA_STATE_DISABLED = 1,
+  FEMU_MFA_STATE_ENABLED = 2,
+  FEMU_MFA_STATE_MANDATORY = 3
+} femu_mfa_state_t;
+
+/* The development defaults `productionExact` switches (`docs/compatibility-contract.md`, "Development defaults"), in
+ * the order `record_development_defaults` reports them. Each bit of `femu_profile_t.explicit_keys` marks one the
+ * configuration wrote itself. */
+typedef enum {
+  FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS = 0,
+  FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS,
+  FEMU_DEVDEF_AUTH_IDP_ASSERTIONS,
+  FEMU_DEVDEF_EVENTARC_AUTHENTICATION,
+  FEMU_DEVDEF_FIRESTORE_LISTEN_STREAM_LIFETIME,
+  FEMU_DEVDEF_AUTH_TENANT_ID_FORMAT,
+  FEMU_DEVDEF_AUTH_MULTI_TENANT_ALLOW_TENANTS,
+  FEMU_DEVDEF_AUTH_MFA_STATE,
+  FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION,
+  FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS,
+  FEMU_DEVDEF_DATABASE_DEFAULT_ACCESS,
+  FEMU_DEVDEF_FUNCTIONS_AUTH_BLOCKING_TOKEN,
+  FEMU_DEVDEF_FUNCTIONS_ISOLATION,
+  FEMU_DEVDEF_HOSTING_CACHE_CONTROL,
+  FEMU_DEVDEF_HOSTING_CLIENT_COUNTRY,
+  FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS,
+  FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE,
+  FEMU_DEVDEF_FUNCTIONS_TASK_DISPATCH_DEADLINE_SECONDS,
+  FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_DEFAULTS,
+  FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF,
+  FEMU_DEVDEF_AUTH_TOTP_REVEAL_CODES,
+  FEMU_DEVDEF_DAEMON_CALLER_TIMES,
+  FEMU_DEVDEF_COUNT
+} femu_devdef_key_t;
+
+/* Every value the profile and `productionExact` decide, in one place, so each product reads its own switches from
+ * `femu_services_t.profile` (reference `RuntimeConfig` fields written by `set_profile` and `set_production_exact`).
+ * Settings of products this build does not have (Eventarc, Pub/Sub, Realtime Database, Hosting, Cloud Tasks) are
+ * kept too, so the capability manifest lists the same development defaults as the reference. */
+typedef struct {
+  femu_profile_kind_t kind;
+  bool production_exact;
+
+  /* `set_profile` (`config.rs` `CompatibilityProfile` methods). */
+  bool enforce_limits;                       /* Firestore: a Standard limit refuses rather than reports */
+  femu_missing_indexes_t missing_indexes;    /* Firestore: a missing composite index */
+  femu_undeclared_buckets_t undeclared_buckets; /* Storage */
+  bool storage_cors_unlisted_none;           /* Storage: no CORS for an unlisted bucket (productionExact) */
+  femu_lone_surrogates_t lone_surrogates;    /* Rules (CEL) */
+  femu_token_acceptance_t token_acceptance;  /* Firestore and Storage Rules, Auth */
+  bool implicit_database_creation;           /* Firestore: serve a database nothing created */
+  bool refuse_without_ruleset;               /* Firestore and Storage: refuse end users while no ruleset is loaded */
+  bool end_user_transactions;                /* Firestore: an end user may open a read-write transaction */
+  bool official_query_answers;               /* Firestore Rules: answer shapes production has not been recorded on */
+  femu_task_name_reuse_t functions_task_name_reuse;
+  femu_appcheck_debug_tokens_t appcheck_debug_tokens;
+  bool auth_improved_email_privacy;
+
+  /* `set_production_exact`. */
+  bool auth_allow_unsigned_custom_tokens;
+  bool auth_allow_unsigned_id_tokens;
+  bool auth_totp_reveal_codes;
+  bool caller_times_clock;           /* `daemon.callerTimes`: `clock` (true) or `clockOrWall` */
+  bool auth_idp_assertions_signed;   /* `auth.idpAssertions`: `signed` (true) or `fixture` */
+  bool eventarc_authentication_production;
+  bool listen_stream_lifetime_one_hour; /* `firestore.listenStreamLifetime`: `oneHour` (true) or `unlimited` */
+  bool auth_tenant_id_format_generated; /* `auth.tenantIdFormat`: `generated` (true) or `readable` */
+  bool pubsub_dead_letter_iam;
+  bool database_default_access_locked;
+  bool functions_auth_blocking_token_production;
+  uint32_t functions_task_dispatch_deadline_seconds;
+  bool functions_task_retry_defaults_production;
+  bool functions_task_retry_backoff_production;
+  bool functions_isolation_function;  /* `functions.isolation`: `function` (true) or `codebase` */
+  bool hosting_cache_control_production;
+  bool hosting_client_country_ignored;
+  femu_tristate_t auth_allow_tenants_configured; /* `auth.multiTenant.allowTenants` as configured */
+  femu_mfa_state_t auth_mfa_configured;          /* `auth.mfa.state` as configured */
+
+  /* What the configuration wrote itself (`FEMU_DEVDEF_*` bits), and whether it declared an `appCheck` block. */
+  uint32_t explicit_keys;
+  bool auth_improved_email_privacy_explicit;
+  bool appcheck_block;
+} femu_profile_t;
+
+/* The emulator profile without `productionExact`: what every product did before the profile existed. */
+void femu_profile_init(femu_profile_t *p);
+
+/* `set_profile`: selects the profile and rewrites every value it derives (an explicit key applied afterwards
+ * overwrites one). */
+void femu_profile_set(femu_profile_t *p, femu_profile_kind_t kind);
+
+/* `set_production_exact`: the development defaults, or production's values. The caller refuses `true` under the
+ * emulator profile first (`productionExact requires the strict profile`). */
+void femu_profile_set_production_exact(femu_profile_t *p, bool exact);
+
+/* `parse_config` / `as_str`. */
+bool femu_profile_parse(femu_slice_t text, femu_profile_kind_t *out);
+const char *femu_profile_name(femu_profile_kind_t kind);
+
+/* `effective_allow_tenants` / `effective_auth_mfa`: the configured value, else the strict profile's development
+ * default (allowed, SMS and TOTP enabled) unless `productionExact`. */
+femu_tristate_t femu_profile_effective_allow_tenants(const femu_profile_t *p);
+femu_mfa_state_t femu_profile_effective_mfa_state(const femu_profile_t *p);
+
+/* The startup banner's profile line (`main.rs`), without a newline: `  profile: <name> (<description>)`. */
+const char *femu_profile_banner_line(femu_profile_kind_t kind);
+
+/* The `developmentDefaults` array of the capability manifest (`record_development_defaults`): one
+ * `{"key","source","value"}` object per `femu_devdef_key_t`, members in name order as the reference prints them. */
+bool femu_profile_development_defaults_json(const femu_profile_t *p, femu_arena_t *arena, femu_slice_t *out);
+
+/* The body of `GET /v1/capabilities`: the reference's `version`, `profile`, `productionExact` and
+ * `developmentDefaults`, beside this build's own feature flags, members in name order. */
+bool femu_profile_capabilities_json(const femu_profile_t *p, femu_arena_t *arena, femu_slice_t *out);
+
+#endif

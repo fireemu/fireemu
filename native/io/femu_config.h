@@ -1,0 +1,81 @@
+#ifndef FEMU_CONFIG_H
+#define FEMU_CONFIG_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_clock.h"
+#include "femu_profile.h"
+#include "femu_slice.h"
+
+/* The canonical configuration file (`fireemu.json` / `fireemu.toml`, reference `config.rs` `RuntimeConfig::from_json`
+ * and `main.rs` `parse_config_text`), the part this build reads: `profile`, `productionExact`, the ports and the clock
+ * of `daemon`, `rules.source`, `storage.rules`, `storage.undeclaredBuckets`, `functions.source`,
+ * `functions.taskNameReuse`, `auth.improvedEmailPrivacy` and the `appCheck` block. A key the reference does not know
+ * is refused with the reference's message; a key it knows that this build does not implement is reported through
+ * `note` and otherwise ignored, so a configuration written for the reference starts here and says what it lost. */
+
+/* The largest configuration document read (the reference has no bound; this one keeps a hostile file small). */
+#define FEMU_CONFIG_MAX_BYTES (1024U * 1024U)
+/* The longest path a configuration names (`rules.source`, `storage.rules`, `functions.source`). */
+#define FEMU_CONFIG_MAX_PATH 1024U
+
+typedef struct {
+  femu_profile_t profile;
+
+  bool has_http_port, has_firestore_port, has_storage_port, has_functions_port;
+  uint16_t http_port, firestore_port, storage_port, functions_port;
+
+  /* `daemon.clockStart` and `daemon.clock` (`clock_frozen`: frozen unless `daemon.clock` says realtime when the
+   * start is pinned; realtime when it is not unless `daemon.clock` says frozen). */
+  bool has_clock_start;
+  femu_i128_t clock_start;
+  bool clock_frozen;
+
+  /* Paths as written (relative ones are relative to the working directory, as the reference reads them); empty
+   * when absent. */
+  char rules_source[FEMU_CONFIG_MAX_PATH];
+  char storage_rules[FEMU_CONFIG_MAX_PATH];
+  char functions_source[FEMU_CONFIG_MAX_PATH];
+
+  /* `{"appCheck":<block>}` for `femu_appcheck_configure` (heap, NUL-terminated), or `NULL` when there is no block. */
+  char *appcheck_json;
+} femu_config_t;
+
+/* Receives one note (a key this build ignores), without the `note: <label>: ` prefix. */
+typedef void (*femu_config_note_fn_t)(void *ctx, const char *text);
+
+/* Parses `text` as JSON, or as TOML when `is_toml`. `label` names the document in messages. On failure `err` holds
+ * the reference's message (without the `error: <label>: ` prefix, which a TOML syntax error replaces with its own
+ * `<label>:<line>:<column>: `) and `out` owns nothing. `note` may be `NULL`. */
+bool femu_config_parse(femu_slice_t text,
+                       bool is_toml,
+                       const char *label,
+                       femu_config_t *out,
+                       femu_config_note_fn_t note,
+                       void *note_ctx,
+                       char *err,
+                       size_t err_cap);
+
+/* Reads and parses the file at `path` (TOML when it ends in `.toml`, ASCII case-insensitively). */
+bool femu_config_load(const char *path,
+                      femu_config_t *out,
+                      femu_config_note_fn_t note,
+                      void *note_ctx,
+                      char *err,
+                      size_t err_cap);
+
+void femu_config_destroy(femu_config_t *cfg);
+
+/* Converts the TOML subset this build reads into JSON text in `arena`: tables, dotted and quoted keys, basic and
+ * literal strings, decimal integers, booleans, arrays and inline tables. Anything else (floats, dates, multi-line
+ * strings, arrays of tables) is refused rather than misread. On failure `err` holds `<label>:<line>:<column>: <why>`. */
+bool femu_config_toml_to_json(femu_slice_t text,
+                              const char *label,
+                              femu_arena_t *arena,
+                              femu_slice_t *out_json,
+                              char *err,
+                              size_t err_cap);
+
+#endif

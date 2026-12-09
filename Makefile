@@ -26,6 +26,16 @@ WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
 SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/generated/FemuStorageAuthSpec.c native/services/femu_services.c native/services/femu_storage.c native/services/femu_auth.c native/services/femu_appcheck.c
+# The compatibility profile, the configuration file, and one file per later product unit (one per line so
+# parallel units never edit the same line).
+IO_SRCS += native/io/femu_config.c
+SERVICES_SRCS += native/services/femu_profile.c
+SERVICES_SRCS += native/services/femu_auth_public.c
+SERVICES_SRCS += native/services/femu_auth_providers.c
+SERVICES_SRCS += native/services/femu_auth_config.c
+SERVICES_SRCS += native/services/femu_rules_report.c
+SERVICES_SRCS += native/services/femu_storage_versions.c
+SERVICES_SRCS += native/services/femu_storage_xml.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 

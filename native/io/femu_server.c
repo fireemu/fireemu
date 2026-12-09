@@ -733,6 +733,74 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
   return true;
 }
 
+/* --- Extra Routes (`femu_server.h`) ---
+ * One line per file; keep each file's line apart from the others. A table ends at its `NULL`. */
+
+static const femu_server_http1_route_fn_t k_control_http1_routes[] = {
+    femu_rules_report_control_route, /* femu_rules_report.c */
+
+    NULL,
+};
+
+static const femu_server_http1_route_fn_t k_data_http1_routes[] = {
+    femu_rules_report_data_route, /* femu_rules_report.c */
+
+    NULL,
+};
+
+static const femu_server_grpc_unary_route_fn_t k_grpc_unary_routes[] = {
+    NULL,
+};
+
+static const femu_server_http1_route_fn_t *http1_route_table(femu_server_table_t table) {
+  if (table == FEMU_SERVER_TABLE_CONTROL_HTTP1) return k_control_http1_routes;
+  if (table == FEMU_SERVER_TABLE_DATA_HTTP1) return k_data_http1_routes;
+  return NULL;
+}
+
+size_t femu_server_http1_route_count(femu_server_table_t table) {
+  const femu_server_http1_route_fn_t *routes = http1_route_table(table);
+  size_t n = 0U;
+  while (routes != NULL && routes[n] != NULL) n++;
+  return n;
+}
+
+femu_server_http1_route_fn_t femu_server_http1_route_at(femu_server_table_t table, size_t index) {
+  return index < femu_server_http1_route_count(table) ? http1_route_table(table)[index] : NULL;
+}
+
+size_t femu_server_grpc_unary_route_count(void) {
+  size_t n = 0U;
+  while (k_grpc_unary_routes[n] != NULL) n++;
+  return n;
+}
+
+femu_server_grpc_unary_route_fn_t femu_server_grpc_unary_route_at(size_t index) {
+  return index < femu_server_grpc_unary_route_count() ? k_grpc_unary_routes[index] : NULL;
+}
+
+/* Offers `req` to each entry of `table`; `true` with `reply` filled when one served it. */
+static bool run_http1_routes(femu_server_t *srv,
+                             femu_server_table_t table,
+                             const femu_http1_req_t *req,
+                             bool control_token_ok,
+                             femu_server_route_reply_t *reply) {
+  size_t count = femu_server_http1_route_count(table);
+  if (count == 0U) return false;
+  femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  for (size_t i = 0U; i < count; i++) {
+    memset(reply, 0, sizeof(*reply));
+    reply->status = 500U;
+    reply->reason = "Internal Server Error";
+    reply->content_type = "application/json";
+    if (http1_route_table(table)[i](srv, req, control_token_ok, now, reply)) {
+      if (reply->header_count > FEMU_SERVER_ROUTE_MAX_HEADERS) reply->header_count = FEMU_SERVER_ROUTE_MAX_HEADERS;
+      return true;
+    }
+  }
+  return false;
+}
+
 /* --- Control Plane HTTP/1.1 Dispatcher (`TestWorld` parity) --- */
 
 static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
@@ -781,10 +849,24 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   }
   if (femu_slice_eq(m, femu_slice_from_cstr("GET")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/v1/capabilities"))) {
-    send_http1_json(
-        srv, c, 200U, "OK",
-        "{\"schemaVersion\":1,\"virtualClock\":true,\"snapshots\":true,\"h2cGrpc\":true,\"functions\":true}", ka);
+    /* This build's feature flags with the reference's profile report (`control.rs`, `capabilities`). */
+    femu_slice_t manifest;
+    if (!femu_profile_capabilities_json(&srv->services.profile, &srv->scratch_arena, &manifest)) {
+      send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+      return;
+    }
+    send_http1_slice(srv, c, 200U, "OK", "application/json", NULL, 0U, manifest, ka);
     return;
+  }
+
+  {
+    femu_server_route_reply_t reply;
+    if (run_http1_routes(srv, FEMU_SERVER_TABLE_CONTROL_HTTP1, req, request_token_matches(srv, req), &reply)) {
+      send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type, reply.headers, reply.header_count,
+                       reply.body, ka);
+      if (reply.notify_listeners) notify_active_h2_listen_streams(srv, c);
+      return;
+    }
   }
 
   if (serve_appcheck_observations(srv, c, req)) return;
@@ -1460,6 +1542,23 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
           dispatched_req.headers[hi].value = femu_slice_from_cstr("Bearer owner");
         }
       }
+    }
+  }
+
+  {
+    femu_server_route_reply_t reply;
+    if (run_http1_routes(srv, FEMU_SERVER_TABLE_DATA_HTTP1, &dispatched_req, request_token_matches(srv, req), &reply)) {
+      /* Reference `cors_headers` on an answered request, as for the services' routes below. */
+      if (!is_priv_route && reply.header_count + FEMU_CORS_MAX_HEADERS + 1U <= FEMU_SERVER_ROUTE_MAX_HEADERS) {
+        reply.header_count += with_cors_headers(reply.headers + reply.header_count, request_origin(req));
+        reply.headers[reply.header_count].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
+        reply.headers[reply.header_count].value = femu_slice_from_cstr(kDataPortExposedHeaders);
+        reply.header_count++;
+      }
+      send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type, reply.headers, reply.header_count,
+                       reply.body, ka);
+      if (reply.notify_listeners) notify_active_h2_listen_streams(srv, c);
+      return;
     }
   }
 
@@ -2309,6 +2408,19 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   uint8_t *framed = NULL;
   size_t framed_len = 0U;
   bool mutated = false;
+  for (size_t i = 0U; i < femu_server_grpc_unary_route_count(); i++) {
+    if (!k_grpc_unary_routes[i](srv, path, auth_hdr, pb_msg, now, &gstatus, &gmsg, &framed, &framed_len, &mutated)) {
+      continue;
+    }
+    if (gstatus == FEMU_GRPC_OK) {
+      queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
+      if (mutated && c->active) notify_active_h2_listen_streams(srv, c);
+    } else {
+      free(framed);
+      send_trailers_only_and_close_stream(srv, c, st, gstatus, gmsg);
+    }
+    return;
+  }
   tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
   bool handled = femu_services_dispatch_grpc_framed(&srv->services,
                                                     path,
@@ -3393,6 +3505,16 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
   /* The audience an ID token must name on Firestore, Storage and callables. */
   srv->services.project_id = femu_slice_from_cstr(srv->project_id);
+  if (cfg->profile != NULL) srv->services.profile = *cfg->profile;
+  /* Rules from the configuration are in force before the ready file says the server is up. */
+  uint32_t rules_line = 0U, rules_col = 0U;
+  if ((cfg->firestore_rules.len > 0U &&
+       femu_services_set_rules(&srv->services, cfg->firestore_rules, &rules_line, &rules_col) != FEMU_CEL_OK) ||
+      (cfg->storage_rules.len > 0U &&
+       femu_services_set_storage_rules(&srv->services, cfg->storage_rules, &rules_line, &rules_col) != FEMU_CEL_OK)) {
+    femu_server_destroy(srv);
+    return false;
+  }
   if (!init_appcheck(srv, cfg->appcheck_config_json)) {
     femu_server_destroy(srv);
     return false;
