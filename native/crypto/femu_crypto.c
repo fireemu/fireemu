@@ -695,7 +695,6 @@ void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
   uint32_t state[4] = {0x67452301U, 0xefcdab89U, 0x98badcfeU, 0x10325476U};
   size_t len = data.ptr == NULL ? 0U : data.len;
   size_t pos = 0U;
-  // tmt:ignore[comparison-boundary] a 64-byte rest goes through the two-block tail, which hashes the same two blocks
   while (len - pos >= 64U) {
     md5_compress_block(state, data.ptr + pos);
     pos += 64U;
@@ -705,7 +704,6 @@ void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
   uint8_t tail[128];
   size_t rest = len - pos;
   memset(tail, 0, sizeof(tail));
-  // tmt:ignore[comparison-boundary] copying 0 bytes copies nothing
   if (rest > 0U) {
     memcpy(tail, data.ptr + pos, rest);
   }
@@ -742,7 +740,6 @@ static uint32_t sha1_rotl32(uint32_t x, uint32_t n) {
 
 static void sha1_compress_block(uint32_t state[5], const uint8_t block[64]) {
   uint32_t w[80];
-  // tmt:ignore[comparison-boundary] w[16] read from past the block is overwritten by the expansion loop
   for (uint32_t i = 0U; i < 16U; i++) {
     w[i] = ((uint32_t)block[i * 4U] << 24U) | ((uint32_t)block[i * 4U + 1U] << 16U) |
            ((uint32_t)block[i * 4U + 2U] << 8U) | (uint32_t)block[i * 4U + 3U];
@@ -798,7 +795,6 @@ static void sha1_update(femu_sha1_ctx_t *ctx, const uint8_t *data, size_t len) {
   size_t pos = 0U;
   while (pos < len) {
     size_t take = 64U - ctx->block_len;
-    // tmt:ignore[comparison-boundary] when equal both arms give len - pos
     if (take > len - pos) take = len - pos;
     memcpy(ctx->block + ctx->block_len, data + pos, take);
     ctx->block_len += take;
@@ -840,7 +836,6 @@ void femu_hmac_sha1(femu_slice_t key, femu_slice_t msg, uint8_t out_mac[FEMU_SHA
   size_t key_len = key.ptr == NULL ? 0U : key.len;
   if (key_len > 64U) {
     femu_sha1(key, k0);
-  // tmt:ignore[comparison-boundary] copying 0 bytes copies nothing
   } else if (key_len > 0U) {
     memcpy(k0, key.ptr, key_len);
   }
@@ -881,7 +876,6 @@ femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu
     *out_b32 = femu_slice_from_bytes((const uint8_t *)"", 0U);
     return FEMU_CRYPTO_OK;
   }
-  // tmt:ignore[comparison-boundary,integer-threshold] the arena refuses the allocation for any length near the bound, also OOM
   if (raw.len > (SIZE_MAX / 8U) - 5U) return FEMU_CRYPTO_ERR_OOM;
   size_t enc_len = ((raw.len + 4U) / 5U) * 8U;
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, enc_len, 1U);
@@ -889,7 +883,6 @@ femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu
   size_t o = 0U;
   for (size_t i = 0U; i < raw.len; i += 5U) {
     uint8_t chunk[5] = {0U, 0U, 0U, 0U, 0U};
-    // tmt:ignore[comparison-boundary] when equal both arms give 5
     size_t n = raw.len - i < 5U ? raw.len - i : 5U;
     memcpy(chunk, raw.ptr + i, n);
     uint64_t bits = ((uint64_t)chunk[0] << 32U) | ((uint64_t)chunk[1] << 24U) | ((uint64_t)chunk[2] << 16U) |
@@ -1201,7 +1194,6 @@ static void rsa_mont_init(rsa_mont_t *m, const uint64_t *n, size_t k) {
   memset(m->n, 0, sizeof(m->n));
   memcpy(m->n, n, k * sizeof(uint64_t));
   uint64_t x = n[0]; /* n * n == 1 (mod 8); each Newton step doubles the correct low bits */
-  // tmt:ignore[comparison-boundary,integer-threshold] from 3 correct bits, 5 Newton steps already give 64; more keep it
   for (uint32_t i = 0U; i < 6U; i++) {
     x *= 2ULL - n[0] * x;
   }
@@ -1417,7 +1409,6 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
   }
 
   bool prime = true;
-  // tmt:ignore[comparison-boundary,integer-threshold] 11 to 13 rounds; a composite survives 11 with probability below 4^-11
   for (uint32_t round = 0U; round < RSA_MR_ROUNDS && prime; round++) {
     uint8_t raw[RSA_PRIME_LIMBS * 8U];
     uint64_t base[RSA_PRIME_LIMBS];
@@ -1427,9 +1418,9 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
     }
     rsa_limbs_from_be(base, k, raw);
     base[k - 1U] &= (UINT64_MAX >> 1U); /* below 2^1023, hence below p */
-    // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] a random 1023-bit base below 3 has probability 2^-1021, and base 2 is valid anyway
+    // tmt:ignore[comparison-boundary] a random 1023-bit base below 3 has probability 2^-1021, and base 2 is valid anyway
     bool tiny = base[0] < 2ULL;
-    // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] a random 1023-bit base below 3 has probability 2^-1021, and base 2 is valid anyway
+    // tmt:ignore[comparison-boundary] a random 1023-bit base below 3 has probability 2^-1021, and base 2 is valid anyway
     for (size_t i = 1U; i < k && tiny; i++) {
       tiny = base[i] == 0ULL;
     }
@@ -1439,7 +1430,6 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
     rsa_mont_pow(&m, x, base, odd, 64U * k);
     if (rsa_limbs_equal(x, m.one, k) || rsa_limbs_equal(x, minus_one, k)) continue;
     bool witness_of_compositeness = true;
-    // tmt:ignore[comparison-boundary,comparison-margin] a squaring more or less only changes which random candidates pass; the key still works
     for (size_t i = 1U; i < s; i++) {
       rsa_mont_mul(&m, x, x, x);
       if (rsa_limbs_equal(x, minus_one, k)) {
@@ -1463,15 +1453,13 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
 static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS]) {
   uint8_t composite[RSA_SIEVE_LIMIT];
   memset(composite, 0, sizeof(composite));
-  // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] 45^2 < 2047..2049 < 46^2; an unsieved table only adds composite trial divisors
+  // tmt:ignore[comparison-boundary] 45^2 < 2047..2049 < 46^2; an unsieved table only adds composite trial divisors
   for (uint32_t i = 2U; i * i < RSA_SIEVE_LIMIT; i++) {
     if (composite[i]) continue;
-    // tmt:ignore[comparison-negation] an unsieved table only adds composite trial divisors
     for (uint32_t j = i * i; j < RSA_SIEVE_LIMIT; j += i) {
       composite[j] = 1U;
     }
   }
-  // tmt:ignore[comparison-boundary,integer-threshold] a prime turns up within a few hundred draws; 100000 failures have negligible probability
   for (uint32_t attempt = 0U; attempt < 100000U; attempt++) {
     uint8_t raw[RSA_PRIME_LIMBS * 8U];
     if (!femu_crypto_random_bytes(raw, sizeof(raw))) return false;
@@ -1480,7 +1468,7 @@ static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS]) {
     rsa_limbs_from_be(p, RSA_PRIME_LIMBS, raw);
     secure_zero_mem(raw, sizeof(raw));
     bool divisible = false;
-    // tmt:ignore[comparison-boundary,comparison-negation] d is odd so never 2048; without trial division Miller-Rabin still rejects composites
+    // tmt:ignore[comparison-boundary] d is odd so never 2048, 2049 = 3 * 683; without trial division Miller-Rabin still rejects composites
     for (uint32_t d = 3U; d < RSA_SIEVE_LIMIT && !divisible; d += 2U) {
       if (!composite[d] && rsa_mod_small(p, RSA_PRIME_LIMBS, d) == 0ULL) divisible = true;
     }

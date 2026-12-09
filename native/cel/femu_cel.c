@@ -1773,7 +1773,6 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs) {
   bool arity_err = false;
   for (uint32_t i = 0U; i < n; i++) {
     uint8_t *row = &adj[(size_t)i * n];
-    // tmt:ignore[comparison-boundary,comparison-margin] let_asts[let_count] is NULL or, at 11 lets, body_ast: no new edge
     for (uint32_t l = 0U; l < rs->fns[i].let_count; l++) {
       collect_fn_edges(rs, rs->fns[i].scope_id, rs->fns[i].let_asts[l], row, &arity_err);
     }
@@ -1786,7 +1785,6 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs) {
   }
   /* A cycle is an error wherever it is; all cycles are found before any depth is judged */
   for (uint32_t i = 0U; verdict == FEMU_CEL_OK && i < n; i++) {
-    // tmt:ignore[comparison-boundary] dfs_call_graph answers -1 or a depth of at least 1, never 0
     if (color[i] == 0U && dfs_call_graph(i, n, adj, color, memo) < 0) {
       verdict = FEMU_CEL_ERR_RECURSION;
     }
@@ -2610,7 +2608,6 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
     return 3U;
   }
   if (isinf(f)) {
-    // tmt:ignore[comparison-boundary] f is an infinity here, never 0.0
     size_t n = f < 0.0 ? 4U : 3U;
     memcpy(out, f < 0.0 ? "-inf" : "inf", n);
     return n;
@@ -2630,16 +2627,13 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
     at++;
   }
   while (sci[at] != '\0' && sci[at] != 'e') {
-    if (sci[at] >= '0' && sci[at] <= '9' &&
-        // tmt:ignore[comparison-boundary,integer-threshold] %.16e has at most 17 digits, well below 19
-        digit_count < sizeof(digits)) {
+    if (sci[at] >= '0' && sci[at] <= '9' && digit_count < sizeof(digits)) {
       digits[digit_count++] = sci[at];
     }
     at++;
   }
   int exp10 = sci[at] == 'e' ? atoi(sci + at + 1U) : 0;
   while (digit_count > 1U && digits[digit_count - 1U] == '0') digit_count--;
-  // tmt:ignore[comparison-boundary,integer-threshold] a finite double's exponent is within -324..308
   if (digit_count == 0U || exp10 < -330 || exp10 > 310) {
     /* Unreachable for a finite double; answer a well-formed zero rather than read past */
     out[0] = '0';
@@ -3005,7 +2999,6 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
         if (cnt >= FEMU_CEL_MAX_PATH_SEGS) return make_soft_err();
         tmp_segs[cnt++] = femu_slice_from_bytes(s.ptr + start, i - start);
       }
-      // tmt:ignore[comparison-boundary] at i == s.len the extra step only ends the loop that ends anyway
       if (i < s.len) i++;
     }
     femu_slice_t *arr = NULL;
@@ -3407,7 +3400,6 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         if (text.kind != FEMU_CEL_VAL_STRING) return text;
         texts[i] = text.u.slice_v;
         if (__builtin_add_overflow(total, texts[i].len, &total) ||
-            // tmt:ignore[comparison-boundary] one more separator only sizes the buffer larger than written
             (i > 0U && __builtin_add_overflow(total, sep.len, &total))) {
           return make_hard_err();
         }
@@ -3416,9 +3408,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       if (buf == NULL) return make_hard_err();
       size_t pos = 0U;
       for (size_t i = 0U; i < member_count; i++) {
-        if (i > 0U &&
-            // tmt:ignore[comparison-boundary] copying an empty separator copies nothing
-            sep.len > 0U) {
+        if (i > 0U && sep.len > 0U) {
           memcpy(buf + pos, sep.ptr, sep.len);
           pos += sep.len;
         }
@@ -3546,7 +3536,6 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("keys"))) {
       size_t cnt = recv->u.map_v.count;
       femu_cel_val_t *items = NULL;
-      // tmt:ignore[comparison-boundary] an empty map then gets a non-NULL list of 0 items, equal to the NULL one
       if (cnt > 0U) {
         const femu_cel_kv_t **sorted = cel_map_entries_by_key(recv, vm->arena);
         items = (femu_cel_val_t *)femu_arena_alloc(vm->arena, cnt * sizeof(femu_cel_val_t));
@@ -3563,7 +3552,6 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("values"))) {
       size_t cnt = recv->u.map_v.count;
       femu_cel_val_t *items = NULL;
-      // tmt:ignore[comparison-boundary] an empty map then gets a non-NULL list of 0 items, equal to the NULL one
       if (cnt > 0U) {
         const femu_cel_kv_t **sorted = cel_map_entries_by_key(recv, vm->arena);
         items = (femu_cel_val_t *)femu_arena_alloc(vm->arena, cnt * sizeof(femu_cel_val_t));
