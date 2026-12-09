@@ -24,7 +24,8 @@
   X(test_mut_storage_serve_bounds)               \
   X(test_mut_storage_documents)                  \
   X(test_mut_storage_media_disposition)          \
-  X(test_mut_storage_fb_session_states)
+  X(test_mut_storage_fb_session_states)          \
+  X(test_mut_storage_prod_errors)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -2366,6 +2367,51 @@ static FEMU_TEST_NOINLINE void test_mut_storage_fb_session_states(void) {
     CHECK(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)) != NULL && strcmp(hv, "final") == 0);
   }
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/sd", "", NULL, NULL, NULL) == 404U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Production-shaped JSON API errors carry no location fields, and the reserved ACME prefix is refused even as the
+ * whole name. */
+static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char location[512];
+
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=pe", NULL, "application/json", "{}") ==
+        200U);
+  CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+  const char *q = strchr(location, '?');
+  CHECK(q != NULL);
+  CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", q != NULL ? q + 1 : "", NULL, NULL, NULL) == 499U);
+  CHECK(sp_body_has(&w, "\"reason\": \"clientClosedRequest\"\n      }\n    ]\n  }\n}\n"));
+  CHECK(!sp_body_has(&w, "location"));
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=pe", NULL, "application/json", "{") ==
+        400U);
+  CHECK(sp_body_has(&w, "\"reason\": \"invalid\"\n      }\n    ]\n  }\n}\n"));
+  CHECK(!sp_body_has(&w, "location"));
+
+  /* `.well-known/acme-challenge/` is 27 bytes: refused alone and as a prefix; one byte short is a plain name. */
+  static const struct {
+    const char *name;
+    uint16_t status;
+  } k_names[] = {{".well-known%2Facme-challenge%2F", 400U},
+                 {".well-known%2Facme-challenge%2Fx", 400U},
+                 {".well-known%2Facme-challenge", 200U},
+                 {".well-known%2Facme-challengex", 200U}};
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    uint16_t st = sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", mf_fmt("uploadType=media&name=%s", k_names[i].name),
+                          NULL, "text/plain", "x");
+    if (st != k_names[i].status) {
+      fprintf(stderr, "acme row %zu: %u\n", i, (unsigned)st);
+      CHECK(false);
+    }
+  }
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
