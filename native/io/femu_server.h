@@ -44,6 +44,9 @@ typedef struct {
   bool enabled;
   uint16_t port;                      /* `0` = OS-assigned */
   const struct femu_product_ops *ops; /* what the port serves (`femu_product_port.h`) */
+  /* The `ready.json` `environment` variable that carries the port's `127.0.0.1:<port>` (`NULL` = none). Only
+   * `[A-Z0-9_]` names are written. */
+  const char *ready_env;
 } femu_server_product_port_t;
 
 typedef struct {
@@ -72,6 +75,9 @@ typedef struct {
   /* Concurrent HTTP/2 streams per connection of the shared ports (`0` = FEMU_H2_MAX_CONCURRENT_STREAMS). */
   uint32_t h2_max_concurrent_streams;
   femu_server_product_port_t product_ports[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  /* `projects.requireDemoPrefix` set to false: `POST /v1/sessions` takes a project without the `demo-` prefix.
+   * The default (false) keeps the reference's default of requiring it. */
+  bool sessions_allow_non_demo_projects;
 } femu_server_config_t;
 
 typedef struct {
@@ -251,6 +257,9 @@ typedef struct {
   const struct femu_product_ops *product_ops[FEMU_SERVER_MAX_PRODUCT_PORTS];
   void *product_ctx[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
+  /* The control API's session registry (`femu_control_sessions.h`), made on first use. */
+  struct femu_session_registry *sessions;
+  bool sessions_allow_non_demo_projects;
 
   /* How long a write held by another transaction's locks waits before it is answered ABORTED, on
    * the wall clock (reference `local.rs` DEFAULT_CONTENTION_WAIT, the emulator profile's 15 s), and under the
@@ -397,6 +406,17 @@ bool femu_fs_admin_data_route(femu_server_t *srv,
                               bool control_token_ok,
                               femu_i128_t now,
                               femu_server_route_reply_t *reply);
+/* femu_fs_admin_grpc.c: `google.firestore.admin.v1.FirestoreAdmin` and `google.longrunning.Operations` */
+bool femu_fs_admin_grpc_route(femu_server_t *srv,
+                              femu_slice_t path,
+                              femu_slice_t auth_hdr,
+                              femu_slice_t pb_msg,
+                              femu_i128_t now,
+                              uint32_t *out_status,
+                              const char **out_message,
+                              uint8_t **out_framed,
+                              size_t *out_framed_len,
+                              bool *out_mutated);
 /* femu_rules_report.c */
 bool femu_rules_report_control_route(femu_server_t *srv,
                                      const femu_http1_req_t *req,

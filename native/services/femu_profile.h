@@ -159,6 +159,8 @@ typedef struct {
   uint32_t explicit_keys;
   bool auth_improved_email_privacy_explicit;
   bool appcheck_block;
+  /* A non-empty `pubsub.projectNumbers` under the strict profile asked for `iam` (reference `parse_pubsub`). */
+  bool pubsub_dead_letter_from_project_numbers;
 } femu_profile_t;
 
 /* The emulator profile without `productionExact`: what every product did before the profile existed. */

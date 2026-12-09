@@ -167,6 +167,12 @@ verify_kernel "femu_ps_filter" "native/pubsub/femu_ps_filter.c" \
 verify_kernel "femu_ps_label" "native/pubsub/femu_ps_label.c" \
   femu_ps_ranges_contain
 
+# 15b. femu_ps_pb_wire.{h,c} + femu_ps_pb_resource.{h,c}: protobuf key split, varint length and writer, length check, int32 narrowing, time split and duration/deadline ranges (8 kernels)
+verify_kernel "femu_ps_pb_wire" "native/pubsub/femu_ps_pb_wire.c" \
+  femu_ps_pb_key_split femu_ps_pb_varint_len femu_ps_pb_varint_put femu_ps_pb_len_fits femu_ps_pb_int32_from_varint
+verify_kernel "femu_ps_pb_resource" "native/pubsub/femu_ps_pb_resource.c" \
+  femu_ps_pb_time_from_nanos femu_ps_pb_duration_is_canonical femu_ps_pb_strict_ack_deadline_ok
+
 # 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (9 kernels)
 INC="$INC -Inative/rtdb"
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \

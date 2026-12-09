@@ -11,8 +11,9 @@
 
 /* The canonical configuration file (`fireemu.json` / `fireemu.toml`, reference `config.rs` `RuntimeConfig::from_json`
  * and `main.rs` `parse_config_text`), the part this build reads: `profile`, `productionExact`, the ports and the clock
- * of `daemon`, `rules.source`, `storage.rules`, `storage.undeclaredBuckets`, `functions.source`,
- * `functions.taskNameReuse`, `auth.improvedEmailPrivacy` and the `appCheck` block. A key the reference does not know
+ * of `daemon` (the Realtime Database and Pub/Sub ports among them), `rules.source`, `storage.rules`,
+ * `storage.undeclaredBuckets`, `functions.source`, `functions.taskNameReuse`, `auth.improvedEmailPrivacy`, the
+ * `appCheck` block, `database.defaultAccess`, `pubsub.*` and `projects.requireDemoPrefix`. A key the reference does not know
  * is refused with the reference's message; a key it knows that this build does not implement is reported through
  * `note` and otherwise ignored, so a configuration written for the reference starts here and says what it lost. */
 
@@ -21,11 +22,39 @@
 /* The longest path a configuration names (`rules.source`, `storage.rules`, `functions.source`). */
 #define FEMU_CONFIG_MAX_PATH 1024U
 
+/* `pubsub.pushMinimumRedeliveryIntervalMillis` (reference `subscription.rs` 42-45): the default and the largest. */
+#define FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS 0
+#define FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_MAX_MILLIS 600000
+
+/* One entry of `pubsub.projectNumbers`: the project and its number as written (up to 20 digits, so not a u64). */
+typedef struct {
+  femu_slice_t project;
+  femu_slice_t number;
+} femu_config_project_number_t;
+
 typedef struct {
   femu_profile_t profile;
 
   bool has_http_port, has_firestore_port, has_storage_port, has_functions_port;
   uint16_t http_port, firestore_port, storage_port, functions_port;
+  /* `daemon.databasePort` and `daemon.pubsubPort`: naming one also enables that product (reference `config.rs`
+   * 5450-5457). */
+  bool has_database_port, has_pubsub_port;
+  uint16_t database_port, pubsub_port;
+
+  /* `projects.requireDemoPrefix` (reference default: true): a session's project must start with `demo-`. */
+  bool has_require_demo_prefix;
+  bool require_demo_prefix;
+
+  /* The `pubsub` section (reference `parse_pubsub`). `pubsub.deadLetterAuthorization` and `database.defaultAccess`
+   * are development defaults and live in `profile` (`pubsub_dead_letter_iam`, `database_default_access_locked`).
+   * The bearer token is a secret: it is never printed. The strings belong to `pubsub_storage`. */
+  int64_t pubsub_push_minimum_redelivery_interval_millis;
+  bool pubsub_rest_negative_cache_production; /* `pubsub.restNegativeCache`: `production` (true) or `off` */
+  const char *pubsub_local_bearer_token;      /* `pubsub.authentication.localBearerToken`; `NULL` when absent */
+  const femu_config_project_number_t *pubsub_project_numbers; /* sorted by project */
+  size_t pubsub_project_number_count;
+  femu_arena_t *pubsub_storage;
 
   /* `daemon.clockStart` and `daemon.clock` (`clock_frozen`: frozen unless `daemon.clock` says realtime when the
    * start is pinned; realtime when it is not unless `daemon.clock` says frozen). */
@@ -38,6 +67,8 @@ typedef struct {
   char rules_source[FEMU_CONFIG_MAX_PATH];
   char storage_rules[FEMU_CONFIG_MAX_PATH];
   char functions_source[FEMU_CONFIG_MAX_PATH];
+  /* `firestore.indexFile`: the default database's index file (`firebase.json`'s default entry wins). */
+  char firestore_index_file[FEMU_CONFIG_MAX_PATH];
   /* `firebaseJson`, as written (relative to the configuration file's directory, reference `main.rs` 2733); empty
    * when absent. The caller reads it (`femu_firebase_json.h`). */
   char firebase_json[FEMU_CONFIG_MAX_PATH];

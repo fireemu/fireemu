@@ -10,6 +10,7 @@
 #include "femu_config.h"
 #include "femu_storage_config.h"
 #include "femu_firebase_json.h"
+#include "femu_product_registry.h"
 #include "femu_firestore_admin.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
@@ -1168,7 +1169,32 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
 }
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
+static bool up_load_index_file(femu_server_t *srv, const char *database, const char *path) {
+  char err[512] = {0};
+  char *text = read_appcheck_config(path);
+  if (text == NULL) {
+    fprintf(stderr, "error: %s: cannot read the index file\n", path);
+    return false;
+  }
+  bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(database), femu_slice_from_cstr(text), path,
+                                            err, sizeof(err));
+  free(text);
+  if (!ok) fprintf(stderr, "error: %s\n", err);
+  return ok;
+}
+
 static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
+  /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
+   * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */
+  bool default_named = false;
+  for (size_t i = 0U; o->has_firebase_json && i < o->firebase_json.database_count; i++) {
+    const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
+    default_named |= strcmp(db->database, "(default)") == 0 && db->indexes[0] != '\0';
+  }
+  if (o->has_config && o->config.firestore_index_file[0] != '\0' && !default_named &&
+      !up_load_index_file(srv, "(default)", o->config.firestore_index_file)) {
+    return false;
+  }
   if (!o->has_firebase_json) return true;
   char err[512] = {0};
   if (!femu_firebase_json_declare(&o->firebase_json, &srv->services, err, sizeof(err))) {
@@ -1196,7 +1222,28 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
   return true;
 }
 
+/* A product port given on the command line: decimal digits only, 0 to 65535 (0 asks the OS for a port). */
+static bool parse_product_port_flag(const char *text, uint16_t *out) {
+  size_t n = strlen(text);
+  if (n < 1U || n > 5U) return false;
+  unsigned long value = 0UL;
+  for (size_t i = 0U; i < n; i++) {
+    if (text[i] < '0' || text[i] > '9') return false;
+    value = value * 10UL + (unsigned long)(text[i] - '0');
+  }
+  if (value > 65535UL) return false;
+  *out = (uint16_t)value;
+  return true;
+}
+
 static int cmd_up(int argc, char **argv) {
+  /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
+  static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
+      [FEMU_PRODUCT_DATABASE] = "--database-port",
+      [FEMU_PRODUCT_PUBSUB] = "--pubsub-port",
+  };
+  bool product_flag_given[FEMU_PRODUCT_COUNT] = {false};
+  uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.http_port = 9099U;
@@ -1276,6 +1323,20 @@ static int cmd_up(int argc, char **argv) {
       /* Opens the dedicated Cloud Storage port; the data port keeps serving Storage as before. */
       cfg.storage_port_enabled = true;
       cfg.storage_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+    } else if ((strcmp(argv[i], k_product_port_flags[FEMU_PRODUCT_DATABASE]) == 0 ||
+                strcmp(argv[i], k_product_port_flags[FEMU_PRODUCT_PUBSUB]) == 0) &&
+               i + 1 < argc) {
+      /* Naming the port starts the product (reference `main.rs` 2814-2827), unless `--only` leaves it out. */
+      size_t id = strcmp(argv[i], k_product_port_flags[FEMU_PRODUCT_DATABASE]) == 0 ? (size_t)FEMU_PRODUCT_DATABASE
+                                                                                   : (size_t)FEMU_PRODUCT_PUBSUB;
+      if (!parse_product_port_flag(argv[i + 1], &product_flag_port[id])) {
+        fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", argv[i]);
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      product_flag_given[id] = true;
+      ++i;
     } else if ((strcmp(argv[i], "--functions") == 0 || strcmp(argv[i], "--functions-dir") == 0) &&
                i + 1 < argc) {
       cfg.functions_dir = argv[++i];
@@ -1324,6 +1385,53 @@ static int cmd_up(int argc, char **argv) {
   }
   if (only_arg != NULL && strstr(only_arg, "functions") == NULL) {
     cfg.functions_dir = NULL;
+  }
+
+  /* The products with a port of their own: the configuration's `daemon.<name>Port`, then `firebase.json`'s
+   * `emulators.<name>`, then the flag; `--only` decides which of them start (`femu_product_registry.h`). */
+  {
+    femu_product_selection_t selection;
+    char only_err[256] = {0};
+    if (!femu_product_selection_parse(only_arg, &selection, only_err, sizeof(only_err))) {
+      fprintf(stderr, "femu_cli up: %s\n", only_err);
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 2;
+    }
+    femu_product_port_request_t requests[FEMU_PRODUCT_COUNT];
+    for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
+      femu_product_port_request_init(&requests[id], (femu_product_id_t)id);
+    }
+    if (owned.has_config) {
+      if (owned.config.has_database_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, owned.config.database_port);
+      }
+      if (owned.config.has_pubsub_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], true, owned.config.pubsub_port);
+      }
+      cfg.sessions_allow_non_demo_projects = !owned.config.require_demo_prefix;
+    }
+    if (owned.has_firebase_json) {
+      if (owned.firebase_json.has_database) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], owned.firebase_json.has_database_port,
+                                      owned.firebase_json.database_port);
+      }
+      if (owned.firebase_json.has_pubsub) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], owned.firebase_json.has_pubsub_port,
+                                      owned.firebase_json.pubsub_port);
+      }
+    }
+    for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
+      if (product_flag_given[id]) femu_product_port_request_set(&requests[id], true, product_flag_port[id]);
+    }
+    femu_product_ports_apply(&cfg, &selection, requests);
+    for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
+      if (cfg.product_ports[id].enabled && femu_product_is_placeholder((femu_product_id_t)id)) {
+        fprintf(stderr, "note: femu_cli opens the %s port but does not implement the product yet (every request is "
+                        "answered 501)\n",
+                femu_product_name((femu_product_id_t)id));
+      }
+    }
   }
 
   /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */

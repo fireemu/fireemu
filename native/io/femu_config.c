@@ -8,6 +8,7 @@
 
 #include "femu_crypto.h"
 #include "femu_json.h"
+#include "femu_ps_name.h"
 #include "femu_storage_config.h"
 
 /* Reference `crates/fireemu/src/config.rs`: `KNOWN_TOP_LEVEL` (4834), `DAEMON_KEYS` (2819), `FUNCTIONS_KEYS` (2873),
@@ -170,7 +171,7 @@ static const char *const k_scheduler_keys[] = {"catchUp", "clock", "defaultTimeZ
 static const char *const k_eventarc_keys[] = {"authentication", "oauthCredentials"};
 static const char *const k_pubsub_keys[] = {"pushMinimumRedeliveryIntervalMillis", "projectNumbers", "authentication",
                                             "deadLetterAuthorization", "restNegativeCache"};
-static const char *const k_database_keys[] = {"defaultAccess"};
+static const char *const k_pubsub_authentication_keys[] = {"localBearerToken"};
 static const char *const k_hosting_keys[] = {"cacheControl", "clientCountry"};
 static const char *const k_remote_config_keys[] = {"updateUser"};
 
@@ -182,8 +183,8 @@ static const cfg_section_t k_sections_before_firestore[] = {
 static const cfg_section_t k_sections_after_functions[] = {
     {"events", k_events_keys, COUNT_OF(k_events_keys)},
     {"eventarc", k_eventarc_keys, COUNT_OF(k_eventarc_keys)},
-    {"pubsub", k_pubsub_keys, COUNT_OF(k_pubsub_keys)},
-    {"database", k_database_keys, COUNT_OF(k_database_keys)},
+};
+static const cfg_section_t k_sections_after_database[] = {
     {"hosting", k_hosting_keys, COUNT_OF(k_hosting_keys)},
     {"scheduler", k_scheduler_keys, COUNT_OF(k_scheduler_keys)},
     {"remoteConfig", k_remote_config_keys, COUNT_OF(k_remote_config_keys)},
@@ -288,9 +289,29 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     c->cfg->has_deleted_database_id_cooldown = true;
     c->cfg->deleted_database_id_cooldown_seconds = cooldown->u.int64_val;
   }
+  /* `firestore.indexFile`: the default database's `firestore.indexes.json` (reference `config.rs` 6591, which reads
+   * any other kind as absent). An empty path, control characters or an oversized one are refused here. */
+  const femu_json_val_t *index_file = member(fs, "indexFile");
+  if (index_file != NULL && index_file->kind == FEMU_JSON_STRING &&
+      !read_path(c, "firestore.indexFile", index_file, c->cfg->firestore_index_file)) {
+    return false;
+  }
+  /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
+  const femu_json_val_t *missing = member(fs, "missingIndexes");
+  if (missing != NULL) {
+    bool report = missing->kind == FEMU_JSON_STRING && femu_slice_eq(missing->u.str_val, femu_slice_from_cstr("report"));
+    bool refuse = missing->kind == FEMU_JSON_STRING && femu_slice_eq(missing->u.str_val, femu_slice_from_cstr("refuse"));
+    if (!report && !refuse) return cfg_fail(c, "firestore.missingIndexes must be \"report\" or \"refuse\"");
+    if (refuse && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "firestore.missingIndexes \"refuse\" requires the strict profile");
+    }
+    c->cfg->profile.missing_indexes = refuse ? FEMU_MISSING_INDEXES_REFUSE : FEMU_MISSING_INDEXES_REPORT;
+  }
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("missingIndexes"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("rules"))) {
       cfg_note(c, "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or "
                   "firestore.rules in firebase.json)");
@@ -302,7 +323,8 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
 }
 
 /* `projects` (reference `config.rs` 6651): `unknownProjects` is `serve` or `refuse` (the strict profile then serves
- * the daemon's project only); `requireDemoPrefix` is noted. */
+ * the daemon's project only); `requireDemoPrefix` (6653) is kept for the control API's session creation, the only
+ * place this build applies it. */
 static bool read_projects(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *p = member(root, "projects");
   if (p == NULL) return true;
@@ -315,8 +337,14 @@ static bool read_projects(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (!serve && !refuse) return cfg_fail(c, "projects.unknownProjects must be \"serve\" or \"refuse\"");
     c->cfg->profile.refuse_unknown_projects = refuse;
   }
-  static const char *const k_read[] = {"unknownProjects"};
-  note_unimplemented(c, "projects", p, k_read, COUNT_OF(k_read));
+  const femu_json_val_t *demo = member(p, "requireDemoPrefix");
+  if (demo != NULL) {
+    if (demo->kind != FEMU_JSON_BOOL) {
+      return cfg_fail(c, "projects.requireDemoPrefix must be a boolean, found %s", kind_phrase(demo));
+    }
+    c->cfg->has_require_demo_prefix = true;
+    c->cfg->require_demo_prefix = demo->u.bool_val;
+  }
   return true;
 }
 
@@ -401,7 +429,9 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (!read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
       !read_port(c, d, "firestorePort", &cfg->has_firestore_port, &cfg->firestore_port) ||
       !read_port(c, d, "httpPort", &cfg->has_http_port, &cfg->http_port) ||
-      !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port)) {
+      !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port) ||
+      !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
+      !read_port(c, d, "databasePort", &cfg->has_database_port, &cfg->database_port)) {
     return false;
   }
   const femu_json_val_t *start = member(d, "clockStart");
@@ -427,8 +457,8 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
       return cfg_fail(c, "daemon.clock must be \"realtime\" or \"frozen\"");
     }
   }
-  static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "clockStart",
-                                       "clock", "authProjectNumbers"};
+  static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "pubsubPort",
+                                       "databasePort", "clockStart", "clock", "authProjectNumbers"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -808,6 +838,165 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
 
 /* `firebaseJson` (reference `config.rs` `firebase_json_reference` 4941, checked right after the unknown keys): a
  * non-empty string, kept as written for the caller to read. */
+/* --- Pub/Sub and the Realtime Database (reference `config.rs` `parse_pubsub` 5841-5927, `parse_database` 5789-5815) --- */
+
+/* Which of `first` or `second` the string `v` spells: 0 or 1, or 2 for anything else (a non-string included). */
+static unsigned two_way(const femu_json_val_t *v, const char *first, const char *second) {
+  if (v->kind != FEMU_JSON_STRING) return 2U;
+  if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr(first))) return 0U;
+  return femu_slice_eq(v->u.str_val, femu_slice_from_cstr(second)) ? 1U : 2U;
+}
+
+/* The arena that keeps the `pubsub` section's strings, made on first use. */
+static femu_arena_t *pubsub_storage(cfg_ctx_t *c) {
+  if (c->cfg->pubsub_storage != NULL) return c->cfg->pubsub_storage;
+  femu_arena_t *arena = (femu_arena_t *)malloc(sizeof(*arena));
+  if (arena == NULL) return NULL;
+  if (!femu_arena_init(arena, 1024U)) {
+    free(arena);
+    return NULL;
+  }
+  c->cfg->pubsub_storage = arena;
+  return arena;
+}
+
+/* A NUL-terminated copy of `s` in the `pubsub` arena (`NULL` when out of memory). */
+static char *pubsub_copy(cfg_ctx_t *c, femu_slice_t s) {
+  femu_arena_t *arena = pubsub_storage(c);
+  char *copy = arena != NULL ? (char *)femu_arena_alloc(arena, s.len + 1U) : NULL;
+  if (copy == NULL) return NULL;
+  if (s.len > 0U) memcpy(copy, s.ptr, s.len);
+  copy[s.len] = '\0';
+  return copy;
+}
+
+/* `pubsub.authentication`: only `localBearerToken`, a non-empty string. The token is a secret, so no message
+ * repeats it. */
+static bool read_pubsub_authentication(cfg_ctx_t *c, const femu_json_val_t *v) {
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "pubsub.authentication must be an object");
+  if (!check_known(c, "pubsub.authentication", v, k_pubsub_authentication_keys,
+                   COUNT_OF(k_pubsub_authentication_keys))) {
+    return false;
+  }
+  const femu_json_val_t *token = member(v, "localBearerToken");
+  if (token == NULL || token->kind != FEMU_JSON_STRING || token->u.str_val.len == 0U) {
+    return cfg_fail(c, "pubsub.authentication.localBearerToken must be a nonempty string");
+  }
+  c->cfg->pubsub_local_bearer_token = pubsub_copy(c, token->u.str_val);
+  return c->cfg->pubsub_local_bearer_token != NULL || cfg_fail(c, "out of memory");
+}
+
+/* `pubsub.projectNumbers`: a project ID Pub/Sub accepts (`name::validate_project`) to a positive decimal string of
+ * at most 20 digits without a leading zero. */
+static bool read_pubsub_project_numbers(cfg_ctx_t *c, const femu_json_val_t *v) {
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "pubsub.projectNumbers must be an object");
+  size_t count = v->u.object_val.count;
+  femu_arena_t *arena = pubsub_storage(c);
+  femu_config_project_number_t *rows =
+      arena != NULL ? (femu_config_project_number_t *)femu_arena_alloc(arena, (count + 1U) * sizeof(*rows)) : NULL;
+  if (rows == NULL) return cfg_fail(c, "out of memory");
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t project = v->u.object_val.members[i].key;
+    femu_ps_error_t why;
+    femu_ps_error_init(&why);
+    bool project_ok = femu_ps_validate_project(project, &why);
+    femu_ps_error_reset(&why);
+    if (!project_ok) return cfg_fail(c, "pubsub.projectNumbers contains an invalid project ID");
+    const femu_json_val_t *n = v->u.object_val.members[i].value;
+    bool number_ok = n->kind == FEMU_JSON_STRING && n->u.str_val.len > 0U && n->u.str_val.len <= 20U &&
+                     n->u.str_val.ptr[0] != '0';
+    for (size_t k = 0U; number_ok && k < n->u.str_val.len; k++) {
+      number_ok = n->u.str_val.ptr[k] >= '0' && n->u.str_val.ptr[k] <= '9';
+    }
+    if (!number_ok) {
+      return cfg_fail(c, "pubsub.projectNumbers values must be positive decimal strings of at most 20 digits");
+    }
+    const char *project_copy = pubsub_copy(c, project);
+    const char *number_copy = pubsub_copy(c, n->u.str_val);
+    if (project_copy == NULL || number_copy == NULL) return cfg_fail(c, "out of memory");
+    rows[i].project = femu_slice_from_bytes((const uint8_t *)project_copy, project.len);
+    rows[i].number = femu_slice_from_bytes((const uint8_t *)number_copy, n->u.str_val.len);
+  }
+  c->cfg->pubsub_project_numbers = rows;
+  c->cfg->pubsub_project_number_count = count;
+  return true;
+}
+
+static bool read_pubsub(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_config_t *cfg = c->cfg;
+  femu_profile_t *p = &cfg->profile;
+  bool strict = p->kind == FEMU_PROFILE_STRICT;
+  const femu_json_val_t *ps = member(root, "pubsub");
+  if (ps == NULL) return true;
+  if (ps->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "pubsub must be an object, found %s", kind_phrase(ps));
+  if (!check_known(c, "pubsub", ps, k_pubsub_keys, COUNT_OF(k_pubsub_keys))) return false;
+  const femu_json_val_t *v = member(ps, "authentication");
+  if (v != NULL && !read_pubsub_authentication(c, v)) return false;
+  const femu_json_val_t *dead_letter = member(ps, "deadLetterAuthorization");
+  if (dead_letter != NULL) {
+    unsigned mode = two_way(dead_letter, "implicit", "iam");
+    if (mode == 2U) return cfg_fail(c, "pubsub.deadLetterAuthorization must be \"implicit\" or \"iam\"");
+    if (mode == 1U && !strict) return cfg_fail(c, "pubsub.deadLetterAuthorization \"iam\" requires the strict profile");
+    p->pubsub_dead_letter_iam = mode == 1U;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION;
+  }
+  v = member(ps, "restNegativeCache");
+  if (v != NULL) {
+    unsigned mode = two_way(v, "off", "production");
+    if (mode == 2U) return cfg_fail(c, "pubsub.restNegativeCache must be \"off\" or \"production\"");
+    if (mode == 1U && !strict) return cfg_fail(c, "pubsub.restNegativeCache \"production\" requires the strict profile");
+    cfg->pubsub_rest_negative_cache_production = mode == 1U;
+  }
+  v = member(ps, "projectNumbers");
+  if (v != NULL) {
+    if (!read_pubsub_project_numbers(c, v)) return false;
+    /* The numbers only name the service agent a grant is for, so naming one asks for production's rule unless
+     * the key above says otherwise. */
+    if (dead_letter == NULL && strict && cfg->pubsub_project_number_count > 0U) {
+      p->pubsub_dead_letter_iam = true;
+      p->pubsub_dead_letter_from_project_numbers = true;
+    }
+  }
+  v = member(ps, "pushMinimumRedeliveryIntervalMillis");
+  if (v != NULL) {
+    if (v->kind != FEMU_JSON_INT64 || v->u.int64_val < 0) {
+      return cfg_fail(c, "pubsub.pushMinimumRedeliveryIntervalMillis must be a non-negative integer");
+    }
+    if (v->u.int64_val > FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_MAX_MILLIS) {
+      return cfg_fail(c, "pubsub.pushMinimumRedeliveryIntervalMillis must not exceed %d",
+                      FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_MAX_MILLIS);
+    }
+    cfg->pubsub_push_minimum_redelivery_interval_millis = v->u.int64_val;
+  }
+  return true;
+}
+
+/* `database.defaultAccess`: `locked` refuses what the official emulator allows, so it requires the strict profile. */
+static bool read_database(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *d = member(root, "database");
+  if (d == NULL) return true;
+  if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "database must be an object");
+  for (size_t i = 0U; i < d->u.object_val.count; i++) {
+    femu_slice_t key = d->u.object_val.members[i].key;
+    if (!femu_slice_eq(key, femu_slice_from_cstr("defaultAccess"))) {
+      char quoted[160];
+      debug_quote(key, quoted, sizeof(quoted));
+      return cfg_fail(c, "database: unknown key %s", quoted);
+    }
+  }
+  const femu_json_val_t *v = member(d, "defaultAccess");
+  if (v == NULL) return true;
+  unsigned mode = two_way(v, "open", "locked");
+  if (mode == 2U) return cfg_fail(c, "database.defaultAccess must be \"open\" or \"locked\"");
+  if (mode == 1U && p->kind != FEMU_PROFILE_STRICT) {
+    return cfg_fail(c, "database.defaultAccess \"locked\" requires the strict profile");
+  }
+  p->database_default_access_locked = mode == 1U;
+  p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_DATABASE_DEFAULT_ACCESS;
+  return true;
+}
+
 static bool read_firebase_json_reference(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *v = member(root, "firebaseJson");
   if (v == NULL) return true;
@@ -840,6 +1029,10 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_functions); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
   }
+  if (!read_pubsub(c, root) || !read_database(c, root)) return false;
+  for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
+    if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
+  }
   if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
   static const char *const k_noted[] = {"bind"};
   for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
@@ -858,6 +1051,14 @@ void femu_config_destroy(femu_config_t *cfg) {
     free(cfg->auth_arena);
     cfg->auth_arena = NULL;
   }
+  if (cfg->pubsub_storage != NULL) {
+    femu_arena_destroy(cfg->pubsub_storage);
+    free(cfg->pubsub_storage);
+    cfg->pubsub_storage = NULL;
+  }
+  cfg->pubsub_local_bearer_token = NULL;
+  cfg->pubsub_project_numbers = NULL;
+  cfg->pubsub_project_number_count = 0U;
 }
 
 bool femu_config_parse(femu_slice_t text,
@@ -870,6 +1071,8 @@ bool femu_config_parse(femu_slice_t text,
                        size_t err_cap) {
   memset(out, 0, sizeof(*out));
   femu_profile_init(&out->profile);
+  out->require_demo_prefix = true;
+  out->pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
   cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
   if (text.len > FEMU_CONFIG_MAX_BYTES) return cfg_fail(&c, "config is larger than %u bytes", FEMU_CONFIG_MAX_BYTES);
   if (text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) return cfg_fail(&c, "config holds a NUL byte");

@@ -46,6 +46,30 @@ typedef struct {
   femu_fs_index_field_t *fields;
 } femu_fs_index_def_t;
 
+/* One automatic single-field index mode of a field override (`indexes[]` of a `fieldOverrides` entry). */
+typedef struct {
+  bool group; /* `COLLECTION_GROUP` scope; otherwise `COLLECTION` */
+  femu_fs_index_mode_t mode;
+  uint32_t dimension; /* `FEMU_FS_INDEX_VECTOR` only */
+} femu_fs_sf_mode_t;
+
+/* A single-field override: the automatic modes of `field` (canonical; "" for the collection group's `*` default) and
+ * of its map descendants that declare none of their own. */
+typedef struct {
+  const char *collection_group;
+  const char *field;
+  size_t mode_count;
+  const femu_fs_sf_mode_t *modes;
+} femu_fs_field_override_t;
+
+/* The indexes a query on one database may use: the composites in catalog order and the single-field overrides. */
+typedef struct {
+  const femu_fs_index_def_t *const *composites;
+  size_t composite_count;
+  const femu_fs_field_override_t *overrides;
+  size_t override_count;
+} femu_fs_index_set_t;
+
 typedef struct femu_fs_admin femu_fs_admin_t;
 
 /* Production's rule for a database id `databases.create` accepts (reference `admin/rest.rs` `valid_database_id`):
@@ -78,6 +102,42 @@ bool femu_fs_admin_http1(femu_services_t *svc,
                          femu_slice_t *out_body,
                          bool *out_mutated);
 
+/* Serves the gRPC `google.firestore.admin.v1.FirestoreAdmin` and `google.longrunning.Operations` method `path`
+ * (`/<service>/<method>`) through `femu_fs_admin_http1`; `false` for another service. The outputs are those of
+ * `femu_services_dispatch_grpc_framed` (`out_framed` is `malloc`ed; `out_message` lives in `arena`). */
+bool femu_fs_admin_grpc(femu_services_t *svc,
+                        femu_slice_t path,
+                        femu_slice_t authorization,
+                        femu_slice_t pb,
+                        femu_i128_t now,
+                        femu_arena_t *arena,
+                        uint32_t *out_status,
+                        const char **out_message,
+                        uint8_t **out_framed,
+                        size_t *out_framed_len,
+                        bool *out_mutated);
+
+/* The REST request (`out_method`, `out_path`, `out_query`, `out_body`, NUL-terminated in `arena`) that
+ * `femu_fs_admin_grpc` makes of the gRPC Admin request `pb` to method `path`. `false` for another service;
+ * `*out_status` is `FEMU_GRPC_OK` (0) for a request it would make, else the refusal (`out_message`). */
+bool femu_fs_admin_grpc_rest_request(femu_slice_t path,
+                                     femu_slice_t pb,
+                                     femu_arena_t *arena,
+                                     uint32_t *out_status,
+                                     const char **out_message,
+                                     const char **out_method,
+                                     const char **out_path,
+                                     const char **out_query,
+                                     const char **out_body);
+
+/* The proto3 JSON of the Admin message `type_url` (`type.googleapis.com/...`, an `Any` payload, a request body or a
+ * list answer) encoded as `pb`, NUL-terminated in `arena`; NULL when the type is unknown or `pb` does not decode. */
+const char *femu_fs_admin_grpc_pb_to_json(const char *type_url, femu_slice_t pb, femu_arena_t *arena);
+
+/* The protobuf of the Admin message `type_url` from its JSON `json` (in `arena`); `false` when the type is
+ * unknown or the JSON does not parse as an object. */
+bool femu_fs_admin_grpc_json_to_pb(const char *type_url, femu_slice_t json, femu_arena_t *arena, femu_slice_t *out_pb);
+
 /* Loads the composite indexes of a `firestore.indexes.json` (`text`, named `path` in messages) as the configured
  * indexes of `database` in every project (reference `control.rs` `parse_indexes_with_notes`, emulator checks: the
  * shape the reference refuses under either profile). `false` with `err` set. A later load for the same database
@@ -94,6 +154,34 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
 size_t femu_fs_admin_configured_indexes(const femu_services_t *svc,
                                         femu_slice_t database,
                                         const femu_fs_index_def_t **out);
+
+/* The indexes a query on `database` of `project` may use at `now` (reference `local.rs` `planning_indexes`): the
+ * index file's composites and field overrides, less those deleted through the Admin API or gone with their database,
+ * plus every READY index the Admin API created. Arrays in `arena`; strings point into the catalog until it next
+ * changes. `false` when the arena is exhausted. */
+bool femu_fs_admin_planning_set(const femu_services_t *svc,
+                                femu_slice_t project,
+                                femu_slice_t database,
+                                femu_i128_t now,
+                                femu_arena_t *arena,
+                                femu_fs_index_set_t *out);
+
+/* The id of the live index an Admin create still builds whose definition `requirement` names (implied `__name__`
+ * aside), copied to `id` (16 bytes); `false` when there is none (`IndexRegistry::building`). */
+bool femu_fs_admin_building_index(const femu_services_t *svc,
+                                  femu_slice_t project,
+                                  femu_slice_t database,
+                                  const femu_fs_index_def_t *requirement,
+                                  femu_i128_t now,
+                                  char id[16]);
+
+/* The id of the most recently deleted index (created or configured) that `requirement` names
+ * (`IndexRegistry::deleted`). */
+bool femu_fs_admin_deleted_index(const femu_services_t *svc,
+                                 femu_slice_t project,
+                                 femu_slice_t database,
+                                 const femu_fs_index_def_t *requirement,
+                                 char id[16]);
 
 /* What the catalog says of a data-plane request to `database` of `project` (reference `catalog.rs`
  * `data_plane_refusal`): live (in the catalog), deleted (and not created again), refused by its mode, or unknown (never seen by the Admin

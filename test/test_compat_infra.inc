@@ -537,10 +537,11 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
  * a known key is named once. Also the top-level keys this build ignores, the quoting of an unknown profile, paths
  * with spaces, and the smallest documents. */
 static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
-  static const char *const k_sections[] = {"limits", "network", "projects", "events", "eventarc", "pubsub",
-                                           "database", "hosting", "scheduler", "remoteConfig", "trace"};
-  static const char *const k_known[] = {"catalog", "allowedHosts", "requireDemoPrefix", "delivery", "authentication",
-                                        "projectNumbers", "defaultAccess", "cacheControl", "overlap", "updateUser",
+  /* `projects`, `pubsub` and `database` are read now (test_infra_s3.inc). */
+  static const char *const k_sections[] = {"limits", "network", "events", "eventarc",
+                                           "hosting", "scheduler", "remoteConfig", "trace"};
+  static const char *const k_known[] = {"catalog", "allowedHosts", "delivery", "authentication",
+                                        "cacheControl", "overlap", "updateUser",
                                         "enabled"};
   for (size_t i = 0U; i < sizeof(k_sections) / sizeof(k_sections[0]); i++) {
     femu_config_t cfg;
@@ -940,8 +941,9 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
   /* Server tables. */
   static const femu_server_table_t k_tables[] = {FEMU_SERVER_TABLE_CONTROL_HTTP1, FEMU_SERVER_TABLE_DATA_HTTP1};
   for (size_t t = 0U; t < 2U; t++) {
-    /* The data table also carries the Firestore Admin API (femu_firestore_admin.c). */
-    CHECK(femu_server_http1_route_count(k_tables[t]) == (t == 0U ? 1U : 2U));
+    /* The data table also carries the Firestore Admin API (femu_firestore_admin.c), the control table the session
+     * registry (femu_control_sessions.c). */
+    CHECK(femu_server_http1_route_count(k_tables[t]) == 2U);
     for (size_t i = 0U; i < femu_server_http1_route_count(k_tables[t]); i++) {
       femu_server_route_reply_t reply;
       memset(&reply, 0, sizeof(reply));
@@ -952,7 +954,19 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
     }
     CHECK(femu_server_http1_route_at(k_tables[t], femu_server_http1_route_count(k_tables[t])) == NULL);
   }
-  CHECK(femu_server_grpc_unary_route_count() == 0U && femu_server_grpc_unary_route_at(0U) == NULL);
+  /* The gRPC table carries the Firestore Admin API (femu_fs_admin_grpc.c), which declines the Firestore service. */
+  CHECK(femu_server_grpc_unary_route_count() == 1U && femu_server_grpc_unary_route_at(1U) == NULL);
+  {
+    uint32_t gst = 99U;
+    const char *gmsg = NULL;
+    uint8_t *framed = NULL;
+    size_t flen = 0U;
+    bool mutated = false;
+    CHECK(!femu_server_grpc_unary_route_at(0U)(&srv, femu_slice_from_cstr("/google.firestore.v1.Firestore/GetDocument"),
+                                               femu_slice_from_cstr(""), femu_slice_from_cstr(""), femu_i128_zero(),
+                                               &gst, &gmsg, &framed, &flen, &mutated));
+    CHECK(gst == 99U && framed == NULL && !mutated);
+  }
   CHECK(femu_server_http1_route_count((femu_server_table_t)7) == 0U);
   CHECK(femu_server_http1_route_at((femu_server_table_t)7, 0U) == NULL);
 

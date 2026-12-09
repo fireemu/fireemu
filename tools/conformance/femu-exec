@@ -37,10 +37,12 @@ FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
 
 # 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
 PASS_THROUGH = {"--firestore-port", "--http-port", "--functions-port", "--functions", "--project", "--only",
-                "--storage-port"}
+                "--storage-port", "--database-port", "--pubsub-port"}
 # 値を1つ取るが、C版に対応するものが無いオプション（その製品の無いC版では、0を渡されても意味が無い）。
-DROPPED_WITH_VALUE = {"--pubsub-port", "--ui-port", "--hub-port", "--logging-port",
-                      "--database-port", "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
+DROPPED_WITH_VALUE = {"--ui-port", "--hub-port", "--logging-port",
+                      "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
+# 製品が自分のポートを持つもの。C版が開いたときだけready fileの`environment`に入る。
+PRODUCT_HOST_VARIABLES = ("FIREBASE_DATABASE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST")
 # C版に製品が無いので、受け取ったら止めるオプション。
 UNSUPPORTED = {"--eventarc-port": "Eventarc", "--tasks-port": "Cloud Tasks"}
 
@@ -161,7 +163,7 @@ def main() -> int:
 
     # 設定ファイルの相対パスを絶対パスにした写しをC版に渡す。
     if config:
-        for section, key in (("rules", "source"), ("storage", "rules"), ("functions", "source")):
+        for section, key in (("rules", "source"), ("storage", "rules"), ("functions", "source"), ("firestore", "indexFile")):
             block = config.get(section)
             if isinstance(block, dict) and isinstance(block.get(key), str) and block[key]:
                 block[key] = resolve(block[key], config_bases)
@@ -208,6 +210,9 @@ def main() -> int:
         ready = json.loads(ready_file.read_text(encoding="utf-8"))
 
         env = dict(os.environ)
+        # 開いていない製品の変数を親から引き継がない（子が別のエミュレーターや本番へ向かないように）。
+        for name in PRODUCT_HOST_VARIABLES:
+            env.pop(name, None)
         env.update(ready.get("environment", {}))
         project = values.get("--project", ready.get("projectId", "demo-fireemu"))
         env["GCLOUD_PROJECT"] = project

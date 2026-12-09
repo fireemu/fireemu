@@ -1,0 +1,13 @@
+Field	Wire	Occurs	Payload	Neighbour
+string_singular	len	once	complete	none
+int32_singular	varint	once	complete	none
+message_optional	len	twice	complete	none
+string_map	len	twice	complete	before
+int32_repeated	len	once	complete	none
+int32_repeated	varint	twice	complete	after
+string_singular	varint	once	complete	none
+message_optional	group	once	complete	none
+string_singular	len	once	truncated	before
+double_oneof	fixed64	once	truncated	none
+message_oneof	len	twice	complete	after
+bytes_singular	len	absent	complete	none

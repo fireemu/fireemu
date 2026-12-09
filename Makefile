@@ -33,6 +33,8 @@ IO_SRCS += native/io/femu_config.c
 WIRE_SRCS += native/wire/generated/FemuWsSpec.c
 WIRE_SRCS += native/wire/femu_ws.c
 IO_SRCS += native/io/femu_product_port.c
+IO_SRCS += native/io/femu_product_registry.c
+IO_SRCS += native/io/femu_control_sessions.c
 IO_SRCS += native/io/femu_firebase_json.c
 SERVICES_SRCS += native/services/femu_profile.c
 SERVICES_SRCS += native/services/femu_auth_public.c
@@ -42,6 +44,8 @@ SERVICES_SRCS += native/services/femu_auth_tenant.c
 SERVICES_SRCS += native/services/femu_auth_session.c
 SERVICES_SRCS += native/services/femu_rules_report.c
 SERVICES_SRCS += native/services/femu_firestore_admin.c
+SERVICES_SRCS += native/services/femu_fs_index.c
+SERVICES_SRCS += native/services/femu_fs_admin_grpc.c
 SERVICES_SRCS += native/services/femu_storage_versions.c
 SERVICES_SRCS += native/services/femu_storage_xml.c
 SERVICES_SRCS += native/services/femu_storage_production.c
@@ -59,6 +63,10 @@ PUBSUB_SRCS += native/pubsub/femu_ps_label.c
 PUBSUB_SRCS += native/pubsub/femu_ps_diff.c
 PUBSUB_SRCS += native/pubsub/generated/femu_ps_label_table.c
 PUBSUB_SRCS += native/pubsub/generated/femu_ps_debug_table.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pb_wire.c
+PUBSUB_SRCS += native/pubsub/generated/femu_ps_pb_schema.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pb_resource.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pb_diff.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
@@ -148,6 +156,7 @@ test-leaks:
 # Fuzz replay binaries: the library is compiled once under ASan+UBSan and each target links its own harness.
 FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
 FUZZ_TARGETS += pubsub
+FUZZ_TARGETS += ps_pb
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 
@@ -160,6 +169,9 @@ $(FUZZ_OBJ_ROOT)/harness_%.o: test/fuzz/fuzz_targets.c
 	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_FUZZ_STANDALONE -DFEMU_FUZZ_TARGET_$(shell echo $* | tr a-z A-Z) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
 -include $(wildcard $(FUZZ_LIB_OBJS:.o=.d) $(patsubst %,$(FUZZ_OBJ_ROOT)/harness_%.d,$(FUZZ_TARGETS)))
+# The included dependency files are by-products of compilation, never targets: without this, make tries to remake
+# `harness_<t>.d` through the built-in `%: %.o` link rule and compiles a bogus `harness_<t>.d.o`.
+%.d: ;
 
 build/fuzz/replay_%: $(FUZZ_LIB_OBJS) $(FUZZ_OBJ_ROOT)/harness_%.o
 	@mkdir -p build/fuzz

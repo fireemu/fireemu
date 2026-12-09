@@ -21,6 +21,7 @@
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
+#include "femu_control_sessions.h"
 #include "femu_product_port.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
@@ -789,6 +790,8 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
 static const femu_server_http1_route_fn_t k_control_http1_routes[] = {
     femu_rules_report_control_route, /* femu_rules_report.c */
 
+    femu_control_sessions_route, /* femu_control_sessions.c */
+
     NULL,
 };
 
@@ -800,6 +803,7 @@ static const femu_server_http1_route_fn_t k_data_http1_routes[] = {
 };
 
 static const femu_server_grpc_unary_route_fn_t k_grpc_unary_routes[] = {
+    femu_fs_admin_grpc_route, /* femu_fs_admin_grpc.c */
     NULL,
 };
 
@@ -923,26 +927,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   if (serve_appcheck_observations(srv, c, req)) return;
 
   femu_i128_t reading = os_monotonic_ns();
-  if (femu_slice_eq(m, femu_slice_from_cstr("GET")) &&
-      femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default"))) {
-    femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
-    char rfc[FEMU_RFC3339_MAX_BYTES];
-    if (femu_format_rfc3339(now, false, rfc, NULL) != FEMU_CLOCK_OK) {
-      strcpy(rfc, "out-of-range");
-    }
-    char body[256];
-    snprintf(body,
-             sizeof(body),
-             "{\"session\":\"default\",\"clock\":\"%s\",\"following\":%s,\"revision\":%" PRIu64
-             ",\"backwardsSets\":%u,\"documents\":%zu}",
-             rfc,
-             srv->clock.following ? "true" : "false",
-             srv->clock.revision,
-             srv->clock.backwards_sets,
-             srv->store.entry_count);
-    send_http1_json(srv, c, 200U, "OK", body, ka);
-    return;
-  }
+  /* `GET /v1/sessions/default` is answered by `femu_control_sessions_route` above. */
 
   /* `POST /v1/sessions/default/reset` (or `/reset`): wipes store AND named snapshots, leaves `VirtualClock` untouched */
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
@@ -3689,6 +3674,26 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
   return true;
 }
 
+/* The `environment` entries of the open product ports that name a variable, each with a leading comma (reference
+ * `main.rs` 3388-3398: `PUBSUB_EMULATOR_HOST` and `FIREBASE_DATABASE_EMULATOR_HOST` are a bare `host:port`).
+ * `false` when a name is not `[A-Z0-9_]` (it would need escaping) or the text does not fit. */
+static bool format_product_env(const femu_server_t *srv, const femu_server_config_t *cfg, char *out, size_t cap) {
+  size_t len = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    const char *name = cfg->product_ports[i].ready_env;
+    if (!cfg->product_ports[i].enabled || name == NULL) continue;
+    if (name[0] == '\0') return false;
+    for (const char *ch = name; *ch != '\0'; ch++) {
+      if (!((*ch >= 'A' && *ch <= 'Z') || (*ch >= '0' && *ch <= '9') || *ch == '_')) return false;
+    }
+    int n = snprintf(out + len, cap - len, ",\"%s\":\"127.0.0.1:%u\"", name, (unsigned)srv->bound_product_port[i]);
+    if (n <= 0 || (size_t)n >= cap - len) return false;
+    len += (size_t)n;
+  }
+  return true;
+}
+
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   if (srv == NULL || cfg == NULL) return false;
 #ifdef SIGPIPE
@@ -3719,6 +3724,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
   memcpy(srv->project_id, proj, plen + 1U);
   srv->require_control_auth = cfg->require_control_auth;
+  srv->sessions_allow_non_demo_projects = cfg->sessions_allow_non_demo_projects;
 
   if (cfg->control_token_override != NULL && cfg->control_token_override[0] != '\0') {
     if (strlen(cfg->control_token_override) != 64U) return false;
@@ -3865,6 +3871,11 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
 
   if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
     char desc[1536];
+    char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U];
+    if (!format_product_env(srv, cfg, product_env, sizeof(product_env))) {
+      femu_server_destroy(srv);
+      return false;
+    }
     unsigned st_port =
         (unsigned)(srv->bound_storage_port != 0U ? srv->bound_storage_port : srv->bound_firestore_port);
     int dn;
@@ -3879,7 +3890,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\","
-          "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"}}",
+          "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"%s}}",
           (long)getpid(),
           srv->project_id,
           (unsigned)srv->bound_functions_port,
@@ -3889,7 +3900,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           (unsigned)srv->bound_firestore_port,
           st_port,
           st_port,
-          (unsigned)srv->bound_functions_port);
+          (unsigned)srv->bound_functions_port,
+          product_env);
     } else {
       dn = snprintf(
           desc,
@@ -3899,7 +3911,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           "\"controlToken\":\"%s\",\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\"}}",
+          "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\"%s}}",
           (long)getpid(),
           srv->project_id,
           (unsigned)srv->bound_http_port,
@@ -3907,7 +3919,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           (unsigned)srv->bound_firestore_port,
           (unsigned)srv->bound_firestore_port,
           st_port,
-          st_port);
+          st_port,
+          product_env);
     }
     if (dn <= 0 || (size_t)dn >= sizeof(desc) ||
         !femu_ready_file_publish(
@@ -3933,6 +3946,8 @@ void femu_server_destroy(femu_server_t *srv) {
   free(srv->conns);
   srv->conns = NULL;
   srv->max_conns = 0U;
+  femu_sessions_destroy(srv->sessions);
+  srv->sessions = NULL;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     if (srv->product_listen_fd[i] >= 0) {
       femu_event_loop_del(&srv->loop, srv->product_listen_fd[i]);

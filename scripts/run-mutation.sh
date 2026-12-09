@@ -12,15 +12,53 @@
 #         別のtmtcを使うときはTMTC_EXE=/path/to/tmtc。
 set -eu
 cd "$(dirname "$0")/.."
+# 同時に走るミューテーション実行をマシン全体で絞る（既定2本、FEMU_MUT_SLOTSで変更、0で無効）。
+# 複数のworktreeから同時に走らせるとCPUが過負荷になり、基準テストがタイムアウトして1件も判定できなくなる
+# （2026-12-09、3本同時でload average 76、18コア）。枠はPIDを書いたディレクトリで、持ち主が死んでいれば回収する。
+slots=${FEMU_MUT_SLOTS:-2}
+slot_root=${FEMU_MUT_SLOT_DIR:-/private/tmp/femu-mutation-slots}
+slot_dir=""
+release_slot() { [ -n "$slot_dir" ] && rm -rf "$slot_dir"; slot_dir=""; }
+if [ "$slots" -gt 0 ]; then
+  mkdir -p "$slot_root"
+  waited=0
+  while [ -z "$slot_dir" ]; do
+    n=0
+    while [ "$n" -lt "$slots" ]; do
+      cand="$slot_root/slot-$n"
+      if mkdir "$cand" 2>/dev/null; then
+        echo $$ >"$cand/pid"
+        slot_dir=$cand
+        break
+      fi
+      owner=$(cat "$cand/pid" 2>/dev/null || echo "")
+      if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+        rm -rf "$cand"
+        continue
+      fi
+      n=$((n + 1))
+    done
+    if [ -z "$slot_dir" ]; then
+      [ "$waited" = 0 ] && echo "run-mutation: ほかのミューテーション実行が${slots}本走っているので、枠が空くのを待つ" >&2
+      waited=1
+      sleep 15
+    fi
+  done
+  trap 'release_slot' EXIT
+  trap 'release_slot; exit 130' INT
+  trap 'release_slot; exit 143' TERM
+fi
+
 tmtc=${TMTC_EXE:-tmtc}
 make -j"${TMT_BUILD_JOBS:-8}" CC=/usr/bin/clang build/test_main build/femu_cli >/dev/null
 sh scripts/check-test-suites.sh
 if [ "${FEMU_MUT_NO_SANITIZER:-0}" != 1 ] && "$tmtc" analyze --help 2>&1 | grep -q -- '--sanitizer-build-cmd'; then
   # ASanのオブジェクトもクローン元に作っておき、変異したファイルだけをコンパイルし直させる。
   make -j"${TMT_BUILD_JOBS:-8}" build/test_main_asan >/dev/null
-  exec "$tmtc" analyze \
+  "$tmtc" analyze \
     --sanitizer-build-cmd "make -j${TMT_BUILD_JOBS:-8} build/test_main_asan build/femu_cli" \
     --sanitizer-test-cmd "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan" \
     "$@"
+else
+  "$tmtc" analyze "$@"
 fi
-exec "$tmtc" analyze "$@"
