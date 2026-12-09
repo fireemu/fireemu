@@ -26,7 +26,8 @@
   X(test_mut_storage_media_disposition)          \
   X(test_mut_storage_fb_session_states)          \
   X(test_mut_storage_prod_errors)                \
-  X(test_mut_storage_large_bounds)
+  X(test_mut_storage_large_bounds)               \
+  X(test_mut_storage_claims_and_records)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -2503,6 +2504,56 @@ static FEMU_TEST_NOINLINE void test_mut_storage_large_bounds(void) {
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b3/o", "maxResults=1001", NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "\"nextPageToken\":\"n1000\""));
   CHECK(sp_body_has(&w, "\"name\":\"n0999\"") && !sp_body_has(&w, "\"name\":\"n1000\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Array claims of a decoded token reach the rules element by element, and a stored record whose bytes do not decode
+ * (with no recorded digest to fall back on) is answered as a server error. */
+static FEMU_TEST_NOINLINE void test_mut_storage_claims_and_records(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=ar", NULL, "text/plain", "a") == 200U);
+
+  const char *two = mf_fmt("Bearer %s", it_unsigned(&arena, "{\"alg\":\"none\"}",
+                                                    "{\"sub\":\"u1\",\"aud\":\"other\",\"r\":[\"a\",\"b\"]}"));
+  const char *one = mf_fmt("Bearer %s", it_unsigned(&arena, "{\"alg\":\"none\"}",
+                                                    "{\"sub\":\"u1\",\"aud\":\"other\",\"r\":[\"a\"]}"));
+  static const struct {
+    bool two;
+    const char *cond;
+    uint16_t status;
+  } k_rows[] = {
+      {true, "request.auth.token.r.size() == 2 && request.auth.token.r[0] == 'a' && request.auth.token.r[1] == 'b'", 200U},
+      {true, "'b' in request.auth.token.r", 200U},
+      {true, "request.auth.token.r[1] == 'a'", 403U},
+      {false, "request.auth.token.r.size() == 1 && request.auth.token.r[0] == 'a'", 200U},
+      {false, "'b' in request.auth.token.r", 403U},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    const char *auth = k_rows[i].two ? two : one;
+    uint16_t st = mst_read(&w, k_rows[i].cond, "/v0/b/b1/o/ar", femu_slice_from_cstr(auth));
+    if (st != k_rows[i].status) {
+      fprintf(stderr, "claims row %zu: %u\n", i, (unsigned)st);
+      CHECK(false);
+    }
+  }
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+
+  mst_put_record(&svc, "bad64",
+                 "{\"name\":\"bad64\",\"bucket\":\"b1\",\"generation\":\"1\",\"metageneration\":\"1\",\"size\":\"1\","
+                 "\"dataB64\":\"A\"}");
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/bad64", "", NULL, NULL, NULL) == 500U);
+  mst_put_record(&svc, "ok64",
+                 "{\"name\":\"ok64\",\"bucket\":\"b1\",\"generation\":\"1\",\"metageneration\":\"1\",\"size\":\"1\","
+                 "\"dataB64\":\"A\",\"md5Hash\":\"m\"}");
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/ok64", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"md5Hash\":\"m\""));
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
