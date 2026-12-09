@@ -175,6 +175,9 @@ verify_kernel "femu_rtdb_path" "native/rtdb/femu_rtdb_path.c" \
   femu_rtdb_path_joined_bytes femu_rtdb_within_limit
 verify_kernel "femu_rtdb_push_id" "native/rtdb/femu_rtdb_push_id.c" \
   femu_rtdb_push_id_increment_random femu_rtdb_push_id_stamp_digits
+# 16. Realtime Database tree keys: femu_rtdb_tree (4 kernels)
+verify_kernel "femu_rtdb_tree" "native/rtdb/femu_rtdb_tree.c" \
+  femu_rtdb_tree_lead_encode femu_rtdb_tree_lead_decode femu_rtdb_tree_int_bias femu_rtdb_tree_key_bound
 
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"
