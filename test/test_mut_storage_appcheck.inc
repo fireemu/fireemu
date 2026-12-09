@@ -2407,6 +2407,29 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b2/o", "pageToken=z", NULL, NULL, NULL) == 200U);
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"kind\":\"storage#objects\"}")));
 
+  /* Removing a token from an object without any mints one; removing an absent one keeps a one-byte token. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b2/o", "uploadType=media&name=nt", NULL, "text/plain", "x") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b2/o/nt", "delete_token=x", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(mst_token_count(&w) == 1U);
+  CHECK(sp_text(&w, "PUT", "/storage/v1/b/b2/o/c", "", NULL, "application/json",
+                "{\"metadata\":{\"firebaseStorageDownloadTokens\":\"t\"}}") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b2/o/c", "delete_token=u", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"downloadTokens\":\"t\""));
+
+  /* A one-byte X-Upload-Content-Type is the resumable object's type. */
+  {
+    femu_http_header_t h = {femu_slice_from_cstr("X-Upload-Content-Type"), femu_slice_from_cstr("x")};
+    CHECK(sp_call(&w, "POST", "/upload/storage/v1/b/b2/o", "uploadType=resumable&name=ct1", &h, 1U,
+                  femu_slice_from_cstr("")) == 200U);
+    CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+    q = strchr(location, '?');
+    CHECK(q != NULL);
+    femu_http_header_t cr = {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 0-0/1")};
+    CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b2/o", q != NULL ? q + 1 : "", &cr, 1U, femu_slice_from_cstr("x")) ==
+          200U);
+    CHECK(sp_body_has(&w, "\"contentType\":\"x\""));
+  }
+
   /* request.path under the rules: concrete for a read and for a list without a delimiter, undetermined for a list
    * with another delimiter. */
   {
