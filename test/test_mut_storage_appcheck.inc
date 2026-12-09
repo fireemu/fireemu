@@ -18,7 +18,8 @@
   X(test_mut_storage_metadata)                   \
   X(test_mut_storage_resumable)                  \
   X(test_mut_storage_records_and_paging)         \
-  X(test_mut_storage_events)
+  X(test_mut_storage_events)                     \
+  X(test_mut_storage_tokens_and_routes)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -1909,6 +1910,138 @@ static FEMU_TEST_NOINLINE void test_mut_storage_events(void) {
   svc.on_st_stage_event = NULL;
   svc.on_trigger_batch_commit = NULL;
   svc.on_trigger_batch_abort = NULL;
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* The number of download tokens in the last Firebase document, 0 when it names none. */
+static size_t mst_token_count(sp_world_t *w) {
+  char tokens[8192];
+  if (!mst_field(w, "downloadTokens", tokens, sizeof(tokens)) || tokens[0] == '\0') return 0U;
+  size_t n = 1U;
+  for (const char *p = tokens; *p != '\0'; p++) n += *p == ',' ? 1U : 0U;
+  return n;
+}
+
+/* Firebase token commands (a 32-token cap on minting, removal of the first, last and only token), a patch whose
+ * rules compare the stored and the patched custom metadata, JSON API generation reads and copies, the bucket list
+ * built from stored keys, and the rules routes' reason phrases and body bound. */
+static FEMU_TEST_NOINLINE void test_mut_storage_tokens_and_routes(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  static char tokens[1024];
+
+  /* Minting stops at 32 tokens and never starts a list with a comma. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=t0", NULL, "text/plain", "t") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/t0", "create_token=true", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(mst_token_count(&w) == 1U && !sp_body_has(&w, "\"downloadTokens\":\","));
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=tk", NULL, "text/plain", "t") == 200U);
+  {
+    size_t n = 0U;
+    for (int i = 0; i < 31; i++) n += (size_t)snprintf(tokens + n, sizeof(tokens) - n, "%sx%02d", i > 0 ? "," : "", i);
+  }
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/tk", "", NULL, "application/json",
+                mf_fmt("{\"metadata\":{\"firebaseStorageDownloadTokens\":\"%s\"}}", tokens)) == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/tk", "create_token=true", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(mst_token_count(&w) == 32U && sp_body_has(&w, "\"downloadTokens\":\"x00,"));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/tk", "create_token=true", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(mst_token_count(&w) == 32U && sp_body_has(&w, "\"downloadTokens\":\"x00,"));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/tk", "create_token=false", "Bearer owner", NULL, NULL) == 400U);
+
+  /* Removal keeps the others in order; removing the only token mints a new one. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=tk", NULL, "text/plain", "t") == 200U);
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/tk", "", NULL, "application/json",
+                "{\"metadata\":{\"firebaseStorageDownloadTokens\":\"a,b,c\"}}") == 200U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/tk", "delete_token=a", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"downloadTokens\":\"b,c\""));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/tk", "delete_token=c", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"downloadTokens\":\"b\""));
+  char gen_before[32], gen_after[32];
+  CHECK(mst_field(&w, "metageneration", gen_before, sizeof(gen_before)));
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o/tk", "delete_token=b", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(mst_token_count(&w) == 1U && !sp_body_has(&w, "\"downloadTokens\":\"b\""));
+  CHECK(mst_field(&w, "metageneration", gen_after, sizeof(gen_after)));
+  CHECK(strtoull(gen_after, NULL, 10) == strtoull(gen_before, NULL, 10) + 2ULL);
+
+  /* A Firebase patch: the rules see the stored metadata as resource and the patched one as request.resource. */
+  {
+    static const char k_rules[] =
+        "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n"
+        "    match /{all=**} { allow read: if true;\n"
+        "      allow update: if resource.metadata.k == 'old' && request.resource.metadata.k == 'new'; }\n  }\n}\n";
+    CHECK(sp_text(&w, "PUT", "/storage/v1/b/b1/o/tk", "", NULL, "application/json", "{\"metadata\":{\"k\":\"old\"}}") ==
+          200U);
+    CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(k_rules), NULL, NULL) == FEMU_CEL_OK);
+    CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/tk", "", NULL, "application/json", "{\"metadata\":{\"k\":\"other\"}}") ==
+          403U);
+    CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/tk", "", NULL, "application/json", "{\"metadata\":{\"k\":\"new\"}}") == 200U);
+    CHECK(sp_body_has(&w, "\"metadata\":{\"k\":\"new\"}"));
+    CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/tk", "", NULL, "application/json", "{\"metadata\":{\"k\":\"new\"}}") == 403U);
+    CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+  }
+
+  /* JSON API reads of a generation: empty names the live one, any other number none. */
+  char gen[32];
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", "", NULL, NULL, NULL) == 200U);
+  CHECK(mst_field(&w, "generation", gen, sizeof(gen)));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", "generation=", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", mf_fmt("generation=%s", gen), NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", strcmp(gen, "9") == 0 ? "generation=8" : "generation=9", NULL, NULL,
+                NULL) == 404U);
+
+  /* A copy naming custom metadata starts from it and drops the source's tokens; an empty map keeps the tokens only. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=cs", NULL, "text/plain", "s") == 200U);
+  CHECK(sp_text(&w, "PUT", "/storage/v1/b/b1/o/cs", "", NULL, "application/json",
+                "{\"metadata\":{\"k\":\"v\",\"firebaseStorageDownloadTokens\":\"tok\"}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"k\":\"v\",\"firebaseStorageDownloadTokens\":\"tok\"}"));
+  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/cs/copyTo/b/b1/o/c1", "", NULL, "application/json",
+                "{\"metadata\":{}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"firebaseStorageDownloadTokens\":\"tok\"}"));
+  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/cs/copyTo/b/b1/o/c2", "", NULL, "application/json",
+                "{\"metadata\":{\"n\":\"1\"}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"n\":\"1\"}"));
+  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/cs/copyTo/b/b1/o/c3", "", NULL, "application/json",
+                "{\"metadata\":[\"n\"]}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"firebaseStorageDownloadTokens\":\"tok\"}"));
+
+  /* The bucket list names each bucket of the stored keys once, up to the first slash or the end of the key. */
+  CHECK(femu_btree_upsert(&svc.storage_store, femu_slice_from_cstr("obj/xy"), femu_slice_from_cstr("{}"), NULL) ==
+        FEMU_STORE_OK);
+  CHECK(femu_btree_upsert(&svc.storage_store, femu_slice_from_cstr("obj/z"), femu_slice_from_cstr("{}"), NULL) ==
+        FEMU_STORE_OK);
+  CHECK(sp_text(&w, "GET", "/b", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"name\":\"b1\"") && sp_body_has(&w, "\"name\":\"xy\"") && sp_body_has(&w, "\"name\":\"z\""));
+  CHECK(!sp_body_has(&w, "\"name\":\"\""));
+
+  /* The rules routes: reason phrases, and a body of at most 1 MiB. */
+  {
+    uint16_t st = 0U;
+    const char *reason = NULL, *ct = NULL;
+    femu_slice_t body;
+    static const struct {
+      const char *method;
+      const char *body;
+      uint16_t status;
+      const char *reason;
+    } k_routes[] = {{"GET", "", 200U, "OK"}, {"PUT", "{}", 400U, "Bad Request"}, {"PATCH", "", 404U, "Not Found"}};
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(femu_storage_handle_rules_route(&svc, femu_slice_from_cstr(k_routes[i].method),
+                                            femu_slice_from_cstr(k_routes[i].body), &arena, &st, &reason, &ct, &body));
+      CHECK(st == k_routes[i].status && reason != NULL && strcmp(reason, k_routes[i].reason) == 0);
+    }
+    static char big[1024U * 1024U + 2U];
+    memset(big, ' ', sizeof(big) - 1U);
+    big[sizeof(big) - 1U] = '\0';
+    big[1024U * 1024U] = '\0';
+    CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", big) == 400U);
+    big[1024U * 1024U] = ' ';
+    CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", big) == 413U);
+  }
+
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
