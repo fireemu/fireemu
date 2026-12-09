@@ -14,7 +14,8 @@
   X(test_mut_storage_range)                      \
   X(test_mut_storage_names_and_links)            \
   X(test_mut_storage_fb_list)                    \
-  X(test_mut_storage_upload_bounds)
+  X(test_mut_storage_upload_bounds)              \
+  X(test_mut_storage_metadata)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -1524,6 +1525,108 @@ static FEMU_TEST_NOINLINE void test_mut_storage_upload_bounds(void) {
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/a%0Ab", "", NULL, NULL, NULL) == 404U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/ab%0A", "", NULL, NULL, NULL) == 404U);
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/ab", "", NULL, NULL, NULL) == 403U);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* The token list a metadata document leaves on an object, as the JSON API shows it. */
+static bool mst_tokens_after(sp_world_t *w, const char *name, const char *tokens_json, const char *want) {
+  if (sp_text(w, "PUT", mf_fmt("/storage/v1/b/b1/o/%s", name), "", NULL, "application/json",
+              mf_fmt("{\"metadata\":{\"firebaseStorageDownloadTokens\":%s}}", tokens_json)) != 200U) {
+    return false;
+  }
+  if (want == NULL) return !sp_body_has(w, "firebaseStorageDownloadTokens");
+  return sp_body_has(w, mf_fmt("\"firebaseStorageDownloadTokens\":\"%s\"", want));
+}
+
+/* Object metadata: the download-token list (empty and over-long entries dropped, duplicates collapsed, at most
+ * 32 of at most 128 bytes, joined by commas), one-byte optional fields in each dialect's document, and the header
+ * fields a Firebase patch answers with. */
+static FEMU_TEST_NOINLINE void test_mut_storage_metadata(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=t", NULL, "text/plain", "t") == 200U);
+
+  static char long_tokens[8192], want[8192];
+  CHECK(mst_tokens_after(&w, "t", "\"a,b\"", "a,b"));
+  CHECK(mst_tokens_after(&w, "t", "\"t\"", "t"));
+  CHECK(mst_tokens_after(&w, "t", "\"a,,b,\"", "a,b"));
+  CHECK(mst_tokens_after(&w, "t", "\"a,a,b,a\"", "a,b"));
+  CHECK(mst_tokens_after(&w, "t", "\"\"", NULL));
+  CHECK(mst_tokens_after(&w, "t", "\",\"", NULL));
+  /* 128 bytes are kept, 129 are not. */
+  memset(long_tokens, 0, sizeof(long_tokens));
+  long_tokens[0] = '"';
+  memset(long_tokens + 1, 'k', 128U);
+  long_tokens[129] = ',';
+  memset(long_tokens + 130, 'm', 129U);
+  long_tokens[259] = '"';
+  memset(want, 0, sizeof(want));
+  memset(want, 'k', 128U);
+  CHECK(mst_tokens_after(&w, "t", long_tokens, want));
+  /* 33 tokens keep the first 32. */
+  {
+    size_t n = 0U, wn = 0U;
+    n += (size_t)snprintf(long_tokens + n, sizeof(long_tokens) - n, "\"");
+    for (int i = 0; i < 33; i++) {
+      n += (size_t)snprintf(long_tokens + n, sizeof(long_tokens) - n, "%sx%02d", i > 0 ? "," : "", i);
+      if (i < 32) wn += (size_t)snprintf(want + wn, sizeof(want) - wn, "%sx%02d", i > 0 ? "," : "", i);
+    }
+    (void)snprintf(long_tokens + n, sizeof(long_tokens) - n, "\"");
+    CHECK(mst_tokens_after(&w, "t", long_tokens, want));
+    CHECK(!sp_body_has(&w, "x32"));
+  }
+
+  /* Custom metadata: a null removes a key, whatever its position, and the others keep their order. */
+  CHECK(sp_text(&w, "PUT", "/storage/v1/b/b1/o/t", "", NULL, "application/json",
+                "{\"metadata\":{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\"}}") == 200U);
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/t", "", NULL, "application/json", "{\"metadata\":{\"c\":null}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"a\":\"1\",\"b\":\"2\"}"));
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/t", "", NULL, "application/json", "{\"metadata\":{\"a\":null}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"b\":\"2\"}"));
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/t", "", NULL, "application/json", "{\"metadata\":{\"b\":null}}") == 200U);
+  CHECK(!sp_body_has(&w, "\"metadata\""));
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/t", "", NULL, "application/json", "{\"metadata\":{\"n\":1}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"n\":\"1\"}"));
+
+  /* Custom metadata is limited to 8 KiB of keys, values and tokens. */
+  {
+    static char doc[9000];
+    memset(long_tokens, 'v', 8192U);
+    snprintf(doc, sizeof(doc), "{\"metadata\":{\"k\":\"%.8191s\"}}", long_tokens);
+    CHECK(sp_text(&w, "PUT", "/storage/v1/b/b1/o/t", "", NULL, "application/json", doc) == 200U);
+    snprintf(doc, sizeof(doc), "{\"metadata\":{\"k\":\"%.8192s\"}}", long_tokens);
+    CHECK(sp_text(&w, "PUT", "/storage/v1/b/b1/o/t", "", NULL, "application/json", doc) == 400U);
+    CHECK(sp_body_has(&w, "custom metadata exceeds 8 KiB"));
+  }
+
+  /* One-byte optional fields appear in both documents; a Firebase patch answers with the header fields it set, and
+   * with none once they are cleared. */
+  CHECK(sp_text(&w, "PUT", "/storage/v1/b/b1/o/t", "", NULL, "application/json", "{}") == 200U);
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/t", "", "Bearer owner", "application/json",
+                "{\"contentDisposition\":\"d\",\"contentEncoding\":\"e\",\"cacheControl\":\"c\",\"contentLanguage\":\"l\"}") ==
+        200U);
+  CHECK(sp_body_has(&w, "\"contentEncoding\":\"e\"") && sp_body_has(&w, "\"cacheControl\":\"c\"") &&
+        sp_body_has(&w, "\"contentDisposition\":\"d\"") && sp_body_has(&w, "\"contentLanguage\":\"l\""));
+  char hv[64];
+  CHECK(sp_header(&w, "content-disposition", hv, sizeof(hv)) != NULL && strcmp(hv, "d") == 0);
+  CHECK(sp_header(&w, "content-encoding", hv, sizeof(hv)) != NULL && strcmp(hv, "e") == 0);
+  CHECK(sp_header(&w, "cache-control", hv, sizeof(hv)) != NULL && strcmp(hv, "c") == 0);
+  CHECK(sp_header(&w, "content-language", hv, sizeof(hv)) != NULL && strcmp(hv, "l") == 0);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/t", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"contentEncoding\":\"e\"") && sp_body_has(&w, "\"cacheControl\":\"c\"") &&
+        sp_body_has(&w, "\"contentDisposition\":\"d\"") && sp_body_has(&w, "\"contentLanguage\":\"l\""));
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/t", "", "Bearer owner", "application/json",
+                "{\"contentDisposition\":\"\",\"contentEncoding\":\"\",\"cacheControl\":\"\",\"contentLanguage\":\"\"}") == 200U);
+  CHECK(sp_body_has(&w, "\"contentEncoding\":\"identity\"") && !sp_body_has(&w, "\"cacheControl\"") &&
+        !sp_body_has(&w, "\"contentLanguage\""));
+  CHECK(sp_header(&w, "content-disposition", hv, sizeof(hv)) == NULL && sp_header(&w, "content-encoding", hv, sizeof(hv)) == NULL &&
+        sp_header(&w, "cache-control", hv, sizeof(hv)) == NULL && sp_header(&w, "content-language", hv, sizeof(hv)) == NULL);
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
