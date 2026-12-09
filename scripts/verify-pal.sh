@@ -178,6 +178,11 @@ verify_kernel "femu_rtdb_push_id" "native/rtdb/femu_rtdb_push_id.c" \
 # 16. Realtime Database tree keys: femu_rtdb_tree (4 kernels)
 verify_kernel "femu_rtdb_tree" "native/rtdb/femu_rtdb_tree.c" \
   femu_rtdb_tree_lead_encode femu_rtdb_tree_lead_decode femu_rtdb_tree_int_bias femu_rtdb_tree_key_bound
+# 17. Realtime Database node hashes and queries: femu_rtdb_hash, femu_rtdb_query (6 kernels)
+verify_kernel "femu_rtdb_hash" "native/rtdb/femu_rtdb_hash.c" \
+  femu_rtdb_hash_hex_char femu_rtdb_hash_b64_char
+verify_kernel "femu_rtdb_query" "native/rtdb/femu_rtdb_query.c" \
+  femu_rtdb_rank_cmp femu_rtdb_order_then femu_rtdb_bound_key_tie femu_rtdb_bound_admits
 
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

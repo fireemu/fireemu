@@ -15,6 +15,7 @@
 #include "../../native/base/femu_utf8.c"
 #include "../../native/rtdb/femu_rtdb_key.c"
 #include "../../native/rtdb/femu_rtdb_number.c"
+#include "../../native/rtdb/femu_rtdb_path.c"
 #include "../../native/rtdb/femu_rtdb_query.c"
 
 uint8_t nondet_u8(void);

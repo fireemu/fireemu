@@ -144,6 +144,12 @@ harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_lead_bijection 0 ""
 harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_order 0 "" "--unwind 15"
 harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_order_int 0 "" "--unwind 15"
 harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_round_trip 0 "" "--unwind 17"
+# Realtime Database node hashes and queries: the base64 and the number text of a hash, the order of index values, and the bounds of a range.
+harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_base64_round_trip 0 "" "--unwind 22"
+harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_double_text 0 "" "--unwind 24"
+harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_integer_text 0 "" "--unwind 24"
+harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_index_order 0 "" "--unwind 8"
+harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_bounds_split 0 "" "--unwind 8"
 
 # 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める
