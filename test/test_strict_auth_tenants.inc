@@ -21,7 +21,8 @@
   X(test_strict_auth_tenants_custom_token)      \
   X(test_strict_auth_tenants_settings)          \
   X(test_strict_auth_tenants_emulator)          \
-  X(test_strict_auth_tenants_token_claim)
+  X(test_strict_auth_tenants_token_claim)       \
+  X(test_strict_auth_tenants_selection_matrix)
 
 /* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
 bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
@@ -598,4 +599,86 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_token_claim(void) {
   CHECK(femu_json_parse(femu_slice_from_cstr("{\"sub\":\"u\",\"firebase\":{\"tenant\":\"\"}}"), &e.arena, &claims) == FEMU_JSON_OK);
   CHECK(femu_auth_token_tenant_admitted(&e.svc, &claims, &e.arena));
   sac_close(&e);
+}
+
+/* Which store a lookup runs in, for every route, body tenantId and ID token (the reference's order: `strict_named_tenant`
+   reads a non-string tenantId, then a tenant the token disagrees with, then a named tenant that does not exist;
+   `select_store` then refuses a body tenant other than the path's, and the store's token check one of another tenant
+   (jwt.rs `TenantRule::Store`)). Every combination is run; the PICT table of the coverage ledger is a subset. */
+typedef enum { SAT_R_CLIENT, SAT_R_TENANT_PATH, SAT_R_PROJECT_ADMIN, SAT_R_COUNT } sat_route_t;
+typedef enum { SAT_B_ABSENT, SAT_B_EMPTY, SAT_B_A, SAT_B_B, SAT_B_UNKNOWN, SAT_B_DELETED, SAT_B_NUMBER, SAT_B_COUNT } sat_body_t;
+typedef enum { SAT_T_PROJECT, SAT_T_A, SAT_T_B, SAT_T_DELETED, SAT_T_COUNT } sat_tok_t;
+
+/* The tenant a value names: 0 the project, 1 a, 2 b, 3 unknown, 4 deleted; -1 none. */
+static int sat_body_names(sat_body_t b) {
+  static const int kNames[SAT_B_COUNT] = {-1, -1, 1, 2, 3, 4, -1};
+  return kNames[b];
+}
+
+static int sat_token_names(sat_tok_t t) {
+  static const int kNames[SAT_T_COUNT] = {0, 1, 2, 4};
+  return kNames[t];
+}
+
+/* The refusal message, or NULL for a lookup that finds the token's account. */
+static const char *sat_selection_oracle(sat_route_t r, sat_body_t b, sat_tok_t t) {
+  if (b == SAT_B_NUMBER) return "INVALID_TENANT_ID";
+  int body = sat_body_names(b);
+  int token = sat_token_names(t);
+  int named = body >= 0 ? body : (r == SAT_R_TENANT_PATH ? 1 : -1);
+  if (named >= 0 && token != 0 && named != token) return "TENANT_ID_MISMATCH : Specified tenant ID mismatches with the ID token.";
+  if (named < 0 && token != 0 && r == SAT_R_CLIENT) named = token;
+  if (named == 3) return "INVALID_TENANT_ID";
+  if (named == 4) return "TENANT_DELETED";
+  int store;
+  if (r == SAT_R_TENANT_PATH) {
+    if (body >= 0 && body != 1) return "TENANT_ID_MISMATCH";
+    store = 1;
+  } else if (r == SAT_R_CLIENT) {
+    store = named >= 0 ? named : 0;
+  } else {
+    store = body >= 0 ? body : 0;
+  }
+  return store == token ? NULL : "INVALID_ID_TOKEN";
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_tenants_selection_matrix(void) {
+  static const sac_profile_t kProfiles[] = {SAC_STRICT, SAC_EXACT};
+  for (size_t p = 0U; p < sizeof(kProfiles) / sizeof(kProfiles[0]); p++) {
+    sac_env_t e;
+    sat_open(&e, kProfiles[p]);
+    const char *ids[5] = {"", NULL, NULL, "nope-12345", NULL};
+    ids[1] = sat_create(&e, "{\"displayName\":\"atb-mx-a\",\"allowPasswordSignup\":true}");
+    ids[2] = sat_create(&e, "{\"displayName\":\"atb-mx-b\",\"allowPasswordSignup\":true}");
+    ids[4] = sat_create(&e, "{\"displayName\":\"atb-mx-d\",\"allowPasswordSignup\":true}");
+    static const char *const kEmails[5] = {"mx-p@example.com", "mx-a@example.com", "mx-b@example.com", "", "mx-d@example.com"};
+    const char *tokens[5] = {NULL, NULL, NULL, NULL, NULL};
+    for (int i = 0; i < 5; i++) {
+      if (i != 3) tokens[i] = sat_sign_up(&e, kEmails[i], i == 0 ? NULL : ids[i], NULL);
+    }
+    CHECK(sac_owner(&e, "DELETE", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", ids[4], ""), "", "") == 200U);
+    const char *tenant_lookup = sat_path(&e, "/identitytoolkit.googleapis.com/v1/projects/p1", ids[1], "accounts:lookup");
+    for (int r = 0; r < SAT_R_COUNT; r++) {
+      for (int b = 0; b < SAT_B_COUNT; b++) {
+        for (int t = 0; t < SAT_T_COUNT; t++) {
+          const char *tok = tokens[sat_token_names((sat_tok_t)t)];
+          char body[4096];
+          int n = snprintf(body, sizeof(body), "{\"idToken\":\"%s\"", tok);
+          int named = sat_body_names((sat_body_t)b);
+          if (b == SAT_B_EMPTY) n += snprintf(body + n, sizeof(body) - (size_t)n, ",\"tenantId\":\"\"");
+          if (b == SAT_B_NUMBER) n += snprintf(body + n, sizeof(body) - (size_t)n, ",\"tenantId\":7");
+          if (named >= 0) n += snprintf(body + n, sizeof(body) - (size_t)n, ",\"tenantId\":\"%s\"", ids[named]);
+          (void)snprintf(body + n, sizeof(body) - (size_t)n, "}");
+          uint16_t st = r == SAT_R_CLIENT        ? sac_client(&e, "lookup", body)
+                        : r == SAT_R_TENANT_PATH ? sac_owner_post(&e, tenant_lookup, body)
+                                                 : sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", body);
+          const char *want = sat_selection_oracle((sat_route_t)r, (sat_body_t)b, (sat_tok_t)t);
+          bool ok = want != NULL ? sa2_refused_with(&e, st, want) : sac_is(&e, st, 200U, kEmails[sat_token_names((sat_tok_t)t)]);
+          if (!ok) fprintf(stderr, "selection profile=%zu route=%d body=%d token=%d\n", p, r, b, t);
+          CHECK(ok);
+        }
+      }
+    }
+    sac_close(&e);
+  }
 }

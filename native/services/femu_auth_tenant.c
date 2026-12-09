@@ -824,12 +824,13 @@ bool auth_tenant_enter(femu_services_t *svc,
     }
     bool admin_create = route == TN_ROUTE_TENANT_PATH && rp->custom_method.len == 0U;
     if (route == TN_ROUTE_TENANT_PATH) {
+      /* The named tenant must exist (`strict_named_tenant`) before the path's is compared (`select_store`). */
+      uint64_t inc;
+      if (strict && body_tenant.ptr != NULL && !tn_load(&svc->auth_store, body_tenant, arena, &inc, NULL)) {
+        return tn_reply_missing(svc, body_tenant, route, strict, arena, AUTH_OUT);
+      }
       if (body_tenant.ptr != NULL && !femu_slice_eq(body_tenant, path_tenant) && !(strict && admin_create)) {
         return auth_reply_invalid(arena, "TENANT_ID_MISMATCH", AUTH_OUT);
-      }
-      if (strict && body_tenant.ptr != NULL && !admin_create) {
-        uint64_t inc;
-        if (!tn_load(&svc->auth_store, body_tenant, arena, &inc, NULL)) return tn_reply_missing(svc, body_tenant, route, strict, arena, AUTH_OUT);
       }
       target = path_tenant;
     } else if (route == TN_ROUTE_END_USER) {

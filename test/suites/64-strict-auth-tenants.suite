@@ -11,3 +11,4 @@ test_strict_auth_tenants_custom_token
 test_strict_auth_tenants_settings
 test_strict_auth_tenants_emulator
 test_strict_auth_tenants_token_claim
+test_strict_auth_tenants_selection_matrix
