@@ -6738,7 +6738,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
 
     const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
-    bool has_session_tok = (jtok != NULL && jtok->kind == FEMU_JSON_STRING && jtok->u.str_val.len > 0U);
+    /* Any non-null `idToken` names a session to link the identity to (reference `sign_in_with_idp`); an empty or
+     * non-string one is then refused as an invalid token, never read as absent (which would create an account). */
+    bool has_session_tok = (jtok != NULL && jtok->kind != FEMU_JSON_NULL);
     const femu_json_val_t *jret_cred = femu_json_object_get(&jb, femu_slice_from_cstr("returnIdpCredential"));
     bool return_idp_cred = (jret_cred != NULL && jret_cred->kind == FEMU_JSON_BOOL && jret_cred->u.bool_val);
 
@@ -6758,7 +6760,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     if (has_session_tok) {
       femu_slice_t sess_uid;
       const char *terr = "INVALID_ID_TOKEN";
-      if (!verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
+      if (jtok->kind != FEMU_JSON_STRING ||
+          !verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
         return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       if (has_existing_idp && !femu_slice_eq(existing_idp_uid, sess_uid)) {
