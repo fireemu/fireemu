@@ -2209,6 +2209,8 @@ static FEMU_TEST_NOINLINE void test_mut_auth_update_delete_attribute(void) {
        "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"\\\""},
       {"[\"EMAIL\\u0000\"]",
        "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"EMAIL\\\\0\\\""},
+      {"[\"E F\\u001f\\t\\r\\u007f\"]",
+       "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"E F\\\\u{1f}\\\\t\\\\r\\\\u{7f}\\\""},
       {"[\"E\\u0001\\n\\\"\\\\\"]",
        "Invalid value at 'delete_attribute[0]' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), \\\"E\\\\u{1}\\\\n\\\\\\\"\\\\\\\\\\\""},
   };
@@ -2268,6 +2270,17 @@ static FEMU_TEST_NOINLINE void test_mut_auth_update_delete_attribute(void) {
   CHECK(!mauth_has(m, "\"email\"") && !mauth_has(m, "\"displayName\""));
   CHECK(mauth_count_under(m, "email", "da1b@example.com") == 0U);
   CHECK(mauth_count_under(m, "email", "da1c@example.com") == 0U);
+  /* The request's emailVerified is applied after the removal. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"email\":\"da1d@example.com\",\"emailVerified\":true}") == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"emailVerified\":false,\"deleteAttribute\":[\"EMAIL\"]}") == 200U);
+  mauth_lookup(m, "da1");
+  CHECK(!mauth_has(m, "emailVerified"));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"da1\",\"emailVerified\":true,\"deleteAttribute\":[\"EMAIL\"]}") == 200U);
+  mauth_lookup(m, "da1");
+  CHECK(mauth_has(m, "\"emailVerified\":true"));
 
   /* The session's EMAIL: the address goes and emailVerified with it. */
   CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{\"email\":\"da2@example.com\",\"password\":\"password123\"}") == 200U);
