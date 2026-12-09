@@ -20,7 +20,8 @@
   X(test_strict_storage_generations)            \
   X(test_strict_storage_undeclared_notes)       \
   X(test_strict_storage_refuse_missing_buckets) \
-  X(test_strict_storage_invalid_bucket_names)
+  X(test_strict_storage_invalid_bucket_names)   \
+  X(test_strict_storage_upload_names)
 
 #include "femu_storage_production.h"
 
@@ -1008,6 +1009,86 @@ static FEMU_TEST_NOINLINE void test_strict_storage_invalid_bucket_names(void) {
     CHECK(ss_owner(&e.w, "POST", path, "uploadType=media&name=a.txt", "text/plain", "x") == 200U);
     ss_close(&e);
   }
+}
+
+/* Ports `strict_json_api_upload_names_are_refused_with_the_recorded_bytes` (storage.rs:8688) and the name row of
+ * `strict_answers_that_follow_single_recorded_rows` (storage.rs:9487). */
+static FEMU_TEST_NOINLINE void test_strict_storage_upload_names(void) {
+  ss_env_t e;
+  ss_open(&e, false, SS_ALLOW_ALL);
+  static const char k_scope[] = "storage-object/9d4b0726ac89c07f3d89/errors/object-name/gcs-";
+  char query[1400], name[1100];
+  snprintf(query, sizeof(query), "uploadType=media&name=%sline%%0Abreak.bin", k_scope);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", query, NULL, "x") == 400U);
+  CHECK(e.w.body.len == 432U && sp_ct_is(&e.w, "text/html; charset=UTF-8"));
+  CHECK(sp_body_has(&e.w, "Disallowed unicode characters present in object name"));
+  CHECK(ss_body_starts(&e.w, "{\n  \"error\": {\n    \"code\": 400,\n") && ss_body_ends(&e.w, "}\n"));
+  snprintf(query, sizeof(query), "uploadType=media&name=%sline%%0Dbreak.bin", k_scope);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", query, NULL, "x") == 400U);
+  CHECK(sp_body_has(&e.w, "Disallowed unicode characters"));
+  size_t scope_len = sizeof(k_scope) - 1U;
+  memcpy(name, k_scope, scope_len);
+  memset(name + scope_len, 'x', 1025U - scope_len);
+  name[1025] = '\0';
+  snprintf(query, sizeof(query), "uploadType=media&name=%s", name);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", query, NULL, "x") == 400U);
+  CHECK(e.w.body.len == 504U);
+  CHECK(sp_body_has(&e.w, "The maximum object length is 1024 characters, but got a name with 1025 characters: '"));
+  char shown[96];
+  snprintf(shown, sizeof(shown), "%.77s...'", name);
+  CHECK(sp_body_has(&e.w, shown));
+  /* 1,024 bytes are accepted; a multi-byte name counts UTF-16 units and cuts after 77 characters. */
+  name[1024] = '\0';
+  snprintf(query, sizeof(query), "uploadType=media&name=%s", name);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", query, NULL, "x") == 200U);
+  static char wide[4096], wide_query[4200];
+  size_t w = 0U;
+  for (size_t i = 0U; i < 520U; i++) {
+    memcpy(wide + w, "%C3%A9", 6U); /* U+00E9: two bytes, one UTF-16 unit */
+    w += 6U;
+  }
+  wide[w] = '\0';
+  snprintf(wide_query, sizeof(wide_query), "uploadType=media&name=%s", wide);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", wide_query, NULL, "x") == 400U);
+  /* 520 units over the 1,024-byte limit of the store: the store's own refusal, as before. */
+  CHECK(!sp_body_has(&e.w, "The maximum object length"));
+  /* 80 two-byte characters, then 945 ASCII ones: 1,025 units in 1,105 bytes. */
+  static char mixed[2048], mixed_query[2100];
+  w = 0U;
+  for (size_t i = 0U; i < 80U; i++) {
+    memcpy(mixed + w, "%C3%A9", 6U);
+    w += 6U;
+  }
+  memset(mixed + w, 'y', 945U);
+  w += 945U;
+  mixed[w] = '\0';
+  snprintf(mixed_query, sizeof(mixed_query), "uploadType=media&name=%s", mixed);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", mixed_query, NULL, "x") == 400U);
+  CHECK(sp_body_has(&e.w, "but got a name with 1025 characters: '"));
+  char want[200];
+  size_t wn = 0U;
+  for (size_t i = 0U; i < 77U; i++) {
+    want[wn++] = (char)0xC3;
+    want[wn++] = (char)0xA9;
+  }
+  memcpy(want + wn, "...'", 5U);
+  CHECK(sp_body_has(&e.w, want));
+
+  /* The Firebase dialect: the bare `Bad Request.`. */
+  CHECK(ss_owner(&e.w, "POST", "/v0/b/" SS_BUCKET "/o", "name=a%0Ab.bin", NULL, "x") == 400U);
+  CHECK(ss_body_is(&e.w, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Bad Request.\"\n  }\n}"));
+  CHECK(ss_owner(&e.w, "POST", "/v0/b/" SS_BUCKET "/o", "name=a%00b.bin", NULL, "x") == 400U);
+  CHECK(sp_body_has(&e.w, "Bad Request."));
+  ss_close(&e);
+
+  /* The emulator profile names the reason. */
+  ss_open(&e, false, SS_ALLOW_ALL);
+  femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=a%0Ab", NULL, "x") == 400U);
+  CHECK(sp_body_has(&e.w, "invalid object name") && !sp_body_has(&e.w, "Disallowed"));
+  CHECK(ss_owner(&e.w, "POST", "/v0/b/" SS_BUCKET "/o", "name=a%0Ab.bin", NULL, "x") == 400U);
+  CHECK(sp_body_has(&e.w, "invalid object name"));
+  ss_close(&e);
 }
 
 /* A storage answer with room for production's media header set, which passes the 16 headers `sp_world_t` keeps. */

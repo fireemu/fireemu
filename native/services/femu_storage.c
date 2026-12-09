@@ -3418,6 +3418,42 @@ static bool se_names_ok(se_ctx_t *c, femu_slice_t bucket, const femu_slice_t *op
   return true;
 }
 
+/* The name of an upload. Under strict, production refuses a name on the Firebase dialect with the bare `Bad Request.`
+ * (reference `fb_upload_object_name`) and on the JSON API with its recorded words, a JSON error served as `text/html`
+ * (`upload_object_name`, `production_name_refusal`, `production_name_error`): a line feed or carriage return is
+ * "Disallowed unicode characters", a name over 1,024 UTF-16 units names its length and its first 77 characters.
+ * `false` after writing the refusal. */
+static bool se_upload_name_ok(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool firebase) {
+  if (!c->strict) return se_names_ok(c, bucket, &name);
+  if (!se_names_ok(c, bucket, NULL)) return false;
+  if (firebase) {
+    if (se_object_name_violation(name) == NULL) return true;
+    (void)se_fb_err(c, 400U, femu_slice_from_cstr("Bad Request."));
+    return false;
+  }
+  femu_slice_t msg = femu_slice_from_cstr("");
+  size_t units = 0U;
+  bool utf8 = femu_utf8_utf16_units(name.ptr, name.len, &units);
+  if (memchr(name.ptr, '\n', name.len) != NULL || memchr(name.ptr, '\r', name.len) != NULL) {
+    msg = se_fmt(c, "Disallowed unicode characters present in object name '%.*s'", (int)name.len,
+                 (const char *)name.ptr);
+  } else if (utf8 && units > SE_MAX_OBJECT_NAME_BYTES) {
+    /* The first 77 characters (Unicode scalar values), then an ellipsis. */
+    size_t cut = 0U, chars = 0U;
+    while (cut < name.len && chars < 77U) {
+      cut++;
+      while (cut < name.len && (name.ptr[cut] & 0xC0U) == 0x80U) cut++;
+      chars++;
+    }
+    msg = se_fmt(c, "The maximum object length is 1024 characters, but got a name with %zu characters: '%.*s...'",
+                 units, (int)cut, (const char *)name.ptr);
+  }
+  if (msg.len == 0U) return se_names_ok(c, bucket, &name);
+  (void)se_prod_gcs_err(c, 400U, msg, "invalid", NULL, NULL);
+  *c->ct = "text/html; charset=UTF-8";
+  return false;
+}
+
 /* --- Stored Object Metadata --- */
 
 typedef struct {
@@ -5370,7 +5406,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     if (!se_parse_body_json(c, c->req->body, &doc)) {
       return se_fb_err(c, 400U, femu_slice_from_cstr("metadata JSON: the body is not a JSON document"));
     }
-    if (!se_names_ok(c, bucket, &name)) return true;
+    if (!se_upload_name_ok(c, bucket, name, true)) return true;
     femu_slice_t ct = femu_slice_from_cstr("");
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct == NULL || jct->kind != FEMU_JSON_STRING) (void)se_hdr(c, "x-goog-upload-header-content-type", &ct);
@@ -5475,7 +5511,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     return se_fb_resumable(c, bucket, has_name, name);
   }
   if (!has_name) return se_plain_status(c, 400U);
-  if (!se_names_ok(c, bucket, &name)) return true;
+  if (!se_upload_name_ok(c, bucket, name, true)) return true;
   se_obj_meta_t m;
   se_new_meta(&m, bucket, name);
   femu_slice_t bytes = c->req->body;
@@ -5939,7 +5975,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   }
   if (!has_name) return se_plain_status(c, 400U);
   if (name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
-  if (!se_names_ok(c, bucket, &name)) return true;
+  if (!se_upload_name_ok(c, bucket, name, false)) return true;
   se_pre_t pre;
   if (!se_preconditions(c, "if", &pre)) return true;
   if (doc != NULL) {
