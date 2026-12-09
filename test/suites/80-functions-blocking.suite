@@ -1,0 +1,7 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_m7_refused_new_account_is_kept
+test_m7_blocking_auth_new_account_matrix
+test_m7_account_timestamps
+test_m7_blocking_response_update_mask
+test_m7_r3_blocking_auth_coverage_and_races

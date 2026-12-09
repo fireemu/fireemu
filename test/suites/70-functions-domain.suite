@@ -1,0 +1,6 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+run_pict_functions_triggers_outbox
+test_m7_mutation_boundary_edges
+test_m7_bundled_tzdb_is_host_independent
+test_m7_tzif_parser_bounds

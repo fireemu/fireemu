@@ -1,0 +1,7 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_m3_live_loopback_server_e2e
+test_m3_r1_review_regressions
+test_m3_r2_review_regressions
+test_m3_r3_review_regressions
+test_m3_r4_review_regressions

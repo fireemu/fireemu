@@ -1,0 +1,17 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_arena_lifecycle_and_checkpoints
+test_utf8_and_firestore_paths
+test_order_key_tricky_boundaries
+test_cow_btree_snapshots_and_splits
+test_json_codec_and_zero_copy
+test_crypto_hashes_base64_and_jwt
+test_crypto_sha1_hotp_base32
+test_m2_mutation_boundaries
+test_m2_review_regressions
+run_pict_utf8_resource_path
+run_pict_protobuf_wire
+run_pict_firestore_order_key
+run_pict_cow_btree_range
+run_pict_json_codec
+run_pict_crypto_jwt
