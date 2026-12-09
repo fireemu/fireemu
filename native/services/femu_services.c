@@ -7654,6 +7654,26 @@ static bool fs_page_token_encode(uint64_t identity,
 
 /* `out_values` (may be NULL: the listing takes no order values, and a token that carries any is
  * refused) receives the decoded order values as an array, with no items when the token has none. */
+/* Production's refusals of a page token (reference adapter-grpc `local.rs`): one it did not issue, and one it issued
+ * for another listing (another collection, order, mask or `show_missing`). */
+static const char kFsTokenMalformed[] = "invalid page token";
+static const char kFsTokenForeign[] = "Invalid page token.";
+
+/* Whether `token` has the shape `fs_page_token_decode` reads (a listing identity, a newline, a name), whatever the
+ * listing it was issued for. */
+static bool fs_page_token_is_ours(femu_slice_t token, femu_arena_t *arena) {
+  femu_slice_t raw;
+  if (token.len == 0U || token.len > FEMU_FS_MAX_PAGE_TOKEN_BYTES ||
+      femu_base64url_decode(token, arena, &raw) != FEMU_CRYPTO_OK || raw.len <= 17U || raw.ptr[16] != '\n') {
+    return false;
+  }
+  for (size_t i = 0U; i < 16U; i++) {
+    uint8_t ch = raw.ptr[i];
+    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+  }
+  return true;
+}
+
 static bool fs_page_token_decode(femu_slice_t token,
                                  uint64_t identity,
                                  femu_arena_t *arena,
@@ -7912,7 +7932,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   out_page->next_page_token = femu_slice_from_cstr("");
   size_t page_size = 0U;
   if (!fs_resolve_page_size(req->page_size, FEMU_FS_MAX_LIST_PAGE_SIZE, &page_size)) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT; /* "Page size must be nonnegative." */
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Page size must be nonnegative.");
   }
   bool show_missing = req->show_missing;
   femu_slice_t order_text = req->order_by;
@@ -7923,10 +7943,24 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if (orders == NULL) return FEMU_SVC_ERR_OOM;
   size_t order_cnt = 0U;
   if (!fs_parse_list_order_by(order_text, orders, order_cap, &order_cnt)) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT; /* "Invalid order by clause" */
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                   fs_fmt(arena, "Invalid order by clause \"%.*s\".", (int)order_text.len, (const char *)order_text.ptr));
   }
   if (show_missing && order_cnt > 0U) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT; /* "cannot specify an order when show_missing is true" */
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "cannot specify an order when show_missing is true");
+  }
+  /* Production refuses a field ordered twice (`order-and-mask#order-by-duplicate`); the emulator profile orders by
+   * the first. */
+  if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+    for (size_t i = 1U; i < order_cnt; i++) {
+      for (size_t j = 0U; j < i; j++) {
+        if (femu_slice_eq(orders[i].field_path, orders[j].field_path)) {
+          return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                         fs_fmt(arena, "order by clause cannot contain duplicate fields %.*s",
+                                (int)orders[i].field_path.len, (const char *)orders[i].field_path.ptr));
+        }
+      }
+    }
   }
   const femu_fs_mask_t mask = req->mask;
 
@@ -7983,7 +8017,8 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if (req->page_token.len > 0U) {
     // tmt:ignore[comparison-boundary] order values in a token for an unordered listing are refused either way (no place, or the arity)
     if (!fs_page_token_decode(req->page_token, identity, arena, &after, order_cnt > 0U ? &after_values : NULL)) {
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                     fs_page_token_is_ours(req->page_token, arena) ? kFsTokenForeign : kFsTokenMalformed);
     }
     /* Order values, when the token has them: one per clause of the order, ending in the name of
      * the entry itself. */
@@ -7992,21 +8027,24 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
       const femu_value_t *last_value = &after_values.u.array_val.items[given - 1U];
       if (given != cursor_arity || last_value->kind != FEMU_VAL_REFERENCE ||
           !femu_slice_eq(last_value->u.slice_val, after)) {
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
+        return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
       }
     }
     /* The entry must be a document name directly in this collection. */
     if (after.len <= col_prefix.len || memcmp(after.ptr, col_prefix.ptr, col_prefix.len) != 0) {
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
     }
     // tmt:ignore[comparison-boundary,comparison-margin] one more step only reads past the name
     for (size_t i = col_prefix.len; i < after.len; i++) {
-      if (after.ptr[i] == '/') return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      if (after.ptr[i] == '/') return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
     }
     has_after = true;
   }
 
-  if (req->has_transaction && req->has_read_time) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (req->has_transaction && req->has_read_time) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                   "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'");
+  }
   const femu_cow_btree_t *rtree = svc->firestore_store;
   femu_tx_entry_t *rtx = NULL;
   if (req->has_transaction) {
@@ -8171,10 +8209,20 @@ static bool rest_list_documents(femu_services_t *svc,
   fs_list_documents_req_t lreq;
   memset(&lreq, 0, sizeof(lreq));
   femu_slice_t v;
-  if (femu_svc_get_qparam(qp, "pageSize", &v) && !parse_i64_decimal_slice(v, &lreq.page_size)) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  if (femu_svc_get_qparam(qp, "pageSize", &v)) {
+    /* Production reads an int32, a leading `+` included, and names the text it could not read. */
+    bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+    femu_slice_t digits = (strict && v.len > 1U && v.ptr[0] == '+') ? femu_slice_from_bytes(v.ptr + 1U, v.len - 1U) : v;
+    if (!parse_i64_decimal_slice(digits, &lreq.page_size) ||
+        (strict && (lreq.page_size > INT32_MAX || lreq.page_size < INT32_MIN))) {
+      (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                    fs_fmt(arena, "Invalid value at 'page_size' (TYPE_INT32), \"%.*s\"", (int)v.len, (const char *)v.ptr));
+      FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    }
   }
   if (femu_svc_get_qparam(qp, "showMissing", &v) && !fs_parse_bool_param(v, &lreq.show_missing)) {
+    (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                  fs_fmt(arena, "Invalid value at 'show_missing' (TYPE_BOOL), \"%.*s\"", (int)v.len, (const char *)v.ptr));
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
   lreq.order_by = femu_slice_from_cstr("");

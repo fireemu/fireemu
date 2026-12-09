@@ -10,7 +10,8 @@
   X(test_strict_firestore_lone_surrogates) \
   X(test_strict_firestore_non_document_access) \
   X(test_strict_firestore_read_only_commit_refused) \
-  X(test_strict_firestore_token_acceptance)
+  X(test_strict_firestore_token_acceptance) \
+  X(test_strict_firestore_list_documents_wording)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
 typedef struct {
@@ -582,5 +583,70 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
       CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", ""), FSC_NAME "/c/a", &msg) == 0U);
       sf_close(&c);
     }
+  }
+}
+
+/* Reference adapter-grpc `local.rs` `list_documents` and `list_order_by`, `partition.rs` token texts (FS-DATA-WRITE-LIST,
+ * recorded 2026-09-24): under strict a refused REST ListDocuments carries production's text; the emulator profile
+ * keeps the generic "Invalid argument". A duplicate order field and a `+` page size follow production too. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void) {
+  static const struct {
+    const char *query;
+    const char *strict_text; /* NULL: answered 200 under strict */
+  } kCases[] = {
+      {"pageSize=-1", "Page size must be nonnegative."},
+      {"pageSize=abc", "Invalid value at 'page_size' (TYPE_INT32), \\\"abc\\\""},
+      {"pageSize=1.5", "Invalid value at 'page_size' (TYPE_INT32), \\\"1.5\\\""},
+      {"pageSize=2147483648", "Invalid value at 'page_size' (TYPE_INT32), \\\"2147483648\\\""},
+      {"pageSize=", "Invalid value at 'page_size' (TYPE_INT32), \\\"\\\""},
+      {"pageSize=%2B2", NULL},
+      {"pageSize=2147483647", NULL},
+      {"pageSize=-2147483648", "Page size must be nonnegative."},
+      {"pageSize=-2147483649", "Invalid value at 'page_size' (TYPE_INT32), \\\"-2147483649\\\""},
+      {"orderBy=a..b", "Invalid order by clause \\\"a..b\\\"."},
+      {"orderBy=a%20sideways", "Invalid order by clause \\\"a sideways\\\"."},
+      {"orderBy=a,", "Invalid order by clause \\\"a,\\\"."},
+      {"orderBy=a,a", "order by clause cannot contain duplicate fields a"},
+      {"showMissing=true&orderBy=a", "cannot specify an order when show_missing is true"},
+      {"showMissing=", "Invalid value at 'show_missing' (TYPE_BOOL), \\\"\\\""},
+      {"pageToken=garbage", "invalid page token"},
+      {"readTime=2023-11-14T22:13:20Z&transaction=AAAA",
+       "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'"},
+  };
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/lst/d01", "", "owner",
+                  "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/lst/d02", "", "owner",
+                  "{\"fields\":{\"a\":{\"integerValue\":\"2\"}}}", &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/other/d01", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+      uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", kCases[i].query, "owner", NULL, &rb);
+      bool ok_strict = kCases[i].strict_text == NULL;
+      if (strict) {
+        if (got != (ok_strict ? 200U : 400U) || (!ok_strict && !fsc_has(rb, kCases[i].strict_text))) {
+          fprintf(stderr, "list wording: case %zu (%s) answered %u %.*s\n", i, kCases[i].query, got, (int)rb.len,
+                  (const char *)rb.ptr);
+        }
+        CHECK(got == (ok_strict ? 200U : 400U));
+        if (!ok_strict) CHECK(fsc_has(rb, kCases[i].strict_text));
+      } else if (got == 400U) {
+        CHECK(fsc_has(rb, "\"Invalid argument\""));
+      }
+    }
+    /* A token of another listing is production's other refusal. */
+    char tok[512], q[600];
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", "pageSize=1", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+    snprintf(q, sizeof(q), "pageToken=%s", tok);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", q, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/other", q, "owner", NULL, &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? "\"Invalid page token.\"" : "\"Invalid argument\""));
+    snprintf(q, sizeof(q), "pageToken=%s&orderBy=a", tok);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", q, "owner", NULL, &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? "\"Invalid page token.\"" : "\"Invalid argument\""));
+    sf_close(&c);
   }
 }
