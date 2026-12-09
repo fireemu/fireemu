@@ -8275,11 +8275,17 @@ static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b)
   return false;
 }
 
-/* A failed precondition's answer. Under the strict profile a create of a document that exists names it (reference
- * adapter-grpc `encode.rs` `status_from_error`: "Document already exists: {name}"). */
+/* A failed precondition's answer. Under the strict profile a create of a document that exists and an update of one
+ * that does not name the document (reference adapter-grpc `encode.rs` `status_from_error`: "Document already
+ * exists: {name}", "No document to update: {name}"). */
 static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t err, femu_slice_t doc_name, femu_arena_t *arena) {
-  if (err != FEMU_SVC_ERR_ALREADY_EXISTS) return err;
-  return fs_fail(svc, err, fs_fmt(arena, "Document already exists: %.*s", (int)doc_name.len, (const char *)doc_name.ptr));
+  if (err == FEMU_SVC_ERR_ALREADY_EXISTS) {
+    return fs_fail(svc, err, fs_fmt(arena, "Document already exists: %.*s", (int)doc_name.len, (const char *)doc_name.ptr));
+  }
+  if (err == FEMU_SVC_ERR_NOT_FOUND) {
+    return fs_fail(svc, err, fs_fmt(arena, "No document to update: %.*s", (int)doc_name.len, (const char *)doc_name.ptr));
+  }
+  return err;
 }
 
 static femu_svc_err_t stage_write_batch(femu_services_t *svc,
@@ -10141,7 +10147,10 @@ static femu_svc_err_t fs_batch_write_check(femu_services_t *svc,
     for (size_t i = 0U; i < wcnt; i++) names[i] = ops[i].doc_name;
     qsort(names, wcnt, sizeof(femu_slice_t), fs_slice_qsort_cmp);
     for (size_t i = 1U; i < wcnt; i++) {
-      if (femu_slice_eq(names[i - 1U], names[i])) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      if (femu_slice_eq(names[i - 1U], names[i])) {
+        return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                       "the same document cannot be written more than once in a single request");
+      }
     }
   }
   return FEMU_SVC_OK;

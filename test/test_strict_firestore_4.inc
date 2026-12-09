@@ -17,7 +17,8 @@
   X(test_strict_firestore_4_rules_before_preconditions) \
   X(test_strict_firestore_4_document_name_refusals) \
   X(test_strict_firestore_4_value_limit_refusals) \
-  X(test_strict_firestore_4_update_mask_path_bytes)
+  X(test_strict_firestore_4_update_mask_path_bytes) \
+  X(test_strict_firestore_4_batch_write_texts)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -2333,6 +2334,50 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_update_mask_path_bytes(vo
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskc0", "", "owner", NULL, &rb) == 404U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskb0", "", "owner", NULL, &rb) == (strict ? 404U : 200U));
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maska0", "", "owner", NULL, &rb) == 200U);
+    sf_close(&c);
+  }
+}
+
+/* --- batchWrite: the texts of a repeated document and of a failed precondition --- */
+
+/* Reference `fireemu-adapter-grpc/src/local.rs` `batch_write_with` ("the same document cannot be written more than
+ * once in a single request", recorded from production in `writes/batch-write-malformed/duplicate-document`) and
+ * `encode.rs` `status_from_error` ("No document to update: {name}", "Document already exists: {name}"; production's
+ * per-write status in `writes/batch-write-malformed/exists-precondition-fails`). The strict profile words them; the
+ * emulator profile keeps its generic texts. The other writes of the batch are applied either way. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_batch_write_texts(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    static const char kDuplicate[] =
+        "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "b/x\",\"fields\":{}}},{\"update\":{\"name\":\"" SF4_NAME "b/y\",\"fields\":{}}},"
+        "{\"update\":{\"name\":\"" SF4_NAME "b/x\",\"fields\":{}}}]}";
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchWrite", "", "owner", kDuplicate, &rb) == 400U);
+    CHECK(fsc_has(rb, strict ? "\"the same document cannot be written more than once in a single request\"" : "\"Invalid argument\""));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/b/y", "", "owner", NULL, &rb) == 404U);
+
+    static const char kPreconditions[] =
+        "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "b/first\",\"fields\":{}}},"
+        "{\"update\":{\"name\":\"" SF4_NAME "b/missing\",\"fields\":{}},\"currentDocument\":{\"exists\":true}},"
+        "{\"update\":{\"name\":\"" SF4_NAME "b/first\",\"fields\":{}},\"currentDocument\":{\"exists\":false}}]}";
+    static const char kFirst[] = "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "b/first\",\"fields\":{}}}]}";
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchWrite", "", "owner", kFirst, &rb) == 200U);
+    static const char kTwo[] =
+        "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "b/missing\",\"fields\":{}},\"currentDocument\":{\"exists\":true}},"
+        "{\"update\":{\"name\":\"" SF4_NAME "b/first\",\"fields\":{}},\"currentDocument\":{\"exists\":false}},"
+        "{\"update\":{\"name\":\"" SF4_NAME "b/last\",\"fields\":{}}}]}";
+    (void)kPreconditions;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchWrite", "", "owner", kTwo, &rb) == 200U);
+    CHECK(fsc_has(rb, strict ? "{\"code\":5,\"message\":\"No document to update: " SF4_NAME "b/missing\"}"
+                             : "{\"code\":5,\"message\":\"Document not found\"}"));
+    CHECK(fsc_has(rb, strict ? "{\"code\":6,\"message\":\"Document already exists: " SF4_NAME "b/first\"}"
+                             : "{\"code\":6,\"message\":\"Document already exists\"}"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/b/last", "", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/b/missing", "", "owner", NULL, &rb) == 404U);
+    /* A commit words the missing document the same way. */
+    CHECK(sf4_commit(&c, "owner", "b/missing", "{\"exists\":true}", NULL, NULL, &rb) == 404U);
+    CHECK(fsc_has(rb, strict ? "\"No document to update: " SF4_NAME "b/missing\"" : "\"Document not found\""));
     sf_close(&c);
   }
 }
