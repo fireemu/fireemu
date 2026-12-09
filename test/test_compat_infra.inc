@@ -724,6 +724,15 @@ static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = {b = 1\r\n", NULL, "t.toml:1:11: unterminated inline table"},
     {"a = {b = 1, b = 2}", NULL, "t.toml:1:13: duplicate key b"},
     {"a = {b.c = 1, b.d = 2}", "{\"a\":{\"b\":{\"c\":1,\"d\":2}}}", NULL},
+    /* Each of these ends at the last byte of the input, where an off-by-one stops early. */
+    {"a = \"\\u0aAf\"", "{\"a\":\"\\u0aaf\"}", NULL},
+    {"a = {b = 1,}", NULL, "t.toml:1:12: expected a key"},
+    {"a = [1]", "{\"a\":[1]}", NULL},
+    {"a = 1_2", "{\"a\":12}", NULL},
+    {"a = 1 ", "{\"a\":1}", NULL},
+    {"a = 1 # c", "{\"a\":1}", NULL},
+    {"a = 1 b", NULL, "t.toml:1:7: expected the end of the line"},
+    {"a = [ # c", NULL, "t.toml:1:10: unterminated array"},
 };
 
 static FEMU_TEST_NOINLINE void test_compat_infra_toml_edges(void) {
