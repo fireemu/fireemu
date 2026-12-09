@@ -21,7 +21,8 @@
   X(test_strict_storage_undeclared_notes)       \
   X(test_strict_storage_refuse_missing_buckets) \
   X(test_strict_storage_invalid_bucket_names)   \
-  X(test_strict_storage_upload_names)
+  X(test_strict_storage_upload_names)           \
+  X(test_strict_storage_guard_matrix)
 
 #include "femu_storage_production.h"
 
@@ -516,9 +517,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage_id_token_bearer(void) {
   ss_open(&e, false, SS_ALLOW_ALL);
   CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=a.txt", "text/plain",
                  "hello") == 200U);
-  const char *id_token = ss_bearer_jwt(&e.arena,
-                                       "{\"iss\":\"https://securetoken.google.com/demo-app\",\"aud\":\"demo-app\","
-                                       "\"sub\":\"alice\",\"firebase\":{\"sign_in_provider\":\"password\",\"identities\":{}}}");
+  /* Copied out of the arena: the emulator-profile half below opens another environment. */
+  char id_token[1024];
+  snprintf(id_token, sizeof(id_token), "%s",
+           ss_bearer_jwt(&e.arena,
+                         "{\"iss\":\"https://securetoken.google.com/demo-app\",\"aud\":\"demo-app\","
+                         "\"sub\":\"alice\",\"firebase\":{\"sign_in_provider\":\"password\",\"identities\":{}}}"));
   static const struct {
     const char *method, *path, *query, *body;
   } k_routes[] = {
@@ -1089,6 +1093,101 @@ static FEMU_TEST_NOINLINE void test_strict_storage_upload_names(void) {
   CHECK(ss_owner(&e.w, "POST", "/v0/b/" SS_BUCKET "/o", "name=a%0Ab.bin", NULL, "x") == 400U);
   CHECK(sp_body_has(&e.w, "invalid object name"));
   ss_close(&e);
+}
+
+/* The query a guard row names, for an object whose generation is `gen` (metageneration 1). */
+static void ss_guard_query(const char *guard, uint64_t gen, char *out, size_t cap) {
+  const uint64_t other = gen + 7U;
+  if (strcmp(guard, "None") == 0) snprintf(out, cap, "%s", "");
+  else if (strcmp(guard, "GenMatchHolds") == 0) snprintf(out, cap, "ifGenerationMatch=%" PRIu64, gen);
+  else if (strcmp(guard, "GenMatchFails") == 0) snprintf(out, cap, "ifGenerationMatch=%" PRIu64, other);
+  else if (strcmp(guard, "GenNotMatchCurrent") == 0) snprintf(out, cap, "ifGenerationNotMatch=%" PRIu64, gen);
+  else if (strcmp(guard, "GenNotMatchOther") == 0) snprintf(out, cap, "ifGenerationNotMatch=%" PRIu64, other);
+  else if (strcmp(guard, "MetaMatchHolds") == 0) snprintf(out, cap, "ifMetagenerationMatch=1");
+  else if (strcmp(guard, "MetaMatchFails") == 0) snprintf(out, cap, "ifMetagenerationMatch=9");
+  else if (strcmp(guard, "MetaNotMatchCurrent") == 0) snprintf(out, cap, "ifMetagenerationNotMatch=1");
+  else if (strcmp(guard, "NegativeMatch") == 0) snprintf(out, cap, "ifMetagenerationMatch=-1");
+  else if (strcmp(guard, "NegativeNotMatch") == 0) snprintf(out, cap, "ifMetagenerationNotMatch=-1");
+  else if (strcmp(guard, "NotLong") == 0) snprintf(out, cap, "ifGenerationMatch=abc");
+  else if (strcmp(guard, "MutualPair") == 0) {
+    snprintf(out, cap, "ifGenerationMatch=%" PRIu64 "&ifGenerationNotMatch=%" PRIu64, gen, other);
+  } else {
+    CHECK(strcmp(guard, "ZeroGenMatch") == 0);
+    snprintf(out, cap, "ifGenerationMatch=0");
+  }
+}
+
+/* The reference's answer to a guard row (`Precondition::check` and each method's order of checks). */
+static uint16_t ss_guard_expected(const char *method, const char *guard, bool present, bool strict) {
+  bool get = strncmp(method, "Get", 3U) == 0, upload = strcmp(method, "Upload") == 0;
+  uint16_t ok = strcmp(method, "Delete") == 0 ? 204U : 200U;
+  if (!strict) return (present || upload) ? ok : 404U;
+  bool unparsable = strcmp(guard, "NotLong") == 0 || strcmp(guard, "MutualPair") == 0;
+  if (get && !present) return 404U; /* A read looks for the object before it reads the guards */
+  if (unparsable) return 400U;
+  if (!present && !upload) return 404U;
+  if (!present) {
+    return (strcmp(guard, "None") == 0 || strcmp(guard, "ZeroGenMatch") == 0 || strcmp(guard, "NegativeNotMatch") == 0)
+               ? ok
+               : 412U;
+  }
+  if (strcmp(guard, "GenMatchFails") == 0 || strcmp(guard, "MetaMatchFails") == 0 ||
+      strcmp(guard, "NegativeMatch") == 0 || strcmp(guard, "ZeroGenMatch") == 0) {
+    return 412U;
+  }
+  if (strcmp(guard, "GenNotMatchCurrent") == 0 || strcmp(guard, "MetaNotMatchCurrent") == 0) return 304U;
+  return ok;
+}
+
+/* Runs every row of verification/pict/storage-strict-guards.tsv (seeded with the recorded rows). */
+static FEMU_TEST_NOINLINE void test_strict_storage_guard_matrix(void) {
+  FILE *fp = fopen("verification/pict/storage-strict-guards.tsv", "r");
+  CHECK(fp != NULL);
+  char line[256];
+  CHECK(fgets(line, sizeof(line), fp) != NULL); /* The header */
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    char method[32], guard[32], object[32], profile[32];
+    if (sscanf(line, "%31s %31s %31s %31s", method, guard, object, profile) != 4) continue;
+    bool present = strcmp(object, "Present") == 0, strict = strcmp(profile, "Emulator") != 0;
+    ss_env_t e;
+    ss_open(&e, strcmp(profile, "StrictExact") == 0, SS_ALLOW_ALL);
+    if (!strict) femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    uint64_t gen = 12345U;
+    char tmp[64], query[192], guard_query[160];
+    if (present) {
+      CHECK(ss_guard_upload(&e.w, "g.bin", "") == 200U);
+      gen = strtoull(ss_field(&e.w, "generation", tmp, sizeof(tmp)), NULL, 10);
+    }
+    ss_guard_query(guard, gen, guard_query, sizeof(guard_query));
+    uint16_t got;
+    if (strcmp(method, "Upload") == 0) {
+      snprintf(query, sizeof(query), "%s%s", guard_query[0] != '\0' ? "&" : "", guard_query);
+      got = ss_guard_upload(&e.w, "g.bin", query);
+    } else if (strcmp(method, "GetMedia") == 0) {
+      snprintf(query, sizeof(query), "alt=media%s%s", guard_query[0] != '\0' ? "&" : "", guard_query);
+      got = ss_guard_call(&e.w, "GET", "g.bin", query, "");
+    } else {
+      const char *verb = strcmp(method, "Get") == 0 ? "GET" : strcmp(method, "Patch") == 0 ? "PATCH"
+                         : strcmp(method, "Put") == 0 ? "PUT" : "DELETE";
+      got = ss_guard_call(&e.w, verb, "g.bin", guard_query, strcmp(verb, "PATCH") == 0 || strcmp(verb, "PUT") == 0
+                                                                 ? "{\"metadata\":{\"k\":\"v\"}}"
+                                                                 : "");
+    }
+    uint16_t want = ss_guard_expected(method, guard, present, strict);
+    if (got != want) fprintf(stderr, "guard row %s %s %s %s: got %u, want %u\n", method, guard, object, profile, got, want);
+    CHECK(got == want);
+    /* A refused write changes nothing. */
+    if (present && want != 200U && want != 204U) {
+      CHECK(ss_guard_call(&e.w, "GET", "g.bin", "", "") == 200U);
+      CHECK(strcmp(ss_field(&e.w, "metageneration", tmp, sizeof(tmp)), "1") == 0);
+      CHECK(strtoull(ss_field(&e.w, "generation", tmp, sizeof(tmp)), NULL, 10) == gen);
+    }
+    ss_close(&e);
+    rows++;
+  }
+  fclose(fp);
+  CHECK(rows >= 79U);
 }
 
 /* A storage answer with room for production's media header set, which passes the 16 headers `sp_world_t` keeps. */
