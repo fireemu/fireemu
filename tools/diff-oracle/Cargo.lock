@@ -183,6 +183,7 @@ dependencies = [
  "fireemu-core-storage",
  "fireemu-core-types",
  "fireemu-proto-firestore",
+ "fireemu-proto-pubsub",
  "jiff-tzdb",
  "prost",
  "prost-types",
@@ -355,6 +356,15 @@ dependencies = [
 
 [[package]]
 name = "fireemu-proto-firestore"
+version = "0.79.2"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+]
+
+[[package]]
+name = "fireemu-proto-pubsub"
 version = "0.79.2"
 dependencies = [
  "prost",
