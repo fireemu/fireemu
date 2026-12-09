@@ -6,7 +6,8 @@
 
 #define FEMU_TEST_SUITES_STRICT_AUTH_2(X) \
   X(test_strict_auth_2_config)            \
-  X(test_strict_auth_2_session_rsa)
+  X(test_strict_auth_2_session_rsa)       \
+  X(test_strict_auth_2_refresh)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -358,6 +359,189 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_session_rsa(void) {
       sa2_jwt_t anon = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
       CHECK((strstr(anon.claims, "\"provider_id\":\"anonymous\"") != NULL) == strict);
       CHECK((strstr(anon.claims, "\"identities\":{}") != NULL) == strict);
+      sac_close(&e);
+    }
+  }
+}
+
+/* `p1`'s project number, as `daemon.authProjectNumbers` would give it. */
+static const femu_profile_project_number_t kSa2ProjectNumbers[] = {{{(const uint8_t *)"p1", 2U}, 123456789012ULL}};
+
+/* A Secure Token request with a JSON (or form) body. */
+static uint16_t sa2_token(sac_env_t *e, const char *body) {
+  return sac_req(e, "POST", "/securetoken.googleapis.com/v1/token", "key=fake-api-key", NULL, body);
+}
+
+/* `{"grant_type":"refresh_token","refresh_token":"<rt>"}`. */
+static const char *sa2_refresh_body(sac_env_t *e, const char *rt) {
+  size_t cap = strlen(rt) + 64U;
+  char *out = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"%s\"}", rt);
+  return out;
+}
+
+static void sa2_at(sac_env_t *e, int64_t sec, uint32_t nanos) {
+  e->c.now = femu_i128_from_sec_nanos(sec, nanos);
+}
+
+/* A Secure Token refusal as the strict profile answers it (`secure_token_error_shape`, identity_toolkit.rs 962). */
+static bool sa2_secure_token_refusal(sac_env_t *e, uint16_t st, const char *message) {
+  char want[160];
+  snprintf(want, sizeof(want), "{\"error\":{\"code\":400,\"message\":\"%s\",\"status\":\"INVALID_ARGUMENT\"}}", message);
+  if (st == 400U && sac_body_is(e, want)) return true;
+  fprintf(stderr, "want 400 %s, got %u %.*s\n", want, (unsigned)st, (int)e->c.body.len, (const char *)e->c.body.ptr);
+  return false;
+}
+
+/* `{"idToken":"<tok>","password":"<pw>"}`. */
+static const char *sa2_password_update(sac_env_t *e, const char *id_token, const char *password) {
+  size_t cap = strlen(id_token) + strlen(password) + 48U;
+  char *out = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "{\"idToken\":\"%s\",\"password\":\"%s\"}", id_token, password);
+  return out;
+}
+
+/* Secure Token refresh (`refresh`, identity_toolkit.rs 13731-13782; `validate_refresh_token`, store.rs 5498-5532).
+ * Strict: the grant type is required and must be `refresh_token`, the token must be present, a refusal has a gRPC
+ * status and no `errors`, the answer returns the same refresh token, and a refresh token issued in a whole second
+ * before the account's `validSince` is TOKEN_EXPIRED (a password change in the same second keeps it; disabling alone
+ * does not revoke it). The project number is answered when one is configured. The emulator profile keeps the
+ * official emulator's stateless tokens and answers. A token whose account or issue second was altered is not this
+ * emulator's (INVALID_REFRESH_TOKEN). */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_refresh(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    for (int numbered = 0; numbered < 2; numbered++) {
+      sac_env_t e;
+      sac_open(&e, (sac_profile_t)p);
+      bool strict = p != SAC_EMULATOR;
+      if (numbered == 1) {
+        e.svc.profile.auth_project_numbers = kSa2ProjectNumbers;
+        e.svc.profile.auth_project_number_count = 1U;
+      }
+      const int64_t t0 = 1700004000LL;
+      sa2_at(&e, t0, 100000000U);
+      CHECK(sac_client(&e, "signUp", "{\"email\":\"r@example.com\",\"password\":\"secret-1\",\"returnSecureToken\":true}") ==
+            200U);
+      const char *rt0 = sa2_member(&e, "refreshToken");
+      const char *id0 = sa2_member(&e, "idToken");
+      const char *uid = sa2_member(&e, "localId");
+      CHECK(sac_client(&e, "signUp",
+                       "{\"email\":\"other@example.com\",\"password\":\"secret-2\",\"returnSecureToken\":true}") == 200U);
+      const char *other_rt = sa2_member(&e, "refreshToken");
+
+      /* A refresh. */
+      CHECK(sa2_token(&e, sa2_refresh_body(&e, rt0)) == 200U);
+      CHECK(strcmp(sa2_member(&e, "project_id"), numbered == 1 ? "123456789012" : "p1") == 0);
+      CHECK(strcmp(sa2_member(&e, "user_id"), uid) == 0);
+      CHECK(strcmp(sa2_member(&e, "expires_in"), "3600") == 0 && strcmp(sa2_member(&e, "token_type"), "Bearer") == 0);
+      CHECK(strcmp(sa2_member(&e, "id_token"), sa2_member(&e, "access_token")) == 0);
+      CHECK(strcmp(sa2_member(&e, "refresh_token"), rt0) == 0);
+      /* The same request as a form. */
+      {
+        size_t cap = strlen(rt0) + 64U;
+        char *form = (char *)femu_arena_alloc(&e.arena, cap);
+        CHECK(form != NULL);
+        snprintf(form, cap, "grant_type=refresh_token&refresh_token=%s", rt0);
+        CHECK(sa2_token(&e, form) == 200U && strcmp(sa2_member(&e, "user_id"), uid) == 0);
+      }
+
+      /* The request's own refusals. */
+      if (strict) {
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, "{}"), "MISSING_GRANT_TYPE"));
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, "{\"grant_type\":\"\",\"refresh_token\":\"x\"}"),
+                                       "MISSING_GRANT_TYPE"));
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, "{\"grant_type\":\"password\",\"refresh_token\":\"x\"}"),
+                                       "INVALID_GRANT_TYPE"));
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, "{\"grant_type\":\"refresh_token\"}"), "MISSING_REFRESH_TOKEN"));
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"\"}"),
+                                       "MISSING_REFRESH_TOKEN"));
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, "{\"grantType\":\"refresh_token\",\"refreshToken\":\"x\"}"),
+                                       "INVALID_REFRESH_TOKEN"));
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, sa2_refresh_body(&e, "rt.\\u0000.1.1.AAAA")),
+                                       "INVALID_REFRESH_TOKEN"));
+      } else {
+        CHECK(sac_is(&e, sa2_token(&e, "{\"refresh_token\":\"x\"}"), 400U,
+                     "{\"error\":{\"code\":400,\"message\":\"INVALID_REFRESH_TOKEN\",\"errors\":["));
+        CHECK(sac_is(&e, sa2_token(&e, "{}"), 400U, "\"message\":\"INVALID_REFRESH_TOKEN\""));
+      }
+
+      /* Tampering: another account's identifier under this token's MAC, or another issue second. */
+      {
+        const char *dot_uid = strchr(rt0 + 3, '.');
+        const char *other_dot = strchr(other_rt + 3, '.');
+        CHECK(dot_uid != NULL && other_dot != NULL);
+        size_t cap = strlen(rt0) + strlen(other_rt) + 8U;
+        char *swapped = (char *)femu_arena_alloc(&e.arena, cap);
+        CHECK(swapped != NULL);
+        snprintf(swapped, cap, "%.*s%s", (int)(other_dot - other_rt), other_rt, dot_uid);
+        CHECK(sac_is(&e, sa2_token(&e, sa2_refresh_body(&e, swapped)), 400U, "\"message\":\"INVALID_REFRESH_TOKEN\""));
+        char *bumped = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(rt0));
+        char *last_dot = strrchr(bumped, '.');
+        CHECK(last_dot != NULL && last_dot > bumped + 1);
+        last_dot[-1] = last_dot[-1] == '9' ? '8' : (char)(last_dot[-1] + 1);
+        CHECK(sac_is(&e, sa2_token(&e, sa2_refresh_body(&e, bumped)), 400U, "\"message\":\"INVALID_REFRESH_TOKEN\""));
+      }
+
+      /* A password change in the token's own second keeps it. */
+      sa2_at(&e, t0, 600000000U);
+      CHECK(sac_client(&e, "update", sa2_password_update(&e, id0, "secret-3")) == 200U);
+      CHECK(sa2_token(&e, sa2_refresh_body(&e, rt0)) == 200U);
+      /* A later second's password change ends it, and the session signed in between, under strict. */
+      sa2_at(&e, t0 + 1, 200000000U);
+      CHECK(sac_client(&e, "signInWithPassword",
+                       "{\"email\":\"r@example.com\",\"password\":\"secret-3\",\"returnSecureToken\":true}") == 200U);
+      const char *rt1 = sa2_member(&e, "refreshToken");
+      const char *id1 = sa2_member(&e, "idToken");
+      sa2_at(&e, t0 + 2, 100000000U);
+      CHECK(sac_client(&e, "update", sa2_password_update(&e, id1, "secret-4")) == 200U);
+      const char *rts[] = {rt0, rt1};
+      for (size_t k = 0U; k < 2U; k++) {
+        uint16_t st = sa2_token(&e, sa2_refresh_body(&e, rts[k]));
+        if (strict) {
+          CHECK(sa2_secure_token_refusal(&e, st, "TOKEN_EXPIRED"));
+        } else {
+          CHECK(st == 200U);
+        }
+      }
+      sa2_at(&e, t0 + 3, 0U);
+      CHECK(sac_client(&e, "signInWithPassword",
+                       "{\"email\":\"r@example.com\",\"password\":\"secret-4\",\"returnSecureToken\":true}") == 200U);
+      const char *rt2 = sa2_member(&e, "refreshToken");
+      CHECK(sa2_token(&e, sa2_refresh_body(&e, rt2)) == 200U);
+
+      /* Disabled: refused; enabled again: taken (disabling alone revokes nothing under strict). */
+      char upd_admin[160];
+      snprintf(upd_admin, sizeof(upd_admin), "{\"localId\":\"%s\",\"disableUser\":true}", uid);
+      sa2_at(&e, t0 + 4, 0U);
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", upd_admin) == 200U);
+      {
+        uint16_t st = sa2_token(&e, sa2_refresh_body(&e, rt2));
+        if (strict) {
+          CHECK(sa2_secure_token_refusal(&e, st, "USER_DISABLED"));
+        } else {
+          CHECK(sac_is(&e, st, 400U, "\"message\":\"USER_DISABLED\",\"errors\":["));
+        }
+      }
+      snprintf(upd_admin, sizeof(upd_admin), "{\"localId\":\"%s\",\"disableUser\":false}", uid);
+      sa2_at(&e, t0 + 5, 0U);
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", upd_admin) == 200U);
+      CHECK(sa2_token(&e, sa2_refresh_body(&e, rt2)) == 200U);
+
+      /* Deleted: USER_NOT_FOUND; another account's token still works. */
+      char del[96];
+      snprintf(del, sizeof(del), "{\"localId\":\"%s\"}", uid);
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", del) == 200U);
+      {
+        uint16_t st = sa2_token(&e, sa2_refresh_body(&e, rt2));
+        if (strict) {
+          CHECK(sa2_secure_token_refusal(&e, st, "USER_NOT_FOUND"));
+        } else {
+          CHECK(sac_is(&e, st, 400U, "\"message\":\"USER_NOT_FOUND\",\"errors\":["));
+        }
+      }
+      CHECK(sa2_token(&e, sa2_refresh_body(&e, other_rt)) == 200U);
       sac_close(&e);
     }
   }

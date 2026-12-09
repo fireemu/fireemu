@@ -779,22 +779,28 @@ static bool user_has_idp_provider(const auth_user_rec_t *u, femu_slice_t provide
   return false;
 }
 
-/* The MAC of a refresh token: the account and the epoch it was created with, under this session's secret. */
+/* The MAC of a refresh token: the account and the epoch it was created with, under this session's secret; for a
+ * strict token (`issued` not NULL) also the whole second it was issued in. */
 static bool auth_compute_refresh_mac(const femu_services_t *svc,
                                      femu_slice_t uid,
                                      uint64_t refresh_epoch,
+                                     const uint64_t *issued,
                                      femu_arena_t *arena,
                                      uint8_t out_mac[32]) {
   /* The purpose label, NUL included, keeps this MAC apart from the secret's other MACs (the password hash is
-   * HMAC(secret, password) over arbitrary bytes). */
+   * HMAC(secret, password) over arbitrary bytes), and a strict token's from an emulator one's. */
   static const char kLabel[] = "femu-refresh";
-  const size_t label_len = sizeof(kLabel);
-  uint8_t *msg = (uint8_t *)femu_arena_alloc(arena, label_len + 8U + uid.len);
+  static const char kStrictLabel[] = "femu-refresh-strict";
+  const char *label = issued != NULL ? kStrictLabel : kLabel;
+  const size_t label_len = issued != NULL ? sizeof(kStrictLabel) : sizeof(kLabel);
+  const size_t fixed = label_len + (issued != NULL ? 16U : 8U);
+  uint8_t *msg = (uint8_t *)femu_arena_alloc(arena, fixed + uid.len);
   if (msg == NULL) return false;
-  memcpy(msg, kLabel, label_len);
+  memcpy(msg, label, label_len);
   femu_tx_pack_u64_be(msg + label_len, refresh_epoch);
-  if (uid.len > 0U) memcpy(msg + label_len + 8U, uid.ptr, uid.len);
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, label_len + 8U + uid.len), out_mac);
+  if (issued != NULL) femu_tx_pack_u64_be(msg + label_len + 8U, *issued);
+  if (uid.len > 0U) memcpy(msg + fixed, uid.ptr, uid.len);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, fixed + uid.len), out_mac);
   return true;
 }
 
@@ -1030,10 +1036,14 @@ static bool issue_user_tokens(const femu_services_t *svc,
   if (!auth_encode_session_jwt(svc, true, payload_json, arena, out_id_tok)) return false;
 
   /* `rt.<uid>.<epoch>.<mac>`: the epoch is in the clear so that a token of a deleted account is still recognised
-   * as this emulator's own (USER_NOT_FOUND, or TOKEN_EXPIRED once the identifier is taken again). */
+   * as this emulator's own (USER_NOT_FOUND, or TOKEN_EXPIRED once the identifier is taken again). A strict token is
+   * `rt.<uid>.<epoch>.<issued>.<mac>`: the whole second it was issued in, which the account's `validSince` is
+   * compared with (`validate_refresh_token`, store.rs 5498-5532). */
   uint64_t epoch = auth_refresh_epoch(u);
+  uint64_t issued_sec = iat > 0 ? (uint64_t)iat : 0ULL;
+  const uint64_t *issued = strict ? &issued_sec : NULL;
   uint8_t mac[32];
-  if (!auth_compute_refresh_mac(svc, u->uid, epoch, arena, mac)) {
+  if (!auth_compute_refresh_mac(svc, u->uid, epoch, issued, arena, mac)) {
     return false;
   }
   femu_slice_t b64_uid, b64_mac;
@@ -1050,6 +1060,12 @@ static bool issue_user_tokens(const femu_services_t *svc,
   (void)femu_sbuf_put_byte(&rb, '.');
   (void)femu_sbuf_put(&rb, epoch_text, (size_t)en);
   (void)femu_sbuf_put_byte(&rb, '.');
+  if (issued != NULL) {
+    char issued_text[24];
+    int in = snprintf(issued_text, sizeof(issued_text), "%" PRIu64, issued_sec);
+    (void)femu_sbuf_put(&rb, issued_text, (size_t)in);
+    (void)femu_sbuf_put_byte(&rb, '.');
+  }
   (void)femu_sbuf_put(&rb, b64_mac.ptr, b64_mac.len);
   return femu_sbuf_finish_arena(&rb, out_refresh_tok);
 }
@@ -5170,6 +5186,123 @@ femu_auth_route_fn_t femu_auth_extra_route_at(size_t index) {
   return index < femu_auth_extra_route_count() ? k_auth_extra_routes[index] : NULL;
 }
 
+/* A Secure Token refusal under strict (`secure_token_error_shape`, identity_toolkit.rs 962): no `errors` list, and
+ * `status: INVALID_ARGUMENT` on a 400. */
+static bool auth_reply_secure_token_invalid(femu_arena_t *arena,
+                                            const char *message,
+                                            uint16_t *out_status,
+                                            const char **out_reason,
+                                            const char **out_content_type,
+                                            femu_slice_t *out_body) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 96U);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(message));
+  (void)femu_sbuf_puts(&b, ",\"status\":\"INVALID_ARGUMENT\"}}");
+  if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+  *out_status = 400U;
+  *out_reason = "Bad Request";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* The project's number as `daemon.authProjectNumbers` gives it, in decimal, or the project ID itself when none is
+ * configured (`refresh`: `store.project_number()` or `store.project_id()`). */
+static femu_slice_t auth_project_number_or_id(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena) {
+  for (size_t i = 0U; i < svc->profile.auth_project_number_count; i++) {
+    if (!femu_slice_eq(svc->profile.auth_project_numbers[i].project, project)) continue;
+    char text[24];
+    int n = snprintf(text, sizeof(text), "%" PRIu64, svc->profile.auth_project_numbers[i].number);
+    femu_slice_t out = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)text, (size_t)n));
+    return out.ptr != NULL ? out : project;
+  }
+  return project;
+}
+
+/* A decimal number of at most 20 digits within u64, with no leading zero (`0` itself only when `allow_zero`). */
+static bool auth_parse_refresh_number(femu_slice_t text, bool allow_zero, uint64_t *out) {
+  if (text.len == 0U || text.len > 20U) return false;
+  if (text.ptr[0] == '0') {
+    if (!allow_zero || text.len != 1U) return false;
+    *out = 0ULL;
+    return true;
+  }
+  uint64_t v = 0ULL;
+  for (size_t i = 0U; i < text.len; i++) {
+    uint8_t d = text.ptr[i];
+    if (d < '0' || d > '9' || v > (UINT64_MAX - (uint64_t)(d - '0')) / 10ULL) return false;
+    v = v * 10ULL + (uint64_t)(d - '0');
+  }
+  *out = v;
+  return true;
+}
+
+/* The account a refresh token names, or the refusal in `*out_err` (`NULL` when the token is taken); `false` only
+ * when the arena is exhausted. `rt.<uid>.<epoch>.<mac>`, or under strict `rt.<uid>.<epoch>.<issued>.<mac>` (see
+ * `issue_user_tokens`):
+ *   - not this emulator's (shape, MAC): INVALID_REFRESH_TOKEN;
+ *   - its account gone: USER_NOT_FOUND, or TOKEN_EXPIRED once the identifier is taken again (another epoch);
+ *   - its account disabled: USER_DISABLED;
+ *   - strict only, issued in a whole second before the account's `validSince`: TOKEN_EXPIRED (`refresh_session`
+ *     enforces revocation; the emulator profile's `stateless_refresh_session` does not). */
+static bool auth_redeem_refresh_token(const femu_services_t *svc,
+                                      femu_slice_t rtok,
+                                      bool strict,
+                                      femu_arena_t *arena,
+                                      femu_slice_t *out_uid,
+                                      auth_user_rec_t *out_user,
+                                      const char **out_err) {
+  *out_err = "INVALID_REFRESH_TOKEN";
+  const size_t want_parts = strict ? 4U : 3U;
+  femu_slice_t parts[4];
+  size_t part_count = 0U;
+  bool shape_ok = rtok.len > 3U && memcmp(rtok.ptr, "rt.", 3U) == 0;
+  if (shape_ok) {
+    size_t start = 3U;
+    for (size_t i = 3U; i <= rtok.len && shape_ok; i++) {
+      if (i == rtok.len || rtok.ptr[i] == '.') {
+        if (part_count == want_parts) {
+          shape_ok = false;
+          break;
+        }
+        parts[part_count++] = femu_slice_from_bytes(rtok.ptr + start, i - start);
+        start = i + 1U;
+      }
+    }
+    shape_ok = shape_ok && part_count == want_parts;
+  }
+  uint64_t epoch = 0ULL;
+  uint64_t issued = 0ULL;
+  if (!shape_ok || !auth_parse_refresh_number(parts[1], false, &epoch) ||
+      (strict && !auth_parse_refresh_number(parts[2], true, &issued))) {
+    return true;
+  }
+  femu_slice_t uid, mac_raw;
+  if (femu_base64url_decode(parts[0], arena, &uid) != FEMU_CRYPTO_OK ||
+      femu_base64url_decode(parts[want_parts - 1U], arena, &mac_raw) != FEMU_CRYPTO_OK || mac_raw.len != 16U) {
+    return true;
+  }
+  uint8_t exp_mac[32];
+  if (!auth_compute_refresh_mac(svc, uid, epoch, strict ? &issued : NULL, arena, exp_mac)) return false;
+  if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) return true;
+  bool found = false;
+  if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, out_user, NULL)) return false;
+  *out_uid = uid;
+  if (!found) {
+    *out_err = "USER_NOT_FOUND";
+  } else if (auth_refresh_epoch(out_user) != epoch) {
+    *out_err = "TOKEN_EXPIRED";
+  } else if (out_user->disabled) {
+    *out_err = "USER_DISABLED";
+  } else if (strict && out_user->has_valid_since && out_user->valid_since_sec > 0 &&
+             issued < (uint64_t)out_user->valid_since_sec) {
+    *out_err = "TOKEN_EXPIRED";
+  } else {
+    *out_err = NULL;
+  }
+  return true;
+}
+
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -5339,77 +5472,40 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
        (rp->segment_count == 2U &&
         femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
         femu_slice_eq(rp->segments[1], femu_slice_from_cstr("token"))))) {
+    /* Strict answers a refusal as Secure Token does (`secure_token_error_shape`) and reads the grant type first
+     * (`refresh`, identity_toolkit.rs 13738-13745: an empty member is an absent one). */
+    bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
     femu_slice_t rtok = femu_slice_from_cstr("");
+    femu_slice_t grant = femu_slice_from_bytes(NULL, 0U);
     femu_json_val_t jb;
     if (femu_json_parse(req->body, arena, &jb) == FEMU_JSON_OK && jb.kind == FEMU_JSON_OBJECT) {
       const femu_json_val_t *jrt = femu_json_object_get(&jb, femu_slice_from_cstr("refresh_token"));
       if (jrt == NULL) jrt = femu_json_object_get(&jb, femu_slice_from_cstr("refreshToken"));
       if (jrt != NULL && jrt->kind == FEMU_JSON_STRING) rtok = jrt->u.str_val;
+      grant = auth_json_str_member(&jb, "grant_type");
+      if (grant.ptr == NULL) grant = auth_json_str_member(&jb, "grantType");
     } else {
       femu_qparams_t form_qp;
       femu_svc_parse_qparams(req->body, arena, &form_qp);
-      (void)femu_svc_get_qparam(&form_qp, "refresh_token", &rtok);
+      if (!femu_svc_get_qparam(&form_qp, "refresh_token", &rtok)) (void)femu_svc_get_qparam(&form_qp, "refreshToken", &rtok);
+      if (!femu_svc_get_qparam(&form_qp, "grant_type", &grant)) (void)femu_svc_get_qparam(&form_qp, "grantType", &grant);
     }
-    /* `rt.<uid>.<epoch>.<mac>` (see `issue_user_jwt_and_refresh_mfa`). In the emulator profile a refresh token
-     * outlives password and address changes and `validSince` (`stateless_refresh_session`, `validate_refresh_token`
-     * without revocation): it is refused only when it is not this emulator's, when its account is gone
-     * (USER_NOT_FOUND) or was created again under the same identifier (TOKEN_EXPIRED), or is disabled. */
-    femu_slice_t parts[3];
-    size_t part_count = 0U;
-    bool shape_ok = rtok.len > 3U && memcmp(rtok.ptr, "rt.", 3U) == 0;
-    if (shape_ok) {
-      size_t start = 3U;
-      for (size_t i = 3U; i <= rtok.len && shape_ok; i++) {
-        if (i == rtok.len || rtok.ptr[i] == '.') {
-          if (part_count == 3U) {
-            shape_ok = false;
-            break;
-          }
-          parts[part_count++] = femu_slice_from_bytes(rtok.ptr + start, i - start);
-          start = i + 1U;
-        }
-      }
-      shape_ok = shape_ok && part_count == 3U;
+    if (strict) {
+      const char *refusal = NULL;
+      if (grant.len == 0U) refusal = "MISSING_GRANT_TYPE";
+      else if (!femu_slice_eq(grant, femu_slice_from_cstr("refresh_token"))) refusal = "INVALID_GRANT_TYPE";
+      else if (rtok.len == 0U) refusal = "MISSING_REFRESH_TOKEN";
+      if (refusal != NULL) return auth_reply_secure_token_invalid(arena, refusal, AUTH_OUT);
     }
-    uint64_t epoch = 0ULL;
-    if (shape_ok) {
-      shape_ok = parts[1].len > 0U && parts[1].len <= 20U && parts[1].ptr[0] != '0';
-      for (size_t i = 0U; shape_ok && i < parts[1].len; i++) {
-        uint8_t d = parts[1].ptr[i];
-        if (d < '0' || d > '9' || epoch > (UINT64_MAX - (uint64_t)(d - '0')) / 10ULL) {
-          shape_ok = false;
-        } else {
-          epoch = epoch * 10ULL + (uint64_t)(d - '0');
-        }
-      }
-    }
-    femu_slice_t uid, mac_raw;
-    if (!shape_ok ||
-        femu_base64url_decode(parts[0], arena, &uid) != FEMU_CRYPTO_OK ||
-        femu_base64url_decode(parts[2], arena, &mac_raw) != FEMU_CRYPTO_OK ||
-        mac_raw.len != 16U) {
-      return auth_reply_invalid(arena, "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
-    }
-    uint8_t exp_mac[32];
-    if (!auth_compute_refresh_mac(svc, uid, epoch, arena, exp_mac)) {
-      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
-    if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) {
-      return auth_reply_invalid(arena, "INVALID_REFRESH_TOKEN", out_status, out_reason, out_content_type, out_body);
-    }
-    bool found = false;
+    const char *refresh_err = NULL;
+    femu_slice_t uid;
     auth_user_rec_t urec;
-    if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
+    if (!auth_redeem_refresh_token(svc, rtok, strict, arena, &uid, &urec, &refresh_err)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (!found) {
-      return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
-    }
-    if (auth_refresh_epoch(&urec) != epoch) {
-      return auth_reply_invalid(arena, "TOKEN_EXPIRED", out_status, out_reason, out_content_type, out_body);
-    }
-    if (urec.disabled) {
-      return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+    if (refresh_err != NULL) {
+      return strict ? auth_reply_secure_token_invalid(arena, refresh_err, AUTH_OUT)
+                    : auth_reply_invalid(arena, refresh_err, out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t prov = auth_record_provider(&urec);
     femu_slice_t id_tok, new_rt;
@@ -5433,15 +5529,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     femu_sbuf_init(&rb, arena, 384U);
     (void)femu_sbuf_puts(&rb, "{\"id_token\":");
     (void)femu_sbuf_put_json_str(&rb, id_tok);
+    /* The refresh token the request named (`refresh`: `"refresh_token": token`). */
     (void)femu_sbuf_puts(&rb, ",\"refresh_token\":");
-    (void)femu_sbuf_put_json_str(&rb, new_rt);
+    (void)femu_sbuf_put_json_str(&rb, rtok);
     (void)femu_sbuf_puts(&rb, ",\"user_id\":");
     (void)femu_sbuf_put_json_str(&rb, uid);
     /* The client SDK reads the ID token from `access_token` (`refresh`: both members carry it). */
     (void)femu_sbuf_puts(&rb, ",\"access_token\":");
     (void)femu_sbuf_put_json_str(&rb, id_tok);
     (void)femu_sbuf_puts(&rb, ",\"project_id\":");
-    (void)femu_sbuf_put_json_str(&rb, default_project_id);
+    (void)femu_sbuf_put_json_str(&rb, auth_project_number_or_id(svc, default_project_id, arena));
     (void)femu_sbuf_puts(&rb, ",\"expires_in\":\"3600\",\"token_type\":\"Bearer\"}");
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       femu_btree_destroy(&rt_staged);
@@ -8282,7 +8379,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
      * (`assign_emulator_valid_since`); the administrator's `validSince` is taken as given, earlier or later
      * (`set_valid_since`), and the number 0 leaves the account without the emulator's (`clear_emulator_valid_since`).
      * A client's `validSince` revokes nothing but still answers tokens. */
-    if (implicit_revocation || disabling) auth_advance_valid_since(&urec, now);
+    if (implicit_revocation || (disabling && svc->profile.kind != FEMU_PROFILE_STRICT)) {
+      auth_advance_valid_since(&urec, now);
+    }
     if (email_changed) auth_assign_emulator_valid_since(&urec, now);
     if (has_revoke_at && admin_bypass) {
       urec.has_valid_since = true;
