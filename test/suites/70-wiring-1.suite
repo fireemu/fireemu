@@ -4,6 +4,7 @@ test_wiring_1_token_matrix
 test_wiring_1_tenants_and_projects
 test_wiring_1_decode_agrees_with_auth
 test_wiring_1_claims
+test_wiring_1_edges
 test_wiring_1_storage_refusals
 test_wiring_1_storage_accounts
 test_wiring_1_unsigned_sessions_keep

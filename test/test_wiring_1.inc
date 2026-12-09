@@ -17,6 +17,7 @@
   X(test_wiring_1_tenants_and_projects)    \
   X(test_wiring_1_decode_agrees_with_auth) \
   X(test_wiring_1_claims)                  \
+  X(test_wiring_1_edges)                   \
   X(test_wiring_1_storage_refusals)        \
   X(test_wiring_1_storage_accounts)        \
   X(test_wiring_1_unsigned_sessions_keep)  \
@@ -364,6 +365,16 @@ static FEMU_TEST_NOINLINE void test_wiring_1_tenants_and_projects(void) {
   CHECK(w1_firestore(&x, W1_DOC, authz) == 200U);
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", tok), "") == 200U);
 
+  /* The tenant's account is its own: with the project's account of the same uid gone, the tenant's token still
+     names its caller, and a token that claims no tenant (an empty claim is none) names nobody on Storage. */
+  CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"u1\"}") == 200U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", tok), "") == 200U);
+  w1_spec_t untenanted = w1_good();
+  untenanted.tenant = "";
+  CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &untenanted)) == 200U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &untenanted), "") == 401U);
+  CHECK(w1_storage_has(&x, "invalid ID token: token subject is not a known user"));
+
   /* Another project: the same token, a request that names p2. */
   CHECK(w1_firestore(&x, "/v1/projects/p2/databases/(default)/documents/c/a", authz) == 403U);
   /* A token whose audience is another project, signed by this session. */
@@ -594,6 +605,154 @@ static FEMU_TEST_NOINLINE void test_wiring_1_claims(void) {
   w1_close(&x);
 }
 
+/* `out` filled with `count` copies of `ch`. */
+static const char *w1_run(femu_arena_t *arena, char ch, size_t count) {
+  char *out = (char *)femu_arena_alloc(arena, count + 1U);
+  CHECK(out != NULL);
+  memset(out, ch, count);
+  out[count] = '\0';
+  return out;
+}
+
+/* Boundaries the tables do not reach: the longest token, the byte after a token, an `exp` written as a real number
+   equal to the clock, the values a refusal may quote, the emulator profile's reading of the times on a request, and
+   the public entry points Storage's data-port routes and callables use. */
+static FEMU_TEST_NOINLINE void test_wiring_1_edges(void) {
+  w1_env_t x;
+  w1_open(&x, true);
+  femu_bearer_policy_t strict = {femu_slice_from_cstr("p1"), x.now_s, 0, true};
+  femu_bearer_policy_t lenient = {femu_slice_from_cstr("p1"), x.now_s, 0, false};
+  femu_bearer_result_t r;
+  w1_spec_t good = w1_good();
+  const char *claims = w1_claims(&x, &good);
+  const char *good_token = w1_token(&x, &good);
+
+  /* A token of exactly 8192 bytes is read and stands; one byte more names nobody. The header carries the padding
+     (an unknown member is ignored), so the signature is the session's in both. */
+  bool seen[2] = {false, false};
+  size_t claims_b64 = (4U * strlen(claims) + 2U) / 3U;
+  for (size_t pad = 5000U; pad < 6500U && !(seen[0] && seen[1]); pad++) {
+    size_t header_len = strlen("{\"alg\":\"RS256\",\"kid\":\"\",\"pad\":\"\"}") + 16U + pad;
+    size_t total = (4U * header_len + 2U) / 3U + claims_b64 + 344U;
+    if (total != 8192U && total != 8193U) continue;
+    char *header = (char *)femu_arena_alloc(&x.e.arena, header_len + 1U);
+    CHECK(header != NULL);
+    snprintf(header, header_len + 1U, "{\"alg\":\"RS256\",\"kid\":\"%s\",\"pad\":\"%s\"}", x.kid, w1_run(&x.e.arena, 'a', pad));
+    const char *tok = w1_sign(&x, header, claims, W1_SIG_SESSION);
+    CHECK(strlen(tok) == total);
+    femu_bearer_verdict_t got = femu_bearer_verify(&x.e.svc, femu_slice_from_cstr(tok), &strict, &x.e.arena, &r);
+    CHECK(got == (total == 8192U ? FEMU_BEARER_OK : FEMU_BEARER_MALFORMED));
+    seen[total - 8192U] = true;
+  }
+  CHECK(seen[0]);
+  if (!seen[1]) {
+    /* 8193 is no length of three base64url segments with these claims: one more claims byte moves the lengths. */
+    char longer[800];
+    snprintf(longer, sizeof(longer), "%s", claims);
+    size_t at = strlen(longer);
+    longer[at - 1U] = ' ';
+    longer[at] = '}';
+    longer[at + 1U] = '\0';
+    claims_b64 = (4U * strlen(longer) + 2U) / 3U;
+    for (size_t pad = 5000U; pad < 6500U && !seen[1]; pad++) {
+      size_t header_len = strlen("{\"alg\":\"RS256\",\"kid\":\"\",\"pad\":\"\"}") + 16U + pad;
+      if ((4U * header_len + 2U) / 3U + claims_b64 + 344U != 8193U) continue;
+      char *header = (char *)femu_arena_alloc(&x.e.arena, header_len + 1U);
+      CHECK(header != NULL);
+      snprintf(header, header_len + 1U, "{\"alg\":\"RS256\",\"kid\":\"%s\",\"pad\":\"%s\"}", x.kid, w1_run(&x.e.arena, 'a', pad));
+      const char *tok = w1_sign(&x, header, sa2_cstr(&x.e.arena, femu_slice_from_cstr(longer)), W1_SIG_SESSION);
+      CHECK(strlen(tok) == 8193U);
+      CHECK(femu_bearer_verify(&x.e.svc, femu_slice_from_cstr(tok), &strict, &x.e.arena, &r) == FEMU_BEARER_MALFORMED);
+      seen[1] = true;
+    }
+  }
+  CHECK(seen[1]);
+
+  /* The token ends where its length says: a dot in the next byte is not part of it. */
+  size_t good_len = strlen(good_token);
+  char *followed = (char *)femu_arena_alloc(&x.e.arena, good_len + 2U);
+  CHECK(followed != NULL);
+  memcpy(followed, good_token, good_len);
+  followed[good_len] = '.';
+  followed[good_len + 1U] = '\0';
+  CHECK(femu_bearer_decode(&x.e.svc, femu_slice_from_bytes((const uint8_t *)followed, good_len), &x.e.arena, &r) == FEMU_BEARER_OK);
+  CHECK(femu_bearer_decode(&x.e.svc, femu_slice_from_bytes((const uint8_t *)followed, good_len + 1U), &x.e.arena, &r) == FEMU_BEARER_MALFORMED);
+
+  /* An `exp` written as a real number that equals the clock has been reached. */
+  char text[1024];
+  snprintf(text, sizeof(text), "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"u1\",\"exp\":%lld.0}", (long long)x.now_s);
+  CHECK(femu_bearer_verify(&x.e.svc, w1_signed_claims(&x, text), &lenient, &x.e.arena, &r) == FEMU_BEARER_EXPIRED);
+  snprintf(text, sizeof(text), "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"u1\",\"exp\":%lld.25}", (long long)x.now_s);
+  CHECK(femu_bearer_verify(&x.e.svc, w1_signed_claims(&x, text), &lenient, &x.e.arena, &r) == FEMU_BEARER_OK);
+
+  /* What a refusal quotes: up to 256 bytes of printable ASCII, a space and a tilde included; nothing longer, and no
+     DEL. */
+  const struct {
+    const char *aud;
+    bool quoted;
+  } quotes[] = {
+      {w1_run(&x.e.arena, 'a', 256U), true}, {w1_run(&x.e.arena, 'a', 257U), false}, {"a b~!", true}, {"a\\u007fb", false},
+      {"a\\u0080b", false}, {"a\\u001fb", false},
+  };
+  for (size_t i = 0U; i < sizeof(quotes) / sizeof(quotes[0]); i++) {
+    snprintf(text, sizeof(text), "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"%s\",\"sub\":\"u1\",\"exp\":%lld}", quotes[i].aud,
+             (long long)x.now_s + 9);
+    CHECK(femu_bearer_verify(&x.e.svc, w1_signed_claims(&x, text), &lenient, &x.e.arena, &r) == FEMU_BEARER_AUDIENCE);
+    femu_slice_t said = femu_bearer_refusal_text(&r, &x.e.arena);
+    if (quotes[i].quoted) {
+      CHECK(said.len == strlen("audience  != p1") + strlen(quotes[i].aud) && memcmp(said.ptr, "audience ", 9U) == 0 &&
+            memcmp(said.ptr + 9U, quotes[i].aud, strlen(quotes[i].aud)) == 0);
+    } else {
+      CHECK(femu_slice_eq(said, femu_slice_from_cstr("malformed token")));
+    }
+  }
+
+  /* The public entry points (Storage's data-port routes, callables): a signing session's token for the emulator's
+     project or the named one, the owner, no header; nothing for another project. The bypass flag is always
+     written, and may be absent. */
+  femu_cel_auth_t auth;
+  bool bypass = true;
+  femu_slice_t header = femu_slice_from_cstr(w1_authz(&x, "Bearer", good_token));
+  CHECK(femu_auth_extract_bearer(&x.e.svc, header, x.e.c.now, &x.e.arena, &auth, &bypass));
+  CHECK(auth.present && femu_slice_eq(auth.uid, femu_slice_from_cstr("u1")) && auth.token_map != NULL && !bypass);
+  CHECK(femu_auth_extract_bearer(&x.e.svc, header, x.e.c.now, &x.e.arena, &auth, NULL) && auth.present);
+  CHECK(femu_auth_extract_bearer(&x.e.svc, femu_slice_from_cstr(""), x.e.c.now, &x.e.arena, &auth, NULL) && !auth.present);
+  bypass = false;
+  CHECK(femu_auth_extract_bearer(&x.e.svc, femu_slice_from_cstr("Bearer owner"), x.e.c.now, &x.e.arena, &auth, &bypass) && bypass && !auth.present);
+  CHECK(femu_auth_extract_bearer(&x.e.svc, femu_slice_from_cstr("Bearer owner"), x.e.c.now, &x.e.arena, &auth, NULL));
+  static const char *const k_no_caller[] = {"Bearer ", "Bearer x", "Bearer", "Basic owner", "bearer owner", "Bearer  owner"};
+  for (size_t i = 0U; i < sizeof(k_no_caller) / sizeof(k_no_caller[0]); i++) {
+    bypass = true;
+    CHECK(!femu_auth_extract_bearer(&x.e.svc, femu_slice_from_cstr(k_no_caller[i]), x.e.c.now, &x.e.arena, &auth, &bypass));
+    CHECK(!bypass && !auth.present);
+  }
+  CHECK(femu_auth_extract_bearer_for_project(&x.e.svc, header, femu_slice_from_cstr("p1"), x.e.c.now, &x.e.arena, &auth, &bypass) && auth.present);
+  CHECK(femu_auth_extract_bearer_for_project(&x.e.svc, header, femu_slice_from_cstr(""), x.e.c.now, &x.e.arena, &auth, &bypass) && auth.present);
+  CHECK(!femu_auth_extract_bearer_for_project(&x.e.svc, header, femu_slice_from_cstr("p2"), x.e.c.now, &x.e.arena, &auth, &bypass) && !auth.present);
+  CHECK(!femu_auth_extract_bearer_for_project(&x.e.svc, header, femu_slice_from_cstr("p"), x.e.c.now, &x.e.arena, &auth, &bypass));
+  /* These honour nothing past `exp`, unlike Firestore. */
+  w1_spec_t late = w1_good();
+  late.expiry = W1_EXP_LEEWAY;
+  CHECK(!femu_auth_extract_bearer(&x.e.svc, femu_slice_from_cstr(w1_bearer(&x, &late)), x.e.c.now, &x.e.arena, &auth, &bypass));
+
+  /* A token without `iat` and `auth_time`: the strict profile refuses it on a request, the emulator profile reads
+     only `exp`. */
+  snprintf(text, sizeof(text), "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"u1\",\"exp\":%lld}", (long long)x.now_s + 9);
+  femu_slice_t timeless = w1_signed_claims(&x, text);
+  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", (const char *)timeless.ptr)) == 403U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Bearer", (const char *)timeless.ptr), "") == 401U);
+  CHECK(!femu_auth_extract_bearer(&x.e.svc, femu_slice_from_cstr(w1_authz(&x, "Bearer", (const char *)timeless.ptr)), x.e.c.now, &x.e.arena,
+                                  &auth, &bypass));
+  w1_close(&x);
+  w1_open(&x, false);
+  timeless = w1_signed_claims(&x, text);
+  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", (const char *)timeless.ptr)) == 200U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Bearer", (const char *)timeless.ptr), "") == 200U);
+  CHECK(femu_auth_extract_bearer(&x.e.svc, femu_slice_from_cstr(w1_authz(&x, "Bearer", (const char *)timeless.ptr)), x.e.c.now, &x.e.arena,
+                                 &auth, &bypass) && auth.present);
+  w1_close(&x);
+}
+
 /* Cloud Storage's answers to a token it refuses (`principal_or_message`): 401 with the reference's reason in the
    strict profile, a plain 403 for another project's audience, and the recorded anonymous shape (`Firebase` and a value
    without a dot). The emulator profile treats a token whose signature does not stand as no caller. The token is never
@@ -648,6 +807,7 @@ static FEMU_TEST_NOINLINE void test_wiring_1_storage_refusals(void) {
        other shape is 401 under strict and anonymous in the emulator profile. */
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Firebase abcdefghijklmnopqrstuvwxyz012345", "") == 403U);
     CHECK(w1_storage_has(&x, "Permission denied"));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Firebase x", "") == 403U && w1_storage_has(&x, "Permission denied"));
     static const char *const k_shapes[] = {"Firebase ", "Firebase a.b", "Firebase a.b.c.d", "Bearer abcdef", "Bearer a.b.c"};
     for (size_t i = 0U; i < sizeof(k_shapes) / sizeof(k_shapes[0]); i++) {
       uint16_t got = w1_storage(&x, "GET", W1_OBJECT, "", k_shapes[i], "");
