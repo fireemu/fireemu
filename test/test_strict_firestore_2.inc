@@ -26,7 +26,10 @@
   X(test_strict_firestore_2_admin_pict) \
   X(test_strict_firestore_2_firebase_json_small_buffers) \
   X(test_strict_firestore_2_query_refusal_edges) \
-  X(test_strict_firestore_2_admin_edges)
+  X(test_strict_firestore_2_admin_edges) \
+  X(test_strict_firestore_2_collection_id_1500) \
+  X(test_strict_firestore_2_configured_index_edges) \
+  X(test_strict_firestore_2_cli_firebase_json)
 
 /* Collects notes, one per line. */
 static void sf2_collect_note(void *ctx, const char *text) {
@@ -1889,4 +1892,266 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_edges(void) {
     CHECK(sf2_admin(&c, "GET", SF2_DBS, NULL, "owner", NULL, &rb) == 200U);
     sf_close(&c);
   }
+}
+
+/* A 1500-byte collection id with a slash is refused for the slash, not the length (strict). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_collection_id_1500(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  static char id[1600], query[2000], want[1200];
+  memset(id, 'c', 1500U);
+  id[10] = '/';
+  id[1500] = '\0';
+  snprintf(query, sizeof(query), "{\"from\":[{\"collectionId\":\"%s\"}]}", id);
+  snprintf(want, sizeof(want), "Collection id \"%.*s...\" is invalid because it contains \"/\".", 1024, id);
+  CHECK(sf2_query_refused_with(&c, query, want));
+  sf_close(&c);
+}
+
+/* The configured index files' edges: the 200-entry limit of both lists, the 17 files held, a file read again for the
+ * same database, the 63-byte database id, an empty scope, `collectionId` after an empty `collectionGroup`, the first
+ * truthy mode, the v1beta1 `mode`, vector dimensions and the cut of an echoed scope. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  char err[1024] = {0};
+  const femu_fs_index_def_t *defs = NULL;
+  static char doc[200000];
+  static const char k_entry[] =
+      "{\"collectionGroup\":\"g\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\","
+      "\"order\":\"ASCENDING\"}]}";
+  for (int list = 0; list < 2; list++) {
+    for (size_t want = 200U; want <= 201U; want++) {
+      size_t n = (size_t)snprintf(doc, sizeof(doc), "{\"%s\":[", list == 0 ? "indexes" : "fieldOverrides");
+      for (size_t i = 0U; i < want; i++) {
+        n += (size_t)snprintf(doc + n, sizeof(doc) - n, "%s%s", i > 0U ? "," : "", list == 0 ? k_entry : "{}");
+      }
+      snprintf(doc + n, sizeof(doc) - n, "]}");
+      bool ok = femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json",
+                                                err, sizeof(err));
+      CHECK(ok == (want == 200U));
+      if (!ok) {
+        char expect[200];
+        snprintf(expect, sizeof(expect), "f.json: %s exceeds the 200 configuration limit for the supported billing-disabled plan",
+                 list == 0 ? "indexes" : "fieldOverrides");
+        CHECK(strcmp(err, expect) == 0);
+      }
+    }
+  }
+  /* Read again for the same database: the new file replaces the old one. */
+  CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"),
+                                        femu_slice_from_cstr("{\"indexes\":[" "{\"collectionGroup\":\"g\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}" "]}"),
+                                        "f.json", err, sizeof(err)));
+  CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 1U);
+  /* 17 files are held, one per database; the 18th database is refused. */
+  for (int i = 0; i < 17; i++) {
+    char db[16];
+    snprintf(db, sizeof(db), "db%02d", i);
+    bool ok = femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr(i == 0 ? "(default)" : db),
+                                              femu_slice_from_cstr("{}"), "f.json", err, sizeof(err));
+    CHECK(ok);
+  }
+  CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("db16"), femu_slice_from_cstr("{}"), "f.json", err,
+                                        sizeof(err)));
+  CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("db17"), femu_slice_from_cstr("{}"), "f.json", err,
+                                         sizeof(err)));
+  CHECK(strcmp(err, "f.json: more index files than femu_cli holds") == 0);
+  sf_close(&c);
+
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  /* A 63-byte database id is taken; 64 bytes are refused. */
+  char id[65];
+  memset(id, 'd', 64U);
+  id[64] = '\0';
+  CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr(id), femu_slice_from_cstr("{}"), "f.json", err,
+                                         sizeof(err)));
+  CHECK(strcmp(err, "f.json: the database id is too long") == 0);
+  id[63] = '\0';
+  CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr(id), femu_slice_from_cstr("{}"), "f.json", err,
+                                        sizeof(err)));
+  /* Shapes of one file. */
+  static const char k_shapes[] =
+      "{\"indexes\":["
+      /* an empty scope is COLLECTION; an empty collectionGroup gives way to collectionId */
+      "{\"collectionGroup\":\"\",\"collectionId\":\"cid\",\"queryScope\":\"\",\"fields\":[{\"fieldPath\":\"a\","
+      "\"order\":\"\",\"arrayConfig\":\"CONTAINS\"},{\"fieldPath\":\"b\",\"mode\":\"DESCENDING\"}]},"
+      /* v1beta1 `mode` and ARRAY_CONTAINS, falsy values passed over */
+      "{\"collectionGroup\":\"m\",\"queryScope\":\"COLLECTION_GROUP\",\"fields\":[{\"fieldPath\":\"a\",\"order\":null,"
+      "\"arrayConfig\":0,\"vectorConfig\":false,\"mode\":\"ARRAY_CONTAINS\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]},"
+      /* vector dimensions */
+      "{\"collectionGroup\":\"v\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"e\","
+      "\"vectorConfig\":{\"dimension\":4294967295,\"flat\":{}}}]},"
+      "{\"collectionGroup\":\"w\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"e\","
+      "\"vectorConfig\":{\"dimension\":\"7\",\"flat\":{}}}]},"
+      "{\"collectionGroup\":\"x\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"e\","
+      "\"vectorConfig\":{\"dimension\":4294967296,\"flat\":{}}}]},"
+      "{\"collectionGroup\":\"y\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"e\","
+      "\"vectorConfig\":{\"dimension\":-1,\"flat\":{}}}]},"
+      "{\"collectionGroup\":\"z\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"e\","
+      "\"vectorConfig\":{\"dimension\":0,\"flat\":{}}}]}"
+      "]}";
+  CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(k_shapes), "f.json",
+                                        err, sizeof(err)));
+  CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 7U);
+  CHECK(strcmp(defs[0].collection_group, "cid") == 0 && !defs[0].collection_group_scope);
+  CHECK(defs[0].fields[0].mode == FEMU_FS_INDEX_CONTAINS && defs[0].fields[1].mode == FEMU_FS_INDEX_DESCENDING);
+  CHECK(defs[1].collection_group_scope && defs[1].fields[0].mode == FEMU_FS_INDEX_CONTAINS);
+  CHECK(defs[2].fields[1].mode == FEMU_FS_INDEX_VECTOR && defs[2].fields[1].dimension == 4294967295U);
+  CHECK(defs[3].fields[1].dimension == 7U);
+  CHECK(defs[4].fields[1].dimension == 0U && defs[5].fields[1].dimension == 0U && defs[6].fields[1].dimension == 0U);
+  /* An unknown scope is echoed up to 200 bytes. */
+  {
+    char scope[202];
+    memset(scope, 'S', 201U);
+    scope[201] = '\0';
+    snprintf(doc, sizeof(doc),
+             "{\"indexes\":[{\"collectionGroup\":\"g\",\"queryScope\":\"%s\",\"fields\":[{\"fieldPath\":\"a\","
+             "\"order\":\"ASCENDING\"}]}]}",
+             scope);
+    CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json", err,
+                                           sizeof(err)));
+    char expect[300];
+    snprintf(expect, sizeof(expect), "unsupported queryScope %.*s", 200, scope);
+    CHECK(strcmp(err, expect) == 0);
+  }
+  sf_close(&c);
+}
+
+/* Writes `text` to `dir/name` and returns the path in `out`. */
+static void sf2_write(const char *dir, const char *name, const char *text, char *out, size_t cap) {
+  snprintf(out, cap, "%s/%s", dir, name);
+  FILE *fp = fopen(out, "wb");
+  CHECK(fp != NULL && fputs(text, fp) >= 0 && fclose(fp) == 0);
+}
+
+/* `femu_cli up` with a firebase.json (`--firebase-json`, or the configuration's `firebaseJson` relative to the
+ * configuration's directory): the (default) database's rules replace `rules.source`, every database's index file is
+ * read and checked, strict refuses ids production could not create, the flag wins over the configuration, and a
+ * second flag or an over-long path is refused. The daemon starts and stops at once (stdin is /dev/null). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
+  static char out[8192], errout[8192];
+  char dir[] = "/tmp/femu-sf2cli-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char sub[96];
+  snprintf(sub, sizeof(sub), "%s/proj", dir);
+  CHECK(mkdir(sub, 0700) == 0);
+  char bad_rules[160], good_rules[160], bad_idx[160], good_idx[160], fb_bad_rules[160], fb_good[160], fb_bad_idx[160],
+      fb_missing_idx[160], fb_strict[160], cfg_rel[160], cfg_rel_good[160], cfg_plain[160], cfg_strict[160], ready[160];
+  sf2_write(sub, "bad.rules", "rules_version = '2';\nservice cloud.firestore { nope", bad_rules, sizeof(bad_rules));
+  sf2_write(sub, "good.rules", "rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", good_rules,
+            sizeof(good_rules));
+  sf2_write(sub, "bad.indexes.json", "{\"indexes\":[{\"fields\":[]}]}", bad_idx, sizeof(bad_idx));
+  sf2_write(sub, "good.indexes.json",
+            "{\"indexes\":[{\"collectionGroup\":\"g\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},"
+            "{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}]}",
+            good_idx, sizeof(good_idx));
+  sf2_write(sub, "fb-bad-rules.json", "{\"firestore\":{\"rules\":\"bad.rules\"}}", fb_bad_rules, sizeof(fb_bad_rules));
+  sf2_write(sub, "fb-good.json",
+            "{\"firestore\":[{\"rules\":\"good.rules\",\"indexes\":\"good.indexes.json\"},{\"database\":\"named\","
+            "\"indexes\":\"good.indexes.json\"},{\"database\":\"plain\"}]}",
+            fb_good, sizeof(fb_good));
+  sf2_write(sub, "fb-bad-idx.json",
+            "{\"firestore\":[{\"database\":\"plain\"},{\"database\":\"named\",\"indexes\":\"bad.indexes.json\"}]}",
+            fb_bad_idx, sizeof(fb_bad_idx));
+  sf2_write(sub, "fb-missing-idx.json", "{\"firestore\":{\"indexes\":\"missing.indexes.json\"}}", fb_missing_idx,
+            sizeof(fb_missing_idx));
+  sf2_write(sub, "fb-strict.json", "{\"firestore\":[{\"database\":\"Bad_Name\"}]}", fb_strict, sizeof(fb_strict));
+  sf2_write(dir, "rel.json", "{\"schemaVersion\":1,\"firebaseJson\":\"proj/fb-bad-rules.json\"}", cfg_rel, sizeof(cfg_rel));
+  sf2_write(dir, "rel-good.json", "{\"schemaVersion\":1,\"firebaseJson\":\"proj/fb-good.json\"}", cfg_rel_good,
+            sizeof(cfg_rel_good));
+  sf2_write(dir, "plain.json", "{\"schemaVersion\":1}", cfg_plain, sizeof(cfg_plain));
+  sf2_write(dir, "strict.json", "{\"schemaVersion\":1,\"profile\":\"strict\"}", cfg_strict, sizeof(cfg_strict));
+  snprintf(ready, sizeof(ready), "%s/ready.json", dir);
+#define SF2_UP(...) \
+  { "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--owner-stdin", __VA_ARGS__, NULL }
+  /* The (default) database's rules are compiled: a broken file stops the start; a good one starts. */
+  {
+    const char *const a[] = SF2_UP("--firebase-json", fb_bad_rules);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strstr(errout, "does not compile") != NULL);
+  }
+  {
+    const char *const a[] = SF2_UP("--firebase-json", fb_good, "--ready-file", ready);
+    int rc = ci_run_cli(a, out, sizeof(out), errout, sizeof(errout));
+    if (rc != 0) fprintf(stderr, "good: %s", errout);
+    CHECK(rc == 0);
+    unlink(ready);
+  }
+  /* Through the configuration's `firebaseJson`, relative to the configuration's directory. */
+  {
+    const char *const a[] = SF2_UP("--config", cfg_rel);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strstr(errout, "does not compile") != NULL);
+  }
+  {
+    const char *const a[] = SF2_UP("--config", cfg_rel_good);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 0);
+  }
+  /* The flag wins over the configuration's `firebaseJson`, whichever comes first. */
+  {
+    const char *const a[] = SF2_UP("--config", cfg_rel, "--firebase-json", fb_good);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 0);
+    const char *const b[] = SF2_UP("--firebase-json", fb_good, "--config", cfg_rel);
+    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 0);
+  }
+  /* A configuration without `firebaseJson` reads none. */
+  {
+    const char *const a[] = SF2_UP("--config", cfg_plain);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 0);
+  }
+  /* Index files: a refused definition (of a database after the first) and a missing file stop the start. */
+  {
+    const char *const a[] = SF2_UP("--firebase-json", fb_bad_idx);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strcmp(errout, "error: index without collectionGroup\n") == 0);
+    const char *const b[] = SF2_UP("--firebase-json", fb_missing_idx);
+    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
+    char want[300];
+    snprintf(want, sizeof(want), "error: %s/missing.indexes.json: cannot read the index file\n", sub);
+    CHECK(strcmp(errout, want) == 0);
+  }
+  /* Strict refuses a database id production could not create; the emulator profile takes it as a declaration
+   * error of its own. */
+  {
+    const char *const a[] = SF2_UP("--config", cfg_strict, "--firebase-json", fb_strict);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strstr(errout, "error: firebase.json: the Firestore database \"Bad_Name\" cannot exist in production: ") == errout);
+    const char *const b[] = SF2_UP("--firebase-json", fb_strict);
+    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strstr(errout, "cannot be declared") != NULL);
+  }
+  /* Twice, missing, too long. */
+  {
+    const char *const a[] = SF2_UP("--firebase-json", fb_good, "--firebase-json", fb_good);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strcmp(errout, "femu_cli up: --firebase-json given twice\n") == 0);
+    static char longp[1100];
+    memset(longp, 'a', 1024U);
+    longp[0] = '/';
+    longp[1024] = '\0';
+    const char *const b[] = SF2_UP("--firebase-json", longp);
+    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
+    char want[1200];
+    snprintf(want, sizeof(want), "error: %s: the path is too long\n", longp);
+    CHECK(strcmp(errout, want) == 0);
+    longp[1023] = '\0';
+    const char *const c2[] = SF2_UP("--firebase-json", longp);
+    CHECK(ci_run_cli(c2, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strstr(errout, "the path is too long") == NULL);
+  }
+#undef SF2_UP
+  static const char *const k_names[] = {"bad.rules", "good.rules", "bad.indexes.json", "good.indexes.json",
+                                        "fb-bad-rules.json", "fb-good.json", "fb-bad-idx.json", "fb-missing-idx.json",
+                                        "fb-strict.json"};
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    char p[200];
+    snprintf(p, sizeof(p), "%s/%s", sub, k_names[i]);
+    unlink(p);
+  }
+  unlink(cfg_rel);
+  unlink(cfg_rel_good);
+  unlink(cfg_plain);
+  unlink(cfg_strict);
+  rmdir(sub);
+  rmdir(dir);
 }
