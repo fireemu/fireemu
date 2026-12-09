@@ -3042,7 +3042,8 @@ static FEMU_TEST_NOINLINE void test_ps_4_deletion_races(void) {
   CHECK(ps4_ack(reg, PS4_S1, sibling) == 1U);
   femu_ps_pull_result_t rest = ps4_pull(reg, PS4_S1, 10U, ps4_at(101));
   CHECK(rest.received_count == 2U && ps2_slice_is(rest.received[0].message->message.data, "two"));
-  femu_ps_expire_all(reg, ps4_at(111));
+  /* Only this subscription's leases lapse here: the other project's lease is checked below. */
+  PS3_OK(femu_ps_expire_lapsed(reg, ps2_s(PS4_S1), ps4_at(111), &err));
   CHECK(femu_ps_sub_outstanding_count(ps4_ref(reg, PS4_S1).state) == 0U);
   femu_ps_pull_result_free(&rest);
   rest = ps4_pull(reg, PS4_S1, 10U, ps4_at(111));

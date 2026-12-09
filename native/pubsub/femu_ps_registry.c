@@ -1719,6 +1719,10 @@ bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t
 
 size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg) { return reg->snapshots.count; }
 
+void femu_ps_registry_expire_snapshots(femu_ps_registry_t *reg, int64_t now_nanos) {
+  remove_expired_snapshots(reg, now_nanos);
+}
+
 /* --- Project reset (state.rs:699-762) --- */
 
 /* `projects/{project}/...` */

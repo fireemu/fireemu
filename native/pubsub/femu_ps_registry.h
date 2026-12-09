@@ -367,6 +367,9 @@ bool femu_ps_registry_list_snapshots(femu_ps_registry_t *reg, femu_slice_t proje
 bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t topic, int64_t now_nanos,
                                            femu_ps_names_t *out, femu_ps_error_t *err);
 size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg);
+/* Drops the snapshots that expired at or before `now_nanos` (`remove_expired_snapshots`, state.rs:1997), as every
+ * snapshot call does first. Never allocates. */
+void femu_ps_registry_expire_snapshots(femu_ps_registry_t *reg, int64_t now_nanos);
 
 /* IAM. `resource` is the full name of a live topic or subscription (`get_resource_policy`, state.rs:355). */
 bool femu_ps_registry_get_policy(const femu_ps_registry_t *reg, femu_slice_t resource, femu_ps_policy_t *out,
