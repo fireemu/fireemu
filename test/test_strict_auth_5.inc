@@ -7,9 +7,11 @@
 
 #define FEMU_TEST_SUITES_STRICT_AUTH_5(X) \
   X(test_strict_auth_5_admin_update_keeps_verified) \
-  X(test_strict_auth_5_client_update_privileges)    \
-  X(test_strict_auth_5_link_provider)               \
-  X(test_strict_auth_5_profile_values)
+  X(test_strict_auth_5_client_update_privileges) \
+  X(test_strict_auth_5_link_provider) \
+  X(test_strict_auth_5_profile_values) \
+  X(test_strict_auth_5_query_sorted) \
+  X(test_strict_auth_5_batch_get)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -320,6 +322,233 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_profile_values(void) {
     CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"photoUrl\":\"\"}", tok))));
     CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"deleteAttribute\":[\"PHOTO_URL\"]}", tok))));
     CHECK(sa5_lookup_lacks(&e, "v", "photoUrl"));
+    sac_close(&e);
+  }
+}
+
+/* Whether the last answer names the accounts of `order` (comma-separated local IDs), each once, in that order, and
+   no other of `q1`..`q5`. */
+static bool sa5_order(sac_env_t *e, uint16_t st, const char *order) {
+  bool ok = st == 200U;
+  const char *body = sa2_cstr(&e->arena, e->c.body);
+  const char *at = body;
+  size_t named = 0U;
+  for (const char *p = order; ok && *p != '\0';) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+    const char *needle = sa5_fmt(e, "\"localId\":\"%.*s\"", (int)len, p);
+    const char *hit = strstr(at, needle);
+    ok = hit != NULL && strstr(hit + 1, needle) == NULL;
+    if (ok) at = hit + 1;
+    named++;
+    p += len + (comma != NULL ? 1U : 0U);
+  }
+  size_t listed = 0U;
+  for (const char *p = body; (p = strstr(p, "\"localId\":\"q")) != NULL; p++) listed++;
+  if (ok && listed == named) return true;
+  fprintf(stderr, "want %s, got %u %s\n", order, (unsigned)st, body);
+  return false;
+}
+
+static uint16_t sa5_query(sac_env_t *e, const char *body) {
+  return sac_owner_post(e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query", body);
+}
+
+/* Five accounts made a second apart: names Carol, alice, Bob, none, Bob; q3 and q4 with a phone number. */
+static void sa5_query_fixture(sac_env_t *e) {
+  static const char *const kRows[] = {
+      "{\"localId\":\"q1\",\"email\":\"q-carol@example.com\",\"displayName\":\"Carol\"}",
+      "{\"localId\":\"q2\",\"email\":\"q-alice@example.com\",\"displayName\":\"alice\"}",
+      "{\"localId\":\"q3\",\"email\":\"q-bob@example.com\",\"displayName\":\"Bob\",\"phoneNumber\":\"+16505550106\"}",
+      "{\"localId\":\"q4\",\"phoneNumber\":\"+16505550102\"}",
+      "{\"localId\":\"q5\",\"email\":\"q-dave@example.com\",\"displayName\":\"Bob\"}"};
+  for (size_t i = 0U; i < 5U; i++) {
+    sa2_at(e, 1700004000LL + (int64_t)i, 0U);
+    CHECK(sa5_ok(e, sac_owner_post(e, kSa5Accounts, kRows[i])));
+  }
+}
+
+/* The administrator's query under strict (`admin_query` 12354-12414, `production_admin_query_page` 12471-12505,
+   `validate_production_admin_query_enums`, `parse_admin_query_expressions`; store.rs `matching_page` 3347-3380;
+   recording auth-account/admin/query): a page sorted by the named field, an account without the field first, ties in
+   ascending ID order in both directions; `recordsCount` counts the page and an empty page has no `userInfo`; only the
+   first expression is evaluated; a negative offset is production's internal error; an unknown `sortBy` is the proto
+   decoder's refusal. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_query_sorted(void) {
+  for (int profile = 1; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    sa5_query_fixture(&e);
+    CHECK(sa5_order(&e, sa5_query(&e, "{}"), "q1,q2,q3,q4,q5"));
+    CHECK(sac_has(&e, "{\"recordsCount\":\"5\","));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_ID\",\"order\":\"DESC\",\"limit\":\"10\"}"), "q5,q4,q3,q2,q1"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"SORT_BY_FIELD_UNSPECIFIED\",\"order\":\"ORDER_UNSPECIFIED\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"ASC\",\"limit\":\"10\"}"), "q4,q3,q5,q1,q2"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"DESC\",\"limit\":\"10\"}"), "q2,q1,q3,q5,q4"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_EMAIL\",\"order\":\"ASC\"}"), "q4,q2,q3,q1,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_EMAIL\",\"order\":\"DESC\"}"), "q5,q1,q3,q2,q4"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"ASC\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"DESC\"}"), "q5,q4,q3,q2,q1"));
+    /* Nobody signed in: every account ties, so both directions are the ID order. */
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"DESC\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"ASC\"}"), "q1,q2,q3,q4,q5"));
+    /* An account that signed in is after those that never did, and first when descending. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"q3\",\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", sat_password_body(&e, "q-bob@example.com", NULL))));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"ASC\"}"), "q1,q2,q4,q5,q3"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"DESC\"}"), "q3,q1,q2,q4,q5"));
+
+    /* The page: `recordsCount` is its size. */
+    CHECK(sa5_query(&e, "{\"limit\":\"0\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"2\",\"offset\":\"1\",\"sortBy\":\"USER_ID\",\"order\":\"ASC\"}"), "q2,q3"));
+    CHECK(sac_has(&e, "{\"recordsCount\":\"2\","));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":2,\"offset\":4}"), "q5"));
+    CHECK(sa5_query(&e, "{\"offset\":\"5\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"10000\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":\"10001\"}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":\"-1\"}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":\"ten\"}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":true}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"offset\":\"x\"}"), "INVALID_ARGUMENT : invalid offset"));
+    CHECK(sa3_backend_error(&e, sa5_query(&e, "{\"offset\":\"-1\"}")));
+    CHECK(sa3_backend_error(&e, sa5_query(&e, "{\"offset\":-1}")));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":null,\"offset\":null}"), "q1,q2,q3,q4,q5"));
+
+    /* Only the first expression is read; each is still typed. */
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":\"q3\"}]}"), "q2"));
+    CHECK(sac_has(&e, "{\"recordsCount\":\"1\","));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"email\":\"Q-BOB@example.com\"}]}"), "q3"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"phoneNumber\":\"+16505550102\"}]}"), "q4"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\",\"email\":\"q-bob@example.com\"}]}"), "q3"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{}]}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"email\":\"\"}]}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_query(&e, "{\"expression\":[{\"email\":\"nobody@example.com\"}]}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":7}]}"), "INVALID_ARGUMENT : invalid expression selector"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q\\u00002\"}]}"), "INVALID_ARGUMENT : invalid expression selector"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"uid\":\"q2\"}]}"), "INVALID_ARGUMENT : unknown expression field"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[\"q2\"]}"), "INVALID_ARGUMENT : expression must be an object"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":{}}"), "INVALID_ARGUMENT : invalid expression array"));
+
+    /* The enums. */
+    uint16_t st = sa5_query(&e, "{\"sortBy\":\"NOT_A_FIELD\"}");
+    CHECK(st == 400U && sac_body_is(&e,
+        "{\"error\":{\"code\":400,\"message\":\"Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), \\\"NOT_A_FIELD\\\"\","
+        "\"errors\":[{\"message\":\"Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), \\\"NOT_A_FIELD\\\"\",\"reason\":\"invalid\"}],"
+        "\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":\"sort_by\","
+        "\"description\":\"Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), \\\"NOT_A_FIELD\\\"\"}]}]}}"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"sortBy\":7}"), "INVALID_ARGUMENT : invalid sortBy"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"order\":\"UP\"}"), "INVALID_ARGUMENT : invalid order"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"order\":1}"), "INVALID_ARGUMENT : invalid order"));
+    /* The count alone: of the matching accounts, and it takes no page. */
+    CHECK(sa5_query(&e, "{\"returnUserInfo\":false}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"5\"}"));
+    CHECK(sa5_query(&e, "{\"returnUserInfo\":false,\"expression\":[{\"userId\":\"q2\"}]}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"1\"}"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"returnUserInfo\":false,\"limit\":\"1\"}"), "INVALID_ARGUMENT : limit and offset require returnUserInfo"));
+    CHECK(sac_is(&e, sa5_query(&e, "{\"returnUserInfo\":false,\"sortBy\":\"NOPE\"}"), 400U, "Invalid value at 'sort_by'"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"returnUserInfo\":\"no\"}"), "INVALID_ARGUMENT : returnUserInfo must be a boolean"));
+    /* Without the owner's credential nothing is listed. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query", "key=fake-api-key", NULL, "{}") != 200U);
+    CHECK(!sac_has(&e, "q-carol"));
+    sac_close(&e);
+  }
+  /* The emulator profile counts every match and always answers the list. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  sa5_query_fixture(&e);
+  CHECK(sa5_query(&e, "{\"limit\":\"0\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"5\",\"userInfo\":[]}"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NOT_A_FIELD\"}"), "q1,q2,q3,q4,q5"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":\"q3\"}]}"), "q2,q3"));
+  sac_close(&e);
+}
+
+static uint16_t sa5_batch_get(sac_env_t *e, const char *query) {
+  return sac_owner(e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", query, "");
+}
+
+/* The text of member `name` of the user `uid` in a download answer ("" when absent). */
+static const char *sa5_download_member(sac_env_t *e, const char *uid, const char *name) {
+  femu_json_val_t root;
+  femu_slice_t copy = femu_svc_arena_dup(&e->arena, e->c.body);
+  CHECK(femu_json_parse(copy, &e->arena, &root) == FEMU_JSON_OK);
+  const femu_json_val_t *users = femu_json_object_get(&root, femu_slice_from_cstr("users"));
+  for (size_t i = 0U; users != NULL && users->kind == FEMU_JSON_ARRAY && i < users->u.array_val.count; i++) {
+    const femu_json_val_t *u = &users->u.array_val.items[i];
+    const femu_json_val_t *id = femu_json_object_get(u, femu_slice_from_cstr("localId"));
+    const femu_json_val_t *v = femu_json_object_get(u, femu_slice_from_cstr(name));
+    if (id != NULL && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(uid))) {
+      return v != NULL && v->kind == FEMU_JSON_STRING ? sa2_cstr(&e->arena, v->u.str_val) : "";
+    }
+  }
+  return "";
+}
+
+/* The administrator's download under strict (`admin_batch_get` 13234-13294; recording auth-account/admin/batch-get):
+   `maxResults` 0 answers no user and anything above 1000 is 1000; a page without a user has no `users`; any string
+   is read as the last ID of the page before; an account with a password carries `passwordHash`, `salt` and
+   `version` 0. The reference sends its stored digest; here the two are keyed digests of it, so that nothing a
+   password could be tested against leaves the store (the imported-key review of the fourth unit). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g1\",\"email\":\"g1@example.com\",\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g2\",\"email\":\"g2@example.com\",\"disabled\":true}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g3\",\"phoneNumber\":\"+16505550104\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g4\",\"email\":\"g4@example.com\",\"password\":\"password123\"}")));
+    femu_slice_t stored;
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/g1"), &stored));
+    femu_json_val_t rec;
+    CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, stored), &e.arena, &rec) == FEMU_JSON_OK);
+    const char *stored_hash = sa2_cstr(&e.arena, femu_json_object_get(&rec, femu_slice_from_cstr("passwordHash"))->u.str_val);
+    CHECK(strlen(stored_hash) == 64U);
+
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1000")));
+    CHECK(!sac_has(&e, stored_hash));
+    const char *hash1 = sa5_download_member(&e, "g1", "passwordHash");
+    const char *salt1 = sa5_download_member(&e, "g1", "salt");
+    const char *hash4 = sa5_download_member(&e, "g4", "passwordHash");
+    if (strict) {
+      /* 32 and 16 bytes in standard Base64; the same password on two accounts shows two values. */
+      CHECK(strlen(hash1) == 44U && strlen(salt1) == 24U && strcmp(hash1, "UkVEQUNURUQ=") != 0);
+      CHECK(strcmp(hash1, hash4) != 0 && strcmp(salt1, sa5_download_member(&e, "g4", "salt")) != 0);
+      CHECK(sac_has(&e, "\"version\":0"));
+      CHECK(strcmp(sa5_download_member(&e, "g2", "passwordHash"), "") == 0 && strcmp(sa5_download_member(&e, "g2", "salt"), "") == 0);
+      /* It is not the stored digest in another alphabet. */
+      femu_slice_t raw;
+      CHECK(femu_base64_std_decode(femu_slice_from_cstr(hash1), &e.arena, &raw) == FEMU_CRYPTO_OK && raw.len == 32U);
+      char raw_hex[65];
+      sac_hex(raw.ptr, raw_hex);
+      CHECK(strcmp(raw_hex, stored_hash) != 0);
+      /* Stable from one download to the next, and no other answer carries it. */
+      CHECK(sa5_ok(&e, sa5_batch_get(&e, "")));
+      CHECK(strcmp(hash1, sa5_download_member(&e, "g1", "passwordHash")) == 0 && strcmp(salt1, sa5_download_member(&e, "g1", "salt")) == 0);
+      CHECK(sa5_lookup_has(&e, "g1", "\"passwordHash\":\"UkVEQUNURUQ=\""));
+      CHECK(!sac_has(&e, "salt") && !sac_has(&e, hash1));
+    } else {
+      CHECK(strcmp(hash1, "UkVEQUNURUQ=") == 0 && strcmp(salt1, "") == 0 && !sac_has(&e, "version"));
+    }
+
+    uint16_t st = sa5_batch_get(&e, "maxResults=0");
+    if (strict) CHECK(st == 200U && sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
+    else CHECK(sa2_refused_with(&e, st, "INVALID_PAGE_SELECTION"));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1001")));
+    CHECK(sac_has(&e, "\"localId\":\"g1\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "nextPageToken"));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2")));
+    CHECK(sac_has(&e, "\"localId\":\"g2\"") && !sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"nextPageToken\":\"g2\""));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=g2")));
+    CHECK(sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "nextPageToken") && !sac_has(&e, "\"localId\":\"g2\""));
+    /* Any string is a place in the ID order. */
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=not-a-token")));
+    if (strict) CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
+    else CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[]}"));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=a")));
+    CHECK(sac_has(&e, "\"localId\":\"g1\""));
+    st = sa5_batch_get(&e, "maxResults=two");
+    CHECK(sa2_refused_with(&e, st, strict ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION"));
+    CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults=-1"), strict ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION"));
+    /* Not without the owner's credential. */
+    CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "key=fake-api-key", NULL, "") != 200U);
+    CHECK(!sac_has(&e, "g1@example.com"));
     sac_close(&e);
   }
 }

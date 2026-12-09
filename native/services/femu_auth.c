@@ -607,7 +607,40 @@ static void auth_put_provider_user_info(femu_sbuf_t *b, const auth_user_rec_t *u
 }
 
 static void auth_put_password_hash(femu_sbuf_t *b, const auth_user_rec_t *u) {
-  if (auth_has_password(u)) (void)femu_sbuf_puts(b, ",\"passwordHash\":\"" FEMU_AUTH_REDACTED_PASSWORD_HASH "\"");
+  if (!auth_has_password(u)) return;
+  if (u->download_hash.ptr != NULL && u->download_salt.ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"passwordHash\":");
+    (void)femu_sbuf_put_json_str(b, u->download_hash);
+    (void)femu_sbuf_puts(b, ",\"salt\":");
+    (void)femu_sbuf_put_json_str(b, u->download_salt);
+    (void)femu_sbuf_puts(b, ",\"version\":0");
+    return;
+  }
+  (void)femu_sbuf_puts(b, ",\"passwordHash\":\"" FEMU_AUTH_REDACTED_PASSWORD_HASH "\"");
+}
+
+/* The hash material of a strict download (`admin_batch_get`: `passwordHash`, `salt`, `version` 0). The reference
+ * sends its stored digest and salt. The digest stored here is HMAC(session secret, password), the same for one
+ * password on every account, so what is sent is a keyed digest of it and of the account's ID under a label of its
+ * own, and a salt derived the same way: the shape production answers, and nothing a password could be tested
+ * against. Returns `false` when out of memory. */
+static bool auth_download_hash_material(const femu_services_t *svc, auth_user_rec_t *u, femu_arena_t *arena) {
+  static const char kHashLabel[] = "femu-download-hash";
+  static const char kSaltLabel[] = "femu-download-salt";
+  if (!auth_has_password(u)) return true;
+  size_t cap = sizeof(kHashLabel) + u->uid.len + 1U + u->password_hash.len;
+  uint8_t *msg = (uint8_t *)femu_arena_alloc(arena, cap);
+  if (msg == NULL) return false;
+  uint8_t mac[32];
+  memcpy(msg, kHashLabel, sizeof(kHashLabel));
+  if (u->uid.len > 0U) memcpy(msg + sizeof(kHashLabel), u->uid.ptr, u->uid.len);
+  msg[sizeof(kHashLabel) + u->uid.len] = 0U;
+  memcpy(msg + sizeof(kHashLabel) + u->uid.len + 1U, u->password_hash.ptr, u->password_hash.len);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, cap), mac);
+  if (femu_base64_std_encode(femu_slice_from_bytes(mac, 32U), arena, &u->download_hash) != FEMU_CRYPTO_OK) return false;
+  memcpy(msg, kSaltLabel, sizeof(kSaltLabel));
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kSaltLabel) + u->uid.len), mac);
+  return femu_base64_std_encode(femu_slice_from_bytes(mac, 16U), arena, &u->download_salt) == FEMU_CRYPTO_OK;
 }
 
 /* `emailVerified` is reported with an address, while true even without one, and for an account an import recorded
@@ -4277,6 +4310,229 @@ static bool auth_admin_batch_delete(femu_services_t *svc,
   return true;
 }
 
+/* A row of the strict query (`UserSortField::value`, `matching_page`). */
+typedef enum { AUTH_SORT_LOCAL_ID, AUTH_SORT_NAME, AUTH_SORT_CREATED_AT, AUTH_SORT_LAST_LOGIN_AT, AUTH_SORT_EMAIL } auth_sort_field_t;
+
+typedef struct {
+  auth_user_rec_t rec;
+  auth_sort_field_t field;
+  bool desc;
+} auth_sorted_row_t;
+
+/* `Option<&str>` order: none before any text, text by its bytes. */
+static int auth_cmp_optional_text(bool has_a, femu_slice_t a, bool has_b, femu_slice_t b) {
+  if (!has_a || !has_b) return (int)has_a - (int)has_b;
+  return femu_slice_cmp(a, b);
+}
+
+static int auth_cmp_optional_ms(bool has_a, int64_t a, bool has_b, int64_t b) {
+  if (!has_a || !has_b) return (int)has_a - (int)has_b;
+  return (a > b) - (a < b);
+}
+
+/* By the field, reversed when descending; ties in ascending ID order in both directions. The ID order itself is
+ * reversed whole. */
+static int cmp_auth_sorted_rows(const void *a, const void *b) {
+  const auth_sorted_row_t *ra = (const auth_sorted_row_t *)a;
+  const auth_sorted_row_t *rb = (const auth_sorted_row_t *)b;
+  int by_id = femu_slice_cmp(ra->rec.uid, rb->rec.uid);
+  int c = 0;
+  switch (ra->field) {
+    case AUTH_SORT_NAME:
+      c = auth_cmp_optional_text(ra->rec.display_name.len > 0U || ra->rec.display_name_empty, ra->rec.display_name,
+                                 rb->rec.display_name.len > 0U || rb->rec.display_name_empty, rb->rec.display_name);
+      break;
+    case AUTH_SORT_EMAIL:
+      c = auth_cmp_optional_text(ra->rec.email.len > 0U, ra->rec.email, rb->rec.email.len > 0U, rb->rec.email);
+      break;
+    case AUTH_SORT_CREATED_AT:
+      c = auth_cmp_optional_ms(true, ra->rec.has_created_at ? ra->rec.created_at_ms : 0, true,
+                               rb->rec.has_created_at ? rb->rec.created_at_ms : 0);
+      break;
+    case AUTH_SORT_LAST_LOGIN_AT:
+      c = auth_cmp_optional_ms(ra->rec.has_last_login_at, ra->rec.last_login_at_ms, rb->rec.has_last_login_at, rb->rec.last_login_at_ms);
+      break;
+    default:
+      return ra->desc ? -by_id : by_id;
+  }
+  if (ra->desc) c = -c;
+  return c != 0 ? c : by_id;
+}
+
+/* `query_i64`: absent or null is the default, a string or a whole number its value; anything else is refused. */
+static bool auth_query_i64(const femu_json_val_t *v, int64_t fallback, int64_t *out) {
+  *out = fallback;
+  if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
+  if (v->kind == FEMU_JSON_INT64) {
+    *out = v->u.int64_val;
+    return true;
+  }
+  if (v->kind != FEMU_JSON_STRING) return false;
+  femu_slice_t s = v->u.str_val;
+  size_t i = 0U;
+  bool negative = s.len > 0U && s.ptr[0] == '-';
+  if (s.len > 0U && (s.ptr[0] == '-' || s.ptr[0] == '+')) i = 1U;
+  if (i >= s.len) return false;
+  int64_t n = 0;
+  for (; i < s.len; i++) {
+    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
+    int64_t d = (int64_t)(s.ptr[i] - '0');
+    if (n > (INT64_MAX - d) / 10) return false;
+    n = n * 10 + d;
+  }
+  *out = negative ? -n : n;
+  return true;
+}
+
+/* Whether the account matches the one selector production evaluates (`UserQueryExpression::matches`). */
+static bool auth_query_matches(const auth_user_rec_t *u, int selector, femu_slice_t value) {
+  switch (selector) {
+    case 1: return u->email.len > 0U && ascii_case_eq(u->email, value);
+    case 2: return u->phone_number.len > 0U && femu_slice_eq(u->phone_number, value);
+    case 3: return femu_slice_eq(u->uid, value);
+    default: return true;
+  }
+}
+
+/* Strict `accounts:query` (`admin_query`, identity_toolkit.rs 12354-12414; `parse_admin_query_expressions`,
+ * `validate_production_admin_query_enums`, `production_admin_query_page`): typed expressions of which the first is
+ * evaluated (email over phoneNumber over userId; an item without a non-empty selector is no constraint), the count
+ * alone, or a page sorted by the named field whose `recordsCount` is its own size and whose `userInfo` is absent
+ * when it is empty. */
+static bool auth_admin_query_strict(const femu_services_t *svc,
+                                    const femu_json_val_t *jb,
+                                    femu_arena_t *arena,
+                                    uint16_t *out_status,
+                                    const char **out_reason,
+                                    const char **out_content_type,
+                                    femu_slice_t *out_body) {
+  int selector = 0;
+  femu_slice_t selected = femu_slice_from_cstr("");
+  const femu_json_val_t *jexpr = femu_json_object_get(jb, femu_slice_from_cstr("expression"));
+  if (jexpr != NULL && jexpr->kind != FEMU_JSON_NULL) {
+    if (jexpr->kind != FEMU_JSON_ARRAY || jexpr->u.array_val.count > 128U) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid expression array", AUTH_OUT);
+    }
+    static const char *const kSelectors[] = {"email", "phoneNumber", "userId"};
+    for (size_t e = 0U; e < jexpr->u.array_val.count; e++) {
+      const femu_json_val_t *item = &jexpr->u.array_val.items[e];
+      if (item->kind != FEMU_JSON_OBJECT) return auth_reply_invalid(arena, "INVALID_ARGUMENT : expression must be an object", AUTH_OUT);
+      for (size_t m = 0U; m < item->u.object_val.count; m++) {
+        femu_slice_t key = item->u.object_val.members[m].key;
+        if (!femu_slice_eq(key, femu_slice_from_cstr("email")) && !femu_slice_eq(key, femu_slice_from_cstr("phoneNumber")) &&
+            !femu_slice_eq(key, femu_slice_from_cstr("userId"))) {
+          return auth_reply_invalid(arena, "INVALID_ARGUMENT : unknown expression field", AUTH_OUT);
+        }
+      }
+      for (size_t m = 0U; m < item->u.object_val.count; m++) {
+        const femu_json_val_t *value = item->u.object_val.members[m].value;
+        if (value->kind != FEMU_JSON_NULL &&
+            (value->kind != FEMU_JSON_STRING || value->u.str_val.len > 4096U || auth_has_control_character(value->u.str_val))) {
+          return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid expression selector", AUTH_OUT);
+        }
+      }
+      for (int k = 0; e == 0U && selector == 0 && k < 3; k++) {
+        femu_slice_t value = auth_json_str_member(item, kSelectors[k]);
+        if (value.len > 0U) {
+          selector = k + 1;
+          selected = value;
+        }
+      }
+    }
+  }
+  bool return_user_info = true;
+  if (!auth_opt_bool(jb, "returnUserInfo", true, &return_user_info)) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : returnUserInfo must be a boolean", AUTH_OUT);
+  }
+  auth_sort_field_t field = AUTH_SORT_LOCAL_ID;
+  const femu_json_val_t *jsort = femu_json_object_get(jb, femu_slice_from_cstr("sortBy"));
+  if (jsort != NULL && jsort->kind != FEMU_JSON_NULL) {
+    if (jsort->kind != FEMU_JSON_STRING) return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid sortBy", AUTH_OUT);
+    femu_slice_t name = jsort->u.str_val;
+    if (femu_slice_eq(name, femu_slice_from_cstr("NAME"))) field = AUTH_SORT_NAME;
+    else if (femu_slice_eq(name, femu_slice_from_cstr("CREATED_AT"))) field = AUTH_SORT_CREATED_AT;
+    else if (femu_slice_eq(name, femu_slice_from_cstr("LAST_LOGIN_AT"))) field = AUTH_SORT_LAST_LOGIN_AT;
+    else if (femu_slice_eq(name, femu_slice_from_cstr("USER_EMAIL"))) field = AUTH_SORT_EMAIL;
+    else if (!femu_slice_eq(name, femu_slice_from_cstr("USER_ID")) && !femu_slice_eq(name, femu_slice_from_cstr("SORT_BY_FIELD_UNSPECIFIED"))) {
+      femu_sbuf_t msg;
+      femu_sbuf_init(&msg, arena, 160U + name.len * 2U);
+      (void)femu_sbuf_puts(&msg, "Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), ");
+      auth_put_rust_debug_str(&msg, name);
+      femu_slice_t message;
+      if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+      return auth_reply_proto_field_error(arena, femu_slice_from_cstr("sort_by"), message, AUTH_OUT);
+    }
+  }
+  bool desc = false;
+  const femu_json_val_t *jorder = femu_json_object_get(jb, femu_slice_from_cstr("order"));
+  if (jorder != NULL && jorder->kind != FEMU_JSON_NULL) {
+    if (jorder->kind != FEMU_JSON_STRING) return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid order", AUTH_OUT);
+    desc = femu_slice_eq(jorder->u.str_val, femu_slice_from_cstr("DESC"));
+    if (!desc && !femu_slice_eq(jorder->u.str_val, femu_slice_from_cstr("ASC")) &&
+        !femu_slice_eq(jorder->u.str_val, femu_slice_from_cstr("ORDER_UNSPECIFIED"))) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid order", AUTH_OUT);
+    }
+  }
+  const femu_json_val_t *jlimit = femu_json_object_get(jb, femu_slice_from_cstr("limit"));
+  const femu_json_val_t *joffset = femu_json_object_get(jb, femu_slice_from_cstr("offset"));
+  if (!return_user_info &&
+      ((jlimit != NULL && jlimit->kind != FEMU_JSON_NULL) || (joffset != NULL && joffset->kind != FEMU_JSON_NULL))) {
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : limit and offset require returnUserInfo", AUTH_OUT);
+  }
+  int64_t limit = 500, offset = 0;
+  if (return_user_info) {
+    /* Production takes a limit above 500; 10,000 is this emulator's own guard, as the reference's. */
+    if (!auth_query_i64(jlimit, 500, &limit) || limit < 0 || limit > 10000) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid limit", AUTH_OUT);
+    }
+    if (!auth_query_i64(joffset, 0, &offset)) return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid offset", AUTH_OUT);
+    /* Production fails a negative offset internally. */
+    if (offset < 0) return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
+  }
+
+  auth_scan_ctx_t sc;
+  memset(&sc, 0, sizeof(sc));
+  sc.arena = arena;
+  sc.pfx = femu_slice_from_cstr("uid/");
+  (void)femu_btree_range_scan(&svc->auth_store, (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")},
+                              (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")}, false, 0U, 0U, auth_scan_cb, &sc);
+  if (sc.oom) return auth_reply_oom(arena, AUTH_OUT);
+  auth_sorted_row_t *rows = (auth_sorted_row_t *)femu_arena_alloc(arena, (sc.count + 1U) * sizeof(auth_sorted_row_t));
+  if (rows == NULL) return auth_reply_oom(arena, AUTH_OUT);
+  size_t matched = 0U;
+  for (size_t i = 0U; i < sc.count; i++) {
+    femu_json_val_t stored;
+    if (femu_json_parse(sc.vals[i], arena, &stored) != FEMU_JSON_OK || stored.kind != FEMU_JSON_OBJECT) continue;
+    parse_stored_user(&stored, &rows[matched].rec);
+    if (!auth_query_matches(&rows[matched].rec, selector, selected)) continue;
+    rows[matched].field = field;
+    rows[matched].desc = desc;
+    matched++;
+  }
+  femu_sbuf_t rb;
+  femu_sbuf_init(&rb, arena, 256U);
+  char count_text[64];
+  if (!return_user_info) {
+    int cn = snprintf(count_text, sizeof(count_text), "{\"recordsCount\":\"%zu\"}", matched);
+    (void)femu_sbuf_put(&rb, count_text, (size_t)cn);
+    return auth_reply_json_ok(&rb, arena, AUTH_OUT);
+  }
+  if (matched > 1U) qsort(rows, matched, sizeof(auth_sorted_row_t), cmp_auth_sorted_rows);
+  size_t first = (uint64_t)offset < (uint64_t)matched ? (size_t)offset : matched;
+  size_t page = matched - first < (size_t)limit ? matched - first : (size_t)limit;
+  int cn = snprintf(count_text, sizeof(count_text), "{\"recordsCount\":\"%zu\"", page);
+  (void)femu_sbuf_put(&rb, count_text, (size_t)cn);
+  for (size_t i = 0U; i < page; i++) {
+    (void)femu_sbuf_puts(&rb, i == 0U ? ",\"userInfo\":[" : ",");
+    if (!auth_put_account_info(&rb, &rows[first + i].rec, arena)) {
+      femu_sbuf_free(&rb);
+      return auth_reply_oom(arena, AUTH_OUT);
+    }
+  }
+  (void)femu_sbuf_puts(&rb, page > 0U ? "]}" : "}");
+  return auth_reply_json_ok(&rb, arena, AUTH_OUT);
+}
+
 /* --- Admin `projects/{p}:createSessionCookie` (`create_session_cookie`, emulator profile) --- */
 
 #define FEMU_AUTH_SESSION_COOKIE_MIN_SECONDS 300LL
@@ -6768,11 +7024,15 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_slice_t max_sl = femu_slice_from_cstr("");
     bool has_max = femu_svc_get_qparam(qp, "maxResults", &max_sl);
     uint64_t raw_max = 1000ULL;
+    bool strict_download = svc->profile.kind == FEMU_PROFILE_STRICT;
     if (has_max && !femu_svc_parse_u64_strict(max_sl, &raw_max)) {
-      return auth_reply_invalid(arena, "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, strict_download ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION",
+                                out_status, out_reason, out_content_type, out_body);
     }
     uint64_t clamped = FemuStorageAuthSpec_st_clamp_page_max(has_max, raw_max, 1000ULL);
-    if (clamped == 0ULL) {
+    /* Production answers `maxResults` 0 with no user (`admin_batch_get`, 13242-13250). */
+    if (strict_download && has_max && raw_max == 0ULL) clamped = 0ULL;
+    if (clamped == 0ULL && !strict_download) {
       return auth_reply_invalid(arena, "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t cursor = femu_slice_from_cstr("");
@@ -6805,6 +7065,19 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     size_t listed = 0U;
     for (size_t i = 0U; i < take; i++) {
       bool written = false;
+      femu_json_val_t stored_user;
+      if (strict_download && femu_json_parse(sc.vals[st + i], arena, &stored_user) == FEMU_JSON_OK && stored_user.kind == FEMU_JSON_OBJECT) {
+        auth_user_rec_t rec;
+        parse_stored_user(&stored_user, &rec);
+        if (listed > 0U) (void)femu_sbuf_put_byte(&rb, ',');
+        if (!auth_download_hash_material(svc, &rec, arena) || !auth_put_account_info(&rb, &rec, arena)) {
+          femu_sbuf_free(&rb);
+          return auth_reply_oom(arena, AUTH_OUT);
+        }
+        listed++;
+        continue;
+      }
+      if (strict_download) continue;
       if (!auth_put_stored_account_info(&rb, sc.vals[st + i], listed > 0U, arena, &written)) {
         femu_sbuf_free(&rb);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -6812,6 +7085,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (written) listed++;
     }
     (void)femu_sbuf_put_byte(&rb, ']');
+    if (strict_download && listed == 0U) {
+      /* A page without a user has no `users` (`admin_batch_get`, 13281-13284). */
+      femu_sbuf_free(&rb);
+      femu_sbuf_init(&rb, arena, 96U);
+      (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"");
+    }
     if (has_more && take > 0U) {
       (void)femu_sbuf_puts(&rb, ",\"nextPageToken\":");
       (void)femu_sbuf_put_json_str(&rb, sc.keys[st + take - 1U]);
@@ -6864,6 +7143,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) return auth_admin_query_strict(svc, &jb, arena, AUTH_OUT);
     bool ret_info = true;
     const femu_json_val_t *jri = femu_json_object_get(&jb, femu_slice_from_cstr("returnUserInfo"));
     if (jri != NULL && jri->kind == FEMU_JSON_BOOL) ret_info = jri->u.bool_val;

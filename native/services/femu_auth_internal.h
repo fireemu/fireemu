@@ -93,6 +93,9 @@ typedef struct {
   bool display_name_empty;
   bool photo_url_empty;
   femu_slice_t password_hash;
+  /* Never stored: what a strict download reports as the account's hash and salt (`auth_download_hash_material`). */
+  femu_slice_t download_hash;
+  femu_slice_t download_salt;
   bool disabled;
   uint64_t token_version;
   /* What the account's refresh tokens are bound to: the `token_version` it was created with, so a token outlives
