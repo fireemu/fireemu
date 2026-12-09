@@ -18,7 +18,17 @@
   X(test_strict_storage2_cors_rules)          \
   X(test_strict_storage2_cors_unlisted)       \
   X(test_strict_storage2_cors_base)           \
-  X(test_strict_storage2_cors_json_api)
+  X(test_strict_storage2_cors_json_api)       \
+  X(test_strict_storage2_signed_url_accepts)  \
+  X(test_strict_storage2_signed_url_mismatch) \
+  X(test_strict_storage2_signed_url_scope)    \
+  X(test_strict_storage2_signed_url_account)  \
+  X(test_strict_storage2_xml_put_refusals)    \
+  X(test_strict_storage2_xml_put_shapes)      \
+  X(test_strict_storage2_xml_put_stores)      \
+  X(test_strict_storage2_xml_read_admission)  \
+  X(test_strict_storage2_xml_signed_read)     \
+  X(test_strict_storage2_xml_caller_times)
 
 #include "femu_config.h"
 #include "femu_storage_config.h"
@@ -447,13 +457,15 @@ static bool s2_ieq(femu_slice_t s, const char *lit) {
   return s.len == n && strncasecmp((const char *)s.ptr, lit, n) == 0;
 }
 
-/* Sends `method target` (`target` holds the query after `?`) with `extra` headers, the owner's credential unless
- * `extra` names an `Authorization`, at `now` (unix seconds). */
-static uint16_t s2_send_at(s2_env_t *s, int64_t now, const char *method, const char *target, const s2_hdr_t *extra,
-                           size_t extra_count) {
+/* Sends `method target` (`target` holds the query after `?`) with `extra` headers and `body`, the owner's credential
+ * unless `extra` names an `Authorization` (one whose value is NULL is left out: an anonymous caller), at `now` (unix
+ * seconds). */
+static uint16_t s2_send_body(s2_env_t *s, int64_t now, const char *method, const char *target, const s2_hdr_t *extra,
+                             size_t extra_count, const char *body, size_t body_len) {
   femu_http1_req_t req;
   memset(&req, 0, sizeof(req));
   req.method = femu_slice_from_cstr(method);
+  req.body = femu_slice_from_bytes((const uint8_t *)body, body_len);
   const char *q = strchr(target, '?');
   req.path_raw = q != NULL ? femu_slice_from_bytes((const uint8_t *)target, (size_t)(q - target))
                            : femu_slice_from_cstr(target);
@@ -464,6 +476,7 @@ static uint16_t s2_send_at(s2_env_t *s, int64_t now, const char *method, const c
   for (size_t i = 0U; i < extra_count; i++) auth = auth || strcasecmp(extra[i].name, "authorization") == 0;
   if (!auth) req.headers[n++] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
   for (size_t i = 0U; i < extra_count; i++) {
+    if (extra[i].value == NULL) continue;
     req.headers[n++] = (femu_http_header_t){femu_slice_from_cstr(extra[i].name), femu_slice_from_cstr(extra[i].value)};
   }
   req.header_count = n;
@@ -473,6 +486,11 @@ static uint16_t s2_send_at(s2_env_t *s, int64_t now, const char *method, const c
                                  &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
   CHECK(reason != NULL);
   return g_s2.status;
+}
+
+static uint16_t s2_send_at(s2_env_t *s, int64_t now, const char *method, const char *target, const s2_hdr_t *extra,
+                           size_t extra_count) {
+  return s2_send_body(s, now, method, target, extra, extra_count, "", 0U);
 }
 
 static uint16_t s2_send(s2_env_t *s, const char *method, const char *target, const s2_hdr_t *extra, size_t extra_count) {
@@ -1059,4 +1077,789 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_cors_route(void) {
     CHECK(ok);
   }
   femu_arena_destroy(&arena);
+}
+
+/* --- Signed URLs (storage_signed_url_signature.rs, storage.rs) ---
+ *
+ * The keys are generated here and are never real credentials; no test prints them, a signature or a PEM. */
+
+#define S2_HOST "127.0.0.1:9199"
+#define S2_EMAIL "signer@demo-app.iam.gserviceaccount.com"
+#define S2_DATE "20260829T120000Z"
+
+static femu_rsa2048_key_t g_s2_key, g_s2_other_key;
+static bool g_s2_keys_made;
+
+static void s2_make_keys(void) {
+  if (g_s2_keys_made) return;
+  CHECK(femu_rsa2048_generate(&g_s2_key));
+  CHECK(femu_rsa2048_generate(&g_s2_other_key));
+  g_s2_keys_made = true;
+}
+
+/* A DER element: `tag`, its length and `content` at `out`; the size written. */
+static size_t s2_der(uint8_t *out, uint8_t tag, const uint8_t *content, size_t len) {
+  size_t at = 0U;
+  out[at++] = tag;
+  if (len < 0x80U) {
+    out[at++] = (uint8_t)len;
+  } else {
+    out[at++] = 0x82U;
+    out[at++] = (uint8_t)(len >> 8U);
+    out[at++] = (uint8_t)len;
+  }
+  memmove(out + at, content, len);
+  return at + len;
+}
+
+/* `INTEGER n, INTEGER 65537` of `key` at `out`; the size written. */
+static size_t s2_der_n_e(const femu_rsa2048_key_t *key, uint8_t *out) {
+  uint8_t n[1U + FEMU_RSA2048_BYTES];
+  n[0] = 0U;
+  femu_rsa2048_public_modulus(key, n + 1);
+  static const uint8_t k_e[] = {0x01U, 0x00U, 0x01U};
+  size_t at = s2_der(out, 0x02U, n, sizeof(n));
+  return at + s2_der(out + at, 0x02U, k_e, sizeof(k_e));
+}
+
+static const uint8_t k_s2_rsa_alg[] = {0x30U, 0x0DU, 0x06U, 0x09U, 0x2AU, 0x86U, 0x48U, 0x86U,
+                                        0xF7U, 0x0DU, 0x01U, 0x01U, 0x01U, 0x05U, 0x00U};
+
+/* `-----BEGIN <label>-----` around `der` in Base64, with `newline` between the lines. */
+static void s2_pem(femu_slice_t der, const char *label, const char *newline, char *out, size_t cap) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 8192U));
+  femu_slice_t b64;
+  CHECK(femu_base64_std_encode(der, &arena, &b64) == FEMU_CRYPTO_OK);
+  size_t at = (size_t)snprintf(out, cap, "-----BEGIN %s-----%s", label, newline);
+  for (size_t i = 0U; i < b64.len; i += 64U) {
+    size_t n = b64.len - i < 64U ? b64.len - i : 64U;
+    at += (size_t)snprintf(out + at, cap - at, "%.*s%s", (int)n, (const char *)b64.ptr + i, newline);
+  }
+  (void)snprintf(out + at, cap - at, "-----END %s-----%s", label, newline);
+  femu_arena_destroy(&arena);
+}
+
+/* `key`'s public half as a PEM `SubjectPublicKeyInfo`. */
+static void s2_public_pem(const femu_rsa2048_key_t *key, char *out, size_t cap) {
+  uint8_t ne[300], rsa[320], bits[330], body[360], spki[380];
+  size_t n = s2_der_n_e(key, ne);
+  size_t r = s2_der(rsa, 0x30U, ne, n);
+  bits[0] = 0U;
+  memcpy(bits + 1, rsa, r);
+  size_t b = s2_der(body + sizeof(k_s2_rsa_alg), 0x03U, bits, r + 1U);
+  memcpy(body, k_s2_rsa_alg, sizeof(k_s2_rsa_alg));
+  size_t total = s2_der(spki, 0x30U, body, sizeof(k_s2_rsa_alg) + b);
+  s2_pem(femu_slice_from_bytes(spki, total), "PUBLIC KEY", "\n", out, cap);
+}
+
+/* A service-account file naming `email`, whose `private_key` is a PKCS #8 `PRIVATE KEY` carrying `key`'s modulus and
+ * exponent (the only fields a verifier reads). */
+static void s2_service_account(const femu_rsa2048_key_t *key, const char *email, char *out, size_t cap) {
+  uint8_t inner[300], rsa[320], octets[330], body[360], pkcs8[380];
+  static const uint8_t k_version[] = {0x02U, 0x01U, 0x00U};
+  memcpy(inner, k_version, sizeof(k_version));
+  size_t n = sizeof(k_version) + s2_der_n_e(key, inner + sizeof(k_version));
+  size_t r = s2_der(rsa, 0x30U, inner, n);
+  memcpy(body, k_version, sizeof(k_version));
+  memcpy(body + sizeof(k_version), k_s2_rsa_alg, sizeof(k_s2_rsa_alg));
+  size_t o = s2_der(octets, 0x04U, rsa, r);
+  memcpy(body + sizeof(k_version) + sizeof(k_s2_rsa_alg), octets, o);
+  size_t total = s2_der(pkcs8, 0x30U, body, sizeof(k_version) + sizeof(k_s2_rsa_alg) + o);
+  char pem[1024];
+  s2_pem(femu_slice_from_bytes(pkcs8, total), "PRIVATE KEY", "\\n", pem, sizeof(pem));
+  (void)snprintf(out, cap, "{\"client_email\":\"%s\",\"private_key\":\"%s\"}", email, pem);
+}
+
+/* `encode`: every byte but the unreserved ones as `%XX`. */
+static size_t s2_encode(const char *text, char *out, size_t cap) {
+  size_t at = 0U;
+  for (const char *p = text; *p != '\0' && at + 4U < cap; p++) {
+    unsigned char ch = (unsigned char)*p;
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+      out[at++] = (char)ch;
+    } else {
+      at += (size_t)snprintf(out + at, cap - at, "%%%02X", ch);
+    }
+  }
+  out[at] = '\0';
+  return at;
+}
+
+typedef struct {
+  char path[512];
+  char query[2048];
+  char target[2600];
+} s2_url_t;
+
+static void s2_url_target(s2_url_t *u) { (void)snprintf(u->target, sizeof(u->target), "%s?%s", u->path, u->query); }
+
+/* One V4 signed URL as `@google-cloud/storage` builds it (the reference test's `sign`): the canonical request is
+ * assembled from the documented layout here, not shared with the server. */
+static void s2_sign(s2_url_t *u, const femu_rsa2048_key_t *key, const char *email, const char *method, const char *object,
+                    const char *date, const char *expires, const s2_hdr_t *headers, size_t header_count) {
+  size_t at = (size_t)snprintf(u->path, sizeof(u->path), "/%s/", SS_BUCKET);
+  char segment[256];
+  const char *p = object;
+  for (;;) {
+    const char *slash = strchr(p, '/');
+    size_t len = slash != NULL ? (size_t)(slash - p) : strlen(p);
+    char raw[256];
+    (void)snprintf(raw, sizeof(raw), "%.*s", (int)len, p);
+    (void)s2_encode(raw, segment, sizeof(segment));
+    at += (size_t)snprintf(u->path + at, sizeof(u->path) - at, "%s%s", segment, slash != NULL ? "/" : "");
+    if (slash == NULL) break;
+    p = slash + 1;
+  }
+  char names[256] = "", scope[96], credential[256], enc_cred[384], enc_names[384];
+  size_t nat = 0U;
+  for (size_t i = 0U; i < header_count; i++) {
+    nat += (size_t)snprintf(names + nat, sizeof(names) - nat, "%s%s", i == 0U ? "" : ";", headers[i].name);
+  }
+  (void)snprintf(scope, sizeof(scope), "%.8s/auto/storage/goog4_request", date);
+  (void)snprintf(credential, sizeof(credential), "%s/%s", email, scope);
+  (void)s2_encode(credential, enc_cred, sizeof(enc_cred));
+  (void)s2_encode(names, enc_names, sizeof(enc_names));
+  char query[1024];
+  (void)snprintf(query, sizeof(query),
+                 "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=%s&X-Goog-Date=%s&X-Goog-Expires=%s"
+                 "&X-Goog-SignedHeaders=%s",
+                 enc_cred, date, expires, enc_names);
+  char canonical[2048];
+  size_t cat = (size_t)snprintf(canonical, sizeof(canonical), "%s\n%s\n%s\n", method, u->path, query);
+  for (size_t i = 0U; i < header_count; i++) {
+    cat += (size_t)snprintf(canonical + cat, sizeof(canonical) - cat, "%s:%s\n", headers[i].name, headers[i].value);
+  }
+  (void)snprintf(canonical + cat, sizeof(canonical) - cat, "\n%s\nUNSIGNED-PAYLOAD", names);
+  uint8_t digest[FEMU_SHA256_DIGEST_BYTES];
+  femu_sha256(femu_slice_from_cstr(canonical), digest);
+  char to_sign[512];
+  size_t tat = (size_t)snprintf(to_sign, sizeof(to_sign), "GOOG4-RSA-SHA256\n%s\n%s\n", date, scope);
+  for (size_t i = 0U; i < sizeof(digest); i++) tat += (size_t)snprintf(to_sign + tat, sizeof(to_sign) - tat, "%02x", digest[i]);
+  uint8_t sig[FEMU_RSA2048_BYTES];
+  CHECK(femu_rsa2048_sign_pkcs1_sha256(key, femu_slice_from_cstr(to_sign), sig));
+  size_t qat = (size_t)snprintf(u->query, sizeof(u->query), "%s&X-Goog-Signature=", query);
+  for (size_t i = 0U; i < sizeof(sig); i++) qat += (size_t)snprintf(u->query + qat, sizeof(u->query) - qat, "%02x", sig[i]);
+  s2_url_target(u);
+}
+
+static const s2_hdr_t k_s2_signed[] = {
+    {"content-type", "image/png"}, {"host", S2_HOST}, {"x-goog-content-length-range", "0,10"}};
+/* What the uploads send (no credential: a signed URL is its own). */
+static const s2_hdr_t k_s2_sent[] = {
+    {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "0,10"}};
+static const s2_hdr_t k_s2_anonymous[] = {{"authorization", NULL}};
+
+static void s2_signed_put(s2_url_t *u, const char *object) {
+  s2_sign(u, &g_s2_key, S2_EMAIL, "PUT", object, S2_DATE, "3600", k_s2_signed, 3U);
+}
+
+/* A strict port with `pems` registered (none: no `storage.signedUrlKeys`). */
+static void s2_open_keys(s2_env_t *s, const char *const *files, size_t count) {
+  s2_open(s, false, SS_ALLOW_ALL);
+  for (size_t i = 0U; i < count; i++) {
+    char err[256];
+    CHECK(femu_storage_settings_add_key(s->settings, femu_slice_from_cstr(files[i]), err, sizeof(err)));
+  }
+}
+
+static void s2_open_with_key(s2_env_t *s) {
+  static char pem[1024];
+  s2_public_pem(&g_s2_key, pem, sizeof(pem));
+  const char *files[] = {pem};
+  s2_open_keys(s, files, 1U);
+}
+
+static uint16_t s2_put(s2_env_t *s, const char *target, const s2_hdr_t *headers, size_t count, const char *body) {
+  return s2_send_body(s, S2_START, "PUT", target, headers, count, body, strlen(body));
+}
+
+/* Whether `object` (as its URL spells it) is stored in the default bucket, read by its owner. */
+static bool s2_exists(s2_env_t *s, const char *encoded_object) {
+  s2_answer_t saved = g_s2;
+  char target[512];
+  (void)snprintf(target, sizeof(target), "/%s/%s", SS_BUCKET, encoded_object);
+  uint16_t status = s2_send(s, "GET", target, NULL, 0U);
+  g_s2 = saved;
+  return status == 200U;
+}
+
+static bool s2_body_has(const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0U; i + n <= g_s2.body.len; i++) {
+    if (memcmp(g_s2.body.ptr + i, needle, n) == 0) return true;
+  }
+  return false;
+}
+
+static bool s2_body_is(const char *want) {
+  return g_s2.body.len == strlen(want) && memcmp(g_s2.body.ptr, want, g_s2.body.len) == 0;
+}
+
+/* Ports `a_correctly_signed_upload_is_stored`, `a_host_signed_without_its_port_is_accepted_as_the_admin_sdk_signs_it`
+ * and `an_object_name_with_reserved_characters_verifies` (storage_signed_url_signature.rs:229-266). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_accepts(void) {
+  s2_make_keys();
+  s2_env_t s;
+  s2_url_t u;
+  s2_open_with_key(&s);
+  s2_signed_put(&u, "up/a.png");
+  CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 200U);
+  CHECK(s2_exists(&s, "up/a.png"));
+  static const s2_hdr_t k_port_less[] = {
+      {"content-type", "image/png"}, {"host", "127.0.0.1"}, {"x-goog-content-length-range", "0,10"}};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "up/sdk.png", S2_DATE, "3600", k_port_less, 3U);
+  CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 200U);
+  static const s2_hdr_t k_other_host[] = {
+      {"content-type", "image/png"}, {"host", "localhost"}, {"x-goog-content-length-range", "0,10"}};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "up/other.png", S2_DATE, "3600", k_other_host, 3U);
+  CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 403U);
+  CHECK(!s2_exists(&s, "up/other.png"));
+  s2_signed_put(&u, "signed put/a # image (1).png");
+  CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 200U);
+  CHECK(s2_exists(&s, "signed%20put%2Fa%20%23%20image%20%281%29.png"));
+  s2_close(&s);
+}
+
+/* Ports `each_recorded_cause_of_a_mismatch_is_a_403_signature_does_not_match`,
+ * `the_mismatch_body_shows_the_canonical_request_the_server_calculated`, `a_signature_made_with_another_key_is_refused`
+ * and `malformed_query_cannot_hide_an_encoded_signature` (storage_signed_url_signature.rs:268-475). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_mismatch(void) {
+  s2_make_keys();
+  s2_url_t url, changed;
+  s2_signed_put(&url, "up/a.png");
+  static const s2_hdr_t k_text[] = {
+      {"authorization", NULL}, {"content-type", "text/plain"}, {"x-goog-content-length-range", "0,10"}};
+  static const s2_hdr_t k_narrow[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "0,3"}};
+  for (int c = 0; c < 5; c++) {
+    s2_env_t s;
+    s2_open_with_key(&s);
+    changed = url;
+    const char *method = "PUT";
+    const s2_hdr_t *headers = k_s2_sent;
+    if (c == 0) {
+      size_t len = strlen(changed.query);
+      changed.query[len - 1U] = changed.query[len - 1U] == '0' ? '1' : '0';
+    } else if (c == 1) {
+      headers = k_text;
+    } else if (c == 2) {
+      headers = k_narrow;
+    } else if (c == 3) {
+      (void)snprintf(changed.path, sizeof(changed.path), "/%s/up/other.png", SS_BUCKET);
+    } else {
+      method = "GET";
+    }
+    s2_url_target(&changed);
+    uint16_t status = s2_send_body(&s, S2_START, method, changed.target, headers, 3U, "png!", c == 4 ? 0U : 4U);
+    if (status != 403U) fprintf(stderr, "mismatch case %d: %u\n", c, (unsigned)status);
+    CHECK(status == 403U);
+    static const char k_head[] =
+        "<?xml version='1.0' encoding='UTF-8'?><Error><Code>SignatureDoesNotMatch</Code><Message>Access denied."
+        "</Message><Details>The request signature we calculated does not match the signature you provided. Check your "
+        "Google secret key and signing method.</Details><StringToSign>GOOG4-RSA-SHA256\n20260829T120000Z\n"
+        "20260829/auto/storage/goog4_request\n";
+    static const char k_tail[] = "\nUNSIGNED-PAYLOAD</CanonicalRequest></Error>";
+    CHECK(g_s2.body.len > sizeof(k_head) && memcmp(g_s2.body.ptr, k_head, sizeof(k_head) - 1U) == 0);
+    CHECK(memcmp(g_s2.body.ptr + g_s2.body.len - (sizeof(k_tail) - 1U), k_tail, sizeof(k_tail) - 1U) == 0);
+    CHECK(s2_body_has("</StringToSign><CanonicalRequest>"));
+    CHECK(s2_body_has("X-Goog-SignedHeaders=content-type%3Bhost%3Bx-goog-content-length-range\n"));
+    CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "application/xml; charset=UTF-8") == 0);
+    CHECK(!s2_exists(&s, "up/a.png") && !s2_exists(&s, "up/other.png"));
+    s2_close(&s);
+  }
+  /* The canonical request the server calculated, as production shows it. */
+  s2_env_t s;
+  s2_open_with_key(&s);
+  CHECK(s2_put(&s, url.target, k_text, 3U, "x") == 403U);
+  CHECK(s2_body_has(
+      "<CanonicalRequest>PUT\n/demo-app.appspot.com/up/a.png\nX-Goog-Algorithm=GOOG4-RSA-SHA256&amp;X-Goog-Credential="
+      "signer%40demo-app.iam.gserviceaccount.com%2F20260829%2Fauto%2Fstorage%2Fgoog4_request&amp;X-Goog-Date="
+      "20260829T120000Z&amp;X-Goog-Expires=3600&amp;X-Goog-SignedHeaders=content-type%3Bhost%3Bx-goog-content-length-"
+      "range\ncontent-type:text/plain\nhost:127.0.0.1:9199\nx-goog-content-length-range:0,10\n\ncontent-type;host;"
+      "x-goog-content-length-range\nUNSIGNED-PAYLOAD</CanonicalRequest>"));
+  /* Signed with another key. */
+  s2_sign(&changed, &g_s2_other_key, S2_EMAIL, "PUT", "up/a.png", S2_DATE, "3600", k_s2_signed, 3U);
+  CHECK(s2_put(&s, changed.target, k_s2_sent, 3U, "png!") == 403U);
+  /* A percent-encoded signature parameter and an undecodable one cannot hide the signature. */
+  changed = url;
+  char *sig = strstr(changed.query, "&X-Goog-Signature=");
+  CHECK(sig != NULL);
+  (void)snprintf(sig, sizeof(changed.query) - (size_t)(sig - changed.query), "&X-Goog-%%53ignature=00&junk=%%ZZ");
+  s2_url_target(&changed);
+  CHECK(s2_put(&s, changed.target, k_s2_sent, 3U, "png!") == 403U);
+  CHECK(s2_body_has("SignatureDoesNotMatch"));
+  CHECK(!s2_exists(&s, "up/a.png"));
+  s2_close(&s);
+}
+
+/* Ports `without_a_registered_key_every_signature_is_accepted_as_before`, `the_emulator_profile_ignores_the_keys`
+ * (storage_signed_url_signature.rs:363-406; the C emulator profile answers the XML PUT 501 as the official emulator
+ * does, so its half reads the object back with a tampered signed GET) and `a_signed_read_is_verified_too` (408). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_scope(void) {
+  s2_make_keys();
+  s2_url_t url;
+  s2_signed_put(&url, "up/a.png");
+  size_t len = strlen(url.query);
+  url.query[len - 1U] = url.query[len - 1U] == '0' ? '1' : '0';
+  s2_url_target(&url);
+  for (int keys = 0; keys < 2; keys++) {
+    s2_env_t s;
+    s2_open_keys(&s, NULL, 0U);
+    if (keys == 1) s2_list(&s, FEMU_STORAGE_LIST_KEY_PATHS, "unread.pem");
+    CHECK(s2_put(&s, url.target, k_s2_sent, 3U, "png!") == 200U);
+    s2_close(&s);
+  }
+  s2_env_t s;
+  s2_open_with_key(&s);
+  ss_seed(&s.e, SS_BUCKET, "r.txt");
+  static const s2_hdr_t k_host_only[] = {{"host", S2_HOST}};
+  s2_url_t read;
+  s2_sign(&read, &g_s2_key, S2_EMAIL, "GET", "r.txt", S2_DATE, "3600", k_host_only, 1U);
+  CHECK(s2_send(&s, "GET", read.target, k_s2_anonymous, 1U) == 200U);
+  s2_url_t other = read;
+  (void)snprintf(other.path, sizeof(other.path), "/%s/r2.txt", SS_BUCKET);
+  s2_url_target(&other);
+  CHECK(s2_send(&s, "GET", other.target, k_s2_anonymous, 1U) == 403U);
+  CHECK(s2_body_has("<Code>SignatureDoesNotMatch</Code>"));
+  /* Another bucket under the same signature. */
+  (void)snprintf(other.path, sizeof(other.path), "/other-bucket/r.txt");
+  s2_url_target(&other);
+  CHECK(s2_send(&s, "GET", other.target, k_s2_anonymous, 1U) == 403U);
+  CHECK(s2_body_has("<Code>SignatureDoesNotMatch</Code>"));
+  /* The emulator profile reads the object whatever the signature is worth. */
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
+  size_t rl = strlen(read.query);
+  read.query[rl - 1U] = read.query[rl - 1U] == '0' ? '1' : '0';
+  s2_url_target(&read);
+  CHECK(s2_send(&s, "GET", read.target, k_s2_anonymous, 1U) == 200U);
+  s2_close(&s);
+}
+
+/* Ports `a_service_account_file_ties_its_key_to_its_client_email` (storage_signed_url_signature.rs:446) and
+ * `expiry_and_missing_signed_headers_keep_their_own_answers`, `an_unsigned_or_signature_less_request_is_judged_as_before`
+ * (488-534). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_account(void) {
+  s2_make_keys();
+  static char account[2048];
+  s2_service_account(&g_s2_key, S2_EMAIL, account, sizeof(account));
+  const char *files[] = {account};
+  s2_env_t s;
+  s2_open_keys(&s, files, 1U);
+  s2_url_t u;
+  s2_signed_put(&u, "up/a.png");
+  CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 200U);
+  s2_sign(&u, &g_s2_key, "other@demo-app.iam.gserviceaccount.com", "PUT", "up/b.png", S2_DATE, "3600", k_s2_signed,
+          3U);
+  CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 403U);
+  CHECK(!s2_exists(&s, "up/b.png"));
+  s2_close(&s);
+
+  s2_open_with_key(&s);
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "up/a.png", "20260829T100000Z", "60", k_s2_signed, 3U);
+  (void)strncat(u.target, "0", sizeof(u.target) - strlen(u.target) - 1U);
+  CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 400U);
+  CHECK(s2_body_has("<Code>ExpiredToken</Code>"));
+  static const s2_hdr_t k_range_only[] = {{"authorization", NULL}, {"x-goog-content-length-range", "0,10"}};
+  s2_signed_put(&u, "up/a.png");
+  CHECK(s2_put(&s, u.target, k_range_only, 2U, "png!") == 400U);
+  CHECK(s2_body_has("<Code>MalformedSecurityHeader</Code>"));
+  CHECK(s2_put(&s,
+               "/" SS_BUCKET "/up/a.png?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=signer%40demo-app.iam."
+               "gserviceaccount.com%2F20260829%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20260829T120000Z&"
+               "X-Goog-Expires=3600&X-Goog-SignedHeaders=host",
+               k_s2_sent, 3U, "png!") == 400U);
+  CHECK(s2_body_has("MissingSecurityHeader"));
+  CHECK(!s2_exists(&s, "up/a.png"));
+  s2_close(&s);
+}
+
+/* --- The signed XML upload (storage.rs) --- */
+
+/* The reference's `v4_url` (storage.rs:11640): a V4 URL with every signing parameter and, unless `signature` is false,
+ * a signature the port has no key to check. */
+static void s2_v4_url(char *out, size_t cap, const char *name, const char *date, unsigned expires, const char *signed_names,
+                      bool signature) {
+  (void)snprintf(out, cap,
+                 "/%s/%s?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=signer%%40demo-app.iam.gserviceaccount.com"
+                 "%%2F%.8s%%2Fauto%%2Fstorage%%2Fgoog4_request&X-Goog-Date=%s&X-Goog-Expires=%u"
+                 "&X-Goog-SignedHeaders=%s%s",
+                 SS_BUCKET, name, date, date, expires, signed_names, signature ? "&X-Goog-Signature=0123abcd0123abcd" : "");
+}
+
+#define S2_SIGNED_ALL "content-type%3Bhost%3Bx-goog-content-length-range"
+#define S2_SIGNED_NO_RANGE "content-type%3Bhost"
+#define S2_XML_HEAD "<?xml version='1.0' encoding='UTF-8'?><Error><Code>"
+
+static bool s2_owner_status_is(s2_env_t *s, const char *path, uint16_t want) {
+  s2_answer_t saved = g_s2;
+  uint16_t got = s2_send(s, "GET", path, NULL, 0U);
+  g_s2 = saved;
+  return got == want;
+}
+
+/* Ports `signed_xml_put_refusals_have_the_production_body_in_both_profiles` (storage.rs:11675; the C emulator profile
+ * keeps the official emulator's 501, so only strict answers in production's shape). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_refusals(void) {
+  s2_env_t s;
+  s2_open(&s, false, SS_ALLOW_ALL);
+  s.e.svc.profile.caller_times_clock = true;
+  static const s2_hdr_t k_no_type[] = {{"authorization", NULL}, {"x-goog-content-length-range", "0,10485760"}};
+  static const s2_hdr_t k_no_range[] = {{"authorization", NULL}, {"content-type", "image/png"}};
+  static const s2_hdr_t k_narrow[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "5,8"}};
+  static const s2_hdr_t k_wide[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "0,10485760"}};
+  static const struct {
+    const char *name, *date;
+    unsigned expires;
+    const s2_hdr_t *headers;
+    size_t header_count;
+    const char *body, *want;
+  } k_cases[] = {
+      {"a.png", "20260829T120000Z", 300U, k_no_type, 2U, "\x89PNG",
+       S2_XML_HEAD "MalformedSecurityHeader</Code><Message>Invalid argument.</Message><Details>Your request has a "
+                   "malformed header. Header was included in signedheaders, but not in the request.</Details>"
+                   "<ParameterName>content-type</ParameterName></Error>"},
+      {"b.png", "20260829T120000Z", 300U, k_no_range, 2U, "\x89PNG",
+       S2_XML_HEAD "MalformedSecurityHeader</Code><Message>Invalid argument.</Message><Details>Your request has a "
+                   "malformed header. Header was included in signedheaders, but not in the request.</Details>"
+                   "<ParameterName>x-goog-content-length-range</ParameterName></Error>"},
+      {"c.png", "20260829T120000Z", 300U, k_narrow, 3U, "AAAAAAAAA",
+       S2_XML_HEAD "EntityTooLarge</Code><Message>Your proposed upload is larger than the maximum object size "
+                   "specified in your Policy Document.</Message><Details>Content-length exceeds upper bound on "
+                   "range</Details></Error>"},
+      {"d.png", "20260829T120000Z", 300U, k_narrow, 3U, "AAAA",
+       S2_XML_HEAD "EntityTooSmall</Code><Message>Your proposed upload is smaller than the minimum object size "
+                   "specified in your Policy Document.</Message><Details>Content-length smaller than lower bound on "
+                   "range</Details></Error>"},
+      {"e.png", "20260829T110000Z", 1U, k_wide, 3U, "\x89PNG",
+       S2_XML_HEAD "ExpiredToken</Code><Message>Invalid argument.</Message><Details>The provided token has expired. "
+                   "Request signature expired at: 2026-08-29T11:00:01+00:00</Details></Error>"},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    char target[512];
+    s2_v4_url(target, sizeof(target), k_cases[i].name, k_cases[i].date, k_cases[i].expires, S2_SIGNED_ALL, true);
+    CHECK(s2_put(&s, target, k_cases[i].headers, k_cases[i].header_count, k_cases[i].body) == 400U);
+    if (!s2_body_is(k_cases[i].want)) fprintf(stderr, "xml put %s: %.*s\n", k_cases[i].name, (int)g_s2.body.len, g_s2.body.ptr);
+    CHECK(s2_body_is(k_cases[i].want));
+    CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "application/xml; charset=UTF-8") == 0);
+    char path[128];
+    (void)snprintf(path, sizeof(path), "/%s/%s", SS_BUCKET, k_cases[i].name);
+    CHECK(s2_owner_status_is(&s, path, 404U));
+  }
+  /* The emulator profile keeps the official emulator's 501 for an XML upload. */
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
+  char target[512];
+  s2_v4_url(target, sizeof(target), "f.png", "20260829T120000Z", 300U, S2_SIGNED_ALL, true);
+  CHECK(s2_put(&s, target, k_wide, 3U, "\x89PNG") == 501U);
+  s2_close(&s);
+}
+
+/* Ports `signed_xml_put_unsigned_range_and_missing_signature_follow_the_profile` (storage.rs:11781, strict half),
+ * `signed_xml_put_refuses_only_the_recorded_unsigned_and_missing_shapes` (11842) and
+ * `signed_xml_put_does_not_verify_the_signature_a_documented_divergence` (11868: with no key registered). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_shapes(void) {
+  s2_env_t s;
+  s2_open(&s, false, SS_ALLOW_ALL);
+  static const s2_hdr_t k_range[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "0,10"}};
+  static const s2_hdr_t k_all[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "0,10485760"}};
+  char target[512];
+  s2_v4_url(target, sizeof(target), "u.png", "20260829T120000Z", 300U, S2_SIGNED_NO_RANGE, true);
+  CHECK(s2_put(&s, target, k_range, 3U, "\x89PNG") == 400U);
+  CHECK(s2_body_is(S2_XML_HEAD "MalformedSecurityHeader</Code><Message>Invalid argument.</Message><Details>Your "
+                               "request has a malformed header. Header must be signed.</Details><ParameterName>"
+                               "x-goog-content-length-range</ParameterName></Error>"));
+  s2_v4_url(target, sizeof(target), "n.png", "20260829T120000Z", 300U, S2_SIGNED_ALL, false);
+  CHECK(s2_put(&s, target, k_all, 3U, "\x89PNG") == 400U);
+  CHECK(s2_body_is(S2_XML_HEAD "MissingSecurityHeader</Code><Message>Invalid argument.</Message><Details>Your "
+                               "request was missing a required header. Missing headers: x-goog-signature</Details>"
+                               "</Error>"));
+  CHECK(s2_owner_status_is(&s, "/" SS_BUCKET "/u.png", 404U));
+  CHECK(s2_owner_status_is(&s, "/" SS_BUCKET "/n.png", 404U));
+  /* No X-Goog-SignedHeaders at all: nothing says the range header must be signed. */
+  CHECK(s2_put(&s, "/" SS_BUCKET "/p.png?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600",
+               k_range, 3U, "\x89PNG") == 200U);
+  /* A V4 URL missing the credential as well as the signature is not the recorded shape. */
+  CHECK(s2_put(&s,
+               "/" SS_BUCKET "/q.png?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Date=20260829T120000Z&X-Goog-Expires=300"
+               "&X-Goog-SignedHeaders=" S2_SIGNED_ALL,
+               k_range, 3U, "\x89PNG") == 403U);
+  CHECK(s2_body_is(S2_XML_HEAD "AccessDenied</Code><Message>Access denied.</Message></Error>"));
+  /* Another x-goog-* header sent unsigned is not refused. */
+  static const s2_hdr_t k_meta[] = {{"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-meta-a", "b"}};
+  s2_v4_url(target, sizeof(target), "r.png", "20260829T120000Z", 300U, S2_SIGNED_NO_RANGE, true);
+  CHECK(s2_put(&s, target, k_meta, 3U, "\x89PNG") == 200U);
+  /* With no key registered the signature and the signed values are not checked. */
+  static const s2_hdr_t k_different[] = {
+      {"authorization", NULL}, {"content-type", "text/plain"}, {"x-goog-content-length-range", "0,10"}};
+  s2_v4_url(target, sizeof(target), "v.png", "20260829T120000Z", 300U, S2_SIGNED_ALL, true);
+  CHECK(s2_put(&s, target, k_different, 3U, "\x89PNG") == 200U);
+  char *sig = strstr(target, "0123abcd0123abcd");
+  CHECK(sig != NULL);
+  sig[15] = 'e';
+  CHECK(s2_put(&s, target, k_range, 3U, "\x89PNG") == 200U);
+  /* An unsigned upload with no signed URL: 403 AccessDenied with no details, even for the owner. */
+  static const s2_hdr_t k_owner[] = {{"content-type", "image/png"}};
+  CHECK(s2_put(&s, "/" SS_BUCKET "/w.png", k_owner, 1U, "\x89PNG") == 403U);
+  CHECK(s2_body_is(S2_XML_HEAD "AccessDenied</Code><Message>Access denied.</Message></Error>"));
+  s2_close(&s);
+}
+
+/* Ports `signed_xml_put_success_carries_the_production_headers` (storage.rs:11893),
+ * `signed_xml_put_checks_range_and_preserves_existing_object_on_refusal` (11506),
+ * `signed_xml_put_refuses_invalid_requests_before_overwrite` (11528) and
+ * `signed_xml_put_preserves_a_trailing_slash_in_the_object_name` (11552). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_stores(void) {
+  s2_env_t s;
+  s2_open(&s, false, SS_ALLOW_ALL);
+  static const s2_hdr_t k_wide[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "0,10485760"}};
+  char target[512];
+  s2_v4_url(target, sizeof(target), "ok.png", "20260829T120000Z", 300U, S2_SIGNED_ALL, true);
+  CHECK(s2_put(&s, target, k_wide, 3U, "\x89PNG") == 200U);
+  CHECK(g_s2.body.len == 0U);
+  CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "text/html; charset=UTF-8") == 0);
+  CHECK(s2_header_is("etag", "\"3bdaf5969285188ac756c339f69f5c79\""));
+  CHECK(s2_header_is("x-goog-hash", "crc32c=GHybLA==, md5=O9r1lpKFGIrHVsM59p9ceQ=="));
+  CHECK(s2_header_is("x-goog-metageneration", "1"));
+  CHECK(s2_header_is("x-goog-stored-content-encoding", "identity"));
+  CHECK(s2_header_is("x-goog-stored-content-length", "4"));
+  char generation[32];
+  const char *g = s2_header("x-goog-generation");
+  CHECK(g != NULL && g[0] != '\0' && strspn(g, "0123456789") == strlen(g));
+  (void)snprintf(generation, sizeof(generation), "%s", g != NULL ? g : "");
+  CHECK(s2_put(&s, target, k_wide, 3U, "\x89PNG") == 200U);
+  CHECK(!s2_header_is("x-goog-generation", generation));
+  CHECK(s2_header_is("x-goog-hash", "crc32c=GHybLA==, md5=O9r1lpKFGIrHVsM59p9ceQ=="));
+
+  /* The range is checked, and a refused upload leaves the stored object as it was. */
+  static const char k_signed[] =
+      "?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600&X-Goog-SignedHeaders=" S2_SIGNED_ALL;
+  static const s2_hdr_t k_four[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "0,4"}};
+  (void)snprintf(target, sizeof(target), "/%s/dir%%2Fimage.png%s", SS_BUCKET, k_signed);
+  CHECK(s2_put(&s, target, k_four, 3U, "\x89PNG") == 200U);
+  CHECK(s2_send(&s, "GET", target, k_s2_anonymous, 1U) == 200U && s2_body_is("\x89PNG"));
+  CHECK(s2_header_is("content-type", "image/png") || (g_s2.ct != NULL && strcmp(g_s2.ct, "image/png") == 0));
+  CHECK(s2_put(&s, target, k_four, 3U, "new!") == 200U);
+  CHECK(s2_send(&s, "GET", target, k_s2_anonymous, 1U) == 200U && s2_body_is("new!"));
+  CHECK(s2_put(&s, target, k_four, 3U, "\x01\x02\x03\x04\x05") == 400U);
+  CHECK(s2_send(&s, "GET", target, k_s2_anonymous, 1U) == 200U && s2_body_is("new!"));
+
+  (void)snprintf(target, sizeof(target), "/%s/existing%s", SS_BUCKET, k_signed);
+  static const s2_hdr_t k_exact[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "4,4"}};
+  static const s2_hdr_t k_reversed[] = {
+      {"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "5,4"}};
+  static const s2_hdr_t k_untyped[] = {{"authorization", NULL}, {"x-goog-content-length-range", "4,4"}};
+  CHECK(s2_put(&s, target, k_exact, 3U, "old!") == 200U);
+  static const struct {
+    const char *target;
+    const s2_hdr_t *headers;
+    size_t count;
+    const char *body;
+    uint16_t status;
+  } k_refusals[] = {
+      {NULL, k_reversed, 3U, "new!", 400U},
+      {NULL, k_exact, 3U, "large", 400U},
+      {NULL, k_untyped, 2U, "new!", 400U},
+      {"/" SS_BUCKET "/existing?X-Goog-Signature=test&X-Goog-Date=20260829T100000Z&X-Goog-Expires=60", k_s2_anonymous,
+       1U, "new!", 400U},
+      {"/" SS_BUCKET "/existing", k_s2_anonymous, 1U, "new!", 403U},
+  };
+  for (size_t i = 0U; i < sizeof(k_refusals) / sizeof(k_refusals[0]); i++) {
+    const char *t = k_refusals[i].target != NULL ? k_refusals[i].target : target;
+    CHECK(s2_put(&s, t, k_refusals[i].headers, k_refusals[i].count, k_refusals[i].body) == k_refusals[i].status);
+    CHECK(s2_send(&s, "GET", target, k_s2_anonymous, 1U) == 200U && s2_body_is("old!"));
+  }
+  /* A trailing slash stays part of the object name. */
+  static const char k_query[] = "?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600";
+  CHECK(s2_put(&s, "/" SS_BUCKET "/dir/" "?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600",
+               k_s2_anonymous, 1U, "slash") == 200U);
+  (void)snprintf(target, sizeof(target), "/%s/dir%%2F%s", SS_BUCKET, k_query);
+  CHECK(s2_send(&s, "GET", target, k_s2_anonymous, 1U) == 200U && s2_body_is("slash"));
+  s2_close(&s);
+}
+
+/* --- The anonymous XML read (storage_permissive_gaps.rs) --- */
+
+static int64_t g_s2_wall_seconds = S2_START;
+static int64_t s2_wall_nanos(void) { return g_s2_wall_seconds * 1000000000LL; }
+
+static uint16_t s2_anonymous_get(s2_env_t *s, const char *bucket, const char *name) {
+  char target[256];
+  (void)snprintf(target, sizeof(target), "/%s/%s", bucket, name);
+  return s2_send(s, "GET", target, k_s2_anonymous, 1U);
+}
+
+/* Ports `strict_refuses_an_anonymous_read_of_a_private_object_by_its_public_url` (gaps:547),
+ * `the_emulator_profile_serves_the_public_url_to_anyone` (571), `a_public_bucket_serves_every_object_to_a_credential_
+ * less_read` (835), `the_refusal_names_both_ways_to_make_an_object_public` (853),
+ * `a_google_client_library_read_without_credentials_is_admitted_and_a_plain_fetch_is_not` (1526) and
+ * `only_a_non_empty_bearer_counts_as_a_credential_on_the_public_url` (1604). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_read_admission(void) {
+  s2_env_t s;
+  s2_open(&s, false, SS_ALLOW_ALL);
+  ss_seed(&s.e, SS_BUCKET, "a.txt");
+  CHECK(s2_anonymous_get(&s, SS_BUCKET, "a.txt") == 403U);
+  CHECK(s2_body_is(
+      S2_XML_HEAD "AccessDenied</Code><Message>Access denied.</Message><Details>Anonymous caller does not have "
+                  "storage.objects.get access to the Google Cloud Storage object. Permission 'storage.objects.get"
+                  "' denied on resource (or it may not exist). Fireemu: make the object public (file.makePublic(), "
+                  "predefinedAcl=publicRead or an allUsers READER ACL entry) or list the bucket \""
+                  "demo-app.appspot.com\" in storage.publicBuckets, which stands for a bucket whose IAM grants "
+                  "allUsers the object viewer role.</Details></Error>"));
+  CHECK(s2_body_has("<Code>AccessDenied</Code>") && s2_body_has("storage.objects.get") && s2_body_has("makePublic") &&
+        s2_body_has(SS_BUCKET) && !s2_body_has("hello"));
+  CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, "application/xml", 15U) == 0);
+  /* The permission check comes before the lookup. */
+  CHECK(s2_anonymous_get(&s, SS_BUCKET, "missing.txt") == 403U);
+  CHECK(s2_send(&s, "GET", "/" SS_BUCKET "/a.txt", NULL, 0U) == 200U && s2_body_is("hello"));
+  /* A client library's marker admits the read; a blank one proves nothing. */
+  static const s2_hdr_t k_library[] = {{"authorization", NULL},
+                                       {"x-goog-api-client", "gl-go/1.22 gccl/1.50.0 gccl-invocation-id/x"}};
+  CHECK(s2_send(&s, "GET", "/" SS_BUCKET "/a.txt", k_library, 2U) == 200U && s2_body_is("hello"));
+  static const s2_hdr_t k_blank[] = {{"authorization", NULL}, {"x-goog-api-client", " "}};
+  CHECK(s2_send(&s, "GET", "/" SS_BUCKET "/a.txt", k_blank, 2U) == 403U);
+  /* Only a non-empty bearer counts. */
+  static const char *const k_served[] = {"Bearer owner", "Bearer ya29.a0AfH6", "Bearer x"};
+  for (size_t i = 0U; i < sizeof(k_served) / sizeof(k_served[0]); i++) {
+    s2_hdr_t h = {"authorization", k_served[i]};
+    uint16_t got = s2_send(&s, "GET", "/" SS_BUCKET "/a.txt", &h, 1U);
+    if (got != 200U) fprintf(stderr, "bearer form %zu: %u\n", i, (unsigned)got);
+    CHECK(got == 200U);
+  }
+  static const char *const k_refused[] = {"", "Bearer", "Bearer ", "Basic dXNlcjpwdw==", "Firebase abc.def.ghi",
+                                          "bearer x"};
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    s2_hdr_t h = {"authorization", k_refused[i]};
+    uint16_t got = s2_send(&s, "GET", "/" SS_BUCKET "/a.txt", &h, 1U);
+    if (got != 403U) fprintf(stderr, "refused bearer form %zu: %u\n", i, (unsigned)got);
+    CHECK(got == 403U);
+  }
+  /* A public bucket serves every object; another bucket stays private; a missing object there is a 404. */
+  s2_list(&s, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, SS_BUCKET);
+  ss_seed(&s.e, S2_NEW_BUCKET, "a.txt");
+  CHECK(s2_anonymous_get(&s, SS_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+  CHECK(s2_anonymous_get(&s, S2_NEW_BUCKET, "a.txt") == 403U);
+  CHECK(s2_anonymous_get(&s, SS_BUCKET, "missing.txt") == 404U);
+  /* The emulator profile serves the public URL to anyone. */
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(s2_anonymous_get(&s, S2_NEW_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+  s2_close(&s);
+}
+
+static uint16_t s2_signed_get(s2_env_t *s, int64_t now, const char *date, const char *expires) {
+  char target[512];
+  (void)snprintf(target, sizeof(target),
+                 "/%s/a.txt?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=sa%%40demo-app.iam.gserviceaccount.com"
+                 "%%2F20260829%%2Fauto%%2Fstorage%%2Fgoog4_request&X-Goog-Date=%s&X-Goog-Expires=%s"
+                 "&X-Goog-SignedHeaders=host&X-Goog-Signature=0123abcd",
+                 SS_BUCKET, date, expires);
+  return s2_send_at(s, now, "GET", target, k_s2_anonymous, 1U);
+}
+
+/* Ports `a_signed_url_reads_a_private_object_until_it_expires` (gaps:1054), `a_signed_url_follows_the_virtual_clock`
+ * (1076), `a_v2_signed_url_expires_at_its_unix_time` (1091) and `the_emulator_profile_ignores_a_signed_urls_expiry`
+ * (1112). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_signed_read(void) {
+  int64_t (*saved_wall)(void) = femu_storage_wall_nanos;
+  femu_storage_wall_nanos = s2_wall_nanos;
+  g_s2_wall_seconds = S2_START;
+  s2_env_t s;
+  s2_open(&s, false, SS_ALLOW_ALL);
+  ss_seed(&s.e, SS_BUCKET, "a.txt");
+  CHECK(s2_signed_get(&s, S2_START, "20260829T120000Z", "3600") == 200U && s2_body_is("hello"));
+  CHECK(s2_signed_get(&s, S2_START, "20260829T100000Z", "60") == 400U);
+  CHECK(s2_body_has("<Code>ExpiredToken</Code>") && !s2_body_has("hello"));
+  CHECK(s2_signed_get(&s, S2_START, "20260829T120000Z", "9999999") == 400U);
+  CHECK(s2_body_has("<Code>InvalidArgument</Code>"));
+  /* The virtual clock decides: two minutes later a two-minute URL has expired. */
+  CHECK(s2_signed_get(&s, S2_START, "20260829T120000Z", "120") == 200U);
+  g_s2_wall_seconds = S2_START + 120;
+  CHECK(s2_signed_get(&s, S2_START + 120, "20260829T120000Z", "120") == 400U);
+  g_s2_wall_seconds = S2_START;
+  /* A V2 URL holds up to its `Expires` second. */
+  CHECK(s2_send(&s, "GET", "/" SS_BUCKET "/a.txt?GoogleAccessId=sa%40demo-app.iam.gserviceaccount.com&Expires=1788004860&Signature=abc",
+               k_s2_anonymous, 1U) == 200U);
+  CHECK(s2_send(&s, "GET", "/" SS_BUCKET "/a.txt?GoogleAccessId=sa%40demo-app.iam.gserviceaccount.com&Expires=1788004859&Signature=abc",
+               k_s2_anonymous, 1U) == 400U);
+  /* A repeated lifetime with another value is refused (storage.rs:12485). */
+  CHECK(s2_send(&s, "GET",
+                "/" SS_BUCKET "/a.txt?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600"
+                "&X-Goog-Expires=60",
+                k_s2_anonymous, 1U) == 400U);
+  CHECK(s2_body_has("A signed URL parameter is given more than once with different values."));
+  /* The emulator profile ignores the expiry. */
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(s2_signed_get(&s, S2_START, "20260829T100000Z", "60") == 200U);
+  s2_close(&s);
+  femu_storage_wall_nanos = saved_wall;
+}
+
+/* Ports `a_signed_url_minted_on_wall_time_is_accepted_on_a_pinned_clock` and
+ * `signed_url_refusals_follow_caller_times_and_name_the_clock` (storage.rs:13150-13250), with wall time fixed at
+ * 2026-01-31T00:00:00Z and the clock pinned at 2026-01-01T00:00:00Z. */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_caller_times(void) {
+  int64_t (*saved_wall)(void) = femu_storage_wall_nanos;
+  femu_storage_wall_nanos = s2_wall_nanos;
+  const int64_t pinned = 1767225600LL, wall = 1769817600LL, ahead = wall + 365LL * 86400LL;
+  g_s2_wall_seconds = wall;
+  s2_env_t s;
+  s2_open(&s, false, SS_ALLOW_ALL);
+  static const char k_wall_query[] = "?X-Goog-Signature=test&X-Goog-Date=20260131T000000Z&X-Goog-Expires=900";
+  CHECK(s2_send_body(&s, pinned, "PUT", "/" SS_BUCKET "/wall.txt?X-Goog-Signature=test&X-Goog-Date=20260131T000000Z"
+                                        "&X-Goog-Expires=900",
+                     k_s2_anonymous, 1U, "wall", 4U) == 200U);
+  CHECK(s2_send_at(&s, pinned, "GET", "/" SS_BUCKET "/wall.txt?X-Goog-Signature=test&X-Goog-Date=20260131T000000Z"
+                                      "&X-Goog-Expires=900",
+                   k_s2_anonymous, 1U) == 200U && s2_body_is("wall"));
+  CHECK(s2_send_at(&s, pinned, "GET",
+                   "/" SS_BUCKET "/wall.txt?Signature=test&GoogleAccessId=x&Expires=1769818500", k_s2_anonymous,
+                   1U) == 200U);
+  char target[256];
+  (void)snprintf(target, sizeof(target), "/%s/wall.txt%s", SS_BUCKET, k_wall_query);
+  CHECK(s2_send_at(&s, pinned, "DELETE", target, k_s2_anonymous, 1U) == 204U);
+  CHECK(s2_header_is("content-length", "0"));
+  CHECK(s2_send_at(&s, pinned, "DELETE", target, k_s2_anonymous, 1U) == 404U);
+  CHECK(s2_body_is(S2_XML_HEAD "NoSuchKey</Code><Message>The specified key does not exist.</Message><Details>No such "
+                               "object: demo-app.appspot.com/wall.txt</Details></Error>"));
+  /* Signed an hour after wall time: in the future of both times, with the note naming them. */
+  CHECK(s2_send_at(&s, pinned, "GET",
+                   "/" SS_BUCKET "/none.txt?X-Goog-Signature=test&X-Goog-Date=20260131T010000Z&X-Goog-Expires=900",
+                   k_s2_anonymous, 1U) == 400U);
+  CHECK(s2_body_has("<Details>X-Goog-Date is more than 15 minutes in the future. Fireemu: judged against the emulator "
+                    "clock (2026-01-01T00:00:00Z) and wall time (2026-01-31T00:00:00Z).</Details>"));
+  /* Fourteen minutes ahead of wall time is within the skew allowance. */
+  CHECK(s2_send_at(&s, pinned, "GET",
+                   "/" SS_BUCKET "/none.txt?X-Goog-Signature=test&X-Goog-Date=20260131T001400Z&X-Goog-Expires=900",
+                   k_s2_anonymous, 1U) == 404U);
+  /* A shape refusal is not about time and carries no note. */
+  (void)s2_send_at(&s, pinned, "GET",
+                   "/" SS_BUCKET "/none.txt?X-Goog-Signature=test&X-Goog-Date=20260131T000000Z&X-Goog-Expires=0",
+                   k_s2_anonymous, 1U);
+  CHECK(!s2_body_has("Fireemu"));
+  /* A clock pinned a year ahead: the wall-minted URL holds at wall time; one expired at both times is noted. */
+  CHECK(s2_send_at(&s, ahead, "GET",
+                   "/" SS_BUCKET "/none.txt?X-Goog-Signature=test&X-Goog-Date=20260131T000000Z&X-Goog-Expires=900",
+                   k_s2_anonymous, 1U) == 404U);
+  CHECK(s2_send_at(&s, ahead, "GET",
+                   "/" SS_BUCKET "/none.txt?X-Goog-Signature=test&X-Goog-Date=20260130T234459Z&X-Goog-Expires=900",
+                   k_s2_anonymous, 1U) == 400U);
+  CHECK(s2_body_has("Request has expired. Fireemu:"));
+  /* `callerTimes: clock` judges at the clock alone, with production's text. */
+  s.e.svc.profile.caller_times_clock = true;
+  CHECK(s2_send_at(&s, pinned, "GET",
+                   "/" SS_BUCKET "/none.txt?X-Goog-Signature=test&X-Goog-Date=20260131T000000Z&X-Goog-Expires=900",
+                   k_s2_anonymous, 1U) == 400U);
+  CHECK(s2_body_has("<Details>X-Goog-Date is more than 15 minutes in the future.</Details>"));
+  CHECK(s2_send_at(&s, ahead, "GET",
+                   "/" SS_BUCKET "/none.txt?X-Goog-Signature=test&X-Goog-Date=20260131T000000Z&X-Goog-Expires=900",
+                   k_s2_anonymous, 1U) == 400U);
+  CHECK(s2_body_has("<Details>Request has expired.</Details>"));
+  s2_close(&s);
+  femu_storage_wall_nanos = saved_wall;
 }
