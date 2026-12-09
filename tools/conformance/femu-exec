@@ -3,14 +3,24 @@
 
 適合テストは `$FIREEMU_BIN exec [オプション] -- <子コマンド>` の形でエミュレータを起動する。C版の
 `femu_cli`には`exec`が無いので、このスクリプトが引数を`femu_cli up`向けに変換し、準備完了を待って
-子コマンドを実行し、終わったらデーモンを止める。C版が解釈しないオプションは捨て、何を捨てたかを
-標準エラーに出す（黙って捨てると「掛かっているつもりで掛かっていない」検査ができるため）。
+子コマンドを実行し、終わったらデーモンを止める。
+
+- 設定ファイル（`--config`）は`femu_cli up --config`がそのまま読む。プロファイル（`strict`/`emulator`）、
+  `productionExact`、ポート、時計、`rules.source`、`storage.rules`、`functions.source`、`appCheck`を
+  C版が解釈し、参照実装と同じ文言で誤りを拒否する。相対パスは作業ディレクトリ、設定ファイルの
+  ディレクトリ、その親の順に探して絶対パスに直した写しを渡す。
+- プロファイルの行（`  profile: strict (...)`）はC版が実際に起動したプロファイルを出す。アダプタは
+  書かない（要求と違うプロファイルで起動したことを隠さない）。
+- C版に製品が無いオプション（`--eventarc-port`、`--tasks-port`）は「未対応」として止める。C版が
+  解釈しない値付きオプションは捨て、何を捨てたかを標準エラーに出す（黙って捨てると「掛かっている
+  つもりで掛かっていない」検査ができるため）。
 
 使い方（適合テスト側から）:
   FIREEMU_BIN=<このファイル> pnpm -C ~/work/firebase-emulator/conformance run matrix:check
 """
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,19 +35,56 @@ FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
 # 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
 PASS_THROUGH = {"--firestore-port", "--http-port", "--functions-port", "--functions", "--project", "--only",
                 "--storage-port"}
-# 値を1つ取るが、C版に対応するものが無いオプション。
+# 値を1つ取るが、C版に対応するものが無いオプション（その製品の無いC版では、0を渡されても意味が無い）。
 DROPPED_WITH_VALUE = {"--pubsub-port", "--ui-port", "--hub-port", "--logging-port",
                       "--database-port", "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
+# C版に製品が無いので、受け取ったら止めるオプション。
+UNSUPPORTED = {"--eventarc-port": "Eventarc", "--tasks-port": "Cloud Tasks"}
 
 
 def note(message: str) -> None:
     print(f"femu-exec: {message}", file=sys.stderr, flush=True)
 
 
+def resolve(path: str, bases) -> str:
+    """相対パスを、最初に見つかった基準ディレクトリからの絶対パスにする（無ければ先頭の基準）。"""
+    if os.path.isabs(path):
+        return path
+    for base in bases:
+        candidate = Path(base) / path
+        if candidate.exists():
+            return str(candidate.resolve())
+    return str((Path(bases[0]) / path).resolve())
+
+
+def firebase_json_entry(section, key):
+    """firebase.jsonの節（オブジェクトか配列）から、既定のデータベース／バケットの`key`を取る。"""
+    if isinstance(section, dict):
+        return section.get(key), []
+    if isinstance(section, list):
+        others = []
+        chosen = None
+        for entry in section:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("database", entry.get("bucket", entry.get("codebase")))
+            if chosen is None and name in (None, "(default)", "default"):
+                chosen = entry.get(key)
+            elif entry.get(key):
+                others.append(name)
+        if chosen is None and section and isinstance(section[0], dict) and not others:
+            chosen = section[0].get(key)
+        return chosen, others
+    return None, []
+
+
 def main() -> int:
     argv = sys.argv[1:]
+    if argv and argv[0] in ("--version", "-V"):
+        # 適合テストは記録に残すために`--version`を読む。C版自身の版を答える。
+        return subprocess.run([str(FEMU_CLI), *argv]).returncode
     if not argv or argv[0] != "exec" or "--" not in argv:
-        note("対応しているのは `exec [オプション] -- <子コマンド>` だけ")
+        note("対応しているのは `exec [オプション] -- <子コマンド>` と `--version` だけ")
         return 2
     split = argv.index("--")
     options, child = argv[1:split], argv[split + 1:]
@@ -48,11 +95,22 @@ def main() -> int:
     up_args = []
     values = {}
     config_path = None
+    firebase_json = None
+    requested_ready = None
     i = 0
     while i < len(options):
         opt = options[i]
+        if opt in UNSUPPORTED:
+            note(f"{opt}: C版に{UNSUPPORTED[opt]}エミュレータが無い（未対応）")
+            return 2
         if opt == "--config" and i + 1 < len(options):
             config_path = Path(options[i + 1])
+            i += 2
+        elif opt == "--firebase-json" and i + 1 < len(options):
+            firebase_json = Path(options[i + 1])
+            i += 2
+        elif opt == "--ready-file" and i + 1 < len(options):
+            requested_ready = Path(options[i + 1])
             i += 2
         elif opt in PASS_THROUGH and i + 1 < len(options):
             values[opt] = options[i + 1]
@@ -66,30 +124,76 @@ def main() -> int:
             note(f"解釈できないオプション: {opt}")
             return 2
 
-    config = {}
-    if config_path is not None:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    profile = config.get("profile", "emulator")
-    if profile != "emulator":
-        note(f"C版にはプロファイルの切り替えが無い。`{profile}`の指定は反映されない")
-    for key in sorted(set(config) - {"schemaVersion", "profile", "firestore", "storage", "appCheck"}):
-        note(f"C版が解釈しない設定キー: {key}")
-    firestore_cfg = config.get("firestore", {})
-    for key in sorted(set(firestore_cfg) - {"rules"}):
-        note(f"C版が解釈しない設定キー: firestore.{key}")
-    storage_cfg = config.get("storage", {})
-    for key in sorted(set(storage_cfg) - {"rules"}):
-        note(f"C版が解釈しない設定キー: storage.{key}")
-
     workdir = Path(tempfile.mkdtemp(prefix="femu-exec-"))
     ready_file = workdir / "ready.json"
-    # App Checkの節はそのまま`femu_cli up --app-check-config`へ渡す（検証はC版が参照実装の規則で行い、不正なら起動しない）。
+
+    config = {}
+    config_bases = [Path.cwd()]
+    if config_path is not None:
+        config_bases = [Path.cwd(), config_path.parent, config_path.parent.parent]
+        if config_path.suffix.lower() == ".toml":
+            # Python 3.9にはTOMLの読み手が無い。C版が直接読む（相対パスはC版の作業ディレクトリ基準）。
+            note("TOMLの設定はC版にそのまま渡す（相対パスの探索とfirestore.rulesの読み込みはしない）")
+            up_args += ["--config", str(config_path)]
+            config_path = None
+        else:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        config = {}
+
+    # firebase.json: 既定のデータベースのルール、Storageのルール、Functionsのソース（設定ファイルが優先）。
+    firestore_rules_path = None
+    if firebase_json is not None:
+        fb = json.loads(firebase_json.read_text(encoding="utf-8"))
+        fb_bases = [firebase_json.parent]
+        rules, others = firebase_json_entry(fb.get("firestore"), "rules")
+        if others:
+            note(f"firebase.jsonの名前付きデータベースのルールは読まない（C版のルールは1つ）: {', '.join(map(str, others))}")
+        if rules and not (isinstance(config.get("rules"), dict) and config["rules"].get("source")):
+            firestore_rules_path = resolve(rules, fb_bases)
+        srules, sothers = firebase_json_entry(fb.get("storage"), "rules")
+        if sothers:
+            note(f"firebase.jsonの他のバケットのルールは読まない: {', '.join(map(str, sothers))}")
+        if srules and not (isinstance(config.get("storage"), dict) and config["storage"].get("rules")):
+            config.setdefault("schemaVersion", 1)
+            if not isinstance(config.get("storage"), dict):
+                config["storage"] = {}
+            config["storage"]["rules"] = resolve(srules, fb_bases)
+        source, _ = firebase_json_entry(fb.get("functions"), "source")
+        if source and "--functions" not in values and not (
+                isinstance(config.get("functions"), dict) and config["functions"].get("source")):
+            up_args += ["--functions", resolve(source, fb_bases)]
+
+    # 設定ファイルの相対パスを絶対パスにした写しをC版に渡す。
+    if config:
+        for section, key in (("rules", "source"), ("storage", "rules"), ("functions", "source")):
+            block = config.get(section)
+            if isinstance(block, dict) and isinstance(block.get(key), str) and block[key]:
+                block[key] = resolve(block[key], config_bases)
+        config.setdefault("schemaVersion", 1)
+        daemon_cfg = config.get("daemon")
+        if isinstance(daemon_cfg, dict) and "clockStart" in daemon_cfg and "clock" not in daemon_cfg:
+            # 参照実装は`clockStart`だけなら時計を止める。C版の止まった時計ではSDKのシナリオ（`check`）が
+            # 進まなくなるので、開始時刻だけを合わせて実時間で進める。
+            note("daemon.clockStartの時計は止めずに、その時刻から実時間で進める（C版の止まった時計ではcheckが進まない）")
+            daemon_cfg["clock"] = "realtime"
+        if firestore_rules_path is not None:
+            if not isinstance(config.get("rules"), dict):
+                config["rules"] = {}
+            config["rules"]["source"] = firestore_rules_path
+            firestore_rules_path = None
+        copy = workdir / "fireemu.json"
+        copy.write_text(json.dumps(config), encoding="utf-8")
+        up_args += ["--config", str(copy)]
+    elif firestore_rules_path is not None:
+        copy = workdir / "fireemu.json"
+        copy.write_text(json.dumps({"schemaVersion": 1, "rules": {"source": firestore_rules_path}}), encoding="utf-8")
+        up_args += ["--config", str(copy)]
+
     app_check_cfg = config.get("appCheck")
-    if app_check_cfg is not None:
-        app_check_path = workdir / "app-check.json"
-        app_check_path.write_text(json.dumps({"appCheck": app_check_cfg}), encoding="utf-8")
-        up_args += ["--app-check-config", str(app_check_path)]
+    firestore_cfg = config.get("firestore", {}) if isinstance(config.get("firestore"), dict) else {}
     runner = REPO / "tools" / "runner-node" / "femu_runner.mjs"
+    # デーモンの標準出力（プロファイルの行を含む）はそのまま適合テストへ流す。
     daemon = subprocess.Popen([str(FEMU_CLI), "up", "--ready-file", str(ready_file),
                                "--runner-script", str(runner), *up_args],
                               stdin=subprocess.DEVNULL)
@@ -113,8 +217,6 @@ def main() -> int:
                 return 1
             time.sleep(0.02)
         ready = json.loads(ready_file.read_text(encoding="utf-8"))
-        # firestore-probeはこの行がちょうど1回出ることを確かめる。
-        print(f"  profile: emulator (femu_cli, C)", flush=True)
 
         env = dict(os.environ)
         env.update(ready.get("environment", {}))
@@ -132,9 +234,11 @@ def main() -> int:
         else:
             env.pop("FIREEMU_APP_CHECK_EMULATOR_HOST", None)
 
+        # `firestore.rules`は参照実装では読まれないが（C版も同じ注意を出す）、この版の適合テストの
+        # 一部はそれでルールを入れる前提で数えてきたので、従来どおりアダプタが読み込ませる。
         rules = firestore_cfg.get("rules")
         if rules:
-            rules_path = (config_path.parent / rules) if not os.path.isabs(rules) else Path(rules)
+            rules_path = Path(resolve(rules, config_bases))
             body = json.dumps({"rules": {"files": [{"name": "firestore.rules",
                                                     "content": rules_path.read_text(encoding="utf-8")}]}})
             request = urllib.request.Request(
@@ -147,23 +251,11 @@ def main() -> int:
                 note(f"設定のルール（{rules_path}）を読み込ませられなかった: {error}")
                 return 1
 
-        storage_rules = storage_cfg.get("rules")
-        if storage_rules:
-            # Storageのルールは制御ポートの専用ルートへ送る（Firestoreのルールとは別枠）。
-            rules_path = ((config_path.parent / storage_rules) if not os.path.isabs(storage_rules)
-                          else Path(storage_rules))
-            body = json.dumps({"source": rules_path.read_text(encoding="utf-8")})
-            request = urllib.request.Request(
-                ready["controlUrl"].rstrip("/") + "/v1/storage/rules",
-                data=body.encode("utf-8"), method="PUT",
-                headers={"Content-Type": "application/json",
-                         "Authorization": f"Bearer {ready.get('controlToken', '')}"})
-            try:
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    response.read()
-            except Exception as error:  # noqa: BLE001 起動時の設定失敗は理由ごと表示して止める
-                note(f"設定のStorageルール（{rules_path}）を読み込ませられなかった: {error}")
-                return 1
+        # 準備がすべて済んでから、要求された場所へready fileを置く（途中の状態を見せない）。
+        if requested_ready is not None:
+            staging = requested_ready.with_name(requested_ready.name + ".femu-exec.tmp")
+            staging.write_text(ready_file.read_text(encoding="utf-8"), encoding="utf-8")
+            os.replace(staging, requested_ready)
 
         child_proc = subprocess.Popen(child, env=env)
         return child_proc.wait()
@@ -174,6 +266,12 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             daemon.kill()
             daemon.wait()
+        if requested_ready is not None:
+            try:
+                requested_ready.unlink()
+            except FileNotFoundError:
+                pass
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 if __name__ == "__main__":
