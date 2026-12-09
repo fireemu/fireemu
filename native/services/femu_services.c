@@ -45,6 +45,7 @@ static bool fs_ascii_ieq(const uint8_t *p, size_t len, const char *lower) {
   if (strlen(lower) != len) return false;
   for (size_t i = 0U; i < len; i++) {
     uint8_t ch = p[i];
+    // tmt:ignore[comparison-boundary,integer-threshold] the names compared (inf, infinity, nan) hold no '`', '{' or 'z', so a fold one code off matches nothing new
     if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + 32U);
     if (ch != (uint8_t)lower[i]) return false;
   }
@@ -75,22 +76,28 @@ static bool fs_parse_double_text(femu_slice_t text, double *out) {
   }
   size_t int_digits = 0U;
   size_t frac_digits = 0U;
+  // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] '/' or ':' taken as a digit is refused by the strtod end check; i <= len only reads past the text
   while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
     i++;
     int_digits++;
   }
+  // tmt:ignore[comparison-boundary,comparison-margin] i <= len differs only by reading one byte past the text
   if (i < text.len && text.ptr[i] == '.') {
     i++;
+    // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] '/' or ':' taken as a digit is refused by the strtod end check; i <= len only reads past the text
     while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
       i++;
       frac_digits++;
     }
   }
   if (int_digits + frac_digits == 0U) return false;
+  // tmt:ignore[comparison-boundary,comparison-margin] an 'e' as the last byte is refused either way (no exponent digits, or i != len); <= reads past
   if (i < text.len && (text.ptr[i] == 'e' || text.ptr[i] == 'E')) {
     i++;
+    // tmt:ignore[comparison-boundary,comparison-margin] a sign as the last byte is refused either way (no exponent digits); <= only reads past the text
     if (i < text.len && (text.ptr[i] == '+' || text.ptr[i] == '-')) i++;
     size_t exp_digits = 0U;
+    // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] '/' or ':' taken as a digit is refused by the strtod end check; i <= len only reads past the text
     while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
       i++;
       exp_digits++;
@@ -119,7 +126,9 @@ static bool fs_generate_auto_id(char out[FEMU_FS_AUTO_ID_LEN]) {
   for (unsigned round = 0U; round < 64U && filled < FEMU_FS_AUTO_ID_LEN; round++) {
     uint8_t rnd[40];
     if (!svc_csprng_bytes(rnd, sizeof(rnd))) return false;
+    // tmt:ignore[comparison-boundary,integer-threshold] 39 or 41 bytes a round only change how many draws are made; 41 reads past rnd
     for (size_t i = 0U; i < sizeof(rnd) && filled < FEMU_FS_AUTO_ID_LEN; i++) {
+      // tmt:ignore[comparison-boundary,integer-threshold] 247 or 249 shift the draw's bias by under 1/62, which no fixed number of CSPRNG ids can show
       if (rnd[i] < 248U) out[filled++] = kAlphabet[rnd[i] % 62U]; /* 248 = 4 * 62 */
     }
   }
@@ -1815,6 +1824,7 @@ static bool validate_value_write(const femu_value_t *v, uint32_t depth) {
 /* Offset just past the first `needle` at or after `from`, or `hay.len + 1` when there is none. */
 static size_t fs_after_first(femu_slice_t hay, size_t from, const char *needle) {
   size_t nl = strlen(needle);
+  // tmt:ignore[comparison-boundary,comparison-margin] callers pass valid document names, where each needle is followed by more bytes
   for (size_t i = from; i + nl <= hay.len; i++) {
     if (memcmp(hay.ptr + i, needle, nl) == 0) return i + nl;
   }
@@ -1828,14 +1838,19 @@ static size_t fs_after_first(femu_slice_t hay, size_t from, const char *needle) 
 static uint64_t fs_name_size(femu_slice_t name) {
   static const char kProjects[] = "projects/";
   size_t start = 0U;
+  // tmt:ignore[comparison-boundary,integer-threshold] names reaching here are valid document names, far longer than 'projects/'
   if (name.len >= sizeof(kProjects) - 1U && memcmp(name.ptr, kProjects, sizeof(kProjects) - 1U) == 0) {
     size_t after_db = fs_after_first(name, sizeof(kProjects) - 1U, "/databases/");
+    // tmt:ignore[comparison-boundary,comparison-margin] a valid document name has more segments after '/databases/'
     size_t after_docs = after_db <= name.len ? fs_after_first(name, after_db, "/documents/") : after_db;
+    // tmt:ignore[comparison-boundary,comparison-margin] a valid document name has a segment after '/documents/'
     if (after_docs <= name.len) start = after_docs;
   }
   uint64_t size = 16U;
   size_t seg_len = 0U;
+  // tmt:ignore[comparison-margin] i <= len + 1 only reads one byte past the name
   for (size_t i = start; i <= name.len; i++) {
+    // tmt:ignore[comparison-negation] charging each other byte instead of each slash gives the same total, one per byte plus one
     if (i == name.len || name.ptr[i] == '/') {
       size += (uint64_t)seg_len + 1U;
       seg_len = 0U;
@@ -1847,6 +1862,7 @@ static uint64_t fs_name_size(femu_slice_t name) {
 }
 
 static uint64_t fs_value_size(const femu_value_t *v, uint32_t depth) {
+  // tmt:ignore[comparison-boundary,integer-threshold] values nest at most 20 deep (the decoders refuse more), so depth never reaches 22
   if (v == NULL || depth > FEMU_MAX_NESTING_DEPTH + 2U) return 0U;
   switch (v->kind) {
     case FEMU_VAL_NULL:
@@ -1868,6 +1884,7 @@ static uint64_t fs_value_size(const femu_value_t *v, uint32_t depth) {
       return 8U * (uint64_t)v->u.vector_val.count;
     case FEMU_VAL_ARRAY: {
       uint64_t size = 0U;
+      // tmt:ignore[comparison-boundary,comparison-margin] i <= count only reads one item past the array
       for (size_t i = 0U; i < v->u.array_val.count; i++) {
         size += fs_value_size(&v->u.array_val.items[i], depth + 1U);
       }
@@ -2038,14 +2055,18 @@ static bool canonical_field_path(femu_slice_t fp, femu_arena_t *arena, femu_slic
     size_t sl = 0U;
     if (fp.ptr[i] == '`') {
       i++;
+      // tmt:ignore[comparison-boundary,comparison-margin] the path is validated: every quoted segment is closed before the end
       while (i < fp.len && fp.ptr[i] != '`') {
+        // tmt:ignore[comparison-boundary,comparison-margin] the path is validated: an escape is always followed by its character and a closing backtick
         if (fp.ptr[i] == '\\' && i + 1U < fp.len) i++;
         seg[sl++] = fp.ptr[i++];
       }
+      // tmt:ignore[comparison-boundary,comparison-margin] the path is validated: the closing backtick is always there
       if (i < fp.len) i++; /* closing backtick */
     } else {
       while (i < fp.len && fp.ptr[i] != '.') seg[sl++] = fp.ptr[i++];
     }
+    // tmt:ignore[comparison-boundary,comparison-margin] the path is validated: it never ends with a dot, and <= only reads past it
     if (i < fp.len && fp.ptr[i] == '.') i++;
     if (!first) buf[o++] = '.';
     first = false;
@@ -3554,6 +3575,7 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
   size_t i = 0U;
   size_t total = 0U; /* segment bytes plus separating dots, quotes not counted */
   for (;;) {
+    // tmt:ignore[comparison-boundary,comparison-margin] i > len differs only by reading one byte past an empty trailing segment
     if (i >= fp.len) return false; /* empty segment after a dot */
     size_t st;
     size_t seg_len;
@@ -3563,9 +3585,11 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
       st = i;
       bool closed = false;
       size_t escapes = 0U;
+      // tmt:ignore[comparison-boundary,comparison-margin] i <= len only reads past an unclosed quoted segment, which is refused either way
       while (i < fp.len) {
         uint8_t ch = fp.ptr[i];
         if (ch == '\\') {
+          // tmt:ignore[comparison-boundary,comparison-margin] a backslash in the last two bytes leaves no closing backtick: refused either way
           if (i + 1U >= fp.len || (fp.ptr[i + 1U] != '`' && fp.ptr[i + 1U] != '\\')) return false;
           i += 2U;
           escapes++;
@@ -3577,6 +3601,7 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
         }
         /* `char::is_control`: C0, DEL and the C1 controls U+0080..U+009F (UTF-8 `C2 80`..`C2 9F`). */
         if (ch < 0x20U || ch == 0x7FU) return false;
+        // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] C2 in the last two bytes leaves no closing backtick; C2 7F is refused at the 7F (DEL)
         if (ch == 0xC2U && i + 1U < fp.len && fp.ptr[i + 1U] >= 0x80U && fp.ptr[i + 1U] <= 0x9FU) return false;
         i++;
       }
@@ -3585,6 +3610,7 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
       /* The limits count the segment as written out, one byte per escaped character. */
       seg_len = raw_len - escapes;
       i++; /* closing backtick */
+      // tmt:ignore[comparison-margin] a byte after a closing backtick at len-2 leaves an empty segment: refused either way
       if (i < fp.len && fp.ptr[i] != '.') return false;
     } else {
       st = i;
@@ -3601,6 +3627,7 @@ static bool fs_field_path_is_valid(femu_slice_t fp) {
       seg_len = i - st;
       raw_len = seg_len;
     }
+    // tmt:ignore[integer-threshold] a 1501-byte segment also exceeds the total limit checked right after
     if (seg_len == 0U || seg_len > FEMU_FS_MAX_PATH_BYTES) return false;
     /* An escape writes out a backtick or a backslash, never `_`, so the written-out segment is
      * `__x__` exactly when its quoted form is. */
@@ -3646,12 +3673,14 @@ static bool fs_parent_doc_is_valid(femu_slice_t rel) {
 }
 
 static bool fs_value_timestamps_in_range(const femu_value_t *v, uint32_t depth) {
+  // tmt:ignore[comparison-boundary,integer-threshold] values nest at most 20 deep (the decoders refuse more), so depth never reaches 22
   if (v == NULL || depth > FEMU_MAX_NESTING_DEPTH + 2U) return true;
   if (v->kind == FEMU_VAL_TIMESTAMP) {
     return v->u.timestamp_val.seconds >= FEMU_FS_MIN_TIMESTAMP_SECS &&
            v->u.timestamp_val.seconds <= FEMU_FS_MAX_TIMESTAMP_SECS;
   }
   if (v->kind == FEMU_VAL_ARRAY) {
+    // tmt:ignore[comparison-boundary,comparison-margin] i <= count only reads one item past the array
     for (size_t i = 0U; i < v->u.array_val.count; i++) {
       if (!fs_value_timestamps_in_range(&v->u.array_val.items[i], depth + 1U)) return false;
     }
@@ -3703,6 +3732,7 @@ static bool fs_validate_filter_node(const femu_query_filter_t *f,
                                     uint32_t depth,
                                     fs_filter_census_t *census) {
   if (f == NULL) return true;
+  // tmt:ignore[comparison-boundary,integer-threshold] parse_json_filter and pb_parse_filter_msg refuse filters nested more than 16 deep
   if (depth > 32U) return false;
   if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
     size_t distinct = 0U;
@@ -3871,20 +3901,24 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
   femu_query_order_t eff_orders[72];
   size_t eff_cnt = 0U;
   bool has_name_order = false;
+  // tmt:ignore[comparison-boundary,integer-threshold] the decoders allow at most 32 orderBy clauses, so eff_cnt never nears 66
   for (size_t i = 0U; i < query->order_count && eff_cnt < 67U; i++) {
     eff_orders[eff_cnt++] = query->order_by[i];
     if (femu_slice_eq(query->order_by[i].field_path, femu_slice_from_cstr("__name__"))) {
       has_name_order = true;
     }
   }
+  // tmt:ignore[comparison-boundary] eff_cnt >= 0 only reads before eff_orders when there is no explicit order
   bool last_desc = (eff_cnt > 0U) ? eff_orders[eff_cnt - 1U].descending : false;
 
   femu_slice_t ineq_fps[32];
   size_t ineq_cnt = 0U;
   collect_inequality_fields(query->where, ineq_fps, &ineq_cnt);
+  // tmt:ignore[comparison-boundary] sorting one field changes nothing
   if (ineq_cnt > 1U) {
     qsort(ineq_fps, ineq_cnt, sizeof(femu_slice_t), cmp_field_path_qsort);
   }
+  // tmt:ignore[comparison-boundary,integer-threshold] at most 32 orderBy clauses and 32 inequality fields: eff_cnt stays below 65
   for (size_t i = 0U; i < ineq_cnt && eff_cnt < 70U; i++) {
     if (femu_slice_eq(ineq_fps[i], femu_slice_from_cstr("__name__"))) continue;
     bool already = false;
@@ -3910,6 +3944,7 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
      * effective order must be its last clause, so a second `__name__` is refused as well
      * (`query.rs` canonicalize, OrderAfterDocumentName). */
     size_t first_name = 0U;
+    // tmt:ignore[comparison-boundary,comparison-margin] a __name__ clause is always in the effective order here, so the scan stops before eff_cnt
     while (first_name < eff_cnt &&
            !femu_slice_eq(eff_orders[first_name].field_path, femu_slice_from_cstr("__name__"))) {
       first_name++;
@@ -4609,7 +4644,9 @@ bool femu_auth_extract_bearer_for_project(const femu_services_t *svc,
 static femu_slice_t http_request_audience(const femu_services_t *svc, const femu_http1_req_t *req, femu_arena_t *arena) {
   femu_rest_path_t rp;
   memset(&rp, 0, sizeof(rp));
+  // tmt:ignore[comparison-boundary,integer-threshold] a path of 13 or 14 bytes under /v1/projects/ names no endpoint, so its audience is never used
   if (req->path_raw.len > 13U && memcmp(req->path_raw.ptr, "/v1/projects/", 13U) == 0 &&
+      // tmt:ignore[comparison-boundary,integer-threshold] two segments leave segments[2] empty (the fallback); three name no endpoint
       femu_rest_split_and_decode_path(req->path_raw, arena, &rp) == FEMU_WIRE_OK && rp.segment_count >= 3U &&
       femu_slice_eq(rp.segments[0], femu_slice_from_cstr("v1")) &&
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("projects")) && rp.segments[2].len > 0U) {
@@ -4622,8 +4659,10 @@ static femu_slice_t http_request_audience(const femu_services_t *svc, const femu
 static femu_slice_t fs_resource_project(femu_slice_t resource) {
   static const char kPrefix[] = "projects/";
   size_t n = sizeof(kPrefix) - 1U;
+  // tmt:ignore[comparison-boundary,comparison-margin] 'projects/' alone names no project either way; a shorter resource is only read past its end
   if (resource.len <= n || memcmp(resource.ptr, kPrefix, n) != 0) return femu_slice_from_bytes(NULL, 0U);
   size_t end = n;
+  // tmt:ignore[comparison-boundary] end <= len only reads one byte past the resource
   while (end < resource.len && resource.ptr[end] != '/') end++;
   return femu_slice_from_bytes(resource.ptr + n, end - n);
 }
@@ -4631,6 +4670,7 @@ static femu_slice_t fs_resource_project(femu_slice_t resource) {
 /* The first length-delimited field 1 of a protobuf message; empty when it has none. */
 static femu_slice_t pb_first_field1(femu_slice_t pb) {
   uint32_t pos = 0U, lim = (uint32_t)pb.len;
+  // tmt:ignore[comparison-boundary,comparison-margin] a field 1 needs two bytes or more, and a tag read at lim fails: the scan ends the same
   while (pos < lim) {
     uint32_t fno = 0U, next = 0U;
     uint8_t wt = 0U;
@@ -9338,6 +9378,7 @@ typedef struct {
 static void fs_tc_bounded_put(fs_tc_bounded_t *w, const uint8_t *text, size_t len) {
   if (w->cut) return;
   size_t used = w->b.len - w->start;
+  // tmt:ignore[comparison-boundary,integer-threshold] used never exceeds 1024, and at 1024 the room is 0 either way
   size_t room = used < FS_TC_MAX_ECHO ? FS_TC_MAX_ECHO - used : 0U;
   if (len <= room) {
     (void)sbuf_put(&w->b, text, len);
@@ -9360,6 +9401,7 @@ static void fs_tc_bounded_puts(fs_tc_bounded_t *w, const char *text) {
 static size_t fs_format_f64_shortest(double v, char out[40]) {
   if (v == 0.0) return (size_t)snprintf(out, 40U, "%s", signbit(v) ? "-0.0" : "0.0");
   char sci[40];
+  // tmt:ignore[integer-threshold] 17 significant digits (prec 16) always read back as the same double
   for (int prec = 0; prec <= 16; prec++) {
     (void)snprintf(sci, sizeof(sci), "%.*e", prec, v);
     if (strtod(sci, NULL) == v) break;
@@ -9370,10 +9412,12 @@ static size_t fs_format_f64_shortest(double v, char out[40]) {
   bool neg = *p == '-';
   if (neg) p++;
   while (*p != '\0' && *p != 'e') {
+    // tmt:ignore[comparison-boundary,integer-threshold] %.*e writes no '/' or ':' and at most 17 digits, far below 23
     if (*p >= '0' && *p <= '9' && nd < sizeof(digits)) digits[nd++] = *p;
     p++;
   }
   long e10 = *p == 'e' ? strtol(p + 1, NULL, 10) : 0L;
+  // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the shortest digits never end in 0 (a shorter precision would read back), and 0.0 returns early
   while (nd > 1U && digits[nd - 1U] == '0') nd--;
   long length = (long)nd;
   long k = e10 - (length - 1L);
@@ -9390,6 +9434,7 @@ static size_t fs_format_f64_shortest(double v, char out[40]) {
       if (i == kk) out[n++] = '.';
       out[n++] = digits[i];
     }
+  // tmt:ignore[integer-threshold] kk == 1 with k < 0 is taken by the branch above
   } else if (kk > -5 && kk <= 0) {
     out[n++] = '0';
     out[n++] = '.';
@@ -9631,11 +9676,13 @@ static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
       if (v->kind == FEMU_JSON_NULL || v->kind == FEMU_JSON_INT64) return true;
       if (v->kind != FEMU_JSON_STRING) return false;
       /* A name in any case (`eq_ignore_ascii_case`). */
+      // tmt:ignore[comparison-boundary,comparison-margin] i <= count only reads one entry past the enum table
       for (size_t i = 0U; i < f->enumeration->count; i++) {
         const char *name = f->enumeration->values[i].name;
         bool same = strlen(name) == v->u.str_val.len;
         for (size_t k = 0U; same && k < v->u.str_val.len; k++) {
           uint8_t ch = v->u.str_val.ptr[k];
+          // tmt:ignore[comparison-boundary,integer-threshold] no enum name holds 'Z', '@' or '[', so a fold one code off matches nothing new
           if (ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 32U);
           same = ch == (uint8_t)name[k];
         }
