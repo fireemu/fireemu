@@ -94,5 +94,7 @@ schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
 # テナントの作成・削除とアカウント操作（native/services/femu_auth_tenants.c）。削除したIDを使い直すと古いトークンが通る。
 schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
+# 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
+schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
