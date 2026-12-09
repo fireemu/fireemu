@@ -1,0 +1,97 @@
+#ifndef FEMU_FIREBASE_JSON_H
+#define FEMU_FIREBASE_JSON_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "femu_profile.h"
+#include "femu_services.h"
+#include "femu_slice.h"
+
+/* The Firebase project configuration (`firebase.json`), the part this build reads (reference
+ * `crates/fireemu/src/config.rs` `apply_firebase_json` 3956 and `apply_firestore` 4172; `main.rs`
+ * `load_project_config` 2702 and `firebase_json_document` 2340):
+ *
+ * - `firestore`, an object or an array of named-database entries (`database`, `rules`, `indexes` or `index`, and the
+ *   deploy hooks `predeploy` / `postdeploy`, accepted and ignored). Every entry's database is declared; the
+ *   `(default)` entry's rules and index file stand for the daemon's; a named entry's index file is kept for that
+ *   database. A named entry's rules are reported through `note` (this build holds one Firestore ruleset).
+ * - `functions`, for the source directory of the default codebase only (the entry without `codebase` or with
+ *   `"default"`, else the first one).
+ * - Every other top-level key is reported through `note` and ignored.
+ *
+ * Paths are joined to `base_dir` (the directory holding the file, `.` when it has none), as the reference joins
+ * them; an absolute path stands as written. */
+
+/* The largest `firebase.json` read (the reference has no bound; this one keeps a hostile file small). */
+#define FEMU_FIREBASE_JSON_MAX_BYTES (1024U * 1024U)
+/* The longest path kept (after joining). */
+#define FEMU_FIREBASE_JSON_MAX_PATH 1024U
+/* The Firestore entries kept: `(default)` and the named databases the services can declare. */
+#define FEMU_FIREBASE_JSON_MAX_DATABASES 17U
+/* The longest database name kept (production's ids are at most 63 bytes; the emulator profile takes any name). */
+#define FEMU_FIREBASE_JSON_DATABASE_MAX 64U
+
+typedef struct {
+  char database[FEMU_FIREBASE_JSON_DATABASE_MAX]; /* `(default)` when the entry names none */
+  char rules[FEMU_FIREBASE_JSON_MAX_PATH];        /* empty: the entry names no rules file */
+  char indexes[FEMU_FIREBASE_JSON_MAX_PATH];      /* empty: the entry names no index file */
+} femu_firebase_json_database_t;
+
+typedef struct {
+  size_t database_count;
+  femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
+  char functions_source[FEMU_FIREBASE_JSON_MAX_PATH]; /* empty: no `functions` section */
+} femu_firebase_json_t;
+
+/* Receives one note, without a prefix. */
+typedef void (*femu_firebase_json_note_fn_t)(void *ctx, const char *text);
+
+/* Parses `text` (a `firebase.json` document). On failure `err` holds the reference's message (`firebase.json: ...`
+ * for a section, `<label>: ...` for the document as a whole) and `out` is cleared. A document carrying
+ * `schemaVersion` is a canonical configuration and is refused, as the reference refuses it where a `firebase.json`
+ * belongs. `note` may be `NULL`. */
+bool femu_firebase_json_parse(femu_slice_t text,
+                              const char *label,
+                              const char *base_dir,
+                              femu_firebase_json_t *out,
+                              femu_firebase_json_note_fn_t note,
+                              void *note_ctx,
+                              char *err,
+                              size_t err_cap);
+
+/* Reads and parses the file at `path`, joining its paths to the file's directory. */
+bool femu_firebase_json_load(const char *path,
+                             femu_firebase_json_t *out,
+                             femu_firebase_json_note_fn_t note,
+                             void *note_ctx,
+                             char *err,
+                             size_t err_cap);
+
+/* The checks the daemon makes before it starts (reference `daemon.rs` 2532-2545): under the strict profile every
+ * declared database must have an id production could create (`database_id should be 4-63 characters, ...`). The
+ * emulator profile takes any name, as the official emulator does. */
+bool femu_firebase_json_check_profile(const femu_firebase_json_t *fb,
+                                      femu_profile_kind_t profile,
+                                      char *err,
+                                      size_t err_cap);
+
+/* Declares every named database of `fb` in `svc` (reference `daemon.rs` 2604 `with_declared_databases`): they exist
+ * from the start under either profile. `false` with `err` set for a name the services cannot hold. */
+bool femu_firebase_json_declare(const femu_firebase_json_t *fb, femu_services_t *svc, char *err, size_t err_cap);
+
+/* The entry of `database` (`NULL` when the file does not declare it). */
+const femu_firebase_json_database_t *femu_firebase_json_database(const femu_firebase_json_t *fb, const char *database);
+
+/* Joins `reference` to the directory of `config_path` (a canonical configuration's `firebaseJson`, reference
+ * `main.rs` 2733: `project_dir(path).join(reference)`). `false` when the result does not fit. */
+bool femu_firebase_json_join(const char *config_path, const char *reference, char *out, size_t cap);
+
+/* Production's rule for a database id `databases.create` accepts (reference `admin/rest.rs` `valid_database_id`):
+ * `(default)`, or 4-63 characters of `[a-z0-9-]` starting with a letter and not ending with a hyphen. */
+bool femu_firestore_database_id_creatable(femu_slice_t id);
+
+/* Production's refusal text for any other id. */
+#define FEMU_FIRESTORE_DATABASE_ID_RULE "database_id should be 4-63 characters, and valid characters are /[a-z][0-9]-/"
+
+#endif

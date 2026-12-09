@@ -575,8 +575,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
                  "network.allowedHosts is not implemented by femu_cli and is ignored\n"
                  "remoteConfig.updateUser is not implemented by femu_cli and is ignored\n"
                  "trace.enabled is not implemented by femu_cli and is ignored\n"
-                 "bind is not implemented by femu_cli and is ignored\n"
-                 "firebaseJson is not implemented by femu_cli and is ignored\n") == 0);
+                 "bind is not implemented by femu_cli and is ignored\n") == 0);
+    CHECK(strcmp(cfg.firebase_json, "f") == 0);
     femu_config_destroy(&cfg);
   }
 

@@ -472,6 +472,16 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   return true;
 }
 
+/* `firebaseJson` (reference `config.rs` `firebase_json_reference` 4941, checked right after the unknown keys): a
+ * non-empty string, kept as written for the caller to read. */
+static bool read_firebase_json_reference(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *v = member(root, "firebaseJson");
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "firebaseJson must be a string");
+  if (v->u.str_val.len == 0U) return cfg_fail(c, "firebaseJson must not be empty");
+  return read_path(c, "firebaseJson", v, c->cfg->firebase_json);
+}
+
 static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
@@ -482,6 +492,7 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
       return cfg_fail(c, "unknown config key %s", quoted);
     }
   }
+  if (!read_firebase_json_reference(c, root)) return false;
   const femu_json_val_t *version = member(root, "schemaVersion");
   if (version == NULL || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) {
     return cfg_fail(c, "schemaVersion must be 1");
@@ -499,7 +510,7 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
     if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
   }
   if (!read_auth(c, root) || !read_appcheck(c, root, arena)) return false;
-  static const char *const k_noted[] = {"bind", "firebaseJson"};
+  static const char *const k_noted[] = {"bind"};
   for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
     if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
   }

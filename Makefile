@@ -29,6 +29,7 @@ SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/gener
 # The compatibility profile, the configuration file, and one file per later product unit (one per line so
 # parallel units never edit the same line).
 IO_SRCS += native/io/femu_config.c
+IO_SRCS += native/io/femu_firebase_json.c
 SERVICES_SRCS += native/services/femu_profile.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c
