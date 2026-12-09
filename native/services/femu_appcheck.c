@@ -1771,9 +1771,11 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
   uint8_t *auth = NULL;
   size_t auth_len = 0U;
   if (capability.len > 0U) {
-    /* `Basic ` and the standard base64 of `fireemu:` + capability, built without an arena so nothing outlives it. */
+    /* `Basic ` and the standard base64 of `fireemu:` + capability, built without an arena so nothing outlives it.
+     * The plain text is followed by zero bytes, so every group reads three bytes and the bytes a short last group
+     * lacks are the zero bits base64 pads with. */
     static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    uint8_t plain[8U + 256U];
+    uint8_t plain[8U + 256U + 3U] = {0};
     memcpy(plain, "fireemu:", 8U);
     memcpy(plain + 8U, capability.ptr, capability.len);
     size_t n = 8U + capability.len;
@@ -1786,20 +1788,22 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
     memcpy(auth, "Basic ", 6U);
     size_t o = 6U;
     for (size_t i = 0U; i < n; i += 3U) {
-      uint32_t v = (uint32_t)plain[i] << 16U;
-      if (i + 1U < n) v |= (uint32_t)plain[i + 1U] << 8U;
-      if (i + 2U < n) v |= plain[i + 2U];
+      uint32_t v = ((uint32_t)plain[i] << 16U) | ((uint32_t)plain[i + 1U] << 8U) | plain[i + 2U];
       auth[o++] = (uint8_t)k_b64[(v >> 18U) & 63U];
       auth[o++] = (uint8_t)k_b64[(v >> 12U) & 63U];
       auth[o++] = i + 1U < n ? (uint8_t)k_b64[(v >> 6U) & 63U] : (uint8_t)'=';
       auth[o++] = i + 2U < n ? (uint8_t)k_b64[v & 63U] : (uint8_t)'=';
     }
     ac_wipe(plain, sizeof(plain));
+    /* The encoder fills the allocation exactly; anything else is no capability. */
+    if (o != auth_len) {
+      free(auth);
+      return false;
+    }
   }
-  if (ac->storage_capability_auth != NULL) {
-    ac_wipe(ac->storage_capability_auth, ac->storage_capability_auth_len);
-    free(ac->storage_capability_auth);
-  }
+  /* The previous value is wiped before it is released (nothing to do when there is none). */
+  ac_wipe(ac->storage_capability_auth, ac->storage_capability_auth_len);
+  free(ac->storage_capability_auth);
   ac->storage_capability_auth = auth;
   ac->storage_capability_auth_len = auth_len;
   return true;

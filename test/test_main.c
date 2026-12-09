@@ -25232,6 +25232,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_storage_2.inc"
 #include "test_strict_storage_3.inc"
 #include "test_strict_storage_4.inc"
+#include "test_strict_storage_5.inc"
 #include "test_strict_functions.inc"
 #include "test_mut_firestore.inc"
 #include "test_mut_storage_appcheck.inc"
@@ -25390,6 +25391,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_4(X) \
+  FEMU_TEST_SUITES_STRICT_STORAGE_5(X) \
   FEMU_TEST_SUITES_STRICT_FUNCTIONS(X) \
   FEMU_TEST_SUITES_PS_1(X) \
   FEMU_TEST_SUITES_PS_2(X) \

@@ -1,0 +1,1626 @@
+/* Cloud Storage under the strict profile, fifth part: the Storage capability's encoding, the terminal states of a
+   resumable session (cancelled, finalized, refused, ended by a checksum), the name limit, the running checksums of a
+   session and the project App Check judges a bucket under. test/test_main.c includes this file after
+   test_strict_storage_4.inc (whose `a4_`, `s3_`, `s2_` and `ss_` helpers it uses); each suite here is listed in
+   FEMU_TEST_SUITES_STRICT_STORAGE_5 and in test/suites/61-strict-storage-5.suite.
+
+   Each test names the reference test it ports (`crates/fireemu-adapter-http/tests/storage.rs`). No test prints a
+   capability or a token. */
+
+#define FEMU_TEST_SUITES_STRICT_STORAGE_5(X)          \
+  X(test_strict_storage5_capability_encoding)         \
+  X(test_strict_storage5_capability_replacement)      \
+  X(test_strict_storage5_json_cancel_499)             \
+  X(test_strict_storage5_json_finalized_session)      \
+  X(test_strict_storage5_late_cancel)                 \
+  X(test_strict_storage5_name_limit)                  \
+  X(test_strict_storage5_terminal_chunks)             \
+  X(test_strict_storage5_fb_recording)                \
+  X(test_strict_storage5_own_bucket)                  \
+  X(test_strict_storage5_finalized_status_check)      \
+  X(test_strict_storage5_checksum_ends_session)       \
+  X(test_strict_storage5_running_hashes)              \
+  X(test_strict_storage5_running_hashes_dialects)     \
+  X(test_strict_storage5_ac_bucket_project) \
+  X(test_strict_storage5_finalizing_wrong_offset) \
+  X(test_strict_storage5_missing_media) \
+  X(test_strict_storage5_metadata_control_characters) \
+  X(test_strict_storage5_multipart_boundary) \
+  X(test_strict_storage5_fb_multipart_recording) \
+  X(test_strict_storage5_json_multipart_refusals) \
+  X(test_strict_storage5_put_clears_cache_control) \
+  X(test_strict_storage5_absent_and_malformed) \
+  X(test_strict_storage5_session_origin) \
+  X(test_strict_storage5_session_matrix) \
+  X(test_strict_storage5_fb_crc32c_spelling) \
+  X(test_strict_storage5_token_minted_on_metadata_read) \
+  X(test_strict_storage5_fb_omits_empty_metadata) \
+  X(test_strict_storage5_default_content_disposition) \
+  X(test_strict_storage5_multipart_part_count) \
+  X(test_strict_storage5_bare_word_metadata) \
+  X(test_strict_storage5_fb_multipart_data_type) \
+  X(test_strict_storage5_last_session_slot)
+
+#define S5_HDRS(...) ((const s2_hdr_t[]){__VA_ARGS__}), (sizeof((const s2_hdr_t[]){__VA_ARGS__}) / sizeof(s2_hdr_t))
+#define S5_NONE NULL, 0U
+#define S5_PLAIN "text/plain; charset=utf-8"
+
+static const char kS5ClientClosed[] =
+    "{\n  \"error\": {\n    \"code\": 499,\n    \"message\": \"clientClosedRequest\",\n    \"errors\": [\n      {\n        "
+    "\"message\": \"clientClosedRequest\",\n        \"domain\": \"global\",\n        \"reason\": "
+    "\"clientClosedRequest\"\n      }\n    ]\n  }\n}\n";
+
+/* A Storage port in the given profile with `rules` loaded (none when NULL). */
+static void s5_open(s2_env_t *s, bool strict, const char *rules) {
+  s2_open(s, false, rules);
+  if (!strict) {
+    femu_profile_set(&s->e.svc.profile, FEMU_PROFILE_EMULATOR);
+    femu_profile_set_production_exact(&s->e.svc.profile, false);
+  }
+}
+
+/* `method target` with a text body, as the owner unless `extra` names an `Authorization`. */
+static uint16_t s5_req(s2_env_t *s, const char *method, const char *target, const s2_hdr_t *extra, size_t extra_count,
+                       const char *body) {
+  return s2_send_body(s, S2_START, method, target, extra, extra_count, body, strlen(body));
+}
+
+/* The last answer's content type, wherever the handler put it. */
+static bool s5_ct_is(const char *want) {
+  const char *in_headers = s2_header("content-type");
+  if (in_headers != NULL) return strcmp(in_headers, want) == 0;
+  return g_s2.ct != NULL && strcmp(g_s2.ct, want) == 0;
+}
+
+/* The path and query of the session URL the last answer carries in `header`. */
+static const char *s5_session(s2_env_t *s, const char *header) {
+  const char *url = s2_header(header);
+  CHECK(url != NULL);
+  static const char k_prefix[] = "http://127.0.0.1:9199";
+  if (url == NULL || strncmp(url, k_prefix, sizeof(k_prefix) - 1U) != 0) {
+    CHECK(false);
+    return "/missing";
+  }
+  size_t n = strlen(url + sizeof(k_prefix) - 1U);
+  char *out = (char *)femu_arena_alloc(&s->e.arena, n + 1U);
+  CHECK(out != NULL);
+  memcpy(out, url + sizeof(k_prefix) - 1U, n + 1U);
+  return out;
+}
+
+static uint16_t s5_fb_start(s2_env_t *s, const char *name, const char *metadata) {
+  char target[256];
+  snprintf(target, sizeof(target), "/v0/b/" SS_BUCKET "/o?name=%s", name);
+  return s5_req(s, "POST", target,
+                S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "start"}), metadata);
+}
+
+/* A Firebase resumable command on `session` at `offset` (no offset header when NULL). */
+static uint16_t s5_fb_command(s2_env_t *s, const char *session, const char *command, const char *offset,
+                              const char *body) {
+  return s5_req(s, "POST", session, S5_HDRS({"x-goog-upload-command", command}, {"x-goog-upload-offset", offset}), body);
+}
+
+static uint16_t s5_json_start(s2_env_t *s, const char *name, const char *metadata) {
+  char target[256];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=%s", name);
+  return s5_req(s, "POST", target, S5_HDRS({"content-type", "application/json"}), metadata);
+}
+
+static uint16_t s5_json_put(s2_env_t *s, const char *session, const char *range, const char *body) {
+  return s5_req(s, "PUT", session, S5_HDRS({"content-range", range}), body);
+}
+
+static bool s5_stored(s2_env_t *s, const char *name) {
+  s2_answer_t saved = g_s2;
+  char target[256];
+  snprintf(target, sizeof(target), "/storage/v1/b/" SS_BUCKET "/o/%s", name);
+  uint16_t status = s5_req(s, "GET", target, S5_NONE, "");
+  g_s2 = saved;
+  return status == 200U;
+}
+
+static bool s5_is_client_closed(void) {
+  return g_s2.status == 499U && s2_body_is(kS5ClientClosed) && s5_ct_is("application/json; charset=UTF-8");
+}
+
+/* --- The Storage capability --- */
+
+/* `Basic base64("fireemu:" + capability)`, built with the library's arena encoder rather than the setter's own. */
+static const char *s5_capability_header(a4_env_t *a, const uint8_t *capability, size_t len) {
+  uint8_t plain[8U + 256U];
+  memcpy(plain, "fireemu:", 8U);
+  memcpy(plain + 8U, capability, len);
+  femu_slice_t encoded;
+  CHECK(femu_base64_std_encode(femu_slice_from_bytes(plain, 8U + len), &a->e.arena, &encoded) == FEMU_CRYPTO_OK);
+  char *out = (char *)femu_arena_alloc(&a->e.arena, 6U + encoded.len + 1U);
+  CHECK(out != NULL);
+  memcpy(out, "Basic ", 6U);
+  memcpy(out + 6U, encoded.ptr, encoded.len);
+  out[6U + encoded.len] = '\0';
+  return out;
+}
+
+/* Whether a JSON API list presenting `authorization` is admitted under `enforced` + `capability`. */
+static bool s5_capability_admits(a4_env_t *a, const char *authorization) {
+  uint16_t status =
+      a4_req(a, "GET", "/storage/v1/b/" A4_BUCKET "/o", A4_HDRS({"authorization", authorization}), NULL, "");
+  if (status == 200U) return true;
+  CHECK(a4_app_check_required(a));
+  return false;
+}
+
+/* The capability's `Authorization` value is exactly `Basic base64("fireemu:" + capability)` (reference
+ * `admin_storage_authenticated`, storage.rs) for every length class of the encoding (no padding, `=`, `==`), the
+ * shortest and the longest capability and bytes with the high bit set: the exact header is admitted and a header
+ * that differs in any one character, is one character shorter or one longer is refused. The previous unit's
+ * surviving mutants of the setter's encoder are the reason for the per-character sweep. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_capability_encoding(void) {
+  a4_env_t a;
+  a4_open_with(&a, "enforced", "capability", true);
+  static const size_t k_lens[] = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 64U, 254U, 255U, 256U};
+  for (size_t li = 0U; li < sizeof(k_lens) / sizeof(k_lens[0]); li++) {
+    for (unsigned fill = 0U; fill < 3U; fill++) {
+      size_t len = k_lens[li];
+      uint8_t capability[256];
+      /* Three fills: printable text, all bits set, and a pattern whose last bytes differ from the rest. */
+      for (size_t i = 0U; i < len; i++) {
+        capability[i] = fill == 0U ? (uint8_t)('a' + (i % 26U)) : fill == 1U ? 0xFFU : (uint8_t)(0x80U + ((i * 37U) & 0x7FU));
+      }
+      CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_bytes(capability, len)));
+      const char *exact = s5_capability_header(&a, capability, len);
+      size_t n = strlen(exact);
+      CHECK(n == 6U + 4U * ((8U + len + 2U) / 3U));
+      if (!s5_capability_admits(&a, exact)) {
+        fprintf(stderr, "s5: capability of %zu bytes (fill %u) not admitted\n", len, fill);
+        CHECK(false);
+      }
+      char altered[512];
+      /* Every character of the header matters, the padding included. */
+      for (size_t at = 0U; at < n; at++) {
+        memcpy(altered, exact, n + 1U);
+        altered[at] = altered[at] == 'A' ? 'B' : 'A';
+        if (s5_capability_admits(&a, altered)) {
+          fprintf(stderr, "s5: capability of %zu bytes admitted with character %zu changed\n", len, at);
+          CHECK(false);
+        }
+      }
+      memcpy(altered, exact, n + 1U);
+      altered[n - 1U] = '\0';
+      CHECK(!s5_capability_admits(&a, altered));
+      snprintf(altered, sizeof(altered), "%sA", exact);
+      CHECK(!s5_capability_admits(&a, altered));
+      snprintf(altered, sizeof(altered), "%s=", exact);
+      CHECK(!s5_capability_admits(&a, altered));
+      /* The capability of one byte less or more is another capability. */
+      if (len > 1U) CHECK(!s5_capability_admits(&a, s5_capability_header(&a, capability, len - 1U)));
+      if (len < 256U) {
+        uint8_t longer[256];
+        memcpy(longer, capability, len);
+        longer[len] = 0U;
+        CHECK(!s5_capability_admits(&a, s5_capability_header(&a, longer, len + 1U)));
+      }
+    }
+  }
+  a4_close(&a);
+}
+
+/* Replacing the capability revokes the previous one at once, a refused replacement (over 256 bytes) keeps the current
+ * one, clearing it leaves no `Basic` value that admits, and the capability admits writes as well as reads only on the
+ * JSON API without browser evidence. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_capability_replacement(void) {
+  a4_env_t a;
+  a4_open_with(&a, "enforced", "capability", true);
+  const char *first = s5_capability_header(&a, (const uint8_t *)"first-capability", 16U);
+  const char *second = s5_capability_header(&a, (const uint8_t *)"second-capability", 17U);
+  const char *empty = s5_capability_header(&a, (const uint8_t *)"", 0U);
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("first-capability")));
+  CHECK(s5_capability_admits(&a, first));
+  CHECK(!s5_capability_admits(&a, second));
+  /* A write: admitted with the capability, refused (and nothing stored) with the other one. */
+  CHECK(a4_req(&a, "POST", "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=media&name=w.bin",
+               A4_HDRS({"authorization", second}), NULL, "x") == 403U);
+  CHECK(a4_app_check_required(&a));
+  CHECK(!a4_exists(&a, "w.bin"));
+  CHECK(a4_req(&a, "POST", "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=media&name=w.bin",
+               A4_HDRS({"authorization", first}), NULL, "x") == 200U);
+  CHECK(a4_exists(&a, "w.bin"));
+  /* The Firebase dialect is no privileged dialect, and browser evidence voids the capability. */
+  CHECK(a4_req(&a, "GET", "/v0/b/" A4_BUCKET "/o/w.bin", A4_HDRS({"authorization", first}), NULL, "") == 403U);
+  CHECK(a4_req(&a, "GET", "/storage/v1/b/" A4_BUCKET "/o", A4_HDRS({"authorization", first}, {"origin", "http://x"}),
+               NULL, "") == 403U);
+  CHECK(a4_req(&a, "DELETE", "/storage/v1/b/" A4_BUCKET "/o/w.bin", A4_HDRS({"authorization", second}), NULL, "") ==
+        403U);
+  CHECK(a4_exists(&a, "w.bin"));
+
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("second-capability")));
+  CHECK(!s5_capability_admits(&a, first));
+  CHECK(s5_capability_admits(&a, second));
+  char too_long[258];
+  memset(too_long, 'z', 257U);
+  too_long[257] = '\0';
+  CHECK(!femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr(too_long)));
+  CHECK(s5_capability_admits(&a, second));
+  CHECK(!s5_capability_admits(&a, first));
+
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("")));
+  CHECK(!s5_capability_admits(&a, second));
+  CHECK(!s5_capability_admits(&a, first));
+  CHECK(!s5_capability_admits(&a, empty));
+  CHECK(!s5_capability_admits(&a, "Basic "));
+  CHECK(!s5_capability_admits(&a, "Basic"));
+  CHECK(!s5_capability_admits(&a, ""));
+  /* Set again after a clear. */
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("first-capability")));
+  CHECK(s5_capability_admits(&a, first));
+  CHECK(a4_req(&a, "DELETE", "/storage/v1/b/" A4_BUCKET "/o/w.bin", A4_HDRS({"authorization", first}), NULL, "") ==
+        204U);
+  CHECK(!a4_exists(&a, "w.bin"));
+  a4_close(&a);
+}
+
+/* --- Terminal resumable sessions --- */
+
+/* Ports `a_json_api_session_cancel_answers_the_recorded_499` (storage.rs:3525): cancelling a JSON API session answers
+ * production's 499, a later status query or chunk the same, nothing is published and an unknown session is not
+ * found, in both profiles. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_json_cancel_499(void) {
+  CHECK(strlen(kS5ClientClosed) == 224U);
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=c.bin&ifGenerationMatch=0",
+                 S5_NONE, "") == 200U);
+    CHECK(g_s2.body.len == 0U);
+    CHECK(s5_ct_is(S5_PLAIN));
+    const char *location = s2_header("location");
+    CHECK(location != NULL &&
+          strstr(location, "?uploadType=resumable&name=c.bin&ifGenerationMatch=0&upload_id=") != NULL);
+    const char *session = s5_session(&s, "location");
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */4"}, {"content-length", "0"}), "") == 308U);
+    CHECK(s2_header("range") == NULL);
+    CHECK(g_s2.body.len == 0U);
+    CHECK(s5_req(&s, "DELETE", session, S5_NONE, "") == 499U);
+    CHECK(s5_is_client_closed());
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */4"}, {"content-length", "0"}), "") == 499U);
+    CHECK(s5_is_client_closed());
+    /* A chunk into the cancelled session, and a second cancel, answer the same (`gcs_resumable_put`,
+     * `cancel_upload`: a cancelled session cancels again). */
+    CHECK(s5_json_put(&s, session, "bytes 0-3/4", "abcd") == 499U);
+    CHECK(s5_is_client_closed());
+    CHECK(s5_req(&s, "DELETE", session, S5_NONE, "") == 499U);
+    CHECK(s5_is_client_closed());
+    CHECK(!s5_stored(&s, "c.bin"));
+    CHECK(s5_req(&s, "DELETE", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&upload_id=nope", S5_NONE,
+                 "") == 404U);
+    /* A cancel without a session ID names nothing (`gcs_upload`). */
+    CHECK(s5_req(&s, "DELETE", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable", S5_NONE, "") == 400U);
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_finalized_json_api_session_answers_status_queries_and_refuses_chunks` (storage.rs:3612): a finalized JSON
+ * API session answers a status query with the committed object and refuses a chunk with the bare 400, before the
+ * bucket of the URL is compared. A cancel of the finalized session is refused and leaves the object (reference
+ * `cancel_upload`: `UploadFinalized`). */
+static FEMU_TEST_NOINLINE void test_strict_storage5_json_finalized_session(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=f.bin", S5_NONE, "") ==
+          200U);
+    const char *session = s5_session(&s, "location");
+    CHECK(s5_json_put(&s, session, "bytes 0-3/4", "abcd") == 200U);
+    CHECK(s5_json_put(&s, session, "bytes */4", "") == 200U);
+    CHECK(s3_str_is(&s, "name", "f.bin"));
+    CHECK(s5_json_put(&s, session, "bytes 0-3/4", "zzzz") == 400U);
+    CHECK(s2_body_is("Bad Request"));
+    CHECK(s5_ct_is(S5_PLAIN));
+    /* The same chunk under another bucket's URL: the phase is judged first. */
+    char other[512];
+    const char *at = strstr(session, SS_BUCKET);
+    CHECK(at != NULL);
+    if (at != NULL) {
+      snprintf(other, sizeof(other), "%.*sdemo-other.appspot.com%s", (int)(at - session), session,
+               at + strlen(SS_BUCKET));
+      CHECK(s5_json_put(&s, other, "bytes 0-3/4", "zzzz") == 400U);
+      CHECK(s2_body_is("Bad Request"));
+      /* A status query or a cancel under the other bucket's URL finds no session of that bucket. */
+      CHECK(s5_json_put(&s, other, "bytes */4", "") == 404U);
+      CHECK(s5_req(&s, "DELETE", other, S5_NONE, "") == 404U);
+    }
+    /* Cancelling the finalized session is refused; the object stays and the session still answers its status. */
+    CHECK(s5_req(&s, "DELETE", session, S5_NONE, "") == 400U);
+    CHECK(s2_body_has("upload already finalized"));
+    CHECK(s5_stored(&s, "f.bin"));
+    CHECK(s5_json_put(&s, session, "bytes */4", "") == 200U);
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/f.bin?alt=media", S5_NONE, "") == 200U);
+    CHECK(s2_body_is("abcd"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `resumable_start_has_no_body_and_a_late_cancel_says_why` (storage.rs:2894): the Firebase start answers no
+ * body, a cancel of a session the rules refused at finalization answers the recorded text, and an active session
+ * still cancels, in both profiles. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_late_cancel(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_DENY_ALL);
+    CHECK(s5_fb_start(&s, "r.txt", "{}") == 200U);
+    CHECK(g_s2.body.len == 0U);
+    CHECK(s5_ct_is(S5_PLAIN));
+    const char *session = s5_session(&s, "x-goog-upload-url");
+    /* An anonymous caller is refused at finalization, which ends the session. */
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=a.txt",
+                 S5_HDRS({"authorization", NULL}, {"x-goog-upload-protocol", "resumable"},
+                         {"x-goog-upload-command", "start"}),
+                 "{}") == 200U);
+    const char *denied = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_req(&s, "POST", denied,
+                 S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "upload, finalize"},
+                         {"x-goog-upload-offset", "0"}),
+                 "hello") == 403U);
+    CHECK(s2_header_is("x-goog-upload-status", "final"));
+    /* A repeated finalize replays the refusal. A chunk into the refused session is the bare 400 under strict
+     * (`append_upload_owned`: `UploadFinalized`); the emulator profile replays the refusal there too. */
+    CHECK(s5_req(&s, "POST", denied, S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "finalize"}), "") ==
+          403U);
+    CHECK(s2_header_is("x-goog-upload-status", "final"));
+    static const char *const k_chunks[] = {"upload, finalize", "upload"};
+    for (size_t i = 0U; i < 2U; i++) {
+      CHECK(s5_req(&s, "POST", denied,
+                   S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", k_chunks[i]}, {"x-goog-upload-offset", "5"}),
+                   "more") == (strict != 0 ? 400U : 403U));
+      if (strict != 0) {
+        CHECK(s2_body_is("Bad Request"));
+        CHECK(s2_header("x-goog-upload-status") == NULL);
+      } else {
+        CHECK(s2_header_is("x-goog-upload-status", "final"));
+      }
+    }
+    for (int again = 0; again < 2; again++) {
+      CHECK(s5_req(&s, "POST", denied, S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "cancel"}), "") ==
+            400U);
+      CHECK(s2_body_is("Upload has already been finalized."));
+      CHECK(s5_ct_is(S5_PLAIN));
+    }
+    /* The refused session stays refused: the cancel did not reopen or relabel it. */
+    CHECK(s5_req(&s, "POST", denied, S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "query"}), "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "final"));
+    CHECK(s5_req(&s, "POST", session, S5_HDRS({"x-goog-upload-command", "cancel"}), "") == 200U);
+    CHECK(!s5_stored(&s, "a.txt"));
+    CHECK(!s5_stored(&s, "r.txt"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_name_of_exactly_the_limit_is_an_ordinary_object` (storage.rs:10818) and
+ * `a_read_of_an_over_long_name_is_not_found` (:8596): a name of 1,024 bytes uploads and reads back on every route in
+ * both profiles; one byte more is refused on upload and a 404 on every read. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_name_limit(void) {
+  static const char *const k_reads[] = {"/storage/v1/b/" SS_BUCKET "/o/%s", "/storage/v1/b/" SS_BUCKET "/o/%s?alt=media",
+                                        "/v0/b/" SS_BUCKET "/o/%s", "/v0/b/" SS_BUCKET "/o/%s?alt=media"};
+  char name[1026], target[1200];
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    memset(name, 'n', 1024U);
+    name[1024] = '\0';
+    snprintf(target, sizeof(target), "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=%s", name);
+    CHECK(s5_req(&s, "POST", target, S5_NONE, "x") == 200U);
+    for (size_t i = 0U; i < 4U; i++) {
+      snprintf(target, sizeof(target), k_reads[i], name);
+      if (s5_req(&s, "GET", target, S5_NONE, "") != 200U) {
+        fprintf(stderr, "s5: strict=%d a name at the limit reads %u on route %zu\n", strict, g_s2.status, i);
+        CHECK(false);
+      }
+    }
+    name[1024] = 'n';
+    name[1025] = '\0';
+    snprintf(target, sizeof(target), "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=%s", name);
+    CHECK(s5_req(&s, "POST", target, S5_NONE, "x") == 400U);
+    /* The other upload shapes refuse it too, and open no session. */
+    snprintf(target, sizeof(target), "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=%s", name);
+    CHECK(s5_req(&s, "POST", target, S5_NONE, "") == 400U);
+    CHECK(s2_header("location") == NULL);
+    snprintf(target, sizeof(target), "/v0/b/" SS_BUCKET "/o?name=%s", name);
+    CHECK(s5_req(&s, "POST", target, S5_NONE, "x") == 400U);
+    memset(name, 'x', 1025U);
+    for (size_t i = 0U; i < 4U; i++) {
+      snprintf(target, sizeof(target), k_reads[i], name);
+      if (s5_req(&s, "GET", target, S5_NONE, "") != 404U) {
+        fprintf(stderr, "s5: strict=%d an over-long name reads %u on route %zu\n", strict, g_s2.status, i);
+        CHECK(false);
+      }
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports `firebase_finalizing_chunks_into_terminal_or_missing_sessions_keep_bare_errors` (storage.rs:9146): a
+ * finalizing chunk sent into a finalized, cancelled or unknown Firebase session answers the bare status text, with
+ * no upload status, and changes nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_terminal_chunks(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    for (int phase = 0; phase < 3; phase++) {
+      s2_env_t s;
+      s5_open(&s, strict != 0, SS_ALLOW_ALL);
+      CHECK(s5_fb_start(&s, "terminal-chunk.bin", "{}") == 200U);
+      const char *session = s5_session(&s, "x-goog-upload-url");
+      if (phase == 2) session = "/v0/b/" SS_BUCKET "/o?upload_id=missing";
+      if (phase == 0) CHECK(s5_fb_command(&s, session, "upload, finalize", "0", "ab") == 200U);
+      if (phase == 1) CHECK(s5_fb_command(&s, session, "cancel", "0", "") == 200U);
+      uint16_t want = phase == 2 ? 404U : 400U;
+      if (s5_fb_command(&s, session, "upload, finalize", "0", "zz") != want) {
+        fprintf(stderr, "s5: strict=%d phase=%d got %u\n", strict, phase, g_s2.status);
+        CHECK(false);
+      }
+      CHECK(s2_body_is(phase == 2 ? "Not Found" : "Bad Request"));
+      CHECK(s5_ct_is(S5_PLAIN));
+      CHECK(s2_header("x-goog-upload-status") == NULL);
+      /* A chunk without the finalize is the same bare refusal (`append_upload_owned`: `UploadFinalized`,
+       * `UploadNotFound`). */
+      CHECK(s5_fb_command(&s, session, "upload", "0", "zz") == want);
+      CHECK(s2_body_is(phase == 2 ? "Not Found" : "Bad Request"));
+      CHECK(s2_header("x-goog-upload-status") == NULL);
+      uint16_t read = s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/terminal-chunk.bin?alt=media", S5_NONE, "");
+      if (phase == 0) {
+        CHECK(read == 200U);
+        CHECK(s2_body_is("ab"));
+      } else {
+        CHECK(read == 404U);
+      }
+      s2_close(&s);
+    }
+  }
+}
+
+/* Ports `strict_firebase_resumable_answers_follow_the_recording` (storage.rs:9237): under strict the Firebase
+ * resumable protocol answers with the recorded granularity, a control URL equal to the session URL, no
+ * `x-gupload-uploadid`, empty bodies, a cancel that says `cancelled` and the wrong-offset text; the emulator profile
+ * keeps the official emulator's answers. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_recording(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=r.bin",
+                 S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "start"},
+                         {"content-type", "application/json"}),
+                 "{\"name\":\"r.bin\",\"contentType\":\"application/octet-stream\"}") == 200U);
+    CHECK(g_s2.body.len == 0U);
+    const char *url = s2_header("x-goog-upload-url");
+    CHECK(url != NULL);
+    char kept_url[512];
+    snprintf(kept_url, sizeof(kept_url), "%s", url != NULL ? url : "");
+    CHECK((s2_header("x-gupload-uploadid") == NULL) == (strict != 0));
+    if (strict != 0) {
+      CHECK(s2_header_is("x-goog-upload-chunk-granularity", "262144"));
+      CHECK(s2_header_is("x-goog-upload-control-url", kept_url));
+    } else {
+      CHECK(s2_header_is("x-goog-upload-chunk-granularity", "10000"));
+    }
+    const char *session = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_req(&s, "POST", session, S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "query"}),
+                 "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "active"));
+    CHECK((s2_header("x-goog-upload-chunk-granularity") != NULL) == (strict != 0));
+    if (strict != 0) CHECK(s2_header_is("x-goog-upload-chunk-granularity", "262144"));
+    CHECK(s2_header_is("x-goog-upload-size-received", "0"));
+    CHECK((g_s2.body.len == 0U) == (strict != 0));
+    CHECK(s5_req(&s, "POST", session,
+                 S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "upload"},
+                         {"x-goog-upload-offset", "1"}),
+                 "x") == 400U);
+    if (strict != 0) {
+      CHECK(s2_body_is("Client uploaded to the wrong offset (1 instead of 0)."));
+      CHECK(s5_ct_is(S5_PLAIN));
+    }
+    /* A chunk at the right offset, then the query names what is held. */
+    CHECK(s5_fb_command(&s, session, "upload", "0", "abc") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "active"));
+    CHECK(s5_fb_command(&s, session, "query", NULL, "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-size-received", "3"));
+    CHECK(s5_req(&s, "POST", session, S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "cancel"}),
+                 "") == 200U);
+    CHECK((s2_header("x-goog-upload-status") != NULL) == (strict != 0));
+    if (strict != 0) CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
+    CHECK((g_s2.body.len == 0U) == (strict != 0));
+    /* A cancelled session answers a query with its status; under strict with no size and no granularity (recorded,
+     * lean-v5). */
+    CHECK(s5_fb_command(&s, session, "query", NULL, "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
+    if (strict != 0) {
+      CHECK(s2_header("x-goog-upload-size-received") == NULL);
+      CHECK(s2_header("x-goog-upload-chunk-granularity") == NULL);
+      CHECK(g_s2.body.len == 0U);
+    }
+    /* A finalized session answers its size and no granularity. */
+    CHECK(s5_fb_start(&s, "done.bin", "{}") == 200U);
+    session = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_fb_command(&s, session, "upload, finalize", "0", "abcde") == 200U);
+    CHECK(s5_fb_command(&s, session, "query", NULL, "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "final"));
+    CHECK(s2_header_is("x-goog-upload-size-received", "5"));
+    CHECK(s2_header("x-goog-upload-chunk-granularity") == NULL);
+    s2_close(&s);
+  }
+}
+
+/* Ports `resumable_uploads_answer_only_under_their_own_bucket` (storage.rs:5479): a session's ID under another
+ * bucket's URL is not that bucket's upload, and the refused request does not disturb the session. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_own_bucket(void) {
+  s2_env_t s;
+  s5_open(&s, true, NULL);
+  CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=r.txt&uploadType=resumable",
+               S5_HDRS({"content-type", "application/json"}, {"x-goog-upload-protocol", "resumable"},
+                       {"x-goog-upload-command", "start"}, {"x-goog-upload-header-content-type", "text/plain"}),
+               "{}") == 200U);
+  const char *url = s2_header("x-goog-upload-url");
+  const char *id = url != NULL ? strstr(url, "upload_id=") : NULL;
+  CHECK(id != NULL);
+  char upload_id[128], target[512];
+  snprintf(upload_id, sizeof(upload_id), "%s", id != NULL ? id + strlen("upload_id=") : "");
+  char *amp = strchr(upload_id, '&');
+  if (amp != NULL) *amp = '\0';
+  static const char *const k_commands[] = {"upload, finalize", "query", "cancel"};
+  for (size_t i = 0U; i < 3U; i++) {
+    snprintf(target, sizeof(target), "/v0/b/other-bucket/o?name=r.txt&upload_id=%s", upload_id);
+    CHECK(s5_req(&s, "POST", target,
+                 S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", k_commands[i]},
+                         {"x-goog-upload-offset", "0"}),
+                 i == 0U ? "hello" : "") == 404U);
+  }
+  snprintf(target, sizeof(target), "/v0/b/" SS_BUCKET "/o?name=r.txt&upload_id=%s", upload_id);
+  CHECK(s5_req(&s, "POST", target,
+               S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "upload, finalize"},
+                       {"x-goog-upload-offset", "0"}),
+               "hello") == 200U);
+  CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/r.txt?alt=media", S5_NONE, "") == 200U);
+  CHECK(s2_body_is("hello"));
+  CHECK(s5_req(&s, "GET", "/v0/b/other-bucket/o/r.txt?alt=media", S5_NONE, "") == 404U);
+  s2_close(&s);
+}
+
+/* Ports `a_status_check_of_a_finalized_resumable_upload_answers_the_committed_object` (storage.rs:6932): a status
+ * check of a finalized session answers the committed object, exactly as the commit did; a chunk into it stays a
+ * 400. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_finalized_status_check(void) {
+  s2_env_t s;
+  s5_open(&s, true, NULL);
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=recovered.bin",
+               S5_HDRS({"content-type", "application/json"}, {"x-upload-content-type", "application/pdf"}), "{}") ==
+        200U);
+  const char *session = s5_session(&s, "location");
+  CHECK(s5_json_put(&s, session, "bytes 0-2/6", "abc") == 308U);
+  CHECK(s5_json_put(&s, session, "bytes 3-5/6", "def") == 200U);
+  char commit[4096];
+  snprintf(commit, sizeof(commit), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  static const char *const k_ranges[] = {"bytes */6", "bytes */*"};
+  for (size_t i = 0U; i < 2U; i++) {
+    if (s5_json_put(&s, session, k_ranges[i], "") != 200U) {
+      fprintf(stderr, "s5: status check %s got %u\n", k_ranges[i], g_s2.status);
+      CHECK(false);
+      continue;
+    }
+    CHECK(s3_str_is(&s, "name", "recovered.bin"));
+    CHECK(s3_str_is(&s, "size", "6"));
+    CHECK(s3_str_is(&s, "contentType", "application/pdf"));
+    CHECK(s2_body_is(commit));
+  }
+  CHECK(s5_json_put(&s, session, "bytes 0-2/6", "xyz") == 400U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/recovered.bin?alt=media", S5_NONE, "") == 200U);
+  CHECK(s2_body_is("abcdef"));
+  s2_close(&s);
+}
+
+/* A session ended by a checksum mismatch is the reference's `Aborted` (store.rs `commit_upload`): it holds no bytes,
+ * reads as cancelled, refuses chunks as a cancelled session does and cancels again; nothing is published. The
+ * mismatch is strict-only, so this is the strict profile's state. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_checksum_ends_session(void) {
+  static const char k_wrong_md5[] = "{\"md5Hash\":\"AAAAAAAAAAAAAAAAAAAAAA==\"}";
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  /* JSON API: `gcs_resumable_put` answers a status query, a chunk and a cancel of a cancelled session with 499. */
+  CHECK(s5_json_start(&s, "j.bin", k_wrong_md5) == 200U);
+  const char *session = s5_session(&s, "location");
+  CHECK(s5_json_put(&s, session, "bytes 0-2/5", "hel") == 308U);
+  CHECK(s5_json_put(&s, session, "bytes 3-4/5", "lo") == 400U);
+  CHECK(s2_body_has("checksum mismatch: md5 AAAAAAAAAAAAAAAAAAAAAA== declared, XUFAKrxLKna5cZ2REBfFkg== received"));
+  CHECK(s5_json_put(&s, session, "bytes */5", "") == 499U);
+  CHECK(s5_is_client_closed());
+  CHECK(s5_json_put(&s, session, "bytes */*", "") == 499U);
+  CHECK(s5_json_put(&s, session, "bytes 0-4/5", "hello") == 499U);
+  CHECK(s5_is_client_closed());
+  CHECK(s5_req(&s, "PUT", session, S5_NONE, "hello") == 499U);
+  CHECK(s5_req(&s, "DELETE", session, S5_NONE, "") == 499U);
+  CHECK(s5_is_client_closed());
+  CHECK(!s5_stored(&s, "j.bin"));
+  /* The bytes are released with the session: a new upload of the name is unaffected. */
+  CHECK(s.e.svc.retained_upload_bytes == 0U);
+  CHECK(s5_json_start(&s, "j.bin", "{\"md5Hash\":\"XUFAKrxLKna5cZ2REBfFkg==\"}") == 200U);
+  session = s5_session(&s, "location");
+  CHECK(s5_req(&s, "PUT", session, S5_NONE, "hello") == 200U);
+  CHECK(s5_stored(&s, "j.bin"));
+
+  /* Firebase dialect (`fb_resumable`): the query says `cancelled` and no size, chunks and a finalize are the bare
+   * 400, and a cancel is accepted. */
+  CHECK(s5_fb_start(&s, "f.bin", k_wrong_md5) == 200U);
+  session = s5_session(&s, "x-goog-upload-url");
+  CHECK(s5_fb_command(&s, session, "upload", "0", "hello") == 200U);
+  CHECK(s5_fb_command(&s, session, "finalize", NULL, "") == 400U);
+  CHECK(s2_body_has("checksum mismatch: md5 AAAAAAAAAAAAAAAAAAAAAA== declared, XUFAKrxLKna5cZ2REBfFkg== received"));
+  CHECK(s5_fb_command(&s, session, "query", NULL, "") == 200U);
+  CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
+  CHECK(s2_header("x-goog-upload-size-received") == NULL);
+  CHECK(g_s2.body.len == 0U);
+  static const char *const k_commands[] = {"upload, finalize", "upload", "finalize"};
+  for (size_t i = 0U; i < 3U; i++) {
+    CHECK(s5_fb_command(&s, session, k_commands[i], "0", i == 2U ? "" : "hello") == 400U);
+    CHECK(s2_body_is("Bad Request"));
+    CHECK(s5_ct_is(S5_PLAIN));
+    CHECK(s2_header("x-goog-upload-status") == NULL);
+  }
+  CHECK(s5_fb_command(&s, session, "cancel", NULL, "") == 200U);
+  CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
+  CHECK(!s5_stored(&s, "f.bin"));
+  CHECK(s.e.svc.retained_upload_bytes == 0U);
+  /* The same in one request: the chunk and the finalize together. */
+  CHECK(s5_fb_start(&s, "g.bin", "{\"crc32c\":\"AAAAAA==\"}") == 200U);
+  session = s5_session(&s, "x-goog-upload-url");
+  CHECK(s5_fb_command(&s, session, "upload, finalize", "0", "hello") == 400U);
+  CHECK(s2_body_has("checksum mismatch: crc32c AAAAAA== declared, mnG7TA== received"));
+  CHECK(s5_fb_command(&s, session, "query", NULL, "") == 200U);
+  CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
+  CHECK(!s5_stored(&s, "g.bin"));
+  s2_close(&s);
+}
+
+/* --- Running checksums --- */
+
+typedef struct {
+  size_t len;
+  const char *md5_hex, *md5_b64, *crc_b64;
+} s5_digest_t;
+
+/* The digests of the first `len` bytes of `s5_payload` (computed with Python's hashlib and a bitwise CRC32C). */
+static const s5_digest_t kS5Digests[] = {
+    {1U, "89e74e640b8c46257a29de0616794d5d", "iedOZAuMRiV6Kd4GFnlNXQ==", "hrc3ug=="},
+    {55U, "c9e512626618c9980ef21a96597af94c", "yeUSYmYYyZgO8hqWWXr5TA==", "2rSPpA=="},
+    {56U, "ecde7caa08e9f5657c863df107cac60a", "7N58qgjp9WV8hj3xB8rGCg==", "hWO3rg=="},
+    {63U, "2f0301069e1c40af7f6c8f843b1b13f2", "LwMBBp4cQK9/bI+EOxsT8g==", "1wEzUA=="},
+    {64U, "b6bf87c24b1bc334e2541387a92b981b", "tr+HwksbwzTiVBOHqSuYGw==", "Kx1l2A=="},
+    {65U, "f168246f08b6134d66bd2a10343fa9f1", "8Wgkbwi2E01mvSoQND+p8Q==", "HBu1fw=="},
+    {119U, "d5dc3d8264de3aa24dee105910ee27fe", "1dw9gmTeOqJN7hBZEO4n/g==", "v+FCAw=="},
+    {120U, "bcc139b3848923904860d1eefd6e5923", "vME5s4SJI5BIYNHu/W5ZIw==", "MAoV6g=="},
+    {127U, "27670172396247fa5f68637f13f8933d", "J2cBcjliR/pfaGN/E/iTPQ==", "fpapxw=="},
+    {128U, "3e85b70ffc8df5c735ecf2a8f14f1bee", "PoW3D/yN9cc17PKo8U8b7g==", "rltMeg=="},
+    {129U, "e45ecac9930fe93de302f98ba673ba36", "5F7KyZMP6T3jAvmLpnO6Ng==", "HpUruw=="},
+    {500U, "224ad71ce200b9ce674a2e949f7ec2d3", "IkrXHOIAuc5nSi6Un37C0w==", "QDUyFA=="},
+    {999U, "17b6277e8e5448e4e3e6a5cae052c819", "F7Ynfo5USOTj5qXK4FLIGQ==", "Uu6X/w=="},
+    {1000U, "2b1e78d5765de9e10495a01412a1cf22", "Kx541XZd6eEElaAUEqHPIg==", "/1Lulw=="},
+};
+
+static void s5_payload(uint8_t out[1000]) {
+  for (size_t i = 0U; i < 1000U; i++) out[i] = (uint8_t)((i * 31U + 7U) & 0xFFU);
+}
+
+static const s5_digest_t *s5_digest_of(size_t len) {
+  for (size_t i = 0U; i < sizeof(kS5Digests) / sizeof(kS5Digests[0]); i++) {
+    if (kS5Digests[i].len == len) return &kS5Digests[i];
+  }
+  CHECK(false);
+  return &kS5Digests[0];
+}
+
+/* Whether the last answer is the 308 of a session holding `len` bytes, with their checksums. */
+static bool s5_is_incomplete(size_t len) {
+  const s5_digest_t *d = s5_digest_of(len);
+  char range[48], running[48];
+  snprintf(range, sizeof(range), "bytes=0-%zu", len - 1U);
+  snprintf(running, sizeof(running), "crc32c=%s", d->crc_b64);
+  bool ok = g_s2.status == 308U && s2_header_is("range", range) && s2_header_is("x-goog-running-hash", running) &&
+            s2_header_is("x-range-md5", d->md5_hex);
+  if (!ok) {
+    const char *got = s2_header("x-range-md5");
+    fprintf(stderr, "s5: 308 at %zu: status %u md5 %s\n", len, g_s2.status, got != NULL ? got : "(none)");
+  }
+  return ok;
+}
+
+/* A JSON API session's 308 carries the checksums of exactly the bytes held, whatever the chunking: cuts before, at
+ * and after the MD5 block boundary (64) and its padding boundary (56), a status query between chunks (asked twice)
+ * and the final object's checksums. The session keeps the running state, so each case must equal the digest of the
+ * whole prefix (reference `upload_running_hashes`, storage.rs `running_hashes`; `incomplete`). */
+static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes(void) {
+  static const size_t k_cuts[][8] = {
+      {64U, 128U, 500U, 1000U},          {1U, 63U, 65U, 127U, 129U, 999U, 1000U}, {63U, 64U, 128U, 1000U},
+      {55U, 56U, 119U, 120U, 500U, 1000U}, {56U, 120U, 1000U},                      {1U, 1000U},
+      {999U, 1000U},                      {1000U}};
+  uint8_t payload[1000];
+  s5_payload(payload);
+  const s5_digest_t *whole = s5_digest_of(1000U);
+  for (size_t ci = 0U; ci < sizeof(k_cuts) / sizeof(k_cuts[0]); ci++) {
+    for (int declared = 0; declared < 3; declared++) {
+      s2_env_t s;
+      s5_open(&s, true, SS_ALLOW_ALL);
+      char metadata[160], name[32];
+      snprintf(name, sizeof(name), "run-%zu-%d.bin", ci, declared);
+      /* No declaration, the right one, and a wrong CRC32C (found only at the last chunk). */
+      if (declared == 0) snprintf(metadata, sizeof(metadata), "{}");
+      if (declared == 1) snprintf(metadata, sizeof(metadata), "{\"md5Hash\":\"%s\",\"crc32c\":\"%s\"}", whole->md5_b64, whole->crc_b64);
+      if (declared == 2) snprintf(metadata, sizeof(metadata), "{\"md5Hash\":\"%s\",\"crc32c\":\"AAAAAA==\"}", whole->md5_b64);
+      CHECK(s5_json_start(&s, name, metadata) == 200U);
+      const char *session = s5_session(&s, "location");
+      size_t at = 0U;
+      for (size_t k = 0U; k < 8U && k_cuts[ci][k] != 0U; k++) {
+        size_t end = k_cuts[ci][k];
+        char range[64];
+        snprintf(range, sizeof(range), "bytes %zu-%zu/1000", at, end - 1U);
+        uint16_t status = s2_send_body(&s, S2_START, "PUT", session, S5_HDRS({"content-range", range}),
+                                       (const char *)payload + at, end - at);
+        at = end;
+        if (end < 1000U) {
+          CHECK(status == 308U);
+          CHECK(s5_is_incomplete(end));
+          /* A status query reports the same, any number of times, and changes nothing. */
+          for (int again = 0; again < 2; again++) {
+            CHECK(s5_json_put(&s, session, "bytes */*", "") == 308U);
+            CHECK(s5_is_incomplete(end));
+          }
+          continue;
+        }
+        if (declared == 2) {
+          CHECK(status == 400U);
+          char want[160];
+          snprintf(want, sizeof(want), "checksum mismatch: crc32c AAAAAA== declared, %s received", whole->crc_b64);
+          CHECK(s2_body_has(want));
+          CHECK(!s5_stored(&s, name));
+        } else {
+          CHECK(status == 200U);
+          CHECK(s3_str_is(&s, "md5Hash", whole->md5_b64));
+          CHECK(s3_str_is(&s, "crc32c", whole->crc_b64));
+          CHECK(s3_str_is(&s, "size", "1000"));
+        }
+      }
+      s2_close(&s);
+    }
+  }
+  /* A session holding nothing names no range and no checksum; the emulator profile never sends the checksums. */
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_json_start(&s, "none.bin", "{}") == 200U);
+    const char *session = s5_session(&s, "location");
+    CHECK(s5_json_put(&s, session, "bytes */*", "") == 308U);
+    CHECK(s2_header("range") == NULL);
+    CHECK(s2_header("x-goog-running-hash") == NULL);
+    CHECK(s2_header("x-range-md5") == NULL);
+    CHECK(s2_send_body(&s, S2_START, "PUT", session, S5_HDRS({"content-range", "bytes 0-63/1000"}),
+                       (const char *)payload, 64U) == 308U);
+    CHECK(s2_header_is("range", "bytes=0-63"));
+    CHECK((s2_header("x-goog-running-hash") != NULL) == (strict != 0));
+    CHECK((s2_header("x-range-md5") != NULL) == (strict != 0));
+    s2_close(&s);
+  }
+}
+
+/* The running state follows the session, not the dialect or the slot: a session the Firebase dialect started and
+ * fed continues on the JSON API with the checksums of everything held (strict: one store's session), two sessions
+ * fed in turns keep their own state, and a slot reused after a cancel starts from nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes_dialects(void) {
+  uint8_t payload[1000];
+  s5_payload(payload);
+  const s5_digest_t *whole = s5_digest_of(1000U);
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  /* Two JSON API sessions in turns. */
+  const char *sessions[2];
+  CHECK(s5_json_start(&s, "a.bin", "{}") == 200U);
+  sessions[0] = s5_session(&s, "location");
+  CHECK(s5_json_start(&s, "b.bin", "{}") == 200U);
+  sessions[1] = s5_session(&s, "location");
+  static const size_t k_a[] = {64U, 129U, 1000U}, k_b[] = {1U, 500U, 1000U};
+  size_t at[2] = {0U, 0U};
+  for (size_t k = 0U; k < 3U; k++) {
+    for (size_t which = 0U; which < 2U; which++) {
+      size_t end = which == 0U ? k_a[k] : k_b[k];
+      char range[64];
+      snprintf(range, sizeof(range), "bytes %zu-%zu/1000", at[which], end - 1U);
+      uint16_t status = s2_send_body(&s, S2_START, "PUT", sessions[which], S5_HDRS({"content-range", range}),
+                                     (const char *)payload + at[which], end - at[which]);
+      at[which] = end;
+      if (end < 1000U) {
+        CHECK(s5_is_incomplete(end));
+      } else {
+        CHECK(status == 200U);
+        CHECK(s3_str_is(&s, "md5Hash", whole->md5_b64));
+      }
+    }
+  }
+  /* A cancelled session's slot starts from nothing when it is used again: fill every slot, cancel them, start anew. */
+  for (int round = 0; round < 2; round++) {
+    const char *slots[FEMU_MAX_STORAGE_UPLOADS];
+    for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+      char name[32];
+      snprintf(name, sizeof(name), "slot-%d-%zu.bin", round, i);
+      CHECK(s5_json_start(&s, name, "{}") == 200U);
+      slots[i] = s5_session(&s, "location");
+      size_t first = round == 0 ? 129U : 65U;
+      char range[64];
+      snprintf(range, sizeof(range), "bytes 0-%zu/1000", first - 1U);
+      CHECK(s2_send_body(&s, S2_START, "PUT", slots[i], S5_HDRS({"content-range", range}), (const char *)payload,
+                         first) == 308U);
+      CHECK(s5_is_incomplete(first));
+    }
+    for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) CHECK(s5_req(&s, "DELETE", slots[i], S5_NONE, "") == 499U);
+  }
+  /* Firebase start and chunk, then the JSON API continues the session. */
+  CHECK(s5_fb_start(&s, "x.bin", "{}") == 200U);
+  const char *url = s2_header("x-goog-upload-url");
+  const char *id = url != NULL ? strstr(url, "upload_id=") : NULL;
+  CHECK(id != NULL);
+  char upload_id[128], target[512];
+  snprintf(upload_id, sizeof(upload_id), "%s", id != NULL ? id + strlen("upload_id=") : "");
+  char *amp = strchr(upload_id, '&');
+  if (amp != NULL) *amp = '\0';
+  const char *fb = s5_session(&s, "x-goog-upload-url");
+  CHECK(s2_send_body(&s, S2_START, "POST", fb, S5_HDRS({"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
+                     (const char *)payload, 65U) == 200U);
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&upload_id=%s", upload_id);
+  CHECK(s5_json_put(&s, target, "bytes */*", "") == 308U);
+  CHECK(s5_is_incomplete(65U));
+  CHECK(s2_send_body(&s, S2_START, "PUT", target, S5_HDRS({"content-range", "bytes 65-499/1000"}),
+                     (const char *)payload + 65U, 435U) == 308U);
+  CHECK(s5_is_incomplete(500U));
+  s2_close(&s);
+}
+
+/* --- App Check: the project of a bucket --- */
+
+/* Reference `project_of_bucket` (storage.rs:1050, tenancy.rs:184): without a registered session project every
+ * bucket, the conventional name of another project included, belongs to the configured project, so App Check judges
+ * a request on `demo-other.appspot.com` under `demo-app`: that project's app is admitted and the app registered for
+ * `demo-other` is refused there as on the project's own bucket. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_ac_bucket_project(void) {
+  a4_env_t a;
+  a4_open(&a, "enforced");
+  static const char *const k_buckets[] = {A4_BUCKET, "demo-other.appspot.com", "demo-other.firebasestorage.app",
+                                          "unrelated-bucket"};
+  for (size_t i = 0U; i < 4U; i++) {
+    char list[160], upload[200];
+    snprintf(list, sizeof(list), "/v0/b/%s/o", k_buckets[i]);
+    snprintf(upload, sizeof(upload), "/v0/b/%s/o?name=p.txt", k_buckets[i]);
+    CHECK(a4_req(&a, "GET", list, A4_NONE, a4_token(&a), "") != 403U || !a4_app_check_required(&a));
+    CHECK(strcmp(a4_reason(&a), "APP_CHECK_REQUIRED") != 0 && strcmp(a4_reason(&a), "APP_CHECK_INVALID") != 0);
+    CHECK(a4_req(&a, "GET", list, A4_NONE, a4_token_at(&a, "demo-other", A4_OTHER_APP, A4_START), "") == 403U);
+    if (strncmp(a4_reason(&a), "APP_CHECK_", 10U) != 0) {
+      fprintf(stderr, "s5: bucket %s admitted another project's app (%s)\n", k_buckets[i], a4_reason(&a));
+      CHECK(false);
+    }
+    CHECK(a4_req(&a, "GET", list, A4_NONE, NULL, "") == 403U);
+    CHECK(a4_app_check_required(&a));
+    /* A refused write stores nothing in the bucket. */
+    CHECK(a4_req(&a, "POST", upload, A4_NONE, a4_token_at(&a, "demo-other", A4_OTHER_APP, A4_START), "x") == 403U);
+    char read[200];
+    snprintf(read, sizeof(read), "/storage/v1/b/%s/o/p.txt", k_buckets[i]);
+    CHECK(a4_req(&a, "GET", read, A4_HDRS(A4_OWNER), NULL, "") == 404U);
+  }
+  a4_close(&a);
+}
+
+/* --- More of the reference's Storage tests --- */
+
+/* Ports `firebase_finalizing_chunk_wrong_offsets_preserve_each_profiles_error_contract` (storage.rs:9058): a
+ * finalizing chunk at the wrong offset is refused in each profile's words, names no upload status and leaves the
+ * session active with the bytes it held; the right offset then completes it. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_finalizing_wrong_offset(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_fb_start(&s, "finalizing-offset.bin", "{}") == 200U);
+    const char *session = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
+    CHECK(s5_fb_command(&s, session, "upload, finalize", "5", "cd") == 400U);
+    if (strict != 0) {
+      CHECK(s2_body_is("Client uploaded to the wrong offset (5 instead of 2)."));
+      CHECK(s5_ct_is(S5_PLAIN));
+    } else {
+      CHECK(s3_str_is(&s, "error.message", "upload offset mismatch, expected 2"));
+      const femu_json_val_t *code = s3_at(s3_body(&s), "error.code");
+      CHECK(code != NULL && code->kind != FEMU_JSON_STRING);
+      CHECK(s5_ct_is("application/json; charset=utf-8"));
+    }
+    CHECK(s2_header("x-goog-upload-status") == NULL);
+    CHECK(s5_fb_command(&s, session, "query", "0", "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "active"));
+    CHECK(s2_header_is("x-goog-upload-size-received", "2"));
+    CHECK(!s5_stored(&s, "finalizing-offset.bin"));
+    CHECK(s5_fb_command(&s, session, "upload, finalize", "2", "cd") == 200U);
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/finalizing-offset.bin?alt=media", S5_NONE, "") == 200U);
+    CHECK(s2_body_is("abcd"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_missing_media_object_answers_text_html_as_production_does` (storage.rs:6550): a media read of an absent
+ * object on the JSON API spellings and the XML-style path is production's text, typed as HTML. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_missing_media(void) {
+  static const char *const k_paths[] = {"/b/" SS_BUCKET "/o/absent.txt?alt=media",
+                                        "/storage/v1/b/" SS_BUCKET "/o/absent.txt?alt=media",
+                                        "/download/storage/v1/b/" SS_BUCKET "/o/absent.txt?alt=media",
+                                        "/" SS_BUCKET "/absent.txt?alt=media"};
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, NULL);
+    for (size_t i = 0U; i < 4U; i++) {
+      if (s5_req(&s, "GET", k_paths[i], S5_NONE, "") != 404U ||
+          !s5_ct_is(strict != 0 ? "text/html; charset=UTF-8" : "text/html; charset=utf-8") ||
+          !s2_body_is("No such object: " SS_BUCKET "/absent.txt")) {
+        fprintf(stderr, "s5: strict=%d %s: %u %s\n", strict, k_paths[i], g_s2.status, g_s2.ct != NULL ? g_s2.ct : "");
+        CHECK(false);
+      }
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports the PATCH cases of `metadata_with_control_characters_is_refused_at_the_boundary` (storage.rs:6592): a
+ * metadata string carrying a control character is refused at the input boundary on both dialects, so it is never
+ * echoed into a response header, and the object keeps the metadata it had. Each field is also accepted without the
+ * control character, so the refusal is the character's. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_metadata_control_characters(void) {
+  static const struct {
+    const char *path, *body;
+    size_t body_len;
+  } k_bad[] = {
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"contentType\": \"text/plain\r\nX-Injected: 1\"}", 0U},
+      {"/b/" SS_BUCKET "/o/x", "{\"contentDisposition\": \"inline\r\nX-Injected: 1\"}", 0U},
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"metadata\": {\"k\": \"a\0b\"}}", 26U},
+      {"/storage/v1/b/" SS_BUCKET "/o/x", "{\"cacheControl\": \"no-cache\\u0000\"}", 0U},
+      {"/storage/v1/b/" SS_BUCKET "/o/x", "{\"contentLanguage\": \"en\\r\\nSet-Cookie: a=b\"}", 0U},
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"contentEncoding\": \"gzip\\u001f\"}", 0U},
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"contentDisposition\": \"inline\\u007f\"}", 0U},
+  };
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, NULL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=x",
+                 S5_HDRS({"content-type", "text/plain"}), "hi") == 200U);
+    for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+      size_t len = k_bad[i].body_len != 0U ? k_bad[i].body_len : strlen(k_bad[i].body);
+      uint16_t status = s2_send_body(&s, S2_START, "PATCH", k_bad[i].path, S5_HDRS({"content-type", "application/json"}),
+                                     k_bad[i].body, len);
+      if (status != 400U) {
+        fprintf(stderr, "s5: strict=%d control-character case %zu answered %u\n", strict, i, status);
+        CHECK(false);
+      }
+      for (size_t h = 0U; h < g_s2.n; h++) {
+        for (size_t k = 0U; k < g_s2.h[h].value.len; k++) CHECK(g_s2.h[h].value.ptr[k] >= 0x20U && g_s2.h[h].value.ptr[k] != 0x7FU);
+      }
+    }
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/x", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "contentType", "text/plain"));
+    CHECK(!s3_has(&s, "contentDisposition") && !s3_has(&s, "cacheControl") && !s3_has(&s, "contentLanguage"));
+    CHECK(!s3_has(&s, "metadata.k"));
+    /* Without the control character each dialect accepts the field. */
+    CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/x", S5_HDRS({"content-type", "application/json"}),
+                 "{\"contentDisposition\": \"inline\", \"metadata\": {\"k\": \"ab\"}}") == 200U);
+    CHECK(s5_req(&s, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/x", S5_HDRS({"content-type", "application/json"}),
+                 "{\"cacheControl\": \"no-cache\"}") == 200U);
+    CHECK(s3_str_is(&s, "cacheControl", "no-cache"));
+    CHECK(s3_str_is(&s, "contentDisposition", "inline"));
+    s2_close(&s);
+  }
+}
+
+static uint16_t s5_multipart(s2_env_t *s, const char *route, const char *protocol, size_t boundary_len,
+                             const char *metadata) {
+  char boundary[9000], content_type[9100];
+  static char body[28000];
+  CHECK(boundary_len < sizeof(boundary));
+  memset(boundary, 'b', boundary_len);
+  boundary[boundary_len] = '\0';
+  snprintf(content_type, sizeof(content_type), "multipart/related; boundary=%s", boundary);
+  snprintf(body, sizeof(body),
+           "--%s\r\nContent-Type: application/json\r\n\r\n%s\r\n--%s\r\nContent-Type: text/plain\r\n\r\nhello\r\n--%s--",
+           boundary, metadata, boundary, boundary);
+  return s5_req(s, "POST", route, S5_HDRS({"content-type", content_type}, {"x-goog-upload-protocol", protocol}), body);
+}
+
+/* Ports `a_multipart_boundary_is_limited_to_seventy_characters` (storage.rs:10862) and
+ * `an_oversized_multipart_boundary_is_refused` (:6696): a boundary of 70 characters is accepted and one of 71, or of
+ * 8 KiB, refused on both dialects, in both profiles; a refused upload stores nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_boundary(void) {
+  static const struct {
+    const char *route, *protocol, *name;
+  } k_routes[] = {{"/v0/b/" SS_BUCKET "/o?name=%s&uploadType=multipart", "multipart", "fb"},
+                  {"/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=%s", NULL, "json"}};
+  static const struct {
+    size_t len;
+    uint16_t want;
+  } k_lens[] = {{1U, 200U}, {69U, 200U}, {70U, 200U}, {71U, 400U}, {72U, 400U}, {8192U, 400U}};
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    for (size_t r = 0U; r < 2U; r++) {
+      for (size_t i = 0U; i < sizeof(k_lens) / sizeof(k_lens[0]); i++) {
+        char name[48], route[256];
+        snprintf(name, sizeof(name), "m-%s-%zu.txt", k_routes[r].name, k_lens[i].len);
+        snprintf(route, sizeof(route), k_routes[r].route, name);
+        uint16_t status = s5_multipart(&s, route, k_routes[r].protocol, k_lens[i].len, "{}");
+        if (status != k_lens[i].want) {
+          fprintf(stderr, "s5: strict=%d %s boundary of %zu answered %u\n", strict, k_routes[r].name, k_lens[i].len,
+                  status);
+          CHECK(false);
+        }
+        CHECK(s5_stored(&s, name) == (k_lens[i].want == 200U));
+      }
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports `strict_firebase_multipart_follows_the_recording` (storage.rs:9335): under strict a Firebase multipart
+ * upload whose metadata names no type takes the data part's, and a body that is not two parts is production's
+ * plain-text refusal. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_recording(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_multipart(&s, "/v0/b/" SS_BUCKET "/o?name=m.txt&uploadType=multipart", "multipart", 8U,
+                       "{\"name\":\"m.txt\"}") == 200U);
+    CHECK(s3_str_is(&s, "contentType", strict != 0 ? "text/plain" : "application/octet-stream"));
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=n.txt",
+                 S5_HDRS({"x-goog-upload-protocol", "multipart"}, {"content-type", "multipart/related; boundary=b"}),
+                 "--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b--") == 400U);
+    if (strict != 0) {
+      CHECK(s2_body_is("Multipart body does not contain 2 or 3 parts."));
+      CHECK(s5_ct_is(S5_PLAIN));
+    }
+    CHECK(!s5_stored(&s, "n.txt"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `json_api_multipart_refusals_differ_between_the_profiles` (storage.rs:10905): the JSON API's refusals of a
+ * multipart body. Strict says `invalidPayloadSize` with the part count and answers the one recorded malformed
+ * metadata part with the parser's message; the emulator profile answers the official emulator's JSON for both. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_json_multipart_refusals(void) {
+  static const char k_route[] = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=m.bin";
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", k_route, S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+                 "--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b--") == 400U);
+    if (strict != 0) {
+      CHECK(s3_str_is(&s, "error.message", "Payload size invalid. Expected 2-3 payloads. Actual size: 1"));
+      CHECK(s3_str_is(&s, "error.errors.0.reason", "invalidPayloadSize"));
+    } else {
+      CHECK(s3_str_is(&s, "error.message", "Unexpected number of parts in request body"));
+    }
+    CHECK(s5_multipart(&s, k_route, NULL, 1U, "{invalid-json") == 400U);
+    CHECK(s5_ct_is("text/html; charset=UTF-8") == (strict != 0));
+    static const char *const k_others[] = {"{", "{a b", "{\"a\":", "{a\"b", "[1"};
+    for (size_t i = 0U; i < 5U; i++) {
+      CHECK(s5_multipart(&s, k_route, NULL, 1U, k_others[i]) == 400U);
+      CHECK(!s2_body_has("between key:value pair"));
+    }
+    CHECK(s5_multipart(&s, k_route, NULL, 1U, "{a_b-1") == 400U);
+    CHECK(s2_body_has("a_b-1\\n") == (strict != 0));
+    CHECK(!s5_stored(&s, "m.bin"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_put_clears_the_cache_control_it_omits` (storage.rs:8615): a JSON API `PUT` clears the header-like fields
+ * it omits and keeps the content type it names. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_put_clears_cache_control(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=g.bin",
+                 S5_HDRS({"content-type", "application/octet-stream"}), "hello") == 200U);
+    CHECK(s3_call(&s, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/g.bin", "{\"cacheControl\":\"private, max-age=0\"}") ==
+          200U);
+    CHECK(s3_str_is(&s, "cacheControl", "private, max-age=0"));
+    CHECK(s3_call(&s, "PUT", "/storage/v1/b/" SS_BUCKET "/o/g.bin",
+                  "{\"contentType\":\"text/plain\",\"metadata\":{\"marker\":\"second\"}}") == 200U);
+    CHECK(!s3_has(&s, "cacheControl"));
+    CHECK(s3_str_is(&s, "contentType", "text/plain"));
+    CHECK(s3_str_is(&s, "metadata.marker", "second"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_v0_patch_of_an_absent_object_answers_403_in_both_profiles` (storage.rs:2345),
+ * `an_absent_firebase_object_answers_the_recorded_json_not_found` (:2816) and
+ * `a_malformed_patch_body_answers_the_recorded_parser_errors` (:2841): the Firebase dialect's answers about an
+ * absent object and both dialects' answers to a PATCH body that is not JSON, in both profiles. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_absent_and_malformed(void) {
+  static const char k_not_found[] = "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Not Found.\"\n  }\n}";
+  static const char k_firebase[] = "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Parser Error\"\n  }\n}";
+  static const char k_gcs[] =
+      "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Parse Error: Unexpected end of string. Expected an object "
+      "key or }.\\n\\n^\",\n    \"errors\": [\n      {\n        \"message\": \"Parse Error: Unexpected end of string. "
+      "Expected an object key or }.\\n\\n^\",\n        \"domain\": \"global\",\n        \"reason\": \"invalid\"\n      }\n    "
+      "]\n  }\n}\n";
+  CHECK(strlen(k_firebase) == 67U && strlen(k_gcs) == 318U);
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    for (int owner = 0; owner < 2; owner++) {
+      const s2_hdr_t h[2] = {{"content-type", "application/json"}, {"authorization", owner != 0 ? "Bearer owner" : NULL}};
+      CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/absent.txt", h, 2U, "{\"cacheControl\": \"no-cache\"}") == 403U);
+    }
+    static const struct {
+      const char *method, *path;
+    } k_absent[] = {{"GET", "/v0/b/" SS_BUCKET "/o/absent.txt"},
+                    {"GET", "/v0/b/" SS_BUCKET "/o/absent.txt?alt=media"},
+                    {"DELETE", "/v0/b/" SS_BUCKET "/o/absent.txt"}};
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(s5_req(&s, k_absent[i].method, k_absent[i].path, S5_HDRS({"authorization", NULL}), "") == 404U);
+      CHECK(s2_body_is(k_not_found));
+      CHECK(s5_ct_is("application/json; charset=UTF-8"));
+    }
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=p.txt", S5_HDRS({"authorization", NULL}), "x") == 200U);
+    static const struct {
+      const char *path;
+      bool gcs;
+    } k_patch[] = {{"/v0/b/" SS_BUCKET "/o/p.txt", false},
+                   {"/v0/b/" SS_BUCKET "/o/absent.txt", false},
+                   {"/storage/v1/b/" SS_BUCKET "/o/p.txt", true},
+                   {"/storage/v1/b/" SS_BUCKET "/o/absent.txt", true}};
+    for (size_t i = 0U; i < 4U; i++) {
+      CHECK(s3_call(&s, "PATCH", k_patch[i].path, "{") == 400U);
+      if (!s2_body_is(k_patch[i].gcs ? k_gcs : k_firebase)) {
+        fprintf(stderr, "s5: strict=%d %s: %.*s\n", strict, k_patch[i].path, (int)g_s2.body.len,
+                (const char *)g_s2.body.ptr);
+        CHECK(false);
+      }
+      CHECK(s5_ct_is("application/json; charset=UTF-8"));
+    }
+    s2_close(&s);
+  }
+}
+
+/* Reference `strict_v3_cancel_and_session_read_retain_the_initiating_origin` (storage_cors.rs; recorded,
+ * STORAGE-STRICTNESS-OBS run-2, `V3-*-cancel` and `V3-*-session-read`): the 499 of a cancel and of a later status
+ * check carries the CORS headers of the origin that started the session, though neither request names one. A
+ * session started without an origin, and the emulator profile, carry none. */
+/* `s2_header` answers from one buffer, so each header is compared before the next is read. */
+static bool s5_header_is(const char *name, const char *want) {
+  const char *got = s2_header(name);
+  return got != NULL && strcmp(got, want) == 0;
+}
+
+static bool s5_cors_is(const char *origin) {
+  if (origin == NULL) {
+    return s2_header("access-control-allow-origin") == NULL && s2_header("access-control-allow-credentials") == NULL;
+  }
+  return s5_header_is("access-control-allow-origin", origin) &&
+         s5_header_is("access-control-expose-headers", "Cache-Control, Content-Type, Date, Expires, Pragma, Vary") &&
+         s5_header_is("access-control-allow-credentials", "true") && s5_header_is("vary", "Origin, X-Origin");
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_session_origin(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    const char *kept = strict != 0 ? "http://localhost:3000" : NULL;
+    const char *start = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=cancel.txt";
+    CHECK(s5_req(&s, "POST", start, S5_HDRS({"origin", "http://localhost:3000"}), "") == 200U);
+    const char *session = s5_session(&s, "location");
+    CHECK(s5_req(&s, "DELETE", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
+    CHECK(s5_cors_is(kept));
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
+    CHECK(s5_cors_is(kept));
+    /* A request that names its own origin is answered for that one in strict... */
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}, {"origin", "http://127.0.0.1:5000"}),
+                 "") == 499U);
+    if (strict != 0) CHECK(s5_cors_is("http://localhost:3000"));
+    /* ...and a session started with no origin carries none. */
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=quiet.txt", S5_NONE,
+                 "") == 200U);
+    session = s5_session(&s, "location");
+    CHECK(s5_req(&s, "DELETE", session, S5_NONE, "") == 499U);
+    CHECK(s5_cors_is(NULL));
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
+    CHECK(s5_cors_is(NULL));
+    /* The active session's answers are untouched by the stored origin. */
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=live.txt",
+                 S5_HDRS({"origin", "http://localhost:3000"}), "") == 200U);
+    session = s5_session(&s, "location");
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 308U);
+    CHECK(s2_header("access-control-allow-origin") == NULL);
+    s2_close(&s);
+  }
+}
+
+/* The session matrix (verification/pict/storage-session-commands.pict; the whole product is run, which contains
+ * every row of the table): profile x dialect x the session's phase x the command sent into it. The expected
+ * statuses are the reference's (`fb_resumable_command`, `gcs_resumable_put`, `gcs_upload` DELETE; store.rs
+ * `append_upload_owned`, `cancel_upload`), and every refusal leaves the session and the store as they were. */
+enum { S5_ACTIVE, S5_FINAL, S5_DENIED, S5_CANCELLED, S5_MISMATCHED, S5_MISSING, S5_PHASES };
+enum { S5_CHUNK, S5_FINALIZE, S5_CHUNK_FINALIZE, S5_CANCEL, S5_QUERY, S5_COMMANDS };
+
+static const s2_hdr_t kS5Anonymous = {"authorization", NULL};
+
+/* One request of the Firebase dialect, as the owner or anonymously. */
+static uint16_t s5_fb_as(s2_env_t *s, bool anonymous, const char *session, const char *command, const char *offset,
+                         const char *body) {
+  if (!anonymous) return s5_fb_command(s, session, command, offset, body);
+  return s5_req(s, "POST", session,
+                S5_HDRS(kS5Anonymous, {"x-goog-upload-command", command}, {"x-goog-upload-offset", offset}), body);
+}
+
+/* Brings a new session of `dialect` to `phase` and returns its URL; two bytes are held when it is active. */
+static const char *s5_session_in(s2_env_t *s, bool json, int phase) {
+  static const char k_wrong_md5[] = "{\"md5Hash\":\"AAAAAAAAAAAAAAAAAAAAAA==\"}";
+  const char *metadata = phase == S5_MISMATCHED ? k_wrong_md5 : "{}";
+  if (phase == S5_MISSING) {
+    return json ? "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&upload_id=missing"
+                : "/v0/b/" SS_BUCKET "/o?upload_id=missing";
+  }
+  if (json) {
+    CHECK(s5_json_start(s, "m.bin", metadata) == 200U);
+    const char *session = s5_session(s, "location");
+    if (phase == S5_FINAL) {
+      CHECK(s5_json_put(s, session, "bytes 0-3/4", "abcd") == 200U);
+      return session;
+    }
+    CHECK(s5_json_put(s, session, "bytes 0-1/4", "ab") == 308U);
+    if (phase == S5_CANCELLED) CHECK(s5_req(s, "DELETE", session, S5_NONE, "") == 499U);
+    if (phase == S5_MISMATCHED) CHECK(s5_json_put(s, session, "bytes 2-3/4", "cd") == 400U);
+    return session;
+  }
+  bool anonymous = phase == S5_DENIED;
+  CHECK(s5_req(s, "POST", "/v0/b/" SS_BUCKET "/o?name=m.bin",
+               S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "start"},
+                       {anonymous ? "authorization" : "x-unused", NULL}),
+               metadata) == 200U);
+  const char *session = s5_session(s, "x-goog-upload-url");
+  if (phase == S5_FINAL) CHECK(s5_fb_as(s, false, session, "upload, finalize", "0", "abcd") == 200U);
+  if (phase == S5_DENIED) CHECK(s5_fb_as(s, true, session, "upload, finalize", "0", "abcd") == 403U);
+  if (phase == S5_ACTIVE || phase == S5_CANCELLED || phase == S5_MISMATCHED) {
+    CHECK(s5_fb_as(s, false, session, "upload", "0", "ab") == 200U);
+  }
+  if (phase == S5_CANCELLED) CHECK(s5_fb_as(s, false, session, "cancel", NULL, "") == 200U);
+  if (phase == S5_MISMATCHED) CHECK(s5_fb_as(s, false, session, "finalize", NULL, "") == 400U);
+  return session;
+}
+
+static uint16_t s5_session_command(s2_env_t *s, bool json, int phase, const char *session, int command) {
+  if (json) {
+    switch (command) {
+      case S5_CHUNK: return s5_json_put(s, session, "bytes 2-2/4", "c");
+      case S5_FINALIZE: return s5_json_put(s, session, "bytes 2-3/4", "cd");
+      case S5_CHUNK_FINALIZE: return s5_json_put(s, session, "bytes 2-3/*", "cd");
+      case S5_CANCEL: return s5_req(s, "DELETE", session, S5_NONE, "");
+      default: return s5_json_put(s, session, "bytes */*", "");
+    }
+  }
+  bool anonymous = phase == S5_DENIED;
+  switch (command) {
+    case S5_CHUNK: return s5_fb_as(s, anonymous, session, "upload", "2", "c");
+    case S5_FINALIZE: return s5_fb_as(s, anonymous, session, "finalize", NULL, "");
+    case S5_CHUNK_FINALIZE: return s5_fb_as(s, anonymous, session, "upload, finalize", "2", "cd");
+    case S5_CANCEL: return s5_fb_as(s, anonymous, session, "cancel", NULL, "");
+    default: return s5_fb_as(s, anonymous, session, "query", NULL, "");
+  }
+}
+
+static uint16_t s5_session_expected(bool strict, bool json, int phase, int command) {
+  if (phase == S5_MISSING) return 404U;
+  if (json) {
+    if (phase == S5_CANCELLED || phase == S5_MISMATCHED) return 499U;
+    if (phase == S5_ACTIVE) {
+      if (command == S5_CANCEL) return 499U;
+      return command == S5_FINALIZE ? 200U : 308U;
+    }
+    return command == S5_QUERY ? 200U : 400U; /* finalized */
+  }
+  if (phase == S5_ACTIVE) return 200U;
+  if (command == S5_QUERY) return 200U;
+  if (phase == S5_CANCELLED || phase == S5_MISMATCHED) return command == S5_CANCEL ? 200U : 400U;
+  if (command == S5_CANCEL) return 400U;
+  if (phase == S5_FINAL) return command == S5_FINALIZE ? 200U : 400U;
+  /* Refused by the rules: the finalize replays the refusal; a chunk is the bare 400 under strict. */
+  if (command == S5_FINALIZE) return 403U;
+  return strict ? 400U : 403U;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_session_matrix(void) {
+  size_t mismatches = 0U, cells = 0U;
+  for (int strict = 1; strict >= 0; strict--) {
+    for (int json = 0; json < 2; json++) {
+      for (int phase = 0; phase < S5_PHASES; phase++) {
+        /* The JSON API is not under the rules, and only strict holds an upload to declared checksums. */
+        if (phase == S5_DENIED && json != 0) continue;
+        if (phase == S5_MISMATCHED && strict == 0) continue;
+        for (int command = 0; command < S5_COMMANDS; command++) {
+          s2_env_t s;
+          s5_open(&s, strict != 0, SS_DENY_ALL);
+          const char *session = s5_session_in(&s, json != 0, phase);
+          bool was_stored = s5_stored(&s, "m.bin");
+          uint16_t got = s5_session_command(&s, json != 0, phase, session, command);
+          uint16_t want = s5_session_expected(strict != 0, json != 0, phase, command);
+          cells++;
+          if (got != want) {
+            fprintf(stderr, "s5 matrix: strict=%d json=%d phase=%d command=%d: %u, expected %u\n", strict, json, phase,
+                    command, got, want);
+            mismatches++;
+          }
+          /* Only an active session's finalization publishes; nothing else changes what is stored. */
+          bool publishes = phase == S5_ACTIVE && (command == S5_FINALIZE || command == S5_CHUNK_FINALIZE) &&
+                           !(json != 0 && command == S5_CHUNK_FINALIZE);
+          CHECK(s5_stored(&s, "m.bin") == (was_stored || publishes));
+          /* A second cancel of anything but a finished session is accepted like the first. */
+          if (command == S5_CANCEL && (got == 200U || got == 499U)) {
+            CHECK(s5_session_command(&s, json != 0, phase, session, S5_CANCEL) == got);
+          }
+          s2_close(&s);
+        }
+      }
+    }
+  }
+  CHECK(mismatches == 0U);
+  CHECK(cells == 100U);
+}
+
+/* The last answer names a download token that is not empty. */
+static bool s5_has_token(s2_env_t *s) {
+  const femu_json_val_t *token = s3_at(s3_body(s), "downloadTokens");
+  return token != NULL && token->kind == FEMU_JSON_STRING && token->u.str_val.len > 0U;
+}
+
+/* Ports `the_firebase_dialect_spells_crc32c_in_base64_on_every_answer` (storage.rs:2669; recorded, stage 3 v9): the
+ * upload's answer, a metadata read and an update all spell `crc32c` in base64, in both profiles. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_crc32c_spelling(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=c.txt&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "abc") == 200U);
+    CHECK(s3_str_is(&s, "crc32c", "Nks/tw=="));
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/c.txt", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s3_str_is(&s, "crc32c", "Nks/tw=="));
+    CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/c.txt",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "application/json"}),
+                 "{\"cacheControl\": \"no-cache\"}") == 200U);
+    CHECK(s3_str_is(&s, "crc32c", "Nks/tw=="));
+    CHECK(s3_str_is(&s, "cacheControl", "no-cache"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `only_a_metadata_read_mints_the_first_download_token` (storage.rs:2703; recorded, stage 3 v9): a Firebase
+ * media read of an object without a token leaves it as it was; the first metadata read mints one and advances the
+ * metageneration, once. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_token_minted_on_metadata_read(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=m.txt&uploadType=media",
+                 S5_HDRS({"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "1"));
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/m.txt?alt=media", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s2_body_is("hello"));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "1"));
+    CHECK(!s3_has(&s, "metadata"));
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/m.txt", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "2"));
+    CHECK(s5_has_token(&s));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "2"));
+    /* A second metadata read finds the token and mints nothing. */
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/m.txt", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "2"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `the_firebase_dialect_omits_empty_metadata_and_absent_tokens` (storage.rs:2756; recorded, stage 3 v9): an
+ * upload without custom metadata answers a token and no `metadata`; an update of an object never read answers no
+ * `downloadTokens`; an empty map is never written. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_omits_empty_metadata(void) {
+  static const s2_hdr_t k_json[] = {{"authorization", NULL}, {"content-type", "application/json"}};
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=e.txt&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s5_has_token(&s));
+    CHECK(!s3_has(&s, "metadata"));
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=g.txt&uploadType=media",
+                 S5_HDRS({"content-type", "text/plain"}), "hello") == 200U);
+    const char *target = "/v0/b/" SS_BUCKET "/o/g.txt";
+    CHECK(s5_req(&s, "PATCH", target, k_json, 2U, "{\"metadata\": {\"owner\": \"new\"}}") == 200U);
+    CHECK(!s3_has(&s, "downloadTokens"));
+    CHECK(s3_str_is(&s, "metadata.owner", "new"));
+    CHECK(s5_req(&s, "PATCH", target, k_json, 2U, "{\"metadata\": null}") == 200U);
+    CHECK(!s3_has(&s, "metadata"));
+    CHECK(s5_req(&s, "PATCH", target, k_json, 2U, "{\"metadata\": {}}") == 200U);
+    CHECK(!s3_has(&s, "metadata"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_firebase_upload_defaults_the_content_disposition_to_inline_with_the_file_name` (storage.rs:2996;
+ * recorded, stage 3 v9) and `a_json_api_resumable_upload_gets_no_default_content_disposition` (:3324): a Firebase
+ * upload that names no disposition gets `inline` with the last path segment as the file name, in the answer and on
+ * later reads of both dialects; one it names is kept; a JSON API resumable upload gets none. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_default_content_disposition(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=object.bin&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "inline; filename*=utf-8''object.bin"));
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=dir%2Fsub%20dir%2Fb%20c.txt&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "inline; filename*=utf-8''b%20c.txt"));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/object.bin", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "inline; filename*=utf-8''object.bin"));
+    static const char k_body[] =
+        "--b\r\nContent-Type: application/json\r\n\r\n{\"contentType\":\"text/plain\",\"contentDisposition\":"
+        "\"attachment\"}\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--";
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=named.txt&uploadType=multipart",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "multipart/related; boundary=b"},
+                         {"x-goog-upload-protocol", "multipart"}),
+                 k_body) == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "attachment"));
+    /* The download header: strict sends the stored value, the emulator profile the official shape. */
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/object.bin?alt=media", S5_HDRS({"authorization", NULL}), "") ==
+          200U);
+    CHECK(s2_header_is("content-disposition",
+                       strict != 0 ? "inline; filename*=utf-8''object.bin" : "inline; filename*=object.bin"));
+    /* The default belongs to the Firebase protocol. */
+    CHECK(s5_json_start(&s, "res.bin", "{}") == 200U);
+    const char *session = s5_session(&s, "location");
+    CHECK(s5_json_put(&s, session, "bytes 0-2/3", "abc") == 200U);
+    CHECK(!s3_has(&s, "contentDisposition"));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/res.bin", S5_NONE, "") == 200U);
+    CHECK(!s3_has(&s, "contentDisposition"));
+    s2_close(&s);
+  }
+}
+
+/* The part count strict reports for a JSON API multipart body that is not two parts (reference
+ * `split_multipart_parts`, `find_delimiter`): a delimiter counts only at the start of a line and when a line break,
+ * the end, or `--` and blanks follow it; line breaks may be bare LFs; a body that never closes has no parts. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_part_count(void) {
+  static const char k_route[] = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=m.bin";
+  static const struct {
+    const char *body;
+    const char *count;
+  } k_cases[] = {
+      {"--b\nContent-Type: application/json\n\n{}\n--b\n\nB\n--b\n\nC\n--b--", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b-- \t\r\nepilogue", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b--", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b-- ", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b--x", "0"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b", "0"},
+      {"--b\r\n\r\n{}\r\n--bfalse\r\n\r\nB\r\n--b--", "1"},
+      {"--b\r\n\r\n{} --b\r\n\r\nB\r\n--b--", "1"},
+      {"preamble\r\n--b\r\n\r\n{}\r\n--b--\r\n", "1"},
+      {"--b--", "0"},
+      {"hello", "0"},
+      {"", "0"},
+  };
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    char want[96];
+    snprintf(want, sizeof(want), "Payload size invalid. Expected 2-3 payloads. Actual size: %s", k_cases[i].count);
+    uint16_t status =
+        s5_req(&s, "POST", k_route, S5_HDRS({"content-type", "multipart/related; boundary=b"}), k_cases[i].body);
+    if (status != 400U || !s3_str_is(&s, "error.message", want)) {
+      fprintf(stderr, "s5: part-count case %zu answered %u\n", i, status);
+      CHECK(false);
+    }
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "invalidPayloadSize"));
+    CHECK(!s5_stored(&s, "m.bin"));
+  }
+  s2_close(&s);
+}
+
+/* The one malformed metadata part strict words as the JSON API parser does (reference `bare_word_after_brace`,
+ * `production_name_error`): `{` and a word of letters, digits, `-` and `_`. The message repeats the word and puts a
+ * caret under its end; anything else keeps the official emulator's answer. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_bare_word_metadata(void) {
+  static const char k_route[] = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=m.bin";
+  static const struct {
+    const char *metadata;
+    const char *message;
+  } k_words[] = {
+      {"{invalid-json",
+       "Parse Error: Unexpected end of string. Expected : between key:value pair.\ninvalid-json\n            ^"},
+      {"{a", "Parse Error: Unexpected end of string. Expected : between key:value pair.\na\n ^"},
+      {" {azAZ09-_ ",
+       "Parse Error: Unexpected end of string. Expected : between key:value pair.\nazAZ09-_\n        ^"},
+  };
+  static const char *const k_others[] = {"{a`", "{a{", "{a@", "{a[", "{a/", "{a:", "{invalid!", "{!a", "a{", "{"};
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  for (size_t i = 0U; i < sizeof(k_words) / sizeof(k_words[0]); i++) {
+    CHECK(s5_multipart(&s, k_route, NULL, 1U, k_words[i].metadata) == 400U);
+    CHECK(s5_ct_is("text/html; charset=UTF-8"));
+    CHECK(s3_str_is(&s, "error.message", k_words[i].message));
+    CHECK(s3_str_is(&s, "error.errors.0.message", k_words[i].message));
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  }
+  for (size_t i = 0U; i < sizeof(k_others) / sizeof(k_others[0]); i++) {
+    if (s5_multipart(&s, k_route, NULL, 1U, k_others[i]) != 400U || s2_body_has("Parse Error") ||
+        s5_ct_is("text/html; charset=UTF-8")) {
+      fprintf(stderr, "s5: metadata %s was worded as a bare word\n", k_others[i]);
+      CHECK(false);
+    }
+    CHECK(s3_str_is(&s, "error.message", "Unexpected number of parts in request body"));
+  }
+  CHECK(!s5_stored(&s, "m.bin"));
+  s2_close(&s);
+}
+
+/* Strict types a Firebase multipart object by its data part only when the metadata names no type and the part's
+ * type can be kept (reference `fb_upload`: `declared_content_type`). */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_data_type(void) {
+  static char type255[256], type256[257], body[1024];
+  memset(type255, 'x', 255U);
+  memcpy(type255, "a/", 2U);
+  memset(type256, 'x', 256U);
+  memcpy(type256, "a/", 2U);
+  const struct {
+    const char *metadata, *part_type, *want;
+  } k_cases[] = {
+      {"{}", "text/plain", "text/plain"},
+      {"{\"contentType\":\"image/png\"}", "text/plain", "image/png"},
+      {"{}", NULL, "application/octet-stream"},
+      {"{}", "x", "x"},
+      {"{}", type255, type255},
+      {"{}", type256, "application/octet-stream"},
+  };
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    char header[300] = "";
+    if (k_cases[i].part_type != NULL) snprintf(header, sizeof(header), "Content-Type: %s\r\n", k_cases[i].part_type);
+    snprintf(body, sizeof(body), "--b\r\nContent-Type: application/json\r\n\r\n%s\r\n--b\r\n%s\r\nhello\r\n--b--",
+             k_cases[i].metadata, header);
+    uint16_t status = s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=t.bin",
+                             S5_HDRS({"x-goog-upload-protocol", "multipart"},
+                                     {"content-type", "multipart/related; boundary=b"}),
+                             body);
+    if (status != 200U || !s3_str_is(&s, "contentType", k_cases[i].want)) {
+      fprintf(stderr, "s5: data-type case %zu answered %u\n", i, status);
+      CHECK(false);
+    }
+  }
+  s2_close(&s);
+}
+
+/* Every session slot is searched when a session is addressed under another bucket: the last of the 32 a server
+ * holds, finalized, refuses a chunk with the 400 of a finalized session, and an unknown id stays a 404. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_last_session_slot(void) {
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  const char *session = NULL;
+  char name[32];
+  for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    snprintf(name, sizeof(name), "slot-%zu.bin", i);
+    CHECK(s5_json_start(&s, name, "{}") == 200U);
+    session = s5_session(&s, "location");
+  }
+  CHECK(s5_json_start(&s, "one-too-many.bin", "{}") == 429U);
+  CHECK(s5_json_put(&s, session, "bytes 0-3/4", "abcd") == 200U);
+  const char *id = strstr(session, "upload_id=");
+  CHECK(id != NULL);
+  char target[256];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/other-bucket/o?uploadType=resumable&%s", id);
+  CHECK(s5_json_put(&s, target, "bytes 0-3/4", "abcd") == 400U);
+  CHECK(s5_json_put(&s, "/upload/storage/v1/b/other-bucket/o?uploadType=resumable&upload_id=unknown", "bytes 0-3/4",
+                    "abcd") == 404U);
+  s2_close(&s);
+}

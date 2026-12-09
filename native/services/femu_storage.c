@@ -458,7 +458,15 @@ static bool serialize_storage_obj_json(const st_obj_meta_t *m,
   return femu_sbuf_finish_arena(&b, out_json);
 }
 
-static void st_md5_digest(const uint8_t *msg, size_t len, uint8_t out16[16]) {
+static void st_md5_init(uint32_t st[4]) {
+  st[0] = 0x67452301U;
+  st[1] = 0xefcdab89U;
+  st[2] = 0x98badcfeU;
+  st[3] = 0x10325476U;
+}
+
+/* Folds one 64-byte block into the MD5 state. */
+static void st_md5_block(uint32_t st[4], const uint8_t block[64]) {
   static const uint32_t k_s[64] = {
       7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
       5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
@@ -473,63 +481,70 @@ static void st_md5_digest(const uint8_t *msg, size_t len, uint8_t out16[16]) {
       0x289b7ec6U, 0xeaa127faU, 0xd4ef3085U, 0x04881d05U, 0xd9d4d039U, 0xe6db99e5U, 0x1fa27cf8U, 0xc4ac5665U,
       0xf4292244U, 0x432aff97U, 0xab9423a7U, 0xfc93a039U, 0x655b59c3U, 0x8f0ccc92U, 0xffeff47dU, 0x85845dd1U,
       0x6fa87e4fU, 0xfe2ce6e0U, 0xa3014314U, 0x4e0811a1U, 0xf7537e82U, 0xbd3af235U, 0x2ad7d2bbU, 0xeb86d391U};
-  uint32_t a0 = 0x67452301U, b0 = 0xefcdab89U, c0 = 0x98badcfeU, d0 = 0x10325476U;
-  size_t total_blocks = ((len + 8U) / 64U) + 1U;
-  uint64_t bit_len = (uint64_t)len * 8ULL;
-  for (size_t blk = 0U; blk < total_blocks; blk++) {
-    uint8_t chunk[64];
-    memset(chunk, 0, sizeof(chunk));
-    size_t off = blk * 64U;
-    for (size_t j = 0U; j < 64U; j++) {
-      if (off + j < len) {
-        chunk[j] = msg[off + j];
-      } else if (off + j == len) {
-        chunk[j] = 0x80U;
-      }
-    }
-    if (blk + 1U == total_blocks) {
-      for (size_t j = 0U; j < 8U; j++) {
-        chunk[56U + j] = (uint8_t)((bit_len >> (j * 8U)) & 0xFFU);
-      }
-    }
-    uint32_t m32[16];
-    for (size_t j = 0U; j < 16U; j++) {
-      m32[j] = (uint32_t)chunk[j * 4U] | ((uint32_t)chunk[j * 4U + 1U] << 8U) |
-               ((uint32_t)chunk[j * 4U + 2U] << 16U) | ((uint32_t)chunk[j * 4U + 3U] << 24U);
-    }
-    uint32_t a = a0, b = b0, c = c0, d = d0;
-    for (uint32_t i = 0U; i < 64U; i++) {
-      uint32_t f, g;
-      if (i < 16U) {
-        f = (b & c) | ((~b) & d);
-        g = i;
-      } else if (i < 32U) {
-        f = (d & b) | ((~d) & c);
-        g = (5U * i + 1U) & 15U;
-      } else if (i < 48U) {
-        f = b ^ c ^ d;
-        g = (3U * i + 5U) & 15U;
-      } else {
-        f = c ^ (b | (~d));
-        g = (7U * i) & 15U;
-      }
-      uint32_t tmp = d;
-      d = c;
-      c = b;
-      uint32_t x = a + f + k_t[i] + m32[g];
-      uint32_t s = k_s[i];
-      b = b + ((x << s) | (x >> (32U - s)));
-      a = tmp;
-    }
-    a0 += a; b0 += b; c0 += c; d0 += d;
+  uint32_t m32[16];
+  for (size_t j = 0U; j < 16U; j++) {
+    m32[j] = (uint32_t)block[j * 4U] | ((uint32_t)block[j * 4U + 1U] << 8U) |
+             ((uint32_t)block[j * 4U + 2U] << 16U) | ((uint32_t)block[j * 4U + 3U] << 24U);
   }
-  uint32_t st[4] = {a0, b0, c0, d0};
+  uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+  for (uint32_t i = 0U; i < 64U; i++) {
+    uint32_t f, g;
+    if (i < 16U) {
+      f = (b & c) | ((~b) & d);
+      g = i;
+    } else if (i < 32U) {
+      f = (d & b) | ((~d) & c);
+      g = (5U * i + 1U) & 15U;
+    } else if (i < 48U) {
+      f = b ^ c ^ d;
+      g = (3U * i + 5U) & 15U;
+    } else {
+      f = c ^ (b | (~d));
+      g = (7U * i) & 15U;
+    }
+    uint32_t tmp = d;
+    d = c;
+    c = b;
+    uint32_t x = a + f + k_t[i] + m32[g];
+    uint32_t s = k_s[i];
+    b = b + ((x << s) | (x >> (32U - s)));
+    a = tmp;
+  }
+  st[0] += a;
+  st[1] += b;
+  st[2] += c;
+  st[3] += d;
+}
+
+/* The digest of a message of `total_len` bytes whose leading whole blocks are folded into `st` and whose last
+ * `tail_len` bytes (fewer than 64) are `tail`. `st` is left as it was, so more bytes may follow. */
+static void st_md5_finish(const uint32_t st[4], const uint8_t *tail, size_t tail_len, uint64_t total_len,
+                          uint8_t out16[16]) {
+  uint32_t fin[4] = {st[0], st[1], st[2], st[3]};
+  uint8_t pad[128];
+  memset(pad, 0, sizeof(pad));
+  if (tail_len > 0U) memcpy(pad, tail, tail_len);
+  pad[tail_len] = 0x80U;
+  /* The length takes the last eight bytes of a block: a tail of 56 bytes or more needs a second one. */
+  size_t padded = tail_len < 56U ? 64U : 128U;
+  uint64_t bit_len = total_len * 8ULL;
+  for (size_t j = 0U; j < 8U; j++) pad[padded - 8U + j] = (uint8_t)((bit_len >> (j * 8U)) & 0xFFU);
+  st_md5_block(fin, pad);
+  if (padded == 128U) st_md5_block(fin, pad + 64U);
   for (size_t i = 0U; i < 4U; i++) {
-    out16[i * 4U] = (uint8_t)(st[i] & 0xFFU);
-    out16[i * 4U + 1U] = (uint8_t)((st[i] >> 8U) & 0xFFU);
-    out16[i * 4U + 2U] = (uint8_t)((st[i] >> 16U) & 0xFFU);
-    out16[i * 4U + 3U] = (uint8_t)((st[i] >> 24U) & 0xFFU);
+    out16[i * 4U] = (uint8_t)(fin[i] & 0xFFU);
+    out16[i * 4U + 1U] = (uint8_t)((fin[i] >> 8U) & 0xFFU);
+    out16[i * 4U + 2U] = (uint8_t)((fin[i] >> 16U) & 0xFFU);
+    out16[i * 4U + 3U] = (uint8_t)((fin[i] >> 24U) & 0xFFU);
   }
+}
+
+static void st_md5_digest(const uint8_t *msg, size_t len, uint8_t out16[16]) {
+  uint32_t st[4];
+  st_md5_init(st);
+  size_t whole = len - (len % 64U);
+  for (size_t off = 0U; off < whole; off += 64U) st_md5_block(st, msg + off);
+  st_md5_finish(st, len > whole ? msg + whole : NULL, len - whole, (uint64_t)len, out16);
 }
 
 static void st_sbuf_put_pct_enc(femu_sbuf_t *b, femu_slice_t s) {
@@ -3155,6 +3170,8 @@ typedef struct {
   const char *ac_operation;
   femu_slice_t ac_bucket, ac_name;
   femu_appcheck_storage_admission_t ac;
+  /* The origin that started the cancelled session a 499 answers for (strict; empty: none). */
+  femu_slice_t session_origin;
   bool owner;
   femu_cel_auth_t auth;
   femu_slice_t raw_auth;
@@ -4732,6 +4749,18 @@ static femu_storage_upload_t *se_find_session(se_ctx_t *c, bool gcs, femu_slice_
 
 /* Whether this request may act on resumable session `u` (reference `AdmittedApp::may_continue`); otherwise the
  * refusal has been written. */
+/* The session `id` whichever bucket it belongs to (the dialects kept apart as in `se_find_session`): the JSON API
+ * judges a session's phase before the bucket its URL names. */
+static femu_storage_upload_t *se_find_session_anywhere(se_ctx_t *c, bool gcs, femu_slice_t id) {
+  if (id.len == 0U) return NULL;
+  for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    femu_storage_upload_t *u = &c->svc->uploads[i];
+    if (u->state == FEMU_ST_UPLOAD_FREE || (!c->strict && u->is_gcs != gcs) || u->upload_id_len != id.len) continue;
+    if (femu_ct_slice_eq(femu_slice_from_bytes((const uint8_t *)u->upload_id, u->upload_id_len), id)) return u;
+  }
+  return NULL;
+}
+
 static bool se_ac_may_continue(se_ctx_t *c, const femu_storage_upload_t *u) {
   if (femu_appcheck_storage_may_continue(&c->ac, u->ac_bound, u->ac_app_id, u->ac_epoch)) return true;
   (void)femu_appcheck_storage_foreign_session(c->ac_gcs, c->arena, c->status, c->reason, c->ct, c->body);
@@ -5823,6 +5852,7 @@ typedef struct {
 static bool se_session_declared(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, se_hashes_t *out);
 static void se_session_expect(femu_storage_upload_t *u, const se_hashes_t *h);
 static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool gcs);
+static size_t se_multipart_part_count(femu_slice_t body, femu_slice_t boundary);
 
 /* Opens a session holding the target, the metadata document and the starter's credentials. */
 static femu_storage_upload_t *se_open_session(se_ctx_t *c,
@@ -5904,6 +5934,15 @@ static const char *se_fb_session_status(const femu_storage_upload_t *u) {
   return u->state == FEMU_ST_UPLOAD_CANCELLED ? "cancelled" : "final";
 }
 
+/* The 499 of a cancelled JSON API session, answered for the origin that started it (reference `gcs_upload`,
+ * `gcs_resumable_put`: `upload_origin`; `storage_server::serve` keeps it though the request names none). */
+static bool se_session_cancelled(se_ctx_t *c, const femu_storage_upload_t *u) {
+  if (c->strict && u->origin_len > 0U) {
+    c->session_origin = femu_slice_from_bytes((const uint8_t *)u->origin, u->origin_len);
+  }
+  return se_client_closed_request(c);
+}
+
 static bool se_has_command(femu_slice_t commands, const char *want) {
   size_t p = 0U;
   while (p <= commands.len) {
@@ -5948,6 +5987,15 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     (void)femu_sbuf_puts(&url, "&upload_protocol=resumable");
     femu_slice_t url_sl;
     if (id.ptr == NULL || !femu_sbuf_finish_arena(&url, &url_sl)) return se_oom(c);
+    if (c->strict) {
+      /* Production's start (recorded, lean-v5; reference `fb_upload`): the granularity is 262144, the control URL
+       * repeats the session URL and there is no `x-gupload-uploadid`. */
+      se_hdr_out(c, "x-goog-upload-chunk-granularity", femu_slice_from_cstr("262144"));
+      se_hdr_out(c, "x-goog-upload-control-url", url_sl);
+      se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("active"));
+      se_hdr_out(c, "x-goog-upload-url", url_sl);
+      return se_plain_text(c, 200U, "");
+    }
     se_hdr_out(c, "x-goog-upload-chunk-granularity", femu_slice_from_cstr("10000"));
     se_hdr_out(c, "x-goog-upload-control-url", femu_slice_from_cstr(""));
     se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("active"));
@@ -5956,34 +6004,47 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     return se_plain_text(c, 200U, "");
   }
 
+  /* A command names its session by `upload_id` alone (reference `fb_upload`); one that names none of this bucket is
+   * not found. */
   femu_slice_t id = femu_slice_from_cstr("");
-  if (!se_q(c, "upload_id", &id) || id.len == 0U || !has_name) return se_plain_status(c, 400U);
+  if (!se_q(c, "upload_id", &id)) return se_plain_status(c, 400U);
   femu_storage_upload_t *u = se_find_session(c, false, id, bucket);
   if (u == NULL) return se_plain_status(c, 404U);
   if (!se_ac_may_continue(c, u)) return true;
 
   if (se_has_command(command, "query")) {
+    if (c->strict) {
+      /* Recorded (lean-v5; reference `fb_resumable_command`): an active session answers its granularity and the bytes
+       * it holds, a cancelled one only its status, all with an empty body. */
+      if (u->state == FEMU_ST_UPLOAD_ACTIVE) {
+        se_hdr_out(c, "x-goog-upload-chunk-granularity", femu_slice_from_cstr("262144"));
+      }
+      if (u->state != FEMU_ST_UPLOAD_CANCELLED) {
+        se_hdr_out(c, "x-goog-upload-size-received", se_fmt(c, "%zu", u->received));
+      }
+      se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr(se_fb_session_status(u)));
+      return se_plain_text(c, 200U, "");
+    }
     se_hdr_out(c, "x-goog-upload-size-received", se_fmt(c, "%zu", u->received));
     se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr(se_fb_session_status(u)));
     return se_plain_status(c, 200U);
   }
   if (se_has_command(command, "cancel")) {
-    if (u->state == FEMU_ST_UPLOAD_FINAL) return se_plain_text(c, 400U, "Upload has already been finalized.");
+    /* A session that finished, one the rules refused included, says so (recorded, stage 3 v9; reference
+     * `cancel_upload`); a cancelled one cancels again. */
+    if (u->state == FEMU_ST_UPLOAD_FINAL || u->state == FEMU_ST_UPLOAD_DENIED) {
+      return se_plain_text(c, 400U, "Upload has already been finalized.");
+    }
     se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
+    if (c->strict) {
+      se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("cancelled"));
+      return se_plain_text(c, 200U, "");
+    }
     return se_plain_status(c, 200U);
   }
   bool uploading = se_has_command(command, "upload");
   bool finalizing = se_has_command(command, "finalize");
   if (!uploading && !finalizing) return se_plain_status(c, 400U);
-  if (u->state == FEMU_ST_UPLOAD_DENIED) {
-    se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
-    return se_plain_status(c, 403U);
-  }
-  if (u->state == FEMU_ST_UPLOAD_FINAL && !uploading) {
-    se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
-    return se_plain_status(c, 200U);
-  }
-  if (u->state != FEMU_ST_UPLOAD_ACTIVE) return se_plain_status(c, 400U);
   if (uploading) {
     femu_slice_t raw_offset = femu_slice_from_cstr("0");
     uint64_t offset = 0ULL;
@@ -5991,6 +6052,14 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
         !femu_svc_parse_u64_strict(trim_ascii_ws(raw_offset), &offset)) {
       return se_fb_err(c, 400U, femu_slice_from_cstr("invalid X-Goog-Upload-Offset header"));
     }
+    /* A chunk into a session that has ended is the bare 400, however it ended and whether or not the request also
+     * finalizes (reference `append_upload_owned`: `UploadFinalized`). The emulator profile keeps replaying the
+     * refusal of a session the rules refused. */
+    if (u->state == FEMU_ST_UPLOAD_DENIED && !c->strict) {
+      se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
+      return se_plain_status(c, 403U);
+    }
+    if (u->state != FEMU_ST_UPLOAD_ACTIVE) return se_plain_status(c, 400U);
     if (offset != (uint64_t)u->received) {
       /* Production (recorded, lean-v5) answers a chunk at the wrong offset with this text. */
       if (c->strict) {
@@ -6004,6 +6073,15 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     if (!upload_append_bytes(c->svc, u, c->req->body, &over_budget)) {
       return over_budget ? se_fb_err(c, 413U, femu_slice_from_cstr("object too large")) : se_oom(c);
     }
+  } else if (u->state == FEMU_ST_UPLOAD_DENIED) {
+    /* A repeated finalize answers with the outcome of the first one. */
+    se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
+    return se_plain_status(c, 403U);
+  } else if (u->state == FEMU_ST_UPLOAD_FINAL) {
+    se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
+    return se_plain_status(c, 200U);
+  } else if (u->state != FEMU_ST_UPLOAD_ACTIVE) {
+    return se_plain_status(c, 400U);
   }
   if (!finalizing) {
     se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("active"));
@@ -6055,12 +6133,26 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
                                           (const char *)content_type.ptr));
     }
     const femu_json_val_t *doc = NULL;
-    if (!parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes) ||
-        !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+    bool split = parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes);
+    if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+      if (c->strict) {
+        /* Production (recorded, lean-v5; reference `fb_upload`): a body that is not two parts is a plain-text 400,
+         * metadata that is not JSON is a JSON 400. */
+        if (!split && se_multipart_part_count(c->req->body, boundary) != 2U) {
+          return se_plain_text(c, 400U, "Multipart body does not contain 2 or 3 parts.");
+        }
+        if (split) return se_fb_err(c, 400U, femu_slice_from_cstr("Invalid metadata input."));
+      }
       return se_html_text(c, 400U, femu_slice_from_cstr("Unexpected number of parts in request body"));
     }
     const char *refusal = se_apply_patch(c, &m, doc, false, false);
     if (refusal != NULL) return se_fb_err(c, 400U, femu_slice_from_cstr(refusal));
+    /* Production types the object by its data part when the metadata names no type (recorded, lean-v5). */
+    const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
+    if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) && media_ct.len > 0U && media_ct.len <= 255U &&
+        se_header_safe(media_ct)) {
+      m.content_type = media_ct;
+    }
   } else if (content_type.len > 0U && content_type.len <= 255U && se_header_safe(content_type)) {
     m.content_type = content_type;
   }
@@ -6082,6 +6174,72 @@ static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
 static bool se_gcs_parse_error(se_ctx_t *c) {
   return se_prod_gcs_err(c, 400U, femu_slice_from_cstr("metadata JSON: the body is not a JSON document"), "invalid",
                          NULL, NULL);
+}
+
+/* The JSON API's answer to a metadata body that is not JSON on the object and bucket routes (reference
+ * `gcs_parse_error`): production's parser words the one recorded body, `{` (stage 3 v9, both profiles); every other
+ * malformed body keeps the parser-neutral message. */
+static bool se_gcs_body_parse_error(se_ctx_t *c) {
+  if (se_is(trim_ascii_ws(c->req->body), "{")) {
+    return se_prod_gcs_err(
+        c, 400U, femu_slice_from_cstr("Parse Error: Unexpected end of string. Expected an object key or }.\n\n^"),
+        "invalid", NULL, NULL);
+  }
+  return se_gcs_parse_error(c);
+}
+
+/* --- Multipart refusals (strict) --- */
+
+/* The delimiter line at or after `from` that starts a line: the delimiter followed by a line break or the end, or by
+ * `--`, optional blanks and a line break or the end (reference `find_delimiter`). */
+static bool se_find_delimiter(femu_slice_t body, size_t from, const uint8_t *delim, size_t dlen, size_t *out_pos) {
+  for (size_t pos = from; pos + dlen <= body.len; pos++) {
+    if (pos != 0U && body.ptr[pos - 1U] != '\n') continue;
+    if (memcmp(body.ptr + pos, delim, dlen) != 0) continue;
+    size_t after = pos + dlen;
+    bool line_end = after == body.len || body.ptr[after] == '\r' || body.ptr[after] == '\n';
+    if (!line_end && after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') {
+      size_t q = after + 2U;
+      while (q < body.len && (body.ptr[q] == ' ' || body.ptr[q] == '\t')) q++;
+      line_end = q == body.len || body.ptr[q] == '\r' || body.ptr[q] == '\n';
+    }
+    if (line_end) {
+      *out_pos = pos;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* How many parts a multipart body has before its closing delimiter; 0 when the delimiters do not split it (reference
+ * `split_multipart_parts`, whose failure `parse_multipart` reports as zero parts). */
+static size_t se_multipart_part_count(femu_slice_t body, femu_slice_t boundary) {
+  uint8_t delim[80];
+  if (boundary.len > sizeof(delim) - 2U) return 0U;
+  delim[0] = '-';
+  delim[1] = '-';
+  memcpy(delim + 2U, boundary.ptr, boundary.len);
+  size_t dlen = 2U + boundary.len, cursor = 0U, count = 0U;
+  if (!se_find_delimiter(body, 0U, delim, dlen, &cursor)) return 0U;
+  for (;;) {
+    size_t after = cursor + dlen;
+    if (after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') return count;
+    if (!se_find_delimiter(body, after, delim, dlen, &cursor)) return 0U;
+    count++;
+  }
+}
+
+/* The text after the brace when a metadata part is `{` and one bare word (reference `bare_word_after_brace`). */
+static bool se_bare_word_after_brace(femu_slice_t text, femu_slice_t *out_word) {
+  text = trim_ascii_ws(text);
+  if (text.len < 2U || text.ptr[0] != '{') return false;
+  for (size_t i = 1U; i < text.len; i++) {
+    uint8_t ch = text.ptr[i];
+    bool word = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    if (!word) return false;
+  }
+  *out_word = femu_slice_from_bytes(text.ptr + 1U, text.len - 1U);
+  return true;
 }
 
 /* --- JSON API Preconditions (strict) ---
@@ -6465,6 +6623,30 @@ static void se_digests(femu_slice_t bytes, uint8_t md5[16], uint8_t crc[4]) {
   crc[3] = (uint8_t)sum;
 }
 
+/* The MD5 and big-endian CRC32C of the bytes a session holds (reference `upload_running_hashes`, `PendingUpload`'s
+ * digests). The session keeps the MD5 state of the whole blocks and the CRC32C it has already folded, so each byte
+ * is hashed once however many chunks and status queries there are; the result equals `se_digests` of the bytes.
+ * A session's bytes only grow while it lives, and a reused slot starts zeroed, so the folded lengths never exceed
+ * `received`. */
+static void se_session_digests(femu_storage_upload_t *u, uint8_t md5[16], uint8_t crc[4]) {
+  if (u->run_md5_len == 0U) st_md5_init(u->run_md5);
+  if (u->run_crc_len == 0U) u->run_crc32c = 0U;
+  while (u->received - u->run_md5_len >= 64U) {
+    st_md5_block(u->run_md5, u->buf + u->run_md5_len);
+    u->run_md5_len += 64U;
+  }
+  size_t tail = u->received - u->run_md5_len;
+  st_md5_finish(u->run_md5, tail > 0U ? u->buf + u->run_md5_len : NULL, tail, (uint64_t)u->received, md5);
+  if (u->received > u->run_crc_len) {
+    u->run_crc32c = femu_crc32c_update(u->run_crc32c, u->buf + u->run_crc_len, u->received - u->run_crc_len);
+    u->run_crc_len = u->received;
+  }
+  crc[0] = (uint8_t)(u->run_crc32c >> 24U);
+  crc[1] = (uint8_t)(u->run_crc32c >> 16U);
+  crc[2] = (uint8_t)(u->run_crc32c >> 8U);
+  crc[3] = (uint8_t)u->run_crc32c;
+}
+
 /* The declared checksums (see `se_declared_hashes`) held against `bytes` (reference `verify_hashes`). `false` after
  * the 400 production answers. */
 static bool se_hashes_verified(se_ctx_t *c, const femu_json_val_t *meta, femu_slice_t bytes) {
@@ -6543,7 +6725,7 @@ static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool g
   }
   se_session_expect(u, &declared);
   uint8_t md5[16], crc[4];
-  se_digests(femu_slice_from_bytes(u->buf, u->received), md5, crc);
+  se_session_digests(u, md5, crc);
   const char *kind = NULL;
   femu_slice_t want = femu_slice_from_bytes(NULL, 0U), got = femu_slice_from_bytes(NULL, 0U);
   if (u->has_expected_md5 && memcmp(u->expected_md5, md5, 16U) != 0) {
@@ -6578,7 +6760,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (get && se_is_unreadable_name(name)) return se_gcs_no_such_object(c, bucket, name, media);
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
   const femu_json_val_t *doc = NULL;
-  if (!get && !del && !se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  if (!get && !del && !se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
   if (get) {
     if (!se_generation_param(c, &has_gen, &gen)) return true;
     /* A generation by number may be a noncurrent one of a versioned bucket (reference `gcs_object` GET). */
@@ -6657,7 +6839,7 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
   const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT"), false);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
@@ -6929,7 +7111,7 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
   if (!se_bucket_conf(c, bucket, &conf)) return se_oom(c);
   if (patch || create) {
     const femu_json_val_t *doc = NULL;
-    if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+    if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
     if (doc->kind != FEMU_JSON_OBJECT) {
       return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid JSON payload"), "invalid");
     }
@@ -6987,7 +7169,7 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
 /* `POST /storage/v1/b?project=...` (`buckets.insert`, strict): the body names the bucket. */
 static bool se_gcs_bucket_create(se_ctx_t *c) {
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
   const femu_json_val_t *name =
       doc->kind == FEMU_JSON_OBJECT ? femu_json_object_get(doc, femu_slice_from_cstr("name")) : NULL;
   if (name == NULL || name->kind != FEMU_JSON_STRING) return se_gcs_err(c, 400U, femu_slice_from_cstr("Required"), "required");
@@ -6996,14 +7178,14 @@ static bool se_gcs_bucket_create(se_ctx_t *c) {
 
 /* --- JSON API Dialect: Uploads --- */
 
-static bool se_gcs_incomplete(se_ctx_t *c, const femu_storage_upload_t *u) {
+static bool se_gcs_incomplete(se_ctx_t *c, femu_storage_upload_t *u) {
   if (u->received > 0U) {
     se_hdr_out(c, "range", se_fmt(c, "bytes=0-%zu", u->received - 1U));
     /* Strict: the checksums of the bytes held (reference `running_hashes`; production sends them with every 308 that
      * names a range, lean-v5). */
     if (c->strict) {
       uint8_t md5[16], crc[4];
-      se_digests(femu_slice_from_bytes(u->buf, u->received), md5, crc);
+      se_session_digests(u, md5, crc);
       femu_slice_t crc_text;
       if (femu_base64_std_encode(femu_slice_from_bytes(crc, 4U), c->arena, &crc_text) != FEMU_CRYPTO_OK) return se_oom(c);
       se_hdr_out(c, "x-goog-running-hash", se_fmt(c, "crc32c=%.*s", (int)crc_text.len, (const char *)crc_text.ptr));
@@ -7021,10 +7203,13 @@ static bool se_gcs_incomplete(se_ctx_t *c, const femu_storage_upload_t *u) {
 }
 
 static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t id) {
+  /* Reference `gcs_resumable_put`: the app that started the session, then the `Content-Range`, then the session's
+   * phase, and only then the bucket the URL names. */
   femu_storage_upload_t *u = se_find_session(c, true, id, bucket);
+  bool own_bucket = u != NULL;
+  if (!own_bucket) u = se_find_session_anywhere(c, true, id);
   if (u == NULL) return se_plain_status(c, 404U);
   if (!se_ac_may_continue(c, u)) return true;
-  if (u->state == FEMU_ST_UPLOAD_CANCELLED) return se_client_closed_request(c);
   femu_slice_t range = femu_slice_from_cstr("");
   bool has_range = se_hdr(c, "content-range", &range);
   bool probe = false, star_zero = false, has_total = false;
@@ -7035,7 +7220,15 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
       !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total)) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("invalid Content-Range header"), "invalid");
   }
-  if (u->state == FEMU_ST_UPLOAD_FINAL && (probe || star_zero)) {
+  /* A cancelled session answers 499 to a status query and to a chunk alike (recorded); only a finalized session has
+   * an object to report, and a chunk sent into any other ended session is the bare 400. */
+  if (u->state == FEMU_ST_UPLOAD_CANCELLED) return se_session_cancelled(c, u);
+  bool status_check = has_range && (probe || star_zero);
+  if (u->state == FEMU_ST_UPLOAD_DENIED || (u->state == FEMU_ST_UPLOAD_FINAL && !status_check)) {
+    return se_plain_status(c, 400U);
+  }
+  if (!own_bucket) return se_plain_status(c, 404U);
+  if (u->state == FEMU_ST_UPLOAD_FINAL) {
     se_obj_meta_t stored;
     bool found = false;
     if (!se_load(c, bucket, femu_slice_from_bytes((const uint8_t *)u->obj_name, u->obj_name_len), &stored, &found)) {
@@ -7043,7 +7236,6 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     }
     return found ? se_reply_gcs_object(c, &stored) : se_plain_status(c, 404U);
   }
-  if (u->state != FEMU_ST_UPLOAD_ACTIVE) return se_plain_status(c, 400U);
   bool finalize = !has_range;
   if (open_ended) {
     if (start != (uint64_t)u->received) {
@@ -7093,8 +7285,13 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     femu_storage_upload_t *u = se_find_session(c, true, id, bucket);
     if (u == NULL) return se_plain_status(c, 404U);
     if (!se_ac_may_continue(c, u)) return true;
+    /* A session that finished is not cancelled (reference `cancel_upload`: `UploadFinalized`); a cancelled one
+     * answers the 499 again. */
+    if (u->state == FEMU_ST_UPLOAD_FINAL || u->state == FEMU_ST_UPLOAD_DENIED) {
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("upload already finalized"), "invalid");
+    }
     if (u->state == FEMU_ST_UPLOAD_ACTIVE) se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
-    return se_client_closed_request(c);
+    return se_session_cancelled(c, u);
   }
   if (se_is(method, "PUT") || has_id) {
     if (!has_id) return se_plain_status(c, 400U);
@@ -7112,9 +7309,35 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   } else if (se_is(upload_type, "multipart")) {
     femu_slice_t boundary, meta_part, media_ct;
     (void)se_hdr(c, "content-type", &content_type);
-    if (!extract_multipart_boundary(content_type, &boundary) ||
-        !parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes) ||
-        !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+    bool bounded = extract_multipart_boundary(content_type, &boundary);
+    bool split = bounded && parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes);
+    if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+      if (c->strict && bounded && !split) {
+        /* Production (recorded, lean-v4; reference `gcs_upload`): a body that is not two parts is
+         * `invalidPayloadSize` with the part count. */
+        size_t parts = se_multipart_part_count(c->req->body, boundary);
+        if (parts != 2U) {
+          return se_gcs_err(c, 400U, se_fmt(c, "Payload size invalid. Expected 2-3 payloads. Actual size: %zu", parts),
+                            "invalidPayloadSize");
+        }
+      }
+      femu_slice_t word;
+      if (c->strict && split && se_bare_word_after_brace(meta_part, &word)) {
+        /* The one malformed metadata part recorded (lean-v4, lean-v5: `{invalid-json`): the JSON API parser's
+         * message, typed `text/html`, with the text after the brace and a caret under its end. */
+        femu_sbuf_t caret;
+        femu_sbuf_init(&caret, c->arena, 96U + 2U * word.len);
+        (void)femu_sbuf_puts(&caret, "Parse Error: Unexpected end of string. Expected : between key:value pair.\n");
+        (void)femu_sbuf_put(&caret, word.ptr, word.len);
+        (void)femu_sbuf_put_byte(&caret, (uint8_t)'\n');
+        for (size_t i = 0U; i < word.len; i++) (void)femu_sbuf_put_byte(&caret, (uint8_t)' ');
+        (void)femu_sbuf_put_byte(&caret, (uint8_t)'^');
+        femu_slice_t message;
+        if (!femu_sbuf_finish_arena(&caret, &message)) return se_oom(c);
+        (void)se_prod_gcs_err(c, 400U, message, "invalid", NULL, NULL);
+        *c->ct = "text/html; charset=UTF-8";
+        return true;
+      }
       return se_fb_err(c, 400U, femu_slice_from_cstr("Unexpected number of parts in request body"));
     }
     content_type = femu_slice_from_cstr("");
@@ -7144,6 +7367,12 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     femu_storage_upload_t *u = se_open_session(c, true, bucket, name, content_type, trim_ascii_ws(c->req->body));
     if (u == NULL) return se_gcs_err(c, 429U, femu_slice_from_cstr("too many uploads in progress"), "rateLimitExceeded");
     se_session_expect(u, &declared);
+    /* Strict keeps the starter's origin for the session's 499 (reference `set_upload_origin`); one that does not fit
+     * is not kept. */
+    femu_slice_t starter_origin = femu_slice_from_cstr("");
+    if (c->strict && se_hdr(c, "origin", &starter_origin) && se_header_safe(starter_origin)) {
+      (void)se_slot_set_text(u->origin, sizeof(u->origin), &u->origin_len, starter_origin);
+    }
     se_hdr_out(c, "location",
                se_fmt(c, "http://%.*s/upload/storage/v1/b/%.*s/o?%.*s&upload_id=%s", (int)c->host.len,
                       (const char *)c->host.ptr, (int)bucket.len, (const char *)bucket.ptr,
@@ -7531,17 +7760,20 @@ static bool se_xml_read_admitted(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
 /* `GET /{bucket}/{object}`: the official emulator serves any such path as that object's bytes; strict first admits
  * the caller as production would. */
 static bool se_xml_style_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  /* `alt=media` types a missing object's answer as the JSON API's media read does (reference `xml_style_get`). */
+  femu_slice_t alt = femu_slice_from_cstr("");
+  bool media = se_q(c, "alt", &alt) && se_is(alt, "media");
   if (c->strict) {
     /* A name Cloud Storage cannot hold is not found before any permission check (reference `xml_style_get`). */
     if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) {
-      return se_gcs_no_such_object(c, bucket, name, false);
+      return se_gcs_no_such_object(c, bucket, name, media);
     }
     if (!se_xml_read_admitted(c, bucket, name)) return true;
   }
   se_obj_meta_t m;
   bool found = false;
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
-  if (!found) return se_gcs_no_such_object(c, bucket, name, false);
+  if (!found) return se_gcs_no_such_object(c, bucket, name, media);
   return se_send_media(c, &m);
 }
 
@@ -8324,7 +8556,12 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
     se_hdr_out(&c, "vary", femu_slice_from_cstr("Origin"));
   }
-  if (json_api_cors && has_origin) se_json_api_cors(&c, origin);
+  /* A cancelled session's 499 is answered for the origin that started it, whatever this request names. */
+  if (json_api_cors && *c.status == 499U && c.session_origin.len > 0U) {
+    se_json_api_cors(&c, c.session_origin);
+  } else if (json_api_cors && has_origin) {
+    se_json_api_cors(&c, origin);
+  }
   if (bucket_cors != NULL) se_apply_bucket_cors(&c, bucket_cors, has_origin, origin, cors_route.firebase);
   return true;
 }
