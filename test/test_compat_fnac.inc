@@ -9,6 +9,10 @@
   X(test_compat_fnac_stream_refusals_and_limits) \
   X(test_compat_fnac_accept_event_stream_rule)   \
   X(test_compat_fnac_stream_policy_pairwise)     \
+  X(test_compat_fnac_stream_head_fields)         \
+  X(test_compat_fnac_stream_body_framing)        \
+  X(test_compat_fnac_stream_size_edges)          \
+  X(test_compat_fnac_stream_request_edges)       \
   X(test_compat_fnac_admin_verify_verdicts)      \
   X(test_compat_fnac_admin_verify_frames)        \
   X(test_compat_fnac_admin_verify_through_runner) \
@@ -185,6 +189,29 @@ static const char kFnacIndexMjs[] =
     "  let i = 0;\n"
     "  const pump = () => { while (i < total) { i += 1; if (!res.write(chunk)) { res.once('drain', pump); return; } } res.end(); };\n"
     "  pump();\n"
+    "});\n"
+    /* Writes the exact bytes of a plan to the runner's socket: `parts` of base64 text or `size` bytes of `fill`, each
+       after `waitMs`, then holds the connection open `holdMs` and closes it. The proxy sees an upstream answer no
+       `res` method can produce (blank and non-text field values, split framing, exact sizes). */
+    "export const raw = http(async (req, res) => {\n"
+    "  const sock = res.socket;\n"
+    "  const closed = new Promise((resolve) => sock.once('close', resolve));\n"
+    "  const write = (buf) => sock.destroyed ? Promise.resolve() :\n"
+    "    new Promise((resolve) => { if (sock.write(buf)) resolve(); else { sock.once('drain', resolve); closed.then(resolve); } });\n"
+    "  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n"
+    "  for (const part of req.body.parts) {\n"
+    "    if (part.waitMs) await wait(part.waitMs);\n"
+    "    if (part.b64 !== undefined) await write(Buffer.from(part.b64, 'base64'));\n"
+    "    if (part.size) {\n"
+    "      const block = Buffer.alloc(1024 * 1024, part.fill || 'a');\n"
+    "      for (let left = part.size; left > 0 && !sock.destroyed; left -= block.length) {\n"
+    "        await write(left >= block.length ? block : block.subarray(0, left));\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  if (req.body.holdMs) await Promise.race([wait(req.body.holdMs), closed]);\n"
+    "  sock.end();\n"
+    "  await closed;\n"
     "});\n";
 
 static bool fnac_start(femu_server_t *srv, char *fn_dir, size_t fn_dir_cap) {
@@ -571,9 +598,31 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_accept_event_stream_rule(void) {
       {"Accept: text/event-streams\r\n", false},
       {"Accept: application/json\r\n", false},
       {"", false},
+      {"Accept:\r\n", false},
+      /* The `q` grammar of Rust's `f64::from_str` at its edges: digits are `0` to `9` only, a fraction may be empty, an
+         exponent needs digits and takes one sign. */
+      {"Accept: text/event-stream;q=-9\r\n", false},
+      {"Accept: text/event-stream;q=/\r\n", true},
+      {"Accept: text/event-stream;q=0/\r\n", true},
+      {"Accept: text/event-stream;q=0:\r\n", true},
+      {"Accept: text/event-stream;q=-0.9\r\n", false},
+      {"Accept: text/event-stream;q=0./\r\n", true},
+      {"Accept: text/event-stream;q=0.:\r\n", true},
+      {"Accept: text/event-stream;q=0.\r\n", false},
+      {"Accept: text/event-stream;q=0e9\r\n", false},
+      {"Accept: text/event-stream;q=0e/\r\n", true},
+      {"Accept: text/event-stream;q=0e:\r\n", true},
+      {"Accept: text/event-stream;q=-1e+1\r\n", false},
+      {"Accept: text/event-stream;q=0e\r\n", true},
+      {"Accept: text/event-stream;q=0e+\r\n", true},
+      /* A field that is not text is skipped; visible ASCII and tabs are text. */
+      {"Accept: text/event-stream;a=\x80\r\n", false},
+      {"Accept: text/event-stream;a=~\r\n", true},
+      {"Accept: text/event-stream;a=\tb\r\n", true},
   };
   for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
-    int n = snprintf(req, sizeof(req), "GET /demo-fnac/us-central1/events HTTP/1.1\r\nHost: localhost\r\n%sConnection: close\r\n\r\n",
+    /* `Accept` comes last, so the field scan must reach the last field. */
+    int n = snprintf(req, sizeof(req), "GET /demo-fnac/us-central1/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n",
                      k_rows[i].accept);
     CHECK(n > 0 && (size_t)n < sizeof(req));
     int fd = m7_connect_loopback(fport);
@@ -672,6 +721,330 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_policy_pairwise(void) {
     CHECK(eof && fnac_status(resp) == 200U && strstr(resp, "data: second") != NULL);
     close(fd);
   }
+  fnac_stop(&srv, fn_dir);
+}
+
+/* --- The relay over exact upstream bytes (the `raw` fixture) --- */
+
+/* Appends one plan part to `plan` (a JSON array being built): `bytes` as base64 after `wait_ms`. */
+static void fnac_plan_bytes(char *plan, size_t cap, const char *bytes, size_t len, int wait_ms) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, len * 2U + 64U));
+  femu_slice_t b64 = femu_slice_from_cstr("");
+  CHECK(femu_base64_std_encode(femu_slice_from_bytes((const uint8_t *)bytes, len), &arena, &b64) == FEMU_CRYPTO_OK);
+  size_t used = strlen(plan);
+  int n = snprintf(plan + used, cap - used, "%s{\"waitMs\":%d,\"b64\":\"%.*s\"}", used > 0U ? "," : "", wait_ms,
+                   (int)b64.len, (const char *)b64.ptr);
+  CHECK(n > 0 && (size_t)n < cap - used);
+  femu_arena_destroy(&arena);
+}
+
+/* Appends `size` filler bytes to `plan`. */
+static void fnac_plan_fill(char *plan, size_t cap, size_t size) {
+  size_t used = strlen(plan);
+  int n = snprintf(plan + used, cap - used, "%s{\"size\":%zu}", used > 0U ? "," : "", size);
+  CHECK(n > 0 && (size_t)n < cap - used);
+}
+
+/* Opens a call of the `raw` fixture with `accept` (a full header line or "") that plays `plan` and holds the upstream
+ * connection `hold_ms` before closing it. Returns the client's socket. */
+static int fnac_raw_open(femu_server_t *srv, const char *accept, const char *plan, int hold_ms) {
+  static char body[8192], req[10240];
+  int n = snprintf(body, sizeof(body), "{\"parts\":[%s],\"holdMs\":%d}", plan, hold_ms);
+  CHECK(n > 0 && (size_t)n < sizeof(body));
+  fnac_post(req, sizeof(req), "raw", accept, body);
+  int fd = m7_connect_loopback(srv->bound_functions_port);
+  m7_send_all(srv, fd, req, strlen(req));
+  return fd;
+}
+
+/* Reads until EOF or `max_ms`, keeping the first `cap - 1` bytes in `buf` and counting all of them. */
+static size_t fnac_drain(femu_server_t *srv, int fd, char *buf, size_t cap, int max_ms, bool *out_eof) {
+  static char sink[1U << 20U];
+  uint64_t deadline = fnac_mono_ms() + (uint64_t)max_ms;
+  size_t total = 0U;
+  bool eof = false;
+  buf[0] = '\0';
+  while (!eof && fnac_mono_ms() < deadline) {
+    (void)femu_server_step(srv, 1);
+    for (;;) {
+      ssize_t r = read(fd, sink, sizeof(sink));
+      if (r > 0) {
+        if (total + 1U < cap) {
+          size_t keep = (size_t)r < cap - 1U - total ? (size_t)r : cap - 1U - total;
+          memcpy(buf + total, sink, keep);
+          buf[total + keep] = '\0';
+        }
+        total += (size_t)r;
+        continue;
+      }
+      if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) eof = true;
+      break;
+    }
+  }
+  *out_eof = eof;
+  return total;
+}
+
+/* How the proxy reads the head of a streamed answer (reference `forward_stream_body`: the first `Content-Type`,
+ * renderable as text, decides the event stream's checks; every `Content-Encoding` must be `identity`; values are taken
+ * without surrounding blanks, as `HeaderValue::to_str` renders them). A gzip-encoded event stream is refused with `502`;
+ * anything else is relayed as it came. */
+static FEMU_TEST_NOINLINE void test_compat_fnac_stream_head_fields(void) {
+  char fn_dir[256];
+  femu_server_t srv;
+  if (!fnac_start(&srv, fn_dir, sizeof(fn_dir))) return;
+  static char plan[4096], resp[65536];
+  static const struct {
+    const char *fields;
+    unsigned status;
+  } k_rows[] = {
+      /* An empty first `Content-Type` is the one that counts, and it is no event stream. */
+      {"Content-Type:\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\n", 200U},
+      /* A value of blanks only is empty. */
+      {"Content-Type: \t \r\nContent-Encoding: gzip\r\n", 200U},
+      /* Trailing blanks are not part of the value: `identity` is no encoding. */
+      {"Content-Type: text/event-stream\r\nContent-Encoding: identity \t\r\n", 200U},
+      {"Content-Type:text/event-stream\r\nContent-Encoding:gzip\r\n", 502U},
+      {"content-type: text/event-stream \r\ncontent-encoding: gzip\r\n", 502U},
+      /* A `Content-Type` that is not text is no event stream; visible ASCII and tabs are text. */
+      {"Content-Type: text/event-stream;a=\x80\r\nContent-Encoding: gzip\r\n", 200U},
+      {"Content-Type: text/event-stream;a=\x7f\r\nContent-Encoding: gzip\r\n", 200U},
+      {"Content-Type: text/event-stream;a=\x1f\r\nContent-Encoding: gzip\r\n", 200U},
+      {"Content-Type: text/event-stream;a=~\r\nContent-Encoding: gzip\r\n", 502U},
+      {"Content-Type: text/event-stream;a=\tb\r\nContent-Encoding: gzip\r\n", 502U},
+      {"Content-Type: text/event-stream;a= \r\nContent-Encoding: gzip\r\n", 502U},
+      /* A `Content-Encoding` that is not text counts as an encoding. */
+      {"Content-Type: text/event-stream\r\nContent-Encoding: identity\x80\r\n", 502U},
+      /* A field whose name only starts like `Content-Type` is another field. */
+      {"Content-Typex: text/event-stream\r\nContent-Encoding: gzip\r\n", 200U},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    char head[512];
+    int hn = snprintf(head, sizeof(head), "HTTP/1.1 200 OK\r\n%sConnection: close\r\n\r\ndata: x\n\n", k_rows[i].fields);
+    CHECK(hn > 0 && (size_t)hn < sizeof(head));
+    plan[0] = '\0';
+    fnac_plan_bytes(plan, sizeof(plan), head, (size_t)hn, 0);
+    int fd = fnac_raw_open(&srv, "Accept: text/event-stream\r\n", plan, 0);
+    bool eof = false;
+    (void)fnac_drain(&srv, fd, resp, sizeof(resp), 10000, &eof);
+    close(fd);
+    CHECK(eof);
+    CHECK(fnac_status(resp) == k_rows[i].status);
+    if (k_rows[i].status == 200U) CHECK(strcmp(m7_http_body((const uint8_t *)resp), "data: x\n\n") == 0);
+  }
+  fnac_stop(&srv, fn_dir);
+}
+
+/* How a streamed body ends (reference `forward_stream_body`): a `Content-Length` body is complete at its length even
+ * while the runner holds the connection, and its last byte arrives even when it comes alone; a close-delimited body
+ * forwards every byte as it comes; broken chunked framing ends the call before anything of it is forwarded; a chunk
+ * split anywhere, even between its CR and LF, is forwarded whole; a chunk that is still arriving counts toward the
+ * limit only with the bytes that arrived. */
+static FEMU_TEST_NOINLINE void test_compat_fnac_stream_body_framing(void) {
+  char fn_dir[256];
+  femu_server_t srv;
+  if (!fnac_start(&srv, fn_dir, sizeof(fn_dir))) return;
+  static char plan[8192], resp[65536], body[65536];
+  static const char kSse[] = "Accept: text/event-stream\r\n";
+  bool eof = false;
+
+  /* 1. `Content-Length: 10`, the tenth byte alone 300 ms later, the runner holding on for 4 s. */
+  static const char kLengthHead[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 10\r\n\r\ndata: a\n\n";
+  plan[0] = '\0';
+  fnac_plan_bytes(plan, sizeof(plan), kLengthHead, sizeof(kLengthHead) - 1U, 0);
+  fnac_plan_bytes(plan, sizeof(plan), "X", 1U, 300);
+  int fd = fnac_raw_open(&srv, kSse, plan, 4000);
+  (void)fnac_drain(&srv, fd, resp, sizeof(resp), 2500, &eof);
+  close(fd);
+  CHECK(eof);
+  CHECK(strcmp(m7_http_body((const uint8_t *)resp), "data: a\n\nX") == 0);
+
+  /* 2. Close-delimited: one byte alone reaches the caller before the runner ends. */
+  static const char kCloseHead[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: a\n\n";
+  plan[0] = '\0';
+  fnac_plan_bytes(plan, sizeof(plan), kCloseHead, sizeof(kCloseHead) - 1U, 0);
+  fnac_plan_bytes(plan, sizeof(plan), "Z", 1U, 300);
+  fd = fnac_raw_open(&srv, kSse, plan, 1200);
+  size_t n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, "data: a\n\nZ", 1000, &eof);
+  CHECK(!eof && strstr(resp, "data: a\n\nZ") != NULL);
+  n = fnac_read(&srv, fd, resp, sizeof(resp), n, NULL, 10000, &eof);
+  close(fd);
+  CHECK(eof);
+
+  /* 3. Broken chunk framing: nothing of the answer reaches the caller, and the call ends at once. */
+  static const char kChunkHead[] =
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+  plan[0] = '\0';
+  fnac_plan_bytes(plan, sizeof(plan), kChunkHead, sizeof(kChunkHead) - 1U, 0);
+  fnac_plan_bytes(plan, sizeof(plan), "zz\r\n", 4U, 100);
+  fd = fnac_raw_open(&srv, kSse, plan, 4000);
+  (void)fnac_drain(&srv, fd, resp, sizeof(resp), 2500, &eof);
+  close(fd);
+  CHECK(eof);
+  CHECK(strstr(resp, "zz") == NULL);
+
+  /* 4. A chunk split between its CR and its LF, then the last chunk: forwarded whole. */
+  plan[0] = '\0';
+  fnac_plan_bytes(plan, sizeof(plan), kChunkHead, sizeof(kChunkHead) - 1U, 0);
+  fnac_plan_bytes(plan, sizeof(plan), "5\r\nhello\r", 9U, 100);
+  fnac_plan_bytes(plan, sizeof(plan), "\n0\r\n\r\n", 6U, 300);
+  fd = fnac_raw_open(&srv, kSse, plan, 4000);
+  n = fnac_drain(&srv, fd, resp, sizeof(resp), 2500, &eof);
+  close(fd);
+  CHECK(eof);
+  CHECK(fnac_dechunk(resp, n, body, sizeof(body)) == 1 && strcmp(body, "hello") == 0);
+
+  /* 5. A chunk declared one byte over the 10 MiB limit counts only its arrived bytes: 1 KiB of it is forwarded and the
+   *    call stays open; exactly 10 MiB of it is still within the limit. */
+  static const char kOverChunk[] = "a00001\r\n";
+  static const size_t k_partials[] = {1024U, 10U * 1024U * 1024U};
+  for (size_t i = 0U; i < 2U; i++) {
+    plan[0] = '\0';
+    fnac_plan_bytes(plan, sizeof(plan), kChunkHead, sizeof(kChunkHead) - 1U, 0);
+    fnac_plan_bytes(plan, sizeof(plan), kOverChunk, sizeof(kOverChunk) - 1U, 0);
+    fnac_plan_fill(plan, sizeof(plan), k_partials[i]);
+    fd = fnac_raw_open(&srv, kSse, plan, 2000);
+    size_t want = (sizeof(kChunkHead) - 1U) + (sizeof(kOverChunk) - 1U) + k_partials[i];
+    size_t got = 0U;
+    eof = false;
+    uint64_t deadline = fnac_mono_ms() + 3000U;
+    while (got < want && !eof && fnac_mono_ms() < deadline) got += fnac_drain(&srv, fd, resp, sizeof(resp), 50, &eof);
+    CHECK(got >= want && !eof);
+    got += fnac_drain(&srv, fd, resp, sizeof(resp), 600, &eof);
+    CHECK(!eof);
+    /* The runner gives up with the chunk incomplete: the caller's body ends without its terminating chunk. */
+    (void)fnac_drain(&srv, fd, resp, sizeof(resp), 10000, &eof);
+    CHECK(eof);
+    close(fd);
+  }
+  fnac_stop(&srv, fn_dir);
+}
+
+/* The size edges of a streamed answer: an event stream stops at 10 MiB (reference `MAX_STREAMING_FUNCTION_RESPONSE_
+ * BYTES`, here a close-delimited body one byte over); any other streamed answer is held to the proxy's 64 MiB, counted
+ * over the whole answer, head included. */
+static FEMU_TEST_NOINLINE void test_compat_fnac_stream_size_edges(void) {
+  char fn_dir[256];
+  femu_server_t srv;
+  if (!fnac_start(&srv, fn_dir, sizeof(fn_dir))) return;
+  static char plan[4096], resp[4096];
+  static const char kSse[] = "Accept: text/event-stream\r\n";
+  bool eof = false;
+
+  static const char kSseHead[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+  static const size_t k_sse_sizes[] = {10U * 1024U * 1024U, 10U * 1024U * 1024U + 1U};
+  for (size_t i = 0U; i < 2U; i++) {
+    plan[0] = '\0';
+    fnac_plan_bytes(plan, sizeof(plan), kSseHead, sizeof(kSseHead) - 1U, 0);
+    fnac_plan_fill(plan, sizeof(plan), k_sse_sizes[i]);
+    int fd = fnac_raw_open(&srv, kSse, plan, 0);
+    size_t got = fnac_drain(&srv, fd, resp, sizeof(resp), 20000, &eof);
+    close(fd);
+    CHECK(eof);
+    size_t full = sizeof(kSseHead) - 1U + k_sse_sizes[i];
+    if (i == 0U) {
+      CHECK(got == full);
+    } else {
+      CHECK(got < full);
+    }
+  }
+
+  static const char kPlainHead[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+  const size_t limit = (size_t)FEMU_FN_MAX_RESPONSE_BYTES;
+  for (size_t extra = 0U; extra < 2U; extra++) {
+    plan[0] = '\0';
+    fnac_plan_bytes(plan, sizeof(plan), kPlainHead, sizeof(kPlainHead) - 1U, 0);
+    fnac_plan_fill(plan, sizeof(plan), limit - (sizeof(kPlainHead) - 1U) + extra);
+    int fd = fnac_raw_open(&srv, kSse, plan, 0);
+    size_t got = fnac_drain(&srv, fd, resp, sizeof(resp), 30000, &eof);
+    close(fd);
+    CHECK(eof);
+    if (extra == 0U) {
+      CHECK(got == limit);
+    } else {
+      CHECK(got < limit + 1U);
+    }
+  }
+  fnac_stop(&srv, fn_dir);
+}
+
+/* Request-side edges: `Accept` as the last field of a callable or HTTP call still decides the stream; the callable
+ * refusal's CORS origin is echoed only when it is not empty, fits the 256 bytes the proxy keeps, and has no control
+ * bytes (the runtime's `with_local_cors` check); a caller that half-closes its side ends a stream (the reference's `ClientGone`) but not a buffered call. */
+static FEMU_TEST_NOINLINE void test_compat_fnac_stream_request_edges(void) {
+  char fn_dir[256];
+  femu_server_t srv;
+  if (!fnac_start(&srv, fn_dir, sizeof(fn_dir))) return;
+  const uint16_t fport = srv.bound_functions_port;
+  static char req[8192], resp[65536], body[65536], side[8192];
+  static const char kRelease[] = "GET /demo-fnac/us-central1/release HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  bool eof = false;
+
+  static const char kLastAccept[] = "POST /demo-fnac/us-central1/streamer HTTP/1.1\r\nHost: localhost\r\n"
+                                    "Content-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n"
+                                    "Accept: text/event-stream\r\n\r\n{\"data\":{}}";
+  size_t n = fnac_exchange(&srv, fport, kLastAccept, resp, sizeof(resp));
+  CHECK(fnac_status(resp) == 200U && !fnac_has_header(resp, "Content-Type:"));
+  static const char kFirstRecord[] = "data: {\"message\":{\"ordinal\":1}}\n\n";
+  CHECK(fnac_dechunk(resp, n, body, sizeof(body)) == 1 && strncmp(body, kFirstRecord, sizeof(kFirstRecord) - 1U) == 0);
+
+  /* Origins of the refusal. */
+  static char origin[1100];
+  static const struct {
+    size_t len;
+    char fill;
+    const char *tail;
+    bool echoed;
+  } k_origins[] = {
+      /* The origin set is kept up to 256 bytes (`joined_origin`); a longer one is echoed as none. */
+      {0U, 'x', "x", true},          {255U, 'o', "x", true},        {256U, 'o', "x", false},
+      /* A tab is the one control byte the request parser lets into a field value (inside it; edges are trimmed). */
+      {0U, 'x', "a\tb", false},      {0U, 'x', "a~b", true},
+  };
+  for (size_t i = 0U; i < sizeof(k_origins) / sizeof(k_origins[0]); i++) {
+    memset(origin, k_origins[i].fill, k_origins[i].len);
+    snprintf(origin + k_origins[i].len, sizeof(origin) - k_origins[i].len, "%s", k_origins[i].tail);
+    snprintf(body, sizeof(body), "Origin: %s\r\n", origin);
+    fnac_post(req, sizeof(req), "guarded", body, "{\"data\":{}}");
+    (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+    CHECK(fnac_status(resp) == 401U);
+    CHECK(fnac_has_header(resp, "Access-Control-Allow-Origin:") == k_origins[i].echoed);
+  }
+
+  /* A half-closed caller of a stream: the handler's signal aborts. */
+  fnac_post(req, sizeof(req), "held", "Accept: text/event-stream\r\n", "{\"data\":{}}");
+  int fd = m7_connect_loopback(fport);
+  m7_send_all(&srv, fd, req, strlen(req));
+  n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, "{\"step\":\"first\"}", 10000, &eof);
+  CHECK(!eof && strstr(resp, "\"first\"") != NULL);
+  CHECK(shutdown(fd, SHUT_WR) == 0);
+  bool aborted = false;
+  for (int attempt = 0; attempt < 100 && !aborted; attempt++) {
+    for (int k = 0; k < 20; k++) (void)femu_server_step(&srv, 1);
+    (void)fnac_exchange(&srv, fport, kRelease, side, sizeof(side));
+    aborted = strstr(m7_http_body((const uint8_t *)side), "\"aborted\":\"aborted\"") != NULL;
+  }
+  CHECK(aborted);
+  close(fd);
+
+  /* A half-closed caller of a buffered call still gets its answer. */
+  fnac_post(req, sizeof(req), "held", NULL, "{\"data\":{}}");
+  fd = m7_connect_loopback(fport);
+  m7_send_all(&srv, fd, req, strlen(req));
+  CHECK(shutdown(fd, SHUT_WR) == 0);
+  for (int k = 0; k < 200; k++) (void)femu_server_step(&srv, 1);
+  bool released = false;
+  for (int attempt = 0; attempt < 200 && !released; attempt++) {
+    (void)femu_server_step(&srv, 1);
+    (void)fnac_exchange(&srv, fport, kRelease, side, sizeof(side));
+    released = strstr(m7_http_body((const uint8_t *)side), "\"released\":true") != NULL;
+  }
+  CHECK(released);
+  n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, NULL, 10000, &eof);
+  close(fd);
+  CHECK(fnac_status(resp) == 200U);
+  CHECK(strstr(resp, "{\"result\":{\"done\":true}}") != NULL);
   fnac_stop(&srv, fn_dir);
 }
 
@@ -1199,6 +1572,15 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_dynamic_tokens_capture_restore(v
   CHECK(femu_appcheck_restore_dynamic_tokens(ac, 0U));
   fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
   CHECK(strcmp(ids, "dbg-0,dbg-3") == 0);
+
+  /* The last slot is a slot like the others. */
+  CHECK(femu_appcheck_capture_dynamic_tokens(ac, FEMU_APPCHECK_MAX_CAPTURES - 1U));
+  fnac_generate(ac, &arena, AC_APP, c);
+  CHECK(femu_appcheck_restore_dynamic_tokens(ac, FEMU_APPCHECK_MAX_CAPTURES - 1U));
+  fnac_token_ids(ac, &arena, AC_APP, ids, sizeof(ids));
+  CHECK(strcmp(ids, "dbg-0,dbg-3") == 0);
+  femu_appcheck_drop_dynamic_tokens_capture(ac, FEMU_APPCHECK_MAX_CAPTURES - 1U);
+  CHECK(!femu_appcheck_restore_dynamic_tokens(ac, FEMU_APPCHECK_MAX_CAPTURES - 1U));
 
   /* A dropped capture restores nothing and changes nothing. */
   femu_appcheck_drop_dynamic_tokens_capture(ac, 3U);
