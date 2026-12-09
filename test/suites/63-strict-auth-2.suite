@@ -5,3 +5,4 @@ test_strict_auth_2_refresh
 test_strict_auth_2_custom_token
 test_strict_auth_2_api_keys
 test_strict_auth_2_account_fields
+test_strict_auth_2_password_policy

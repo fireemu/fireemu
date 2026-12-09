@@ -10,7 +10,8 @@
   X(test_strict_auth_2_refresh)           \
   X(test_strict_auth_2_custom_token)      \
   X(test_strict_auth_2_api_keys)          \
-  X(test_strict_auth_2_account_fields)
+  X(test_strict_auth_2_account_fields)    \
+  X(test_strict_auth_2_password_policy)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -973,6 +974,98 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
     CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
                   "{\"email\":\"mixed.case@EXAMPLE.com\",\"password\":\"secret-1\"}") == 400U);
     CHECK(sac_has(&e, "EMAIL_EXISTS"));
+    sac_close(&e);
+  }
+}
+
+/* --- The project's password policy --- */
+
+static const char kSa2PolicyPatch[] =
+    "{\"passwordPolicyConfig\":{\"passwordPolicyEnforcementState\":\"ENFORCE\",\"forceUpgradeOnSignin\":%s,"
+    "\"passwordPolicyVersions\":[{\"customStrengthOptions\":{\"minPasswordLength\":8,\"maxPasswordLength\":12,"
+    "\"containsUppercaseCharacter\":true,\"containsLowercaseCharacter\":true,\"containsNumericCharacter\":true,"
+    "\"containsNonAlphanumericCharacter\":true}}]}}";
+
+static void sa2_set_policy(sac_env_t *e, bool force_upgrade) {
+  char body[512];
+  snprintf(body, sizeof(body), kSa2PolicyPatch, force_upgrade ? "true" : "false");
+  CHECK(sac_owner(e, "PATCH", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config",
+                  "updateMask=passwordPolicyConfig", body) == 200U);
+}
+
+/* `validate_password_for` (store.rs 4952-4980) with `password_requirements_message` (identity_toolkit.rs 1183-1222):
+ * under strict an enforced policy refuses a sign-up, an administrator's creation and a change (client or
+ * administrator) whose password misses any requirement, every unmet one listed in the policy's order; a password
+ * under 6 units stays WEAK_PASSWORD. A sign-in is refused only when the policy forces an upgrade, after the password
+ * was found right. Nothing is stored by a refusal. The emulator profile applies no policy. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_password_policy(void) {
+  static const char kMsg[] = "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Missing password requirements: [";
+  static const char kSignUp[] = "/identitytoolkit.googleapis.com/v1/accounts:signUp";
+  static const char kSignIn[] = "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword";
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)p);
+    bool strict = p != SAC_EMULATOR;
+    /* Before a policy: a weak password is accepted. */
+    CHECK(sac_req(&e, "POST", kSignUp, "key=k", NULL, "{\"email\":\"before@example.com\",\"password\":\"weakpw\"}") == 200U);
+    sa2_set_policy(&e, false);
+    uint16_t st = sac_req(&e, "POST", kSignUp, "key=k", NULL, "{\"email\":\"weak@example.com\",\"password\":\"weakpw\"}");
+    if (strict) {
+      char want[512];
+      snprintf(want, sizeof(want),
+               "%sPassword must contain at least 8 characters, Password must contain an upper case character, Password "
+               "must contain a numeric character, Password must contain a non-alphanumeric character]",
+               kMsg);
+      CHECK(st == 400U && sac_has(&e, want));
+      CHECK(sac_req(&e, "POST", kSignUp, "key=k", NULL,
+                    "{\"email\":\"long@example.com\",\"password\":\"Aa1!Aa1!Aa1!x\"}") == 400U);
+      snprintf(want, sizeof(want), "%sPassword may contain at most 12 characters]", kMsg);
+      CHECK(sac_has(&e, want));
+      CHECK(sac_req(&e, "POST", kSignUp, "key=k", NULL, "{\"email\":\"up@example.com\",\"password\":\"AAAA1!AA\"}") == 400U);
+      snprintf(want, sizeof(want), "%sPassword must contain a lower case character]", kMsg);
+      CHECK(sac_has(&e, want));
+      /* `+` and `=` are not among the non-alphanumeric characters. */
+      CHECK(sac_req(&e, "POST", kSignUp, "key=k", NULL, "{\"email\":\"pl@example.com\",\"password\":\"Aa1+Aa1=\"}") == 400U);
+      snprintf(want, sizeof(want), "%sPassword must contain a non-alphanumeric character]", kMsg);
+      CHECK(sac_has(&e, want));
+      /* Under 6 units: the hard minimum's refusal. */
+      CHECK(sac_req(&e, "POST", kSignUp, "key=k", NULL, "{\"email\":\"tiny@example.com\",\"password\":\"Aa1!\"}") == 400U);
+      CHECK(sac_has(&e, "WEAK_PASSWORD"));
+      /* The administrator's creation and an account's change. */
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                           "{\"localId\":\"aw\",\"email\":\"aw@example.com\",\"password\":\"weakpass\"}") == 400U);
+      CHECK(sac_has(&e, kMsg));
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup",
+                           "{\"localId\":[\"aw\"]}") == 200U);
+      CHECK(!sac_has(&e, "\"users\""));
+    } else {
+      CHECK(st == 200U);
+    }
+    /* A password meeting every requirement. */
+    CHECK(sac_req(&e, "POST", kSignUp, "key=k", NULL,
+                  "{\"email\":\"strong@example.com\",\"password\":\"Strong1!x\",\"returnSecureToken\":true}") == 200U);
+    const char *id_token = sa2_member(&e, "idToken");
+    const char *strong_uid = sa2_member(&e, "localId");
+    CHECK(id_token != NULL && strong_uid != NULL);
+    char body[4096];
+    snprintf(body, sizeof(body), "{\"localId\":\"%s\",\"password\":\"weakweak\"}", strong_uid);
+    st = sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", body);
+    CHECK(!strict || (st == 400U && sac_has(&e, kMsg)));
+    snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"password\":\"weakweak\"}", id_token);
+    st = sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:update", "key=k", NULL, body);
+    CHECK(strict ? (st == 400U && sac_has(&e, kMsg)) : st == 200U);
+    /* A weak password set before the policy still signs in, until the policy forces an upgrade. */
+    CHECK(sac_req(&e, "POST", kSignIn, "key=k", NULL, "{\"email\":\"before@example.com\",\"password\":\"weakpw\"}") == 200U);
+    sa2_set_policy(&e, true);
+    st = sac_req(&e, "POST", kSignIn, "key=k", NULL, "{\"email\":\"before@example.com\",\"password\":\"weakpw\"}");
+    CHECK(strict ? (st == 400U && sac_has(&e, kMsg)) : st == 200U);
+    /* The wrong password is still the wrong password. */
+    CHECK(sac_req(&e, "POST", kSignIn, "key=k", NULL, "{\"email\":\"before@example.com\",\"password\":\"other\"}") == 400U);
+    CHECK(!sac_has(&e, kMsg));
+    /* The refused change left the strong password in place (the emulator profile took the change). */
+    CHECK(sac_req(&e, "POST", kSignIn, "key=k", NULL,
+                  strict ? "{\"email\":\"strong@example.com\",\"password\":\"Strong1!x\"}"
+                         : "{\"email\":\"strong@example.com\",\"password\":\"weakweak\"}") == 200U);
     sac_close(&e);
   }
 }

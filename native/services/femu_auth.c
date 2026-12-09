@@ -1305,6 +1305,13 @@ static const char *auth_registration_password_refusal(femu_slice_t pw) {
   return NULL;
 }
 
+/* Strict: the project's password policy (`auth_config_password_policy_refusal`); the emulator profile keeps the
+ * official emulator's rules only. */
+static const char *auth_policy_refusal(const femu_services_t *svc, femu_slice_t pw, bool sign_in, femu_arena_t *arena) {
+  if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
+  return auth_config_password_policy_refusal(svc, pw, sign_in, arena);
+}
+
 static bool auth_is_ascii_space(uint8_t c) {
   return c == (uint8_t)' ' || (c >= 9U && c <= 13U);
 }
@@ -3077,6 +3084,9 @@ static const char *auth_admin_create_parse(const femu_services_t *svc,
     const char *weak = auth_registration_password_refusal(out->password);
     if (weak != NULL) return weak;
     if (out->email.ptr == NULL) return "INVALID_ARGUMENT : password requires an email";
+    /* The account's password is set as a change (`set_password`, store.rs 5052-5059). */
+    weak = auth_policy_refusal(svc, out->password, false, arena);
+    if (weak != NULL) return weak;
   }
   if (raw_phone.ptr != NULL) {
     bool oom = false;
@@ -6316,6 +6326,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
       const char *pw_refusal =
           (!admin_bypass && pw_is_string) ? auth_registration_password_refusal(jpw->u.str_val) : NULL;
+      if (pw_refusal == NULL && pw_is_string) pw_refusal = auth_policy_refusal(svc, jpw->u.str_val, false, arena);
+      if (pw_refusal != NULL && pw_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
       if (pw_refusal != NULL) {
         return auth_reply_invalid(arena, pw_refusal, out_status, out_reason, out_content_type, out_body);
       }
@@ -6343,6 +6355,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       /* The session is authenticated before its password and address are judged (reference order). */
       {
         const char *pw_refusal = auth_registration_password_refusal(jpw->u.str_val);
+        if (pw_refusal == NULL) pw_refusal = auth_policy_refusal(svc, jpw->u.str_val, false, arena);
+        if (pw_refusal != NULL && pw_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
         if (pw_refusal != NULL || !auth_email_storable(email)) {
           return auth_reply_invalid(arena, pw_refusal != NULL ? pw_refusal : "INVALID_EMAIL", out_status,
                                               out_reason, out_content_type, out_body);
@@ -6605,6 +6619,13 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         !femu_ct_slice_eq(urec.password_hash, femu_slice_from_bytes((const uint8_t *)got_hex, 64U))) {
       return auth_reply_invalid(arena, private_answers ? "INVALID_LOGIN_CREDENTIALS" : "INVALID_PASSWORD", out_status,
                                 out_reason, out_content_type, out_body);
+    }
+    /* Authenticated first, then the policy's forced upgrade (`validate_existing_password_for_signin`, store.rs
+     * 5226-5227): a refusal moves no timestamp and issues nothing. */
+    {
+      const char *upgrade = auth_policy_refusal(svc, jpw->u.str_val, true, arena);
+      if (upgrade != NULL && upgrade[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+      if (upgrade != NULL) return auth_reply_invalid(arena, upgrade, AUTH_OUT);
     }
     /* Enrolled second factors: the sign-in continues at `mfaSignIn`, where beforeSignIn runs. */
     if (urec.mfa_factors != NULL) {
@@ -8709,6 +8730,8 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         // tmt:ignore[comparison-boundary,integer-threshold] a six-unit password without control characters passes the registration rule and never reaches here
         if (only_short && units < 6U) pw_refusal = NULL;
       }
+      if (pw_refusal == NULL) pw_refusal = auth_policy_refusal(svc, jnew_pw->u.str_val, false, arena);
+      if (pw_refusal != NULL && pw_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
       if (pw_refusal != NULL) {
         return auth_reply_invalid(arena, pw_refusal, out_status, out_reason, out_content_type, out_body);
       }

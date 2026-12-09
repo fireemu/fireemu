@@ -241,6 +241,10 @@ typedef struct {
 #define FEMU_AUTH_ADJACENT_UNSET 0xFFU
 
 auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc);
+const char *auth_config_password_policy_refusal(const femu_services_t *svc,
+                                                femu_slice_t password,
+                                                bool sign_in,
+                                                femu_arena_t *arena);
 
 /* The sign-in providers and client permissions (`SignInConfig`, `ProjectAuthConfig`) as the sign-in routes read
  * them; a new project has every provider on and both permissions off. */
