@@ -20,3 +20,4 @@ test_strict_storage3_acl_refusals
 test_strict_storage3_acl_requests
 test_strict_storage3_checksums
 test_strict_storage3_token_cap
+test_strict_storage3_listing_model

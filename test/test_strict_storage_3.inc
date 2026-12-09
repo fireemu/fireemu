@@ -26,7 +26,8 @@
   X(test_strict_storage3_acl_refusals)          \
   X(test_strict_storage3_acl_requests)          \
   X(test_strict_storage3_checksums)             \
-  X(test_strict_storage3_token_cap)
+  X(test_strict_storage3_token_cap)             \
+  X(test_strict_storage3_listing_model)
 
 #include "femu_storage_glob.h"
 
@@ -1623,4 +1624,171 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_token_cap(void) {
     }
     s2_close(&s);
   }
+}
+
+/* --- The strict listing against a model, over the PICT rows of strict-listing.pict --- */
+
+typedef struct {
+  bool versions;
+  const char *prefix;
+  bool delimiter;
+  bool trailing;
+  const char *glob, *start, *end;
+  unsigned page;
+} s3_listing_row_t;
+
+/* The names of the model bucket and how many generations each gets; `gone.txt` keeps only noncurrent ones. */
+static const char *const k_s3_pool[] = {"a.txt",         "ab.txt",     "b.txt",    "dir/", "dir/c.txt", "dir/d.txt",
+                                        "dir/sub/e.txt", "dir2/f.txt", "gone.txt", "z.txt"};
+static const unsigned k_s3_pool_gens[] = {2U, 1U, 2U, 1U, 2U, 1U, 1U, 2U, 2U, 1U};
+
+/* The model's matcher for each glob of the PICT model, written apart from the implementation. */
+static bool s3_model_glob(const char *glob, const char *name) {
+  size_t n = strlen(name);
+  if (strcmp(glob, "none") == 0 || strcmp(glob, "all") == 0) return true;
+  if (strcmp(glob, "star") == 0) return strchr(name, '/') == NULL;
+  if (strcmp(glob, "dirstar") == 0) return strncmp(name, "dir/", 4U) == 0 && strchr(name + 4, '/') == NULL;
+  if (strcmp(glob, "dirall") == 0) return strncmp(name, "dir/", 4U) == 0;
+  return n >= 4U && strcmp(name + n - 4U, ".txt") == 0 && strchr(name, '/') == NULL; /* txt */
+}
+
+static const char *s3_glob_param(const char *glob) {
+  if (strcmp(glob, "star") == 0) return "*";
+  if (strcmp(glob, "all") == 0) return "**";
+  if (strcmp(glob, "dirstar") == 0) return "dir%2F*";
+  if (strcmp(glob, "dirall") == 0) return "dir%2F**";
+  if (strcmp(glob, "txt") == 0) return "*.txt";
+  return NULL;
+}
+
+static void s3_param_encoded(char *out, size_t cap, size_t *at, const char *key, const char *value) {
+  *at += (size_t)snprintf(out + *at, cap - *at, "&%s=", key);
+  for (const char *p = value; *p != '\0' && *at + 4U < cap; p++) {
+    if (*p == '/') {
+      memcpy(out + *at, "%2F", 3U);
+      *at += 3U;
+    } else {
+      out[(*at)++] = *p;
+    }
+  }
+  out[*at] = '\0';
+}
+
+/* The expected walk of a row: the generations of the names that pass the prefix, the offsets and the glob, in name
+ * then generation order, folded at the delimiter, with a placeholder listed too when the row asks for it. */
+static const char *s3_model_walk(const s3_listing_row_t *row, uint64_t gens[10][2], const bool live[10]) {
+  static char out[4096];
+  char prefixes[512] = "", last[64] = "";
+  size_t at = 0U, pat = 0U;
+  out[0] = '\0';
+  size_t plen = strlen(row->prefix);
+  for (size_t i = 0U; i < 10U; i++) {
+    const char *name = k_s3_pool[i];
+    if (strncmp(name, row->prefix, plen) != 0) continue;
+    if (row->start[0] != '\0' && strcmp(name, row->start) < 0) continue;
+    if (row->end[0] != '\0' && strcmp(name, row->end) >= 0) continue;
+    if (!s3_model_glob(row->glob, name)) continue;
+    unsigned count = k_s3_pool_gens[i];
+    unsigned first = row->versions ? 0U : count - 1U;
+    if (!row->versions && !live[i]) continue;
+    const char *slash = row->delimiter ? strchr(name + plen, '/') : NULL;
+    if (slash != NULL) {
+      char folded[64];
+      snprintf(folded, sizeof(folded), "%.*s", (int)(slash - name + 1), name);
+      if (strcmp(folded, last) != 0) {
+        pat += (size_t)snprintf(prefixes + pat, sizeof(prefixes) - pat, "%s%s", pat > 0U ? "," : "", folded);
+        snprintf(last, sizeof(last), "%s", folded);
+      }
+      if (row->trailing && !row->versions && strcmp(folded, name) == 0) {
+        at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][count - 1U]);
+      }
+      continue;
+    }
+    for (unsigned g = first; g < count; g++) {
+      at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][g]);
+    }
+  }
+  if (pat > 0U) snprintf(out + at, sizeof(out) - at, "|%s", prefixes);
+  return out;
+}
+
+/* The strict listing (`versions`, `prefix`, `delimiter`, `includeTrailingDelimiter`, `matchGlob`, the offsets and the
+ * page size) equals the model on every row PICT generated for strict-listing.pict (29 rows, every pair, and the
+ * required rows of strict-listing.seed.tsv), however the pages are cut; reference `a_filtered_versions_listing_equals_
+ * the_reference_whatever_the_page_size` (storage_versioning.rs, proptest) over a pairwise table. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_listing_model(void) {
+  static const s3_listing_row_t k_rows[] = {
+      {false, "", false, false, "none", "", "", 1000U},
+      {true, "", false, false, "none", "", "", 1000U},
+      {false, "", true, true, "none", "", "", 1U},
+      {true, "", true, true, "all", "", "", 1U},
+      {false, "dir", true, true, "dirall", "", "", 2U},
+      {true, "", false, false, "dirstar", "b.txt", "z.txt", 1U},
+      {false, "", true, false, "txt", "dir/c.txt", "dir2/", 3U},
+      {true, "dir", true, true, "dirall", "z.txt", "z.txt", 3U},
+      {true, "dir", true, true, "star", "b.txt", "dir2/", 2U},
+      {false, "dir", true, true, "txt", "z.txt", "z.txt", 1000U},
+      {true, "dir", true, true, "dirstar", "dir/c.txt", "dir/d.txt", 2U},
+      {false, "dir", false, false, "all", "z.txt", "dir2/", 1000U},
+      {false, "", false, false, "none", "z.txt", "dir/d.txt", 2U},
+      {false, "dir", false, false, "dirall", "dir/c.txt", "dir/d.txt", 1U},
+      {false, "", true, true, "dirstar", "z.txt", "", 3U},
+      {false, "dir", false, false, "none", "dir/c.txt", "z.txt", 3U},
+      {false, "dir", true, true, "all", "dir/c.txt", "dir/d.txt", 3U},
+      {false, "dir", true, true, "all", "b.txt", "z.txt", 2U},
+      {true, "", true, true, "none", "b.txt", "dir/d.txt", 1000U},
+      {false, "", false, false, "star", "", "z.txt", 3U},
+      {true, "", true, true, "txt", "b.txt", "", 1U},
+      {false, "", false, false, "star", "dir/c.txt", "", 1000U},
+      {false, "", true, false, "dirall", "z.txt", "dir2/", 1U},
+      {false, "dir", true, false, "dirstar", "", "dir2/", 1000U},
+      {true, "", true, false, "dirall", "b.txt", "dir/d.txt", 1000U},
+      {false, "", false, false, "none", "b.txt", "dir2/", 3U},
+      {true, "", true, true, "star", "", "dir/d.txt", 1U},
+      {true, "", false, false, "star", "z.txt", "dir/d.txt", 2U},
+      {false, "dir", false, false, "txt", "", "dir/d.txt", 2U},
+  };
+  s2_env_t s;
+  uint64_t gens[10][2];
+  bool live[10];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  for (unsigned round = 0U; round < 2U; round++) {
+    for (size_t i = 0U; i < 10U; i++) {
+      if (round >= k_s3_pool_gens[i]) continue;
+      char enc[64];
+      size_t at = 0U;
+      for (const char *p = k_s3_pool[i]; *p != '\0'; p++) {
+        if (*p == '/') {
+          memcpy(enc + at, "%2F", 3U);
+          at += 3U;
+        } else {
+          enc[at++] = *p;
+        }
+      }
+      enc[at] = '\0';
+      gens[i][round] = s3_upload(&s, enc, round == 0U ? "1" : "22");
+      live[i] = true;
+    }
+  }
+  /* `gone.txt` (index 8): a plain delete archives its live generation. */
+  CHECK(s3_object(&s, "DELETE", "gone.txt", "", "") == 204U);
+  live[8] = false;
+  for (size_t r = 0U; r < sizeof(k_rows) / sizeof(k_rows[0]); r++) {
+    const s3_listing_row_t *row = &k_rows[r];
+    char query[512];
+    size_t at = (size_t)snprintf(query, sizeof(query), "maxResults=%u", row->page);
+    if (row->versions) at += (size_t)snprintf(query + at, sizeof(query) - at, "&versions=true");
+    if (row->prefix[0] != '\0') s3_param_encoded(query, sizeof(query), &at, "prefix", row->prefix);
+    if (row->delimiter) at += (size_t)snprintf(query + at, sizeof(query) - at, "&delimiter=%%2F");
+    if (row->trailing) at += (size_t)snprintf(query + at, sizeof(query) - at, "&includeTrailingDelimiter=true");
+    const char *glob = s3_glob_param(row->glob);
+    if (glob != NULL) at += (size_t)snprintf(query + at, sizeof(query) - at, "&matchGlob=%s", glob);
+    if (row->start[0] != '\0') s3_param_encoded(query, sizeof(query), &at, "startOffset", row->start);
+    if (row->end[0] != '\0') s3_param_encoded(query, sizeof(query), &at, "endOffset", row->end);
+    char want[4096];
+    snprintf(want, sizeof(want), "%s", s3_model_walk(row, gens, live));
+    CHECK(s3_walk_is(&s, query, want));
+  }
+  s2_close(&s);
 }
