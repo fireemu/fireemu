@@ -21,7 +21,8 @@
   X(test_strict_firestore_4_batch_write_texts) \
   X(test_strict_firestore_4_index_link_shapes) \
   X(test_strict_firestore_4_index_canonical_filters) \
-  X(test_strict_firestore_4_rules_query_in)
+  X(test_strict_firestore_4_rules_query_in) \
+  X(test_strict_firestore_4_rest_credentials_missing)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -2820,4 +2821,78 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in(void) {
     CHECK(sf4_query(&c, NULL, "qp", both) == 403U);
     sf_close(&c);
   }
+}
+
+/* --- The front end's OAuth refusal on REST --- */
+
+static uint16_t sf4_rest_as(sf_ctx_t *c, const char *method, const char *path, const char *value, const char *body,
+                            femu_slice_t *rb) {
+  femu_http_header_t hdrs[1];
+  hdrs[0].name = femu_slice_from_cstr("authorization");
+  hdrs[0].value = femu_slice_from_cstr(value);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  return m6_dispatch_req(&c->svc, &c->arena, c->now, method, path, "", hdrs, 1U, femu_slice_from_cstr(body), xh, &xhc, rb);
+}
+
+/* Reference adapter-grpc `rest/mod.rs` `transcoded_method` and `front_end_refusal` (2552-2586) with
+ * `production_status.rs` `credentials_missing` (333-356): a bearer value that is no JWT is refused on REST with an
+ * `ErrorInfo` (no domain) naming `firestore.googleapis.com` and the gRPC method the route transcodes to; a document
+ * read is `GetOrListDocuments`, an action outside the transcoded list carries no detail. Every other refusal (an
+ * invalid JWT) is unchanged. fs-rules `refusals/credentials#malformed-bearer-rest`. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rest_credentials_missing(void) {
+  static const struct {
+    const char *method, *suffix, *body, *rpc;
+  } k_routes[] = {
+      {"GET", "/c/d", "", "GetOrListDocuments"},
+      {"GET", "/c", "", "GetOrListDocuments"},
+      {"POST", "/c", "{}", "CreateDocument"},
+      {"PATCH", "/c/d", "{}", "UpdateDocument"},
+      {"DELETE", "/c/d", "", "DeleteDocument"},
+      {"POST", ":commit", "{}", "Commit"},
+      {"POST", ":batchWrite", "{}", "BatchWrite"},
+      {"POST", ":batchGet", "{}", "BatchGetDocuments"},
+      {"POST", ":beginTransaction", "{}", "BeginTransaction"},
+      {"POST", ":rollback", "{}", "Rollback"},
+      {"POST", ":runQuery", "{}", "RunQuery"},
+      {"POST", ":runAggregationQuery", "{}", "RunAggregationQuery"},
+      {"POST", ":listCollectionIds", "{}", "ListCollectionIds"},
+      {"POST", ":partitionQuery", "{}", "PartitionQuery"},
+      {"POST", "/c/d:listCollectionIds", "{}", "ListCollectionIds"},
+      {"POST", ":listen", "{}", NULL},
+      {"POST", "/c/d:x", "{}", NULL},
+      {"GET", "/c/d:runQuery", "", NULL},
+  };
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  sf_allow_all(&c);
+  for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
+    char path[160];
+    snprintf(path, sizeof(path), FSC_DOCS "%s", k_routes[i].suffix);
+    femu_slice_t rb;
+    uint16_t st = sf4_rest_as(&c, k_routes[i].method, path, "Bearer not-a-jwt", k_routes[i].body, &rb);
+    CHECK(st == 401U);
+    char want[512];
+    if (k_routes[i].rpc != NULL) {
+      snprintf(want, sizeof(want),
+               "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"CREDENTIALS_MISSING\","
+               "\"metadata\":{\"method\":\"google.firestore.v1.Firestore.%s\",\"service\":\"firestore.googleapis.com\"}}]",
+               k_routes[i].rpc);
+      CHECK(sf_bytes_have(rb.ptr, rb.len, want));
+      CHECK(sf_bytes_have(rb.ptr, rb.len, "\"message\":\"Request had invalid authentication credentials."));
+    } else {
+      CHECK(!sf_bytes_have(rb.ptr, rb.len, "details"));
+    }
+  }
+  /* An invalid JWT is PERMISSION_DENIED without detail; an expired one keeps its own text. */
+  femu_slice_t rb;
+  CHECK(sf4_rest_as(&c, "GET", FSC_DOCS "/c/d", "Bearer a.b.c", "", &rb) == 403U);
+  CHECK(!sf_bytes_have(rb.ptr, rb.len, "details"));
+  sf_close(&c);
+  /* The emulator profile takes no OAuth refusal path. */
+  sf_open(&c, FEMU_PROFILE_EMULATOR);
+  sf_allow_all(&c);
+  (void)sf4_rest_as(&c, "GET", FSC_DOCS "/c/d", "Bearer not-a-jwt", "", &rb);
+  CHECK(!sf_bytes_have(rb.ptr, rb.len, "CREDENTIALS_MISSING"));
+  sf_close(&c);
 }

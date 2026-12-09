@@ -6303,6 +6303,47 @@ static bool http_request_is_firestore(const femu_http1_req_t *req) {
   return p.len - at > m && memcmp(p.ptr + at, kDatabases, m) == 0;
 }
 
+/* The gRPC method a Firestore REST route transcodes to, as production's front end names it in the `ErrorInfo` of a
+ * refused credential (reference adapter-grpc `rest/mod.rs` `transcoded_method`): a document read is
+ * `GetOrListDocuments`; the action is the text after the last `:` of the raw path's last segment, read before
+ * decoding. NULL for any other route. */
+static const char *fs_rest_transcoded_method(const femu_http1_req_t *req) {
+  femu_slice_t p = req->path_raw;
+  size_t seg = p.len;
+  while (seg > 0U && p.ptr[seg - 1U] != '/') seg--;
+  size_t colon = p.len;
+  for (size_t i = seg; i < p.len; i++) {
+    if (p.ptr[i] == ':') colon = i;
+  }
+  femu_slice_t m = req->method;
+  if (colon == p.len) {
+    static const char *const kPlain[][2] = {{"GET", "GetOrListDocuments"},
+                                             {"POST", "CreateDocument"},
+                                             {"PATCH", "UpdateDocument"},
+                                             {"DELETE", "DeleteDocument"}};
+    for (size_t i = 0U; i < sizeof(kPlain) / sizeof(kPlain[0]); i++) {
+      if (femu_slice_eq(m, femu_slice_from_cstr(kPlain[i][0]))) return kPlain[i][1];
+    }
+    return NULL;
+  }
+  if (!femu_slice_eq(m, femu_slice_from_cstr("POST"))) return NULL;
+  femu_slice_t action = femu_slice_from_bytes(p.ptr + colon + 1U, p.len - colon - 1U);
+  static const char *const kActions[][2] = {{"commit", "Commit"},
+                                             {"batchWrite", "BatchWrite"},
+                                             {"batchGet", "BatchGetDocuments"},
+                                             {"beginTransaction", "BeginTransaction"},
+                                             {"rollback", "Rollback"},
+                                             {"runQuery", "RunQuery"},
+                                             {"runAggregationQuery", "RunAggregationQuery"},
+                                             {"listCollectionIds", "ListCollectionIds"},
+                                             {"partitionQuery", "PartitionQuery"},
+                                             {"executePipeline", "ExecutePipeline"}};
+  for (size_t i = 0U; i < sizeof(kActions) / sizeof(kActions[0]); i++) {
+    if (femu_slice_eq(action, femu_slice_from_cstr(kActions[i][0]))) return kActions[i][1];
+  }
+  return NULL;
+}
+
 /* The project of a Firestore resource name (`projects/{p}/databases/...`); empty when it names none. */
 static femu_slice_t fs_resource_project(femu_slice_t resource) {
   static const char kPrefix[] = "projects/";
@@ -6761,6 +6802,32 @@ static bool reply_json_err(femu_arena_t *arena,
     *out_reason = "Internal Server Error";
     *out_body = femu_slice_from_cstr(
         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"Out of memory\"}}");
+  }
+  return true;
+}
+
+/* The front end's refusal of a bearer value that is no JWT, as REST answers it (reference `production_status.rs`
+ * `credentials_missing`): an `ErrorInfo` with no domain naming the service and the transcoded method. */
+static bool reply_fs_credentials_missing(const char *rpc,
+                                         femu_arena_t *arena,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_ct,
+                                         femu_slice_t *out_body) {
+  svc_buf_t b;
+  sbuf_init(&b, arena, 640U);
+  (void)sbuf_puts(&b, "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\",\"message\":");
+  (void)sbuf_put_json_str(&b, femu_slice_from_cstr(kFsInvalidCredentials));
+  (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":"
+                      "\"CREDENTIALS_MISSING\",\"metadata\":{\"method\":\"google.firestore.v1.Firestore.");
+  (void)sbuf_puts(&b, rpc);
+  (void)sbuf_puts(&b, "\",\"service\":\"firestore.googleapis.com\"}}]}}");
+  *out_status = 401U;
+  *out_reason = "Unauthorized";
+  *out_ct = "application/json";
+  if (!sbuf_finish_arena(&b, out_body)) {
+    return reply_json_err(arena, 500U, "Internal Server Error", "INTERNAL", "Out of memory", out_status, out_reason, out_ct,
+                          out_body);
   }
   return true;
 }
@@ -11931,6 +11998,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                      : auth_extract_bearer_checked(svc, auth_hdr, http_request_audience(svc, req, arena), now, 0, arena,
                                                    &auth, &admin_bypass);
   if (!auth_ok) {
+    if (http_request_is_firestore(req) && auth_err == FEMU_SVC_ERR_UNAUTHENTICATED &&
+        svc->fs_err_detail == kFsInvalidCredentials) {
+      const char *rpc = fs_rest_transcoded_method(req);
+      if (rpc != NULL) return reply_fs_credentials_missing(rpc, arena, out_status, out_reason, out_content_type, out_body);
+    }
     return reply_svc_err(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
   }
 
