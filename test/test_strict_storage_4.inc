@@ -1244,8 +1244,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_hostile_input(void) {
   CHECK(a4_send_bytes(&a, "POST", k_upload, h, 4U, "x") == 403U);
   /* A 64 KiB token of one byte. */
   enum { k_long = 65536 };
-  char *huge = (char *)femu_arena_alloc(&a.e.arena, k_long);
-  CHECK(huge != NULL);
+  static char huge[k_long];
   memset(huge, 'a', k_long);
   h[2] = a4_hdr("X-Firebase-AppCheck", huge, k_long);
   CHECK(a4_send_bytes(&a, "POST", k_upload, h, 4U, "x") == 403U);
