@@ -300,6 +300,10 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("customClaims"));
   if (v != NULL && v->kind == FEMU_JSON_OBJECT) out->custom_claims = v;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("customAttributesText"));
+  if (v != NULL && v->kind == FEMU_JSON_STRING && out->custom_claims != NULL) {
+    out->custom_attributes_text = v->u.str_val.ptr != NULL ? v->u.str_val : femu_slice_from_cstr("");
+  }
   v = femu_json_object_get(ju, femu_slice_from_cstr("createdAt"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
     out->has_created_at = auth_parse_millis(v->u.str_val, &out->created_at_ms);
@@ -508,6 +512,10 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
     (void)femu_sbuf_put(&b, cj.ptr, cj.len);
     (void)femu_sbuf_puts(&b, ",\"customAttributes\":");
     (void)femu_sbuf_put_json_str(&b, cj);
+    if (u->custom_attributes_text.ptr != NULL) {
+      (void)femu_sbuf_puts(&b, ",\"customAttributesText\":");
+      (void)femu_sbuf_put_json_str(&b, u->custom_attributes_text);
+    }
   }
   (void)femu_sbuf_put_byte(&b, '}');
   return femu_sbuf_finish_arena(&b, out_json);
@@ -675,8 +683,13 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   auth_put_optional_str(b, ",\"photoUrl\":", u->photo_url);
   auth_put_optional_str(b, ",\"phoneNumber\":", u->phone_number);
   if (u->disabled || u->admin_created) (void)femu_sbuf_puts(b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
-  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
-      u->custom_claims->u.object_val.count > 0U) {
+  /* `attributes_text`: the text the claims were set from when there is one (strict keeps it, and reports even an
+   * empty object), else their canonical JSON when there are any. */
+  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT && u->custom_attributes_text.ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"customAttributes\":");
+    (void)femu_sbuf_put_json_str(b, u->custom_attributes_text);
+  } else if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
+             u->custom_claims->u.object_val.count > 0U) {
     femu_slice_t claims_text;
     if (femu_json_write(u->custom_claims, arena, &claims_text) != FEMU_JSON_OK) return false;
     (void)femu_sbuf_puts(b, ",\"customAttributes\":");
@@ -1292,7 +1305,10 @@ static void auth_apply_blocking_delta(auth_user_rec_t *u, const auth_blocking_de
   if (d->has_photo_url) u->photo_url = d->photo_url;
   if (d->has_disabled) u->disabled = d->disabled;
   if (d->has_email_verified) u->email_verified = d->email_verified;
-  if (d->has_custom_claims) u->custom_claims = d->custom_claims;
+  if (d->has_custom_claims) {
+    u->custom_claims = d->custom_claims;
+    u->custom_attributes_text = femu_slice_from_bytes(NULL, 0U);
+  }
 }
 
 /* Returns `true` if allowed (modifying `u` / `*out_session_claims` / `*out_delta` per returned overrides);
@@ -3318,6 +3334,88 @@ static bool auth_admin_create(femu_services_t *svc,
   return true;
 }
 
+/* --- Strict `customAttributes` (`parse_custom_claims`) --- */
+
+static bool auth_ascii_space(uint8_t c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
+}
+
+static bool auth_ascii_name_start(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+}
+
+/* Production's words for attributes that are no JSON (`malformed_custom_attributes_message`): Gson's diagnostic for
+ * the one recorded shape, an unquoted object name followed by a value without its colon (`{not json`), and a
+ * bounded generic refusal for everything else. The caller's text is echoed only as that short ASCII name. NULL
+ * when out of memory. */
+static const char *auth_malformed_custom_attributes(femu_slice_t a, femu_arena_t *arena) {
+  static const char kGeneric[] = "INVALID_CLAIMS : customAttributes must be a JSON object";
+  size_t at = 0U;
+  if (a.len > 1024U) return kGeneric;
+  while (at < a.len && auth_ascii_space(a.ptr[at])) at++;
+  if (at >= a.len || a.ptr[at] != '{') return kGeneric;
+  at++;
+  while (at < a.len && auth_ascii_space(a.ptr[at])) at++;
+  size_t key_start = at;
+  if (at >= a.len || !auth_ascii_name_start(a.ptr[at])) return kGeneric;
+  at++;
+  while (at < a.len && (auth_ascii_name_start(a.ptr[at]) || (a.ptr[at] >= '0' && a.ptr[at] <= '9'))) at++;
+  size_t key_end = at;
+  if (key_end - key_start > 64U || at >= a.len || !auth_ascii_space(a.ptr[at])) return kGeneric;
+  while (at < a.len && auth_ascii_space(a.ptr[at])) at++;
+  if (at >= a.len || !auth_ascii_name_start(a.ptr[at])) return kGeneric;
+  /* Gson's lenient reader has consumed the first byte of the unexpected value when it reports the delimiter. */
+  size_t line = 1U, line_start = 0U;
+  for (size_t i = 0U; i <= at; i++) {
+    if (a.ptr[i] != '\n') continue;
+    line++;
+    line_start = i + 1U;
+  }
+  char *message = (char *)femu_arena_alloc(arena, 320U);
+  if (message == NULL) return NULL;
+  snprintf(message, 320U,
+           "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line %zu column %zu path $.%.*s\n"
+           "See https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+           line, at - line_start + 2U, (int)(key_end - key_start), (const char *)a.ptr + key_start);
+  return message;
+}
+
+/* Strict: `text` as an account's custom claims, or production's refusal ("" when out of memory). The attributes
+ * are an object without a reserved name, of at most FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES as written (so padding cannot
+ * carry more than the limit). */
+static const char *auth_strict_custom_claims(femu_slice_t text, femu_arena_t *arena, const femu_json_val_t **out_claims) {
+  femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
+  femu_slice_t copy = femu_svc_arena_dup(arena, text);
+  if (claims == NULL || copy.ptr == NULL) return "";
+  if (femu_json_parse(copy, arena, claims) != FEMU_JSON_OK) {
+    const char *message = auth_malformed_custom_attributes(text, arena);
+    return message != NULL ? message : "";
+  }
+  if (claims->kind != FEMU_JSON_OBJECT) {
+    static const char kNotObject[] = "INVALID_CLAIMS : Not a JSON Object: ";
+    femu_slice_t shown;
+    if (femu_json_write(claims, arena, &shown) != FEMU_JSON_OK) return "";
+    char *message = (char *)femu_arena_alloc(arena, sizeof(kNotObject) + shown.len);
+    if (message == NULL) return "";
+    memcpy(message, kNotObject, sizeof(kNotObject) - 1U);
+    memcpy(message + sizeof(kNotObject) - 1U, shown.ptr, shown.len);
+    message[sizeof(kNotObject) - 1U + shown.len] = '\0';
+    return message;
+  }
+  for (size_t i = 0U; i < claims->u.object_val.count; i++) {
+    femu_slice_t name = claims->u.object_val.members[i].key;
+    if (!auth_custom_claim_name_reserved(name)) continue;
+    /* Production names only the claim. */
+    char *message = (char *)femu_arena_alloc(arena, name.len + 24U);
+    if (message == NULL) return "";
+    snprintf(message, name.len + 24U, "FORBIDDEN_CLAIM : %.*s", (int)name.len, (const char *)name.ptr);
+    return message;
+  }
+  if (text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) return "CLAIMS_TOO_LARGE";
+  *out_claims = claims;
+  return NULL;
+}
+
 /* --- Admin `accounts:batchCreate` (`admin_batch_create`) --- */
 
 #define FEMU_AUTH_BATCH_MAX_ROWS 1000U
@@ -3699,7 +3797,11 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
       rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
     return "INVALID_ARGUMENT : a profile member must not contain control characters";
   }
-  if (claims_text.len > 0U) {
+  if (claims_text.len > 0U && svc->profile.kind == FEMU_PROFILE_STRICT) {
+    const char *claims_refusal = auth_strict_custom_claims(claims_text, arena, &rec->custom_claims);
+    if (claims_refusal != NULL) return claims_refusal;
+    rec->custom_attributes_text = claims_text;
+  } else if (claims_text.len > 0U) {
     femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
     femu_slice_t copy = femu_svc_arena_dup(arena, claims_text);
     if (claims == NULL || copy.ptr == NULL) return "";
@@ -9194,13 +9296,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
     femu_json_val_t parsed_claims;
     const femu_json_val_t *jca = femu_json_object_get(&jb, femu_slice_from_cstr("customAttributes"));
-    if (jca != NULL) {
+    if (jca != NULL && svc->profile.kind == FEMU_PROFILE_STRICT && (jca->kind == FEMU_JSON_STRING || jca->kind == FEMU_JSON_NULL)) {
+      /* Production's refusals, and the attributes read back as they were set (`parse_custom_claims`). */
+      if (jca->kind == FEMU_JSON_STRING) {
+        femu_slice_t text = jca->u.str_val.ptr != NULL ? jca->u.str_val : femu_slice_from_cstr("");
+        const char *refusal = auth_strict_custom_claims(text, arena, &urec.custom_claims);
+        if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+        if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
+        urec.custom_attributes_text = text;
+      }
+    } else if (jca != NULL) {
       if (jca->kind != FEMU_JSON_STRING ||
           femu_json_parse(jca->u.str_val, arena, &parsed_claims) != FEMU_JSON_OK ||
           parsed_claims.kind != FEMU_JSON_OBJECT) {
         return auth_reply_invalid(arena, "INVALID_CUSTOM_ATTRIBUTES", out_status, out_reason, out_content_type, out_body);
       }
       urec.custom_claims = &parsed_claims;
+      urec.custom_attributes_text = femu_slice_from_bytes(NULL, 0U);
     }
 
     /* The deletions (`update`): the address after a new one was set, so both go (`clear_email`), with its

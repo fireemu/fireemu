@@ -126,7 +126,7 @@ test-leaks:
 	sh scripts/run-leaks.sh
 
 # Fuzz replay binaries: the library is compiled once under ASan+UBSan and each target links its own harness.
-FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
+FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws pwhash
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

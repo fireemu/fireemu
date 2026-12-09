@@ -14,3 +14,4 @@ test_strict_auth_3_import_sanity_check
 test_strict_auth_3_import_raw_password
 test_strict_auth_3_import_times
 test_strict_auth_3_import_hash_scope
+test_strict_auth_3_custom_attributes

@@ -20,7 +20,8 @@
   X(test_strict_auth_3_import_sanity_check)          \
   X(test_strict_auth_3_import_raw_password)          \
   X(test_strict_auth_3_import_times)                 \
-  X(test_strict_auth_3_import_hash_scope)
+  X(test_strict_auth_3_import_hash_scope)            \
+  X(test_strict_auth_3_custom_attributes)
 static const char kSa3Project[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
 
 static void sa3_allow_tenants(sac_env_t *e) {
@@ -1066,5 +1067,144 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_hash_scope(void) {
   CHECK(sac_req(&e, "POST", kSa3BatchCreate, "key=fake-api-key", NULL,
                 "{\"users\":[{\"localId\":\"anon\",\"email\":\"anon@example.com\",\"rawPassword\":\"password123\"}]}") != 200U);
   CHECK(sa3_lookup(&e, "\"anon\"") == 200U && !sac_has(&e, "\"users\""));
+  sac_close(&e);
+}
+
+/* --- customAttributes as Production Judges and Reports Them --- */
+
+static const char kSa3Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
+
+/* The owner's update of account `ca` with `attributes` as the `customAttributes` text (JSON-escaped here). */
+static uint16_t sa3_set_attributes(sac_env_t *e, const char *attributes) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, &e->arena, strlen(attributes) * 2U + 64U);
+  (void)femu_sbuf_puts(&b, "{\"localId\":\"ca\",\"customAttributes\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(attributes));
+  (void)femu_sbuf_put_byte(&b, '}');
+  femu_slice_t body;
+  CHECK(femu_sbuf_finish_arena(&b, &body));
+  return sac_owner_post(e, kSa3Update, sa2_cstr(&e->arena, body));
+}
+
+/* Strict (admin/custom-attributes, `parse_custom_claims`): the attributes are read back as they were set, an empty
+   object included; a reserved name, text beyond 1000 bytes and text that is no JSON object are refused in
+   production's words, and a refusal leaves the stored attributes alone. The claims reach the ID token. The emulator
+   profile keeps its canonical read-back and its own refusal. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                       "{\"localId\":\"ca\",\"email\":\"ca@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(sa3_set_attributes(&e, "{\"role\":\"editor\",\"level\":3}") == 200U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{\\\"role\\\":\\\"editor\\\",\\\"level\\\":3}\""));
+  CHECK(sa3_sign_in(&e, "ca", "password123", NULL) == 200U);
+  const char *token = sa2_member(&e, "idToken");
+  sa2_jwt_t jwt = sa2_jwt(&e.arena, token);
+  CHECK(strstr(jwt.claims, "\"role\":\"editor\"") != NULL && strstr(jwt.claims, "\"level\":3") != NULL);
+  CHECK(sac_is(&e, sac_client(&e, "lookup", sat_token_body(&e, token, NULL)), 200U,
+               "\"customAttributes\":\"{\\\"role\\\":\\\"editor\\\",\\\"level\\\":3}\""));
+  /* Whitespace and member order are the caller's. */
+  CHECK(sa3_set_attributes(&e, "{ \"b\": 1,  \"a\" : [ 2 ] }") == 200U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{ \\\"b\\\": 1,  \\\"a\\\" : [ 2 ] }\""));
+  /* Exactly 1000 bytes are stored; one more is refused. */
+  char *text = (char *)femu_arena_alloc(&e.arena, 1100U);
+  CHECK(text != NULL);
+  memset(text, 'v', 1100U);
+  memcpy(text, "{\"k\":\"", 6U);
+  memcpy(text + 998, "\"}", 3U);
+  CHECK(strlen(text) == 1000U && sa3_set_attributes(&e, text) == 200U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "vvvv\\\"}\""));
+  text[998] = 'v';
+  memcpy(text + 999, "\"}", 3U);
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), "CLAIMS_TOO_LARGE"));
+  /* Padding counts: a small object in 1001 bytes of text is refused too. */
+  memset(text, ' ', 1001U);
+  memcpy(text, "{\"k\":1", 6U);
+  memcpy(text + 1000, "}", 2U);
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), "CLAIMS_TOO_LARGE"));
+  static const struct {
+    const char *attributes, *refusal;
+  } kRefused[] = {
+      {"{\"sub\":\"x\"}", "FORBIDDEN_CLAIM : sub"},
+      {"{\"ok\":1,\"firebase\":{}}", "FORBIDDEN_CLAIM : firebase"},
+      {"{\"iss\":\"x\"}", "FORBIDDEN_CLAIM : iss"},
+      {"{\"aud\":\"x\"}", "FORBIDDEN_CLAIM : aud"},
+      {"{\"exp\":1}", "FORBIDDEN_CLAIM : exp"},
+      {"{\"iat\":1}", "FORBIDDEN_CLAIM : iat"},
+      {"{\"auth_time\":1}", "FORBIDDEN_CLAIM : auth_time"},
+      {"{\"amr\":[]}", "FORBIDDEN_CLAIM : amr"},
+      {"{\"nonce\":\"x\"}", "FORBIDDEN_CLAIM : nonce"},
+      {"{\"at_hash\":\"x\"}", "FORBIDDEN_CLAIM : at_hash"},
+      {"{\"cnf\":\"x\"}", "FORBIDDEN_CLAIM : cnf"},
+      {"{\"acr\":\"x\"}", "FORBIDDEN_CLAIM : acr"},
+      {"{\"c_hash\":\"x\"}", "FORBIDDEN_CLAIM : c_hash"},
+      {"{\"azp\":\"x\"}", "FORBIDDEN_CLAIM : azp"},
+      {"[1,2]", "INVALID_CLAIMS : Not a JSON Object: [1,2]"},
+      {"\"text\"", "INVALID_CLAIMS : Not a JSON Object: \\\"text\\\""},
+      {"null", "INVALID_CLAIMS : Not a JSON Object: null"},
+      {"7", "INVALID_CLAIMS : Not a JSON Object: 7"},
+      {"{not json",
+       "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.not\\nSee "
+       "https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
+      {" {\n $a_1\t\nb",
+       "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 3 column 2 path $.$a_1\\nSee "
+       "https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
+      /* Every other malformed text gets the bounded generic refusal, which echoes nothing. */
+      {"", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"not json", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{ ", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{1a b", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a:1", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a ", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a 1", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a \"b\"", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{\"a\":1,}", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{\"a\":\"\x01\"}", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+  };
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    if (!sa2_refused_with(&e, sa3_set_attributes(&e, kRefused[i].attributes), kRefused[i].refusal)) fprintf(stderr, "attributes row %zu\n", i);
+    CHECK(sac_has(&e, kRefused[i].refusal) && !sac_body_has_raw_control(&e));
+  }
+  /* A name of 64 characters is still named; `user_id` is not reserved here. */
+  CHECK(sac_is(&e, sa3_set_attributes(&e, "{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b"), 400U,
+               "column 68 path $.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n"));
+  /* More than 1024 bytes of malformed text are not scanned. */
+  memset(text, ' ', 1040U);
+  memcpy(text, "{a", 2U);
+  memcpy(text + 1030, "b", 2U);
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), "INVALID_CLAIMS : customAttributes must be a JSON object"));
+  /* Nothing of the refusals was stored. */
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "vvvv\\\"}\"") && !sac_has(&e, "firebase"));
+  CHECK(sa3_set_attributes(&e, "{\"user_id\":\"x\"}") == 200U);
+  /* An empty object clears the claims and is still reported; a null leaves the attributes alone. */
+  CHECK(sa3_set_attributes(&e, "{}") == 200U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{}\""));
+  CHECK(sac_owner_post(&e, kSa3Update, "{\"localId\":\"ca\",\"customAttributes\":null,\"displayName\":\"N\"}") == 200U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{}\"") && sac_has(&e, "\"displayName\":\"N\""));
+  CHECK(sa3_sign_in(&e, "ca", "password123", NULL) == 200U);
+  CHECK(strstr(sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims, "editor") == NULL);
+  /* An imported row's attributes follow the same rules. */
+  CHECK(sac_is(&e,
+               sac_owner_post(&e, kSa3BatchCreate,
+                              "{\"users\":[{\"localId\":\"row-ok\",\"customAttributes\":\"{ \\\"imported\\\" : true }\"},"
+                              "{\"localId\":\"row-sub\",\"customAttributes\":\"{\\\"sub\\\":1}\"},{\"localId\":\"row-list\",\"customAttributes\":\"[]\"},"
+                              "{\"localId\":\"row-empty\",\"customAttributes\":\"\"}]}"),
+               200U,
+               "\"error\":[{\"index\":1,\"message\":\"FORBIDDEN_CLAIM : sub\"},{\"index\":2,\"message\":\"INVALID_CLAIMS : Not a JSON Object: []\"}]"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"row-ok\""), 200U, "\"customAttributes\":\"{ \\\"imported\\\" : true }\""));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"row-empty\""), 200U, "\"localId\":\"row-empty\"") && !sac_has(&e, "customAttributes"));
+  sac_close(&e);
+
+  sat_open(&e, SAC_EMULATOR);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                       "{\"localId\":\"ca\",\"email\":\"ca@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(sa3_set_attributes(&e, "{ \"b\": 1,  \"a\" : [ 2 ] }") == 200U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{\\\"a\\\":[2],\\\"b\\\":1}\""));
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, "[1,2]"), "INVALID_CUSTOM_ATTRIBUTES"));
+  CHECK(sa3_set_attributes(&e, "{}") == 200U);
+  CHECK(sa3_lookup(&e, "\"ca\"") == 200U && !sac_has(&e, "customAttributes"));
   sac_close(&e);
 }

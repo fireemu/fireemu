@@ -101,6 +101,7 @@ typedef struct {
   bool has_emulator_valid_since;
   int64_t emulator_valid_since_sec;
   const femu_json_val_t *custom_claims;
+  femu_slice_t custom_attributes_text; /* strict: the `customAttributes` text the claims were set from (NULL: none) */
   auth_idp_info_t providers[FEMU_AUTH_MAX_PROVIDERS];
   size_t provider_count;
   /* Millisecond epochs. An account an admin created, or one imported without them, has no sign-in and no
