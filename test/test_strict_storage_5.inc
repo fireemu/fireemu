@@ -30,7 +30,12 @@
   X(test_strict_storage5_json_multipart_refusals) \
   X(test_strict_storage5_put_clears_cache_control) \
   X(test_strict_storage5_absent_and_malformed) \
-  X(test_strict_storage5_session_origin)
+  X(test_strict_storage5_session_origin) \
+  X(test_strict_storage5_session_matrix) \
+  X(test_strict_storage5_fb_crc32c_spelling) \
+  X(test_strict_storage5_token_minted_on_metadata_read) \
+  X(test_strict_storage5_fb_omits_empty_metadata) \
+  X(test_strict_storage5_default_content_disposition)
 
 #define S5_HDRS(...) ((const s2_hdr_t[]){__VA_ARGS__}), (sizeof((const s2_hdr_t[]){__VA_ARGS__}) / sizeof(s2_hdr_t))
 #define S5_NONE NULL, 0U
@@ -1224,6 +1229,257 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_session_origin(void) {
     session = s5_session(&s, "location");
     CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 308U);
     CHECK(s2_header("access-control-allow-origin") == NULL);
+    s2_close(&s);
+  }
+}
+
+/* The session matrix (verification/pict/storage-session-commands.pict; the whole product is run, which contains
+ * every row of the table): profile x dialect x the session's phase x the command sent into it. The expected
+ * statuses are the reference's (`fb_resumable_command`, `gcs_resumable_put`, `gcs_upload` DELETE; store.rs
+ * `append_upload_owned`, `cancel_upload`), and every refusal leaves the session and the store as they were. */
+enum { S5_ACTIVE, S5_FINAL, S5_DENIED, S5_CANCELLED, S5_MISMATCHED, S5_MISSING, S5_PHASES };
+enum { S5_CHUNK, S5_FINALIZE, S5_CHUNK_FINALIZE, S5_CANCEL, S5_QUERY, S5_COMMANDS };
+
+static const s2_hdr_t kS5Anonymous = {"authorization", NULL};
+
+/* One request of the Firebase dialect, as the owner or anonymously. */
+static uint16_t s5_fb_as(s2_env_t *s, bool anonymous, const char *session, const char *command, const char *offset,
+                         const char *body) {
+  if (!anonymous) return s5_fb_command(s, session, command, offset, body);
+  return s5_req(s, "POST", session,
+                S5_HDRS(kS5Anonymous, {"x-goog-upload-command", command}, {"x-goog-upload-offset", offset}), body);
+}
+
+/* Brings a new session of `dialect` to `phase` and returns its URL; two bytes are held when it is active. */
+static const char *s5_session_in(s2_env_t *s, bool json, int phase) {
+  static const char k_wrong_md5[] = "{\"md5Hash\":\"AAAAAAAAAAAAAAAAAAAAAA==\"}";
+  const char *metadata = phase == S5_MISMATCHED ? k_wrong_md5 : "{}";
+  if (phase == S5_MISSING) {
+    return json ? "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&upload_id=missing"
+                : "/v0/b/" SS_BUCKET "/o?upload_id=missing";
+  }
+  if (json) {
+    CHECK(s5_json_start(s, "m.bin", metadata) == 200U);
+    const char *session = s5_session(s, "location");
+    if (phase == S5_FINAL) {
+      CHECK(s5_json_put(s, session, "bytes 0-3/4", "abcd") == 200U);
+      return session;
+    }
+    CHECK(s5_json_put(s, session, "bytes 0-1/4", "ab") == 308U);
+    if (phase == S5_CANCELLED) CHECK(s5_req(s, "DELETE", session, S5_NONE, "") == 499U);
+    if (phase == S5_MISMATCHED) CHECK(s5_json_put(s, session, "bytes 2-3/4", "cd") == 400U);
+    return session;
+  }
+  bool anonymous = phase == S5_DENIED;
+  CHECK(s5_req(s, "POST", "/v0/b/" SS_BUCKET "/o?name=m.bin",
+               S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "start"},
+                       {anonymous ? "authorization" : "x-unused", NULL}),
+               metadata) == 200U);
+  const char *session = s5_session(s, "x-goog-upload-url");
+  if (phase == S5_FINAL) CHECK(s5_fb_as(s, false, session, "upload, finalize", "0", "abcd") == 200U);
+  if (phase == S5_DENIED) CHECK(s5_fb_as(s, true, session, "upload, finalize", "0", "abcd") == 403U);
+  if (phase == S5_ACTIVE || phase == S5_CANCELLED || phase == S5_MISMATCHED) {
+    CHECK(s5_fb_as(s, false, session, "upload", "0", "ab") == 200U);
+  }
+  if (phase == S5_CANCELLED) CHECK(s5_fb_as(s, false, session, "cancel", NULL, "") == 200U);
+  if (phase == S5_MISMATCHED) CHECK(s5_fb_as(s, false, session, "finalize", NULL, "") == 400U);
+  return session;
+}
+
+static uint16_t s5_session_command(s2_env_t *s, bool json, int phase, const char *session, int command) {
+  if (json) {
+    switch (command) {
+      case S5_CHUNK: return s5_json_put(s, session, "bytes 2-2/4", "c");
+      case S5_FINALIZE: return s5_json_put(s, session, "bytes 2-3/4", "cd");
+      case S5_CHUNK_FINALIZE: return s5_json_put(s, session, "bytes 2-3/*", "cd");
+      case S5_CANCEL: return s5_req(s, "DELETE", session, S5_NONE, "");
+      default: return s5_json_put(s, session, "bytes */*", "");
+    }
+  }
+  bool anonymous = phase == S5_DENIED;
+  switch (command) {
+    case S5_CHUNK: return s5_fb_as(s, anonymous, session, "upload", "2", "c");
+    case S5_FINALIZE: return s5_fb_as(s, anonymous, session, "finalize", NULL, "");
+    case S5_CHUNK_FINALIZE: return s5_fb_as(s, anonymous, session, "upload, finalize", "2", "cd");
+    case S5_CANCEL: return s5_fb_as(s, anonymous, session, "cancel", NULL, "");
+    default: return s5_fb_as(s, anonymous, session, "query", NULL, "");
+  }
+}
+
+static uint16_t s5_session_expected(bool strict, bool json, int phase, int command) {
+  if (phase == S5_MISSING) return 404U;
+  if (json) {
+    if (phase == S5_CANCELLED || phase == S5_MISMATCHED) return 499U;
+    if (phase == S5_ACTIVE) {
+      if (command == S5_CANCEL) return 499U;
+      return command == S5_FINALIZE ? 200U : 308U;
+    }
+    return command == S5_QUERY ? 200U : 400U; /* finalized */
+  }
+  if (phase == S5_ACTIVE) return 200U;
+  if (command == S5_QUERY) return 200U;
+  if (phase == S5_CANCELLED || phase == S5_MISMATCHED) return command == S5_CANCEL ? 200U : 400U;
+  if (command == S5_CANCEL) return 400U;
+  if (phase == S5_FINAL) return command == S5_FINALIZE ? 200U : 400U;
+  /* Refused by the rules: the finalize replays the refusal; a chunk is the bare 400 under strict. */
+  if (command == S5_FINALIZE) return 403U;
+  return strict ? 400U : 403U;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_session_matrix(void) {
+  size_t mismatches = 0U, cells = 0U;
+  for (int strict = 1; strict >= 0; strict--) {
+    for (int json = 0; json < 2; json++) {
+      for (int phase = 0; phase < S5_PHASES; phase++) {
+        /* The JSON API is not under the rules, and only strict holds an upload to declared checksums. */
+        if (phase == S5_DENIED && json != 0) continue;
+        if (phase == S5_MISMATCHED && strict == 0) continue;
+        for (int command = 0; command < S5_COMMANDS; command++) {
+          s2_env_t s;
+          s5_open(&s, strict != 0, SS_DENY_ALL);
+          const char *session = s5_session_in(&s, json != 0, phase);
+          bool was_stored = s5_stored(&s, "m.bin");
+          uint16_t got = s5_session_command(&s, json != 0, phase, session, command);
+          uint16_t want = s5_session_expected(strict != 0, json != 0, phase, command);
+          cells++;
+          if (got != want) {
+            fprintf(stderr, "s5 matrix: strict=%d json=%d phase=%d command=%d: %u, expected %u\n", strict, json, phase,
+                    command, got, want);
+            mismatches++;
+          }
+          /* Only an active session's finalization publishes; nothing else changes what is stored. */
+          bool publishes = phase == S5_ACTIVE && (command == S5_FINALIZE || command == S5_CHUNK_FINALIZE) &&
+                           !(json != 0 && command == S5_CHUNK_FINALIZE);
+          CHECK(s5_stored(&s, "m.bin") == (was_stored || publishes));
+          /* A second cancel of anything but a finished session is accepted like the first. */
+          if (command == S5_CANCEL && (got == 200U || got == 499U)) {
+            CHECK(s5_session_command(&s, json != 0, phase, session, S5_CANCEL) == got);
+          }
+          s2_close(&s);
+        }
+      }
+    }
+  }
+  CHECK(mismatches == 0U);
+  CHECK(cells == 100U);
+}
+
+/* The last answer names a download token that is not empty. */
+static bool s5_has_token(s2_env_t *s) {
+  const femu_json_val_t *token = s3_at(s3_body(s), "downloadTokens");
+  return token != NULL && token->kind == FEMU_JSON_STRING && token->u.str_val.len > 0U;
+}
+
+/* Ports `the_firebase_dialect_spells_crc32c_in_base64_on_every_answer` (storage.rs:2669; recorded, stage 3 v9): the
+ * upload's answer, a metadata read and an update all spell `crc32c` in base64, in both profiles. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_crc32c_spelling(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=c.txt&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "abc") == 200U);
+    CHECK(s3_str_is(&s, "crc32c", "Nks/tw=="));
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/c.txt", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s3_str_is(&s, "crc32c", "Nks/tw=="));
+    CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/c.txt",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "application/json"}),
+                 "{\"cacheControl\": \"no-cache\"}") == 200U);
+    CHECK(s3_str_is(&s, "crc32c", "Nks/tw=="));
+    CHECK(s3_str_is(&s, "cacheControl", "no-cache"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `only_a_metadata_read_mints_the_first_download_token` (storage.rs:2703; recorded, stage 3 v9): a Firebase
+ * media read of an object without a token leaves it as it was; the first metadata read mints one and advances the
+ * metageneration, once. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_token_minted_on_metadata_read(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=m.txt&uploadType=media",
+                 S5_HDRS({"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "1"));
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/m.txt?alt=media", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s2_body_is("hello"));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "1"));
+    CHECK(!s3_has(&s, "metadata"));
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/m.txt", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "2"));
+    CHECK(s5_has_token(&s));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "2"));
+    /* A second metadata read finds the token and mints nothing. */
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/m.txt", S5_HDRS({"authorization", NULL}), "") == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "2"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `the_firebase_dialect_omits_empty_metadata_and_absent_tokens` (storage.rs:2756; recorded, stage 3 v9): an
+ * upload without custom metadata answers a token and no `metadata`; an update of an object never read answers no
+ * `downloadTokens`; an empty map is never written. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_omits_empty_metadata(void) {
+  static const s2_hdr_t k_json[] = {{"authorization", NULL}, {"content-type", "application/json"}};
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=e.txt&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s5_has_token(&s));
+    CHECK(!s3_has(&s, "metadata"));
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=g.txt&uploadType=media",
+                 S5_HDRS({"content-type", "text/plain"}), "hello") == 200U);
+    const char *target = "/v0/b/" SS_BUCKET "/o/g.txt";
+    CHECK(s5_req(&s, "PATCH", target, k_json, 2U, "{\"metadata\": {\"owner\": \"new\"}}") == 200U);
+    CHECK(!s3_has(&s, "downloadTokens"));
+    CHECK(s3_str_is(&s, "metadata.owner", "new"));
+    CHECK(s5_req(&s, "PATCH", target, k_json, 2U, "{\"metadata\": null}") == 200U);
+    CHECK(!s3_has(&s, "metadata"));
+    CHECK(s5_req(&s, "PATCH", target, k_json, 2U, "{\"metadata\": {}}") == 200U);
+    CHECK(!s3_has(&s, "metadata"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_firebase_upload_defaults_the_content_disposition_to_inline_with_the_file_name` (storage.rs:2996;
+ * recorded, stage 3 v9) and `a_json_api_resumable_upload_gets_no_default_content_disposition` (:3324): a Firebase
+ * upload that names no disposition gets `inline` with the last path segment as the file name, in the answer and on
+ * later reads of both dialects; one it names is kept; a JSON API resumable upload gets none. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_default_content_disposition(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=object.bin&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "inline; filename*=utf-8''object.bin"));
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=dir%2Fsub%20dir%2Fb%20c.txt&uploadType=media",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "text/plain"}), "hello") == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "inline; filename*=utf-8''b%20c.txt"));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/object.bin", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "inline; filename*=utf-8''object.bin"));
+    static const char k_body[] =
+        "--b\r\nContent-Type: application/json\r\n\r\n{\"contentType\":\"text/plain\",\"contentDisposition\":"
+        "\"attachment\"}\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--";
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=named.txt&uploadType=multipart",
+                 S5_HDRS({"authorization", NULL}, {"content-type", "multipart/related; boundary=b"},
+                         {"x-goog-upload-protocol", "multipart"}),
+                 k_body) == 200U);
+    CHECK(s3_str_is(&s, "contentDisposition", "attachment"));
+    /* The download header: strict sends the stored value, the emulator profile the official shape. */
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/object.bin?alt=media", S5_HDRS({"authorization", NULL}), "") ==
+          200U);
+    CHECK(s2_header_is("content-disposition",
+                       strict != 0 ? "inline; filename*=utf-8''object.bin" : "inline; filename*=object.bin"));
+    /* The default belongs to the Firebase protocol. */
+    CHECK(s5_json_start(&s, "res.bin", "{}") == 200U);
+    const char *session = s5_session(&s, "location");
+    CHECK(s5_json_put(&s, session, "bytes 0-2/3", "abc") == 200U);
+    CHECK(!s3_has(&s, "contentDisposition"));
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/res.bin", S5_NONE, "") == 200U);
+    CHECK(!s3_has(&s, "contentDisposition"));
     s2_close(&s);
   }
 }
