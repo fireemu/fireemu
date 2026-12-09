@@ -31,6 +31,8 @@ typedef enum {
   FEMU_RTDB_ERR_READ_ONLY_PATH,
   /* Query parameters that cannot be combined with the chosen order. */
   FEMU_RTDB_ERR_INVALID_QUERY,
+  /* Memory ran out; nothing was changed. Not a kind of the reference, which aborts instead. */
+  FEMU_RTDB_ERR_OOM,
 } femu_rtdb_err_t;
 
 /* The reference's name of the kind (`InvalidKey`, ...), "Ok" for success. */
@@ -49,6 +51,7 @@ static inline const char *femu_rtdb_err_name(femu_rtdb_err_t err) {
     case FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE: return "PriorityOnAbsentNode";
     case FEMU_RTDB_ERR_READ_ONLY_PATH: return "ReadOnlyPath";
     case FEMU_RTDB_ERR_INVALID_QUERY: return "InvalidQuery";
+    case FEMU_RTDB_ERR_OOM: return "OutOfMemory";
   }
   return "Unknown";
 }

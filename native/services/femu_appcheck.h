@@ -278,6 +278,60 @@ bool femu_appcheck_gate_storage_http1(femu_appcheck_t *ac,
                                       const char **out_content_type,
                                       femu_slice_t *out_body);
 
+/* One Cloud Storage request as the Storage router classified it (reference `storage.rs` `handle_request`,
+ * `storage_bypass`, `server_side_bypass`). */
+typedef struct {
+  bool json_api;       /* The JSON API dialect (every route but the Firebase `/v0` object, bucket and root routes) */
+  bool json_api_route; /* A Cloud Storage JSON API route (`is_json_api_route`): it may be server-side traffic */
+  bool owner;          /* The emulator's exact owner credential, already verified by the caller */
+  bool download_token; /* A Firebase object read whose `token` binds, in constant time, to the object it resolved */
+  femu_slice_t operation; /* `storage.read`, `storage.upload`, `storage.delete`, `storage.list`, `storage.request` */
+} femu_appcheck_storage_request_t;
+
+/* What an admitted Storage request may do with a resumable session (reference `AdmittedApp`, `UploadAdmission`). */
+typedef struct {
+  bool privileged; /* The route authenticated a privileged credential or the server-side shape: no binding applies */
+  bool bound;      /* An `enforced` admission on a verified token: a session it starts records the app and epoch */
+  char app_id[FEMU_APPCHECK_MAX_APP_ID_BYTES + 1U];
+  char epoch[33];
+} femu_appcheck_storage_admission_t;
+
+/* The per-run Storage capability (reference `admin_capability`): `Authorization: Basic base64("fireemu:" + capability)`
+ * on the JSON API, without browser evidence, is the privileged dialect. An empty capability clears it. `false` on
+ * OOM or a capability over 256 bytes (nothing changed). Never log it. */
+bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capability);
+
+/* Cloud Storage, decided on the router's classification. `true` admits and fills `out_admitted` (never `NULL`);
+ * `false` means the denial (`APP_CHECK_REQUIRED` or `APP_CHECK_INVALID` in the dialect's envelope) has been written.
+ * Admission comes before the Auth credential, the rules and any mutation. */
+bool femu_appcheck_gate_storage_request(femu_appcheck_t *ac,
+                                        const femu_http1_req_t *req,
+                                        femu_slice_t project_id,
+                                        const femu_appcheck_storage_request_t *request,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        femu_appcheck_storage_admission_t *out_admitted,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_content_type,
+                                        femu_slice_t *out_body);
+
+/* Whether `admitted` may act on a resumable session that recorded (`bound`, `app_id`, `epoch`): an unbound session
+ * and a privileged request always may; anything else must be the same app under the same epoch. */
+bool femu_appcheck_storage_may_continue(const femu_appcheck_storage_admission_t *admitted,
+                                        bool bound,
+                                        const char *app_id,
+                                        const char *epoch);
+
+/* Writes the refusal of a resumable request from another app (reference `foreign_session`: 403, `APP_CHECK_INVALID`,
+ * "this resumable upload belongs to another app") in the dialect's envelope. Returns `false`. */
+bool femu_appcheck_storage_foreign_session(bool json_api,
+                                           femu_arena_t *arena,
+                                           uint16_t *out_status,
+                                           const char **out_reason,
+                                           const char **out_content_type,
+                                           femu_slice_t *out_body);
+
 /* --- HTTP routes on the control listener --- */
 
 /* Whether `path` (without its query) is an exchange, JWKS or debug-token management route. */

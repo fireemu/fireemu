@@ -123,6 +123,10 @@ struct femu_appcheck {
   ac_observed_project_t *observed;
   size_t observed_count;
   uint64_t next_touch;
+  /* `Basic base64("fireemu:" + capability)`, the Storage capability's whole `Authorization` value; wiped on change
+   * and destroy, never logged. */
+  uint8_t *storage_capability_auth;
+  size_t storage_capability_auth_len;
 };
 
 /* --- Small helpers --- */
@@ -552,6 +556,7 @@ void femu_appcheck_destroy(femu_appcheck_t *ac) {
   ac_registry_free(&ac->reg);
   ac_observations_clear(ac);
   femu_rsa2048_wipe(&ac->key);
+  (void)femu_appcheck_set_storage_capability(ac, femu_slice_from_bytes(NULL, 0U));
   free(ac);
 }
 
@@ -1591,42 +1596,133 @@ static bool ac_header(const femu_http1_req_t *req, const char *lower_name, femu_
   return count > 0U;
 }
 
-/* `localhost`, `127.0.0.1` or `[::1]`, with an optional port. */
-static bool ac_authority_is_loopback(femu_slice_t authority) {
-  femu_slice_t host = authority;
-  if (ac_starts_with(authority, "[")) {
-    size_t close = 0U;
-    while (close < authority.len && authority.ptr[close] != ']') close++;
-    if (close == authority.len) return false;
-    host = femu_slice_from_bytes(authority.ptr + 1U, close - 1U);
-    femu_slice_t rest = ac_tail(authority, close + 1U);
-    if (rest.len > 0U && rest.ptr[0] != ':') return false;
-    return ac_slice_is(host, "::1");
+/* Rust's `u16::from_str`: an optional `+`, then at least one decimal digit, at most 65535. */
+static bool ac_parse_port(femu_slice_t s) {
+  size_t i = 0U;
+  if (s.len > 0U && s.ptr[0] == '+') i = 1U;
+  if (i == s.len) return false;
+  uint32_t value = 0U;
+  for (; i < s.len; i++) {
+    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
+    value = value * 10U + (uint32_t)(s.ptr[i] - '0');
+    if (value > 65535U) return false;
   }
-  for (size_t i = 0U; i < authority.len; i++) {
-    if (authority.ptr[i] == '@') return false;
-    if (authority.ptr[i] == ':') {
-      host = femu_slice_from_bytes(authority.ptr, i);
-      if (i + 1U == authority.len) return false;
-      for (size_t j = i + 1U; j < authority.len; j++) {
-        if (authority.ptr[j] < '0' || authority.ptr[j] > '9') return false;
-      }
+  return true;
+}
+
+/* One dotted IPv4 address as Rust's `Ipv4Addr::from_str` reads it (four decimal octets, no leading zero). */
+static bool ac_parse_ipv4(femu_slice_t s, uint8_t out[4]) {
+  size_t i = 0U;
+  for (size_t octet = 0U; octet < 4U; octet++) {
+    if (octet > 0U) {
+      if (i == s.len || s.ptr[i] != '.') return false;
+      i++;
+    }
+    size_t st = i;
+    unsigned value = 0U;
+    while (i < s.len && s.ptr[i] >= '0' && s.ptr[i] <= '9' && i - st < 3U) value = value * 10U + (unsigned)(s.ptr[i++] - '0');
+    if (i == st || value > 255U || (s.ptr[st] == '0' && i - st > 1U)) return false;
+    out[octet] = (uint8_t)value;
+  }
+  return i == s.len;
+}
+
+static int ac_hex_digit(uint8_t ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+/* Rust's `Ipv6Addr::from_str` followed by `is_loopback`: the address is `::1` however it is spelled (groups of one to
+ * four hexadecimal digits, at most one `::`, an optional dotted IPv4 tail). */
+static bool ac_ipv6_is_loopback(femu_slice_t s) {
+  uint16_t groups[8] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+  size_t count = 0U, gap = SIZE_MAX, i = 0U;
+  if (s.len >= 2U && s.ptr[0] == ':' && s.ptr[1] == ':') {
+    gap = 0U;
+    i = 2U;
+  } else if (s.len == 0U || s.ptr[0] == ':') {
+    return false;
+  }
+  while (i < s.len) {
+    if (count == 8U) return false;
+    size_t st = i;
+    uint32_t value = 0U;
+    while (i < s.len && i - st < 4U && ac_hex_digit(s.ptr[i]) >= 0) value = value * 16U + (uint32_t)ac_hex_digit(s.ptr[i++]);
+    if (i < s.len && s.ptr[i] == '.') {
+      uint8_t v4[4];
+      if (count > 6U || !ac_parse_ipv4(ac_tail(s, st), v4)) return false;
+      groups[count++] = (uint16_t)((unsigned)v4[0] << 8U | v4[1]);
+      groups[count++] = (uint16_t)((unsigned)v4[2] << 8U | v4[3]);
       break;
     }
+    if (i == st) return false;
+    groups[count++] = (uint16_t)value;
+    if (i == s.len) break;
+    if (s.ptr[i] != ':') return false;
+    i++;
+    if (i < s.len && s.ptr[i] == ':') {
+      if (gap != SIZE_MAX) return false;
+      gap = count;
+      i++;
+    } else if (i == s.len) {
+      return false;
+    }
   }
-  return ac_ieq(host, "localhost") || ac_slice_is(host, "127.0.0.1");
+  if (gap == SIZE_MAX ? count != 8U : count > 7U) return false;
+  uint16_t full[8] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+  size_t head = gap == SIZE_MAX ? count : gap;
+  for (size_t k = 0U; k < head; k++) full[k] = groups[k];
+  for (size_t k = head; k < count; k++) full[8U - (count - k)] = groups[k];
+  for (size_t k = 0U; k < 7U; k++) {
+    if (full[k] != 0U) return false;
+  }
+  return full[7] == 1U;
+}
+
+/* Reference `loopback::authority_is_loopback`: `localhost` (any case), an address in 127.0.0.0/8 or the bracketed IPv6
+ * loopback, with an optional port Rust reads as a `u16`; never with a `@`. */
+static bool ac_authority_is_loopback(femu_slice_t authority) {
+  if (authority.len == 0U || memchr(authority.ptr, '@', authority.len) != NULL) return false;
+  if (authority.ptr[0] == '[') {
+    const uint8_t *close = (const uint8_t *)memchr(authority.ptr, ']', authority.len);
+    if (close == NULL) return false;
+    size_t at = (size_t)(close - authority.ptr);
+    femu_slice_t suffix = ac_tail(authority, at + 1U);
+    if (suffix.len > 0U && (suffix.ptr[0] != ':' || !ac_parse_port(ac_tail(suffix, 1U)))) return false;
+    return ac_ipv6_is_loopback(femu_slice_from_bytes(authority.ptr + 1U, at - 1U));
+  }
+  femu_slice_t host = authority;
+  const uint8_t *colon = (const uint8_t *)memchr(authority.ptr, ':', authority.len);
+  if (colon != NULL) {
+    size_t at = (size_t)(colon - authority.ptr);
+    host = femu_slice_from_bytes(authority.ptr, at);
+    if (!ac_parse_port(ac_tail(authority, at + 1U))) return false;
+  }
+  uint8_t v4[4];
+  return ac_ieq(host, "localhost") || (ac_parse_ipv4(host, v4) && v4[0] == 127U);
 }
 
 /* Server-side JSON API traffic (the Admin SDK, `gcloud`): a loopback `Host`, no browser evidence and no
  * `Firebase` client credential. The listener itself accepts loopback peers only. */
-static bool ac_storage_server_side_shape(const femu_http1_req_t *req) {
+/* Reference `carries_browser_evidence`: a browser metadata field (`Sec-Fetch-Mode` is not one: Node's `fetch` sends
+ * it) that is present and non-empty, or present more than once. */
+static bool ac_browser_evidence(const femu_http1_req_t *req) {
   static const char *const k_browser[] = {"origin", "sec-fetch-site", "sec-fetch-dest", "referer", "cookie"};
   femu_slice_t value = {NULL, 0U};
   size_t count = 0U;
-  if (!ac_header(req, "host", &value, &count) || count != 1U || !ac_authority_is_loopback(value)) return false;
   for (size_t i = 0U; i < sizeof(k_browser) / sizeof(k_browser[0]); i++) {
-    if (ac_header(req, k_browser[i], &value, &count) && (count > 1U || value.len > 0U)) return false;
+    if (ac_header(req, k_browser[i], &value, &count) && (count > 1U || value.len > 0U)) return true;
   }
+  return false;
+}
+
+static bool ac_storage_server_side_shape(const femu_http1_req_t *req) {
+  femu_slice_t value = {NULL, 0U};
+  size_t count = 0U;
+  if (!ac_header(req, "host", &value, &count) || count != 1U || !ac_authority_is_loopback(value)) return false;
+  if (ac_browser_evidence(req)) return false;
   if (ac_header(req, "authorization", &value, &count)) {
     if (count > 1U) return false;
     size_t start = 0U;
@@ -1663,6 +1759,133 @@ bool femu_appcheck_gate_storage_http1(femu_appcheck_t *ac,
   if (d.allowed) return true;
   return ac_deny_http(&d, "App Check token is required by this project's Cloud Storage enforcement.", json_api ? 3 : 2,
                       arena, out_status, out_reason, out_content_type, out_body);
+}
+
+static void ac_wipe(void *p, size_t n) {
+  volatile uint8_t *vp = (volatile uint8_t *)p;
+  for (size_t i = 0U; i < n; i++) vp[i] = 0U;
+}
+
+bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capability) {
+  if (ac == NULL || capability.len > 256U) return false;
+  uint8_t *auth = NULL;
+  size_t auth_len = 0U;
+  if (capability.len > 0U) {
+    /* `Basic ` and the standard base64 of `fireemu:` + capability, built without an arena so nothing outlives it. */
+    static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint8_t plain[8U + 256U];
+    memcpy(plain, "fireemu:", 8U);
+    memcpy(plain + 8U, capability.ptr, capability.len);
+    size_t n = 8U + capability.len;
+    auth_len = 6U + 4U * ((n + 2U) / 3U);
+    auth = (uint8_t *)malloc(auth_len);
+    if (auth == NULL) {
+      ac_wipe(plain, sizeof(plain));
+      return false;
+    }
+    memcpy(auth, "Basic ", 6U);
+    size_t o = 6U;
+    for (size_t i = 0U; i < n; i += 3U) {
+      uint32_t v = (uint32_t)plain[i] << 16U;
+      if (i + 1U < n) v |= (uint32_t)plain[i + 1U] << 8U;
+      if (i + 2U < n) v |= plain[i + 2U];
+      auth[o++] = (uint8_t)k_b64[(v >> 18U) & 63U];
+      auth[o++] = (uint8_t)k_b64[(v >> 12U) & 63U];
+      auth[o++] = i + 1U < n ? (uint8_t)k_b64[(v >> 6U) & 63U] : (uint8_t)'=';
+      auth[o++] = i + 2U < n ? (uint8_t)k_b64[v & 63U] : (uint8_t)'=';
+    }
+    ac_wipe(plain, sizeof(plain));
+  }
+  if (ac->storage_capability_auth != NULL) {
+    ac_wipe(ac->storage_capability_auth, ac->storage_capability_auth_len);
+    free(ac->storage_capability_auth);
+  }
+  ac->storage_capability_auth = auth;
+  ac->storage_capability_auth_len = auth_len;
+  return true;
+}
+
+/* Reference `admin_storage_authenticated`: exactly one `Authorization`, equal in constant time to the capability's,
+ * on a request without browser evidence. */
+static bool ac_storage_capability_presented(const femu_appcheck_t *ac, const femu_http1_req_t *req) {
+  if (ac->storage_capability_auth == NULL) return false;
+  femu_slice_t value = {NULL, 0U};
+  size_t count = 0U;
+  if (!ac_header(req, "authorization", &value, &count) || count != 1U || ac_browser_evidence(req)) return false;
+  return femu_ct_slice_eq(value, femu_slice_from_bytes(ac->storage_capability_auth, ac->storage_capability_auth_len));
+}
+
+bool femu_appcheck_gate_storage_request(femu_appcheck_t *ac,
+                                        const femu_http1_req_t *req,
+                                        femu_slice_t project_id,
+                                        const femu_appcheck_storage_request_t *request,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        femu_appcheck_storage_admission_t *out_admitted,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_content_type,
+                                        femu_slice_t *out_body) {
+  memset(out_admitted, 0, sizeof(*out_admitted));
+  femu_appcheck_mode_t mode = femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_STORAGE);
+  if (mode == FEMU_APPCHECK_MODE_OFF) return true;
+  femu_appcheck_bypass_t bypass = FEMU_APPCHECK_BYPASS_NONE;
+  bool authenticated = request->json_api && (request->owner || ac_storage_capability_presented(ac, req));
+  bool server_side = request->json_api_route && (mode != FEMU_APPCHECK_MODE_ENFORCED || ac->reg.storage_loopback) &&
+                     ac_storage_server_side_shape(req);
+  if (authenticated || server_side) {
+    bypass = FEMU_APPCHECK_BYPASS_STORAGE_JSON_API;
+  } else if (request->download_token) {
+    bypass = FEMU_APPCHECK_BYPASS_STORAGE_DOWNLOAD_TOKEN;
+  }
+  femu_appcheck_decision_t d;
+  femu_appcheck_admit_http1(ac, FEMU_APPCHECK_SVC_STORAGE, project_id, request->operation, bypass, req, now, arena, &d);
+  if (!d.allowed) {
+    return ac_deny_http(&d, "App Check token is required by this project's Cloud Storage enforcement.",
+                        request->json_api ? 3 : 2, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  out_admitted->privileged = bypass != FEMU_APPCHECK_BYPASS_NONE;
+  /* Only an `enforced` admission on a verified token binds a session: under `unenforced` a client may stop presenting
+   * a token mid-upload. The epoch is the project's current one, the one the verified token carried. */
+  if (mode == FEMU_APPCHECK_MODE_ENFORCED && d.has_identity && d.app_id.len <= FEMU_APPCHECK_MAX_APP_ID_BYTES &&
+      femu_appcheck_project_epoch_text(ac, project_id, out_admitted->epoch)) {
+    memcpy(out_admitted->app_id, d.app_id.ptr, d.app_id.len);
+    out_admitted->app_id[d.app_id.len] = '\0';
+    out_admitted->bound = true;
+  }
+  return true;
+}
+
+bool femu_appcheck_storage_may_continue(const femu_appcheck_storage_admission_t *admitted,
+                                        bool bound,
+                                        const char *app_id,
+                                        const char *epoch) {
+  if (!bound || admitted->privileged) return true;
+  return admitted->bound && strcmp(admitted->app_id, app_id) == 0 && strcmp(admitted->epoch, epoch) == 0;
+}
+
+bool femu_appcheck_storage_foreign_session(bool json_api,
+                                           femu_arena_t *arena,
+                                           uint16_t *out_status,
+                                           const char **out_reason,
+                                           const char **out_content_type,
+                                           femu_slice_t *out_body) {
+  *out_status = 403U;
+  *out_reason = "Forbidden";
+  *out_content_type = "application/json";
+  *out_body = femu_slice_from_cstr("{\"error\":{\"code\":403,\"reason\":\"APP_CHECK_INVALID\"}}");
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 256U);
+  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":403,\"message\":\"this resumable upload belongs to another app\"");
+  if (!json_api) (void)femu_sbuf_puts(&b, ",\"status\":\"PERMISSION_DENIED\"");
+  (void)femu_sbuf_puts(&b, ",\"reason\":\"APP_CHECK_INVALID\"");
+  if (json_api) {
+    (void)femu_sbuf_puts(&b, ",\"errors\":[{\"message\":\"this resumable upload belongs to another app\",\"domain\":"
+                             "\"global\",\"reason\":\"forbidden\"}]");
+  }
+  (void)femu_sbuf_puts(&b, "}}");
+  (void)femu_sbuf_finish_arena(&b, out_body);
+  return false;
 }
 
 /* --- HTTP routes --- */

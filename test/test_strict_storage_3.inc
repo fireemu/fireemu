@@ -2997,9 +2997,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_xml_delete(void) {
   };
   for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
     unsigned st = s3_call(&s, k_routes[i].method, k_routes[i].path, "");
-    /* Unframed: no `pragma` or `etag`. (The reference also answers `vary: Origin` without an `Origin` header; the C
-     * port adds the official emulator's CORS headers only to a request that has one.) */
-    bool ok = st == 501U && s2_header("pragma") == NULL && s2_header("etag") == NULL && s2_header("vary") == NULL;
+    /* Unframed: no `pragma` or `etag`, and the server's stamps without an `Origin` header (`vary: Origin`). */
+    bool ok = st == 501U && s2_header("pragma") == NULL && s2_header("etag") == NULL && s2_header_is("vary", "Origin");
     if (!ok) {
       fprintf(stderr, "%s %s: %u vary %s\n", k_routes[i].method, k_routes[i].path, st,
               s2_header("vary") != NULL ? s2_header("vary") : "-");

@@ -94,6 +94,11 @@ schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
 # テナントの作成・削除とアカウント操作（native/services/femu_auth_tenant.c）。リセットと復元を含む。削除したIDを使い直すと古いトークンが通る。
 schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
+# 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
+schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
+# Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
+schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
 # リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）でも古いトークンが通る。
 schedule_tlc_violation TenantLifecycle forget NoStaleAcceptance
 # femu-registry-end

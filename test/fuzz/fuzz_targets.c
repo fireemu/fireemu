@@ -553,6 +553,79 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_PS_PB)
+#include "femu_arena.h"
+#include "femu_ps_pb_resource.h"
+#include "generated/femu_ps_pb_schema.h"
+/* Pub/Subのprotobuf符号化（native/pubsub/femu_ps_pb_wire.c）: 先頭1バイトでメッセージ型（87種）、次の1バイトで
+ * アリーナの上限（小さい上限では資源エラーの経路を通す）を選び、残りを外部入力として復号する。
+ * 受理したら: 符号化の長さが`encoded_len`と一致する。符号化したものは必ず復号でき、もう一度符号化しても同じバイト列になる。
+ * Topic・Subscription・UpdateTopicRequest・UpdateSubscriptionRequestは未対応フィールドの検査も通す。
+ * 拒否したら: prostの拒否（文言あり、スタックは101以下）か資源エラーのどちらか。 */
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size < 2U) return 0;
+  const femu_ps_pb_desc_t *desc = &femu_ps_pb_descs[data[0] % (uint32_t)FEMU_PS_PB_T_COUNT];
+  size_t bound = (data[1] & 1U) != 0U ? (size_t)2048U : (size_t)8U * 1024U * 1024U;
+  const uint8_t *in = data + 2;
+  size_t len = size - 2U;
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 1024U, bound)) return 0;
+  femu_ps_pb_error_t perr;
+  femu_ps_pb_msg_t *msg = femu_ps_pb_decode(&arena, desc, in, len, &perr);
+  if (msg == NULL) {
+    FUZZ_REQUIRE(perr.status == FEMU_PS_PB_ERR_DECODE || perr.status == FEMU_PS_PB_ERR_RESOURCE);
+    FUZZ_REQUIRE(perr.stack_len <= 101U);
+    FUZZ_REQUIRE(perr.status != FEMU_PS_PB_ERR_DECODE || perr.description[0] != '\0');
+    femu_ps_buf_t text;
+    femu_ps_buf_init(&text);
+    femu_ps_pb_error_format(&perr, &text);
+    FUZZ_REQUIRE(text.failed || text.len > 0U);
+    femu_ps_buf_free(&text);
+    femu_arena_destroy(&arena);
+    return 0;
+  }
+  femu_ps_buf_t first;
+  femu_ps_buf_init(&first);
+  if (femu_ps_pb_encode(msg, &first)) {
+    FUZZ_REQUIRE(femu_ps_pb_encoded_len(msg) == (uint64_t)first.len);
+    femu_arena_t again_arena;
+    if (femu_arena_init_bounded(&again_arena, 1024U, (size_t)64U * 1024U * 1024U)) {
+      femu_ps_pb_msg_t *again = femu_ps_pb_decode(&again_arena, desc, (const uint8_t *)first.ptr, first.len, &perr);
+      FUZZ_REQUIRE(again != NULL);
+      femu_ps_buf_t second;
+      femu_ps_buf_init(&second);
+      if (femu_ps_pb_encode(again, &second)) {
+        FUZZ_REQUIRE(second.len == first.len && (first.len == 0U || memcmp(first.ptr, second.ptr, first.len) == 0));
+      }
+      femu_ps_buf_free(&second);
+      femu_arena_destroy(&again_arena);
+    }
+  }
+  femu_ps_buf_free(&first);
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  bool ok = true;
+  if (desc == FEMU_PS_PB_DESC_TOPIC) {
+    ok = femu_ps_pb_validate_topic_options(msg, (data[1] & 2U) != 0U, &err);
+  } else if (desc == FEMU_PS_PB_DESC_SUBSCRIPTION) {
+    ok = femu_ps_pb_validate_subscription_options(msg, &err);
+  } else if (desc == FEMU_PS_PB_DESC_UPDATE_TOPIC_REQUEST) {
+    ok = femu_ps_pb_validate_topic_update_options(msg, (data[1] & 2U) != 0U, &err);
+  } else if (desc == FEMU_PS_PB_DESC_UPDATE_SUBSCRIPTION_REQUEST) {
+    ok = femu_ps_pb_validate_subscription_update_mask(
+        femu_ps_pb_sub(msg, FEMU_PS_PB_UPDATE_SUBSCRIPTION_REQUEST__UPDATE_MASK), &err);
+  } else if (desc == FEMU_PS_PB_DESC_DURATION) {
+    femu_ps_pb_time_t t;
+    ok = femu_ps_pb_duration_read(msg, (data[1] & 2U) != 0U, &t, &err);
+    FUZZ_REQUIRE(!ok || (t.seconds >= 0 && t.nanos >= 0 && t.nanos <= 999999999));
+  }
+  FUZZ_REQUIRE(ok == (err.code == FEMU_PS_OK));
+  FUZZ_REQUIRE(ok || err.code == FEMU_PS_UNIMPLEMENTED || err.code == FEMU_PS_INVALID_ARGUMENT);
+  femu_ps_error_reset(&err);
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif
