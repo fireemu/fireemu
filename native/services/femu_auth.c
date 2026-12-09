@@ -7230,10 +7230,19 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         if (!verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &target_uid, &terr)) {
           return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
         }
-      } else if (admin_bypass && email.len > 0U) {
+      } else if (admin_bypass) {
+        /* The Admin generator selects the account by its address (reference `send_oob_code`): no address is
+         * MISSING_EMAIL, an unknown one (the empty one included) USER_NOT_FOUND. */
+        if (jem == NULL || jem->kind != FEMU_JSON_STRING) {
+          return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+        }
         femu_slice_t uid_r;
-        if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
-          return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        femu_slice_t ek = auth_email_key(arena, email);
+        if (ek.ptr == NULL) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (!femu_btree_get(&svc->auth_store, ek, &uid_r)) {
+          return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
         }
         target_uid = femu_svc_arena_dup(arena, uid_r);
       } else {
@@ -7261,9 +7270,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       mode_str = "verifyAndChangeEmail";
       const char *terr = "INVALID_ID_TOKEN";
       if (!resolve_account_uid(svc, eff_proj, &jb, admin_bypass, now, arena, &target_uid, &terr)) {
-        if (admin_bypass && email.len > 0U && strcmp(terr, "MISSING_LOCAL_ID") == 0) {
+        if (admin_bypass && strcmp(terr, "MISSING_LOCAL_ID") == 0) {
+          /* Neither a session nor an account named: by address, as a verification is (reference
+           * `send_oob_code`): no address is MISSING_EMAIL, an unknown one USER_NOT_FOUND. */
+          if (jem == NULL || jem->kind != FEMU_JSON_STRING) {
+            return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
+          }
           femu_slice_t uid_r;
-          if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, email), &uid_r)) {
+          femu_slice_t ek = auth_email_key(arena, email);
+          if (ek.ptr == NULL) {
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (!femu_btree_get(&svc->auth_store, ek, &uid_r)) {
             return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
           }
           target_uid = femu_svc_arena_dup(arena, uid_r);
