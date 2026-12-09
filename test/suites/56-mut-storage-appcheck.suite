@@ -15,3 +15,4 @@ test_mut_storage_upload_bounds
 test_mut_storage_metadata
 test_mut_storage_resumable
 test_mut_storage_records_and_paging
+test_mut_storage_events

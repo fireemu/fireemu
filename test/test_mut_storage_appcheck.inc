@@ -17,7 +17,8 @@
   X(test_mut_storage_upload_bounds)              \
   X(test_mut_storage_metadata)                   \
   X(test_mut_storage_resumable)                  \
-  X(test_mut_storage_records_and_paging)
+  X(test_mut_storage_records_and_paging)         \
+  X(test_mut_storage_events)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -1829,6 +1830,85 @@ static FEMU_TEST_NOINLINE void test_mut_storage_records_and_paging(void) {
     }
   }
 
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+typedef struct {
+  int staged[3];
+  int commits;
+  int aborts;
+  char last_name[64];
+  bool last_json_has_name;
+} mst_events_t;
+
+static bool mst_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice_t name, femu_slice_t json,
+                         femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted) {
+  (void)bucket;
+  (void)created;
+  (void)has_deleted;
+  (void)deleted;
+  (void)admitted;
+  mst_events_t *ev = (mst_events_t *)ctx;
+  CHECK(kind < 3U);
+  if (kind < 3U) ev->staged[kind]++;
+  snprintf(ev->last_name, sizeof(ev->last_name), "%.*s", (int)name.len, (const char *)name.ptr);
+  char want[96];
+  snprintf(want, sizeof(want), "\"name\":\"%.*s\"", (int)name.len, (const char *)name.ptr);
+  size_t n = strlen(want);
+  ev->last_json_has_name = false;
+  for (size_t i = 0U; i + n <= json.len; i++) {
+    if (memcmp(json.ptr + i, want, n) == 0) ev->last_json_has_name = true;
+  }
+  return true;
+}
+
+static void mst_on_commit(void *ctx) { ((mst_events_t *)ctx)->commits++; }
+static void mst_on_abort(void *ctx) { ((mst_events_t *)ctx)->aborts++; }
+
+/* Cloud Functions storage events: a finalize on upload, a metadata event on a patch, none for the token a first
+ * read mints, one batch commit per event; and the next generation follows the last finalized object only. */
+static FEMU_TEST_NOINLINE void test_mut_storage_events(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  mst_events_t ev;
+  memset(&ev, 0, sizeof(ev));
+  svc.trigger_ctx = &ev;
+  svc.on_st_stage_event = mst_on_event;
+  svc.on_trigger_batch_commit = mst_on_commit;
+  svc.on_trigger_batch_abort = mst_on_abort;
+
+  char gen_a[32], gen_b[32], gen_c[32];
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=a", NULL, "text/plain", "a") == 200U);
+  CHECK(mst_field(&w, "generation", gen_a, sizeof(gen_a)));
+  CHECK(ev.staged[0] == 1 && ev.commits == 1 && ev.aborts == 0 && strcmp(ev.last_name, "a") == 0 && ev.last_json_has_name);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=b", NULL, "text/plain", "b") == 200U);
+  CHECK(mst_field(&w, "generation", gen_b, sizeof(gen_b)));
+  CHECK(ev.staged[0] == 2 && ev.commits == 2);
+  /* A metadata patch of the older object stages a metadata event and leaves the next generation alone. */
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json", "{\"metadata\":{\"k\":\"v\"}}") ==
+        200U);
+  CHECK(ev.staged[0] == 2 && ev.staged[2] == 1 && ev.commits == 3);
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=c", NULL, "text/plain", "c") == 200U);
+  CHECK(mst_field(&w, "generation", gen_c, sizeof(gen_c)));
+  CHECK(strtoull(gen_b, NULL, 10) == strtoull(gen_a, NULL, 10) + 1ULL);
+  CHECK(strtoull(gen_c, NULL, 10) == strtoull(gen_b, NULL, 10) + 1ULL);
+  CHECK(ev.staged[0] == 3 && ev.commits == 4);
+  /* The token a first Firebase read mints is written without an event. */
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/c", "", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"downloadTokens\":\""));
+  CHECK(ev.staged[0] == 3 && ev.staged[1] == 0 && ev.staged[2] == 1 && ev.commits == 4 && ev.aborts == 0);
+  /* A delete stages a delete event. */
+  CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/c", "", NULL, NULL, NULL) == 204U);
+  CHECK(ev.staged[1] == 1 && ev.commits == 5 && ev.aborts == 0);
+
+  svc.on_st_stage_event = NULL;
+  svc.on_trigger_batch_commit = NULL;
+  svc.on_trigger_batch_abort = NULL;
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
