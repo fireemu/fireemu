@@ -3761,7 +3761,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
                                                         (int64_t)query->offset,
                                                         read_tree_override,
                                                         NULL,
-                                                        FEMU_CEL_DOC_READS_SINGLE,
+                                                        FEMU_CEL_DOC_READS_MULTI, /* `list`: the multi-document budget */
                                                         &q_budget,
                                                         true, /* `rules.rs:1477`: missing doc + `resource` read -> deny */
                                                         &request_query,
@@ -3839,7 +3839,8 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
       ereq.query_offset = (int64_t)query->offset;
       ereq.request_query = &request_query;
       ereq.abstract_path = true;
-      ereq.max_doc_reads = FEMU_CEL_DOC_READS_SINGLE;
+      /* A query's rule may read as many documents as a multi-document request (reference `eval.rs` 733-742). */
+      ereq.max_doc_reads = FEMU_CEL_DOC_READS_MULTI;
       ereq.doc_lookup = svc_doc_lookup_cb;
       ereq.non_document_access_fails = svc->profile.kind == FEMU_PROFILE_STRICT;
       ereq.doc_lookup_ctx = &lctx;

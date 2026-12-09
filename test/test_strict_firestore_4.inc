@@ -22,7 +22,8 @@
   X(test_strict_firestore_4_index_link_shapes) \
   X(test_strict_firestore_4_index_canonical_filters) \
   X(test_strict_firestore_4_rules_query_in) \
-  X(test_strict_firestore_4_rest_credentials_missing)
+  X(test_strict_firestore_4_rest_credentials_missing) \
+  X(test_strict_firestore_4_rules_list_budget)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -2895,4 +2896,59 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rest_credentials_missing(
   (void)sf4_rest_as(&c, "GET", FSC_DOCS "/c/d", "Bearer not-a-jwt", "", &rb);
   CHECK(!sf_bytes_have(rb.ptr, rb.len, "CREDENTIALS_MISSING"));
   sf_close(&c);
+}
+
+/* --- The document-read budget of a query's rule --- */
+
+/* A ruleset whose `col` allows `method` when `n` distinct documents bd/d0.. each hold n == 1. */
+static void sf4_budget_rules(sf_ctx_t *c, const char *method, size_t lo, size_t hi) {
+  static char src[16384];
+  size_t n = sf4_appendf(src, sizeof(src), 0U, "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { ");
+  for (size_t k = lo; k <= hi; k++) {
+    n = sf4_appendf(src, sizeof(src), n, "match /b%zu/{d} { allow %s: if ", k, method);
+    for (size_t i = 0U; i < k; i++) {
+      n = sf4_appendf(src, sizeof(src), n, "%sget(/databases/$(db)/documents/bd/d%zu).data.n == 1", i > 0U ? " && " : "", i);
+    }
+    n = sf4_appendf(src, sizeof(src), n, "; } ");
+  }
+  (void)sf4_appendf(src, sizeof(src), n, "} }");
+  CHECK(femu_services_set_rules(&c->svc, femu_slice_from_cstr(src), NULL, NULL) == FEMU_CEL_OK);
+}
+
+/* Reference core-rules `eval.rs` (733-742): a query's rule (`list`) may read as many documents as a multi-document
+ * request, `RULES-DOC-ACCESS-MULTI-TOTAL` 20 ("production and the official emulator allow 20 and refuse 21",
+ * FS-RULES `budgets/access-calls#list-11`..`#list-one-document-20`); adapter-grpc `rules.rs` `authorize_query` and
+ * `authorize_exact_names` keep one 20-document budget for every proof of the query. A single read stays at 10. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_list_budget(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    for (size_t i = 0U; i < 21U; i++) {
+      char path[96];
+      snprintf(path, sizeof(path), FSC_DOCS "/bd/d%zu", i);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+    }
+    static const size_t k_sizes[] = {10U, 11U, 15U, 20U, 21U};
+    for (size_t s = 0U; s < sizeof(k_sizes) / sizeof(k_sizes[0]); s++) {
+      size_t k = k_sizes[s];
+      char col[16], path[96], body[256];
+      snprintf(col, sizeof(col), "b%zu", k);
+      snprintf(path, sizeof(path), FSC_DOCS "/%s/1", col);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+      sf4_budget_rules(&c, "list", k, k);
+      uint16_t want = k <= 20U ? 200U : 403U;
+      snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}]}}", col);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", "", NULL, body, &rb) == want);
+      /* A query naming its one document is proven against it, under the same budget. */
+      snprintf(body, sizeof(body),
+               "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}],\"where\":{\"fieldFilter\":{\"field\":"
+               "{\"fieldPath\":\"__name__\"},\"op\":\"EQUAL\",\"value\":{\"referenceValue\":\"" SF4_NAME "%s/1\"}}}}}",
+               col, col);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", "", NULL, body, &rb) == want);
+      sf4_budget_rules(&c, "get", k, k);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", path, "", NULL, NULL, &rb) == (k <= 10U ? 200U : 403U));
+    }
+    sf_close(&c);
+  }
 }
