@@ -3,6 +3,8 @@
 #include "femu_storage_production.h"
 #include "femu_storage_config.h"
 #include "femu_storage_xml.h"
+#include "femu_storage_versions.h"
+#include "femu_storage_glob.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -3493,6 +3495,7 @@ typedef struct {
   se_kv_t *custom;
   size_t custom_count;
   femu_slice_t data_b64;
+  femu_slice_t time_deleted; /* A noncurrent generation's archive time; empty for the live object */
 } se_obj_meta_t;
 
 
@@ -3634,6 +3637,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   se_load_str(jobj, "updated", &out->updated);
   se_load_str(jobj, "downloadTokens", &out->download_tokens);
   se_load_str(jobj, "dataB64", &out->data_b64);
+  se_load_str(jobj, "timeDeleted", &out->time_deleted);
 
   const femu_json_val_t *jm = femu_json_object_get(jobj, femu_slice_from_cstr("metadata"));
   if (jm != NULL && jm->kind == FEMU_JSON_OBJECT) {
@@ -3739,6 +3743,7 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   }
   se_put_opt_field(&b, "downloadTokens", m->download_tokens);
   se_put_field(&b, "dataB64", m->data_b64);
+  se_put_opt_field(&b, "timeDeleted", m->time_deleted);
   (void)femu_sbuf_put_byte(&b, '}');
   return femu_sbuf_finish_arena(&b, out_json);
 }
@@ -3849,6 +3854,8 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   se_put_time_field(&b, "updated", m->updated);
   se_put_time_field(&b, "timeStorageClassUpdated", m->time_created);
   se_put_time_field(&b, "timeFinalized", m->time_created);
+  /* `gcs_json_version`: a noncurrent generation carries its archive time. */
+  if (m->time_deleted.len > 0U) se_put_time_field(&b, "timeDeleted", m->time_deleted);
   se_put_custom(&b, m, true);
   se_put_opt_field(&b, "cacheControl", m->cache_control);
   se_put_opt_field(&b, "contentDisposition", m->content_disposition);
@@ -4057,7 +4064,7 @@ static bool se_load(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se_obj_
   return true;
 }
 
-typedef enum { SE_EV_NONE = -1, SE_EV_FINALIZE = 0, SE_EV_DELETE = 1, SE_EV_METADATA = 2 } se_event_t;
+typedef enum { SE_EV_NONE = -1, SE_EV_FINALIZE = 0, SE_EV_DELETE = 1, SE_EV_METADATA = 2, SE_EV_ARCHIVE = 3 } se_event_t;
 
 /* Stages one Cloud Functions storage event; `false` after aborting the trigger batch. */
 static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m, femu_slice_t stored_json) {
@@ -4074,8 +4081,11 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
   }
   femu_i128_t created = c->now;
   (void)femu_parse_rfc3339(m->time_created, &created, NULL);
-  if (!ok || !svc->on_st_stage_event(svc->trigger_ctx, (uint8_t)kind, m->bucket, m->name, ev_json, created, false,
-                                     femu_i128_zero(), c->now)) {
+  femu_i128_t deleted = femu_i128_zero();
+  bool has_deleted = kind == SE_EV_ARCHIVE && m->time_deleted.len > 0U &&
+                     femu_parse_rfc3339(m->time_deleted, &deleted, NULL) == FEMU_CLOCK_OK;
+  if (!ok || !svc->on_st_stage_event(svc->trigger_ctx, (uint8_t)kind, m->bucket, m->name, ev_json, created,
+                                     has_deleted, has_deleted ? deleted : femu_i128_zero(), c->now)) {
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     return false;
   }
@@ -4084,12 +4094,32 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
 
 /* Writes `m` and stages its event, whose payload shows `event_view` when one is given. On failure
  * the 500 is written. */
+static bool se_archive(se_ctx_t *c, const se_obj_meta_t *live, bool remove_live);
+static bool se_versioned(se_ctx_t *c, femu_slice_t bucket);
+
 static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
   femu_services_t *svc = c->svc;
   femu_slice_t key, stored, event_stored;
   if (!build_storage_key(m->bucket, m->name, c->arena, &key) || !se_serialize_stored(m, c->arena, &stored)) {
     (void)se_oom(c);
     return false;
+  }
+  /* A new generation over a live object of a versioned bucket keeps the replaced one as noncurrent, announced after
+   * the new one (reference `StorageState::put` with versioning: Finalized, then Archived). */
+  se_obj_meta_t replaced;
+  bool archive = false;
+  if (kind == SE_EV_FINALIZE && c->strict && se_versioned(c, m->bucket)) {
+    femu_slice_t ref;
+    if (femu_btree_get(&svc->storage_store, key, &ref)) {
+      femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
+      femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
+      if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK ||
+          !se_extract_stored_meta(m->bucket, m->name, root, c->arena, &replaced)) {
+        (void)se_oom(c);
+        return false;
+      }
+      archive = replaced.generation != m->generation;
+    }
   }
   event_stored = stored;
   if (event_view != NULL && kind != SE_EV_NONE && !se_serialize_stored(event_view, c->arena, &event_stored)) {
@@ -4107,7 +4137,7 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
   }
   if (kind == SE_EV_FINALIZE) svc->next_storage_gen = m->generation + 1ULL;
   if (kind != SE_EV_NONE && svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
-  return true;
+  return !archive || se_archive(c, &replaced, false);
 }
 
 static bool se_remove(se_ctx_t *c, const se_obj_meta_t *m) {
@@ -4125,6 +4155,119 @@ static bool se_remove(se_ctx_t *c, const se_obj_meta_t *m) {
   }
   if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
   return true;
+}
+
+/* --- Object Versioning (strict; reference `store.rs` `noncurrent`, `versioning`) --- */
+
+/* The configuration of `bucket` (the defaults when nothing was stored). `false`: out of memory. */
+static bool se_bucket_conf(se_ctx_t *c, femu_slice_t bucket, femu_st_bucket_conf_t *conf) {
+  femu_slice_t key, ref;
+  femu_st_bucket_conf_init(conf);
+  if (!femu_st_bucket_conf_key(bucket, c->arena, &key)) return false;
+  if (!femu_btree_get(&c->svc->storage_store, key, &ref)) return true;
+  return femu_st_bucket_conf_parse(ref, c->arena, conf);
+}
+
+static bool se_store_bucket_conf(se_ctx_t *c, femu_slice_t bucket, const femu_st_bucket_conf_t *conf) {
+  femu_slice_t key, stored;
+  return femu_st_bucket_conf_key(bucket, c->arena, &key) && femu_st_bucket_conf_write(conf, c->arena, &stored) &&
+         femu_btree_upsert(&c->svc->storage_store, key, stored, NULL) == FEMU_STORE_OK;
+}
+
+static bool se_versioned(se_ctx_t *c, femu_slice_t bucket) {
+  femu_st_bucket_conf_t conf;
+  return se_bucket_conf(c, bucket, &conf) && conf.versioning > 0;
+}
+
+/* Keeps `live` as a noncurrent generation archived now and announces it (`StorageEvent::Archived`); `remove_live`
+ * also removes the live object (a plain delete in a versioned bucket). On failure the 500 is written. */
+static bool se_archive(se_ctx_t *c, const se_obj_meta_t *live, bool remove_live) {
+  femu_services_t *svc = c->svc;
+  se_obj_meta_t kept = *live;
+  kept.time_deleted = se_now_rfc3339(c);
+  femu_slice_t vkey, lkey, stored;
+  if (kept.time_deleted.ptr == NULL || !femu_st_version_key(kept.bucket, kept.name, kept.generation, c->arena, &vkey) ||
+      !build_storage_key(kept.bucket, kept.name, c->arena, &lkey) || !se_serialize_stored(&kept, c->arena, &stored) ||
+      !se_stage_event(c, SE_EV_ARCHIVE, &kept, stored)) {
+    (void)se_oom(c);
+    return false;
+  }
+  if (femu_btree_upsert(&svc->storage_store, vkey, stored, NULL) != FEMU_STORE_OK ||
+      (remove_live && femu_btree_remove(&svc->storage_store, lkey, NULL) != FEMU_STORE_OK)) {
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    (void)se_oom(c);
+    return false;
+  }
+  if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
+  return true;
+}
+
+/* A delete of the live object without a generation: archived in a versioned bucket (no Deleted event), removed
+ * otherwise. */
+static bool se_remove_live(se_ctx_t *c, const se_obj_meta_t *m) {
+  if (c->strict && se_versioned(c, m->bucket)) return se_archive(c, m, true);
+  return se_remove(c, m);
+}
+
+/* The generation `generation` of an object: the live one when it has that number, otherwise a noncurrent one (its
+ * `time_deleted` set). `false`: out of memory. */
+static bool se_load_generation(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, uint64_t generation,
+                               se_obj_meta_t *out, bool *found) {
+  if (!se_load(c, bucket, name, out, found)) return false;
+  if (*found && out->generation == generation) return true;
+  *found = false;
+  if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) return true;
+  femu_slice_t key, ref;
+  if (!femu_st_version_key(bucket, name, generation, c->arena, &key)) return false;
+  if (!femu_btree_get(&c->svc->storage_store, key, &ref)) return true;
+  femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
+  femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
+  if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK) return false;
+  if (!se_extract_stored_meta(bucket, name, root, c->arena, out)) return false;
+  *found = true;
+  return true;
+}
+
+/* Writes a noncurrent generation back (a metadata patch of it announces nothing), or removes it for good with a
+ * Deleted event. On failure the 500 is written. */
+static bool se_put_version(se_ctx_t *c, const se_obj_meta_t *m) {
+  femu_slice_t key, stored;
+  if (!femu_st_version_key(m->bucket, m->name, m->generation, c->arena, &key) ||
+      !se_serialize_stored(m, c->arena, &stored) ||
+      femu_btree_upsert(&c->svc->storage_store, key, stored, NULL) != FEMU_STORE_OK) {
+    (void)se_oom(c);
+    return false;
+  }
+  return true;
+}
+
+static bool se_remove_version(se_ctx_t *c, const se_obj_meta_t *m) {
+  femu_services_t *svc = c->svc;
+  femu_slice_t key, stored;
+  if (!femu_st_version_key(m->bucket, m->name, m->generation, c->arena, &key) ||
+      !se_serialize_stored(m, c->arena, &stored) || !se_stage_event(c, SE_EV_DELETE, m, stored)) {
+    (void)se_oom(c);
+    return false;
+  }
+  if (femu_btree_remove(&svc->storage_store, key, NULL) != FEMU_STORE_OK) {
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    (void)se_oom(c);
+    return false;
+  }
+  if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
+  return true;
+}
+
+static bool se_first_key_cb(femu_slice_t key, femu_slice_t val, void *ctx);
+
+/* Whether `bucket` holds a noncurrent generation. */
+static bool se_bucket_has_versions(se_ctx_t *c, femu_slice_t bucket) {
+  femu_slice_t lo, hi;
+  bool any = false;
+  if (!femu_st_version_range(bucket, c->arena, &lo, &hi)) return true; /* Out of memory: refuse nothing */
+  (void)femu_btree_range_scan(&c->svc->storage_store, (femu_range_bound_t){FEMU_BOUND_INCLUDED, lo},
+                              (femu_range_bound_t){FEMU_BOUND_EXCLUDED, hi}, false, 0U, 1U, se_first_key_cb, &any);
+  return any;
 }
 
 /* Fills the server-assigned fields of a new generation holding `bytes`. */
@@ -4407,7 +4550,10 @@ static bool se_bucket_exists(se_ctx_t *c, femu_slice_t bucket) {
                     femu_storage_settings_lists(settings, FEMU_STORAGE_LIST_BUCKETS, bucket))) {
     return true;
   }
-  return se_bucket_has_objects(c, bucket);
+  /* `bucket_known`: a live or noncurrent object, or a configuration (versioning, uniform access). */
+  femu_st_bucket_conf_t conf;
+  if (!se_bucket_conf(c, bucket, &conf) || femu_st_bucket_conf_known(&conf)) return true;
+  return se_bucket_has_objects(c, bucket) || se_bucket_has_versions(c, bucket);
 }
 
 static bool se_bucket_has_objects(se_ctx_t *c, femu_slice_t bucket) {
@@ -5252,7 +5398,7 @@ static bool se_fb_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     return true;
   }
   if (!found) return se_fb_object_not_found(c);
-  if (!se_remove(c, &m)) return true;
+  if (!se_remove_live(c, &m)) return true;
   return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
 }
 
@@ -5686,14 +5832,37 @@ static bool se_pre_refuse(se_ctx_t *c, se_pre_outcome_t outcome, bool media) {
   return se_prod_gcs_err(c, 412U, femu_slice_from_cstr(k_msg), "conditionNotMet", "header", "If-Match");
 }
 
-/* The `generation` selector under strict (`u64_param`): `false` after the 400 for a value that is no number. */
-static bool se_generation_param(se_ctx_t *c, bool *has, uint64_t *gen) {
+/* A number parameter under strict (`u64_param`, Rust's `u64::from_str`): `false` after the 400 for a value that is no
+ * number. */
+static bool se_u64_param(se_ctx_t *c, const char *key, bool *has, uint64_t *value) {
   femu_slice_t raw;
-  *has = se_q(c, "generation", &raw);
+  *has = se_q(c, key, &raw);
   if (!*has) return true;
-  if (femu_svc_parse_u64_strict(raw, gen)) return true;
-  (void)se_gcs_err(c, 400U, se_fmt(c, "invalid generation: \"%.*s\"", (int)raw.len, (const char *)raw.ptr), "invalid");
+  if (se_parse_usize(raw, value)) return true;
+  (void)se_gcs_err(c, 400U, se_fmt(c, "invalid %s: \"%.*s\"", key, (int)raw.len, (const char *)raw.ptr), "invalid");
   return false;
+}
+
+/* The `generation` selector under strict. */
+static bool se_generation_param(se_ctx_t *c, bool *has, uint64_t *gen) {
+  return se_u64_param(c, "generation", has, gen);
+}
+
+/* `is_recorded_text_plain`: `text/plain` exactly (any case, spaces around), with no parameter or one `charset=utf-8`. */
+static bool se_is_recorded_text_plain(femu_slice_t v) {
+  size_t semi = 0U;
+  while (semi < v.len && v.ptr[semi] != ';') semi++;
+  if (!ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(v.ptr, semi)), "text/plain")) return false;
+  if (semi == v.len) return true;
+  femu_slice_t param = femu_slice_from_bytes(v.ptr + semi + 1U, v.len - semi - 1U);
+  size_t eq = 0U;
+  for (size_t i = 0U; i < param.len; i++) {
+    if (param.ptr[i] == ';') return false;
+  }
+  while (eq < param.len && param.ptr[eq] != '=') eq++;
+  if (eq == param.len) return false;
+  return ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(param.ptr, eq)), "charset") &&
+         ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(param.ptr + eq + 1U, param.len - eq - 1U)), "utf-8");
 }
 
 static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media) {
@@ -5709,7 +5878,8 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (!get && !del && !se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
   if (get) {
     if (!se_generation_param(c, &has_gen, &gen)) return true;
-    if (has_gen && found && gen != m.generation) found = false; /* Only the live generation is kept */
+    /* A generation by number may be a noncurrent one of a versioned bucket (reference `gcs_object` GET). */
+    if (has_gen && !se_load_generation(c, bucket, name, gen, &m, &found)) return se_oom(c);
     if (!found) return se_gcs_no_such_object(c, bucket, name, media);
     if (!se_preconditions(c, "if", &pre)) return true;
     se_pre_outcome_t outcome = se_pre_check(&pre, &m);
@@ -5718,12 +5888,18 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   if (!se_preconditions(c, "if", &pre)) return true;
   if (!se_generation_param(c, &has_gen, &gen)) return true;
-  if (has_gen && found && gen != m.generation) found = false;
+  /* A generation names one version, live or noncurrent (`patch_target`, the DELETE selector); an unknown one is not
+   * found. */
+  if (has_gen && !se_load_generation(c, bucket, name, gen, &m, &found)) return se_oom(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
+  bool noncurrent = m.time_deleted.len > 0U;
   se_pre_outcome_t outcome = se_pre_check(&pre, &m);
   if (del) {
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
-    if (!se_remove(c, &m)) return true;
+    /* By number: gone for good. Without one, a versioned bucket archives the live object instead. */
+    bool done = noncurrent ? se_remove_version(c, &m) : has_gen ? se_remove(c, &m) : se_remove_live(c, &m);
+    if (!done) return true;
+    se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT"), false);
@@ -5731,7 +5907,8 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
   m.metageneration++;
   m.updated = se_now_rfc3339(c);
-  if (!se_put(c, &m, SE_EV_METADATA, NULL)) return true;
+  /* A noncurrent generation changes alone and announces nothing; the live object is untouched. */
+  if (noncurrent ? !se_put_version(c, &m) : !se_put(c, &m, SE_EV_METADATA, NULL)) return true;
   return se_reply_gcs_object(c, &m);
 }
 
@@ -5793,9 +5970,22 @@ static bool se_gcs_copy(se_ctx_t *c,
                         femu_slice_t dst_name,
                         bool rewrite) {
   se_obj_meta_t src, dst;
-  bool found = false;
-  if (!se_load(c, src_bucket, src_name, &src, &found)) return se_oom(c);
+  bool found = false, has_source_gen = false;
+  uint64_t source_gen = 0ULL;
+  femu_slice_t ct;
+  /* Production answers a copyTo with no body and the recorded `text/plain` type 400 `Parse Error` (reference
+   * `gcs_copy`, V4-MD-copy); the official emulator copies. */
+  if (c->strict && !rewrite && c->req->body.len == 0U && se_hdr(c, "content-type", &ct) && se_is_recorded_text_plain(ct)) {
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("Parse Error"), "parseError");
+  }
+  if (c->strict && !se_u64_param(c, "sourceGeneration", &has_source_gen, &source_gen)) return true;
+  /* The source may be a noncurrent generation: restoring an old generation is a copy of it over the live name. */
+  if (!(has_source_gen ? se_load_generation(c, src_bucket, src_name, source_gen, &src, &found)
+                       : se_load(c, src_bucket, src_name, &src, &found))) {
+    return se_oom(c);
+  }
   if (!found) return se_gcs_no_such_object(c, src_bucket, src_name, false);
+  src.time_deleted = femu_slice_from_cstr("");
   if (!se_names_ok(c, dst_bucket, &dst_name)) return true;
   const femu_json_val_t *doc = NULL;
   if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
@@ -5815,9 +6005,14 @@ static bool se_gcs_copy(se_ctx_t *c,
   if (!se_object_bytes(c, &src, &bytes)) return se_oom(c);
   if (!se_finish_new(c, &dst, bytes)) return se_oom(c);
   if (!se_put(c, &dst, SE_EV_FINALIZE, NULL)) return true;
-  if (!rewrite) return se_reply_gcs_object(c, &dst);
   femu_slice_t json;
   if (!se_gcs_json(&dst, c->host, c->arena, &json)) return se_oom(c);
+  /* Production names the owner of an object it copied (`copy_response`); the official emulator has no such member. */
+  if (c->strict && json.len > 0U) {
+    json = se_fmt(c, "%.*s,\"owner\":{\"entity\":\"user-fireemu\"}}", (int)json.len - 1, (const char *)json.ptr);
+    if (json.len == 0U) return se_oom(c);
+  }
+  if (!rewrite) return se_reply_json(c, 200U, json);
   femu_slice_t out = se_fmt(c,
                             "{\"kind\":\"storage#rewriteResponse\",\"totalBytesRewritten\":\"%" PRIu64
                             "\",\"objectSize\":\"%" PRIu64 "\",\"done\":true,\"resource\":%.*s}",
@@ -5913,6 +6108,184 @@ static bool se_gcs_buckets(se_ctx_t *c) {
   femu_slice_t out;
   if (scan.oom || !femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
   return se_reply_json(c, 200U, out);
+}
+
+/* --- JSON API Dialect: the Bucket Resource (strict; reference `gcs_bucket`, `bucket_resource`,
+ * `add_recorded_bucket_members`, `gcs_bucket_delete`) --- */
+
+/* The strict bucket resource: the stub the listing serves, the recorded members production adds (`generation`, the
+ * metageneration and its etag, `softDeletePolicy`, `iamConfiguration`, `satisfiesPZI`), the versioning state when it
+ * was configured, and the labels. The framing orders the members as production writes them. */
+static bool se_bucket_resource_json(se_ctx_t *c, femu_slice_t bucket, const femu_st_bucket_conf_t *conf,
+                                    femu_slice_t *out) {
+  char now_ms[40], etag[24], num[32];
+  femu_slice_t now = se_now_rfc3339(c);
+  se_time_ms(now, now_ms);
+  (void)femu_st_bucket_etag(conf->metageneration, etag, sizeof(etag));
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, c->arena, 768U + bucket.len * 2U);
+  (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#bucket\",\"name\":");
+  (void)femu_sbuf_put_json_str(&b, bucket);
+  se_put_field(&b, "id", bucket);
+  se_put_field(&b, "selfLink", se_fmt(c, "http://%.*s/v1/b/%.*s", (int)c->host.len, (const char *)c->host.ptr,
+                                      (int)bucket.len, (const char *)bucket.ptr));
+  se_put_field(&b, "timeCreated", femu_slice_from_cstr(now_ms));
+  se_put_field(&b, "updated", femu_slice_from_cstr(now_ms));
+  se_put_field(&b, "projectNumber", femu_slice_from_cstr("000000000000"));
+  (void)snprintf(num, sizeof(num), "%" PRIu64, conf->metageneration);
+  se_put_field(&b, "metageneration", femu_slice_from_cstr(num));
+  se_put_field(&b, "location", femu_slice_from_cstr("US"));
+  se_put_field(&b, "storageClass", femu_slice_from_cstr("STANDARD"));
+  se_put_field(&b, "etag", femu_slice_from_cstr(etag));
+  se_put_field(&b, "locationType", femu_slice_from_cstr("multi-region"));
+  if (conf->versioning >= 0) {
+    (void)femu_sbuf_puts(&b, conf->versioning > 0 ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
+  }
+  const char *ubla = conf->uniform_access > 0 ? "true" : "false";
+  (void)femu_sbuf_puts(&b, ",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":");
+  (void)femu_sbuf_puts(&b, ubla);
+  (void)femu_sbuf_puts(&b, "},\"bucketPolicyOnly\":{\"enabled\":");
+  (void)femu_sbuf_puts(&b, ubla);
+  (void)femu_sbuf_puts(&b, "},\"publicAccessPrevention\":\"inherited\"}");
+  __int128 nanos = femu_i128_to_native(c->now);
+  (void)snprintf(num, sizeof(num), "%" PRIu64, nanos > 0 ? (uint64_t)nanos : 0ULL);
+  se_put_field(&b, "generation", femu_slice_from_cstr(num));
+  (void)femu_sbuf_puts(&b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"604800\",\"effectiveTime\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(now_ms));
+  (void)femu_sbuf_puts(&b, "},\"satisfiesPZI\":true");
+  if (conf->label_count > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"labels\":{");
+    for (size_t i = 0U; i < conf->label_count; i++) {
+      if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
+      (void)femu_sbuf_put_json_str(&b, conf->label_keys[i]);
+      (void)femu_sbuf_put_byte(&b, ':');
+      (void)femu_sbuf_put_json_str(&b, conf->label_values[i]);
+    }
+    (void)femu_sbuf_put_byte(&b, '}');
+  }
+  (void)femu_sbuf_put_byte(&b, '}');
+  return now.ptr != NULL && femu_sbuf_finish_arena(&b, out);
+}
+
+/* `parse_label_changes`: string values set a label and, in a patch, `null` removes one. `false` for any other
+ * shape (the caller answers 400). */
+static bool se_label_changes(se_ctx_t *c, const femu_json_val_t *v, bool patch, femu_st_bucket_conf_t *conf) {
+  if (v->kind != FEMU_JSON_OBJECT) return false;
+  for (size_t i = 0U; i < v->u.object_val.count; i++) {
+    const femu_json_val_t *value = v->u.object_val.members[i].value;
+    if (value->kind != FEMU_JSON_STRING && !(patch && value->kind == FEMU_JSON_NULL)) return false;
+  }
+  for (size_t i = 0U; i < v->u.object_val.count; i++) {
+    const femu_json_member_t *m = &v->u.object_val.members[i];
+    bool remove = m->value->kind == FEMU_JSON_NULL;
+    if (!femu_st_bucket_conf_label(conf, m->key, remove ? femu_slice_from_cstr("") : m->value->u.str_val, remove,
+                                   c->arena)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* A `softDeletePolicy` production's provisioning sends: `{"retentionDurationSeconds": 0}` (or `"0"`) exactly. */
+static bool se_zero_soft_delete(const femu_json_val_t *v) {
+  if (v->kind != FEMU_JSON_OBJECT || v->u.object_val.count != 1U) return false;
+  const femu_json_val_t *r = femu_json_object_get(v, femu_slice_from_cstr("retentionDurationSeconds"));
+  return r != NULL && ((r->kind == FEMU_JSON_INT64 && r->u.int64_val == 0) ||
+                       (r->kind == FEMU_JSON_STRING && se_is(r->u.str_val, "0")));
+}
+
+/* `buckets.delete`: 204 with an explicit zero length for a bucket that holds no object, live or noncurrent (its
+ * configuration goes); 409 otherwise. A default or declared bucket still exists afterwards. */
+static bool se_gcs_bucket_delete(se_ctx_t *c, femu_slice_t bucket) {
+  if (se_bucket_has_objects(c, bucket) || se_bucket_has_versions(c, bucket)) {
+    return se_gcs_err(c, 409U, femu_slice_from_cstr("The bucket you tried to delete is not empty."), "conflict");
+  }
+  femu_slice_t key;
+  if (!femu_st_bucket_conf_key(bucket, c->arena, &key)) return se_oom(c);
+  (void)femu_btree_remove(&c->svc->storage_store, key, NULL);
+  se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
+  return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
+}
+
+/* `GET`, `PATCH` and `DELETE /storage/v1/b/{bucket}` and `POST /storage/v1/b` (a creation, `create` true). `PATCH`
+ * accepts `versioning.enabled`, `labels` and `iamConfiguration.uniformBucketLevelAccess.enabled`; any other field is
+ * refused rather than ignored, so a caller never believes it configured something this store does not model.
+ * `fields` narrows the answer. */
+static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
+  femu_slice_t method = c->req->method;
+  bool patch = se_is(method, "PATCH");
+  if (!se_names_ok(c, bucket, NULL)) return true;
+  if (!create && !se_bucket_exists(c, bucket)) {
+    return se_gcs_err(c, 404U, femu_slice_from_cstr("The specified bucket does not exist."), "notFound");
+  }
+  if (se_is(method, "DELETE")) return se_gcs_bucket_delete(c, bucket);
+  femu_st_bucket_conf_t conf;
+  if (!se_bucket_conf(c, bucket, &conf)) return se_oom(c);
+  if (patch || create) {
+    const femu_json_val_t *doc = NULL;
+    if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+    if (doc->kind != FEMU_JSON_OBJECT) {
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid JSON payload"), "invalid");
+    }
+    int versioning = -1, uniform = create ? 0 : -1;
+    for (size_t i = 0U; i < doc->u.object_val.count; i++) {
+      femu_slice_t key = doc->u.object_val.members[i].key;
+      const femu_json_val_t *value = doc->u.object_val.members[i].value;
+      if (se_is(key, "labels")) {
+        if (!se_label_changes(c, value, patch, &conf)) {
+          return se_gcs_err(c, 400U, femu_slice_from_cstr("labels must be an object of strings"), "invalid");
+        }
+        continue;
+      }
+      if (se_is(key, "iamConfiguration")) {
+        const femu_json_val_t *u = value->kind == FEMU_JSON_OBJECT
+                                       ? femu_json_object_get(value, femu_slice_from_cstr("uniformBucketLevelAccess"))
+                                       : NULL;
+        const femu_json_val_t *e = u != NULL && u->kind == FEMU_JSON_OBJECT
+                                       ? femu_json_object_get(u, femu_slice_from_cstr("enabled"))
+                                       : NULL;
+        if (e == NULL || e->kind != FEMU_JSON_BOOL) {
+          return se_gcs_err(c, 400U, femu_slice_from_cstr("uniformBucketLevelAccess must have a boolean enabled"),
+                            "invalid");
+        }
+        uniform = e->u.bool_val ? 1 : 0;
+        continue;
+      }
+      if (create && ((se_is(key, "location") && value->kind == FEMU_JSON_STRING && se_is(value->u.str_val, "US-CENTRAL1")) ||
+                     (se_is(key, "softDeletePolicy") && se_zero_soft_delete(value)) || se_is(key, "name"))) {
+        continue;
+      }
+      if (!se_is(key, "versioning")) {
+        return se_gcs_err(c, 400U, se_fmt(c, "unsupported bucket field: %.*s", (int)key.len, (const char *)key.ptr),
+                          "invalid");
+      }
+      const femu_json_val_t *enabled =
+          value->kind == FEMU_JSON_OBJECT ? femu_json_object_get(value, femu_slice_from_cstr("enabled")) : NULL;
+      if (enabled == NULL || enabled->kind != FEMU_JSON_BOOL || value->u.object_val.count != 1U) {
+        return se_gcs_err(c, 400U, femu_slice_from_cstr("versioning must be an object with a boolean enabled"),
+                          "invalid");
+      }
+      versioning = enabled->u.bool_val ? 1 : 0;
+    }
+    if (uniform >= 0) conf.uniform_access = uniform;
+    if (versioning >= 0) conf.versioning = versioning;
+    if (patch) conf.metageneration++;
+    if (!se_store_bucket_conf(c, bucket, &conf)) return se_oom(c);
+  }
+  femu_slice_t json, fields;
+  if (!se_bucket_resource_json(c, bucket, &conf, &json)) return se_oom(c);
+  if (se_q(c, "fields", &fields) && !femu_st_fields_project(json, fields, c->arena, &json)) return se_oom(c);
+  return se_reply_json(c, 200U, json);
+}
+
+/* `POST /storage/v1/b?project=...` (`buckets.insert`, strict): the body names the bucket. */
+static bool se_gcs_bucket_create(se_ctx_t *c) {
+  const femu_json_val_t *doc = NULL;
+  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  const femu_json_val_t *name =
+      doc->kind == FEMU_JSON_OBJECT ? femu_json_object_get(doc, femu_slice_from_cstr("name")) : NULL;
+  if (name == NULL || name->kind != FEMU_JSON_STRING) return se_gcs_err(c, 400U, femu_slice_from_cstr("Required"), "required");
+  return se_gcs_bucket(c, name->u.str_val, true);
 }
 
 /* --- JSON API Dialect: Uploads --- */
@@ -6516,7 +6889,7 @@ static bool se_xml_style_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t n
                                (int)name.len, (const char *)name.ptr),
                         true);
   }
-  if (!se_remove(c, &m)) return true;
+  if (!se_remove_live(c, &m)) return true;
   se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
   return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
 }
@@ -6718,6 +7091,13 @@ static bool se_route(se_ctx_t *c) {
     if (n == 1U && base == 0U && get) {
       if (!se_principal(c, true)) return true;
       return se_gcs_buckets(c);
+    }
+    /* Strict serves the bucket resource on both spellings (its DELETE and the creation on the long one only); the
+     * emulator profile keeps the official emulator's answers (an object read, the 501 catch-all). */
+    if (c->strict && ((n == 2U && (get || patch || (del && base == 2U))) || (n == 1U && base == 2U && post))) {
+      se_shape(c, FEMU_ST_WIRE_GCS, false, get);
+      if (!se_principal(c, true)) return true;
+      return n == 1U ? se_gcs_bucket_create(c) : se_gcs_bucket(c, p.seg[base + 1U], false);
     }
     if (n == 3U && get && se_seg_is(&p, base + 2U, "o")) {
       se_shape(c, FEMU_ST_WIRE_GCS, true, false);
