@@ -1,0 +1,20 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_rtdb_4_parse_reference
+test_rtdb_4_numbers
+test_rtdb_4_strings
+test_rtdb_4_lone_surrogates
+test_rtdb_4_key_positions
+test_rtdb_4_members_official
+test_rtdb_4_members_union
+test_rtdb_4_java_double
+test_rtdb_4_render
+test_rtdb_4_tree_answers
+test_rtdb_4_body_decode
+test_rtdb_4_body_read
+test_rtdb_4_push_fits
+test_rtdb_4_limits
+test_rtdb_4_tsv_member_order
+test_rtdb_4_tsv_member_tables
+test_rtdb_4_tsv_invalid_utf8
+test_rtdb_4_golden

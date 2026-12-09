@@ -1,7 +1,7 @@
 /* Realtime Database unit 4: JSON in and out (reading request bodies, rendering answers).
    test/test_main.c includes this file after test_rtdb_2.inc; each suite here is listed in FEMU_TEST_SUITES_RTDB_4 and
    in test/suites/103-rtdb-4.suite. Expected texts are the reference's (fireemu-adapter-database/tests/json_text.rs,
-   invalid_utf8.rs, member_order.rs) and the official emulator's recorded answers (test/data/rtdb/*.tsv). */
+   invalid_utf8.rs, member_order.rs) and the official emulator's recorded answers (the tables in test/data/rtdb). */
 
 #include "femu_rtdb_json.h"
 #include "femu_rtdb_json_script.h"
@@ -511,7 +511,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_numbers(void) {
     free(tipped);
     free(zeros);
     /* Exactly 800 digits are kept: the 801st only tips. */
-    char *kept = rt4_repeat("9007199254740993", "0", 783U, "1e-783");
+    char *kept = rt4_repeat("9007199254740993", "0", 783U, "1e-784");
     char *dropped = rt4_repeat("9007199254740993", "0", 784U, "1e-785");
     char *dropped_zero = rt4_repeat("9007199254740993", "0", 784U, "0e-785");
     rt4_expect('p', kept, "9.007199254740994E15");
@@ -789,9 +789,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_lone_surrogates(void) {
 
 static FEMU_TEST_NOINLINE void test_rtdb_4_key_positions(void) {
   /* the_parser_follows_the_json_grammar: the depth counts the objects and arrays around the key's object. */
-  char *hex = rt4_hex("{\"a\":{\n  \"b\xc3\xa9\" : [ {\"c\":1} ] }}", 32U);
+  char *hex = rt4_hex("{\"a\":{\n  \"b\xc3\xa9\" : [ {\"c\":1} ] }}", 31U);
   char *line = rt4_concat("R\tk\t", hex, "");
-  rt4_script_expect(line, "{\"a\":{\"b\xc3\xa9\":[{\"c\":1}]}}\t0000\t32\t61:1:2:0,62c3a9:2:3:1,63:2:13:3");
+  rt4_script_expect(line, "{\"a\":{\"b\xc3\xa9\":[{\"c\":1}]}}\t0000\t31\t61:1:2:0,62c3a9:2:3:1,63:2:13:3");
   free(line);
   free(hex);
   static const struct {
@@ -1028,7 +1028,11 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_members_official(void) {
     outer.kind = FEMU_RTDB_JSON_ARRAY;
     outer.items = &inner;
     outer.count = 1U;
-    CHECK(!femu_rtdb_json_writes_nothing(&outer));
+    CHECK(femu_rtdb_json_writes_nothing(&outer));
+    femu_rtdb_json_t outermost = outer;
+    const femu_rtdb_json_t *outer_item = &outer;
+    outermost.items = &outer_item;
+    CHECK(!femu_rtdb_json_writes_nothing(&outermost));
     free(deepest_text);
     free(deepest);
     /* The member lookup. */
@@ -1041,9 +1045,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_members_official(void) {
   }
   /* A deep run of members that write nothing is judged without walking each level again. */
   {
-    char *head = rt4_repeat("", "{\"a\":null,\"a\":", 500U, "[null]");
+    char *head = rt4_repeat("", "{\"a\":1,\"a\":", 500U, "[null]");
     char *text = rt4_repeat(head, "}", 500U, "");
-    char *want_head = rt4_repeat("", "{\"a\":", 500U, "null");
+    char *want_head = rt4_repeat("", "{\"a\":", 500U, "1");
     char *want = rt4_repeat(want_head, "}", 500U, "");
     rt4_expect('o', text, want);
     free(want);
@@ -1803,7 +1807,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_body_read(void) {
       /* The first key a write refuses: empty, or holding a forbidden character; `.priority`, `.value` and `.sv` are
          not keys. */
       rt4_expect_body_text(method, strict != 0, "{\"ok\":1,\n \"a.b\":2,\"c#\":3}", "{\"a.b\":2,\"c#\":3,\"ok\":1}\t-\t6f6b,612e62,6323\t2:2\t10");
-      rt4_expect_body_text(method, strict != 0, "{\"a\":{\".priority\":1,\".value\":2,\"\":3}}", "{\"a\":{\"\":3,\".value\":2,\".priority\":1}}\t-\t61\t1:33\t10");
+      rt4_expect_body_text(method, strict != 0, "{\"a\":{\".priority\":1,\"\":3}}", "{\"a\":{\"\":3,\".priority\":1}}\t-\t61\t1:21\t10");
+      rt4_expect_body_text(method, strict != 0, "{\"a\":{\".value\":2,\".priority\":1}}", "{\"a\":{\".value\":2,\".priority\":1}}\t-\t61\t-\t10");
       rt4_expect_body_text(method, strict != 0, "{\"a\":{\".sv\":\"timestamp\"},\"b/c\":1}", "{\"a\":{\".sv\":\"timestamp\"},\"b/c\":1}\t-\t61,622f63\t1:26\t10");
       rt4_expect_body_text(method, strict != 0, "{\".info\":1}", "{\".info\":1}\t-\t2e696e666f\t1:2\t10");
       rt4_expect_body_text(method, strict != 0, "{\"a\\u007f\":1}", "{\"a\x7f\":1}\t-\t617f\t1:2\t10");

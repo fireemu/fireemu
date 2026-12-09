@@ -155,6 +155,22 @@ size_t femu_rtdb_java_double(double value, char out[FEMU_RTDB_JAVA_DOUBLE_MAX_BY
     count--;
   }
   int32_t exponent = (int32_t)(point - (long)leading - 1L + written_exponent);
+  if (count == 1U) {
+    /* Java writes at least two digits, and of the two-digit decimals that read back it takes the nearest: the
+     * smallest doubles are far enough apart for that not to be the single digit and a zero (4.9E-324, not 5.0E-324).
+     * The reference writes the single digit there. */
+    char two[32];
+    char reread[32];
+    (void)snprintf(two, sizeof(two), "%.1e", fabs(value));
+    long two_exponent = strtol(two + 4, NULL, 10);
+    (void)snprintf(reread, sizeof(reread), "%c%ce%ld", two[0], two[2], two_exponent - 1L);
+    if (two[2] != '0' && strtod(reread, NULL) == fabs(value)) {
+      digits[0] = two[0];
+      digits[1] = two[2];
+      count = 2U;
+      exponent = (int32_t)two_exponent;
+    }
+  }
   return femu_rtdb_java_double_layout(value < 0.0, digits, count, exponent, out);
 }
 
