@@ -1,0 +1,14 @@
+# Pub/Sub PS-3: the configuration of a subscription on CreateSubscription, from the Subscription message through
+# femu_ps_pb_subscription_read_with_policy (native/pubsub/femu_ps_pb_delivery.c) to
+# femu_ps_registry_create_subscription (native/pubsub/femu_ps_registry.c). Each factor is one field of the request;
+# the values are the partitions the reference's checks split it into (convert.rs:605-710, subscription.rs:139-207).
+# test_ps_3_subscription_pict (test/test_ps_3.inc) builds the request of every row and compares the verdict with the
+# first check that fails in the reference's order.
+Profile: strict, emulator
+AckDeadline: omitted, negative, one, nine, ten, max, over
+Retention: omitted, below, min, day, max, over, negative
+Expiration: omitted, never, below_day, day, month
+DeadLetter: none, default_attempts, negative_attempts, four, five, hundred, over, unknown_topic
+Retry: none, defaults, zero, max, min_over, max_over, inverted, negative
+Push: none, https, http_local, http_remote, not_a_uri, bad_version
+Labels: none, valid, invalid

@@ -1,0 +1,27 @@
+# PS-3: the Pub/Sub registry and the subscriber-side message conversions (test/test_ps_3.inc).
+test_ps_3_kernels
+test_ps_3_pagination_lean_corpus
+test_ps_3_subscription_lean_corpus
+test_ps_3_tokens
+test_ps_3_durations
+test_ps_3_paginate
+test_ps_3_issued_cursors
+test_ps_3_topics
+test_ps_3_subscriptions
+test_ps_3_deleted_topic
+test_ps_3_update_atomic
+test_ps_3_snapshots
+test_ps_3_iam
+test_ps_3_limits
+test_ps_3_project_isolation
+test_ps_3_hostile_input
+test_ps_3_alloc_failure
+test_ps_3_subscription_pict
+test_ps_3_push_endpoint
+test_ps_3_subscription_convert
+test_ps_3_subscription_update_read
+test_ps_3_ack_token
+test_ps_3_delivery_requests
+test_ps_3_delivery_responses
+test_ps_3_mutation_gaps
+test_ps_3_delivery_boundaries

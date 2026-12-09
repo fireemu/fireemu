@@ -150,6 +150,9 @@ harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_double_text 0 "" "-
 harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_integer_text 0 "" "--unwind 24"
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_index_order 0 "" "--unwind 8"
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_bounds_split 0 "" "--unwind 8"
+# Realtime Database JSON: the layout of Java's Double.toString against its length kernel, the malformed length of the body decoding.
+harness verification/cbmc/verify_rtdb_json.c proof_rtdb_java_double_layout 0 "" "--unwind 34"
+harness verification/cbmc/verify_rtdb_json.c proof_rtdb_body_malformed_len 0 "" "--unwind 7"
 # Pub/Sub protobuf codec: varint writer against the verified reader, key split and scalar kernels, reader safety.
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
@@ -157,6 +160,11 @@ harness verification/cbmc/verify_ps_pb.c proof_ps_pb_reader_safety 0 "-Inative/p
 harness verification/cbmc/verify_pwhash.c proof_pwhash_work_bounds 0 "" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_pwhash.c proof_pwhash_bcrypt_parse 0 "" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_pwhash.c proof_pwhash_base64 0 "" "--object-bits 12 --unwind 12"
+# Pub/Sub registry: the page window, the etag and token encoder, the duration order and the policy counters.
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_page_window 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_base64 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_etag 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_durations_and_counters 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
 
 # 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める
