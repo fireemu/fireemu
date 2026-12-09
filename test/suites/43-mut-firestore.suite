@@ -16,3 +16,4 @@ test_mut_firestore_database_ids
 test_mut_firestore_double_output
 test_mut_firestore_json_write_doubles
 test_mut_firestore_many_orders
+test_mut_firestore_list_in_transaction

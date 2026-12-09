@@ -18,7 +18,8 @@
   X(test_mut_firestore_database_ids)        \
   X(test_mut_firestore_double_output)       \
   X(test_mut_firestore_json_write_doubles)  \
-  X(test_mut_firestore_many_orders)
+  X(test_mut_firestore_many_orders)         \
+  X(test_mut_firestore_list_in_transaction)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1631,5 +1632,31 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_many_orders(void) {
     CHECK(p1 != SIZE_MAX && p2 != SIZE_MAX && p1 < p2);
     free(framed);
   }
+  mf_env_destroy(&e);
+}
+
+/* --- A listing inside a read-write transaction locks the collection (`local.rs` list_documents:
+ * "Inside a transaction the scan is recorded like a query") --- */
+static FEMU_TEST_NOINLINE void test_mut_firestore_list_in_transaction(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/a", "", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/other/a", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":beginTransaction", "", "{}") == 200U);
+  char tx[256];
+  CHECK(fsc_json_str(e.rb, "transaction", tx, sizeof(tx)));
+  char q[1024];
+  memcpy(q, "transaction=", 12U);
+  mf_pct(tx, strlen(tx), q + 12U, sizeof(q) - 12U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/lt", q, "") == 200U);
+  CHECK(mf_has(&e, "/lt/a\""));
+  /* A new document in the listed collection is refused while the transaction lives; one elsewhere is not. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/b", "", "{\"fields\":{}}") == 409U);
+  CHECK(mf_has(&e, "Too much contention on these documents. Please try again."));
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/other/b", "", "{\"fields\":{}}") == 200U);
+  char body[512];
+  (void)snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tx);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":rollback", "", body) == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/b", "", "{\"fields\":{}}") == 200U);
   mf_env_destroy(&e);
 }
