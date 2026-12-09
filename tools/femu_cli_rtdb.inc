@@ -11,6 +11,8 @@
      D <path> <path>...        -> the status of an update of every path to a number at the root
      @<script line>            -> the answer of the tree script (native/rtdb/femu_rtdb_script.h), one tree for
                                   the whole run
+     %<script line>            -> the answer of the hash and query script (native/rtdb/femu_rtdb_query_script.h)
+                                  over the same tree
 
    A number is `i:<decimal>` or `d:<IEEE-754 bits, hex>`. The `.sv` value <sv> is `n` (null), `b` (bool), `a`
    (array), `t:<hex>` (a string), `v:<num>` (a number) or `o:<members>:<increment kind>[:<num>]` (an object; the
@@ -21,6 +23,7 @@
 #include "femu_rtdb_number.h"
 #include "femu_rtdb_path.h"
 #include "femu_rtdb_push_id.h"
+#include "femu_rtdb_query_script.h"
 #include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
 
@@ -95,6 +98,14 @@ static int cmd_diff_rtdb(void) {
       script_out.len = 0U;
       femu_rtdb_script_puts(&script_out, "");
       femu_rtdb_script_line(&script, line + 1, &script_out);
+      if (script_out.failed || script_out.text == NULL) return 2;
+      printf("%s\n", script_out.text);
+      continue;
+    }
+    if (line[0] == '%') {
+      script_out.len = 0U;
+      femu_rtdb_script_puts(&script_out, "");
+      femu_rtdb_query_script_line(&script, line + 1, &script_out);
       if (script_out.failed || script_out.text == NULL) return 2;
       printf("%s\n", script_out.text);
       continue;

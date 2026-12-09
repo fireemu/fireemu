@@ -19,11 +19,29 @@ slots=${FEMU_MUT_SLOTS:-2}
 slot_root=${FEMU_MUT_SLOT_DIR:-/private/tmp/femu-mutation-slots}
 slot_dir=""
 release_slot() { [ -n "$slot_dir" ] && rm -rf "$slot_dir"; slot_dir=""; }
+ticket=""
+# 順番待ち: 先に来た実行から枠を取る。番号札（時刻-PID）を置き、生きている札の中で自分が先頭のときだけ枠を取りに行く。
+# 札なしの早い者勝ちでは、後から始めた実行に先を越され続けて2時間25分待った実行があった（2026-12-10）。
+my_turn() {
+  for t in $(/bin/ls "$slot_root/queue" 2>/dev/null | sort); do
+    owner=${t##*-}
+    if [ "$slot_root/queue/$t" = "$ticket" ]; then return 0; fi
+    if kill -0 "$owner" 2>/dev/null; then return 1; fi
+    rm -f "$slot_root/queue/$t"
+  done
+  return 0
+}
 if [ "$slots" -gt 0 ]; then
-  mkdir -p "$slot_root"
+  mkdir -p "$slot_root/queue"
+  ticket="$slot_root/queue/$(date +%s)$(printf '%05d' $(($$ % 100000)))-$$"
+  : >"$ticket"
+  trap 'rm -f "$ticket"; release_slot' EXIT
+  trap 'rm -f "$ticket"; release_slot; exit 130' INT
+  trap 'rm -f "$ticket"; release_slot; exit 143' TERM
   waited=0
   while [ -z "$slot_dir" ]; do
     n=0
+    if ! my_turn; then n=$slots; fi
     while [ "$n" -lt "$slots" ]; do
       cand="$slot_root/slot-$n"
       if mkdir "$cand" 2>/dev/null; then
@@ -44,9 +62,7 @@ if [ "$slots" -gt 0 ]; then
       sleep 15
     fi
   done
-  trap 'release_slot' EXIT
-  trap 'release_slot; exit 130' INT
-  trap 'release_slot; exit 143' TERM
+  rm -f "$ticket"
 fi
 
 # 枠を取っても、マシンがほかの仕事（別セッションのVM、検査、ビルド）で過負荷なら始めない。過負荷のまま始めると

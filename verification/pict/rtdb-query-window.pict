@@ -1,0 +1,13 @@
+order: priority, key, value, child
+bound: none, start, end, both, inverted
+limit: none, first0, firstsmall, lastsmall, firstmax, lastmax
+keys: ordinary, numeric-tie, utf16-boundary
+values: mixed, equal, nested
+window_hash: priority-order, query-order, nested-priority, empty
+edge: incl, excl
+bound_key: none, named
+
+IF [order] = "key" THEN [bound_key] = "none";
+IF [bound] = "none" THEN [edge] = "incl" AND [bound_key] = "none";
+IF [window_hash] = "nested-priority" THEN [values] = "nested";
+IF [window_hash] = "empty" THEN [limit] = "first0" OR [bound] = "inverted";
