@@ -113,6 +113,15 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
       {"float('1.5 ') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float('1,5') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float('+-1') == -1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('5') == 5.0 && float('9.5') == 9.5 && float('0') == 0.0 && float('-9') == -9.0", FEMU_CEL_DECISION_ALLOW},
+      {"float('NAN') != 0.0 && float('nAn') != 0.0 && float('iNfInItY') == 1.0 / 0.0", FEMU_CEL_DECISION_ALLOW},
+      {"float(' 12') == 12.0", FEMU_CEL_DECISION_SOFT_ERROR}, /* as long as `inf` */
+      {"float(' 0x1p+03') == 8.0", FEMU_CEL_DECISION_SOFT_ERROR}, /* as long as `infinity` */
+      /* A substring is read to its own end, not to the end of the string it was cut from */
+      {"float('15'[0:1]) == 1.0 && float('1.5'[0:1]) == 1.0 && float('1e5'[0:1]) == 1.0", FEMU_CEL_DECISION_ALLOW},
+      {"float('1e56'[0:3]) == 100000.0 && float('1e+56'[0:4]) == 100000.0", FEMU_CEL_DECISION_ALLOW},
+      {"float('-5'[0:1]) == 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('1e5'[0:2]) == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float(3) == 3.0 && float(3) is float && float(2.5) == 2.5", FEMU_CEL_DECISION_ALLOW},
       {"float(true) == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
       /* Infinities and NaN as strings, and a path */

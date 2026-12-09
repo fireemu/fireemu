@@ -447,6 +447,7 @@ static bool is_ipv6_loopback_literal(const uint8_t *p, size_t n) {
 /* A port as Rust's `u16::from_str` reads it, which is what the reference's `authority_is_loopback` uses: one optional
  * leading `+`, then one or more ASCII digits (any number of leading zeros) whose value is at most 65535. */
 static bool origin_port_ok(const uint8_t *p, size_t n) {
+  // tmt:ignore[comparison-boundary,integer-threshold] an empty or lone-sign port is refused whether or not the sign is stripped
   if (n > 0U && p[0] == (uint8_t)'+') {
     p += 1;
     n -= 1U;
@@ -587,6 +588,7 @@ static int hex_digit_value(uint8_t c) {
 /* Find the CRLF ending the line that starts at `p`. `FEMU_WIRE_NEED_MORE` while it may still arrive within
  * `max_line` bytes; a bare CR or LF, or a line longer than `max_line`, is malformed. */
 static femu_wire_err_t chunked_line_end(const uint8_t *p, size_t len, size_t max_line, size_t *out_line_len) {
+  // tmt:ignore[comparison-boundary] at len == max_line both arms are the same value
   size_t lim = len < max_line ? len : max_line;
   for (size_t i = 0U; i < lim; i++) {
     if (p[i] == (uint8_t)'\n') return FEMU_WIRE_ERR_BAD_REQUEST;
@@ -614,7 +616,9 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
     const uint8_t *line = p + pos;
     uint64_t size = 0ULL;
     size_t digits = 0U;
-    while (digits < line_len && hex_digit_value(line[digits]) >= 0) {
+    // tmt:ignore[comparison-boundary] line[line_len] is the CR, never a hex digit
+    while (digits < line_len &&
+           hex_digit_value(line[digits]) >= 0) {
       if (digits >= 16U) return FEMU_WIRE_ERR_BAD_REQUEST;
       size = (size << 4U) | (uint64_t)hex_digit_value(line[digits]);
       digits++;
@@ -631,7 +635,9 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
     if (size > (uint64_t)(max_body - decoded)) return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
     size_t n = (size_t)size;
     size_t avail = len - pos;
-    if (avail < n || avail - n < 2U) {
+    // tmt:ignore[comparison-boundary] at avail == n the second test (0 < 2) holds as well
+    if (avail < n ||
+        avail - n < 2U) {
       /* Data and its CRLF are not all here yet; refuse already what can be seen to be wrong. */
       if (avail > n && p[pos + n] != (uint8_t)'\r') return FEMU_WIRE_ERR_BAD_REQUEST;
       return FEMU_WIRE_NEED_MORE;
@@ -645,6 +651,7 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
   size_t trailer_start = pos;
   for (;;) {
     size_t used = pos - trailer_start;
+    // tmt:ignore[comparison-boundary] at used == the limit, chunked_line_end with max_line 0 refuses the same way
     if (used >= FEMU_HTTP1_MAX_HEADER_BYTES) return FEMU_WIRE_ERR_BAD_REQUEST;
     size_t line_len = 0U;
     femu_wire_err_t le = chunked_line_end(p + pos, len - pos, FEMU_HTTP1_MAX_HEADER_BYTES - used, &line_len);
@@ -832,6 +839,7 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
       }
     } else if (slice_ieq_cstr(hname, "connection")) {
       size_t tp = 0U;
+      // tmt:ignore[comparison-boundary] at tp == hval.len the extra token is empty and matches nothing
       while (tp < hval.len) {
         size_t te = tp;
         while (te < hval.len && hval.ptr[te] != (uint8_t)',') te++;
