@@ -105,6 +105,7 @@ typedef struct {
   uint8_t http_minor;       /* 0 for HTTP/1.0, 1 for HTTP/1.1 */
   bool keep_alive;
   bool expects_100_continue;/* Set when complete headers pass checks & carry `Expect: 100-continue` */
+  bool headers_complete;    /* The header block is in and passed every header check; the body may still be missing */
   size_t header_count;
   femu_http_header_t headers[FEMU_HTTP1_MAX_HEADERS];
   femu_slice_t body;

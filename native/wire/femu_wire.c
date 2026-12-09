@@ -857,11 +857,13 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
   }
 
   /* Smuggling defense: reject `Transfer-Encoding` + `Content-Length` or unsupported chunked framing */
+  if (has_transfer_encoding &&
+      (!accept_chunked || has_content_length || transfer_encoding_count != 1U || out_req->http_minor != 1U ||
+       !slice_ieq_cstr(transfer_encoding, "chunked"))) {
+    return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
+  }
+  out_req->headers_complete = true;
   if (has_transfer_encoding) {
-    if (!accept_chunked || has_content_length || transfer_encoding_count != 1U || out_req->http_minor != 1U ||
-        !slice_ieq_cstr(transfer_encoding, "chunked")) {
-      return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
-    }
     size_t chunked_offset = hdr_end + 4U;
     size_t chunked_consumed = 0U, chunked_decoded = 0U;
     femu_wire_err_t ce = chunked_walk(buf.ptr + chunked_offset, buf.len - chunked_offset, max_body_bytes, NULL,

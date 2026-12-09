@@ -1615,13 +1615,25 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
                                                  femu_conn_t *client_conn,
                                                  const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
-  femu_slice_t origin_val = femu_slice_from_bytes(NULL, 0U);
+  /* The `Origin` a reply echoes: every field joined with `, `, as Node hands them to the SDK's CORS middleware
+   * (reference functions `http.rs` `function_origin`). Nothing is refused here; a set longer than the buffer (the
+   * proxied reply keeps 256 bytes of it) is echoed as no origin. */
+  uint8_t joined_origin[256];
+  size_t joined_len = 0U;
+  bool joined_fits = true;
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (rt_hdr_ieq(req->headers[i].name, "origin")) {
-      origin_val = req->headers[i].value;
-      break;
+    if (!rt_hdr_ieq(req->headers[i].name, "origin")) continue;
+    femu_slice_t v = req->headers[i].value;
+    size_t sep = joined_len > 0U ? 2U : 0U;
+    if (!joined_fits || v.len > sizeof(joined_origin) - joined_len || sep > sizeof(joined_origin) - joined_len - v.len) {
+      joined_fits = false;
+      continue;
     }
+    if (sep > 0U) memcpy(joined_origin + joined_len, ", ", 2U);
+    if (v.len > 0U) memcpy(joined_origin + joined_len + sep, v.ptr, v.len);
+    joined_len += sep + v.len;
   }
+  femu_slice_t origin_val = femu_slice_from_bytes(joined_fits ? joined_origin : NULL, joined_fits ? joined_len : 0U);
 
   if (!rt || !rt->srv || rt_is_stopping(rt)) {
     if (rt && rt->srv) {
