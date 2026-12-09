@@ -138,6 +138,7 @@ static const char kFnacIndexMjs[] =
     "export const failing = callable(async (request, response) => {\n"
     "  await response.sendChunk('partial');\n"
     "  if (request.data.kind === 'https') throw new globalThis.FemuHttpsError('failed-precondition', 'nope', { marker: 1 });\n"
+    "  if (request.data.kind === 'ok') throw new globalThis.FemuHttpsError('ok', 'fine', { marker: 2 });\n"
     "  throw new Error('boom');\n"
     "});\n"
     "export const shapes = callable(async (request) => ({ n: request.data.n, kept: request.data.kept, u: undefined,\n"
@@ -299,6 +300,21 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_callable_stream_failures(void) {
   CHECK(fnac_status(resp) == 400U);
   CHECK(strcmp(m7_http_body((const uint8_t *)resp),
                "{\"error\":{\"details\":{\"marker\":1},\"message\":\"nope\",\"status\":\"FAILED_PRECONDITION\"}}") == 0);
+
+  /* `HttpsError('ok')` is an error envelope with the status `200` (the SDK's `errorCodeMap.ok`, `https.js:32-35`), not
+     INTERNAL; on the stream it is the same record after the chunk. */
+  fnac_post(req, sizeof(req), "failing", NULL, "{\"data\":{\"kind\":\"ok\"}}");
+  (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+  CHECK(fnac_status(resp) == 200U);
+  CHECK(strcmp(m7_http_body((const uint8_t *)resp),
+               "{\"error\":{\"details\":{\"marker\":2},\"message\":\"fine\",\"status\":\"OK\"}}") == 0);
+  fnac_post(req, sizeof(req), "failing", kSse, "{\"data\":{\"kind\":\"ok\"}}");
+  n = fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+  CHECK(fnac_status(resp) == 200U);
+  CHECK(fnac_dechunk(resp, n, body, sizeof(body)) == 1);
+  CHECK(strcmp(body,
+               "data: {\"message\":\"partial\"}\n\n"
+               "data: {\"error\":{\"details\":{\"marker\":2},\"message\":\"fine\",\"status\":\"OK\"}}\n\n") == 0);
 
   /* A request the SDK's `isValidRequest` refuses is one SSE record on the stream (status `200`), and the JSON `400`
    * without it. */

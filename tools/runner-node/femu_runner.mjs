@@ -190,7 +190,8 @@ function classifyCallableError(error, httpsErrorCtors) {
     if (isHttpsErrorInstance(error, httpsErrorCtors)) {
       const rawCode = error.code;
       const code = FUNCTION_ERROR_CODES.get(rawCode);
-      if (code && code.canonicalName !== "OK") {
+      // `ok` is a valid code too: the SDK sends its envelope with the status 200 (`errorCodeMap.ok`).
+      if (code) {
         // The order of `HttpsError.toJSON` in `firebase-functions`: `details` (when set), `message`, `status`.
         const body = {
           error: {
