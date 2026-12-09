@@ -148,6 +148,11 @@ harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_round_trip 
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_reader_safety 0 "-Inative/pubsub" "--object-bits 12 --unwind 6"
+# Pub/Sub registry: the page window, the etag and token encoder, the duration order and the policy counters.
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_page_window 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_base64 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_etag 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
+harness verification/cbmc/verify_ps_registry.c proof_ps_registry_durations_and_counters 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
 
 # 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める

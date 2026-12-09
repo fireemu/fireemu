@@ -173,6 +173,13 @@ verify_kernel "femu_ps_pb_wire" "native/pubsub/femu_ps_pb_wire.c" \
 verify_kernel "femu_ps_pb_resource" "native/pubsub/femu_ps_pb_resource.c" \
   femu_ps_pb_time_from_nanos femu_ps_pb_duration_is_canonical femu_ps_pb_strict_ack_deadline_ok
 
+# 15c. femu_ps_registry.{h,c} + femu_ps_pb_delivery.{h,c}: page size and window, duration order and bounds, policy counters, base64 alphabets, stream lease and deadline ranges (12 kernels)
+verify_kernel "femu_ps_registry" "native/pubsub/femu_ps_registry.c" \
+  femu_ps_page_size_ok femu_ps_page_limit femu_ps_page_end femu_ps_duration_cmp femu_ps_retention_in_bounds femu_ps_backoff_in_bounds \
+  femu_ps_policy_next_incarnation femu_ps_policy_next_revision femu_ps_base64_char
+verify_kernel "femu_ps_pb_delivery" "native/pubsub/femu_ps_pb_delivery.c" \
+  femu_ps_pb_stream_lease_seconds femu_ps_pb_ack_deadline_admitted femu_ps_pb_base64url_value
+
 # 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (9 kernels)
 INC="$INC -Inative/rtdb"
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
