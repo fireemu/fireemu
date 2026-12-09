@@ -11,7 +11,16 @@
   X(test_strict_auth_3_pwhash_digests)               \
   X(test_strict_auth_3_pwhash_scrypt)                \
   X(test_strict_auth_3_pwhash_argon2)                \
-  X(test_strict_auth_3_pwhash_bcrypt)
+  X(test_strict_auth_3_pwhash_bcrypt)                \
+  X(test_strict_auth_3_import_hash_sign_in)          \
+  X(test_strict_auth_3_import_hash_options)          \
+  X(test_strict_auth_3_import_hash_bytes)            \
+  X(test_strict_auth_3_import_hash_unevaluable)      \
+  X(test_strict_auth_3_import_upsert)                \
+  X(test_strict_auth_3_import_sanity_check)          \
+  X(test_strict_auth_3_import_raw_password)          \
+  X(test_strict_auth_3_import_times)                 \
+  X(test_strict_auth_3_import_hash_scope)
 static const char kSa3Project[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
 
 static void sa3_allow_tenants(sac_env_t *e) {
@@ -364,4 +373,698 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_pwhash_bcrypt(void) {
   }
 #undef SA3_BC
   femu_arena_destroy(&arena);
+}
+
+/* --- Imported Password Hashes: batchCreate and the Password Sign-In --- */
+
+static const char kSa3BatchCreate[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate";
+static const char kSa3Lookup[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup";
+static const char kSa3Imported[] = "{\"kind\":\"identitytoolkit#UploadAccountResponse\"}";
+
+/* The corpus vectors (conformance/src/auth-account/hash-vectors.json, recorded against production): every hash is
+   of `password123`. Each row is a name, the request's options and the user's members. */
+static const struct {
+  const char *name, *options, *user;
+} kSa3Vectors[] = {
+    {"ARGON2-ARGON2_D",
+     "\"argon2Parameters\":{\"hashLengthBytes\":32,\"hashType\":\"ARGON2_D\",\"iterations\":2,\"memoryCostKib\":1024,\"parallelism\":1},\"hashAlgorithm\":\"ARGON2\"",
+     "\"passwordHash\":\"spCiDD+UUE/Pu2A4QBznc8bQuvTPQuqU4MquEnjbV0Q=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"ARGON2-ARGON2_I",
+     "\"argon2Parameters\":{\"hashLengthBytes\":32,\"hashType\":\"ARGON2_I\",\"iterations\":2,\"memoryCostKib\":1024,\"parallelism\":1},\"hashAlgorithm\":\"ARGON2\"",
+     "\"passwordHash\":\"9dFV2IabJDAfZVjn9BLMNb3TRcKicRmyARV6EmT6afo=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"ARGON2-ARGON2_ID",
+     "\"argon2Parameters\":{\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\",\"iterations\":2,\"memoryCostKib\":1024,\"parallelism\":1},\"hashAlgorithm\":\"ARGON2\"",
+     "\"passwordHash\":\"alx7x9eUA2KklCuymrWnfeHBRWv/eYcXCHgBxUXS19M=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"BCRYPT",
+     "\"hashAlgorithm\":\"BCRYPT\"",
+     "\"passwordHash\":\"JDJhJDEwJGFiY2RlZmdoaWprbG1ub3BxcnN0dXUwU1lxOHR3cGN0aFMxMHV4UTI2cnYwczNPYmo4VWZ1\""},
+    {"HMAC_MD5-default",
+     "\"hashAlgorithm\":\"HMAC_MD5\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"QtUxMKEzmP6zJlwzAtMDpw==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"HMAC_MD5-salt-and-password",
+     "\"hashAlgorithm\":\"HMAC_MD5\",\"passwordHashOrder\":\"SALT_AND_PASSWORD\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"bK8V+ubgAu+W22poiuKsjQ==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"HMAC_SHA1-default",
+     "\"hashAlgorithm\":\"HMAC_SHA1\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"QYQ8FPnmQ8Csm5xJL4jVV+d/+rk=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"HMAC_SHA1-salt-and-password",
+     "\"hashAlgorithm\":\"HMAC_SHA1\",\"passwordHashOrder\":\"SALT_AND_PASSWORD\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"/IgSkcVC9AJewSTrOQY7jRVv0wY=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"HMAC_SHA256-default",
+     "\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"8VgjOzrpgL/hh8e7rOukk+Gsnf+Fhf96IUGbGTINfDk=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"HMAC_SHA256-salt-and-password",
+     "\"hashAlgorithm\":\"HMAC_SHA256\",\"passwordHashOrder\":\"SALT_AND_PASSWORD\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"pBT7xLqk1MCIepnbFQe4fugpS+9zs1I8Zb2afQRHHx4=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"HMAC_SHA512-default",
+     "\"hashAlgorithm\":\"HMAC_SHA512\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"k0GYi4OwNw31kJfwJsvnvxPuGFHgZeWaDaO0f46gIl+fJgm+s73V51oSiFnDU+khFMUnYyqn46ItS+fYGzxEUg==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"HMAC_SHA512-salt-and-password",
+     "\"hashAlgorithm\":\"HMAC_SHA512\",\"passwordHashOrder\":\"SALT_AND_PASSWORD\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"oywSYQrvtBeI209UYccdtodpJp4ZO75D1StooIrQ95BfKLqdbpPt/E/NwNfgC5SmIdSTjtFz8U0v9rz2OE2OUQ==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"MD5-r0",
+     "\"hashAlgorithm\":\"MD5\",\"rounds\":0",
+     "\"passwordHash\":\"NTVjZGM2NWFmNjgyMjNiMDI3YzY5NTI3OGExOGM3Mzg=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"MD5-r1",
+     "\"hashAlgorithm\":\"MD5\",\"rounds\":1",
+     "\"passwordHash\":\"OTUzMTNiMjYzNWVhZjNlNjc4NTVjY2FhMjg1MGFmNTU=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"MD5-r2",
+     "\"hashAlgorithm\":\"MD5\",\"rounds\":2",
+     "\"passwordHash\":\"YjU2MzU3NjUwMzg2OTc1MDk4ODI3ZTllNzJkZjJkMTM=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"PBKDF2_SHA256",
+     "\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":1000",
+     "\"passwordHash\":\"kCPjarpBbvCKB586M6v7ELi8bZU6G8MqbdDxxWBWFSw=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"PBKDF_SHA1",
+     "\"hashAlgorithm\":\"PBKDF_SHA1\",\"rounds\":1000",
+     "\"passwordHash\":\"IWZWjqgZ+tNB9FhoHHHtNRWdU5I=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"PBKDF_SHA1-dk64",
+     "\"hashAlgorithm\":\"PBKDF_SHA1\",\"rounds\":1000",
+     "\"passwordHash\":\"IWZWjqgZ+tNB9FhoHHHtNRWdU5L2jhiSmB6JzvsSYmvTkenQR4JvJetZejxwE6Q5G855Y4PqB78ctR1Zl/y9Bw==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SCRYPT",
+     "\"hashAlgorithm\":\"SCRYPT\",\"memoryCost\":14,\"rounds\":8,\"saltSeparator\":\"AQ==\",\"signerKey\":\"ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=\"",
+     "\"passwordHash\":\"kpTohCD16EXInbtG8sZ026wT5qRpnJowl3OllMYOvbQgh4hjocr2yXNmGSITBS8=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA1-r1",
+     "\"hashAlgorithm\":\"SHA1\",\"rounds\":1",
+     "\"passwordHash\":\"zhQgjrJfwsWZHkAe+mD3cOhzesE=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA1-r1-password-and-salt",
+     "\"hashAlgorithm\":\"SHA1\",\"passwordHashOrder\":\"PASSWORD_AND_SALT\",\"rounds\":1",
+     "\"passwordHash\":\"mPKMKYJQKWJjExqk3q7Df3+DvIc=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA1-r2",
+     "\"hashAlgorithm\":\"SHA1\",\"rounds\":2",
+     "\"passwordHash\":\"+YsnGyLcSSqd7nPHgOEKTemsRhk=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA256-r1",
+     "\"hashAlgorithm\":\"SHA256\",\"rounds\":1",
+     "\"passwordHash\":\"7tZoySWNSBRvpfduGo1x1tSJvVEUZXAyNu/ieLbD9BM=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA256-r1-password-and-salt",
+     "\"hashAlgorithm\":\"SHA256\",\"passwordHashOrder\":\"PASSWORD_AND_SALT\",\"rounds\":1",
+     "\"passwordHash\":\"vFHYE9iVQNBq3XkD5EW0zExF2wUkNLOFbG/Fh1XR7gc=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA256-r2",
+     "\"hashAlgorithm\":\"SHA256\",\"rounds\":2",
+     "\"passwordHash\":\"MJOEsRWTi8DLIjW6uLJPLgfPp1aFYVndDtvjlOuQQms=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA512-r1",
+     "\"hashAlgorithm\":\"SHA512\",\"rounds\":1",
+     "\"passwordHash\":\"U2hsVTQPjSD6VGRgJQBG1ys3wV6c/9shj4KNnc9ohcITCRP2HnsS2YNmh4qlT/XO5xcvwArPtxbOKG1SYUSCpA==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA512-r1-password-and-salt",
+     "\"hashAlgorithm\":\"SHA512\",\"passwordHashOrder\":\"PASSWORD_AND_SALT\",\"rounds\":1",
+     "\"passwordHash\":\"Rxfl9OMRX7PyrEmcvXnd4c8E5yK9oziPt0/DOhv0O9+YFxl29ShUt1Wup2ZojDovw3tYd7gopfgze0M3Tdb5hQ==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"SHA512-r2",
+     "\"hashAlgorithm\":\"SHA512\",\"rounds\":2",
+     "\"passwordHash\":\"UsUjyCk7QUSv96clbd1VyQEfbZYzzwCYGol26dxFuGEeBgchfnddXJf+VWHBNo/CaB+6qSByIIW7BzCTKAKOWQ==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+    {"STANDARD_SCRYPT",
+     "\"blockSize\":8,\"cpuMemCost\":1024,\"dkLen\":64,\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"parallelization\":1",
+     "\"passwordHash\":\"EQFJM7AIB7I23wfy+f49HdwfnK7bk71NUdDqZKXxlGWQ2PLdf3W8qjoMipB3uyPGw9fA4/V82/RpSesOoVkU7A==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\""},
+};
+
+/* `{<options>,"users":[{"localId":"<uid>","email":"<uid>@example.com"[,<user>]}]}` posted by the owner. */
+static uint16_t sa3_import(sac_env_t *e, const char *path, const char *options, const char *uid, const char *user) {
+  size_t cap = strlen(options) + strlen(uid) * 2U + strlen(user) + 128U;
+  char *body = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(body != NULL);
+  snprintf(body, cap, "{%s%s\"users\":[{\"localId\":\"%s\",\"email\":\"%s@example.com\"%s%s}]}", options,
+           options[0] != '\0' ? "," : "", uid, uid, user[0] != '\0' ? "," : "", user);
+  return sac_owner_post(e, path, body);
+}
+
+static uint16_t sa3_sign_in(sac_env_t *e, const char *uid, const char *password, const char *tenant) {
+  char *body = (char *)femu_arena_alloc(&e->arena, strlen(password) + 512U);
+  CHECK(body != NULL);
+  snprintf(body, strlen(password) + 512U, "{\"email\":\"%s@example.com\",\"password\":\"%s\",\"returnSecureToken\":true%s%s%s}",
+           uid, password, tenant != NULL ? ",\"tenantId\":\"" : "", tenant != NULL ? tenant : "", tenant != NULL ? "\"" : "");
+  return sac_client(e, "signInWithPassword", body);
+}
+
+/* Whether the project's stored account `uid` holds an imported hash (rather than this emulator's digest). */
+static bool sa3_stores_imported_hash(sac_env_t *e, const char *uid) {
+  char key[160];
+  femu_slice_t stored;
+  snprintf(key, sizeof(key), "uid/%s", uid);
+  CHECK(femu_btree_get(&e->svc.auth_store, femu_slice_from_cstr(key), &stored));
+  char *text = (char *)sa2_cstr(&e->arena, stored);
+  return strstr(text, "\"passwordHash\":\"{") != NULL;
+}
+
+static bool sa3_backend_error(sac_env_t *e, uint16_t st) {
+  return sac_is(e, st, 500U, "{\"error\":{\"code\":500,\"message\":\"Internal error encountered.\"") &&
+         sac_has(e, "\"reason\":\"backendError\"") && sac_has(e, "\"status\":\"INTERNAL\"");
+}
+
+/* Every algorithm of the corpus (admin/import-hash/<algorithm>): the import is accepted, the right password signs
+   in, a wrong one does not, and the first sign-in replaces the imported hash with the emulator's digest, after
+   which both answers stay. The lookup redacts the hash and stamps it with the import's time. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_hash_sign_in(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  for (size_t i = 0U; i < sizeof(kSa3Vectors) / sizeof(kSa3Vectors[0]); i++) {
+    char uid[48];
+    snprintf(uid, sizeof(uid), "hash-%zu", i);
+    uint16_t st = sa3_import(&e, kSa3BatchCreate, kSa3Vectors[i].options, uid, kSa3Vectors[i].user);
+    if (st != 200U || !sac_body_is(&e, kSa3Imported)) fprintf(stderr, "vector %s\n", kSa3Vectors[i].name);
+    CHECK(st == 200U && sac_body_is(&e, kSa3Imported));
+    CHECK(sa3_stores_imported_hash(&e, uid));
+    CHECK(sa2_refused_with(&e, sa3_sign_in(&e, uid, "password124", NULL), "INVALID_LOGIN_CREDENTIALS"));
+    CHECK(sa3_stores_imported_hash(&e, uid));
+    e.c.now = femu_i128_from_sec_nanos(1700004100LL, 0U);
+    st = sa3_sign_in(&e, uid, "password123", NULL);
+    if (st != 200U) fprintf(stderr, "vector %s: %u %.*s\n", kSa3Vectors[i].name, (unsigned)st, (int)e.c.body.len, (const char *)e.c.body.ptr);
+    CHECK(st == 200U && strcmp(sa2_member(&e, "localId"), uid) == 0 && sa2_member(&e, "idToken")[0] != '\0');
+    CHECK(!sa3_stores_imported_hash(&e, uid));
+    CHECK(sa2_refused_with(&e, sa3_sign_in(&e, uid, "password124", NULL), "INVALID_LOGIN_CREDENTIALS"));
+    CHECK(sa3_sign_in(&e, uid, "password123", NULL) == 200U);
+    /* The password's time is the import's, not the first sign-in's. */
+    char body[96];
+    snprintf(body, sizeof(body), "{\"localId\":[\"%s\"]}", uid);
+    CHECK(sac_is(&e, sac_owner_post(&e, kSa3Lookup, body), 200U, "\"passwordHash\":\"UkVEQUNURUQ=\""));
+    CHECK(sac_has(&e, "\"passwordUpdatedAt\":1700004000000") && sac_has(&e, "\"providerId\":\"password\""));
+    CHECK(sac_has(&e, "\"lastLoginAt\":\"1700004100000\""));
+    e.c.now = femu_i128_from_sec_nanos(1700004000LL, 0U);
+  }
+  sac_close(&e);
+}
+
+/* The request's hash options are judged before any row (admin/import-hash/errors, `spec_from_options`): one
+   refusal for the whole request, nothing imported. The edges inside each range are accepted. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_hash_options(void) {
+  static const char kArgon[] = "\"hashAlgorithm\":\"ARGON2\",\"argon2Parameters\":";
+  static const struct {
+    const char *options, *refusal; /* NULL: accepted */
+  } kRows[] = {
+      {"\"hashAlgorithm\":\"NOT_A_HASH\"", "INVALID_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":\"\"", "INVALID_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":\"md5\"", "INVALID_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":\"MD5\\u0000\"", "INVALID_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":\"MD5\\n\"", "INVALID_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":\"MD5 \"", "INVALID_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":\"HASH_ALGORITHM_UNSPECIFIED\"", "INVALID_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":7", "MISSING_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":[\"MD5\"]", "MISSING_HASH_ALGORITHM"},
+      {"\"hashAlgorithm\":null", NULL},
+      /* MD5 and SHA: 0 to 8192 rounds, absent or null is 0; an integer only. */
+      {"\"hashAlgorithm\":\"MD5\"", NULL},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":null", NULL},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":0", NULL},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":8192", NULL},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":8193", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":-1", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":\"1\"", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":1.5", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"MD5\",\"rounds\":4294967297", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SHA1\",\"rounds\":8192", NULL},
+      {"\"hashAlgorithm\":\"SHA1\",\"rounds\":8193", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SHA256\",\"rounds\":8193", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SHA512\",\"rounds\":8193", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SHA512\"", NULL},
+      /* HMAC: a key, except that HMAC_SHA512 is accepted without one. */
+      {"\"hashAlgorithm\":\"HMAC_MD5\"", "EMPTY_HASH_KEY"},
+      {"\"hashAlgorithm\":\"HMAC_SHA1\"", "EMPTY_HASH_KEY"},
+      {"\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"\"", "EMPTY_HASH_KEY"},
+      {"\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"!!\"", "EMPTY_HASH_KEY"},
+      {"\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":7", "EMPTY_HASH_KEY"},
+      {"\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"a2V5\"", NULL},
+      {"\"hashAlgorithm\":\"HMAC_SHA512\"", NULL},
+      /* PBKDF: 1 to 120000 rounds. */
+      {"\"hashAlgorithm\":\"PBKDF_SHA1\"", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"PBKDF_SHA1\",\"rounds\":null", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"PBKDF_SHA1\",\"rounds\":0", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"PBKDF_SHA1\",\"rounds\":1", NULL},
+      {"\"hashAlgorithm\":\"PBKDF_SHA1\",\"rounds\":120000", NULL},
+      {"\"hashAlgorithm\":\"PBKDF_SHA1\",\"rounds\":120001", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":120000", NULL},
+      {"\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":120001", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":0", "INVALID_HASH_ROUNDS"},
+      /* Firebase scrypt: 1 to 8 rounds (judged first), a memory cost of 1 to 14; no key is required. */
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":8,\"memoryCost\":14", NULL},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":1,\"memoryCost\":1", NULL},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":9,\"memoryCost\":14", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":0,\"memoryCost\":14", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"memoryCost\":14", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":9,\"memoryCost\":15", "INVALID_HASH_ROUNDS"},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":8,\"memoryCost\":15", "INVALID_HASH_MEMORY_COSTS"},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":8,\"memoryCost\":0", "INVALID_HASH_MEMORY_COSTS"},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":8", "INVALID_HASH_MEMORY_COSTS"},
+      {"\"hashAlgorithm\":\"SCRYPT\",\"rounds\":8,\"memoryCost\":256", "INVALID_HASH_MEMORY_COSTS"},
+      /* Standard scrypt: a power of two above 1, and memory within the bounds (128 * r * N <= 32 MiB, times p <=
+         128 MiB, p <= 16, dkLen 1 to 1024). */
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":2,\"blockSize\":1,\"parallelization\":1,\"dkLen\":1", NULL},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":32768,\"blockSize\":8,\"parallelization\":4,\"dkLen\":1024", NULL},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":16,\"dkLen\":32", NULL},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"blockSize\":8,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1,\"blockSize\":8,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":0,\"blockSize\":8,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1000,\"blockSize\":8,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":-2,\"blockSize\":8,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":0,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":0,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":1,\"dkLen\":0", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":1", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":1,\"dkLen\":1025", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":17,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":65536,\"blockSize\":8,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":32768,\"blockSize\":8,\"parallelization\":5,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":4611686018427387904,\"blockSize\":1,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":2,\"blockSize\":4294967296,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":2,\"blockSize\":4294967295,\"parallelization\":1,\"dkLen\":32", "INVALID_HASH_PARAMETER"},
+      {"\"hashAlgorithm\":\"BCRYPT\"", NULL},
+      /* Argon2: each parameter in its range, judged in this order. */
+      {"\"hashAlgorithm\":\"ARGON2\"", "INVALID_ARGON2_MEMORY_COST"},
+      {"\"hashAlgorithm\":\"ARGON2\",\"argon2Parameters\":7", "INVALID_ARGON2_MEMORY_COST"},
+      {"A{\"memoryCostKib\":1,\"iterations\":1,\"parallelism\":1,\"hashLengthBytes\":1,\"hashType\":\"ARGON2_ID\"}", NULL},
+      {"A{\"memoryCostKib\":32768,\"iterations\":16,\"parallelism\":16,\"hashLengthBytes\":1024,\"hashType\":\"ARGON2_I\"}", NULL},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_D\",\"version\":\"VERSION_10\",\"associatedData\":\"YWQ=\"}", NULL},
+      {"A{\"memoryCostKib\":0,\"iterations\":0,\"parallelism\":0,\"hashLengthBytes\":0,\"hashType\":\"X\"}", "INVALID_ARGON2_MEMORY_COST"},
+      {"A{\"memoryCostKib\":32769,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\"}", "INVALID_ARGON2_MEMORY_COST"},
+      {"A{\"memoryCostKib\":\"1024\",\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\"}", "INVALID_ARGON2_MEMORY_COST"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":0,\"parallelism\":0,\"hashLengthBytes\":0,\"hashType\":\"X\"}", "INVALID_ARGON2_ITERATIONS"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":17,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\"}", "INVALID_ARGON2_ITERATIONS"},
+      {"A{\"memoryCostKib\":1024,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\"}", "INVALID_ARGON2_ITERATIONS"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":0,\"hashLengthBytes\":0,\"hashType\":\"X\"}", "INVALID_ARGON2_PARALLELISM"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":17,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\"}", "INVALID_ARGON2_PARALLELISM"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":0,\"hashType\":\"X\"}", "INVALID_ARGON2_HASH_LENGTH"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":1025,\"hashType\":\"ARGON2_ID\"}", "INVALID_ARGON2_HASH_LENGTH"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":32}", "INVALID_ARGON2_HASH_TYPE"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_TYPE_UNSPECIFIED\"}", "INVALID_ARGON2_HASH_TYPE"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"argon2_id\"}", "INVALID_ARGON2_HASH_TYPE"},
+      {"A{\"memoryCostKib\":1024,\"iterations\":2,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\",\"associatedData\":\"!\"}", "INVALID_ARGON2_ASSOCIATED_DATA"},
+  };
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) {
+    char options[512], uid[32];
+    if (kRows[i].options[0] == 'A') {
+      snprintf(options, sizeof(options), "%s%s", kArgon, kRows[i].options + 1);
+    } else {
+      snprintf(options, sizeof(options), "%s", kRows[i].options);
+    }
+    snprintf(uid, sizeof(uid), "opt-%zu", i);
+    uint16_t st = sa3_import(&e, kSa3BatchCreate, options, uid, "\"passwordHash\":\"aGFzaA==\",\"salt\":\"c2FsdA==\"");
+    bool held = kRows[i].refusal == NULL ? st == 200U && sac_body_is(&e, kSa3Imported) : sa2_refused_with(&e, st, kRows[i].refusal);
+    if (!held) fprintf(stderr, "options row %zu (%s): %u %.*s\n", i, options, (unsigned)st, (int)e.c.body.len, (const char *)e.c.body.ptr);
+    CHECK(held);
+    /* A refused request imports nothing; an accepted one stores the hash, which this password does not match. */
+    char body[96];
+    snprintf(body, sizeof(body), "{\"localId\":[\"%s\"]}", uid);
+    CHECK(sac_owner_post(&e, kSa3Lookup, body) == 200U);
+    CHECK(sac_has(&e, "\"users\"") == (kRows[i].refusal == NULL));
+  }
+  sac_close(&e);
+}
+
+/* What a row's hash and salt may be (`decode_batch_rows`, `batch_row_imported_hash`): bytes that are not base64
+   refuse the whole request in production's proto shape; an empty hash is no credential; a hash without an algorithm
+   is a credential no password matches; either base64 alphabet and missing padding are read. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_hash_bytes(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  static const char kMd5[] = "\"hashAlgorithm\":\"MD5\",\"rounds\":0";
+  CHECK(sa3_import(&e, kSa3BatchCreate, kMd5, "bad-hash", "\"passwordHash\":\"not base64!\"") == 400U);
+  CHECK(sac_body_is(&e,
+                    "{\"error\":{\"code\":400,\"message\":\"Invalid value at 'users[0].password' (TYPE_BYTES), Base64 decoding failed for "
+                    "\\\"not base64!\\\"\",\"errors\":[{\"message\":\"Invalid value at 'users[0].password' (TYPE_BYTES), Base64 decoding "
+                    "failed for \\\"not base64!\\\"\",\"reason\":\"invalid\"}],\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":"
+                    "\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":\"users[0].password\",\"description\":"
+                    "\"Invalid value at 'users[0].password' (TYPE_BYTES), Base64 decoding failed for \\\"not base64!\\\"\"}]}]}}"));
+  CHECK(sac_is(&e, sa3_import(&e, kSa3BatchCreate, kMd5, "bad-salt", "\"passwordHash\":\"aGFzaA==\",\"salt\":\"a\""), 400U,
+               "\"field\":\"users[0].salt\",\"description\":\"Invalid value at 'users[0].salt' (TYPE_BYTES), Base64 decoding failed for \\\"a\\\"\""));
+  /* Control characters and a NUL in the text are named as Rust's debug form writes them, never raw. */
+  CHECK(sac_is(&e, sa3_import(&e, kSa3BatchCreate, kMd5, "bad-nul", "\"passwordHash\":\"a\\u0000b\\nc\\u0001\""), 400U,
+               "Base64 decoding failed for \\\"a\\\\0b\\\\nc\\\\u{1}\\\"\""));
+  CHECK(!sac_body_has_raw_control(&e));
+  /* The second row's field carries its index; the first row is not imported either. */
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate,
+                                  "{\"users\":[{\"localId\":\"row-0\",\"passwordHash\":\"aGFzaA==\"},{\"localId\":\"row-1\",\"salt\":\"*\"}]}"),
+               400U, "\"field\":\"users[1].salt\""));
+  CHECK(sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"bad-hash\",\"bad-salt\",\"bad-nul\",\"row-0\",\"row-1\"]}") == 200U);
+  CHECK(!sac_has(&e, "\"users\""));
+
+  /* Accepted forms of the same MD5 hash of `password123` with salt `salt-value-01`: URL-safe alphabet, no padding. */
+  CHECK(sa3_import(&e, kSa3BatchCreate, kMd5, "unpadded", "\"passwordHash\":\"NTVjZGM2NWFmNjgyMjNiMDI3YzY5NTI3OGExOGM3Mzg\",\"salt\":\"c2FsdC12YWx1ZS0wMQ\"") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sa3_sign_in(&e, "unpadded", "password123", NULL) == 200U);
+  /* An empty hash is no password credential: nothing to sign in with, nothing in the lookup. */
+  CHECK(sa3_import(&e, kSa3BatchCreate, kMd5, "empty-hash", "\"passwordHash\":\"\",\"salt\":\"c2FsdA==\"") == 200U);
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "empty-hash", "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  CHECK(sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"empty-hash\"]}") == 200U);
+  CHECK(!sac_has(&e, "passwordHash") && !sac_has(&e, "passwordUpdatedAt"));
+  /* Without an algorithm the hash is kept as a credential that no password matches (errors#hash-without-algorithm). */
+  CHECK(sa3_import(&e, kSa3BatchCreate, "", "no-algorithm", "\"passwordHash\":\"NTVjZGM2NWFmNjgyMjNiMDI3YzY5NTI3OGExOGM3Mzg=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\"") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "no-algorithm", "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"no-algorithm\"]}"), 200U, "\"passwordHash\":\"UkVEQUNURUQ=\""));
+  CHECK(sac_has(&e, "\"passwordUpdatedAt\":1700004000000"));
+  /* A hash without a salt is the hash of the password alone (errors#hash-without-salt): md5("password123"). */
+  CHECK(sa3_import(&e, kSa3BatchCreate, kMd5, "no-salt", "\"passwordHash\":\"NDgyYzgxMWRhNWQ1YjRiYzZkNDk3ZmZhOTg0OTFlMzg=\"") == 200U);
+  CHECK(sa3_sign_in(&e, "no-salt", "password123", NULL) == 200U);
+  /* A row's member of the wrong type is that row's refusal. */
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"typed\",\"passwordHash\":7},{\"localId\":\"typed-2\",\"salt\":{}},"
+                                  "{\"localId\":\"typed-3\",\"passwordHash\":\"aGFzaA==\",\"salt\":7},{\"localId\":\"typed-4\",\"rawPassword\":7},"
+                                  "{\"localId\":\"typed-5\",\"rawPassword\":\"secret\",\"salt\":7,\"passwordHash\":7}]}"),
+               200U, "\"error\":[{\"index\":0,\"message\":\"INVALID_ARGUMENT : a member has the wrong type\"},{\"index\":2,"));
+  CHECK(sac_has(&e, "{\"index\":3,") && sac_has(&e, "{\"index\":4,") && !sac_has(&e, "{\"index\":1,"));
+  sac_close(&e);
+}
+
+/* A hash that cannot be evaluated fails the sign-in internally instead of answering (`ImportedHashes::verify`): an
+   HMAC without a key (errors#sign-in-hmac-sha512-without-key), and parameters outside the work bounds, for which
+   nothing is derived: a bcrypt cost above 16 and a PBKDF output above 128 bytes. A bcrypt string that does not
+   parse, and one within the bounds, are plain answers. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_hash_unevaluable(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"HMAC_SHA512\"", "no-key", "\"passwordHash\":\"aGFzaA==\"") == 200U);
+  CHECK(sa3_backend_error(&e, sa3_sign_in(&e, "no-key", "password123", NULL)));
+  CHECK(sa3_stores_imported_hash(&e, "no-key"));
+  /* `$2a$17$...`, `$2a$31$...` and a cost that is no number: outside the bounds. `$2a$16$` is inside (not derived here). */
+  static const char *const kOver[] = {
+      "JDJhJDE3JGFiY2RlZmdoaWprbG1ub3BxcnN0dXUwU1lxOHR3cGN0aFMxMHV4UTI2cnYwczNPYmo4VWZ1",
+      "JDJhJDMxJGFiY2RlZmdoaWprbG1ub3BxcnN0dXUwU1lxOHR3cGN0aFMxMHV4UTI2cnYwczNPYmo4VWZ1",
+      "JDJhJHh4JGFiY2RlZmdoaWprbG1ub3BxcnN0dXUwU1lxOHR3cGN0aFMxMHV4UTI2cnYwczNPYmo4VWZ1",
+      "JDJhJA==",
+      "/w==",
+  };
+  for (size_t i = 0U; i < sizeof(kOver) / sizeof(kOver[0]); i++) {
+    char uid[32], user[160];
+    snprintf(uid, sizeof(uid), "bcrypt-over-%zu", i);
+    snprintf(user, sizeof(user), "\"passwordHash\":\"%s\"", kOver[i]);
+    CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"BCRYPT\"", uid, user) == 200U);
+    CHECK(sa3_backend_error(&e, sa3_sign_in(&e, uid, "password123", NULL)));
+  }
+  /* Within the bounds but not a bcrypt hash of 53 characters: no match. */
+  CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"BCRYPT\"", "bcrypt-short", "\"passwordHash\":\"JDJhJDA0JGFiYw==\"") == 200U);
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "bcrypt-short", "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  /* PBKDF2: a stored hash of 128 bytes is derived (and does not match); one of 129 is not. */
+  char *user = (char *)femu_arena_alloc(&e.arena, 512U);
+  CHECK(user != NULL);
+  char b64[180];
+  memset(b64, 'A', sizeof(b64));
+  snprintf(user, 512U, "\"passwordHash\":\"%.*s\",\"salt\":\"c2FsdA==\"", 172, b64); /* 129 bytes */
+  CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":1", "pbkdf-129", user) == 200U);
+  CHECK(sa3_backend_error(&e, sa3_sign_in(&e, "pbkdf-129", "password123", NULL)));
+  snprintf(user, 512U, "\"passwordHash\":\"%.*sAAA=\",\"salt\":\"c2FsdA==\"", 168, b64); /* 128 bytes */
+  CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":1", "pbkdf-128", user) == 200U);
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "pbkdf-128", "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  /* Argon2 parameters the import accepts but the function does not (under 8 KiB a lane, a 3-byte tag, more than
+     32 bytes of associated data): no match, no failure. */
+  static const char *const kNoMatch[] = {
+      "{\"memoryCostKib\":7,\"iterations\":1,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\"}",
+      "{\"memoryCostKib\":64,\"iterations\":1,\"parallelism\":1,\"hashLengthBytes\":3,\"hashType\":\"ARGON2_ID\"}",
+      ("{\"memoryCostKib\":64,\"iterations\":1,\"parallelism\":1,\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\","
+       "\"associatedData\":\"MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEy\"}"),
+  };
+  for (size_t i = 0U; i < sizeof(kNoMatch) / sizeof(kNoMatch[0]); i++) {
+    char uid[32], options[320];
+    snprintf(uid, sizeof(uid), "argon-odd-%zu", i);
+    snprintf(options, sizeof(options), "\"hashAlgorithm\":\"ARGON2\",\"argon2Parameters\":%s", kNoMatch[i]);
+    CHECK(sa3_import(&e, kSa3BatchCreate, options, uid, "\"passwordHash\":\"aGFzaA==\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\"") == 200U);
+    CHECK(sa2_refused_with(&e, sa3_sign_in(&e, uid, "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  }
+  /* A disabled account is reported before its hash is looked at. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"hashAlgorithm\":\"HMAC_SHA512\",\"users\":[{\"localId\":\"off\",\"email\":\"off@example.com\",\"disabled\":true,"
+                       "\"passwordHash\":\"aGFzaA==\"}]}") == 200U);
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "off", "password123", NULL), "USER_DISABLED"));
+  sac_close(&e);
+}
+
+/* --- batchCreate: Production's Rules for Rows and Requests --- */
+
+/* `{"localId":[<ids>]}` looked up by the owner. */
+static uint16_t sa3_lookup(sac_env_t *e, const char *ids) {
+  char *body = (char *)femu_arena_alloc(&e->arena, strlen(ids) + 32U);
+  CHECK(body != NULL);
+  snprintf(body, strlen(ids) + 32U, "{\"localId\":[%s]}", ids);
+  return sac_owner_post(e, kSa3Lookup, body);
+}
+
+/* A request of 1001 rows `bulk-<i>`. */
+static const char *sa3_bulk_body(sac_env_t *e) {
+  femu_sbuf_t rows;
+  femu_sbuf_init(&rows, &e->arena, 64U * 1024U);
+  (void)femu_sbuf_puts(&rows, "{\"users\":[");
+  for (int i = 0; i < 1001; i++) {
+    char row[64];
+    int n = snprintf(row, sizeof(row), "%s{\"localId\":\"bulk-%d\"}", i > 0 ? "," : "", i);
+    (void)femu_sbuf_put(&rows, row, (size_t)n);
+  }
+  (void)femu_sbuf_puts(&rows, "]}");
+  femu_slice_t bulk;
+  CHECK(femu_sbuf_finish_arena(&rows, &bulk));
+  return sa2_cstr(&e->arena, bulk);
+}
+
+/* Strict upserts by localId whatever `allowOverwrite` says (admin/import#import-existing-without-overwrite,
+   #import-duplicate-local-id-in-request): an existing account is replaced without an error and of two rows naming
+   one localId the later one stays. The emulator profile keeps the official emulator's refusals. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_upsert(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"users\":[{\"localId\":\"i1\",\"email\":\"i1@example.com\",\"emailVerified\":true,\"displayName\":\"Imported\","
+                       "\"rawPassword\":\"password123\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sa3_sign_in(&e, "i1", "password123", NULL) == 200U);
+  const char *old_token = sa2_member(&e, "idToken");
+  const char *old_refresh = sa2_member(&e, "refreshToken");
+  /* Replaced: the new row's members only, and the old address names nobody. The import is a later second, so the
+     replaced account's tokens are older than the new account's `validSince`. */
+  e.c.now = femu_i128_from_sec_nanos(1700004002LL, 0U);
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i1\",\"email\":\"i1-new@example.com\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"i1\""), 200U, "\"email\":\"i1-new@example.com\",\"emailVerified\":false"));
+  CHECK(!sac_has(&e, "Imported") && !sac_has(&e, "passwordHash") && !sac_has(&e, "i1@example.com"));
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "i1", "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "i1-new", "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  /* The replaced account's tokens do not name the new one. */
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, old_token, NULL)) == 400U);
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, old_refresh)) == 400U);
+  /* `allowOverwrite` false or true is the same answer; a value that is no boolean is refused. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, "{\"allowOverwrite\":false,\"users\":[{\"localId\":\"i1\",\"displayName\":\"Third\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"i1\""), 200U, "\"displayName\":\"Third\"") && !sac_has(&e, "i1-new@example.com"));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"allowOverwrite\":\"no\",\"users\":[{\"localId\":\"i1\"}]}"),
+                         "INVALID_ARGUMENT : allowOverwrite must be a boolean"));
+  /* Two rows, one localId: the later row stays, and no row is reported. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"users\":[{\"localId\":\"i6\",\"email\":\"i6a@example.com\"},{\"localId\":\"i6\",\"email\":\"i6b@example.com\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"i6\""), 200U, "\"email\":\"i6b@example.com\"") && !sac_has(&e, "i6a@example.com"));
+  /* A replacement that is refused leaves the existing account as it was. (The refusal itself is this emulator's:
+     production imports an address another account holds; see the ledger's open differences.) */
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i1\",\"email\":\"i6b@example.com\"}]}"), 200U,
+               "\"error\":[{\"index\":0,\"message\":"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"i1\""), 200U, "\"displayName\":\"Third\""));
+  /* Production takes more than 1000 rows. */
+  const char *bulk_body = sa3_bulk_body(&e);
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, bulk_body) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"bulk-0\",\"bulk-1000\""), 200U, "\"localId\":\"bulk-1000\"") && sac_has(&e, "\"localId\":\"bulk-0\""));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[]}"), "MISSING_USER_ACCOUNT"));
+  sac_close(&e);
+
+  /* The emulator profile: no overwrite without the flag, a repeated localId refuses the request, at most 1000 rows,
+     and neither a raw password nor a hash is taken (a bogus algorithm is not even read). */
+  sat_open(&e, SAC_EMULATOR);
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"hashAlgorithm\":\"NOT_A_HASH\",\"users\":[{\"localId\":\"i1\",\"email\":\"i1@example.com\",\"rawPassword\":\"password123\","
+                       "\"passwordHash\":\"not base64!\",\"createdAt\":\"1600000000000\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sa3_sign_in(&e, "i1", "password123", NULL) == 400U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"i1\""), 200U, "\"createdAt\":\"1700004000000\"") && !sac_has(&e, "passwordHash"));
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i1\",\"email\":\"i1-new@example.com\"}]}"), 200U,
+               "\"error\":[{\"index\":0,\"message\":\"localId belongs to an existing account - can not overwrite.\"}]"));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i6\"},{\"localId\":\"i6\"}]}"),
+                         "DUPLICATE_LOCAL_ID : i6"));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, sa3_bulk_body(&e)), "INVALID_ARGUMENT : at most 1000 users can be imported at once"));
+  /* `sanityCheck` is production's rule here: the emulator profile imports the first row and reports the second. */
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate,
+                                  "{\"sanityCheck\":true,\"users\":[{\"localId\":\"s1\",\"email\":\"s@example.com\"},{\"localId\":\"s2\",\"email\":\"s@example.com\"}]}"),
+               200U, "\"error\":[{\"index\":1,"));
+  sac_close(&e);
+}
+
+/* `sanityCheck` refuses an address repeated inside the request before anything is imported
+   (admin/import#import-duplicate-email-sanity-check, `production_batch_request_refusal`): addresses are compared in
+   canonical form, the message names the repeating row's address as it is written, and the first repeating row
+   decides. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_sanity_check(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sa2_refused_with(&e,
+                         sac_owner_post(&e, kSa3BatchCreate,
+                                        "{\"sanityCheck\":true,\"users\":[{\"localId\":\"s0\",\"email\":\"z@example.com\"},"
+                                        "{\"localId\":\"s1\",\"email\":\"i8@example.com\"},{\"localId\":\"s2\"},{\"localId\":\"s3\",\"email\":\"\"},"
+                                        "{\"localId\":\"s4\",\"email\":\"\"},{\"localId\":\"s5\",\"email\":\"I8@Example.com\"},"
+                                        "{\"localId\":\"s6\",\"email\":\"z@example.com\"},{\"localId\":\"s7\",\"email\":\"i8@example.com\"}]}"),
+                         "DUPLICATE_EMAIL : I8@Example.com"));
+  CHECK(sa3_lookup(&e, "\"s0\",\"s1\",\"s2\",\"s5\"") == 200U && !sac_has(&e, "\"users\""));
+  /* The earliest repeating row is named even when a later pair sorts first. */
+  CHECK(sa2_refused_with(&e,
+                         sac_owner_post(&e, kSa3BatchCreate,
+                                        "{\"sanityCheck\":true,\"users\":[{\"localId\":\"s0\",\"email\":\"z@example.com\"},{\"localId\":\"s1\",\"email\":\"a@example.com\"},"
+                                        "{\"localId\":\"s2\",\"email\":\"z@example.com\"},{\"localId\":\"s3\",\"email\":\"a@example.com\"}]}"),
+                         "DUPLICATE_EMAIL : z@example.com"));
+  /* A prefix of another address is a different address. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"sanityCheck\":true,\"users\":[{\"localId\":\"p1\",\"email\":\"ab@example.com\"},{\"localId\":\"p2\",\"email\":\"ab@example.co\"},"
+                       "{\"localId\":\"p3\",\"email\":\"b@example.com\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  /* Only `true` asks for the check: without it the request is imported row by row. */
+  static const char *const kOff[] = {"", "\"sanityCheck\":false,", "\"sanityCheck\":\"true\",", "\"sanityCheck\":1,", "\"sanityCheck\":null,"};
+  for (size_t i = 0U; i < sizeof(kOff) / sizeof(kOff[0]); i++) {
+    char body[256];
+    snprintf(body, sizeof(body), "{%s\"users\":[{\"localId\":\"q%zu\",\"email\":\"q%zu@example.com\"},{\"localId\":\"r%zu\",\"email\":\"q%zu@example.com\"}]}",
+             kOff[i], i, i, i, i);
+    CHECK(sac_owner_post(&e, kSa3BatchCreate, body) == 200U);
+    CHECK(!sac_has(&e, "DUPLICATE_EMAIL"));
+    snprintf(body, sizeof(body), "\"q%zu\"", i);
+    CHECK(sac_is(&e, sa3_lookup(&e, body), 200U, "\"users\""));
+  }
+  sac_close(&e);
+}
+
+/* A row's password (`batch_row_password`): a `rawPassword` of any length up to 4096 UTF-16 units without control
+   characters (production stores one below the minimum, admin/import#sign-in-raw-password), or a hash in the
+   emulator's reversible `fakeHash` form, which is a password under the registration rule. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_raw_password(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"users\":[{\"localId\":\"raw\",\"email\":\"raw@example.com\",\"rawPassword\":\"password123\"},"
+                       "{\"localId\":\"short\",\"email\":\"short@example.com\",\"rawPassword\":\"abc\",\"salt\":\"c2FsdA==\"},"
+                       "{\"localId\":\"fake\",\"email\":\"fake@example.com\",\"passwordHash\":\"fakeHash:salt=fakeSalt:password=secret:password=x\"},"
+                       "{\"localId\":\"both\",\"email\":\"both@example.com\",\"rawPassword\":\"password123\",\"passwordHash\":\"aGFzaA==\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sa3_sign_in(&e, "raw", "password123", NULL) == 200U);
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "raw", "password124", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  CHECK(sa3_sign_in(&e, "short", "abc", NULL) == 200U);
+  CHECK(sa3_sign_in(&e, "fake", "secret:password=x", NULL) == 200U);
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "fake", "secret", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  CHECK(sa3_sign_in(&e, "both", "password123", NULL) == 200U);
+  /* A raw password wins over a hash in the same row. */
+  CHECK(!sa3_stores_imported_hash(&e, "raw") && !sa3_stores_imported_hash(&e, "fake") && !sa3_stores_imported_hash(&e, "both"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"raw\""), 200U, "\"passwordHash\":\"UkVEQUNURUQ=\"") && sac_has(&e, "\"passwordUpdatedAt\":1700004000000"));
+
+  /* Refused rows: a control character or a NUL, 4097 units, a `fakeHash` password under six characters; the other
+     rows of the request are still imported. A `fakeHash` text without its password part is bytes that do not decode,
+     and exempt from the request-level check. */
+  char *long_password = (char *)femu_arena_alloc(&e.arena, 4200U);
+  char *body = (char *)femu_arena_alloc(&e.arena, 10000U);
+  CHECK(long_password != NULL && body != NULL);
+  memset(long_password, 'p', 4097U);
+  long_password[4097] = '\0';
+  snprintf(body, 10000U,
+           "{\"users\":[{\"localId\":\"nul\",\"rawPassword\":\"pass\\u0000word\"},{\"localId\":\"ctl\",\"rawPassword\":\"pass\\u001fword\"},"
+           "{\"localId\":\"del\",\"rawPassword\":\"pass\\u007fword\"},{\"localId\":\"long\",\"rawPassword\":\"%s\"},"
+           "{\"localId\":\"edge\",\"email\":\"edge@example.com\",\"rawPassword\":\"%s\"},"
+           "{\"localId\":\"weak\",\"passwordHash\":\"fakeHash:salt=s:password=12345\"},"
+           "{\"localId\":\"fake-ctl\",\"passwordHash\":\"fakeHash:salt=s:password=123\\u000045\"},"
+           "{\"localId\":\"fake-cut\",\"passwordHash\":\"fakeHash:salt=s\"},"
+           "{\"localId\":\"fake-odd\",\"passwordHash\":\"fakeHash:other\"}]}",
+           long_password, long_password + 1);
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, body), 200U,
+               "\"error\":[{\"index\":0,\"message\":\"WEAK_PASSWORD : Password should be at least 6 characters\"},"
+               "{\"index\":1,\"message\":\"WEAK_PASSWORD : Password should be at least 6 characters\"},"
+               "{\"index\":2,\"message\":\"WEAK_PASSWORD : Password should be at least 6 characters\"},"
+               "{\"index\":3,\"message\":\"PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Password cannot be longer than 4096 characters\"},"
+               "{\"index\":5,\"message\":\"WEAK_PASSWORD : Password should be at least 6 characters\"},"
+               "{\"index\":6,\"message\":\"WEAK_PASSWORD : Password should be at least 6 characters\"},"
+               "{\"index\":7,\"message\":\"INVALID_PASSWORD_HASH\"},{\"index\":8,\"message\":\"INVALID_PASSWORD_HASH\"}]"));
+  CHECK(!sac_body_has_raw_control(&e));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"nul\",\"ctl\",\"del\",\"long\",\"edge\",\"weak\",\"fake-ctl\",\"fake-cut\",\"fake-odd\""), 200U,
+               "\"localId\":\"edge\""));
+  CHECK(!sac_has(&e, "\"localId\":\"nul\"") && !sac_has(&e, "\"localId\":\"long\"") && !sac_has(&e, "\"localId\":\"weak\"") &&
+        !sac_has(&e, "\"localId\":\"fake-cut\""));
+  CHECK(sa3_sign_in(&e, "edge", long_password + 1, NULL) == 200U);
+  sac_close(&e);
+}
+
+/* A row's `createdAt` and `lastLoginAt` (admin/import#lookup-imported, values#import-created-at-invalid): an
+   integer or its decimal text is taken as the account's; anything else refuses the whole request in production's
+   proto shape. `validSince` is the import's second either way, and an imported account without an address still
+   reports `emailVerified`. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_times(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"users\":[{\"localId\":\"t1\",\"email\":\"t1@example.com\",\"disabled\":true,\"createdAt\":\"1600000000000\","
+                       "\"lastLoginAt\":\"1600000100000\"},{\"localId\":\"t2\",\"phoneNumber\":\"+16505550103\",\"createdAt\":1600000000001,"
+                       "\"lastLoginAt\":null},{\"localId\":\"t3\",\"createdAt\":\"+5\",\"lastLoginAt\":\"-7\"},{\"localId\":\"t4\",\"createdAt\":null}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"t1\""), 200U, "\"createdAt\":\"1600000000000\",\"lastLoginAt\":\"1600000100000\""));
+  CHECK(sac_has(&e, "\"validSince\":\"1700004000\""));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"t2\""), 200U, "\"createdAt\":\"1600000000001\"") && !sac_has(&e, "lastLoginAt"));
+  CHECK(sac_has(&e, "\"emailVerified\":false"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"t3\""), 200U, "\"createdAt\":\"5\",\"lastLoginAt\":\"-7\""));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"t4\""), 200U, "\"createdAt\":\"1700004000000\"") && !sac_has(&e, "lastLoginAt"));
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"v1\",\"createdAt\":\"yesterday\"}]}") == 400U);
+  CHECK(sac_body_is(&e,
+                    "{\"error\":{\"code\":400,\"message\":\"Invalid value at 'users[0].created_at' (TYPE_INT64), \\\"yesterday\\\"\",\"errors\":"
+                    "[{\"message\":\"Invalid value at 'users[0].created_at' (TYPE_INT64), \\\"yesterday\\\"\",\"reason\":\"invalid\"}],\"status\":"
+                    "\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":"
+                    "\"users[0].created_at\",\"description\":\"Invalid value at 'users[0].created_at' (TYPE_INT64), \\\"yesterday\\\"\"}]}]}}"));
+  static const struct {
+    const char *row, *violation;
+  } kBad[] = {
+      {"{\"localId\":\"v1\"},{\"localId\":\"v2\",\"lastLoginAt\":true}", "Invalid value at 'users[1].last_login_at' (TYPE_INT64), true"},
+      {"{\"localId\":\"v1\",\"createdAt\":1.5}", "Invalid value at 'users[0].created_at' (TYPE_INT64), 1.5"},
+      {"{\"localId\":\"v1\",\"createdAt\":\"\"}", "Invalid value at 'users[0].created_at' (TYPE_INT64), \\\"\\\""},
+      {"{\"localId\":\"v1\",\"createdAt\":\"-\"}", "Invalid value at 'users[0].created_at' (TYPE_INT64), \\\"-\\\""},
+      {"{\"localId\":\"v1\",\"createdAt\":\"12a\"}", "Invalid value at 'users[0].created_at' (TYPE_INT64), \\\"12a\\\""},
+      {"{\"localId\":\"v1\",\"createdAt\":\" 12\"}", "Invalid value at 'users[0].created_at' (TYPE_INT64), \\\" 12\\\""},
+      {"{\"localId\":\"v1\",\"createdAt\":\"9223372036854775808\"}", "(TYPE_INT64), \\\"9223372036854775808\\\""},
+      {"{\"localId\":\"v1\",\"createdAt\":\"-9223372036854775809\"}", "(TYPE_INT64), \\\"-9223372036854775809\\\""},
+      {"{\"localId\":\"v1\",\"createdAt\":\"1\",\"lastLoginAt\":[1]}", "Invalid value at 'users[0].last_login_at' (TYPE_INT64), [1]"},
+      /* The timestamps are decoded before the bytes, and before the hash algorithm is judged. */
+      {"{\"localId\":\"v1\",\"createdAt\":{},\"passwordHash\":\"!\"}],\"hashAlgorithm\":\"NOT_A_HASH\",\"x\":[{}", "Invalid value at 'users[0].created_at' (TYPE_INT64), {}"},
+      {"{\"localId\":\"v1\",\"passwordHash\":\"!\"}],\"hashAlgorithm\":\"NOT_A_HASH\",\"x\":[{}", "Invalid value at 'users[0].password' (TYPE_BYTES)"},
+  };
+  for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+    char body[320];
+    snprintf(body, sizeof(body), "{\"users\":[%s]}", kBad[i].row);
+    if (!sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, body), 400U, kBad[i].violation)) fprintf(stderr, "times row %zu\n", i);
+    CHECK(sac_has(&e, kBad[i].violation) && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\""));
+  }
+  /* The edges of an int64 are read; the account stores a time of up to 18 digits and keeps the import's instant
+     for one beyond. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"users\":[{\"localId\":\"max\",\"createdAt\":\"9223372036854775807\",\"lastLoginAt\":\"1000000000000000000\"},"
+                       "{\"localId\":\"min\",\"createdAt\":\"-9223372036854775808\",\"lastLoginAt\":\"-1000000000000000000\"},"
+                       "{\"localId\":\"big\",\"createdAt\":\"999999999999999999\",\"lastLoginAt\":\"-999999999999999999\"},"
+                       "{\"localId\":\"low\",\"createdAt\":\"-999999999999999999\",\"lastLoginAt\":\"999999999999999999\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"max\""), 200U, "\"createdAt\":\"1700004000000\"") && !sac_has(&e, "lastLoginAt"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"min\""), 200U, "\"createdAt\":\"1700004000000\"") && !sac_has(&e, "lastLoginAt"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"big\""), 200U, "\"createdAt\":\"999999999999999999\",\"lastLoginAt\":\"-999999999999999999\""));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"low\""), 200U, "\"createdAt\":\"-999999999999999999\",\"lastLoginAt\":\"999999999999999999\""));
+  CHECK(sa3_lookup(&e, "\"v1\",\"v2\"") == 200U && !sac_has(&e, "\"users\""));
+  /* The sanityCheck refusal precedes the decoding. */
+  CHECK(sa2_refused_with(&e,
+                         sac_owner_post(&e, kSa3BatchCreate,
+                                        "{\"sanityCheck\":true,\"users\":[{\"localId\":\"a\",\"email\":\"d@example.com\",\"createdAt\":\"x\"},"
+                                        "{\"localId\":\"b\",\"email\":\"d@example.com\"}]}"),
+                         "DUPLICATE_EMAIL : d@example.com"));
+  sac_close(&e);
+}
+
+/* An imported hash belongs to the scope it was imported into: the same address in another tenant or in the
+   project is another account, and the hash signs in only where it is. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_hash_scope(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *home = sat_create(&e, "{\"displayName\":\"home\",\"allowPasswordSignup\":true}");
+  const char *other = sat_create(&e, "{\"displayName\":\"other\",\"allowPasswordSignup\":true}");
+  static const char kMd5[] = "\"hashAlgorithm\":\"MD5\",\"rounds\":0";
+  static const char kUser[] = "\"passwordHash\":\"NTVjZGM2NWFmNjgyMjNiMDI3YzY5NTI3OGExOGM3Mzg=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\"";
+  CHECK(sa3_import(&e, sat_path(&e, kSa3Project, home, "accounts:batchCreate"), kMd5, "scoped", kUser) == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "scoped", "password123", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "scoped", "password123", other), "EMAIL_NOT_FOUND"));
+  CHECK(sa3_lookup(&e, "\"scoped\"") == 200U && !sac_has(&e, "\"users\""));
+  CHECK(sa3_sign_in(&e, "scoped", "password123", home) == 200U);
+  CHECK(strcmp(sat_token_tenant(&e, sa2_member(&e, "idToken")), home) == 0);
+  /* A wrong hash options request in the tenant is refused there as in the project. */
+  CHECK(sa2_refused_with(&e, sa3_import(&e, sat_path(&e, kSa3Project, home, "accounts:batchCreate"), "\"hashAlgorithm\":\"NOPE\"", "scoped-2", kUser),
+                         "INVALID_HASH_ALGORITHM"));
+  /* An import needs the owner: a client key alone is not enough. */
+  CHECK(sac_req(&e, "POST", kSa3BatchCreate, "key=fake-api-key", NULL,
+                "{\"users\":[{\"localId\":\"anon\",\"email\":\"anon@example.com\",\"rawPassword\":\"password123\"}]}") != 200U);
+  CHECK(sa3_lookup(&e, "\"anon\"") == 200U && !sac_has(&e, "\"users\""));
+  sac_close(&e);
 }

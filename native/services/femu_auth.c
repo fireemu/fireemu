@@ -274,6 +274,8 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   if (v != NULL && v->kind == FEMU_JSON_STRING) out->email = v->u.str_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("emailVerified"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->email_verified = v->u.bool_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("emailVerifiedRecorded"));
+  if (v != NULL && v->kind == FEMU_JSON_BOOL) out->email_verified_recorded = v->u.bool_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("phoneNumber"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) out->phone_number = v->u.str_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("displayName"));
@@ -365,6 +367,7 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
   (void)femu_sbuf_puts(&b, ",\"email\":");
   (void)femu_sbuf_put_json_str(&b, u->email);
   (void)femu_sbuf_puts(&b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
+  if (u->email_verified_recorded) (void)femu_sbuf_puts(&b, ",\"emailVerifiedRecorded\":true");
   if (u->phone_number.len > 0U) {
     (void)femu_sbuf_puts(&b, ",\"phoneNumber\":");
     (void)femu_sbuf_put_json_str(&b, u->phone_number);
@@ -577,9 +580,10 @@ static void auth_put_password_hash(femu_sbuf_t *b, const auth_user_rec_t *u) {
   if (auth_has_password(u)) (void)femu_sbuf_puts(b, ",\"passwordHash\":\"" FEMU_AUTH_REDACTED_PASSWORD_HASH "\"");
 }
 
-/* `emailVerified` is reported with an address, and while true even without one. */
+/* `emailVerified` is reported with an address, while true even without one, and for an account an import recorded
+ * it for (`email_verified_recorded`). */
 static void auth_put_email_verified(femu_sbuf_t *b, const auth_user_rec_t *u) {
-  if (u->email.len == 0U && !u->email_verified) return;
+  if (u->email.len == 0U && !u->email_verified && !u->email_verified_recorded) return;
   (void)femu_sbuf_puts(b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
 }
 
@@ -3618,15 +3622,17 @@ static const char *auth_batch_row_password(const femu_services_t *svc,
                                            auth_user_rec_t *rec) {
   femu_slice_t raw, hash_text, salt_text;
   femu_slice_t plain = femu_slice_from_bytes(NULL, 0U);
-  if (!auth_opt_str(row, "rawPassword", &raw) || !auth_opt_str(row, "passwordHash", &hash_text) ||
-      !auth_opt_str(row, "salt", &salt_text)) {
-    return "INVALID_ARGUMENT : a member has the wrong type";
-  }
+  static const char kWrongType[] = "INVALID_ARGUMENT : a member has the wrong type";
+  /* Members are read as the reference reads them: the hash only without a raw password, the salt only with a raw
+   * password or a hash to import. */
+  if (!auth_opt_str(row, "rawPassword", &raw)) return kWrongType;
+  if (raw.ptr == NULL && !auth_opt_str(row, "passwordHash", &hash_text)) return kWrongType;
   static const char kFake[] = "fakeHash:salt=";
   static const char kFakePassword[] = ":password=";
   if (raw.ptr != NULL) {
     const char *refusal = auth_imported_password_refusal(raw);
     if (refusal != NULL) return refusal;
+    if (!auth_opt_str(row, "salt", &salt_text)) return kWrongType;
     plain = raw;
   } else if (hash_text.ptr == NULL) {
     return NULL;
@@ -3651,6 +3657,7 @@ static const char *auth_batch_row_password(const femu_services_t *svc,
     if (!femu_pwhash_base64_valid(hash_text)) return "INVALID_PASSWORD_HASH";
     if (!femu_pwhash_base64_decode(hash_text, arena, &hash)) return "";
     if (hash.len == 0U) return NULL;
+    if (!auth_opt_str(row, "salt", &salt_text)) return kWrongType;
     if (salt_text.ptr != NULL) {
       if (!femu_pwhash_base64_valid(salt_text)) return "INVALID_SALT";
       if (!femu_pwhash_base64_decode(salt_text, arena, &salt)) return "";
@@ -3712,11 +3719,15 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
   refusal = auth_batch_row_password(svc, row, spec, now, arena, rec);
   if (refusal != NULL) return refusal;
-  /* The row's own times (`millis_field`); `validSince` stays the import's second. */
+  /* The row's own times (`millis_field`); `validSince` stays the import's second. A time the account cannot store
+   * (beyond 18 digits, `auth_parse_millis`) is read but not taken. */
   bool present = false;
   int64_t millis = 0;
-  if (auth_batch_millis(row, "createdAt", &present, &millis) && present) rec->created_at_ms = millis;
-  if (auth_batch_millis(row, "lastLoginAt", &present, &millis) && present) {
+  const int64_t limit = 1000000000000000000LL;
+  if (auth_batch_millis(row, "createdAt", &present, &millis) && present && millis > -limit && millis < limit) {
+    rec->created_at_ms = millis;
+  }
+  if (auth_batch_millis(row, "lastLoginAt", &present, &millis) && present && millis > -limit && millis < limit) {
     rec->has_last_login_at = true;
     rec->last_login_at_ms = millis;
   }
@@ -3839,6 +3850,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
      * creation second (`import_users`, store.rs 2999-3001). */
     if (strict) {
       rec.admin_created = true;
+      rec.email_verified_recorded = true;
       rec.tokens_revoked = rec.has_valid_since && rec.has_created_at &&
                            rec.valid_since_sec > auth_millis_whole_second(rec.created_at_ms);
     }

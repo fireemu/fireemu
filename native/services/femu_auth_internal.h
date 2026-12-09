@@ -85,6 +85,7 @@ typedef struct {
   femu_slice_t uid;
   femu_slice_t email;
   bool email_verified;
+  bool email_verified_recorded; /* imported by a strict batchCreate: `emailVerified` is reported without an address */
   femu_slice_t phone_number;
   femu_slice_t display_name;
   femu_slice_t photo_url;
