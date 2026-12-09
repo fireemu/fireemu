@@ -1459,18 +1459,18 @@ static void rt_strict_default_content_type(femu_fn_runtime_t *rt, femu_fn_http_p
       rt_head_field(px->resp_buf, px->header_end, "content-type", 0U, &existing)) {
     return;
   }
-  if (px->resp_len + add > px->resp_cap) {
-    uint8_t *grown = (uint8_t *)realloc(px->resp_buf, px->resp_len + add);
-    if (grown == NULL) return;
-    px->resp_buf = grown;
-    px->resp_cap = px->resp_len + add;
-  }
+  /* Sized to exactly what it holds; the upstream reader grows it again from `resp_cap` when more arrives. */
+  uint8_t *grown = (uint8_t *)realloc(px->resp_buf, px->resp_len + add);
+  if (grown == NULL) return;
+  px->resp_buf = grown;
+  px->resp_cap = px->resp_len + add;
   size_t at = px->header_end - 2U; /* The final CRLF of the head */
   memmove(px->resp_buf + at + add, px->resp_buf + at, px->resp_len - at);
   memcpy(px->resp_buf + at, k_field, add);
   px->header_end += add;
   px->resp_len += add;
-  if (px->framed_total_len > 0U) px->framed_total_len += add;
+  /* A complete buffered answer has its framed length already; a stream's is measured later (`rt_stream_scan`). */
+  if (!px->streaming) px->framed_total_len += add;
 }
 
 static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
@@ -2054,19 +2054,20 @@ static void rt_send_callable_refusal(femu_fn_runtime_t *rt,
   fn_db_free(&body);
 }
 
-/* The caller's address as text (`std::net::IpAddr` `Display`: dotted IPv4, compressed IPv6), `127.0.0.1` when the
- * socket cannot name its peer. */
-static void rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
+/* The caller's address as text (`std::net::IpAddr` `Display`: dotted IPv4, compressed IPv6). False when the socket
+ * cannot name an IP peer: nothing is then claimed about where the request came from. */
+static bool rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
   struct sockaddr_storage peer;
   socklen_t len = (socklen_t)sizeof(peer);
   memset(&peer, 0, sizeof(peer));
-  snprintf(out, cap, "127.0.0.1");
-  if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0) return;
+  if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0) return false;
   if (peer.ss_family == AF_INET) {
-    (void)inet_ntop(AF_INET, &((const struct sockaddr_in *)&peer)->sin_addr, out, (socklen_t)cap);
-  } else if (peer.ss_family == AF_INET6) {
-    (void)inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&peer)->sin6_addr, out, (socklen_t)cap);
+    return inet_ntop(AF_INET, &((const struct sockaddr_in *)&peer)->sin_addr, out, (socklen_t)cap) != NULL;
   }
+  if (peer.ss_family == AF_INET6) {
+    return inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&peer)->sin6_addr, out, (socklen_t)cap) != NULL;
+  }
+  return false;
 }
 
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
@@ -2373,8 +2374,8 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     /* Where the request came from, as production's front end sets it (reference `http.rs`
      * `add_strict_forwarding_headers`); the caller's own fields were dropped above. */
     char peer[INET6_ADDRSTRLEN];
-    rt_peer_address(client_conn, peer, sizeof(peer));
-    fn_db_printf(&ureq, "X-Forwarded-For: %s\r\nX-Forwarded-Proto: https\r\n", peer);
+    if (rt_peer_address(client_conn, peer, sizeof(peer))) fn_db_printf(&ureq, "X-Forwarded-For: %s\r\n", peer);
+    fn_db_puts(&ureq, "X-Forwarded-Proto: https\r\n");
   }
   if (is_callable && verified_auth_b64.len > 0U) {
     fn_db_puts(&ureq, "Authorization: ");

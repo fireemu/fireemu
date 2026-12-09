@@ -141,7 +141,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_blocking_wait(void) {
       {1000U, true, 1000U, true},    {6999U, true, 6999U, true},    {7000U, true, 7000U, true},
       {7001U, true, 7000U, false},   {60000U, true, 7000U, false},  {0U, true, 7000U, false},
       {1000U, false, 1000U, true},   {7001U, false, 7001U, true},   {60000U, false, 60000U, true},
-      {540000U, false, 540000U, true},
+      {540000U, false, 540000U, true}, {1U, true, 1U, true},
   };
   for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
     bool own = !k_rows[i].own_first;
@@ -366,7 +366,8 @@ static FEMU_TEST_NOINLINE void test_strict_functions_callable_credentials(void) 
     snprintf(gone_hdr, sizeof(gone_hdr), "Authorization: Bearer %s\r\n", gone_token);
     snprintf(other_hdr, sizeof(other_hdr), "Authorization: Bearer %s\r\n", other_token);
     const char *const k_refused[] = {
-        "Authorization: Bearer not-a-token\r\n", "Authorization: Basic dXNlcjpwYXNz\r\n", "Authorization: Bearer\r\n",
+        "Authorization: x\r\n", "Authorization: Bearer not-a-token\r\n", "Authorization: Basic dXNlcjpwYXNz\r\n",
+        "Authorization: Bearer\r\n",
         "Authorization: Bearer \r\n", "Authorization: Token abc\r\n", gone_hdr, other_hdr, long_bearer,
     };
     for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
