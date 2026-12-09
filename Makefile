@@ -38,6 +38,7 @@ SERVICES_SRCS += native/services/femu_profile.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c
 SERVICES_SRCS += native/services/femu_auth_config.c
+SERVICES_SRCS += native/services/femu_auth_tenant.c
 SERVICES_SRCS += native/services/femu_auth_session.c
 SERVICES_SRCS += native/services/femu_rules_report.c
 SERVICES_SRCS += native/services/femu_firestore_admin.c
@@ -48,6 +49,17 @@ SERVICES_SRCS += native/services/femu_storage_config.c
 SERVICES_SRCS += native/services/femu_storage_glob.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
+# Pub/Sub (native/pubsub): one file per line.
+CPPFLAGS += -Inative/pubsub
+PUBSUB_SRCS += native/pubsub/femu_ps_error.c
+PUBSUB_SRCS += native/pubsub/femu_ps_name.c
+PUBSUB_SRCS += native/pubsub/femu_ps_message.c
+PUBSUB_SRCS += native/pubsub/femu_ps_filter.c
+PUBSUB_SRCS += native/pubsub/femu_ps_label.c
+PUBSUB_SRCS += native/pubsub/femu_ps_diff.c
+PUBSUB_SRCS += native/pubsub/generated/femu_ps_label_table.c
+PUBSUB_SRCS += native/pubsub/generated/femu_ps_debug_table.c
+LIB_SRCS += $(PUBSUB_SRCS)
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
@@ -123,6 +135,7 @@ test-leaks:
 
 # Fuzz replay binaries: the library is compiled once under ASan+UBSan and each target links its own harness.
 FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
+FUZZ_TARGETS += pubsub
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

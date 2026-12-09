@@ -15,6 +15,7 @@ include = "native/re2/*.c"
 include = "native/cel/*.c"
 include = "native/services/*.c"
 include = "native/functions/*.c"
+include = "native/pubsub/*.c"
 exclude = "native/codec/generated/*"
 exclude = "native/json/generated/*"
 exclude = "native/crypto/generated/*"
@@ -23,6 +24,9 @@ exclude = "native/re2/generated/*"
 exclude = "native/cel/generated/*"
 exclude = "native/services/generated/*"
 exclude = "native/functions/generated/*"
+exclude = "native/pubsub/generated/*"
+# The differential-oracle driver (femu_cli diff-pubsub) is test tooling, checked by make diff-test.
+exclude = "native/pubsub/femu_ps_diff.c"
 deterministic = true
 timeout_as_killed = true
 # テストは待ちが大半でCPUをほとんど使わない（同時32本でも失敗なし、2026-12-09）。ビルドの分を残して16にする。
