@@ -32,7 +32,9 @@
   X(test_strict_storage4_ac_preflight)                  \
   X(test_strict_storage4_ac_hostile_input)              \
   X(test_strict_storage4_ac_capability_setter)         \
-  X(test_strict_storage4_ac_admission_conjunction)
+  X(test_strict_storage4_ac_admission_conjunction)     \
+  X(test_strict_storage4_resumable_checksums)          \
+  X(test_strict_storage4_resumable_running_hashes)
 
 #define A4_BUCKET "demo-app.appspot.com"
 #define A4_APP "1:1234567890:web:local-test-app"
@@ -1378,6 +1380,153 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_admission_conjunction(voi
   }
   /* 13 JSON API routes x 2 (`Sec-Fetch-Mode`) x 2 loopback hosts under `loopback`. */
   CHECK(admitted_count == 13U * 2U * 2U);
+}
+
+/* --- Resumable checksums (storage.rs) --- */
+
+/* The path part of the last JSON API resumable start's `location`. */
+static const char *a4_location_path(a4_env_t *a) {
+  const char *url = s2_header("location");
+  CHECK(url != NULL);
+  static const char k_prefix[] = "http://" A4_HOST;
+  CHECK(strncmp(url, k_prefix, sizeof(k_prefix) - 1U) == 0);
+  return a4_cstr(a, femu_slice_from_cstr(url + sizeof(k_prefix) - 1U));
+}
+
+static uint16_t a4_v0_start(a4_env_t *a, const char *name, const char *metadata) {
+  char target[256];
+  snprintf(target, sizeof(target), "/v0/b/" A4_BUCKET "/o?name=%s", name);
+  return a4_req(a, "POST", target,
+                A4_HDRS(A4_OWNER, {"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "start"},
+                        {"content-type", "application/json"}),
+                NULL, metadata);
+}
+
+static uint16_t a4_json_start(a4_env_t *a, const char *name, const char *metadata) {
+  char target[256];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=resumable&name=%s", name);
+  return a4_req(a, "POST", target, A4_HDRS(A4_OWNER, {"content-type", "application/json"}), NULL, metadata);
+}
+
+/* Ports `resumable_uploads_verify_declared_checksums_only_under_strict` (storage.rs:8779): a checksum declared in a
+ * resumable start's metadata is verified when the upload completes, and a malformed one refuses the start, under
+ * strict only; the emulator profile keeps the official emulator's acceptance. */
+static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_checksums(void) {
+  static const char k_wrong[] = "AAAAAAAAAAAAAAAAAAAAAA==";
+  for (int strict = 1; strict >= 0; strict--) {
+    a4_env_t a;
+    a4_open_with(&a, "off", "loopback", strict != 0);
+    uint16_t want_refused = strict != 0 ? 400U : 200U;
+    /* Firebase dialect: a wrong md5Hash in the start metadata is found at finalize. */
+    CHECK(a4_v0_start(&a, "w.bin", "{\"name\":\"w.bin\",\"md5Hash\":\"AAAAAAAAAAAAAAAAAAAAAA==\"}") == 200U);
+    const char *session = a4_session_path(&a);
+    CHECK(a4_req(&a, "POST", session,
+                 A4_HDRS(A4_OWNER, {"x-goog-upload-protocol", "resumable"},
+                         {"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "0"}),
+                 NULL, "hello") == want_refused);
+    CHECK(a4_exists(&a, "w.bin") == (strict == 0));
+    CHECK(a4_v0_start(&a, "c.bin", "{\"name\":\"c.bin\",\"crc32c\":\"AAA\"}") == want_refused);
+    CHECK(a4_v0_start(&a, "m.bin", "{\"name\":\"m.bin\",\"md5Hash\":\"!not-base64!\"}") == want_refused);
+    /* The right declaration is accepted in both profiles. */
+    CHECK(a4_v0_start(&a, "r.bin", "{\"name\":\"r.bin\",\"md5Hash\":\"XUFAKrxLKna5cZ2REBfFkg==\",\"crc32c\":\"mnG7TA==\"}") ==
+          200U);
+    session = a4_session_path(&a);
+    CHECK(a4_req(&a, "POST", session,
+                 A4_HDRS(A4_OWNER, {"x-goog-upload-protocol", "resumable"},
+                         {"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "0"}),
+                 NULL, "hello") == 200U);
+
+    /* JSON API: the same declarations in the start metadata, found at the last chunk. */
+    char metadata[96];
+    snprintf(metadata, sizeof(metadata), "{\"md5Hash\":\"%s\"}", k_wrong);
+    CHECK(a4_json_start(&a, "j.bin", metadata) == 200U);
+    const char *location = a4_location_path(&a);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER), NULL, "hello") == want_refused);
+    CHECK(a4_exists(&a, "j.bin") == (strict == 0));
+    CHECK(a4_json_start(&a, "j.bin", "{\"crc32c\":\"AAA\"}") == want_refused);
+    /* A wrong crc32c in a chunked upload is found at the last chunk, not at the first. */
+    CHECK(a4_json_start(&a, "k.bin", "{\"crc32c\":\"AAAAAA==\"}") == 200U);
+    location = a4_location_path(&a);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-2/5"}), NULL, "hel") == 308U);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 3-4/5"}), NULL, "lo") ==
+          want_refused);
+    CHECK(a4_exists(&a, "k.bin") == (strict == 0));
+    if (strict != 0) {
+      /* The mismatch ends the session: the client has to start a new one. */
+      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */5"}), NULL, "") != 308U);
+      CHECK(!a4_exists(&a, "k.bin"));
+    }
+    /* A checksum declared on the finalizing request joins the start's (`finalize_resumable`); a malformed one is
+     * refused and leaves the session open. */
+    CHECK(a4_json_start(&a, "f.bin", "{}") == 200U);
+    location = a4_location_path(&a);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-2/5"}), NULL, "hel") == 308U);
+    CHECK(a4_req(&a, "PUT", location,
+                 A4_HDRS(A4_OWNER, {"content-range", "bytes 3-4/5"}, {"x-goog-hash", "md5=abc"}), NULL,
+                 "lo") == want_refused);
+    if (strict != 0) {
+      CHECK(s2_body_has("checksum mismatch: Provided value (abc) is not a base64-encoded 128-bit MD5 hash."));
+      /* The chunk was appended before the refusal (`finalize_resumable_with_chunk`) and the session stays open, so a
+       * status probe naming the received total completes it. */
+      CHECK(!a4_exists(&a, "f.bin"));
+      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */5"}), NULL, "") == 200U);
+      CHECK(a4_exists(&a, "f.bin"));
+      CHECK(a4_json_start(&a, "f.bin", "{}") == 200U);
+      location = a4_location_path(&a);
+      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-2/5"}), NULL, "hel") == 308U);
+      CHECK(a4_req(&a, "DELETE", "/storage/v1/b/" A4_BUCKET "/o/f.bin", A4_HDRS(A4_OWNER), NULL, "") == 204U);
+      CHECK(a4_req(&a, "PUT", location,
+                   A4_HDRS(A4_OWNER, {"content-range", "bytes 3-4/5"}, {"x-goog-hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="}),
+                   NULL, "lo") == 400U);
+      CHECK(s2_body_has("checksum mismatch: md5 1B2M2Y8AsgTpgAmY7PhCfg== declared, XUFAKrxLKna5cZ2REBfFkg== received"));
+      CHECK(!a4_exists(&a, "f.bin"));
+      CHECK(a4_json_start(&a, "g.bin", "{}") == 200U);
+      location = a4_location_path(&a);
+      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"x-goog-hash", "crc32c=mnG7TA==,md5=XUFAKrxLKna5cZ2REBfFkg=="}),
+                   NULL, "hello") == 200U);
+      CHECK(a4_exists(&a, "g.bin"));
+      /* The Firebase dialect's refusal of a mismatch at finalize carries the same words. */
+      CHECK(a4_v0_start(&a, "v.bin", "{\"name\":\"v.bin\",\"crc32c\":\"AAAAAA==\"}") == 200U);
+      session = a4_session_path(&a);
+      CHECK(a4_req(&a, "POST", session,
+                   A4_HDRS(A4_OWNER, {"x-goog-upload-protocol", "resumable"},
+                           {"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "0"}),
+                   NULL, "hello") == 400U);
+      CHECK(s2_body_has("checksum mismatch: crc32c AAAAAA== declared, mnG7TA== received"));
+    }
+    a4_close(&a);
+  }
+}
+
+/* Ports `strict_resumable_308_carries_the_running_checksums` (storage.rs:10619): under strict a 308 that names a
+ * range carries the checksums of the bytes held; the emulator profile sends none, and neither profile on a 308
+ * without a range. */
+static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_running_hashes(void) {
+  enum { k_chunk = 262144 };
+  for (int strict = 1; strict >= 0; strict--) {
+    a4_env_t a;
+    a4_open_with(&a, "off", "loopback", strict != 0);
+    CHECK(a4_json_start(&a, "r.bin", "{}") == 200U);
+    const char *session = a4_location_path(&a);
+    CHECK(a4_req(&a, "PUT", session, A4_HDRS(A4_OWNER, {"content-range", "bytes */262147"}), NULL, "") == 308U);
+    CHECK(s2_header("range") == NULL && s2_header("x-range-md5") == NULL && s2_header("x-goog-running-hash") == NULL);
+    char *chunk = (char *)femu_arena_alloc(&a.e.arena, k_chunk + 1U);
+    CHECK(chunk != NULL);
+    memset(chunk, 90, k_chunk);
+    chunk[k_chunk] = '\0';
+    CHECK(a4_req(&a, "PUT", session, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-262143/262147"}), NULL, chunk) ==
+          308U);
+    CHECK(s2_header_is("range", "bytes=0-262143"));
+    if (strict != 0) {
+      CHECK(s2_header_is("x-range-md5", "fc47c91acf3074fb684c73ef7584605f"));
+      CHECK(s2_header_is("x-goog-running-hash", "crc32c=PjCw/w=="));
+    } else {
+      CHECK(s2_header("x-range-md5") == NULL && s2_header("x-goog-running-hash") == NULL);
+    }
+    CHECK(a4_req(&a, "PUT", session, A4_HDRS(A4_OWNER, {"content-range", "bytes */262147"}), NULL, "") == 308U);
+    CHECK(strict == 0 ? s2_header("x-range-md5") == NULL : s2_header_is("x-range-md5", "fc47c91acf3074fb684c73ef7584605f"));
+    a4_close(&a);
+  }
 }
 
 /* The capability setter: an over-long capability is refused and leaves the previous one in place; clearing it

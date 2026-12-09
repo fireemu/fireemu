@@ -5801,6 +5801,17 @@ static bool se_slot_set_text(char *dst, size_t cap, size_t *out_len, femu_slice_
   return true;
 }
 
+/* Checksums declared for a whole object (reference `declared_hashes`). */
+typedef struct {
+  bool has_md5, has_crc;
+  uint8_t md5[16];
+  uint8_t crc[4];
+} se_hashes_t;
+
+static bool se_session_declared(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, se_hashes_t *out);
+static void se_session_expect(femu_storage_upload_t *u, const se_hashes_t *h);
+static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool gcs);
+
 /* Opens a session holding the target, the metadata document and the starter's credentials. */
 static femu_storage_upload_t *se_open_session(se_ctx_t *c,
                                               bool gcs,
@@ -5906,8 +5917,11 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct == NULL || jct->kind != FEMU_JSON_STRING) (void)se_hdr(c, "x-goog-upload-header-content-type", &ct);
     if (!se_header_safe(ct) || ct.len > 255U) ct = femu_slice_from_cstr("");
+    se_hashes_t declared;
+    if (!se_session_declared(c, doc, false, &declared)) return true;
     femu_storage_upload_t *u = se_open_session(c, false, bucket, name, ct, trim_ascii_ws(c->req->body));
     if (u == NULL) return se_fb_err(c, 429U, femu_slice_from_cstr("too many uploads in progress"));
+    se_session_expect(u, &declared);
     femu_slice_t id = femu_svc_arena_dup(c->arena, femu_slice_from_bytes((const uint8_t *)u->upload_id, u->upload_id_len));
     femu_sbuf_t url;
     femu_sbuf_init(&url, c->arena, 128U + c->host.len + bucket.len + name.len * 3U);
@@ -5985,6 +5999,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     return true;
   }
   if (!se_session_meta(c, u, &m)) return se_oom(c);
+  if (!se_session_hashes_hold(c, u, false)) return true;
   se_commit_t outcome = se_fb_commit(c, &m, femu_slice_from_bytes(u->buf, u->received));
   if (outcome == SE_COMMIT_FAILED) return true;
   se_close_session(c, u, outcome == SE_COMMIT_OK ? FEMU_ST_UPLOAD_FINAL : FEMU_ST_UPLOAD_DENIED);
@@ -6360,10 +6375,10 @@ static bool se_b64_lenient(se_ctx_t *c, femu_slice_t text, femu_slice_t *out) {
   return true;
 }
 
-/* The checksums the client declared for the whole object (`X-Goog-Hash`, `Content-MD5`, then the `md5Hash` and
- * `crc32c` fields of `meta`), held against `bytes`. `false` after the 400 production answers. */
-static bool se_hashes_verified(se_ctx_t *c, const femu_json_val_t *meta, femu_slice_t bytes) {
-  if (!c->strict) return true;
+/* The checksums the client declared for the whole object: `X-Goog-Hash`, `Content-MD5`, then the `md5Hash` and
+ * `crc32c` fields of `meta` (NULL for none). A malformed value is `false` with production's message in `*refusal`. */
+static bool se_declared_hashes(se_ctx_t *c, const femu_json_val_t *meta, se_hashes_t *out, femu_slice_t *refusal) {
+  memset(out, 0, sizeof(*out));
   femu_slice_t md5 = femu_slice_from_bytes(NULL, 0U), crc = femu_slice_from_bytes(NULL, 0U), h;
   bool has_md5 = false, has_crc = false;
   if (se_fwd(c, "x-goog-hash", &h)) {
@@ -6405,20 +6420,42 @@ static bool se_hashes_verified(se_ctx_t *c, const femu_json_val_t *meta, femu_sl
   }
   femu_slice_t md5_raw = femu_slice_from_bytes(NULL, 0U), crc_raw = femu_slice_from_bytes(NULL, 0U);
   if (has_md5 && (!se_b64_lenient(c, md5, &md5_raw) || md5_raw.len != 16U)) {
-    (void)se_gcs_err(c, 400U,
-                     se_fmt(c, "Provided value (%.*s) is not a base64-encoded 128-bit MD5 hash.", (int)md5.len,
-                            (const char *)md5.ptr),
-                     "invalid");
+    *refusal = se_fmt(c, "Provided value (%.*s) is not a base64-encoded 128-bit MD5 hash.", (int)md5.len,
+                      (const char *)md5.ptr);
     return false;
   }
   if (has_crc && (!se_b64_lenient(c, crc, &crc_raw) || crc_raw.len != 4U)) {
-    (void)se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument."), "invalid");
+    *refusal = femu_slice_from_cstr("Invalid argument.");
     return false;
   }
-  uint8_t digest[16];
-  st_md5_digest(bytes.ptr, bytes.len, digest);
+  out->has_md5 = has_md5;
+  out->has_crc = has_crc;
+  if (has_md5) memcpy(out->md5, md5_raw.ptr, 16U);
+  if (has_crc) memcpy(out->crc, crc_raw.ptr, 4U);
+  return true;
+}
+
+/* The MD5 and big-endian CRC32C of `bytes`. */
+static void se_digests(femu_slice_t bytes, uint8_t md5[16], uint8_t crc[4]) {
+  st_md5_digest(bytes.ptr, bytes.len, md5);
   uint32_t sum = femu_crc32c(bytes);
-  uint8_t sum_be[4] = {(uint8_t)(sum >> 24U), (uint8_t)(sum >> 16U), (uint8_t)(sum >> 8U), (uint8_t)sum};
+  crc[0] = (uint8_t)(sum >> 24U);
+  crc[1] = (uint8_t)(sum >> 16U);
+  crc[2] = (uint8_t)(sum >> 8U);
+  crc[3] = (uint8_t)sum;
+}
+
+/* The declared checksums (see `se_declared_hashes`) held against `bytes` (reference `verify_hashes`). `false` after
+ * the 400 production answers. */
+static bool se_hashes_verified(se_ctx_t *c, const femu_json_val_t *meta, femu_slice_t bytes) {
+  if (!c->strict) return true;
+  se_hashes_t d;
+  femu_slice_t refusal = femu_slice_from_cstr("");
+  if (!se_declared_hashes(c, meta, &d, &refusal)) return se_gcs_err(c, 400U, refusal, "invalid") && false;
+  bool has_md5 = d.has_md5, has_crc = d.has_crc;
+  femu_slice_t md5_raw = femu_slice_from_bytes(d.md5, 16U), crc_raw = femu_slice_from_bytes(d.crc, 4U);
+  uint8_t digest[16], sum_be[4];
+  se_digests(bytes, digest, sum_be);
   femu_slice_t declared, calculated;
   if (has_md5 && memcmp(md5_raw.ptr, digest, 16U) != 0) {
     if (femu_base64_std_encode(md5_raw, c->arena, &declared) != FEMU_CRYPTO_OK ||
@@ -6444,6 +6481,71 @@ static bool se_hashes_verified(se_ctx_t *c, const femu_json_val_t *meta, femu_sl
     return false;
   }
   return true;
+}
+
+/* Writes a refusal in the dialect's error shape. */
+static bool se_dialect_err(se_ctx_t *c, bool gcs, femu_slice_t message) {
+  return gcs ? se_gcs_err(c, 400U, message, "invalid") : se_fb_err(c, 400U, message);
+}
+
+/* Strict: the checksums a resumable start declares (its headers and metadata `doc`), which the session is held to
+ * (reference `resumable_declared_hashes`). `false` after the 400 that refuses a malformed declaration; the emulator
+ * profile declares nothing. Called before the session is opened, so a refusal opens none. */
+static bool se_session_declared(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, se_hashes_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!c->strict) return true;
+  femu_slice_t refusal = femu_slice_from_cstr("");
+  if (!se_declared_hashes(c, doc, out, &refusal)) return se_dialect_err(c, gcs, refusal) && false;
+  return true;
+}
+
+static void se_session_expect(femu_storage_upload_t *u, const se_hashes_t *h) {
+  if (h->has_md5) {
+    u->has_expected_md5 = true;
+    memcpy(u->expected_md5, h->md5, 16U);
+  }
+  if (h->has_crc) {
+    u->has_expected_crc32c = true;
+    memcpy(u->expected_crc32c, h->crc, 4U);
+  }
+}
+
+/* Strict: the finalizing request's declared checksums join the session's, then the received bytes are held to them
+ * (reference `finalize_resumable`, `commit_upload`). A malformed declaration is refused and leaves the session as it
+ * was; a mismatch ends the session (the client has to start a new one). `false` after the 400. */
+static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool gcs) {
+  if (!c->strict) return true;
+  se_hashes_t declared;
+  femu_slice_t refusal = femu_slice_from_cstr("");
+  if (!se_declared_hashes(c, NULL, &declared, &refusal)) {
+    return se_dialect_err(c, gcs, se_fmt(c, "checksum mismatch: %.*s", (int)refusal.len, (const char *)refusal.ptr)) &&
+           false;
+  }
+  se_session_expect(u, &declared);
+  uint8_t md5[16], crc[4];
+  se_digests(femu_slice_from_bytes(u->buf, u->received), md5, crc);
+  const char *kind = NULL;
+  femu_slice_t want = femu_slice_from_bytes(NULL, 0U), got = femu_slice_from_bytes(NULL, 0U);
+  if (u->has_expected_md5 && memcmp(u->expected_md5, md5, 16U) != 0) {
+    kind = "md5";
+    want = femu_slice_from_bytes(u->expected_md5, 16U);
+    got = femu_slice_from_bytes(md5, 16U);
+  } else if (u->has_expected_crc32c && memcmp(u->expected_crc32c, crc, 4U) != 0) {
+    kind = "crc32c";
+    want = femu_slice_from_bytes(u->expected_crc32c, 4U);
+    got = femu_slice_from_bytes(crc, 4U);
+  }
+  if (kind == NULL) return true;
+  femu_slice_t want_text, got_text;
+  if (femu_base64_std_encode(want, c->arena, &want_text) != FEMU_CRYPTO_OK ||
+      femu_base64_std_encode(got, c->arena, &got_text) != FEMU_CRYPTO_OK) {
+    return se_oom(c) && false;
+  }
+  se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
+  return se_dialect_err(c, gcs,
+                        se_fmt(c, "checksum mismatch: %s %.*s declared, %.*s received", kind, (int)want_text.len,
+                               (const char *)want_text.ptr, (int)got_text.len, (const char *)got_text.ptr)) &&
+         false;
 }
 
 static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media) {
@@ -6875,7 +6977,26 @@ static bool se_gcs_bucket_create(se_ctx_t *c) {
 /* --- JSON API Dialect: Uploads --- */
 
 static bool se_gcs_incomplete(se_ctx_t *c, const femu_storage_upload_t *u) {
-  if (u->received > 0U) se_hdr_out(c, "range", se_fmt(c, "bytes=0-%zu", u->received - 1U));
+  if (u->received > 0U) {
+    se_hdr_out(c, "range", se_fmt(c, "bytes=0-%zu", u->received - 1U));
+    /* Strict: the checksums of the bytes held (reference `running_hashes`; production sends them with every 308 that
+     * names a range, lean-v5). */
+    if (c->strict) {
+      uint8_t md5[16], crc[4];
+      se_digests(femu_slice_from_bytes(u->buf, u->received), md5, crc);
+      femu_slice_t crc_text;
+      if (femu_base64_std_encode(femu_slice_from_bytes(crc, 4U), c->arena, &crc_text) != FEMU_CRYPTO_OK) return se_oom(c);
+      se_hdr_out(c, "x-goog-running-hash", se_fmt(c, "crc32c=%.*s", (int)crc_text.len, (const char *)crc_text.ptr));
+      static const char k_hex[] = "0123456789abcdef";
+      char hex[33];
+      for (size_t i = 0U; i < 16U; i++) {
+        hex[2U * i] = k_hex[md5[i] >> 4U];
+        hex[2U * i + 1U] = k_hex[md5[i] & 15U];
+      }
+      hex[32] = '\0';
+      se_hdr_out(c, "x-range-md5", se_fmt(c, "%s", hex));
+    }
+  }
   return se_reply(c, 308U, SE_CT_PLAIN, femu_slice_from_bytes(NULL, 0U));
 }
 
@@ -6938,6 +7059,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   se_pre_t pre;
   if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, NULL);
+  if (!se_session_hashes_hold(c, u, true)) return true;
   (void)se_gcs_commit(c, &m, femu_slice_from_bytes(u->buf, u->received));
   if (*c->status == 200U) se_close_session(c, u, FEMU_ST_UPLOAD_FINAL);
   return true;
@@ -6997,8 +7119,11 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   }
   if (content_type.len > 255U || !se_header_safe(content_type)) content_type = femu_slice_from_cstr("");
   if (se_is(upload_type, "resumable")) {
+    se_hashes_t declared;
+    if (!se_session_declared(c, doc, true, &declared)) return true;
     femu_storage_upload_t *u = se_open_session(c, true, bucket, name, content_type, trim_ascii_ws(c->req->body));
     if (u == NULL) return se_gcs_err(c, 429U, femu_slice_from_cstr("too many uploads in progress"), "rateLimitExceeded");
+    se_session_expect(u, &declared);
     se_hdr_out(c, "location",
                se_fmt(c, "http://%.*s/upload/storage/v1/b/%.*s/o?%.*s&upload_id=%s", (int)c->host.len,
                       (const char *)c->host.ptr, (int)bucket.len, (const char *)bucket.ptr,

@@ -307,6 +307,11 @@ typedef struct {
   size_t cap;
   char *final_resp_json;
   size_t final_resp_json_len;
+  /* Strict: the checksums the upload is held to when it completes (declared at the start or on the finalizing
+   * request); a mismatch ends the session. */
+  bool has_expected_md5, has_expected_crc32c;
+  uint8_t expected_md5[16];
+  uint8_t expected_crc32c[4];
   /* App Check (`femu_appcheck_storage_admission_t`): the app an `enforced` start was admitted for and the project's
    * epoch then; a later request on the session must present the same, unless it is privileged. */
   bool ac_bound;
