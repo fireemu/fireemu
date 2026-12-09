@@ -24,6 +24,7 @@
   X(test_server_infra_long_poll_live)      \
   X(test_server_infra_deadlines)           \
   X(test_server_infra_conn_limits)         \
+  X(test_server_infra_product_edges)       \
   X(test_server_infra_h2_stream_limit)     \
   X(test_server_infra_grpc_stream_route)
 
@@ -692,6 +693,45 @@ static femu_product_verdict_t si_on_request(femu_server_t *srv, void *ctx, femu_
     s->held = conn;
     return FEMU_PRODUCT_HELD;
   }
+  if (si_path_is(req, "/hdr-edges")) {
+    /* A name that is a slice of a longer line is read to its length only; one ending in ':' or ' ' is refused. */
+    static const char k_line[] = "X-Test: v";
+    static const femu_http_header_t in_line[1] = {{{(const uint8_t *)k_line, 6U}, {(const uint8_t *)k_line + 8, 1U}}};
+    static const femu_http_header_t colon_end[1] = {{{(const uint8_t *)"Bad:", 4U}, {(const uint8_t *)"v", 1U}}};
+    static const femu_http_header_t blank_end[1] = {{{(const uint8_t *)"Bad ", 4U}, {(const uint8_t *)"v", 1U}}};
+    s->bad_header_ok = femu_product_reply(srv, conn, 200U, "OK", NULL, colon_end, 1U, none, true) ||
+                       femu_product_reply(srv, conn, 200U, "OK", NULL, blank_end, 1U, none, true);
+    CHECK(femu_product_reply(srv, conn, 200U, "OK", NULL, in_line, 1U, femu_slice_from_cstr("h"), true));
+    return FEMU_PRODUCT_REPLIED;
+  }
+  if (si_path_is(req, "/stream-edges")) {
+    /* A long content type, none at all, a one-byte and an empty header value; ended inside the handler. */
+    static char ct[206];
+    memcpy(ct, "text/", 5U);
+    memset(ct + 5, 'a', 200U);
+    ct[205] = '\0';
+    static const femu_http_header_t h[2] = {{{(const uint8_t *)"X-One", 5U}, {(const uint8_t *)"1", 1U}},
+                                            {{(const uint8_t *)"X-Empty", 7U}, {NULL, 0U}}};
+    bool no_ct = femu_slice_eq(req->query_raw, femu_slice_from_cstr("none"));
+    CHECK(femu_product_stream_begin(srv, conn, 200U, "OK", no_ct ? NULL : ct, h, 2U));
+    CHECK(femu_product_stream_end(srv, conn));
+    return FEMU_PRODUCT_REPLIED;
+  }
+  if (si_path_is(req, "/sse-edges")) {
+    /* Line ends of every kind, a CR last, eight lone CRs, and a CRLF last; each from a heap copy of its exact size. */
+    static const char *const k_data[3] = {"a\rb\r\nc\n\rd\r", "\r\r\r\r\r\r\r\r", "x\r\n"};
+    CHECK(femu_product_stream_begin(srv, conn, 200U, "OK", "text/event-stream", NULL, 0U));
+    for (size_t k = 0U; k < 3U; k++) {
+      size_t len = strlen(k_data[k]);
+      uint8_t *d = malloc(len);
+      CHECK(d != NULL);
+      memcpy(d, k_data[k], len);
+      CHECK(femu_product_sse_event(srv, conn, NULL, femu_slice_from_bytes(d, len)));
+      free(d);
+    }
+    CHECK(femu_product_stream_end(srv, conn));
+    return FEMU_PRODUCT_REPLIED;
+  }
   CHECK(femu_product_reply(srv, conn, 404U, "Not Found", NULL, NULL, 0U, femu_slice_from_cstr("?"), true));
   return FEMU_PRODUCT_REPLIED;
 }
@@ -996,6 +1036,10 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
   CHECK(!closed && femu_product_port_conn_count(&srv, FEMU_SERVER_MAX_PRODUCT_PORTS - 1U) == 1U);
   CHECK(femu_product_port_conn_count(&srv, 0U) == 0U);
+  /* Each turn ticks every product, the one in the last slot included. */
+  int ticks = g_si.ticks;
+  (void)femu_server_step(&srv, 1);
+  CHECK(g_si.ticks == ticks + 2);
   femu_server_destroy(&srv);
   CHECK(g_si.destroyed == 2 && g_si.closes == 1);
   close(fd);
@@ -1716,6 +1760,16 @@ static FEMU_TEST_NOINLINE void test_server_infra_deadlines(void) {
   CHECK(ms_pump_until_closed(&srv, fd));
   close(fd);
   CHECK(g_si.requests == 0 && g_si.closes == 1);
+  /* The head's deadline counts from its first byte, not from when the connection went quiet. */
+  fd = si_connect(&srv);
+  g_si_now += 60U;
+  si_send_held(&srv, fd, "GET /reply HTTP/1.1\r\nHo");
+  g_si_now += 90U;
+  CHECK(si_quiet(&srv, fd, 10, &closed) == 0U && !closed);
+  g_si_now += 10U;
+  CHECK(ms_pump_until_closed(&srv, fd));
+  close(fd);
+  CHECK(g_si.requests == 0 && g_si.closes == 2);
   /* A connection that sends nothing, and one idle after its answer. */
   fd = si_connect(&srv);
   g_si_now += 99U;
@@ -1825,6 +1879,175 @@ static FEMU_TEST_NOINLINE void test_server_infra_conn_limits(void) {
   close(p2);
   close(p4);
   close(s1);
+}
+
+/* --- Edges --- */
+
+/* Boundaries of the product-port layer: header names and values in answers, the event-stream line split, the
+ * upgrade token, the Origin header name, requests and frames split across reads, the read buffer's growth and its
+ * bound while a request is held, the WebSocket bound against the body bound, the last pool slot, and the system
+ * clock. */
+static FEMU_TEST_NOINLINE void test_server_infra_product_edges(void) {
+  femu_product_ops_t ops;
+  si_ops(&ops);
+  femu_server_t srv;
+  si_start(&srv, &ops);
+  static uint8_t buf[65536];
+  static si_ws_rx_t rx;
+  static uint8_t p[70016];
+  uint8_t op = 0U;
+  size_t pl = 0U;
+  bool closed = false;
+
+  int fd = si_connect(&srv);
+  si_ask(&srv, fd, "GET /hdr-edges HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nh", &closed);
+  CHECK(!closed && !g_si.bad_header_ok && strstr((const char *)buf, "\r\nX-Test: v\r\n") != NULL);
+
+  static char want_ct[256];
+  memcpy(want_ct, "\r\nContent-Type: text/", 21U);
+  memset(want_ct + 21, 'a', 200U);
+  static const char k_tail[] = "\r\nX-One: 1\r\nX-Empty: \r\n\r\n0\r\n\r\n";
+  memcpy(want_ct + 221, k_tail, sizeof(k_tail));
+  si_ask(&srv, fd, "GET /stream-edges HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "0\r\n\r\n", &closed);
+  CHECK(!closed && strstr((const char *)buf, want_ct) != NULL);
+  si_ask(&srv, fd, "GET /stream-edges?none HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "0\r\n\r\n",
+         &closed);
+  CHECK(!closed && strstr((const char *)buf, "Content-Type") == NULL &&
+        strstr((const char *)buf, "keep-alive\r\nX-One: 1\r\nX-Empty: \r\n\r\n0\r\n\r\n") != NULL);
+
+  size_t n = si_ask(&srv, fd, "GET /sse-edges HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n0\r\n\r\n",
+                    &closed);
+  static const char want_sse[] =
+      "2f\r\ndata: a\ndata: b\ndata: c\ndata: \ndata: d\ndata: \n\n\r\n"
+      "40\r\ndata: \ndata: \ndata: \ndata: \ndata: \ndata: \ndata: \ndata: \ndata: \n\n\r\n"
+      "10\r\ndata: x\ndata: \n\n\r\n0\r\n\r\n";
+  const uint8_t *body = (const uint8_t *)memmem(buf, n, "\r\n\r\n", 4U);
+  CHECK(!closed && body != NULL && (size_t)(buf + n - (body + 4)) == sizeof(want_sse) - 1U &&
+        memcmp(body + 4, want_sse, sizeof(want_sse) - 1U) == 0);
+
+  /* The upgrade token is all nine letters of `websocket`; a header of six letters other than `origin` is not one. */
+  si_ask(&srv, fd,
+         "GET /.ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websockex\r\nConnection: Upgrade\r\n"
+         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+         buf, sizeof(buf), "not ws", &closed);
+  CHECK(!closed && strstr((const char *)buf, "400 Bad Request") != NULL);
+  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\nOrigix: http://evil.example\r\n\r\n", buf, sizeof(buf),
+         "\r\n\r\nok", &closed);
+  CHECK(!closed && strstr((const char *)buf, "200 OK") != NULL);
+
+  /* One byte of the next request behind an answer, or behind a refused origin, waits for the rest. */
+  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\nG", buf, sizeof(buf), "\r\n\r\nok", &closed);
+  si_ask(&srv, fd, "ET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
+  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 200 OK", 15U) == 0);
+  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\n\r\nG", buf, sizeof(buf),
+         "forbidden origin", &closed);
+  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 403", 12U) == 0);
+  si_ask(&srv, fd, "ET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
+  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 200 OK", 15U) == 0);
+  close(fd);
+
+  /* WebSocket: the upgrade with a frame behind it in one write; a frame with one byte of the next behind it. */
+  {
+    static uint8_t burst[512];
+    static const uint8_t mask[4] = {5U, 6U, 7U, 8U};
+    size_t bl = strlen(SI_WS_UPGRADE);
+    memcpy(burst, SI_WS_UPGRADE, bl);
+    bl += si_client_frame(burst + bl, true, FEMU_WS_OP_TEXT, (const uint8_t *)"first", 5U, mask);
+    fd = si_connect(&srv);
+    memset(&rx, 0, sizeof(rx));
+    m7_send_all(&srv, fd, (const char *)burst, bl);
+    n = si_read_until(&srv, fd, rx.raw, sizeof(rx.raw), 0U, "first", &rx.closed);
+    const uint8_t *end = (const uint8_t *)memmem(rx.raw, n, "\r\n\r\n", 4U);
+    CHECK(!rx.closed && end != NULL && strncmp((const char *)rx.raw, "HTTP/1.1 101", 12U) == 0);
+    size_t used = (size_t)(end + 4 - rx.raw);
+    memmove(rx.raw, rx.raw + used, n - used);
+    rx.len = n - used;
+    CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && op == FEMU_WS_OP_TEXT && pl == 5U &&
+          memcmp(p, "first", 5U) == 0);
+    bl = si_client_frame(burst, true, FEMU_WS_OP_TEXT, (const uint8_t *)"one", 3U, mask);
+    size_t second = si_client_frame(burst + bl, true, FEMU_WS_OP_TEXT, (const uint8_t *)"two", 3U, mask);
+    m7_send_all(&srv, fd, (const char *)burst, bl + 1U);
+    CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && pl == 3U && memcmp(p, "one", 3U) == 0);
+    m7_send_all(&srv, fd, (const char *)burst + bl + 1U, second - 1U);
+    CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && pl == 3U && memcmp(p, "two", 3U) == 0);
+    close(fd);
+  }
+  femu_server_destroy(&srv);
+
+  /* A WebSocket message is bounded by the port's message limit, not its body limit. */
+  si_ops(&ops);
+  ops.max_body_bytes = 1024U;
+  ops.ws_max_message = 65536U;
+  si_start(&srv, &ops);
+  fd = si_ws_open(&srv, &rx);
+  static uint8_t big[40000];
+  for (size_t i = 0U; i < sizeof(big); i++) big[i] = (uint8_t)i;
+  si_ws_send(&srv, fd, true, FEMU_WS_OP_BINARY, big, sizeof(big));
+  CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && op == FEMU_WS_OP_BINARY && pl == sizeof(big) &&
+        memcmp(p, big, sizeof(big)) == 0);
+  close(fd);
+  femu_server_destroy(&srv);
+
+  /* Bytes behind a held request are kept, the buffer growing from 16 KiB by doubling up to the bound
+   * (body 31743 + head 32768 + 1024 = 65535); one byte past the bound closes the connection. */
+  si_ops(&ops);
+  ops.max_body_bytes = 31743U;
+  si_start(&srv, &ops);
+  fd = si_connect(&srv);
+  si_send_held(&srv, fd, "GET /poll HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  const femu_conn_t *hc = &srv.conns[g_si.held.index];
+  CHECK(hc->rlen == 0U && hc->rcap == 16384U);
+  static uint8_t junk[65536];
+  memset(junk, 'j', sizeof(junk));
+  m7_send_all(&srv, fd, (const char *)junk, 16384U);
+  CHECK(si_quiet(&srv, fd, 10, &closed) == 0U && !closed);
+  CHECK(hc->rlen == 16384U && hc->rcap == 16384U);
+  m7_send_all(&srv, fd, (const char *)junk, 16384U);
+  CHECK(si_quiet(&srv, fd, 10, &closed) == 0U && !closed);
+  CHECK(hc->rlen == 32768U && hc->rcap == 32768U);
+  m7_send_all(&srv, fd, (const char *)junk, 1U);
+  CHECK(si_quiet(&srv, fd, 10, &closed) == 0U && !closed);
+  CHECK(hc->rlen == 32769U && hc->rcap == 65535U);
+  m7_send_all(&srv, fd, (const char *)junk, 65535U - 32769U);
+  CHECK(si_quiet(&srv, fd, 10, &closed) == 0U && !closed);
+  CHECK(hc->rlen == 65535U && hc->rcap == 65535U && si_mode(&srv, g_si.held) == FEMU_PRODUCT_CONN_HELD);
+  m7_send_all(&srv, fd, (const char *)junk, 1U);
+  CHECK(ms_pump_until_closed(&srv, fd));
+  CHECK(g_si.closes == 1 && g_si.requests == 1);
+  close(fd);
+  femu_server_destroy(&srv);
+
+  /* The last pool slot holds a product connection like any other; an index past the pool is refused. */
+  si_ops(&ops);
+  ops.max_conns = 1U;
+  memset(&g_si, 0, sizeof(g_si));
+  femu_server_config_t cfg;
+  si_config(&cfg, &ops);
+  cfg.max_conns = 1U;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.max_conns == 2U);
+  int shared = m7_connect_loopback(srv.bound_firestore_port);
+  for (int i = 0; i < 10; i++) (void)femu_server_step(&srv, 1);
+  fd = si_connect(&srv);
+  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
+  CHECK(!closed && g_si.last.index == 1U && si_mode(&srv, g_si.last) == FEMU_PRODUCT_CONN_HTTP1);
+  CHECK(femu_product_port_conn_count(&srv, 0U) == 1U);
+  femu_conn_ref_t past = {2U, g_si.last.gen};
+  CHECK(!femu_product_close(&srv, past) && femu_product_conn_user(&srv, past) == NULL);
+  close(fd);
+  close(shared);
+  femu_server_destroy(&srv);
+
+  /* Without an injected clock the system's monotonic clock runs the deadlines. */
+  si_ops(&ops);
+  si_start(&srv, &ops);
+  fd = si_connect(&srv);
+  si_send_held(&srv, fd, "GET /poll?ms=50 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  usleep(80000);
+  CHECK(ms_pump_until_closed(&srv, fd));
+  CHECK(g_si.expired == 1 && g_si.closes == 1);
+  close(fd);
+  femu_server_destroy(&srv);
 }
 
 /* --- HTTP/2 on a product port --- */

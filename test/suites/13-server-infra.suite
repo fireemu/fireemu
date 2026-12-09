@@ -15,5 +15,6 @@ test_server_infra_sse_live
 test_server_infra_long_poll_live
 test_server_infra_deadlines
 test_server_infra_conn_limits
+test_server_infra_product_edges
 test_server_infra_h2_stream_limit
 test_server_infra_grpc_stream_route
