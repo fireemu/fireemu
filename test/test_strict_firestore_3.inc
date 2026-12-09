@@ -15,6 +15,7 @@
   X(test_strict_firestore_3_explain_aggregation) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_grpc_admin) \
+  X(test_strict_firestore_3_decode_texts) \
   X(test_strict_firestore_3_explain_options) \
   X(test_strict_firestore_3_config_keys) \
   X(test_strict_firestore_3_pict_index_gate)
@@ -1074,6 +1075,172 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "DeleteDatabase", "owner", req, n, &msg, &out) == 0U);
   CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 5U);
   sf_close(&c);
+}
+
+/* Reference `decode.rs` (`DecodeError::Refused`), `query_messages.rs` and `query.rs`: the strict profile answers a
+ * refused query with production's text; the emulator profile keeps its generic text (and serves the empty `or` and a
+ * cursor over the implied order). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
+#define SF3_Q(where_and_more) "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]" where_and_more "}}"
+#define SF3_FIELD "\"field\":{\"fieldPath\":\"n\"}"
+#define SF3_VALUE "\"value\":{\"integerValue\":\"1\"}"
+#define SF3_VEC                                                                                               \
+  "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{" \
+  "\"values\":[{\"doubleValue\":1}]}}}}}"
+  static const struct {
+    const char *body;
+    const char *strict; /* NULL: served under the strict profile */
+    uint16_t emulator;  /* the emulator profile's status */
+  } k_rows[] = {
+      {SF3_Q(",\"where\":{\"fieldFilter\":{" SF3_FIELD "," SF3_VALUE "}}"), "Unknown FieldFilter operator.", 400U},
+      {SF3_Q(",\"where\":{\"fieldFilter\":{" SF3_FIELD ",\"op\":\"OPERATOR_UNSPECIFIED\"," SF3_VALUE "}}"),
+       "Unknown FieldFilter operator.", 400U},
+      {SF3_Q(",\"where\":{\"fieldFilter\":{" SF3_FIELD ",\"op\":99," SF3_VALUE "}}"), "Unknown FieldFilter operator.", 400U},
+      {SF3_Q(",\"where\":{\"fieldFilter\":{" SF3_FIELD ",\"op\":\"EQUAL\"}}"),
+       "Cannot convert firestore.v1.Value with type unset.", 400U},
+      {SF3_Q(",\"where\":{\"fieldFilter\":{\"op\":\"EQUAL\"," SF3_VALUE "}}"), "Invalid empty property path string.", 400U},
+      {SF3_Q(",\"where\":{\"unaryFilter\":{" SF3_FIELD "}}"), "Unknown UnaryFilter operator.", 400U},
+      {SF3_Q(",\"where\":{\"unaryFilter\":{" SF3_FIELD ",\"op\":\"OPERATOR_UNSPECIFIED\"}}"),
+       "Unknown UnaryFilter operator.", 400U},
+      {SF3_Q(",\"where\":{\"unaryFilter\":{\"op\":\"IS_NULL\"}}"), "Unsupported UnaryFilter operand type (non-FIELD).",
+       400U},
+      {SF3_Q(",\"where\":{\"compositeFilter\":{\"filters\":[]}}"), "Unsupported CompositeFilter operator.", 400U},
+      {SF3_Q(",\"where\":{\"compositeFilter\":{\"op\":\"OPERATOR_UNSPECIFIED\",\"filters\":[]}}"),
+       "Unsupported CompositeFilter operator.", 400U},
+      {SF3_Q(",\"where\":{}"), "Unknown Filter type.", 400U},
+      {SF3_Q(",\"offset\":-1"), "offset is negative", 400U},
+      {SF3_Q(",\"limit\":-1"), "limit is negative", 400U},
+      {SF3_Q(",\"limit\":{\"value\":-2}"), "limit is negative", 400U},
+      /* The empty `or`, nested or not; the empty `and` is served. */
+      {SF3_Q(",\"where\":{\"compositeFilter\":{\"op\":\"OR\",\"filters\":[]}}"),
+       "Composite filter must have at least one sub-filter.", 200U},
+      {SF3_Q(",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[{\"compositeFilter\":{\"op\":\"OR\","
+             "\"filters\":[]}}]}}"),
+       "Composite filter must have at least one sub-filter.", 200U},
+      {SF3_Q(",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[]}}"), NULL, 200U},
+      /* A cursor positions against the explicit order only. */
+      {SF3_Q(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"startAt\":{\"values\":[{\"integerValue\":\"1\"},"
+             "{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d1\"}]}"),
+       "Cursor has too many values.", 200U},
+      {SF3_Q(",\"startAt\":{\"values\":[{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d1\"}]}"),
+       "Cursor has too many values.", 200U},
+      {SF3_Q(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"endAt\":{\"values\":[{\"integerValue\":\"1\"}]}"), NULL,
+       200U},
+      {SF3_Q(",\"where\":{\"fieldFilter\":{" SF3_FIELD ",\"op\":\"GREATER_THAN\"," SF3_VALUE "}},\"startAt\":{\"values\":["
+             "{\"integerValue\":\"2\"}]}"),
+       "Cursor has too many values.", 200U},
+      {SF3_Q(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"startAt\":{\"values\":[{\"integerValue\":\"1\"},"
+             "{\"integerValue\":\"2\"},{\"integerValue\":\"3\"}]}"),
+       "Cursor has too many values.", 400U},
+      /* `findNearest`, in the reference's order: field, vector, measure, limit. */
+      {SF3_Q(",\"findNearest\":{\"queryVector\":" SF3_VEC ",\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1}"),
+       "Invalid empty property path string.", 400U},
+      {SF3_Q(",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1}"),
+       "Cannot convert firestore.v1.Value with type unset.", 400U},
+      {SF3_Q(",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":{\"arrayValue\":{\"values\":["
+             "{\"doubleValue\":1}]}},\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1}"),
+       "Query Value must be of type vector.", 400U},
+      {SF3_Q(",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":" SF3_VEC ",\"limit\":1}"),
+       "Unknown Distance Measure.", 400U},
+      {SF3_Q(",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":" SF3_VEC
+             ",\"distanceMeasure\":\"DISTANCE_MEASURE_UNSPECIFIED\",\"limit\":1}"),
+       "Unknown Distance Measure.", 400U},
+      {SF3_Q(",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":" SF3_VEC
+             ",\"distanceMeasure\":\"EUCLIDEAN\"}"),
+       "FindNearest.limit must be a positive integer of no more than 1000", 400U},
+      {SF3_Q(",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":" SF3_VEC
+             ",\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1001}"),
+       "FindNearest.limit must be a positive integer of no more than 1000", 400U},
+      {SF3_Q(",\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":" SF3_VEC
+             ",\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":0}"),
+       "FindNearest.limit must be a positive integer of no more than 1000", 400U},
+  };
+  char msg[512];
+  femu_slice_t rb;
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    sf3_seed_numbers(&c);
+    uint16_t st = sf3_post(&c, "runQuery", k_rows[i].body, &rb);
+    if (k_rows[i].strict == NULL) {
+      CHECK(st == 200U);
+    } else {
+      bool ok = st == 400U && sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, k_rows[i].strict) == 0;
+      if (!ok) fprintf(stderr, "decode row %zu: %u %.*s\n", i, st, (int)rb.len, (const char *)rb.ptr);
+      CHECK(ok);
+    }
+    sf_close(&c);
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    sf3_seed_numbers(&c);
+    st = sf3_post(&c, "runQuery", k_rows[i].body, &rb);
+    if (st != k_rows[i].emulator) fprintf(stderr, "decode row %zu (emulator): %u\n", i, st);
+    CHECK(st == k_rows[i].emulator);
+    if (st == 400U) CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, "Invalid argument") == 0);
+    sf_close(&c);
+  }
+  /* The duplicate alias, named or implied (`field_1`). */
+  {
+    static const char *const k_aggs[] = {
+        "[{\"alias\":\"x\",\"count\":{}},{\"alias\":\"x\",\"count\":{}}]",
+        "[{\"count\":{}},{\"alias\":\"field_1\",\"count\":{}}]",
+    };
+    static const char *const k_want[] = {"Aggregation aliases contain duplicate alias: x.",
+                                         "Aggregation aliases contain duplicate alias: field_1."};
+    for (size_t i = 0U; i < 2U; i++) {
+      char body[512];
+      snprintf(body, sizeof(body),
+               "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]},"
+               "\"aggregations\":%s}}",
+               k_aggs[i]);
+      sf_ctx_t c;
+      sf_open(&c, FEMU_PROFILE_STRICT);
+      CHECK(sf3_post(&c, "runAggregationQuery", body, &rb) == 400U);
+      CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, k_want[i]) == 0);
+      sf_close(&c);
+      sf_open(&c, FEMU_PROFILE_EMULATOR);
+      CHECK(sf3_post(&c, "runAggregationQuery", body, &rb) == 400U);
+      CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, "Invalid argument") == 0);
+      sf_close(&c);
+    }
+  }
+  /* Over gRPC: the decode texts of a negative limit and offset and of the operators. */
+  {
+    sf_ctx_t c;
+    for (int strict = 0; strict <= 1; strict++) {
+      sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+      uint8_t sq[256], req[512], wrap[16];
+      const char *gmsg = NULL;
+      size_t sn = sf3_pb_query(sq, NULL, 0U, NULL);
+      size_t wn = m5_pb_varint_field(wrap, 1U, (uint64_t)(int64_t)-1); /* Int32Value { value: -1 } */
+      size_t qn = fsc_pb_bytes(sq, sn, 5U, wrap, wn);
+      CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
+      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "limit is negative" : "Invalid RunQueryRequest") == 0);
+      qn = sn + m5_pb_varint_field(sq + sn, 6U, (uint64_t)(int64_t)-3);
+      CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
+      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "offset is negative" : "Invalid RunQueryRequest") == 0);
+      /* A field filter without an operator, and a unary filter without one. */
+      uint8_t ref[32], ff[64], filter[96], uf[64];
+      size_t rn = fsc_pb_str(ref, 0U, 2U, "n");
+      size_t fn = fsc_pb_bytes(ff, 0U, 1U, ref, rn);
+      uint8_t value[8];
+      size_t vn = m5_pb_varint_field(value, 2U, 1U);
+      fn = fsc_pb_bytes(ff, fn, 3U, value, vn);
+      size_t fin = fsc_pb_bytes(filter, 0U, 2U, ff, fn);
+      qn = fsc_pb_bytes(sq, sn, 3U, filter, fin);
+      CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
+      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "Unknown FieldFilter operator." : "Invalid RunQueryRequest") == 0);
+      size_t un = fsc_pb_bytes(uf, 0U, 2U, ref, rn);
+      fin = fsc_pb_bytes(filter, 0U, 3U, uf, un);
+      qn = fsc_pb_bytes(sq, sn, 3U, filter, fin);
+      CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
+      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "Unknown UnaryFilter operator." : "Invalid RunQueryRequest") == 0);
+      sf_close(&c);
+    }
+  }
+#undef SF3_Q
+#undef SF3_FIELD
+#undef SF3_VALUE
+#undef SF3_VEC
 }
 
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_explain_options(void) {

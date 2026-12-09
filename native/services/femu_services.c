@@ -2257,6 +2257,16 @@ static femu_svc_err_t fs_fail(femu_services_t *svc, femu_svc_err_t err, const ch
 }
 
 /* `snprintf` into the arena; NULL when out of memory (the reply then uses the generic text). */
+/* A decode refusal's text (reference `decode.rs` `DecodeError::Refused`, `query_messages.rs`): the query parsers have
+ * no service at hand, so they leave it here and `fs_err_text` answers it, under the strict profile, for an
+ * INVALID_ARGUMENT that has no detail of its own. Each request starts without one (the services run on one thread). */
+static const char *s_fs_decode_detail;
+
+static bool fs_decode_refuse(const char *text) {
+  s_fs_decode_detail = text;
+  return false;
+}
+
 static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) {
   va_list ap;
@@ -4115,6 +4125,16 @@ static const char *fs_collection_id_refusal(femu_arena_t *arena, femu_slice_t id
 
 /* The shape of a query every profile refuses, INVALID_ARGUMENT; under the strict profile the refusal carries
  * production's text (`fs_fail`). */
+/* Whether `f` holds an `or` without sub-filters (bounded by the parsers' nesting limit). */
+static bool fs_filter_has_empty_or(const femu_query_filter_t *f) {
+  if (f == NULL || (f->kind != FEMU_FILTER_AND && f->kind != FEMU_FILTER_OR)) return false;
+  if (f->kind == FEMU_FILTER_OR && f->sub_count == 0U) return true;
+  for (size_t i = 0U; i < f->sub_count; i++) {
+    if (fs_filter_has_empty_or(&f->subfilters[i])) return true;
+  }
+  return false;
+}
+
 static femu_svc_err_t validate_structured_query(femu_services_t *svc,
                                                 femu_arena_t *arena,
                                                 const femu_structured_query_t *q,
@@ -4129,6 +4149,10 @@ static femu_svc_err_t validate_structured_query(femu_services_t *svc,
   const char *why = NULL;
   if (!fs_validate_filter_node(q->where, proj, db, 0U, &census, arena, &why)) {
     return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, why);
+  }
+  /* Production refuses an empty `or`; an empty `and` constrains nothing (reference `query.rs` canonicalize_composite). */
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && fs_filter_has_empty_or(q->where)) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Composite filter must have at least one sub-filter.");
   }
   for (size_t i = 0U; i < q->order_count; i++) {
     if (!fs_field_path_is_valid(q->order_by[i].field_path)) {
@@ -4272,9 +4296,16 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
     if (first_name + 1U < eff_cnt) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
 
-  if ((query->start_at.present && query->start_at.value_count > eff_cnt) ||
-      (query->end_at.present && query->end_at.value_count > eff_cnt)) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  {
+    /* Production positions a cursor against the explicit order only; the emulator profile counts the implied order
+     * as well (reference `query.rs` canonicalize). */
+    bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+    size_t arity = strict ? query->order_count : eff_cnt;
+    if ((query->start_at.present && query->start_at.value_count > arity) ||
+        (query->end_at.present && query->end_at.value_count > arity)) {
+      return strict ? fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cursor has too many values.")
+                    : FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
   }
 
   /* Authorize `list` from query constraints first (`rules.rs:1278`), independent of stored data or `offset`/`limit`! */
@@ -4648,6 +4679,8 @@ static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query
       }
       for (size_t prev = 0U; prev < i; prev++) {
         if (femu_slice_eq(out_aliases[prev], out_aliases[i])) {
+          s_fs_decode_detail = fs_fmt(arena, "Aggregation aliases contain duplicate alias: %.*s.", (int)out_aliases[i].len,
+                                      (const char *)out_aliases[i].ptr);
           return FEMU_SVC_ERR_INVALID_ARGUMENT;
         }
       }
@@ -5868,6 +5901,15 @@ static femu_slice_t pb_request_project(femu_slice_t rpc, femu_slice_t pb_req) {
 
 /* --- Query-String & REST StructuredQuery / Commit Parsers --- */
 
+#define FS_DECODE_EMPTY_PATH "Invalid empty property path string."
+#define FS_DECODE_NEAREST_LIMIT "FindNearest.limit must be a positive integer of no more than 1000"
+
+/* An enum member left unspecified: its `*_UNSPECIFIED` name, or a number (the transcoder refuses an unknown name). */
+static bool fs_json_enum_unspecified(const femu_json_val_t *v, const char *unspecified) {
+  return (v->kind == FEMU_JSON_STRING && femu_slice_eq(v->u.str_val, femu_slice_from_cstr(unspecified))) ||
+         v->kind == FEMU_JSON_INT64;
+}
+
 static bool parse_json_filter(const femu_json_val_t *jf,
                               femu_arena_t *arena,
                               uint32_t depth,
@@ -5880,10 +5922,13 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     const femu_json_val_t *jfield = femu_json_object_get(jff, femu_slice_from_cstr("field"));
     const femu_json_val_t *jop = femu_json_object_get(jff, femu_slice_from_cstr("op"));
     const femu_json_val_t *jval = femu_json_object_get(jff, femu_slice_from_cstr("value"));
-    if (jfield == NULL || jfield->kind != FEMU_JSON_OBJECT || jop == NULL ||
-        jop->kind != FEMU_JSON_STRING || jval == NULL) {
-      return false;
+    if (jfield == NULL) return fs_decode_refuse(FS_DECODE_EMPTY_PATH);
+    if (jfield->kind != FEMU_JSON_OBJECT) return false;
+    if (jop == NULL || fs_json_enum_unspecified(jop, "OPERATOR_UNSPECIFIED")) {
+      return fs_decode_refuse("Unknown FieldFilter operator.");
     }
+    if (jop->kind != FEMU_JSON_STRING) return false;
+    if (jval == NULL) return fs_decode_refuse("Cannot convert firestore.v1.Value with type unset.");
     const femu_json_val_t *jfp = femu_json_object_get(jfield, femu_slice_from_cstr("fieldPath"));
     if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) return false;
     if (!femu_fs_json_to_value(jval, arena, &out->value)) return false;
@@ -5910,10 +5955,11 @@ static bool parse_json_filter(const femu_json_val_t *jf,
   if (juf != NULL && juf->kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *jfield = femu_json_object_get(juf, femu_slice_from_cstr("field"));
     const femu_json_val_t *jop = femu_json_object_get(juf, femu_slice_from_cstr("op"));
-    if (jfield == NULL || jfield->kind != FEMU_JSON_OBJECT || jop == NULL ||
-        jop->kind != FEMU_JSON_STRING) {
-      return false;
+    if (jfield == NULL) return fs_decode_refuse("Unsupported UnaryFilter operand type (non-FIELD).");
+    if (jop == NULL || fs_json_enum_unspecified(jop, "OPERATOR_UNSPECIFIED")) {
+      return fs_decode_refuse("Unknown UnaryFilter operator.");
     }
+    if (jfield->kind != FEMU_JSON_OBJECT || jop->kind != FEMU_JSON_STRING) return false;
     const femu_json_val_t *jfp = femu_json_object_get(jfield, femu_slice_from_cstr("fieldPath"));
     if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) return false;
     femu_slice_t os = jop->u.str_val;
@@ -5931,7 +5977,10 @@ static bool parse_json_filter(const femu_json_val_t *jf,
   if (jcf != NULL && jcf->kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *jop = femu_json_object_get(jcf, femu_slice_from_cstr("op"));
     const femu_json_val_t *jarr = femu_json_object_get(jcf, femu_slice_from_cstr("filters"));
-    if (jop == NULL || jop->kind != FEMU_JSON_STRING || jarr == NULL || jarr->kind != FEMU_JSON_ARRAY) {
+    if (jop == NULL || fs_json_enum_unspecified(jop, "OPERATOR_UNSPECIFIED")) {
+      return fs_decode_refuse("Unsupported CompositeFilter operator.");
+    }
+    if (jop->kind != FEMU_JSON_STRING || jarr == NULL || jarr->kind != FEMU_JSON_ARRAY) {
       return false;
     }
     if (femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("AND"))) out->kind = FEMU_FILTER_AND;
@@ -5948,6 +5997,7 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     return true;
   }
 
+  if (jff == NULL && juf == NULL && jcf == NULL) return fs_decode_refuse("Unknown Filter type.");
   return false;
 }
 
@@ -6053,16 +6103,16 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
 
   bool count_present = false;
   int64_t count = 0LL;
-  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("offset")), &count_present, &count) ||
-      count < 0LL) {
+  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("offset")), &count_present, &count)) {
     return false;
   }
+  if (count < 0LL) return fs_decode_refuse("offset is negative");
   out->offset = (uint32_t)count;
 
-  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("limit")), &count_present, &count) ||
-      count < 0LL) {
+  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("limit")), &count_present, &count)) {
     return false;
   }
+  if (count < 0LL) return fs_decode_refuse("limit is negative");
   if (count_present) {
     out->has_limit = true;
     out->limit = (uint32_t)count;
@@ -6095,13 +6145,21 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
     const femu_json_val_t *jqv = femu_json_object_get(jfn, femu_slice_from_cstr("queryVector"));
     const femu_json_val_t *jdm = femu_json_object_get(jfn, femu_slice_from_cstr("distanceMeasure"));
     const femu_json_val_t *jflim = femu_json_object_get(jfn, femu_slice_from_cstr("limit"));
-    if (jvf == NULL || jvf->kind != FEMU_JSON_OBJECT || jqv == NULL || jdm == NULL || jflim == NULL) {
-      return false;
-    }
-    const femu_json_val_t *jvfp = femu_json_object_get(jvf, femu_slice_from_cstr("fieldPath"));
-    if (jvfp == NULL || jvfp->kind != FEMU_JSON_STRING || jvfp->u.str_val.len == 0U) return false;
+    /* Production's texts in the reference's order (`decode.rs` decode_find_nearest). */
+    if (jvf != NULL && jvf->kind != FEMU_JSON_OBJECT) return false;
+    const femu_json_val_t *jvfp = jvf != NULL ? femu_json_object_get(jvf, femu_slice_from_cstr("fieldPath")) : NULL;
+    if (jvfp != NULL && jvfp->kind != FEMU_JSON_STRING) return false;
+    if (jvfp == NULL || jvfp->u.str_val.len == 0U) return fs_decode_refuse(FS_DECODE_EMPTY_PATH);
+    if (jqv == NULL) return fs_decode_refuse("Cannot convert firestore.v1.Value with type unset.");
     femu_value_t qvec;
-    if (!femu_fs_json_to_value(jqv, arena, &qvec) || qvec.kind != FEMU_VAL_VECTOR) return false;
+    if (!femu_fs_json_to_value(jqv, arena, &qvec)) return false;
+    if (qvec.kind != FEMU_VAL_VECTOR) return fs_decode_refuse("Query Value must be of type vector.");
+    if (jdm == NULL || (jdm->kind == FEMU_JSON_STRING &&
+                        femu_slice_eq(jdm->u.str_val, femu_slice_from_cstr("DISTANCE_MEASURE_UNSPECIFIED"))) ||
+        (jdm->kind == FEMU_JSON_INT64 && jdm->u.int64_val == 0LL)) {
+      return fs_decode_refuse("Unknown Distance Measure.");
+    }
+    if (jflim == NULL) return fs_decode_refuse(FS_DECODE_NEAREST_LIMIT);
 
     femu_distance_measure_t dm = FEMU_DIST_UNSPECIFIED;
     if (jdm->kind == FEMU_JSON_STRING) {
@@ -6125,7 +6183,7 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
       else if (jlv != NULL && jlv->kind == FEMU_JSON_STRING &&
                !parse_i64_decimal_slice(jlv->u.str_val, &fn_lim)) return false;
     }
-    if (!femu_find_nearest_valid_limit(fn_lim)) return false;
+    if (!femu_find_nearest_valid_limit(fn_lim)) return fs_decode_refuse(FS_DECODE_NEAREST_LIMIT);
 
     out->find_nearest.present = true;
     out->find_nearest.vector_field = svc_arena_dup(arena, jvfp->u.str_val);
@@ -6277,6 +6335,10 @@ static const char *fs_doc_not_found_msg(femu_arena_t *arena, femu_slice_t doc_na
 /* Production's text recorded for `err` by the request being answered (strict only; see `fs_fail`), else `generic`. */
 static const char *fs_err_text(const femu_services_t *svc, femu_svc_err_t err, const char *generic) {
   if (svc != NULL && svc->fs_err_detail != NULL && svc->fs_err_detail_code == err) return svc->fs_err_detail;
+  if (svc != NULL && err == FEMU_SVC_ERR_INVALID_ARGUMENT && s_fs_decode_detail != NULL &&
+      svc->profile.kind == FEMU_PROFILE_STRICT) {
+    return s_fs_decode_detail;
+  }
   return generic;
 }
 
@@ -11350,6 +11412,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   *out_extra_hdr_count = 0U;
   fs_note_request_time(svc, now);
   svc->fs_err_detail = NULL;
+  s_fs_decode_detail = NULL;
 
   femu_qparams_t qp;
   femu_svc_parse_qparams(req->query_raw, arena, &qp);
@@ -13153,7 +13216,7 @@ static bool pb_parse_filter_msg(femu_slice_t pb,
             sp = ssn;
           }
         }
-        if (cop != 1ULL && cop != 2ULL) return false;
+        if (cop != 1ULL && cop != 2ULL) return fs_decode_refuse("Unsupported CompositeFilter operator.");
         out->kind = (cop == 1ULL) ? FEMU_FILTER_AND : FEMU_FILTER_OR;
         femu_query_filter_t *subs = (femu_query_filter_t *)femu_arena_alloc(
             arena, (scnt == 0U ? 1U : scnt) * sizeof(femu_query_filter_t));
@@ -13227,7 +13290,9 @@ static bool pb_parse_filter_msg(femu_slice_t pb,
             sp = ssn;
           }
         }
-        if (out->field_path.len == 0U || !has_val || fop < 1ULL || fop > 10ULL) return false;
+        if (out->field_path.len == 0U) return fs_decode_refuse(FS_DECODE_EMPTY_PATH);
+        if (fop < 1ULL || fop > 10ULL) return fs_decode_refuse("Unknown FieldFilter operator.");
+        if (!has_val) return fs_decode_refuse("Cannot convert firestore.v1.Value with type unset.");
         out->fop = (femu_query_fop_t)fop;
       } else {
         /* `UnaryFilter { 1: Operator op (2..5), 2: FieldReference field }` */
@@ -13263,7 +13328,8 @@ static bool pb_parse_filter_msg(femu_slice_t pb,
             sp = ssn;
           }
         }
-        if (out->field_path.len == 0U || uop < 2ULL || uop > 5ULL) return false;
+        if (out->field_path.len == 0U) return fs_decode_refuse("Unsupported UnaryFilter operand type (non-FIELD).");
+        if (uop < 2ULL || uop > 5ULL) return fs_decode_refuse("Unknown UnaryFilter operator.");
         out->uop = (femu_query_uop_t)uop;
       }
     } else {
@@ -13537,20 +13603,20 @@ static bool pb_parse_structured_query_msg(femu_slice_t pb,
       uint32_t pf = 0U, pl = 0U;
       int32_t lim_v = 0;
       if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)owned.ptr, lim, pos, lim, &pf, &pl) != 0U ||
-          !pb_parse_int32_wrapper(femu_slice_from_bytes(owned.ptr + pf, (size_t)(pl - pf)), &lim_v) ||
-          lim_v < 0) {
+          !pb_parse_int32_wrapper(femu_slice_from_bytes(owned.ptr + pf, (size_t)(pl - pf)), &lim_v)) {
         return false;
       }
+      if (lim_v < 0) return fs_decode_refuse("limit is negative");
       out->has_limit = true;
       out->limit = (uint32_t)lim_v;
       pos = pl;
     } else if (fno == 6U && wt == 0U) {
       uint64_t off_v = 0ULL;
       uint32_t vn = 0U;
-      if (FemuPbWire_pb_read_varint64((uint8_t *)(uintptr_t)owned.ptr, lim, pos, lim, &off_v, &vn) != 0U ||
-          (int32_t)off_v < 0) {
+      if (FemuPbWire_pb_read_varint64((uint8_t *)(uintptr_t)owned.ptr, lim, pos, lim, &off_v, &vn) != 0U) {
         return false;
       }
+      if ((int32_t)off_v < 0) return fs_decode_refuse("offset is negative");
       out->offset = (uint32_t)(int32_t)off_v;
       pos = vn;
     } else if ((fno == 7U || fno == 8U) && wt == 2U) {
@@ -13618,9 +13684,11 @@ static bool pb_parse_structured_query_msg(femu_slice_t pb,
           uint32_t spf = 0U, spl = 0U;
           int32_t fl = 0;
           if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)owned.ptr, lim, sp, pl, &spf, &spl) != 0U ||
-              !pb_parse_int32_wrapper(femu_slice_from_bytes(owned.ptr + spf, (size_t)(spl - spf)), &fl) ||
-              !femu_find_nearest_valid_limit((int64_t)fl)) {
+              !pb_parse_int32_wrapper(femu_slice_from_bytes(owned.ptr + spf, (size_t)(spl - spf)), &fl)) {
             return false;
+          }
+          if (!femu_find_nearest_valid_limit((int64_t)fl)) {
+            return fs_decode_refuse(FS_DECODE_NEAREST_LIMIT);
           }
           out->find_nearest.limit = (uint32_t)fl;
           has_lim = true;
@@ -14271,6 +14339,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
   femu_slice_t rpc = femu_slice_from_bytes(grpc_path.ptr + pfx_len, grpc_path.len - pfx_len);
   uint64_t prev_mut = svc->mutation_seq;
   svc->fs_err_detail = NULL;
+  s_fs_decode_detail = NULL;
 
   femu_cel_auth_t auth;
   bool admin_bypass = false;
@@ -15278,7 +15347,8 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     if (!has_sq || !parse_parent_resource_name(parent_res, &proj, &db, &parent_rel) ||
         !pb_parse_structured_query_msg(sq_pb, parent_rel, arena, &sq)) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid RunQueryRequest";
+      *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT && s_fs_decode_detail != NULL ? s_fs_decode_detail
+                                                                                              : "Invalid RunQueryRequest";
       return true;
     }
 
@@ -15486,7 +15556,9 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     if (!has_saq || !parse_parent_resource_name(parent_res, &proj, &db, &parent_rel) ||
         !pb_parse_structured_agg_query_msg(saq_pb, parent_rel, arena, &sq, aggs, &agg_cnt)) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid RunAggregationQueryRequest";
+      *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT && s_fs_decode_detail != NULL
+                          ? s_fs_decode_detail
+                          : "Invalid RunAggregationQueryRequest";
       return true;
     }
 
