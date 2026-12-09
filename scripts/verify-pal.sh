@@ -167,5 +167,14 @@ verify_kernel "femu_ps_filter" "native/pubsub/femu_ps_filter.c" \
 verify_kernel "femu_ps_label" "native/pubsub/femu_ps_label.c" \
   femu_ps_ranges_contain
 
+# 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (9 kernels)
+INC="$INC -Inative/rtdb"
+verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
+  femu_rtdb_key_byte_forbidden femu_rtdb_key_find_forbidden femu_rtdb_key_int_value femu_rtdb_int_key_cmp femu_rtdb_utf16_rank
+verify_kernel "femu_rtdb_path" "native/rtdb/femu_rtdb_path.c" \
+  femu_rtdb_path_joined_bytes femu_rtdb_within_limit
+verify_kernel "femu_rtdb_push_id" "native/rtdb/femu_rtdb_push_id.c" \
+  femu_rtdb_push_id_increment_random femu_rtdb_push_id_stamp_digits
+
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

@@ -173,6 +173,7 @@ version = "0.1.0"
 dependencies = [
  "fireemu-adapter-functions",
  "fireemu-core-auth",
+ "fireemu-core-database",
  "fireemu-core-events",
  "fireemu-core-firestore",
  "fireemu-core-functions",
@@ -278,6 +279,13 @@ version = "0.79.2"
 dependencies = [
  "fireemu-core-limits",
  "fireemu-core-types",
+]
+
+[[package]]
+name = "fireemu-core-database"
+version = "0.79.2"
+dependencies = [
+ "fireemu-core-rules",
 ]
 
 [[package]]

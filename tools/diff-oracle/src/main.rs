@@ -1,4 +1,5 @@
 mod pubsub;
+mod rtdb;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -3686,8 +3687,10 @@ fn main() {
             run_diff_m6(c_cli);
             run_diff_m7(c_cli);
             pubsub::run_diff_pubsub(c_cli);
+            rtdb::run_diff_rtdb(c_cli);
         }
         "diff-pubsub" => pubsub::run_diff_pubsub(c_cli),
+        "rtdb" => rtdb::run_diff_rtdb(c_cli),
         "bench" => {
             let iters: u64 = args
                 .get(3)
