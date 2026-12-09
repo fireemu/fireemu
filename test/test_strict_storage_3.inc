@@ -45,7 +45,11 @@
   X(test_strict_storage3_public_credentials)    \
   X(test_strict_storage3_xml_delete)            \
   X(test_strict_storage3_emulator_trailing)     \
-  X(test_strict_storage3_range_generation)
+  X(test_strict_storage3_range_generation)      \
+  X(test_strict_storage3_md5_alphabet)          \
+  X(test_strict_storage3_acl_short_entities)    \
+  X(test_strict_storage3_bucket_patch_keeps)    \
+  X(test_strict_storage3_list_many)
 
 #include "femu_storage_glob.h"
 
@@ -3045,5 +3049,90 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_range_generation(void) {
   /* A generation the object never had is a 404, ranged or not. */
   snprintf(target, sizeof(target), S3_B "/o/versions.bin?alt=media&generation=%" PRIu64, current + 1U);
   CHECK(s2_send(&s, "GET", target, k_range, 1U) == 404U && !s2_body_has("ate"));
+  s2_close(&s);
+}
+
+/* --- Edges the final mutation run found untested --- */
+
+/* A declared MD5 is decoded character by character: every class boundary of the alphabet ('0', '9', 'z', '/') decodes
+ * to the digest it names, and a neighbour just outside a class ('@', '[', '`', '{', ':') is no base64 at all. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_md5_alphabet(void) {
+  static const char k_target[] = "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=h.txt";
+  static const char k_md5[] = "ika/1RGmnmmORh03xz9r3Q=="; /* md5("p149") */
+  s2_env_t s;
+  s3_open(&s);
+  s2_hdr_t good[] = {{"Content-MD5", k_md5}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_target, good, 1U, "p149", 4U) == 200U);
+  CHECK(s3_str_is(&s, "md5Hash", k_md5));
+  static const char k_outside[] = {'@', '[', '`', '{', ':'};
+  for (size_t i = 0U; i < sizeof(k_outside); i++) {
+    char bad[sizeof(k_md5)], want[128];
+    memcpy(bad, k_md5, sizeof(k_md5));
+    bad[5] = k_outside[i];
+    s2_hdr_t h[] = {{"Content-MD5", bad}};
+    CHECK(s2_send_body(&s, S2_START, "POST", k_target, h, 1U, "p149", 4U) == 400U);
+    snprintf(want, sizeof(want), "Provided value (%s) is not a base64-encoded 128-bit MD5 hash.", bad);
+    CHECK(s3_str_is(&s, "error.message", want));
+  }
+  s2_close(&s);
+}
+
+/* An ACL entity is a known prefix and at least one character after it. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_acl_short_entities(void) {
+  static const char *const k_short[] = {"user-a", "group-g", "domain-d", "project-owners-p", "project-editors-e",
+                                        "project-viewers-v"};
+  for (size_t i = 0U; i < sizeof(k_short) / sizeof(k_short[0]); i++) {
+    s2_env_t s;
+    char body[96];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    snprintf(body, sizeof(body), "{\"entity\":\"%s\",\"role\":\"READER\"}", k_short[i]);
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", body) == 200U && s3_str_is(&s, "entity", k_short[i]));
+    CHECK(!s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+}
+
+static bool s3_bucket_flags_are(s2_env_t *s, bool ubla, int versioning) {
+  if (s3_call(s, "GET", S3_B, "") != 200U) return false;
+  const femu_json_val_t *u = s3_at(s3_body(s), "iamConfiguration.uniformBucketLevelAccess.enabled");
+  const femu_json_val_t *v = s3_at(s3_body(s), "versioning.enabled");
+  if (u == NULL || u->kind != FEMU_JSON_BOOL || u->u.bool_val != ubla) return false;
+  if (versioning < 0) return v == NULL;
+  return v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val == (versioning > 0);
+}
+
+/* A bucket PATCH changes only the settings it names: uniform access and versioning each keep their value across a
+ * patch of the other, and an explicit `false` reads back as `false`. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_patch_keeps(void) {
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "x");
+  CHECK(s3_bucket_flags_are(&s, false, -1));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}") == 200U);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, true, 1));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, false, 1));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":false}}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, false, 0));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, false, 0));
+  s2_close(&s);
+}
+
+/* A strict listing of more names than the first scan buffer holds (32) keeps every name, in order. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_list_many(void) {
+  s2_env_t s;
+  s3_open(&s);
+  char want[40 * 8] = "";
+  size_t at = 0U;
+  for (unsigned i = 0U; i < 40U; i++) {
+    char name[16];
+    snprintf(name, sizeof(name), "n%02u", i);
+    (void)s3_upload(&s, name, "x");
+    at += (size_t)snprintf(want + at, sizeof(want) - at, "%s%s", i == 0U ? "" : ",", name);
+  }
+  CHECK(s3_call(&s, "GET", S3_B "/o", "") == 200U && s3_names_are(&s, "items", want));
   s2_close(&s);
 }
