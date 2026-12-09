@@ -21,3 +21,4 @@ test_mut_storage_resumable_chunks
 test_mut_storage_serve_bounds
 test_mut_storage_documents
 test_mut_storage_media_disposition
+test_mut_storage_fb_session_states

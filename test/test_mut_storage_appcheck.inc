@@ -23,7 +23,8 @@
   X(test_mut_storage_resumable_chunks)           \
   X(test_mut_storage_serve_bounds)               \
   X(test_mut_storage_documents)                  \
-  X(test_mut_storage_media_disposition)
+  X(test_mut_storage_media_disposition)          \
+  X(test_mut_storage_fb_session_states)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -2306,6 +2307,66 @@ static FEMU_TEST_NOINLINE void test_mut_storage_media_disposition(void) {
       CHECK(false);
     }
   }
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Firebase resumable session states: a cancelled session reports `cancelled`, a non-string contentType in the
+ * document leaves the header's, and a finalize the rules refuse answers 403 with a single `final` status and stays
+ * refused. */
+static FEMU_TEST_NOINLINE void test_mut_storage_fb_session_states(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char id[128], hv[64];
+
+  snprintf(id, sizeof(id), "%s", mst_fb_start(&w, "sc", NULL, femu_slice_from_cstr(""), ""));
+  CHECK(id[0] != '\0');
+  CHECK(mst_fb_command(&w, "sc", id, "cancel", NULL) == 200U);
+  CHECK(mst_fb_command(&w, "sc", id, "query", NULL) == 200U);
+  CHECK(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)) != NULL && strcmp(hv, "cancelled") == 0);
+  CHECK(mst_fb_command(&w, "sc", id, "upload, finalize", "x") == 400U);
+
+  snprintf(id, sizeof(id), "%s",
+           mst_fb_start(&w, "sn", "X-Goog-Upload-Header-Content-Type", femu_slice_from_cstr("text/b"),
+                        "{\"contentType\":5}"));
+  CHECK(id[0] != '\0');
+  CHECK(mst_fb_command(&w, "sn", id, "upload, finalize", "x") == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"text/b\""));
+
+  static const char k_deny[] =
+      "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n"
+      "    match /{all=**} { allow read: if true; allow write: if request.auth == null; }\n  }\n}\n";
+  CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(k_deny), NULL, NULL) == FEMU_CEL_OK);
+  {
+    femu_http_header_t h[3] = {{femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("resumable")},
+                               {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("start")},
+                               {femu_slice_from_cstr("Authorization"),
+                                femu_slice_from_cstr("Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1MSIsImF1ZCI6Im90aGVyIn0.")}};
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=sd", h, 3U, femu_slice_from_cstr("")) == 200U);
+    CHECK(sp_header(&w, "x-gupload-uploadid", id, sizeof(id)) != NULL);
+    femu_http_header_t f[3] = {{femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("upload, finalize")},
+                               {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("0")}, h[2]};
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", mf_fmt("name=sd&upload_id=%s", id), f, 3U, femu_slice_from_cstr("x")) ==
+          403U);
+    {
+      size_t statuses = 0U;
+      for (size_t i = 0U; i < w.xhc; i++) {
+        statuses += femu_slice_eq(w.xh[i].name, femu_slice_from_cstr("x-goog-upload-status")) ? 1U : 0U;
+      }
+      CHECK(statuses == 1U);
+      CHECK(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)) != NULL && strcmp(hv, "final") == 0);
+    }
+    f[0].value = femu_slice_from_cstr("finalize");
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", mf_fmt("name=sd&upload_id=%s", id), f, 3U, femu_slice_from_cstr("")) ==
+          403U);
+    CHECK(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)) != NULL && strcmp(hv, "final") == 0);
+  }
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/sd", "", NULL, NULL, NULL) == 404U);
+
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
