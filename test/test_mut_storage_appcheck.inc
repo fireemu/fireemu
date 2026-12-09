@@ -22,7 +22,8 @@
   X(test_mut_storage_tokens_and_routes)          \
   X(test_mut_storage_resumable_chunks)           \
   X(test_mut_storage_serve_bounds)               \
-  X(test_mut_storage_documents)
+  X(test_mut_storage_documents)                  \
+  X(test_mut_storage_media_disposition)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -2264,6 +2265,47 @@ static FEMU_TEST_NOINLINE void test_mut_storage_documents(void) {
     CHECK(femu_slice_eq(w.body, femu_slice_from_cstr(want)));
   }
 
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* The Content-Disposition of a media download: the stored value up to its own `; filename*=` (found even at the very
+ * end), or `attachment`, then the RFC 5987 base name of the object. */
+static FEMU_TEST_NOINLINE void test_mut_storage_media_disposition(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  static const struct {
+    const char *name;     /* Percent-encoded for the query */
+    const char *stored;   /* NULL: none */
+    const char *want;
+  } k_rows[] = {
+      {"ab", NULL, "attachment; filename*=ab"},
+      {"d%2Fab", NULL, "attachment; filename*=ab"},
+      {"ab", "i", "i; filename*=ab"},
+      {"ab", "x; filename*=", "x; filename*=ab"},
+      {"ab", "x; filename*=old", "x; filename*=ab"},
+      {"ab", "; filename*=", "; filename*=ab"},
+      {"ab", "x; filename*", "x; filename*; filename*=ab"},
+  };
+  char hv[128];
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", mf_fmt("uploadType=media&name=%s", k_rows[i].name), NULL,
+                  "text/plain", "m") == 200U);
+    if (k_rows[i].stored != NULL) {
+      CHECK(sp_text(&w, "PATCH", mf_fmt("/storage/v1/b/b1/o/%s", k_rows[i].name), "", NULL, "application/json",
+                    mf_fmt("{\"contentDisposition\":\"%s\"}", k_rows[i].stored)) == 200U);
+    }
+    CHECK(sp_text(&w, "GET", mf_fmt("/storage/v1/b/b1/o/%s", k_rows[i].name), "alt=media", NULL, NULL, NULL) == 200U);
+    bool ok = sp_header(&w, "content-disposition", hv, sizeof(hv)) != NULL && strcmp(hv, k_rows[i].want) == 0;
+    if (!ok) {
+      fprintf(stderr, "disposition row %zu: %s\n", i, hv);
+      CHECK(false);
+    }
+  }
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
