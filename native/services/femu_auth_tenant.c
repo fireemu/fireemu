@@ -561,7 +561,8 @@ void auth_session_epoch_text(const femu_services_t *svc, char out[65]) {
 static bool tn_epoch_claim_holds(const femu_services_t *svc, const femu_json_val_t *claims, const char want[65]) {
   const femu_json_val_t *fb = claims != NULL && claims->kind == FEMU_JSON_OBJECT ? femu_json_object_get(claims, femu_slice_from_cstr("firebase")) : NULL;
   const femu_json_val_t *got = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? femu_json_object_get(fb, femu_slice_from_cstr("fireemu_session_epoch")) : NULL;
-  if (got == NULL) return svc->profile.kind != FEMU_PROFILE_STRICT;
+  /* A signed token carries no claim: a reset or a restore retires the key that signed it (`femu_services_reset_all`). */
+  if (got == NULL) return svc->profile.kind != FEMU_PROFILE_STRICT || svc->profile.id_token_signing_session_rsa;
   if (got->kind != FEMU_JSON_STRING || got->u.str_val.len != 64U) return false;
   uint8_t diff = 0U;
   for (size_t i = 0U; i < 64U; i++) diff |= (uint8_t)(got->u.str_val.ptr[i] ^ (uint8_t)want[i]);

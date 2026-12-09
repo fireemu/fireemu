@@ -403,6 +403,8 @@ bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *t
 bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before);
 /* The store that replaces the project's at a reset (`checkpoint` NULL) or a restore, with that history in it, built
  * before anything is replaced; `false` leaves the service as it was. Published with `femu_btree_adopt_fork`. */
+/* Strict: retires the key the session signs its tokens with (a reset or a restore); the next request draws another. */
+void femu_auth_retire_session_key(femu_services_t *svc);
 bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next);
 /* The session epoch of the running scope (the project, or the tenant the request is in) as an ID token names it in
  * `firebase.fireemu_session_epoch`: 64 hex digits and a NUL. A reset and a restore start another epoch. */

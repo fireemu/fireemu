@@ -9,6 +9,7 @@
   X(test_strict_auth_4_history_write_failure) \
   X(test_strict_auth_4_session_epoch)         \
   X(test_strict_auth_4_restore_revives_tenant) \
+  X(test_strict_auth_4_session_epoch_signed)  \
   X(test_strict_auth_4_one_derivation)        \
   X(test_strict_auth_4_refresh_tampering)     \
   X(test_strict_auth_4_refresh_tampering_table) \
@@ -307,6 +308,109 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_restore_revives_tenant(void) {
     CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, sa2_refresh_body(&e, held_rt)), "TENANT_DELETED"));
     sac_close(&e);
   }
+}
+
+/* The `kid` of a signed token's header (16 hex digits), copied out of the arena. */
+static void sa4_kid(sac_env_t *e, const char *tok, char out[17]) {
+  const char *header = sa2_jwt(&e->arena, tok).header;
+  const char *at = strstr(header, "\"kid\":\"");
+  CHECK(at != NULL && strlen(at + 7) >= 17U && at[7 + 16] == '"');
+  memcpy(out, at + 7, 16U);
+  out[16] = '\0';
+}
+
+/* A session that signs its tokens (`auth.idTokenSigning: session-rsa`) writes production's claims and nothing more:
+   no `fireemu_session_epoch` (the reference's `exec` sessions omit it too, claims.rs 347; the strict comparisons
+   AUTH-CREDENTIAL and AUTH-TENANT-BLOCKING compare every claim), and its `kid` is the key's (signing.rs `RsaSigner`).
+   What ends with a reset or a restore is the key: the next request draws another, so a token from before either no
+   longer verifies, exactly as under the unsigned strict profile. */
+static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch_signed(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  e.svc.profile.id_token_signing_session_rsa = true;
+  const char *a = sat_create(&e, kSa4Tenant);
+  const char *b = sat_create(&e, kSa4Tenant);
+  const char *rt_p = NULL, *rt_a = NULL;
+  sa4_admin_create(&e, NULL, "victim", "v@example.com");
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+  const char *tok_p = sa2_member(&e, "idToken");
+  rt_p = sa2_member(&e, "refreshToken");
+  const char *tok_a = sa3_victim(&e, a, "victim", "v@example.com", &rt_a);
+  const char *tok_b = sa3_victim(&e, b, "victim", "v@example.com", NULL);
+  /* Production's claims only, RS256, and the key's 16-digit kid in every scope. */
+  CHECK(strstr(sa2_jwt(&e.arena, tok_p).claims, "fireemu") == NULL && strstr(sa2_jwt(&e.arena, tok_a).claims, "fireemu") == NULL);
+  CHECK(strstr(sa2_jwt(&e.arena, tok_p).header, "\"alg\":\"RS256\"") != NULL);
+  CHECK(strstr(sa2_jwt(&e.arena, tok_p).header, "fireemu") == NULL && strstr(sa2_jwt(&e.arena, tok_p).header, "epoch") == NULL);
+  char kid_p[17], kid_a[17], kid_b[17], kid_next[17];
+  sa4_kid(&e, tok_p, kid_p);
+  sa4_kid(&e, tok_a, kid_a);
+  sa4_kid(&e, tok_b, kid_b);
+  CHECK(strcmp(kid_p, kid_a) == 0 && strcmp(kid_p, kid_b) == 0 && strcmp(kid_p, e.svc.auth_session_kid) == 0);
+  CHECK(strspn(kid_p, "0123456789abcdef") == 16U);
+  /* Another token of the same scope carries the same kid. */
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", a)) == 200U);
+  sa4_kid(&e, sa2_member(&e, "idToken"), kid_next);
+  CHECK(strcmp(kid_next, kid_a) == 0);
+  /* Each is taken in its own scope; the callable verifier takes the project's (never a tenant's). */
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U && sa4_callable(&e, tok_p));
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 200U && !sa4_callable(&e, tok_a));
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_b, b)) == 200U);
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, b)) == 400U);
+  /* A changed header no longer verifies (the signature covers it). */
+  {
+    const char *dot = strchr(tok_p, '.');
+    char header[160];
+    snprintf(header, sizeof(header), "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"%s\"}", kid_a);
+    femu_slice_t b64;
+    CHECK(femu_base64url_encode(femu_slice_from_cstr(header), &e.arena, &b64) == FEMU_CRYPTO_OK);
+    char *swapped = (char *)femu_arena_alloc(&e.arena, b64.len + strlen(dot) + 1U);
+    CHECK(swapped != NULL);
+    memcpy(swapped, b64.ptr, b64.len);
+    memcpy(swapped + b64.len, dot, strlen(dot) + 1U);
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, swapped, NULL)), "INVALID_ID_TOKEN"));
+  }
+  /* A restore of this very state: the accounts are the same, the tokens from before it are refused, the refresh
+     tokens the checkpoint held renew, and the new tokens carry another kid. */
+  CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U);
+  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)), "INVALID_ID_TOKEN"));
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 400U && !sac_has(&e, "localId"));
+  CHECK(!sa4_callable(&e, tok_p) && !sa4_callable(&e, tok_a));
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_p)) == 200U);
+  const char *tok_p2 = sa2_member(&e, "id_token");
+  sa4_kid(&e, tok_p2, kid_next);
+  CHECK(strcmp(kid_next, kid_p) != 0 && strcmp(kid_next, e.svc.auth_session_kid) == 0);
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p2, NULL)) == 200U && sa4_callable(&e, tok_p2));
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_a)) == 200U);
+  const char *tok_a2 = sa2_member(&e, "id_token");
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, a)) == 200U);
+  /* A deleted tenant's token is no token of the project or of another tenant. */
+  sa4_delete_tenant(&e, a);
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, NULL)) == 400U && !sac_has(&e, "localId"));
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, b)) == 400U && !sac_has(&e, "localId"));
+  /* A reset, and the same account made again: the earlier token is not the new account's. */
+  CHECK(femu_services_reset_all(&e.svc));
+  sa4_admin_create(&e, NULL, "victim", "v@example.com");
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_p2, NULL)), "INVALID_ID_TOKEN"));
+  CHECK(!sa4_callable(&e, tok_p2));
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, sa2_member(&e, "idToken"), NULL)) == 200U);
+  sac_close(&e);
+
+  /* The emulator profile's signed tokens keep the key's own kid across a reset (unchanged). */
+  sat_open(&e, SAC_EMULATOR);
+  e.svc.profile.id_token_signing_session_rsa = true;
+  sa4_admin_create(&e, NULL, "victim", "v@example.com");
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+  sa4_kid(&e, sa2_member(&e, "idToken"), kid_p);
+  CHECK(strcmp(kid_p, e.svc.auth_session_kid) == 0);
+  CHECK(femu_services_reset_all(&e.svc));
+  sa4_admin_create(&e, NULL, "victim", "v@example.com");
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+  sa4_kid(&e, sa2_member(&e, "idToken"), kid_a);
+  CHECK(strcmp(kid_a, kid_p) == 0);
+  sac_close(&e);
 }
 
 /* --- S3: The Work of One Request --- */

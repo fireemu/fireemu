@@ -550,6 +550,8 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   (void)femu_btree_restore(&svc->auth_store, name);
   femu_btree_adopt_fork(&svc->auth_store, &auth_next);
   svc->auth_session_epoch++; /* ID tokens issued before a restore stop verifying (store.rs `restore_into`) */
+  void femu_auth_retire_session_key(femu_services_t *svc); /* femu_auth_session.c */
+  femu_auth_retire_session_key(svc);
   (void)femu_btree_restore(&svc->storage_store, name);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = svc->snap_uid_seq[slot];
@@ -619,6 +621,8 @@ bool femu_services_reset_all(femu_services_t *svc) {
   (void)femu_btree_reset_state(&svc->auth_store);
   femu_btree_adopt_fork(&svc->auth_store, &auth_next);
   svc->auth_session_epoch++; /* ID tokens issued before a reset stop verifying (store.rs `clear`) */
+  void femu_auth_retire_session_key(femu_services_t *svc); /* femu_auth_session.c */
+  femu_auth_retire_session_key(svc);
   (void)femu_btree_reset_state(&svc->storage_store);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = 1ULL;

@@ -19,6 +19,8 @@
      C版のトークンは状態を持たないMACなので区別できない。参照との差として残っている）。
    - リセット・復元より前に発行されたIDトークンは通らない。strictのIDトークンはセッションの期（epoch、
      firebase.fireemu_session_epoch）を持ち、リセットと復元のたびに期が進む（femu_services_t.auth_session_epoch）。
+     署名するセッション（auth.idTokenSigning: session-rsa）のトークンはクレームを本番と同じに保つので期を持たず、
+     リセットと復元のたびに署名鍵を捨てて引き直す（femu_auth_retire_session_key）。期が進むことと同じに写す。
      Epochs = FALSE は期を見ない設計（修正前の実装、emulatorプロファイル）の比較用。
    履歴の書き込みはメモリ確保に失敗しうる。実装（femu_auth_tenant_stage_replacement）は置き換え後の店を先に作り、
    履歴まで書けたときだけ差し替えるので、失敗は何も変えない（ReplaceFails）。Atomic = FALSE は店を先に置き換えて

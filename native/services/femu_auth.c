@@ -1057,8 +1057,9 @@ static bool issue_user_tokens(const femu_services_t *svc,
     }
     /* Strict: the session epoch the token was issued in (`IdTokenClaims`, `firebase.fireemu_session_epoch`). A reset
      * or a restore starts another, and the token is refused from then on. The emulator profile's tokens keep their
-     * shape and carry none. */
-    if (strict) {
+     * shape and carry none. Neither does a signed token: its claims are production's, and a reset or a restore
+     * retires the key that signed it instead (`femu_services_reset_all`, `femu_services_restore`). */
+    if (strict && !svc->profile.id_token_signing_session_rsa) {
       char session_epoch[65];
       auth_session_epoch_text(svc, session_epoch);
       (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
