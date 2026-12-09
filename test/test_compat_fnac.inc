@@ -8,6 +8,7 @@
   X(test_compat_fnac_stream_progress_and_abort)  \
   X(test_compat_fnac_stream_refusals_and_limits) \
   X(test_compat_fnac_accept_event_stream_rule)   \
+  X(test_compat_fnac_stream_policy_pairwise)     \
   X(test_compat_fnac_admin_verify_verdicts)      \
   X(test_compat_fnac_admin_verify_frames)        \
   X(test_compat_fnac_admin_verify_through_runner) \
@@ -174,6 +175,8 @@ static const char kFnacIndexMjs[] =
     "  res.write('data: first\\n\\n');\n"
     "  gate.sse = () => res.end('data: second\\n\\n');\n"
     "});\n"
+    "export const events1 = (req, res) => events(req, res);\n"
+    "events1.__femuTrigger = { generation: 1, trigger: { type: 'http', callable: false } };\n"
     "export const big = http((req, res) => {\n"
     "  res.setHeader('content-type', 'text/event-stream');\n"
     "  const chunk = Buffer.alloc(1024 * 1024, 'a');\n"
@@ -570,6 +573,87 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_accept_event_stream_rule(void) {
     CHECK(strstr(m7_http_body((const uint8_t *)side), "\"released\":true") != NULL);
     (void)fnac_read(&srv, fd, resp, sizeof(resp), got, NULL, 10000, &eof);
     CHECK(eof && strstr(resp, "data: second") != NULL);
+    close(fd);
+  }
+  fnac_stop(&srv, fn_dir);
+}
+
+/* Which exchanges stream, over the pairwise table of kind x generation x `Accept` x method (PICT model
+ * `stream_policy.pict`, required rows in `stream_policy.seed.tsv`, the first seven rows here). A second-generation
+ * callable streams for exactly `Accept: text/event-stream` and never on its preflight; a first-generation callable
+ * refuses that header (the SDK's `Unsupported Accept header`); a second-generation HTTP function streams for any
+ * `Accept` that names an event stream with a `q` above zero, on any method; a first-generation one never does. */
+static FEMU_TEST_NOINLINE void test_compat_fnac_stream_policy_pairwise(void) {
+  static const struct {
+    bool callable;
+    unsigned generation;
+    const char *accept; /* NULL: none */
+    const char *method;
+  } k_rows[] = {
+      {true, 2U, "text/event-stream", "POST"},
+      {false, 2U, "text/event-stream", "POST"},
+      {true, 1U, "text/event-stream", "POST"},
+      {true, 2U, "text/event-stream", "OPTIONS"},
+      {false, 2U, "text/event-stream;q=0", "POST"},
+      {true, 2U, NULL, "POST"},
+      {false, 1U, "text/event-stream", "POST"},
+      {false, 1U, NULL, "OPTIONS"},
+      {true, 2U, "Text/Event-Stream", "POST"},
+      {false, 2U, "application/json, text/event-stream", "POST"},
+      {true, 1U, "application/json, text/event-stream", "OPTIONS"},
+      {false, 1U, "Text/Event-Stream", "OPTIONS"},
+      {true, 1U, "text/event-stream;q=0", "OPTIONS"},
+  };
+  char fn_dir[256];
+  femu_server_t srv;
+  if (!fnac_start(&srv, fn_dir, sizeof(fn_dir))) return;
+  const uint16_t fport = srv.bound_functions_port;
+  static char req[2048], resp[65536], side[8192];
+  static const char kRelease[] = "GET /demo-fnac/us-central1/release HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    char accept[128] = "";
+    if (k_rows[i].accept != NULL) snprintf(accept, sizeof(accept), "Accept: %s\r\n", k_rows[i].accept);
+    const char *target = k_rows[i].callable ? (k_rows[i].generation == 2U ? "streamer" : "v1call")
+                                            : (k_rows[i].generation == 2U ? "events" : "events1");
+    static const char k_body[] = "{\"data\":{}}";
+    bool post = strcmp(k_rows[i].method, "POST") == 0;
+    int n = snprintf(req, sizeof(req),
+                     "%s /demo-fnac/us-central1/%s HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:5173\r\n%s"
+                     "%sContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     k_rows[i].method, target, accept, post ? "Content-Type: application/json\r\n" : "",
+                     post ? strlen(k_body) : 0U, post ? k_body : "");
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    bool sse_exact = k_rows[i].accept != NULL && strcmp(k_rows[i].accept, "text/event-stream") == 0;
+    if (k_rows[i].callable) {
+      size_t rlen = fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+      const char *body = m7_http_body((const uint8_t *)resp);
+      if (fnac_dechunk(resp, rlen, side, sizeof(side)) == 1) body = side;
+      if (!post) {
+        CHECK(fnac_status(resp) == 204U); /* The preflight never streams */
+      } else if (k_rows[i].generation == 1U && sse_exact) {
+        CHECK(fnac_status(resp) == 400U && strstr(body, "Unsupported Accept header 'text/event-stream'") != NULL);
+      } else if (k_rows[i].generation == 2U && sse_exact) {
+        static const char k_first[] = "data: {\"message\":{\"ordinal\":1}}\n\n";
+        CHECK(fnac_status(resp) == 200U && strncmp(body, k_first, sizeof(k_first) - 1U) == 0);
+      } else {
+        CHECK(fnac_status(resp) == 200U && strncmp(body, "{\"result\":", 10U) == 0);
+      }
+      continue;
+    }
+    bool progressive = k_rows[i].generation == 2U && k_rows[i].accept != NULL && strstr(k_rows[i].accept, "q=0") == NULL;
+    int fd = m7_connect_loopback(fport);
+    m7_send_all(&srv, fd, req, (size_t)n);
+    bool eof = false;
+    size_t got = fnac_read(&srv, fd, resp, sizeof(resp), 0U, "data: first", 400, &eof);
+    if (progressive) {
+      CHECK(strstr(resp, "data: first") != NULL);
+    } else {
+      CHECK(got == 0U);
+    }
+    (void)fnac_exchange(&srv, fport, kRelease, side, sizeof(side));
+    CHECK(strstr(m7_http_body((const uint8_t *)side), "\"released\":true") != NULL);
+    (void)fnac_read(&srv, fd, resp, sizeof(resp), got, NULL, 10000, &eof);
+    CHECK(eof && fnac_status(resp) == 200U && strstr(resp, "data: second") != NULL);
     close(fd);
   }
   fnac_stop(&srv, fn_dir);
