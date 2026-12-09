@@ -1376,10 +1376,46 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
     (void)femu_services_handle_put_rules(
         &srv->services, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+    /* Reference `control.rs` 1125: a loaded ruleset answers `{"loaded":true}`. */
+    if (st_code == 200U) rbody = femu_slice_from_cstr("{\"loaded\":true}");
     send_http1_slice(srv, c, st_code, st_reason, st_ct, NULL, 0U, rbody, ka);
     if (st_code == 200U) {
       notify_active_h2_listen_streams(srv, c);
     }
+    return;
+  }
+
+  if (femu_slice_eq(m, femu_slice_from_cstr("GET")) && femu_slice_eq(p, femu_slice_from_cstr("/v1/rules"))) {
+    /* Reference `control.rs` 1110: `{"loaded": r.is_loaded(), "source": r.source}`, the source null while none is
+     * loaded. */
+    const femu_services_t *svc = &srv->services;
+    bool loaded = svc->active_rules != NULL && svc->active_rules_source != NULL;
+    femu_slice_t source = femu_slice_from_cstr("null");
+    femu_json_val_t text;
+    memset(&text, 0, sizeof(text));
+    text.kind = FEMU_JSON_STRING;
+    if (loaded) {
+      text.u.str_val = femu_slice_from_bytes((const uint8_t *)svc->active_rules_source, svc->active_rules_source_len);
+    }
+    size_t cap = 0U;
+    uint8_t *out = NULL;
+    if (!loaded || femu_json_write(&text, &srv->scratch_arena, &source) == FEMU_JSON_OK) {
+      cap = source.len + 48U;
+      out = (uint8_t *)femu_arena_alloc(&srv->scratch_arena, cap);
+    }
+    if (out == NULL) {
+      send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+      return;
+    }
+    static const char k_head_loaded[] = "{\"loaded\":true,\"source\":";
+    static const char k_head_none[] = "{\"loaded\":false,\"source\":";
+    const char *head = loaded ? k_head_loaded : k_head_none;
+    size_t head_len = strlen(head);
+    memcpy(out, head, head_len);
+    memcpy(out + head_len, source.ptr, source.len);
+    out[head_len + source.len] = (uint8_t)'}';
+    send_http1_slice(srv, c, 200U, "OK", "application/json", NULL, 0U,
+                     femu_slice_from_bytes(out, head_len + source.len + 1U), ka);
     return;
   }
 
