@@ -15494,14 +15494,16 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_project_config(void) {
       {"updateMask=mfa.enabledProviders", "{\"mfa\":{\"enabledProviders\":[]}}", "\"message\":\"INVALID_ARGUMENT\""},
       {"updateMask=mfa..state", "{}", "\"message\":\"INVALID_ARGUMENT\""},
       {"updateMask=mfa&updateMask=mfa", "{\"mfa\":null}", "\"message\":\"INVALID_ARGUMENT\""},
-      {"updateMask=quota", "{\"quota\":{}}", "\"message\":\"INVALID_ARGUMENT\""},
-      {"", "{\"mfa\":{\"state\":\"ENABLED\"},\"unknownMember\":1}", "\"message\":\"INVALID_ARGUMENT\""},
+      {"", "{\"mfa\":{\"state\":\"ENABLED\"},\"unknownMember\":1}",
+       "Invalid JSON payload received. Unknown name \\\"unknownMember\\\" at 'config': Cannot find field."},
   };
   for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
     CHECK(al_req_q(&c, "PATCH", kConfig, kRefused[i].query, kRefused[i].body) == 400U);
     CHECK(al_has(&c, kRefused[i].want));
   }
   CHECK(al_req_q(&c, "GET", kConfig, "", "") == 200U && al_body_is(&c, kEnabled));
+  /* A masked `quota` is a known field; an empty value changes nothing (`project_config_management`). */
+  CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=quota", "{\"quota\":{}}") == 200U && al_body_is(&c, kEnabled));
 
   /* 4. A masked `mfa.state` changes only the state; a body without one leaves the value as it is. */
   CHECK(al_req_q(&c, "PATCH", kConfig, "updateMask=mfa.state", "{\"mfa\":{\"state\":\"MANDATORY\",\"enabledProviders\":[]}}") ==

@@ -1733,7 +1733,8 @@ static FEMU_TEST_NOINLINE void test_mut_auth_project_config(void) {
       {"updateMask=signIn", "{\"signIn\":{\"allowDuplicateEmails\":false}}", 200U},
       {"updateMask=signIn.allowDuplicateEmails", "{\"signIn\":{\"allowDuplicateEmails\":false}}", 200U},
       {"updateMask=signIn,signIn", "{\"signIn\":{\"allowDuplicateEmails\":false}}", 200U},
-      {"updateMask=x", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
+      /* An unknown field in the mask is dropped (`known_writable_path`), so nothing is written. */
+      {"updateMask=x", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 200U},
       {"updateMask=signIn,", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
       {"updateMask=,signIn", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
       {"updateMask=signIn.", "{\"signIn\":{\"allowDuplicateEmails\":true}}", 400U},
