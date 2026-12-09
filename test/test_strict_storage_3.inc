@@ -3219,7 +3219,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_version_cursor_units(void) {
   CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("i:18446744073709551615:n"), &c) &&
         c.generation == UINT64_MAX);
   static const char *const k_refused[] = {"",   "p",    "i",    "i:",   "i:5",  "i::n", "i:+:n",
-                                          "i:1/:n", "i:-1:n", "i:18446744073709551616:n", "x:1:n", "i:99999999999999999999:n"};
+                                          "i:1/:n", "i:/:n", "i:-1:n", "i:18446744073709551616:n", "x:1:n", "i:99999999999999999999:n"};
   for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
     CHECK(!femu_st_version_cursor_parse(femu_slice_from_cstr(k_refused[i]), &c));
   }
@@ -3297,6 +3297,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_glob_units(void) {
   CHECK(!s3_glob("\xf0\x9f\x8c\xb8", "\xf0\x9f\x8c\xba"));     /* 🌸, 🌺 */
   CHECK(s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "\xe3\x82\xa2")); /* [ぁ-語] holds ア */
   CHECK(!s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "a"));
+  CHECK(s3_glob("[a-\xd0\xa8]", "b") && !s3_glob("[a-\xd0\xa8]", "\xd1\x89")); /* [a-Ш] holds b, not щ */
   /* The message buffer: untouched with no room, emptied with room for the terminator only. */
   char msg[4] = {'X', 'X', 'X', 'X'};
   CHECK(!femu_st_glob_refusal(femu_slice_from_cstr("a"), msg, 0U) && msg[0] == 'X');
