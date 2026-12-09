@@ -26,7 +26,8 @@
   X(test_mut_server_h2_held_all_slots) \
   X(test_mut_server_h2_stream_window_update) \
   X(test_mut_server_h2_bidi_content_length) \
-  X(test_mut_server_answer_in_same_turn)
+  X(test_mut_server_answer_in_same_turn) \
+  X(test_mut_server_fn_app_check_refusal_names)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1415,4 +1416,72 @@ static FEMU_TEST_NOINLINE void test_mut_server_answer_in_same_turn(void) {
     CHECK(ms_active_conns(&srv) == 0U);
   }
   femu_server_destroy(&srv);
+}
+
+/* --- `rt_refuse_callable_app_check`: the names in the startup error --- */
+
+/* Runs `femu_server_init` with a fake worker whose hello lists `fns` (JSON objects) under App Check and stores what it
+ * wrote on stderr in `err`; returns whether the server started. */
+static bool ms_init_capturing_stderr(const char *fns, char *err, size_t err_cap) {
+  char hello[4096];
+  snprintf(hello, sizeof(hello),
+           "{\"type\":\"hello\",\"runner\":\"node\",\"httpPort\":9,\"manifest\":{\"functions\":[%s]},"
+           "\"appCheck\":{\"instrumentation\":\"ok\"}}",
+           fns);
+  ms_fake_fn_t f;
+  ms_fake_fn_setup(&f, hello, false);
+  char path[384];
+  snprintf(path, sizeof(path), "%s/stderr.txt", f.dir);
+  int cap = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+  CHECK(cap >= 0);
+  fflush(stderr);
+  int saved = dup(STDERR_FILENO);
+  CHECK(saved >= 0 && dup2(cap, STDERR_FILENO) == STDERR_FILENO);
+  femu_server_t srv;
+  bool ok = ms_fake_fn_init(&srv, &f, "demo-ac", k_ac_config);
+  fflush(stderr);
+  CHECK(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+  close(saved);
+  if (ok) femu_server_destroy(&srv);
+  ssize_t n = pread(cap, err, err_cap - 1U, 0);
+  err[n > 0 ? (size_t)n : 0U] = '\0';
+  close(cap);
+  (void)unlink(path);
+  ms_fake_fn_cleanup(&f);
+  return ok;
+}
+
+#define MS_FN_UNDETERMINED(name)                                                                                    \
+  "{\"name\":\"" name "\",\"region\":\"us-central1\",\"generation\":2,\"trigger\":{\"type\":\"http\","             \
+  "\"callable\":true,\"enforceAppCheck\":\"undetermined\"}}"
+
+/* The refusal names every callable whose App Check options are undetermined, in manifest order; names that do not fit
+ * the message are cut at 95 characters, and a name exactly as long as the room left is cut too. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_app_check_refusal_names(void) {
+  static char err[4096];
+  static const char kPrefix[] = "consumeAppCheckToken could not be determined for callable(s) ";
+  static const char kSuffix[] = "; App Check for callables fails closed rather than assuming false";
+  char want[512];
+
+  CHECK(!ms_init_capturing_stderr(MS_FN_UNDETERMINED("first") "," MS_FN_HTTP("plain", "us-central1") ","
+                                  MS_FN_UNDETERMINED("second"), err, sizeof(err)));
+  snprintf(want, sizeof(want), "%sfirst, second%s", kPrefix, kSuffix);
+  CHECK(strstr(err, want) != NULL);
+
+  /* Three 40-character names: the third does not fit (95 = 40 + 2 + 40 + 2 + 11). */
+#define MS_N40(c) c "123456789012345678901234567890123456789"
+  CHECK(!ms_init_capturing_stderr(MS_FN_UNDETERMINED(MS_N40("a")) "," MS_FN_UNDETERMINED(MS_N40("b")) ","
+                                  MS_FN_UNDETERMINED(MS_N40("c")), err, sizeof(err)));
+  snprintf(want, sizeof(want), "%s%s, %s, %.11s%s", kPrefix, MS_N40("a"), MS_N40("b"), MS_N40("c"), kSuffix);
+  CHECK(strstr(err, want) != NULL);
+
+  /* The second name is exactly as long as the room left (96 - 40 - 2 = 54 with its separator, no room for the
+   * terminator): it is cut by one character, and nothing after it is listed. */
+#define MS_N54(c) c "12345678901234567890123456789012345678901234567890123"
+  CHECK(!ms_init_capturing_stderr(MS_FN_UNDETERMINED(MS_N40("a")) "," MS_FN_UNDETERMINED(MS_N54("d")) ","
+                                  MS_FN_UNDETERMINED("e"), err, sizeof(err)));
+  snprintf(want, sizeof(want), "%s%s, %.53s%s", kPrefix, MS_N40("a"), MS_N54("d"), kSuffix);
+  CHECK(strstr(err, want) != NULL);
+#undef MS_N40
+#undef MS_N54
 }
