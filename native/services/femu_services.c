@@ -3832,6 +3832,7 @@ static uint64_t fs_filter_disjunctions(const femu_query_filter_t *f) {
     for (size_t i = 0U; i < f->sub_count; i++) {
       if (fs_filter_child_is_duplicate(f, i)) continue;
       prod *= fs_filter_disjunctions(&f->subfilters[i]);
+      // tmt:ignore[comparison-boundary,integer-threshold] the count is only compared with the limit (30): saturating one step either side keeps a value above it above it
       if (prod > cap) prod = cap;
     }
     return prod;
@@ -3841,6 +3842,7 @@ static uint64_t fs_filter_disjunctions(const femu_query_filter_t *f) {
     for (size_t i = 0U; i < f->sub_count; i++) {
       if (fs_filter_child_is_duplicate(f, i)) continue;
       sum += fs_filter_disjunctions(&f->subfilters[i]);
+      // tmt:ignore[comparison-boundary,integer-threshold] the count is only compared with the limit (30): saturating one step either side keeps a value above it above it
       if (sum > cap) sum = cap;
     }
     return sum == 0U ? 1U : sum; /* an empty OR is dropped */
@@ -3848,6 +3850,7 @@ static uint64_t fs_filter_disjunctions(const femu_query_filter_t *f) {
   if (f->kind == FEMU_FILTER_FIELD && (f->fop == FEMU_QOP_IN || f->fop == FEMU_QOP_ARRAY_CONTAINS_ANY) &&
       f->value.kind == FEMU_VAL_ARRAY) {
     uint64_t n = (uint64_t)f->value.u.array_val.count;
+    // tmt:ignore[comparison-boundary,integer-threshold] the count is only compared with the limit (30): saturating one step either side keeps a value above it above it
     return n > cap ? cap : n;
   }
   return 1U;
@@ -4916,9 +4919,10 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
       const femu_json_val_t *jfp = femu_json_object_get(jf, femu_slice_from_cstr("fieldPath"));
       if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) return false;
       ords[i].field_path = svc_arena_dup(arena, jfp->u.str_val);
+      /* `DESCENDING`, or its enum number 2 (`rest/json.rs`: `Some(2) => Descending`). */
       ords[i].descending =
-          (jd != NULL && jd->kind == FEMU_JSON_STRING &&
-           femu_slice_eq(jd->u.str_val, femu_slice_from_cstr("DESCENDING")));
+          jd != NULL && ((jd->kind == FEMU_JSON_STRING && femu_slice_eq(jd->u.str_val, femu_slice_from_cstr("DESCENDING"))) ||
+                         (jd->kind == FEMU_JSON_INT64 && jd->u.int64_val == 2));
     }
     out->order_by = ords;
     out->order_count = cnt;
@@ -7978,6 +7982,7 @@ static bool rest_list_documents(femu_services_t *svc,
         continue;
       }
       femu_slice_t dj;
+      // tmt:ignore[comparison-boundary] apply_projection_mask treats a mask with no paths as none
       if (!femu_fs_doc_to_json(entry->doc, lreq.mask.count > 0U ? &lreq.mask : NULL, arena, &dj)) {
         sbuf_free(&rb);
         FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
@@ -7985,6 +7990,7 @@ static bool rest_list_documents(femu_services_t *svc,
       (void)sbuf_put(&rb, dj.ptr, dj.len);
     }
     (void)sbuf_put_byte(&rb, ']');
+    // tmt:ignore[integer-threshold] a page token is base64 of a hash and a name, never one character
     if (page.next_page_token.len > 0U) {
       (void)sbuf_puts(&rb, ",\"nextPageToken\":");
       (void)sbuf_put_json_str(&rb, page.next_page_token);

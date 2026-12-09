@@ -26,7 +26,8 @@
   X(test_mut_firestore_tx_find_nearest)          \
   X(test_mut_firestore_collection_ids)           \
   X(test_mut_firestore_grpc_collection_ids)      \
-  X(test_mut_firestore_grpc_batch_write_framing)
+  X(test_mut_firestore_grpc_batch_write_framing) \
+  X(test_mut_firestore_request_numbers)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -2055,6 +2056,109 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_batch_write_framing(void)
           FEMU_GRPC_INVALID_ARGUMENT);
     CHECK(msg != NULL && strcmp(msg, "Malformed BatchWriteRequest") == 0);
     free(framed);
+  }
+  mf_env_destroy(&e);
+}
+
+/* --- Numbers in requests: int32 page sizes, numeric order directions, partition token numbers,
+ * empty and one-character list parameters, the separators of a listing --- */
+static FEMU_TEST_NOINLINE void test_mut_firestore_request_numbers(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/rn/a", "", "{\"fields\":{\"k\":{\"integerValue\":\"1\"}}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/rn/b", "", "{\"fields\":{\"k\":{\"integerValue\":\"2\"}}}") == 200U);
+
+  /* `pageSize` is an int32, as a number or its text (partitionQuery reads it so). */
+  static const struct {
+    const char *size;
+    const char *message; /* NULL: accepted */
+  } kSizes[] = {
+      {"2147483647", NULL},
+      {"\"2147483647\"", NULL},
+      {"\"3\"", NULL},
+      {"2147483648", "Invalid argument"},
+      {"\"2147483648\"", "Invalid argument"},
+      {"-2147483648", "Page size must be nonnegative."},
+      {"-2147483649", "Invalid argument"},
+  };
+  for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
+    char body[512];
+    (void)snprintf(body, sizeof(body),
+                   "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"rn\",\"allDescendants\":true}],"
+                   "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\",\"pageSize\":%s}",
+                   kSizes[i].size);
+    uint16_t st = mf_req(&e, "POST", FSC_DOCS ":partitionQuery", "", body);
+    if (kSizes[i].message == NULL) {
+      if (st != 200U) fprintf(stderr, "  pageSize %s: %u\n", kSizes[i].size, (unsigned)st);
+      CHECK(st == 200U);
+    } else {
+      CHECK(st == 400U);
+      CHECK(mf_message_is(&e, kSizes[i].message));
+    }
+  }
+
+  /* A numeric direction is 0, 1 or 2 (DIRECTION_UNSPECIFIED, ASCENDING, DESCENDING). */
+  static const struct {
+    const char *dir;
+    const char *message;
+  } kDirs[] = {
+      {"0", NULL}, {"1", NULL}, {"2", NULL}, {"-1", "unknown order direction -1"}, {"3", "unknown order direction 3"},
+  };
+  for (size_t i = 0U; i < sizeof(kDirs) / sizeof(kDirs[0]); i++) {
+    char body[512];
+    (void)snprintf(body, sizeof(body),
+                   "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"rn\"}],"
+                   "\"orderBy\":[{\"field\":{\"fieldPath\":\"k\"},\"direction\":%s}]}}",
+                   kDirs[i].dir);
+    uint16_t st = mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body);
+    if (kDirs[i].message == NULL) {
+      CHECK(st == 200U);
+    } else {
+      CHECK(st == 400U);
+      CHECK(mf_message_is(&e, kDirs[i].message));
+    }
+  }
+  /* DESCENDING (2) puts b first. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "",
+               "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"rn\"}],"
+               "\"orderBy\":[{\"field\":{\"fieldPath\":\"k\"},\"direction\":2}]}}") == 200U);
+  CHECK(mf_find(&e, "/rn/b\"") < mf_find(&e, "/rn/a\""));
+
+  /* Partition tokens: each number is decimal up to UINT64_MAX; a bad number is "invalid page
+   * token", a well-formed one that does not belong is "Invalid page token.". */
+  static const struct {
+    const char *token;
+    const char *message;
+  } kTokens[] = {
+      {"9:1:0", "Invalid page token."},
+      {"1:1:18446744073709551615", "Invalid page token."},
+      {"1:1:18446744073709551616", "invalid page token"},
+      {"18446744073709551615:1:0", "Invalid page token."},
+      {"18446744073709551619:1:0", "invalid page token"},
+      {"/:1:0", "invalid page token"},
+      {"1:1:/", "invalid page token"},
+  };
+  for (size_t i = 0U; i < sizeof(kTokens) / sizeof(kTokens[0]); i++) {
+    char body[512];
+    (void)snprintf(body, sizeof(body),
+                   "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"rn\",\"allDescendants\":true}],"
+                   "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},\"partitionCount\":\"1\",\"pageToken\":\"%s\"}",
+                   kTokens[i].token);
+    CHECK(mf_req(&e, "POST", FSC_DOCS ":partitionQuery", "", body) == 400U);
+    CHECK(mf_message_is(&e, kTokens[i].message));
+  }
+
+  /* ListDocuments: an empty `transaction` or `readTime` is absent; one character is decoded. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "transaction=", "") == 200U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "readTime=", "") == 200U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "transaction=x", "") == 400U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "readTime=x", "") == 400U);
+  /* Two documents are separated by a comma: the page is JSON. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "", "") == 200U);
+  {
+    femu_json_val_t parsed;
+    CHECK(femu_json_parse(e.rb, &e.arena, &parsed) == FEMU_JSON_OK);
+    CHECK(fsc_count(e.rb, "\"name\":") == 2U);
   }
   mf_env_destroy(&e);
 }
