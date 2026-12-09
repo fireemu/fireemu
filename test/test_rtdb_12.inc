@@ -859,6 +859,14 @@ static void test_rtdb_12_regex_guard(void) {
   free(file);
   free(unit);
   rt12_expect(rt12_read_rule("'x'.matches(/^a{4999}$/)"), "ok");
+  /* The test hook that lowers the step bound (the fuzz target's): a lower bound only turns admitted literals into
+     undecided ones, and 0 restores the bound. */
+  femu_rtdb_rules_regex_debug_max_work(1000U);
+  CHECK(strcmp(rt12_admit("^(a|b)*a(a|b){11}$", false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
+  CHECK(strcmp(rt12_admit("(a|b)*a(a|b){12}", false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
+  femu_rtdb_rules_regex_debug_max_work(0U);
+  CHECK(strcmp(rt12_admit("^(a|b)*a(a|b){11}$", false), "") == 0);
+  rt12_expect(rt12_read_rule("'x'.matches(/^a{4999}$/)"), "ok");
 }
 
 /* --- Finding the rules of a path --- */

@@ -173,6 +173,7 @@ FUZZ_TARGETS += ps_pb
 FUZZ_TARGETS += pwhash
 FUZZ_TARGETS += ps_registry
 FUZZ_TARGETS += rtdb_json
+FUZZ_TARGETS += rtdb_rules
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

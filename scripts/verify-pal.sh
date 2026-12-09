@@ -200,5 +200,9 @@ verify_kernel "femu_rtdb_query" "native/rtdb/femu_rtdb_query.c" \
 verify_kernel "femu_rtdb_json" "native/rtdb/femu_rtdb_json.c" \
   femu_rtdb_java_double_is_plain femu_rtdb_java_double_length
 
+# 18. Realtime Database rules reader: UTF-16 widths, columns, escapes (4 kernels)
+verify_kernel "femu_rtdb_rules_file" "native/rtdb/femu_rtdb_rules_file.c" \
+  femu_rtdb_rules_utf16_len femu_rtdb_rules_column_advance femu_rtdb_rules_surrogate_pair femu_rtdb_rules_hex_value
+
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

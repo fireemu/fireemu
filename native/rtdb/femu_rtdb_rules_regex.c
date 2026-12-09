@@ -93,9 +93,15 @@ static _Thread_local uint64_t t_load_work;
 
 void femu_rtdb_rules_regex_begin_load(void) { t_load_work = 0U; }
 
+/* Test hook: the bound on the steps of one load (MAX_WORK unless a test lowers it). Read on the loader's thread, so
+ * a test sets it before the load starts. */
+static uint64_t g_max_work = MAX_WORK;
+
+void femu_rtdb_rules_regex_debug_max_work(uint64_t steps) { g_max_work = steps == 0U ? MAX_WORK : steps; }
+
 static bool spend(ctx_t *ctx, uint64_t steps) {
   ctx->work += steps;
-  return ctx->work <= MAX_WORK - t_load_work ? true : fail(ctx, F_UNDECIDED);
+  return ctx->work <= g_max_work - t_load_work ? true : fail(ctx, F_UNDECIDED);
 }
 
 static void *ctx_realloc(ctx_t *ctx, void *ptr, size_t size) {
@@ -2101,7 +2107,7 @@ const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, boo
   }
   failure_t failure = ctx.failure;
   /* (A literal stops at the first step past the bound, so the sum stays at or below it.) */
-  t_load_work = ctx.work >= MAX_WORK - t_load_work ? MAX_WORK : t_load_work + ctx.work;
+  t_load_work = ctx.work >= g_max_work - t_load_work ? g_max_work : t_load_work + ctx.work;
   if (t_load_work > g_peak_work) g_peak_work = t_load_work;
   ctx_release(&ctx);
   if (failure == F_ALLOCATION) *oom = true;

@@ -353,6 +353,8 @@ void femu_rtdb_rules_regex_begin_load(void);
 /* Test hook: the most steps one load, and the most states and edges one graph, has needed since the process
  * started (what the bounds of femu_rtdb_rules_regex.c are measured against). */
 void femu_rtdb_rules_regex_debug_peaks(uint64_t out[3]);
+/* Test hook: lowers the bound on the steps of one load to `steps` (0 restores it). Set it before a load starts. */
+void femu_rtdb_rules_regex_debug_max_work(uint64_t steps);
 #define FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT                                                                  \
   "Illegal regular expression, could not decide whether it determinizes efficiently (too complex: more than " \
   "250000 automaton states, 1000000 transitions or 100000000 steps)"

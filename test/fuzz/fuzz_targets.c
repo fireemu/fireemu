@@ -1137,6 +1137,188 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_RTDB_RULES)
+#include "femu_rtdb_rules.h"
+#include "femu_rtdb_rules_script.h"
+/* Realtime DatabaseのRulesファイルの読みと式の構文・静的検査（native/rtdb/femu_rtdb_rules_*.c）。
+ * 先頭1バイトで入力の包み方を選ぶ: 0=残りをそのままファイルとして読む、1=残りを`.read`の式として包む、
+ * 2=残りを正規表現リテラルの本体として包む、3=残りを`$w`の下の`.validate`の式として包む。
+ * 次の1バイトが0でなければ、その番号に応じた回の確保を失敗させる（メモリ不足の経路）。
+ * 確かめること: 落ちない。結果は必ず「読めた」「拒否（行:列と文言つき）」「メモリ不足」のどれか。同じ入力は同じ結果。
+ * 読めたファイルの木は整合している（子はキーのバイト順で重複なし、式の節は範囲内、根の型は真偽値、
+ * 名前つきの子はdescendで自分に届き、孤立サロゲートを含むキーには届かない）。
+ * メモリ不足で読めたことにならない。正規表現の作業量の上限を下げても、読めていたものが拒否に変わるだけで逆は無い。 */
+static void fuzz_rules_level(const femu_rtdb_rules_level_t *level, size_t depth) {
+  FUZZ_REQUIRE(depth <= 1001U);
+  const femu_rtdb_rules_rule_t *rules[3] = {level->read, level->write, level->validate};
+  for (size_t r = 0U; r < 3U; r++) {
+    const femu_rtdb_rules_rule_t *rule = rules[r];
+    if (rule == NULL) continue;
+    FUZZ_REQUIRE(rule->kind == r && rule->check_error == NULL);
+    FUZZ_REQUIRE(rule->node_count > 0U && rule->root < rule->node_count);
+    FUZZ_REQUIRE(rule->nodes[rule->root].types.values == FEMU_RTDB_RULES_T_BOOL);
+    FUZZ_REQUIRE(rule->places[rule->text_len].line >= 1U && rule->anchor.line >= 1U && rule->anchor.column >= 1U);
+    for (uint32_t i = 0U; i < rule->node_count; i++) {
+      const femu_rtdb_rules_expr_t *node = &rule->nodes[i];
+      FUZZ_REQUIRE(node->start <= node->end && node->end <= rule->text_len && node->at <= rule->text_len);
+      FUZZ_REQUIRE((uint64_t)node->text_off + node->text_len <= rule->pool_len);
+      uint32_t count = 0U;
+      uint32_t last = FEMU_RTDB_RULES_NONE;
+      for (uint32_t c = node->first_child; c != FEMU_RTDB_RULES_NONE; c = rule->nodes[c].next_sibling) {
+        FUZZ_REQUIRE(c < rule->node_count && c != i && count < rule->node_count);
+        last = c;
+        count++;
+      }
+      FUZZ_REQUIRE(count == node->child_count && last == node->last_child);
+    }
+    for (uint32_t i = 0U; i < rule->second_unit_count; i++) {
+      FUZZ_REQUIRE(rule->second_units[i].index < rule->text_len);
+      FUZZ_REQUIRE(rule->text[rule->second_units[i].index] >= 0x10000U);
+    }
+  }
+  size_t wildcards = 0U;
+  for (size_t i = 0U; i < level->child_count; i++) {
+    const femu_rtdb_rules_child_t *child = &level->children[i];
+    FUZZ_REQUIRE(child->level != NULL && child->key_len > 0U);
+    if (i > 0U) {
+      const femu_rtdb_rules_child_t *prev = &level->children[i - 1U];
+      size_t common = prev->key_len < child->key_len ? prev->key_len : child->key_len;
+      int order = memcmp(prev->key, child->key, common);
+      FUZZ_REQUIRE(order < 0 || (order == 0 && prev->key_len < child->key_len));
+    }
+    FUZZ_REQUIRE(child->wildcard == (child->key[0] == '$'));
+    FUZZ_REQUIRE(!(child->wildcard && child->unmatchable));
+    const femu_rtdb_rules_child_t *via = NULL;
+    const femu_rtdb_rules_level_t *found = femu_rtdb_rules_descend(level, child->key, child->key_len, &via);
+    if (child->wildcard) {
+      wildcards++;
+      FUZZ_REQUIRE(level->wildcard_index == i && found == child->level && via == child);
+    } else if (child->unmatchable) {
+      FUZZ_REQUIRE(found != child->level);
+    } else {
+      FUZZ_REQUIRE(found == child->level && via == NULL);
+    }
+    fuzz_rules_level(child->level, depth + 1U);
+  }
+  FUZZ_REQUIRE(wildcards <= 1U && (wildcards == 1U) == (level->wildcard_index != SIZE_MAX));
+}
+
+/* The outcome of a load as text (malloc'ed), NULL when memory ran out anywhere. */
+static char *fuzz_rules_outcome(const uint8_t *text, size_t len, bool *loaded) {
+  femu_rtdb_rules_t *rules = femu_rtdb_rules_load(text, len);
+  *loaded = false;
+  if (rules == NULL) return NULL;
+  if (rules->status != FEMU_RTDB_OK) {
+    FUZZ_REQUIRE(rules->status == FEMU_RTDB_ERR_OOM);
+    FUZZ_REQUIRE(!rules->ok && rules->root == NULL && rules->error == NULL && rules->diagnostic_count == 0U);
+    femu_rtdb_rules_free(rules);
+    return NULL;
+  }
+  femu_rtdb_rules_script_out_t out;
+  memset(&out, 0, sizeof(out));
+  if (rules->ok) {
+    FUZZ_REQUIRE(rules->root != NULL && rules->error == NULL && rules->diagnostic_count == 0U);
+    FUZZ_REQUIRE(!rules->diagnostics_truncated);
+    fuzz_rules_level(rules->root, 0U);
+    femu_rtdb_rules_script_dump(&out, rules);
+    *loaded = true;
+  } else {
+    FUZZ_REQUIRE(rules->error != NULL && rules->error->line >= 1U && rules->error->column >= 1U);
+    FUZZ_REQUIRE(rules->error->message != NULL && rules->error->message[rules->error->message_len] == '\0');
+    FUZZ_REQUIRE(rules->diagnostic_count <= 64U);
+    FUZZ_REQUIRE(rules->root != NULL || (rules->diagnostic_count == 0U && !rules->diagnostics_truncated));
+    for (size_t i = 0U; i < rules->diagnostic_count; i++) {
+      FUZZ_REQUIRE(rules->diagnostics[i]->line >= 1U && rules->diagnostics[i]->column >= 1U);
+    }
+    char *detail = NULL;
+    size_t detail_len = 0U;
+    if (femu_rtdb_rules_error_detail(rules, &detail, &detail_len)) {
+      FUZZ_REQUIRE(detail_len > 0U && detail[detail_len - 1U] == '\n' && detail[detail_len] == '\0');
+      free(detail);
+    }
+    femu_rtdb_rules_script_outcome(&out, rules);
+  }
+  femu_rtdb_rules_free(rules);
+  if (out.failed || out.text == NULL) {
+    free(out.text);
+    *loaded = false;
+    return NULL;
+  }
+  return out.text;
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size < 2U) return 0;
+  uint8_t wrap = data[0] & 3U;
+  uint8_t fail = data[1];
+  const uint8_t *in = data + 2;
+  size_t len = size - 2U;
+  static const char *const heads[4] = {"", "{\"rules\":{\".read\":\"", "{\"rules\":{\".read\":\"'x'.matches(/",
+                                       "{\"rules\":{\"$w\":{\".validate\":\""};
+  static const char *const tails[4] = {"", "\"}}", "/)\"}}", "\"}}}"};
+  size_t head_len = strlen(heads[wrap]), tail_len = strlen(tails[wrap]);
+  /* 包むときは、式の文字がそのまま式に届くように`"`と`\`と制御文字をJSONのエスケープにする（最大6倍）。 */
+  uint8_t *text = (uint8_t *)malloc(head_len + len * 6U + tail_len + 1U);
+  if (text == NULL) return 0;
+  size_t at = 0U;
+  memcpy(text, heads[wrap], head_len);
+  at += head_len;
+  for (size_t i = 0U; i < len; i++) {
+    if (wrap != 0U && (in[i] == '"' || in[i] == '\\' || in[i] < 0x20U)) {
+      at += (size_t)snprintf((char *)text + at, 7U, "\\u%04x", (unsigned)in[i]);
+    } else {
+      text[at++] = in[i];
+    }
+  }
+  memcpy(text + at, tails[wrap], tail_len);
+  at += tail_len;
+  uint8_t *exact = (uint8_t *)malloc(at > 0U ? at : 1U);
+  if (exact == NULL) {
+    free(text);
+    return 0;
+  }
+  memcpy(exact, text, at);
+  free(text);
+
+  /* 1回の読み込みの作業量を小さくして、探索が正規表現の決定化で止まらないようにする。 */
+  femu_rtdb_rules_regex_debug_max_work(2000000U);
+  bool loaded = false, again_loaded = false;
+  char *first = fuzz_rules_outcome(exact, at, &loaded);
+  char *again = fuzz_rules_outcome(exact, at, &again_loaded);
+  FUZZ_REQUIRE(first != NULL && again != NULL);
+  FUZZ_REQUIRE(loaded == again_loaded && strcmp(first, again) == 0);
+  free(again);
+
+  /* 作業量の上限をさらに下げる: 読めていたものが拒否に変わることはあっても、拒否が受理に変わることは無い。 */
+  femu_rtdb_rules_regex_debug_max_work(20000U);
+  bool small_loaded = false;
+  char *small = fuzz_rules_outcome(exact, at, &small_loaded);
+  FUZZ_REQUIRE(small != NULL);
+  FUZZ_REQUIRE(!small_loaded || loaded);
+  FUZZ_REQUIRE(!small_loaded || strcmp(small, first) == 0);
+  free(small);
+  femu_rtdb_rules_regex_debug_max_work(2000000U);
+
+  if (fail != 0U) {
+    /* 確保の失敗: メモリ不足か、失敗する回に届かずに同じ結果かのどちらか。 */
+    size_t nth = fail < 128U ? (size_t)fail : (size_t)(fail - 127U) * 37U;
+    femu_rtdb_rules_debug_fail_at(nth);
+    bool failed_loaded = false;
+    char *failed = fuzz_rules_outcome(exact, at, &failed_loaded);
+    size_t allocs = femu_rtdb_rules_debug_allocs();
+    femu_rtdb_rules_debug_fail_at(0U);
+    if (failed != NULL) {
+      FUZZ_REQUIRE(allocs < nth || !failed_loaded || loaded);
+      if (allocs < nth) FUZZ_REQUIRE(failed_loaded == loaded && strcmp(failed, first) == 0);
+      free(failed);
+    }
+  }
+  femu_rtdb_rules_regex_debug_max_work(0U);
+  free(first);
+  free(exact);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif
