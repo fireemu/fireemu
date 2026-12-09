@@ -6538,6 +6538,13 @@ static bool auth_is_end_user_route(const femu_rest_path_t *rp) {
   return false;
 }
 
+/* Production's sign-up answer names the account's display name (`sign_up`, identity_toolkit.rs 10251-10266). */
+static void auth_put_sign_up_display_name(const femu_services_t *svc, femu_sbuf_t *b, const auth_user_rec_t *u) {
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || u->display_name.len == 0U) return;
+  (void)femu_sbuf_puts(b, ",\"displayName\":");
+  (void)femu_sbuf_put_json_str(b, u->display_name);
+}
+
 /* Whether the path is under a project of Identity Toolkit (`routes.rs`: every `Pattern::Project`, `Tenant`,
  * `ProjectResource` and `TenantResource` route there is of the Admin class). */
 static bool auth_is_project_route(const femu_rest_path_t *rp) {
@@ -7456,6 +7463,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_put_json_str(&rb, up_uid);
       (void)femu_sbuf_puts(&rb, ",\"email\":");
       (void)femu_sbuf_put_json_str(&rb, urec.email);
+      auth_put_sign_up_display_name(svc, &rb, &urec);
       (void)femu_sbuf_puts(&rb, ",\"idToken\":");
       (void)femu_sbuf_put_json_str(&rb, id_tok);
       (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
@@ -7592,6 +7600,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_puts(&rb, ",\"email\":");
       (void)femu_sbuf_put_json_str(&rb, urec.email);
     }
+    auth_put_sign_up_display_name(svc, &rb, &urec);
     (void)femu_sbuf_puts(&rb, ",\"idToken\":");
     (void)femu_sbuf_put_json_str(&rb, id_tok);
     (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");

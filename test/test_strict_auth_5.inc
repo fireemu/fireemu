@@ -12,7 +12,8 @@
   X(test_strict_auth_5_profile_values) \
   X(test_strict_auth_5_query_sorted) \
   X(test_strict_auth_5_batch_get) \
-  X(test_strict_auth_5_admin_without_credential)
+  X(test_strict_auth_5_admin_without_credential) \
+  X(test_strict_auth_5_sign_up_display_name)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -618,4 +619,24 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_admin_without_credential(void)
   uint16_t st = sac_req(&e, "POST", kPosts[1], "key=fake-api-key", NULL, kBody);
   CHECK(st != 200U && !sac_has(&e, "target_project_id") && !sac_has(&e, "unregistered callers"));
   sac_close(&e);
+}
+
+/* The sign-up answer names the account's display name under strict (`sign_up` 10251-10266; recording
+   auth-account/values#sign-up-ignored-fields), also when an anonymous account takes an address; an account without
+   one has no such member. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_sign_up_display_name(void) {
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    uint16_t st = sac_client(&e, "signUp", "{\"email\":\"n1@example.com\",\"password\":\"password123\",\"displayName\":\"Zed \\\"Q\\\"\",\"returnSecureToken\":true}");
+    CHECK(st == 200U && sac_has(&e, "\"displayName\":\"Zed \\\"Q\\\"\"") == strict);
+    CHECK(sac_client(&e, "signUp", "{\"email\":\"n2@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+    CHECK(!sac_has(&e, "displayName"));
+    CHECK(sac_client(&e, "signUp", "{\"returnSecureToken\":true}") == 200U && !sac_has(&e, "displayName"));
+    const char *anonymous = sa2_member(&e, "idToken");
+    st = sac_client(&e, "signUp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"email\":\"n3@example.com\",\"password\":\"password123\",\"displayName\":\"Yan\",\"returnSecureToken\":true}", anonymous));
+    CHECK(st == 200U && sac_has(&e, "\"displayName\":\"Yan\"") == strict);
+    sac_close(&e);
+  }
 }
