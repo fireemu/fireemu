@@ -22,7 +22,8 @@
   X(test_strict_storage_refuse_missing_buckets) \
   X(test_strict_storage_invalid_bucket_names)   \
   X(test_strict_storage_upload_names)           \
-  X(test_strict_storage_guard_matrix)
+  X(test_strict_storage_guard_matrix)           \
+  X(test_strict_storage_production_helpers)
 
 #include "femu_storage_production.h"
 
@@ -1369,4 +1370,303 @@ static FEMU_TEST_NOINLINE void test_strict_storage_ranges(void) {
     }
     ss_close(&e);
   }
+}
+
+/* --- The framing module's own vectors (femu_storage_production.c) --- */
+
+static bool ss_slice_is(femu_slice_t s, const char *want) { return femu_slice_eq(s, femu_slice_from_cstr(want)); }
+
+static bool ss_etag_is(uint64_t generation, uint64_t metageneration, size_t cap, const char *want) {
+  char out[64];
+  memset(out, '#', sizeof(out));
+  size_t n = femu_storage_production_etag(generation, metageneration, out, cap);
+  return n == strlen(want) && strcmp(out, want) == 0 && out[sizeof(out) - 1U] == '#';
+}
+
+static bool ss_date_is(int64_t unix_seconds, const char *want) {
+  char out[32];
+  femu_storage_http_date(unix_seconds, out);
+  return strcmp(out, want) == 0;
+}
+
+/* `true` when `body` lays out on `wire` to exactly `want`; `want == NULL` asks that it is left alone. */
+static bool ss_layout_is(femu_arena_t *arena, femu_st_wire_t wire, const char *body, const char *want) {
+  femu_slice_t out = femu_slice_from_cstr("untouched");
+  bool laid = femu_storage_layout_json(wire, femu_slice_from_cstr(body), arena, &out);
+  if (want == NULL) return !laid && femu_slice_eq(out, femu_slice_from_cstr("untouched"));
+  return laid && femu_slice_eq(out, femu_slice_from_cstr(want));
+}
+
+/* The etag an object resource with this `generation` text is laid out with (`x` when it is not a u64). */
+static bool ss_rewritten_etag_is(femu_arena_t *arena, const char *generation, const char *want) {
+  char body[256], needle[96];
+  snprintf(body, sizeof(body), "{\"kind\":\"storage#object\",\"etag\":\"x\",\"generation\":\"%s\",\"metageneration\":\"1\"}",
+           generation);
+  snprintf(needle, sizeof(needle), "\"etag\": \"%s\"", want);
+  femu_slice_t out;
+  if (!femu_storage_layout_json(FEMU_ST_WIRE_GCS, femu_slice_from_cstr(body), arena, &out)) return false;
+  char *text = (char *)malloc(out.len + 1U);
+  if (text == NULL) return false;
+  memcpy(text, out.ptr, out.len);
+  text[out.len] = '\0';
+  bool found = strstr(text, needle) != NULL;
+  free(text);
+  return found;
+}
+
+typedef struct {
+  uint16_t status;
+  const char *ct;
+  femu_http_header_t hdrs[16];
+  size_t count;
+  femu_slice_t body;
+} ss_answer_t;
+
+static void ss_answer(ss_answer_t *r, uint16_t status, const char *ct, const char *body) {
+  memset(r, 0, sizeof(*r));
+  r->status = status;
+  r->ct = ct;
+  r->body = femu_slice_from_cstr(body);
+}
+
+static void ss_answer_add(ss_answer_t *r, const char *name, const char *value) {
+  r->hdrs[r->count].name = femu_slice_from_cstr(name);
+  r->hdrs[r->count].value = femu_slice_from_cstr(value);
+  r->count++;
+}
+
+static bool ss_name_is(femu_slice_t name, const char *want) {
+  size_t n = strlen(want);
+  return name.len == n && strncasecmp((const char *)name.ptr, want, n) == 0;
+}
+
+static size_t ss_answer_count(const ss_answer_t *r, const char *name) {
+  size_t n = 0U;
+  for (size_t i = 0U; i < r->count; i++) n += ss_name_is(r->hdrs[i].name, name) ? 1U : 0U;
+  return n;
+}
+
+/* The first header `name` equals `want`; `want == NULL` asks that the answer has none. */
+static bool ss_answer_is(const ss_answer_t *r, const char *name, const char *want) {
+  for (size_t i = 0U; i < r->count; i++) {
+    if (ss_name_is(r->hdrs[i].name, name)) return want != NULL && femu_slice_eq(r->hdrs[i].value, femu_slice_from_cstr(want));
+  }
+  return want == NULL;
+}
+
+static femu_st_shape_t ss_shape(femu_st_wire_t wire, const char *method, bool media, bool object_read, bool end_user,
+                                const char *origin) {
+  femu_st_shape_t s;
+  memset(&s, 0, sizeof(s));
+  s.wire = wire;
+  s.method = femu_slice_from_cstr(method);
+  s.media = media;
+  s.object_read = object_read;
+  s.end_user_read = end_user;
+  s.has_origin = origin != NULL;
+  s.origin = femu_slice_from_cstr(origin != NULL ? origin : "");
+  s.now_unix_seconds = 1700002000;
+  return s;
+}
+
+static bool ss_frame(const femu_st_shape_t *shape, ss_answer_t *r, size_t cap, femu_arena_t *arena) {
+  femu_st_answer_t a = {&r->status, &r->ct, r->hdrs, &r->count, cap, &r->body};
+  return femu_storage_production_frame(shape, &a, arena);
+}
+
+static void ss_charset(bool gcs, ss_answer_t *r, femu_arena_t *arena) {
+  femu_st_answer_t a = {&r->status, &r->ct, r->hdrs, &r->count, 16U, &r->body};
+  femu_storage_production_charset(gcs, &a, arena);
+}
+
+#define SS_LAID_ERROR                                                                                                  \
+  "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"m\",\n    \"errors\": [\n      {\n        \"message\": "  \
+  "\"i\",\n        \"domain\": \"d\",\n        \"reason\": \"r\"\n      }\n    ]\n  }\n}\n"
+
+/* A JSON API error body laid out by `production_framing` (`google_error_layout`, storage.rs), or left alone. */
+static bool ss_error_laid(femu_arena_t *arena, const char *body, const char *want) {
+  ss_answer_t r;
+  ss_answer(&r, 404U, "application/json; charset=utf-8", body);
+  ss_charset(true, &r, arena);
+  if (!ss_slice_is(r.body, want != NULL ? want : body)) return false;
+  return strcmp(r.ct, "application/json; charset=UTF-8") == 0;
+}
+
+/* `production_etag`, `http_date`, `layout_json`, `production_framing` and `frame` on direct vectors: the base64 groups
+ * and their padding, the varint's continuation boundary, calendar edges (the epoch, before it, the first day of the
+ * era, leap days, a year's end), member ranking and stability, and each framing plan the recordings name
+ * (storage_production.rs `plan`). */
+static FEMU_TEST_NOINLINE void test_strict_storage_production_helpers(void) {
+  /* Etags: a 4-, 5- and 6-byte message (two, one and no `=`), the varint's 127/128/129 boundary, and u64 max. */
+  CHECK(ss_etag_is(1U, 1U, 40U, "CAEQAQ=="));
+  CHECK(ss_etag_is(127U, 1U, 40U, "CH8QAQ=="));
+  CHECK(ss_etag_is(128U, 1U, 40U, "CIABEAE="));
+  CHECK(ss_etag_is(129U, 1U, 40U, "CIEBEAE="));
+  CHECK(ss_etag_is(128U, 128U, 40U, "CIABEIAB"));
+  CHECK(ss_etag_is(UINT64_MAX, 1U, 40U, "CP///////////wEQAQ=="));
+  /* The output capacity holds whole groups and the terminator: 9 bytes hold two groups, 8 only one. */
+  CHECK(ss_etag_is(128U, 128U, 9U, "CIABEIAB"));
+  CHECK(ss_etag_is(128U, 128U, 8U, "CIAB"));
+
+  CHECK(ss_date_is(0, "Thu, 01 Jan 1970 00:00:00 GMT"));
+  CHECK(ss_date_is(-1, "Wed, 31 Dec 1969 23:59:59 GMT"));
+  CHECK(ss_date_is(1704067199, "Sun, 31 Dec 2023 23:59:59 GMT"));
+  CHECK(ss_date_is(1704067200, "Mon, 01 Jan 2024 00:00:00 GMT"));
+  CHECK(ss_date_is(951782400, "Tue, 29 Feb 2000 00:00:00 GMT"));
+  CHECK(ss_date_is(951868800, "Wed, 01 Mar 2000 00:00:00 GMT"));
+  CHECK(ss_date_is(-62135596800LL, "Mon, 01 Jan 0001 00:00:00 GMT"));
+  /* The day count's era boundary: 0000-03-01 is day zero of the algorithm, the leap day before it the last of era -1. */
+  CHECK(ss_date_is(-719468LL * 86400LL, "Wed, 01 Mar 0000 00:00:00 GMT"));
+  CHECK(ss_date_is(-719469LL * 86400LL, "Tue, 29 Feb 0000 00:00:00 GMT"));
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+
+  /* The etag rewrite reads `generation` as a u64 of at most 20 digits. */
+  CHECK(ss_rewritten_etag_is(&arena, "9", "CAkQAQ=="));
+  CHECK(ss_rewritten_etag_is(&arena, "18446744073709551615", "CP///////////wEQAQ=="));
+  CHECK(ss_rewritten_etag_is(&arena, "10000000000000000000", "CICAoM/I4MjjigEQAQ=="));
+  static const char *const k_not_u64[] = {"18446744073709551616", "000000000000000000001", ":", "/", "", "1a"};
+  for (size_t i = 0U; i < sizeof(k_not_u64) / sizeof(k_not_u64[0]); i++) {
+    CHECK(ss_rewritten_etag_is(&arena, k_not_u64[i], "x"));
+  }
+
+  /* Ranking: the last named member (`location`) precedes an unknown one; unknown members keep their sorted order. */
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_GCS, "{\"aaa\":1,\"location\":\"l\"}",
+                     "{\n  \"location\": \"l\",\n  \"aaa\": 1\n}\n"));
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_GCS, "{\"bbb\":2,\"aaa\":1}", "{\n  \"aaa\": 1,\n  \"bbb\": 2\n}\n"));
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_GCS, "{\"items\":[1,2],\"kind\":\"k\"}",
+                     "{\n  \"kind\": \"k\",\n  \"items\": [\n    1,\n    2\n  ]\n}\n"));
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_GCS, "[1]", "[\n  1\n]\n"));
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_FIREBASE, "{\"bucket\":\"b\",\"name\":\"n\"}",
+                     "{\n  \"name\": \"n\",\n  \"bucket\": \"b\"\n}"));
+  /* Left alone: a scalar, a body already laid out, and the XML wire. */
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_GCS, "5", NULL));
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_GCS, "{\n  \"a\": 1\n}", NULL));
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_GCS, "[\n  1\n]", NULL));
+  CHECK(ss_layout_is(&arena, FEMU_ST_WIRE_XML, "{\"a\":1}", NULL));
+
+  /* `google_error_layout`: the envelope, a zero code, and each shape it leaves alone. */
+  CHECK(ss_error_laid(&arena,
+                      "{\"error\":{\"code\":404,\"message\":\"m\",\"errors\":[{\"message\":\"i\",\"domain\":\"d\","
+                      "\"reason\":\"r\"}]}}",
+                      SS_LAID_ERROR));
+  CHECK(ss_error_laid(&arena,
+                      "{\"error\":{\"code\":0,\"message\":\"m\",\"errors\":[{\"message\":\"i\",\"domain\":\"d\","
+                      "\"reason\":\"r\"}]}}",
+                      "{\n  \"error\": {\n    \"code\": 0,\n    \"message\": \"m\",\n    \"errors\": [\n      {\n        "
+                      "\"message\": \"i\",\n        \"domain\": \"d\",\n        \"reason\": \"r\"\n      }\n    ]\n  }\n}\n"));
+  static const char *const k_other_shapes[] = {
+      "[1]",
+      "{\"error\":\"e\"}",
+      "{\"error\":{\"code\":404,\"message\":\"m\"}}",
+      "{\"error\":{\"code\":404,\"message\":\"m\",\"errors\":1}}",
+      "{\"error\":{\"code\":404,\"message\":\"m\",\"errors\":[]}}",
+      "{\"error\":{\"code\":404,\"message\":\"m\",\"errors\":[1]}}",
+      "{\"error\":{\"message\":\"m\",\"errors\":[{\"message\":\"i\",\"domain\":\"d\",\"reason\":\"r\"}]}}",
+      "{\"error\":{\"code\":\"404\",\"message\":\"m\",\"errors\":[{\"message\":\"i\",\"domain\":\"d\",\"reason\":\"r\"}]}}",
+      "{\"error\":{\"code\":-1,\"message\":\"m\",\"errors\":[{\"message\":\"i\",\"domain\":\"d\",\"reason\":\"r\"}]}}",
+  };
+  for (size_t i = 0U; i < sizeof(k_other_shapes) / sizeof(k_other_shapes[0]); i++) {
+    CHECK(ss_error_laid(&arena, k_other_shapes[i], NULL));
+  }
+  ss_answer_t r;
+  ss_answer(&r, 404U, "text/html; charset=utf-8",
+            "{\"error\":{\"code\":404,\"message\":\"m\",\"errors\":[{\"message\":\"i\",\"domain\":\"d\",\"reason\":\"r\"}]}}");
+  ss_charset(false, &r, &arena);
+  CHECK(strcmp(r.ct, "text/html; charset=UTF-8") == 0 && r.body.ptr[1] != '\n');
+  ss_answer(&r, 204U, NULL, "");
+  ss_charset(true, &r, &arena);
+  CHECK(r.ct != NULL && strcmp(r.ct, "application/json") == 0);
+
+  /* `plan`: a JSON API 206 media read keeps its disposition and is not cached. */
+  femu_st_shape_t s = ss_shape(FEMU_ST_WIRE_GCS, "GET", true, true, false, NULL);
+  ss_answer(&r, 206U, "application/octet-stream", "ab");
+  ss_answer_add(&r, "content-disposition", "attachment");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "content-disposition", "attachment"));
+  CHECK(ss_answer_is(&r, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(ss_answer_is(&r, "expires", "Mon, 01 Jan 1990 00:00:00 GMT") && ss_answer_is(&r, "pragma", "no-cache"));
+  CHECK(ss_answer_count(&r, "vary") == 2U);
+  /* A JSON API 304 of an object read is cached like the read. */
+  s = ss_shape(FEMU_ST_WIRE_GCS, "GET", false, true, false, NULL);
+  ss_answer(&r, 304U, NULL, "");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "cache-control", "private, max-age=0, must-revalidate, no-transform"));
+  CHECK(ss_answer_is(&r, "expires", "Tue, 14 Nov 2023 22:46:40 GMT"));
+  /* Firebase media: an end user's 200 is private, the owner's 206 no-cache, a 416 private; none carries CORS. */
+  s = ss_shape(FEMU_ST_WIRE_FIREBASE, "GET", true, true, true, NULL);
+  ss_answer(&r, 200U, "text/plain", "ab");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "cache-control", "private, max-age=0") && ss_answer_is(&r, "access-control-allow-origin", NULL));
+  s = ss_shape(FEMU_ST_WIRE_FIREBASE, "GET", true, true, false, NULL);
+  ss_answer(&r, 206U, "text/plain", "ab");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  ss_answer(&r, 416U, "application/xml", "<Error/>");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "cache-control", "private, max-age=0") && ss_answer_is(&r, "x-content-type-options", NULL));
+  /* Firebase metadata: a DELETE's 204 gains CORS without `nosniff`; a GET's JSON gains both; a POST is not cached. */
+  s = ss_shape(FEMU_ST_WIRE_FIREBASE, "DELETE", false, false, false, NULL);
+  ss_answer(&r, 204U, NULL, "");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "access-control-allow-origin", "*") && ss_answer_is(&r, "x-content-type-options", NULL));
+  CHECK(ss_answer_is(&r, "access-control-expose-headers", "Content-Range, X-Firebase-Storage-XSRF"));
+  CHECK(ss_answer_is(&r, "cache-control", "private, max-age=0"));
+  s = ss_shape(FEMU_ST_WIRE_FIREBASE, "GET", false, true, false, NULL);
+  ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"name\":\"n\"}");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "x-content-type-options", "nosniff") && ss_answer_is(&r, "access-control-allow-origin", "*"));
+  s = ss_shape(FEMU_ST_WIRE_FIREBASE, "POST", false, false, false, NULL);
+  ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"name\":\"n\"}");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_is(&r, "cache-control", NULL) && ss_answer_is(&r, "access-control-allow-origin", "*"));
+  /* The XML API's 204 has no content type. */
+  s = ss_shape(FEMU_ST_WIRE_XML, "DELETE", false, false, false, NULL);
+  ss_answer(&r, 204U, "application/xml", "");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(r.ct == NULL && ss_answer_is(&r, "cache-control", "private, max-age=0") && ss_answer_count(&r, "vary") == 1U);
+
+  /* Replaced headers, matched without regard to case; others stay. */
+  s = ss_shape(FEMU_ST_WIRE_GCS, "GET", false, true, false, NULL);
+  ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"kind\":\"k\"}");
+  ss_answer_add(&r, "X-GUpload-UploadID", "u");
+  ss_answer_add(&r, "Access-Control-", "x");
+  ss_answer_add(&r, "Content-Language", "en");
+  ss_answer_add(&r, "x-keep", "k");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_count(&r, "x-gupload-uploadid") == 0U && ss_answer_count(&r, "access-control-") == 0U);
+  CHECK(ss_answer_count(&r, "content-language") == 0U && ss_answer_is(&r, "x-keep", "k"));
+  /* The header capacity bounds what the frame adds. */
+  ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"kind\":\"k\"}");
+  CHECK(ss_frame(&s, &r, 2U, &arena));
+  CHECK(r.count == 2U && r.hdrs[2].name.ptr == NULL);
+
+  /* `reflect_origin`: the request's origin replaces any CORS header; `Vary: Origin` only when no `Vary` is set. */
+  s = ss_shape(FEMU_ST_WIRE_GCS, "PUT", false, false, false, "https://app.example");
+  ss_answer(&r, 308U, "text/plain; charset=utf-8", "");
+  ss_answer_add(&r, "Access-Control-", "x");
+  ss_answer_add(&r, "Access-Control-Allow-Origin", "*");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_count(&r, "access-control-") == 0U && ss_answer_count(&r, "access-control-allow-origin") == 1U);
+  CHECK(ss_answer_is(&r, "access-control-allow-origin", "https://app.example"));
+  CHECK(ss_answer_is(&r, "access-control-expose-headers", FEMU_STORAGE_EXPOSED_HEADERS));
+  CHECK(ss_answer_count(&r, "vary") == 1U && ss_answer_is(&r, "vary", "Origin"));
+  s = ss_shape(FEMU_ST_WIRE_GCS, "GET", false, true, false, "https://app.example");
+  ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"kind\":\"k\"}");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_count(&r, "vary") == 2U && ss_answer_is(&r, "access-control-allow-origin", "https://app.example"));
+
+  /* The content type is read without regard to case, whole, and may be exactly `application/json`. */
+  s = ss_shape(FEMU_ST_WIRE_GCS, "GET", false, true, false, NULL);
+  static const char *const k_json_types[] = {"Application/JSON; charset=UTF-8", "application/json"};
+  for (size_t i = 0U; i < 2U; i++) {
+    ss_answer(&r, 200U, k_json_types[i], "{\"kind\":\"k\"}");
+    CHECK(ss_frame(&s, &r, 16U, &arena));
+    CHECK(ss_slice_is(r.body, "{\n  \"kind\": \"k\"\n}\n"));
+  }
+  ss_answer(&r, 200U, "application/jsox", "{\"kind\":\"k\"}");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_slice_is(r.body, "{\"kind\":\"k\"}"));
+  femu_arena_destroy(&arena);
 }
