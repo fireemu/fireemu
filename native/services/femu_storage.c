@@ -1,6 +1,8 @@
 #include "femu_services_internal.h"
 #include "femu_appcheck.h"
 #include "femu_storage_production.h"
+#include "femu_storage_config.h"
+#include "femu_storage_xml.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -3401,6 +3403,15 @@ static bool se_header_safe(femu_slice_t v) {
   return true;
 }
 
+/* `HeaderValue::to_str`: visible ASCII and tab only. A value that is not text is left out, as the reference does. */
+static bool se_header_text(femu_slice_t v) {
+  for (size_t i = 0U; i < v.len; i++) {
+    uint8_t ch = v.ptr[i];
+    if ((ch < 0x20U && ch != '\t') || ch >= 0x7FU) return false;
+  }
+  return true;
+}
+
 /* Returns `false` (after writing the 400) when the bucket or the object name is refused. */
 static bool se_names_ok(se_ctx_t *c, femu_slice_t bucket, const femu_slice_t *opt_name) {
   const char *bv = se_bucket_name_violation(bucket);
@@ -4373,20 +4384,33 @@ static bool se_first_key_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   return false;
 }
 
-/* Reference `bucket_exists` as far as the C port's configuration reaches: a default bucket of the project, or a
- * bucket the store holds an object in. (Declared targets, `storage.buckets`, public and trigger buckets are not read
- * by the C configuration.) */
+static bool se_bucket_has_objects(se_ctx_t *c, femu_slice_t bucket);
+
+/* Reference `bucket_exists`: a default bucket of the project (under strict, the ones `storage.defaultBucket` names),
+ * under strict a bucket `storage.buckets` or `storage.publicBuckets` declares, or a bucket the store holds an object
+ * in. (Declared `firebase.json` targets and trigger buckets are not read by the C configuration.) */
 static bool se_bucket_exists(se_ctx_t *c, femu_slice_t bucket) {
   static const char k_appspot[] = ".appspot.com", k_app[] = ".firebasestorage.app";
   const femu_slice_t p = c->project;
-  if (bucket.len == p.len + sizeof(k_appspot) - 1U && memcmp(bucket.ptr, p.ptr, p.len) == 0 &&
-      memcmp(bucket.ptr + p.len, k_appspot, sizeof(k_appspot) - 1U) == 0) {
+  const femu_storage_settings_t *settings = c->svc->storage_settings;
+  femu_storage_default_buckets_t which =
+      c->strict ? femu_storage_settings_default_buckets(settings) : FEMU_STORAGE_DEFAULT_BUCKETS_BOTH;
+  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP && bucket.len == p.len + sizeof(k_appspot) - 1U &&
+      memcmp(bucket.ptr, p.ptr, p.len) == 0 && memcmp(bucket.ptr + p.len, k_appspot, sizeof(k_appspot) - 1U) == 0) {
     return true;
   }
-  if (bucket.len == p.len + sizeof(k_app) - 1U && memcmp(bucket.ptr, p.ptr, p.len) == 0 &&
-      memcmp(bucket.ptr + p.len, k_app, sizeof(k_app) - 1U) == 0) {
+  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_APPSPOT_COM && bucket.len == p.len + sizeof(k_app) - 1U &&
+      memcmp(bucket.ptr, p.ptr, p.len) == 0 && memcmp(bucket.ptr + p.len, k_app, sizeof(k_app) - 1U) == 0) {
     return true;
   }
+  if (c->strict && (femu_storage_settings_lists(settings, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, bucket) ||
+                    femu_storage_settings_lists(settings, FEMU_STORAGE_LIST_BUCKETS, bucket))) {
+    return true;
+  }
+  return se_bucket_has_objects(c, bucket);
+}
+
+static bool se_bucket_has_objects(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t lo = se_fmt(c, "obj/%.*s/", (int)bucket.len, (const char *)bucket.ptr);
   femu_slice_t hi = se_fmt(c, "obj/%.*s0", (int)bucket.len, (const char *)bucket.ptr);
   bool any = false;
@@ -5847,8 +5871,15 @@ static bool se_bucket_scan_cb(femu_slice_t key, femu_slice_t val, void *raw) {
   return true;
 }
 
+/* `gcs_list_buckets`: the default bucket (under strict, `firebasestorage.app` when `storage.defaultBucket` names only
+ * that one), every bucket the store holds an object in, and under strict the buckets the configuration declares,
+ * in name order, though they are empty. */
 static bool se_gcs_buckets(se_ctx_t *c) {
-  femu_slice_t def = se_fmt(c, "%.*s.appspot.com", (int)c->project.len, (const char *)c->project.ptr);
+  const femu_storage_settings_t *settings = c->svc->storage_settings;
+  bool app_only = c->strict && femu_storage_settings_default_buckets(settings) ==
+                                   FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
+  femu_slice_t def = se_fmt(c, app_only ? "%.*s.firebasestorage.app" : "%.*s.appspot.com", (int)c->project.len,
+                            (const char *)c->project.ptr);
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#buckets\",\"items\":[");
@@ -5858,6 +5889,26 @@ static bool se_gcs_buckets(se_ctx_t *c) {
                               (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("obj/")},
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("obj0")}, false, 0U, 0U,
                               se_bucket_scan_cb, &scan);
+  if (c->strict && settings != NULL) {
+    /* `declared_config_buckets`: both lists merged in name order, each name once. */
+    femu_slice_t last = femu_slice_from_bytes(NULL, 0U);
+    for (;;) {
+      femu_slice_t next = femu_slice_from_bytes(NULL, 0U);
+      const femu_storage_names_t *lists[2] = {&settings->buckets, &settings->public_buckets};
+      for (size_t l = 0U; l < 2U; l++) {
+        for (size_t i = 0U; i < lists[l]->count; i++) {
+          femu_slice_t name = lists[l]->items[i];
+          if (last.ptr != NULL && femu_slice_cmp(name, last) <= 0) continue;
+          if (next.ptr == NULL || femu_slice_cmp(name, next) < 0) next = name;
+        }
+      }
+      if (next.ptr == NULL) break;
+      last = next;
+      if (femu_slice_eq(next, def) || se_bucket_has_objects(c, next)) continue;
+      (void)femu_sbuf_put_byte(&b, ',');
+      se_put_bucket_resource(c, &b, next);
+    }
+  }
   (void)femu_sbuf_puts(&b, "]}");
   femu_slice_t out;
   if (scan.oom || !femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
@@ -6002,13 +6053,472 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   return se_gcs_commit(c, &m, bytes);
 }
 
-/* `GET /{bucket}/{object}`: the official emulator serves any such path as that object's bytes. */
+/* --- XML API: signed URLs and the anonymous read (strict) ---
+ *
+ * Reference `storage.rs` `xml_read_admission`, `xml_style_put`, `xml_style_delete`, `judged_signed_url`,
+ * `check_signed_headers`, `check_content_length_range` and `verify_signed_url`. */
+
+/* The headers the reference's storage server forwards to the handler (`storage_server.rs` `FORWARDED_HEADERS`, the
+ * App Check header aside). A header outside the list is absent to the handler. */
+static const char *const k_se_forwarded[] = {
+    "authorization",       "content-type",           "content-range",
+    "x-goog-content-length-range", "range",          "x-goog-hash",
+    "content-md5",         "x-goog-upload-protocol", "x-goog-upload-command",
+    "x-goog-upload-offset", "x-http-method-override", "x-goog-upload-header-content-type",
+    "x-goog-upload-header-content-length", "x-upload-content-type", "x-upload-content-length",
+    "origin",              "sec-fetch-site",         "sec-fetch-mode",
+    "sec-fetch-dest",      "referer",                "cookie",
+    "x-goog-api-client"};
+
+/* `StorageRequest::header`: a forwarded header's value; a repeated one reads as empty. A value that is not text is
+ * absent, except `Authorization` and the browser metadata, which are kept as they are. */
+static bool se_fwd_header(const se_ctx_t *c, femu_slice_t lower, femu_slice_t *out) {
+  bool forwarded = false;
+  for (size_t i = 0U; i < sizeof(k_se_forwarded) / sizeof(k_se_forwarded[0]) && !forwarded; i++) {
+    forwarded = se_is(lower, k_se_forwarded[i]);
+  }
+  if (!forwarded) return false;
+  size_t seen = 0U;
+  femu_slice_t value = femu_slice_from_cstr("");
+  for (size_t i = 0U; i < c->req->header_count; i++) {
+    femu_slice_t name = c->req->headers[i].name;
+    bool same = name.len == lower.len;
+    for (size_t k = 0U; same && k < name.len; k++) {
+      uint8_t ch = name.ptr[k];
+      if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + 32U);
+      same = ch == lower.ptr[k];
+    }
+    if (!same) continue;
+    if (seen++ == 0U) value = c->req->headers[i].value;
+  }
+  if (seen == 0U) return false;
+  if (seen > 1U) {
+    *out = femu_slice_from_cstr("");
+    return true;
+  }
+  bool kept_raw = se_is(lower, "authorization") || se_is(lower, "origin") || se_is(lower, "sec-fetch-site") ||
+                  se_is(lower, "sec-fetch-dest") || se_is(lower, "referer") || se_is(lower, "cookie");
+  if (!kept_raw && !se_header_text(value)) return false;
+  *out = value;
+  return true;
+}
+
+static bool se_fwd(const se_ctx_t *c, const char *lower, femu_slice_t *out) {
+  return se_fwd_header(c, femu_slice_from_cstr(lower), out);
+}
+
+/* The headers a V4 signature sees: the forwarded ones and `host`. */
+static bool se_signed_header_value(void *ctx, femu_slice_t lower, femu_slice_t *out) {
+  const se_ctx_t *c = (const se_ctx_t *)ctx;
+  if (se_is(lower, "host")) return se_hdr(c, "host", out);
+  return se_fwd_header(c, lower, out);
+}
+
+static bool se_sbuf_slice(femu_sbuf_t *b, femu_slice_t s) { return femu_sbuf_put(b, s.ptr, s.len); }
+
+/* Rust's `{:?}` of a string: quoted, with `"`, `\`, NUL, tab, line feed and carriage return escaped and any other
+ * control character as `\u{..}`. */
+static femu_slice_t se_debug_quote(se_ctx_t *c, femu_slice_t s) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, c->arena, s.len + 2U);
+  (void)femu_sbuf_put_byte(&b, '"');
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t ch = s.ptr[i];
+    char esc[12];
+    if (ch == '"' || ch == '\\') {
+      (void)snprintf(esc, sizeof(esc), "\\%c", (char)ch);
+    } else if (ch == 0U) {
+      (void)snprintf(esc, sizeof(esc), "\\0");
+    } else if (ch == '\t') {
+      (void)snprintf(esc, sizeof(esc), "\\t");
+    } else if (ch == '\n') {
+      (void)snprintf(esc, sizeof(esc), "\\n");
+    } else if (ch == '\r') {
+      (void)snprintf(esc, sizeof(esc), "\\r");
+    } else if (ch < 0x20U || ch == 0x7FU) {
+      (void)snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)ch);
+    } else {
+      esc[0] = (char)ch;
+      esc[1] = '\0';
+    }
+    (void)femu_sbuf_puts(&b, esc);
+  }
+  (void)femu_sbuf_put_byte(&b, '"');
+  femu_slice_t out;
+  if (!femu_sbuf_finish_arena(&b, &out)) return femu_slice_from_cstr("\"\"");
+  return out;
+}
+
+/* `xml_error`: the XML API's error document. */
+static bool se_xml_error(se_ctx_t *c, uint16_t status, const char *code, const char *message, femu_slice_t details,
+                         bool has_details) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, c->arena, 256U + details.len);
+  (void)femu_sbuf_puts(&b, "<?xml version='1.0' encoding='UTF-8'?><Error><Code>");
+  (void)femu_sbuf_puts(&b, code);
+  (void)femu_sbuf_puts(&b, "</Code><Message>");
+  (void)se_sbuf_slice(&b, femu_storage_xml_escape(femu_slice_from_cstr(message), c->arena));
+  (void)femu_sbuf_puts(&b, "</Message>");
+  if (has_details) {
+    (void)femu_sbuf_puts(&b, "<Details>");
+    (void)se_sbuf_slice(&b, femu_storage_xml_escape(details, c->arena));
+    (void)femu_sbuf_puts(&b, "</Details>");
+  }
+  (void)femu_sbuf_puts(&b, "</Error>");
+  femu_slice_t out;
+  if (!femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
+  return se_reply(c, status, "application/xml; charset=UTF-8", out);
+}
+
+static bool se_xml_error_text(se_ctx_t *c, uint16_t status, const char *code, const char *message, const char *details) {
+  return se_xml_error(c, status, code, message, femu_slice_from_cstr(details != NULL ? details : ""), details != NULL);
+}
+
+/* An XML error document with one more element before `</Error>`. */
+static bool se_xml_error_with(se_ctx_t *c, uint16_t status, const char *code, const char *message, const char *details,
+                              femu_slice_t extra) {
+  (void)se_xml_error_text(c, status, code, message, details);
+  femu_slice_t body = *c->body;
+  if (body.len < 8U) return true;
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, c->arena, body.len + extra.len);
+  (void)femu_sbuf_put(&b, body.ptr, body.len - 8U);
+  (void)se_sbuf_slice(&b, extra);
+  (void)femu_sbuf_puts(&b, "</Error>");
+  femu_slice_t out;
+  if (!femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
+  *c->body = out;
+  return true;
+}
+
+/* `has_bearer_credential`: an `Authorization: Bearer <token>` whose token is not blank. */
+static bool se_has_bearer_credential(const se_ctx_t *c) {
+  femu_slice_t v;
+  if (!se_fwd(c, "authorization", &v) || v.len < 7U || memcmp(v.ptr, "Bearer ", 7U) != 0) return false;
+  return trim_ascii_ws(femu_slice_from_bytes(v.ptr + 7U, v.len - 7U)).len > 0U;
+}
+
+/* `has_client_library_marker`: a Google client library's `x-goog-api-client`, not blank. */
+static bool se_has_client_library_marker(const se_ctx_t *c) {
+  femu_slice_t v;
+  return se_fwd(c, "x-goog-api-client", &v) && trim_ascii_ws(v).len > 0U;
+}
+
+/* `refuse_conflicting_signing_parameter`. `false` after writing the refusal. */
+static bool se_no_conflicting_signing_parameter(se_ctx_t *c, const femu_st_query_t *q) {
+  if (!femu_storage_conflicting_signing_parameter(q)) return true;
+  (void)se_xml_error_text(c, 400U, "InvalidArgument", "Invalid argument.",
+                          "A signed URL parameter is given more than once with different values.");
+  return false;
+}
+
+static int64_t se_unix_seconds(femu_i128_t at) {
+  __int128 n = femu_i128_to_native(at);
+  __int128 s = n / (__int128)1000000000;
+  if (n % (__int128)1000000000 < 0) s--;
+  if (s > (__int128)INT64_MAX) return INT64_MAX;
+  if (s < (__int128)INT64_MIN) return INT64_MIN;
+  return (int64_t)s;
+}
+
+/* `judged_signed_url`: the verdict at the emulator clock, unless `daemon.callerTimes: clockOrWall` finds the URL valid
+ * at wall time. A time-dependent refusal under `clockOrWall` carries a note naming both times. */
+static femu_st_signed_url_t se_judged_signed_url(se_ctx_t *c, const femu_st_query_t *q, const char **details,
+                                                 femu_slice_t *note) {
+  *note = femu_slice_from_cstr("");
+  femu_st_signed_url_t at_clock = femu_storage_check_signed_url(q, se_unix_seconds(c->now), details);
+  if (at_clock == FEMU_ST_SIGNED_VALID || at_clock == FEMU_ST_SIGNED_ABSENT) return at_clock;
+  if (c->svc->profile.caller_times_clock) return at_clock;
+  int64_t wall_nanos = femu_storage_wall_nanos();
+  femu_i128_t wall = femu_i128_from_sec_nanos(wall_nanos / 1000000000LL, (uint32_t)(wall_nanos % 1000000000LL));
+  const char *wall_details = NULL;
+  if (femu_storage_check_signed_url(q, se_unix_seconds(wall), &wall_details) == FEMU_ST_SIGNED_VALID) {
+    return FEMU_ST_SIGNED_VALID;
+  }
+  bool time_dependent = at_clock == FEMU_ST_SIGNED_EXPIRED || strcmp(*details, FEMU_STORAGE_SIGNED_DATE_IN_THE_FUTURE) == 0;
+  char clock_text[FEMU_RFC3339_MAX_BYTES], wall_text[FEMU_RFC3339_MAX_BYTES];
+  if (time_dependent && femu_format_rfc3339(c->now, false, clock_text, NULL) == FEMU_CLOCK_OK &&
+      femu_format_rfc3339(wall, false, wall_text, NULL) == FEMU_CLOCK_OK) {
+    *note = se_fmt(c, " Fireemu: judged against the emulator clock (%s) and wall time (%s).", clock_text, wall_text);
+  }
+  return at_clock;
+}
+
+/* `with_note`: `details` followed by the clock note, when there is one. */
+static femu_slice_t se_with_note(se_ctx_t *c, femu_slice_t details, femu_slice_t note) {
+  if (note.len == 0U) return details;
+  return se_fmt(c, "%.*s%.*s", (int)details.len, (const char *)details.ptr, (int)note.len, (const char *)note.ptr);
+}
+
+/* The time-based refusals every XML route shares (`ExpiredToken` with `expired`, `InvalidArgument` with the details).
+ * `false` after writing one. */
+static bool se_signed_url_refusal(se_ctx_t *c, femu_st_signed_url_t judged, const char *details, femu_slice_t note,
+                                  femu_slice_t expired) {
+  if (judged == FEMU_ST_SIGNED_EXPIRED) {
+    (void)se_xml_error(c, 400U, "ExpiredToken", "Invalid argument.", se_with_note(c, expired, note), true);
+    return false;
+  }
+  if (judged == FEMU_ST_SIGNED_INVALID) {
+    (void)se_xml_error(c, 400U, "InvalidArgument", "Invalid argument.",
+                       se_with_note(c, femu_slice_from_cstr(details), note), true);
+    return false;
+  }
+  return true;
+}
+
+/* `verify_signed_url` (strict, with a key registered): 403 `SignatureDoesNotMatch` with the string to sign and the
+ * canonical request the server calculated. `false` after writing it. */
+static bool se_signature_verifies(se_ctx_t *c) {
+  const femu_storage_settings_t *keys = c->svc->storage_settings;
+  if (!c->strict || keys == NULL || keys->key_count == 0U) return true;
+  femu_slice_t to_sign = femu_slice_from_cstr(""), canonical = femu_slice_from_cstr("");
+  femu_st_verdict_t v = femu_storage_verify_v4(keys, c->req->method, c->req->path_raw, c->req->query_raw,
+                                               se_signed_header_value, c, c->arena, &to_sign, &canonical);
+  if (v != FEMU_ST_VERDICT_MISMATCH) return true;
+  femu_slice_t s1 = femu_storage_xml_escape(to_sign, c->arena), s2 = femu_storage_xml_escape(canonical, c->arena);
+  (void)se_xml_error_with(c, 403U, "SignatureDoesNotMatch", "Access denied.",
+                          "The request signature we calculated does not match the signature you provided. Check your "
+                          "Google secret key and signing method.",
+                          se_fmt(c, "<StringToSign>%.*s</StringToSign><CanonicalRequest>%.*s</CanonicalRequest>",
+                                 (int)s1.len, (const char *)s1.ptr, (int)s2.len, (const char *)s2.ptr));
+  return false;
+}
+
+/* `malformed_header`. */
+static bool se_malformed_header(se_ctx_t *c, const char *reason, femu_slice_t header) {
+  femu_slice_t escaped = femu_storage_xml_escape(header, c->arena);
+  return se_xml_error_with(c, 400U, "MalformedSecurityHeader", "Invalid argument.",
+                           (const char *)se_fmt(c, "Your request has a malformed header. %s", reason).ptr,
+                           se_fmt(c, "<ParameterName>%.*s</ParameterName>", (int)escaped.len, (const char *)escaped.ptr));
+}
+
+static femu_slice_t se_ascii_lower(se_ctx_t *c, femu_slice_t s) {
+  uint8_t *p = (uint8_t *)femu_arena_alloc(c->arena, s.len + 1U);
+  if (p == NULL) return femu_slice_from_cstr("");
+  for (size_t i = 0U; i < s.len; i++) p[i] = (s.ptr[i] >= 'A' && s.ptr[i] <= 'Z') ? (uint8_t)(s.ptr[i] + 32U) : s.ptr[i];
+  p[s.len] = '\0';
+  return femu_slice_from_bytes(p, s.len);
+}
+
+/* `check_signed_headers` (strict: every spelling of `X-Goog-SignedHeaders`, in the byte order of the spellings and
+ * the query order within one). `false` after writing the refusal. */
+static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
+  size_t order[64];
+  size_t lists = 0U;
+  for (size_t i = 0U; i < q->count && lists < 64U; i++) {
+    femu_slice_t n = q->names[i];
+    if (n.len != 20U || !ascii_ieq_cstr(n, "x-goog-signedheaders")) continue;
+    size_t at = lists++;
+    while (at > 0U && femu_slice_cmp(q->names[order[at - 1U]], n) > 0) {
+      order[at] = order[at - 1U];
+      at--;
+    }
+    order[at] = i;
+  }
+  bool range_unsigned = false;
+  for (size_t l = 0U; l < lists; l++) {
+    femu_slice_t list = q->values[order[l]];
+    bool names_range = false;
+    size_t st = 0U;
+    for (size_t k = 0U; k <= list.len; k++) {
+      if (k < list.len && list.ptr[k] != ';') continue;
+      femu_slice_t header = femu_slice_from_bytes(list.ptr + st, k - st);
+      st = k + 1U;
+      if (header.len == 0U) {
+        (void)se_xml_error_text(c, 400U, "InvalidArgument", "Missing signed header.", NULL);
+        return false;
+      }
+      femu_slice_t lower = se_ascii_lower(c, header), unused;
+      names_range = names_range || se_is(lower, "x-goog-content-length-range");
+      if (!se_is(header, "host") && !se_fwd_header(c, lower, &unused)) {
+        (void)se_malformed_header(c, "Header was included in signedheaders, but not in the request.", lower);
+        return false;
+      }
+    }
+    range_unsigned = range_unsigned || !names_range;
+  }
+  femu_slice_t unused;
+  if (range_unsigned && se_fwd(c, "x-goog-content-length-range", &unused)) {
+    (void)se_malformed_header(c, "Header must be signed.", femu_slice_from_cstr("x-goog-content-length-range"));
+    return false;
+  }
+  return true;
+}
+
+/* Rust's `u64::from_str` on a trimmed text. */
+static bool se_parse_u64_trimmed(femu_slice_t s, uint64_t *out) {
+  s = trim_ascii_ws(s);
+  size_t i = 0U;
+  if (i < s.len && s.ptr[i] == '+') i++;
+  if (i == s.len) return false;
+  uint64_t v = 0ULL;
+  for (; i < s.len; i++) {
+    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
+    uint64_t d = (uint64_t)(s.ptr[i] - '0');
+    if (v > (UINT64_MAX - d) / 10ULL) return false;
+    v = v * 10ULL + d;
+  }
+  *out = v;
+  return true;
+}
+
+/* `check_content_length_range`: production's Policy Document wording for a body outside the range. `false` after
+ * writing the refusal. */
+static bool se_content_length_in_range(se_ctx_t *c) {
+  femu_slice_t range;
+  if (!se_fwd(c, "x-goog-content-length-range", &range)) return true;
+  const uint8_t *comma = (const uint8_t *)memchr(range.ptr, ',', range.len);
+  uint64_t min = 0ULL, max = 0ULL, length = (uint64_t)c->req->body.len;
+  bool parsed = comma != NULL &&
+                se_parse_u64_trimmed(femu_slice_from_bytes(range.ptr, (size_t)(comma - range.ptr)), &min) &&
+                se_parse_u64_trimmed(femu_slice_from_bytes(comma + 1, range.len - (size_t)(comma - range.ptr) - 1U), &max);
+  if (!parsed || min > max) {
+    (void)se_xml_error_text(c, 400U, "InvalidArgument", "Invalid content length range.", NULL);
+    return false;
+  }
+  if (length > max) {
+    (void)se_xml_error_text(c, 400U, "EntityTooLarge",
+                            "Your proposed upload is larger than the maximum object size specified in your Policy "
+                            "Document.",
+                            "Content-length exceeds upper bound on range");
+    return false;
+  }
+  if (length < min) {
+    (void)se_xml_error_text(c, 400U, "EntityTooSmall",
+                            "Your proposed upload is smaller than the minimum object size specified in your Policy "
+                            "Document.",
+                            "Content-length smaller than lower bound on range");
+    return false;
+  }
+  return true;
+}
+
+/* `xml_read_admission` (strict). `false` after writing the refusal. */
+static bool se_xml_read_admitted(se_ctx_t *c, femu_slice_t bucket) {
+  femu_st_query_t q;
+  if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &q)) return se_oom(c) && false;
+  if (!se_no_conflicting_signing_parameter(c, &q)) return false;
+  const char *details = "";
+  femu_slice_t note;
+  femu_st_signed_url_t judged = se_judged_signed_url(c, &q, &details, &note);
+  if (judged == FEMU_ST_SIGNED_VALID) return se_signature_verifies(c);
+  if (!se_signed_url_refusal(c, judged, details, note, femu_slice_from_cstr("Request has expired."))) return false;
+  if (se_has_bearer_credential(c) || se_has_client_library_marker(c) ||
+      femu_storage_settings_lists(c->svc->storage_settings, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, bucket)) {
+    return true;
+  }
+  femu_slice_t quoted = se_debug_quote(c, bucket);
+  (void)se_xml_error(
+      c, 403U, "AccessDenied", "Access denied.",
+      se_fmt(c,
+             "Anonymous caller does not have storage.objects.get access to the Google Cloud Storage object. "
+             "Permission 'storage.objects.get' denied on resource (or it may not exist). Fireemu: make the object "
+             "public (file.makePublic(), predefinedAcl=publicRead or an allUsers READER ACL entry) or list the bucket "
+             "%.*s in storage.publicBuckets, which stands for a bucket whose IAM grants allUsers the object viewer "
+             "role.",
+             (int)quoted.len, (const char *)quoted.ptr),
+      true);
+  return false;
+}
+
+/* `GET /{bucket}/{object}`: the official emulator serves any such path as that object's bytes; strict first admits
+ * the caller as production would. */
 static bool se_xml_style_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  if (c->strict) {
+    /* A name Cloud Storage cannot hold is not found before any permission check (reference `xml_style_get`). */
+    if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) {
+      return se_gcs_no_such_object(c, bucket, name, false);
+    }
+    if (!se_xml_read_admitted(c, bucket)) return true;
+  }
   se_obj_meta_t m;
   bool found = false;
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
   return se_send_media(c, &m);
+}
+
+/* `xml_style_put` (strict): a signed upload. */
+static bool se_xml_style_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  femu_st_query_t q;
+  if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &q)) return se_oom(c);
+  if (!se_no_conflicting_signing_parameter(c, &q)) return true;
+  const char *details = "";
+  femu_slice_t note;
+  femu_st_signed_url_t judged = se_judged_signed_url(c, &q, &details, &note);
+  if (judged == FEMU_ST_SIGNED_EXPIRED) {
+    femu_slice_t expired = femu_storage_v4_expiry_details(&q, c->arena);
+    if (expired.len == 0U) expired = femu_slice_from_cstr("The provided token has expired.");
+    (void)se_signed_url_refusal(c, judged, details, note, expired);
+    return true;
+  }
+  if (!se_signed_url_refusal(c, judged, details, note, femu_slice_from_cstr(""))) return true;
+  if (judged == FEMU_ST_SIGNED_ABSENT) {
+    if (femu_storage_v4_signature_missing(&q)) {
+      return se_xml_error_text(c, 400U, "MissingSecurityHeader", "Invalid argument.",
+                               "Your request was missing a required header. Missing headers: x-goog-signature");
+    }
+    return se_xml_error_text(c, 403U, "AccessDenied", "Access denied.", NULL);
+  }
+  if (!se_signed_headers_present(c, &q) || !se_signature_verifies(c) || !se_content_length_in_range(c)) return true;
+  if (!se_upload_name_ok(c, bucket, name, false)) return true;
+  if ((uint64_t)c->req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
+    return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
+  }
+  se_obj_meta_t m;
+  se_new_meta(&m, bucket, name);
+  femu_slice_t content_type;
+  if (se_fwd(c, "content-type", &content_type) && content_type.len > 0U && content_type.len <= 255U &&
+      se_header_safe(content_type)) {
+    m.content_type = content_type;
+  }
+  m.custom_defined = true;
+  if (!se_finish_new(c, &m, c->req->body)) return se_oom(c);
+  if (!se_put(c, &m, SE_EV_FINALIZE, NULL)) return true;
+  /* What production sent with the 200 (recorded 2026-11-03). */
+  uint8_t digest[16];
+  st_md5_digest(c->req->body.ptr, c->req->body.len, digest);
+  char md5_hex[33];
+  for (size_t i = 0U; i < 16U; i++) (void)snprintf(md5_hex + 2U * i, 3U, "%02x", digest[i]);
+  se_hdr_out(c, "etag", se_fmt(c, "\"%s\"", md5_hex));
+  se_hdr_out(c, "x-goog-generation", se_fmt(c, "%llu", (unsigned long long)m.generation));
+  se_hdr_out(c, "x-goog-metageneration", se_fmt(c, "%llu", (unsigned long long)m.metageneration));
+  se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s, md5=%.*s", (int)m.crc32c_b64.len, (const char *)m.crc32c_b64.ptr,
+                                      (int)m.md5_b64.len, (const char *)m.md5_b64.ptr));
+  se_hdr_out(c, "x-goog-stored-content-encoding",
+             m.content_encoding.len > 0U ? m.content_encoding : femu_slice_from_cstr("identity"));
+  se_hdr_out(c, "x-goog-stored-content-length", se_fmt(c, "%llu", (unsigned long long)m.size));
+  return se_reply(c, 200U, "text/html; charset=UTF-8", femu_slice_from_bytes(NULL, 0U));
+}
+
+/* `xml_style_delete` (strict): 204 with `Content-Length: 0`, or `404 NoSuchKey`. */
+static bool se_xml_style_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  femu_st_query_t q;
+  if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &q)) return se_oom(c);
+  if (!se_no_conflicting_signing_parameter(c, &q)) return true;
+  const char *details = "";
+  femu_slice_t note;
+  femu_st_signed_url_t judged = se_judged_signed_url(c, &q, &details, &note);
+  if (judged == FEMU_ST_SIGNED_VALID && !se_signature_verifies(c)) return true;
+  if (!se_signed_url_refusal(c, judged, details, note, femu_slice_from_cstr("Request has expired."))) return true;
+  if (judged == FEMU_ST_SIGNED_ABSENT && !(se_has_bearer_credential(c) || se_has_client_library_marker(c))) {
+    return se_xml_error_text(c, 403U, "AccessDenied", "Access denied.", NULL);
+  }
+  se_obj_meta_t m;
+  bool found = false;
+  if (se_bucket_name_violation(bucket) == NULL && se_object_name_violation(name) == NULL &&
+      !se_load(c, bucket, name, &m, &found)) {
+    return se_oom(c);
+  }
+  if (!found) {
+    return se_xml_error(c, 404U, "NoSuchKey", "The specified key does not exist.",
+                        se_fmt(c, "No such object: %.*s/%.*s", (int)bucket.len, (const char *)bucket.ptr,
+                               (int)name.len, (const char *)name.ptr),
+                        true);
+  }
+  if (!se_remove(c, &m)) return true;
+  se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
+  return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
 }
 
 /* --- `PUT /internal/setRules` --- */
@@ -6101,6 +6611,15 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
     se_gate(c, SE_SURFACE_XML, p->seg[0], femu_slice_from_cstr(""), false);
     if (!se_principal(c, true)) return true;
     return se_xml_style_get(c, p->seg[0], p->rest_after_first);
+  }
+  /* The XML API's signed upload and delete: the strict profile serves them (reference `xml_style_put`,
+   * `xml_style_delete`); the emulator profile keeps the official emulator's 501. */
+  bool put = se_is(method, "PUT");
+  if (c->strict && (put || se_is(method, "DELETE")) && p->count >= 2U && p->rest_after_first.len > 0U) {
+    se_gate(c, SE_SURFACE_XML, p->seg[0], femu_slice_from_cstr(""), put);
+    if (!se_principal(c, true)) return true;
+    return put ? se_xml_style_put(c, p->seg[0], p->rest_after_first)
+               : se_xml_style_delete(c, p->seg[0], p->rest_after_first);
   }
   return se_plain_status(c, 501U);
 }
@@ -6238,6 +6757,233 @@ static bool se_route(se_ctx_t *c) {
   "x-gupload-uploadid,x-goog-upload-header-content-length,x-goog-upload-header-content-type,"                \
   "x-goog-upload-protocol,x-goog-upload-status,x-goog-upload-chunk-granularity,x-goog-upload-control-url"
 
+/* --- Strict CORS (`storage_server.rs` `respond`, `bucket_cors_for`, `configured_preflight`, `with_bucket_cors`) --- */
+
+static bool se_is_cors_name(femu_slice_t name) {
+  return name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-");
+}
+
+/* `query_params(query).get(name)`: the last occurrence, form-decoded. */
+static bool se_query_last_is(se_ctx_t *c, const char *name, const char *want) {
+  femu_st_query_t q;
+  if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &q)) return false;
+  for (size_t i = q.count; i > 0U; i--) {
+    if (se_is(q.names[i - 1U], name)) return se_is(q.values[i - 1U], want);
+  }
+  return false;
+}
+
+/* The bucket configuration with no rule: `unlisted_buckets_cors_none` stands for it on a bucket `storage.cors` does
+ * not list. */
+static const femu_storage_bucket_cors_t k_se_no_cors = {{NULL, 0U}, NULL, 0U};
+
+/* `bucket_cors_for`: the configuration that decides an XML or Firebase media request's CORS under strict. */
+static const femu_storage_bucket_cors_t *se_bucket_cors_for(se_ctx_t *c, const femu_storage_cors_route_t *r) {
+  if (!c->strict || r->json_api_endpoint || !r->has_bucket || r->json_api_route) return NULL;
+  if (r->firebase && !se_query_last_is(c, "alt", "media")) return NULL;
+  const femu_storage_bucket_cors_t *cors = femu_storage_settings_cors(c->svc->storage_settings, r->bucket);
+  if (cors == NULL && c->svc->profile.storage_cors_unlisted_none) return &k_se_no_cors;
+  return cors;
+}
+
+/* Removes every answer header `drop` selects. */
+static void se_drop_headers(se_ctx_t *c, bool (*drop)(femu_slice_t name)) {
+  size_t kept = 0U;
+  for (size_t i = 0U; i < *c->hdr_cnt; i++) {
+    if (!drop(c->hdrs[i].name)) c->hdrs[kept++] = c->hdrs[i];
+  }
+  *c->hdr_cnt = kept;
+}
+
+static bool se_is_vary_name(femu_slice_t name) { return ascii_ieq_cstr(name, "vary"); }
+
+/* `with_bucket_cors`: the answer's CORS headers replaced by `matched` (none when `count` is 0); a `Vary` already
+ * naming `Origin` is not repeated. */
+static void se_with_bucket_cors(se_ctx_t *c, const femu_storage_cors_headers_t *matched) {
+  se_drop_headers(c, se_is_cors_name);
+  for (size_t i = 0U; matched != NULL && i < matched->count; i++) {
+    bool repeated_vary = false;
+    if (se_is(matched->name[i], "vary")) {
+      for (size_t h = 0U; h < *c->hdr_cnt && !repeated_vary; h++) {
+        if (!ascii_ieq_cstr(c->hdrs[h].name, "vary")) continue;
+        femu_slice_t v = c->hdrs[h].value;
+        size_t st = 0U;
+        for (size_t k = 0U; k <= v.len && !repeated_vary; k++) {
+          if (k < v.len && v.ptr[k] != ',') continue;
+          size_t a = st, b = k;
+          while (a < b && (v.ptr[a] == ' ' || v.ptr[a] == '\t')) a++;
+          while (b > a && (v.ptr[b - 1U] == ' ' || v.ptr[b - 1U] == '\t')) b--;
+          repeated_vary = b - a == 6U && memcmp(v.ptr + a, "Origin", 6U) == 0;
+          st = k + 1U;
+        }
+      }
+    }
+    if (repeated_vary) continue;
+    if (*c->hdr_cnt >= c->hdr_cap) return;
+    c->hdrs[*c->hdr_cnt].name = matched->name[i];
+    c->hdrs[*c->hdr_cnt].value = matched->value[i];
+    (*c->hdr_cnt)++;
+  }
+}
+
+/* The JSON API's preflight answer (strict), whatever the bucket's configuration. */
+static bool se_json_api_preflight(se_ctx_t *c, bool has_origin, femu_slice_t origin) {
+  se_hdr_out(c, "vary", femu_slice_from_cstr("Origin, X-Origin"));
+  se_hdr_out(c, "access-control-allow-credentials", femu_slice_from_cstr("true"));
+  se_hdr_out(c, "access-control-allow-methods", femu_slice_from_cstr("DELETE,GET,HEAD,PATCH,POST,PUT"));
+  se_hdr_out(c, "access-control-max-age", femu_slice_from_cstr("3600"));
+  if (has_origin) se_hdr_out(c, "access-control-allow-origin", origin);
+  femu_slice_t requested;
+  if (se_hdr(c, "access-control-request-headers", &requested) && se_header_text(requested)) {
+    /* `split(',').map(str::trim).join(",")`. */
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, c->arena, requested.len + 1U);
+    size_t st = 0U;
+    for (size_t k = 0U; k <= requested.len; k++) {
+      if (k < requested.len && requested.ptr[k] != ',') continue;
+      size_t a = st, e = k;
+      while (a < e && (requested.ptr[a] == ' ' || requested.ptr[a] == '\t')) a++;
+      while (e > a && (requested.ptr[e - 1U] == ' ' || requested.ptr[e - 1U] == '\t')) e--;
+      if (st > 0U) (void)femu_sbuf_put_byte(&b, ',');
+      (void)femu_sbuf_put(&b, requested.ptr + a, e - a);
+      st = k + 1U;
+    }
+    femu_slice_t joined;
+    if (!femu_sbuf_finish_arena(&b, &joined)) return se_oom(c);
+    se_hdr_out(c, "access-control-allow-headers", joined);
+  }
+  return se_reply(c, 200U, "application/octet-stream", femu_slice_from_bytes(NULL, 0U));
+}
+
+/* `configured_preflight`: 200 with no body, the matching rule's headers, or only `Vary: Origin` when the bucket has
+ * rules and none matches. The Firebase media route keeps reflecting the requested method and headers. */
+static bool se_configured_preflight(se_ctx_t *c, const femu_storage_bucket_cors_t *cors, bool has_origin,
+                                    femu_slice_t origin, bool firebase) {
+  se_hdr_out(c, "cache-control", femu_slice_from_cstr("private, max-age=0"));
+  femu_slice_t method, requested = femu_slice_from_cstr("");
+  bool has_method = se_hdr(c, "access-control-request-method", &method) && se_header_text(method);
+  bool has_requested = se_hdr(c, "access-control-request-headers", &requested) && se_header_text(requested);
+  if (has_origin && has_method) {
+    femu_storage_cors_headers_t matched;
+    if (femu_storage_cors_preflight(cors, origin, method, has_requested, requested, c->arena, &matched)) {
+      for (size_t i = 0U; i < matched.count; i++) {
+        femu_slice_t value = matched.value[i];
+        if (firebase && se_is(matched.name[i], "access-control-allow-methods")) value = method;
+        if (firebase && se_is(matched.name[i], "access-control-allow-headers")) {
+          /* The raw request value when it names a header, else no header at all. */
+          bool names_one = false;
+          for (size_t k = 0U; k < requested.len && !names_one; k++) {
+            names_one = requested.ptr[k] != ',' && requested.ptr[k] != ' ' && requested.ptr[k] != '\t';
+          }
+          if (!has_requested || !names_one) continue;
+          value = requested;
+        }
+        if (*c->hdr_cnt < c->hdr_cap) {
+          c->hdrs[*c->hdr_cnt].name = matched.name[i];
+          c->hdrs[*c->hdr_cnt].value = value;
+          (*c->hdr_cnt)++;
+        }
+      }
+    } else if (cors->rule_count > 0U && !firebase) {
+      se_hdr_out(c, "vary", femu_slice_from_cstr("Origin"));
+    }
+  }
+  return se_reply(c, 200U, "text/html; charset=UTF-8", femu_slice_from_bytes(NULL, 0U));
+}
+
+/* Whether the answer's body is a JSON object with an `etag` member. */
+static bool se_body_has_etag(se_ctx_t *c) {
+  femu_json_val_t root;
+  femu_slice_t copy = femu_svc_arena_dup(c->arena, *c->body);
+  if (copy.ptr == NULL || femu_json_parse(copy, c->arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  return femu_json_object_get(&root, femu_slice_from_cstr("etag")) != NULL;
+}
+
+static bool se_answer_has(se_ctx_t *c, const char *name) {
+  for (size_t i = 0U; i < *c->hdr_cnt; i++) {
+    if (ascii_ieq_cstr(c->hdrs[i].name, name)) return true;
+  }
+  return false;
+}
+
+/* The JSON API's CORS on an actual answer (strict): the origin, credentials, `Vary: Origin, X-Origin` and the headers
+ * production exposes for this answer (recorded run-2: canonical spelling, alphabetical order). */
+static void se_json_api_cors(se_ctx_t *c, femu_slice_t origin) {
+  uint16_t status = *c->status;
+  bool media = se_is(c->req->method, "GET") && status < 400U && se_query_last_is(c, "alt", "media");
+  bool location = se_answer_has(c, "location");
+  bool etag = se_answer_has(c, "etag") || (status == 200U && se_body_has_etag(c));
+  femu_slice_t exposed;
+  if (status == 499U) {
+    exposed = femu_slice_from_cstr("Cache-Control, Content-Type, Date, Expires, Pragma, Vary");
+  } else {
+    const struct {
+      const char *name;
+      bool present;
+    } k_list[] = {{"Cache-Control", true},
+                  {"Content-Disposition", media},
+                  {"Content-Length", true},
+                  {"Content-Type", true},
+                  {"Date", true},
+                  {"ETag", etag},
+                  {"Expires", true},
+                  {"Last-Modified", media},
+                  {"Location", location},
+                  {"Pragma", media || location || status >= 400U},
+                  {"Server", true},
+                  {"Transfer-Encoding", true},
+                  {"Vary", true},
+                  {"X-GUploader-UploadID", true},
+                  {"X-Goog-Gcs-Base-Ts", !location},
+                  {"X-Goog-Generation", media},
+                  {"X-Goog-Hash", media},
+                  {"X-Goog-Metageneration", media},
+                  {"X-Google-Trace", true}};
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, c->arena, 320U);
+    bool first = true;
+    for (size_t i = 0U; i < sizeof(k_list) / sizeof(k_list[0]); i++) {
+      if (!k_list[i].present) continue;
+      if (!first) (void)femu_sbuf_puts(&b, ", ");
+      (void)femu_sbuf_puts(&b, k_list[i].name);
+      first = false;
+    }
+    if (!femu_sbuf_finish_arena(&b, &exposed)) exposed = femu_slice_from_cstr("");
+  }
+  se_drop_headers(c, se_is_vary_name);
+  femu_storage_cors_headers_t h;
+  memset(&h, 0, sizeof(h));
+  h.name[0] = femu_slice_from_cstr("access-control-allow-origin");
+  h.value[0] = origin;
+  h.name[1] = femu_slice_from_cstr("access-control-allow-credentials");
+  h.value[1] = femu_slice_from_cstr("true");
+  h.name[2] = femu_slice_from_cstr("vary");
+  h.value[2] = femu_slice_from_cstr("Origin, X-Origin");
+  h.name[3] = femu_slice_from_cstr("access-control-expose-headers");
+  h.value[3] = exposed;
+  h.count = 4U;
+  se_with_bucket_cors(c, &h);
+}
+
+/* A bucket configuration's CORS on an actual answer: the first rule matching the origin and method, else none. On the
+ * XML API a wildcard expose list names the standard headers production adds (recorded C5). */
+static void se_apply_bucket_cors(se_ctx_t *c, const femu_storage_bucket_cors_t *cors, bool has_origin,
+                                 femu_slice_t origin, bool firebase) {
+  femu_storage_cors_headers_t matched;
+  bool hit = has_origin && femu_storage_cors_actual(cors, origin, c->req->method, c->arena, &matched);
+  if (hit && !firebase) {
+    for (size_t i = 0U; i < matched.count; i++) {
+      if (se_is(matched.name[i], "access-control-expose-headers") && se_is(matched.value[i], "*")) {
+        matched.value[i] = femu_slice_from_cstr(
+            "*, Content-Length, Date, Server, Transfer-Encoding, X-GUploader-UploadID, X-Google-Trace");
+      }
+    }
+  }
+  se_with_bucket_cors(c, hit ? &matched : NULL);
+}
+
 bool femu_storage_serve_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               femu_slice_t default_project_id,
@@ -6284,10 +7030,19 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   if (origin_count > 1U || (has_origin && !femu_origin_is_loopback(origin))) {
     return se_plain_text(&c, 403U, "forbidden origin");
   }
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  /* Under strict, the JSON API's own CORS policy or the bucket's `storage.cors` decides the CORS headers. */
+  femu_storage_cors_route_t cors_route;
+  memset(&cors_route, 0, sizeof(cors_route));
+  if (c.strict && !femu_storage_cors_route(req->method, req->path_raw, arena, &cors_route)) return se_oom(&c);
+  const femu_storage_bucket_cors_t *bucket_cors = se_bucket_cors_for(&c, &cors_route);
+  bool json_api_cors = c.strict && cors_route.json_api_endpoint;
   if (se_is(req->method, "OPTIONS")) {
     femu_slice_t requested;
     bool rules_route = se_is(req->path_raw, "/internal/setRules");
     c.hdr_cap = out_header_cap;
+    if (json_api_cors) return se_json_api_preflight(&c, has_origin, origin);
+    if (bucket_cors != NULL) return se_configured_preflight(&c, bucket_cors, has_origin, origin, cors_route.firebase);
     se_hdr_out(&c, "access-control-allow-methods",
                femu_slice_from_cstr(rules_route ? "GET,HEAD,PATCH,POST,DELETE" : "GET,HEAD,PUT,PATCH,POST,DELETE"));
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
@@ -6298,25 +7053,27 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     }
     return se_reply(&c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
-  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   c.shape.method = req->method;
   c.shape.has_origin = has_origin;
   c.shape.origin = origin;
   c.shape.now_unix_seconds = (int64_t)(femu_i128_to_native(now) / (__int128)1000000000);
   (void)se_route(&c);
   if (c.note_bucket.len > 0U && *out_status >= 200U && *out_status < 300U) se_note_undeclared_bucket(&c, c.note_bucket);
+  bool framed = false;
   if (c.strict && !se_is(req->path_raw, "/internal/setRules")) {
     /* `production_framing`, then `frame` for a request shape the recordings cover. */
     femu_st_answer_t answer = {out_status, out_content_type, out_headers, out_header_count, out_header_cap, out_body};
     femu_storage_production_charset(!c.fb_dialect, &answer, arena);
-    if (femu_storage_production_frame(&c.shape, &answer, arena)) return true;
+    framed = femu_storage_production_frame(&c.shape, &answer, arena);
   }
-  if (has_origin) {
-    c.hdr_cap = out_header_cap;
+  c.hdr_cap = out_header_cap;
+  if (!framed && has_origin && bucket_cors == NULL && !json_api_cors) {
     se_hdr_out(&c, "access-control-allow-origin", origin);
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
     se_hdr_out(&c, "vary", femu_slice_from_cstr("Origin"));
   }
+  if (json_api_cors && has_origin) se_json_api_cors(&c, origin);
+  if (bucket_cors != NULL) se_apply_bucket_cors(&c, bucket_cors, has_origin, origin, cors_route.firebase);
   return true;
 }
 

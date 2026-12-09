@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "femu_json.h"
+#include "femu_storage_config.h"
 
 /* Reference `crates/fireemu/src/config.rs`: `KNOWN_TOP_LEVEL` (4834), `DAEMON_KEYS` (2819), `FUNCTIONS_KEYS` (2873),
  * `AUTH_KEYS` (2889), `inspect_json` (6411-7200, the reading order kept here), `parse_daemon` (5404),
@@ -356,6 +357,103 @@ static bool read_rules(cfg_ctx_t *c, const femu_json_val_t *root) {
   return true;
 }
 
+/* The settings object `storage` keys fill, created on first use. */
+static femu_storage_settings_t *storage_settings(cfg_ctx_t *c) {
+  if (c->cfg->storage_settings == NULL) c->cfg->storage_settings = femu_storage_settings_new();
+  return c->cfg->storage_settings;
+}
+
+/* `parse_storage_buckets`: `storage.buckets` or `storage.publicBuckets`, an array of bucket names Cloud Storage could
+ * have created, each kept once. */
+static bool read_storage_buckets(cfg_ctx_t *c, const femu_json_val_t *s, const char *key, femu_storage_list_t list) {
+  const femu_json_val_t *v = member(s, key);
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "storage.%s must be an array of bucket names", key);
+  femu_storage_settings_t *settings = storage_settings(c);
+  if (settings == NULL) return cfg_fail(c, "out of memory");
+  for (size_t i = 0U; i < v->u.array_val.count; i++) {
+    const femu_json_val_t *name = &v->u.array_val.items[i];
+    if (name->kind != FEMU_JSON_STRING) return cfg_fail(c, "storage.%s[%zu] must be a bucket name string", key, i);
+    const char *why = femu_storage_bucket_name_violation(name->u.str_val);
+    if (why != NULL) {
+      char quoted[512];
+      debug_quote(name->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "storage.%s[%zu] %s is not a bucket name Cloud Storage accepts: %s", key, i, quoted, why);
+    }
+    if (!femu_storage_settings_add(settings, list, name->u.str_val)) return cfg_fail(c, "out of memory");
+  }
+  return true;
+}
+
+/* `storage.defaultBucket`: which of the project's two default bucket names exist under strict. */
+static bool read_storage_default_bucket(cfg_ctx_t *c, const femu_json_val_t *s) {
+  const femu_json_val_t *v = member(s, "defaultBucket");
+  if (v == NULL) return true;
+  static const char *const k_values[] = {"both", "firebasestorage.app", "appspot.com"};
+  for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_values); i++) {
+    if (!femu_slice_eq(v->u.str_val, femu_slice_from_cstr(k_values[i]))) continue;
+    femu_storage_settings_t *settings = storage_settings(c);
+    if (settings == NULL) return cfg_fail(c, "out of memory");
+    settings->default_buckets = (femu_storage_default_buckets_t)i;
+    return true;
+  }
+  return cfg_fail(c, "storage.defaultBucket must be \"both\", \"firebasestorage.app\" or \"appspot.com\"");
+}
+
+/* `parse_storage_cors`: an object from a bucket name to that bucket's `cors` list, each list read as the server reads
+ * it, so a typo fails the start. Only the strict profile reads it (an empty object is accepted by both). */
+static bool read_storage_cors(cfg_ctx_t *c, const femu_json_val_t *s) {
+  const femu_json_val_t *v = member(s, "cors");
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "storage.cors must be an object from bucket name to CORS rules");
+  for (size_t i = 0U; i < v->u.object_val.count; i++) {
+    femu_slice_t bucket = v->u.object_val.members[i].key;
+    char quoted[512];
+    debug_quote(bucket, quoted, sizeof(quoted));
+    const char *why = femu_storage_bucket_name_violation(bucket);
+    if (why != NULL) {
+      return cfg_fail(c, "storage.cors names %s, which is not a bucket name Cloud Storage accepts: %s", quoted, why);
+    }
+    femu_storage_settings_t *settings = storage_settings(c);
+    if (settings == NULL) return cfg_fail(c, "out of memory");
+    char why_rules[256];
+    why_rules[0] = '\0';
+    if (!femu_storage_settings_set_cors(settings, bucket, v->u.object_val.members[i].value, why_rules,
+                                        sizeof(why_rules))) {
+      return cfg_fail(c, "storage.cors[%s] %s", quoted, why_rules);
+    }
+  }
+  if (v->u.object_val.count > 0U && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+    return cfg_fail(c, "storage.cors requires the strict profile");
+  }
+  return true;
+}
+
+/* `parse_storage_signed_url_keys`: file paths, each kept once; the files are read when the server starts. */
+static bool read_storage_signed_url_keys(cfg_ctx_t *c, const femu_json_val_t *s) {
+  const femu_json_val_t *v = member(s, "signedUrlKeys");
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "storage.signedUrlKeys must be an array of file paths");
+  if (v->u.array_val.count > FEMU_STORAGE_SIGNER_MAX_KEYS) {
+    return cfg_fail(c, "storage.signedUrlKeys lists more than %u files", FEMU_STORAGE_SIGNER_MAX_KEYS);
+  }
+  for (size_t i = 0U; i < v->u.array_val.count; i++) {
+    const femu_json_val_t *path = &v->u.array_val.items[i];
+    if (path->kind != FEMU_JSON_STRING || path->u.str_val.len == 0U ||
+        memchr(path->u.str_val.ptr, '\0', path->u.str_val.len) != NULL) {
+      return cfg_fail(c, "storage.signedUrlKeys[%zu] must be a non-empty file path string", i);
+    }
+    femu_storage_settings_t *settings = storage_settings(c);
+    if (settings == NULL || !femu_storage_settings_add(settings, FEMU_STORAGE_LIST_KEY_PATHS, path->u.str_val)) {
+      return cfg_fail(c, "out of memory");
+    }
+  }
+  if (v->u.array_val.count > 0U && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+    return cfg_fail(c, "storage.signedUrlKeys requires the strict profile");
+  }
+  return true;
+}
+
 static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *s = member(root, "storage");
@@ -364,6 +462,12 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (!check_known(c, "storage", s, k_storage_keys, COUNT_OF(k_storage_keys))) return false;
   const femu_json_val_t *rules = member(s, "rules");
   if (rules != NULL && !read_path(c, "storage.rules", rules, c->cfg->storage_rules)) return false;
+  /* The reference's reading order (`inspect_json`): buckets, defaultBucket, publicBuckets, cors, signedUrlKeys. */
+  if (!read_storage_buckets(c, s, "buckets", FEMU_STORAGE_LIST_BUCKETS) || !read_storage_default_bucket(c, s) ||
+      !read_storage_buckets(c, s, "publicBuckets", FEMU_STORAGE_LIST_PUBLIC_BUCKETS) || !read_storage_cors(c, s) ||
+      !read_storage_signed_url_keys(c, s)) {
+    return false;
+  }
   const femu_json_val_t *v = member(s, "undeclaredBuckets");
   if (v != NULL) {
     static const char *const k_modes[] = {"create", "warn", "refuse"};
@@ -379,7 +483,8 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
     p->undeclared_buckets = (femu_undeclared_buckets_t)mode;
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS;
   }
-  static const char *const k_read[] = {"rules", "undeclaredBuckets"};
+  static const char *const k_read[] = {"rules", "undeclaredBuckets", "buckets", "defaultBucket", "publicBuckets",
+                                       "cors", "signedUrlKeys"};
   note_unimplemented(c, "storage", s, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -509,6 +614,8 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
 void femu_config_destroy(femu_config_t *cfg) {
   free(cfg->appcheck_json);
   cfg->appcheck_json = NULL;
+  femu_storage_settings_free(cfg->storage_settings);
+  cfg->storage_settings = NULL;
 }
 
 bool femu_config_parse(femu_slice_t text,

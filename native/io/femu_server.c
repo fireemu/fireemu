@@ -3525,6 +3525,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   if (cfg->profile != NULL) srv->services.profile = *cfg->profile;
   /* Reference `daemon.rs` `contention_for`: production showed a 20 s wait (STRICT_CONTENTION_WAIT). */
   if (srv->services.profile.kind == FEMU_PROFILE_STRICT) srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS;
+  srv->services.storage_settings = cfg->storage_settings;
   /* Rules from the configuration are in force before the ready file says the server is up. */
   uint32_t rules_line = 0U, rules_col = 0U;
   if ((cfg->firestore_rules.len > 0U &&

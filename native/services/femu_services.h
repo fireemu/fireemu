@@ -411,6 +411,10 @@ typedef struct {
    * text. Set just before an error is returned and read by the reply. */
   const char *fs_err_detail;
   femu_svc_err_t fs_err_detail_code;
+
+  /* The `storage` settings of the configuration (`femu_storage_config.h`: declared, public and default buckets, bucket
+   * CORS, signed-URL keys), borrowed from its owner for the server's lifetime; `NULL` keeps every default. */
+  const struct femu_storage_settings *storage_settings;
 } femu_services_t;
 
 /* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either

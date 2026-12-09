@@ -8,6 +8,7 @@
 #include "femu_cel.h"
 #include "femu_clock.h"
 #include "femu_config.h"
+#include "femu_storage_config.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_functions.h"
@@ -1109,6 +1110,14 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
   }
   if (c->functions_source[0] != '\0') cfg->functions_dir = c->functions_source;
   if (c->appcheck_json != NULL) cfg->appcheck_config_json = c->appcheck_json;
+  if (c->storage_settings != NULL) {
+    /* The signing key files are read now, so an unusable one stops the start (the message names the file only). */
+    if (!femu_storage_settings_load_keys(c->storage_settings, err, sizeof(err))) {
+      fprintf(stderr, "error: %s\n", err);
+      return false;
+    }
+    cfg->storage_settings = c->storage_settings;
+  }
   cfg->profile = &c->profile;
   return true;
 }
