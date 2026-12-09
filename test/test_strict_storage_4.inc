@@ -29,7 +29,9 @@
   X(test_strict_storage4_ac_observations)               \
   X(test_strict_storage4_ac_off)                        \
   X(test_strict_storage4_ac_transport_evidence)         \
-  X(test_strict_storage4_ac_preflight)
+  X(test_strict_storage4_ac_preflight)                  \
+  X(test_strict_storage4_ac_hostile_input)              \
+  X(test_strict_storage4_ac_capability_setter)
 
 #define A4_BUCKET "demo-app.appspot.com"
 #define A4_APP "1:1234567890:web:local-test-app"
@@ -1145,7 +1147,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_transport_evidence(void) 
   }
   CHECK(a4_req(&a, "GET", "/storage/v1/b/" A4_BUCKET "/o", A4_HDRS({"Authorization", "Firebase \xffx"}), NULL, "") ==
         403U);
-  /* The privileged rules route reads the same evidence. */
+  /* Without evidence the JSON API is server-side again, and the Firebase dialect never is. */
   CHECK(a4_req(&a, "GET", "/storage/v1/b/" A4_BUCKET "/o", A4_NONE, NULL, "") == 200U);
   CHECK(a4_req(&a, "GET", "/v0/b/" A4_BUCKET "/o", A4_NONE, NULL, "") == 403U);
   a4_close(&a);
@@ -1161,5 +1163,195 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_preflight(void) {
                NULL, "") == 204U);
   const char *allowed = s2_header("access-control-allow-headers");
   CHECK(allowed != NULL && strstr(allowed, "x-firebase-appcheck") != NULL);
+  a4_close(&a);
+}
+
+/* Sends `method target` whose headers are byte slices (a NUL or control byte is kept), at the environment's clock. */
+static uint16_t a4_send_bytes(a4_env_t *a, const char *method, const char *target, const femu_http_header_t *headers,
+                              size_t count, const char *body) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr(method);
+  req.body = femu_slice_from_cstr(body);
+  const char *q = strchr(target, '?');
+  req.path_raw = q != NULL ? femu_slice_from_bytes((const uint8_t *)target, (size_t)(q - target))
+                           : femu_slice_from_cstr(target);
+  req.query_raw = femu_slice_from_cstr(q != NULL ? q + 1 : "");
+  for (size_t i = 0U; i < count; i++) req.headers[i] = headers[i];
+  req.header_count = count;
+  const char *reason = NULL;
+  memset(&g_s2, 0, sizeof(g_s2));
+  CHECK(femu_storage_serve_http1(&a->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a->now, 0U),
+                                 &a->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+  return g_s2.status;
+}
+
+static femu_http_header_t a4_hdr(const char *name, const void *value, size_t len) {
+  return (femu_http_header_t){femu_slice_from_cstr(name), femu_slice_from_bytes((const uint8_t *)value, len)};
+}
+
+/* Whether `name` exists in the bucket, read with the owner credential; the last answer is kept. */
+static bool a4_exists(a4_env_t *a, const char *name) {
+  s2_answer_t saved = g_s2;
+  char target[256];
+  snprintf(target, sizeof(target), "/storage/v1/b/" A4_BUCKET "/o/%s", name);
+  uint16_t status = a4_req(a, "GET", target, A4_HDRS(A4_OWNER), NULL, "");
+  g_s2 = saved;
+  return status == 200U;
+}
+
+/* Security regression: a credential, capability, host or download token altered by a NUL byte, a control byte, a
+ * case change or excessive length never admits a request, and a refused write leaves nothing behind. The exact
+ * values (a valid token, the capability header, a loopback host, the object's download token) are each admitted, so
+ * every refusal below is the alteration's. */
+static FEMU_TEST_NOINLINE void test_strict_storage4_ac_hostile_input(void) {
+  a4_env_t a;
+  a4_open_with(&a, "enforced", "capability", true);
+  const char *token = a4_token(&a);
+  size_t token_len = strlen(token);
+  static const char k_upload[] = "/v0/b/" A4_BUCKET "/o?name=hostile.txt&uploadType=media";
+  femu_http_header_t h[4];
+
+  /* The token (with the owner credential, so the rules admit): exact admits; with a NUL or control byte appended or
+   * substituted, doubled, or 64 KiB long, never. */
+  h[0] = a4_hdr("Host", A4_HOST, strlen(A4_HOST));
+  h[1] = a4_hdr("Content-Type", "text/plain", 10U);
+  h[2] = a4_hdr("X-Firebase-AppCheck", token, token_len);
+  h[3] = a4_hdr("Authorization", "Bearer owner", 12U);
+  CHECK(a4_send_bytes(&a, "POST", "/v0/b/" A4_BUCKET "/o?name=exact.txt&uploadType=media", h, 4U, "x") == 200U);
+  char *altered = (char *)femu_arena_alloc(&a.e.arena, 2U * token_len + 2U);
+  CHECK(altered != NULL);
+  const char k_bytes[] = {'\0', '\x01', '\x1f', '\x7f', '\n'};
+  for (size_t i = 0U; i < sizeof(k_bytes); i++) {
+    memcpy(altered, token, token_len);
+    altered[token_len] = k_bytes[i];
+    h[2] = a4_hdr("X-Firebase-AppCheck", altered, token_len + 1U);
+    CHECK(a4_send_bytes(&a, "POST", k_upload, h, 4U, "x") == 403U);
+    altered[token_len / 2U] = k_bytes[i];
+    h[2] = a4_hdr("X-Firebase-AppCheck", altered, token_len);
+    CHECK(a4_send_bytes(&a, "POST", k_upload, h, 4U, "x") == 403U);
+  }
+  memcpy(altered, token, token_len);
+  memcpy(altered + token_len, token, token_len);
+  h[2] = a4_hdr("X-Firebase-AppCheck", altered, 2U * token_len);
+  CHECK(a4_send_bytes(&a, "POST", k_upload, h, 4U, "x") == 403U);
+  /* A 64 KiB token of one byte. */
+  enum { k_long = 65536 };
+  char *huge = (char *)femu_arena_alloc(&a.e.arena, k_long);
+  CHECK(huge != NULL);
+  memset(huge, 'a', k_long);
+  h[2] = a4_hdr("X-Firebase-AppCheck", huge, k_long);
+  CHECK(a4_send_bytes(&a, "POST", k_upload, h, 4U, "x") == 403U);
+  CHECK(!a4_exists(&a, "hostile.txt"));
+
+  /* The capability: exact admits a JSON API read; altered, it is no credential. */
+  static const char k_list[] = "/storage/v1/b/" A4_BUCKET "/o";
+  static const char k_cap[] = A4_CAPABILITY_AUTH;
+  size_t cap_len = sizeof(k_cap) - 1U;
+  h[1] = a4_hdr("Authorization", k_cap, cap_len);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 2U, "") == 200U);
+  char cap[sizeof(k_cap) + 1U];
+  memcpy(cap, k_cap, sizeof(k_cap));
+  cap[cap_len] = '\0';
+  h[1] = a4_hdr("Authorization", cap, cap_len + 1U);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 2U, "") == 403U);
+  CHECK(a4_app_check_required(&a));
+  cap[cap_len - 2U] = '\x01';
+  h[1] = a4_hdr("Authorization", cap, cap_len);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 2U, "") == 403U);
+  memcpy(cap, k_cap, sizeof(k_cap));
+  cap[0] = 'b';
+  h[1] = a4_hdr("Authorization", cap, cap_len);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 2U, "") == 403U);
+  h[1] = a4_hdr("Authorization", k_cap, cap_len - 1U);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 2U, "") == 403U);
+  h[1] = a4_hdr("Authorization", huge, k_long);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 2U, "") == 403U);
+  /* Sent twice, the exact capability is no credential either (a duplicate fails closed). */
+  h[1] = a4_hdr("Authorization", k_cap, cap_len);
+  h[2] = a4_hdr("Authorization", k_cap, cap_len);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 3U, "") == 403U);
+  /* A capability-authenticated write is refused once the capability is altered: nothing is created. */
+  cap[0] = 'B';
+  cap[cap_len - 1U] = '\0';
+  h[1] = a4_hdr("Authorization", cap, cap_len);
+  h[2] = a4_hdr("Content-Type", "text/plain", 10U);
+  CHECK(a4_send_bytes(&a, "POST", "/upload/storage/v1/b/" A4_BUCKET "/o?name=hostile.txt&uploadType=media", h, 3U,
+                      "x") == 403U);
+  CHECK(!a4_exists(&a, "hostile.txt"));
+  a4_close(&a);
+
+  /* The host: under `loopback` an exact loopback host is server-side; one carrying a NUL, a control byte or a
+   * userinfo is not, and a long host is not. */
+  a4_open(&a, "enforced");
+  static const char *const k_hosts[] = {"127.0.0.1:9199", "localhost", "[::1]:9199"};
+  for (size_t i = 0U; i < 3U; i++) {
+    h[0] = a4_hdr("Host", k_hosts[i], strlen(k_hosts[i]));
+    CHECK(a4_send_bytes(&a, "GET", k_list, h, 1U, "") == 200U);
+  }
+  static const struct {
+    const char *bytes;
+    size_t len;
+  } k_bad_hosts[] = {
+      {"127.0.0.1\0.evil.example", 23U}, {"localhost\0", 10U}, {"localhost\x01", 10U}, {"local\x7fhost", 10U},
+      {"127.0.0.1:9199\r\n", 16U},       {"me@127.0.0.1", 12U}, {"127.0.0.1 ", 10U},  {"\0", 1U},
+  };
+  for (size_t i = 0U; i < sizeof(k_bad_hosts) / sizeof(k_bad_hosts[0]); i++) {
+    h[0] = a4_hdr("Host", k_bad_hosts[i].bytes, k_bad_hosts[i].len);
+    CHECK(a4_send_bytes(&a, "GET", k_list, h, 1U, "") == 403U);
+    CHECK(a4_app_check_required(&a));
+  }
+  memcpy(huge, "localhost:", 10U);
+  memset(huge + 10, '9', k_long - 10);
+  h[0] = a4_hdr("Host", huge, k_long);
+  CHECK(a4_send_bytes(&a, "GET", k_list, h, 1U, "") == 403U);
+
+  /* The download token: exact admits a Firebase read; altered by a NUL, a control byte or a case change, never. */
+  const char *download = a4_seed(&a, "tokened.txt");
+  char target[512];
+  snprintf(target, sizeof(target), "/v0/b/" A4_BUCKET "/o/tokened.txt?alt=media&token=%s", download);
+  CHECK(a4_req(&a, "GET", target, A4_NONE, NULL, "") == 200U);
+  static const char *const k_suffixes[] = {"%00", "%01", "x"};
+  for (size_t i = 0U; i < 3U; i++) {
+    snprintf(target, sizeof(target), "/v0/b/" A4_BUCKET "/o/tokened.txt?alt=media&token=%s%s", download, k_suffixes[i]);
+    CHECK(a4_req(&a, "GET", target, A4_NONE, NULL, "") == 403U);
+    CHECK(a4_app_check_required(&a));
+  }
+  char upper[128];
+  snprintf(upper, sizeof(upper), "%s", download);
+  for (size_t i = 0U; upper[i] != '\0'; i++) if (upper[i] >= 'a' && upper[i] <= 'z') upper[i] = (char)(upper[i] - 32);
+  snprintf(target, sizeof(target), "/v0/b/" A4_BUCKET "/o/tokened.txt?alt=media&token=%s", upper);
+  CHECK(a4_req(&a, "GET", target, A4_NONE, NULL, "") == 403U);
+  /* A download token admits only a read: a delete with it is refused and the object stays. */
+  snprintf(target, sizeof(target), "/v0/b/" A4_BUCKET "/o/tokened.txt?token=%s", download);
+  CHECK(a4_req(&a, "DELETE", target, A4_NONE, NULL, "") == 403U);
+  CHECK(a4_exists(&a, "tokened.txt"));
+  a4_close(&a);
+}
+
+/* The capability setter: an over-long capability is refused and leaves the previous one in place; clearing it
+ * removes the credential. */
+static FEMU_TEST_NOINLINE void test_strict_storage4_ac_capability_setter(void) {
+  a4_env_t a;
+  a4_open_with(&a, "enforced", "capability", true);
+  static const char k_list[] = "/storage/v1/b/" A4_BUCKET "/o";
+  char long_cap[258];
+  memset(long_cap, 'c', 257U);
+  long_cap[257] = '\0';
+  CHECK(!femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr(long_cap)));
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", A4_CAPABILITY_AUTH}), NULL, "") == 200U);
+  long_cap[256] = '\0';
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr(long_cap)));
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", A4_CAPABILITY_AUTH}), NULL, "") == 403U);
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("ab")));
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", "Basic ZmlyZWVtdTphYg=="}), NULL, "") == 200U);
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("abc")));
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", "Basic ZmlyZWVtdTphYmM="}), NULL, "") == 200U);
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("abcd")));
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", "Basic ZmlyZWVtdTphYmNk"}), NULL, "") == 200U);
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_bytes(NULL, 0U)));
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", "Basic ZmlyZWVtdTphYmNk"}), NULL, "") == 403U);
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", "Basic ZmlyZWVtdTo="}), NULL, "") == 403U);
+  CHECK(!femu_appcheck_set_storage_capability(NULL, femu_slice_from_cstr("x")));
   a4_close(&a);
 }
