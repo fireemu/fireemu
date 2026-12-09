@@ -22,7 +22,8 @@
   X(test_strict_auth_tenants_settings)          \
   X(test_strict_auth_tenants_emulator)          \
   X(test_strict_auth_tenants_token_claim)       \
-  X(test_strict_auth_tenants_selection_matrix)
+  X(test_strict_auth_tenants_selection_matrix)  \
+  X(test_strict_auth_tenants_document_edges)
 
 /* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
 bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
@@ -714,4 +715,80 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_selection_matrix(void) {
     }
     sac_close(&e);
   }
+}
+
+/* The tenant's document at its edges (manage program; tenant_document.rs): the password policy written whole and
+   answered with its time and the options named, the display name's character classes at each end, an empty or
+   one-byte body, a whole replacement without a mask, and each kind of masked path. */
+static FEMU_TEST_NOINLINE void test_strict_auth_tenants_document_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  /* The policy (manage#create-policy, get-policy), and the tenant's sign-up enforcing it. */
+  const char *pol = sat_create(&e,
+                               "{\"displayName\":\"atb-man-policy\",\"allowPasswordSignup\":true,\"passwordPolicyConfig\":{"
+                               "\"passwordPolicyEnforcementState\":\"ENFORCE\",\"passwordPolicyVersions\":[{\"customStrengthOptions\":{"
+                               "\"minPasswordLength\":8,\"containsLowercaseCharacter\":true}}]}}");
+  /* Member order is not compared (the harness reads both answers in canonical key order). */
+  CHECK(sac_has(&e, "\"passwordPolicyConfig\":{") && sac_has(&e, "\"passwordPolicyEnforcementState\":\"ENFORCE\""));
+  CHECK(sac_has(&e, "\"minPasswordLength\":8") && sac_has(&e, "\"containsLowercaseCharacter\":true") &&
+        !sac_has(&e, "containsUppercaseCharacter") && sac_has(&e, "\"schemaVersion\":1") && sac_has(&e, "\"lastUpdateTime\":\""));
+  CHECK(sac_owner(&e, "GET", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", pol, ""), "", "") == 200U);
+  CHECK(sac_has(&e, "\"containsLowercaseCharacter\":true") && sac_has(&e, "\"lastUpdateTime\":\""));
+  char su[256];
+  snprintf(su, sizeof(su), "{\"email\":\"short@example.com\",\"password\":\"ABCDEFGH1\",\"tenantId\":\"%s\"}", pol);
+  CHECK(sac_client(&e, "signUp", su) == 400U && sac_has(&e, "PASSWORD_DOES_NOT_MEET_REQUIREMENTS"));
+  snprintf(su, sizeof(su), "{\"email\":\"short@example.com\",\"password\":\"abcdefgh1\",\"tenantId\":\"%s\"}", pol);
+  CHECK(sac_client(&e, "signUp", su) == 200U);
+  /* The project's own sign-up is not the tenant's policy. */
+  CHECK(sac_client(&e, "signUp", "{\"email\":\"proj@example.com\",\"password\":\"ABCDEFGH1\"}") == 200U);
+  /* Display names at each end of each character class. */
+  static const char *const kGood[] = {"abcd", "abcdefghijklmnopqrst", "zZaA09-x", "Zabc", "Aa-0", "a9-z"};
+  for (size_t i = 0U; i < sizeof(kGood) / sizeof(kGood[0]); i++) {
+    char body[96];
+    snprintf(body, sizeof(body), "{\"displayName\":\"%s\"}", kGood[i]);
+    uint16_t st = sac_owner(&e, "POST", kSatTenants, "", body);
+    CHECK(sac_is(&e, st, 200U, kGood[i]));
+  }
+  static const char *const kBad[] = {"abc`", "abc{", "abc@", "abc[", "abc/", "abc:", "`abc", "{abc", "@abc", "[abc", "0abc", "9abc"};
+  for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+    char body[96];
+    snprintf(body, sizeof(body), "{\"displayName\":\"%s\"}", kBad[i]);
+    uint16_t st = sac_owner(&e, "POST", kSatTenants, "", body);
+    CHECK(sac_is(&e, st, 400U, "INVALID_DISPLAY_NAME"));
+  }
+  /* An empty body is an empty tenant (no name); a body of one byte is read, and is no message. */
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", kSatTenants, "", ""), 400U, "MISSING_DISPLAY_NAME : Missing tenant with valid display_name.",
+                       "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "POST", kSatTenants, "", "7") == 400U && sac_has(&e, "Root element must be a message"));
+  /* No phone numbers answers none. */
+  CHECK(sac_owner(&e, "POST", kSatTenants, "", "{\"displayName\":\"atb-no-phones\",\"testPhoneNumbers\":{}}") == 200U &&
+        !sac_has(&e, "testPhoneNumbers"));
+  /* Without a mask the strict update replaces the tenant whole, given a valid name (manage#patch-no-mask). */
+  const char *whole = sat_create(&e, "{\"displayName\":\"atb-whole\",\"allowPasswordSignup\":true,\"monitoring\":{\"requestLogging\":{\"enabled\":true}}}");
+  const char *whole_path = sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", whole, "");
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", whole_path, "", "{\"enableAnonymousUser\":true}"), 400U,
+                       "MISSING_DISPLAY_NAME : Missing tenant with valid display_name.", "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "PATCH", whole_path, "", "{\"displayName\":\"atb-whole2\",\"enableAnonymousUser\":true}") == 200U);
+  CHECK(sac_has(&e, "\"displayName\":\"atb-whole2\"") && sac_has(&e, "\"enableAnonymousUser\":true") &&
+        !sac_has(&e, "allowPasswordSignup") && !sac_has(&e, "monitoring"));
+  /* Masked paths: into a message, a map and an opaque member are written; an unknown leaf, a path below a scalar
+     and a read-only member are not. */
+  CHECK(sac_owner(&e, "PATCH", whole_path, "updateMask=monitoring.requestLogging.enabled",
+                  "{\"monitoring\":{\"requestLogging\":{\"enabled\":true}}}") == 200U);
+  CHECK(sac_has(&e, "\"monitoring\":{\"requestLogging\":{\"enabled\":true}}"));
+  /* A phone number is no field-mask segment (the project's mask reading). */
+  CHECK(sat_v2_refusal(&e,
+                       sac_owner(&e, "PATCH", whole_path, "updateMask=testPhoneNumbers.%2B16505550102",
+                                 "{\"testPhoneNumbers\":{\"+16505550102\":\"654321\"}}"),
+                       400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "PATCH", whole_path, "updateMask=mfaConfig.state", "{\"mfaConfig\":{\"state\":\"ENABLED\"}}") == 200U);
+  CHECK(sac_is(&e, 200U, 200U, "\"mfaConfig\":{\"state\":\"ENABLED\"}"));
+  CHECK(sac_owner(&e, "PATCH", whole_path, "updateMask=displayName.x", "{\"displayName\":\"atb-other\"}") == 200U &&
+        sac_has(&e, "\"displayName\":\"atb-whole2\""));
+  CHECK(sac_owner(&e, "PATCH", whole_path, "updateMask=monitoring.nope", "{\"monitoring\":{}}") == 200U &&
+        sac_has(&e, "\"monitoring\":{\"requestLogging\":{\"enabled\":true}}"));
+  CHECK(sac_owner(&e, "PATCH", whole_path, "updateMask=name,displayName", "{\"name\":\"projects/x/tenants/y\",\"displayName\":\"atb-whole3\"}") ==
+        200U);
+  CHECK(sac_has(&e, "\"displayName\":\"atb-whole3\"") && sac_has(&e, whole));
+  sac_close(&e);
 }
