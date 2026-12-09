@@ -307,6 +307,11 @@ typedef struct {
   size_t cap;
   char *final_resp_json;
   size_t final_resp_json_len;
+  /* App Check (`femu_appcheck_storage_admission_t`): the app an `enforced` start was admitted for and the project's
+   * epoch then; a later request on the session must present the same, unless it is privileged. */
+  bool ac_bound;
+  char ac_app_id[257];
+  char ac_epoch[33];
 } femu_storage_upload_t;
 
 #define FEMU_FS_MAX_DECLARED_DATABASES 16U

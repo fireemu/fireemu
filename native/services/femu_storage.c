@@ -3136,6 +3136,13 @@ typedef struct {
   bool gate_writes, gate_continuation;
   /* A bucket nothing declared that this request writes to, noted once the write succeeded. */
   femu_slice_t note_bucket;
+  /* App Check (reference `handle_request`): the route as the reference classifies it (a Cloud Storage JSON API route,
+   * the JSON API dialect, the operation label, a Firebase object read that may carry a download token), whether the
+   * admission already ran, and what it admitted (a resumable session's binding). */
+  bool ac_done, ac_denied, ac_json_route, ac_gcs, ac_fb_object;
+  const char *ac_operation;
+  femu_slice_t ac_bucket, ac_name;
+  femu_appcheck_storage_admission_t ac;
   bool owner;
   femu_cel_auth_t auth;
   femu_slice_t raw_auth;
@@ -4674,9 +4681,53 @@ static void se_note_undeclared_bucket(se_ctx_t *c, femu_slice_t bucket) {
   se_emit_note(svc, line);
 }
 
+/* App Check, once per request, on the route `se_ac_classify` recorded (reference `storage_bypass`,
+ * `app_check_admission`): before the Auth credential, the rules and any mutation. `true` admits. */
+static bool se_ac_gate(se_ctx_t *c) {
+  if (c->ac_done) return true;
+  c->ac_done = true;
+  if (femu_appcheck_service_mode(c->svc->appcheck, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_OFF) return true;
+  femu_appcheck_storage_request_t r;
+  memset(&r, 0, sizeof(r));
+  femu_slice_t presented = femu_slice_from_cstr("");
+  r.json_api = c->ac_gcs;
+  r.json_api_route = c->ac_json_route;
+  /* A repeated `Authorization` reads as empty (reference `StorageRequest::header`): never the owner. */
+  size_t auth_count = 0U;
+  for (size_t i = 0U; i < c->req->header_count; i++) auth_count += ascii_ieq_cstr(c->req->headers[i].name, "authorization") ? 1U : 0U;
+  r.owner = auth_count == 1U && se_hdr(c, "authorization", &presented) && se_is(presented, "Bearer owner");
+  r.operation = femu_slice_from_cstr(c->ac_operation != NULL ? c->ac_operation : "storage.request");
+  /* The download-token bypass reads the object only when a policy exists: an `off` service does no work. */
+  femu_slice_t token = femu_slice_from_cstr("");
+  if (c->ac_fb_object && se_is(c->req->method, "GET") && se_q(c, "token", &token)) {
+    se_obj_meta_t m;
+    bool found = false;
+    r.download_token = se_load(c, c->ac_bucket, c->ac_name, &m, &found) && found &&
+                       se_csv_contains(m.download_tokens, token, true);
+  }
+  c->ac_denied = !femu_appcheck_gate_storage_request(c->svc->appcheck, c->req, c->project, &r, c->now, c->arena,
+                                                     &c->ac, c->status, c->reason, c->ct, c->body);
+  return !c->ac_denied;
+}
+
+/* The resumable session `id` of `bucket`. Under strict a session is one store's, whichever dialect started it (the
+ * reference's `UploadId`: a Firebase start continues on the JSON API); the emulator profile keeps them apart. */
+static femu_storage_upload_t *se_find_session(se_ctx_t *c, bool gcs, femu_slice_t id, femu_slice_t bucket) {
+  femu_storage_upload_t *u = find_upload_slot(c->svc, gcs, id, bucket);
+  if (u == NULL && c->strict) u = find_upload_slot(c->svc, !gcs, id, bucket);
+  return u;
+}
+
+/* Whether this request may act on resumable session `u` (reference `AdmittedApp::may_continue`); otherwise the
+ * refusal has been written. */
+static bool se_ac_may_continue(se_ctx_t *c, const femu_storage_upload_t *u) {
+  if (femu_appcheck_storage_may_continue(&c->ac, u->ac_bound, u->ac_app_id, u->ac_epoch)) return true;
+  (void)femu_appcheck_storage_foreign_session(c->ac_gcs, c->arena, c->status, c->reason, c->ct, c->body);
+  return false;
+}
+
 static bool se_principal(se_ctx_t *c, bool gcs) {
-  /* App Check first: before the Auth credential, the rules and any mutation. The JSON API bypasses only with the
-   * emulator's exact owner credential. */
+  /* App Check first: before the Auth credential, the rules and any mutation. */
   femu_slice_t presented = femu_slice_from_cstr("");
   bool has_auth = se_hdr(c, "authorization", &presented);
   bool owner_credential = has_auth && se_is(presented, "Bearer owner");
@@ -4684,10 +4735,7 @@ static bool se_principal(se_ctx_t *c, bool gcs) {
     (void)se_invalid_credentials(c);
     return false;
   }
-  if (!femu_appcheck_gate_storage_http1(c->svc->appcheck, c->req, c->project, gcs, owner_credential, c->now, c->arena,
-                                        c->status, c->reason, c->ct, c->body)) {
-    return false;
-  }
+  if (!se_ac_gate(c)) return false;
   if (!se_bucket_gate(c)) return false;
   if (gcs) {
     /* The official emulator serves the JSON API to the Admin SDK without credentials. */
@@ -5767,6 +5815,12 @@ static femu_storage_upload_t *se_open_session(se_ctx_t *c,
   }
   femu_storage_upload_t *u = alloc_upload_slot(svc, gcs);
   if (u == NULL) return NULL;
+  /* The session records the app App Check admitted its start for (none when privileged or not enforced). */
+  if (c->ac.bound && !c->ac.privileged) {
+    u->ac_bound = true;
+    memcpy(u->ac_app_id, c->ac.app_id, sizeof(u->ac_app_id));
+    memcpy(u->ac_epoch, c->ac.epoch, sizeof(u->ac_epoch));
+  }
   femu_slice_t auth = femu_slice_from_cstr("");
   bool has_auth = se_hdr(c, "authorization", &auth);
   bool ok = se_slot_set_text(u->bucket, sizeof(u->bucket), &u->bucket_len, bucket) &&
@@ -5878,8 +5932,9 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
 
   femu_slice_t id = femu_slice_from_cstr("");
   if (!se_q(c, "upload_id", &id) || id.len == 0U || !has_name) return se_plain_status(c, 400U);
-  femu_storage_upload_t *u = find_upload_slot(c->svc, false, id, bucket);
+  femu_storage_upload_t *u = se_find_session(c, false, id, bucket);
   if (u == NULL) return se_plain_status(c, 404U);
+  if (!se_ac_may_continue(c, u)) return true;
 
   if (se_has_command(command, "query")) {
     se_hdr_out(c, "x-goog-upload-size-received", se_fmt(c, "%zu", u->received));
@@ -6825,8 +6880,9 @@ static bool se_gcs_incomplete(se_ctx_t *c, const femu_storage_upload_t *u) {
 }
 
 static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t id) {
-  femu_storage_upload_t *u = find_upload_slot(c->svc, true, id, bucket);
+  femu_storage_upload_t *u = se_find_session(c, true, id, bucket);
   if (u == NULL) return se_plain_status(c, 404U);
+  if (!se_ac_may_continue(c, u)) return true;
   if (u->state == FEMU_ST_UPLOAD_CANCELLED) return se_client_closed_request(c);
   femu_slice_t range = femu_slice_from_cstr("");
   bool has_range = se_hdr(c, "content-range", &range);
@@ -6892,8 +6948,9 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   bool has_id = se_q(c, "upload_id", &id) && id.len > 0U;
   if (se_is(method, "DELETE")) {
     if (!has_id) return se_plain_status(c, 400U);
-    femu_storage_upload_t *u = find_upload_slot(c->svc, true, id, bucket);
+    femu_storage_upload_t *u = se_find_session(c, true, id, bucket);
     if (u == NULL) return se_plain_status(c, 404U);
+    if (!se_ac_may_continue(c, u)) return true;
     if (u->state == FEMU_ST_UPLOAD_ACTIVE) se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
     return se_client_closed_request(c);
   }
@@ -7512,6 +7569,7 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
                   (se_seg_is(p, 0U, "upload") && se_seg_is(p, 1U, "storage") && se_seg_is(p, 2U, "v1"));
   bool reserved_download = se_seg_is(p, 0U, "download") && se_seg_is(p, 1U, "storage") && se_seg_is(p, 2U, "v1");
   if ((se_is(method, "PUT") && reserved) || (se_is(method, "DELETE") && (reserved || reserved_download))) {
+    if (!se_ac_gate(c)) return true;
     return se_plain_status(c, 501U);
   }
   if (se_is(method, "GET") && p->count >= 2U && p->rest_after_first.len > 0U) {
@@ -7530,6 +7588,8 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
     return put ? se_xml_style_put(c, p->seg[0], p->rest_after_first)
                : se_xml_style_delete(c, p->seg[0], p->rest_after_first);
   }
+  /* The catch-all and the form upload are ordinary requests for App Check (`Route::NotImplemented`, `FormUpload`). */
+  if (!se_ac_gate(c)) return true;
   return se_plain_status(c, 501U);
 }
 
@@ -7579,10 +7639,122 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   return se_fallthrough(c, p);
 }
 
+/* The reference's routes, as App Check reads them (`route`, `fallback_route`, `fallthrough`, the strict remappings of
+ * `handle_request`, `is_json_api_route`, the operation labels and the dialect). */
+typedef enum {
+  SE_AC_NOT_IMPLEMENTED = 0,
+  SE_AC_FB_ROOT,
+  SE_AC_FB_BUCKET,
+  SE_AC_FB_OBJECT,
+  SE_AC_LIST_BUCKETS,
+  SE_AC_LIST,
+  SE_AC_BUCKET,
+  SE_AC_BUCKET_SHORT,
+  SE_AC_OBJECT,
+  SE_AC_ACL,
+  SE_AC_ACL_ENTRY,
+  SE_AC_COPY,
+  SE_AC_UPLOAD,
+  SE_AC_XML,
+  SE_AC_FORM
+} se_ac_route_t;
+
+static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
+  femu_slice_t m = c->req->method;
+  bool get = se_is(m, "GET"), post = se_is(m, "POST"), put = se_is(m, "PUT"), patch = se_is(m, "PATCH");
+  bool del = se_is(m, "DELETE");
+  size_t n = p->count;
+  bool long_b = se_seg_is(p, 0U, "storage") && se_seg_is(p, 1U, "v1") && se_seg_is(p, 2U, "b");
+  bool short_b = se_seg_is(p, 0U, "b");
+  size_t base = long_b ? 2U : 0U, k = n - base;
+  se_ac_route_t r = SE_AC_NOT_IMPLEMENTED;
+  bool matched = false;
+  if (se_seg_is(p, 0U, "v0")) {
+    bool fb_bucket = n >= 4U && se_seg_is(p, 1U, "b") && se_seg_is(p, 3U, "o");
+    if (get && n == 1U) r = SE_AC_FB_ROOT;
+    else if ((get || post || put) && n == 4U && fb_bucket) r = SE_AC_FB_BUCKET;
+    else if ((get || post || put || patch || del) && n == 5U && fb_bucket) r = SE_AC_FB_OBJECT;
+    matched = r != SE_AC_NOT_IMPLEMENTED;
+  } else if (get && n == 1U && short_b) {
+    r = SE_AC_LIST_BUCKETS;
+    matched = true;
+  } else if (long_b || short_b) {
+    bool o = k >= 3U && se_seg_is(p, base + 2U, "o");
+    matched = true;
+    if (get && k == 3U && o) r = SE_AC_LIST;
+    else if ((get || patch) && k == 2U) r = long_b ? SE_AC_BUCKET : SE_AC_BUCKET_SHORT;
+    else if ((get || patch || put || del) && k == 4U && o) r = SE_AC_OBJECT;
+    else if (post && k == 5U && o && se_seg_is(p, base + 4U, "acl")) r = SE_AC_ACL;
+    else if (del && k == 6U && o && se_seg_is(p, base + 4U, "acl")) r = SE_AC_ACL_ENTRY;
+    else if (post && k == 9U && o && (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo")) &&
+             se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o")) {
+      r = SE_AC_COPY;
+    } else {
+      matched = false;
+    }
+  }
+  if (!matched && get && n == 7U && se_seg_is(p, 0U, "download") && se_seg_is(p, 1U, "storage") &&
+      se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
+    r = SE_AC_OBJECT;
+    matched = true;
+  }
+  if (!matched && (post || put || del) && n == 6U && se_seg_is(p, 0U, "upload") && se_seg_is(p, 1U, "storage") &&
+      se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
+    r = SE_AC_UPLOAD;
+    matched = true;
+  }
+  if (!matched) {
+    bool reserved = se_seg_is(p, 0U, "internal") || se_seg_is(p, 0U, "v0") ||
+                    (se_seg_is(p, 0U, "storage") && se_seg_is(p, 1U, "v1")) ||
+                    (se_seg_is(p, 0U, "upload") && se_seg_is(p, 1U, "storage") && se_seg_is(p, 2U, "v1")) ||
+                    (del && se_seg_is(p, 0U, "download") && se_seg_is(p, 1U, "storage") && se_seg_is(p, 2U, "v1"));
+    if ((put || del) && reserved) r = SE_AC_NOT_IMPLEMENTED;
+    else if ((get || put || del) && n >= 2U) r = SE_AC_XML;
+    else if (post && n == 1U) r = SE_AC_FORM;
+  }
+  /* The strict remappings: the bucket creation and DELETE, and the ACL read of a uniform-access bucket. */
+  if (!c->strict && del && r == SE_AC_XML) r = SE_AC_NOT_IMPLEMENTED;
+  if (c->strict && post && n == 3U && long_b) r = SE_AC_LIST_BUCKETS;
+  if (c->strict && del && long_b && k == 2U) r = SE_AC_BUCKET;
+  if (c->strict && get && (long_b || short_b) && k == 5U && se_seg_is(p, base + 2U, "o") &&
+      se_seg_is(p, base + 4U, "acl") && se_uniform_access(c, p->seg[base + 1U])) {
+    r = SE_AC_ACL;
+  }
+  return r;
+}
+
+/* Records the App Check classification of the request (`se_ac_gate` reads it). */
+static void se_ac_classify(se_ctx_t *c, const se_path_t *p) {
+  se_ac_route_t r = se_ac_route_of(c, p);
+  c->ac_json_route = r == SE_AC_LIST_BUCKETS || r == SE_AC_LIST || r == SE_AC_BUCKET || r == SE_AC_BUCKET_SHORT ||
+                     r == SE_AC_OBJECT || r == SE_AC_ACL || r == SE_AC_ACL_ENTRY || r == SE_AC_COPY || r == SE_AC_UPLOAD;
+  /* The short bucket spelling is the bucket resource under strict and the official emulator's catch-all otherwise
+   * (an object read for GET); the label follows what it became. */
+  if (r == SE_AC_BUCKET_SHORT) r = c->strict ? SE_AC_BUCKET : (se_is(c->req->method, "GET") ? SE_AC_XML : SE_AC_NOT_IMPLEMENTED);
+  c->ac_gcs = r != SE_AC_FB_ROOT && r != SE_AC_FB_BUCKET && r != SE_AC_FB_OBJECT;
+  bool get = se_is(c->req->method, "GET"), write = se_is(c->req->method, "POST") || se_is(c->req->method, "PUT");
+  const char *op = "storage.request";
+  if ((r == SE_AC_FB_OBJECT || r == SE_AC_OBJECT || r == SE_AC_XML) && get) op = "storage.read";
+  else if ((r == SE_AC_FB_OBJECT || r == SE_AC_OBJECT) && se_is(c->req->method, "DELETE")) op = "storage.delete";
+  else if (r == SE_AC_FB_OBJECT || r == SE_AC_OBJECT) op = "storage.upload";
+  else if ((r == SE_AC_FB_BUCKET || r == SE_AC_UPLOAD || r == SE_AC_COPY || r == SE_AC_FORM || r == SE_AC_XML) && write) {
+    op = "storage.upload";
+  } else if (r == SE_AC_FB_BUCKET || r == SE_AC_LIST) {
+    op = "storage.list";
+  }
+  c->ac_operation = op;
+  c->ac_fb_object = r == SE_AC_FB_OBJECT;
+  if (c->ac_fb_object) {
+    c->ac_bucket = p->seg[2];
+    c->ac_name = p->seg[4];
+  }
+}
+
 static bool se_route(se_ctx_t *c) {
   femu_slice_t method = c->req->method;
   se_path_t p;
   if (!se_split_path(c, &p)) return se_plain_status(c, 400U);
+  se_ac_classify(c, &p);
   if (p.count > SE_MAX_ROUTE_SEGMENTS) return se_fallthrough(c, &p);
   bool get = se_is(method, "GET"), post = se_is(method, "POST"), put = se_is(method, "PUT");
   bool patch = se_is(method, "PATCH"), del = se_is(method, "DELETE");
@@ -7593,7 +7765,10 @@ static bool se_route(se_ctx_t *c) {
 
   if (se_seg_is(&p, 0U, "v0")) {
     c->fb_dialect = true;
-    if (p.count == 1U && get) return se_reply_json(c, 200U, femu_slice_from_cstr("{\"emulator\":\"storage\"}"));
+    if (p.count == 1U && get) {
+      if (!se_ac_gate(c)) return true;
+      return se_reply_json(c, 200U, femu_slice_from_cstr("{\"emulator\":\"storage\"}"));
+    }
     if (p.count >= 4U && p.count <= 5U && se_seg_is(&p, 1U, "b") && se_seg_is(&p, 3U, "o")) {
       femu_slice_t bucket = p.seg[2];
       bool has_name = p.count == 5U;
@@ -7606,7 +7781,7 @@ static bool se_route(se_ctx_t *c) {
         c->gate_continuation = (post || put) && se_hdr(c, "x-goog-upload-command", &command) &&
                                !se_is(command, "start") && !se_q(c, "create_token", &unused) &&
                                !se_q(c, "delete_token", &unused) && se_q(c, "upload_id", &id) &&
-                               find_upload_slot(c->svc, false, id, bucket) != NULL;
+                               se_find_session(c, false, id, bucket) != NULL;
         if (!se_principal(c, false)) return true;
         femu_slice_t query_name = femu_slice_from_cstr("");
         if (has_name && !get && se_has_empty_path_segment(name)) return se_fb_empty_path_segment(c);
@@ -7669,7 +7844,7 @@ static bool se_route(se_ctx_t *c) {
     se_gate(c, SE_SURFACE_JSON, p.seg[4], femu_slice_from_cstr(""), post || put);
     femu_slice_t id = femu_slice_from_cstr("");
     c->gate_continuation =
-        (put || del) && se_q(c, "upload_id", &id) && find_upload_slot(c->svc, true, id, p.seg[4]) != NULL;
+        (put || del) && se_q(c, "upload_id", &id) && se_find_session(c, true, id, p.seg[4]) != NULL;
     if (!se_principal(c, true)) return true;
     if (!se_names_ok(c, p.seg[4], NULL)) return true;
     return se_gcs_upload(c, p.seg[4]);
@@ -7990,7 +8165,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   if (c.strict && !se_is(req->path_raw, "/internal/setRules")) {
     /* `production_framing`, then `frame` for a request shape the recordings cover. */
     femu_st_answer_t answer = {out_status, out_content_type, out_headers, out_header_count, out_header_cap, out_body};
-    femu_storage_production_charset(!c.fb_dialect, &answer, arena);
+    /* An App Check refusal returns before `production_framing` (reference `handle_request`): it keeps its reason. */
+    if (!c.ac_denied) femu_storage_production_charset(!c.fb_dialect, &answer, arena);
     framed = femu_storage_production_frame(&c.shape, &answer, arena);
   }
   c.hdr_cap = out_header_cap;

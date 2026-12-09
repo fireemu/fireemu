@@ -710,7 +710,8 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_gates(void) {
     mac_hdr(&req, "Host", femu_slice_from_cstr("localhost"));
     CHECK(!mac_gate_storage(ac, &arena, &req, true, &body));
 
-    /* Loopback authorities: `localhost`, `127.0.0.1` and `[::1]`, each with an optional all-digit port. */
+    /* Loopback authorities (reference `loopback::authority_is_loopback`): `localhost`, 127.0.0.0/8 and `[::1]`, each
+     * with an optional port read as a `u16`. */
     static const struct {
       const char *host;
       bool loopback;
@@ -718,7 +719,12 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_gates(void) {
         {"[::1]", true},       {"[::1]:9199", true},  {"[::1]x", false},      {"[::2]", false},
         {"[::1", false},       {"[::1x", false},      {"[", false},           {"localhost:0", true},
         {"localhost:9", true}, {"LocalHost", true},   {"127.0.0.1:80", true}, {"localhost:/", false},
-        {"localhost::", false}, {"localhost:8x", false}, {"localhost:", false}, {"127.0.0.2", false},
+        {"localhost::", false}, {"localhost:8x", false}, {"localhost:", false}, {"127.0.0.2", true},
+        {"127.255.0.9:65535", true}, {"128.0.0.1", false}, {"localhost:65536", false}, {"localhost:+80", true},
+        {"127.0.0.01", false}, {"127.0.0", false}, {"127.0.0.1.1", false}, {"[0:0:0:0:0:0:0:1]", true},
+        {"[::0:1]:80", true}, {"[::1]:", false}, {"[::1]:x", false}, {"[::ffff:127.0.0.1]", false},
+        {"[1::]", false}, {"[::1::]", false}, {"[0:0:0:0:0:0:0:0:1]", false}, {"", false}, {"user@localhost", false},
+        {"[::]", false}, {"[::00001]", false}, {"[0::1]", true}, {"[::1:]", false}, {"[:1]", false},
     };
     for (size_t i = 0U; i < sizeof(k_hosts) / sizeof(k_hosts[0]); i++) {
       mac_req(&req, "GET", femu_slice_from_cstr("/storage/v1/b/b/o"));
