@@ -2,7 +2,7 @@
  * Sorted, disjoint, merged inclusive scalar ranges: letter = [\p{Ll}\p{Lo}], letter_or_number = [\p{Ll}\p{Lo}\p{N}]. */
 #include <stdint.h>
 
-#include "femu_ps_label.h"
+#include "../femu_ps_label.h"
 
 const uint32_t femu_ps_letter_first[1175] = {
   0x0061U,

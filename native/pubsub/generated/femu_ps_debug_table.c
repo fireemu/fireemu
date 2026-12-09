@@ -3,7 +3,7 @@
  * (besides the backslash escapes of ", \\, \n, \t, \r and NUL). */
 #include <stdint.h>
 
-#include "femu_ps_label.h"
+#include "../femu_ps_label.h"
 
 const uint32_t femu_ps_debug_escape_first[917] = {
   0x0001U,
