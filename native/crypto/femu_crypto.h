@@ -189,6 +189,8 @@ bool femu_crypto_random_bytes(uint8_t *out, size_t len);
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
 /* Test builds only: the `nth` draw from now, and every later one, fails (`out` is zeroed); 0 switches it off. */
 void femu_crypto_debug_fail_random(size_t nth);
+/* Test builds only: how many draws were asked for since the process started (failed ones included). */
+size_t femu_crypto_debug_random_draws(void);
 #endif
 
 /* RSA-2048 with the public exponent 65537 and RSASSA-PKCS1-v1_5 over SHA-256 (RFC 8017 sections 8.2 and 9.2),

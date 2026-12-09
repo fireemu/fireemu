@@ -1107,14 +1107,19 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
  * (`femu_crypto_debug_fail_random`; 0 switches it off). No other build has the switch. */
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 static size_t g_random_fail_in;
+static size_t g_random_draws;
 void femu_crypto_debug_fail_random(size_t nth) {
   g_random_fail_in = nth;
+}
+size_t femu_crypto_debug_random_draws(void) {
+  return g_random_draws;
 }
 #endif
 
 bool femu_crypto_random_bytes(uint8_t *out, size_t len) {
   if (out == NULL) return len == 0U;
 #ifdef FEMU_TEST_ALLOC_COUNTERS
+  g_random_draws++;
   if (g_random_fail_in == 1U) {
     secure_zero_mem(out, len);
     return false;
