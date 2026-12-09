@@ -25236,6 +25236,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_mut_storage_appcheck.inc"
 #include "test_mut_core.inc"
 #include "test_ps_1.inc"
+#include "test_ps_2.inc"
 #include "test_rtdb_1.inc"
 #include "test_rtdb_2.inc"
 
@@ -25389,6 +25390,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_STORAGE_4(X) \
   FEMU_TEST_SUITES_STRICT_FUNCTIONS(X) \
   FEMU_TEST_SUITES_PS_1(X) \
+  FEMU_TEST_SUITES_PS_2(X) \
   FEMU_TEST_SUITES_RTDB_1(X) \
   FEMU_TEST_SUITES_RTDB_2(X)
 

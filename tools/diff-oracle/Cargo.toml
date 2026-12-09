@@ -18,6 +18,7 @@ fireemu-core-events = { path = "../../../firebase-emulator/crates/fireemu-core-e
 fireemu-core-pubsub = { path = "../../../firebase-emulator/crates/fireemu-core-pubsub" }
 fireemu-core-database = { path = "../../../firebase-emulator/crates/fireemu-core-database" }
 fireemu-proto-firestore = { path = "../../../firebase-emulator/crates/fireemu-proto-firestore" }
+fireemu-proto-pubsub = { path = "../../../firebase-emulator/crates/fireemu-proto-pubsub" }
 prost = "0.13"
 prost-types = "0.13"
 serde_json = "=1.0.157"

@@ -59,6 +59,10 @@ PUBSUB_SRCS += native/pubsub/femu_ps_label.c
 PUBSUB_SRCS += native/pubsub/femu_ps_diff.c
 PUBSUB_SRCS += native/pubsub/generated/femu_ps_label_table.c
 PUBSUB_SRCS += native/pubsub/generated/femu_ps_debug_table.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pb_wire.c
+PUBSUB_SRCS += native/pubsub/generated/femu_ps_pb_schema.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pb_resource.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pb_diff.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
@@ -146,6 +150,7 @@ test-leaks:
 # Fuzz replay binaries: the library is compiled once under ASan+UBSan and each target links its own harness.
 FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
 FUZZ_TARGETS += pubsub
+FUZZ_TARGETS += ps_pb
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 
