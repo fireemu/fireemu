@@ -21,6 +21,8 @@ CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 STORE_SRCS := native/store/femu_cow_btree.c
 JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
+# Imported password hashes (accounts:batchCreate with a hashAlgorithm).
+CRYPTO_SRCS += native/crypto/femu_pwhash.c
 IO_SRCS := native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_server.c
 WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
