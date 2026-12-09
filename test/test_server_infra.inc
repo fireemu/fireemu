@@ -64,6 +64,16 @@ static FEMU_TEST_NOINLINE void test_server_infra_ws_accept_key(void) {
   /* An empty key still hashes (the reference hashes whatever is there; the 400 is for a missing header). */
   CHECK(femu_ws_accept_key(femu_slice_from_cstr(""), out));
   CHECK(strcmp(out, "Kfh9QIsMVZcl6xEPYxPHzW8SZ8w=") == 0);
+  /* A one-byte key is hashed with its byte. */
+  CHECK(femu_ws_accept_key(femu_slice_from_cstr("x"), out));
+  CHECK(strcmp(out, "JVxkmtKFjDcI/Pm/AGPEKSN6wT8=") == 0);
+  /* A key of blanks only trims to the empty key without reading past its end (exact-size heap copy for ASan). */
+  uint8_t *blanks = malloc(3U);
+  CHECK(blanks != NULL);
+  memcpy(blanks, " \t ", 3U);
+  CHECK(femu_ws_accept_key(femu_slice_from_bytes(blanks, 3U), out));
+  CHECK(strcmp(out, "Kfh9QIsMVZcl6xEPYxPHzW8SZ8w=") == 0);
+  free(blanks);
   /* 256 bytes is the longest key taken; a longer one is refused rather than hashed. */
   static char key[300];
   memset(key, 'k', sizeof(key));
@@ -259,6 +269,30 @@ static FEMU_TEST_NOINLINE void test_server_infra_ws_assembler(void) {
         FEMU_WS_ERR_EXPECTED_CONTINUATION);
   /* An opcode the decoder refuses never reaches here; if it does, it is refused too. */
   CHECK(femu_ws_assembler_push(&a, true, 3U, femu_slice_from_cstr("b"), &m) == FEMU_WS_ERR_UNKNOWN_OPCODE);
+  femu_ws_assembler_destroy(&a);
+
+  /* Buffer growth: 256 bytes first, doubling past it, never more than the message limit. */
+  static uint8_t frag[300];
+  memset(frag, 'g', sizeof(frag));
+  femu_ws_assembler_init(&a, 1000U);
+  CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_BINARY, femu_slice_from_bytes(frag, 10U), &m) == FEMU_WS_OK);
+  CHECK(a.cap == 256U && a.len == 10U);
+  CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 246U), &m) ==
+        FEMU_WS_OK);
+  CHECK(a.cap == 256U && a.len == 256U); /* exactly full: no growth */
+  CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 1U), &m) ==
+        FEMU_WS_OK);
+  CHECK(a.cap == 512U && a.len == 257U);
+  CHECK(femu_ws_assembler_push(&a, true, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 300U), &m) ==
+        FEMU_WS_OK);
+  CHECK(m.kind == FEMU_WS_MSG_BINARY && m.payload.len == 557U && a.cap == 1000U);
+  femu_ws_assembler_destroy(&a);
+  femu_ws_assembler_init(&a, 255U);
+  CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_TEXT, femu_slice_from_bytes(frag, 10U), &m) == FEMU_WS_OK);
+  CHECK(a.cap == 255U);
+  CHECK(femu_ws_assembler_push(&a, true, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 245U), &m) ==
+        FEMU_WS_OK);
+  CHECK(m.kind == FEMU_WS_MSG_TEXT && m.payload.len == 255U && a.cap == 255U);
   femu_ws_assembler_destroy(&a);
 
   femu_ws_assembler_init(&a, SI_LIMIT);
