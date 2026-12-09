@@ -25,7 +25,8 @@
   X(test_mut_storage_documents)                  \
   X(test_mut_storage_media_disposition)          \
   X(test_mut_storage_fb_session_states)          \
-  X(test_mut_storage_prod_errors)
+  X(test_mut_storage_prod_errors)                \
+  X(test_mut_storage_large_bounds)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -2233,6 +2234,7 @@ static FEMU_TEST_NOINLINE void test_mut_storage_documents(void) {
   /* The JSON API takes the name from the document when the query has none, and only a non-empty one. */
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable", NULL, "application/json",
                 "{\"name\":\"\"}") == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=", NULL, "application/json",
                 "{\"name\":\"q\"}") == 200U);
   char location[512];
@@ -2459,6 +2461,48 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
       CHECK(false);
     }
   }
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Size bounds that need large inputs: an object of exactly 16 MiB is stored in either dialect and one byte more is
+ * refused, and a JSON API page holds at most 1000 entries even when more are asked for. */
+static FEMU_TEST_NOINLINE void test_mut_storage_large_bounds(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  const size_t k_max = 16U * 1024U * 1024U;
+  uint8_t *big = (uint8_t *)malloc(k_max + 1U);
+  CHECK(big != NULL);
+  if (big != NULL) {
+    memset(big, 'b', k_max + 1U);
+    femu_http_header_t ct = {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("text/plain")};
+    CHECK(sp_call(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=g16", &ct, 1U,
+                  femu_slice_from_bytes(big, k_max)) == 200U);
+    CHECK(sp_body_has(&w, "\"size\":\"16777216\""));
+    CHECK(sp_call(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=g17", &ct, 1U,
+                  femu_slice_from_bytes(big, k_max + 1U)) == 413U);
+    femu_http_header_t fh[2] = {{femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")}, ct};
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=f16", fh, 2U, femu_slice_from_bytes(big, k_max)) == 200U);
+    CHECK(sp_body_has(&w, "\"size\":\"16777216\""));
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=f17", fh, 2U, femu_slice_from_bytes(big, k_max + 1U)) == 413U);
+    free(big);
+  }
+  CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/g16", "", NULL, NULL, NULL) == 204U);
+  CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/f16", "", NULL, NULL, NULL) == 204U);
+
+  /* 1001 objects: asking for 1001 still pages at 1000. */
+  for (int i = 0; i < 1001; i++) {
+    CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b3/o", mf_fmt("uploadType=media&name=n%04d", i), NULL, "text/plain",
+                  "") == 200U);
+  }
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b3/o", "maxResults=1001", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"nextPageToken\":\"n1000\""));
+  CHECK(sp_body_has(&w, "\"name\":\"n0999\"") && !sp_body_has(&w, "\"name\":\"n1000\""));
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
