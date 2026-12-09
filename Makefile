@@ -34,13 +34,30 @@ all: build
 
 build: build/test_main build/femu_cli
 
-build/test_main: $(LIB_SRCS) test/test_main.c
-	@mkdir -p build
-	$(CC) $(CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS) -o build/test_main
+# Objects live under the compiler's name, so tmtc's instrumented baseline (CC=tmt-cc) and its source-replay
+# builds (CC=/usr/bin/clang, in an APFS clone of this tree) never reuse each other's objects; a replay then
+# recompiles only the mutated file. Header dependencies come from -MMD.
+OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
+TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c)
+CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c)
 
-build/femu_cli: $(LIB_SRCS) tools/femu_cli.c
+$(OBJ_ROOT)/test/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+$(OBJ_ROOT)/cli/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+-include $(TEST_OBJS:.o=.d) $(CLI_OBJS:.o=.d)
+
+build/test_main: $(TEST_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/femu_cli.c $(LDFLAGS) -o build/femu_cli
+	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) -o build/test_main
+
+build/femu_cli: $(CLI_OBJS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) -o build/femu_cli
 
 test: build/test_main build/femu_cli
 	./build/test_main

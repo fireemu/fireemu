@@ -1,5 +1,5 @@
 # targeted-mutation-c configuration (flat key = value format)
-build_cmd = "make -B build/test_main build/femu_cli"
+build_cmd = "sh scripts/tmt-build.sh"
 test_cmd = "./build/test_main"
 # test/suites/*.suiteを1つずつ流し、変異箇所に到達したファイルだけで判定する（検出したら残りは流さない）。
 test_files = "test/suites/*.suite"
