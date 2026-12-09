@@ -6224,8 +6224,6 @@ static size_t se_multipart_part_count(femu_slice_t body, femu_slice_t boundary) 
   for (;;) {
     size_t after = cursor + dlen;
     if (after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') return count;
-    if (after < body.len && body.ptr[after] == '\r') after++;
-    if (after < body.len && body.ptr[after] == '\n') after++;
     if (!se_find_delimiter(body, after, delim, dlen, &cursor)) return 0U;
     count++;
   }
@@ -6627,12 +6625,10 @@ static void se_digests(femu_slice_t bytes, uint8_t md5[16], uint8_t crc[4]) {
 
 /* The MD5 and big-endian CRC32C of the bytes a session holds (reference `upload_running_hashes`, `PendingUpload`'s
  * digests). The session keeps the MD5 state of the whole blocks and the CRC32C it has already folded, so each byte
- * is hashed once however many chunks and status queries there are; the result equals `se_digests` of the bytes. */
+ * is hashed once however many chunks and status queries there are; the result equals `se_digests` of the bytes.
+ * A session's bytes only grow while it lives, and a reused slot starts zeroed, so the folded lengths never exceed
+ * `received`. */
 static void se_session_digests(femu_storage_upload_t *u, uint8_t md5[16], uint8_t crc[4]) {
-  if (u->run_md5_len > u->received || u->run_crc_len > u->received) {
-    u->run_md5_len = 0U;
-    u->run_crc_len = 0U;
-  }
   if (u->run_md5_len == 0U) st_md5_init(u->run_md5);
   if (u->run_crc_len == 0U) u->run_crc32c = 0U;
   while (u->received - u->run_md5_len >= 64U) {

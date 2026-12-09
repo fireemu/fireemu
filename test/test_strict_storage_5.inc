@@ -35,7 +35,11 @@
   X(test_strict_storage5_fb_crc32c_spelling) \
   X(test_strict_storage5_token_minted_on_metadata_read) \
   X(test_strict_storage5_fb_omits_empty_metadata) \
-  X(test_strict_storage5_default_content_disposition)
+  X(test_strict_storage5_default_content_disposition) \
+  X(test_strict_storage5_multipart_part_count) \
+  X(test_strict_storage5_bare_word_metadata) \
+  X(test_strict_storage5_fb_multipart_data_type) \
+  X(test_strict_storage5_last_session_slot)
 
 #define S5_HDRS(...) ((const s2_hdr_t[]){__VA_ARGS__}), (sizeof((const s2_hdr_t[]){__VA_ARGS__}) / sizeof(s2_hdr_t))
 #define S5_NONE NULL, 0U
@@ -1482,4 +1486,140 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_default_content_disposition(
     CHECK(!s3_has(&s, "contentDisposition"));
     s2_close(&s);
   }
+}
+
+/* The part count strict reports for a JSON API multipart body that is not two parts (reference
+ * `split_multipart_parts`, `find_delimiter`): a delimiter counts only at the start of a line and when a line break,
+ * the end, or `--` and blanks follow it; line breaks may be bare LFs; a body that never closes has no parts. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_part_count(void) {
+  static const char k_route[] = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=m.bin";
+  static const struct {
+    const char *body;
+    const char *count;
+  } k_cases[] = {
+      {"--b\nContent-Type: application/json\n\n{}\n--b\n\nB\n--b\n\nC\n--b--", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b-- \t\r\nepilogue", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b--", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b--x", "0"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b", "0"},
+      {"--b\r\n\r\n{}\r\n--bfalse\r\n\r\nB\r\n--b--", "1"},
+      {"--b\r\n\r\n{} --b\r\n\r\nB\r\n--b--", "1"},
+      {"preamble\r\n--b\r\n\r\n{}\r\n--b--\r\n", "1"},
+      {"--b--", "0"},
+      {"hello", "0"},
+      {"", "0"},
+  };
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    char want[96];
+    snprintf(want, sizeof(want), "Payload size invalid. Expected 2-3 payloads. Actual size: %s", k_cases[i].count);
+    uint16_t status =
+        s5_req(&s, "POST", k_route, S5_HDRS({"content-type", "multipart/related; boundary=b"}), k_cases[i].body);
+    if (status != 400U || !s3_str_is(&s, "error.message", want)) {
+      fprintf(stderr, "s5: part-count case %zu answered %u\n", i, status);
+      CHECK(false);
+    }
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "invalidPayloadSize"));
+    CHECK(!s5_stored(&s, "m.bin"));
+  }
+  s2_close(&s);
+}
+
+/* The one malformed metadata part strict words as the JSON API parser does (reference `bare_word_after_brace`,
+ * `production_name_error`): `{` and a word of letters, digits, `-` and `_`. The message repeats the word and puts a
+ * caret under its end; anything else keeps the official emulator's answer. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_bare_word_metadata(void) {
+  static const char k_route[] = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=m.bin";
+  static const struct {
+    const char *metadata;
+    const char *message;
+  } k_words[] = {
+      {"{invalid-json",
+       "Parse Error: Unexpected end of string. Expected : between key:value pair.\ninvalid-json\n            ^"},
+      {"{a", "Parse Error: Unexpected end of string. Expected : between key:value pair.\na\n ^"},
+      {" {azAZ09-_ ",
+       "Parse Error: Unexpected end of string. Expected : between key:value pair.\nazAZ09-_\n        ^"},
+  };
+  static const char *const k_others[] = {"{a`", "{a{", "{a@", "{a[", "{a/", "{a:", "{invalid!", "{!a", "a{", "{"};
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  for (size_t i = 0U; i < sizeof(k_words) / sizeof(k_words[0]); i++) {
+    CHECK(s5_multipart(&s, k_route, NULL, 1U, k_words[i].metadata) == 400U);
+    CHECK(s5_ct_is("text/html; charset=UTF-8"));
+    CHECK(s3_str_is(&s, "error.message", k_words[i].message));
+    CHECK(s3_str_is(&s, "error.errors.0.message", k_words[i].message));
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  }
+  for (size_t i = 0U; i < sizeof(k_others) / sizeof(k_others[0]); i++) {
+    if (s5_multipart(&s, k_route, NULL, 1U, k_others[i]) != 400U || s2_body_has("Parse Error") ||
+        s5_ct_is("text/html; charset=UTF-8")) {
+      fprintf(stderr, "s5: metadata %s was worded as a bare word\n", k_others[i]);
+      CHECK(false);
+    }
+    CHECK(s3_str_is(&s, "error.message", "Unexpected number of parts in request body"));
+  }
+  CHECK(!s5_stored(&s, "m.bin"));
+  s2_close(&s);
+}
+
+/* Strict types a Firebase multipart object by its data part only when the metadata names no type and the part's
+ * type can be kept (reference `fb_upload`: `declared_content_type`). */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_data_type(void) {
+  static char type255[256], type256[257], body[1024];
+  memset(type255, 'x', 255U);
+  memcpy(type255, "a/", 2U);
+  memset(type256, 'x', 256U);
+  memcpy(type256, "a/", 2U);
+  const struct {
+    const char *metadata, *part_type, *want;
+  } k_cases[] = {
+      {"{}", "text/plain", "text/plain"},
+      {"{\"contentType\":\"image/png\"}", "text/plain", "image/png"},
+      {"{}", NULL, "application/octet-stream"},
+      {"{}", "x", "x"},
+      {"{}", type255, type255},
+      {"{}", type256, "application/octet-stream"},
+  };
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    char header[300] = "";
+    if (k_cases[i].part_type != NULL) snprintf(header, sizeof(header), "Content-Type: %s\r\n", k_cases[i].part_type);
+    snprintf(body, sizeof(body), "--b\r\nContent-Type: application/json\r\n\r\n%s\r\n--b\r\n%s\r\nhello\r\n--b--",
+             k_cases[i].metadata, header);
+    uint16_t status = s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=t.bin",
+                             S5_HDRS({"x-goog-upload-protocol", "multipart"},
+                                     {"content-type", "multipart/related; boundary=b"}),
+                             body);
+    if (status != 200U || !s3_str_is(&s, "contentType", k_cases[i].want)) {
+      fprintf(stderr, "s5: data-type case %zu answered %u\n", i, status);
+      CHECK(false);
+    }
+  }
+  s2_close(&s);
+}
+
+/* Every session slot is searched when a session is addressed under another bucket: the last of the 32 a server
+ * holds, finalized, refuses a chunk with the 400 of a finalized session, and an unknown id stays a 404. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_last_session_slot(void) {
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  const char *session = NULL;
+  char name[32];
+  for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    snprintf(name, sizeof(name), "slot-%zu.bin", i);
+    CHECK(s5_json_start(&s, name, "{}") == 200U);
+    session = s5_session(&s, "location");
+  }
+  CHECK(s5_json_start(&s, "one-too-many.bin", "{}") == 429U);
+  CHECK(s5_json_put(&s, session, "bytes 0-3/4", "abcd") == 200U);
+  const char *id = strstr(session, "upload_id=");
+  CHECK(id != NULL);
+  char target[256];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/other-bucket/o?uploadType=resumable&%s", id);
+  CHECK(s5_json_put(&s, target, "bytes 0-3/4", "abcd") == 400U);
+  CHECK(s5_json_put(&s, "/upload/storage/v1/b/other-bucket/o?uploadType=resumable&upload_id=unknown", "bytes 0-3/4",
+                    "abcd") == 404U);
+  s2_close(&s);
 }
