@@ -10,6 +10,8 @@
   X(test_strict_auth_config_golden_emulator)    \
   X(test_strict_auth_config_golden_strict)      \
   X(test_strict_auth_config_golden_exact)       \
+  X(test_strict_auth_config_golden_pict)        \
+  X(test_strict_auth_config_golden_edges)       \
   X(test_strict_auth_config_admin_only)         \
   X(test_strict_auth_config_hostile_input)      \
   X(test_strict_auth_config_sign_in_effects)    \
@@ -28,6 +30,7 @@ typedef struct {
 } sac_golden_t;
 
 #include "test_strict_auth_config_golden.inc"
+#include "test_strict_auth_config_pict.inc"
 
 typedef enum { SAC_EMULATOR, SAC_STRICT, SAC_EXACT } sac_profile_t;
 
@@ -197,6 +200,25 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_golden_strict(void) {
 
 static FEMU_TEST_NOINLINE void test_strict_auth_config_golden_exact(void) {
   sac_replay(SAC_EXACT, kSacGolden_exact, sizeof(kSacGolden_exact) / sizeof(kSacGolden_exact[0]));
+}
+
+#define SAC_REPLAY(profile, table) sac_replay((profile), (table), sizeof(table) / sizeof((table)[0]))
+
+/* The PICT table (Profile x Mask x Member x Value, test/strict_auth_config_probe/model.pict): each row's PATCH and the
+ * GET after it, under every profile, as the reference answered them. */
+static FEMU_TEST_NOINLINE void test_strict_auth_config_golden_pict(void) {
+  SAC_REPLAY(SAC_EMULATOR, kSacGolden_pict_emulator);
+  SAC_REPLAY(SAC_STRICT, kSacGolden_pict_strict);
+  SAC_REPLAY(SAC_EXACT, kSacGolden_pict_exact);
+}
+
+/* Value boundaries (int64 and float text, durations, booleans, domain labels, password lengths, TOTP windows, scores,
+ * region codes, test numbers, masks, locales) and continue URLs against the authorized domains, as the reference
+ * answered them (gen_edges.py). */
+static FEMU_TEST_NOINLINE void test_strict_auth_config_golden_edges(void) {
+  SAC_REPLAY(SAC_EMULATOR, kSacGolden_edges_emulator);
+  SAC_REPLAY(SAC_STRICT, kSacGolden_edges_strict);
+  SAC_REPLAY(SAC_EXACT, kSacGolden_edges_exact);
 }
 
 static const char kSacConfig[] = "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config";

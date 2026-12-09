@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Emit the C table of the reference's configuration answers: gen_golden.py <requests.json> <out-ref-PROF.json> <PROF>.
+"""Emit the C table of the reference's configuration answers:
+gen_golden.py <requests.json> <out-ref-PROF.json> <PROF> [<table name>, default PROF].
 
 Each row: method, path, query, body, whether the owner credential is sent, the reference status, and the SHA-256 of
 the reference body in canonical form (members sorted, compact, RFC 3339 instants replaced by "<time>",
@@ -23,7 +24,7 @@ def keep(r):
     if r["id"] in SKIP or r.get("h"):
         return False
     return ("/config" in p or p.endswith("/v1/projects") or "passwordPolicy" in p or "recaptcha" in p
-            or r["id"] == "wipe")
+            or r["id"] == "wipe" or r["id"].startswith("edge-oob-"))
 
 
 def canon(v):
@@ -73,6 +74,6 @@ for r, o in zip(reqs, outs):
     rows.append("    {%s, %s, %s, %s, %s, %dU, \"%s\"}, /* %s */" % (
         c_str(r["m"]), c_str(path), c_str(r.get("q", "")), c_str(b if b is not None else ""),
         "true" if r.get("admin", True) else "false", o["status"], digest, r["id"]))
-print("static const sac_golden_t kSacGolden_%s[] = {" % prof)
+print("static const sac_golden_t kSacGolden_%s[] = {" % (sys.argv[4] if len(sys.argv) > 4 else prof))
 print("\n".join(rows))
 print("};")
