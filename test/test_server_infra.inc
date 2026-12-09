@@ -281,12 +281,15 @@ static FEMU_TEST_NOINLINE void test_server_infra_ws_assembler(void) {
   CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 246U), &m) ==
         FEMU_WS_OK);
   CHECK(a.cap == 256U && a.len == 256U); /* exactly full: no growth */
+  CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 256U), &m) ==
+        FEMU_WS_OK);
+  CHECK(a.cap == 512U && a.len == 512U); /* doubled to exactly what is needed, no further */
   CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 1U), &m) ==
         FEMU_WS_OK);
-  CHECK(a.cap == 512U && a.len == 257U);
+  CHECK(a.cap == 1000U && a.len == 513U);
   CHECK(femu_ws_assembler_push(&a, true, FEMU_WS_OP_CONTINUATION, femu_slice_from_bytes(frag, 300U), &m) ==
         FEMU_WS_OK);
-  CHECK(m.kind == FEMU_WS_MSG_BINARY && m.payload.len == 557U && a.cap == 1000U);
+  CHECK(m.kind == FEMU_WS_MSG_BINARY && m.payload.len == 813U && a.cap == 1000U);
   femu_ws_assembler_destroy(&a);
   femu_ws_assembler_init(&a, 255U);
   CHECK(femu_ws_assembler_push(&a, false, FEMU_WS_OP_TEXT, femu_slice_from_bytes(frag, 10U), &m) == FEMU_WS_OK);
@@ -692,6 +695,10 @@ static femu_product_verdict_t si_on_request(femu_server_t *srv, void *ctx, femu_
     CHECK(!femu_product_hold(srv, conn, ms)); /* once */
     s->held = conn;
     return FEMU_PRODUCT_HELD;
+  }
+  if (si_path_is(req, "/method")) {
+    CHECK(femu_product_reply(srv, conn, 200U, "OK", NULL, NULL, 0U, req->method, true));
+    return FEMU_PRODUCT_REPLIED;
   }
   if (si_path_is(req, "/hdr-edges")) {
     /* A name that is a slice of a longer line is read to its length only; one ending in ':' or ' ' is refused. */
@@ -1770,6 +1777,17 @@ static FEMU_TEST_NOINLINE void test_server_infra_deadlines(void) {
   CHECK(ms_pump_until_closed(&srv, fd));
   close(fd);
   CHECK(g_si.requests == 0 && g_si.closes == 2);
+  /* The same after an answer: the next head's deadline starts with its first byte. */
+  fd = si_connect(&srv);
+  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
+  g_si_now += 60U;
+  si_send_held(&srv, fd, "GET /reply HTTP/1.1\r\nHo");
+  g_si_now += 90U;
+  CHECK(si_quiet(&srv, fd, 10, &closed) == 0U && !closed);
+  g_si_now += 10U;
+  CHECK(ms_pump_until_closed(&srv, fd));
+  close(fd);
+  CHECK(g_si.requests == 1 && g_si.closes == 3);
   /* A connection that sends nothing, and one idle after its answer. */
   fd = si_connect(&srv);
   g_si_now += 99U;
@@ -1935,16 +1953,53 @@ static FEMU_TEST_NOINLINE void test_server_infra_product_edges(void) {
          "\r\n\r\nok", &closed);
   CHECK(!closed && strstr((const char *)buf, "200 OK") != NULL);
 
-  /* One byte of the next request behind an answer, or behind a refused origin, waits for the rest. */
-  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\nG", buf, sizeof(buf), "\r\n\r\nok", &closed);
-  si_ask(&srv, fd, "ET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
-  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 200 OK", 15U) == 0);
-  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\n\r\nG", buf, sizeof(buf),
+  /* One byte of the next request behind an answer, or behind a refused origin, waits for the rest (`P`, unlike the
+   * `G` it follows, so a byte left in place would show in the method echoed back). */
+  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\nP", buf, sizeof(buf), "\r\n\r\nok", &closed);
+  si_ask(&srv, fd, "UT /method HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", buf, sizeof(buf),
+         "\r\n\r\nPUT", &closed);
+  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 200 OK", 15U) == 0 && strstr((const char *)buf, "PUT") != NULL);
+  si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\n\r\nP", buf, sizeof(buf),
          "forbidden origin", &closed);
   CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 403", 12U) == 0);
-  si_ask(&srv, fd, "ET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
-  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 200 OK", 15U) == 0);
+  si_ask(&srv, fd, "UT /method HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", buf, sizeof(buf),
+         "\r\n\r\nPUT", &closed);
+  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 200 OK", 15U) == 0 && strstr((const char *)buf, "PUT") != NULL);
+  /* A whole request behind a refused one is answered in the same turn. */
+  si_ask(&srv, fd,
+         "GET /reply HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\n\r\n"
+         "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nbehind",
+         buf, sizeof(buf), "\r\n\r\nbehind", &closed);
+  CHECK(!closed && strncmp((const char *)buf, "HTTP/1.1 403", 12U) == 0 && strstr((const char *)buf, "201 Created"));
   close(fd);
+
+  /* A client that sends a request and half-closes still gets the whole answer, however much is queued. */
+  {
+    static char req_head[128];
+    static uint8_t body_in[1U << 21U];
+    memset(body_in, 'e', sizeof(body_in));
+    int hl = snprintf(req_head, sizeof(req_head), "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n",
+                      sizeof(body_in));
+    femu_server_destroy(&srv);
+    si_ops(&ops);
+    ops.max_body_bytes = 4U << 20U;
+    si_start(&srv, &ops);
+    fd = si_connect(&srv);
+    m7_send_all(&srv, fd, req_head, (size_t)hl);
+    m7_send_all(&srv, fd, (const char *)body_in, sizeof(body_in));
+    CHECK(shutdown(fd, SHUT_WR) == 0);
+    static uint8_t got[(1U << 21U) + 4096U];
+    size_t total = 0U;
+    for (int spin = 0; spin < 20000; spin++) {
+      (void)femu_server_step(&srv, 1);
+      ssize_t r = read(fd, got + total, sizeof(got) - total);
+      if (r > 0) total += (size_t)r;
+      if (r == 0) break;
+    }
+    const uint8_t *eb = (const uint8_t *)memmem(got, total, "\r\n\r\n", 4U);
+    CHECK(eb != NULL && (size_t)(got + total - (eb + 4)) == sizeof(body_in));
+    close(fd);
+  }
 
   /* WebSocket: the upgrade with a frame behind it in one write; a frame with one byte of the next behind it. */
   {
@@ -1964,12 +2019,15 @@ static FEMU_TEST_NOINLINE void test_server_infra_product_edges(void) {
     rx.len = n - used;
     CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && op == FEMU_WS_OP_TEXT && pl == 5U &&
           memcmp(p, "first", 5U) == 0);
+    /* The second frame differs from the first in its first byte (binary), so a stale byte would show. */
     bl = si_client_frame(burst, true, FEMU_WS_OP_TEXT, (const uint8_t *)"one", 3U, mask);
-    size_t second = si_client_frame(burst + bl, true, FEMU_WS_OP_TEXT, (const uint8_t *)"two", 3U, mask);
+    size_t second = si_client_frame(burst + bl, true, FEMU_WS_OP_BINARY, (const uint8_t *)"four", 4U, mask);
     m7_send_all(&srv, fd, (const char *)burst, bl + 1U);
-    CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && pl == 3U && memcmp(p, "one", 3U) == 0);
+    CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && op == FEMU_WS_OP_TEXT && pl == 3U &&
+          memcmp(p, "one", 3U) == 0);
     m7_send_all(&srv, fd, (const char *)burst + bl + 1U, second - 1U);
-    CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && pl == 3U && memcmp(p, "two", 3U) == 0);
+    CHECK(si_ws_next(&srv, fd, &rx, &op, p, sizeof(p), &pl) && op == FEMU_WS_OP_BINARY && pl == 4U &&
+          memcmp(p, "four", 4U) == 0);
     close(fd);
   }
   femu_server_destroy(&srv);
@@ -2012,7 +2070,8 @@ static FEMU_TEST_NOINLINE void test_server_infra_product_edges(void) {
   CHECK(si_quiet(&srv, fd, 10, &closed) == 0U && !closed);
   CHECK(hc->rlen == 65535U && hc->rcap == 65535U && si_mode(&srv, g_si.held) == FEMU_PRODUCT_CONN_HELD);
   m7_send_all(&srv, fd, (const char *)junk, 1U);
-  CHECK(ms_pump_until_closed(&srv, fd));
+  /* Closed without a word: the held request has no answer yet, and nothing is answered out of turn. */
+  CHECK(si_read_until(&srv, fd, buf, sizeof(buf), 0U, NULL, &closed) == 0U && closed);
   CHECK(g_si.closes == 1 && g_si.requests == 1);
   close(fd);
   femu_server_destroy(&srv);
