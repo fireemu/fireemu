@@ -8,6 +8,7 @@
 #include "femu_firestore_admin.h"
 #include "femu_fs_index.h"
 #include "femu_appcheck.h"
+#include "femu_auth_internal.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -5719,11 +5720,15 @@ static bool fs_is_sdk_mock_token(femu_slice_t tok, femu_arena_t *arena) {
 
 /* The caller an `Authorization` value names on Firestore under the strict profile (reference adapter-grpc `rules.rs`
  * `principal_from_authorization_with_project` with `TokenAcceptance::Verified`; core-auth `jwt.rs`
- * `verify_firestore_rules_token`, `validate_token_claims`, `check_auth_time` and `mock_fallback`): an unsigned token
- * (this build issues no signed one) of this project's issuer and audience, naming a subject, with whole-number
+ * `verify_firestore_rules_token`, `validate_token_claims`, `check_auth_time` and `mock_fallback`): a token this
+ * session's Auth wrote (`decode_token` with the store's signer: under `auth.idTokenSigning: session-rsa` an RS256
+ * token naming the session's `kid` with a signature its key made, otherwise an unsigned one) of this project's
+ * issuer and audience, naming a subject, with whole-number
  * `iat` and `auth_time` not in the future and an `exp` less than 30 s past (the account is not read, as Firestore
- * does not); failing that, while unsigned ID tokens are allowed, the SDK's mock token of this project's audience
- * naming a subject. A tenant claim is not judged (the reference verifies it against that tenant's store, or the
+ * does not); failing that, while unsigned ID tokens are allowed and the session does not sign, the SDK's mock token
+ * of this project's audience naming a subject (`mock_fallback` offers none once a signer is installed, so an
+ * unsigned token never becomes an identity there). A tenant claim is not judged (the reference verifies it against
+ * that tenant's store, or the
  * project's once the tenant is removed). On refusal `*out_err` and the detail are production's: an expired token
  * UNAUTHENTICATED, a value that is no JWT the front end's OAuth text, the rest PERMISSION_DENIED. */
 static bool fs_extract_bearer_verified(femu_services_t *svc,
@@ -5754,12 +5759,10 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
     *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsInvalidCredentials);
     return false;
   }
-  femu_jwt_verified_t jv;
-  if (femu_jwt_decode_and_verify(tok, femu_slice_from_bytes(NULL, 0U), true, arena, &jv) != FEMU_CRYPTO_OK ||
-      !femu_slice_eq(jv.alg, femu_slice_from_cstr("none")) || jv.payload.kind != FEMU_JSON_OBJECT) {
-    return false;
-  }
-  const femu_json_val_t *claims = &jv.payload;
+  bool session_signs = svc->profile.id_token_signing_session_rsa;
+  femu_json_val_t decoded;
+  if (!auth_decode_session_jwt(svc, tok, arena, &decoded)) return false;
+  const femu_json_val_t *claims = &decoded;
   const femu_json_val_t *jaud = femu_json_object_get(claims, femu_slice_from_cstr("aud"));
   const femu_json_val_t *jsub = femu_json_object_get(claims, femu_slice_from_cstr("sub"));
   bool aud_ok = project.len > 0U && jaud != NULL && jaud->kind == FEMU_JSON_STRING && femu_slice_eq(jaud->u.str_val, project);
@@ -5788,7 +5791,8 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
 
   if (!verified) {
     /* The mock-token fallback (`mock_fallback`): only the SDK's exact shape, while unsigned ID tokens are allowed. */
-    bool mock = svc->profile.auth_allow_unsigned_id_tokens && fs_is_sdk_mock_token(tok, arena) && aud_ok && sub_ok;
+    bool mock = !session_signs && svc->profile.auth_allow_unsigned_id_tokens && fs_is_sdk_mock_token(tok, arena) &&
+                aud_ok && sub_ok;
     if (!mock) {
       if (expired) *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
       return false;

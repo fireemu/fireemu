@@ -12,7 +12,8 @@
   X(test_strict_firestore_4_index_merge_obs2) \
   X(test_strict_firestore_4_index_missing_report) \
   X(test_strict_firestore_4_index_properties) \
-  X(test_strict_firestore_4_rules_many_siblings)
+  X(test_strict_firestore_4_rules_many_siblings) \
+  X(test_strict_firestore_4_session_signed_tokens)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -1703,4 +1704,129 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_many_siblings(void)
   }
   free(main_rules);
   free(rules);
+}
+
+/* --- Tokens of a session that signs (`auth.idTokenSigning: session-rsa`) --- */
+
+/* GET of `doc` under the header value `Bearer <token>` (a signed token is longer than `fsc_req`'s buffer). */
+static uint16_t sf4_get_as(sf_ctx_t *c, femu_slice_t token, const char *doc, femu_slice_t *rb) {
+  char path[256];
+  snprintf(path, sizeof(path), FSC_DOCS "/%s", doc);
+  char *value = (char *)femu_arena_alloc(&c->arena, token.len + 8U);
+  CHECK(value != NULL);
+  memcpy(value, "Bearer ", 7U);
+  memcpy(value + 7U, token.ptr, token.len);
+  femu_http_header_t hdrs[1];
+  hdrs[0].name = femu_slice_from_cstr("authorization");
+  hdrs[0].value = femu_slice_from_bytes((const uint8_t *)value, token.len + 7U);
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  return m6_dispatch_req(&c->svc, &c->arena, c->now, "GET", path, "", hdrs, 1U, femu_slice_from_cstr(""), xh, &xhc, rb);
+}
+
+static femu_slice_t sf4_claims(sf_ctx_t *c, const char *aud, const char *uid, int64_t issued, int64_t expires) {
+  char *text = (char *)femu_arena_alloc(&c->arena, 512U);
+  CHECK(text != NULL);
+  int n = snprintf(text, 512U,
+                   "{\"iss\":\"https://securetoken.google.com/%s\",\"aud\":\"%s\",\"sub\":\"%s\","
+                   "\"user_id\":\"%s\",\"iat\":%lld,\"exp\":%lld,\"auth_time\":%lld}",
+                   aud, aud, uid, uid, (long long)issued, (long long)expires, (long long)issued);
+  CHECK(n > 0 && n < 512);
+  return femu_slice_from_cstr(text);
+}
+
+/* Reference `fireemu-core-auth/src/jwt.rs`: `verify_token_claims` decodes with the store's signer (`decode_token`,
+ * 726-778: RS256, the session's `kid`, a signature that key made), and `mock_fallback` (1117-1141) offers no mock
+ * token once a signer is installed (`store.signer().is_some()`). So Firestore under the strict profile takes the
+ * tokens Auth signs for this session, and refuses an unsigned one, the SDK's mock token, another key's, an altered
+ * payload and a broken signature like any other invalid token: PERMISSION_DENIED on every path, an open one
+ * included. An expired signed token is UNAUTHENTICATED. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_session_signed_tokens(void) {
+  sf_ctx_t c, other;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  sf_open(&other, FEMU_PROFILE_STRICT);
+  c.svc.profile.id_token_signing_session_rsa = true;
+  other.svc.profile.id_token_signing_session_rsa = true;
+  CHECK(femu_services_set_rules(&c.svc,
+                                femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                                     "/databases/{db}/documents { match /open/{d} { allow get: if true; } "
+                                                     "match /authed/{d} { allow get: if request.auth != null; } "
+                                                     "match /own/{uid} { allow get: if request.auth.uid == uid; } } }"),
+                                NULL, NULL) == FEMU_CEL_OK);
+  int64_t now_secs = femu_services_i128_to_ts(c.now).seconds;
+  femu_slice_t rb;
+  femu_slice_t alice_claims = sf4_claims(&c, "p1", "alice", now_secs - 10, now_secs + 3600);
+
+  /* Before Auth drew the session's key nothing verifies: another session's signed token is refused. */
+  CHECK(auth_session_key_ensure(&other.svc));
+  femu_slice_t foreign;
+  CHECK(auth_encode_session_jwt(&other.svc, true, alice_claims, &c.arena, &foreign));
+  CHECK(sf4_get_as(&c, foreign, "open/x", &rb) == 403U);
+
+  CHECK(auth_session_key_ensure(&c.svc));
+  femu_slice_t alice, bob, expired, edge, other_project;
+  CHECK(auth_encode_session_jwt(&c.svc, true, alice_claims, &c.arena, &alice));
+  CHECK(auth_encode_session_jwt(&c.svc, true, sf4_claims(&c, "p1", "bob", now_secs - 10, now_secs + 3600), &c.arena, &bob));
+  CHECK(auth_encode_session_jwt(&c.svc, true, sf4_claims(&c, "p1", "alice", now_secs - 4000, now_secs - 30), &c.arena, &expired));
+  CHECK(auth_encode_session_jwt(&c.svc, true, sf4_claims(&c, "p1", "alice", now_secs - 4000, now_secs - 29), &c.arena, &edge));
+  CHECK(auth_encode_session_jwt(&c.svc, true, sf4_claims(&c, "p2", "alice", now_secs - 10, now_secs + 3600), &c.arena, &other_project));
+
+  /* Allowed: the session's own token is the user it names. */
+  CHECK(sf4_get_as(&c, alice, "open/x", &rb) == 404U);
+  CHECK(sf4_get_as(&c, alice, "authed/x", &rb) == 404U);
+  CHECK(sf4_get_as(&c, alice, "own/alice", &rb) == 404U);
+  CHECK(sf4_get_as(&c, edge, "authed/x", &rb) == 404U);
+  /* Denied by the rules: another user's document, and a path no rule names. */
+  CHECK(sf4_get_as(&c, bob, "own/alice", &rb) == 403U);
+  CHECK(sf4_get_as(&c, bob, "own/bob", &rb) == 404U);
+  CHECK(sf4_get_as(&c, alice, "closed/x", &rb) == 403U);
+  CHECK(sf4_get(&c, NULL, "authed/x") == 403U && sf4_get(&c, NULL, "open/x") == 404U);
+
+  /* Refused tokens. */
+  CHECK(sf4_get_as(&c, expired, "open/x", &rb) == 401U);
+  CHECK(sf4_get_as(&c, other_project, "open/x", &rb) == 403U);
+  CHECK(sf4_get_as(&c, foreign, "open/x", &rb) == 403U && sf4_get_as(&c, foreign, "own/alice", &rb) == 403U);
+  /* An unsigned token of the same claims, and the SDK's mock token even where unsigned tokens are allowed. */
+  const char *unsigned_alice = it_unsigned(&c.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", (const char *)alice_claims.ptr);
+  CHECK(sf4_get_as(&c, femu_slice_from_cstr(unsigned_alice), "open/x", &rb) == 403U);
+  c.svc.profile.auth_allow_unsigned_id_tokens = true;
+  CHECK(sf4_get_as(&c, femu_slice_from_cstr(sf_user(&c, "alice")), "open/x", &rb) == 403U);
+  CHECK(sf4_get_as(&c, femu_slice_from_cstr(sf_user(&c, "alice")), "own/alice", &rb) == 403U);
+  /* Bob's signature under Alice's header and payload; a signature with one character changed; no signature. */
+  size_t a1 = 0U, a2 = 0U, b1 = 0U, b2 = 0U;
+  for (size_t i = 0U; i < alice.len; i++) {
+    if (alice.ptr[i] == '.') {
+      if (a1 == 0U) a1 = i;
+      else a2 = i;
+    }
+  }
+  for (size_t i = 0U; i < bob.len; i++) {
+    if (bob.ptr[i] == '.') {
+      if (b1 == 0U) b1 = i;
+      else b2 = i;
+    }
+  }
+  CHECK(a1 > 0U && a2 > a1 && b1 > 0U && b2 > b1);
+  char *spliced = (char *)femu_arena_alloc(&c.arena, alice.len + bob.len);
+  CHECK(spliced != NULL);
+  memcpy(spliced, alice.ptr, a2);
+  size_t n = a2;
+  memcpy(spliced + n, bob.ptr + b2, bob.len - b2);
+  n += bob.len - b2;
+  CHECK(sf4_get_as(&c, femu_slice_from_bytes((const uint8_t *)spliced, n), "own/alice", &rb) == 403U);
+  CHECK(sf4_get_as(&c, femu_slice_from_bytes((const uint8_t *)spliced, n), "open/x", &rb) == 403U);
+  char *broken = (char *)femu_arena_alloc(&c.arena, alice.len);
+  CHECK(broken != NULL);
+  memcpy(broken, alice.ptr, alice.len);
+  broken[a2 + 5U] = broken[a2 + 5U] == 'A' ? 'B' : 'A';
+  CHECK(sf4_get_as(&c, femu_slice_from_bytes((const uint8_t *)broken, alice.len), "open/x", &rb) == 403U);
+  CHECK(sf4_get_as(&c, femu_slice_from_bytes(alice.ptr, a2 + 1U), "open/x", &rb) == 403U);
+
+  /* A session that does not sign keeps refusing a signed token and keeps taking the SDK's mock token. */
+  c.svc.profile.id_token_signing_session_rsa = false;
+  CHECK(sf4_get_as(&c, alice, "open/x", &rb) == 403U);
+  CHECK(sf4_get_as(&c, femu_slice_from_cstr(sf_user(&c, "alice")), "own/alice", &rb) == 404U);
+  CHECK(sf4_get_as(&c, femu_slice_from_cstr(sf_user(&c, "alice")), "own/bob", &rb) == 403U);
+  sf_close(&other);
+  sf_close(&c);
 }
