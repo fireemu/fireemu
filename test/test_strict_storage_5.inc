@@ -1500,6 +1500,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_part_count(void) {
       {"--b\nContent-Type: application/json\n\n{}\n--b\n\nB\n--b\n\nC\n--b--", "3"},
       {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b-- \t\r\nepilogue", "3"},
       {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b--", "3"},
+      {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b-- ", "3"},
       {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b--x", "0"},
       {"--b\r\n\r\n{}\r\n--b\r\n\r\nB\r\n--b\r\n\r\nC\r\n--b", "0"},
       {"--b\r\n\r\n{}\r\n--bfalse\r\n\r\nB\r\n--b--", "1"},
