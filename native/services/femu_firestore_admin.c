@@ -2165,10 +2165,27 @@ static char *fsa_strdup_cstr(const char *s, size_t n) {
   return d;
 }
 
-/* The mode of one index of a field override (`parse_field_overrides`, emulator checks); NULL with `err` set. */
-static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t path, femu_fs_sf_mode_t *out, char *err,
-                                  size_t cap) {
+/* The where of a deploy refusal: `<file>: fieldOverrides[<entry>] (<collection>.<path>)`. */
+typedef struct {
+  const char *file;
+  size_t entry;
+  femu_slice_t collection;
+} fsa_ov_at_t;
+
+/* The mode of one index of a field override (`parse_field_overrides`): `deploy` is the strict profile's reading
+ * (`IndexFileChecks::Deploy`, what `firebase deploy` checks), otherwise the emulator's. `false` with `err` set. */
+static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t path, bool deploy, const fsa_ov_at_t *at,
+                                  femu_fs_sf_mode_t *out, char *err, size_t cap) {
   int fp = (int)(path.len > 200U ? 200U : path.len);
+  const femu_json_val_t *order0 = femu_json_object_get(index, femu_slice_from_cstr("order"));
+  const femu_json_val_t *array0 = femu_json_object_get(index, femu_slice_from_cstr("arrayConfig"));
+  if (deploy && (order0 == NULL) == (array0 == NULL)) {
+    return fsa_cfg_fail(err, cap,
+                        "%s: fieldOverrides[%zu] (%.*s.%.*s): Must contain exactly one of \"arrayConfig,order\" in each of "
+                        "its indexes",
+                        at->file, at->entry, (int)(at->collection.len > 200U ? 200U : at->collection.len),
+                        (const char *)at->collection.ptr, fp, (const char *)path.ptr);
+  }
   femu_slice_t scope = femu_slice_from_cstr("COLLECTION");
   const femu_json_val_t *qs = femu_json_object_get(index, femu_slice_from_cstr("queryScope"));
   if (qs != NULL && qs->kind == FEMU_JSON_STRING) scope = qs->u.str_val;
@@ -2189,8 +2206,10 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
   if (search != NULL && search->kind != FEMU_JSON_NULL) {
     bool truthy = (order != NULL && order->kind != FEMU_JSON_STRING && fsa_json_truthy(order)) ||
                   (array != NULL && array->kind != FEMU_JSON_STRING && fsa_json_truthy(array));
-    if (truthy) return fsa_cfg_fail(err, cap, "field override %.*s: invalid order or arrayConfig", fp, (const char *)path.ptr);
-    if (!order_str && !array_str) {
+    if (!deploy && truthy) {
+      return fsa_cfg_fail(err, cap, "field override %.*s: invalid order or arrayConfig", fp, (const char *)path.ptr);
+    }
+    if (deploy || (!order_str && !array_str)) {
       return fsa_cfg_fail(err, cap,
                           "field override %.*s: searchConfig is only accepted in a composite index (indexes[].fields), not "
                           "in a field override",
@@ -2223,9 +2242,10 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
   return true;
 }
 
-/* The `fieldOverrides` of an index file (`parse_field_overrides`, emulator checks): heap entries in `*out`. */
-static bool fsa_cfg_overrides(const femu_json_val_t *root, femu_arena_t *arena, femu_fs_field_override_t **out, size_t *count,
-                              char *err, size_t cap) {
+/* The `fieldOverrides` of an index file (`parse_field_overrides`; `deploy` under the strict profile): heap entries in
+ * `*out`. */
+static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, bool deploy, femu_arena_t *arena,
+                              femu_fs_field_override_t **out, size_t *count, char *err, size_t cap) {
   *out = NULL;
   *count = 0U;
   const femu_json_val_t *list = femu_json_object_get(root, femu_slice_from_cstr("fieldOverrides"));
@@ -2253,6 +2273,15 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, femu_arena_t *arena, 
       break;
     }
     const femu_json_val_t *indexes = femu_json_object_get(ov, femu_slice_from_cstr("indexes"));
+    fsa_ov_at_t at = {file, i, group};
+    if (deploy && (indexes == NULL || indexes->kind != FEMU_JSON_ARRAY)) {
+      ok = fsa_cfg_fail(err, cap,
+                        "%s: fieldOverrides[%zu] (%.*s.%.*s): Must contain \"indexes\" (an array, empty for a TTL-only "
+                        "override)",
+                        file, i, (int)(group.len > 200U ? 200U : group.len), (const char *)group.ptr,
+                        (int)(path.len > 200U ? 200U : path.len), (const char *)path.ptr);
+      break;
+    }
     if (indexes == NULL || indexes->kind != FEMU_JSON_ARRAY) continue;
     size_t k = indexes->u.array_val.count;
     femu_fs_sf_mode_t *modes = (femu_fs_sf_mode_t *)calloc(k > 0U ? k : 1U, sizeof(*modes));
@@ -2269,7 +2298,7 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, femu_arena_t *arena, 
                           (int)(path.len > 200U ? 200U : path.len), (const char *)path.ptr);
         break;
       }
-      ok = fsa_cfg_override_mode(ix, path, &mode, err, cap);
+      ok = fsa_cfg_override_mode(ix, path, deploy, &at, &mode, err, cap);
       bool dup = false;
       for (size_t q = 0U; ok && q < nm; q++) {
         dup |= modes[q].group == mode.group && modes[q].mode == mode.mode && modes[q].dimension == mode.dimension;
@@ -2383,7 +2412,10 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
   }
   femu_fs_field_override_t *overrides = NULL;
   size_t override_count = 0U;
-  if (ok) ok = fsa_cfg_overrides(&root, &arena, &overrides, &override_count, err, err_cap);
+  if (ok) {
+    ok = fsa_cfg_overrides(&root, path, svc->profile.kind == FEMU_PROFILE_STRICT, &arena, &overrides, &override_count, err,
+                           err_cap);
+  }
   femu_arena_destroy(&arena);
   if (!ok) {
     for (size_t i = 0U; i < count; i++) fsa_def_free(&defs[i]);
