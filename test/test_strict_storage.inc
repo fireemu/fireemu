@@ -1796,7 +1796,8 @@ static const char *ss_wide_names(const ss_wide_t *r, char *out, size_t cap) {
       lowered[i][k] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
     }
     lowered[i][len] = '\0';
-    names[n++] = lowered[i];
+    /* A header without a name (a slot past the count copied in) is listed, so it cannot hide. */
+    names[n++] = len == 0U ? "<empty>" : lowered[i];
   }
   for (size_t i = 1U; i < n; i++) {
     for (size_t j = i; j > 0U && strcmp(names[j - 1U], names[j]) > 0; j--) {
