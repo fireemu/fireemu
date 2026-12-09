@@ -23,7 +23,8 @@
   X(test_mut_server_last_header_fields) \
   X(test_mut_server_fn_startup_admission) \
   X(test_mut_server_fn_callable_verified_headers) \
-  X(test_mut_server_h2_held_all_slots)
+  X(test_mut_server_h2_held_all_slots) \
+  X(test_mut_server_h2_stream_window_update)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1265,6 +1266,69 @@ static FEMU_TEST_NOINLINE void test_mut_server_h2_held_all_slots(void) {
   }
   CHECK(fsw_poll(&srv, holder, resp, sizeof(resp), 2000) > 0U && strstr((const char *)resp, "200 OK") != NULL);
   close(holder);
+  close(fd);
+  femu_server_destroy(&srv);
+}
+
+/* --- `replenish_h2_recv_windows`: the stream's receive window --- */
+
+/* The WINDOW_UPDATE frames on stream `sid` in `rx`, from byte `from`: their count, the number with a zero increment, and
+ * the sum of the increments. */
+static void ms_window_updates(const fws_rx_t *rx, size_t from, uint32_t sid, size_t *count, size_t *zero,
+                              uint64_t *sum) {
+  *count = 0U;
+  *zero = 0U;
+  *sum = 0U;
+  size_t pos = 0U;
+  while (rx->len - pos >= 9U) {
+    femu_h2_frame_hdr_t fh;
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(rx->raw + pos, rx->len - pos), &fh) == FEMU_WIRE_OK);
+    if (rx->len - pos < 9U + (size_t)fh.length) break;
+    const uint8_t *pl = rx->raw + pos + 9U;
+    if (pos >= from && fh.type == FEMU_H2_FRAME_WINDOW_UPDATE && fh.stream_id == sid && fh.length == 4U) {
+      uint32_t inc = ((uint32_t)(pl[0] & 0x7FU) << 24U) | ((uint32_t)pl[1] << 16U) | ((uint32_t)pl[2] << 8U) | pl[3];
+      (*count)++;
+      if (inc == 0U) (*zero)++;
+      *sum += inc;
+    }
+    pos += 9U + (size_t)fh.length;
+  }
+}
+
+/* An open Write stream is given back exactly what it consumed: a one-byte DATA frame gets a one-byte WINDOW_UPDATE,
+ * and a turn in which it consumed nothing (a PING) sends none (an increment of 0 is a protocol error, RFC 9113
+ * 6.9). */
+static FEMU_TEST_NOINLINE void test_mut_server_h2_stream_window_update(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static fws_rx_t rx;
+  uint8_t tok[16];
+  int fd = fws_open(&srv, srv.bound_firestore_port, &rx, tok);
+  size_t count = 0U, zero = 0U;
+  uint64_t sum = 0U;
+
+  size_t from = rx.len;
+  uint8_t ping[17];
+  femu_h2_write_frame_header(ping, 8U, FEMU_H2_FRAME_PING, 0U, 0U);
+  memset(ping + 9, 0x5A, 8U);
+  m7_send_all(&srv, fd, (const char *)ping, sizeof(ping));
+  fws_pump(&srv, fd, &rx, 1U, 0U, 150);
+  ms_window_updates(&rx, from, 1U, &count, &zero, &sum);
+  CHECK(count == 0U && zero == 0U);
+
+  from = rx.len;
+  uint8_t one[10];
+  femu_h2_write_frame_header(one, 1U, FEMU_H2_FRAME_DATA, 0U, 1U);
+  one[9] = 0x00U; /* The first byte of the next message's prefix */
+  m7_send_all(&srv, fd, (const char *)one, sizeof(one));
+  fws_pump(&srv, fd, &rx, 1U, 0U, 150);
+  ms_window_updates(&rx, from, 1U, &count, &zero, &sum);
+  CHECK(count == 1U && zero == 0U && sum == 1U);
   close(fd);
   femu_server_destroy(&srv);
 }
