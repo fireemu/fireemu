@@ -9,7 +9,8 @@
   X(test_strict_firestore_contention_wait) \
   X(test_strict_firestore_lone_surrogates) \
   X(test_strict_firestore_non_document_access) \
-  X(test_strict_firestore_read_only_commit_refused)
+  X(test_strict_firestore_read_only_commit_refused) \
+  X(test_strict_firestore_token_acceptance)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
 typedef struct {
@@ -41,11 +42,12 @@ static void sf_allow_all(sf_ctx_t *c) {
                                 NULL, NULL) == FEMU_CEL_OK);
 }
 
-/* An unsigned emulator ID token of `uid` for project p1 (the shape the official emulators mint). */
+/* The SDK's mock ID token of `uid` for project p1 (`createMockUserToken`, which `@firebase/rules-unit-testing` sends;
+ * both profiles take it while unsigned ID tokens are allowed). */
 static const char *sf_user(sf_ctx_t *c, const char *uid) {
   char claims[256];
   snprintf(claims, sizeof(claims), "{\"aud\":\"p1\",\"sub\":\"%s\",\"user_id\":\"%s\"}", uid, uid);
-  return it_unsigned(&c->arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", claims);
+  return it_unsigned(&c->arena, "{\"alg\":\"none\",\"type\":\"JWT\"}", claims);
 }
 
 static uint32_t sf_grpc(sf_ctx_t *c, const char *rpc, const char *authorization, const uint8_t *pb, size_t pb_len,
@@ -459,5 +461,126 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_read_only_commit_refused(vo
     snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/c/b\",\"fields\":{}}}]}", tok);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 200U);
     sf_close(&c);
+  }
+}
+
+/* A REST GET of `path` with the whole `Authorization` value `authz` (none when NULL). */
+static uint16_t sf_get_authz(sf_ctx_t *c, const char *path, const char *authz, femu_slice_t *out_rbody) {
+  femu_http_header_t hdrs[1] = {{{NULL, 0U}, {NULL, 0U}}};
+  size_t hdr_cnt = 0U;
+  if (authz != NULL) {
+    hdrs[0].name = femu_slice_from_cstr("authorization");
+    hdrs[0].value = femu_slice_from_cstr(authz);
+    hdr_cnt = 1U;
+  }
+  femu_http_header_t xh[12];
+  size_t xhc = 0U;
+  return m6_dispatch_req(&c->svc, &c->arena, c->now, "GET", path, "", hdrs, hdr_cnt, femu_slice_from_cstr(""), xh, &xhc,
+                         out_rbody);
+}
+
+/* `Bearer ` and an unsigned token of `header` whose claims are the standard ID token claims of uid alice for project
+ * p1 at `now` (issuer, audience, subject, issued and signed in 10 s ago, expiring in an hour), with `edit` (a JSON
+ * member list starting with a comma, or "") appended and the members `drop` names (comma-separated) left out. */
+static const char *sf_id_token(sf_ctx_t *c, const char *header, const char *edit, const char *drop) {
+  int64_t now_s = femu_services_i128_to_ts(c->now).seconds;
+  static const char *const kNames[] = {"iss", "aud", "sub", "iat", "auth_time", "exp"};
+  char vals[6][96];
+  snprintf(vals[0], sizeof(vals[0]), "\"https://securetoken.google.com/p1\"");
+  snprintf(vals[1], sizeof(vals[1]), "\"p1\"");
+  snprintf(vals[2], sizeof(vals[2]), "\"alice\"");
+  snprintf(vals[3], sizeof(vals[3]), "%lld", (long long)(now_s - 10));
+  snprintf(vals[4], sizeof(vals[4]), "%lld", (long long)(now_s - 10));
+  snprintf(vals[5], sizeof(vals[5]), "%lld", (long long)(now_s + 3600));
+  char claims[1024];
+  size_t used = (size_t)snprintf(claims, sizeof(claims), "{\"user_id\":\"alice\"");
+  for (size_t i = 0U; i < 6U; i++) {
+    char needle[32];
+    snprintf(needle, sizeof(needle), ",%s,", kNames[i]);
+    char hay[128];
+    snprintf(hay, sizeof(hay), ",%s,", drop);
+    if (strstr(hay, needle) != NULL) continue;
+    used += (size_t)snprintf(claims + used, sizeof(claims) - used, ",\"%s\":%s", kNames[i], vals[i]);
+  }
+  snprintf(claims + used, sizeof(claims) - used, "%s}", edit);
+  const char *tok = it_unsigned(&c->arena, header, claims);
+  char *out = (char *)femu_arena_alloc(&c->arena, strlen(tok) + 8U);
+  CHECK(out != NULL);
+  snprintf(out, strlen(tok) + 8U, "Bearer %s", tok);
+  return out;
+}
+
+/* Reference core-auth `jwt.rs` `verify_firestore_rules_token` under `TokenAcceptance::Verified` and adapter-grpc
+ * `rules.rs` `principal_from_authorization_with_project`: under strict an ID token reaches Rules only with this
+ * project's issuer and audience, a subject, whole-number `iat` and `auth_time` not in the future and an `exp` less
+ * than 30 s past; an unsigned token without those is taken only in the exact shape of the SDK's mock token, and only
+ * while unsigned ID tokens are allowed. Refusals take production's shapes: an expired token UNAUTHENTICATED "Missing
+ * or invalid authentication.", a bearer value that is no JWT the front end's OAuth text, the rest PERMISSION_DENIED.
+ * The emulator profile takes any unsigned token of the project's audience naming a subject. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
+  static const char kTyp[] = "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+  static const char kMock[] = "{\"alg\":\"none\",\"type\":\"JWT\"}";
+  static const char kExpired[] = "Missing or invalid authentication.";
+  static const char kOauth[] = "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie "
+                               "or other valid authentication credential. See "
+                               "https://developers.google.com/identity/sign-in/web/devconsole-project.";
+  for (int strict = 0; strict <= 1; strict++) {
+    for (int exact = 0; exact <= 1; exact++) {
+      sf_ctx_t c;
+      sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+      femu_profile_set_production_exact(&c.svc.profile, exact != 0);
+      sf_allow_all(&c);
+      femu_slice_t rb;
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+      int64_t now_s = femu_services_i128_to_ts(c.now).seconds;
+      char e1[96], e2[96], e3[96], e4[96];
+      snprintf(e1, sizeof(e1), ",\"exp\":%lld", (long long)(now_s - 29));
+      snprintf(e2, sizeof(e2), ",\"exp\":%lld", (long long)(now_s - 30));
+      snprintf(e3, sizeof(e3), ",\"iat\":%lld", (long long)(now_s + 1));
+      snprintf(e4, sizeof(e4), ",\"auth_time\":%lld", (long long)(now_s + 1));
+      const struct {
+        const char *authz;
+        uint16_t strict_status; /* the emulator profile's is 200 or 401: `emulator_ok` */
+        bool emulator_ok;
+        const char *strict_text;
+      } cases[] = {
+          {sf_id_token(&c, kTyp, "", ""), 200U, true, NULL},
+          {sf_id_token(&c, kTyp, e1, "exp"), 200U, true, NULL},
+          {sf_id_token(&c, kTyp, e2, "exp"), 401U, true, kExpired},
+          {sf_id_token(&c, kTyp, "", "exp"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, ",\"exp\":\"9999999999\"", "exp"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, e3, "iat"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, "", "iat"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, e4, "auth_time"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, "", "auth_time"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, "", "iss"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, ",\"iss\":\"https://securetoken.google.com/p2\"", "iss"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, ",\"aud\":\"p2\"", "aud"), 403U, false, NULL},
+          {sf_id_token(&c, kTyp, "", "sub"), 403U, false, NULL},
+          {sf_id_token(&c, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", "", ""), 403U, false, NULL},
+          /* The SDK's mock token: only while unsigned ID tokens are allowed (not under productionExact). */
+          {sf_id_token(&c, kMock, "", "iss,iat,auth_time,exp"), exact ? 403U : 200U, true, NULL},
+          {sf_id_token(&c, kMock, ",\"aud\":\"p2\"", "aud,iss,iat,auth_time,exp"), 403U, false, NULL},
+          {sf_id_token(&c, "{\"type\":\"JWT\",\"alg\":\"none\"}", "", "iss,iat,auth_time,exp"), 403U, true, NULL},
+          {"Basic abc", 403U, false, NULL},
+          {"Bearer ", 403U, false, NULL},
+          {"Bearer abc", 401U, false, kOauth},
+      };
+      for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint16_t want = strict ? cases[i].strict_status : (cases[i].emulator_ok ? 200U : 401U);
+        uint16_t got = sf_get_authz(&c, FSC_DOCS "/c/a", cases[i].authz, &rb);
+        if (got != want) fprintf(stderr, "token acceptance: strict %d exact %d case %zu answered %u\n", strict, exact, i, got);
+        CHECK(got == want);
+        if (strict && want == 403U) CHECK(fsc_has(rb, "Missing or insufficient permissions."));
+        if (strict && cases[i].strict_text != NULL) CHECK(fsc_has(rb, cases[i].strict_text) && fsc_has(rb, "UNAUTHENTICATED"));
+      }
+      /* gRPC answers the same refusals. */
+      const char *msg = NULL;
+      CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, e2, "exp"), FSC_NAME "/c/a", &msg) == (strict ? 16U : 0U));
+      if (strict) CHECK(msg != NULL && strcmp(msg, kExpired) == 0);
+      CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", "iat"), FSC_NAME "/c/a", &msg) == (strict ? 7U : 0U));
+      CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", ""), FSC_NAME "/c/a", &msg) == 0U);
+      sf_close(&c);
+    }
   }
 }

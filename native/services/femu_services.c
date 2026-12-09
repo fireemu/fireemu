@@ -4734,6 +4734,147 @@ bool femu_auth_extract_bearer_for_project(const femu_services_t *svc,
                                  out_is_admin_bypass);
 }
 
+/* Production's refusal texts for a credential (reference adapter-grpc `rules.rs`). */
+static const char kFsExpiredCredentials[] = "Missing or invalid authentication.";
+static const char kFsInvalidCredentials[] =
+    "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid "
+    "authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
+
+/* A whole-number claim (`JsonValue::as_i64`). */
+static bool fs_claim_i64(const femu_json_val_t *claims, const char *name, int64_t *out) {
+  const femu_json_val_t *v = femu_json_object_get(claims, femu_slice_from_cstr(name));
+  if (v == NULL || v->kind != FEMU_JSON_INT64) return false;
+  *out = v->u.int64_val;
+  return true;
+}
+
+/* Whether `tok` has the exact shape of the SDK's mock token (reference `jwt.rs` `is_sdk_mock_token`): three segments,
+ * a header that decodes to exactly `{"alg":"none","type":"JWT"}`, and an empty signature. */
+static bool fs_is_sdk_mock_token(femu_slice_t tok, femu_arena_t *arena) {
+  static const char kHeader[] = "{\"alg\":\"none\",\"type\":\"JWT\"}";
+  size_t d1 = tok.len, d2 = tok.len, dots = 0U;
+  for (size_t i = 0U; i < tok.len; i++) {
+    if (tok.ptr[i] != '.') continue;
+    if (dots == 0U) d1 = i;
+    else if (dots == 1U) d2 = i;
+    dots++;
+  }
+  if (dots != 2U || d2 + 1U != tok.len) return false;
+  femu_slice_t raw;
+  if (femu_base64url_decode(femu_slice_from_bytes(tok.ptr, d1), arena, &raw) != FEMU_CRYPTO_OK) return false;
+  return femu_slice_eq(raw, femu_slice_from_cstr(kHeader));
+}
+
+/* The caller an `Authorization` value names on Firestore under the strict profile (reference adapter-grpc `rules.rs`
+ * `principal_from_authorization_with_project` with `TokenAcceptance::Verified`; core-auth `jwt.rs`
+ * `verify_firestore_rules_token`, `validate_token_claims`, `check_auth_time` and `mock_fallback`): an unsigned token
+ * (this build issues no signed one) of this project's issuer and audience, naming a subject, with whole-number
+ * `iat` and `auth_time` not in the future and an `exp` less than 30 s past (the account is not read, as Firestore
+ * does not); failing that, while unsigned ID tokens are allowed, the SDK's mock token of this project's audience
+ * naming a subject. A tenant claim is not judged (the reference verifies it against that tenant's store, or the
+ * project's once the tenant is removed). On refusal `*out_err` and the detail are production's: an expired token
+ * UNAUTHENTICATED, a value that is no JWT the front end's OAuth text, the rest PERMISSION_DENIED. */
+static bool fs_extract_bearer_verified(femu_services_t *svc,
+                                       femu_slice_t auth_header,
+                                       femu_slice_t project,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       femu_cel_auth_t *out_auth,
+                                       bool *out_is_admin_bypass,
+                                       femu_svc_err_t *out_err) {
+  memset(out_auth, 0, sizeof(*out_auth));
+  *out_is_admin_bypass = false;
+  *out_err = FEMU_SVC_OK;
+  if (auth_header.len == 0U) return true;
+  *out_err = fs_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED, "Missing or insufficient permissions.");
+  if (auth_header.len < 8U || memcmp(auth_header.ptr, "Bearer ", 7U) != 0) return false;
+  femu_slice_t tok = femu_slice_from_bytes(auth_header.ptr + 7U, auth_header.len - 7U);
+  if (femu_slice_eq(tok, femu_slice_from_cstr("owner"))) {
+    svc->fs_err_detail = NULL;
+    *out_err = FEMU_SVC_OK;
+    *out_is_admin_bypass = true;
+    return true;
+  }
+  size_t dots = 0U;
+  for (size_t i = 0U; i < tok.len; i++) dots += tok.ptr[i] == '.' ? 1U : 0U;
+  if (dots != 2U) {
+    /* A bearer value that is not a JWT is taken for an OAuth access token by the front end. */
+    *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsInvalidCredentials);
+    return false;
+  }
+  femu_jwt_verified_t jv;
+  if (femu_jwt_decode_and_verify(tok, femu_slice_from_bytes(NULL, 0U), true, arena, &jv) != FEMU_CRYPTO_OK ||
+      !femu_slice_eq(jv.alg, femu_slice_from_cstr("none")) || jv.payload.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  const femu_json_val_t *claims = &jv.payload;
+  const femu_json_val_t *jaud = femu_json_object_get(claims, femu_slice_from_cstr("aud"));
+  const femu_json_val_t *jsub = femu_json_object_get(claims, femu_slice_from_cstr("sub"));
+  bool aud_ok = project.len > 0U && jaud != NULL && jaud->kind == FEMU_JSON_STRING && femu_slice_eq(jaud->u.str_val, project);
+  bool sub_ok = jsub != NULL && jsub->kind == FEMU_JSON_STRING;
+
+  static const char kIssuerPrefix[] = "https://securetoken.google.com/";
+  size_t prefix_len = sizeof(kIssuerPrefix) - 1U;
+  const femu_json_val_t *jiss = femu_json_object_get(claims, femu_slice_from_cstr("iss"));
+  bool verified = jiss != NULL && jiss->kind == FEMU_JSON_STRING && jiss->u.str_val.len == prefix_len + project.len &&
+                  memcmp(jiss->u.str_val.ptr, kIssuerPrefix, prefix_len) == 0 &&
+                  memcmp(jiss->u.str_val.ptr + prefix_len, project.ptr, project.len) == 0 && aud_ok;
+  int64_t now_secs = femu_services_i128_to_ts(now).seconds;
+  int64_t exp_at = 0, issued_at = 0, auth_time = 0;
+  bool expired = false;
+  if (verified) {
+    if (!fs_claim_i64(claims, "exp", &exp_at)) {
+      verified = false;
+    } else if (exp_at <= INT64_MAX - 30 && now_secs >= exp_at + 30) {
+      verified = false;
+      expired = true;
+    }
+  }
+  if (verified && (!fs_claim_i64(claims, "iat", &issued_at) || issued_at > now_secs)) verified = false;
+  if (verified && !sub_ok) verified = false;
+  if (verified && (!fs_claim_i64(claims, "auth_time", &auth_time) || auth_time > now_secs)) verified = false;
+
+  if (!verified) {
+    /* The mock-token fallback (`mock_fallback`): only the SDK's exact shape, while unsigned ID tokens are allowed. */
+    bool mock = svc->profile.auth_allow_unsigned_id_tokens && fs_is_sdk_mock_token(tok, arena) && aud_ok && sub_ok;
+    if (!mock) {
+      if (expired) *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
+      return false;
+    }
+  }
+
+  femu_value_t fv_tok;
+  femu_cel_val_t *cel_tok = (femu_cel_val_t *)femu_arena_alloc(arena, sizeof(femu_cel_val_t));
+  if (cel_tok == NULL || !plain_json_to_fs_value(claims, arena, &fv_tok) ||
+      !femu_cel_val_from_firestore(&fv_tok, arena, cel_tok)) {
+    return false;
+  }
+  out_auth->present = true;
+  out_auth->uid = svc_arena_dup(arena, jsub->u.str_val);
+  out_auth->token_map = cel_tok;
+  svc->fs_err_detail = NULL;
+  *out_err = FEMU_SVC_OK;
+  return true;
+}
+
+/* The caller of a Firestore request: the strict profile verifies the token (`fs_extract_bearer_verified`); the
+ * emulator profile reads it as `auth_extract_bearer_for` does, refusing with UNAUTHENTICATED. */
+static bool fs_extract_bearer(femu_services_t *svc,
+                              femu_slice_t auth_header,
+                              femu_slice_t project,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              femu_cel_auth_t *out_auth,
+                              bool *out_is_admin_bypass,
+                              femu_svc_err_t *out_err) {
+  femu_slice_t audience = project.len > 0U ? project : svc->project_id;
+  if (svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED) {
+    return fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err);
+  }
+  *out_err = FEMU_SVC_ERR_UNAUTHENTICATED;
+  return auth_extract_bearer_for(auth_header, audience, arena, out_auth, out_is_admin_bypass);
+}
+
 /* The audience an HTTP request's token must name: the project of a `v1/projects/{p}/...` path, else the emulator's
  * own (Storage's buckets, Identity Toolkit and the rest are the emulator's project's). */
 static femu_slice_t http_request_audience(const femu_services_t *svc, const femu_http1_req_t *req, femu_arena_t *arena) {
@@ -4748,6 +4889,18 @@ static femu_slice_t http_request_audience(const femu_services_t *svc, const femu
     return rp.segments[2];
   }
   return svc->project_id;
+}
+
+/* Whether an HTTP request is to Firestore's REST surface (`/v1/projects/{p}/databases/...`). */
+static bool http_request_is_firestore(const femu_http1_req_t *req) {
+  static const char kPrefix[] = "/v1/projects/";
+  static const char kDatabases[] = "/databases/";
+  size_t n = sizeof(kPrefix) - 1U, m = sizeof(kDatabases) - 1U;
+  femu_slice_t p = req->path_raw;
+  if (p.len <= n || memcmp(p.ptr, kPrefix, n) != 0) return false;
+  size_t at = n;
+  while (at < p.len && p.ptr[at] != '/') at++;
+  return p.len - at > m && memcmp(p.ptr + at, kDatabases, m) == 0;
 }
 
 /* The project of a Firestore resource name (`projects/{p}/databases/...`); empty when it names none. */
@@ -5248,7 +5401,7 @@ static bool reply_svc_err(const femu_services_t *svc,
                             fs_err_text(svc, err, "Missing or insufficient permissions."),
                             out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_UNAUTHENTICATED:
-      return reply_json_err(arena, 401U, "Unauthorized", "UNAUTHENTICATED", "Unauthenticated",
+      return reply_json_err(arena, 401U, "Unauthorized", "UNAUTHENTICATED", fs_err_text(svc, err, "Unauthenticated"),
                             out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_INVALID_ARGUMENT:
       return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", fs_err_text(svc, err, "Invalid argument"),
@@ -10191,8 +10344,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   (void)femu_http1_get_header(req, "authorization", &auth_hdr);
   femu_cel_auth_t auth;
   bool admin_bypass = false;
-  if (!auth_extract_bearer_for(auth_hdr, http_request_audience(svc, req, arena), arena, &auth, &admin_bypass)) {
-    return reply_svc_err(svc, FEMU_SVC_ERR_UNAUTHENTICATED, arena, out_status, out_reason, out_content_type, out_body);
+  femu_svc_err_t auth_err = FEMU_SVC_ERR_UNAUTHENTICATED;
+  bool auth_ok = http_request_is_firestore(req)
+                     ? fs_extract_bearer(svc, auth_hdr, http_request_audience(svc, req, arena), now, arena, &auth,
+                                         &admin_bypass, &auth_err)
+                     : auth_extract_bearer_for(auth_hdr, http_request_audience(svc, req, arena), arena, &auth,
+                                               &admin_bypass);
+  if (!auth_ok) {
+    return reply_svc_err(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
   }
 
   /* 1. Firebase Storage (`/v0/b/{bucket}/o[...]`) & GCS Admin (`/b/...`, `/storage/v1/b/...`, `/upload/...`, `/download/...`)
@@ -11129,7 +11288,7 @@ static uint32_t svc_err_to_grpc_code(const femu_services_t *svc, femu_svc_err_t 
     case FEMU_SVC_ERR_CONTENTION:         *out_msg = FS_TX_TOO_MUCH_CONTENTION; return FEMU_GRPC_ABORTED;
     case FEMU_SVC_ERR_DEADLOCK:           *out_msg = FS_TX_CROSS_TRANSACTION_CONTENTION; return FEMU_GRPC_ABORTED;
     case FEMU_SVC_ERR_UNIMPLEMENTED:      *out_msg = "Unimplemented"; return FEMU_GRPC_UNIMPLEMENTED;
-    case FEMU_SVC_ERR_UNAUTHENTICATED:    *out_msg = "Unauthenticated"; return 16U;        /* UNAUTHENTICATED */
+    case FEMU_SVC_ERR_UNAUTHENTICATED:    *out_msg = fs_err_text(svc, err, "Unauthenticated"); return 16U;
     default:                              *out_msg = "Internal error"; return FEMU_GRPC_INTERNAL;
   }
 }
@@ -13015,10 +13174,10 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
 
   femu_cel_auth_t auth;
   bool admin_bypass = false;
-  if (!femu_auth_extract_bearer_for_project(svc, auth_header, pb_request_project(rpc, pb_req), now, arena, &auth,
-                                            &admin_bypass)) {
-    *out_grpc_status = 16U;
-    *out_grpc_msg = "Unauthenticated";
+  femu_svc_err_t auth_err = FEMU_SVC_OK;
+  if (!fs_extract_bearer(svc, auth_header, pb_request_project(rpc, pb_req), now, arena, &auth, &admin_bypass,
+                         &auth_err)) {
+    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
   {
@@ -14372,9 +14531,9 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   bool admin_bypass = false;
   femu_slice_t ws_project = ws->project_id != NULL ? femu_slice_from_bytes((const uint8_t *)ws->project_id, ws->project_id_len)
                                                    : fs_resource_project(pb_first_field1(pb_msg));
-  if (!femu_auth_extract_bearer_for_project(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass)) {
-    *out_grpc_status = 16U;
-    *out_grpc_msg = "Unauthenticated";
+  femu_svc_err_t auth_err = FEMU_SVC_OK;
+  if (!fs_extract_bearer(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass, &auth_err)) {
+    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
 
@@ -15004,9 +15163,9 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
   bool admin_bypass = false;
   femu_slice_t ls_project = ls->bound_db ? femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len)
                                          : fs_resource_project(pb_first_field1(pb_msg));
-  if (!femu_auth_extract_bearer_for_project(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass)) {
-    *out_grpc_status = 16U;
-    *out_grpc_msg = "Unauthenticated";
+  femu_svc_err_t auth_err = FEMU_SVC_OK;
+  if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err)) {
+    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
 
@@ -15649,11 +15808,10 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
                              : femu_slice_from_bytes(NULL, 0U);
   femu_cel_auth_t auth;
   bool admin_bypass = false;
-  if (!femu_auth_extract_bearer_for_project(svc, auth_sl,
-                                            femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len),
-                                            now, arena, &auth, &admin_bypass)) {
-    *out_grpc_status = 16U;
-    *out_grpc_msg = "Unauthenticated";
+  femu_svc_err_t auth_err = FEMU_SVC_OK;
+  if (!fs_extract_bearer(svc, auth_sl, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len), now,
+                         arena, &auth, &admin_bypass, &auth_err)) {
+    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
 
