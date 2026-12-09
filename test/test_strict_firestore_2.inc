@@ -29,7 +29,8 @@
   X(test_strict_firestore_2_admin_edges) \
   X(test_strict_firestore_2_collection_id_1500) \
   X(test_strict_firestore_2_configured_index_edges) \
-  X(test_strict_firestore_2_cli_firebase_json)
+  X(test_strict_firestore_2_cli_firebase_json) \
+  X(test_strict_firestore_2_configured_index_fields)
 
 /* Collects notes, one per line. */
 static void sf2_collect_note(void *ctx, const char *text) {
@@ -2139,6 +2140,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
     CHECK(ci_run_cli(c2, out, sizeof(out), errout, sizeof(errout)) == 2);
     CHECK(strstr(errout, "the path is too long") == NULL);
   }
+  /* A flag without its value, as the last argument. */
+  {
+    const char *const a[] = SF2_UP("--config");
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strcmp(errout, "femu_cli up: unknown or incomplete option '--config'\n") == 0);
+    const char *const b[] = SF2_UP("--firebase-json");
+    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strcmp(errout, "femu_cli up: unknown or incomplete option '--firebase-json'\n") == 0);
+  }
 #undef SF2_UP
   static const char *const k_names[] = {"bad.rules", "good.rules", "bad.indexes.json", "good.indexes.json",
                                         "fb-bad-rules.json", "fb-good.json", "fb-bad-idx.json", "fb-missing-idx.json",
@@ -2154,4 +2164,73 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   unlink(cfg_strict);
   rmdir(sub);
   rmdir(dir);
+}
+
+/* One configured index on `g` whose first field is `first_field` and whose second is `z` ascending, so the shape
+ * check passes once the first field is taken. */
+static bool sf2_cfg_one(sf_ctx_t *c, const char *first_field, char *err, size_t cap) {
+  static char doc[4096];
+  snprintf(doc, sizeof(doc), "{\"indexes\":[{\"collectionGroup\":\"g\",\"fields\":[%s,{\"fieldPath\":\"z\",\"order\":\"ASCENDING\"}]}]}",
+           first_field);
+  return femu_fs_admin_configure_indexes(&c->svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json", err,
+                                         cap);
+}
+
+/* Refusals of one configured index field and the modes chosen (`control.rs` `parse_index_field`). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_fields(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  char err[1024] = {0};
+  const femu_fs_index_def_t *defs = NULL;
+  /* No mode at all. */
+  CHECK(!sf2_cfg_one(&c, "{\"fieldPath\":\"a\"}", err, sizeof(err)));
+  CHECK(strcmp(err, "index field a has no mode") == 0);
+  /* A one-character order is truthy, and so is a fractional number: the first truthy key is the mode. */
+  CHECK(!sf2_cfg_one(&c, "{\"fieldPath\":\"a\",\"order\":\"X\",\"arrayConfig\":\"CONTAINS\"}", err, sizeof(err)));
+  CHECK(strcmp(err, "index field a: unsupported order") == 0);
+  CHECK(!sf2_cfg_one(&c, "{\"fieldPath\":\"a\",\"order\":1.5,\"arrayConfig\":\"CONTAINS\"}", err, sizeof(err)));
+  CHECK(strcmp(err, "index field a: unsupported order") == 0);
+  CHECK(sf2_cfg_one(&c, "{\"fieldPath\":\"a\",\"order\":0.0,\"arrayConfig\":\"CONTAINS\"}", err, sizeof(err)));
+  /* The v1beta1 `mode` ASCENDING. */
+  CHECK(sf2_cfg_one(&c, "{\"fieldPath\":\"a\",\"mode\":\"ASCENDING\"}", err, sizeof(err)));
+  CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 1U);
+  CHECK(defs[0].fields[0].mode == FEMU_FS_INDEX_ASCENDING);
+  /* A string dimension at the 32-bit limit. */
+  CHECK(sf2_cfg_one(&c, "{\"fieldPath\":\"e\",\"vectorConfig\":{\"dimension\":\"4294967295\",\"flat\":{}}}", err, sizeof(err)));
+  CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 1U);
+  CHECK(defs[0].fields[0].mode == FEMU_FS_INDEX_VECTOR && defs[0].fields[0].dimension == 4294967295U);
+  /* An invalid field path, echoed up to 400 bytes. */
+  CHECK(!sf2_cfg_one(&c, "{\"fieldPath\":\"a..b\",\"order\":\"ASCENDING\"}", err, sizeof(err)));
+  CHECK(strcmp(err, "Invalid field path: a..b") == 0);
+  {
+    char path[402], field[480], want[440];
+    memset(path, 'p', 401U);
+    path[0] = '1';
+    path[401] = '\0';
+    snprintf(field, sizeof(field), "{\"fieldPath\":\"%s\",\"order\":\"ASCENDING\"}", path);
+    CHECK(!sf2_cfg_one(&c, field, err, sizeof(err)));
+    snprintf(want, sizeof(want), "Invalid field path: %.*s", 400, path);
+    CHECK(strcmp(err, want) == 0);
+  }
+  /* A one-character scope is a scope, and refused. */
+  CHECK(!femu_fs_admin_configure_indexes(
+      &c.svc, femu_slice_from_cstr("(default)"),
+      femu_slice_from_cstr("{\"indexes\":[{\"collectionGroup\":\"g\",\"queryScope\":\"X\",\"fields\":[{\"fieldPath\":\"a\","
+                           "\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}]}"),
+      "f.json", err, sizeof(err)));
+  CHECK(strcmp(err, "unsupported queryScope X") == 0);
+  /* 100 fields are taken, 101 refused by the shape check. */
+  for (size_t want = 100U; want <= 101U; want++) {
+    static char doc[8192];
+    size_t n = (size_t)snprintf(doc, sizeof(doc), "{\"indexes\":[{\"collectionGroup\":\"g\",\"fields\":[");
+    for (size_t i = 0U; i < want; i++) {
+      n += (size_t)snprintf(doc + n, sizeof(doc) - n, "%s{\"fieldPath\":\"f%zu\",\"order\":\"ASCENDING\"}", i > 0U ? "," : "", i);
+    }
+    snprintf(doc + n, sizeof(doc) - n, "]}]}");
+    bool ok = femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json",
+                                              err, sizeof(err));
+    CHECK(ok == (want == 100U));
+    if (!ok) CHECK(strcmp(err, "f.json: FS-LIMIT-FIELDS-PER-COMPOSITE-INDEX: maximum 100 fields") == 0);
+  }
+  sf_close(&c);
 }
