@@ -440,4 +440,667 @@ pub fn run_diff_rtdb(c_cli: &str) {
         paths.len(),
         num_pairs.len()
     );
+    run_diff_rtdb_tree(c_cli);
+}
+
+// --- Unit 2: the tree, through the script of native/rtdb/femu_rtdb_script.h ---
+
+use fireemu_core_database::server_value::has_server_value;
+use fireemu_core_database::{Content, Format, Leaf, Priority};
+
+fn esc(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for &b in bytes {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out
+}
+
+fn num_script(n: Number) -> String {
+    match n {
+        Number::Int(i) => i.to_string(),
+        Number::Double(d) => format!("D{:016x}", d.to_bits()),
+    }
+}
+
+/// A value in the script's notation.
+fn jt(json: &Json) -> String {
+    match json {
+        Json::Null => "null".to_owned(),
+        Json::Bool(b) => b.to_string(),
+        Json::Number(n) => num_script(*n),
+        Json::String(s) => format!("\"{}\"", esc(s.as_bytes())),
+        Json::Array(items) => format!("[{}]", items.iter().map(jt).collect::<Vec<_>>().join(",")),
+        Json::Object(map) => format!(
+            "{{{}}}",
+            map.iter().map(|(k, v)| format!("\"{}\":{}", esc(k.as_bytes()), jt(v))).collect::<Vec<_>>().join(",")
+        ),
+    }
+}
+
+#[derive(Clone)]
+enum PathArg {
+    Parsed(String),
+    Keys(Vec<String>),
+}
+
+impl PathArg {
+    fn keys(keys: &[&str]) -> Self {
+        PathArg::Keys(keys.iter().map(|k| (*k).to_owned()).collect())
+    }
+    fn col(&self) -> String {
+        match self {
+            PathArg::Parsed(text) => format!("p:{}", esc(text.as_bytes())),
+            PathArg::Keys(keys) => format!("k:{}", keys.iter().map(|k| esc(k.as_bytes())).collect::<Vec<_>>().join("/")),
+        }
+    }
+    fn path(&self, limits: &Limits) -> fireemu_core_database::Result<Path> {
+        match self {
+            PathArg::Parsed(text) => Path::parse(text, limits),
+            PathArg::Keys(keys) => Ok(Path::from_keys(keys.iter().cloned())),
+        }
+    }
+}
+
+enum Op {
+    New(Option<(usize, usize, usize)>),
+    Time(i64),
+    Set(PathArg, Json),
+    SetChild(PathArg, String, Json),
+    Update(PathArg, Vec<(String, Json)>),
+    ReplaceRoot(Json),
+    Get(PathArg, bool),
+    Shallow(PathArg),
+    Info(PathArg),
+    Keys(PathArg),
+    Bytes(PathArg),
+    Depth(PathArg),
+    FromJson(PathArg, Json),
+    WithinLimit(usize, usize, Json),
+    HasSv(Json),
+    Save,
+    View(PathArg, bool),
+    Restore,
+}
+
+struct Mirror {
+    tree: Tree,
+    saved: Option<Tree>,
+    now: i64,
+}
+
+fn priority_text(priority: Option<&Priority>) -> String {
+    match priority {
+        None => "null".to_owned(),
+        Some(p) => jt(&p.to_json()),
+    }
+}
+
+fn format_of(export: bool) -> Format {
+    if export {
+        Format::Export
+    } else {
+        Format::Plain
+    }
+}
+
+impl Mirror {
+    fn new() -> Self {
+        Mirror { tree: Tree::default(), saved: None, now: 0 }
+    }
+
+    /// The script line of `op` and the reference's answer.
+    fn run(&mut self, op: &Op) -> (String, String) {
+        let limits = *self.tree.limits();
+        let context = ServerValueContext { now_millis: self.now };
+        let with_path = |arg: &PathArg, f: &mut dyn FnMut(&Path) -> String| match arg.path(&limits) {
+            Ok(path) => f(&path),
+            Err(e) => format!("path:{:?}", e.kind),
+        };
+        let written = |result: fireemu_core_database::Result<Option<Node>>| match result {
+            Err(e) => format!("{:?}", e.kind),
+            Ok(node) => format!("Ok\t{}", node.map_or("null".to_owned(), |n| jt(&n.to_json(Format::Export)))),
+        };
+        match op {
+            Op::New(custom) => {
+                let limits = custom.map_or(Limits::default(), |(d, p, s)| Limits {
+                    max_depth: d,
+                    max_path_bytes: p,
+                    max_string_bytes: s,
+                });
+                self.tree = Tree::new(limits);
+                self.saved = None;
+                let line = custom.map_or("N".to_owned(), |(d, p, s)| format!("N\t{d}\t{p}\t{s}"));
+                (line, "ok".to_owned())
+            }
+            Op::Time(now) => {
+                self.now = *now;
+                (format!("T\t{now}"), "ok".to_owned())
+            }
+            Op::Set(arg, value) => {
+                let tree = &mut self.tree;
+                let answer = with_path(arg, &mut |path| written(tree.set(path, value, context)));
+                (format!("W\t{}\t{}", arg.col(), jt(value)), answer)
+            }
+            Op::SetChild(arg, key, value) => {
+                let tree = &mut self.tree;
+                let answer = with_path(arg, &mut |path| written(tree.set(&path.child(key), value, context)));
+                (format!("C\t{}\t{}\t{}", arg.col(), esc(key.as_bytes()), jt(value)), answer)
+            }
+            Op::Update(arg, entries) => {
+                let tree = &mut self.tree;
+                let answer = with_path(arg, &mut |path| kind_name(tree.update(path, entries, context)));
+                let mut line = format!("U\t{}", arg.col());
+                for (relative, value) in entries {
+                    line.push_str(&format!("\t{}\t{}", esc(relative.as_bytes()), jt(value)));
+                }
+                (line, answer)
+            }
+            Op::ReplaceRoot(value) => {
+                let answer = match Node::from_json(value, &Path::root(), &limits) {
+                    Err(e) => format!("{:?}", e.kind),
+                    Ok(node) => {
+                        self.tree.replace_root(node);
+                        "Ok".to_owned()
+                    }
+                };
+                (format!("O\t{}", jt(value)), answer)
+            }
+            Op::Get(arg, export) => {
+                let tree = &self.tree;
+                let answer = with_path(arg, &mut |path| jt(&tree.get_json(path, format_of(*export))));
+                (format!("G\t{}\t{}", arg.col(), if *export { "e" } else { "p" }), answer)
+            }
+            Op::View(arg, export) => {
+                let saved = &self.saved;
+                let answer = with_path(arg, &mut |path| match saved {
+                    Some(saved) => jt(&saved.get_json(path, format_of(*export))),
+                    None => "?".to_owned(),
+                });
+                (format!("V\t{}\t{}", arg.col(), if *export { "e" } else { "p" }), answer)
+            }
+            Op::Shallow(arg) => {
+                let tree = &self.tree;
+                let answer = with_path(arg, &mut |path| jt(&tree.get(path).map_or(Json::Null, Node::shallow)));
+                (format!("H\t{}", arg.col()), answer)
+            }
+            Op::Info(arg) => {
+                let tree = &self.tree;
+                let answer = with_path(arg, &mut |path| match tree.get(path) {
+                    None => "-".to_owned(),
+                    Some(node) => {
+                        let priority = priority_text(node.priority.as_deref());
+                        match &node.content {
+                            Content::Children(_) => format!("children\t{priority}"),
+                            Content::Leaf(Leaf::Bool(b)) => format!("leaf\t{b}\t{priority}"),
+                            Content::Leaf(Leaf::Number(n)) => format!("leaf\t{}\t{priority}", num_script(*n)),
+                            Content::Leaf(Leaf::String(s)) => format!("leaf\t\"{}\"\t{priority}", esc(s.as_bytes())),
+                        }
+                    }
+                });
+                (format!("I\t{}", arg.col()), answer)
+            }
+            Op::Keys(arg) => {
+                let tree = &self.tree;
+                let answer = with_path(arg, &mut |path| {
+                    let mut keys: Vec<&String> = match tree.get(path).map(|n| &n.content) {
+                        Some(Content::Children(children)) => children.keys().collect(),
+                        _ => Vec::new(),
+                    };
+                    keys.sort_by(|a, b| name_compare(a, b));
+                    let listed: Vec<String> = keys.iter().map(|k| format!("\"{}\"", esc(k.as_bytes()))).collect();
+                    format!("[{}]\t{}", listed.join(","), keys.len())
+                });
+                (format!("K\t{}", arg.col()), answer)
+            }
+            Op::Bytes(arg) => {
+                let tree = &self.tree;
+                let answer = with_path(arg, &mut |path| tree.get(path).map_or(0, Node::retained_bytes).to_string());
+                (format!("B\t{}", arg.col()), answer)
+            }
+            Op::Depth(arg) => {
+                let tree = &self.tree;
+                let answer = with_path(arg, &mut |path| tree.get(path).map_or(0, Node::depth).to_string());
+                (format!("Z\t{}", arg.col()), answer)
+            }
+            Op::FromJson(arg, value) => {
+                let answer = with_path(arg, &mut |path| match Node::from_json(value, path, &limits) {
+                    Err(e) => format!("{:?}", e.kind),
+                    Ok(node) => format!(
+                        "Ok\t{}\t{}",
+                        node.as_ref().map_or("null".to_owned(), |n| jt(&n.to_json(Format::Plain))),
+                        node.as_ref().map_or("null".to_owned(), |n| jt(&n.to_json(Format::Export)))
+                    ),
+                });
+                (format!("F\t{}\t{}", arg.col(), jt(value)), answer)
+            }
+            Op::WithinLimit(depth, bytes, value) => {
+                // A path of `depth` keys and `bytes` bytes: the first key takes what the others leave.
+                let mut keys = vec!["k".to_owned(); *depth];
+                if *depth > 0 {
+                    keys[0] = "k".repeat(bytes - (2 * depth - 2));
+                }
+                let at = Path::from_keys(keys);
+                assert_eq!((at.depth(), at.byte_len()), (*depth, *bytes));
+                let answer = u8::from(Node::within_path_limit(value, &at, &limits)).to_string();
+                (format!("L\t{depth}\t{bytes}\t{}", jt(value)), answer)
+            }
+            Op::HasSv(value) => (format!("M\t{}", jt(value)), u8::from(has_server_value(value)).to_string()),
+            Op::Save => {
+                self.saved = Some(self.tree.clone());
+                ("S".to_owned(), "ok".to_owned())
+            }
+            Op::Restore => match self.saved.take() {
+                Some(saved) => {
+                    self.tree = saved;
+                    ("R".to_owned(), "ok".to_owned())
+                }
+                None => ("R".to_owned(), "?".to_owned()),
+            },
+        }
+    }
+}
+
+fn dbl(d: f64) -> Json {
+    Json::Number(Number::Double(d))
+}
+
+fn obj(entries: Vec<(&str, Json)>) -> Json {
+    Json::object(entries)
+}
+
+fn increment(n: Json) -> Json {
+    obj(vec![(".sv", obj(vec![("increment", n)]))])
+}
+
+/// The rows of verification/pict/rtdb-tree-write.tsv as script operations.
+fn pict_tree_ops() -> Vec<Op> {
+    let table = std::fs::read_to_string("verification/pict/rtdb-tree-write.tsv").expect("rtdb-tree-write.tsv");
+    let mut ops = Vec::new();
+    for row in table.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [existing, value, kind, relation] = cols.as_slice() else {
+            panic!("malformed PICT row {row:?}");
+        };
+        let node: Vec<&str> = match *kind {
+            "child" | "priority" => vec!["t"],
+            "deep" => vec!["a", "b", "t"],
+            "root" => vec![],
+            other => panic!("unknown path kind {other}"),
+        };
+        let mut target = node.clone();
+        if *kind == "priority" {
+            target.push(".priority");
+        }
+        let parent: Vec<&str> = node[..node.len().saturating_sub(1)].to_vec();
+        let last = node.last().copied().unwrap_or("t");
+        ops.push(Op::New(None));
+        ops.push(Op::Time(1000));
+        let setup = match *existing {
+            "absent" if node.is_empty() => None,
+            "absent" => Some((vec![], obj(vec![("other", Json::int(1))]))),
+            "leaf" => Some((node.clone(), Json::int(7))),
+            "leafPrio" => Some((node.clone(), obj(vec![(".value", Json::int(7)), (".priority", Json::int(1))]))),
+            "children" => Some((node.clone(), obj(vec![("x", Json::int(1)), ("y", obj(vec![("z", Json::int(2))]))]))),
+            "childrenPrio" => Some((
+                node.clone(),
+                obj(vec![("x", Json::int(1)), ("y", obj(vec![("z", Json::int(2))])), (".priority", Json::string("p"))]),
+            )),
+            "underLeaf" => Some((parent.clone(), Json::string("leafy"))),
+            "underLeafPrio" => {
+                Some((parent.clone(), obj(vec![(".value", Json::string("leafy")), (".priority", Json::int(3))])))
+            }
+            "onlyChildOfPrio" => Some((parent.clone(), obj(vec![(last, Json::int(5)), (".priority", Json::int(4))]))),
+            other => panic!("unknown existing state {other}"),
+        };
+        if let Some((at, json)) = setup {
+            ops.push(Op::Set(PathArg::keys(&at), json));
+        }
+        // The value, and the same value in another number form where it has one.
+        let (written, other) = match *value {
+            "null" => (Json::Null, Json::Null),
+            "bool" => (Json::Bool(true), Json::Bool(true)),
+            "int" => (Json::int(1), dbl(1.0)),
+            "double" => (dbl(3.0), Json::int(3)),
+            "string" => (Json::string("s"), Json::string("s")),
+            "emptyObject" => (obj(vec![]), obj(vec![])),
+            "nullMember" => (obj(vec![("x", Json::Null)]), obj(vec![("x", Json::Null)])),
+            "children" => (
+                obj(vec![("x", Json::int(1)), ("y", obj(vec![("z", Json::int(2))]))]),
+                obj(vec![("x", dbl(1.0)), ("y", obj(vec![("z", Json::int(2))]))]),
+            ),
+            "array" => (
+                Json::Array(vec![Json::int(1), Json::Null, Json::int(2)]),
+                Json::Array(vec![Json::int(1), Json::Null, dbl(2.0)]),
+            ),
+            "wrapper" => (obj(vec![(".value", Json::int(7))]), obj(vec![(".value", dbl(7.0))])),
+            "wrapperPrio" => (
+                obj(vec![(".value", Json::int(7)), (".priority", Json::int(1))]),
+                obj(vec![(".value", dbl(7.0)), (".priority", dbl(1.0))]),
+            ),
+            "childrenPrio" => (
+                obj(vec![("x", Json::int(1)), (".priority", Json::string("p"))]),
+                obj(vec![("x", dbl(1.0)), (".priority", Json::string("p"))]),
+            ),
+            "svTimestamp" => (obj(vec![(".sv", Json::string("timestamp"))]), Json::int(1000)),
+            "svIncrement" => (increment(Json::int(1)), increment(dbl(1.0))),
+            "svIncrementPrio" => (
+                obj(vec![(".sv", obj(vec![("increment", Json::int(1))])), (".priority", increment(Json::int(1)))]),
+                obj(vec![(".sv", obj(vec![("increment", dbl(0.5))])), (".priority", increment(dbl(0.5)))]),
+            ),
+            "badValueSibling" => {
+                let v = obj(vec![(".value", Json::int(1)), ("x", Json::int(2))]);
+                (v.clone(), v)
+            }
+            "badPriority" => {
+                let v = obj(vec![("x", Json::int(1)), (".priority", Json::Bool(true))]);
+                (v.clone(), v)
+            }
+            "badKey" => {
+                let v = obj(vec![("a.b", Json::int(1))]);
+                (v.clone(), v)
+            }
+            "badSv" => {
+                let v = obj(vec![(".sv", Json::string("nope"))]);
+                (v.clone(), v)
+            }
+            other => panic!("unknown value {other}"),
+        };
+        match *relation {
+            "fresh" => {}
+            "sameForm" => ops.push(Op::Set(PathArg::keys(&target), written.clone())),
+            "otherForm" => ops.push(Op::Set(PathArg::keys(&target), other)),
+            other => panic!("unknown relation {other}"),
+        }
+        ops.push(Op::Set(PathArg::keys(&target), written));
+        ops.push(Op::Get(PathArg::keys(&[]), true));
+        ops.push(Op::Info(PathArg::keys(&node)));
+        ops.push(Op::Keys(PathArg::keys(&parent)));
+        ops.push(Op::Bytes(PathArg::keys(&[])));
+        ops.push(Op::Depth(PathArg::keys(&[])));
+    }
+    ops
+}
+
+const TREE_KEYS: &[&str] = &["a", "b", "c", "0", "1", "2", "10", "-1", "01", "é", "😀", "\u{e000}", "a b"];
+
+fn tree_key(rng: &mut Rng) -> String {
+    (*rng.pick(TREE_KEYS)).to_owned()
+}
+
+fn tree_leaf(rng: &mut Rng) -> Json {
+    match rng.below(12) {
+        0 => Json::Bool(rng.below(2) == 0),
+        1 => Json::int(rng.below(5) as i64),
+        2 => Json::int(*rng.pick(&[i64::MAX, i64::MIN, -1, 1 << 53, (1 << 53) + 1])),
+        3 => dbl(*rng.pick(&[0.0, -0.0, 1.0, 1.5, -2.0, 4.0, 9.007199254740992e15, 1e300, 5e-324])),
+        4 => dbl(rng.below(5) as f64),
+        5 => Json::string(*rng.pick(&["", "s", "text", "é😀", "a\tb\n\"\\", "\u{0}"])),
+        _ => Json::int(rng.below(3) as i64),
+    }
+}
+
+fn tree_priority(rng: &mut Rng) -> Json {
+    match rng.below(8) {
+        0 => Json::Null,
+        1 => Json::string(*rng.pick(&["p", "", "q"])),
+        2 => dbl(1.5),
+        3 => increment(Json::int(1)),
+        4 => obj(vec![(".sv", Json::string("timestamp"))]),
+        5 => rng.pick(&[Json::Bool(true), obj(vec![]), Json::Array(vec![Json::int(1)])]).clone(),
+        _ => Json::int(rng.below(4) as i64),
+    }
+}
+
+fn tree_sv(rng: &mut Rng) -> Json {
+    match rng.below(10) {
+        0 => Json::string("timestamp"),
+        1 => Json::string("nope"),
+        2 => obj(vec![("increment", Json::string("x"))]),
+        3 => obj(vec![("increment", Json::int(1)), ("more", Json::int(1))]),
+        4 => obj(vec![("increment", dbl(*rng.pick(&[0.5, -0.0, 1e308, -1e308])))]),
+        5 => obj(vec![("increment", Json::int(*rng.pick(&[i64::MAX, i64::MIN, -1])))]),
+        _ => obj(vec![("increment", Json::int(rng.below(4) as i64))]),
+    }
+}
+
+fn tree_value(rng: &mut Rng, depth: u32) -> Json {
+    let roll = rng.below(if depth >= 3 { 12 } else { 24 });
+    match roll {
+        0 => Json::Null,
+        1..=11 => match rng.below(10) {
+            0 => {
+                let mut members = vec![(".value".to_owned(), tree_leaf(rng))];
+                if rng.below(4) != 0 {
+                    members.push((".priority".to_owned(), tree_priority(rng)));
+                }
+                if rng.below(12) == 0 {
+                    members.push((tree_key(rng), tree_leaf(rng)));
+                }
+                Json::object(members)
+            }
+            1 => {
+                let mut members = vec![(".sv".to_owned(), tree_sv(rng))];
+                if rng.below(3) == 0 {
+                    members.push((".priority".to_owned(), tree_priority(rng)));
+                }
+                if rng.below(12) == 0 {
+                    members.push((tree_key(rng), tree_leaf(rng)));
+                }
+                Json::object(members)
+            }
+            2 => obj(vec![(".value", obj(vec![(".sv", tree_sv(rng))])), (".priority", tree_priority(rng))]),
+            _ => tree_leaf(rng),
+        },
+        12..=14 => Json::Array((0..rng.below(4)).map(|_| tree_value(rng, depth + 1)).collect()),
+        _ => {
+            let mut members: Vec<(String, Json)> =
+                (0..rng.below(4)).map(|_| (tree_key(rng), tree_value(rng, depth + 1))).collect();
+            if rng.below(5) == 0 {
+                members.push((".priority".to_owned(), tree_priority(rng)));
+            }
+            if rng.below(40) == 0 {
+                members.push(((*rng.pick(&["a.b", "x$", "", "a/b", "\u{7f}"])).to_owned(), tree_leaf(rng)));
+            }
+            Json::object(members)
+        }
+    }
+}
+
+fn tree_path_text(rng: &mut Rng, max: u64) -> String {
+    let keys: Vec<String> = (0..rng.below(max + 1)).map(|_| tree_key(rng)).collect();
+    keys.join("/")
+}
+
+fn tree_path(rng: &mut Rng) -> PathArg {
+    let text = tree_path_text(rng, 3);
+    match rng.below(40) {
+        0 => return PathArg::Parsed(format!(".info/{text}")),
+        1 => return PathArg::Parsed(format!("{text}/.priority/x")),
+        2 => return PathArg::Parsed(format!("{text}//a.b")),
+        3 => {
+            // A built path: `.priority` in the middle or first, which a parsed path cannot hold.
+            let mut keys: Vec<String> = text.split('/').filter(|k| !k.is_empty()).map(str::to_owned).collect();
+            keys.insert(rng.below(keys.len() as u64 + 1) as usize, ".priority".to_owned());
+            keys.push("x".to_owned());
+            return PathArg::Keys(keys);
+        }
+        _ => {}
+    }
+    if rng.below(2) == 0 {
+        PathArg::Parsed(format!("/{text}"))
+    } else {
+        PathArg::Keys(text.split('/').filter(|k| !k.is_empty()).map(str::to_owned).collect())
+    }
+}
+
+fn tree_priority_path(rng: &mut Rng) -> PathArg {
+    let text = tree_path_text(rng, 3);
+    PathArg::Parsed(format!("/{text}/.priority"))
+}
+
+/// One random session: writes of every kind, each followed by reads of the whole tree and of a few places.
+fn random_tree_session(rng: &mut Rng, ops: &mut Vec<Op>, writes: usize) {
+    ops.push(Op::New(None));
+    ops.push(Op::Time(rng.below(1 << 41) as i64));
+    for _ in 0..writes {
+        match rng.below(40) {
+            0..=15 => ops.push(Op::Set(tree_path(rng), tree_value(rng, 0))),
+            16..=19 => ops.push(Op::Set(tree_path(rng), Json::Null)),
+            20..=23 => ops.push(Op::Set(tree_priority_path(rng), tree_priority(rng))),
+            24..=32 => {
+                let entries = (0..rng.below(5))
+                    .map(|_| {
+                        if rng.below(5) == 0 {
+                            (format!("{}/.priority", tree_path_text(rng, 2)), tree_priority(rng))
+                        } else {
+                            let mut text = tree_path_text(rng, 3);
+                            if rng.below(30) == 0 {
+                                text = (*rng.pick(&[".info/x", "a.b", "", "/", "a//b/"])).to_owned();
+                            }
+                            let value = if rng.below(4) == 0 { Json::Null } else { tree_value(rng, 1) };
+                            (text, value)
+                        }
+                    })
+                    .collect();
+                ops.push(Op::Update(PathArg::Parsed(format!("/{}", tree_path_text(rng, 2))), entries));
+            }
+            33 => ops.push(Op::SetChild(tree_path(rng), tree_key(rng), tree_value(rng, 1))),
+            34 => ops.push(Op::SetChild(tree_path(rng), ".priority".to_owned(), tree_priority(rng))),
+            35 => ops.push(Op::ReplaceRoot(tree_value(rng, 0))),
+            36 => ops.push(Op::Save),
+            37 => {
+                ops.push(Op::View(tree_path(rng), true));
+                ops.push(Op::Restore);
+            }
+            38 => ops.push(Op::FromJson(tree_path(rng), tree_value(rng, 0))),
+            _ => {
+                let value = tree_value(rng, 0);
+                ops.push(Op::HasSv(value.clone()));
+                let depth = rng.below(4) as usize;
+                let bytes = if depth == 0 { 0 } else { 2 * depth - 1 + rng.below(6) as usize };
+                ops.push(Op::WithinLimit(depth, bytes, value));
+            }
+        }
+        ops.push(Op::Get(PathArg::keys(&[]), true));
+        let at = tree_path(rng);
+        match rng.below(7) {
+            0 => ops.push(Op::Get(at, false)),
+            1 => ops.push(Op::Info(at)),
+            2 => ops.push(Op::Keys(at)),
+            3 => ops.push(Op::Bytes(at)),
+            4 => ops.push(Op::Depth(at)),
+            5 => ops.push(Op::Shallow(at)),
+            _ => ops.push(Op::Get(tree_priority_path(rng), true)),
+        }
+    }
+    ops.push(Op::Get(PathArg::keys(&[]), false));
+    ops.push(Op::Bytes(PathArg::keys(&[])));
+    ops.push(Op::Depth(PathArg::keys(&[])));
+    ops.push(Op::Keys(PathArg::keys(&[])));
+}
+
+/// Sessions with small limits, where the path, depth and string checks decide most writes.
+fn limited_tree_session(rng: &mut Rng, ops: &mut Vec<Op>) {
+    ops.push(Op::New(Some((1 + rng.below(4) as usize, 2 + rng.below(8) as usize, rng.below(6) as usize))));
+    for _ in 0..12 {
+        if rng.below(4) == 0 {
+            ops.push(Op::SetChild(tree_path(rng), tree_key(rng), tree_value(rng, 0)));
+        } else if rng.below(4) == 0 {
+            ops.push(Op::Set(tree_path(rng), Json::Null));
+        } else {
+            ops.push(Op::Set(tree_path(rng), tree_value(rng, 0)));
+        }
+        ops.push(Op::Get(PathArg::keys(&[]), true));
+        let value = tree_value(rng, 0);
+        let depth = rng.below(4) as usize;
+        let bytes = if depth == 0 { 0 } else { 2 * depth - 1 + rng.below(8) as usize };
+        ops.push(Op::WithinLimit(depth, bytes, value.clone()));
+        ops.push(Op::FromJson(tree_path(rng), value));
+    }
+}
+
+fn run_script_lines(c_cli: &str, lines: &[String]) -> Vec<String> {
+    let mut child = Command::new(c_cli)
+        .arg("diff-rtdb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-rtdb");
+    let mut stdin = child.stdin.take().unwrap();
+    let owned = lines.to_vec();
+    let writer = std::thread::spawn(move || {
+        for line in &owned {
+            writeln!(stdin, "@{line}").unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-rtdb");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-rtdb failed on the tree script: {:?}", out.status);
+    BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect()
+}
+
+/// The tree against `fireemu_core_database::Tree`: the PICT table, random sessions, and sessions with small limits.
+/// With `FEMU_RTDB_GOLDEN_OUT` set, the PICT rows and the first sessions are also written with the reference's
+/// answers, for the C unit test (test/data/rtdb/tree-scripts.golden).
+pub fn run_diff_rtdb_tree(c_cli: &str) {
+    let mut ops = pict_tree_ops();
+    let pict_ops = ops.len();
+    let mut rng = Rng(0x7265_6574_6462_7432);
+    let sessions = 600usize;
+    let limited = 300usize;
+    let mut golden_ops = 0usize;
+    for session in 0..sessions {
+        random_tree_session(&mut rng, &mut ops, 24);
+        if session < 24 {
+            limited_tree_session(&mut rng, &mut ops);
+        }
+        if session == 23 {
+            golden_ops = ops.len();
+        }
+    }
+    for _ in 0..limited {
+        limited_tree_session(&mut rng, &mut ops);
+    }
+    let mut mirror = Mirror::new();
+    let (lines, expected): (Vec<String>, Vec<String>) = ops.iter().map(|op| mirror.run(op)).unzip();
+    if let Ok(path) = std::env::var("FEMU_RTDB_GOLDEN_OUT") {
+        let mut text = String::from(
+            "# Script lines (native/rtdb/femu_rtdb_script.h) and the answers of fireemu_core_database, written by\n# tools/diff-oracle (FEMU_RTDB_GOLDEN_OUT): the rows of verification/pict/rtdb-tree-write.tsv, then random sessions.\n",
+        );
+        for (line, want) in lines.iter().zip(&expected).take(golden_ops) {
+            text.push_str(&format!("{line} => {want}\n"));
+        }
+        std::fs::write(&path, text).expect("write the golden script");
+    }
+    let answers = run_script_lines(c_cli, &lines);
+    assert_eq!(answers.len(), lines.len(), "femu_cli answered {} of {} tree script lines", answers.len(), lines.len());
+    let mut divergences = 0usize;
+    for (i, ((line, want), got)) in lines.iter().zip(&expected).zip(&answers).enumerate() {
+        if got != want {
+            divergences += 1;
+            if divergences <= 10 {
+                let from = lines[..i].iter().rposition(|l| l == "N" || l.starts_with("N\t")).unwrap_or(0);
+                eprintln!("[diff-oracle] rtdb tree divergence at line {i} (session from {from}):");
+                for (l, w) in lines[from..=i].iter().zip(&expected[from..=i]) {
+                    if !matches!(l.as_bytes()[0], b'G' | b'I' | b'K' | b'B' | b'Z' | b'H' | b'L' | b'M' | b'F') || l == line {
+                        eprintln!("    {l} => {w}");
+                    }
+                }
+                eprintln!("  reference: {want}\n  C:         {got}");
+            }
+        }
+    }
+    assert_eq!(divergences, 0, "{divergences} RTDB tree divergences");
+    let writes = lines.iter().filter(|l| matches!(l.as_bytes()[0], b'W' | b'U' | b'C' | b'O')).count();
+    println!(
+        "[diff-oracle] RTDB tree: {} script lines ({pict_ops} from the PICT table, {sessions} random sessions, {} with small limits; {writes} writes) matched `fireemu_core_database::Tree` 100% (0 divergences).",
+        lines.len(),
+        limited + 24
+    );
 }

@@ -139,6 +139,15 @@ harness verification/cbmc/verify_rtdb_key.c proof_rtdb_utf16_cmp 0 "" "--unwind 
 harness verification/cbmc/verify_rtdb_key.c proof_rtdb_name_compare_antisymmetric 0 "" "--unwind 6"
 # 13-byte keys over six symbols: over 15 minutes with the built-in MiniSat, so it goes to the external solver.
 harness verification/cbmc/verify_rtdb_key.c proof_rtdb_key_as_int 1 "" "--unwind 15"
+# Realtime Database tree keys: the byte order of the encoded segments is the key order, and decoding inverts encoding.
+harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_lead_bijection 0 "" "--unwind 3"
+harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_order 0 "" "--unwind 15"
+harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_order_int 0 "" "--unwind 15"
+harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_round_trip 0 "" "--unwind 17"
+# Pub/Sub protobuf codec: varint writer against the verified reader, key split and scalar kernels, reader safety.
+harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
+harness verification/cbmc/verify_ps_pb.c proof_ps_pb_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
+harness verification/cbmc/verify_ps_pb.c proof_ps_pb_reader_safety 0 "-Inative/pubsub" "--object-bits 12 --unwind 6"
 
 # 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める

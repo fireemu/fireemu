@@ -9,6 +9,8 @@
      G <time> <12 digits hex> <rng> <times, comma-separated>   -> <current> <ids, comma-separated>
      S <sv> <extra key|-> <existing> <now>                     -> <err> [<num>]
      D <path> <path>...        -> the status of an update of every path to a number at the root
+     @<script line>            -> the answer of the tree script (native/rtdb/femu_rtdb_script.h), one tree for
+                                  the whole run
 
    A number is `i:<decimal>` or `d:<IEEE-754 bits, hex>`. The `.sv` value <sv> is `n` (null), `b` (bool), `a`
    (array), `t:<hex>` (a string), `v:<num>` (a number) or `o:<members>:<increment kind>[:<num>]` (an object; the
@@ -19,6 +21,7 @@
 #include "femu_rtdb_number.h"
 #include "femu_rtdb_path.h"
 #include "femu_rtdb_push_id.h"
+#include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
 
 static bool rtdb_hex_arg(const char *hex, uint8_t *out, size_t cap, size_t *len) {
@@ -82,9 +85,20 @@ static int cmd_diff_rtdb(void) {
   size_t cap = 0U;
   static uint8_t a[16384], b[16384];
   femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  femu_rtdb_script_t script;
+  femu_rtdb_script_out_t script_out = {NULL, 0U, 0U, false};
+  if (!femu_rtdb_script_init(&script)) return 2;
   while (getline(&line, &cap, stdin) > 0) {
     size_t len = strlen(line);
     while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+    if (line[0] == '@') {
+      script_out.len = 0U;
+      femu_rtdb_script_puts(&script_out, "");
+      femu_rtdb_script_line(&script, line + 1, &script_out);
+      if (script_out.failed || script_out.text == NULL) return 2;
+      printf("%s\n", script_out.text);
+      continue;
+    }
     char *cols[64];
     size_t n = 0U;
     char *p = line;
@@ -198,6 +212,8 @@ static int cmd_diff_rtdb(void) {
       return 2;
     }
   }
+  femu_rtdb_script_destroy(&script);
+  free(script_out.text);
   free(line);
   return 0;
 }
