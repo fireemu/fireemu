@@ -1148,6 +1148,7 @@ static uint64_t sibling_seed(void) {
 static void load_on_this_stack(load_job_t *job) {
   femu_rtdb_rules_t *rules = job->rules;
   owner_t *owner = (owner_t *)rules->owner;
+  femu_rtdb_rules_regex_begin_load();
   if (job->len > FEMU_RTDB_RULES_MAX_BYTES) {
     rules->error = new_error(owner, 1U, 1U, FEMU_RTDB_RULES_TOO_LARGE_TEXT, strlen(FEMU_RTDB_RULES_TOO_LARGE_TEXT));
     if (rules->error == NULL) set_oom(rules);

@@ -31,10 +31,15 @@
 /* The reference's bound on the edges a complement adds (PROTOTYPE_EDGES). */
 #define COMPLEMENT_EDGES 2000000U
 /* This file's own bounds (the reference shares rows where this file copies them): past them a literal is refused
- * as undecided. */
-#define MAX_GRAPH_STATES 4000000U
-#define MAX_GRAPH_EDGES 8000000U
-#define MAX_WORK 1000000000ULL
+ * as undecided. A load runs on the server's one thread, so they are set by how long one load may hold it: the
+ * steps are counted over all the literals of one rules file (femu_rtdb_rules_regex_begin_load starts the count),
+ * and a file built to reach the bounds costs about 1 to 2.5 s of CPU and under 64 MiB (verification/rtdb-rules/
+ * measure_regex.py worst). Every recorded rules file stays far below: the most any of the 84,927 needs is 1,284,036
+ * steps, 5,001 states and 55,316 edges (measure_regex.py table). FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT names
+ * these numbers. */
+#define MAX_GRAPH_STATES 250000U
+#define MAX_GRAPH_EDGES 1000000U
+#define MAX_WORK 100000000ULL
 
 typedef enum {
   F_OK = 0,
@@ -63,6 +68,18 @@ typedef struct {
   size_t free_count;
 } ctx_t;
 
+/* Test hook: the most steps any load, and the most states and edges any graph, has needed since the process
+   started. */
+static uint64_t g_peak_work;
+static uint64_t g_peak_states;
+static uint64_t g_peak_edges;
+
+void femu_rtdb_rules_regex_debug_peaks(uint64_t out[3]) {
+  out[0] = g_peak_work;
+  out[1] = g_peak_states;
+  out[2] = g_peak_edges;
+}
+
 static bool fail(ctx_t *ctx, failure_t failure) {
   if (ctx->failure == F_OK) ctx->failure = failure;
   return false;
@@ -71,9 +88,14 @@ static bool fail(ctx_t *ctx, failure_t failure) {
 static bool failed(const ctx_t *ctx) { return ctx->failure != F_OK; }
 
 /* Counts `steps` of work against the bound. */
+/* The steps the earlier literals of this load have taken (a load runs on one thread from end to end). */
+static _Thread_local uint64_t t_load_work;
+
+void femu_rtdb_rules_regex_begin_load(void) { t_load_work = 0U; }
+
 static bool spend(ctx_t *ctx, uint64_t steps) {
   ctx->work += steps;
-  return ctx->work <= MAX_WORK ? true : fail(ctx, F_UNDECIDED);
+  return ctx->work <= MAX_WORK - t_load_work ? true : fail(ctx, F_UNDECIDED);
 }
 
 static void *ctx_realloc(ctx_t *ctx, void *ptr, size_t size) {
@@ -324,6 +346,7 @@ static uint32_t graph_add_state(ctx_t *ctx, graph_t *g, bool accept) {
     fail(ctx, F_UNDECIDED);
     return UINT32_MAX;
   }
+  if (g->count + 1U > g_peak_states) g_peak_states = g->count + 1U;
   if (!reserve(ctx, &g->states, &g->cap, g->count + 1U, sizeof(state_t))) return UINT32_MAX;
   state_t *state = &g->states[g->count];
   memset(state, 0, sizeof(*state));
@@ -339,6 +362,7 @@ static bool graph_add_edge(ctx_t *ctx, graph_t *g, uint32_t from, uint16_t lo, u
   state->cap = (uint32_t)cap;
   state->edges[state->count++] = (edge_t){lo, hi, to};
   g->edge_count++;
+  if (g->edge_count > g_peak_edges) g_peak_edges = g->edge_count;
   return true;
 }
 
@@ -2076,6 +2100,9 @@ const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, boo
     }
   }
   failure_t failure = ctx.failure;
+  /* (A literal stops at the first step past the bound, so the sum stays at or below it.) */
+  t_load_work = ctx.work >= MAX_WORK - t_load_work ? MAX_WORK : t_load_work + ctx.work;
+  if (t_load_work > g_peak_work) g_peak_work = t_load_work;
   ctx_release(&ctx);
   if (failure == F_ALLOCATION) *oom = true;
   return failure_text(failure);
