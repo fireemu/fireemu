@@ -25244,6 +25244,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_1.inc"
 #include "test_rtdb_2.inc"
 #include "test_rtdb_3.inc"
+#include "test_rtdb_12.inc"
 #include "test_infra_s3.inc"
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
@@ -25404,6 +25405,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_RTDB_1(X) \
   FEMU_TEST_SUITES_RTDB_2(X) \
   FEMU_TEST_SUITES_RTDB_3(X) \
+  FEMU_TEST_SUITES_RTDB_12(X) \
   FEMU_TEST_SUITES_INFRA_S3(X)
 
 typedef struct {

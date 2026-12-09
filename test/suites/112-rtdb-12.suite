@@ -1,0 +1,17 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_rtdb_12_kernels
+test_rtdb_12_structural_errors
+test_rtdb_12_accepted_files
+test_rtdb_12_recorded_answers
+test_rtdb_12_reference_cases
+test_rtdb_12_expression_trees
+test_rtdb_12_rule_places
+test_rtdb_12_diagnostics
+test_rtdb_12_depth_bounds
+test_rtdb_12_hostile_text
+test_rtdb_12_java_classes
+test_rtdb_12_regex_guard
+test_rtdb_12_descend
+test_rtdb_12_oom
+test_rtdb_12_pict
