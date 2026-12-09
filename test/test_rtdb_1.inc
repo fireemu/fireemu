@@ -1180,7 +1180,7 @@ static uint8_t *rt1_exact(const char *text, size_t len) {
 
 static FEMU_TEST_NOINLINE void test_rtdb_1_mutation_boundaries(void) {
   /* Scans stop at the end of the key and of the path text. */
-  static const char *const keys[] = {"abc", "0007", "-12", "2147483647", "x"};
+  static const char *const keys[] = {"abc", "0007", "-12", "2147483647", "x", "0", "-00", "100"};
   for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); i++) {
     size_t n = strlen(keys[i]);
     uint8_t *key = rt1_exact(keys[i], n);
@@ -1203,6 +1203,13 @@ static FEMU_TEST_NOINLINE void test_rtdb_1_mutation_boundaries(void) {
   int32_t value = 0;
   CHECK(!femu_rtdb_key_as_int(RT1_S("1/"), &value));
   CHECK(!femu_rtdb_key_as_int(RT1_S("1:"), &value));
+  {
+    /* The kernel itself, before the i32 range check hides a byte read as a digit. */
+    int64_t wide = 0;
+    CHECK(!femu_rtdb_key_int_value(RT1_S("/"), &wide) && wide == 0);
+    CHECK(!femu_rtdb_key_int_value(RT1_S(":"), &wide) && wide == 0);
+    CHECK(femu_rtdb_key_int_value(RT1_S("9"), &wide) && wide == 9);
+  }
   CHECK(femu_rtdb_key_as_int(RT1_S("10"), &value) && value == 10);
   CHECK(femu_rtdb_key_as_int(RT1_S("19"), &value) && value == 19);
 
