@@ -89,5 +89,7 @@ schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 
+# Storageのバージョン管理（native/services/femu_storage_versions.c）。約173万状態。
+schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
