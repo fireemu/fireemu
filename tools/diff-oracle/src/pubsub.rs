@@ -12,6 +12,9 @@ use fireemu_core_pubsub::label_value::{
 use fireemu_core_pubsub::name::{validate_project, validate_resource_id};
 use fireemu_core_pubsub::{Filter, PubSubError, PubsubMessage, SubscriptionName, TopicName};
 
+#[path = "pubsub_pb.rs"]
+mod pb_wire;
+
 /// Deterministic generator (splitmix64), so a divergence reproduces.
 struct Rng(u64);
 
@@ -466,4 +469,5 @@ pub fn run_diff_pubsub(c_cli: &str) {
         "[diff-oracle] Pub/Sub names, messages, labels, filters and Unicode tables ({} cases: {summary}; {scalars} scalars) matched `fireemu_core_pubsub` and Rust `{{:?}}` 100% (0 divergences).",
         lines.len()
     );
+    pb_wire::run_diff_pubsub_pb(c_cli);
 }

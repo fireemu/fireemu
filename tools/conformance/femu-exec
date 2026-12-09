@@ -161,7 +161,7 @@ def main() -> int:
 
     # 設定ファイルの相対パスを絶対パスにした写しをC版に渡す。
     if config:
-        for section, key in (("rules", "source"), ("storage", "rules"), ("functions", "source")):
+        for section, key in (("rules", "source"), ("storage", "rules"), ("functions", "source"), ("firestore", "indexFile")):
             block = config.get(section)
             if isinstance(block, dict) and isinstance(block.get(key), str) and block[key]:
                 block[key] = resolve(block[key], config_bases)

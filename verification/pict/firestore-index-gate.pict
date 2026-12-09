@@ -1,0 +1,8 @@
+Scope:   Collection, Group
+Shape:   SingleEq, EqOrder, TwoOrders, EqRange, TwoRanges, ArrayOrder, OrEq, NameDesc
+Kind:    Query, Count, Sum
+Explain: None, Plan, Analyze
+Policy:  Refuse, Report, Emulator
+Data:    Empty, Some
+
+IF [Policy] = "Emulator" THEN [Explain] <> "Plan" OR [Data] = "Some";
