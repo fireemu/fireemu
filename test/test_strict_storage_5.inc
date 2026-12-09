@@ -972,7 +972,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_metadata_control_characters(
   } k_bad[] = {
       {"/v0/b/" SS_BUCKET "/o/x", "{\"contentType\": \"text/plain\r\nX-Injected: 1\"}", 0U},
       {"/b/" SS_BUCKET "/o/x", "{\"contentDisposition\": \"inline\r\nX-Injected: 1\"}", 0U},
-      {"/v0/b/" SS_BUCKET "/o/x", "{\"metadata\": {\"k\": \"a\0b\"}}", 28U},
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"metadata\": {\"k\": \"a\0b\"}}", 26U},
       {"/storage/v1/b/" SS_BUCKET "/o/x", "{\"cacheControl\": \"no-cache\\u0000\"}", 0U},
       {"/storage/v1/b/" SS_BUCKET "/o/x", "{\"contentLanguage\": \"en\\r\\nSet-Cookie: a=b\"}", 0U},
       {"/v0/b/" SS_BUCKET "/o/x", "{\"contentEncoding\": \"gzip\\u001f\"}", 0U},
