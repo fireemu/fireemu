@@ -1,0 +1,109 @@
+#ifndef FEMU_FIRESTORE_ADMIN_H
+#define FEMU_FIRESTORE_ADMIN_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_services.h"
+
+/* The Firestore Admin API (`google.firestore.admin.v1.FirestoreAdmin`) for Standard Native databases, as the reference
+ * serves it (`crates/fireemu-adapter-grpc/src/admin/`: `rest.rs` routes and database resources, `catalog.rs` the
+ * database catalog, `operations.rs` long-running operations, `indexes.rs` / `index_rest.rs` composite indexes):
+ *
+ * - databases: create (a finished operation), get, list (`showDeleted`), patch (`updateMask`), delete (an operation
+ *   that never finishes; a deleted database is listed under its uid with `showDeleted=true`);
+ * - indexes: create (an operation; the index builds for 1.5 s, then is READY), get, list (`-` for every group),
+ *   delete; the composite indexes of a `firestore.indexes.json` are listed READY;
+ * - operations: get, list (`filter=done=...`), delete, cancel.
+ *
+ * Every route requires the owner credential (`Bearer owner`). The catalog lives in the services
+ * (`svc->fs_admin`, created on first use, freed by `femu_services_destroy`). */
+
+#define FEMU_FS_INDEX_MAX_FIELDS 100U
+/* Most composite indexes a database may have (the billing-disabled plan, `MAX_COMPOSITE_INDEXES`). */
+#define FEMU_FS_MAX_COMPOSITE_INDEXES 200U
+
+typedef enum {
+  FEMU_FS_INDEX_ASCENDING = 1,
+  FEMU_FS_INDEX_DESCENDING = 2,
+  FEMU_FS_INDEX_CONTAINS = 3,
+  FEMU_FS_INDEX_VECTOR = 4,
+} femu_fs_index_mode_t;
+
+typedef struct {
+  char *path; /* canonical field path (heap, NUL-terminated) */
+  femu_fs_index_mode_t mode;
+  uint32_t dimension; /* `FEMU_FS_INDEX_VECTOR` only */
+} femu_fs_index_field_t;
+
+/* One composite index definition (reference `IndexDefinition`); the strings and the field array are owned by the
+ * catalog. */
+typedef struct {
+  char *collection_group;
+  bool collection_group_scope; /* `COLLECTION_GROUP`; otherwise `COLLECTION` */
+  size_t field_count;
+  femu_fs_index_field_t *fields;
+} femu_fs_index_def_t;
+
+typedef struct femu_fs_admin femu_fs_admin_t;
+
+/* Production's rule for a database id `databases.create` accepts (reference `admin/rest.rs` `valid_database_id`):
+ * `(default)`, or 4-63 characters of `[a-z0-9-]` starting with a letter and not ending with a hyphen. */
+bool femu_fs_database_id_creatable(femu_slice_t id);
+
+/* Production's refusal text for any other id. */
+#define FEMU_FS_DATABASE_ID_RULE "database_id should be 4-63 characters, and valid characters are /[a-z][0-9]-/"
+
+void femu_fs_admin_destroy(femu_fs_admin_t *admin);
+
+/* Forgets what requests created (databases, indexes, operations); the configured index files stay. */
+void femu_fs_admin_reset(femu_fs_admin_t *admin);
+
+/* Serves `method` `path_raw` (`/v1/projects/...`) when it is an Admin route; `false` for any other request. The reply is
+ * JSON in `arena`. */
+bool femu_fs_admin_http1(femu_services_t *svc,
+                         femu_slice_t method,
+                         femu_slice_t path_raw,
+                         femu_slice_t query_raw,
+                         femu_slice_t body,
+                         femu_slice_t authorization,
+                         femu_i128_t now,
+                         femu_arena_t *arena,
+                         uint16_t *out_status,
+                         femu_slice_t *out_body,
+                         bool *out_mutated);
+
+/* Loads the composite indexes of a `firestore.indexes.json` (`text`, named `path` in messages) as the configured
+ * indexes of `database` in every project (reference `control.rs` `parse_indexes_with_notes`, emulator checks: the
+ * shape the reference refuses under either profile). `false` with `err` set. A later load for the same database
+ * replaces the earlier one. */
+bool femu_fs_admin_configure_indexes(femu_services_t *svc,
+                                     femu_slice_t database,
+                                     femu_slice_t text,
+                                     const char *path,
+                                     char *err,
+                                     size_t err_cap);
+
+/* The composite indexes configured for `database` (from its index file): `*out` points into the catalog until the next
+ * configuration. 0 when there are none. */
+size_t femu_fs_admin_configured_indexes(const femu_services_t *svc,
+                                        femu_slice_t database,
+                                        const femu_fs_index_def_t **out);
+
+/* What the catalog says of a data-plane request to `database` of `project` (reference `catalog.rs`
+ * `data_plane_refusal`): live (in the catalog), deleted (and not created again), refused by its mode, or unknown (never seen by the Admin
+ * API). */
+typedef enum {
+  FEMU_FS_ADMIN_DB_UNKNOWN = 0,
+  FEMU_FS_ADMIN_DB_LIVE = 1,
+  FEMU_FS_ADMIN_DB_DELETED = 2,
+  /* Created in Datastore mode: the Firestore API refuses it. */
+  FEMU_FS_ADMIN_DB_DATASTORE = 3,
+  /* An Enterprise database created without Firestore (Native) data access. */
+  FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS = 4,
+} femu_fs_admin_db_state_t;
+
+femu_fs_admin_db_state_t femu_fs_admin_database_state(const femu_services_t *svc, femu_slice_t project, femu_slice_t database);
+
+#endif

@@ -271,16 +271,7 @@ bool femu_firebase_json_load(const char *path,
   return ok;
 }
 
-bool femu_firestore_database_id_creatable(femu_slice_t id) {
-  if (femu_slice_eq(id, femu_slice_from_cstr("(default)"))) return true;
-  if (id.len < 4U || id.len > 63U) return false;
-  if (!(id.ptr[0] >= 'a' && id.ptr[0] <= 'z') || id.ptr[id.len - 1U] == '-') return false;
-  for (size_t i = 0U; i < id.len; i++) {
-    uint8_t ch = id.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) return false;
-  }
-  return true;
-}
+bool femu_firestore_database_id_creatable(femu_slice_t id) { return femu_fs_database_id_creatable(id); }
 
 bool femu_firebase_json_check_profile(const femu_firebase_json_t *fb,
                                       femu_profile_kind_t profile,

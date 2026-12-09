@@ -9,6 +9,7 @@
 #include "femu_clock.h"
 #include "femu_config.h"
 #include "femu_firebase_json.h"
+#include "femu_firestore_admin.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_functions.h"
@@ -1161,6 +1162,24 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
   if (!femu_firebase_json_declare(&o->firebase_json, &srv->services, err, sizeof(err))) {
     fprintf(stderr, "error: %s\n", err);
     return false;
+  }
+  /* Each database's `firestore.indexes.json` (reference `daemon.rs` 2553 and 2627, `control.rs` `load_index_file`): its
+   * composite indexes are the database's from the start; a file that cannot be read or is refused stops the start. */
+  for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
+    const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
+    if (db->indexes[0] == '\0') continue;
+    char *text = read_appcheck_config(db->indexes);
+    if (text == NULL) {
+      fprintf(stderr, "error: %s: cannot read the index file\n", db->indexes);
+      return false;
+    }
+    bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(db->database), femu_slice_from_cstr(text),
+                                              db->indexes, err, sizeof(err));
+    free(text);
+    if (!ok) {
+      fprintf(stderr, "error: %s\n", err);
+      return false;
+    }
   }
   return true;
 }

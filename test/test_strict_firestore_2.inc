@@ -9,7 +9,14 @@
   X(test_strict_firestore_2_firebase_json_shapes) \
   X(test_strict_firestore_2_firebase_json_refusals) \
   X(test_strict_firestore_2_firebase_json_profile) \
-  X(test_strict_firestore_2_firebase_json_declares)
+  X(test_strict_firestore_2_firebase_json_declares) \
+  X(test_strict_firestore_2_admin_database_read) \
+  X(test_strict_firestore_2_admin_database_create) \
+  X(test_strict_firestore_2_admin_database_lifecycle) \
+  X(test_strict_firestore_2_admin_indexes) \
+  X(test_strict_firestore_2_admin_configured_indexes) \
+  X(test_strict_firestore_2_admin_data_plane) \
+  X(test_strict_firestore_2_admin_server_route)
 
 /* Collects notes, one per line. */
 static void sf2_collect_note(void *ctx, const char *text) {
@@ -279,5 +286,685 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_declares(vo
     CHECK(strcmp(err, "firebase.json: the Firestore database \"Bad_Id\" cannot be declared: femu_cli takes database ids of "
                       "1-63 characters of [a-z0-9-] without a leading or trailing hyphen") == 0);
     sf_close(&c);
+  }
+}
+
+/* --- Firestore Admin API (REST) --- */
+
+#include "femu_firestore_admin.h"
+
+/* One Admin request; the status, with the body in `*out` (0: not an Admin route). */
+static uint16_t sf2_admin(sf_ctx_t *c, const char *method, const char *path, const char *query, const char *bearer,
+                          const char *body, femu_slice_t *out) {
+  char auth[1024] = {0};
+  if (bearer != NULL) snprintf(auth, sizeof(auth), "Bearer %s", bearer);
+  uint16_t status = 0U;
+  bool mutated = false;
+  *out = femu_slice_from_bytes(NULL, 0U);
+  if (!femu_fs_admin_http1(&c->svc, femu_slice_from_cstr(method), femu_slice_from_cstr(path),
+                           femu_slice_from_cstr(query != NULL ? query : ""), femu_slice_from_cstr(body != NULL ? body : ""),
+                           femu_slice_from_cstr(auth), c->now, &c->arena, &status, out, &mutated)) {
+    return 0U;
+  }
+  return status;
+}
+
+/* The string value of `key` in the JSON object `body` (top level, or one level down through `outer`). */
+static bool sf2_json_str(femu_slice_t body, const char *outer, const char *key, femu_arena_t *arena, char *out, size_t cap) {
+  femu_json_val_t root;
+  if (femu_json_parse(body, arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *obj = &root;
+  if (outer != NULL) {
+    obj = femu_json_object_get(&root, femu_slice_from_cstr(outer));
+    if (obj == NULL || obj->kind != FEMU_JSON_OBJECT) return false;
+  }
+  const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(key));
+  if (v == NULL || v->kind != FEMU_JSON_STRING || v->u.str_val.len >= cap) return false;
+  memcpy(out, v->u.str_val.ptr, v->u.str_val.len);
+  out[v->u.str_val.len] = '\0';
+  return true;
+}
+
+/* `{"error":{"code":<code>,"message":<message>,"status":<status>}}`, the reference's envelope (`rest/mod.rs`
+ * `error_response`). */
+static bool sf2_is_error(femu_slice_t body, unsigned code, const char *status, const char *message) {
+  char want[1200];
+  char quoted[1000];
+  size_t q = 0U;
+  for (const char *p = message; *p != '\0' && q + 3U < sizeof(quoted); p++) {
+    if (*p == '"' || *p == '\\') quoted[q++] = '\\';
+    quoted[q++] = *p;
+  }
+  quoted[q] = '\0';
+  snprintf(want, sizeof(want), "{\"error\":{\"code\":%u,\"message\":\"%s\",\"status\":\"%s\"}}", code, quoted, status);
+  if (!fsc_is(body, want)) fprintf(stderr, "got  %.*s\nwant %s\n", (int)body.len, (const char *)body.ptr, want);
+  return fsc_is(body, want);
+}
+
+static void sf2_advance(sf_ctx_t *c, int64_t nanos) {
+  femu_i128_t next;
+  CHECK(femu_i128_checked_add(c->now, femu_i128_from_i64(nanos), &next));
+  c->now = next;
+}
+
+#define SF2_DBS "/v1/projects/p1/databases"
+#define SF2_NATIVE "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\"}"
+
+/* Reference `admin/rest.rs` `route`, `get_database`, `list_databases`, `database_json` and `catalog.rs`: `(default)` and
+ * the declared databases exist without a create; every route is the owner's. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_read(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    char text[256];
+    /* Not an Admin route: declined. */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/documents/c/a", NULL, "owner", NULL, &rb) == 0U);
+    CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/other", NULL, "owner", NULL, &rb) == 0U);
+    CHECK(sf2_admin(&c, "GET", "/v2/projects/p1/databases", NULL, "owner", NULL, &rb) == 0U);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS "/(default)/documents:runQuery", NULL, "owner", "{}", &rb) == 0U);
+    /* Every route requires the owner. */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, NULL, NULL, NULL, &rb) == 403U);
+    CHECK(sf2_is_error(rb, 403U, "PERMISSION_DENIED", "Admin database inventory requires owner credentials"));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)", NULL, sf_user(&c, "alice"), NULL, &rb) == 403U);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner2", SF2_NATIVE, &rb) == 403U);
+
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_json_str(rb, NULL, "name", &c.arena, text, sizeof(text)) && strcmp(text, "projects/p1/databases/(default)") == 0);
+    CHECK(sf2_json_str(rb, NULL, "uid", &c.arena, text, sizeof(text)) && strlen(text) == 36U && text[14] == '4');
+    CHECK(sf2_json_str(rb, NULL, "etag", &c.arena, text, sizeof(text)) && strlen(text) == 24U);
+    CHECK(fsc_has(rb, "\"locationId\":\"us-central1\""));
+    CHECK(fsc_has(rb, "\"type\":\"FIRESTORE_NATIVE\""));
+    CHECK(fsc_has(rb, "\"concurrencyMode\":\"PESSIMISTIC\""));
+    CHECK(fsc_has(rb, "\"versionRetentionPeriod\":\"3600s\""));
+    CHECK(fsc_has(rb, "\"appEngineIntegrationMode\":\"DISABLED\""));
+    CHECK(fsc_has(rb, "\"pointInTimeRecoveryEnablement\":\"POINT_IN_TIME_RECOVERY_DISABLED\""));
+    CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\""));
+    CHECK(fsc_has(rb, "\"databaseEdition\":\"STANDARD\""));
+    CHECK(fsc_has(rb, "\"freeTier\":true"));
+    CHECK(fsc_has(rb, "\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_ENABLED\""));
+    CHECK(fsc_has(rb, "\"enhancedTextSearchQueryMode\":\"ENHANCED_QUERY_MODE_ENABLED\""));
+    CHECK(!fsc_has(rb, "deleteTime") && !fsc_has(rb, "previousId"));
+    /* The create time is the catalog's start; the earliest version time is at most an hour back. */
+    CHECK(fsc_has(rb, "\"createTime\":\"2026-") && fsc_has(rb, "\"earliestVersionTime\":\""));
+    /* The same database answers the same uid on every read; a second database has another. */
+    char uid[64];
+    CHECK(sf2_json_str(rb, NULL, "uid", &c.arena, uid, sizeof(uid)));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_json_str(rb, NULL, "uid", &c.arena, text, sizeof(text)) && strcmp(text, uid) == 0);
+
+    /* A database nothing created is missing; a declared one exists (without the free tier). */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/zzzz", NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Project 'p1' or database 'zzzz' does not exist."));
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("named")));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/named", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"freeTier\":false") && fsc_has(rb, "\"name\":\"projects/p1/databases/named\""));
+    CHECK(sf2_json_str(rb, NULL, "uid", &c.arena, text, sizeof(text)) && strcmp(text, uid) != 0);
+
+    /* The list: the project's databases, `{}` for none; `showDeleted` must be a boolean; no paging. */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "{\"databases\":[{") && fsc_has(rb, "databases/(default)\"") && fsc_has(rb, "databases/named\""));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, "showDeleted=false", "owner", NULL, &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, "showDeleted=yes", "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "showDeleted must be true or false"));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, "pageSize=2", "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "pageSize and pageToken are not supported"));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, "pageToken=x", "owner", NULL, &rb) == 400U);
+    /* Another project has its own `(default)` and the declared databases, none of the first project's records. */
+    CHECK(sf2_admin(&c, "GET", "/v1/projects/p2/databases", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "projects/p2/databases/(default)") && !fsc_has(rb, "projects/p1/"));
+
+    /* The managed-infrastructure surfaces are not served; Enterprise-only collections refuse a Standard database. */
+    CHECK(sf2_admin(&c, "POST", SF2_DBS ":restore", NULL, "owner", "{}", &rb) == 501U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/backupSchedules", NULL, "owner", NULL, &rb) == 501U);
+    CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations/us-central1/backups", NULL, "owner", NULL, &rb) == 501U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/changeStreams", NULL, "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION", "This operation requires an Enterprise database."));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/zzzz/userCreds/u1", NULL, "owner", NULL, &rb) == 404U);
+    /* An empty segment is refused. */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "//operations", NULL, "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "database resource must be projects/{project}/databases/{database}"));
+    sf_close(&c);
+  }
+}
+
+/* Reference `admin/rest.rs` `parse_create` (production's order of refusals), `create_database`, `operations.rs`
+ * `record` (a finished operation with a 62-character id) and `catalog.rs` `create`. A created database is served by
+ * the data plane under the strict profile. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_create(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    char text[512];
+    static const char k_rule[] = "database_id should be 4-63 characters, and valid characters are /[a-z][0-9]-/";
+    static const char *const k_bad_ids[] = {NULL, "", "Bad_Id", "ab", "abc-", "-abc", "1abc",
+                                            "abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcd"};
+    for (size_t i = 0U; i < sizeof(k_bad_ids) / sizeof(k_bad_ids[0]); i++) {
+      char q[128] = {0};
+      if (k_bad_ids[i] != NULL) snprintf(q, sizeof(q), "databaseId=%s", k_bad_ids[i]);
+      CHECK(sf2_admin(&c, "POST", SF2_DBS, q, "owner", SF2_NATIVE, &rb) == 400U);
+      CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", k_rule));
+    }
+    /* `(default)` passes the id rule and already exists. */
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=(default)", "owner", SF2_NATIVE, &rb) == 409U);
+    CHECK(sf2_is_error(rb, 409U, "ALREADY_EXISTS", "Database already exists. Please use another database_id"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner", "{\"type\":\"FIRESTORE_NATIVE\"}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "location_id must be specified when creating a database."));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner", "{\"locationId\":\"\",\"type\":\"FIRESTORE_NATIVE\"}",
+                    &rb) == 400U);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner", "{\"locationId\":\"us-central1\"}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "database type must be set."));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"DATABASE_TYPE_UNSPECIFIED\"}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "database type must be set."));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"nowhere-1\",\"type\":\"FIRESTORE_NATIVE\"}", &rb) == 403U);
+    CHECK(sf2_is_error(rb, 403U, "PERMISSION_DENIED", "Permission denied on 'locations/nowhere-1' (or it may not exist)."));
+    /* An enum value production does not know names the field, with a BadRequest detail. */
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"databaseEdition\":\"PREMIUM\"}",
+                    &rb) == 400U);
+    CHECK(fsc_is(rb, "{\"error\":{\"code\":400,\"message\":\"Invalid value at 'database.database_edition' "
+                     "(type.googleapis.com/google.firestore.admin.v1.Database.DatabaseEdition), \\\"PREMIUM\\\"\","
+                     "\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\","
+                     "\"fieldViolations\":[{\"field\":\"database.database_edition\",\"description\":\"Invalid value at "
+                     "'database.database_edition' (type.googleapis.com/google.firestore.admin.v1.Database.DatabaseEdition), "
+                     "\\\"PREMIUM\\\"\"}]}]}}"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"SPANNER\"}", &rb) == 400U);
+    CHECK(fsc_has(rb, "Invalid value at 'database.type' (type.googleapis.com/google.firestore.admin.v1.Database.DatabaseType), "
+                      "\\\"SPANNER\\\""));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"concurrencyMode\":\"NOPE\"}", &rb) == 400U);
+    CHECK(fsc_has(rb, "'database.concurrency_mode'") && fsc_has(rb, "Database.ConcurrencyMode), \\\"NOPE\\\""));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"deleteProtectionState\":7}", &rb) == 400U);
+    CHECK(fsc_has(rb, "Database.DeleteProtectionState), 7\""));
+    /* A customer-managed key and resource tags cannot be satisfied locally. */
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"cmekConfig\":{\"kmsKeyName\":\"k\"}}",
+                    &rb) == 429U);
+    CHECK(fsc_has(rb, "\"status\":\"RESOURCE_EXHAUSTED\"") && fsc_has(rb, "google.rpc.QuotaFailure"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"tags\":{\"tagKeys/1\":\"tagValues/1\"}}",
+                    &rb) == 400U);
+    CHECK(fsc_has(rb, "INVALID_ARGUMENT: field [tags.tagKey] has issue"));
+    /* Empty tags and a null key are no binding. */
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner",
+                    "{\"locationId\":\"nam5\",\"type\":\"FIRESTORE_NATIVE\",\"tags\":{},\"cmekConfig\":null,"
+                    "\"concurrencyMode\":\"OPTIMISTIC\",\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\"}",
+                    &rb) == 200U);
+    CHECK(sf2_json_str(rb, NULL, "name", &c.arena, text, sizeof(text)));
+    CHECK(strncmp(text, "projects/p1/databases/abcd/operations/", 38U) == 0 && strlen(text) == 38U + 62U);
+    CHECK(fsc_has(rb, "\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.CreateDatabaseMetadata\"}"));
+    CHECK(fsc_has(rb, "\"done\":true"));
+    CHECK(fsc_has(rb, "\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Database\",\"name\":"
+                      "\"projects/p1/databases/abcd\""));
+    CHECK(fsc_has(rb, "\"locationId\":\"nam5\"") && fsc_has(rb, "\"concurrencyMode\":\"OPTIMISTIC\""));
+    CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\""));
+    /* The operation reads back as it was answered. */
+    char op[200];
+    snprintf(op, sizeof(op), "/v1/%s", text);
+    CHECK(sf2_admin(&c, "GET", op, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"done\":true") && fsc_has(rb, "CreateDatabaseMetadata"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner", SF2_NATIVE, &rb) == 409U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/abcd", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"freeTier\":false"));
+    /* Datastore mode and Enterprise editions are recorded as asked. */
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=dsmode", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"DATASTORE_MODE\"}", &rb) == 200U);
+    CHECK(fsc_has(rb, "\"type\":\"DATASTORE_MODE\"") && fsc_has(rb, "\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_DISABLED\""));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=ent1", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"databaseEdition\":\"ENTERPRISE\"}",
+                    &rb) == 200U);
+    CHECK(fsc_has(rb, "\"databaseEdition\":\"ENTERPRISE\"") && fsc_has(rb, "\"concurrencyMode\":\"OPTIMISTIC\""));
+    CHECK(fsc_has(rb, "\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\""));
+    CHECK(fsc_has(rb, "\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""));
+    /* The data plane serves a created Native database under either profile. */
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF2_DBS "/abcd/documents/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    const char *msg = NULL;
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/abcd/documents/c/a", &msg) == 0U);
+    /* Another project does not see it. */
+    CHECK(sf2_admin(&c, "GET", "/v1/projects/p2/databases/abcd", NULL, "owner", NULL, &rb) == 404U);
+    sf_close(&c);
+  }
+}
+
+/* Reference `admin/rest.rs` `patch_database` / `update_mask` and `delete_database`, `operations.rs` (a delete is an
+ * operation that never finishes, with a long and a short name), `catalog.rs` `delete` (the tombstone, the 300-second
+ * cooldown of the id). Deleting a database removes its documents. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    char text[512];
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=life",  "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"deleteProtectionState\":"
+                    "\"DELETE_PROTECTION_ENABLED\"}",
+                    &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF2_DBS "/life/documents/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    /* Protected: refused. */
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION",
+                       "Cannot delete the database because delete protection state is set to DELETE_PROTECTION_ENABLED."));
+    /* The update mask: the paths production updates, refusals in its words. */
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=locationId", "owner", "{\"locationId\":\"us-east1\"}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Changing database location is not supported."));
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=databaseEdition", "owner", "{}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Changing the edition of a database is not supported."));
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=foo", "owner", "{}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Invalid updateMask for database proto."));
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=pointInTimeRecoveryEnablement", "owner", "{}", &rb) == 501U);
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/zzzz", "updateMask=deleteProtectionState", "owner",
+                    "{\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"}", &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested database was not found."));
+    /* A type change needs an empty database. */
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=type", "owner", "{\"type\":\"DATASTORE_MODE\"}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION",
+                       "A document with key '/c/a' exists in the database. The database must be empty to make this change. "
+                       "Delete this document and try again."));
+    sf2_advance(&c, 5000000000LL);
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=deleteProtectionState,concurrency_mode", "owner",
+                    "{\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\",\"concurrencyMode\":\"OPTIMISTIC\"}",
+                    &rb) == 200U);
+    CHECK(fsc_has(rb, "UpdateDatabaseMetadata") && fsc_has(rb, "\"done\":true"));
+    CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"") && fsc_has(rb, "\"concurrencyMode\":\"OPTIMISTIC\""));
+    /* Without a mask every field given applies. */
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", NULL, "owner", "{\"concurrencyMode\":\"PESSIMISTIC\"}", &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"concurrencyMode\":\"PESSIMISTIC\""));
+    CHECK(fsc_has(rb, "\"updateTime\":\"2026-") && !fsc_has(rb, "deleteTime"));
+    char uid[64], etag[64];
+    CHECK(sf2_json_str(rb, NULL, "uid", &c.arena, uid, sizeof(uid)));
+    CHECK(sf2_json_str(rb, NULL, "etag", &c.arena, etag, sizeof(etag)));
+    /* An etag: malformed is INTERNAL, a well-formed one of a live database is stale (ABORTED). */
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/life", "etag=abc", "owner", NULL, &rb) == 500U);
+    CHECK(sf2_is_error(rb, 500U, "INTERNAL", "Internal error encountered."));
+    char q[128];
+    snprintf(q, sizeof(q), "etag=%s", etag);
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/life", q, "owner", NULL, &rb) == 409U);
+    CHECK(sf2_is_error(rb, 409U, "ABORTED", "There are concurrent database changes, please try again."));
+
+    /* The delete: an unfinished operation whose answer carries the tombstone. */
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(!fsc_has(rb, "\"done\""));
+    CHECK(fsc_has(rb, "DeleteDatabaseMetadata") && fsc_has(rb, "\"deleteTime\":\"") && fsc_has(rb, "\"previousId\":\"life\""));
+    CHECK(sf2_json_str(rb, NULL, "name", &c.arena, text, sizeof(text)));
+    CHECK(strncmp(text, "projects/p1/databases/life/operations/", 38U) == 0 && strlen(text) == 38U + 42U);
+    char long_op[200], short_op[200];
+    snprintf(long_op, sizeof(long_op), "/v1/%s", text);
+    snprintf(short_op, sizeof(short_op), "/v1/%.*s", (int)(strlen(text) - 18U), text);
+    /* Read back, it names the short id and its response only the type. */
+    CHECK(sf2_admin(&c, "GET", long_op, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_json_str(rb, NULL, "name", &c.arena, text, sizeof(text)) && strcmp(text, short_op + 4) == 0);
+    CHECK(fsc_has(rb, "\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Database\"}"));
+    CHECK(sf2_admin(&c, "GET", short_op, NULL, "owner", NULL, &rb) == 200U);
+    /* Gone: get, patch and delete again are NOT_FOUND; the documents are gone with it. */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested database was not found."));
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested database was not found."));
+    const char *msg = NULL;
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/life/documents/c/a", &msg) == 5U);
+    /* Listed under its uid with `showDeleted=true` only. */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(!fsc_has(rb, "databases/life"));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, "showDeleted=true", "owner", NULL, &rb) == 200U);
+    snprintf(text, sizeof(text), "\"name\":\"projects/p1/databases/%s\"", uid);
+    CHECK(fsc_has(rb, text) && fsc_has(rb, "\"previousId\":\"life\"") && fsc_has(rb, "\"freeTier\":false"));
+    /* The id cools down for 300 seconds. */
+    sf2_advance(&c, 100000000000LL);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=life", "owner", SF2_NATIVE, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION",
+                       "Database ID 'life' is not available in project 'p1'. Please retry in 200 seconds."));
+    sf2_advance(&c, 200000000000LL);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=life", "owner", SF2_NATIVE, &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_json_str(rb, NULL, "uid", &c.arena, text, sizeof(text)) && strcmp(text, uid) != 0);
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/life/documents/c/a", &msg) == 5U);
+    CHECK(msg != NULL && strstr(msg, "not found") != NULL);
+    /* `(default)` can be deleted too; the data plane then refuses it under either profile. */
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/(default)", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf_grpc_get(&c, "Bearer owner", FSC_NAME "/c/a", &msg) == 5U);
+    CHECK(msg != NULL && strstr(msg, "does not exist") != NULL);
+    sf_close(&c);
+  }
+}
+
+#define SF2_IDX SF2_DBS "/(default)/collectionGroups/items/indexes"
+#define SF2_COMPOSITE                                                                                                   \
+  "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\","   \
+  "\"order\":\"DESCENDING\"}]}"
+
+/* The id of the index an index operation names (`metadata.index`), and the operation's path. */
+static void sf2_index_of(sf_ctx_t *c, femu_slice_t op, char *index_path, size_t icap, char *op_path, size_t ocap) {
+  char text[600];
+  CHECK(sf2_json_str(op, "metadata", "index", &c->arena, text, sizeof(text)));
+  snprintf(index_path, icap, "/v1/%s", text);
+  CHECK(sf2_json_str(op, NULL, "name", &c->arena, text, sizeof(text)));
+  snprintf(op_path, ocap, "/v1/%s", text);
+}
+
+/* Reference `admin/index_rest.rs` (`parse_index`, `create_index`, `route`, `operation_json`) and `indexes.rs` (the
+ * registry, the 1.5-second build, `with_implied_name`, `is_index_id`): an index builds, then serves; its operation
+ * follows it. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_indexes(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    char text[600], index_path[600], op_path[600], first_id[64];
+    CHECK(sf2_admin(&c, "GET", SF2_IDX, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_is(rb, "{}"));
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", SF2_COMPOSITE, &rb) == 200U);
+    CHECK(!fsc_has(rb, "\"done\""));
+    CHECK(fsc_has(rb, "\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.IndexOperationMetadata\","
+                      "\"startTime\":\""));
+    CHECK(fsc_has(rb, "\"state\":\"INITIALIZING\""));
+    sf2_index_of(&c, rb, index_path, sizeof(index_path), op_path, sizeof(op_path));
+    CHECK(strncmp(index_path, "/v1/projects/p1/databases/(default)/collectionGroups/items/indexes/", 67U) == 0);
+    snprintf(first_id, sizeof(first_id), "%s", index_path + 67);
+    CHECK(strlen(first_id) == 12U && first_id[0] == 'C');
+    CHECK(strncmp(op_path, "/v1/projects/p1/databases/(default)/operations/", 47U) == 0 && strlen(op_path) == 47U + 88U);
+    /* The same definition again names the existing index. */
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", SF2_COMPOSITE, &rb) == 409U);
+    snprintf(text, sizeof(text), "index already exists with index ID = %s", first_id);
+    CHECK(sf2_is_error(rb, 409U, "ALREADY_EXISTS", text));
+    /* Production's refusals of a definition. */
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"}]}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "this index is not necessary, configure using single field index controls"));
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}",
+                    &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "query_scope must be specified."));
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", "{\"queryScope\":\"DATABASE\",\"fields\":[]}", &rb) == 400U);
+    CHECK(fsc_has(rb, "Invalid value at 'index.query_scope' (type.googleapis.com/google.firestore.admin.v1.Index.QueryScope), "
+                      "\\\"DATABASE\\\"") && fsc_has(rb, "google.rpc.BadRequest"));
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\",\"arrayConfig\":"
+                    "\"CONTAINS\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}",
+                    &rb) == 400U);
+    CHECK(fsc_has(rb, "\"message\":\"Invalid value at 'index.fields[0]' (oneof), oneof field 'value_mode' is already set. "
+                      "Cannot set 'arrayConfig'\""));
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}",
+                    &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "index field value_mode must be specified."));
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a.\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\","
+                    "\"order\":\"ASCENDING\"}]}",
+                    &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Invalid field path: a."));
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\",\"arrayConfig\":\"CONTAINS\"},"
+                    "{\"fieldPath\":\"b\",\"arrayConfig\":\"CONTAINS\"}]}",
+                    &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "a composite index may contain only one array field"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS "/(default)/collectionGroups/__bad__/indexes", NULL, "owner", SF2_COMPOSITE, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Invalid collection group id."));
+    /* A collection-group array index and a vector index (one field is enough for a vector). */
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"queryScope\":\"COLLECTION_GROUP\",\"fields\":[{\"fieldPath\":\"tags\",\"arrayConfig\":\"CONTAINS\"},"
+                    "{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}",
+                    &rb) == 200U);
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                    "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"v\",\"vectorConfig\":{\"dimension\":2,"
+                    "\"flat\":{}}}]}",
+                    &rb) == 200U);
+
+    /* While it builds: CREATING, with the implied `__name__` in the direction of the last field. */
+    CHECK(sf2_admin(&c, "GET", index_path, NULL, "owner", NULL, &rb) == 200U);
+    snprintf(text, sizeof(text),
+             "{\"name\":\"projects/p1/databases/(default)/collectionGroups/items/indexes/%s\",\"queryScope\":\"COLLECTION\","
+             "\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"DESCENDING\"},"
+             "{\"fieldPath\":\"__name__\",\"order\":\"DESCENDING\"}],\"state\":\"CREATING\",\"density\":\"SPARSE_ALL\"}",
+             first_id);
+    if (!fsc_is(rb, text)) fprintf(stderr, "got %.*s\n", (int)rb.len, (const char *)rb.ptr);
+    CHECK(fsc_is(rb, text));
+    CHECK(sf2_admin(&c, "GET", SF2_IDX, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "{\"indexes\":[{") && fsc_has(rb, "\"fieldPath\":\"tags\",\"arrayConfig\":\"CONTAINS\""));
+    CHECK(fsc_has(rb, "\"queryScope\":\"COLLECTION_GROUP\""));
+    CHECK(fsc_has(rb, "{\"fieldPath\":\"__name__\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"v\",\"vectorConfig\":{\"dimension\":2,"
+                      "\"flat\":{}}}"));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/collectionGroups/-/indexes", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, first_id));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/collectionGroups/other/indexes", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_is(rb, "{}"));
+    CHECK(sf2_admin(&c, "GET", op_path, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"state\":\"INITIALIZING\"") && !fsc_has(rb, "\"done\""));
+    /* Index operations cannot be cancelled; a running one cannot be deleted. */
+    snprintf(text, sizeof(text), "%s:cancel", op_path);
+    CHECK(sf2_admin(&c, "POST", text, NULL, "owner", "{}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "CancelOperation is not supported for operation type BUILD_INDEX."));
+    CHECK(sf2_admin(&c, "DELETE", op_path, NULL, "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION", "Precondition check failed."));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=done%3Dfalse", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "{\"operations\":[{"));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=done=true", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_is(rb, "{}"));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=state=x", "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Error evaluating filter: Unsupported filter state=x."));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=done", "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Error evaluating filter: Filtering does not support GLOBAL comparator done."));
+
+    /* After the build: READY, and the operation is done with the index as its response. */
+    sf2_advance(&c, 1500000000LL);
+    CHECK(sf2_admin(&c, "GET", index_path, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"state\":\"READY\""));
+    CHECK(sf2_admin(&c, "GET", op_path, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"state\":\"SUCCESSFUL\"") && fsc_has(rb, "\"done\":true") && fsc_has(rb, "\"endTime\":\""));
+    CHECK(fsc_has(rb, "\"progressDocuments\":{}"));
+    CHECK(fsc_has(rb, "\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Index\""));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=done=true", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "{\"operations\":[{"));
+    /* A finished operation can be deleted (then it is gone), and cannot be cancelled. */
+    CHECK(sf2_admin(&c, "DELETE", op_path, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_is(rb, "{}"));
+    CHECK(sf2_admin(&c, "GET", op_path, NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested entity was not found."));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations/nothing", NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Operation does not exist"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS "/(default)/operations/nothing:cancel", NULL, "owner", "{}", &rb) == 404U);
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/(default)/operations/nothing", NULL, "owner", NULL, &rb) == 404U);
+
+    /* Get and delete by id: a malformed id, the wrong group, a deleted index. */
+    CHECK(sf2_admin(&c, "GET", SF2_IDX "/not-an-index", NULL, "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Invalid index resource id \"not-an-index\"."));
+    snprintf(text, sizeof(text), SF2_DBS "/(default)/collectionGroups/other/indexes/%s", first_id);
+    CHECK(sf2_admin(&c, "GET", text, NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "index not found."));
+    snprintf(text, sizeof(text), SF2_DBS "/(default)/collectionGroups/-/indexes/%s", first_id);
+    CHECK(sf2_admin(&c, "GET", text, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_admin(&c, "DELETE", index_path, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_is(rb, "{}"));
+    CHECK(sf2_admin(&c, "GET", index_path, NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_admin(&c, "DELETE", index_path, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/collectionGroups/-/indexes", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(!fsc_has(rb, first_id));
+    /* Created again, it is a new index. */
+    CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", SF2_COMPOSITE, &rb) == 200U);
+    sf2_index_of(&c, rb, index_path, sizeof(index_path), op_path, sizeof(op_path));
+    CHECK(strcmp(index_path + 67, first_id) != 0);
+
+    /* A database that does not exist has no indexes and no operations. */
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/zzzz/collectionGroups/-/indexes", NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Project 'p1' or database 'zzzz' does not exist."));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/zzzz/operations", NULL, "owner", NULL, &rb) == 404U);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS "/zzzz/collectionGroups/items/indexes", NULL, "owner", SF2_COMPOSITE, &rb) == 404U);
+    /* Deleting the database drops its indexes. */
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("idxdb")));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS "/idxdb/collectionGroups/items/indexes", NULL, "owner", SF2_COMPOSITE, &rb) == 200U);
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/idxdb", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/idxdb/collectionGroups/-/indexes", NULL, "owner", NULL, &rb) == 404U);
+    sf_close(&c);
+  }
+}
+
+/* The composite indexes of a `firestore.indexes.json` are the database's from the start, READY (reference `daemon.rs`
+ * 2561 `load_index_file`, `indexes.rs` `configured_view`); deleting one withdraws it. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_configured_indexes(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  char err[512] = {0};
+  static const char k_file[] =
+      "{\"indexes\":[{\"collectionGroup\":\"items\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\","
+      "\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"DESCENDING\"}]},"
+      "{\"collectionId\":\"tags\",\"fields\":[{\"fieldPath\":\"t\",\"arrayConfig\":\"CONTAINS\"},{\"fieldPath\":\"n\","
+      "\"order\":\"ASCENDING\"}]}],\"fieldOverrides\":[]}";
+  CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(k_file),
+                                        "firestore.indexes.json", err, sizeof(err)));
+  const femu_fs_index_def_t *defs = NULL;
+  CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 2U);
+  CHECK(strcmp(defs[0].collection_group, "items") == 0 && !defs[0].collection_group_scope && defs[0].field_count == 2U);
+  CHECK(strcmp(defs[0].fields[1].path, "b") == 0 && defs[0].fields[1].mode == FEMU_FS_INDEX_DESCENDING);
+  CHECK(strcmp(defs[1].collection_group, "tags") == 0 && defs[1].fields[0].mode == FEMU_FS_INDEX_CONTAINS);
+  CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("other"), &defs) == 0U);
+  femu_slice_t rb;
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/collectionGroups/-/indexes", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"state\":\"READY\"") && !fsc_has(rb, "CREATING"));
+  CHECK(fsc_has(rb, "collectionGroups/items/indexes/") && fsc_has(rb, "collectionGroups/tags/indexes/"));
+  /* The same definition through the Admin API names the configured index. */
+  CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", SF2_COMPOSITE, &rb) == 409U);
+  CHECK(fsc_has(rb, "index already exists with index ID = C"));
+  char text[600];
+  CHECK(sf2_admin(&c, "GET", SF2_IDX, NULL, "owner", NULL, &rb) == 200U);
+  CHECK(sf2_json_str(rb, NULL, "indexes", &c.arena, text, sizeof(text)) == false);
+  /* Withdrawn by a delete. */
+  {
+    femu_json_val_t root;
+    CHECK(femu_json_parse(rb, &c.arena, &root) == FEMU_JSON_OK);
+    const femu_json_val_t *list = femu_json_object_get(&root, femu_slice_from_cstr("indexes"));
+    CHECK(list != NULL && list->kind == FEMU_JSON_ARRAY && list->u.array_val.count == 1U);
+    const femu_json_val_t *name = femu_json_object_get(&list->u.array_val.items[0], femu_slice_from_cstr("name"));
+    CHECK(name != NULL && name->kind == FEMU_JSON_STRING);
+    snprintf(text, sizeof(text), "/v1/%.*s", (int)name->u.str_val.len, (const char *)name->u.str_val.ptr);
+  }
+  CHECK(sf2_admin(&c, "DELETE", text, NULL, "owner", NULL, &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_IDX, NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_is(rb, "{}"));
+  /* The file's refusals. */
+  static const struct {
+    const char *text;
+    const char *want;
+  } k_bad[] = {
+      {"[", "i.json: the file does not parse as JSON"},
+      {"[]", "i.json: the file must hold a JSON object"},
+      {"{\"indexes\":[{\"fields\":[]}]}", "index without collectionGroup"},
+      {"{\"indexes\":[{\"collectionGroup\":\"\",\"fields\":[]}]}", "index without collectionGroup"},
+      {"{\"indexes\":[{\"collectionGroup\":\"g\",\"queryScope\":\"DATABASE\"}]}", "unsupported queryScope DATABASE"},
+      {"{\"indexes\":[{\"collectionGroup\":\"g\",\"fields\":[{\"order\":\"ASCENDING\"}]}]}", "index field without fieldPath"},
+      {"{\"indexes\":[{\"collectionGroup\":\"g\",\"fields\":[{\"fieldPath\":\"a\",\"arrayConfig\":\"CONTAINS\"},"
+       "{\"fieldPath\":\"b\",\"arrayConfig\":\"CONTAINS\"}]}]}",
+       "i.json: a composite index may contain only one array field"},
+  };
+  for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+    CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(k_bad[i].text),
+                                           "i.json", err, sizeof(err)));
+    if (strcmp(err, k_bad[i].want) != 0) fprintf(stderr, "case %zu: %s\n", i, err);
+    CHECK(strcmp(err, k_bad[i].want) == 0);
+  }
+  /* More than 200 indexes is over the plan's limit. */
+  {
+    size_t cap = 201U * 120U + 64U;
+    char *big = (char *)malloc(cap);
+    CHECK(big != NULL);
+    size_t n = (size_t)snprintf(big, cap, "{\"indexes\":[");
+    for (unsigned i = 0U; i < 201U; i++) {
+      n += (size_t)snprintf(big + n, cap - n, "%s{\"collectionGroup\":\"g%u\",\"fields\":[]}", i == 0U ? "" : ",", i);
+    }
+    snprintf(big + n, cap - n, "]}");
+    CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(big), "i.json",
+                                           err, sizeof(err)));
+    CHECK(strcmp(err, "i.json: indexes exceeds the 200 configuration limit for the supported billing-disabled plan") == 0);
+    free(big);
+  }
+  /* A failed load keeps the earlier configuration. */
+  CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 2U);
+  sf_close(&c);
+}
+
+/* Reference `local.rs` `admin_refusal`: the data plane refuses a Datastore-mode database and an Enterprise database
+ * without Firestore data access, in production's words; a deleted database that existed without a create is
+ * NOT_FOUND under either profile. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_data_plane(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    const char *msg = NULL;
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=dsdb", "owner", "{\"locationId\":\"us-central1\",\"type\":\"DATASTORE_MODE\"}",
+                    &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/dsdb/documents/c/d", "", "owner", NULL, &rb) == 400U);
+    CHECK(fsc_has(rb, "The Cloud Firestore API is not available for Firestore in Datastore Mode database "
+                      "projects/p1/databases/dsdb."));
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/dsdb/documents/c/d", &msg) == 9U);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=entdb", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"databaseEdition\":\"ENTERPRISE\"}", &rb) == 200U);
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/entdb/documents/c/d", &msg) == 9U);
+    CHECK(msg != NULL && strncmp(msg, "Access to this database via the Firestore in Native mode API is disabled.", 73U) == 0);
+    /* A declared database, deleted. */
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("decl")));
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/decl/documents/c/d", &msg) == 5U);
+    CHECK(msg != NULL && strstr(msg, "not found") != NULL);
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/decl", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/decl/documents/c/d", &msg) == 5U);
+    CHECK(msg != NULL && strncmp(msg, "The database decl does not exist for project p1", 47U) == 0);
+    /* Another project's `decl` is untouched. */
+    CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p2/databases/decl/documents/c/d", &msg) == 5U);
+    CHECK(msg != NULL && strstr(msg, "not found") != NULL);
+    sf_close(&c);
+  }
+}
+
+/* The Admin API on the data port: the server's extra HTTP/1 route table carries it (`femu_server.h` "Extra Routes"),
+ * before the Firestore REST routes, with the data port's CORS headers. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_server_route(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    femu_profile_t prof;
+    femu_profile_init(&prof);
+    femu_profile_set(&prof, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_profile_set_production_exact(&prof, false);
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "p1";
+    cfg.pinned_clock = true;
+    cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    cfg.profile = &prof;
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    const uint16_t fport = srv.bound_firestore_port;
+    uint8_t resp[16384];
+    sf_owner_http(&srv, fport, "GET", "/v1/projects/p1/databases/(default)", "", resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(strstr((const char *)resp, "\"name\":\"projects/p1/databases/(default)\"") != NULL);
+    CHECK(strstr((const char *)resp, "Content-Type: application/json") != NULL);
+    sf_owner_http(&srv, fport, "POST", "/v1/projects/p1/databases?databaseId=srvdb", SF2_NATIVE, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "CreateDatabaseMetadata") != NULL);
+    sf_owner_http(&srv, fport, "PATCH", "/v1/projects/p1/databases/srvdb/documents/c/a", "{\"fields\":{}}", resp,
+                  sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+    sf_owner_http(&srv, fport, "POST", "/v1/projects/p1/databases/srvdb/collectionGroups/c/indexes", SF2_COMPOSITE, resp,
+                  sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "INITIALIZING") != NULL);
+    /* A refusal keeps production's status line. */
+    sf_owner_http(&srv, fport, "GET", "/v1/projects/p1/databases/nope", "", resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+    CHECK(strstr((const char *)resp, "Project 'p1' or database 'nope' does not exist.") != NULL);
+    /* Without the owner: refused. */
+    uint8_t anon[4096];
+    fsw_http(&srv, fport, "GET", "/v1/projects/p1/databases", "", anon, sizeof(anon));
+    CHECK(strstr((const char *)anon, "403 Forbidden") != NULL);
+    /* The delete removes the database and its documents. */
+    sf_owner_http(&srv, fport, "DELETE", "/v1/projects/p1/databases/srvdb", "", resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "DeleteDatabaseMetadata") != NULL);
+    sf_owner_http(&srv, fport, "GET", "/v1/projects/p1/databases/srvdb/documents/c/a", "", resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+    /* The document routes still answer as before. */
+    sf_owner_http(&srv, fport, "GET", "/v1/projects/p1/databases/(default)/documents/c/none", "", resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+    femu_server_destroy(&srv);
   }
 }

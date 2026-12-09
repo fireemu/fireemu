@@ -5,6 +5,7 @@
 
 #include "femu_services.h"
 #include "femu_services_internal.h"
+#include "femu_firestore_admin.h"
 #include "femu_appcheck.h"
 
 #include <fcntl.h>
@@ -456,6 +457,8 @@ void femu_services_destroy(femu_services_t *svc) {
   svc->active_rules_source = NULL;
   svc->active_rules_source_len = 0U;
   (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
+  femu_fs_admin_destroy(svc->fs_admin);
+  svc->fs_admin = NULL;
 }
 
 static int find_svc_snap_slot(const femu_services_t *svc, femu_slice_t name) {
@@ -576,6 +579,8 @@ femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slic
 }
 
 void femu_services_reset_all(femu_services_t *svc) {
+  /* The reference's session reset forgets the Admin catalog's databases, indexes and operations (`catalog.rs` `reset`). */
+  femu_fs_admin_reset(svc->fs_admin);
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     svc->snap_valid[i] = false;
     svc->snap_name_len[i] = 0U;
@@ -3674,6 +3679,12 @@ static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b)
 /* `__x__` (4 bytes or more): reserved everywhere except the exact `__name__` where a path allows it. */
 static bool fs_name_is_reserved(const uint8_t *p, size_t len) {
   return len >= 4U && p[0] == '_' && p[1] == '_' && p[len - 2U] == '_' && p[len - 1U] == '_';
+}
+
+static bool fs_field_path_is_valid(femu_slice_t fp);
+
+bool femu_services_canonical_field_path(femu_slice_t field_path, femu_arena_t *arena, femu_slice_t *out) {
+  return fs_field_path_is_valid(field_path) && canonical_field_path(field_path, arena, out);
 }
 
 /* `FieldPath::parse` (`field_path.rs`): dot-separated segments, each either
@@ -10334,25 +10345,71 @@ static bool fs_database_exists_unprompted(const femu_services_t *svc, femu_slice
   return false;
 }
 
+/* Production's NOT_FOUND text for a database that does not exist (`DecodeError::UnknownDatabase`). */
+static const char *fs_unknown_database_text(femu_arena_t *arena, femu_slice_t proj, femu_slice_t db) {
+  return fs_fmt(arena,
+                "The database %.*s does not exist for project %.*s Please visit "
+                "https://console.cloud.google.com/datastore/setup?project=%.*s to add a Cloud Datastore or "
+                "Cloud Firestore database. ",
+                (int)db.len, (const char *)db.ptr, (int)proj.len, (const char *)proj.ptr, (int)proj.len,
+                (const char *)proj.ptr);
+}
+
+/* What the Admin catalog says of a data-plane request (reference `local.rs` `admin_refusal`, `catalog.rs`
+ * `data_plane_refusal`), under either profile and in production's words, as the reference's: a Datastore-mode
+ * database and an Enterprise database without Firestore data access are FAILED_PRECONDITION; a database that exists
+ * without a create (`(default)`, the declared ones) and was deleted is NOT_FOUND. `*out_live`: the catalog holds the
+ * database (it exists whatever the profile's implicit creation says). */
+static femu_svc_err_t fs_admin_refusal(femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_arena_t *arena,
+                                       bool *out_live) {
+  *out_live = false;
+  switch (femu_fs_admin_database_state(svc, proj, db)) {
+    case FEMU_FS_ADMIN_DB_DATASTORE:
+      svc->fs_err_detail = fs_fmt(arena,
+                                  "The Cloud Firestore API is not available for Firestore in Datastore Mode database "
+                                  "projects/%.*s/databases/%.*s.",
+                                  (int)proj.len, (const char *)proj.ptr, (int)db.len, (const char *)db.ptr);
+      svc->fs_err_detail_code = FEMU_SVC_ERR_FAILED_PRECONDITION;
+      return FEMU_SVC_ERR_FAILED_PRECONDITION;
+    case FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS:
+      svc->fs_err_detail =
+          "Access to this database via the Firestore in Native mode API is disabled. Database Data Access modes are "
+          "configured when a database is created, and cannot be changed.";
+      svc->fs_err_detail_code = FEMU_SVC_ERR_FAILED_PRECONDITION;
+      return FEMU_SVC_ERR_FAILED_PRECONDITION;
+    case FEMU_FS_ADMIN_DB_LIVE:
+      *out_live = true;
+      return FEMU_SVC_OK;
+    case FEMU_FS_ADMIN_DB_DELETED:
+      if (fs_database_exists_unprompted(svc, db)) {
+        svc->fs_err_detail = fs_unknown_database_text(arena, proj, db);
+        svc->fs_err_detail_code = FEMU_SVC_ERR_NOT_FOUND;
+        return FEMU_SVC_ERR_NOT_FOUND;
+      }
+      return FEMU_SVC_OK;
+    case FEMU_FS_ADMIN_DB_UNKNOWN:
+      break;
+  }
+  return FEMU_SVC_OK;
+}
+
 /* Whether a data-plane request may reach the database `db` of project `proj` (reference `local.rs` `open_database`
  * and `admin_refusal`): with `projects.unknownProjects` `refuse` under the strict profile only the daemon's project
- * exists (`Permission denied on resource project {p}.`); without implicit database creation (strict) a database
- * nothing created is production's NOT_FOUND; an id that cannot be a database names none under either profile. */
+ * exists (`Permission denied on resource project {p}.`); then the Admin catalog's refusals (`fs_admin_refusal`);
+ * without implicit database creation (strict) a database nothing created is production's NOT_FOUND; an id that cannot
+ * be a database names none under either profile. */
 static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_arena_t *arena) {
   if (svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.refuse_unknown_projects && svc->project_id.len > 0U &&
       !femu_slice_eq(proj, svc->project_id)) {
     return fs_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED,
                    fs_fmt(arena, "Permission denied on resource project %.*s.", (int)proj.len, (const char *)proj.ptr));
   }
+  bool live = false;
+  femu_svc_err_t refusal = fs_admin_refusal(svc, proj, db, arena, &live);
+  if (refusal != FEMU_SVC_OK || live) return refusal;
   if (!fs_database_id_is_valid(db) ||
       (!svc->profile.implicit_database_creation && !fs_database_exists_unprompted(svc, db))) {
-    return fs_fail(svc, FEMU_SVC_ERR_NOT_FOUND,
-                   fs_fmt(arena,
-                          "The database %.*s does not exist for project %.*s Please visit "
-                          "https://console.cloud.google.com/datastore/setup?project=%.*s to add a Cloud Datastore or "
-                          "Cloud Firestore database. ",
-                          (int)db.len, (const char *)db.ptr, (int)proj.len, (const char *)proj.ptr, (int)proj.len,
-                          (const char *)proj.ptr));
+    return fs_fail(svc, FEMU_SVC_ERR_NOT_FOUND, fs_unknown_database_text(arena, proj, db));
   }
   return FEMU_SVC_OK;
 }
@@ -13243,8 +13300,10 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     if (femu_slice_eq(rpc, femu_slice_from_cstr("UpdateDocument"))) resource = pb_first_field1(resource);
     femu_slice_t rproj, rdb;
     /* Under the emulator profile every method keeps its own reading of a malformed name. */
-    if (svc->profile.kind == FEMU_PROFILE_STRICT && fs_resource_database(resource, &rproj, &rdb)) {
-      femu_svc_err_t admit = fs_admit_database(svc, rproj, rdb, arena);
+    if (fs_resource_database(resource, &rproj, &rdb)) {
+      bool live = false;
+      femu_svc_err_t admit = svc->profile.kind == FEMU_PROFILE_STRICT ? fs_admit_database(svc, rproj, rdb, arena)
+                                                                      : fs_admin_refusal(svc, rproj, rdb, arena, &live);
       if (admit != FEMU_SVC_OK) {
         *out_grpc_status = svc_err_to_grpc_code(svc, admit, out_grpc_msg);
         return true;
@@ -14651,8 +14710,10 @@ bool femu_services_write_stream_step(femu_services_t *svc,
       *out_grpc_msg = "Write handshake requires database and empty writes";
       return true;
     }
-    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
-      femu_svc_err_t admit = fs_admit_database(svc, proj, db, arena);
+    {
+      bool live = false;
+      femu_svc_err_t admit = svc->profile.kind == FEMU_PROFILE_STRICT ? fs_admit_database(svc, proj, db, arena)
+                                                                      : fs_admin_refusal(svc, proj, db, arena, &live);
       if (admit != FEMU_SVC_OK) {
         *out_grpc_status = svc_err_to_grpc_code(svc, admit, out_grpc_msg);
         return true;
@@ -15292,8 +15353,10 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
       *out_grpc_msg = "Listen requires database on first request";
       return true;
     }
-    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
-      femu_svc_err_t admit = fs_admit_database(svc, proj, db, arena);
+    {
+      bool live = false;
+      femu_svc_err_t admit = svc->profile.kind == FEMU_PROFILE_STRICT ? fs_admit_database(svc, proj, db, arena)
+                                                                      : fs_admin_refusal(svc, proj, db, arena, &live);
       if (admit != FEMU_SVC_OK) {
         *out_grpc_status = svc_err_to_grpc_code(svc, admit, out_grpc_msg);
         return true;

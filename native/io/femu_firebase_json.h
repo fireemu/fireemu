@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "femu_profile.h"
+#include "femu_firestore_admin.h"
 #include "femu_services.h"
 #include "femu_slice.h"
 
@@ -92,6 +93,6 @@ bool femu_firebase_json_join(const char *config_path, const char *reference, cha
 bool femu_firestore_database_id_creatable(femu_slice_t id);
 
 /* Production's refusal text for any other id. */
-#define FEMU_FIRESTORE_DATABASE_ID_RULE "database_id should be 4-63 characters, and valid characters are /[a-z][0-9]-/"
+#define FEMU_FIRESTORE_DATABASE_ID_RULE FEMU_FS_DATABASE_ID_RULE
 
 #endif
