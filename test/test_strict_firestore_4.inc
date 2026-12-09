@@ -18,7 +18,8 @@
   X(test_strict_firestore_4_document_name_refusals) \
   X(test_strict_firestore_4_value_limit_refusals) \
   X(test_strict_firestore_4_update_mask_path_bytes) \
-  X(test_strict_firestore_4_batch_write_texts)
+  X(test_strict_firestore_4_batch_write_texts) \
+  X(test_strict_firestore_4_index_link_shapes)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -225,6 +226,9 @@ static void sf4_atom(femu_arena_t *a, const char *kind, const char *field, const
   } else if (strcmp(base, "isnull") == 0 || strcmp(base, "isnan") == 0) {
     out->kind = FEMU_FILTER_UNARY;
     out->uop = base[2] == 'n' && base[3] == 'u' ? FEMU_UOP_IS_NULL : FEMU_UOP_IS_NAN;
+  } else if (strcmp(base, "containsnull") == 0) {
+    out->fop = FEMU_QOP_ARRAY_CONTAINS;
+    out->value.kind = FEMU_VAL_NULL;
   } else if (strcmp(base, "eqnull") == 0) {
     out->fop = FEMU_QOP_EQUAL;
     out->value.kind = FEMU_VAL_NULL;
@@ -2380,4 +2384,104 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_batch_write_texts(void) {
     CHECK(fsc_has(rb, strict ? "\"No document to update: " SF4_NAME "b/missing\"" : "\"Document not found\""));
     sf_close(&c);
   }
+}
+
+/* --- The console link's display order (reference `index_messages.rs` `observation_2a_suggestion`) --- */
+
+#define SF4_LINK_MISSING_ROWS 18U
+
+typedef struct {
+  const char *scope;     /* collection | group */
+  const char *shape;
+  const char *direction; /* of `__name__` */
+  const char *modes;     /* the single-field modes of `a`: both | ascendingOnly */
+} sf4_link_row_t;
+
+/* Reference `fireemu-adapter-grpc/tests/fixtures/index-merge-obs2-p9.tsv`, read by
+ * `observation_2a_link_shapes_keep_the_configuration_requirement`; the two `vectorEquality` rows are left out (the
+ * reference builds their requirement by hand; no query the planner reads produces it). Here the requirement comes
+ * from the planner, so a row counts only when production's policy finds the query's index missing. */
+static const sf4_link_row_t k_sf4_link_rows[] = {
+    {"collection", "count", "desc", "both"},
+    {"collection", "contains", "desc", "both"},
+    {"collection", "any", "desc", "both"},
+    {"group", "contains", "asc", "both"},
+    {"group", "any", "asc", "both"},
+    {"collection", "descEquality", "desc", "ascendingOnly"},
+    {"collection", "ascEquality", "desc", "ascendingOnly"},
+    {"collection", "descEquality", "desc", "both"},
+    {"collection", "range", "desc", "both"},
+    {"group", "range", "asc", "both"},
+    {"group", "descEquality", "desc", "ascendingOnly"},
+    {"group", "count", "asc", "both"},
+    {"group", "ascEquality", "desc", "both"},
+    {"collection", "any", "asc", "both"},
+    {"group", "nullContains", "asc", "both"},
+    {"collection", "orderedContains", "desc", "both"},
+    {"group", "orderedContains", "asc", "both"},
+    {"collection", "nullContains", "desc", "both"},
+    {"collection", "keyContains", "desc", "both"},
+    {"collection", "countAny", "desc", "both"},
+};
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_link_shapes(void) {
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 1U << 20));
+  size_t missing = 0U, reordered = 0U;
+  for (size_t r = 0U; r < sizeof(k_sf4_link_rows) / sizeof(k_sf4_link_rows[0]); r++) {
+    const sf4_link_row_t *row = &k_sf4_link_rows[r];
+    bool group = sf4_is(row->scope, "group");
+    bool both = sf4_is(row->modes, "both");
+    const char *sc = group ? "G" : "C";
+    const char *dir = row->direction;
+    bool equality_ordered = sf4_is(row->shape, "descEquality") || sf4_is(row->shape, "ascEquality");
+    char set_text[128], query[256], want[128];
+    want[0] = '\0';
+    if (equality_ordered) {
+      snprintf(set_text, sizeof(set_text), "override shapes a %s%s%s", group ? "G:asc" : "C:asc",
+               both ? (group ? ",G:desc" : ",C:desc") : "", group ? (both ? ",C:asc,C:desc" : ",C:asc") : "");
+      snprintf(query, sizeof(query), "shapes %s|eq:a|%s", sc,
+               sf4_is(row->shape, "ascEquality") ? "a:asc,__name__:desc" : "a:desc");
+      if (sf4_is(row->shape, "descEquality") && !group && !both) snprintf(want, sizeof(want), "shapes C a:asc,a:desc,__name__:desc");
+    } else {
+      const char *membership = sf4_is(row->shape, "any") || sf4_is(row->shape, "countAny") ? "containsany:tags"
+                               : sf4_is(row->shape, "nullContains") ? "containsnull:tags" : "contains:tags";
+      bool ordered = sf4_is(row->shape, "range") || sf4_is(row->shape, "orderedContains");
+      bool count = sf4_is(row->shape, "count") || sf4_is(row->shape, "countAny");
+      char order[64];
+      snprintf(order, sizeof(order), "%s%s%s__name__:%s", ordered ? "a:" : "", ordered ? dir : "", ordered ? "," : "", dir);
+      /* Without the automatic index of `b` no merge of single-field indexes serves the query. */
+      snprintf(set_text, sizeof(set_text), "override shapes b -");
+      snprintf(query, sizeof(query), "shapes %s|%s:a,eq2:b,%s%s|%s%s", sc, sf4_is(row->shape, "range") ? "lt" : "eq", membership,
+               sf4_is(row->shape, "keyContains") ? ",eq:__name__" : "", order, count ? "|count" : "");
+      bool desc = sf4_is(dir, "desc");
+      if ((!group && desc && (sf4_is(row->shape, "contains") || sf4_is(row->shape, "any") || sf4_is(row->shape, "count"))) ||
+          (group && !desc && (sf4_is(row->shape, "contains") || sf4_is(row->shape, "any")))) {
+        snprintf(want, sizeof(want), "shapes %s tags:contains,a:asc,b:asc,__name__:%s", sc, dir);
+      }
+    }
+    sf4_set_t set;
+    sf4_query_t q;
+    femu_fs_plan_t plan;
+    sf4_set_parse(&a, &set, set_text);
+    sf4_query_parse(&a, &q, query);
+    sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION, &plan);
+    char link[256], requirement[256];
+    link[0] = requirement[0] = '\0';
+    if (plan.kind == FEMU_FS_PLAN_MISSING) {
+      missing++;
+      (void)sf4_render_index(&plan.link, link, sizeof(link), 0U);
+      (void)sf4_render_index(&plan.requirement, requirement, sizeof(requirement), 0U);
+    }
+    bool ok = want[0] != '\0' ? plan.kind == FEMU_FS_PLAN_MISSING && sf4_is(link, want) && !sf4_is(requirement, want)
+                              : sf4_is(link, requirement);
+    if (want[0] != '\0') reordered++;
+    if (!ok) fprintf(stderr, "link row %zu %s %s %s %s: kind %d link [%s] requirement [%s] want [%s]\n", r, row->scope, row->shape,
+                     row->direction, row->modes, (int)plan.kind, link, requirement, want);
+    CHECK(ok);
+  }
+  CHECK(reordered == 6U);
+  if (missing != SF4_LINK_MISSING_ROWS) fprintf(stderr, "link rows missing an index: %zu\n", missing);
+  CHECK(missing == SF4_LINK_MISSING_ROWS);
+  femu_arena_destroy(&a);
 }
