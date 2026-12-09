@@ -29,6 +29,10 @@ SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/gener
 # The compatibility profile, the configuration file, and one file per later product unit (one per line so
 # parallel units never edit the same line).
 IO_SRCS += native/io/femu_config.c
+# WebSocket (RFC 6455) frames and the product ports: long-lived HTTP/1 answers, upgraded connections.
+WIRE_SRCS += native/wire/generated/FemuWsSpec.c
+WIRE_SRCS += native/wire/femu_ws.c
+IO_SRCS += native/io/femu_product_port.c
 SERVICES_SRCS += native/services/femu_profile.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c

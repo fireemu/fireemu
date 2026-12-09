@@ -21042,7 +21042,7 @@ static size_t fsw_held_count(const femu_server_t *srv) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
     if (!srv->conns[i].active) continue;
     if (srv->conns[i].paused_tx_lock) n++;
-    for (size_t s = 0U; s < FEMU_H2_MAX_CONCURRENT_STREAMS; s++) {
+    for (size_t s = 0U; s < srv->conns[i].h2_stream_slots; s++) {
       if (srv->conns[i].h2_streams[s].active && srv->conns[i].h2_streams[s].paused_tx_lock) n++;
     }
   }
