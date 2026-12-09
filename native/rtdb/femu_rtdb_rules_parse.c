@@ -816,13 +816,6 @@ static char *regex_check_shape(const uint32_t *pattern, size_t len, bool *oom) {
   return shape.error;
 }
 
-const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, bool ignore_case) {
-  (void)ignore_case;
-  /* The empty pattern and `^$` are the empty string, which is no automaton to determinize. */
-  if (len == 0U || (len == 2U && pattern[0] == '^' && pattern[1] == '$')) return NULL;
-  return FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT;
-}
-
 /* A regular-expression literal. What the rules check refuses in it (flags, anchors, groups, counts, a pattern the
  * official emulator cannot determinize) is recorded as a refusal: any syntax error of the expression comes first. */
 static bool lex_regex(parser_t *p, size_t start, token_t *out) {
@@ -892,9 +885,9 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
     refusal = regex_check_anchors(p->scratch, len);
     if (refusal == NULL) refusal = regex_check_shape(p->scratch, len, &oom);
     if (refusal == NULL && !oom) {
-      const char *undecided = femu_rtdb_rules_regex_admit(p->scratch, len, ignore_case);
-      if (undecided != NULL) {
-        refusal = format_message("%s", undecided);
+      const char *refused = femu_rtdb_rules_regex_admit(p->scratch, len, ignore_case, &oom);
+      if (refused != NULL && !oom) {
+        refusal = format_message("%s", refused);
         oom = refusal == NULL;
       }
     }

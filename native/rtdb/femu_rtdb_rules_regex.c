@@ -1,0 +1,2082 @@
+/* Whether the official emulator loads a regular-expression literal of a rule (femu_rtdb_rules_regex_admit).
+ *
+ * The official emulator turns a literal into a finite automaton as it reads the rules, one operator at a time, and
+ * refuses the rules when a determinization visits more than 5,001 subsets ("could not determinize efficiently").
+ * Whether a literal is refused therefore depends on the order of those constructions, on which results are kept as
+ * a plain string, and on where a result is minimized. This file follows the reference's account of them
+ * (fireemu-core-database/src/rules/regex_admission.rs and regex_admission/{reader,ast,symbolic,minimum,minimize}.rs):
+ *
+ *   reader    the literal as a tree (the grammar, its string joins, the `i` flag by Java 21's case facts)
+ *   compile   the tree bottom-up: union, concatenation, `?`, `*`, complement and intersection as the reference
+ *             builds them, each result determinized under the guard and minimized
+ *   counted   `{n,m}` and `{n,}` (and `+`) without unfolding the copies: the subsets of the unfolded automaton are
+ *             walked as (copy, state) sets, so a count of two thousand million costs what a small one costs
+ *
+ * Only the answer matters here (admitted, or which refusal): the automaton is thrown away. Where this file would
+ * need more memory or steps than its bounds allow it refuses with FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT; it never
+ * admits a literal it has not followed to the end.
+ *
+ * Nothing here recurses: the nesting of a literal is bounded only by the size of the rules file. */
+
+#include "femu_rtdb_rules.h"
+#include "femu_rtdb_rules_java_case.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* The official emulator's guard: a determinization may visit this many subsets and one more. */
+#define GUARD_THRESHOLD 5000U
+/* The reference's bound on a product of two automata (regex_admission.rs:11, PROTOTYPE_STATES). */
+#define PRODUCT_STATES 20000U
+/* The reference's bound on the edges a complement adds (PROTOTYPE_EDGES). */
+#define COMPLEMENT_EDGES 2000000U
+/* This file's own bounds (the reference shares rows where this file copies them): past them a literal is refused
+ * as undecided. */
+#define MAX_GRAPH_STATES 4000000U
+#define MAX_GRAPH_EDGES 8000000U
+#define MAX_WORK 1000000000ULL
+
+typedef enum {
+  F_OK = 0,
+  F_RESOURCE,       /* the official emulator's guard */
+  F_ALLOCATION,     /* memory ran out here */
+  F_NONTERMINATING, /* a case-insensitive range that ends at U+FFFF */
+  F_INCONCLUSIVE,   /* a bound of the reference's construction */
+  F_SYNTAX,         /* the grammar here disagrees with the shape check that ran before */
+  F_UNDECIDED       /* a bound of this file */
+} failure_t;
+
+/* --- Memory: every block belongs to the check and is freed with it --- */
+
+typedef struct {
+  size_t slot;
+  size_t pad;
+} block_header_t;
+
+typedef struct {
+  failure_t failure;
+  uint64_t work;
+  void **blocks;
+  size_t block_count;
+  size_t block_cap;
+  size_t *free_slots; /* the slots that are empty (as many entries as `blocks`) */
+  size_t free_count;
+} ctx_t;
+
+static bool fail(ctx_t *ctx, failure_t failure) {
+  if (ctx->failure == F_OK) ctx->failure = failure;
+  return false;
+}
+
+static bool failed(const ctx_t *ctx) { return ctx->failure != F_OK; }
+
+/* Counts `steps` of work against the bound. */
+static bool spend(ctx_t *ctx, uint64_t steps) {
+  ctx->work += steps;
+  return ctx->work <= MAX_WORK ? true : fail(ctx, F_UNDECIDED);
+}
+
+static void *ctx_realloc(ctx_t *ctx, void *ptr, size_t size) {
+  if (failed(ctx)) return NULL;
+  if (size > SIZE_MAX - sizeof(block_header_t)) {
+    fail(ctx, F_ALLOCATION);
+    return NULL;
+  }
+  block_header_t *old = ptr == NULL ? NULL : (block_header_t *)ptr - 1;
+  size_t slot;
+  if (old != NULL) {
+    slot = old->slot;
+  } else if (ctx->free_count > 0U) {
+    slot = ctx->free_slots[--ctx->free_count];
+  } else {
+    if (ctx->block_count == ctx->block_cap) {
+      size_t cap = ctx->block_cap == 0U ? 64U : ctx->block_cap * 2U;
+      void **grown = (void **)femu_rtdb_rules_realloc(ctx->blocks, cap * sizeof(*grown));
+      if (grown != NULL) ctx->blocks = grown;
+      size_t *slots = grown == NULL ? NULL : (size_t *)femu_rtdb_rules_realloc(ctx->free_slots, cap * sizeof(*slots));
+      if (slots == NULL) {
+        fail(ctx, F_ALLOCATION);
+        return NULL;
+      }
+      ctx->free_slots = slots;
+      ctx->block_cap = cap;
+    }
+    slot = ctx->block_count++;
+    ctx->blocks[slot] = NULL;
+  }
+  block_header_t *block = (block_header_t *)femu_rtdb_rules_realloc(old, sizeof(*block) + size);
+  if (block == NULL) {
+    /* (The old block, if any, is still recorded and is freed with the check.) */
+    if (old == NULL) ctx->free_slots[ctx->free_count++] = slot;
+    fail(ctx, F_ALLOCATION);
+    return NULL;
+  }
+  block->slot = slot;
+  ctx->blocks[slot] = block;
+  return block + 1;
+}
+
+static void ctx_free(ctx_t *ctx, void *ptr) {
+  if (ptr == NULL) return;
+  block_header_t *block = (block_header_t *)ptr - 1;
+  ctx->blocks[block->slot] = NULL;
+  ctx->free_slots[ctx->free_count++] = block->slot;
+  free(block);
+}
+
+static void ctx_release(ctx_t *ctx) {
+  for (size_t i = 0U; i < ctx->block_count; i++) free(ctx->blocks[i]);
+  free(ctx->blocks);
+  free(ctx->free_slots);
+}
+
+/* Makes room for `need` items of `size` bytes in `*items`. */
+static bool reserve(ctx_t *ctx, void *items_ptr, size_t *cap, size_t need, size_t size) {
+  if (need <= *cap) return !failed(ctx);
+  size_t wanted = *cap == 0U ? 8U : *cap;
+  while (wanted < need) {
+    if (wanted > SIZE_MAX / 2U) return fail(ctx, F_ALLOCATION);
+    wanted *= 2U;
+  }
+  if (wanted > SIZE_MAX / size) return fail(ctx, F_ALLOCATION);
+  /* (`items_ptr` points to a pointer of any object type.) */
+  void *items;
+  memcpy(&items, items_ptr, sizeof(items));
+  void *grown = ctx_realloc(ctx, items, wanted * size);
+  if (grown == NULL) return false;
+  memcpy(items_ptr, &grown, sizeof(grown));
+  *cap = wanted;
+  return true;
+}
+
+typedef struct {
+  uint32_t *items;
+  size_t count;
+  size_t cap;
+} u32s_t;
+
+static bool u32s_push(ctx_t *ctx, u32s_t *list, uint32_t value) {
+  if (!reserve(ctx, &list->items, &list->cap, list->count + 1U, sizeof(uint32_t))) return false;
+  list->items[list->count++] = value;
+  return true;
+}
+
+static void u32s_free(ctx_t *ctx, u32s_t *list) {
+  ctx_free(ctx, list->items);
+  memset(list, 0, sizeof(*list));
+}
+
+static int compare_u32(const void *a, const void *b) {
+  uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* Sorts `list` and drops its repeats. */
+static void u32s_sort_unique(u32s_t *list) {
+  if (list->count < 2U) return;
+  qsort(list->items, list->count, sizeof(uint32_t), compare_u32);
+  size_t kept = 1U;
+  for (size_t i = 1U; i < list->count; i++) {
+    if (list->items[i] != list->items[kept - 1U]) list->items[kept++] = list->items[i];
+  }
+  list->count = kept;
+}
+
+/* --- Sets of words of uint32_t, each with the number it was given --- */
+
+typedef struct {
+  uint32_t *pool;
+  size_t pool_len;
+  size_t pool_cap;
+  size_t *starts; /* count + 1 entries */
+  size_t start_cap;
+  uint32_t count;
+  uint32_t *slots; /* number + 1, or 0 */
+  size_t slot_count;
+} interner_t;
+
+static uint64_t hash_words(const uint32_t *key, size_t len) {
+  uint64_t h = 0xCBF29CE484222325ULL;
+  for (size_t i = 0U; i < len; i++) {
+    h ^= key[i];
+    h *= 0x100000001B3ULL;
+    h ^= h >> 29;
+  }
+  return h ^ (h >> 32);
+}
+
+static void interner_free(ctx_t *ctx, interner_t *set) {
+  ctx_free(ctx, set->pool);
+  ctx_free(ctx, set->starts);
+  ctx_free(ctx, set->slots);
+  memset(set, 0, sizeof(*set));
+}
+
+static void interner_clear(interner_t *set) {
+  set->pool_len = 0U;
+  set->count = 0U;
+  if (set->slots != NULL) memset(set->slots, 0, set->slot_count * sizeof(uint32_t));
+}
+
+static const uint32_t *interner_key(const interner_t *set, uint32_t number, size_t *len) {
+  *len = set->starts[number + 1U] - set->starts[number];
+  return set->pool + set->starts[number];
+}
+
+/* The number of `key`, or UINT32_MAX when it is not in the set. */
+static uint32_t interner_find(const interner_t *set, const uint32_t *key, size_t len) {
+  if (set->slot_count == 0U) return UINT32_MAX;
+  size_t mask = set->slot_count - 1U;
+  size_t slot = (size_t)hash_words(key, len) & mask;
+  while (set->slots[slot] != 0U) {
+    uint32_t number = set->slots[slot] - 1U;
+    size_t other_len;
+    const uint32_t *other = interner_key(set, number, &other_len);
+    if (other_len == len && (len == 0U || memcmp(other, key, len * sizeof(uint32_t)) == 0)) return number;
+    slot = (slot + 1U) & mask;
+  }
+  return UINT32_MAX;
+}
+
+static void interner_place(interner_t *set, uint32_t number) {
+  size_t len;
+  const uint32_t *key = interner_key(set, number, &len);
+  size_t mask = set->slot_count - 1U;
+  size_t slot = (size_t)hash_words(key, len) & mask;
+  while (set->slots[slot] != 0U) slot = (slot + 1U) & mask;
+  set->slots[slot] = number + 1U;
+}
+
+/* Adds `key` (not in the set) and answers its number, or UINT32_MAX on failure. */
+static uint32_t interner_add(ctx_t *ctx, interner_t *set, const uint32_t *key, size_t len) {
+  if (set->count >= UINT32_MAX - 2U) {
+    fail(ctx, F_ALLOCATION);
+    return UINT32_MAX;
+  }
+  if (!reserve(ctx, &set->pool, &set->pool_cap, set->pool_len + len, sizeof(uint32_t)) ||
+      !reserve(ctx, &set->starts, &set->start_cap, (size_t)set->count + 2U, sizeof(size_t))) {
+    return UINT32_MAX;
+  }
+  if (((size_t)set->count + 1U) * 2U > set->slot_count) {
+    size_t wanted = set->slot_count == 0U ? 64U : set->slot_count * 2U;
+    uint32_t *slots = (uint32_t *)ctx_realloc(ctx, NULL, wanted * sizeof(uint32_t));
+    if (slots == NULL) return UINT32_MAX;
+    memset(slots, 0, wanted * sizeof(uint32_t));
+    ctx_free(ctx, set->slots);
+    set->slots = slots;
+    set->slot_count = wanted;
+    for (uint32_t i = 0U; i < set->count; i++) interner_place(set, i);
+  }
+  if (len > 0U) memcpy(set->pool + set->pool_len, key, len * sizeof(uint32_t));
+  set->starts[set->count] = set->pool_len;
+  set->pool_len += len;
+  set->starts[set->count + 1U] = set->pool_len;
+  interner_place(set, set->count);
+  return set->count++;
+}
+
+/* --- Automata over UTF-16 units --- */
+
+typedef struct {
+  uint16_t lo;
+  uint16_t hi;
+  uint32_t to;
+} edge_t;
+
+typedef struct {
+  edge_t *edges;
+  uint32_t count;
+  uint32_t cap;
+  bool accept;
+} state_t;
+
+typedef struct {
+  state_t *states;
+  size_t count;
+  size_t cap;
+  size_t edge_count;
+  uint32_t initial;
+  bool deterministic; /* what the reference's flag says, which decides whether a guard runs */
+} graph_t;
+
+/* A language: one word kept as a word (the reference's `Singleton`), or a graph. */
+typedef struct {
+  bool singleton;
+  uint16_t *units;
+  size_t unit_count;
+  graph_t graph;
+} automaton_t;
+
+static void graph_free(ctx_t *ctx, graph_t *g) {
+  for (size_t i = 0U; i < g->count; i++) ctx_free(ctx, g->states[i].edges);
+  ctx_free(ctx, g->states);
+  memset(g, 0, sizeof(*g));
+}
+
+static void automaton_free(ctx_t *ctx, automaton_t *a) {
+  ctx_free(ctx, a->units);
+  graph_free(ctx, &a->graph);
+  memset(a, 0, sizeof(*a));
+}
+
+static uint32_t graph_add_state(ctx_t *ctx, graph_t *g, bool accept) {
+  if (g->count >= MAX_GRAPH_STATES) {
+    fail(ctx, F_UNDECIDED);
+    return UINT32_MAX;
+  }
+  if (!reserve(ctx, &g->states, &g->cap, g->count + 1U, sizeof(state_t))) return UINT32_MAX;
+  state_t *state = &g->states[g->count];
+  memset(state, 0, sizeof(*state));
+  state->accept = accept;
+  return (uint32_t)g->count++;
+}
+
+static bool graph_add_edge(ctx_t *ctx, graph_t *g, uint32_t from, uint16_t lo, uint16_t hi, uint32_t to) {
+  if (g->edge_count >= MAX_GRAPH_EDGES) return fail(ctx, F_UNDECIDED);
+  state_t *state = &g->states[from];
+  size_t cap = state->cap;
+  if (!reserve(ctx, &state->edges, &cap, (size_t)state->count + 1U, sizeof(edge_t))) return false;
+  state->cap = (uint32_t)cap;
+  state->edges[state->count++] = (edge_t){lo, hi, to};
+  g->edge_count++;
+  return true;
+}
+
+/* The automaton of no word: one state, not accepting (`Graph::empty`). */
+static bool graph_init_empty(ctx_t *ctx, graph_t *g) {
+  memset(g, 0, sizeof(*g));
+  g->deterministic = true;
+  return graph_add_state(ctx, g, false) != UINT32_MAX;
+}
+
+/* The chain that reads `units` and nothing else. */
+static bool graph_init_word(ctx_t *ctx, graph_t *g, const uint16_t *units, size_t count) {
+  memset(g, 0, sizeof(*g));
+  g->deterministic = true;
+  for (size_t i = 0U; i <= count; i++) {
+    if (graph_add_state(ctx, g, i == count) == UINT32_MAX) return false;
+  }
+  for (size_t i = 0U; i < count; i++) {
+    if (!graph_add_edge(ctx, g, (uint32_t)i, units[i], units[i], (uint32_t)i + 1U)) return false;
+  }
+  return true;
+}
+
+/* Appends the states of `src` to `dst` and answers where they start, or UINT32_MAX. */
+static uint32_t graph_append(ctx_t *ctx, graph_t *dst, const graph_t *src) {
+  size_t offset = dst->count;
+  if (!spend(ctx, src->count + src->edge_count)) return UINT32_MAX;
+  for (size_t i = 0U; i < src->count; i++) {
+    uint32_t added = graph_add_state(ctx, dst, src->states[i].accept);
+    if (added == UINT32_MAX) return UINT32_MAX;
+    for (uint32_t e = 0U; e < src->states[i].count; e++) {
+      edge_t edge = src->states[i].edges[e];
+      if (!graph_add_edge(ctx, dst, added, edge.lo, edge.hi, edge.to + (uint32_t)offset)) return UINT32_MAX;
+    }
+  }
+  return (uint32_t)offset;
+}
+
+static bool graph_clone(ctx_t *ctx, graph_t *dst, const graph_t *src) {
+  memset(dst, 0, sizeof(*dst));
+  if (graph_append(ctx, dst, src) == UINT32_MAX) return false;
+  dst->initial = src->initial;
+  dst->deterministic = src->deterministic;
+  return true;
+}
+
+/* Gives `from` the edges `to` has now, and its acceptance too (`copy_edges`: an epsilon edge, taken at once). */
+static bool graph_copy_edges(ctx_t *ctx, graph_t *g, uint32_t from, uint32_t to) {
+  if (from == to) return true;
+  uint32_t count = g->states[to].count;
+  if (!spend(ctx, count)) return false;
+  for (uint32_t e = 0U; e < count; e++) {
+    edge_t edge = g->states[to].edges[e];
+    if (!graph_add_edge(ctx, g, from, edge.lo, edge.hi, edge.to)) return false;
+  }
+  if (g->states[to].accept) g->states[from].accept = true;
+  return true;
+}
+
+/* The states that can be reached from the initial one, in the order they are found. */
+static bool graph_reachable(ctx_t *ctx, const graph_t *g, u32s_t *out) {
+  out->count = 0U;
+  uint8_t *seen = (uint8_t *)ctx_realloc(ctx, NULL, g->count);
+  if (seen == NULL) return false;
+  memset(seen, 0, g->count);
+  seen[g->initial] = 1U;
+  bool ok = u32s_push(ctx, out, g->initial);
+  for (size_t cursor = 0U; ok && cursor < out->count; cursor++) {
+    const state_t *state = &g->states[out->items[cursor]];
+    ok = spend(ctx, (uint64_t)state->count + 1U);
+    for (uint32_t e = 0U; ok && e < state->count; e++) {
+      uint32_t to = state->edges[e].to;
+      if (seen[to] == 0U) {
+        seen[to] = 1U;
+        ok = u32s_push(ctx, out, to);
+      }
+    }
+  }
+  ctx_free(ctx, seen);
+  return ok;
+}
+
+/* The accepting states among the reachable ones. */
+static bool graph_accepting(ctx_t *ctx, const graph_t *g, u32s_t *out) {
+  if (!graph_reachable(ctx, g, out)) return false;
+  size_t kept = 0U;
+  for (size_t i = 0U; i < out->count; i++) {
+    if (g->states[out->items[i]].accept) out->items[kept++] = out->items[i];
+  }
+  out->count = kept;
+  return true;
+}
+
+static int compare_edge_by_target(const void *a, const void *b) {
+  const edge_t *x = (const edge_t *)a, *y = (const edge_t *)b;
+  if (x->to != y->to) return x->to < y->to ? -1 : 1;
+  if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+  return x->hi < y->hi ? -1 : x->hi > y->hi ? 1 : 0;
+}
+
+static int compare_edge_by_unit(const void *a, const void *b) {
+  const edge_t *x = (const edge_t *)a, *y = (const edge_t *)b;
+  if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+  if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
+  return x->to < y->to ? -1 : x->to > y->to ? 1 : 0;
+}
+
+/* Joins the edges of each state that lead to the same state over adjoining units, and orders them by unit. */
+static void graph_reduce_edges(graph_t *g) {
+  g->edge_count = 0U;
+  for (size_t i = 0U; i < g->count; i++) {
+    state_t *state = &g->states[i];
+    if (state->count > 1U) {
+      qsort(state->edges, state->count, sizeof(edge_t), compare_edge_by_target);
+      uint32_t kept = 1U;
+      for (uint32_t e = 1U; e < state->count; e++) {
+        edge_t *last = &state->edges[kept - 1U];
+        edge_t edge = state->edges[e];
+        if (last->to == edge.to && (uint32_t)edge.lo <= (uint32_t)last->hi + 1U) {
+          if (edge.hi > last->hi) last->hi = edge.hi;
+        } else {
+          state->edges[kept++] = edge;
+        }
+      }
+      state->count = kept;
+      qsort(state->edges, state->count, sizeof(edge_t), compare_edge_by_unit);
+    }
+    g->edge_count += state->count;
+  }
+}
+
+/* Drops the states that are not reachable or reach no accepting state (`remove_dead`); the automaton of no word
+ * when the initial state is one of them. */
+static bool graph_remove_dead(ctx_t *ctx, graph_t *g) {
+  size_t n = g->count;
+  u32s_t order = {NULL, 0U, 0U};
+  uint32_t *heads = NULL, *sources = NULL, *map = NULL, *queue = NULL;
+  uint8_t *live = NULL;
+  state_t *states = NULL;
+  bool ok = graph_reachable(ctx, g, &order);
+  /* Who leads to each state. */
+  heads = ok ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 2U) * sizeof(uint32_t)) : NULL;
+  sources = heads != NULL ? (uint32_t *)ctx_realloc(ctx, NULL, (g->edge_count + 1U) * sizeof(uint32_t)) : NULL;
+  live = sources != NULL ? (uint8_t *)ctx_realloc(ctx, NULL, n + 1U) : NULL;
+  map = live != NULL ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 1U) * sizeof(uint32_t)) : NULL;
+  queue = map != NULL ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 1U) * sizeof(uint32_t)) : NULL;
+  ok = ok && queue != NULL && spend(ctx, n + g->edge_count);
+  if (ok) {
+    memset(heads, 0, (n + 2U) * sizeof(uint32_t));
+    for (size_t i = 0U; i < n; i++) {
+      for (uint32_t e = 0U; e < g->states[i].count; e++) heads[g->states[i].edges[e].to + 2U]++;
+    }
+    for (size_t i = 2U; i < n + 2U; i++) heads[i] += heads[i - 1U];
+    for (size_t i = 0U; i < n; i++) {
+      for (uint32_t e = 0U; e < g->states[i].count; e++) sources[heads[g->states[i].edges[e].to + 1U]++] = (uint32_t)i;
+    }
+    /* (heads[t] .. heads[t + 1] now holds the sources of t.) */
+    memset(live, 0, n + 1U);
+    size_t queued = 0U;
+    for (size_t i = 0U; i < order.count; i++) {
+      uint32_t q = order.items[i];
+      if (g->states[q].accept) {
+        live[q] = 1U;
+        queue[queued++] = q;
+      }
+    }
+    for (size_t cursor = 0U; cursor < queued; cursor++) {
+      uint32_t q = queue[cursor];
+      for (uint32_t s = heads[q]; s < heads[q + 1U]; s++) {
+        if (live[sources[s]] == 0U) {
+          live[sources[s]] = 1U;
+          queue[queued++] = sources[s];
+        }
+      }
+    }
+  }
+  if (ok && live[g->initial] == 0U) {
+    graph_free(ctx, g);
+    ok = graph_init_empty(ctx, g);
+  } else if (ok) {
+    uint32_t kept = 0U;
+    for (size_t i = 0U; i < n; i++) map[i] = UINT32_MAX;
+    for (size_t i = 0U; i < order.count; i++) {
+      if (live[order.items[i]] != 0U) map[order.items[i]] = kept++;
+    }
+    states = (state_t *)ctx_realloc(ctx, NULL, ((size_t)kept + 1U) * sizeof(state_t));
+    ok = states != NULL;
+    if (ok) {
+      for (size_t i = 0U; i < n; i++) {
+        state_t *state = &g->states[i];
+        if (map[i] == UINT32_MAX) {
+          ctx_free(ctx, state->edges);
+          continue;
+        }
+        uint32_t count = 0U;
+        for (uint32_t e = 0U; e < state->count; e++) {
+          if (map[state->edges[e].to] == UINT32_MAX) continue;
+          state->edges[count] = state->edges[e];
+          state->edges[count].to = map[state->edges[e].to];
+          count++;
+        }
+        state->count = count;
+        states[map[i]] = *state;
+      }
+      ctx_free(ctx, g->states);
+      g->states = states;
+      g->count = kept;
+      g->cap = (size_t)kept + 1U;
+      g->initial = map[g->initial];
+      graph_reduce_edges(g);
+    }
+  }
+  u32s_free(ctx, &order);
+  ctx_free(ctx, heads);
+  ctx_free(ctx, sources);
+  ctx_free(ctx, live);
+  ctx_free(ctx, map);
+  ctx_free(ctx, queue);
+  return ok && !failed(ctx);
+}
+
+/* Refuses when `count` subsets is past the guard (`guard_count`). */
+static bool guard(ctx_t *ctx, uint64_t count) {
+  return count - 1U > GUARD_THRESHOLD ? fail(ctx, F_RESOURCE) : true;
+}
+
+/* A walk over numbered subsets that builds a deterministic graph: the shared part of the determinization and of
+ * the counted repeats. */
+typedef struct {
+  interner_t subsets;
+  graph_t out;
+} walk_t;
+
+/* The number of the subset `key`, found or added under the guard; UINT32_MAX on a refusal. */
+static uint32_t walk_subset(ctx_t *ctx, walk_t *walk, const uint32_t *key, size_t len) {
+  uint32_t found = interner_find(&walk->subsets, key, len);
+  if (found != UINT32_MAX) return found;
+  /* Every subset found is visited later, so the visit's guard is applied now. */
+  if (!guard(ctx, (uint64_t)walk->subsets.count + 1U)) return UINT32_MAX;
+  uint32_t number = interner_add(ctx, &walk->subsets, key, len);
+  if (number == UINT32_MAX) return UINT32_MAX;
+  return graph_add_state(ctx, &walk->out, false) == UINT32_MAX ? UINT32_MAX : number;
+}
+
+/* Adds the edge `lo`..`hi` from `from` to `to`, joined to the one before it when that leads to `to` too. */
+static bool walk_edge(ctx_t *ctx, walk_t *walk, uint32_t from, uint32_t lo, uint32_t hi, uint32_t to) {
+  state_t *row = &walk->out.states[from];
+  if (row->count > 0U && row->edges[row->count - 1U].to == to && (uint32_t)row->edges[row->count - 1U].hi + 1U == lo) {
+    row->edges[row->count - 1U].hi = (uint16_t)hi;
+    return true;
+  }
+  return graph_add_edge(ctx, &walk->out, from, (uint16_t)lo, (uint16_t)hi, to);
+}
+
+typedef struct {
+  uint32_t at;     /* the unit where the edge starts, or one past where it ends */
+  uint32_t target; /* the state, and in the low bit whether the edge starts */
+} event_t;
+
+static int compare_event(const void *a, const void *b) {
+  const event_t *x = (const event_t *)a, *y = (const event_t *)b;
+  return x->at < y->at ? -1 : x->at > y->at ? 1 : 0;
+}
+
+/* The subset construction under the guard (`Graph::determinize`); nothing when the graph is flagged
+ * deterministic. The subset of no state is a subset like any other, and is dropped afterwards. */
+static bool graph_determinize(ctx_t *ctx, graph_t *g) {
+  if (g->deterministic) return true;
+  walk_t walk;
+  memset(&walk, 0, sizeof(walk));
+  event_t *events = NULL;
+  size_t event_cap = 0U;
+  u32s_t active = {NULL, 0U, 0U};
+  uint32_t *held = (uint32_t *)ctx_realloc(ctx, NULL, (g->count + 1U) * sizeof(uint32_t));
+  bool ok = held != NULL;
+  if (ok) memset(held, 0, (g->count + 1U) * sizeof(uint32_t));
+  uint32_t first = g->initial;
+  ok = ok && walk_subset(ctx, &walk, &first, 1U) != UINT32_MAX;
+  for (uint32_t cursor = 0U; ok && cursor < walk.subsets.count; cursor++) {
+    ok = guard(ctx, (uint64_t)cursor + 1U);
+    if (!ok) break;
+    size_t len;
+    const uint32_t *members = interner_key(&walk.subsets, cursor, &len);
+    size_t event_count = 0U;
+    bool accept = false;
+    for (size_t m = 0U; ok && m < len; m++) {
+      const state_t *state = &g->states[members[m]];
+      accept = accept || state->accept;
+      ok = reserve(ctx, &events, &event_cap, event_count + 2U * (size_t)state->count, sizeof(event_t));
+      for (uint32_t e = 0U; ok && e < state->count; e++) {
+        events[event_count++] = (event_t){state->edges[e].lo, state->edges[e].to << 1 | 1U};
+        events[event_count++] = (event_t){(uint32_t)state->edges[e].hi + 1U, state->edges[e].to << 1};
+      }
+    }
+    ok = ok && spend(ctx, (uint64_t)event_count + len + 1U);
+    if (!ok) break;
+    walk.out.states[cursor].accept = accept;
+    if (event_count > 1U) qsort(events, event_count, sizeof(event_t), compare_event);
+    /* Between two neighbouring ends of edges the successor is the same: the states held there. */
+    active.count = 0U;
+    size_t next_event = 0U;
+    uint32_t lo = 0U;
+    while (ok && lo < 65536U) {
+      for (; next_event < event_count && events[next_event].at == lo; next_event++) {
+        uint32_t target = events[next_event].target >> 1;
+        if ((events[next_event].target & 1U) != 0U) {
+          if (held[target]++ == 0U) ok = ok && u32s_push(ctx, &active, target);
+        } else {
+          held[target]--;
+        }
+      }
+      uint32_t end = next_event < event_count ? events[next_event].at : 65536U;
+      /* (A state held no more is dropped from the list here, and the list put in order.) */
+      size_t kept = 0U;
+      for (size_t i = 0U; i < active.count; i++) {
+        if (held[active.items[i]] != 0U) active.items[kept++] = active.items[i];
+      }
+      active.count = kept;
+      u32s_sort_unique(&active);
+      ok = ok && spend(ctx, (uint64_t)active.count + 1U);
+      uint32_t to = ok ? walk_subset(ctx, &walk, active.items, active.count) : UINT32_MAX;
+      ok = ok && to != UINT32_MAX && walk_edge(ctx, &walk, cursor, lo, end - 1U, to);
+      lo = end;
+    }
+    /* (Every start has met its end by 65536, so nothing is held now.) */
+    for (; next_event < event_count; next_event++) {
+      if ((events[next_event].target & 1U) == 0U) held[events[next_event].target >> 1]--;
+    }
+  }
+  ctx_free(ctx, events);
+  ctx_free(ctx, held);
+  u32s_free(ctx, &active);
+  interner_free(ctx, &walk.subsets);
+  if (!ok || failed(ctx)) {
+    graph_free(ctx, &walk.out);
+    return false;
+  }
+  graph_free(ctx, g);
+  *g = walk.out;
+  g->initial = 0U;
+  g->deterministic = true;
+  return graph_remove_dead(ctx, g);
+}
+
+/* --- Minimization (`minimize::refine`): the coarsest partition of a deterministic graph's states, with the
+ * missing edges read as edges to one dead state --- */
+
+typedef struct {
+  uint32_t source;
+  uint16_t lo;
+  uint16_t hi;
+} incoming_t;
+
+typedef struct {
+  uint32_t block;
+  uint32_t signature;
+  uint32_t source;
+} split_t;
+
+static int compare_incoming(const void *a, const void *b) {
+  const incoming_t *x = (const incoming_t *)a, *y = (const incoming_t *)b;
+  if (x->source != y->source) return x->source < y->source ? -1 : 1;
+  if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+  return x->hi < y->hi ? -1 : x->hi > y->hi ? 1 : 0;
+}
+
+static int compare_split(const void *a, const void *b) {
+  const split_t *x = (const split_t *)a, *y = (const split_t *)b;
+  if (x->block != y->block) return x->block < y->block ? -1 : 1;
+  if (x->signature != y->signature) return x->signature < y->signature ? -1 : 1;
+  return x->source < y->source ? -1 : x->source > y->source ? 1 : 0;
+}
+
+typedef struct {
+  u32s_t *blocks;
+  size_t block_count;
+  size_t block_cap;
+  uint32_t *membership;
+  u32s_t queue;
+} partition_t;
+
+static uint32_t partition_new_block(ctx_t *ctx, partition_t *p) {
+  if (!reserve(ctx, &p->blocks, &p->block_cap, p->block_count + 1U, sizeof(u32s_t))) return UINT32_MAX;
+  memset(&p->blocks[p->block_count], 0, sizeof(u32s_t));
+  uint32_t id = (uint32_t)p->block_count++;
+  return u32s_push(ctx, &p->queue, id) ? id : UINT32_MAX;
+}
+
+/* Expects the edges of every state in order and apart (as graph_remove_dead leaves them). */
+static bool graph_refine(ctx_t *ctx, graph_t *g) {
+  size_t n = g->count;
+  uint32_t dead = (uint32_t)n;
+  size_t total = 0U;
+  uint32_t *heads = (uint32_t *)ctx_realloc(ctx, NULL, (n + 3U) * sizeof(uint32_t));
+  incoming_t *incoming = NULL, *gathered = NULL;
+  size_t gathered_cap = 0U, split_cap = 0U;
+  split_t *splits = NULL;
+  uint32_t *mark = NULL;
+  u32s_t signature = {NULL, 0U, 0U}, rest = {NULL, 0U, 0U};
+  interner_t signatures;
+  partition_t p;
+  state_t *states = NULL;
+  memset(&signatures, 0, sizeof(signatures));
+  memset(&p, 0, sizeof(p));
+  bool ok = heads != NULL;
+  /* The edges into each state, the gaps of every state as edges into the dead one. */
+  for (int pass = 0; ok && pass < 2; pass++) {
+    if (pass == 1) {
+      for (size_t i = 2U; i < n + 3U; i++) heads[i] += heads[i - 1U];
+      total = heads[n + 2U];
+      incoming = (incoming_t *)ctx_realloc(ctx, NULL, (total + 1U) * sizeof(incoming_t));
+      ok = incoming != NULL;
+      if (!ok) break;
+    } else {
+      memset(heads, 0, (n + 3U) * sizeof(uint32_t));
+    }
+#define INCOMING(target, src, from, upto)                                                    \
+  do {                                                                                        \
+    if (pass == 0) {                                                                          \
+      heads[(target) + 2U]++;                                                                 \
+    } else {                                                                                  \
+      incoming[heads[(target) + 1U]++] = (incoming_t){(src), (uint16_t)(from), (uint16_t)(upto)}; \
+    }                                                                                         \
+  } while (0)
+    for (size_t i = 0U; i < n; i++) {
+      uint32_t cursor = 0U;
+      for (uint32_t e = 0U; e < g->states[i].count; e++) {
+        edge_t edge = g->states[i].edges[e];
+        if (cursor < edge.lo) INCOMING(dead, (uint32_t)i, cursor, (uint32_t)edge.lo - 1U);
+        INCOMING(edge.to, (uint32_t)i, edge.lo, edge.hi);
+        cursor = (uint32_t)edge.hi + 1U;
+      }
+      if (cursor < 65536U) INCOMING(dead, (uint32_t)i, cursor, 0xFFFFU);
+    }
+    INCOMING(dead, dead, 0U, 0xFFFFU);
+#undef INCOMING
+  }
+  ok = ok && spend(ctx, total + n);
+  p.membership = ok ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 1U) * sizeof(uint32_t)) : NULL;
+  mark = p.membership != NULL ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 1U) * sizeof(uint32_t)) : NULL;
+  ok = ok && mark != NULL;
+  if (ok) memset(mark, 0, (n + 1U) * sizeof(uint32_t));
+  /* The states that do not accept (the dead one among them), and those that do. */
+  for (int accepting = 0; ok && accepting < 2; accepting++) {
+    uint32_t block = UINT32_MAX;
+    for (uint32_t q = 0U; ok && q <= dead; q++) {
+      if ((q != dead && g->states[q].accept) != (accepting == 1)) continue;
+      if (block == UINT32_MAX) block = partition_new_block(ctx, &p);
+      ok = block != UINT32_MAX && u32s_push(ctx, &p.blocks[block], q);
+      if (ok) p.membership[q] = block;
+    }
+  }
+  for (size_t next = 0U; ok && next < p.queue.count; next++) {
+    uint32_t splitter = p.queue.items[next];
+    /* Every edge into the splitter, by its source: what tells the sources apart is over which units they lead
+     * into it. */
+    size_t count = 0U;
+    for (size_t m = 0U; ok && m < p.blocks[splitter].count; m++) {
+      uint32_t target = p.blocks[splitter].items[m];
+      size_t add = heads[target + 1U] - heads[target];
+      ok = reserve(ctx, &gathered, &gathered_cap, count + add, sizeof(incoming_t));
+      if (ok && add > 0U) memcpy(gathered + count, incoming + heads[target], add * sizeof(incoming_t));
+      count += add;
+    }
+    ok = ok && spend(ctx, 2U * (uint64_t)count + 1U);
+    if (!ok) break;
+    if (count > 1U) qsort(gathered, count, sizeof(incoming_t), compare_incoming);
+    interner_clear(&signatures);
+    size_t split_count = 0U;
+    for (size_t i = 0U; ok && i < count;) {
+      uint32_t source = gathered[i].source;
+      signature.count = 0U;
+      uint32_t lo = gathered[i].lo, hi = gathered[i].hi;
+      for (i++; ok && i < count && gathered[i].source == source; i++) {
+        if ((uint32_t)gathered[i].lo <= hi + 1U) {
+          if (gathered[i].hi > hi) hi = gathered[i].hi;
+        } else {
+          ok = u32s_push(ctx, &signature, lo << 16 | hi);
+          lo = gathered[i].lo;
+          hi = gathered[i].hi;
+        }
+      }
+      ok = ok && u32s_push(ctx, &signature, lo << 16 | hi);
+      if (!ok) break;
+      uint32_t id = interner_find(&signatures, signature.items, signature.count);
+      if (id == UINT32_MAX) id = interner_add(ctx, &signatures, signature.items, signature.count);
+      ok = id != UINT32_MAX && reserve(ctx, &splits, &split_cap, split_count + 1U, sizeof(split_t));
+      if (ok) splits[split_count++] = (split_t){p.membership[source], id, source};
+    }
+    if (!ok) break;
+    if (split_count > 1U) qsort(splits, split_count, sizeof(split_t), compare_split);
+    for (size_t start = 0U; ok && start < split_count;) {
+      uint32_t block = splits[start].block;
+      size_t end = start, groups = 0U;
+      for (; end < split_count && splits[end].block == block; end++) {
+        if (end == start || splits[end].signature != splits[end - 1U].signature) groups++;
+      }
+      size_t touched = end - start;
+      if (groups == 1U && touched == p.blocks[block].count) {
+        start = end;
+        continue;
+      }
+      /* The block falls apart: one piece per signature, and the states with no edge into the splitter. The
+       * largest piece stays the block; the others are new blocks, and splitters to come. */
+      ok = spend(ctx, (uint64_t)p.blocks[block].count + touched);
+      for (size_t i = start; i < end; i++) mark[splits[i].source] = 1U;
+      rest.count = 0U;
+      for (size_t m = 0U; ok && m < p.blocks[block].count; m++) {
+        if (mark[p.blocks[block].items[m]] == 0U) ok = u32s_push(ctx, &rest, p.blocks[block].items[m]);
+      }
+      for (size_t i = start; i < end; i++) mark[splits[i].source] = 0U;
+      size_t largest_start = start, largest_len = 0U;
+      for (size_t i = start; i < end;) {
+        size_t j = i;
+        while (j < end && splits[j].signature == splits[i].signature) j++;
+        if (j - i > largest_len) {
+          largest_len = j - i;
+          largest_start = i;
+        }
+        i = j;
+      }
+      bool rest_stays = rest.count > largest_len;
+      for (size_t i = start; ok && i < end;) {
+        size_t j = i;
+        while (j < end && splits[j].signature == splits[i].signature) j++;
+        if (rest_stays || i != largest_start) {
+          uint32_t fresh = partition_new_block(ctx, &p);
+          ok = fresh != UINT32_MAX;
+          for (size_t k = i; ok && k < j; k++) {
+            ok = u32s_push(ctx, &p.blocks[fresh], splits[k].source);
+            if (ok) p.membership[splits[k].source] = fresh;
+          }
+        }
+        i = j;
+      }
+      if (!ok) break;
+      if (rest_stays) {
+        p.blocks[block].count = 0U;
+        for (size_t m = 0U; ok && m < rest.count; m++) ok = u32s_push(ctx, &p.blocks[block], rest.items[m]);
+      } else {
+        p.blocks[block].count = 0U;
+        for (size_t k = largest_start; ok && k < largest_start + largest_len; k++) {
+          ok = u32s_push(ctx, &p.blocks[block], splits[k].source);
+        }
+        if (ok && rest.count > 0U) {
+          uint32_t fresh = partition_new_block(ctx, &p);
+          ok = fresh != UINT32_MAX;
+          for (size_t m = 0U; ok && m < rest.count; m++) {
+            ok = u32s_push(ctx, &p.blocks[fresh], rest.items[m]);
+            if (ok) p.membership[rest.items[m]] = fresh;
+          }
+        }
+      }
+      start = end;
+    }
+  }
+  /* One state per block, with the edges of any of its states. */
+  states = ok ? (state_t *)ctx_realloc(ctx, NULL, (p.block_count + 1U) * sizeof(state_t)) : NULL;
+  ok = ok && states != NULL;
+  if (ok) {
+    size_t edges = 0U;
+    for (size_t b = 0U; ok && b < p.block_count; b++) {
+      uint32_t member = p.blocks[b].items[0];
+      memset(&states[b], 0, sizeof(state_t));
+      if (member == dead) continue;
+      state_t *source = &g->states[member];
+      states[b] = *source;
+      source->edges = NULL;
+      source->count = 0U;
+      for (uint32_t e = 0U; e < states[b].count; e++) states[b].edges[e].to = p.membership[states[b].edges[e].to];
+      edges += states[b].count;
+    }
+    uint32_t initial = p.membership[g->initial];
+    bool deterministic = g->deterministic;
+    graph_free(ctx, g);
+    g->states = states;
+    g->count = p.block_count;
+    g->cap = p.block_count + 1U;
+    g->edge_count = edges;
+    g->initial = initial;
+    g->deterministic = deterministic;
+    states = NULL;
+  }
+  ctx_free(ctx, heads);
+  ctx_free(ctx, incoming);
+  ctx_free(ctx, gathered);
+  ctx_free(ctx, splits);
+  ctx_free(ctx, mark);
+  ctx_free(ctx, p.membership);
+  for (size_t b = 0U; b < p.block_count; b++) u32s_free(ctx, &p.blocks[b]);
+  ctx_free(ctx, p.blocks);
+  u32s_free(ctx, &p.queue);
+  u32s_free(ctx, &signature);
+  u32s_free(ctx, &rest);
+  interner_free(ctx, &signatures);
+  return ok && !failed(ctx) && graph_remove_dead(ctx, g);
+}
+
+/* `Graph::minimize`: determinize under the guard, then the least automaton of the language. */
+static bool graph_minimize(ctx_t *ctx, graph_t *g) {
+  return graph_determinize(ctx, g) && graph_remove_dead(ctx, g) && graph_refine(ctx, g);
+}
+
+/* --- The operations of the tree --- */
+
+/* The graph of `a`, a copy (`Automaton::expanded`). */
+static bool automaton_expand(ctx_t *ctx, const automaton_t *a, graph_t *out) {
+  return a->singleton ? graph_init_word(ctx, out, a->units, a->unit_count) : graph_clone(ctx, out, &a->graph);
+}
+
+/* A word longer than this, once it is a chain inside a graph that must be determinized, is refused by the guard:
+ * the subsets met while reading it each hold a state further along the chain than any before. It is refused
+ * without building the chain. */
+static bool word_passes_guard(ctx_t *ctx, const automaton_t *a) {
+  return a->singleton && a->unit_count > (size_t)GUARD_THRESHOLD + 1U ? fail(ctx, F_RESOURCE) : true;
+}
+
+static bool automaton_set_word(ctx_t *ctx, automaton_t *out, const uint16_t *units, size_t count) {
+  memset(out, 0, sizeof(*out));
+  out->singleton = true;
+  out->units = (uint16_t *)ctx_realloc(ctx, NULL, (count + 1U) * sizeof(uint16_t));
+  if (out->units == NULL) return false;
+  if (count > 0U) memcpy(out->units, units, count * sizeof(uint16_t));
+  out->unit_count = count;
+  return true;
+}
+
+/* `Automaton::range`. */
+static bool automaton_set_range(ctx_t *ctx, automaton_t *out, uint16_t lo, uint16_t hi) {
+  memset(out, 0, sizeof(*out));
+  if (lo > hi) return graph_init_empty(ctx, &out->graph);
+  if (lo == hi) return automaton_set_word(ctx, out, &lo, 1U);
+  out->graph.deterministic = true;
+  return graph_add_state(ctx, &out->graph, false) != UINT32_MAX &&
+         graph_add_state(ctx, &out->graph, true) != UINT32_MAX && graph_add_edge(ctx, &out->graph, 0U, lo, hi, 1U);
+}
+
+/* Whether `a` is a graph of no word. */
+static bool automaton_is_empty(ctx_t *ctx, const automaton_t *a, bool *empty) {
+  *empty = false;
+  if (a->singleton) return true;
+  u32s_t accepting = {NULL, 0U, 0U};
+  bool ok = graph_accepting(ctx, &a->graph, &accepting);
+  *empty = ok && accepting.count == 0U;
+  u32s_free(ctx, &accepting);
+  return ok;
+}
+
+/* `Automaton::concat`: the words of the items one after another. Items that are all words stay a word. */
+static bool automaton_concat(ctx_t *ctx, const automaton_t *items, size_t count, automaton_t *out) {
+  memset(out, 0, sizeof(*out));
+  bool words = true;
+  size_t length = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    words = words && items[i].singleton;
+    if (items[i].singleton) length += items[i].unit_count;
+  }
+  if (words) {
+    out->singleton = true;
+    out->units = (uint16_t *)ctx_realloc(ctx, NULL, (length + 1U) * sizeof(uint16_t));
+    if (out->units == NULL) return false;
+    for (size_t i = 0U; i < count; i++) {
+      if (items[i].unit_count > 0U) {
+        memcpy(out->units + out->unit_count, items[i].units, items[i].unit_count * sizeof(uint16_t));
+      }
+      out->unit_count += items[i].unit_count;
+    }
+    return true;
+  }
+  for (size_t i = 0U; i < count; i++) {
+    bool empty;
+    if (!automaton_is_empty(ctx, &items[i], &empty)) return false;
+    if (empty) return graph_init_empty(ctx, &out->graph);
+  }
+  for (size_t i = 0U; i < count; i++) {
+    if (!word_passes_guard(ctx, &items[i])) return false;
+  }
+  graph_t *result = &out->graph;
+  u32s_t accepting = {NULL, 0U, 0U}, next = {NULL, 0U, 0U};
+  bool ok = automaton_expand(ctx, &items[0], result) && graph_accepting(ctx, result, &accepting);
+  for (size_t i = 1U; ok && i < count; i++) {
+    graph_t graph;
+    ok = automaton_expand(ctx, &items[i], &graph);
+    /* (The automaton of the empty word alone adds nothing.) */
+    if (ok && !(graph.states[graph.initial].accept && graph.states[graph.initial].count == 0U)) {
+      uint32_t offset = graph_append(ctx, result, &graph);
+      ok = offset != UINT32_MAX && graph_accepting(ctx, &graph, &next);
+      for (size_t k = 0U; ok && k < next.count; k++) next.items[k] += offset;
+      uint32_t initial = graph.initial + offset;
+      for (size_t k = 0U; ok && k < accepting.count; k++) {
+        uint32_t q = accepting.items[k];
+        result->states[q].accept = false;
+        ok = graph_copy_edges(ctx, result, q, initial);
+        if (ok && result->states[q].accept) ok = u32s_push(ctx, &next, q);
+      }
+      u32s_t swap = accepting;
+      accepting = next;
+      next = swap;
+    }
+    graph_free(ctx, &graph);
+  }
+  result->deterministic = false;
+  u32s_free(ctx, &accepting);
+  u32s_free(ctx, &next);
+  return ok;
+}
+
+/* `Automaton::collection_union`: a new initial state with the edges of every item's. */
+static bool automaton_union(ctx_t *ctx, const automaton_t *items, size_t count, automaton_t *out) {
+  memset(out, 0, sizeof(*out));
+  graph_t *result = &out->graph;
+  bool ok = graph_init_empty(ctx, result);
+  for (size_t i = 0U; ok && i < count; i++) {
+    bool empty;
+    ok = automaton_is_empty(ctx, &items[i], &empty);
+    if (!ok || empty) continue;
+    graph_t graph;
+    ok = word_passes_guard(ctx, &items[i]) && automaton_expand(ctx, &items[i], &graph);
+    if (!ok) break;
+    uint32_t offset = graph_append(ctx, result, &graph);
+    ok = offset != UINT32_MAX && graph_copy_edges(ctx, result, 0U, graph.initial + offset);
+    graph_free(ctx, &graph);
+  }
+  result->deterministic = false;
+  return ok;
+}
+
+/* `Automaton::optional` and `Automaton::star`: a new initial state that accepts. */
+static bool automaton_optional(ctx_t *ctx, const automaton_t *item, bool star, automaton_t *out) {
+  memset(out, 0, sizeof(*out));
+  graph_t *graph = &out->graph;
+  u32s_t accepting = {NULL, 0U, 0U};
+  bool ok = word_passes_guard(ctx, item) && automaton_expand(ctx, item, graph);
+  ok = ok && (!star || graph_accepting(ctx, graph, &accepting));
+  uint32_t initial = ok ? graph_add_state(ctx, graph, star) : UINT32_MAX;
+  ok = ok && initial != UINT32_MAX && graph_copy_edges(ctx, graph, initial, graph->initial);
+  if (ok) graph->states[initial].accept = true;
+  for (size_t k = 0U; ok && k < accepting.count; k++) ok = graph_copy_edges(ctx, graph, accepting.items[k], initial);
+  if (ok) graph->initial = initial;
+  graph->deterministic = false;
+  u32s_free(ctx, &accepting);
+  return ok;
+}
+
+/* The ends of the edges of `sources` (and unit 0), in order: between two of them no edge starts or stops. */
+static bool graph_points(ctx_t *ctx, const graph_t *g, const uint32_t *sources, size_t count, u32s_t *out) {
+  out->count = 0U;
+  bool ok = u32s_push(ctx, out, 0U);
+  for (size_t i = 0U; ok && i < count; i++) {
+    const state_t *state = &g->states[sources[i]];
+    ok = spend(ctx, (uint64_t)state->count + 1U);
+    for (uint32_t e = 0U; ok && e < state->count; e++) {
+      ok = u32s_push(ctx, out, state->edges[e].lo);
+      if (ok && state->edges[e].hi < 0xFFFFU) ok = u32s_push(ctx, out, (uint32_t)state->edges[e].hi + 1U);
+    }
+  }
+  if (ok) u32s_sort_unique(out);
+  return ok;
+}
+
+/* The state `unit` leads to from `state`, or UINT32_MAX (the first edge that holds the unit). */
+static uint32_t graph_target(const graph_t *g, uint32_t state, uint32_t unit) {
+  const state_t *row = &g->states[state];
+  for (uint32_t e = 0U; e < row->count; e++) {
+    if (row->edges[e].lo <= unit && unit <= row->edges[e].hi) return row->edges[e].to;
+  }
+  return UINT32_MAX;
+}
+
+/* `Automaton::complement`: every word the item does not hold. */
+static bool automaton_complement(ctx_t *ctx, const automaton_t *item, automaton_t *out) {
+  memset(out, 0, sizeof(*out));
+  graph_t *graph = &out->graph;
+  u32s_t reachable = {NULL, 0U, 0U}, points = {NULL, 0U, 0U};
+  /* (The item is a class's member or a shorthand: never a long word.) */
+  bool ok = automaton_expand(ctx, item, graph) && graph_determinize(ctx, graph);
+  ok = ok && graph_reachable(ctx, graph, &reachable) &&
+       graph_points(ctx, graph, reachable.items, reachable.count, &points);
+  size_t old_count = graph->count;
+  uint32_t sink = UINT32_MAX;
+  size_t gaps = 0U;
+  for (size_t i = 0U; ok && i < old_count; i++) {
+    /* (The edges added here lead to the sink, which no point of the old edges is taken from.) */
+    uint32_t edge_count = graph->states[i].count;
+    ok = spend(ctx, (uint64_t)points.count * ((uint64_t)edge_count + 1U));
+    for (size_t n = 0U; ok && n < points.count; n++) {
+      uint32_t lo = points.items[n];
+      bool covered = false;
+      for (uint32_t e = 0U; e < edge_count && !covered; e++) {
+        covered = graph->states[i].edges[e].lo <= lo && lo <= graph->states[i].edges[e].hi;
+      }
+      if (covered) continue;
+      if (++gaps > COMPLEMENT_EDGES) {
+        ok = fail(ctx, F_INCONCLUSIVE);
+        break;
+      }
+      if (sink == UINT32_MAX) {
+        if (old_count + 1U > PRODUCT_STATES) {
+          ok = fail(ctx, F_INCONCLUSIVE);
+          break;
+        }
+        sink = graph_add_state(ctx, graph, false);
+        ok = sink != UINT32_MAX && graph_add_edge(ctx, graph, sink, 0U, 0xFFFFU, sink);
+        if (!ok) break;
+      }
+      uint32_t hi = n + 1U < points.count ? points.items[n + 1U] - 1U : 0xFFFFU;
+      ok = graph_add_edge(ctx, graph, (uint32_t)i, (uint16_t)lo, (uint16_t)hi, sink);
+    }
+  }
+  for (size_t i = 0U; ok && i < graph->count; i++) graph->states[i].accept = !graph->states[i].accept;
+  u32s_free(ctx, &reachable);
+  u32s_free(ctx, &points);
+  return ok && graph_remove_dead(ctx, graph);
+}
+
+/* Whether the deterministic `g` holds the word. */
+static bool graph_contains(const graph_t *g, const uint16_t *units, size_t count) {
+  uint32_t state = g->initial;
+  for (size_t i = 0U; i < count; i++) {
+    state = graph_target(g, state, units[i]);
+    if (state == UINT32_MAX) return false;
+  }
+  return g->states[state].accept;
+}
+
+/* `Automaton::intersection`: the words both hold. */
+static bool automaton_intersection(ctx_t *ctx, const automaton_t *a, const automaton_t *b, automaton_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!a->singleton && b->singleton) {
+    const automaton_t *swap = a;
+    a = b;
+    b = swap;
+  }
+  if (a->singleton) {
+    bool held = b->singleton ? a->unit_count == b->unit_count &&
+                                   (a->unit_count == 0U ||
+                                    memcmp(a->units, b->units, a->unit_count * sizeof(uint16_t)) == 0)
+                             : graph_contains(&b->graph, a->units, a->unit_count);
+    return held ? automaton_set_word(ctx, out, a->units, a->unit_count) : graph_init_empty(ctx, &out->graph);
+  }
+  const graph_t *left = &a->graph, *right = &b->graph;
+  if (!left->deterministic || !right->deterministic) return fail(ctx, F_INCONCLUSIVE);
+  walk_t walk;
+  memset(&walk, 0, sizeof(walk));
+  uint32_t pair[2] = {left->initial, right->initial};
+  bool ok = interner_add(ctx, &walk.subsets, pair, 2U) != UINT32_MAX &&
+            graph_add_state(ctx, &walk.out, false) != UINT32_MAX;
+  for (uint32_t cursor = 0U; ok && cursor < walk.subsets.count; cursor++) {
+    size_t len;
+    const uint32_t *at = interner_key(&walk.subsets, cursor, &len);
+    uint32_t x_state = at[0], y_state = at[1];
+    const state_t *x_row = &left->states[x_state], *y_row = &right->states[y_state];
+    walk.out.states[cursor].accept = x_row->accept && y_row->accept;
+    ok = spend(ctx, (uint64_t)x_row->count * y_row->count + 1U);
+    for (uint32_t x = 0U; ok && x < x_row->count; x++) {
+      for (uint32_t y = 0U; ok && y < y_row->count; y++) {
+        uint16_t lo = x_row->edges[x].lo > y_row->edges[y].lo ? x_row->edges[x].lo : y_row->edges[y].lo;
+        uint16_t hi = x_row->edges[x].hi < y_row->edges[y].hi ? x_row->edges[x].hi : y_row->edges[y].hi;
+        if (lo > hi) continue;
+        pair[0] = x_row->edges[x].to;
+        pair[1] = y_row->edges[y].to;
+        uint32_t to = interner_find(&walk.subsets, pair, 2U);
+        if (to == UINT32_MAX) {
+          if ((size_t)walk.subsets.count + 1U > PRODUCT_STATES) {
+            ok = fail(ctx, F_INCONCLUSIVE);
+            break;
+          }
+          to = interner_add(ctx, &walk.subsets, pair, 2U);
+          ok = to != UINT32_MAX && graph_add_state(ctx, &walk.out, false) != UINT32_MAX;
+        }
+        ok = ok && graph_add_edge(ctx, &walk.out, cursor, lo, hi, to);
+      }
+    }
+  }
+  interner_free(ctx, &walk.subsets);
+  out->graph = walk.out;
+  out->graph.initial = 0U;
+  out->graph.deterministic = true;
+  return ok && graph_remove_dead(ctx, &out->graph);
+}
+
+/* --- Counted repeats, without unfolding (`symbolic::bounded`, `minimum::compile`) ---
+ *
+ * A subset of the unfolded automaton is written as: its kind, the number of pairs, the pairs, and for `{n,}` the
+ * states of the unbounded tail (in order). The pairs are (state, the first copy the state is in) in a nullable
+ * item, where a state in copy k is in every later copy too, or (copy, state) otherwise. */
+
+enum { KEY_ROOT = 0, KEY_NONE = 1, KEY_NULLABLE = 2, KEY_INDEXED = 3 };
+
+typedef struct {
+  const graph_t *child;
+  bool unbounded; /* `{min,}`: copies past `min` are the tail */
+  uint32_t min;
+  uint32_t max;
+  uint32_t bound; /* the copies that are told apart: max, or min when unbounded */
+  u32s_t next;    /* the key being built */
+  u32s_t pairs;   /* its pairs, as uint64 halves: two entries each */
+  u32s_t tail;
+  u32s_t sources;
+  u32s_t points;
+} counted_t;
+
+static int compare_pair(const void *a, const void *b) {
+  const uint32_t *x = (const uint32_t *)a, *y = (const uint32_t *)b;
+  if (x[0] != y[0]) return x[0] < y[0] ? -1 : 1;
+  return x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : 0;
+}
+
+static bool pairs_push(ctx_t *ctx, u32s_t *pairs, uint32_t a, uint32_t b) {
+  return u32s_push(ctx, pairs, a) && u32s_push(ctx, pairs, b);
+}
+
+/* Sorts the pairs and keeps, of those with the same first half, only the least (`lower`'s map) or, with
+ * `whole`, drops only exact repeats. */
+static void pairs_settle(u32s_t *pairs, bool whole) {
+  size_t count = pairs->count / 2U;
+  if (count > 1U) qsort(pairs->items, count, 2U * sizeof(uint32_t), compare_pair);
+  size_t kept = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    uint32_t a = pairs->items[2U * i], b = pairs->items[2U * i + 1U];
+    if (kept > 0U && pairs->items[2U * kept - 2U] == a && (!whole || pairs->items[2U * kept - 1U] == b)) continue;
+    pairs->items[2U * kept] = a;
+    pairs->items[2U * kept + 1U] = b;
+    kept++;
+  }
+  pairs->count = 2U * kept;
+}
+
+static bool counted_accepts(const counted_t *c, const uint32_t *key, size_t len) {
+  const graph_t *child = c->child;
+  uint32_t kind = key[0], pair_count = key[1];
+  const uint32_t *pairs = key + 2U;
+  for (size_t i = 2U + 2U * (size_t)pair_count; i < len; i++) {
+    if (child->states[key[i]].accept) return true;
+  }
+  bool nullable = child->states[child->initial].accept;
+  switch (kind) {
+    case KEY_ROOT:
+      return c->min == 0U || nullable;
+    case KEY_NULLABLE:
+      for (uint32_t i = 0U; i < pair_count; i++) {
+        if (pairs[2U * i + 1U] < c->bound && child->states[pairs[2U * i]].accept) return true;
+      }
+      return false;
+    case KEY_INDEXED:
+      for (uint32_t i = 0U; i < pair_count; i++) {
+        uint32_t copy = pairs[2U * i];
+        if (!child->states[pairs[2U * i + 1U]].accept) continue;
+        if (c->unbounded ? copy + 1U == c->min : (c->min == 0U || copy >= c->min - 1U)) return true;
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
+/* The states whose edges decide where the key goes. */
+static bool counted_points(ctx_t *ctx, counted_t *c, const uint32_t *key, size_t len) {
+  uint32_t kind = key[0], pair_count = key[1];
+  const uint32_t *pairs = key + 2U;
+  c->sources.count = 0U;
+  bool ok = u32s_push(ctx, &c->sources, c->child->initial);
+  for (size_t i = 2U + 2U * (size_t)pair_count; ok && i < len; i++) ok = u32s_push(ctx, &c->sources, key[i]);
+  for (uint32_t i = 0U; ok && i < pair_count; i++) {
+    if (kind == KEY_NULLABLE && pairs[2U * i + 1U] < c->bound) ok = u32s_push(ctx, &c->sources, pairs[2U * i]);
+    if (kind == KEY_INDEXED) ok = u32s_push(ctx, &c->sources, pairs[2U * i + 1U]);
+  }
+  if (ok) u32s_sort_unique(&c->sources);
+  return ok && graph_points(ctx, c->child, c->sources.items, c->sources.count, &c->points);
+}
+
+/* The key reached from `key` over `unit`, into c->next (`Subset::next`, `Key::next`). */
+static bool counted_next(ctx_t *ctx, counted_t *c, const uint32_t *key, size_t len, uint32_t unit) {
+  const graph_t *child = c->child;
+  uint32_t kind = key[0], pair_count = key[1];
+  const uint32_t *pairs = key + 2U;
+  uint32_t start_target = graph_target(child, child->initial, unit);
+  uint32_t next_kind = kind;
+  bool ok = spend(ctx, len + 1U);
+  c->pairs.count = 0U;
+  c->tail.count = 0U;
+  for (size_t i = 2U + 2U * (size_t)pair_count; ok && i < len; i++) {
+    uint32_t to = graph_target(child, key[i], unit);
+    if (to != UINT32_MAX) ok = u32s_push(ctx, &c->tail, to);
+    if (ok && child->states[key[i]].accept && start_target != UINT32_MAX) ok = u32s_push(ctx, &c->tail, start_target);
+  }
+  if (kind == KEY_ROOT && c->unbounded) {
+    if (ok && start_target != UINT32_MAX) ok = u32s_push(ctx, &c->tail, start_target);
+    if (c->min == 0U) {
+      next_kind = KEY_NONE;
+    } else {
+      /* (A root with a minimum is the root of a nullable item.) */
+      next_kind = KEY_NULLABLE;
+      if (ok && start_target != UINT32_MAX) ok = pairs_push(ctx, &c->pairs, start_target, 0U);
+    }
+  } else if (kind == KEY_ROOT) {
+    bool nullable = child->states[child->initial].accept;
+    next_kind = nullable ? KEY_NULLABLE : KEY_INDEXED;
+    if (ok && start_target != UINT32_MAX) {
+      ok = nullable ? pairs_push(ctx, &c->pairs, start_target, 0U) : pairs_push(ctx, &c->pairs, 0U, start_target);
+    }
+  } else if (kind == KEY_NULLABLE) {
+    uint32_t first_accept = c->bound;
+    for (uint32_t i = 0U; ok && i < pair_count; i++) {
+      uint32_t q = pairs[2U * i], first = pairs[2U * i + 1U];
+      uint32_t to = graph_target(child, q, unit);
+      if (to != UINT32_MAX && first < c->bound) ok = pairs_push(ctx, &c->pairs, to, first);
+      if (child->states[q].accept && first < first_accept) first_accept = first;
+    }
+    if (ok && first_accept < c->bound && start_target != UINT32_MAX) {
+      if (first_accept + 1U < c->bound) ok = pairs_push(ctx, &c->pairs, start_target, first_accept + 1U);
+      if (ok && c->unbounded) ok = u32s_push(ctx, &c->tail, start_target);
+    }
+    pairs_settle(&c->pairs, false);
+  } else if (kind == KEY_INDEXED) {
+    for (uint32_t i = 0U; ok && i < pair_count; i++) {
+      uint32_t copy = pairs[2U * i], q = pairs[2U * i + 1U];
+      uint32_t to = graph_target(child, q, unit);
+      if (to != UINT32_MAX) ok = pairs_push(ctx, &c->pairs, copy, to);
+      if (!ok || !child->states[q].accept || start_target == UINT32_MAX) continue;
+      if (copy + 1U < c->bound) {
+        ok = pairs_push(ctx, &c->pairs, copy + 1U, start_target);
+      } else if (c->unbounded) {
+        ok = u32s_push(ctx, &c->tail, start_target);
+      }
+    }
+    pairs_settle(&c->pairs, true);
+  }
+  if (!ok) return false;
+  u32s_sort_unique(&c->tail);
+  c->next.count = 0U;
+  ok = u32s_push(ctx, &c->next, next_kind) && u32s_push(ctx, &c->next, (uint32_t)(c->pairs.count / 2U));
+  for (size_t i = 0U; ok && i < c->pairs.count; i++) ok = u32s_push(ctx, &c->next, c->pairs.items[i]);
+  for (size_t i = 0U; ok && i < c->tail.count; i++) ok = u32s_push(ctx, &c->next, c->tail.items[i]);
+  return ok;
+}
+
+/* `item{min,max}` (or `item{min,}` when `unbounded`), minimized. `child` is the item's graph, taken over. */
+static bool automaton_counted(ctx_t *ctx, graph_t *child, bool unbounded, uint32_t min, uint32_t max,
+                              automaton_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!child->deterministic) return fail(ctx, F_INCONCLUSIVE);
+  u32s_t accepting = {NULL, 0U, 0U};
+  if (!graph_accepting(ctx, child, &accepting)) return false;
+  bool no_word = accepting.count == 0U;
+  u32s_free(ctx, &accepting);
+  if (unbounded) {
+    if (min > 0U && no_word) return graph_init_empty(ctx, &out->graph);
+  } else {
+    if (min > max) return graph_init_empty(ctx, &out->graph);
+    if (max == 0U) return automaton_set_word(ctx, out, NULL, 0U);
+    if (min == 1U && max == 1U) {
+      out->graph = *child;
+      memset(child, 0, sizeof(*child));
+      return graph_minimize(ctx, &out->graph);
+    }
+    if (min > 1U && min == max && no_word) return graph_init_empty(ctx, &out->graph);
+  }
+  counted_t c;
+  memset(&c, 0, sizeof(c));
+  c.child = child;
+  c.unbounded = unbounded;
+  c.min = min;
+  c.max = max;
+  c.bound = unbounded ? min : max;
+  walk_t walk;
+  memset(&walk, 0, sizeof(walk));
+  uint32_t first[4] = {KEY_ROOT, 0U, 0U, 0U};
+  size_t first_len = 2U;
+  if (!(min == 0U || child->states[child->initial].accept)) {
+    first[0] = KEY_INDEXED;
+    first[1] = 1U;
+    first[2] = 0U;
+    first[3] = child->initial;
+    first_len = 4U;
+  }
+  u32s_t current = {NULL, 0U, 0U};
+  bool ok = walk_subset(ctx, &walk, first, first_len) != UINT32_MAX;
+  for (uint32_t cursor = 0U; ok && cursor < walk.subsets.count; cursor++) {
+    ok = guard(ctx, (uint64_t)cursor + 1U);
+    if (!ok) break;
+    /* (A copy: the set's pool moves as keys are added.) */
+    size_t len;
+    const uint32_t *stored = interner_key(&walk.subsets, cursor, &len);
+    current.count = 0U;
+    ok = reserve(ctx, &current.items, &current.cap, len, sizeof(uint32_t));
+    if (!ok) break;
+    memcpy(current.items, stored, len * sizeof(uint32_t));
+    walk.out.states[cursor].accept = counted_accepts(&c, current.items, len);
+    ok = counted_points(ctx, &c, current.items, len);
+    for (size_t i = 0U; ok && i < c.points.count; i++) {
+      uint32_t lo = c.points.items[i];
+      ok = counted_next(ctx, &c, current.items, len, lo);
+      uint32_t to = ok ? walk_subset(ctx, &walk, c.next.items, c.next.count) : UINT32_MAX;
+      uint32_t hi = i + 1U < c.points.count ? c.points.items[i + 1U] - 1U : 0xFFFFU;
+      ok = ok && to != UINT32_MAX && walk_edge(ctx, &walk, cursor, lo, hi, to);
+    }
+  }
+  u32s_free(ctx, &current);
+  u32s_free(ctx, &c.next);
+  u32s_free(ctx, &c.pairs);
+  u32s_free(ctx, &c.tail);
+  u32s_free(ctx, &c.sources);
+  u32s_free(ctx, &c.points);
+  interner_free(ctx, &walk.subsets);
+  out->graph = walk.out;
+  out->graph.initial = 0U;
+  out->graph.deterministic = true;
+  return ok && graph_minimize(ctx, &out->graph);
+}
+
+/* --- The literal as a tree (`reader.rs`) --- */
+
+typedef enum {
+  A_EMPTY,
+  A_ANY,
+  A_LITERAL,
+  A_STRING,
+  A_RANGE,
+  A_UNION,
+  A_CONCAT,
+  A_INTERSECTION,
+  A_COMPLEMENT,
+  A_OPTIONAL,
+  A_STAR,
+  A_MINIMUM,
+  A_BOUNDED
+} ast_kind_t;
+
+typedef struct {
+  uint8_t kind;
+  uint16_t lo; /* LITERAL: the unit; RANGE: its ends */
+  uint16_t hi;
+  uint32_t min;
+  uint32_t max;
+  uint32_t a; /* the children; STRING: where its units start, and how many */
+  uint32_t b;
+} ast_t;
+
+typedef struct {
+  uint32_t frame_start;  /* where the frame's branches start on the stack */
+  uint32_t concat_start; /* where the items of the branch being read start */
+} frame_t;
+
+typedef struct {
+  ctx_t *ctx;
+  const uint16_t *units;
+  size_t count;
+  size_t at;
+  bool ignore_case;
+  ast_t *nodes;
+  size_t node_count;
+  size_t node_cap;
+  uint16_t *pool;
+  size_t pool_len;
+  size_t pool_cap;
+  u32s_t stack;
+  frame_t *frames;
+  size_t frame_count;
+  size_t frame_cap;
+} reader_t;
+
+#define NO_NODE UINT32_MAX
+
+static uint32_t ast_new(reader_t *r, ast_kind_t kind, uint32_t a, uint32_t b) {
+  if (r->node_count >= UINT32_MAX - 1U) {
+    fail(r->ctx, F_ALLOCATION);
+    return NO_NODE;
+  }
+  if (!reserve(r->ctx, &r->nodes, &r->node_cap, r->node_count + 1U, sizeof(ast_t))) return NO_NODE;
+  ast_t *node = &r->nodes[r->node_count];
+  memset(node, 0, sizeof(*node));
+  node->kind = (uint8_t)kind;
+  node->a = a;
+  node->b = b;
+  return (uint32_t)r->node_count++;
+}
+
+static uint32_t ast_literal(reader_t *r, uint16_t unit) {
+  uint32_t node = ast_new(r, A_LITERAL, 0U, 0U);
+  if (node != NO_NODE) r->nodes[node].lo = unit;
+  return node;
+}
+
+static uint32_t ast_range(reader_t *r, uint16_t lo, uint16_t hi) {
+  uint32_t node = ast_new(r, A_RANGE, 0U, 0U);
+  if (node != NO_NODE) {
+    r->nodes[node].lo = lo;
+    r->nodes[node].hi = hi;
+  }
+  return node;
+}
+
+/* A node of two children, NO_NODE when either is. */
+static uint32_t ast_pair(reader_t *r, ast_kind_t kind, uint32_t a, uint32_t b) {
+  return a == NO_NODE || b == NO_NODE ? NO_NODE : ast_new(r, kind, a, b);
+}
+
+static uint32_t ast_one(reader_t *r, ast_kind_t kind, uint32_t a) {
+  return a == NO_NODE ? NO_NODE : ast_new(r, kind, a, NO_NODE);
+}
+
+static bool java_alphabetic(uint16_t unit) {
+  size_t lo = 0U, hi = sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]);
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2U;
+    if (kFemuRtdbRulesJavaAlphabetic[mid].b < unit) {
+      lo = mid + 1U;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]) &&
+         kFemuRtdbRulesJavaAlphabetic[lo].a <= unit;
+}
+
+static uint16_t java_mapped(const femu_rtdb_rules_unit_pair_t *table, size_t count, uint16_t unit) {
+  size_t lo = 0U, hi = count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2U;
+    if (table[mid].a < unit) {
+      lo = mid + 1U;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < count && table[lo].a == unit ? table[lo].b : unit;
+}
+
+static uint16_t java_lower(uint16_t unit) {
+  return java_mapped(kFemuRtdbRulesJavaLower, sizeof(kFemuRtdbRulesJavaLower) / sizeof(kFemuRtdbRulesJavaLower[0]),
+                     unit);
+}
+
+static uint16_t java_upper(uint16_t unit) {
+  return java_mapped(kFemuRtdbRulesJavaUpper, sizeof(kFemuRtdbRulesJavaUpper) / sizeof(kFemuRtdbRulesJavaUpper[0]),
+                     unit);
+}
+
+/* A character of the literal: with `i`, a letter is its lower and its upper case (`Ast::ascii_char`). */
+static uint32_t mode_char(reader_t *r, uint16_t unit) {
+  if (r->ignore_case && java_alphabetic(unit)) {
+    return ast_pair(r, A_UNION, ast_literal(r, java_lower(unit)), ast_literal(r, java_upper(unit)));
+  }
+  return ast_literal(r, unit);
+}
+
+/* A range of a class: with `i`, the runs of letters in it mapped to both cases, each run from the range's first
+ * unit, as the official emulator builds it (`Ast::ascii_range`). */
+static uint32_t mode_range(reader_t *r, uint16_t lo, uint16_t hi) {
+  if (!r->ignore_case) return ast_range(r, lo, hi);
+  /* (The official emulator's loop over the units never ends there.) */
+  if (hi == 0xFFFFU) {
+    fail(r->ctx, F_NONTERMINATING);
+    return NO_NODE;
+  }
+  uint32_t result = ast_new(r, A_EMPTY, NO_NODE, NO_NODE);
+  bool alphabetic = java_alphabetic(lo);
+  for (uint32_t unit = lo; result != NO_NODE && unit <= hi; unit++) {
+    bool next = java_alphabetic((uint16_t)unit);
+    if (next == alphabetic && unit != hi) continue;
+    uint16_t end = unit == hi ? (uint16_t)unit : (uint16_t)(unit - 1U);
+    uint32_t part = alphabetic ? ast_pair(r, A_UNION, ast_range(r, java_lower(lo), java_lower(end)),
+                                          ast_range(r, java_upper(lo), java_upper(end)))
+                               : ast_range(r, lo, end);
+    result = ast_pair(r, A_UNION, result, part);
+    alphabetic = next;
+  }
+  return result;
+}
+
+static bool ast_simple(const reader_t *r, uint32_t node) {
+  return r->nodes[node].kind == A_LITERAL || r->nodes[node].kind == A_STRING;
+}
+
+static bool pool_push_node(reader_t *r, uint32_t node) {
+  const ast_t *from = &r->nodes[node];
+  size_t count = from->kind == A_LITERAL ? 1U : from->b;
+  if (!reserve(r->ctx, &r->pool, &r->pool_cap, r->pool_len + count + 1U, sizeof(uint16_t))) return false;
+  if (from->kind == A_LITERAL) {
+    r->pool[r->pool_len++] = from->lo;
+  } else {
+    memmove(r->pool + r->pool_len, r->pool + from->a, count * sizeof(uint16_t));
+    r->pool_len += count;
+  }
+  return true;
+}
+
+/* The units of two simple nodes as one string (`string_join`). */
+static uint32_t string_join(reader_t *r, uint32_t a, uint32_t b) {
+  if (a == NO_NODE || b == NO_NODE) return NO_NODE;
+  if (r->pool_len > UINT32_MAX / 2U) {
+    fail(r->ctx, F_ALLOCATION);
+    return NO_NODE;
+  }
+  if (r->nodes[a].kind == A_STRING && (size_t)r->nodes[a].a + r->nodes[a].b == r->pool_len) {
+    /* The left string ends the pool: it grows in place. */
+    size_t before = r->pool_len;
+    if (!pool_push_node(r, b)) return NO_NODE;
+    r->nodes[a].b += (uint32_t)(r->pool_len - before);
+    return a;
+  }
+  size_t start = r->pool_len;
+  if (!pool_push_node(r, a) || !pool_push_node(r, b)) return NO_NODE;
+  uint32_t node = ast_new(r, A_STRING, (uint32_t)start, (uint32_t)(r->pool_len - start));
+  return node;
+}
+
+/* `concat` of reader.rs: two nodes in a row, strings joined across the edge of a concatenation. */
+static uint32_t ast_concat(reader_t *r, uint32_t a, uint32_t b) {
+  if (a == NO_NODE || b == NO_NODE) return NO_NODE;
+  if (ast_simple(r, a) && ast_simple(r, b)) return string_join(r, a, b);
+  if (r->nodes[a].kind == A_CONCAT && ast_simple(r, r->nodes[a].b) && ast_simple(r, b)) {
+    uint32_t joined = string_join(r, r->nodes[a].b, b);
+    if (joined == NO_NODE) return NO_NODE;
+    r->nodes[a].b = joined;
+    return a;
+  }
+  if (r->nodes[b].kind == A_CONCAT && ast_simple(r, a) && ast_simple(r, r->nodes[b].a)) {
+    uint32_t joined = string_join(r, a, r->nodes[b].a);
+    if (joined == NO_NODE) return NO_NODE;
+    r->nodes[b].a = joined;
+    return b;
+  }
+  return ast_new(r, A_CONCAT, a, b);
+}
+
+static bool peek_is(const reader_t *r, uint16_t unit) { return r->at < r->count && r->units[r->at] == unit; }
+
+static bool take(reader_t *r, uint16_t unit) {
+  if (!peek_is(r, unit)) return false;
+  r->at++;
+  return true;
+}
+
+/* The next unit, or a syntax failure at the end (`*ok` false). */
+static uint16_t next_unit(reader_t *r, bool *ok) {
+  if (r->at >= r->count) {
+    *ok = fail(r->ctx, F_SYNTAX);
+    return 0U;
+  }
+  return r->units[r->at++];
+}
+
+static bool is_digit(const reader_t *r) { return r->at < r->count && r->units[r->at] >= '0' && r->units[r->at] <= '9'; }
+
+/* A count of `{}`: Java's int. */
+static bool read_count(reader_t *r, uint32_t *out) {
+  if (!is_digit(r)) return fail(r->ctx, F_SYNTAX);
+  uint64_t value = 0U;
+  for (; is_digit(r); r->at++) {
+    value = value * 10U + (uint64_t)(r->units[r->at] - '0');
+    if (value > 0x7FFFFFFFU) return fail(r->ctx, F_SYNTAX);
+  }
+  *out = (uint32_t)value;
+  return true;
+}
+
+/* The repeat operators after `tree`. */
+static uint32_t read_repeat(reader_t *r, uint32_t tree) {
+  while (tree != NO_NODE) {
+    if (take(r, '?')) {
+      tree = ast_one(r, A_OPTIONAL, tree);
+    } else if (take(r, '*')) {
+      tree = ast_one(r, A_STAR, tree);
+    } else if (take(r, '+')) {
+      tree = ast_one(r, A_MINIMUM, tree);
+      if (tree != NO_NODE) r->nodes[tree].min = 1U;
+    } else if (take(r, '{')) {
+      uint32_t min = 0U, max = 0U;
+      bool bounded = true;
+      if (!read_count(r, &min)) return NO_NODE;
+      max = min;
+      if (take(r, ',')) {
+        if (is_digit(r)) {
+          if (!read_count(r, &max)) return NO_NODE;
+        } else {
+          bounded = false;
+        }
+      }
+      if (!take(r, '}')) {
+        fail(r->ctx, F_SYNTAX);
+        return NO_NODE;
+      }
+      tree = ast_one(r, bounded ? A_BOUNDED : A_MINIMUM, tree);
+      if (tree != NO_NODE) {
+        r->nodes[tree].min = min;
+        r->nodes[tree].max = max;
+      }
+    } else {
+      break;
+    }
+  }
+  return tree;
+}
+
+/* `\d`, `\w` and their complements at the reader's place; `*found` false when the escape is none of them. */
+static uint32_t read_shorthand(reader_t *r, bool *found) {
+  *found = false;
+  if (r->at >= r->count) return NO_NODE;
+  uint16_t unit = r->units[r->at];
+  uint32_t tree;
+  if (unit == 'd' || unit == 'D') {
+    tree = ast_range(r, '0', '9');
+  } else if (unit == 'w' || unit == 'W') {
+    tree = ast_pair(r, A_UNION, ast_pair(r, A_UNION, ast_range(r, '0', '9'), ast_range(r, 'a', 'z')),
+                    ast_pair(r, A_UNION, ast_range(r, 'A', 'Z'), ast_literal(r, '_')));
+  } else if (unit == 's' || unit == 'S') {
+    /* (The shape check refuses the class of spaces before this.) */
+    *found = true;
+    fail(r->ctx, F_SYNTAX);
+    return NO_NODE;
+  } else {
+    return NO_NODE;
+  }
+  *found = true;
+  r->at++;
+  return unit == 'D' || unit == 'W' ? ast_one(r, A_COMPLEMENT, tree) : tree;
+}
+
+static uint16_t read_escaped_char(reader_t *r, bool *ok) {
+  (void)take(r, '\\');
+  return next_unit(r, ok);
+}
+
+static uint32_t read_class_member(reader_t *r) {
+  bool ok = true;
+  if (take(r, '\\')) {
+    bool found;
+    uint32_t tree = read_shorthand(r, &found);
+    if (found) return tree;
+  }
+  uint16_t first = read_escaped_char(r, &ok);
+  if (!ok) return NO_NODE;
+  if (!take(r, '-')) return mode_char(r, first);
+  if (peek_is(r, ']')) return ast_pair(r, A_UNION, mode_char(r, first), mode_char(r, '-'));
+  uint16_t last = read_escaped_char(r, &ok);
+  return ok ? mode_range(r, first, last) : NO_NODE;
+}
+
+static uint32_t read_class(reader_t *r) {
+  bool negate = take(r, '^');
+  uint32_t tree = read_class_member(r);
+  while (tree != NO_NODE && r->at < r->count && r->units[r->at] != ']') {
+    tree = ast_pair(r, A_UNION, tree, read_class_member(r));
+  }
+  if (tree == NO_NODE) return NO_NODE;
+  if (!take(r, ']')) {
+    fail(r->ctx, F_SYNTAX);
+    return NO_NODE;
+  }
+  if (!negate) return tree;
+  return ast_pair(r, A_INTERSECTION, ast_new(r, A_ANY, NO_NODE, NO_NODE), ast_one(r, A_COMPLEMENT, tree));
+}
+
+static uint32_t read_atom(reader_t *r) {
+  bool ok = true;
+  if (take(r, '.')) return ast_new(r, A_ANY, NO_NODE, NO_NODE);
+  if (take(r, '[')) return read_class(r);
+  if (take(r, '\\')) {
+    bool found;
+    uint32_t tree = read_shorthand(r, &found);
+    if (found) return tree;
+    uint16_t unit = next_unit(r, &ok);
+    return ok ? mode_char(r, unit) : NO_NODE;
+  }
+  if (peek_is(r, '$') || peek_is(r, '^')) {
+    fail(r->ctx, F_SYNTAX);
+    return NO_NODE;
+  }
+  uint16_t unit = next_unit(r, &ok);
+  return ok ? mode_char(r, unit) : NO_NODE;
+}
+
+/* Adds an item to the branch being read, joined to the item before it when both are simple (`Frame::push`). */
+static bool frame_push(reader_t *r, frame_t *frame, uint32_t tree) {
+  if (r->stack.count > frame->concat_start && ast_simple(r, r->stack.items[r->stack.count - 1U]) &&
+      ast_simple(r, tree)) {
+    uint32_t joined = string_join(r, r->stack.items[r->stack.count - 1U], tree);
+    if (joined == NO_NODE) return false;
+    r->stack.items[r->stack.count - 1U] = joined;
+    return true;
+  }
+  return u32s_push(r->ctx, &r->stack, tree);
+}
+
+/* Ends the branch being read: its items become one tree, folded from the right (`Frame::branch`). */
+static bool frame_branch(reader_t *r, frame_t *frame) {
+  uint32_t tree = r->stack.items[--r->stack.count];
+  while (r->stack.count > frame->concat_start) {
+    tree = ast_concat(r, r->stack.items[--r->stack.count], tree);
+    if (tree == NO_NODE) return false;
+  }
+  if (!u32s_push(r->ctx, &r->stack, tree)) return false;
+  frame->concat_start = (uint32_t)r->stack.count;
+  return true;
+}
+
+/* Ends the frame: the union of its branches, folded from the right (`Frame::finish`). */
+static uint32_t frame_finish(reader_t *r, frame_t *frame) {
+  if (!frame_branch(r, frame)) return NO_NODE;
+  uint32_t tree = r->stack.items[--r->stack.count];
+  while (r->stack.count > frame->frame_start) {
+    tree = ast_new(r, A_UNION, r->stack.items[--r->stack.count], tree);
+    if (tree == NO_NODE) return NO_NODE;
+  }
+  return tree;
+}
+
+/* The whole literal (`Reader::expression`), with a stack of open groups instead of recursion. */
+static uint32_t read_expression(reader_t *r) {
+  frame_t frame = {0U, 0U};
+  for (;;) {
+    uint32_t tree;
+    if (take(r, '(')) {
+      if (take(r, ')')) {
+        tree = ast_new(r, A_STRING, 0U, 0U);
+      } else {
+        if (!reserve(r->ctx, &r->frames, &r->frame_cap, r->frame_count + 1U, sizeof(frame_t))) return NO_NODE;
+        r->frames[r->frame_count++] = frame;
+        frame.frame_start = (uint32_t)r->stack.count;
+        frame.concat_start = (uint32_t)r->stack.count;
+        continue;
+      }
+    } else {
+      tree = read_atom(r);
+    }
+    for (;;) {
+      tree = read_repeat(r, tree);
+      if (tree == NO_NODE || !frame_push(r, &frame, tree)) return NO_NODE;
+      if (take(r, '|')) {
+        if (!frame_branch(r, &frame)) return NO_NODE;
+        break;
+      }
+      if (r->at < r->count && r->units[r->at] != ')') break;
+      tree = frame_finish(r, &frame);
+      if (tree == NO_NODE) return NO_NODE;
+      if (r->frame_count == 0U) return tree;
+      if (!take(r, ')')) {
+        fail(r->ctx, F_SYNTAX);
+        return NO_NODE;
+      }
+      frame = r->frames[--r->frame_count];
+    }
+  }
+}
+
+/* --- The tree as an automaton (`Ast::compile`) --- */
+
+typedef struct {
+  uint32_t node;
+  uint32_t count; /* UINT32_MAX: the node is still to be visited; else: apply it to this many values */
+} task_t;
+
+/* The leaves of a run of nested unions (or concatenations) below `node`, left to right. */
+static bool ast_leaves(reader_t *r, uint32_t node, u32s_t *pending, u32s_t *out) {
+  uint8_t kind = r->nodes[node].kind;
+  pending->count = 0U;
+  out->count = 0U;
+  bool ok = u32s_push(r->ctx, pending, node);
+  while (ok && pending->count > 0U) {
+    uint32_t at = pending->items[--pending->count];
+    if (r->nodes[at].kind == kind) {
+      ok = u32s_push(r->ctx, pending, r->nodes[at].b) && u32s_push(r->ctx, pending, r->nodes[at].a);
+    } else {
+      ok = u32s_push(r->ctx, out, at);
+    }
+  }
+  return ok;
+}
+
+static bool compile(reader_t *r, uint32_t root) {
+  ctx_t *ctx = r->ctx;
+  task_t *tasks = NULL;
+  size_t task_count = 0U, task_cap = 0U;
+  automaton_t *values = NULL;
+  size_t value_count = 0U, value_cap = 0U;
+  u32s_t pending = {NULL, 0U, 0U}, leaves = {NULL, 0U, 0U};
+  bool ok = reserve(ctx, &tasks, &task_cap, 1U, sizeof(task_t));
+  if (ok) tasks[task_count++] = (task_t){root, UINT32_MAX};
+  while (ok && task_count > 0U) {
+    task_t task = tasks[--task_count];
+    const ast_t node = r->nodes[task.node];
+    if (task.count == UINT32_MAX) {
+      leaves.count = 0U;
+      switch ((ast_kind_t)node.kind) {
+        case A_UNION:
+        case A_CONCAT:
+          ok = ast_leaves(r, task.node, &pending, &leaves);
+          break;
+        case A_INTERSECTION:
+          ok = u32s_push(ctx, &leaves, node.a) && u32s_push(ctx, &leaves, node.b);
+          break;
+        case A_COMPLEMENT:
+        case A_OPTIONAL:
+        case A_STAR:
+        case A_MINIMUM:
+        case A_BOUNDED:
+          ok = u32s_push(ctx, &leaves, node.a);
+          break;
+        default:
+          break;
+      }
+      ok = ok && spend(ctx, (uint64_t)leaves.count + 1U) &&
+           reserve(ctx, &tasks, &task_cap, task_count + leaves.count + 1U, sizeof(task_t));
+      if (!ok) break;
+      tasks[task_count++] = (task_t){task.node, (uint32_t)leaves.count};
+      for (size_t i = leaves.count; i > 0U; i--) tasks[task_count++] = (task_t){leaves.items[i - 1U], UINT32_MAX};
+      continue;
+    }
+    automaton_t *children = values + (value_count - task.count);
+    automaton_t value;
+    memset(&value, 0, sizeof(value));
+    bool minimized = false;
+    switch ((ast_kind_t)node.kind) {
+      case A_EMPTY:
+        ok = graph_init_empty(ctx, &value.graph);
+        break;
+      case A_ANY:
+        ok = automaton_set_range(ctx, &value, 0U, 0xFFFFU);
+        break;
+      case A_LITERAL:
+        ok = automaton_set_word(ctx, &value, &node.lo, 1U);
+        break;
+      case A_STRING:
+        ok = automaton_set_word(ctx, &value, r->pool + node.a, node.b);
+        break;
+      case A_RANGE:
+        ok = automaton_set_range(ctx, &value, node.lo, node.hi);
+        break;
+      case A_UNION:
+        ok = automaton_union(ctx, children, task.count, &value);
+        break;
+      case A_CONCAT:
+        ok = automaton_concat(ctx, children, task.count, &value);
+        break;
+      case A_INTERSECTION:
+        ok = automaton_intersection(ctx, &children[0], &children[1], &value);
+        break;
+      case A_COMPLEMENT:
+        ok = automaton_complement(ctx, &children[0], &value);
+        break;
+      case A_OPTIONAL:
+      case A_STAR:
+        ok = automaton_optional(ctx, &children[0], node.kind == A_STAR, &value);
+        break;
+      case A_MINIMUM:
+      case A_BOUNDED: {
+        /* (A word is not unfolded: its chain is as long as the word, which nothing bounds but the file.) */
+        graph_t child;
+        ok = automaton_expand(ctx, &children[0], &child) &&
+             automaton_counted(ctx, &child, node.kind == A_MINIMUM, node.min, node.max, &value);
+        if (ok || !failed(ctx)) graph_free(ctx, &child);
+        minimized = true;
+        break;
+      }
+    }
+    if (ok && !minimized && !value.singleton) ok = graph_minimize(ctx, &value.graph);
+    for (uint32_t i = 0U; i < task.count; i++) automaton_free(ctx, &children[i]);
+    value_count -= task.count;
+    ok = ok && reserve(ctx, &values, &value_cap, value_count + 1U, sizeof(automaton_t));
+    if (ok) values[value_count++] = value;
+  }
+  /* (Whatever is left is freed with the check.) */
+  (void)value_count;
+  return ok && !failed(ctx);
+}
+
+/* --- The entry --- */
+
+static const char *failure_text(failure_t failure) {
+  switch (failure) {
+    case F_RESOURCE:
+      return "Illegal regular expression, could not determinize efficiently";
+    case F_NONTERMINATING:
+      return "Could not check regular expression: case-insensitive range ends at U+FFFF";
+    case F_INCONCLUSIVE:
+      return "Could not check regular expression: admission invariant failed";
+    case F_SYNTAX:
+      return "Could not check regular expression: admission grammar disagrees with the literal parser";
+    case F_UNDECIDED:
+      return FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT;
+    case F_OK:
+    case F_ALLOCATION:
+      break;
+  }
+  return NULL;
+}
+
+const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, bool ignore_case, bool *oom) {
+  *oom = false;
+  ctx_t ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  /* A pattern that does not start with `^` may start anywhere, and one that does not end with `$` may end
+   * anywhere: the official emulator writes `.*` there before it reads the pattern. */
+  size_t start = len > 0U && pattern[0] == '^' ? 1U : 0U;
+  size_t end = len > start && pattern[len - 1U] == '$' ? len - 1U : len;
+  bool lead = start == 0U, trail = end == len;
+  reader_t reader;
+  memset(&reader, 0, sizeof(reader));
+  reader.ctx = &ctx;
+  reader.ignore_case = ignore_case;
+  uint16_t *units = NULL;
+  if (len <= (SIZE_MAX / sizeof(uint16_t) - 8U) / 2U) {
+    units = (uint16_t *)ctx_realloc(&ctx, NULL, (2U * len + 8U) * sizeof(uint16_t));
+  } else {
+    fail(&ctx, F_ALLOCATION);
+  }
+  size_t count = 0U;
+  if (units != NULL) {
+    if (lead) {
+      units[count++] = '.';
+      units[count++] = '*';
+    }
+    for (size_t i = start; i < end; i++) {
+      uint32_t c = pattern[i];
+      if (c >= 0x10000U) {
+        units[count++] = (uint16_t)(0xD800U + ((c - 0x10000U) >> 10));
+        units[count++] = (uint16_t)(0xDC00U + ((c - 0x10000U) & 0x3FFU));
+      } else {
+        units[count++] = (uint16_t)c;
+      }
+    }
+    if (trail) {
+      units[count++] = '.';
+      units[count++] = '*';
+    }
+    reader.units = units;
+    reader.count = count;
+    /* (No unit at all is the empty word, which is no automaton to determinize.) */
+    if (count > 0U) {
+      uint32_t root = read_expression(&reader);
+      if (root != NO_NODE && !failed(&ctx) && reader.at != reader.count) fail(&ctx, F_SYNTAX);
+      if (root != NO_NODE && !failed(&ctx)) (void)compile(&reader, root);
+    }
+  }
+  failure_t failure = ctx.failure;
+  ctx_release(&ctx);
+  if (failure == F_ALLOCATION) *oom = true;
+  return failure_text(failure);
+}

@@ -342,11 +342,11 @@ femu_rtdb_err_t femu_rtdb_rules_check(femu_rtdb_rules_rule_t *rule, const femu_r
  * without format characters) once its anchors, groups and counts have been found well formed (parse.rs:898-907,
  * rules/regex_admission.rs). NULL when it is admitted, else the refusal's text (static).
  *
- * The reference decides this by building the automaton the official emulator builds and refusing a
- * determinization of more than 5,000 states. This unit does not build automata: it admits only the patterns for
- * which that construction is certain to stay small, and refuses every other pattern with
- * FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT, the strict side. */
-const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, bool ignore_case);
+ * The reference decides this by building the automaton the official emulator builds, and refuses as it does when a
+ * determinization visits more than 5,001 subsets; native/rtdb/femu_rtdb_rules_regex.c follows it. A literal whose
+ * construction would pass this file's own bounds on memory and steps is refused with
+ * FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT, the strict side. `*oom` is set (and NULL answered) when memory ran out. */
+const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, bool ignore_case, bool *oom);
 #define FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT \
   "Illegal regular expression, could not decide whether it determinizes efficiently"
 
