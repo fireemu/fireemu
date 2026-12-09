@@ -128,8 +128,9 @@ typedef struct {
 #define FEMU_PWHASH_MAX_ARGON2_PARALLELISM 16U
 #define FEMU_PWHASH_MAX_ARGON2_HASH_LEN 1024U
 #define FEMU_PWHASH_MAX_BCRYPT_COST 16U
-/* The most work memory one derivation allocates: scrypt's V, B and T at the bounds above. */
-#define FEMU_PWHASH_MAX_WORK_BYTES (113ULL << 20)
+/* The most work memory one derivation allocates: scrypt at N = 2 with 128 * r * N = 32 MiB and p = 4 holds V (32 MiB),
+ * B (64 MiB) and two scratch chunks (32 MiB). verification/cbmc/verify_pwhash.c proves no admitted spec needs more. */
+#define FEMU_PWHASH_MAX_WORK_BYTES (128ULL << 20)
 
 /* The spec of a `batchCreate` request body (`spec_from_options`), whose `hashAlgorithm` the caller found present
  * and not null. On refusal returns the Identity Toolkit message (a static string) and leaves `*out` unspecified;

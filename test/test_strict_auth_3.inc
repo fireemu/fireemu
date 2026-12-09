@@ -21,7 +21,8 @@
   X(test_strict_auth_3_import_raw_password)          \
   X(test_strict_auth_3_import_times)                 \
   X(test_strict_auth_3_import_hash_scope)            \
-  X(test_strict_auth_3_custom_attributes)
+  X(test_strict_auth_3_custom_attributes)            \
+  X(test_strict_auth_3_import_scrypt_largest)
 static const char kSa3Project[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
 
 static void sa3_allow_tenants(sac_env_t *e) {
@@ -301,7 +302,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_pwhash_argon2(void) {
   CHECK(!femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 2U, 15U, 2U, pw, salt, none, none, out, 32U));
   CHECK(!femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 2U, 64U, 1U, pw, femu_slice_from_cstr("7 bytes"), none, none, out, 32U));
   CHECK(!femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 2U, 64U, 1U, pw, salt, none, none, out, 3U));
-  CHECK(!femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 1U, (113U << 10) + 1U, 1U, pw, salt, none, none, out, 32U));
+  CHECK(!femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 1U, (128U << 10) + 1U, 1U, pw, salt, none, none, out, 32U));
   CHECK(out[0] == 0x5aU && out[31] == 0x5aU);
   /* The edges inside: 8 KiB for one lane, 16 for two. */
   CHECK(femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 1U, 8U, 1U, pw, salt, none, none, out, 4U));
@@ -1206,5 +1207,31 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
   CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, "[1,2]"), "INVALID_CUSTOM_ATTRIBUTES"));
   CHECK(sa3_set_attributes(&e, "{}") == 200U);
   CHECK(sa3_lookup(&e, "\"ca\"") == 200U && !sac_has(&e, "customAttributes"));
+  sac_close(&e);
+}
+
+/* The largest standard scrypt the import admits is also derived: N = 2 with 128 * r * N = 32 MiB and p = 4 needs
+   128 MiB of work memory (V, B and the scratch chunks). The vector is OpenSSL's. Found by the model check of the
+   work bounds (verification/cbmc/verify_pwhash.c): the function's own memory bound was below what the import
+   accepts, so such a hash never matched. One step beyond the bounds is refused at import. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_import_scrypt_largest(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  static const char kUser[] = "\"passwordHash\":\"eMuiGFN81k5UOwpfmXaFZM2PqeFXruioCLHtmIB4LeI=\",\"salt\":\"c2FsdC12YWx1ZS0wMQ==\"";
+  CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":2,\"blockSize\":131072,\"parallelization\":4,\"dkLen\":32",
+                   "scrypt-largest", kUser) == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sa2_refused_with(&e, sa3_sign_in(&e, "scrypt-largest", "password124", NULL), "INVALID_LOGIN_CREDENTIALS"));
+  CHECK(sa3_sign_in(&e, "scrypt-largest", "password123", NULL) == 200U);
+  CHECK(sa2_refused_with(&e,
+                         sa3_import(&e, kSa3BatchCreate,
+                                    "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":2,\"blockSize\":131072,\"parallelization\":5,\"dkLen\":32",
+                                    "scrypt-over", kUser),
+                         "INVALID_HASH_PARAMETER"));
+  CHECK(sa2_refused_with(&e,
+                         sa3_import(&e, kSa3BatchCreate,
+                                    "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":2,\"blockSize\":131073,\"parallelization\":1,\"dkLen\":32",
+                                    "scrypt-over", kUser),
+                         "INVALID_HASH_PARAMETER"));
   sac_close(&e);
 }
