@@ -27,7 +27,10 @@
   X(test_strict_storage3_acl_requests)          \
   X(test_strict_storage3_checksums)             \
   X(test_strict_storage3_token_cap)             \
-  X(test_strict_storage3_listing_model)
+  X(test_strict_storage3_listing_model)         \
+  X(test_strict_storage3_bucket_shape)          \
+  X(test_strict_storage3_bucket_lifecycle)      \
+  X(test_strict_storage3_copy_parse_error)
 
 #include "femu_storage_glob.h"
 
@@ -1790,5 +1793,238 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_listing_model(void) {
     snprintf(want, sizeof(want), "%s", s3_model_walk(row, gens, live));
     CHECK(s3_walk_is(&s, query, want));
   }
+  s2_close(&s);
+}
+
+/* --- The bucket resource's recorded shape, labels, creation, deletion and spellings --- */
+
+/* The member names of an object of the last body (the top level, or the object a top-level member `within` holds),
+ * in the order written: a scan of the raw text, since the parsed object does not keep the order. */
+static const char *s3_member_order(s2_env_t *s, const char *within) {
+  static char out[1024];
+  size_t at = 0U, i = 0U, n = g_s2.body.len;
+  const char *t = (const char *)g_s2.body.ptr;
+  (void)s;
+  out[0] = '\0';
+  if (within != NULL) {
+    char key[64];
+    snprintf(key, sizeof(key), "\"%s\":", within);
+    size_t klen = strlen(key), k = 0U;
+    while (k + klen <= n && memcmp(t + k, key, klen) != 0) k++;
+    if (k + klen > n) return out;
+    i = k + klen;
+    while (i < n && t[i] == ' ') i++;
+    if (i >= n || t[i] != '{') return out;
+  }
+  int depth = 0;
+  bool expect_key = false;
+  for (; i < n; i++) {
+    char ch = t[i];
+    if (ch == '"') {
+      size_t start = ++i;
+      while (i < n && t[i] != '"') i += t[i] == '\\' ? 2U : 1U;
+      if (depth == 1 && expect_key) {
+        at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%.*s", at > 0U ? "," : "", (int)(i - start), t + start);
+        expect_key = false;
+      }
+    } else if (ch == '{' || ch == '[') {
+      depth++;
+      expect_key = ch == '{' && depth == 1;
+    } else if (ch == '}' || ch == ']') {
+      if (--depth == 0) break;
+    } else if (ch == ',' && depth == 1) {
+      expect_key = true;
+    }
+  }
+  return out;
+}
+
+static bool s3_order_is(s2_env_t *s, const char *within, const char *want) {
+  const char *got = s3_member_order(s, within);
+  if (strcmp(got, want) != 0) {
+    fprintf(stderr, "order: %s\nwant:  %s\nbody:  %.*s\n", got, want, (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  }
+  return strcmp(got, want) == 0;
+}
+
+/* Ports `strict_bucket_resource_has_the_recorded_members_order_and_headers` (storage_obs_v41.rs:710),
+ * `strict_bucket_patch_accepts_labels` (765) and `the_emulator_profile_keeps_its_bucket_stub` (853). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_shape(void) {
+  s2_env_t s;
+  s3_open(&s);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  CHECK(s3_order_is(&s, NULL,
+                    "kind,selfLink,id,name,projectNumber,generation,metageneration,location,storageClass,etag,"
+                    "timeCreated,updated,softDeletePolicy,iamConfiguration,locationType,satisfiesPZI"));
+  CHECK(s3_order_is(&s, "iamConfiguration", "bucketPolicyOnly,uniformBucketLevelAccess,publicAccessPrevention"));
+  CHECK(s3_str_is(&s, "etag", "CAE=") && s2_header_is("etag", "CAE="));
+  const femu_json_val_t *pzi = s3_at(s3_body(&s), "satisfiesPZI");
+  CHECK(pzi != NULL && pzi->kind == FEMU_JSON_BOOL && pzi->u.bool_val);
+  CHECK(s3_str_is(&s, "softDeletePolicy.retentionDurationSeconds", "604800"));
+  CHECK(s3_str_is(&s, "iamConfiguration.publicAccessPrevention", "inherited"));
+  CHECK(s2_header_is("vary", "Origin, X-Origin"));
+  CHECK(s2_header("access-control-expose-headers") == NULL);
+  CHECK(s2_header_is("cache-control", "private, max-age=0, must-revalidate, no-transform"));
+  char first[2048];
+  snprintf(first, sizeof(first), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  CHECK(s3_call(&s, "GET", S3_B "?projection=full", "") == 200U && s3_body_eq(&s, first));
+
+  /* Labels: accepted, written after `updated`; each patch moves the metageneration and its etag on. */
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"fireemu-obs\":\"v4\"}}") == 200U);
+  CHECK(s3_str_is(&s, "labels.fireemu-obs", "v4"));
+  CHECK(s3_str_is(&s, "metageneration", "2") && s3_str_is(&s, "etag", "CAI=") && s2_header_is("etag", "CAI="));
+  CHECK(s2_header_is("cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(strstr(s3_member_order(&s, NULL), "updated,labels,softDeletePolicy") != NULL);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U && s3_str_is(&s, "labels.fireemu-obs", "v4"));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"b\":\"2\",\"a\":\"1\"}}") == 200U);
+  CHECK(s3_order_is(&s, "labels", "a,b,fireemu-obs") && s3_str_is(&s, "metageneration", "3"));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"fireemu-obs\":null,\"a\":null,\"b\":null,\"never\":null}}") == 200U);
+  CHECK(!s3_has(&s, "labels") && s3_str_is(&s, "metageneration", "4") && s3_str_is(&s, "etag", "CAQ="));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_str_is(&s, "metageneration", "5"));
+  /* A refused patch changes nothing. */
+  static const char *const k_bad_labels[] = {"{\"labels\":{\"k\":1}}", "{\"labels\":[\"k\"]}", "{\"labels\":\"k\"}",
+                                             "{\"labels\":{\"ok\":\"v\",\"k\":true}}"};
+  for (size_t i = 0U; i < 4U; i++) {
+    CHECK(s3_call(&s, "PATCH", S3_B, k_bad_labels[i]) == 400U);
+    CHECK(s3_str_is(&s, "error.message", "labels must be an object of strings"));
+  }
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"location\":\"EU\"}") == 400U);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U && s3_str_is(&s, "metageneration", "5") && !s3_has(&s, "labels"));
+  /* The labels of one bucket are its own. */
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"k\":\"v\"}}") == 200U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/demo-app.firebasestorage.app", "") == 200U && !s3_has(&s, "labels"));
+  CHECK(s3_str_is(&s, "metageneration", "1"));
+  s2_close(&s);
+
+  /* The emulator profile keeps the official emulator's answer: the path reads as an object of the bucket `storage`.
+   * (The reference's emulator profile answers a 200 stub here; the C port kept the official emulator's 404.) */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "x");
+  CHECK(s3_call(&s, "GET", S3_B, "") == 404U);
+  CHECK(s3_str_is(&s, "error.message", "No such object: storage/v1/b/" S3_BUCKET) && s2_header("etag") == NULL);
+  CHECK(!s3_has(&s, "satisfiesPZI"));
+  s2_close(&s);
+}
+
+/* Ports `strict_bucket_create_accepts_labels_without_a_patch` (storage_obs_v41.rs:947),
+ * `strict_bucket_delete_answers_204_with_zero_length_and_json_type` (868),
+ * `the_emulator_profile_keeps_its_bucket_delete_answer` (885) and
+ * `strict_serves_the_bucket_resource_on_the_short_spelling_and_the_emulator_profile_keeps_the_official_answers`
+ * (storage_versioning.rs:1350). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
+  s2_env_t s;
+  s3_open(&s);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", "{\"name\":\"new-one.appspot.com\",\"labels\":{\"k\":null}}") ==
+        400U);
+  CHECK(s3_str_is(&s, "error.message", "labels must be an object of strings"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/new-one.appspot.com", "") == 404U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", "{\"name\":\"new-two.appspot.com\",\"labels\":{\"k\":\"v\"}}") ==
+        200U);
+  CHECK(s3_str_is(&s, "labels.k", "v") && s3_str_is(&s, "metageneration", "1") && s3_str_is(&s, "etag", "CAE="));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/new-two.appspot.com", "") == 200U && s3_str_is(&s, "labels.k", "v"));
+  /* The provisioning body production's tools send. */
+  CHECK(s3_call(&s, "POST", "/storage/v1/b",
+                "{\"name\":\"created-ubla\",\"location\":\"US-CENTRAL1\",\"iamConfiguration\":{\"uniformBucketLevelAccess\":"
+                "{\"enabled\":true}},\"softDeletePolicy\":{\"retentionDurationSeconds\":0}}") == 200U);
+  const femu_json_val_t *ubla = s3_at(s3_body(&s), "iamConfiguration.uniformBucketLevelAccess.enabled");
+  CHECK(ubla != NULL && ubla->kind == FEMU_JSON_BOOL && ubla->u.bool_val);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b",
+                "{\"name\":\"created-string\",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"0\"}}") == 200U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-soft\",\"softDeletePolicy\":{\"retentionDurationSeconds\":1}}") ==
+        400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-loc\",\"location\":\"EU\"}") == 400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"labels\":{}}") == 400U && s3_str_is(&s, "error.message", "Required"));
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "required"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"Bad_Name\"}") == 400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "not json") == 400U);
+  /* A bucket's DELETE: 204 with an explicit zero length and a JSON type; a bucket with an object is a 409. */
+  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/new-two.appspot.com", "") == 204U);
+  CHECK(s2_header_is("content-length", "0") && g_s2.body.len == 0U);
+  CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "application/json") == 0);
+  CHECK(s2_header_is("vary", "Origin, X-Origin"));
+  CHECK(s2_header_is("cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/new-two.appspot.com", "") == 404U);
+  (void)s3_upload(&s, "a.txt", "x");
+  CHECK(s3_call(&s, "DELETE", S3_B, "") == 409U);
+  CHECK(s3_str_is(&s, "error.message", "The bucket you tried to delete is not empty."));
+  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/ghost-bucket", "") == 404U);
+  /* The short spelling: the same resource and state; its DELETE is not served. */
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  char lng[2048];
+  snprintf(lng, sizeof(lng), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  CHECK(s3_call(&s, "GET", "/b/" S3_BUCKET, "") == 200U && s3_body_eq(&s, lng));
+  CHECK(s3_call(&s, "PATCH", "/b/" S3_BUCKET, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"versioning\":{\"enabled\":true}}"));
+  CHECK(s3_call(&s, "GET", "/b/ghost-bucket", "") == 404U);
+  CHECK(s3_str_is(&s, "error.message", "The specified bucket does not exist."));
+  CHECK(s3_call(&s, "PATCH", "/b/ghost-bucket", "{\"versioning\":{\"enabled\":true}}") == 404U);
+  /* The short DELETE is not the bucket delete (it reads as the XML API's object path): the bucket stays. */
+  unsigned short_delete = s3_call(&s, "DELETE", "/b/" S3_BUCKET, "");
+  CHECK(short_delete >= 400U);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  CHECK(s3_call(&s, "POST", "/b", "{\"name\":\"x-bucket\"}") != 200U);
+  s2_close(&s);
+
+  /* The emulator profile: the official emulator's answers, and nothing stored. */
+  s3_open_profile(&s, false);
+  CHECK(s3_call(&s, "GET", "/b/" S3_BUCKET, "") == 404U);
+  CHECK(s3_str_is(&s, "error.message", "No such object: b/" S3_BUCKET));
+  CHECK(s3_call(&s, "PATCH", "/b/" S3_BUCKET, "{\"versioning\":{\"enabled\":true}}") == 501U);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 404U && !s3_has(&s, "versioning"));
+  /* Nothing was stored: a strict server on the same store would still see no versioning (the PATCH was refused). */
+  (void)s3_upload(&s, "a.txt", "one");
+  (void)s3_upload(&s, "a.txt", "two");
+  CHECK(s3_call(&s, "GET", S3_B "/o?versions=true", "") == 200U && s3_str_is(&s, "items.0.name", "a.txt"));
+  CHECK(!s3_has(&s, "items.1"));
+  CHECK(s3_call(&s, "DELETE", S3_B, "") == 501U);
+  CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, "text/plain", 10U) == 0 && !s2_header_is("content-length", "0"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"x-bucket\"}") == 501U);
+  s2_close(&s);
+}
+
+/* Ports `strict_copy_to_with_an_empty_text_body_is_a_parse_error` (storage_obs_v41.rs:567) and
+ * `the_emulator_profile_still_copies_with_an_empty_body` (694). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_copy_parse_error(void) {
+  static const char *const k_refused[] = {"text/plain;charset=UTF-8", "TEXT/PLAIN", "text/plain; charset=utf-8",
+                                          " Text/Plain ;Charset=UTF-8", "text/plain; charset =utf-8",
+                                          "text/plain;charset= UTF-8"};
+  static const char *const k_served[] = {"application/json",
+                                         "text/plain;charset=utf-8;charset=utf-8",
+                                         "text/plain; ;charset=utf-8",
+                                         "text/plain;charset=utf-8;",
+                                         "text/plain-extra",
+                                         "text/plainx;charset=UTF-8",
+                                         "text/plain; charset=latin1",
+                                         "text/plain; format=flowed",
+                                         "text/plain; charset=utf-8; format=flowed",
+                                         "text/plain; utf-8",
+                                         "text/plain; charset"};
+  const char *copy = S3_B "/o/a.txt/copyTo/b/" S3_BUCKET "/o/copy.txt";
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "hello");
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    s2_hdr_t h[] = {{"Content-Type", k_refused[i]}};
+    CHECK(s2_send_body(&s, S2_START, "POST", copy, h, 1U, "", 0U) == 400U);
+    CHECK(s3_str_is(&s, "error.message", "Parse Error") && s3_str_is(&s, "error.errors.0.reason", "parseError"));
+    CHECK(s3_object(&s, "GET", "copy.txt", "", "") == 404U);
+  }
+  for (size_t i = 0U; i < sizeof(k_served) / sizeof(k_served[0]); i++) {
+    s2_hdr_t h[] = {{"Content-Type", k_served[i]}};
+    CHECK(s2_send_body(&s, S2_START, "POST", copy, h, 1U, "", 0U) == 200U);
+  }
+  /* No content type, a body, and a rewrite are served. */
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, NULL, 0U, "", 0U) == 200U);
+  s2_hdr_t text[] = {{"Content-Type", "text/plain;charset=UTF-8"}};
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, text, 1U, "{}", 2U) == 200U);
+  CHECK(s2_send_body(&s, S2_START, "POST", S3_B "/o/a.txt/rewriteTo/b/" S3_BUCKET "/o/r.txt", text, 1U, "", 0U) == 200U);
+  s2_close(&s);
+  /* The emulator profile copies. */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "hello");
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, text, 1U, "", 0U) == 200U);
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, NULL, 0U, "", 0U) == 200U);
   s2_close(&s);
 }
