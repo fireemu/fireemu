@@ -319,6 +319,66 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_WS)
+#include "FemuWsSpec.h"
+#include "femu_ws.h"
+/* WebSocket（RFC 6455）: 先頭1バイトで上限を選び、残りをクライアントのバイト列として
+ * フレーム解析・マスク解除・再組み立てに通す（femu_product_port.cのws_drainと同じ順）。
+ * 解析できたフレームは、サーバー側の符号化で同じ長さに戻ることも確かめる。 */
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size < 1U) return 0;
+  static const size_t limits[4] = {0U, 3U, 125U, 70000U};
+  size_t max = limits[data[0] % 4U];
+  size_t len = size - 1U;
+  uint8_t *buf = malloc(len > 0U ? len : 1U);
+  FUZZ_REQUIRE(buf != NULL);
+  if (len > 0U) memcpy(buf, data + 1, len);
+  /* 同じバイト列をハンドシェイクの鍵としても使う（長さの上限と空白の扱い）。 */
+  char accept[FEMU_WS_ACCEPT_KEY_CHARS + 1U];
+  if (femu_ws_accept_key(femu_slice_from_bytes(buf, len), accept)) {
+    FUZZ_REQUIRE(strlen(accept) == FEMU_WS_ACCEPT_KEY_CHARS && accept[27] == '=');
+  } else {
+    FUZZ_REQUIRE(len > 256U && accept[0] == '\0');
+  }
+  femu_ws_assembler_t a;
+  femu_ws_assembler_init(&a, max);
+  size_t off = 0U;
+  while (off < len) {
+    femu_ws_frame_t f;
+    femu_ws_status_t st = femu_ws_decode_frame(buf + off, len - off, (uint64_t)max, &f);
+    if (st == FEMU_WS_NEED_MORE) break;
+    if (st != FEMU_WS_OK) {
+      FUZZ_REQUIRE(st >= FEMU_WS_ERR_RESERVED_BITS && st <= FEMU_WS_ERR_TOO_BIG);
+      uint16_t code = femu_ws_close_code_for(st);
+      FUZZ_REQUIRE(FemuWsSpec_ws_close_code_sendable(code));
+      break;
+    }
+    FUZZ_REQUIRE(f.consumed >= 6U && f.consumed <= len - off);
+    FUZZ_REQUIRE(f.payload.len <= max && f.payload.ptr + f.payload.len == buf + off + f.consumed);
+    FUZZ_REQUIRE(f.opcode <= 2U || (f.opcode >= 8U && f.opcode <= 10U));
+    FUZZ_REQUIRE(f.opcode <= 2U || (f.fin && f.payload.len <= 125U));
+    uint8_t hdr[FEMU_WS_MAX_SERVER_HEADER];
+    size_t hn = femu_ws_encode_header(hdr, sizeof(hdr), f.opcode, (uint64_t)f.payload.len);
+    /* The client's header is the server's plus the mask key, or longer for a non-minimal length. */
+    FUZZ_REQUIRE(hn + 4U <= f.consumed - f.payload.len);
+    FUZZ_REQUIRE((hdr[0] & 0x0FU) == f.opcode && (hdr[1] & 0x80U) == 0U);
+    off += f.consumed;
+    femu_ws_message_t m;
+    st = femu_ws_assembler_push(&a, f.fin, f.opcode, f.payload, &m);
+    if (st != FEMU_WS_OK) {
+      FUZZ_REQUIRE(st >= FEMU_WS_ERR_UNKNOWN_OPCODE && st <= FEMU_WS_ERR_OOM);
+      break;
+    }
+    if (m.kind == FEMU_WS_MSG_TEXT) FUZZ_REQUIRE(femu_utf8_validate(m.payload.ptr, m.payload.len));
+    if (m.kind == FEMU_WS_MSG_TEXT || m.kind == FEMU_WS_MSG_BINARY) FUZZ_REQUIRE(m.payload.len <= max);
+    if (m.kind == FEMU_WS_MSG_CLOSE && m.has_close_code) FUZZ_REQUIRE(FemuWsSpec_ws_close_code_sendable(m.close_code));
+    FUZZ_REQUIRE(a.len <= max && a.cap <= max);
+  }
+  femu_ws_assembler_destroy(&a);
+  free(buf);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif
