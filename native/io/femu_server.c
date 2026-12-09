@@ -3065,10 +3065,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
                        whole && req.keep_alive);
       c->sent_100_continue = false;
       if (!c->active) return;
-      if (!whole) {
-        c->rlen = 0U;
-        break;
-      }
+      if (!whole) break; /* Closing: nothing more is read from this connection. */
       size_t rest = c->rlen - req.consumed_bytes;
       if (rest > 0U) memmove(c->rbuf, c->rbuf + req.consumed_bytes, rest);
       c->rlen = rest;

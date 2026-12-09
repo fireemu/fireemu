@@ -17345,10 +17345,21 @@ static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_tim
   pid_at = strstr((const char *)resp, "\"pid\":");
   CHECK(pid_at != NULL && strtol(pid_at + 6, NULL, 10) == worker_pid);
 
-  /* The worker (with the handler still pending in it) does not outlive the server. */
+  /* The worker (with the handler still pending in it) does not outlive the server. The reported pid is the
+   * Node process itself, which a launcher shim (Volta's `node`) may have started as its own child: destroy
+   * reaps the direct child and SIGKILLs the whole process group, and the system reaps the orphaned grandchild
+   * a moment later (under load, after destroy returns). Wait up to 2 s for it to be gone. */
   femu_server_destroy(&srv);
   if (worker_pid > 1L) {
-    CHECK(kill((pid_t)worker_pid, 0) != 0 && errno == ESRCH);
+    bool worker_gone = false;
+    for (int w = 0; w < 400 && !worker_gone; w++) {
+      worker_gone = kill((pid_t)worker_pid, 0) != 0 && errno == ESRCH;
+      if (!worker_gone) {
+        struct timespec ts = {0, 5000000L};
+        nanosleep(&ts, NULL);
+      }
+    }
+    CHECK(worker_gone);
   }
   char p[384];
   snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
@@ -18067,7 +18078,7 @@ static uint16_t fsc_req(femu_services_t *svc,
                         const char *bearer,
                         const char *body,
                         femu_slice_t *out_rbody) {
-  femu_http_header_t hdrs[1];
+  femu_http_header_t hdrs[1] = {{{NULL, 0U}, {NULL, 0U}}};
   size_t hdr_cnt = 0U;
   char auth_val[600];
   if (bearer != NULL) {
@@ -21877,7 +21888,7 @@ static uint16_t sp_call(sp_world_t *w, const char *method, const char *path, con
 
 static uint16_t sp_text(sp_world_t *w, const char *method, const char *path, const char *query, const char *auth,
                         const char *content_type, const char *body) {
-  femu_http_header_t h[2];
+  femu_http_header_t h[2] = {{{NULL, 0U}, {NULL, 0U}}, {{NULL, 0U}, {NULL, 0U}}};
   size_t n = 0U;
   if (auth != NULL) h[n++] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(auth)};
   if (content_type != NULL) {
@@ -24040,6 +24051,20 @@ static FEMU_TEST_NOINLINE void test_appcheck_runner_reads_declared_callable_opti
                  "Origin: http://localhost:3000\r\nOrigin: https://external.example.com\r\n", NULL, k_call, resp,
                  sizeof(resp)) == 401U);
   CHECK(strstr(resp, "Access-Control-Allow-Origin: http://localhost:3000, https://external.example.com\r\n") != NULL);
+  /* A set past the 256 bytes a proxied reply keeps is echoed as no origin, never as a part of the set. */
+  {
+    static char many[1024];
+    char a[201], b[101];
+    memset(a, 'a', sizeof(a) - 1U);
+    a[sizeof(a) - 1U] = '\0';
+    memset(b, 'b', sizeof(b) - 1U);
+    b[sizeof(b) - 1U] = '\0';
+    snprintf(many, sizeof(many), "Origin: http://%s.example\r\nOrigin: http://%s.example\r\nOrigin: http://c.example\r\n",
+             a, b);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", many, NULL, k_call, resp, sizeof(resp)) ==
+          401U);
+    CHECK(strstr(resp, "Access-Control-Allow-Origin") == NULL && strstr(resp, "c.example") == NULL);
+  }
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", "X-Firebase-AppCheck: not-a-token\r\n", NULL, k_call,
                  resp, sizeof(resp)) == 401U);
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", with_token, NULL, k_call, resp, sizeof(resp)) == 200U);
@@ -25083,6 +25108,17 @@ static FEMU_TEST_NOINLINE void test_origin_gate_before_body(void) {
     CHECK(strncmp((const char *)resp, "HTTP/1.1 403 Forbidden\r\n", 24U) == 0 &&
           strstr((const char *)resp, "forbidden origin") == NULL);
   }
+  /* A foreign page whose whole body is already in: 403, and the connection stays (the body was read), so the request
+   * pipelined behind it is answered. */
+  snprintf(req, sizeof(req),
+           "POST /v1/projects/demo-test/databases/(default)/documents/bb HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+           "Origin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}"
+           "GET /v1/projects/demo-test/databases/(default)/documents/bb/none HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+           "Authorization: Bearer owner\r\nConnection: close\r\n\r\n");
+  (void)oh_raw_until_close(&srv, srv.bound_firestore_port, req, resp, sizeof(resp), &closed);
+  CHECK(strncmp((const char *)resp, "HTTP/1.1 403 Forbidden\r\n", 24U) == 0 &&
+        strstr((const char *)resp, "forbidden origin") != NULL);
+  CHECK(strstr((const char *)resp, "HTTP/1.1 404 ") != NULL && closed);
   /* A foreign page whose whole body is already in: 403, and the connection stays (the body was read). */
   const char *r = ao_send(&srv, srv.bound_firestore_port, "POST", "/v1/projects/demo-test/databases/(default)/documents/bb",
                           "Origin: https://evil.example\r\n", "{}", resp, sizeof(resp));
@@ -25148,136 +25184,213 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   femu_server_destroy(&srv);
 }
 
+/* Mutation-testing regressions, one file per area (each defines its own suite list). */
+#include "test_mut_auth.inc"
+#include "test_mut_firestore.inc"
+#include "test_mut_storage_appcheck.inc"
+#include "test_mut_core.inc"
+
+/* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
+   `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
+   test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
+   those. `FEMU_TEST_LIST_SUITES=1` prints the names (scripts/check-test-suites.sh checks the files cover each once). */
+#define FEMU_TEST_SUITES(X) \
+  X(test_arena_lifecycle_and_checkpoints) \
+  X(test_utf8_and_firestore_paths) \
+  X(test_order_key_tricky_boundaries) \
+  X(test_cow_btree_snapshots_and_splits) \
+  X(test_json_codec_and_zero_copy) \
+  X(test_crypto_hashes_base64_and_jwt) \
+  X(test_crypto_sha1_hotp_base32) \
+  X(test_m2_mutation_boundaries) \
+  X(test_m2_review_regressions) \
+  X(test_m3_clock_rfc3339_and_timers) \
+  X(test_m3_live_loopback_server_e2e) \
+  X(test_m3_mutation_boundaries) \
+  X(test_m3_r1_review_regressions) \
+  X(test_m3_r2_review_regressions) \
+  X(test_m3_r3_review_regressions) \
+  X(test_m3_r4_review_regressions) \
+  X(run_pict_utf8_resource_path) \
+  X(run_pict_protobuf_wire) \
+  X(run_pict_firestore_order_key) \
+  X(run_pict_cow_btree_range) \
+  X(run_pict_json_codec) \
+  X(run_pict_crypto_jwt) \
+  X(run_pict_virtual_clock_rfc3339) \
+  X(run_pict_http_h2c_grpc_wire) \
+  X(run_pict_re2_nfa_regex) \
+  X(run_pict_cel_security_rules) \
+  X(test_cel_reference_builtin_parity) \
+  X(run_pict_firestore_service_ops) \
+  X(test_m4_e2e_auth_rules_firestore_storage_snapshots) \
+  X(test_m4_mutation_boundary_edges) \
+  X(test_m4_r1_review_regressions) \
+  X(test_m4_r2_review_regressions) \
+  X(test_m4_r3_review_regressions) \
+  X(test_m4_r4_review_regressions) \
+  X(run_pict_firestore_tx_agg_vector) \
+  X(test_m5_e2e_tx_agg_vector_grpc_streaming) \
+  X(test_m5_r1_review_regressions) \
+  X(test_m5_r2_review_regressions) \
+  X(test_m5_mutation_boundary_edges) \
+  X(test_m5_r3_review_regressions) \
+  X(test_m5_r4_review_regressions) \
+  X(run_pict_storage_auth_extended) \
+  X(test_m6_e2e_storage_and_auth_endpoints) \
+  X(test_m6_r1_review_and_mutation_regressions) \
+  X(test_m6_r3_review_regressions) \
+  X(test_m6_r4_review_regressions) \
+  X(run_pict_functions_triggers_outbox) \
+  X(test_m7_functions_domain_and_live_worker_e2e) \
+  X(test_m7_mutation_boundary_edges) \
+  X(test_m7_r1_review_regressions) \
+  X(test_m7_r2_review_regressions) \
+  X(test_m7_r3_firestore_trigger_change_detection) \
+  X(test_m7_r3_blocking_auth_coverage_and_races) \
+  X(test_m7_r3_no_data_port_service_before_functions_ready) \
+  X(test_m7_functions_port_reference_routing_cors_timeout) \
+  X(test_m7_bundled_tzdb_is_host_independent) \
+  X(test_m7_tzif_parser_bounds) \
+  X(test_m7_refused_new_account_is_kept) \
+  X(test_m7_blocking_auth_new_account_matrix) \
+  X(test_m7_account_timestamps) \
+  X(test_m8_account_info_shape) \
+  X(test_m8_auth_route_refusals) \
+  X(test_m8_update_validates_email_and_password) \
+  X(test_m8_sign_in_with_custom_token) \
+  X(test_m8_admin_account_lifecycle) \
+  X(test_m8_email_privacy_config) \
+  X(test_m8_mfa_phone_second_factor) \
+  X(test_m8_mfa_other_first_factors) \
+  X(test_m8_mfa_admin_factors) \
+  X(test_m8_mfa_project_config) \
+  X(test_auth_admin_config_guard) \
+  X(test_auth_origin_live) \
+  X(test_origin_is_loopback_reference_table) \
+  X(test_server_origin_gate) \
+  X(test_cors_with_cors) \
+  X(test_origin_gate_hpack_spellings) \
+  X(test_origin_gate_http1_spellings) \
+  X(test_origin_gate_keeps_state) \
+  X(test_origin_gate_before_body) \
+  X(test_cors_marker_ends_with_reply) \
+  X(test_v0_answers_carry_no_cache_validators) \
+  X(test_m8_mfa_totp) \
+  X(test_m8_id_token_emulator_profile) \
+  X(test_m8_refresh_token_mac) \
+  X(test_m8_token_shapes) \
+  X(test_m7_blocking_response_update_mask) \
+  X(test_fs_conformance_rest_routes) \
+  X(test_fs_conformance_query_validation) \
+  X(test_fs_tx_pessimistic_locks) \
+  X(test_fs_tx_lock_wait_loopback) \
+  X(test_fs_write_stream_lock_wait_loopback) \
+  X(test_fs_partition_query) \
+  X(test_fs_conformance_writes_and_gets) \
+  X(test_fs_conformance_document_size) \
+  X(test_fs_conformance_list_documents) \
+  X(test_fs_conformance_list_page_tokens) \
+  X(test_fs_conformance_request_query_shape) \
+  X(test_fs_conformance_list_collection_ids) \
+  X(test_fs_conformance_batch_write) \
+  X(test_fs_conformance_grpc_parity) \
+  X(test_fs_conformance_error_messages) \
+  X(test_fs_conformance_grpc_listings) \
+  X(test_fs_conformance_query_parse_refusals) \
+  X(test_fs_conformance_query_refusal_reference_rows) \
+  X(test_fs_conformance_listen_request_query) \
+  X(test_fs_conformance_emulator_routes) \
+  X(test_storage_dedicated_ruleset) \
+  X(test_storage_port_firebase_dialect) \
+  X(test_storage_port_rules_and_identity) \
+  X(test_m8_storage_port_id_tokens) \
+  X(test_m8_token_audience_per_project) \
+  X(test_storage_port_json_api_dialect) \
+  X(test_storage_port_live_listener) \
+  X(test_appcheck_rsa_primitives) \
+  X(test_appcheck_configuration) \
+  X(test_appcheck_exchange_and_jwks) \
+  X(test_appcheck_verifier) \
+  X(test_appcheck_admission_and_observations) \
+  X(test_appcheck_debug_token_management) \
+  X(test_appcheck_server_enforced) \
+  X(test_appcheck_server_disabled) \
+  X(test_appcheck_runner_reads_declared_callable_options) \
+  X(test_appcheck_runner_esm_build_fails_closed) \
+  X(test_http1_chunked_request_body) \
+  X(test_storage_port_chunked_uploads) \
+  X(test_storage_port_set_rules_body_cap) \
+  FEMU_TEST_SUITES_MUT_CORE(X) \
+  FEMU_TEST_SUITES_MUT_FIRESTORE(X) \
+  FEMU_TEST_SUITES_MUT_STORAGE_APPCHECK(X) \
+  FEMU_TEST_SUITES_MUT_AUTH(X)
+
+typedef struct {
+  const char *name;
+  void (*fn)(void);
+} femu_test_suite_t;
+
+#define FEMU_TEST_SUITE_ENTRY(f) {#f, f},
+static const femu_test_suite_t kFemuTestSuites[] = {FEMU_TEST_SUITES(FEMU_TEST_SUITE_ENTRY)};
+#define FEMU_TEST_SUITE_COUNT (sizeof(kFemuTestSuites) / sizeof(kFemuTestSuites[0]))
+
+/* Marks the suites `path` names in `selected`; an unknown name or an unreadable file ends the run (exit 2), so a
+   renamed suite cannot drop out of the selection unnoticed. */
+static void femu_test_select_from_file(const char *path, bool *selected) {
+  FILE *fp = fopen(path, "r");
+  if (fp == NULL) {
+    fprintf(stderr, "FEMU_TEST_SUITE_FILE: cannot open %s\n", path);
+    exit(2);
+  }
+  char line[256];
+  size_t named = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    char *hash = strchr(line, '#');
+    if (hash != NULL) *hash = '\0';
+    char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    size_t n = strlen(s);
+    while (n > 0U && (s[n - 1U] == '\n' || s[n - 1U] == '\r' || s[n - 1U] == ' ' || s[n - 1U] == '\t')) s[--n] = '\0';
+    if (n == 0U) continue;
+    size_t k = 0U;
+    while (k < FEMU_TEST_SUITE_COUNT && strcmp(kFemuTestSuites[k].name, s) != 0) k++;
+    if (k == FEMU_TEST_SUITE_COUNT) {
+      fprintf(stderr, "FEMU_TEST_SUITE_FILE: unknown suite '%s' in %s\n", s, path);
+      exit(2);
+    }
+    selected[k] = true;
+    named++;
+  }
+  fclose(fp);
+  if (named == 0U) {
+    fprintf(stderr, "FEMU_TEST_SUITE_FILE: %s names no suite\n", path);
+    exit(2);
+  }
+}
+
 int main(void) {
-  test_arena_lifecycle_and_checkpoints();
-  test_utf8_and_firestore_paths();
-  test_order_key_tricky_boundaries();
-  test_cow_btree_snapshots_and_splits();
-  test_json_codec_and_zero_copy();
-  test_crypto_hashes_base64_and_jwt();
-  test_crypto_sha1_hotp_base32();
-  test_m2_mutation_boundaries();
-  test_m2_review_regressions();
-  test_m3_clock_rfc3339_and_timers();
-  test_m3_live_loopback_server_e2e();
-  test_m3_mutation_boundaries();
-  test_m3_r1_review_regressions();
-  test_m3_r2_review_regressions();
-  test_m3_r3_review_regressions();
-  test_m3_r4_review_regressions();
-  run_pict_utf8_resource_path();
-  run_pict_protobuf_wire();
-  run_pict_firestore_order_key();
-  run_pict_cow_btree_range();
-  run_pict_json_codec();
-  run_pict_crypto_jwt();
-  run_pict_virtual_clock_rfc3339();
-  run_pict_http_h2c_grpc_wire();
-  run_pict_re2_nfa_regex();
-  run_pict_cel_security_rules();
-  test_cel_reference_builtin_parity();
-  run_pict_firestore_service_ops();
-  test_m4_e2e_auth_rules_firestore_storage_snapshots();
-  test_m4_mutation_boundary_edges();
-  test_m4_r1_review_regressions();
-  test_m4_r2_review_regressions();
-  test_m4_r3_review_regressions();
-  test_m4_r4_review_regressions();
-  run_pict_firestore_tx_agg_vector();
-  test_m5_e2e_tx_agg_vector_grpc_streaming();
-  test_m5_r1_review_regressions();
-  test_m5_r2_review_regressions();
-  test_m5_mutation_boundary_edges();
-  test_m5_r3_review_regressions();
-  test_m5_r4_review_regressions();
-  run_pict_storage_auth_extended();
-  test_m6_e2e_storage_and_auth_endpoints();
-  test_m6_r1_review_and_mutation_regressions();
-  test_m6_r3_review_regressions();
-  test_m6_r4_review_regressions();
-  run_pict_functions_triggers_outbox();
-  test_m7_functions_domain_and_live_worker_e2e();
-  test_m7_mutation_boundary_edges();
-  test_m7_r1_review_regressions();
-  test_m7_r2_review_regressions();
-  test_m7_r3_firestore_trigger_change_detection();
-  test_m7_r3_blocking_auth_coverage_and_races();
-  test_m7_r3_no_data_port_service_before_functions_ready();
-  test_m7_functions_port_reference_routing_cors_timeout();
-  test_m7_bundled_tzdb_is_host_independent();
-  test_m7_tzif_parser_bounds();
-  test_m7_refused_new_account_is_kept();
-  test_m7_blocking_auth_new_account_matrix();
-  test_m7_account_timestamps();
-  test_m8_account_info_shape();
-  test_m8_auth_route_refusals();
-  test_m8_update_validates_email_and_password();
-  test_m8_sign_in_with_custom_token();
-  test_m8_admin_account_lifecycle();
-  test_m8_email_privacy_config();
-  test_m8_mfa_phone_second_factor();
-  test_m8_mfa_other_first_factors();
-  test_m8_mfa_admin_factors();
-  test_m8_mfa_project_config();
-  test_auth_admin_config_guard();
-  test_auth_origin_live();
-  test_origin_is_loopback_reference_table();
-  test_server_origin_gate();
-  test_cors_with_cors();
-  test_origin_gate_hpack_spellings();
-  test_origin_gate_http1_spellings();
-  test_origin_gate_keeps_state();
-  test_origin_gate_before_body();
-  test_cors_marker_ends_with_reply();
-  test_v0_answers_carry_no_cache_validators();
-  test_m8_mfa_totp();
-  test_m8_id_token_emulator_profile();
-  test_m8_refresh_token_mac();
-  test_m8_token_shapes();
-  test_m7_blocking_response_update_mask();
-  test_fs_conformance_rest_routes();
-  test_fs_conformance_query_validation();
-  test_fs_tx_pessimistic_locks();
-  test_fs_tx_lock_wait_loopback();
-  test_fs_write_stream_lock_wait_loopback();
-  test_fs_partition_query();
-  test_fs_conformance_writes_and_gets();
-  test_fs_conformance_document_size();
-  test_fs_conformance_list_documents();
-  test_fs_conformance_list_page_tokens();
-  test_fs_conformance_request_query_shape();
-  test_fs_conformance_list_collection_ids();
-  test_fs_conformance_batch_write();
-  test_fs_conformance_grpc_parity();
-  test_fs_conformance_error_messages();
-  test_fs_conformance_grpc_listings();
-  test_fs_conformance_query_parse_refusals();
-  test_fs_conformance_query_refusal_reference_rows();
-  test_fs_conformance_listen_request_query();
-  test_fs_conformance_emulator_routes();
-  test_storage_dedicated_ruleset();
-  test_storage_port_firebase_dialect();
-  test_storage_port_rules_and_identity();
-  test_m8_storage_port_id_tokens();
-  test_m8_token_audience_per_project();
-  test_storage_port_json_api_dialect();
-  test_storage_port_live_listener();
-  test_appcheck_rsa_primitives();
-  test_appcheck_configuration();
-  test_appcheck_exchange_and_jwks();
-  test_appcheck_verifier();
-  test_appcheck_admission_and_observations();
-  test_appcheck_debug_token_management();
-  test_appcheck_server_enforced();
-  test_appcheck_server_disabled();
-  test_appcheck_runner_reads_declared_callable_options();
-  test_appcheck_runner_esm_build_fails_closed();
-  test_http1_chunked_request_body();
-  test_storage_port_chunked_uploads();
-  test_storage_port_set_rules_body_cap();
+  if (getenv("FEMU_TEST_LIST_SUITES") != NULL) {
+    for (size_t k = 0U; k < FEMU_TEST_SUITE_COUNT; k++) printf("%s\n", kFemuTestSuites[k].name);
+    return 0;
+  }
+  bool selected[FEMU_TEST_SUITE_COUNT];
+  const char *suite_file = getenv("FEMU_TEST_SUITE_FILE");
+  for (size_t k = 0U; k < FEMU_TEST_SUITE_COUNT; k++) selected[k] = (suite_file == NULL || suite_file[0] == '\0');
+  if (suite_file != NULL && suite_file[0] != '\0') femu_test_select_from_file(suite_file, selected);
+  size_t ran = 0U;
+  for (size_t k = 0U; k < FEMU_TEST_SUITE_COUNT; k++) {
+    if (!selected[k]) continue;
+    kFemuTestSuites[k].fn();
+    ran++;
+  }
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
+  if (ran != FEMU_TEST_SUITE_COUNT) {
+    printf("Selected suites passed (%zu of %zu).\n", ran, (size_t)FEMU_TEST_SUITE_COUNT);
+    return 0;
+  }
   printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 + 33 + 35 + 51 = 655 PICT rows + edge suites).\n");
   return 0;
 }

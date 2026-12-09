@@ -1,0 +1,10 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_appcheck_rsa_primitives
+test_appcheck_configuration
+test_appcheck_exchange_and_jwks
+test_appcheck_verifier
+test_appcheck_admission_and_observations
+test_appcheck_debug_token_management
+test_appcheck_server_enforced
+test_appcheck_server_disabled

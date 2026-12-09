@@ -374,6 +374,7 @@ static const char *ac_register_app(ac_registry_t *reg,
       (project == NULL && !femu_crypto_random_bytes(epoch, sizeof(epoch)))) {
     free(id_copy);
     free(digest_copy);
+    // tmt:ignore[comparison-negation] reached only on an allocation or entropy failure
     return project == NULL && id_copy != NULL ? "no entropy for the project epoch" : "out of memory";
   }
   if (project == NULL) {
@@ -733,6 +734,7 @@ static void ac_count(ac_observed_project_t *entry, const ac_observation_t *obs) 
     memset(key.function, 0, sizeof(key.function));
     key.has_function = false;
     found = ac_counter_find(entry, &key);
+    // tmt:ignore[comparison-negation] the fold key is tried only once the table is full, so its insertion fails either way
     if (found == NULL) (void)ac_counter_insert(entry, &key);
   }
   if (found != NULL && found->count < UINT64_MAX) found->count++;
@@ -791,6 +793,7 @@ static int ac_counter_cmp(const void *a, const void *b) {
   c = strcmp(x->function, y->function);
   if (c != 0) return c;
   if (x->category != y->category) return x->category < y->category ? -1 : 1;
+  // tmt:ignore[comparison-negation] the outcome follows from the mode and the category, and reconfiguring clears the counters, so it never differs alone
   if (x->admitted != y->admitted) return x->admitted ? 1 : -1;
   return 0;
 }
@@ -1371,7 +1374,7 @@ static bool ac_authority_is_loopback(femu_slice_t authority) {
  * `Firebase` client credential. The listener itself accepts loopback peers only. */
 static bool ac_storage_server_side_shape(const femu_http1_req_t *req) {
   static const char *const k_browser[] = {"origin", "sec-fetch-site", "sec-fetch-dest", "referer", "cookie"};
-  femu_slice_t value;
+  femu_slice_t value = {NULL, 0U};
   size_t count = 0U;
   if (!ac_header(req, "host", &value, &count) || count != 1U || !ac_authority_is_loopback(value)) return false;
   for (size_t i = 0U; i < sizeof(k_browser) / sizeof(k_browser[0]); i++) {

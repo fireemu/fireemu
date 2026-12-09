@@ -18,4 +18,4 @@ echo "[tmt-fstar] Running targeted mutation testing on proof/fstar ..."
 "$tmfstar" analyze --markdown-summary proof/fstar
 
 echo "[tmt-c] Running targeted mutation testing on native C kernels ..."
-"$tmtc" analyze --markdown-summary
+TMTC_EXE="$tmtc" sh scripts/run-mutation.sh --markdown-summary

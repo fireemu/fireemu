@@ -84,7 +84,9 @@ See [VERIFICATION.md](VERIFICATION.md) and [AGENTS.override.md](AGENTS.override.
 
 ```sh
 make build           # Build test suite and CLI daemon (`femu_cli`)
-make test            # Run unit, live loopback E2E, + 604 PICT combinatorial test cases
+make test            # Run unit, live loopback E2E, + 604 PICT combinatorial test cases (each test/suites group in its own process, at once)
+make test-serial     # The same suites in one process, in order
+                     # (builds are incremental and parallel: JOBS=<n>, CC=/usr/bin/clang by default where present)
 make verify-all      # All layers in parallel, cached: PICT, TLA+, Z3 SMT, F*/Pulse+KaRaMeL, C-with-PAL, CBMC,
                      # unit/E2E tests, ASan+UBSan run, leak check, fuzz-corpus replay, Rust diff-test (VERIFY_ARGS=--no-cache to redo all)
 make test-asan       # Test suite under ASan+UBSan
@@ -93,6 +95,10 @@ make fuzz FUZZ_SECONDS=300   # libFuzzer exploration of the 7 parser/dispatch ta
 make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
+
+### Mutation testing
+
+`sh scripts/run-mutation.sh [tmtc analyze options]` (what `make verify-mutation` runs) prepares the tree and runs `tmtc`. The test suites are grouped in `test/suites/*.suite` (each suite in exactly one group, checked by `scripts/check-test-suites.sh`); `tmtc` runs each group once to record which mutation sites it reaches, then replays a mutant against only those groups and stops at the first that kills it. Builds are incremental (objects under `build/obj/<compiler>/`), so a mutant that needs a rebuild recompiles one file, and `tmt.toml` runs 16 jobs, since the suites mostly wait on sockets and the Node worker. On the first 781 mutants of the compatibility work this took 5 min 45 s instead of 34 min 54 s, with identical verdicts. Do not rebuild `build/` in the same tree while `tmtc` runs: the probes run the instrumented binaries there.
 
 ### Reference conformance
 

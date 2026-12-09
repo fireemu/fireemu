@@ -1,4 +1,11 @@
-CC ?= cc
+# The system clang where there is one (what tmtc's source replays and the sanitizer builds use, so one object
+# tree serves them all); GCC builds clean too (make CC=gcc).
+ifeq ($(origin CC),default)
+CC := $(shell if [ -x /usr/bin/clang ]; then echo /usr/bin/clang; else echo cc; fi)
+endif
+# Parallel compile jobs for the binaries the test targets need (macOS make 3.81 cannot set -j from a makefile,
+# so those targets build through a recursive $(MAKE) -j).
+JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 CFLAGS ?= -std=c11 -O3 -Wall -Wextra -Werror
 CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated \
             -Inative/store -Inative/json -Inative/json/generated \
@@ -22,7 +29,7 @@ SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/gener
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 
-.PHONY: all build test test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
+.PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
 # ASan+UBSan build of the full test suite (any report aborts the run).
 SAN_CFLAGS ?= -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -32,30 +39,88 @@ FUZZ_SECONDS ?= 60
 
 all: build
 
-build: build/test_main build/femu_cli
+build:
+	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 
-build/test_main: $(LIB_SRCS) test/test_main.c
+# Objects live under the compiler's name, so tmtc's instrumented baseline (CC=tmt-cc) and its source-replay
+# builds (CC=/usr/bin/clang, in an APFS clone of this tree) never reuse each other's objects; a replay then
+# recompiles only the mutated file. Header dependencies come from -MMD.
+OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
+TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c)
+CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c)
+
+$(OBJ_ROOT)/test/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+$(OBJ_ROOT)/cli/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+-include $(TEST_OBJS:.o=.d) $(CLI_OBJS:.o=.d)
+
+build/test_main: $(TEST_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS) -o build/test_main
+	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) -o build/test_main
 
-build/femu_cli: $(LIB_SRCS) tools/femu_cli.c
+build/femu_cli: $(CLI_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/femu_cli.c $(LDFLAGS) -o build/femu_cli
+	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) -o build/femu_cli
 
-test: build/test_main build/femu_cli
+# Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
+# worker); test-serial runs them all in one process, in order.
+test:
+	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
+	sh scripts/run-suites.sh ./build/test_main
+
+test-serial:
+	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
 
-build/test_main_asan: $(LIB_SRCS) test/test_main.c
+# The sanitizer build is incremental too, under its own object tree.
+SAN_OBJ_ROOT := build/obj/asan-$(notdir $(firstword $(SAN_CC)))
+SAN_OBJS := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c)
+
+$(SAN_OBJ_ROOT)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+-include $(SAN_OBJS:.o=.d)
+
+build/test_main_asan: $(SAN_OBJS)
 	@mkdir -p build
-	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS) -o build/test_main_asan
+	$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) -o build/test_main_asan
 
 # The live Functions E2E suites spawn build/femu_cli and the Node worker, so the release CLI must exist too.
-test-asan: build/test_main_asan build/femu_cli
-	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 ./build/test_main_asan
+test-asan:
+	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main_asan build/femu_cli
+	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan
 
 # Runs the whole suite and fails if anything allocated is never freed (macOS: leaks --atExit; elsewhere LSan).
-test-leaks: build/test_main build/test_main_asan build/femu_cli
+test-leaks:
+	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/test_main_asan build/femu_cli
 	sh scripts/run-leaks.sh
+
+# Fuzz replay binaries: the library is compiled once under ASan+UBSan and each target links its own harness.
+FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions
+FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
+FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
+
+$(FUZZ_OBJ_ROOT)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(SAN_CC) $(SAN_CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+$(FUZZ_OBJ_ROOT)/harness_%.o: test/fuzz/fuzz_targets.c
+	@mkdir -p $(dir $@)
+	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_FUZZ_STANDALONE -DFEMU_FUZZ_TARGET_$(shell echo $* | tr a-z A-Z) $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+-include $(FUZZ_LIB_OBJS:.o=.d) $(patsubst %,$(FUZZ_OBJ_ROOT)/harness_%.d,$(FUZZ_TARGETS))
+
+build/fuzz/replay_%: $(FUZZ_LIB_OBJS) $(FUZZ_OBJ_ROOT)/harness_%.o
+	@mkdir -p build/fuzz
+	$(SAN_CC) $(SAN_CFLAGS) $^ $(LDFLAGS) -o $@
+
+fuzz-replay-bins: $(patsubst %,build/fuzz/replay_%,$(FUZZ_TARGETS))
 
 # Replays the committed fuzz corpus (test/fuzz/corpus) under ASan+UBSan; needs only the system compiler.
 fuzz-replay:
