@@ -23,7 +23,8 @@
   X(test_strict_auth_5_mfa_refusal_shape) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
-  X(test_strict_auth_5_reset_password_policy)
+  X(test_strict_auth_5_reset_password_policy) \
+  X(test_strict_auth_5_verify_email_answer)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1464,6 +1465,40 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_reset_password_policy(void) {
     /* Spent by the reset that held. */
     CHECK(sa2_refused_with(&e, sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!wxyz\"}", code)),
                            "INVALID_OOB_CODE"));
+    sac_close(&e);
+  }
+}
+
+/* Applying a verification code answers production's SetAccountInfoResponse under strict (`account_update_answer`
+   14462-14487): the account's providers and the redacted password hash with the address, never the stored digest.
+   The emulator profile keeps the official emulator's three members. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_verify_email_answer(void) {
+  static const char kCodes[] = "/emulator/v1/projects/p1/oobCodes";
+  static const char kMark[] = "\"oobCode\":\"";
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    bool strict = profile == (int)SAC_STRICT;
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"ve1\",\"email\":\"ve1@example.com\",\"password\":\"password123\","
+                                                      "\"displayName\":\"Vera\"}")));
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "ve1@example.com", NULL)) == 200U);
+    const char *tok = sa2_member(&e, "idToken");
+    CHECK(sac_client(&e, "sendOobCode", sa5_fmt(&e, "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\"}", tok)) == 200U);
+    CHECK(sac_owner(&e, "GET", kCodes, "", "") == 200U);
+    const char *at = strstr((const char *)sa2_cstr(&e.arena, e.c.body), kMark);
+    CHECK(at != NULL);
+    at += sizeof(kMark) - 1U;
+    const char *code = sa5_fmt(&e, "%.*s", (int)strcspn(at, "\""), at);
+    CHECK(sac_client(&e, "update", sa5_fmt(&e, "{\"oobCode\":\"%s\"}", code)) == 200U);
+    CHECK(sac_has(&e, "\"localId\":\"ve1\"") && sac_has(&e, "\"email\":\"ve1@example.com\"") && sac_has(&e, "\"emailVerified\":true"));
+    if (strict) {
+      CHECK(sac_has(&e, "\"providerUserInfo\":[{\"providerId\":\"password\"") && sac_has(&e, "\"passwordHash\":\"UkVEQUNURUQ=\""));
+      CHECK(sac_has(&e, "\"displayName\":\"Vera\"") && !sac_has(&e, "\"salt\"") && !sac_has(&e, "idToken"));
+    } else {
+      CHECK(!sac_has(&e, "providerUserInfo") && !sac_has(&e, "passwordHash") && !sac_has(&e, "displayName"));
+    }
+    /* The code is spent. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"oobCode\":\"%s\"}", code)), "INVALID_OOB_CODE"));
     sac_close(&e);
   }
 }

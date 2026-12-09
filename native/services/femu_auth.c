@@ -10023,7 +10023,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_put_json_str(&rb, uid);
       (void)femu_sbuf_puts(&rb, ",\"email\":");
       (void)femu_sbuf_put_json_str(&rb, urec.email);
-      (void)femu_sbuf_puts(&rb, ",\"emailVerified\":true}");
+      (void)femu_sbuf_puts(&rb, ",\"emailVerified\":true");
+      if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+        /* Production's answer names the profile, the providers and the redacted hash (`account_update_answer`
+         * 14462-14487). */
+        auth_put_optional_str(&rb, ",\"displayName\":", urec.display_name);
+        auth_put_optional_str(&rb, ",\"photoUrl\":", urec.photo_url);
+        auth_put_provider_user_info(&rb, &urec);
+        (void)femu_sbuf_puts(&rb, auth_has_password(&urec) ? ",\"passwordHash\":\"" FEMU_AUTH_REDACTED_PASSWORD_HASH "\"" : "");
+      }
+      (void)femu_sbuf_put_byte(&rb, '}');
       if (!femu_sbuf_finish_arena(&rb, out_body)) {
         femu_btree_destroy(&staged);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);

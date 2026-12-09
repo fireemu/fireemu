@@ -28,7 +28,7 @@
      CheckValidSince = FALSE  a token issued before a password change is honoured after it. *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Uids, MaxTime, MaxEpoch, MaxGen, CheckEpoch, CheckTenant, CheckValidSince
+CONSTANTS Uids, MaxTime, MaxEpoch, MaxGen, MaxTokens, CheckEpoch, CheckTenant, CheckValidSince
 
 VARIABLES now,       \* the clock, in whole seconds
           epoch,     \* the project store's session epoch
@@ -77,7 +77,9 @@ ChangePassword(s, u) == /\ acct[s][u].live
                         /\ UNCHANGED <<now, epoch, issued, nextGen, tokens, honoured>>
 
 \* A sign-in without returnSecureToken (project), or a tenant's password change without it (tenant).
+\* (MaxTokens bounds the model, not the service.)
 Issue(s, u) == /\ acct[s][u].live /\ acct[s][u].enabled
+               /\ Cardinality(tokens) < MaxTokens
                /\ tokens' = tokens \cup {[scope |-> s, uid |-> u, gen |-> acct[s][u].gen, iat |-> now, epoch |-> epoch]}
                /\ issued' = IF s = "project" THEN TRUE ELSE issued
                /\ UNCHANGED <<now, epoch, acct, nextGen, honoured>>
