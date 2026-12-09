@@ -262,6 +262,8 @@ typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 /* --- Storage Resumable Upload Session State (`/v0` `X-Goog-Upload-*` & GCS `Content-Range`) --- */
 
 #define FEMU_MAX_STORAGE_UPLOADS              32U
+#define FEMU_STORAGE_MAX_NOTED_BUCKETS        32U  /* Undeclared buckets noted once each, then one suppression line */
+#define FEMU_STORAGE_NOTED_BUCKET_CAP         224U /* A bucket name (at most 222 bytes) and its NUL */
 #define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)
 #define FEMU_MAX_STORAGE_META_JSON_BYTES      (64ULL * 1024ULL)
 #define FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES  (32ULL * 1024ULL * 1024ULL)
@@ -382,6 +384,14 @@ typedef struct {
   /* The compatibility profile with its derived switches (`femu_profile.h`): the emulator profile unless the
    * server was given another. Every product reads its switches here. */
   femu_profile_t profile;
+
+  /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a
+   * note line goes (standard error when `NULL`), and the buckets already noted, each once (`NoticeLimit`: a count one
+   * past the table says the suppression line was written). */
+  void (*on_storage_note)(void *ctx, femu_slice_t line);
+  void *storage_note_ctx;
+  size_t storage_noted_count;
+  char storage_noted[FEMU_STORAGE_MAX_NOTED_BUCKETS][FEMU_STORAGE_NOTED_BUCKET_CAP];
 } femu_services_t;
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
