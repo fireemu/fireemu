@@ -135,6 +135,15 @@ static int imp_decode(femu_slice_t stored,
   return read;
 }
 
+/* A test build counts the derivations: the service is single-threaded, so each one holds every other request for
+ * its duration, and the tests pin how many a request can cause (`test_strict_auth_4_one_derivation`). */
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static size_t g_imp_derivations;
+size_t femu_auth_import_debug_derivations(void) {
+  return g_imp_derivations;
+}
+#endif
+
 auth_imported_verdict_t auth_imported_hash_check(bool strict, femu_slice_t stored, femu_slice_t password, femu_arena_t *arena) {
   femu_pwhash_spec_t spec;
   femu_slice_t hash, salt;
@@ -145,5 +154,8 @@ auth_imported_verdict_t auth_imported_hash_check(bool strict, femu_slice_t store
   if (spec.algorithm == FEMU_PWHASH_HMAC && spec.key.len == 0U) return AUTH_IMPORTED_FAILURE;
   /* Outside the work bounds nothing is derived: strict fails the sign-in, the emulator profile answers no match. */
   if (!femu_pwhash_within_work_bounds(&spec, hash)) return strict ? AUTH_IMPORTED_FAILURE : AUTH_IMPORTED_NO_MATCH;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  g_imp_derivations++;
+#endif
   return femu_pwhash_verify(&spec, password, salt, hash) ? AUTH_IMPORTED_MATCH : AUTH_IMPORTED_NO_MATCH;
 }

@@ -8,11 +8,18 @@
 #define FEMU_TEST_SUITES_STRICT_AUTH_4(X) \
   X(test_strict_auth_4_history_write_failure) \
   X(test_strict_auth_4_session_epoch)         \
-  X(test_strict_auth_4_restore_revives_tenant)
+  X(test_strict_auth_4_restore_revives_tenant) \
+  X(test_strict_auth_4_one_derivation)        \
+  X(test_strict_auth_4_refresh_tampering)     \
+  X(test_strict_auth_4_batch_create_scope)    \
+  X(test_strict_auth_4_batch_create_size)     \
+  X(test_strict_auth_4_imported_key_secrecy)
 
 /* Declared in native/services/femu_auth_tenant.c for test builds: the n-th write of the tenant history from now and
    every one after it fail, as allocations do once memory is out (0: none). */
 void femu_auth_tenant_debug_fail_history_write(size_t nth);
+/* Declared in native/services/femu_auth_import.c for test builds: how many imported hashes were derived so far. */
+size_t femu_auth_import_debug_derivations(void);
 
 static const char kSa4Tenant[] = "{\"displayName\":\"atb-del-d\",\"allowPasswordSignup\":true}";
 static const char kSa4TenantsV2[] = "/identitytoolkit.googleapis.com/v2/projects/p1";
@@ -297,4 +304,550 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_restore_revives_tenant(void) {
     CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, sa2_refresh_body(&e, held_rt)), "TENANT_DELETED"));
     sac_close(&e);
   }
+}
+
+/* --- S3: The Work of One Request --- */
+
+/* The corpus vector named `name` (test_strict_auth_3.inc). */
+static size_t sa4_vector(const char *name) {
+  for (size_t i = 0U; i < sizeof(kSa3Vectors) / sizeof(kSa3Vectors[0]); i++) {
+    if (strcmp(kSa3Vectors[i].name, name) == 0) return i;
+  }
+  CHECK(false);
+  return 0U;
+}
+
+/* S3 of the review. The service runs on one thread, so a derivation holds every other request for its duration (the
+   reference derives on worker threads, two at a time: password_hash.rs 239-310). What one request can cost is
+   therefore bounded here: a request derives at most one imported hash, only for an account that exists and is
+   enabled, never for a spec outside the work bounds, and a sign-in that succeeded once derives no more. The bounds
+   themselves are the reference's (password_hash.rs 573-593; test_strict_auth_3_pwhash_work_bounds). */
+static FEMU_TEST_NOINLINE void test_strict_auth_4_one_derivation(void) {
+  for (int emulator = 0; emulator < 2; emulator++) {
+    sac_env_t e;
+    sat_open(&e, emulator ? SAC_EMULATOR : SAC_EXACT);
+    size_t v = sa4_vector("SHA256-r1");
+    CHECK(sa3_import(&e, kSa3BatchCreate, kSa3Vectors[v].options, "kdf", kSa3Vectors[v].user) == 200U);
+    CHECK(sa3_import(&e, kSa3BatchCreate, kSa3Vectors[v].options, "off", kSa3Vectors[v].user) == 200U);
+    CHECK(sac_owner_post(&e, kSa3Update, "{\"localId\":\"off\",\"disableUser\":true}") == 200U);
+    size_t before = femu_auth_import_debug_derivations();
+    /* Nothing is derived for an import, a lookup, an update, an account that is not there or is disabled, or a
+       request without a password. */
+    CHECK(sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"kdf\",\"off\"]}") == 200U);
+    CHECK(sac_owner_post(&e, kSa3Update, "{\"localId\":\"kdf\",\"displayName\":\"K\"}") == 200U);
+    CHECK(sa3_sign_in(&e, "nobody", "password123", NULL) == 400U);
+    CHECK(sa3_sign_in(&e, "off", "password123", NULL) == 400U);
+    CHECK(sa3_sign_in(&e, "off", "password124", NULL) == 400U);
+    CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"kdf@example.com\"}") == 400U);
+    CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"kdf@example.com\",\"password\":\"\"}") == 400U);
+    CHECK(femu_auth_import_debug_derivations() == before);
+    /* A wrong password: one derivation each time it is tried (strict). The emulator profile, like the official
+       emulator, evaluates no imported hash at all. */
+    for (size_t i = 1U; i <= 3U; i++) {
+      CHECK(sa3_sign_in(&e, "kdf", "password124", NULL) == 400U);
+      CHECK(femu_auth_import_debug_derivations() == before + (emulator ? 0U : i));
+    }
+    if (emulator) {
+      CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 400U);
+      CHECK(femu_auth_import_debug_derivations() == before);
+    }
+    /* The right one: one derivation, and none from then on, right or wrong (the hash is the emulator's digest now). */
+    if (!emulator) {
+      CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 200U);
+      CHECK(femu_auth_import_debug_derivations() == before + 4U);
+      CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 200U);
+      CHECK(sa3_sign_in(&e, "kdf", "password124", NULL) == 400U);
+      CHECK(femu_auth_import_debug_derivations() == before + 4U);
+    }
+    /* Outside the work bounds (bcrypt cost 17) and a spec that cannot run (HMAC without a key): none. */
+    before = femu_auth_import_debug_derivations();
+    CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"BCRYPT\"", "over",
+                     "\"passwordHash\":\"JDJhJDE3JGFiY2RlZmdoaWprbG1ub3BxcnN0dXUwU1lxOHR3cGN0aFMxMHV4UTI2cnYwczNPYmo4VWZ1\"") == 200U);
+    CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"HMAC_SHA512\"", "no-key", "\"passwordHash\":\"aGFzaA==\"") == 200U);
+    (void)sa3_sign_in(&e, "over", "password123", NULL);
+    (void)sa3_sign_in(&e, "no-key", "password123", NULL);
+    CHECK(femu_auth_import_debug_derivations() == before);
+    sac_close(&e);
+  }
+}
+
+/* --- Refresh Token Tampering --- */
+
+typedef struct {
+  const char *part[10];
+  size_t count;
+} sa4_parts_t;
+
+/* `token` cut at its dots. */
+static sa4_parts_t sa4_split(sac_env_t *e, const char *token) {
+  sa4_parts_t out;
+  memset(&out, 0, sizeof(out));
+  char *copy = (char *)sa2_cstr(&e->arena, femu_slice_from_cstr(token));
+  out.part[out.count++] = copy;
+  for (char *c = copy; *c != '\0'; c++) {
+    if (*c != '.') continue;
+    *c = '\0';
+    CHECK(out.count < 10U);
+    out.part[out.count++] = c + 1;
+  }
+  return out;
+}
+
+static const char *sa4_join(sac_env_t *e, const sa4_parts_t *parts) {
+  size_t cap = 1U;
+  for (size_t i = 0U; i < parts->count; i++) cap += strlen(parts->part[i]) + 1U;
+  char *out = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(out != NULL);
+  out[0] = '\0';
+  for (size_t i = 0U; i < parts->count; i++) {
+    if (i > 0U) strcat(out, ".");
+    strcat(out, parts->part[i]);
+  }
+  return out;
+}
+
+/* `token` with part `index` replaced by `with` (NULL: the part and its dot removed). */
+static const char *sa4_with_part(sac_env_t *e, const char *token, size_t index, const char *with) {
+  sa4_parts_t parts = sa4_split(e, token);
+  CHECK(index < parts.count);
+  if (with != NULL) {
+    parts.part[index] = with;
+  } else {
+    for (size_t i = index; i + 1U < parts.count; i++) parts.part[i] = parts.part[i + 1U];
+    parts.count--;
+  }
+  return sa4_join(e, &parts);
+}
+
+/* `text` with its character at `at` changed to another of the base64url alphabet. */
+static const char *sa4_flip(sac_env_t *e, const char *text, size_t at) {
+  char *out = (char *)sa2_cstr(&e->arena, femu_slice_from_cstr(text));
+  CHECK(at < strlen(out));
+  out[at] = out[at] == 'A' ? 'B' : 'A';
+  return out;
+}
+
+/* A refresh that is refused and issues nothing. */
+static bool sa4_refresh_refused(sac_env_t *e, const char *rt) {
+  uint16_t st = sa2_token(e, sa2_refresh_body(e, rt));
+  if (st == 400U && !sac_has(e, "id_token")) return true;
+  fprintf(stderr, "refresh with a changed token: %u %.*s\n", (unsigned)st, (int)e->c.body.len, (const char *)e->c.body.ptr);
+  return false;
+}
+
+/* The review's open points on refresh tokens (`auth_compute_refresh_mac`, `auth_compute_refresh_session_mac`): a
+   token moved to another tenant, to the project, to another incarnation or to another account is refused; so is one
+   whose epoch, issue time, session claims or MAC changed by a character, whose MAC is cut short, or whose session
+   part is removed. The untouched tokens renew before and after. Two renewals of a custom-token session in a row keep
+   `sign_in_provider: custom` and the developer claims (`RefreshSession.provider` / `.claims`). */
+static FEMU_TEST_NOINLINE void test_strict_auth_4_refresh_tampering(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  sa2_trust_signers(&e);
+  const char *a = sat_create(&e, kSa4Tenant);
+  const char *b = sat_create(&e, kSa4Tenant);
+  const char *rt_a = NULL, *rt_b = NULL, *rt_other = NULL;
+  (void)sa3_victim(&e, a, "victim", "v@example.com", &rt_a);
+  (void)sa3_victim(&e, b, "victim", "v@example.com", &rt_b);
+  (void)sa3_victim(&e, a, "other", "o@example.com", &rt_other);
+  sa4_admin_create(&e, NULL, "victim", "v@example.com");
+  sa4_admin_create(&e, NULL, "other", "o@example.com");
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+  const char *rt_p = sa2_member(&e, "refreshToken");
+  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "o@example.com", NULL)) == 200U);
+  const char *rt_p_other = sa2_member(&e, "refreshToken");
+  int64_t now = femu_services_i128_to_ts(e.c.now).seconds;
+  const char *custom = sa2_make_jwt(&e.arena, kSa2Rs256,
+                                    sa2_ct_claims(&e, kSa2OwnSigner, "\"victim\"", now, 3600, ",\"claims\":{\"role\":\"session\",\"level\":3}"),
+                                    &kSa2TestSigner);
+  CHECK(sa2_custom_sign_in(&e, custom) == 200U);
+  const char *rt_c = sa2_member(&e, "refreshToken");
+  const char *custom2 = sa2_make_jwt(&e.arena, kSa2Rs256,
+                                     sa2_ct_claims(&e, kSa2OwnSigner, "\"victim\"", now, 3600, ",\"claims\":{\"role\":\"admin\",\"level\":9}"),
+                                     &kSa2TestSigner);
+  CHECK(sa2_custom_sign_in(&e, custom2) == 200U);
+  const char *rt_c2 = sa2_member(&e, "refreshToken");
+
+  /* The shapes this test cuts: `t.<tenant>.<incarnation>.rt.<uid>.<epoch>.<issued>.<mac>`,
+     `rt.<uid>.<epoch>.<issued>.<mac>` and `rt.<uid>.<epoch>.<issued>.<claims>.<session mac>`. */
+  sa4_parts_t pa = sa4_split(&e, rt_a), pb = sa4_split(&e, rt_b), po = sa4_split(&e, rt_other);
+  sa4_parts_t pp = sa4_split(&e, rt_p), ppo = sa4_split(&e, rt_p_other), pc = sa4_split(&e, rt_c), pc2 = sa4_split(&e, rt_c2);
+  CHECK(pa.count == 8U && pb.count == 8U && po.count == 8U && pp.count == 5U && ppo.count == 5U && pc.count == 6U && pc2.count == 6U);
+  CHECK(strcmp(pa.part[0], "t") == 0 && strcmp(pa.part[3], "rt") == 0 && strcmp(pp.part[0], "rt") == 0);
+  CHECK(strcmp(pa.part[1], pb.part[1]) != 0 && strcmp(pa.part[4], po.part[4]) != 0);
+
+  const char *changed[64];
+  size_t n = 0U;
+  char number[32];
+  /* Another tenant: its name, its name and incarnation, the incarnation alone. */
+  changed[n++] = sa4_with_part(&e, rt_a, 1U, pb.part[1]);
+  changed[n++] = sa4_with_part(&e, sa4_with_part(&e, rt_a, 1U, pb.part[1]), 2U, pb.part[2]);
+  changed[n++] = sa4_with_part(&e, rt_a, 2U, pb.part[2]);
+  snprintf(number, sizeof(number), "%s0", pa.part[2]);
+  changed[n++] = sa4_with_part(&e, rt_a, 2U, sa2_cstr(&e.arena, femu_slice_from_cstr(number)));
+  /* The tenant's token in the project (its prefix cut), and the project's in the tenant (the prefix put on). */
+  changed[n++] = strstr(rt_a, ".rt.") + 1;
+  {
+    char *prefixed = (char *)femu_arena_alloc(&e.arena, strlen(rt_p) + strlen(pa.part[1]) + strlen(pa.part[2]) + 8U);
+    CHECK(prefixed != NULL);
+    sprintf(prefixed, "t.%s.%s.%s", pa.part[1], pa.part[2], rt_p);
+    changed[n++] = prefixed;
+  }
+  /* Another account of the same tenant, and of the project. */
+  changed[n++] = sa4_with_part(&e, rt_a, 4U, po.part[4]);
+  changed[n++] = sa4_with_part(&e, rt_p, 1U, ppo.part[1]);
+  changed[n++] = sa4_with_part(&e, rt_c, 1U, ppo.part[1]);
+  /* The account's epoch and the issue time. */
+  snprintf(number, sizeof(number), "%s1", pp.part[2]);
+  changed[n++] = sa4_with_part(&e, rt_p, 2U, sa2_cstr(&e.arena, femu_slice_from_cstr(number)));
+  snprintf(number, sizeof(number), "%lld", atoll(pp.part[3]) + 1LL);
+  changed[n++] = sa4_with_part(&e, rt_p, 3U, sa2_cstr(&e.arena, femu_slice_from_cstr(number)));
+  snprintf(number, sizeof(number), "%lld", atoll(pa.part[6]) - 1LL);
+  changed[n++] = sa4_with_part(&e, rt_a, 6U, sa2_cstr(&e.arena, femu_slice_from_cstr(number)));
+  snprintf(number, sizeof(number), "%lld", atoll(pc.part[3]) + 1LL);
+  changed[n++] = sa4_with_part(&e, rt_c, 3U, sa2_cstr(&e.arena, femu_slice_from_cstr(number)));
+  /* The MAC: a character changed at either end, cut by one character, by all but one, to nothing, removed with
+     its dot, a character added, and another token's. */
+  const char *tokens[3] = {rt_p, rt_a, rt_c};
+  for (size_t t = 0U; t < 3U; t++) {
+    sa4_parts_t parts = sa4_split(&e, tokens[t]);
+    size_t last = parts.count - 1U;
+    const char *mac = parts.part[last];
+    size_t len = strlen(mac);
+    CHECK(len == 22U);
+    changed[n++] = sa4_with_part(&e, tokens[t], last, sa4_flip(&e, mac, 0U));
+    changed[n++] = sa4_with_part(&e, tokens[t], last, sa4_flip(&e, mac, len - 2U));
+    char *cut = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(mac));
+    cut[len - 1U] = '\0';
+    changed[n++] = sa4_with_part(&e, tokens[t], last, cut);
+    char *one = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(mac));
+    one[1] = '\0';
+    changed[n++] = sa4_with_part(&e, tokens[t], last, one);
+    changed[n++] = sa4_with_part(&e, tokens[t], last, "");
+    changed[n++] = sa4_with_part(&e, tokens[t], last, NULL);
+    char *longer = (char *)femu_arena_alloc(&e.arena, len + 2U);
+    CHECK(longer != NULL);
+    sprintf(longer, "%sA", mac);
+    changed[n++] = sa4_with_part(&e, tokens[t], last, longer);
+  }
+  changed[n++] = sa4_with_part(&e, rt_p, 4U, ppo.part[4]);
+  changed[n++] = sa4_with_part(&e, rt_a, 7U, po.part[7]);
+  /* The session part of a custom-token session: a character of the claims changed, the claims emptied, removed,
+     replaced by another session's (with and without its MAC), and the session MAC used as a plain token's. (The
+     plain MAC of the same account, epoch and second is a password session's token: only its holder has it.) */
+  changed[n++] = sa4_with_part(&e, rt_c, 4U, sa4_flip(&e, pc.part[4], 3U));
+  changed[n++] = sa4_with_part(&e, rt_c, 4U, sa4_flip(&e, pc.part[4], strlen(pc.part[4]) - 1U));
+  changed[n++] = sa4_with_part(&e, rt_c, 4U, "");
+  changed[n++] = sa4_with_part(&e, rt_c, 4U, NULL);
+  changed[n++] = sa4_with_part(&e, rt_c, 4U, pc2.part[4]);
+  changed[n++] = sa4_with_part(&e, rt_c, 5U, pc2.part[5]);
+  changed[n++] = sa4_with_part(&e, sa4_with_part(&e, rt_c, 5U, NULL), 4U, NULL);
+  /* Another account's password session given this session's part (the same account's, issued in the same second,
+     would be the custom session's own token). */
+  {
+    char *grown = (char *)femu_arena_alloc(&e.arena, strlen(rt_p_other) + strlen(pc.part[4]) + strlen(pc.part[5]) + 4U);
+    CHECK(grown != NULL);
+    sprintf(grown, "rt.%s.%s.%s.%s.%s", ppo.part[1], ppo.part[2], ppo.part[3], pc.part[4], pc.part[5]);
+    changed[n++] = grown;
+    grown = (char *)femu_arena_alloc(&e.arena, strlen(rt_p_other) + strlen(pc.part[4]) + 4U);
+    CHECK(grown != NULL);
+    sprintf(grown, "rt.%s.%s.%s.%s.%s", ppo.part[1], ppo.part[2], ppo.part[3], pc.part[4], ppo.part[4]);
+    changed[n++] = grown;
+  }
+  CHECK(n <= sizeof(changed) / sizeof(changed[0]));
+  for (size_t i = 0U; i < n; i++) {
+    if (!sa4_refresh_refused(&e, changed[i])) fprintf(stderr, "changed token %zu\n", i);
+    CHECK(sa4_refresh_refused(&e, changed[i]));
+  }
+  /* The untouched tokens renew, each in its own scope. */
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_p)) == 200U && strcmp(sa2_member(&e, "user_id"), "victim") == 0);
+  CHECK(sat_token_tenant(&e, sa2_member(&e, "id_token"))[0] == '\0');
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_a)) == 200U);
+  CHECK(strcmp(sat_token_tenant(&e, sa2_member(&e, "id_token")), a) == 0);
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_b)) == 200U);
+  CHECK(strcmp(sat_token_tenant(&e, sa2_member(&e, "id_token")), b) == 0);
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_other)) == 200U && strcmp(sa2_member(&e, "user_id"), "other") == 0);
+
+  /* Two renewals in a row of each custom-token session: the provider and the session's own claims both times. */
+  for (int round = 0; round < 2; round++) {
+    const char *claims = sa3_refreshed_claims(&e, rt_c);
+    CHECK(claims != NULL && strstr(claims, "\"sign_in_provider\":\"custom\"") != NULL);
+    CHECK(strstr(claims, "\"role\":\"session\"") != NULL && strstr(claims, "\"level\":3") != NULL);
+    CHECK(strcmp(sa2_member(&e, "refresh_token"), rt_c) == 0);
+    claims = sa3_refreshed_claims(&e, rt_c2);
+    CHECK(claims != NULL && strstr(claims, "\"sign_in_provider\":\"custom\"") != NULL);
+    CHECK(strstr(claims, "\"role\":\"admin\"") != NULL && strstr(claims, "\"level\":9") != NULL);
+    sa2_at(&e, now + 60 * (round + 1), 0U);
+  }
+  /* The token a renewal answers renews again the same way. */
+  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_c)) == 200U);
+  const char *again = sa2_member(&e, "refresh_token");
+  const char *claims = sa3_refreshed_claims(&e, again);
+  CHECK(claims != NULL && strstr(claims, "\"sign_in_provider\":\"custom\"") != NULL && strstr(claims, "\"role\":\"session\"") != NULL);
+  sac_close(&e);
+}
+
+/* --- batchCreate: Whose Store a Row Is Written To --- */
+
+static bool sa4_account_in(sac_env_t *e, const char *tenant, const char *uid) {
+  char body[96];
+  snprintf(body, sizeof(body), "{\"localId\":[\"%s\"]}", uid);
+  CHECK(sac_owner_post(e, tenant != NULL ? sat_path(e, kSa3Project, tenant, "accounts:lookup") : kSa3Lookup, body) == 200U);
+  char needle[96];
+  snprintf(needle, sizeof(needle), "\"localId\":\"%s\"", uid);
+  return sac_has(e, needle);
+}
+
+static uint16_t sa4_batch(sac_env_t *e, const char *path_tenant, const char *body_tenant, const char *uid, bool owner) {
+  char body[384];
+  snprintf(body, sizeof(body), "{%s%s%s\"users\":[{\"localId\":\"%s\",\"email\":\"%s@example.com\",\"rawPassword\":\"password123\"}]}",
+           body_tenant != NULL ? "\"tenantId\":\"" : "", body_tenant != NULL ? body_tenant : "", body_tenant != NULL ? "\"," : "", uid, uid);
+  const char *path = path_tenant != NULL ? sat_path(e, kSa3Project, path_tenant, "accounts:batchCreate") : kSa3BatchCreate;
+  return sac_req(e, "POST", path, "", owner ? "Bearer owner" : NULL, body);
+}
+
+/* The review's open point on `accounts:batchCreate`: the rows of a request are written to the store the request is
+   for and to no other. On a tenant's path that is the tenant (another tenant and the project do not get the row, and
+   the row's account signs in there only); a body `tenantId` other than the path's is refused; a tenant that does not
+   exist, or was deleted, gets nothing; without the administrator's credential nothing is written anywhere. On the
+   project's path strict writes to the project whatever tenant the body names (identity_toolkit.rs `select_store`
+   9783-9815: only an Admin lookup is scoped by the body under strict), the emulator profile to the body's tenant. */
+static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_scope(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *a = sat_create(&e, kSa4Tenant);
+  const char *b = sat_create(&e, kSa4Tenant);
+  const char *gone = sat_create(&e, kSa4Tenant);
+  sa4_delete_tenant(&e, gone);
+  /* The same tenant: written, and only there. */
+  CHECK(sa4_batch(&e, a, NULL, "in-a", true) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(sa4_account_in(&e, a, "in-a") && !sa4_account_in(&e, b, "in-a") && !sa4_account_in(&e, NULL, "in-a"));
+  CHECK(sa3_sign_in(&e, "in-a", "password123", a) == 200U);
+  CHECK(strcmp(sat_token_tenant(&e, sa2_member(&e, "idToken")), a) == 0);
+  CHECK(sa3_sign_in(&e, "in-a", "password123", b) == 400U);
+  CHECK(sa3_sign_in(&e, "in-a", "password123", NULL) == 400U);
+  CHECK(sa4_batch(&e, a, a, "in-a-named", true) == 200U && sa4_account_in(&e, a, "in-a-named") && !sa4_account_in(&e, b, "in-a-named"));
+  /* Another tenant named in the body: refused, nothing written. */
+  CHECK(sa2_refused_with(&e, sa4_batch(&e, a, b, "crossed", true), "TENANT_ID_MISMATCH"));
+  CHECK(!sa4_account_in(&e, a, "crossed") && !sa4_account_in(&e, b, "crossed") && !sa4_account_in(&e, NULL, "crossed"));
+  /* A row cannot overwrite the same uid of another tenant: each tenant has its own `in-a`. */
+  CHECK(sa4_batch(&e, b, NULL, "in-a", true) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, b, "accounts:update"), "{\"localId\":\"in-a\",\"displayName\":\"of-b\"}") == 200U);
+  CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, a, "accounts:lookup"), "{\"localId\":[\"in-a\"]}") == 200U && !sac_has(&e, "of-b"));
+  /* No such tenant and a deleted one. */
+  CHECK(sa4_batch(&e, "ghost-12345", NULL, "ghost", true) >= 400U);
+  CHECK(sa4_batch(&e, gone, NULL, "ghost", true) >= 400U);
+  CHECK(sa4_batch(&e, NULL, "ghost-12345", "ghost", true) >= 400U);
+  CHECK(!sa4_account_in(&e, a, "ghost") && !sa4_account_in(&e, b, "ghost") && !sa4_account_in(&e, NULL, "ghost"));
+  /* Without the administrator's credential: nothing, on either path. */
+  CHECK(sa4_batch(&e, a, NULL, "unauth", false) == 403U);
+  CHECK(sa4_batch(&e, NULL, NULL, "unauth", false) == 403U);
+  CHECK(sa4_batch(&e, NULL, a, "unauth", false) == 403U);
+  CHECK(!sa4_account_in(&e, a, "unauth") && !sa4_account_in(&e, NULL, "unauth"));
+  /* The project's path: the project's store, also when the body names a tenant (strict). */
+  CHECK(sa4_batch(&e, NULL, NULL, "in-p", true) == 200U);
+  CHECK(sa4_account_in(&e, NULL, "in-p") && !sa4_account_in(&e, a, "in-p") && !sa4_account_in(&e, b, "in-p"));
+  CHECK(sa4_batch(&e, NULL, b, "body-b", true) == 200U);
+  CHECK(sa4_account_in(&e, NULL, "body-b") && !sa4_account_in(&e, a, "body-b") && !sa4_account_in(&e, b, "body-b"));
+  /* A `tenantId` inside a row names nothing: the row goes where the request goes. */
+  CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, a, "accounts:batchCreate"),
+                       sa2_cstr(&e.arena, femu_slice_from_cstr("{\"users\":[{\"localId\":\"row-t\",\"email\":\"row-t@example.com\",\"tenantId\":\"x\"}]}"))) == 200U);
+  CHECK(!sa4_account_in(&e, b, "row-t") && !sa4_account_in(&e, NULL, "row-t"));
+  sac_close(&e);
+
+  /* The emulator profile scopes the project's path by the body's tenant. */
+  sat_open(&e, SAC_EMULATOR);
+  const char *ea = sat_create(&e, "{}");
+  const char *eb = sat_create(&e, "{}");
+  CHECK(sa4_batch(&e, NULL, eb, "body-b", true) == 200U);
+  CHECK(sa4_account_in(&e, eb, "body-b") && !sa4_account_in(&e, ea, "body-b") && !sa4_account_in(&e, NULL, "body-b"));
+  CHECK(sa4_batch(&e, ea, NULL, "in-a", true) == 200U);
+  CHECK(sa4_account_in(&e, ea, "in-a") && !sa4_account_in(&e, eb, "in-a") && !sa4_account_in(&e, NULL, "in-a"));
+  CHECK(sa4_batch(&e, ea, eb, "crossed", true) == 400U);
+  CHECK(!sa4_account_in(&e, ea, "crossed") && !sa4_account_in(&e, eb, "crossed") && !sa4_account_in(&e, NULL, "crossed"));
+  CHECK(sa4_batch(&e, ea, NULL, "unauth", false) == 403U && !sa4_account_in(&e, ea, "unauth"));
+  sac_close(&e);
+}
+
+/* The size of one strict `accounts:batchCreate`. Production takes more than 1000 rows and the reference has no row
+   limit (identity_toolkit.rs `admin_batch_create` 13014, `production_batch_request_refusal` 13125); what bounds the
+   request there is the body, 256 KiB for every HTTP route (server.rs 55 `MAX_BODY_BYTES`, 270-275: 413
+   `PAYLOAD_TOO_LARGE`). The same bound holds here for this route, whatever the port's own limit is. The emulator
+   profile keeps its 1000 rows. */
+static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_size(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  /* 1001 rows in a body under the bound: taken. */
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, &e.arena, 64U * 1024U);
+  (void)femu_sbuf_puts(&b, "{\"users\":[");
+  for (int i = 0; i < 1001; i++) {
+    char row[64];
+    int n = snprintf(row, sizeof(row), "%s{\"localId\":\"bulk-%04d\"}", i > 0 ? "," : "", i);
+    (void)femu_sbuf_put(&b, row, (size_t)n);
+  }
+  (void)femu_sbuf_puts(&b, "]}");
+  femu_slice_t text;
+  CHECK(femu_sbuf_finish_arena(&b, &text) && text.len < 256U * 1024U);
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, sa2_cstr(&e.arena, text)) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(sa4_account_in(&e, NULL, "bulk-1000"));
+  /* A body of exactly the bound is read; one byte more is refused before any row. */
+  for (size_t extra = 0U; extra < 2U; extra++) {
+    size_t want = 256U * 1024U + extra;
+    char *body = (char *)femu_arena_alloc(&e.arena, want + 1U);
+    CHECK(body != NULL);
+    int n = snprintf(body, want + 1U, "{\"users\":[{\"localId\":\"edge-%zu\"}]}", extra);
+    memset(body + n, ' ', want - (size_t)n);
+    body[want] = '\0';
+    CHECK(strlen(body) == want);
+    uint16_t st = sac_owner_post(&e, kSa3BatchCreate, body);
+    if (extra == 0U) {
+      CHECK(st == 200U);
+      CHECK(sa4_account_in(&e, NULL, "edge-0"));
+    } else {
+      CHECK(st == 413U && sac_body_is(&e, "{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}"));
+      CHECK(!sa4_account_in(&e, NULL, "edge-1"));
+    }
+  }
+  sac_close(&e);
+  /* The emulator profile: 1000 rows are taken, 1001 are not (unchanged). */
+  sat_open(&e, SAC_EMULATOR);
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, sa2_cstr(&e.arena, text)), "INVALID_ARGUMENT : at most 1000 users can be imported at once"));
+  sac_close(&e);
+}
+
+/* --- The Keys of an Import Stay Inside --- */
+
+/* Whether the last answer holds any of `needles`. */
+static bool sa4_answer_holds(const sac_env_t *e, const char *const *needles, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    size_t len = strlen(needles[i]);
+    for (size_t at = 0U; at + len <= e->c.body.len; at++) {
+      if (memcmp(e->c.body.ptr + at, needles[i], len) == 0) {
+        fprintf(stderr, "the answer holds %zu\n", i);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* The review's last open point: the `signerKey` and `saltSeparator` of an import (an HMAC key, Firebase scrypt's key)
+   are kept with the account to check its password and appear in no answer, error message or log line: not in the
+   import's own answer or its refusals, not in a lookup, a download, a query, a sign-in that succeeds, fails or cannot
+   be evaluated, an update, a tenant's or the project's configuration, and not on the standard streams. The stored
+   hash itself is answered redacted. */
+static FEMU_TEST_NOINLINE void test_strict_auth_4_imported_key_secrecy(void) {
+  /* The corpus key (test_strict_auth_3.inc) as given, as its bytes and as hex; the stored hashes as given and as
+     base64url; and the names the stored form keeps the key and the separator under. (`signerKey` itself is no
+     needle: the project's configuration answers its own `hashConfig.signerKey`, which is another key.) */
+  static const char kKey[] = "ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXktbm90LWEtc2VjcmV0LTAxMjM0NTY3ODk=";
+  static const char *const kSecrets[] = {
+      "ZmlyZWVtdS10ZXN0LXNpZ25lci1rZXk", "fireemu-test-signer-key", "66697265656d752d746573742d7369676e65722d6b6579",
+      "8VgjOzrpgL/hh8e7rOukk+Gsnf+Fhf96", "8VgjOzrpgL_hh8e7rOukk-Gsnf-Fhf96", "kpTohCD16EXInbtG8sZ026wT5qRpnJow",
+      "\"key\":", "\"sep\":",
+  };
+  const size_t kSecretCount = sizeof(kSecrets) / sizeof(kSecrets[0]);
+  const char *hmac_options = kSa3Vectors[sa4_vector("HMAC_SHA256-default")].options;
+  const char *scrypt_options = kSa3Vectors[sa4_vector("SCRYPT")].options;
+  const char *kHmacUser = kSa3Vectors[sa4_vector("HMAC_SHA256-default")].user;
+  const char *kScryptUser = kSa3Vectors[sa4_vector("SCRYPT")].user;
+  CHECK(strstr(hmac_options, kKey) != NULL && strstr(scrypt_options, kKey) != NULL);
+
+  /* The standard streams are files for the length of the test. */
+  fflush(stdout);
+  fflush(stderr);
+  int saved_out = dup(STDOUT_FILENO), saved_err = dup(STDERR_FILENO);
+  FILE *capture = tmpfile();
+  CHECK(saved_out >= 0 && saved_err >= 0 && capture != NULL);
+  CHECK(dup2(fileno(capture), STDOUT_FILENO) >= 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
+  bool leaked = false;
+#define SA4_QUIET(call)                                    \
+  do {                                                     \
+    (void)(call);                                          \
+    leaked = leaked || sa4_answer_holds(&e, kSecrets, kSecretCount); \
+  } while (0)
+
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e;
+    sat_open(&e, profile ? SAC_EMULATOR : SAC_EXACT);
+    const char *tenant = sat_create(&e, profile ? "{}" : kSa4Tenant);
+    const char *tenant_batch = sat_path(&e, kSa3Project, tenant, "accounts:batchCreate");
+    /* The imports, in the project and in a tenant. */
+    SA4_QUIET(sa3_import(&e, kSa3BatchCreate, hmac_options, "hmac", kHmacUser));
+    SA4_QUIET(sa3_import(&e, kSa3BatchCreate, scrypt_options, "scrypt", kScryptUser));
+    SA4_QUIET(sa3_import(&e, tenant_batch, hmac_options, "hmac", kHmacUser));
+    /* Refused imports: a hash that is no base64, a salt that is none, a row error, parameters out of range, an
+       unknown algorithm, a key that is no base64, and a request that is no JSON at all. */
+    SA4_QUIET(sa3_import(&e, kSa3BatchCreate, hmac_options, "bad-hash", "\"passwordHash\":\"***\""));
+    SA4_QUIET(sa3_import(&e, kSa3BatchCreate, hmac_options, "bad-salt", "\"passwordHash\":\"aGFzaA==\",\"salt\":\"***\""));
+    SA4_QUIET(sa3_import(&e, kSa3BatchCreate, hmac_options, "bad row id \\u0001", kHmacUser));
+    SA4_QUIET(sa3_import(&e, kSa3BatchCreate, hmac_options, "hmac", "\"email\":7"));
+    {
+      char options[320];
+      snprintf(options, sizeof(options), "\"hashAlgorithm\":\"SCRYPT\",\"memoryCost\":99,\"rounds\":8,\"signerKey\":\"%s\"", kKey);
+      SA4_QUIET(sa3_import(&e, kSa3BatchCreate, options, "over", kScryptUser));
+      snprintf(options, sizeof(options), "\"hashAlgorithm\":\"NO_SUCH\",\"signerKey\":\"%s\"", kKey);
+      SA4_QUIET(sa3_import(&e, kSa3BatchCreate, options, "unknown", kHmacUser));
+      snprintf(options, sizeof(options), "\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"%s***\"", kKey);
+      SA4_QUIET(sa3_import(&e, kSa3BatchCreate, options, "bad-key", kHmacUser));
+      snprintf(options, sizeof(options), "{\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"%s\",\"users\":", kKey);
+      SA4_QUIET(sac_owner_post(&e, kSa3BatchCreate, sa2_cstr(&e.arena, femu_slice_from_cstr(options))));
+      snprintf(options, sizeof(options), "\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"%s\",\"allowOverwrite\":7", kKey);
+      SA4_QUIET(sa3_import(&e, kSa3BatchCreate, options, "bad-flag", kHmacUser));
+    }
+    /* What the administrator reads back. */
+    SA4_QUIET(sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"hmac\",\"scrypt\"]}"));
+    SA4_QUIET(sac_owner_post(&e, kSa3Lookup, "{\"email\":[\"hmac@example.com\"]}"));
+    SA4_QUIET(sac_owner_post(&e, sat_path(&e, kSa3Project, tenant, "accounts:lookup"), "{\"localId\":[\"hmac\"]}"));
+    SA4_QUIET(sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "maxResults=100", ""));
+    SA4_QUIET(sac_owner(&e, "GET", sat_path(&e, kSa3Project, tenant, "accounts:batchGet"), "", ""));
+    SA4_QUIET(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query", "{}"));
+    SA4_QUIET(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query", "{\"returnUserInfo\":true,\"expression\":[{\"email\":\"hmac@example.com\"}]}"));
+    SA4_QUIET(sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config", "", ""));
+    SA4_QUIET(sac_owner(&e, "GET", sat_path(&e, kSa4TenantsV2, tenant, ""), "", ""));
+    SA4_QUIET(sac_owner(&e, "GET", kSatTenants, "", ""));
+    SA4_QUIET(sac_owner(&e, "GET", "/emulator/v1/projects/p1/config", "", ""));
+    SA4_QUIET(sac_owner(&e, "GET", "/emulator/v1/projects/p1/oobCodes", "", ""));
+    SA4_QUIET(sac_owner_post(&e, kSa3Update, "{\"localId\":\"scrypt\",\"displayName\":\"S\"}"));
+    /* The sign-ins: wrong, right (the answer and its ID token's claims), and after the hash was replaced. */
+    SA4_QUIET(sa3_sign_in(&e, "hmac", "password124", NULL));
+    SA4_QUIET(sa3_sign_in(&e, "scrypt", "password124", NULL));
+    SA4_QUIET(sa3_sign_in(&e, "hmac", "password124", tenant));
+    SA4_QUIET(sa3_sign_in(&e, "scrypt", "password123", NULL));
+    uint16_t signed_in = sa3_sign_in(&e, "hmac", "password123", NULL);
+    leaked = leaked || sa4_answer_holds(&e, kSecrets, kSecretCount);
+    if (!profile && signed_in == 200U) {
+      const char *tok = sa2_member(&e, "idToken");
+      const char *claims = sa2_jwt(&e.arena, tok).claims;
+      for (size_t i = 0U; i < kSecretCount; i++) leaked = leaked || strstr(claims, kSecrets[i]) != NULL;
+      SA4_QUIET(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)));
+      SA4_QUIET(sac_client(&e, "update", sa2_password_update(&e, tok, "another-password")));
+    }
+    SA4_QUIET(sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"hmac\",\"scrypt\"]}"));
+    /* An account whose stored spec cannot be evaluated. */
+    SA4_QUIET(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"HMAC_SHA512\"", "no-key", kHmacUser));
+    SA4_QUIET(sa3_sign_in(&e, "no-key", "password123", NULL));
+    /* The account is deleted; the wipe and a reset. */
+    SA4_QUIET(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"scrypt\"}"));
+    SA4_QUIET(sac_owner(&e, "DELETE", "/emulator/v1/projects/p1/accounts", "", ""));
+    (void)femu_services_reset_all(&e.svc);
+    sac_close(&e);
+  }
+#undef SA4_QUIET
+
+  fflush(stdout);
+  fflush(stderr);
+  CHECK(dup2(saved_out, STDOUT_FILENO) >= 0 && dup2(saved_err, STDERR_FILENO) >= 0);
+  close(saved_out);
+  close(saved_err);
+  CHECK(!leaked);
+  CHECK(femu_auth_import_debug_derivations() > 0U);
+  /* Nothing of it reached the streams either. */
+  rewind(capture);
+  static char logged[65536];
+  size_t got = fread(logged, 1U, sizeof(logged) - 1U, capture);
+  logged[got] = '\0';
+  fclose(capture);
+  for (size_t i = 0U; i < kSecretCount; i++) CHECK(strstr(logged, kSecrets[i]) == NULL);
 }

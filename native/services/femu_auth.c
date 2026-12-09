@@ -6319,6 +6319,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                  const char **out_content_type,
                                  femu_slice_t *out_body);
 
+#define AUTH_STRICT_MAX_BODY_BYTES (256U * 1024U)
+
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -6331,6 +6333,16 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const char **out_reason,
                               const char **out_content_type,
                               femu_slice_t *out_body) {
+  /* Strict bounds the body of an Auth request before anything reads it, as the reference does for every route
+   * (server.rs 55 `MAX_BODY_BYTES`, 270-275). It is what bounds one `accounts:batchCreate`, which has no row limit
+   * under strict, and with it the work a single request can ask of this single-threaded service. */
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len > AUTH_STRICT_MAX_BODY_BYTES) {
+    *out_status = 413U;
+    *out_reason = "Payload Too Large";
+    *out_content_type = "application/json";
+    *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
+    return true;
+  }
   if (auth_refuse_caller(svc, req, rp, qp, arena, AUTH_OUT)) return true;
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
