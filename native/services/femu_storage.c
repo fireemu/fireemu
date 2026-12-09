@@ -1,5 +1,6 @@
 #include "femu_services_internal.h"
 #include "femu_appcheck.h"
+#include "femu_storage_production.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -3117,6 +3118,12 @@ typedef struct {
    * as the owner, preconditions are not evaluated, unsigned mock tokens are admitted). `false` on
    * the shared data port, which keeps owner-only JSON API access and evaluated preconditions. */
   bool emu;
+  /* The strict profile (`svc->profile.kind`): answers as production does where the official emulator differs. */
+  bool strict;
+  /* The Firebase dialect (`/v0`): `production_framing` treats only the JSON API's answers further. */
+  bool fb_dialect;
+  /* What the strict framing needs from the request (`production_shape`); `wire` stays NONE for an uncovered shape. */
+  femu_st_shape_t shape;
   bool owner;
   femu_cel_auth_t auth;
   femu_slice_t raw_auth;
@@ -3319,6 +3326,7 @@ static bool se_gcs_no_such_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t
 }
 
 static bool se_fb_denied(se_ctx_t *c, femu_cel_method_t method) {
+  if (c->strict) return se_prod_err(c, 403U, "Permission denied.");
   const char *msg = "Permission denied. No WRITE permission.";
   if (method == FEMU_CEL_METHOD_GET) msg = "Permission denied. No READ permission.";
   if (method == FEMU_CEL_METHOD_LIST) msg = "Permission denied. No LIST permission.";
@@ -4232,6 +4240,16 @@ static bool se_authorize(se_ctx_t *c,
   if (c->owner) return true;
   const femu_cel_ruleset_t *rules = femu_services_storage_ruleset(c->svc);
   if (rules == NULL) {
+    /* Production answers a bucket without a release with 400 (`no_release_refusal`), a `demo-` project included. */
+    if (c->strict) {
+      femu_slice_t msg = se_fmt(c,
+                                "Your bucket has not been set up properly for Firebase Storage. Please visit "
+                                "'https://console.firebase.google.com/project/%.*s/storage/rules' to set up security "
+                                "rules.",
+                                (int)c->project.len, (const char *)c->project.ptr);
+      (void)se_prod_err(c, 400U, (const char *)msg.ptr);
+      return false;
+    }
     /* The official emulator loads open rules for a `demo-` project and refuses to start otherwise. */
     if (c->project.len >= 5U && memcmp(c->project.ptr, "demo-", 5U) == 0) return true;
     (void)se_rpc_err(c, 403U, femu_slice_from_cstr("Permission denied. Storage Emulator has no loaded ruleset."),
@@ -5422,16 +5440,34 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
   return se_plain_status(c, 501U);
 }
 
+/* Records the request shape the strict framing covers (`production_shape`): the wire, and whether it is a listing or
+ * a read of one object (a media read when it asks `alt=media`). */
+static void se_shape(se_ctx_t *c, femu_st_wire_t wire, bool list, bool object_read) {
+  femu_slice_t alt = femu_slice_from_cstr(""), token, authorization = femu_slice_from_cstr("");
+  c->shape.wire = wire;
+  c->shape.list = list;
+  c->shape.object_read = object_read;
+  c->shape.media = object_read && se_q(c, "alt", &alt) && se_is(alt, "media");
+  bool has_auth = se_hdr(c, "authorization", &authorization);
+  c->shape.end_user_read =
+      object_read && wire == FEMU_ST_WIRE_FIREBASE &&
+      (se_q(c, "token", &token) || (has_auth && authorization.len >= 9U && memcmp(authorization.ptr, "Firebase ", 9U) == 0 &&
+                                    !se_is(authorization, "Firebase owner")));
+}
+
 static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   /* `base` indexes the `b` segment: b / {bucket} / o / {object} [/ ...] */
   femu_slice_t method = c->req->method, bucket = p->seg[base + 1U], name = p->seg[base + 3U];
   size_t extra = p->count - (base + 4U);
+  bool object_route =
+      extra == 0U && (se_is(method, "GET") || se_is(method, "PATCH") || se_is(method, "PUT") || se_is(method, "DELETE"));
+  bool copy_route = extra == 5U && se_is(method, "POST") && se_seg_is(p, base + 5U, "b") &&
+                    se_seg_is(p, base + 7U, "o") &&
+                    (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo"));
+  if (object_route || copy_route) se_shape(c, FEMU_ST_WIRE_GCS, false, object_route && se_is(method, "GET"));
   if (!se_principal(c, true)) return true;
-  if (extra == 0U && (se_is(method, "GET") || se_is(method, "PATCH") || se_is(method, "PUT") || se_is(method, "DELETE"))) {
-    return se_gcs_object(c, bucket, name, false);
-  }
-  if (extra == 5U && se_is(method, "POST") && se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o") &&
-      (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo"))) {
+  if (object_route) return se_gcs_object(c, bucket, name, false);
+  if (copy_route) {
     return se_gcs_copy(c, bucket, name, p->seg[base + 6U], p->seg[base + 8U], se_seg_is(p, base + 4U, "rewriteTo"));
   }
   return se_fallthrough(c, p);
@@ -5450,12 +5486,14 @@ static bool se_route(se_ctx_t *c) {
   if (put && se_is(c->req->path_raw, "/internal/setRules")) return se_set_rules(c);
 
   if (se_seg_is(&p, 0U, "v0")) {
+    c->fb_dialect = true;
     if (p.count == 1U && get) return se_reply_json(c, 200U, femu_slice_from_cstr("{\"emulator\":\"storage\"}"));
     if (p.count >= 4U && p.count <= 5U && se_seg_is(&p, 1U, "b") && se_seg_is(&p, 3U, "o")) {
       femu_slice_t bucket = p.seg[2];
       bool has_name = p.count == 5U;
       femu_slice_t name = has_name ? p.seg[4] : femu_slice_from_cstr("");
       if (has_name ? (get || post || put || patch || del) : (get || post || put)) {
+        se_shape(c, FEMU_ST_WIRE_FIREBASE, !has_name && get, has_name && get);
         if (!se_principal(c, false)) return true;
         femu_slice_t query_name = femu_slice_from_cstr("");
         if (has_name && !get && se_has_empty_path_segment(name)) return se_fb_empty_path_segment(c);
@@ -5489,6 +5527,7 @@ static bool se_route(se_ctx_t *c) {
       return se_gcs_buckets(c);
     }
     if (n == 3U && get && se_seg_is(&p, base + 2U, "o")) {
+      se_shape(c, FEMU_ST_WIRE_GCS, true, false);
       if (!se_principal(c, true)) return true;
       if (!se_names_ok(c, p.seg[base + 1U], NULL)) return true;
       return se_gcs_list(c, p.seg[base + 1U]);
@@ -5498,11 +5537,13 @@ static bool se_route(se_ctx_t *c) {
   }
   if (p.count == 7U && get && se_seg_is(&p, 0U, "download") && se_seg_is(&p, 1U, "storage") &&
       se_seg_is(&p, 2U, "v1") && se_seg_is(&p, 3U, "b") && se_seg_is(&p, 5U, "o")) {
+    se_shape(c, FEMU_ST_WIRE_GCS, false, true);
     if (!se_principal(c, true)) return true;
     return se_gcs_object(c, p.seg[4], p.seg[6], true);
   }
   if (p.count == 6U && (post || put || del) && se_seg_is(&p, 0U, "upload") && se_seg_is(&p, 1U, "storage") &&
       se_seg_is(&p, 2U, "v1") && se_seg_is(&p, 3U, "b") && se_seg_is(&p, 5U, "o")) {
+    se_shape(c, FEMU_ST_WIRE_GCS, false, false);
     if (!se_principal(c, true)) return true;
     if (!se_names_ok(c, p.seg[4], NULL)) return true;
     return se_gcs_upload(c, p.seg[4]);
@@ -5577,7 +5618,18 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     }
     return se_reply(&c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  c.shape.method = req->method;
+  c.shape.has_origin = has_origin;
+  c.shape.origin = origin;
+  c.shape.now_unix_seconds = (int64_t)(femu_i128_to_native(now) / (__int128)1000000000);
   (void)se_route(&c);
+  if (c.strict && !se_is(req->path_raw, "/internal/setRules")) {
+    /* `production_framing`, then `frame` for a request shape the recordings cover. */
+    femu_st_answer_t answer = {out_status, out_content_type, out_headers, out_header_count, out_header_cap, out_body};
+    femu_storage_production_charset(!c.fb_dialect, &answer, arena);
+    if (femu_storage_production_frame(&c.shape, &answer, arena)) return true;
+  }
   if (has_origin) {
     c.hdr_cap = out_header_cap;
     se_hdr_out(&c, "access-control-allow-origin", origin);
